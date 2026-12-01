@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">From a Linear issue to agent work</title>
+  <desc id="desc">A Linear issue's identifier, title and description become the task text in Create Task. From there, Chat starts an agent in a new worktree, Plan starts one in plan mode in a new worktree, and Pipeline runs a task pipeline with the issue text as input. The issue itself is only read, never changed.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">From a Linear issue to agent work</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Create Task, desktop 0.25.3</text>
+    <rect x="52" y="160" width="300" height="140" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="204" font-size="28" font-weight="600">Linear issue</text>
+    <text x="76" y="242" font-size="23" fill="#526677">Identifier and title</text>
+    <text x="76" y="274" font-size="23" fill="#526677">Description</text>
+    <path d="M352 230 L 432 230" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="442" y="160" width="386" height="140" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="466" y="204" font-size="28" font-weight="600">Create Task</text>
+    <text x="466" y="242" font-size="23">Source: Linear</text>
+    <text x="466" y="274" font-size="23">Task text from the issue</text>
+    <path d="M520 300 L 200 376" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M635 300 L 440 376" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M750 300 L 690 376" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="386" width="236" height="130" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="76" y="430" font-size="28" font-weight="600">Chat</text>
+    <text x="76" y="466" font-size="22">New worktree,</text>
+    <text x="76" y="494" font-size="22">agent starts</text>
+    <rect x="322" y="386" width="236" height="130" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="346" y="430" font-size="28" font-weight="600">Plan</text>
+    <text x="346" y="466" font-size="22">New worktree,</text>
+    <text x="346" y="494" font-size="22">plan mode on</text>
+    <rect x="592" y="386" width="236" height="130" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="616" y="430" font-size="28" font-weight="600">Pipeline</text>
+    <text x="616" y="466" font-size="22">Issue text</text>
+    <text x="616" y="494" font-size="22">as input</text>
+    <text x="52" y="574" font-size="23" fill="#526677">The issue is only read: its status, assignee and</text>
+    <text x="52" y="604" font-size="23" fill="#526677">comments don't change.</text>
+  </g>
+</svg>

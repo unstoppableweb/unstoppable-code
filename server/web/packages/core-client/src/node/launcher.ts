@@ -1,0 +1,539 @@
+import { CANOPY_DAEMON_EXIT_ENDPOINT_REPAIR_REQUIRED } from '@canopy/core-transport';
+import { CANOPY_CLIENT_PROTOCOL_VERSIONS, CanopyClientError } from '../errors';
+import { toCanopyInitializeError } from '../handshake';
+import type {
+  CanopyRuntimeDescriptor,
+  CanopyRuntimeDescriptorSource,
+} from './daemon-ports';
+import {
+  canopyDaemonRefusalError,
+  canopyEndpointRepairRequiredError,
+  canopyLaunchDetails,
+  canopyLaunchStepDetails,
+} from './daemon-refusal';
+import { classifyCanopyDescriptor } from './descriptor';
+import {
+  canopyConnectError,
+  validateCanopyTimeout,
+  type CanopyClientEndpoint,
+} from './endpoint';
+import { Deadline, fixed, ignore, typed } from './launch-deadline';
+import type {
+  CanopyDaemonSupervisor,
+  CanopySpawnedDaemon,
+  CanopyStartupClaimAcquisition,
+  CanopyStartupClaimHandle,
+  CanopyStartupClaimPort,
+} from './launcher-ports';
+
+export interface CanopyDaemonLaunchOptions<T> {
+  readonly dataRoot: string;
+  /** 64 lowercase hex characters, echoed by the transport handshake. */
+  readonly dataRootHash: string;
+  readonly runtimeMode: string;
+  readonly daemon: {
+    readonly executable: string;
+    /** May not set `--data-root` or `--runtime-mode`; the launcher appends both. */
+    readonly args?: readonly string[];
+    /** Trusted host requests fd 3; never a daemon argument supplied by a peer. */
+    readonly migrationChannel?: boolean;
+    /** Trusted host only: a spawned daemon opens the W5 host (`--w5-host v1`). */
+    readonly w5Host?: boolean;
+  };
+  /**
+   * Runs once, only when this launch is about to spawn: after it holds the
+   * startup claim, which the child then adopts, and before `spawnDaemon`. Its
+   * own budget replaces the launch deadline meanwhile; caller abort still
+   * applies. A failure spawns nothing and releases the claim once `run`
+   * settles. Needs a startup claim, so Windows refuses it.
+   */
+  readonly beforeSpawn?: CanopyDaemonBeforeSpawn;
+  readonly ports: {
+    readonly descriptor: CanopyRuntimeDescriptorSource;
+    readonly supervisor: CanopyDaemonSupervisor;
+    /** Required off Windows, where the first-instance pipe serializes startup instead. */
+    readonly claim?: CanopyStartupClaimPort;
+  };
+  /** Connects and initializes; `unavailable` means not ready yet and is retried. */
+  readonly attach: (
+    endpoint: CanopyClientEndpoint,
+    setup: { readonly timeoutMs: number; readonly signal: AbortSignal },
+  ) => Promise<T>;
+  /** Closes a value `attach` produced after the launch already failed. */
+  readonly dispose: (value: T) => void | PromiseLike<void>;
+  /** Gets a redacted release failure that left the client or earlier error primary; throws are ignored. */
+  readonly onClaimReleaseError?: (error: CanopyClientError) => void;
+  /** One deadline for every phase; defaults to 30000 ms. */
+  readonly timeoutMs?: number;
+  /** Fixed re-probe interval; defaults to 100 ms. */
+  readonly probeIntervalMs?: number;
+  /** Bounds each cleanup that outlives a failed launch; defaults to 5000 ms. */
+  readonly cleanupTimeoutMs?: number;
+  readonly protocolVersions?: readonly number[];
+  readonly secureStorageLayout?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly signal?: AbortSignal;
+}
+
+export interface CanopyDaemonBeforeSpawn {
+  /** Integer from 1 to the timer maximum; expiry fails the launch `deadline_exceeded`. */
+  readonly timeoutMs: number;
+  readonly run: (
+    signal: AbortSignal,
+    protection: {
+      /** Trusted host capability for pre-spawn recovery, never discovery authority. */
+      readonly claimHandle: CanopyStartupClaimHandle;
+      /** Only the departed claim's bind marker can prove an unpublished socket. */
+      readonly recoveredEndpointBind?: boolean;
+      assertHeld(): Promise<void>;
+      retainClaim(): void;
+    },
+  ) => PromiseLike<void>;
+}
+
+export interface CanopyDaemonLaunchResult<T> {
+  readonly value: T;
+  readonly descriptor: CanopyRuntimeDescriptor;
+  /** Whether this call spawned the daemon it attached to. */
+  readonly started: boolean;
+  /** Present only for a host requesting the inherited channel; never implies endpoint access. */
+  readonly migration?: 'launcher' | 'not_launcher';
+}
+
+const RESERVED_SWITCHES = [
+  '--data-root',
+  '--runtime-mode',
+  '--migration-channel',
+  // The W5 host: only the trusted `w5Host` option sets it.
+  '--w5-host',
+];
+
+/** `claim` is not a refusal: readers that treat `details.refusal` specially stay unaffected. */
+const ambiguousClaim = (
+  acquisition?: Extract<CanopyStartupClaimAcquisition, { kind: 'ambiguous' }>,
+): CanopyClientError => {
+  const { cause, errno } = canopyLaunchDetails(acquisition);
+  return canopyConnectError(
+    'failed_precondition',
+    'Core startup claim state is ambiguous.',
+    cause ? { claim: 'ambiguous', cause, ...(errno && { errno }) } : undefined,
+  );
+};
+const exitedBeforeReady = (
+  exit?: Awaited<CanopySpawnedDaemon['exited']>,
+): CanopyClientError =>
+  exit?.code === CANOPY_DAEMON_EXIT_ENDPOINT_REPAIR_REQUIRED &&
+  exit.signal === null
+    ? canopyEndpointRepairRequiredError()
+    : canopyDaemonRefusalError(
+        'exited_before_ready',
+        'Core exited before it was ready.',
+        'unavailable',
+        canopyLaunchDetails({ exitCode: exit?.code, signal: exit?.signal }),
+      );
+
+const readTokenDetails = canopyLaunchStepDetails('read_token');
+const tokenReadFailed = (): CanopyClientError =>
+  canopyConnectError(
+    'failed_precondition',
+    'Core token read failed.',
+    readTokenDetails(undefined),
+  );
+
+function invalid(message: string): never {
+  throw canopyConnectError('invalid_argument', message);
+}
+
+const isText = (value: string): boolean => value.trim().length > 0;
+const isReserved = (arg: string): boolean =>
+  RESERVED_SWITCHES.some((name) => arg === name || arg.startsWith(`${name}=`));
+const isPositive = (v: number): boolean => Number.isSafeInteger(v) && v > 0;
+
+interface LaunchConfig {
+  readonly args: readonly string[];
+  readonly versions: readonly number[];
+  readonly claim: CanopyStartupClaimPort | undefined;
+  readonly timeoutMs: number;
+  readonly probeMs: number;
+  readonly cleanupMs: number;
+  readonly beforeSpawn: CanopyDaemonBeforeSpawn | undefined;
+}
+
+const trustedSwitches = (
+  daemon: CanopyDaemonLaunchOptions<unknown>['daemon'],
+): string[] => [
+  ...(daemon.migrationChannel ? ['--migration-channel'] : []),
+  ...(daemon.w5Host ? ['--w5-host', 'v1'] : []),
+];
+
+function validateBeforeSpawn(
+  step: CanopyDaemonBeforeSpawn,
+  windows: boolean,
+): void {
+  validateCanopyTimeout(step.timeoutMs);
+  if (windows)
+    throw canopyConnectError(
+      'capability_unavailable',
+      'A pre-spawn step needs a startup claim, which Windows lacks.',
+    );
+}
+
+function validate<T>(options: CanopyDaemonLaunchOptions<T>): LaunchConfig {
+  const { dataRoot, runtimeMode, daemon, ports } = options;
+  if (![dataRoot, runtimeMode, daemon.executable].every(isText))
+    invalid('dataRoot, runtimeMode, and executable must be non-empty.');
+  if (!/^[0-9a-f]{64}$/.test(options.dataRootHash))
+    invalid('dataRootHash must be 64 lowercase hex characters.');
+  const args = daemon.args ?? [];
+  if (args.some(isReserved))
+    invalid('Daemon args may not set --data-root or --runtime-mode.');
+  const versions = options.protocolVersions ?? CANOPY_CLIENT_PROTOCOL_VERSIONS;
+  if (versions.length === 0 || !versions.every(isPositive))
+    invalid('Protocol versions must be positive integers.');
+  const windows = (options.platform ?? process.platform) === 'win32';
+  if (!windows && !ports.claim)
+    invalid('A startup claim port is required off Windows.');
+  const { beforeSpawn } = options;
+  if (beforeSpawn) validateBeforeSpawn(beforeSpawn, windows);
+  return {
+    args: [
+      ...args,
+      '--data-root',
+      dataRoot,
+      '--runtime-mode',
+      runtimeMode,
+      ...trustedSwitches(daemon),
+    ],
+    versions,
+    claim: windows ? undefined : ports.claim,
+    timeoutMs: validateCanopyTimeout(options.timeoutMs ?? 30_000),
+    probeMs: validateCanopyTimeout(options.probeIntervalMs ?? 100),
+    cleanupMs: validateCanopyTimeout(options.cleanupTimeoutMs ?? 5_000),
+    beforeSpawn,
+  };
+}
+
+/** Attaches or spawns once; only no child or confirmed exit permits claim release. */
+export async function attachOrStartCanopyDaemon<T>(
+  options: CanopyDaemonLaunchOptions<T>,
+): Promise<CanopyDaemonLaunchResult<T>> {
+  const config = validate(options);
+  const { claim } = config;
+  const { descriptor: source, supervisor } = options.ports;
+  const deadline = new Deadline(config.timeoutMs, options.signal);
+  let child: CanopySpawnedDaemon | undefined;
+  let exited = false;
+  let exitResult: Awaited<CanopySpawnedDaemon['exited']> | undefined;
+  const observeExit = (
+    result: Awaited<CanopySpawnedDaemon['exited']>,
+  ): void => {
+    exitResult = result;
+    exited = true;
+  };
+  let committed = false;
+  let cleaned = false;
+  let spawnCleanupUnconfirmed = false;
+  let recoveredEndpointBind = false;
+  // An unclaimed child may have lost the bind; wait for the winner until the deadline.
+  let unclaimedExitBeforeDeadline = false;
+  let rollback: Promise<void> | undefined;
+  const rollbackChild = (owned: CanopySpawnedDaemon): Promise<void> => {
+    rollback ??= (async (): Promise<void> => {
+      const cleanup = new Deadline(config.cleanupMs);
+      const failed = fixed('Core cleanup failed.');
+      try {
+        await cleanup.run(
+          (signal) => supervisor.terminateDaemon(owned, signal),
+          failed,
+        );
+        observeExit(await cleanup.run(() => owned.exited, failed));
+        cleaned = true;
+      } finally {
+        cleanup.dispose();
+      }
+    })();
+    return rollback;
+  };
+
+  // The latest probe found a live descriptor without its token.
+  let tokenAbsent = false;
+
+  const attach = async (
+    descriptor: CanopyRuntimeDescriptor,
+  ): Promise<CanopyDaemonLaunchResult<T> | null> => {
+    const secret = await deadline.run(
+      (signal) => source.readToken(descriptor.tokenRef, signal),
+      fixed('Core token read failed.', readTokenDetails),
+    );
+    tokenAbsent = secret === null;
+    // A stopping daemon unlinks its token before its descriptor, so re-probe
+    // until the descriptor goes. Keep that order: reversing it leaks the token
+    // (CAN-3934), and older daemons publish this way regardless.
+    if (secret === null) return null;
+    const { kind, path } = descriptor.endpoint;
+    const auth = { secret, dataRootHash: options.dataRootHash };
+    const endpoint: CanopyClientEndpoint = { kind, path, auth };
+    try {
+      const value = await deadline.run(
+        (signal) =>
+          options.attach(endpoint, {
+            timeoutMs: deadline.remainingMs(),
+            signal,
+          }),
+        typed('Core attach failed.'),
+        (pending) => void pending.then(options.dispose).then(ignore, ignore),
+      );
+      const started = !exited && child?.pid === descriptor.pid;
+      if (started && child) {
+        try {
+          deadline.signal.throwIfAborted();
+          supervisor.commitDaemon?.(child, deadline.signal);
+          committed = true;
+        } catch {
+          await options.dispose(value);
+          throw canopyConnectError(
+            'failed_precondition',
+            'Core startup commitment failed.',
+          );
+        }
+      }
+      return {
+        value,
+        descriptor,
+        started,
+        ...(options.daemon.migrationChannel && {
+          migration: started
+            ? ('launcher' as const)
+            : ('not_launcher' as const),
+        }),
+      };
+    } catch (error) {
+      if (
+        deadline.failure ||
+        !(error instanceof CanopyClientError) ||
+        error.payload.kind !== 'unavailable'
+      )
+        throw error;
+      return null;
+    }
+  };
+
+  // Each invocation owns one acquisition, including its late settlement, until finally.
+  const discover = async (): Promise<
+    CanopyRuntimeDescriptor | CanopyDaemonLaunchResult<T>
+  > => {
+    let handle: CanopyStartupClaimHandle | undefined;
+    let acquired = false;
+    let acquiring: Promise<CanopyStartupClaimAcquisition> | undefined;
+    let spawning: Promise<CanopySpawnedDaemon> | undefined;
+    let preparing: Promise<void> | undefined;
+    let probed = false;
+    try {
+      for (;;) {
+        const exitSeen = exited;
+        const state = await deadline.run(
+          (signal) =>
+            classifyCanopyDescriptor({
+              source,
+              supervisor,
+              protocolVersions: config.versions,
+              secureStorageLayout: options.secureStorageLayout,
+              signal,
+            }),
+          typed('Core discovery failed.'),
+        );
+        if (state.kind !== 'live') tokenAbsent = false;
+        // An exit during the read may postdate it; require a fresh classification.
+        if (exited && !exitSeen) continue;
+        if (state.kind === 'incompatible')
+          throw toCanopyInitializeError(
+            canopyConnectError(
+              'failed_precondition',
+              'Core protocol version is incompatible',
+            ),
+            config.versions,
+          );
+        if (state.kind === 'live') {
+          if (!child || exited) {
+            probed = true;
+            return state.descriptor;
+          }
+          const result = await attach(state.descriptor);
+          if (result) return result;
+        } else if (child) {
+          // Without a claim, a sibling launcher's daemon may hold the endpoint
+          // our child lost; probe for its descriptor until the deadline.
+          if (exitSeen && claim) {
+            observeExit(await child.exited);
+            throw exitedBeforeReady(exitResult);
+          }
+        } else if (acquired) {
+          const { beforeSpawn } = config;
+          if (beforeSpawn)
+            await deadline.runOwnBudget(
+              beforeSpawn.timeoutMs,
+              'Core pre-spawn step timed out.',
+              (signal) =>
+                (preparing = (async (): Promise<void> => {
+                  let active = true;
+                  try {
+                    if (!handle)
+                      throw new Error('Pre-spawn claim is not held.');
+                    await beforeSpawn.run(signal, {
+                      claimHandle: handle,
+                      ...(recoveredEndpointBind && { recoveredEndpointBind }),
+                      assertHeld: (): Promise<void> => {
+                        signal.throwIfAborted();
+                        if (!active || !acquired || !handle || !claim)
+                          throw new Error('Pre-spawn claim is not held.');
+                        return Promise.resolve();
+                      },
+                      retainClaim: (): void => {
+                        if (active) spawnCleanupUnconfirmed = true;
+                      },
+                    });
+                  } finally {
+                    active = false;
+                  }
+                })()),
+              typed('Core pre-spawn step failed.'),
+            );
+          child = await deadline.run(
+            (signal) =>
+              (spawning = supervisor
+                .spawnDaemon({
+                  executable: options.daemon.executable,
+                  args: config.args,
+                  signal,
+                  ...(handle ? { claimHandle: handle } : {}),
+                })
+                .catch((error: unknown) => {
+                  spawnCleanupUnconfirmed =
+                    error instanceof CanopyClientError &&
+                    'cleanupUnconfirmed' in error &&
+                    error.cleanupUnconfirmed === true;
+                  throw error;
+                })),
+            fixed('Core launch failed.', canopyLaunchDetails),
+          );
+          child.exited.then((result) => {
+            observeExit(result);
+            if (!claim && deadline.isBeforeExpiration())
+              unclaimedExitBeforeDeadline = true;
+          }, ignore);
+        } else if (!claim) {
+          acquired = true;
+          continue;
+        } else {
+          const acquisition = await deadline.run(
+            (signal) => (acquiring = claim.tryAcquire(signal)),
+            fixed('Core startup claim failed.'),
+          );
+          if (acquisition.kind === 'ambiguous')
+            throw ambiguousClaim(acquisition);
+          if (acquisition.kind === 'acquired') {
+            handle = acquisition.handle;
+            recoveredEndpointBind =
+              acquisition.recovered?.endpointBound === true;
+            acquired = true;
+            continue;
+          }
+        }
+        await deadline.sleep(config.probeMs);
+      }
+    } finally {
+      // Foreground deadline/cancel can return while this owner consumes a late port.
+      const acquisition = !handle ? await acquiring?.catch(ignore) : undefined;
+      if (acquisition?.kind === 'acquired') handle = acquisition.handle;
+      // The claim keeps maintenance out until a late pre-spawn step settles.
+      await preparing?.catch(ignore);
+      const late =
+        !child && spawning ? await spawning.catch(ignore) : undefined;
+      let cleanup: Deadline | undefined;
+      let issued = false;
+      const release = async (scope: Deadline): Promise<void> => {
+        if (!handle || !claim || spawnCleanupUnconfirmed || (child && !cleaned))
+          return;
+        const held = handle;
+        const result = await scope.run((signal) => {
+          issued = true;
+          return claim.release(held, signal);
+        }, fixed('Core startup claim release failed.'));
+        if (result === 'ambiguous') throw ambiguousClaim();
+      };
+      try {
+        if (late) child = late;
+        if (child && !committed) await rollbackChild(child);
+        const releaseDeadline = (cleanup = new Deadline(config.cleanupMs));
+        const releaseOwned = async (): Promise<void> => {
+          try {
+            await release(deadline.failure ? releaseDeadline : deadline);
+          } catch (error) {
+            // A failed monotonic precheck issued no release; this owner still owes it.
+            if (!issued && deadline.failure) await release(releaseDeadline);
+            throw error;
+          }
+        };
+        // Only a bare probe has no outcome to keep, so its ambiguity fails closed.
+        await releaseOwned().catch((error: unknown) => {
+          if (probed) throw error;
+          const failure = typed('Core startup claim release failed.')(error);
+          void Promise.resolve(failure)
+            .then(options.onClaimReleaseError)
+            .then(ignore, ignore);
+        });
+      } finally {
+        cleanup?.dispose();
+      }
+    }
+  };
+
+  try {
+    for (;;) {
+      const pending = discover();
+      pending.catch(ignore);
+      const found = await deadline.run(
+        () => pending,
+        typed('Core startup failed.'),
+        (late) =>
+          void late
+            .then((value) => {
+              if ('value' in value) return options.dispose(value.value);
+            })
+            .then(ignore, ignore),
+      );
+      if ('value' in found) return found;
+      const result = await attach(found);
+      if (result) return result;
+      await deadline.sleep(config.probeMs);
+    }
+  } catch (error) {
+    // No attachable winner in time: report the child's exit, as with a claim.
+    const { failure } = deadline;
+    if (
+      unclaimedExitBeforeDeadline &&
+      failure !== undefined &&
+      error === failure &&
+      failure.payload.kind === 'deadline_exceeded'
+    ) {
+      if (child) observeExit(await child.exited);
+      throw exitedBeforeReady(exitResult);
+    }
+    // A daemon still published without a token at the deadline keeps the
+    // token read failure it reported before CAN-8192, not a bare timeout.
+    if (
+      tokenAbsent &&
+      failure !== undefined &&
+      error === failure &&
+      failure.payload.kind === 'deadline_exceeded'
+    )
+      throw tokenReadFailed();
+    throw error;
+  } finally {
+    try {
+      if (child && !committed) await rollbackChild(child);
+    } finally {
+      deadline.dispose();
+    }
+  }
+}

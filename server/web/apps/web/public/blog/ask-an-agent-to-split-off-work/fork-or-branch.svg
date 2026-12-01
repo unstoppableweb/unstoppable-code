@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="660" viewBox="0 0 880 660" role="img" aria-labelledby="title desc">
+  <title id="title">Fork or branch: where the new chat runs</title>
+  <desc id="desc">A Claude or Codex chat in a worktree can split off work two ways. Start forked agent copies the chat into a new chat in the same worktree and starts it at once. Start branched agent copies it into a new worktree on a branch from the current branch, and starts it after setup. Both open with Continue, and the original chat keeps running. The new chats are independent, not subagents.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="660" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Fork or branch</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Desktop app, version 1.6.0</text>
+    <rect x="52" y="200" width="270" height="250" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="78" y="248" font-size="29" font-weight="600">Your chat</text>
+    <text x="78" y="290" font-size="23" fill="#526677">Claude or Codex,</text>
+    <text x="78" y="320" font-size="23" fill="#526677">in a worktree</text>
+    <text x="78" y="380" font-size="23">Keeps running</text>
+    <text x="78" y="412" font-size="23">after the split</text>
+    <rect x="398" y="160" width="430" height="150" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="424" y="204" font-size="27" font-weight="600">Start forked agent</text>
+    <text x="424" y="244" font-size="23" fill="#526677">New chat, same worktree</text>
+    <text x="424" y="280" font-size="23" fill="#526677">Starts at once</text>
+    <rect x="398" y="340" width="430" height="150" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="424" y="384" font-size="27" font-weight="600">Start branched agent</text>
+    <text x="424" y="424" font-size="23" fill="#526677">New worktree and branch</text>
+    <text x="424" y="460" font-size="23" fill="#526677">Starts after setup</text>
+    <path d="M322 300 L392 236" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M322 350 L392 414" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="530" width="776" height="90" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="568" font-size="23">Both open with Continue. They are independent chats:</text>
+    <text x="80" y="600" font-size="23">no results come back to the original agent.</text>
+  </g>
+</svg>

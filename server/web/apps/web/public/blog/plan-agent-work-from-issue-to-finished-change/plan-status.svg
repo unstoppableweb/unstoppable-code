@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="620" viewBox="0 0 880 620" role="img" aria-labelledby="title desc">
+  <title id="title">What a plan reads after you implement it</title>
+  <desc id="desc">After you choose Implement or Workflow, the plan reads Implementing in chat or Implementing in workflow, and Open replaces Execute. When the work completes it reads Finished in chat or Implemented in workflow; Open goes to the result and retries sit under More actions. If the work fails or is stopped, the plan stays Approved with a Chat failed, Chat stopped, Workflow failed or Workflow cancelled note and a View chat or View run link, and Execute tries again. Finished means the work ended, not that it was checked.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="620" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">What a plan reads after you say yes</text>
+    <text x="52" y="118" font-size="25" fill="#526677">The Plans card and plan panel show the same status</text>
+
+    <rect x="52" y="160" width="300" height="120" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="206" font-size="28" font-weight="600">You choose</text>
+    <text x="76" y="246" font-size="23" fill="#526677">Implement or Workflow</text>
+    <path d="M356 220 H434" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+
+    <rect x="440" y="160" width="388" height="120" rx="12" fill="#E9EEFD" stroke="#315CD8" stroke-width="2"/>
+    <text x="464" y="204" font-size="26" font-weight="600">Implementing in chat</text>
+    <text x="464" y="236" font-size="23" fill="#526677">or Implementing in workflow</text>
+    <text x="464" y="266" font-size="23" fill="#526677">Open replaces Execute</text>
+
+    <path d="M560 284 L330 330" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M660 284 V330" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+
+    <rect x="52" y="336" width="368" height="196" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="76" y="378" font-size="26" font-weight="600">Failed or stopped</text>
+    <text x="76" y="412" font-size="23" fill="#142638">Stays Approved, with a note:</text>
+    <text x="76" y="444" font-size="23" fill="#526677">Chat failed or Chat stopped,</text>
+    <text x="76" y="476" font-size="23" fill="#526677">Workflow failed or cancelled</text>
+    <text x="76" y="510" font-size="23" fill="#526677">Execute tries again</text>
+
+    <rect x="440" y="336" width="388" height="196" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="464" y="378" font-size="26" font-weight="600">Finished in chat</text>
+    <text x="464" y="412" font-size="23" fill="#526677">or Implemented in workflow</text>
+    <text x="464" y="444" font-size="23" fill="#526677">Open goes to the result</text>
+    <text x="464" y="476" font-size="23" fill="#526677">Retries under More actions</text>
+
+    <text x="52" y="580" font-size="23" fill="#6B4A00">Finished means the work ended, not that anyone checked it.</text>
+  </g>
+</svg>

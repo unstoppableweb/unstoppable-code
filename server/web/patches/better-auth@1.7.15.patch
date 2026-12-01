@@ -1,0 +1,22 @@
+diff --git a/dist/plugins/anonymous/index.mjs b/dist/plugins/anonymous/index.mjs
+index f7cd6fc5f52834c156d00137b70b102ef52bed2a..5b3dda6aa9312b2720d52c149833d0741c859e6c 100644
+--- a/dist/plugins/anonymous/index.mjs
++++ b/dist/plugins/anonymous/index.mjs
+@@ -22,7 +22,16 @@ import { createPlaceholderEmail } from "@better-auth/core/utils/email";
+ * instead. Returns `null` when there is no anonymous session to link.
+ */
+ async function resolveAnonymousSession(ctx) {
+-	const cookieSession = await getSessionFromCtx(ctx, { disableRefresh: true });
++	// Canopy patch: read the request's cookie session without its cookie side
++	// effects. A stale cookie must not expire the session this request created.
++	const cookieSession = await getSessionFromCtx({
++		...ctx,
++		responseHeaders: new Headers(),
++		context: {
++			...ctx.context,
++			responseHeaders: new Headers()
++		}
++	}, { disableRefresh: true });
+ 	if (cookieSession?.user.isAnonymous) return {
+ 		session: cookieSession.session,
+ 		user: {

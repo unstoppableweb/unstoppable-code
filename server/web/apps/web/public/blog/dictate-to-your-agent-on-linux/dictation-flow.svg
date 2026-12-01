@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="520" viewBox="0 0 880 520" role="img" aria-labelledby="title desc">
+  <title id="title">Dictation on Linux</title>
+  <desc id="desc">Download the English speech model once in Settings, Dictation, then select Dictate in the composer or hold Control+M and speak, and the text lands in the chat. Speech is recognized on the computer and works offline after the download. On x64, the processor needs AVX.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#526677"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="880" height="520" rx="24" fill="#F7F6F1"/>
+  <text x="40" y="66" font-family="Inter, Arial, sans-serif" font-size="36" font-weight="600" fill="#142638">Dictation on Linux</text>
+  <text x="40" y="104" font-family="Inter, Arial, sans-serif" font-size="25" fill="#526677">Set up once, then talk to the composer</text>
+  <rect x="40" y="150" width="240" height="200" rx="16" fill="#FFFFFF" stroke="#D8DDD9" stroke-width="2"/>
+  <text x="62" y="196" font-family="Inter, Arial, sans-serif" font-size="27" font-weight="600" fill="#142638">Download once</text>
+  <text x="62" y="240" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">Settings ›</text>
+  <text x="62" y="270" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">Dictation</text>
+  <text x="62" y="314" font-family="Inter, Arial, sans-serif" font-size="23" fill="#526677">English (medium)</text>
+  <rect x="320" y="150" width="240" height="200" rx="16" fill="#E9EEFD" stroke="#315CD8" stroke-width="2"/>
+  <text x="342" y="196" font-family="Inter, Arial, sans-serif" font-size="27" font-weight="600" fill="#142638">Speak</text>
+  <text x="342" y="240" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">Select Dictate</text>
+  <text x="342" y="270" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">or hold</text>
+  <text x="342" y="300" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">Control+M</text>
+  <rect x="600" y="150" width="240" height="200" rx="16" fill="#DDEEE7" stroke="#25735E" stroke-width="2"/>
+  <text x="622" y="196" font-family="Inter, Arial, sans-serif" font-size="27" font-weight="600" fill="#142638">Text in chat</text>
+  <text x="622" y="240" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">Check it,</text>
+  <text x="622" y="270" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">then send</text>
+  <text x="622" y="314" font-family="Inter, Arial, sans-serif" font-size="23" fill="#526677">Works offline</text>
+  <path d="M282 250 L316 250" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+  <path d="M562 250 L596 250" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+  <rect x="40" y="390" width="800" height="90" rx="16" fill="#FBEFD9" stroke="#6B4A00" stroke-width="2"/>
+  <text x="62" y="428" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">Speech is recognized on your computer, not in the cloud.</text>
+  <text x="62" y="460" font-family="Inter, Arial, sans-serif" font-size="23" fill="#6B4A00">On x64, the processor needs AVX.</text>
+</svg>

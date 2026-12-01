@@ -1,0 +1,719 @@
+{
+  "agentsDesigners": {
+    "faq": {
+      "p1": {
+        "answer": "No. It runs on a real coding harness, so your designs become live, working pages and prototypes — not static comps that still need a developer to build.",
+        "question": "Is this just another mockup tool?"
+      },
+      "p2": {
+        "answer": "Yes. Generate logos, imagery, and a consistent visual identity, and apply it across every page and asset you create.",
+        "question": "Can it match my brand?"
+      },
+      "p3": {
+        "answer": "Not at all. Describe what you want to see and the agent builds it. You design by conversation.",
+        "question": "Do I need to know how to code?"
+      },
+      "p4": {
+        "answer": "Yes. Share a clickable, deployed prototype with stakeholders or clients — far more convincing than a flat mockup.",
+        "question": "Can I hand off a working prototype?"
+      },
+      "p5": {
+        "answer": "The desktop app is free and open source and works with the AI providers you already use. Chats on the web use AI Credits.",
+        "question": "What does it cost?"
+      }
+    },
+    "seoDescription": "Design and ship without a dev handoff. Mock up UI, generate logos and brand imagery, and build real landing pages and prototypes with AI agents.",
+    "seoTitle": "AI Agents for Designers | Unstoppable",
+    "subtitle": "Mock up screens, generate brand assets, and ship real, working pages — all by describing what you see in your head.",
+    "tile1Description": "Turn an idea into a working UI on a fast canvas — explore layouts as quickly as you can describe them.",
+    "tile1Title": "Mock Up in Minutes",
+    "tile2Description": "Generate logos, color, and imagery that give every project a polished, consistent look.",
+    "tile2Title": "Instant Brand Kits",
+    "tile3Description": "Go past static mockups — publish live landing pages and sites, no engineer required.",
+    "tile3Title": "Ship Real Pages",
+    "tile4Description": "Create hero visuals and graphics that match your aesthetic, dropped straight into your work.",
+    "tile4Title": "On-Brand Imagery",
+    "tile5Description": "Don't like it? Ask for another version and watch the design change in seconds.",
+    "tile5Title": "Iterate Out Loud",
+    "tile6Description": "Hand stakeholders a clickable, real prototype instead of a flat comp.",
+    "tile6Title": "Prototype to Production",
+    "tilesTitle": "A Canvas That{{br}}Builds Itself",
+    "title": "From Idea to Interface,{{br}}No Dev Handoff"
+  },
+  "agentsMarketers": {
+    "faq": {
+      "p1": {
+        "answer": "Content (SEO articles, blog posts), social media (drafting and scheduling), outbound email campaigns, competitor research and content planning, AI graphics, and landing pages with lead-capture forms.",
+        "question": "What marketing work can the agents handle?"
+      },
+      "p2": {
+        "answer": "Yes. The social media agent drafts and schedules posts and can run on autopilot, keeping your channels active without daily effort.",
+        "question": "Can it run my social media?"
+      },
+      "p3": {
+        "answer": "Describe your ideal customer and the outbound agent sources and enriches prospects, then launches and follows up on email campaigns to generate leads.",
+        "question": "How does outbound work?"
+      },
+      "p4": {
+        "answer": "Both. Agents conduct competitor research and build content plans, then execute — so you get direction and the work done.",
+        "question": "Does it help with strategy or just execution?"
+      },
+      "p5": {
+        "answer": "The desktop app is free and open source and works with the AI providers you already use. Chats on the web use AI Credits.",
+        "question": "What does it cost?"
+      }
+    },
+    "seoDescription": "A full marketing team in AI agents. Generate SEO content, run social and outbound campaigns, research competitors, and capture leads — all on autopilot.",
+    "seoTitle": "AI Agents for Marketers | Unstoppable",
+    "subtitle": "Content, social, outbound, and landing pages — put a team of AI agents to work growing your audience with repeatable workflows.",
+    "tile1Description": "Generate SEO-optimized articles and blog posts in bulk, published straight to your site.",
+    "tile1Title": "SEO Content at Scale",
+    "tile2Description": "A social media agent drafts and schedules posts so your channels stay active without you.",
+    "tile2Title": "Social on Autopilot",
+    "tile3Description": "Search and enrich prospects, then launch email campaigns that bring in leads.",
+    "tile3Title": "Outbound Campaigns",
+    "tile4Description": "Agents research your market and competitors to shape content plans that actually rank.",
+    "tile4Title": "Competitor Research",
+    "tile5Description": "Generate images and visuals for every campaign — no designer in the loop.",
+    "tile5Title": "On-Brand Graphics",
+    "tile6Description": "Spin up high-converting pages and capture forms in minutes.",
+    "tile6Title": "Landing Pages & Lead Forms",
+    "tilesTitle": "Every Channel,{{br}}One Set of Agents",
+    "title": "A Marketing Team{{br}}That Never Sleeps"
+  },
+  "agentsProductManagers": {
+    "faq": {
+      "p1": {
+        "answer": "It builds on a real coding harness, so your prototype is a working full-stack app — with data, auth, and payments — not a clickable mockup that falls apart under questions.",
+        "question": "How is this different from a prototyping tool?"
+      },
+      "p2": {
+        "answer": "Yes. Turn a spec into a working screen in minutes, put it in front of users or stakeholders, and learn before you spend an engineering sprint.",
+        "question": "Can I validate an idea without engineering?"
+      },
+      "p3": {
+        "answer": "Yes. Assign work to agents, watch what each is doing, and review progress at a high level from one place — with a Chief of Staff keeping it organized.",
+        "question": "Can it manage multiple agents and tasks?"
+      },
+      "p4": {
+        "answer": "Agents run web and competitor research on demand to inform your roadmap and de-risk decisions.",
+        "question": "Will it help with research?"
+      },
+      "p5": {
+        "answer": "The desktop app is free and open source and works with the AI providers you already use. Chats on the web use AI Credits.",
+        "question": "What does it cost?"
+      }
+    },
+    "seoDescription": "Turn specs into working prototypes in minutes. Build full-stack app mockups, validate ideas, and orchestrate AI agents with task tracking — no engineering team.",
+    "seoTitle": "AI Agents for Product Managers | Unstoppable",
+    "subtitle": "Turn a product idea into a working, clickable app — then orchestrate agents to research, build, and track the work.",
+    "tile1Description": "Describe the feature and get a working screen in minutes — validate before you involve engineering.",
+    "tile1Title": "Prototype From a Spec",
+    "tile2Description": "Real apps with databases, auth, and payments — so your prototype actually works.",
+    "tile2Title": "Full-Stack, Not Faked",
+    "tile3Description": "Agents run web and competitor research to pressure-test ideas and inform your roadmap.",
+    "tile3Title": "Research on Demand",
+    "tile4Description": "Assign work to multiple agents and track progress from one dashboard instead of babysitting sessions.",
+    "tile4Title": "Orchestrate Agents",
+    "tile5Description": "Change the flow, the copy, the data model — just say what you want and watch it update.",
+    "tile5Title": "Iterate in Real Time",
+    "tile6Description": "One AI coworker keeps tasks, context, and next steps organized across everything you ship.",
+    "tile6Title": "Your Chief of Staff",
+    "tilesTitle": "Ship Ideas,{{br}}Not Just Docs",
+    "title": "From Spec to{{br}}Prototype in Minutes"
+  },
+  "agentsSales": {
+    "faq": {
+      "p1": {
+        "answer": "It runs outbound end to end: sources and enriches prospects, sets up sending mailboxes, launches email campaigns, and follows up automatically — escalating to you when a lead is ready to talk.",
+        "question": "What does the sales agent do?"
+      },
+      "p2": {
+        "answer": "Yes. It enriches each prospect with names, roles, and context so your messages are relevant — not generic blasts.",
+        "question": "Can it personalize outreach?"
+      },
+      "p3": {
+        "answer": "Yes. The agent provisions the mailboxes your campaigns need to send at volume, so you skip the setup headache.",
+        "question": "Does it handle email infrastructure?"
+      },
+      "p4": {
+        "answer": "Yes. Build sales-proposal presentations, landing pages, and working demos to move deals forward after the first meeting.",
+        "question": "Can it help me close, not just prospect?"
+      },
+      "p5": {
+        "answer": "Your call. Run it fully on autopilot or approve each step — the agent loops you in when it matters.",
+        "question": "How much am I in the loop?"
+      }
+    },
+    "seoDescription": "Your AI SDR. Source and enrich prospects, launch outbound email campaigns, auto-follow-up, and build demos and proposals — driving revenue on autopilot.",
+    "seoTitle": "AI Agents for Sales | Unstoppable",
+    "subtitle": "Source prospects, enrich them, and launch outbound campaigns that book meetings — then build the demos and proposals to close.",
+    "tile1Description": "Describe your ideal buyer and the agent builds a targeted prospect list to work.",
+    "tile1Title": "Source Prospects",
+    "tile2Description": "Names, roles, and context filled in automatically, so every touch is personalized.",
+    "tile2Title": "Enrich Every Contact",
+    "tile3Description": "Spin up email campaigns with sequences and copy — and the mailboxes to send them.",
+    "tile3Title": "Launch Outbound",
+    "tile4Description": "The agent works the sequence and loops you in the moment a prospect is ready to talk.",
+    "tile4Title": "Follow Up Automatically",
+    "tile5Description": "Build sales-proposal presentations, landing pages, and working demos to move deals forward.",
+    "tile5Title": "Demos & Proposals",
+    "tile6Description": "From first touch to booked meeting, your agent keeps the workflow moving while you close.",
+    "tile6Title": "Built for Revenue",
+    "tilesTitle": "Workflows,{{br}}on Autopilot",
+    "title": "Your AI SDR,{{br}}Working 24/7"
+  },
+  "agentsSmallBusiness": {
+    "faq": {
+      "p1": {
+        "answer": "No. If you can describe what you want — a website, a campaign, a logo — an agent builds it. There's no code to write and no team to hire.",
+        "question": "Do I need any technical skills?"
+      },
+      "p2": {
+        "answer": "Get you a domain, build and host a full-stack website with forms and payments, run outbound email campaigns to find customers, draft and schedule social posts, write content, and handle routine work on a schedule.",
+        "question": "What can the agents actually do for my business?"
+      },
+      "p3": {
+        "answer": "Yes. That's the point. After you launch, the outbound and social agents go to work marketing and monetizing — sourcing prospects, running campaigns, and keeping your brand visible.",
+        "question": "Can it help me find customers, not just build a site?"
+      },
+      "p4": {
+        "answer": "The desktop app is free and open source and works with the AI providers you already use. Chats on the web use AI Credits.",
+        "question": "How much does it cost?"
+      },
+      "p5": {
+        "answer": "As much or as little as you want. Let the agents run on autopilot, or review and approve each step.",
+        "question": "How much do I have to manage?"
+      }
+    },
+    "seoDescription": "Run your small business with a team of AI agents. Get a domain, build a full-stack site, and let AI market and monetize it — outbound, social, and content on autopilot.",
+    "seoTitle": "AI Agents for Small Business | Unstoppable",
+    "subtitle": "Get a domain, build a real website, and put AI agents to work marketing and monetizing it — no engineers, no agencies.",
+    "tile1Description": "Find and register the perfect domain for your business in one conversation.",
+    "tile1Title": "Claim Your Name",
+    "tile2Description": "Launch a full-stack site with pages, forms, and payments — just describe what you want.",
+    "tile2Title": "Build a Real Website",
+    "tile3Description": "An outbound agent sources prospects and runs email campaigns to bring in business.",
+    "tile3Title": "Find Customers",
+    "tile4Description": "A social media agent drafts and schedules posts so your brand shows up every day.",
+    "tile4Title": "Stay Visible",
+    "tile5Description": "Schedule agents to handle routine work — outreach, content, reports — while you run the shop.",
+    "tile5Title": "Work on Autopilot",
+    "tile6Description": "A single AI coworker keeps track of it all and delegates to the right agent for the job.",
+    "tile6Title": "One Chief of Staff",
+    "tilesTitle": "Your Business,{{br}}Run by Agents",
+    "title": "A Whole Team of Agents{{br}}for Your Small Business"
+  },
+  "aiAutomations": {
+    "faq": {
+      "p1": {
+        "answer": "They're AI agents that run on a recurring schedule instead of only when you ask. Set up a task once — like \"find new prospects\" or \"draft and post to social\" — and it runs automatically on your cadence.",
+        "question": "What are scheduled AI agents?"
+      },
+      "p2": {
+        "answer": "Just about anything an agent does on demand: prospecting, social posting, competitor and market research, SEO-article generation, bug and security scans, test-coverage work, and recurring reports.",
+        "question": "What can I schedule?"
+      },
+      "p3": {
+        "answer": "Schedule a daily or weekly run and the agent delivers its findings — fresh leads, posted content, a research digest, a list of new bugs — so you wake up to the work already done.",
+        "question": "How do I get the results?"
+      },
+      "p4": {
+        "answer": "Yes. Scheduled agents run on your cadence whether or not you're online, then loop you in with the results.",
+        "question": "Do agents run while I'm offline?"
+      },
+      "p5": {
+        "answer": "Yes. The desktop app is free and open source and works with the AI providers you already use. Chats on the web use AI Credits.",
+        "question": "Is it free to try?"
+      }
+    },
+    "seoDescription": "Put your AI agents on a schedule. Automate prospecting, social posting, competitor research, SEO content, and bug and security scans — running on your cadence, even while you sleep.",
+    "seoTitle": "Scheduled AI Agents | Unstoppable",
+    "subtitle": "Schedule your AI agents to run on a cadence — prospecting, content, research, and monitoring happen automatically, without you in the loop.",
+    "tile1Description": "Put prospecting on repeat — agents source and enrich fresh leads for you every single day.",
+    "tile1Title": "Find New Prospects",
+    "tile2Description": "Schedule a social agent to draft and publish posts so your channels stay active around the clock.",
+    "tile2Title": "Post to Social, Daily",
+    "tile3Description": "Track competitors and your market on a schedule, with a fresh digest delivered on your cadence.",
+    "tile3Title": "Competitor Research",
+    "tile4Description": "Keep publishing — schedule agents to generate and refresh SEO articles so your content never goes stale.",
+    "tile4Title": "Always-Fresh SEO Content",
+    "tile5Description": "Run recurring scans for bugs and security issues, flagged the moment they appear.",
+    "tile5Title": "Bug & Security Scans",
+    "tile6Description": "Have agents expand and maintain your test coverage on a schedule, so quality keeps pace with the code.",
+    "tile6Title": "Grow Test Coverage",
+    "tilesTitle": "Set It Once.{{br}}It Runs Forever.",
+    "title": "Your Agents Work{{br}}While You Sleep"
+  },
+  "aiForms": {
+    "faq": {
+      "p1": {
+        "answer": "Just ask. Tell the AI Site Builder \"add a contact form\" — or an inquiry, quote, or signup form — and it builds the form into your site with the fields you describe.",
+        "question": "How do I add a form to my site?"
+      },
+      "p2": {
+        "answer": "Every submission is stored against your site and collected in one place. You can review responses any time, with the most recent message shown at a glance.",
+        "question": "Where do form responses go?"
+      },
+      "p3": {
+        "answer": "Forms are protected with reCAPTCHA and a minimum fill-time check, so automated bots and low-effort spam are filtered out before they reach your inbox.",
+        "question": "How do you stop spam?"
+      },
+      "p4": {
+        "answer": "Standard contact fields like name, email, and message, plus custom fields you describe. Sensible limits keep things tidy — names and emails up to 255 characters, messages up to 1,000.",
+        "question": "What fields can a form have?"
+      },
+      "p5": {
+        "answer": "AI credits are the universal currency for AI features at Unstoppable — building your site, generating content, chatting with an agent, and more.",
+        "question": "What are AI credits?"
+      }
+    },
+    "seoDescription": "Add contact and inquiry forms to your AI-built site and collect every response in one place. No code, no third-party form tools.",
+    "seoTitle": "Form Builder | Unstoppable",
+    "subtitle": "Ask AI to add a contact or inquiry form to your site, and every submission lands in one organized inbox.",
+    "tile1Description": "Just say \"add a contact form.\" AI builds it into your site with the fields you need.",
+    "tile1Title": "Forms by Description",
+    "tile2Description": "Every submission is collected and stored in one place, ready to read, search, and export.",
+    "tile2Title": "One Response Inbox",
+    "tile3Description": "Built-in reCAPTCHA and timing checks keep bots and junk submissions out.",
+    "tile3Title": "Spam-Resistant",
+    "tile4Description": "Name, email, message, and custom fields — configured by conversation, not code.",
+    "tile4Title": "Any Field You Need",
+    "tile5Description": "Responses belong to you. Read them on Unstoppable or export them whenever you want.",
+    "tile5Title": "You Own the Data",
+    "tile6Description": "Forms work the instant your site goes live — no third-party form service to wire up.",
+    "tile6Title": "Live the Moment You Publish",
+    "tilesTitle": "Capture Every Inquiry",
+    "title": "Forms That{{br}}Collect Themselves"
+  },
+  "aiLanders": {
+    "faq": {
+      "p1": {
+        "answer": "It generates a complete, branded landing page for a domain you own. Give optional instructions — tone, colors, focus — and AI designs and writes a single-page site, then hosts it on your domain automatically.",
+        "question": "What is the AI Landing Page Generator?"
+      },
+      "p2": {
+        "answer": "Most pages generate in a minute or two. It runs as a background job, so you can keep working and your page goes live when it's ready.",
+        "question": "How long does it take?"
+      },
+      "p3": {
+        "answer": "Yes. Apply generation across your whole portfolio from one prompt — ideal for putting something live on every name you own.",
+        "question": "Can I generate pages for many domains at once?"
+      },
+      "p4": {
+        "answer": "You need to own the domain and use Unstoppable nameservers so we can host and serve the page. Each generation uses 1 AI credit.",
+        "question": "What do I need to use it?"
+      },
+      "p5": {
+        "answer": "Yes. Regenerate with new instructions, download the HTML, or remove the page at any time.",
+        "question": "Can I edit or remove a page later?"
+      }
+    },
+    "seoDescription": "Generate a branded, hosted landing page for any domain in seconds with AI. Custom design and copy, instant hosting, and bulk generation across your portfolio.",
+    "seoTitle": "Build Landing Pages | Unstoppable",
+    "subtitle": "Perfect for entrepreneurs launching an idea or marketers testing at scale — describe it and AI designs, writes, and hosts your page in seconds.",
+    "tile1Description": "Describe what you want and AI builds a complete, branded landing page — design and copy included.",
+    "tile1Title": "Generated in Seconds",
+    "tile2Description": "Set the tone, colors, content, and audience with plain-language instructions.",
+    "tile2Title": "Custom by Prompt",
+    "tile3Description": "Your page goes live on your domain's apex and www — we handle the hosting setup.",
+    "tile3Title": "Hosted Automatically",
+    "tile4Description": "Generate landers for your whole portfolio from a single prompt, right from your dashboard.",
+    "tile4Title": "Bulk Across Your Portfolio",
+    "tile5Description": "Pick faster or higher-quality AI depending on how polished you need the result.",
+    "tile5Title": "Choose Your Model",
+    "tile6Description": "Regenerate, download the HTML, or take a page down whenever you want — full control.",
+    "tile6Title": "Edit or Remove Anytime",
+    "tilesTitle": "Instant Sites,{{br}}Zero Design Work",
+    "title": "Build Landing{{br}}Pages in Seconds"
+  },
+  "aiLogos": {
+    "faq": {
+      "p1": {
+        "answer": "Yes. Describe your brand — name, industry, vibe — and AI generates a logo you can drop straight onto your site.",
+        "question": "Can AI create a logo for my brand?"
+      },
+      "p2": {
+        "answer": "Yes. Beyond logos, it generates brand assets and graphics for your site, ads, and marketing campaigns — all in one consistent style.",
+        "question": "Does it make more than logos?"
+      },
+      "p3": {
+        "answer": "Just ask for another version. Regenerate as many times as you need until the look is right.",
+        "question": "What if I don't like the result?"
+      },
+      "p4": {
+        "answer": "Generated assets are added directly to your AI-built site — no manual uploads or external design tools required.",
+        "question": "How do logos get onto my site?"
+      },
+      "p5": {
+        "answer": "AI credits power every AI feature at Unstoppable, including logo and image generation.",
+        "question": "What are AI credits?"
+      }
+    },
+    "seoDescription": "Generate logos and brand imagery for your domain with AI — instantly dropped into your site. Describe your brand, get a polished, consistent look.",
+    "seoTitle": "Logo & Graphic Creator | Unstoppable",
+    "subtitle": "Ask AI for a logo and brand imagery, and watch it land on your site — no designer required.",
+    "tile1Description": "Describe your brand and AI generates a logo that fits — colors, style, and all.",
+    "tile1Title": "Logos by Description",
+    "tile2Description": "Generate on-brand graphics for your ads, social posts, and marketing campaigns — not just a logo.",
+    "tile2Title": "Graphics for Ads & Marketing",
+    "tile3Description": "New logos and images flow straight onto your AI-built site — no uploads, no fiddling.",
+    "tile3Title": "Dropped Into Your Site",
+    "tile4Description": "Don't love it? Ask for another take until the look is exactly yours.",
+    "tile4Title": "Regenerate Until It's Right",
+    "tile5Description": "Keep a consistent identity across your landing pages, storefronts, and content.",
+    "tile5Title": "On-Brand Everywhere",
+    "tile6Description": "Skip the design tools and briefs — just say what you want in plain words.",
+    "tile6Title": "No Design Skills Needed",
+    "tilesTitle": "A Professional Look,{{br}}Instantly",
+    "title": "Build Your Brand, Fast"
+  },
+  "aiOutbound": {
+    "faq": {
+      "p1": {
+        "answer": "It runs your outbound end to end: it searches for prospects that match your ideal customer, enriches them with the details you need, launches the email campaign, and follows up automatically — looping you in when a lead is worth your time.",
+        "question": "What does the AI outbound agent do?"
+      },
+      "p2": {
+        "answer": "Describe who you want to reach and the agent sources a targeted prospect list, then enriches each contact so your outreach is personalized and relevant — not generic spray-and-pray.",
+        "question": "How does it find and enrich prospects?"
+      },
+      "p3": {
+        "answer": "Yes. You can buy pre-warmed email inboxes for $20/month using AI credits, then manage lists, launch campaigns, and respond to emails inside the Unstoppable UI.",
+        "question": "Can I get pre-warmed inboxes?"
+      },
+      "p4": {
+        "answer": "Yes. Follow-ups run automatically on a sequence you control, and the agent escalates to you when a prospect replies or a deal heats up.",
+        "question": "Can it follow up on its own?"
+      },
+      "p5": {
+        "answer": "As much or as little as you want. Let it run fully on autopilot, or review and approve each step — your call.",
+        "question": "How much am I in the loop?"
+      }
+    },
+    "seoDescription": "Search prospects, enrich them, buy pre-warmed email inboxes with AI credits, and launch outbound campaigns with AI. Manage lists, campaigns, and replies in one UI.",
+    "seoTitle": "Email Outbound | Unstoppable",
+    "subtitle": "AI sources the leads, runs the campaigns, manages replies, and books the meetings — you just close.",
+    "tile1Description": "Describe your ideal customer and the agent sources a targeted list of prospects to reach.",
+    "tile1Title": "Search for Prospects",
+    "tile2Description": "Build and manage prospect lists in the same UI where your agent researches, enriches, and writes outreach.",
+    "tile2Title": "Manage Your Lists",
+    "tile3Description": "Buy pre-warmed email inboxes for $20/month using your AI credits, ready for campaigns without separate setup.",
+    "tile3Title": "Pre-Warmed Inboxes",
+    "tile4Description": "Spin up full email campaigns — sequences, copy, and targeting — from a single prompt.",
+    "tile4Title": "Launch Campaigns",
+    "tile5Description": "Replies and follow-ups happen inside the UI, or the agent loops you in when a hot lead needs a human.",
+    "tile5Title": "Respond in One Place",
+    "tile6Description": "From first touch to booked meeting, the agent runs your workflows so you can focus on closing.",
+    "tile6Title": "Built to Drive Revenue",
+    "tilesTitle": "Repeatable Prospecting Workflows",
+    "title": "Outbound That{{br}}Books Meetings"
+  },
+  "aiSeoArticles": {
+    "faq": {
+      "p1": {
+        "answer": "Start a conversation describing your site and topics. AI proposes a set of article briefs — each with a title, target keyword, meta description, and publish date. Revise them however you like, then confirm and AI writes and publishes every article as a complete page.",
+        "question": "How does bulk article generation work?"
+      },
+      "p2": {
+        "answer": "Yes. Each article is generated as a full HTML page with an optimized title tag, H1, meta description, target keyword, and a clean URL slug — the on-page fundamentals search engines look for.",
+        "question": "Are the articles actually SEO-optimized?"
+      },
+      "p3": {
+        "answer": "Yes. Published articles are wired into your homepage navigation automatically, sorted by publish date, so your blog stays organized with no manual linking.",
+        "question": "Do the articles get added to my site automatically?"
+      },
+      "p4": {
+        "answer": "Add custom instructions and AI matches your brand voice, audience, and formatting across the whole batch.",
+        "question": "Can I control the tone and style?"
+      },
+      "p5": {
+        "answer": "AI credits are the universal currency for AI features at Unstoppable. Use them to generate articles, build a site, chat with an agent, and more.",
+        "question": "What are AI credits?"
+      }
+    },
+    "seoDescription": "Generate SEO-optimized articles in bulk with AI and auto-publish them to your site. Plan, revise, and ship a whole content calendar in one conversation.",
+    "seoTitle": "SEO Agent | Unstoppable",
+    "subtitle": "Describe your topic and let AI plan, write, and publish a batch of SEO-optimized articles — wired into your site automatically.",
+    "tile1Description": "Spin up a whole content calendar at once. AI drafts titles, outlines, and full articles in a single batch.",
+    "tile1Title": "Bulk Article Generation",
+    "tile2Description": "Review AI-proposed briefs — title, keyword, meta, and publish date — and tweak everything before a word is written.",
+    "tile2Title": "Plan, Then Publish",
+    "tile3Description": "Every article ships with an optimized title tag, H1, meta description, target keyword, and a clean URL slug.",
+    "tile3Title": "SEO Built In",
+    "tile4Description": "New posts link themselves into your homepage automatically, sorted by publish date.",
+    "tile4Title": "Auto-Wired Navigation",
+    "tile5Description": "Swap two articles, shorten the intros, change the angle — just say so and AI revises the plan.",
+    "tile5Title": "Edit by Chat",
+    "tile6Description": "Add custom instructions so every article matches your brand tone, audience, and style.",
+    "tile6Title": "Your Voice, Your Rules",
+    "tilesTitle": "From Blank Page{{br}}to Full Blog",
+    "title": "Put Your SEO{{br}}on Autopilot"
+  },
+  "aiSiteBuilder": {
+    "benefits": {
+      "tile1Description": "Use our AI site builder to create a custom seller storefront that pulls in real-time listing data. Give visitors a clear view of what you offer.",
+      "tile1Title": "Professional custom storefronts",
+      "tile2Description": "Create custom landing pages with contact forms, SEO content, and personalized pitches. Our AI website generator helps turn your brief into a page tailored to your business.",
+      "tile2Title": "Landing pages built around your offer",
+      "tile3Description": "Bring your AI website design together with custom logos and images that give your site a consistent, professional look.",
+      "tile3Title": "Graphics & logos",
+      "tile4Description": "Build landing pages in bulk, straight from your dashboard, using a single prompt. Use the AI site builder to create pages for different listings and offers.",
+      "tile4Title": "Bulk landing page generation",
+      "tile5Description": "Describe the look you have in mind and refine it with your agent. Keep shaping your website design as your ideas develop.",
+      "tile5Title": "Design freedom",
+      "tile6Description": "Take your business from an idea to a hosted website with our AI website builder. Describe what you need, review the result, and keep refining.",
+      "tile6Title": "Move at the speed of thought",
+      "tilesTitle": "A website builder for small businesses with big ideas"
+    },
+    "faq": {
+      "p1": {
+        "answer": "AI credits power AI generation and editing in our AI website generator and other Unstoppable tools. Website Builder, the web app, and the desktop app use the same AI credit balance.",
+        "question": "What are AI credits?"
+      },
+      "p3": {
+        "answer": "Purchased AI credits expire 30 days after purchase.",
+        "question": "Do my credits expire?"
+      },
+      "p4": {
+        "answer": "No. The desktop app is free and open source and works with the AI providers you already use. Chats on the web use AI Credits. Publishing and hosting are charged separately in credits.",
+        "question": "Do I need a subscription?"
+      },
+      "p5": {
+        "answer": "Buy a one-time credit pack from your billing page whenever you need more credits. The same balance is available across Website Builder, the web app, and the desktop app.",
+        "question": "How do I get more credits?"
+      },
+      "p6": {
+        "answer": "Yes. Each publish costs 1 AI credit per domain. AI generation and editing also use credits.",
+        "question": "Do I need credits to publish my site?"
+      },
+      "p7": {
+        "answer": "Keeping a published site online costs 1 AI credit per domain each month, after a 30-day grace period from your most recent publish. If your AI credit balance cannot cover hosting, affected domains go offline, but your domain ownership and site content stay safe. Buy credits and republish to bring the site back online.",
+        "question": "Does keeping my site online cost credits each month?"
+      }
+    },
+    "seoDescription": "Use our AI website builder to create custom websites, landing pages, and storefronts. Refine your AI website design and publish with your agent.",
+    "seoTitle": "AI Website Builder - Unstoppable",
+    "title": "What do you want to build with our AI site builder?"
+  },
+  "aiSocialMedia": {
+    "faq": {
+      "p1": {
+        "answer": "It connects to your Instagram, Facebook, or LinkedIn account, drafts channel-ready posts, creates campaign visuals, and helps schedule everything on an easy calendar.",
+        "question": "What does the social media agent do?"
+      },
+      "p2": {
+        "answer": "Yes. It can draft, schedule, and keep your calendar full so your social media runs on autopilot while you stay in control of what goes live.",
+        "question": "Can AI run my social media for me?"
+      },
+      "p3": {
+        "answer": "Yes. The agent can pull context from your website, product updates, launches, and outbound efforts so posts feel timely, relevant, and consistent with the rest of your messaging.",
+        "question": "Can it use my business context?"
+      },
+      "p4": {
+        "answer": "Yes. It can generate images and graphics for posts, promotions, launches, and recurring campaigns so every update has a visual.",
+        "question": "Can it generate images and graphics?"
+      },
+      "p5": {
+        "answer": "The desktop app is free and open source and works with the AI providers you already use. Chats on the web use AI Credits.",
+        "question": "What does it cost?"
+      }
+    },
+    "seoDescription": "Connect Instagram, Facebook, or LinkedIn and let an AI social media agent draft posts, schedule a calendar, generate graphics, and use your website and campaign context.",
+    "seoTitle": "Social Media Agent | Unstoppable",
+    "subtitle": "Connect Instagram, Facebook, or LinkedIn so AI can draft posts, create graphics, and schedule your calendar.",
+    "tile1Description": "Connect Instagram, Facebook, or LinkedIn so your agent can draft and prepare posts for the channels you already use.",
+    "tile1Title": "Connect Your Channels",
+    "tile2Description": "Plan, review, and schedule posts in a simple calendar built for staying consistent without living in social tools.",
+    "tile2Title": "Easy Scheduling Calendar",
+    "tile3Description": "Generate post images, launch graphics, and branded visuals to match the copy your agent writes.",
+    "tile3Title": "Images and Graphics",
+    "tile4Description": "Pull context from your website, product launches, and outbound campaigns so posts are timely and relevant.",
+    "tile4Title": "Context From Your Website",
+    "tile5Description": "Unify campaign messaging across social posts and outbound emails so every channel reinforces the same story.",
+    "tile5Title": "Unified Messaging",
+    "tile6Description": "Let the agent draft, schedule, and keep the calendar full so your social media is on autopilot.",
+    "tile6Title": "AI Runs It for You",
+    "tilesTitle": "Grow Your Brand on Social",
+    "title": "Your Social Media,{{br}}on Autopilot"
+  },
+  "mobileApp": {
+    "faq": {
+      "p1": {
+        "answer": "The Unstoppable mobile app is a full mobile representation of our registrar and marketplace. You can search and register domains, view your portfolio, manage listings, track offers, respond to buyer messages, renew domains, and get real-time push notifications — all from your phone.",
+        "question": "What can I do with the Unstoppable mobile app?"
+      },
+      "p2": {
+        "answer": "Yes. The app is free to download and use. You only pay standard domain registration, renewal, or marketplace transaction fees when you choose to purchase, renew, or sell a domain.",
+        "question": "Is the app free to use?"
+      },
+      "p3": {
+        "answer": "Yes. Domain ideas rarely arrive when you're sitting at your desk. The app lets you check availability, compare extensions, and register names instantly — before someone else does.",
+        "question": "Can I register domains on mobile?"
+      },
+      "p4": {
+        "answer": "Push notifications deliver real-time alerts for new offers, buyer and seller chat messages, renewal reminders, deals and promotions, and product updates. Responsiveness improves close rates, and the app makes that responsiveness possible.",
+        "question": "How do push notifications work?"
+      },
+      "p5": {
+        "answer": "One of the most costly mistakes in domaining is losing a valuable name to an overlooked renewal. The app includes renewal reminders and the ability to renew directly within the interface, reducing the risk of accidental drops.",
+        "question": "How does the app help with renewals?"
+      }
+    },
+    "finalCta": {
+      "buttonLabel": "Download the App",
+      "subtitle": "Download the app today and enable notifications for offers, renewals, and deal alerts so you never miss something important.",
+      "title": "Never Miss a Beat"
+    },
+    "seoDescription": "The Unstoppable mobile app — a full mobile registrar and marketplace. Search, register, manage, and sell domains on the go with real-time push notifications.",
+    "seoTitle": "Unstoppable Mobile App - Your Registrar & Marketplace On the Go",
+    "subtitle": "Domains move fast. The new Unstoppable mobile app is a full mobile registrar and marketplace — search, register, manage, and sell domains wherever you are.",
+    "tile1Description": "Your domain portfolio travels with you. Check inventory, view and cancel listings, track offers, manage renewals, adjust prices, and review interest — all from your phone.",
+    "tile1Title": "Your Portfolio, Always Accessible",
+    "tile2Description": "Offers, messages, and updates no longer sit waiting. Get push alerts for new offers, buyer and seller messages, renewal reminders, deals, and product updates.",
+    "tile2Title": "Real-Time Push Notifications",
+    "tile3Description": "Domain ideas don't wait for the perfect moment. Search availability, compare extensions, and register names in seconds — before someone else does.",
+    "tile3Title": "Instant Search & Registration",
+    "tile4Description": "Adjust prices, respond to inquiries, review and accept offers, and manage listings in real time. Marketplace participation becomes continuous, not batched.",
+    "tile4Title": "Marketplace Tools for Sellers",
+    "tile5Description": "Never lose a valuable name to an overlooked renewal. Built-in reminders and in-app renewal reduce the risk of accidental drops or missed expirations.",
+    "tile5Title": "Never Miss a Renewal",
+    "tilesTitle": "Everything You Need, On the Go",
+    "title": "Your Domain Hub, In Your Pocket"
+  },
+  "desktopAiPages": {
+    "bringYourOwnSubscription": {
+      "seoDescription": "Run supported coding agents with the AI subscriptions you already use, organized in one agentic workspace.",
+      "seoTitle": "Bring Your Own AI Subscription",
+      "subtitle": "Use your existing Claude, Codex, or Cursor subscription in one IDE. Keep your tools and project context when you switch agents. Copilot and OpenCode support is coming soon.",
+      "tile1Description": "Authenticate with supported providers and keep the subscription relationship you already chose.",
+      "tile1Title": "Keep Your Provider Account",
+      "tile2Description": "Choose the right supported agent for each task without rebuilding your workspace around one vendor.",
+      "tile2Title": "Switch Agents by Task",
+      "tile3Description": "Bring session activity into one workspace so usage is easier to understand across agents.",
+      "tile3Title": "See Usage in One Place",
+      "tilesTitle": "Your Agents, Your Subscriptions, One Workspace",
+      "title": "Bring your own subscription from Claude, Codex, or Cursor",
+      "visualLabel": "providers / connected-agents"
+    },
+    "browserAutomations": {
+      "seoDescription": "Give AI agents a visible browser for research and repeatable web workflows while you keep control of every action.",
+      "seoTitle": "Browser Automations",
+      "subtitle": "Let agents research, inspect, and move through browser workflows. The browser is integrated into the app, so agents don’t interrupt your work.",
+      "tile1Description": "Bring research, decisions, and details from your other tasks into browser work, so agents can follow through without making you explain everything again. Watch each action as it happens and step in when needed.",
+      "tile1Title": "Put context from your other tasks to work",
+      "tile2Description": "Turn recurring browser work into repeatable steps that agents can run with your oversight.",
+      "tile2Title": "Repeatable Workflows",
+      "tile3Description": "Fill in online forms, use websites without MCP integrations, and finish the last-mile steps in your automations.",
+      "tile3Title": "Finish the web work APIs can’t reach",
+      "tilesTitle": "Browser Work Without the Tab Sprawl",
+      "title": "Automate anything with a built-in browser",
+      "visualLabel": "browser / research-workflow"
+    },
+    "code": {
+      "seoDescription": "Run Claude Code, Codex, and supported coding agents in parallel worktrees with terminals, browser tools, and pull requests organized together.",
+      "seoTitle": "Unstoppable | Agent IDE",
+      "subtitle": "Run Claude Code, Codex, and supported coding agents in parallel worktrees, then keep every terminal, browser, plan, and pull request attached to the task.",
+      "tile1Description": "Give each task an isolated worktree so agents can work in parallel without overwriting each other.",
+      "tile1Title": "Parallel Worktrees",
+      "tile2Description": "Pass work between agents and tools while preserving the context and output from every step.",
+      "tile2Title": "Agent Workflows",
+      "tile3Description": "Inspect the plan, follow the changes, and review the pull request before work merges back.",
+      "tile3Title": "Review Before Merge",
+      "tilesTitle": "Build a Code Factory You Can Still Control",
+      "title": "The Agent IDE for Your Code Factory",
+      "visualLabel": "workspace / release-train"
+    },
+    "connectors": {
+      "seoDescription": "Connect agents to MCP servers and first-class Linear and GitHub integrations so every task starts with the right context.",
+      "seoTitle": "AI Connectors and MCP Integrations",
+      "subtitle": "Connect MCP servers and first-class Linear and GitHub integrations so agents can work with the tools where your team already plans and ships.",
+      "tile1Description": "Bring compatible tools and data sources into the workspace through Model Context Protocol servers.",
+      "tile1Title": "Explore our Library of Connectors",
+      "tile2Description": "Keep issues, branches, pull requests, and review context connected through Linear and GitHub.",
+      "tile2Title": "Linear and GitHub",
+      "tile3Description": "Give each task the context it needs without mixing every connected system into every session.",
+      "tile3Title": "Context With Boundaries",
+      "tilesTitle": "Connect the Work, Not Just the Chat",
+      "title": "Let agents work with the tools you already use",
+      "visualLabel": "connectors / issue-to-pull-request"
+    },
+    "parallelAgents": {
+      "seoDescription": "Run multiple coding agents in isolated worktrees inside one workspace, then review each result before it merges.",
+      "seoTitle": "Parallel AI Coding Agents",
+      "subtitle": "Give Claude, Codex, and Cursor separate tasks, run them side by side, and review their changes in one IDE. Each task gets its own worktree, terminal, and browser so you stay organized",
+      "tile1Description": "Separate files and branches by task so concurrent agents do not compete for the same working directory.",
+      "tile1Title": "One Worktree per Task",
+      "tile2Description": "Watch active agents, blockers, and completed work from one place instead of chasing terminal windows.",
+      "tile2Title": "One Operating View",
+      "tile3Description": "Review each plan and pull request independently before deciding what should merge.",
+      "tile3Title": "Controlled Integration",
+      "tilesTitle": "More Throughput Without More Collisions",
+      "title": "Run a fleet of coding agents with ease.",
+      "visualLabel": "agents / parallel-worktrees"
+    },
+    "remoteControl": {
+      "seoDescription": "Monitor and steer long-running AI work from the Unstoppable mobile app when you are away from your desk.",
+      "seoTitle": "Remote Control for AI Agents",
+      "subtitle": "Control multiple machines from your phone or browser and delegate agent work off your primary computer. Check progress, review changes, and unblock work while your connected machines stay online.",
+      "tile1Description": "See which tasks are running, waiting, or ready for review without reopening your full development setup.",
+      "tile1Title": "Check Status Anywhere",
+      "tile2Description": "Review agent output and provide direction when a task needs a decision or clarification.",
+      "tile2Title": "Unblock Work Remotely",
+      "tile3Description": "Return to the same organized workspace when you are back at your desk—context intact.",
+      "tile3Title": "Resume Without Rebuilding",
+      "tilesTitle": "Stay in Control When You Step Away",
+      "title": "Drive any agent, on any machine, from anywhere",
+      "visualLabel": "remote / active-workspace"
+    },
+    "shared": {
+      "demoCta": "Book a demo",
+      "downloadCta": "Download desktop app",
+      "finalCtaSubtitle": "Run agents, tools, terminals, and connected work from one organized desktop app.",
+      "finalCtaTitle": "Build One Operating System for Every Task",
+      "ready": "Ready"
+    },
+    "terminal": {
+      "seoDescription": "Keep commands, agent output, and task context together with terminals organized by workspace and worktree.",
+      "seoTitle": "Built-In Agent Terminal",
+      "subtitle": "Run commands, development servers, and agent CLIs beside the files and task they belong to. You don't have to give up the flexibility of the terminal in Unstoppable.",
+      "tile1Description": "Open the relevant terminal with the project, branch, and task context already in view.",
+      "tile1Title": "Task-Aware Terminals",
+      "tile2Description": "Keep long-running commands attached to their worktree so output remains easy to find.",
+      "tile2Title": "Persistent Command Context",
+      "tile3Description": "Move between agents, terminals, browser sessions, and pull requests without losing orientation.",
+      "tile3Title": "Everything Stays Organized",
+      "tilesTitle": "The Command Line, Attached to the Work",
+      "title": "Get integrated terminals for every worktree.",
+      "visualLabel": "terminal / task-session"
+    },
+    "usageDashboard": {
+      "seoDescription": "Track token usage, spend, and activity across AI sessions, agents, and models in one team-wide dashboard.",
+      "seoTitle": "Controls and governance",
+      "subtitle": "Track token usage, spend, and activity across sessions, models, and agents, then roll it up into one operating view for the team.",
+      "tile1Description": "See aggregate activity and cost across agents instead of reconciling separate provider histories.",
+      "tile1Title": "Team-Wide Rollups",
+      "tile2Description": "Trace expensive or unusual usage back to the session, task, model, and agent that produced it.",
+      "tile2Title": "Session-Level Detail",
+      "tile3Description": "Compare periods, spot changes early, and adjust how the team delegates work before costs surprise you.",
+      "tile3Title": "Usage Trends",
+      "tilesTitle": "Turn AI Spend Into an Operating Metric",
+      "title": "Track & control costs across Claude, Codex, & Cursor",
+      "visualLabel": "usage / team-dashboard"
+    },
+    "work": {
+      "seoDescription": "Connect email, files, chat, and business tools in one AI command center for research, planning, writing, and follow-through.",
+      "seoTitle": "Unstoppable Work | AI Command Center",
+      "subtitle": "Connect email, files, chat, and the tools your team already uses, then delegate research, planning, writing, and follow-through from one workspace.",
+      "tile1Description": "Hand off a complete outcome with sources, constraints, and a clear definition of done.",
+      "tile1Title": "Delegate Complete Tasks",
+      "tile2Description": "Pull the relevant context from connected tools into the work instead of copying it between apps.",
+      "tile2Title": "Connected Context",
+      "tile3Description": "Start at your desktop, monitor by phone, and return to the same organized project later.",
+      "tile3Title": "Work From Anywhere",
+      "tilesTitle": "Give Every Project a Command Center",
+      "title": "Your Command Center for Connected Work",
+      "visualLabel": "workspace / weekly-operations"
+    }
+  }
+}

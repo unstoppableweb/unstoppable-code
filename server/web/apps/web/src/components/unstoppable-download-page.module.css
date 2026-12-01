@@ -1,0 +1,100 @@
+/*
+ * /download for the marketing brands, in the homepage's layout: the 1200px
+ * column and the hero display type. The sections below the lede use the
+ * shared components and token utilities.
+ */
+.page {
+  display: flex;
+  width: min(1200px, 100% - 48px);
+  margin: 0 auto;
+  flex-direction: column;
+  align-items: flex-start;
+  /* The homepage hero's 132px gap under the header. */
+  padding: 132px 0 160px;
+  color: var(--bg-inverse);
+  font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
+}
+
+.heading {
+  margin: 0;
+  font-size: 48px;
+  font-weight: var(--font-weight-medium);
+  line-height: 56px;
+}
+
+.lede {
+  max-width: 640px;
+  margin: 20px 0 0;
+  color: var(--fg-secondary);
+  font-size: 18px;
+  line-height: 26px;
+}
+
+.notice {
+  margin: 24px 0 0;
+  color: var(--fg-secondary);
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.list {
+  width: 100%;
+  margin-top: 56px;
+}
+
+/* Same 22px line as the meta text, with a soft bar where the copy will land. */
+.rowMetaSkeleton {
+  position: relative;
+  display: block;
+  width: 160px;
+  height: 22px;
+}
+
+.rowMetaSkeleton::before {
+  content: '';
+  position: absolute;
+  top: 5px;
+  right: 0;
+  left: 0;
+  height: 12px;
+  border-radius: 4px;
+  background: color-mix(in oklab, var(--bg-inverse) 6%, transparent);
+  animation: download-skeleton-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes download-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.5;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rowMetaSkeleton::before {
+    animation: none;
+  }
+}
+
+@media (max-width: 1024px) {
+  .page {
+    padding: 56px 0 96px;
+  }
+
+  .heading {
+    font-size: 32px;
+    line-height: 40px;
+  }
+
+  .lede {
+    font-size: 16px;
+    line-height: 24px;
+  }
+
+  .list {
+    margin-top: 40px;
+  }
+}

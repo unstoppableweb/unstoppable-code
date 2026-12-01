@@ -1,0 +1,3107 @@
+/*
+ * Homepage sections (see unstoppable-home-sections.tsx). Below the hero, every
+ * measurement is the Figma value from the "Unstoppable homepage" capture; the
+ * hero has its own responsive scale. Every color is a design-system token.
+ *
+ * Mode-aware color aliases, following the convention documented in
+ * unstoppable-code-landing.module.css: `--primitive-*` ramps do not invert
+ * between modes, so each one is bound here and restated for `.dark`. The
+ * `--uh-` prefix keeps these apart from the landing sheet's `--uc-` aliases
+ * (CSS Modules scope class names, not custom properties, and these sections
+ * render inside that sheet's `.root`).
+ *
+ * The Figma hex values map as follows (unstoppable theme, light):
+ *   #2264ff buttons            -> --primitive-accent-500 (= --bg-accent)
+ *   #094eff badge / caret ink  -> --primitive-accent-550 (= --fg-accent)
+ *   rgba(0,0,0,.2) tile panels -> --bg-inverse mixed 20% into --bg-secondary
+ *   band notes                 -> --fg-secondary (design .48, darkened on request)
+ *   rgba(0,0,0,.64) bodies     -> --fg-secondary
+ *   frontier card rules        -> --bg-inverse mixed 16% (design 8%, strengthened on request)
+ *   #000 panel / band          -> --bg-inverse
+ */
+.hero,
+.heroPanel,
+.section,
+.developers {
+  --uh-accent-solid: var(--primitive-accent-500);
+  --uh-accent-text: var(--primitive-accent-550);
+  --uh-on-accent-ink: var(--bg-secondary);
+  --uh-card-active: var(--primitive-accent-550);
+  /* White tile shapes over the grey panels; the SVG carries their 12% alpha. */
+  --uh-tile-shape: var(--bg-secondary);
+  /* Shapes on the inverse panels: white on black, near-black on white. */
+  --uh-panel-shape: var(--bg-secondary);
+  --uh-on-inverse-ink: var(--bg-secondary);
+  --uh-terminal-surface: color-mix(
+    in oklab,
+    var(--bg-inverse) 80%,
+    var(--bg-secondary)
+  );
+  --uh-terminal-ink: var(--bg-secondary);
+}
+
+:global(.dark) .hero,
+:global(.dark) .heroPanel,
+:global(.dark) .section,
+:global(.dark) .developers {
+  --uh-accent-solid: var(--primitive-accent-500);
+  --uh-accent-text: var(--primitive-accent-350);
+  --uh-on-accent-ink: var(--fg-primary);
+  --uh-card-active: var(--primitive-accent-550);
+  --uh-tile-shape: var(--fg-primary);
+  --uh-panel-shape: var(--bg-secondary);
+  --uh-on-inverse-ink: var(--bg-secondary);
+  --uh-terminal-surface: var(--bg-tertiary);
+  --uh-terminal-ink: var(--fg-primary);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Hero                                                                     */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * One centered stack at every width: pill, headline, lede, download, offer,
+ * providers, then the framed app window. Narrow viewports only scale it down.
+ */
+.hero {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  align-items: stretch;
+  padding: 72px 0 120px;
+}
+
+.heroIntro {
+  display: flex;
+  width: min(1200px, 100% - 48px);
+  margin: 0 auto;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+  text-align: center;
+}
+
+/* Announcement pill: copy + caret, one link, set as a chip so it reads as one. */
+.announcement {
+  display: inline-flex;
+  box-sizing: border-box;
+  min-height: 32px;
+  align-items: center;
+  padding: 0 14px;
+  border: 0.5px solid var(--line-base);
+  border-radius: 999px;
+  color: var(--bg-inverse) !important;
+  transition: background-color 150ms ease-out;
+}
+
+.announcement:hover {
+  background: color-mix(in oklab, var(--bg-inverse) 4%, transparent);
+}
+
+.announcementBody {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+  font-weight: var(--font-weight-medium);
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+/*
+ * The caret's 16px box is clipped to the 10px the design shows, with the glyph
+ * pulled 6px left, exactly as the Figma icon-base margin wrapper does.
+ */
+.announcementCaretFrame {
+  position: relative;
+  display: block;
+  width: 10px;
+  height: 16px;
+  overflow: hidden;
+  color: var(--fg-accent);
+}
+
+.announcementCaret {
+  position: absolute;
+  top: 0;
+  left: -6px;
+  width: 16px;
+  height: 16px;
+  transition: transform 250ms ease-out;
+}
+
+.announcement:hover .announcementCaret {
+  transform: translateX(2px);
+}
+
+.heroHeadline {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+}
+
+/*
+ * The display headline: 450 is the heaviest weight the type rules allow, so
+ * the size and tighter tracking carry the emphasis instead.
+ */
+.heroHeadline h1 {
+  margin: 0;
+  color: var(--bg-inverse);
+  font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
+  font-size: 72px;
+  font-weight: var(--font-weight-medium);
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+  text-wrap: balance;
+}
+
+/* Each line stays whole where it fits; phones let the lines flow together. */
+.heroHeadline h1 span {
+  display: block;
+  white-space: nowrap;
+}
+
+/* Secondary ink keeps the lede under the headline; about 60 characters a line. */
+.heroHeadline p {
+  max-width: 560px;
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: 18px;
+  font-weight: 400;
+  line-height: 28px;
+  text-wrap: pretty;
+}
+
+.actionBand {
+  display: flex;
+  width: 100%;
+  margin-top: 32px;
+}
+
+/* The providers sit 40px under the offer and 40px above the app window. */
+.actionBandInner {
+  display: flex;
+  width: min(1200px, 100% - 48px);
+  margin: 0 auto;
+  flex-direction: column;
+  align-items: center;
+  gap: 40px;
+}
+
+.actionBandPrimary {
+  display: flex;
+  min-width: 0;
+  justify-content: center;
+}
+
+.actionBand .marketingHeroActions,
+.actionBand .heroDownload {
+  align-items: center;
+}
+
+/* One centered row: label, smaller marks, then "and more" for other agents. */
+.actionBand .providers {
+  flex: none;
+  justify-content: center;
+}
+
+.actionBand .providerMark {
+  width: 32px;
+  height: 32px;
+}
+
+.actionBand .providersMore {
+  color: var(--fg-secondary);
+  font-size: var(--text-m);
+  line-height: var(--text-m--line-height);
+  white-space: nowrap;
+}
+
+/* The app window follows the providers at the same 40px rhythm. */
+.hero .heroPanel {
+  margin-top: 40px;
+}
+
+.marketingHeroActions {
+  --uh-accent-solid: var(--bg-accent);
+  --uh-on-accent-ink: var(--fg-emphasis);
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.heroAnnotatedActions {
+  position: relative;
+  display: flex;
+  width: max-content;
+  max-width: 100%;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.offerPixels {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+.offerPixels rect[data-pixel-group='0'] {
+  animation: offer-pixel-a 2.4s steps(1) infinite;
+}
+.offerPixels rect[data-pixel-group='1'] {
+  animation: offer-pixel-b 2.4s steps(1) infinite;
+}
+.offerPixels rect[data-pixel-group='2'] {
+  animation: offer-pixel-c 2.4s steps(1) infinite;
+}
+.offerPixels rect[data-pixel-group] {
+  animation-play-state: var(--marketing-decoration-play-state, paused);
+}
+@keyframes offer-pixel-a {
+  0%,
+  50%,
+  100% {
+    opacity: 1;
+  }
+  25%,
+  75% {
+    opacity: 0;
+  }
+}
+@keyframes offer-pixel-b {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0;
+  }
+}
+@keyframes offer-pixel-c {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.offerFree {
+  padding: 2px 5px;
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--bg-inverse) 8%, transparent);
+  font-weight: var(--font-weight-medium);
+}
+
+/* Composer-first heroes use a shared inline offer below their suggested prompts. */
+.annotatedComposer {
+  position: relative;
+  width: min(720px, 100%);
+  margin: 38px auto 0;
+}
+
+.composerDownload {
+  --uh-accent-solid: var(--bg-accent);
+  --uh-on-accent-ink: var(--fg-emphasis);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 16px;
+  padding-block: 64px;
+  color: var(--fg-primary);
+  /* Marketing strip shares the product subtitle's 18px reading scale. */
+  font-size: 18px;
+  line-height: 26px;
+}
+
+/* The offer sits under the Download button, styled like the hero meta's. */
+.composerDownloadOffer {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  justify-content: center;
+  color: var(--fg-secondary);
+  font-size: 13px;
+  font-weight: var(--font-weight-medium);
+  line-height: 18px;
+  text-align: center;
+}
+
+.composerDownloadOfferText {
+  white-space: normal;
+}
+
+.composerDownloadStack {
+  display: flex;
+  min-width: 0;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+
+.composerDownloadMeta {
+  display: flex;
+  width: max-content;
+  max-width: none;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: var(--fg-tertiary);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.composerDownloadMeta > span {
+  padding-top: 5px;
+}
+
+.composerDownloadMeta .platformAvailability,
+.composerDownloadMeta .platformAlternatives,
+.composerDownloadMeta .platformLink,
+.composerDownloadMeta
+  :where(.platformAlternatives)
+  [data-control='marketing-download-options'] {
+  align-items: flex-start;
+}
+
+.composerDownloadMeta
+  :where(.platformAlternatives)
+  [data-control='marketing-download-options'] {
+  padding-top: 1px;
+}
+
+@media (max-width: 640px) {
+  .composerDownload {
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding-block: 40px;
+  }
+
+  .composerDownloadStack {
+    max-width: 100%;
+  }
+}
+
+/* Same 40px rhythm as the homepage: subtitle to download, caption to providers. */
+.productHeroActions {
+  display: flex;
+  width: min(720px, 100%);
+  margin: 40px auto 0;
+  flex-direction: column;
+  align-items: center;
+  gap: 40px;
+}
+
+.productHeroActions .providers {
+  flex: none;
+  justify-content: center;
+}
+
+.productHeroNote {
+  max-width: 640px;
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: 14px;
+  line-height: 22px;
+  text-align: center;
+}
+
+.agencyPartnerLink {
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: var(--bg-tertiary);
+  color: var(--fg-primary);
+  text-decoration: none;
+  transition: background 160ms ease;
+}
+
+.agencyPartnerLink:hover {
+  background: var(--bg-hover);
+}
+
+.developers .agencyDemoButton {
+  min-width: 220px;
+  height: 52px;
+  padding-inline: 32px;
+  font-size: 18px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .offerPixels rect[data-pixel-group] {
+    animation: none;
+  }
+}
+
+@media (max-width: 1024px) {
+  .productHeroActions .providers {
+    justify-content: flex-start;
+  }
+
+  .heroAnnotatedActions {
+    position: relative;
+  }
+
+  .heroAnnotatedActions > .heroDownload,
+  .heroAnnotatedActions > .heroActions {
+    max-width: 100%;
+  }
+}
+
+.featureDownloadActions {
+  display: flex;
+  width: 304px;
+  min-width: 0;
+  max-width: 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  margin-top: 24px;
+}
+
+.featureDownloadActions .heroDownload > div {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.featureDownloadActions .heroDownload,
+.featureDownloadActions .heroActions,
+.featureDownloadActions .heroDownload > div {
+  width: 100%;
+}
+
+.featureDownloadActions .downloadButton,
+.featureDownloadActions .heroDownload > div > [data-testid] {
+  width: 100%;
+  max-width: 100%;
+  padding-right: 36px;
+  padding-left: 36px;
+}
+
+.frontierCard[data-reading='true']
+  .featureDownloadActions
+  :where(.platformAlternatives)
+  [data-control='marketing-download-options'] {
+  color: var(--uh-on-accent-ink);
+}
+
+.marketingHeroMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 4px;
+  color: var(--fg-tertiary);
+  font-size: 11px;
+  line-height: 16px;
+  text-align: left;
+}
+
+.codexTrialMessage strong {
+  color: var(--fg-secondary);
+  font-size: 13px;
+  font-weight: var(--font-weight-medium);
+}
+
+.featureDownloadActions .codexTrialMessage {
+  max-width: 100%;
+}
+
+/* Center the visible note below the pair, including when its text wraps. */
+.marketingHeroActions .marketingHeroMeta {
+  align-self: stretch;
+  justify-content: center;
+  text-align: center;
+}
+
+/*
+ * Heroes: one download, then the offer, then "Also for" on its own line. The
+ * visible gaps match at 17px: from the button to the offer's figures (12px gap
+ * plus the large line's leading and ascender room) and from the offer's
+ * descenders to "Also for" (13px row gap plus that line's leading).
+ */
+.marketingHeroActionsHero {
+  gap: 12px;
+}
+
+.marketingHeroMetaStacked {
+  flex-direction: column;
+  align-items: center;
+  row-gap: 13px;
+}
+
+/*
+ * The hero offer is the open-source claim, set at twice the 13px caption.
+ * Below about 434px wide it scales with the viewport to stay on one row.
+ */
+.marketingHeroMetaStacked .codexTrialMessage strong {
+  font-size: clamp(18px, 6vw, 26px);
+  line-height: calc(1em + 6px);
+}
+
+/* Keep the 44px touch targets on "Windows" and the chevron without letting
+   them pad the "Also for" line, so the caption gaps are set by text. */
+.marketingHeroMetaStacked .platformLink,
+.marketingHeroMetaStacked
+  :where(.platformAlternatives)
+  [data-control='marketing-download-options'] {
+  margin-block: -14px;
+}
+
+.marketingHeroActions .heroDownload {
+  align-items: center;
+}
+
+.marketingHeroActions .heroActions {
+  justify-content: center;
+}
+
+.marketingHeroActions
+  :where(.platformAlternatives)
+  [data-control='marketing-download-options'],
+.composerDownloadMeta
+  :where(.platformAlternatives)
+  [data-control='marketing-download-options'] {
+  /* Keep its 44px target; exclude the empty trailing area from centering. */
+  margin-right: -26px;
+}
+
+/* Keep the 44px controls, but put their visible content near the button. */
+.featureDownloadActions .marketingHeroMeta {
+  align-self: center;
+  align-items: flex-start;
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: center;
+  text-align: center;
+}
+
+.featureDownloadActions .marketingHeroMeta > span {
+  padding-top: 7px;
+}
+
+.featureDownloadActions .platformAvailability,
+.featureDownloadActions .platformAlternatives,
+.featureDownloadActions .platformLink,
+.featureDownloadActions
+  :where(.platformAlternatives)
+  [data-control='marketing-download-options'] {
+  align-items: flex-start;
+}
+
+.featureDownloadActions
+  :where(.platformAlternatives)
+  [data-control='marketing-download-options'] {
+  padding-top: 1px;
+  /* Center the visible caption, not the empty end of the 44px touch target. */
+  margin-right: -26px;
+}
+
+.platformAvailability {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.platformLink {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  color: color-mix(in oklab, var(--fg-secondary) 85%, var(--fg-tertiary));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+}
+
+.platformLink:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+  text-decoration: none;
+}
+
+.platformAlternatives {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+}
+
+:where(.platformAlternatives) [data-control='marketing-download-options'] {
+  display: inline-flex;
+  width: 44px;
+  height: 44px;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+:where(.platformAlternatives)
+  [data-control='marketing-download-options']:hover
+  svg {
+  color: var(--fg-accent);
+}
+
+.frontierCard[data-reading='true']
+  :where(.platformAlternatives)
+  [data-control='marketing-download-options']:hover
+  svg {
+  color: color-mix(in oklab, var(--uh-on-accent-ink) 75%, transparent);
+}
+
+.developersActions
+  :where(.platformAlternatives)
+  [data-control='marketing-download-options']:hover
+  svg {
+  color: color-mix(in oklab, currentColor 75%, transparent);
+}
+
+:global(.dark) .marketingHeroActions {
+  --uh-on-accent-ink: var(--fg-primary);
+}
+
+.heroActions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.marketingHeroActions .heroActions,
+.marketingHeroActions .heroDownload > div {
+  gap: 24px;
+}
+
+.marketingHeroActions .downloadButton,
+.marketingHeroActions .heroDownload > div > [data-testid] {
+  padding-right: 36px;
+  padding-left: 36px;
+}
+
+.marketingHeroActions .demoButton {
+  padding-right: 28px;
+  padding-left: 28px;
+}
+
+/*
+ * Wide enough that the closing action pair still out-measures its one-row
+ * note (the offer plus the alternate download) when the platform is unknown
+ * and the button says only "Download". The hero's larger offer line is wider
+ * than the button by design.
+ */
+.marketingHeroActions .downloadButton,
+.marketingHeroActions .heroDownload > div > [data-testid] {
+  min-width: 248px;
+}
+
+/*
+ * Primary capsule (Figma `StableHeroDownload` 57:28008) and the "Book a demo"
+ * secondary (57:28011): 40px tall, fully rounded, 18px padding, 16px medium
+ * label. The smart download button ships Tailwind utilities for its dashboard
+ * uses; this module's unlayered rules win over them, as the landing sheet's do.
+ */
+.downloadButton,
+.demoButton,
+.heroDownload > div > button,
+.heroDownload > div > a[data-testid='hero-download-cta'],
+.heroDownload > div > [data-testid='hero-mobile-store-cta'],
+.heroDownload > div > [data-testid='hero-mobile-no-listing-cta'],
+.heroDownload > div > [data-testid='hero-internal-releases-cta'] {
+  display: inline-flex;
+  width: auto;
+  height: 44px;
+  min-height: 44px;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 24px;
+  border: 0;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 16px;
+  font-weight: var(--font-weight-medium);
+  line-height: 24px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 160ms ease,
+    transform 160ms ease;
+}
+
+.demoButton {
+  padding-right: 20px;
+  padding-left: 20px;
+}
+
+/*
+ * Figma 57:28008: a solid accent pill with a faint 0.4px ring in a darker,
+ * desaturated blue (#1846b2) and a soft drop shadow. The ring is a hairline
+ * border mixed from the accent and ink so it stays a token-derived color.
+ */
+.downloadButton,
+.heroDownload > div > button,
+.heroDownload > div > a[data-testid='hero-download-cta'],
+.heroDownload > div > [data-testid='hero-mobile-store-cta'],
+.heroDownload > div > [data-testid='hero-mobile-no-listing-cta'],
+.heroDownload > div > [data-testid='hero-internal-releases-cta'] {
+  position: relative;
+  border: 0.5px solid
+    color-mix(in oklab, var(--bg-inverse) 28%, var(--uh-accent-solid));
+  background: var(--uh-accent-solid);
+  color: var(--uh-on-accent-ink) !important;
+  /*
+   * Figma 65:8256: a 0.4px darkened-accent ring (the border above), two soft
+   * ambient shadows, and white inset highlights around the edge. The
+   * surface shadow tokens carry a grey ring and a white inset ring that read
+   * as an outline on a solid accent fill, so the ambient layers come from
+   * drop-shadow filters and the highlight from a pseudo-element instead.
+   */
+  box-shadow: none;
+  filter: drop-shadow(
+      0 2px 24px color-mix(in oklab, var(--bg-inverse) 8%, transparent)
+    )
+    drop-shadow(
+      0 2px 8px color-mix(in oklab, var(--bg-inverse) 4%, transparent)
+    );
+}
+
+.downloadButton::after,
+.heroDownload > div > button::after,
+.heroDownload > div > a[data-testid='hero-download-cta']::after,
+.heroDownload > div > [data-testid='hero-mobile-store-cta']::after,
+.heroDownload > div > [data-testid='hero-mobile-no-listing-cta']::after,
+.heroDownload > div > [data-testid='hero-internal-releases-cta']::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  /* Figma's four inset highlights: strongest on the top and bottom edges. */
+  border: 0.5px solid
+    color-mix(in oklab, var(--uh-on-accent-ink) 20%, transparent);
+  border-top-color: color-mix(
+    in oklab,
+    var(--uh-on-accent-ink) 40%,
+    transparent
+  );
+  border-bottom-color: color-mix(
+    in oklab,
+    var(--uh-on-accent-ink) 32%,
+    transparent
+  );
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.downloadButton:hover,
+.heroDownload > div > button:hover,
+.heroDownload > div > a[data-testid='hero-download-cta']:hover,
+.heroDownload > div > button:focus-visible,
+.heroDownload > div > a[data-testid='hero-download-cta']:focus-visible,
+.heroDownload > div > [data-testid='hero-mobile-store-cta']:hover,
+.heroDownload > div > [data-testid='hero-mobile-no-listing-cta']:hover,
+.heroDownload > div > [data-testid='hero-internal-releases-cta']:hover {
+  background: var(--uh-accent-solid);
+}
+
+/* Hover lifts the fill with an 8% white wash on the highlight layer. */
+.downloadButton:hover::after,
+.heroDownload > div > button:hover::after,
+.heroDownload > div > a[data-testid='hero-download-cta']:hover::after,
+.heroDownload > div > button:focus-visible::after,
+.heroDownload > div > a[data-testid='hero-download-cta']:focus-visible::after,
+.heroDownload > div > [data-testid='hero-mobile-store-cta']:hover::after,
+.heroDownload > div > [data-testid='hero-mobile-no-listing-cta']:hover::after,
+.heroDownload > div > [data-testid='hero-internal-releases-cta']:hover::after {
+  background: color-mix(in oklab, var(--uh-on-accent-ink) 8%, transparent);
+}
+
+.heroDownload > div > button > svg,
+.heroDownload > div > a[data-testid='hero-download-cta'] > svg {
+  flex: none;
+}
+
+.demoButton {
+  position: relative;
+  background: var(--bg-secondary);
+  color: var(--bg-inverse) !important;
+  box-shadow: var(--shadow-xs);
+}
+
+/* Figma 65:8259: a single 0.5px ring of 12% ink, drawn in the shadow's band. */
+.demoButton::after {
+  content: '';
+  position: absolute;
+  inset: -0.5px;
+  border: 0.5px solid color-mix(in oklab, var(--bg-inverse) 12%, transparent);
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.demoButton:hover,
+.demoButton:focus-visible {
+  background: var(--bg-base);
+}
+
+/* Flatten the smart button's stacked cluster into the band's single row. */
+.heroDownload {
+  display: flex;
+  width: auto;
+  max-width: none;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.heroDownload > div {
+  display: flex;
+  width: auto;
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+}
+
+.heroDownload > p {
+  margin: 0;
+  color: var(--fg-destructive);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+/*
+ * "Bring your own subscription with" + three 48px marks and a closing label.
+ * Takes the same remainder as the lede above it (the column after the headline
+ * and its gap), so the two stay flush at every viewport.
+ */
+.providers {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.providersLabel {
+  color: var(--fg-secondary);
+  font-size: 13px;
+  font-weight: var(--font-weight-medium);
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+/* Enlarge only the hero labels; the feature illustration keeps its caption. */
+.providers .providersLabel {
+  font-size: var(--text-m);
+  line-height: var(--text-m--line-height);
+  white-space: normal;
+}
+
+.providerOptions {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.providerMarks {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.providerMark {
+  display: block;
+  width: 48px;
+  height: 48px;
+  flex: none;
+  color: var(--bg-inverse);
+}
+
+.providerMark > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/*
+ * Framed app window (Figma 48:16960): a 1200x804 inverse panel with the tile
+ * pattern behind a 1080x700 window inset 60/52. The stage keeps the design's
+ * fixed pixel geometry and scales as one unit below 1200px, so the window and
+ * its inset shrink together like an image would.
+ */
+.heroPanel {
+  position: relative;
+  width: min(1200px, 100% - 48px);
+  margin: 96px auto 0;
+  aspect-ratio: 1200 / 804;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--bg-inverse);
+  container-type: inline-size;
+}
+
+/* Product heroes own the gap above their preview; never add a second margin. */
+.heroPanel.productPreview {
+  margin-top: 0;
+}
+
+.heroPanel.productScreenshot {
+  aspect-ratio: auto;
+}
+
+.productScreenshot img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.productScreenshotWindow {
+  position: relative;
+  margin: 6%;
+  overflow: hidden;
+  border-radius: 16px;
+  background: var(--bg-primary);
+  box-shadow: var(--shadow-xl);
+}
+
+.productScreenshot .productScreenshotPlot {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  clip-path: inset(64.1% 5.4% 9.45% 9.75%);
+}
+
+.heroPanel.workflowsScreenshot {
+  width: min(1080px, calc(100% - 48px));
+}
+
+.workflowsScreenshot .productScreenshotWindow {
+  /* Homepage's 52px inset at 1200px, scaled with this smaller frame. */
+  margin: 4.333333%;
+  aspect-ratio: 3456 / 2168;
+  /* Match the supplied app window's 40px corners in source-pixel proportions. */
+  border-radius: 1.157407% / 1.845018%;
+}
+
+.workflowsScreenshotImage {
+  /* Clip the four source pixels above the window without resampling the asset. */
+  transform: translateY(-0.184162%);
+}
+
+/*
+ * Preserve the entire app composition at every width instead of cropping its
+ * right-hand screen. Typed length division wins over the WebKit trig fallback.
+ */
+.heroStage {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1200px;
+  height: 804px;
+  scale: tan(atan2(100cqi, 1200px));
+  scale: calc(100cqi / 1200px);
+  transform-origin: 0 0;
+}
+
+.heroPattern {
+  position: absolute;
+  inset: 0;
+  background: var(--uh-panel-shape);
+  mask: url('/landing/home/pattern-developers.svg') center / 1200px 1200px
+    no-repeat;
+}
+
+/* Same surface treatment as the product captures further down the page. */
+.heroWindow {
+  position: absolute;
+  top: 52px;
+  left: 52px;
+  box-sizing: border-box;
+  width: 1080px;
+  height: 700px;
+  border-radius: 16px;
+  background: var(--bg-primary);
+  box-shadow: var(--shadow-xl);
+}
+
+/*
+ * CAN-2971: the shared marketing pieces center at desktop widths. The
+ * homepage hero centers at every width and sets its own spacing above.
+ */
+@media (min-width: 1025px) {
+  .heroPanel {
+    margin-top: 60px;
+  }
+
+  .heroDownload {
+    align-items: center;
+  }
+
+  .providers {
+    flex: none;
+    justify-content: center;
+  }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Sections                                                                 */
+/* ------------------------------------------------------------------------ */
+
+.section {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  align-items: center;
+  padding: 120px 24px 56px;
+}
+
+.sectionHeading {
+  position: relative;
+  width: min(1200px, 100%);
+  margin: 0;
+  color: var(--bg-inverse);
+  font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
+  font-size: 48px;
+  font-weight: var(--font-weight-medium);
+  line-height: 56px;
+  text-wrap: pretty;
+}
+
+.sectionHeading span {
+  display: block;
+}
+
+/* Power-user feature rows: section padding owns the outer spacing. */
+.scaleRows {
+  display: flex;
+  width: min(1200px, 100%);
+  margin-top: 64px;
+  margin-bottom: 0;
+  flex-direction: column;
+  gap: 240px;
+}
+
+.scaleRow {
+  display: flex;
+  width: min(1200px, 100%);
+  align-items: stretch;
+  justify-content: space-between;
+}
+
+.scaleRow[data-visual-side='end'] {
+  flex-direction: row-reverse;
+}
+
+/*
+ * 795 x 496 grey panel on a 1200 row (Figma `Frame 476`): the tile pattern
+ * sits at the top, full width, and the product capture floats centered. The
+ * panel keeps the design's fixed capture size and scales it below 1200px so
+ * the capture and its inset shrink together.
+ */
+.scaleVisual {
+  position: relative;
+  /* Don't stretch to short copy: WebKit otherwise overrides this aspect ratio. */
+  align-self: flex-start;
+  flex: 0 0 66.25%;
+  aspect-ratio: 795 / 496;
+  overflow: hidden;
+  background: color-mix(in oklab, var(--bg-inverse) 20%, var(--bg-secondary));
+  container-type: inline-size;
+}
+
+.scaleVisual::before {
+  position: absolute;
+  inset: 0;
+  background: var(--uh-tile-shape);
+  content: '';
+  mask-image: url('/landing/home/pattern-tile.svg');
+  mask-position: top left;
+  mask-repeat: no-repeat;
+  mask-size: 100% auto;
+}
+
+.mobileFeaturePreview {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.mobileFeaturePreview img {
+  width: auto;
+  height: 100%;
+  max-width: 100%;
+  object-fit: contain;
+}
+
+.mobileStoreBadges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.mobileStoreBadges img {
+  width: auto;
+  height: 44px;
+}
+
+.scaleMock {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  /* Safari mis-evaluates the trig fallback; typed division takes precedence. */
+  transform: translate(-50%, -50%) scale(tan(atan2(100cqw, 795px)));
+  transform: translate(-50%, -50%) scale(calc(100cqw / 795px));
+}
+
+/* The capture clips its content, so its design hairline is drawn here. */
+.scaleMock::after {
+  content: '';
+  position: absolute;
+  inset: -0.5px;
+  border: 0.5px solid color-mix(in oklab, var(--bg-inverse) 12%, transparent);
+  border-radius: 16px;
+  pointer-events: none;
+}
+
+.scaleRow[data-home-feature='review'] .scaleMock {
+  /* Preserve the post-hydration intrinsic width during streaming, including
+   * the original inner zoom on panels narrower than 318px. */
+  width: min(318px, 100cqw);
+  transform: translate(-50%, -50%) scale(tan(atan2(min(400px, 80cqw), 318px)));
+  transform: translate(-50%, -50%) scale(calc(min(400px, 80cqw) / 318px));
+}
+
+.scaleRow[data-home-feature='import'] .scaleMock {
+  /* Fit the taller frame as a whole, leaving room for its rounded edge/shadow. */
+  transform: translate(-50%, -50%) scale(tan(atan2(min(400px, 66cqw), 368px)));
+  transform: translate(-50%, -50%) scale(calc(min(400px, 66cqw) / 368px));
+}
+
+.scaleRow[data-home-feature='tools'] .scaleMock {
+  transform: translate(-50%, -50%) scale(tan(atan2(min(600px, 80cqw), 400px)));
+  transform: translate(-50%, -50%) scale(calc(min(600px, 80cqw) / 400px));
+}
+
+.scaleRow[data-home-feature='review'] .scaleMock::after,
+.scaleRow[data-home-feature='tools'] .scaleMock::after,
+.scaleRow[data-home-feature='import'] .scaleMock::after {
+  content: none;
+}
+
+.importPreview {
+  display: flex;
+  width: 368px;
+  height: 310px;
+  align-items: center;
+  justify-content: center;
+  border: 0.5px solid var(--line-base);
+  border-radius: 12px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-xl);
+}
+
+.importDiagram {
+  position: relative;
+  display: flex;
+  width: 318px;
+  height: 270px;
+  flex-direction: column;
+  align-items: center;
+  color: var(--fg-primary);
+}
+
+.importSources {
+  display: flex;
+  width: 100%;
+  justify-content: space-around;
+}
+
+.importSources > span {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.importConnectors {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  stroke: var(--fg-tertiary);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.importDestination {
+  position: absolute;
+  top: 166px;
+  display: flex;
+  width: 96px;
+  height: 96px;
+  align-items: center;
+  justify-content: center;
+}
+
+/*
+ * The feed capture is anchored 36px from the panel's top edge (scaled with
+ * the panel) and runs past its bottom, so the panel clips it and the card's
+ * bottom edge is never visible.
+ */
+.scaleRow[data-home-feature='memory'] .scaleMock,
+.feedMock {
+  top: calc(36px * tan(atan2(100cqw, 795px)));
+  top: calc(100cqw * 36 / 795);
+  transform: translateX(-50%) scale(tan(atan2(100cqw, 795px)));
+  transform: translateX(-50%) scale(calc(100cqw / 795px));
+  transform-origin: top center;
+}
+
+.scaleCopy {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 24px;
+  padding: 1px 0 48px 48px;
+}
+
+.scaleRow[data-visual-side='end'] .scaleCopy {
+  padding: 1px 48px 48px 0;
+}
+
+/* The 1px top rule (Figma `Line 43`, black at 12%; lightened a step to 8%). */
+.scaleCopy::before {
+  width: 100%;
+  height: 1px;
+  margin-top: -1px;
+  background: color-mix(in oklab, var(--bg-inverse) 8%, transparent);
+  content: '';
+}
+
+.scaleCopy h3 {
+  margin: 0;
+  padding-top: 23px;
+  color: var(--bg-inverse);
+  font-size: 26px;
+  font-weight: var(--font-weight-medium);
+  line-height: 34px;
+  text-wrap: balance;
+}
+
+.scaleCopy h3 span {
+  display: block;
+}
+
+.scaleCopy p {
+  margin: -12px 0 0;
+  color: var(--fg-secondary);
+  font-size: 16px;
+  font-weight: 400;
+  line-height: 26px;
+  text-wrap: pretty;
+}
+
+/* A row of feature links, wrapping when the copy column is narrow. */
+.demoLinks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 24px;
+}
+
+.demoLink {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--uh-accent-text) !important;
+  font-size: 16px;
+  font-weight: var(--font-weight-medium);
+  line-height: 24px;
+  white-space: nowrap;
+}
+
+.demoLink::after {
+  position: absolute;
+  right: 0;
+  bottom: -6px;
+  left: 0;
+  height: 1.5px;
+  background: color-mix(in oklab, currentColor 24%, transparent);
+  content: '';
+  transform: scaleX(0);
+  transform-origin: center;
+  transition: transform 170ms ease-out;
+}
+
+.demoLink:hover::after {
+  transform: scaleX(1);
+}
+
+/* Open-source section: copy left, terminal right, stacked below 1024px. */
+.openSourceRow {
+  display: flex;
+  width: min(1200px, 100%);
+  align-items: center;
+  gap: 80px;
+}
+
+.openSourceCopy {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 24px;
+}
+
+.openSourceCopy p,
+.openSourcePoints {
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: 16px;
+  line-height: 26px;
+  text-wrap: pretty;
+}
+
+.openSourcePoints {
+  display: flex;
+  padding: 0;
+  flex-direction: column;
+  gap: 12px;
+  list-style: none;
+}
+
+.openSourcePoints strong {
+  color: var(--fg-primary);
+  font-weight: var(--font-weight-medium);
+}
+
+.openSourceTerminal {
+  min-width: 0;
+  flex: 1 1 0;
+  margin: 0;
+  border-radius: 12px;
+  background: var(--uh-terminal-surface);
+  box-shadow: var(--shadow-xl);
+}
+
+.openSourceTerminal pre {
+  margin: 0;
+  padding: 24px 28px;
+  overflow-x: auto;
+  color: var(--uh-terminal-ink);
+  font-family: var(--font-mono);
+  font-size: 14px;
+  line-height: 24px;
+}
+
+.openSourcePrompt {
+  color: color-mix(in oklab, var(--uh-terminal-ink) 56%, transparent);
+  user-select: none;
+}
+
+/*
+ * Feature cards (Figma 57:29255): outlined cards, 8px apart
+ * (design 24px, tightened on request). The row is a grid and each card
+ * subgrids its rows (spacer / copy), so every copy block starts on the same
+ * line whatever its length; the title-to-body gap stays 8px in each card.
+ */
+.frontierCards {
+  display: grid;
+  width: min(1200px, 100%);
+  margin-top: 40px;
+  margin-bottom: 49px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(240px, 1fr) auto);
+  gap: 8px;
+}
+
+/*
+ * Rest: white, outlined. Reading highlight (Figma 64:31207): accent fill, the tile pattern
+ * scaled to ~2x the card and fading into the fill over the lower 255px, white
+ * copy, and the card's capture rising into place.
+ */
+.frontierCard {
+  --frontier-card-inset: 40px;
+  position: relative;
+  display: grid;
+  min-width: 0;
+  grid-row: span 2;
+  grid-template-rows: subgrid;
+  padding: var(--frontier-card-inset);
+}
+
+.featureProviderMarks {
+  --integration-jira-width: clamp(96px, 22cqw, 124px);
+  --logo-fade-depth: 72px;
+  --logo-fade-offset: 24px;
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  height: clamp(208px, 42cqw, 244px);
+  overflow: hidden;
+}
+
+.featureProviderLogos {
+  position: absolute;
+  top: 0;
+  left: calc(-1 * var(--logo-fade-offset));
+  display: flex;
+  align-items: center;
+  gap: clamp(3px, 1cqw, 20px);
+}
+
+.featureProviderLogos > [data-provider] {
+  display: flex;
+  width: clamp(52px, 18cqw, 104px);
+  flex: none;
+  aspect-ratio: 1;
+  align-items: center;
+  justify-content: center;
+}
+
+.featureProviderLogos svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Fade the entering mark, not the adjacent caption on narrow screens. */
+.featureProviderLogos > [data-provider='claude'] {
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    var(--bg-inverse) var(--logo-fade-depth)
+  );
+}
+
+.featureProviderMarks .providersLabel {
+  flex: none;
+  white-space: nowrap;
+  color: inherit;
+}
+
+.featureIntegrationLogos {
+  position: absolute;
+  right: calc(var(--integration-jira-width) * -0.5);
+  bottom: 24px;
+  display: flex;
+  align-items: center;
+  gap: clamp(12px, 3cqw, 20px);
+}
+
+.featureIntegrationLogos > span {
+  display: flex;
+  width: clamp(36px, 12cqw, 66px);
+  aspect-ratio: 1;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  /* Keep the supplied provider marks on a quiet light surface. */
+  border: 0;
+  border-radius: 6px;
+  background: var(--bg-secondary);
+}
+
+.featureIntegrationLogos img {
+  display: block;
+  width: 70%;
+  height: 70%;
+  object-fit: contain;
+}
+
+.featureIntegrationLogos > [data-integration='jira'] {
+  width: var(--integration-jira-width);
+  height: 66px;
+  aspect-ratio: auto;
+  border: 0;
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  box-shadow: none;
+  /* Mirror Claude's fade at the frame edge, regardless of Jira's width. */
+  mask-image: linear-gradient(
+    to right,
+    var(--bg-inverse)
+      calc(50% + var(--logo-fade-offset) - var(--logo-fade-depth)),
+    transparent calc(50% + var(--logo-fade-offset))
+  );
+}
+
+.featureIntegrationLogos > [data-integration='jira'] img {
+  width: 80%;
+  height: auto;
+}
+
+.featureIntegrationLogos > [data-integration='drive'] img,
+.featureIntegrationLogos > [data-integration='gmail'] img {
+  width: 82%;
+  height: 82%;
+}
+
+.integrationAttribution {
+  width: min(1200px, 100%);
+  margin-top: -25px;
+  color: var(--fg-tertiary);
+}
+
+.frontierCard[data-reading='true'] {
+  z-index: 1;
+}
+
+/*
+ * The fill, hairline, and pattern live on their own layer so the surface can
+ * swell 8px above and below at the reading line while the capture and copy stay put.
+ */
+.frontierSurface {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border: 0.5px solid color-mix(in oklab, var(--bg-inverse) 4%, transparent);
+  background: color-mix(in oklab, var(--bg-inverse) 2%, var(--bg-secondary));
+  transition:
+    background-color 150ms ease-out,
+    border-color 150ms ease-out,
+    inset 250ms ease-out;
+}
+
+.frontierCard[data-reading='true'] .frontierSurface {
+  inset: -8px 0;
+  border-color: var(--uh-card-active);
+  background: var(--uh-card-active);
+}
+
+.frontierPattern {
+  position: absolute;
+  inset: -60% -54% 0;
+  background: var(--uh-tile-shape);
+  opacity: 0;
+  mask-image:
+    url('/landing/home/pattern-tile.svg'),
+    linear-gradient(
+      to bottom,
+      var(--bg-inverse) calc(100% - 255px),
+      transparent calc(100% - 138px)
+    );
+  mask-composite: intersect;
+  mask-position: top left;
+  mask-repeat: no-repeat;
+  mask-size: 100% auto;
+  pointer-events: none;
+  transition:
+    opacity 150ms ease-out,
+    top 250ms ease-out,
+    bottom 250ms ease-out;
+}
+
+/*
+ * The surface grows 8px up and 8px down, so its -60% top edge drifts by
+ * 60% of 16px on top of the 8px shift. Cancelling both on the same curve
+ * keeps the pattern pinned to the card while the surface swells around it.
+ */
+.frontierCard[data-reading='true'] .frontierPattern {
+  top: calc(-60% + 17.6px);
+  bottom: 8px;
+  opacity: 1;
+}
+
+/*
+ * The capture is part of the card at rest, not only while highlighted. It sits centered
+ * in the card's spacer row (Figma 64:33495) so it never runs into the copy.
+ * The row, not the card, is the size container: containment on the card would
+ * switch off its subgridded rows and drop the copy off the shared baseline.
+ */
+.frontierGraphic {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  container-type: inline-size;
+  grid-row: 1;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 32px;
+  pointer-events: none;
+  user-select: none;
+  color: var(--bg-inverse);
+}
+
+.frontierCard[data-frontier-card='parallel'] .frontierGraphic {
+  width: calc(100% + 2 * var(--frontier-card-inset));
+  margin-inline: calc(-1 * var(--frontier-card-inset));
+}
+
+.frontierCard[data-reading='true'] .frontierGraphic {
+  color: var(--uh-on-accent-ink);
+}
+
+/*
+ * The composer capture is drawn at the design's 318px and carries the
+ * layered surface shadow (ring, contact, ambient, and cast) the design
+ * specifies for captures sitting on a card. On narrower cards it shrinks
+ * with the card's content width (`cqw` is the spacer row, which spans the
+ * card's padding box minus the 40px sides) instead of overflowing.
+ */
+/*
+ * `zoom` rather than `transform: scale` so the scaled capture also takes up
+ * the scaled amount of room in the spacer row, which lets the narrow-screen
+ * cards grow with it instead of overlapping the copy.
+ */
+.frontierComposer {
+  flex: none;
+  width: 318px;
+  zoom: tan(atan2(min(318px, 100cqw), 318px));
+  zoom: calc(min(318px, 100cqw) / 318px);
+}
+
+.frontierComposer > div {
+  box-shadow: var(--shadow-xl);
+}
+
+/*
+ * The stacked captures (task cards, review verdicts) are laid out at their
+ * natural width and only ever shrink to the card's content width.
+ */
+.frontierStack {
+  flex: none;
+  width: 318px;
+  zoom: tan(atan2(min(318px, 100cqw), 318px));
+  zoom: calc(min(318px, 100cqw) / 318px);
+}
+
+.frontierDashboard {
+  flex: none;
+  width: min(390px, 100cqw);
+  height: calc(min(390px, 100cqw) * 288 / 420);
+}
+
+/* Transform the complete capture so Safari's minimum font size cannot expand
+ * individual labels inside an otherwise shrunken dashboard. */
+.frontierDashboard > div {
+  transform: scale(tan(atan2(min(390px, 100cqw), 420px)));
+  transform: scale(calc(min(390px, 100cqw) / 420px));
+  transform-origin: 0 0;
+}
+
+/* One horizontal capture keeps both parallel branches visible at every width. */
+.automationFlow {
+  position: relative;
+  flex: none;
+  width: min(488px, 100cqw);
+  height: calc(min(488px, 100cqw) * 104 / 488);
+}
+
+.automationCanvas {
+  position: relative;
+  display: grid;
+  width: 488px;
+  height: 104px;
+  grid-template-columns: 78px 78px 90px 112px 90px;
+  grid-template-rows: 36px 36px;
+  column-gap: 10px;
+  row-gap: 32px;
+  transform: scale(tan(atan2(min(488px, 100cqw), 488px)));
+  transform: scale(calc(min(488px, 100cqw) / 488px));
+  transform-origin: 0 0;
+}
+
+.automationConnectors {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  stroke: currentColor;
+  stroke-width: 1;
+  opacity: 0.5;
+}
+
+.automationNode {
+  position: relative;
+  display: flex;
+  width: max-content;
+  height: 36px;
+  justify-self: center;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 0.5px solid var(--line-base);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+  color: var(--fg-primary);
+  white-space: nowrap;
+}
+
+.automationNode svg {
+  flex: none;
+}
+
+.automationNode [data-flow-icon='claude'] {
+  color: var(--categorical-3);
+}
+
+.automationNode [data-flow-icon='codex'] {
+  color: var(--categorical-2);
+}
+
+.automationNode [data-flow-icon='cursor'] {
+  color: var(--categorical-5);
+}
+
+.automationNode[data-flow-node='daily'],
+.automationNode[data-flow-node='triage'],
+.automationNode[data-flow-node='synthesize'],
+.automationNode[data-flow-node='ticket'] {
+  grid-row: 1 / -1;
+  align-self: center;
+}
+
+.automationNode[data-flow-node='daily'] {
+  grid-column: 1;
+}
+.automationNode[data-flow-node='triage'] {
+  grid-column: 2;
+}
+.automationNode[data-flow-node='fix-codex'] {
+  grid-column: 3;
+  grid-row: 1;
+}
+.automationNode[data-flow-node='fix-cursor'] {
+  grid-column: 3;
+  grid-row: 2;
+}
+.automationNode[data-flow-node='synthesize'] {
+  grid-column: 4;
+}
+.automationNode[data-flow-node='ticket'] {
+  grid-column: 5;
+}
+
+.toolPanel[data-tool-panel='browser'] {
+  --tool-color: var(--categorical-1);
+}
+
+/* Nine smaller windows orbit one app; static artwork never interrupts reading. */
+.toolsPreview {
+  position: relative;
+  width: 400px;
+  height: 320px;
+}
+
+/* Tapered inward spirals stay soft-edged and static, rather than orbiting. */
+.toolVortex {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  fill: var(--uh-tile-shape);
+  filter: blur(2px);
+  opacity: 0.64;
+  mask-image: radial-gradient(
+    ellipse closest-side,
+    var(--bg-inverse) 72%,
+    transparent 100%
+  );
+}
+
+.toolVortex path:nth-child(3n + 2) {
+  opacity: 0.65;
+}
+
+.toolVortex path:nth-child(3n) {
+  opacity: 0.4;
+}
+
+.toolHub {
+  position: absolute;
+  top: 120px;
+  left: 160px;
+  display: grid;
+  width: 80px;
+  height: 80px;
+  place-items: center;
+  border-radius: 18px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-xl);
+}
+
+.toolPanel {
+  position: absolute;
+  width: 108px;
+  height: 74px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--tool-color) 9%, var(--bg-primary));
+  box-shadow: var(--shadow-xl);
+  color: var(--tool-color);
+}
+
+.toolPanel[data-tool-panel='terminal'] {
+  --tool-color: var(--uh-terminal-ink);
+  --tool-agent-ink: var(--categorical-3);
+  background: var(--uh-terminal-surface);
+}
+
+.toolPanel[data-tool-provider='codex'],
+.toolPanel[data-tool-provider='chatgpt'],
+.toolPanel[data-tool-provider='cursor'] {
+  --tool-agent-ink: var(--uh-terminal-ink);
+}
+
+.toolPanel[data-tool-panel='editor'] {
+  --tool-color: var(--categorical-2);
+}
+
+.toolPanelHeader {
+  display: flex;
+  height: 24px;
+  align-items: center;
+  gap: 4px;
+  padding: 0 7px;
+  border-bottom: 0.5px solid var(--line-base);
+  color: inherit;
+}
+
+.toolPanelHeader > span,
+.toolPanelHeader > code {
+  min-width: 0;
+  font-size: 9px;
+  line-height: 12px;
+  white-space: nowrap;
+}
+
+.toolPanelHeader > code {
+  font-family: var(--font-mono);
+}
+
+.toolPanelHeader > svg {
+  flex: none;
+}
+
+.browserPreview,
+.terminalPreview,
+.editorPreview {
+  padding: 8px;
+}
+
+.browserAddress {
+  padding: 5px 6px;
+  border-radius: 4px;
+  background: color-mix(in oklab, currentColor 8%, transparent);
+}
+
+.browserAddress > span {
+  display: block;
+  width: 55%;
+  height: 3px;
+  border-radius: 2px;
+  background: color-mix(in oklab, currentColor 30%, transparent);
+}
+
+.browserCanvas {
+  display: grid;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.browserCanvas span {
+  width: 80%;
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in oklab, currentColor 22%, transparent);
+}
+
+.browserCanvas span:first-child {
+  width: 45%;
+  background: color-mix(in oklab, currentColor 50%, transparent);
+}
+
+.browserCanvas span:last-child {
+  width: 60%;
+}
+
+.terminalPreview,
+.editorPreview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.terminalPreview > span {
+  width: 76%;
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in oklab, currentColor 35%, transparent);
+}
+
+.terminalPreview > span:nth-child(2) {
+  width: 90%;
+}
+.terminalPreview > span:last-child {
+  width: 32%;
+}
+
+.terminalPreview .toolAgentTui {
+  display: flex;
+  width: 88%;
+  height: 12px;
+  align-items: center;
+  gap: 5px;
+  background: transparent;
+  color: var(--tool-agent-ink);
+}
+
+.toolAgentTui i {
+  width: 64%;
+  height: 3px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+.terminalPreview > span:not(.toolAgentTui) {
+  background: color-mix(in oklab, var(--tool-agent-ink) 55%, transparent);
+}
+
+.editorPreview > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.editorPreview i {
+  width: 4px;
+  height: 4px;
+  flex: none;
+  border-radius: 1px;
+  background: color-mix(in oklab, currentColor 20%, transparent);
+}
+
+.editorPreview b {
+  width: 74%;
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in oklab, currentColor 40%, transparent);
+}
+
+.editorPreview > span:nth-child(2) b {
+  width: 54%;
+}
+.editorPreview > span:last-child b {
+  width: 35%;
+}
+
+.frontierCopy {
+  position: relative;
+  grid-row: 2;
+  align-self: start;
+}
+
+.frontierCopy h3 {
+  margin: 0;
+  color: var(--bg-inverse);
+  text-wrap: pretty;
+  transition: color 150ms ease-out;
+}
+
+/* Marketing artwork headings: requested 25% lift from the previous 24px. */
+.frontierTitle {
+  font-size: 30px;
+  line-height: 38px;
+}
+
+.frontierCopy p {
+  margin: 8px 0 0;
+  color: var(--fg-secondary);
+  text-wrap: pretty;
+  transition: color 150ms ease-out;
+}
+
+.frontierCard[data-reading='true'] .frontierCopy h3 {
+  color: var(--uh-on-accent-ink);
+}
+
+.frontierCard[data-reading='true'] .frontierCopy p {
+  color: color-mix(in oklab, var(--uh-on-accent-ink) 72%, transparent);
+}
+
+/*
+ * "Built from the ground up for agentic coding" (Figma 57:29268): 818px
+ * inverse band. The 1440px tile pattern is flipped and pulled up so only its
+ * last 339px show, fading into the band over the design's 396px gradient.
+ */
+.developers {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-height: 440px;
+  flex-direction: column;
+  align-items: center;
+  overflow: hidden;
+  padding: 120px 24px 56px;
+  background: var(--bg-inverse);
+}
+
+.developersPattern {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 339px;
+  background: var(--uh-panel-shape);
+  mask-image:
+    url('/landing/home/pattern-developers.svg'),
+    linear-gradient(to bottom, var(--bg-inverse) 0, transparent 100%);
+  mask-composite: intersect;
+  mask-position: left bottom;
+  mask-repeat: no-repeat;
+  mask-size: 100% auto;
+}
+
+/* The closing headline uses the hero's display type. */
+.developers .sectionHeading {
+  max-width: 800px;
+  color: var(--uh-on-inverse-ink);
+  font-size: 60px;
+  font-weight: 400;
+  line-height: 64px;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.developersDescription {
+  position: relative;
+  max-width: 800px;
+  margin: 24px 0 0;
+  color: var(--uh-on-inverse-ink);
+  text-align: center;
+}
+
+.developersActions {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 40px;
+}
+
+.developersActions .marketingHeroActions {
+  align-items: center;
+  --uh-accent-solid: var(--bg-secondary);
+  --uh-on-accent-ink: var(--bg-inverse);
+}
+
+.developersActions .marketingHeroMeta {
+  color: var(--uh-on-inverse-ink);
+  text-align: center;
+}
+
+.developersActions .codexTrialMessage strong {
+  color: var(--uh-on-inverse-ink);
+}
+
+.developersActions .platformLink {
+  color: color-mix(in oklab, var(--uh-on-inverse-ink) 92%, transparent);
+}
+
+.developersActions .demoButton {
+  color: var(--uh-on-inverse-ink) !important;
+  background: color-mix(in oklab, var(--bg-secondary) 16%, transparent);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Comparison and frequently asked questions                               */
+/* ------------------------------------------------------------------------ */
+
+/* 8px margin plus 32px header padding keeps the 40px heading gap while the
+   highlighted column's fade can start almost at the title. */
+.compareScroller {
+  position: relative;
+  width: min(1200px, 100%);
+  margin-top: 8px;
+  overflow-x: auto;
+}
+
+/*
+ * Fixed layout so the label column can be sized to the FAQ heading column
+ * below it (5/12 of the width plus the 48px gap); the product columns then
+ * start exactly where the FAQ list starts.
+ */
+.compareTable {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 20px;
+  line-height: 30px;
+  text-align: left;
+}
+
+.compareTable th,
+.compareTable td {
+  padding: 24px 0;
+  border-bottom: 0.5px solid
+    color-mix(in oklab, var(--bg-inverse) 8%, transparent);
+  font-weight: 400;
+}
+
+.compareTable thead th {
+  padding: 32px 0 24px;
+  color: var(--fg-secondary);
+  font-size: 18px;
+  font-weight: var(--font-weight-medium);
+  line-height: 26px;
+}
+
+.compareTable thead th[data-brand='true'] {
+  color: var(--bg-inverse);
+}
+
+.compareTable tbody th {
+  color: var(--bg-inverse);
+}
+
+/* 44% = the FAQ heading column (5/12) plus its 48px gap at the full 1200px width. */
+.compareTable th:first-child {
+  width: 44%;
+}
+
+.compareTable thead th:not(:first-child),
+.compareTable td {
+  border-left: 0.5px solid
+    color-mix(in oklab, var(--bg-inverse) 8%, transparent);
+  text-align: center;
+}
+
+/* Header dividers start below the 32px run reserved for the highlight's fade. */
+.compareTable thead th:not(:first-child) {
+  position: relative;
+  border-left: 0;
+}
+
+.compareTable thead th:not(:first-child)::before {
+  content: '';
+  position: absolute;
+  top: 32px;
+  bottom: 0;
+  left: 0;
+  width: 0.5px;
+  background: color-mix(in oklab, var(--bg-inverse) 8%, transparent);
+}
+
+/*
+ * The host product's column sits on a light ink wash that fades in over the
+ * header and the first two rows, and fades back out over the last two rows.
+ */
+.compareTable td:nth-child(2) {
+  background: color-mix(in oklab, var(--bg-inverse) 3%, transparent);
+}
+
+.compareTable thead th:nth-child(2) {
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    color-mix(in oklab, var(--bg-inverse) 1.05%, transparent)
+  );
+}
+
+.compareTable tbody tr:first-child td:nth-child(2) {
+  background: linear-gradient(
+    to bottom,
+    color-mix(in oklab, var(--bg-inverse) 1.05%, transparent),
+    color-mix(in oklab, var(--bg-inverse) 2.1%, transparent)
+  );
+}
+
+.compareTable tbody tr:nth-child(2) td:nth-child(2) {
+  background: linear-gradient(
+    to bottom,
+    color-mix(in oklab, var(--bg-inverse) 2.1%, transparent),
+    color-mix(in oklab, var(--bg-inverse) 3%, transparent)
+  );
+}
+
+.compareTable tbody tr:nth-last-child(2) td:nth-child(2) {
+  background: linear-gradient(
+    to bottom,
+    color-mix(in oklab, var(--bg-inverse) 3%, transparent),
+    color-mix(in oklab, var(--bg-inverse) 1.5%, transparent)
+  );
+}
+
+.compareTable tbody tr:last-child td:nth-child(2) {
+  background: linear-gradient(
+    to bottom,
+    color-mix(in oklab, var(--bg-inverse) 1.5%, transparent),
+    transparent
+  );
+}
+
+/* The last row has no divider under it. */
+.compareTable tbody tr:last-child th,
+.compareTable tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+/* Blue checks and red crosses; accessible names retain qualified results. */
+.compareMark {
+  display: inline-flex;
+  min-width: 24px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  line-height: 1;
+  vertical-align: middle;
+  list-style: none;
+}
+
+.compareMark::-webkit-details-marker {
+  display: none;
+}
+
+.compareDisclosure {
+  display: inline-block;
+}
+
+.compareDisclosure > summary {
+  cursor: pointer;
+}
+
+.compareNote {
+  display: block;
+  max-width: 18rem;
+  padding: 8px;
+  color: var(--fg-secondary);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+}
+
+/* Decorative glyph wrapper; keeps the icon's box identical to a bare svg. */
+.compareMarkIcon {
+  display: inline-flex;
+}
+
+.compareMark[data-value='yes'] {
+  color: var(--uh-accent-text);
+}
+
+.compareMark[data-value='no'],
+.compareMark[data-value='partial'],
+.compareMark[data-value='unknown'] {
+  color: var(--fg-destructive);
+}
+
+.compareCellText {
+  display: inline-block;
+  padding-inline: 8px;
+}
+
+.importProviderMark,
+.importClaudeMark,
+.importClaudeMark > svg {
+  display: block;
+  width: 80px;
+  height: 80px;
+}
+
+.visuallyHidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.compareFootnote {
+  width: min(1200px, 100%);
+  margin: 16px 0 0;
+  color: var(--fg-quaternary);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+/* The last light section: more room before the inverse closing band. */
+.faqSection {
+  padding-bottom: 160px;
+}
+
+/* Heading on the left, questions on the right, like the scale rows. */
+.faqLayout {
+  display: grid;
+  width: min(1200px, 100%);
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  gap: 48px;
+}
+
+.faqLayout .sectionHeading {
+  width: auto;
+}
+
+.faqList {
+  min-width: 0;
+  border-top: 0.5px solid color-mix(in oklab, var(--bg-inverse) 8%, transparent);
+}
+
+/* The answer slides open over 180ms in browsers that animate `height: auto`;
+   the rest snap. The copy fades with it either way. */
+.faqItem {
+  border-bottom: 0.5px solid
+    color-mix(in oklab, var(--bg-inverse) 8%, transparent);
+  interpolate-size: allow-keywords;
+}
+
+/* The list closes without a trailing line. */
+.faqItem:last-child {
+  border-bottom: 0;
+}
+
+.faqItem::details-content {
+  height: 0;
+  overflow: hidden;
+  transition:
+    height 180ms ease-out,
+    content-visibility 180ms allow-discrete;
+}
+
+.faqItem[open]::details-content {
+  height: auto;
+}
+
+.faqQuestion {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 24px 0;
+  color: var(--bg-inverse);
+  font-size: 18px;
+  font-weight: var(--font-weight-medium);
+  line-height: 26px;
+  text-wrap: pretty;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+
+.faqQuestion::-webkit-details-marker {
+  display: none;
+}
+
+/*
+ * Plus drawn as two bars on the Central 20px grid (14px long, 1.67px stroke).
+ * Opening twists the whole icon out to 45° and back while the upright bar
+ * folds through 90° onto the flat one, so the plus passes through a tight
+ * cross and a single diagonal before settling as a minus. Closing runs the
+ * same path backwards, but only once the row has actually been opened.
+ */
+.faqIcon {
+  position: relative;
+  display: flex;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  /* Centered on the question's first line (26px) when it wraps. */
+  margin-top: 1px;
+  color: var(--fg-primary);
+}
+
+.faqBar {
+  position: absolute;
+  top: calc(50% - 0.835px);
+  left: calc(50% - 7px);
+  width: 14px;
+  height: 1.67px;
+  border-radius: 1px;
+  background: currentColor;
+}
+
+.faqBarUpright {
+  transform: rotate(90deg);
+}
+
+.faqItem[open] .faqIcon {
+  animation: faq-icon-twist 180ms ease-in-out both;
+}
+
+.faqItem[open] .faqBarUpright {
+  animation: faq-upright-fold 180ms linear both;
+}
+
+.faqItem[data-armed='true']:not([open]) .faqIcon {
+  animation: faq-icon-twist 180ms ease-in-out both;
+}
+
+.faqItem[data-armed='true']:not([open]) .faqBarUpright {
+  animation: faq-upright-unfold 180ms linear both;
+}
+
+@keyframes faq-icon-twist {
+  0%,
+  100% {
+    transform: rotate(0deg);
+  }
+
+  50% {
+    transform: rotate(45deg);
+  }
+}
+
+@keyframes faq-upright-fold {
+  from {
+    transform: rotate(90deg);
+  }
+
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes faq-upright-unfold {
+  from {
+    transform: rotate(0deg);
+  }
+
+  to {
+    transform: rotate(90deg);
+  }
+}
+
+/* The copy is hidden while collapsed, so its fade runs as keyframes rather
+   than a transition (a first render has no prior style to transition from). */
+.faqAnswer {
+  margin: 0 0 24px;
+  /* Clear of the plus icon's column so wrapped lines never run under it. */
+  padding-right: 100px;
+  color: var(--fg-secondary);
+  font-size: 16px;
+  line-height: 26px;
+}
+
+.faqItem[open] .faqAnswer {
+  animation: faq-answer-in 140ms ease-out 40ms both;
+}
+
+.faqItem[data-armed='true']:not([open]) .faqAnswer {
+  animation: faq-answer-out 120ms ease-out both;
+}
+
+@keyframes faq-answer-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes faq-answer-out {
+  from {
+    opacity: 1;
+  }
+
+  to {
+    opacity: 0;
+  }
+}
+
+/* At 1024px and below the pill gets its shorter line; wider screens the full one. */
+.announcementShort {
+  display: none;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Narrow viewports (the design is desktop-only; these keep it readable)    */
+/* ------------------------------------------------------------------------ */
+
+@media (max-width: 1024px) {
+  .hero {
+    padding-top: 56px;
+  }
+
+  .heroHeadline h1 {
+    font-size: 56px;
+  }
+
+  .heroHeadline p {
+    max-width: 520px;
+    font-size: 17px;
+    line-height: 26px;
+  }
+
+  .actionBandPrimary {
+    width: 100%;
+  }
+
+  /* Keep tablet captions as close to their buttons as the narrow layout. */
+  .actionBand .heroActions,
+  .actionBand .heroDownload {
+    width: 100%;
+  }
+
+  .actionBand .marketingHeroActions {
+    width: 100%;
+  }
+
+  .actionBand .providerMark {
+    width: 28px;
+    height: 28px;
+  }
+
+  .providers {
+    flex: none;
+    width: auto;
+  }
+
+  /* Phones and tablets keep the complete app window, not a cropped screen. */
+  .heroPanel {
+    margin-top: 48px;
+    border-radius: 6px;
+  }
+
+  .section {
+    padding: 72px 24px 40px;
+  }
+
+  .sectionHeading {
+    font-size: 32px;
+    line-height: 40px;
+  }
+
+  .scaleRows {
+    margin-top: 40px;
+    gap: 72px;
+  }
+
+  /* Each visual sits tight above its copy; rows are separated by the larger gap. */
+  .scaleRow,
+  .scaleRow[data-visual-side='end'] {
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .scaleCopy::before {
+    display: none;
+  }
+
+  .scaleCopy h3 {
+    padding-top: 0;
+  }
+
+  .scaleVisual {
+    flex: none;
+    width: 100%;
+  }
+
+  .scaleCopy,
+  .scaleRow[data-visual-side='end'] .scaleCopy {
+    padding: 1px 0 0;
+  }
+
+  .openSourceRow {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 40px;
+  }
+
+  /* Long commands wrap rather than scroll out of a narrow column. */
+  .openSourceTerminal pre {
+    padding: 20px;
+    font-size: 13px;
+    line-height: 22px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  /* Read steps 1–4 down the page; each owns its graphic and copy height. */
+  .frontierCards {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    grid-auto-rows: auto;
+    aspect-ratio: auto;
+  }
+
+  /* Single column: 32px sides and the capture stretched to the content width. */
+  .frontierCard {
+    --frontier-card-inset: 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+    min-height: 0;
+    grid-row: auto;
+  }
+
+  .frontierGraphic {
+    min-height: 180px;
+    margin-bottom: 0;
+    flex: none;
+  }
+
+  /* Captures stretch to the content width but never zoom past their design
+     size; only phones narrower than the capture zoom it down. */
+  .frontierComposer,
+  .frontierComposer > div {
+    width: 100%;
+  }
+
+  /* Bleeds to the screen edges so the sideways scroll is visible; the table
+     keeps the page's 24px inset through its own margins. */
+  .compareScroller {
+    width: calc(100% + 48px);
+    margin-right: -24px;
+    margin-left: -24px;
+  }
+
+  .compareTable {
+    width: calc(100% - 48px);
+    min-width: 640px;
+    margin: 0 24px;
+  }
+
+  .compareTable th:first-child {
+    width: 240px;
+    padding-right: 16px;
+  }
+
+  .compareTable thead th:not(:first-child),
+  .compareTable td {
+    width: 100px;
+  }
+
+  .faqLayout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 32px;
+  }
+
+  .faqQuestion {
+    font-size: 16px;
+    line-height: 24px;
+  }
+
+  /* A 24px line and a 24px icon: no offset needed. */
+  .faqIcon {
+    margin-top: 0;
+  }
+
+  .faqAnswer {
+    padding-right: 0;
+  }
+
+  .developers .sectionHeading {
+    font-size: 40px;
+    line-height: 44px;
+  }
+
+  .developers {
+    min-height: 0;
+    padding: 72px 24px 56px;
+  }
+
+  .developersPattern {
+    height: 200px;
+  }
+}
+
+/*
+ * Design hairline: a true 0.5px ring of 12% ink drawn in the same band as
+ * the shadow token's spread ring (an outline would snap to 1px in Chrome).
+ */
+.heroWindow::after {
+  content: '';
+  position: absolute;
+  inset: -0.5px;
+  border: 0.5px solid color-mix(in oklab, var(--bg-inverse) 12%, transparent);
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+@media (max-width: 640px) {
+  .heroAnnotatedActions,
+  .heroAnnotatedActions > .heroDownload,
+  .heroAnnotatedActions > .heroActions {
+    width: 100%;
+  }
+
+  .hero {
+    padding-top: 32px;
+  }
+
+  .heroIntro {
+    gap: 20px;
+  }
+
+  .heroHeadline {
+    gap: 16px;
+  }
+
+  /* Phones take the pill's short line. */
+  .announcementFull {
+    display: none;
+  }
+
+  .announcementShort {
+    display: inline;
+  }
+
+  .heroHeadline h1 {
+    font-size: clamp(30px, 9.6vw, 40px);
+  }
+
+  .heroHeadline p {
+    font-size: 16px;
+    line-height: 24px;
+  }
+
+  .actionBand {
+    margin-top: 24px;
+  }
+
+  .actionBandInner {
+    gap: 28px;
+  }
+
+  /* The offer stays its own line, a step down so the headline leads. */
+  .actionBand .marketingHeroMetaStacked .codexTrialMessage strong {
+    font-size: clamp(16px, 5.2vw, 20px);
+  }
+
+  .actionBand .providerMark {
+    width: 24px;
+    height: 24px;
+  }
+
+  .actionBand .providers .providersLabel,
+  .actionBand .providersMore {
+    font-size: var(--text-s);
+    line-height: var(--text-s--line-height);
+  }
+
+  .hero .heroPanel {
+    margin-top: 32px;
+  }
+
+  .frontierCard {
+    --frontier-card-inset: 24px;
+  }
+
+  /* Keep the host's full column visible, with competitors to the right. */
+  .compareTable {
+    min-width: 560px;
+  }
+
+  .compareTable th:first-child {
+    width: 160px;
+  }
+
+  /*
+   * Pair actions share the available width without squeezing the longer OS
+   * label. Very narrow agency pairs can wrap rather than clip their labels.
+   */
+  .heroActions,
+  .heroDownload > div {
+    display: flex;
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 16px;
+  }
+
+  .downloadButton,
+  .demoButton,
+  .heroDownload > div > button,
+  .heroDownload > div > a[data-testid='hero-download-cta'],
+  .heroDownload > div > [data-testid='hero-mobile-store-cta'],
+  .heroDownload > div > [data-testid='hero-mobile-no-listing-cta'],
+  .heroDownload > div > [data-testid='hero-internal-releases-cta'] {
+    min-width: 0;
+    padding-right: 8px;
+    padding-left: 8px;
+    font-size: 14px;
+  }
+
+  .marketingHeroActions .heroActions,
+  .marketingHeroActions .heroDownload > div {
+    gap: 16px;
+  }
+
+  .marketingHeroActions .downloadButton,
+  .marketingHeroActions .heroDownload > div > [data-testid] {
+    flex: 2 1 0;
+    min-width: max-content;
+    padding-right: 20px;
+    padding-left: 20px;
+  }
+
+  .marketingHeroActions .demoButton {
+    flex: 1 1 0;
+    min-width: max-content;
+    padding-right: 12px;
+    padding-left: 12px;
+  }
+
+  /* Feature primaries keep their natural width; alternatives live below. */
+  .featureDownloadActions .heroDownload > div,
+  .featureDownloadActions .heroActions {
+    display: flex;
+    width: 100%;
+    max-width: 100%;
+    flex-wrap: nowrap;
+    gap: 0;
+  }
+
+  .featureDownloadActions .downloadButton,
+  .featureDownloadActions .heroDownload > div > [data-testid] {
+    padding-right: 36px;
+    padding-left: 36px;
+  }
+
+  /* Composer heroes keep the desktop inset around the download animation. */
+  .composerDownloadStack .downloadButton,
+  .composerDownloadStack .heroDownload > div > [data-testid] {
+    padding-right: 24px;
+    padding-left: 24px;
+  }
+
+  .scaleRow .scaleCopy h3.mobileFeatureTitle span {
+    display: inline;
+  }
+}
+
+/*
+ * At 40px the first headline line fits whole from 430px up. Below that the
+ * lines flow together, and pretty wrapping keeps "One calm" on one line where
+ * balancing would strand "One" at the end of line two.
+ */
+@media (max-width: 429px) {
+  .heroHeadline h1 {
+    text-wrap: pretty;
+  }
+
+  .heroHeadline h1 span {
+    display: inline;
+    white-space: normal;
+  }
+}
+
+@media (max-width: 359px) {
+  .marketingHeroActions .heroActions,
+  .marketingHeroActions .heroDownload > div {
+    gap: 8px;
+  }
+
+  .marketingHeroActions .downloadButton,
+  .marketingHeroActions .heroDownload > div > [data-testid] {
+    padding-right: 7px;
+    padding-left: 7px;
+  }
+
+  /*
+   * "Download for Windows" and "Sign up" fill a 320px row to the pixel, so
+   * the slightly wider text on Linux wraps the pair. Every narrow hero pair
+   * drops the decorative mark, which gives the labels its 19px.
+   */
+  .marketingHeroActions .offerPixels {
+    display: none;
+  }
+}
+
+@media (min-width: 641px) and (max-width: 1024px) {
+  .scaleRow .scaleCopy h3.mobileFeatureTitle {
+    width: 100%;
+    white-space: nowrap;
+  }
+}
+
+/* A raster at the original displayed size replaces the complete live tree on
+ * phones. The existing panel remains the geometry and clipping owner. */
+.phoneHero {
+  position: absolute;
+  inset: 0;
+}
+.phoneHeroImage {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+  width: 100%;
+  max-width: none;
+  height: auto;
+}
+.heroDesktopFallback {
+  display: contents;
+}
+@media (max-width: 639px) {
+  .heroDesktopFallback {
+    display: none;
+  }
+}
+@media (min-width: 640px) {
+  .phoneHero {
+    display: none;
+  }
+}
+
+/* One session, two views: the chat view beside Claude Code's own TUI. */
+.dualPreview {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  width: 600px;
+  height: 320px;
+  overflow: hidden;
+  border-radius: 16px;
+  background: var(--bg-primary);
+  box-shadow: var(--shadow-xl);
+  color: var(--fg-primary);
+  font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+  pointer-events: none;
+  user-select: none;
+}
+
+.dualPreview p {
+  margin: 0;
+}
+
+.dualPane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 20px;
+}
+
+.dualPane[data-view='terminal'] {
+  background: var(--uh-terminal-surface);
+  color: var(--uh-terminal-ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.dualLabel {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
+  font-size: 11px;
+  line-height: 16px;
+  opacity: 0.6;
+}
+
+.dualUser {
+  align-self: flex-end;
+  max-width: 85%;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--bg-selected);
+}
+
+.dualFile {
+  display: flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 0.5px solid var(--line-base);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.dualAdded {
+  color: var(--fg-positive);
+}
+
+.dualRemoved {
+  color: var(--fg-destructive);
+}
+
+.dualPrompt {
+  opacity: 0.6;
+}
+
+.dualStatus {
+  margin-top: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.6;
+}
+
+/*
+ * Row art is scaled per feature row for the captures the work page still
+ * shows there. The code page's captures differ, so they are sized by the
+ * capture itself: the two-view card at its own 600px width, and the tools
+ * cloud centered at the size it had in its original row.
+ */
+.scaleRow[data-home-feature='tools'] .scaleMock:has(.dualPreview) {
+  transform: translate(-50%, -50%) scale(tan(atan2(min(600px, 80cqw), 600px)));
+  transform: translate(-50%, -50%) scale(calc(min(600px, 80cqw) / 600px));
+}
+
+.scaleRow[data-home-feature='memory'] .scaleMock:has(.toolsPreview) {
+  top: 50%;
+  /* 76cqw keeps the 4:5 cloud inside the frame's 62.4cqw height. */
+  transform: translate(-50%, -50%) scale(tan(atan2(min(600px, 76cqw), 400px)));
+  transform: translate(-50%, -50%) scale(calc(min(600px, 76cqw) / 400px));
+  transform-origin: center;
+}
+
+.scaleRow[data-home-feature='memory'] .scaleMock:has(.toolsPreview)::after {
+  content: none;
+}
+
+/*
+ * Phone frames: the 600px card would scale its text to about 5px, so it
+ * becomes a smaller card that drops each pane's reply and scales up.
+ */
+@container (max-width: 520px) {
+  .scaleRow[data-home-feature='tools'] .scaleMock:has(.dualPreview) {
+    transform: translate(-50%, -50%) scale(tan(atan2(92cqw, 440px)));
+    transform: translate(-50%, -50%) scale(calc(92cqw / 440px));
+  }
+
+  .dualPreview {
+    width: 440px;
+    height: 240px;
+  }
+
+  .dualPane {
+    padding: 14px;
+  }
+
+  .dualReply {
+    display: none;
+  }
+}

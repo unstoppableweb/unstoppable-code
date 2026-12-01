@@ -1,0 +1,11 @@
+export * from './types';
+export * from './inventory';
+export * from './frontmatter';
+export * from './github-repo';
+export * from './invocation-grammar';
+export * from './projection';
+export * from './native-projection';
+export * from './cursor-support';
+export * from './harness-support';
+export * from './harness-compatibility';
+export { comparePluginPaths, resolvePluginPath } from './file-map';

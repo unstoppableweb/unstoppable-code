@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="620" viewBox="0 0 880 620" role="img" aria-labelledby="title desc">
+  <title id="title">The four stages of Split PR</title>
+  <desc id="desc">Plan: a model reads the diff and proposes children. Review: you edit and approve the plan. Execute: each child is carved, built and tested, then opened as a pull request. Done: the original pull request is closed. The worktree is locked from Start to Done.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="620" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">From one pull request to a stack</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Split PR, desktop 0.28.0</text>
+    <rect x="52" y="150" width="370" height="150" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="196" font-size="30" font-weight="600">1. Plan</text>
+    <text x="78" y="236" font-size="23">A model reads the diff</text>
+    <text x="78" y="268" font-size="23">and proposes children</text>
+    <rect x="458" y="150" width="370" height="150" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="484" y="196" font-size="30" font-weight="600">2. Review</text>
+    <text x="484" y="236" font-size="23">You edit, then choose</text>
+    <text x="484" y="268" font-size="23">Approve &amp; Split</text>
+    <rect x="458" y="340" width="370" height="150" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="484" y="386" font-size="30" font-weight="600">3. Execute</text>
+    <text x="484" y="426" font-size="23">Carve, build and test,</text>
+    <text x="484" y="458" font-size="23">open a PR per child</text>
+    <rect x="52" y="340" width="370" height="150" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="78" y="386" font-size="30" font-weight="600">4. Done</text>
+    <text x="78" y="426" font-size="23">The original pull request</text>
+    <text x="78" y="458" font-size="23">is closed with a link</text>
+    <path d="M424 225 L 452 225" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M643 302 L 643 334" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M456 415 L 428 415" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="52" y="548" font-size="23" fill="#526677">The worktree is locked from Start to Done. A failed build or test</text>
+    <text x="52" y="580" font-size="23" fill="#526677">stops the split before that child's pull request opens.</text>
+  </g>
+</svg>

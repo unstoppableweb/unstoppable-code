@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="620" viewBox="0 0 880 620" role="img" aria-labelledby="title desc">
+  <title id="title">From an editor selection to the agent</title>
+  <desc id="desc">Select lines in the editor, send them with Cmd+L or Ctrl+L, and they become a chip above the composer showing the file and line range; on send, the agent receives the text with the file, lines and whether it had unsaved edits.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="620" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Code with its place attached</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Send selection to chat, desktop version 1.0.0</text>
+    <rect x="52" y="160" width="236" height="220" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="206" font-size="27" font-weight="600">Select</text>
+    <text x="76" y="248" font-size="23">lines in the</text>
+    <text x="76" y="280" font-size="23">editor, then</text>
+    <text x="76" y="312" font-size="23">Cmd+L or Ctrl+L</text>
+    <rect x="322" y="160" width="236" height="220" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="346" y="206" font-size="27" font-weight="600">Chip</text>
+    <text x="346" y="248" font-size="23">above the</text>
+    <text x="346" y="280" font-size="23">composer:</text>
+    <text x="346" y="312" font-size="23">api.ts:40-58</text>
+    <rect x="592" y="160" width="236" height="220" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="616" y="206" font-size="27" font-weight="600">Agent gets</text>
+    <text x="616" y="248" font-size="23">text, file,</text>
+    <text x="616" y="280" font-size="23">lines, language,</text>
+    <text x="616" y="312" font-size="23">unsaved or not</text>
+    <path d="M288 270 L316 270" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M558 270 L586 270" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="420" width="776" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="464" font-size="23">A chip is a snapshot; it warns if the file changed.</text>
+    <text x="80" y="500" font-size="23">File names are examples.</text>
+  </g>
+</svg>

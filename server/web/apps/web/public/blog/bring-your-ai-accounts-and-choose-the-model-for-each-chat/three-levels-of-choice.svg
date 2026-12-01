@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="860" viewBox="0 0 880 860" role="img" aria-labelledby="title desc">
+  <title id="title">Three choices, at three levels</title>
+  <desc id="desc">Three levels of choice. At the account level, Settings holds the Claude and Codex sign-ins in Accounts and the GitHub Copilot connection in Labs or Accounts; their plans pay for the work. At the chat level, the model picker sets one model for the chat, or Auto. At the message level, Auto picks a model before each message, and a Codex chat's context window change applies to the next message. Footer: desktop app; Copilot on macOS and Windows; Auto uses AI Credits.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#315CD8"/>
+    </marker>
+  </defs>
+  <rect width="880" height="860" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Three choices, at three levels</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Set once, set per chat, applied per message.</text>
+
+    <text x="52" y="176" font-size="23" font-weight="600" fill="#526677">ACCOUNT · set once</text>
+    <rect x="52" y="190" width="776" height="150" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="236" font-size="29" font-weight="600">Settings</text>
+    <text x="80" y="276" font-size="23" fill="#526677">Claude and Codex in Accounts; Copilot in Labs or Accounts</text>
+    <text x="80" y="308" font-size="23" fill="#526677">Their plans and usage limits pay for the work</text>
+
+    <path d="M440 346 L440 384" stroke="#315CD8" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+
+    <text x="52" y="418" font-size="23" font-weight="600" fill="#526677">CHAT · set per chat</text>
+    <rect x="52" y="432" width="776" height="122" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="478" font-size="29" font-weight="600">Model picker</text>
+    <text x="80" y="518" font-size="23" fill="#526677">One model for every message, or Auto</text>
+
+    <path d="M440 560 L440 598" stroke="#315CD8" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+
+    <text x="52" y="632" font-size="23" font-weight="600" fill="#526677">MESSAGE · applied before each message</text>
+    <rect x="52" y="646" width="374" height="132" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="76" y="690" font-size="27" font-weight="600">Auto</text>
+    <text x="76" y="726" font-size="23">Picks a Claude or</text>
+    <text x="76" y="756" font-size="23">Codex model</text>
+    <rect x="454" y="646" width="374" height="132" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="478" y="690" font-size="27" font-weight="600">Codex context window</text>
+    <text x="478" y="726" font-size="23">A change applies to</text>
+    <text x="478" y="756" font-size="23">the next message</text>
+
+    <text x="440" y="826" text-anchor="middle" font-size="22" fill="#526677">Desktop app. Copilot on macOS and Windows. Auto uses AI Credits.</text>
+  </g>
+</svg>

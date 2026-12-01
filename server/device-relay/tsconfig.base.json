@@ -1,0 +1,41 @@
+{
+  "compilerOptions": {
+    "lib": [
+      "ES2020",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowSyntheticDefaultImports": true,
+    "esModuleInterop": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": [],
+    "noUnusedLocals": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitOverride": true,
+    "resolveJsonModule": true,
+    "paths": {
+      "@canopy/protocol": [
+        "./packages/protocol/src/index.ts"
+      ],
+      "@canopy/protocol/*": [
+        "./packages/protocol/src/*"
+      ],
+      "@canopy/backend-logging": [
+        "./packages/backend-logging/src/index.ts"
+      ],
+      "@canopy/backend-logging/*": [
+        "./packages/backend-logging/src/*"
+      ],
+      "@canopy/brand/current": [
+        "./.cache/brand/current/desktop-brand.ts"
+      ],
+      "@canopy/brand/web": [
+        "./.cache/brand/web-brands.ts"
+      ]
+    }
+  }
+}

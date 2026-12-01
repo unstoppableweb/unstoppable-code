@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="700" viewBox="0 0 880 700" role="img" aria-labelledby="title desc">
+  <title id="title">Usage data switches and the organization policy</title>
+  <desc id="desc">Settings, Privacy, Usage data in desktop version 1.20.0 has six switches, all on by default: Usage analytics with Session recordings under it, Error reports, Active use count, Personalized feature rollouts and Skill safety check. An organization's Member usage data card can turn the first five off for members while they work in that organization. It never turns a flow on, and the member's own choice is kept.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="700" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Who decides what the app sends</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Settings › Privacy › Usage data, version 1.20.0</text>
+    <rect x="52" y="150" width="420" height="440" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="196" font-size="29" font-weight="600">Your switches</text>
+    <text x="80" y="246" font-size="25">Usage analytics</text>
+    <text x="110" y="284" font-size="23" fill="#526677">Session recordings</text>
+    <text x="80" y="330" font-size="25">Error reports</text>
+    <text x="80" y="376" font-size="25">Active use count</text>
+    <text x="80" y="422" font-size="25">Personalized feature</text>
+    <text x="80" y="454" font-size="25">rollouts</text>
+    <text x="80" y="500" font-size="25">Skill safety check</text>
+    <text x="80" y="560" font-size="23" fill="#526677">All on until you turn them off</text>
+    <rect x="540" y="150" width="288" height="300" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="566" y="196" font-size="27" font-weight="600">Member usage</text>
+    <text x="566" y="230" font-size="27" font-weight="600">data card</text>
+    <text x="566" y="280" font-size="23">Owners and admins</text>
+    <text x="566" y="312" font-size="23">can turn the first</text>
+    <text x="566" y="344" font-size="23">five off for members</text>
+    <text x="566" y="404" font-size="23" fill="#526677">Never turns one on</text>
+    <path d="M536 300 L478 300" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="540" y="480" width="288" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="566" y="524" font-size="23">Locked rows read</text>
+    <text x="566" y="558" font-size="23">"Turned off by" the org</text>
+    <text x="52" y="650" font-size="23" fill="#526677">Older desktop versions ignore the organization policy until members update.</text>
+  </g>
+</svg>

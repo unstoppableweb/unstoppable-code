@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="700" viewBox="0 0 880 700" role="img" aria-labelledby="title desc">
+  <title id="title">Two ways an agent waits</title>
+  <desc id="desc">Two ways an agent waits. A scheduled wake-up resumes the chat after 1 minute to 1 hour. A command watch runs a short command right away, then every interval: exit 0 resumes the chat with success, exit 1 tries again, any other exit resumes it with failure. Both survive an app restart.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="700" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">End the turn, resume later</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Agent watchers, desktop version 1.5.0</text>
+    <rect x="52" y="150" width="776" height="120" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="196" font-size="29" font-weight="600">Scheduled wake-up</text>
+    <text x="80" y="238" font-size="23">After 1 minute to 1 hour, the same chat resumes with a note</text>
+    <rect x="52" y="296" width="776" height="88" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="336" font-size="29" font-weight="600">Command watch</text>
+    <text x="80" y="370" font-size="23" fill="#526677">Runs now, then every 5 seconds to 1 hour, up to 100 times</text>
+    <path d="M200 384 L150 440" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M440 384 L440 440" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M680 384 L730 440" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="446" width="240" height="110" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="172" y="492" font-size="27" font-weight="600" text-anchor="middle">Exit 0</text>
+    <text x="172" y="530" font-size="23" text-anchor="middle">Resume: success</text>
+    <rect x="320" y="446" width="240" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="440" y="492" font-size="27" font-weight="600" text-anchor="middle">Exit 1</text>
+    <text x="440" y="530" font-size="23" text-anchor="middle">Try again later</text>
+    <rect x="588" y="446" width="240" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="708" y="492" font-size="27" font-weight="600" text-anchor="middle">Other exit</text>
+    <text x="708" y="530" font-size="23" text-anchor="middle">Resume: failure</text>
+    <text x="52" y="610" font-size="23">Both survive an app restart. Nothing fires while the app is</text>
+    <text x="52" y="642" font-size="23">closed; due wake-ups fire when it opens again.</text>
+  </g>
+</svg>

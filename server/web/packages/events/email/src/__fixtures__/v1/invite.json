@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "eventId": "f6a7b8c9-d0e1-5f2a-8b3c-5d6e7f8091a2",
+  "eventType": "EMAIL_SEND_REQUESTED",
+  "occurredAt": "2026-08-29T12:00:00.000Z",
+  "producer": "CANOPY_WEB",
+  "brand": "UNSTOPPABLE_CODE",
+  "recipients": [{ "email": "invitee@example.com", "name": null }],
+  "payload": {
+    "template": "invite",
+    "kind": "organization-member",
+    "inviteCode": "invite-code-1",
+    "inviteUrl": "https://app.example.com/invite/invite-code-1",
+    "senderName": "Grace Hopper",
+    "organizationName": "Example Organization",
+    "groupName": "Platform",
+    "role": "member",
+    "planName": null,
+    "personalMessage": null,
+    "expiresAt": "2026-09-05T12:00:00.000Z"
+  }
+}

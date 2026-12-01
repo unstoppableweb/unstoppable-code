@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="600" viewBox="0 0 880 600" role="img" aria-labelledby="title desc">
+  <title id="title">What Save layout as default keeps</title>
+  <desc id="desc">The current worktree's layout becomes the default for new worktrees. Group shapes, sizes and collapsed state are kept. Chats, open files and Activity cards are left out, and a chat is added to each new worktree. Existing worktrees keep their own layouts.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="600" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Layout options, Save layout as default</text>
+    <text x="52" y="116" font-size="25" fill="#526677">One default for every new worktree</text>
+    <rect x="52" y="150" width="300" height="130" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="78" y="200" font-size="27" font-weight="600">This worktree's</text>
+    <text x="78" y="238" font-size="27" font-weight="600">layout</text>
+    <path d="M356 215 L 486 215" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="496" y="150" width="330" height="130" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="520" y="196" font-size="26" font-weight="600">Kept</text>
+    <text x="520" y="232" font-size="23">Group shapes and sizes</text>
+    <text x="520" y="262" font-size="23">Which groups are collapsed</text>
+    <rect x="496" y="300" width="330" height="190" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="520" y="346" font-size="26" font-weight="600">Left out</text>
+    <text x="520" y="382" font-size="23">Chats and open files</text>
+    <text x="520" y="412" font-size="23">Activity cards</text>
+    <text x="520" y="446" font-size="21" fill="#526677">A chat is added to each</text>
+    <text x="520" y="472" font-size="21" fill="#526677">new worktree</text>
+    <rect x="52" y="300" width="300" height="150" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="346" font-size="26" font-weight="600">Existing worktrees</text>
+    <text x="78" y="382" font-size="23">Keep their own</text>
+    <text x="78" y="412" font-size="23">saved layouts</text>
+    <text x="52" y="552" font-size="23" fill="#526677">The default is saved on your computer and applies to all projects.</text>
+  </g>
+</svg>

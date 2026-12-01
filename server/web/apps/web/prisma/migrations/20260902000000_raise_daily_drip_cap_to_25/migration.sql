@@ -1,0 +1,40 @@
+-- ---------------------------------------------------------------------------
+-- Raise the daily AI-credit drip cap from 5 to 25 for every plan (CAN-2536).
+--
+-- The grant mechanism is data-driven by `daily_drip_cap_credits`; this migration
+-- updates all four native and all three hidden legacy plan rows by unique key.
+-- It is data-only (no DDL), idempotent, and safe to re-run. It MUST stay in sync
+-- with BILLING_PLAN_SEED and LEGACY_BILLING_PLAN_SEED in
+-- src/lib/billing/catalog.ts.
+--
+-- public.billing_plans is published to Datastream as a whole table, without an
+-- explicit column list. These value UPDATEs do not change publication membership
+-- and therefore require no manual publication migration.
+-- ---------------------------------------------------------------------------
+UPDATE "billing_plans"
+SET "daily_drip_cap_credits" = 25
+WHERE "key" = 'free';
+
+UPDATE "billing_plans"
+SET "daily_drip_cap_credits" = 25
+WHERE "key" = 'individual';
+
+UPDATE "billing_plans"
+SET "daily_drip_cap_credits" = 25
+WHERE "key" = 'business';
+
+UPDATE "billing_plans"
+SET "daily_drip_cap_credits" = 25
+WHERE "key" = 'enterprise';
+
+UPDATE "billing_plans"
+SET "daily_drip_cap_credits" = 25
+WHERE "key" = 'legacy-starter';
+
+UPDATE "billing_plans"
+SET "daily_drip_cap_credits" = 25
+WHERE "key" = 'legacy-pro';
+
+UPDATE "billing_plans"
+SET "daily_drip_cap_credits" = 25
+WHERE "key" = 'legacy-ultra';

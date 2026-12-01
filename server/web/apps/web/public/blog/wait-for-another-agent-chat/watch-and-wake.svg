@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="700" viewBox="0 0 880 700" role="img" aria-labelledby="title desc">
+  <title id="title">One chat waits for another chat or an automation</title>
+  <desc id="desc">A waiting chat arms a watcher on a chat in another project. When that chat finishes its turn, the waiting chat wakes up with its final message. For an automation, a failed or skipped run fires at once, and a successful run fires when the chat or pipeline it started ends.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="700" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Wait, then wake with the result</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Watchers, desktop version 1.4.0</text>
+    <rect x="52" y="152" width="340" height="170" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="198" font-size="29" font-weight="600">Waiting chat</text>
+    <text x="80" y="242" font-size="23" fill="#526677">You ask it to tell you</text>
+    <text x="80" y="274" font-size="23" fill="#526677">when the other finishes</text>
+    <rect x="488" y="152" width="340" height="170" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="516" y="198" font-size="29" font-weight="600">Watched chat</text>
+    <text x="516" y="242" font-size="23" fill="#526677">In another project</text>
+    <text x="516" y="274" font-size="23" fill="#526677">Finishes its turn</text>
+    <path d="M392 210 L482 210" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="398" y="196" font-size="21" fill="#526677">watcher</text>
+    <path d="M658 322 L658 380 L222 380 L222 330" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="300" y="414" font-size="23">Wakes up with its final message</text>
+    <text x="300" y="446" font-size="21" fill="#526677">Up to 8,000 characters, read as untrusted text</text>
+    <rect x="52" y="482" width="776" height="160" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="526" font-size="27" font-weight="600">Automation run completion</text>
+    <text x="80" y="568" font-size="23">Failed or skipped run: fires at once, with the status.</text>
+    <text x="80" y="606" font-size="23">Successful run: fires when the chat or pipeline it started ends.</text>
+  </g>
+</svg>

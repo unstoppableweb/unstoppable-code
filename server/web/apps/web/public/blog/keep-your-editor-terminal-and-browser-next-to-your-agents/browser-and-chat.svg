@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="1000" viewBox="0 0 880 1000" role="img" aria-labelledby="title desc">
+  <title id="title">The built-in browser and the chat</title>
+  <desc id="desc">Two directions between the built-in browser and the chat. From you to the agent: a picked element, console and network entries, screenshots, recorded steps as a Playwright script and downloaded files are added to the chat draft, and nothing is sent until you send the message. From the agent to the page: it opens and navigates pages, clicks, types, chooses options, scrolls and drags, reads the console and failed requests, and takes screenshots. Uploads ask you first in every approval mode unless a saved rule allows that site, and sign-ins, two-factor codes and human checks are handed to you. Desktop app only.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="1000" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">The built-in browser and the chat</text>
+    <text x="52" y="116" font-size="25" fill="#526677">What reaches the chat draft, and what the agent can do</text>
+
+    <rect x="52" y="150" width="776" height="250" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="196" font-size="30" font-weight="600">From you to the agent</text>
+    <text x="80" y="240" font-size="24">A picked element, with its locators and text</text>
+    <text x="80" y="274" font-size="24">Console and network entries</text>
+    <text x="80" y="308" font-size="24">Screenshots from Snapshots</text>
+    <text x="80" y="342" font-size="24">Recorded steps as a Playwright script</text>
+    <text x="80" y="376" font-size="24">Downloaded files, with Attach to chat</text>
+
+    <path d="M440 403 L 440 438" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+
+    <rect x="52" y="444" width="776" height="96" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="486" font-size="30" font-weight="600">The chat draft</text>
+    <text x="80" y="522" font-size="23" fill="#142638">Nothing is sent until you send the message</text>
+
+    <path d="M440 543 L 440 578" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+
+    <rect x="52" y="584" width="776" height="150" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="630" font-size="30" font-weight="600">From the agent to the page</text>
+    <text x="80" y="672" font-size="23">Open pages, click, type, choose options, scroll, drag</text>
+    <text x="80" y="706" font-size="23">Read the console and failed requests; take screenshots</text>
+
+    <path d="M440 737 L 440 772" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+
+    <rect x="52" y="778" width="776" height="150" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="824" font-size="30" font-weight="600">Where you take over</text>
+    <text x="80" y="866" font-size="23">Uploads ask first in every mode, unless a saved site rule</text>
+    <text x="80" y="900" font-size="23">Sign-ins, two-factor codes, human checks: handed to you</text>
+
+    <text x="52" y="972" font-size="23" fill="#526677">Desktop app only. Project file uploads aren&#8217;t available on Windows yet.</text>
+  </g>
+</svg>

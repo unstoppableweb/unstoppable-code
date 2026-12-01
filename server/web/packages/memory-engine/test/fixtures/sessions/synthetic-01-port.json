@@ -1,0 +1,34 @@
+{
+  "synthetic": true,
+  "episode": {
+    "organizationId": 1,
+    "worktreeId": "synthetic-worktree-01",
+    "episodeDiscriminator": "synthetic-chat-01",
+    "worktreeName": "Payments API",
+    "repoName": "payments",
+    "turns": [
+      {
+        "transcriptTurnId": "synthetic-turn-01",
+        "actorUserId": 11,
+        "referenceTime": "2026-01-10T10:00:00.000Z",
+        "summaryText": "The health-check port was identified from configuration.",
+        "bodyText": "{\"role\":\"assistant\",\"text\":\"HEALTH_PORT=8443\"}"
+      }
+    ]
+  },
+  "llmResponses": {
+    "triage": { "worthDistilling": true, "reason": "configuration fact" },
+    "distill": {
+      "facts": [
+        {
+          "factText": "The Payments API health check listens on port 8443.",
+          "evidenceType": "OBSERVED",
+          "evidenceQuote": "HEALTH_PORT=8443",
+          "validAt": null,
+          "sourceTurnIndices": [0],
+          "entities": []
+        }
+      ]
+    }
+  }
+}

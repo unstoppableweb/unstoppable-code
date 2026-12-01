@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "eventId": "a1b2c3d4-e5f6-5a7b-8c9d-0e1f2a3b4c5d",
+  "eventType": "EMAIL_SEND_REQUESTED",
+  "occurredAt": "2026-07-29T19:56:01.708Z",
+  "producer": "CANOPY_WEB",
+  "brand": "UNSTOPPABLE_CODE",
+  "recipients": [
+    { "email": "owner@example.com", "name": "Ada Lovelace" },
+    { "email": "admin@example.com", "name": null }
+  ],
+  "payload": {
+    "template": "renewal-receipt",
+    "subscriptionId": "sub_123",
+    "productKey": "pro-annual",
+    "amountUsd": 120,
+    "periodStart": "2026-07-01T00:00:00.000Z",
+    "periodEnd": "2027-07-01T00:00:00.000Z",
+    "paymentIntentId": "pi_abc"
+  }
+}

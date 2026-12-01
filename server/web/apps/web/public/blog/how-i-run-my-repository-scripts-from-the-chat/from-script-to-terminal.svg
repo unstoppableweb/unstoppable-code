@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="700" viewBox="0 0 880 700" role="img" aria-labelledby="title desc">
+  <title id="title">From a repository script to a terminal</title>
+  <desc id="desc">From a repository script to a terminal. Unstoppable reads package.json, Makefile, justfile, Taskfile and similar files without running them. You approve the scripts you want in Review scripts. Then type an exclamation mark in the chat box and pick one, or click a pin in the header or press its shortcut. The script runs in a terminal in its own folder, never through the agent. A script that changes goes back to Needs review.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="700" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">From a script to a terminal</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Desktop app, version 1.15.0.</text>
+    <rect x="52" y="150" width="776" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="196" font-size="29" font-weight="600">1. Found, never run</text>
+    <text x="80" y="236" font-size="23">package.json, Makefile, justfile, Taskfile and more</text>
+    <rect x="52" y="300" width="776" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="346" font-size="29" font-weight="600">2. You approve them</text>
+    <text x="80" y="386" font-size="23">In Review scripts; a changed script needs review again</text>
+    <rect x="52" y="450" width="776" height="110" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="496" font-size="29" font-weight="600">3. Type ! and pick one, or use a pin</text>
+    <text x="80" y="536" font-size="23">It runs in a terminal, in the script's own folder</text>
+    <path d="M440 260 V 296" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M440 410 V 446" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="440" y="616" text-anchor="middle" font-size="23" fill="#526677">Scripts run in a terminal, never through the agent.</text>
+    <text x="440" y="652" text-anchor="middle" font-size="23" fill="#526677">Not available in cloud chats.</text>
+  </g>
+</svg>

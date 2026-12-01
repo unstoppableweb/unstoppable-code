@@ -21,7 +21,7 @@
 <h3 align="center"><a href="#download">Download Unstoppable Code</a></h3>
 
 <p align="center">
-  <sub><a href="#building-from-source">Build from source</a> · <a href="https://unstoppable.ai/support">Docs</a></sub>
+  <sub><a href="#building-from-source">Build from source</a> · <a href="#run-your-own-server">Run your own server</a> · <a href="https://unstoppable.ai/support">Docs</a></sub>
 </p>
 
 <picture>
@@ -102,9 +102,9 @@ where you left off.
 - **Respond on the go:** use the mobile app to answer an agent and keep work
   moving on a connected desktop when you're away from your desk.
 
-The desktop and mobile clients are MIT-licensed;
-hosted services such as accounts and cloud features are not included in this
-repository.
+The desktop and mobile apps and our server are MIT-licensed, and you can run
+the server yourself. A few hosted services, such as cloud chats, are not in
+this repository.
 
 ## Download
 
@@ -156,12 +156,48 @@ features.
 - [Desktop source and build instructions](clients/desktop/README.md)
 - [Mobile source and build instructions](clients/mobile/README.md)
 
+## Run your own server
+
+The web app and the device relay are in [`server/`](#whats-in-this-repository),
+and they run together with Docker Compose:
+
+```sh
+cd server/web
+node scripts/selfhost/setup.mjs
+docker compose up -d --build
+docker compose exec web node dist/selfhost-create-admin.cjs --email you@example.com
+```
+
+The setup script writes `.env` and generates its secrets. The last command
+creates the first admin and asks for a password. Sign-up is closed, so other
+people join by invite, which needs an SMTP server. The server's
+[quickstart](server/web/README.md#quickstart) has the full steps and what you
+need.
+
+- **Apps you download from us always connect to our hosted service.** To use
+  your own server, build the desktop app from source; see
+  [Build for your own server](clients/desktop/README.md#build-for-your-own-server).
+- **Some features need a provider you bring, and some aren't available,**
+  such as cloud chats. See [Features](server/web/guide/features.md).
+- **Running it for other people?** Read
+  [Self-hosted servers](SECURITY.md#self-hosted-servers) first.
+- **The Terms of Service and Privacy Policy pages in the server source
+  describe our hosted service, not yours.** Adapt them before you reuse them.
+
+### Trademarks
+
+Unstoppable Code and its logo are trademarks of Unstoppable Domains. The MIT
+license covers this code, not our marks. If you run this server for other
+people, use your own name and logo, and don't present it as Unstoppable Code
+or as run by us. You can say it's built from Unstoppable Code source.
+
 ## What runs on our servers
 
-Accounts, AI credits, Remote Control, cloud chats, and a few other features
-rely on services we run. [What runs on our servers](HOSTED-SERVICES.md) lists
-each one, the data it handles, and the telemetry the apps send. To run Claude
-Code and Codex chats through a gateway you control, see
+The apps you download from us rely on services we run for accounts, AI
+credits, Remote Control, cloud chats, and a few other features.
+[What runs on our servers](HOSTED-SERVICES.md) lists each one, the data it
+handles, which ones you can run yourself, and the telemetry the apps send. To
+run Claude Code and Codex chats through a gateway you control, see
 [Use your own AI gateway](docs/ai-gateway.md).
 
 ## Documentation
@@ -180,23 +216,31 @@ here? Start with
 
 - [`clients/desktop/`](clients/desktop/README.md): the desktop app for macOS, Windows, and Linux
 - [`clients/mobile/`](clients/mobile/README.md): the iOS and Android app
+- [`server/web/`](server/web/README.md): the web app and API
+- [`server/device-relay/`](server/device-relay/README.md): the relay for Remote
+  Control
 
 Each folder holds its latest exported source, which may be a development
 snapshot rather than a release. Snapshots are ordinary commits without a tag
-or GitHub release. Tags named `source-desktop/<version>` and
-`source-mobile/<version>` identify releases. The two folders update independently
-and can represent different revisions. Mobile source may appear before its first
-release tag.
+or GitHub release. Tags named `source-desktop/<version>`,
+`source-mobile/<version>`, and `source-web/<version>` identify releases. One
+`source-web` tag covers both server folders. The client folders and the server
+folders update independently and can represent different revisions. Mobile
+source may appear before its first release tag.
+
+A new server minor version adds features or settings, and a new major version
+needs manual upgrade steps. See [Upgrading](server/web/guide/upgrading.md)
+before you install a newer release.
 
 ## Source publishing and contributions
 
-We publish client source under the MIT License with every release and as
-development snapshots from main, so you can read it, audit it, build it, and
-fork it. Snapshots can be synced manually or daily. They may be stale when
+We publish client and server source under the MIT License with every release
+and as development snapshots from main, so you can read it, audit it, build it,
+and fork it. Snapshots can be synced manually or daily. They may be stale when
 syncs are disabled, delayed, or failed.
 
-This repository holds the desktop and mobile apps only. Our hosted services,
-like accounts and cloud features, stay closed source.
+This repository holds the desktop and mobile apps and the server they connect
+to. A few of our hosted services, like cloud chats, stay closed source.
 [What runs on our servers](HOSTED-SERVICES.md) lists them, and each client's
 build instructions cover service configuration. We don't take pull requests
 here: we build every fix ourselves, so a clear issue is the best way to help.
@@ -211,6 +255,9 @@ here: we build every fix ourselves, so a clear issue is the best way to help.
 
 ## License
 
-The first-party client source is licensed under the MIT License. See [LICENSE](LICENSE).
-Third-party code and assets retain their own licenses and restrictions; see each
-client's `THIRD_PARTY_NOTICES.txt` and accompanying license files.
+The first-party client and server source is licensed under the MIT License. See
+[LICENSE](LICENSE). The license doesn't cover our trademarks; see
+[Trademarks](#trademarks).
+Third-party code and assets retain their own licenses and restrictions; see the
+`THIRD_PARTY_NOTICES.txt` and accompanying license files in each client and
+server folder.

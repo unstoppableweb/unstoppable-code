@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="620" viewBox="0 0 880 620" role="img" aria-labelledby="title desc">
+  <title id="title">How to read the review</title>
+  <desc id="desc">The score runs from 0, the lowest failing score, to 10, a clean pass with no validated findings. The recommendation is pass, needs changes, or blocked when the review could not be completed. Findings are counted as critical, important or minor and posted inline on the changed lines. A re-run replies to or resolves earlier threads and dismisses the previous AI review. The review is a comment; it never approves or requests changes.</desc>
+  <rect width="880" height="620" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Reading the AI Code Review</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Posted to the branch's pull request on GitHub</text>
+    <rect x="52" y="150" width="776" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="192" font-size="26" font-weight="600">Score out of 10</text>
+    <rect x="78" y="212" width="724" height="22" rx="11" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="78" y="254" font-size="21" fill="#526677">0 lowest failing score</text>
+    <text x="560" y="254" font-size="21" fill="#526677">10 clean pass</text>
+    <rect x="52" y="280" width="380" height="160" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="322" font-size="26" font-weight="600">Recommendation</text>
+    <text x="78" y="360" font-size="23">pass</text>
+    <text x="78" y="394" font-size="23">needs changes</text>
+    <text x="78" y="428" font-size="23">blocked: review incomplete</text>
+    <rect x="448" y="280" width="380" height="160" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="474" y="322" font-size="26" font-weight="600">Findings</text>
+    <text x="474" y="360" font-size="23">critical, important, minor</text>
+    <text x="474" y="394" font-size="23">inline on changed lines</text>
+    <rect x="52" y="460" width="776" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="78" y="502" font-size="23">A re-run resolves old threads and dismisses the previous</text>
+    <text x="78" y="536" font-size="23">AI review. It comments only: never approves or blocks.</text>
+  </g>
+</svg>

@@ -1,0 +1,13 @@
+# Kept out of the image build: settings and secrets, Git data, and
+# dependencies and build output left by a local install or build.
+#
+# BuildKit reads Dockerfile.dockerignore; the classic builder and other
+# builders read only .dockerignore. Keep the two files byte-identical.
+.env
+.env.*
+**/.env
+**/.env.*
+.git
+**/node_modules
+**/dist
+**/*.tsbuildinfo

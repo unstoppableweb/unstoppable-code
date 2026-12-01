@@ -11,9 +11,12 @@ pull requests. Any pull request opened here is closed automatically.
 and pick the form that fits:
 
 - **Bugs:** use the bug report form. Tell us what happened, what you expected,
-  and which app version and platform you're on. If you built from source, say
-  so and name the public commit or source tag you built. Development snapshots
-  have no tag, and the desktop and mobile folders can be at different revisions.
+  and which app version and platform you're on. If you built from source or
+  run your own server, say so and name the public commit or source tag you
+  used. Development snapshots have no tag, and the desktop, mobile, and server
+  folders can be at different revisions.
+- **The server:** issues about it are welcome too. Tell us how you run it. We
+  test the Docker Compose setup in `server/web`; other setups are best effort.
 - **Ideas:** use the idea form. Describe the problem you're trying to solve.
 - **Please skip code and patches.** We can't accept code contributions, so we
   build every fix ourselves. A clear description helps us most.
@@ -30,4 +33,5 @@ report a vulnerability privately.
 ## Forks
 
 You're welcome to fork and change the source under the terms of the
-[license](LICENSE).
+[license](LICENSE). The license doesn't cover our trademarks; see
+[Trademarks](README.md#trademarks).

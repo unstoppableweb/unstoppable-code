@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="660" viewBox="0 0 880 660" role="img" aria-labelledby="title desc">
+  <title id="title">Workspace readiness: three checks, one fix at a time</title>
+  <desc id="desc">Workspace readiness checks each repository in a Code workspace for setup and launch scripts, repository hooks, and agent instructions in both CLAUDE.md and AGENTS.md. Fix in new worktree starts an agent chat in its own worktree for one missing piece, and the button becomes View conversation. The check confirms the pieces exist, not that they work, and covers Code workspaces only.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="660" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Workspace readiness</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Overview, desktop version 1.1.0</text>
+    <rect x="52" y="152" width="380" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="192" font-size="27" font-weight="600">Setup and launch scripts</text>
+    <text x="78" y="226" font-size="23" fill="#526677">prepare and start a worktree</text>
+    <rect x="52" y="268" width="380" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="308" font-size="27" font-weight="600">Repository hooks</text>
+    <text x="78" y="342" font-size="23" fill="#526677">failed commits, pull requests</text>
+    <rect x="52" y="384" width="380" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="424" font-size="27" font-weight="600">Agent instructions</text>
+    <text x="78" y="458" font-size="23" fill="#526677">CLAUDE.md and AGENTS.md</text>
+    <rect x="512" y="210" width="316" height="96" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="538" y="250" font-size="27" font-weight="600">Fix in new worktree</text>
+    <text x="538" y="284" font-size="23" fill="#526677">one item, one agent chat</text>
+    <rect x="512" y="346" width="316" height="96" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="538" y="386" font-size="27" font-weight="600">View conversation</text>
+    <text x="538" y="420" font-size="23" fill="#526677">review what it changed</text>
+    <path d="M432 316 L506 268" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M670 306 L670 340" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="516" width="776" height="96" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="78" y="555" font-size="23">Checks that the pieces exist, not that they work.</text>
+    <text x="78" y="589" font-size="23">Code workspaces only; Cowork workspaces are skipped.</text>
+  </g>
+</svg>

@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="700" viewBox="0 0 880 700" role="img" aria-labelledby="title desc">
+  <title id="title">What happens when a chat hook fires</title>
+  <desc id="desc">If the worktree has paused the hook, it is skipped. If the hook has an If command and it exits with 2, the hook stops quietly. If another chat in the worktree is mid-turn, the new chat waits its turn unless Allow chat concurrency is on. Then a new chat tab opens and receives the prompt.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="700" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">When a chat hook fires</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Checks run in this order</text>
+    <rect x="52" y="152" width="470" height="90" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="192" font-size="25" font-weight="600">Paused in this worktree?</text>
+    <text x="76" y="224" font-size="22" fill="#526677">Activity panel, Hooks section</text>
+    <path d="M522 197 L 588 197" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="598" y="162" width="230" height="70" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="622" y="206" font-size="24">Yes: skipped</text>
+    <path d="M287 242 L 287 278" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="288" width="470" height="90" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="328" font-size="25" font-weight="600">If command exits with 2?</text>
+    <text x="76" y="360" font-size="22" fill="#526677">Only when an If command is set</text>
+    <path d="M522 333 L 588 333" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="598" y="298" width="230" height="70" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="622" y="342" font-size="24">Yes: stops quietly</text>
+    <path d="M287 378 L 287 414" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="424" width="470" height="90" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="464" font-size="25" font-weight="600">Another chat mid-turn?</text>
+    <text x="76" y="496" font-size="22" fill="#526677">Unless Allow chat concurrency</text>
+    <path d="M522 469 L 588 469" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="598" y="434" width="230" height="70" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="622" y="478" font-size="24">Yes: waits its turn</text>
+    <path d="M287 514 L 287 550" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="560" width="776" height="90" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="76" y="600" font-size="25" font-weight="600">A new chat tab opens and gets the prompt</text>
+    <text x="76" y="632" font-size="22">in the worktree whose pull request changed</text>
+  </g>
+</svg>

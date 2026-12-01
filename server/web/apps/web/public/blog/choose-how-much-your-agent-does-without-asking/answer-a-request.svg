@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="720" viewBox="0 0 880 720" role="img" aria-labelledby="title desc">
+  <title id="title">Answering an approval request</title>
+  <desc id="desc">An approval card shows what the agent wants to do. Allow once runs it; the menu can save the answer for this chat, for this project or everywhere. Deny blocks it; the menu can save Never in this project or Never everywhere, or Deny and stop ends the turn. Add a reason sends your text to the agent.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="720" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Answer once, or save the answer</text>
+    <text x="52" y="118" font-size="25" fill="#526677">What each choice on an approval card does</text>
+    <rect x="240" y="148" width="400" height="104" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="440" y="190" font-size="27" font-weight="600" text-anchor="middle">The agent wants to</text>
+    <text x="440" y="226" font-size="23" fill="#526677" text-anchor="middle">run a command, write a file, call a tool</text>
+    <path d="M340 252 L250 312" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M540 252 L630 312" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="318" width="370" height="250" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="362" font-size="29" font-weight="600">Allow once</text>
+    <text x="80" y="402" font-size="23" fill="#526677">or save it:</text>
+    <text x="80" y="442" font-size="23">Allow for this chat</text>
+    <text x="80" y="480" font-size="23">Always in this project</text>
+    <text x="80" y="518" font-size="23">Always everywhere</text>
+    <rect x="458" y="318" width="370" height="250" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="486" y="362" font-size="29" font-weight="600">Deny</text>
+    <text x="486" y="402" font-size="23" fill="#526677">or save it:</text>
+    <text x="486" y="442" font-size="23">Never in this project</text>
+    <text x="486" y="480" font-size="23">Never everywhere</text>
+    <text x="486" y="518" font-size="23">Deny and stop ends the turn</text>
+    <rect x="52" y="594" width="776" height="84" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="630" font-size="23">Add a reason sends your text to the agent with the answer.</text>
+    <text x="80" y="660" font-size="23">Saved rules are listed in Settings, Approvals.</text>
+  </g>
+</svg>

@@ -1,0 +1,24 @@
+-- ---------------------------------------------------------------------------
+-- On-PR provenance writer: body hash (CAN-383 follow-up).
+--
+-- `provenance_body_hash` stores the sha256 hex of the comment body last
+-- written to GitHub. The 5-minute re-post throttle previously meant every
+-- ingest that touched a worktree re-PATCHed all of its PR comments forever,
+-- producing a growing "edited N times" history on the PR. With the hash the
+-- writer can skip the PATCH when the rendered body is byte-identical to what
+-- is already posted.
+--
+-- Additive and nullable, so existing rows need no backfill: a null hash is
+-- treated as "unknown" and PATCHes exactly once to backfill itself.
+--
+-- PUBLICATION REVIEW (per CLAUDE.md / docs/web-datastream-publication-changes.md):
+-- `worktree_pull_requests` is published to `datastream_publication` as a WHOLE
+-- TABLE with no explicit column list
+-- (`manual-migrations/init_add_datastream_publication_and_replication_support/migration.sql:338`),
+-- so the new column is picked up automatically and no dated manual publication
+-- migration is required. The downstream Datastream table/column configuration
+-- may still need the new column added if it enumerates columns explicitly.
+-- ---------------------------------------------------------------------------
+
+-- AlterTable
+ALTER TABLE "worktree_pull_requests" ADD COLUMN     "provenance_body_hash" VARCHAR(64);

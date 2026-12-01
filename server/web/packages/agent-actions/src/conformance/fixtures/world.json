@@ -1,0 +1,230 @@
+{
+  "brand": {
+    "displayName": "Conformance Host",
+    "toolNamespace": "conformance_host"
+  },
+  "workspace": {
+    "workspaceId": "w1",
+    "name": "Conformance workspace",
+    "kind": "git",
+    "repositories": [
+      {
+        "repoId": "r1",
+        "remoteUrl": "https://example.com/conformance/app.git",
+        "defaultBranch": "main"
+      }
+    ]
+  },
+  "worktrees": [
+    {
+      "worktreeId": "t1",
+      "uuid": "3f0c2a9e-8b1d-4c7a-9e5f-1a2b3c4d5e01",
+      "name": "Main",
+      "branch": "main"
+    },
+    {
+      "worktreeId": "t2",
+      "uuid": "3f0c2a9e-8b1d-4c7a-9e5f-1a2b3c4d5e02",
+      "name": "Feature",
+      "branch": "feature"
+    }
+  ],
+  "chats": [
+    {
+      "chatId": "c1",
+      "worktreeId": "t1",
+      "title": "Current chat",
+      "state": "running",
+      "modelId": "M1",
+      "lastResponse": null
+    },
+    {
+      "chatId": "c2",
+      "worktreeId": "t1",
+      "title": "Idle chat",
+      "state": "idle",
+      "modelId": "M2",
+      "lastResponse": "Finished the review."
+    },
+    {
+      "chatId": "c3",
+      "worktreeId": "t2",
+      "title": "Archived chat",
+      "state": "archived",
+      "modelId": "M1",
+      "lastResponse": null
+    }
+  ],
+  "chatHistory": [
+    {
+      "chatId": "c2",
+      "matchId": "805066f8-1b32-46d7-8535-18d2b4d865da",
+      "date": "2026-01-01T00:00:00.000Z",
+      "text": "The release checklist starts with internal rollout."
+    }
+  ],
+  "models": [
+    {
+      "id": "M1",
+      "label": "Model one",
+      "provider": "claude",
+      "thinkingLevels": ["off", "medium", "high"]
+    },
+    {
+      "id": "M2",
+      "label": "Model two",
+      "provider": "codex",
+      "thinkingLevels": []
+    }
+  ],
+  "defaultModelId": "M1",
+  "organizations": [
+    {
+      "organizationId": "o1",
+      "name": "Conformance org"
+    }
+  ],
+  "foreign": {
+    "workspaceId": "w2",
+    "worktreeId": "tx",
+    "chatId": "cx",
+    "organizationId": "ox"
+  },
+  "current": {
+    "workspaceId": "w1",
+    "worktreeId": "t1",
+    "chatId": "c1"
+  },
+  "callerDepth": 0,
+  "transcript": {
+    "target": {
+      "kind": "delegation",
+      "chatId": "c3",
+      "delegationId": "retained-child",
+      "runGeneration": 1
+    },
+    "pageSize": 2,
+    "blockPageSize": 2,
+    "revision": 7,
+    "rows": [
+      {
+        "id": "retained-older",
+        "role": "assistant",
+        "timestamp": 1,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "début 🌿 retained child -- VCONF-MIDDLE -- café 漢字 -- VCONF-END"
+          },
+          {
+            "type": "thinking",
+            "text": "Second block."
+          },
+          {
+            "type": "text",
+            "text": "Final block."
+          }
+        ]
+      },
+      {
+        "id": "retained-second",
+        "role": "user",
+        "timestamp": 2,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Older prompt."
+          }
+        ]
+      },
+      {
+        "id": "retained-third",
+        "role": "assistant",
+        "timestamp": 3,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Newer reply."
+          }
+        ]
+      },
+      {
+        "id": "retained-newest",
+        "role": "assistant",
+        "timestamp": 4,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Newest reply."
+          }
+        ]
+      }
+    ]
+  },
+  "pullRequests": {
+    "readable": [
+      {
+        "repository": "conformance/app",
+        "number": 42,
+        "status": {
+          "url": "https://github.com/conformance/app/pull/42",
+          "title": "Add the widget",
+          "state": "open",
+          "isDraft": false,
+          "headBranch": "feature",
+          "baseBranch": "main",
+          "headSha": "1111111111111111111111111111111111111111",
+          "headRepository": "conformance/app",
+          "mergeable": "mergeable",
+          "reviewDecision": "review_required",
+          "checks": {
+            "state": "failure",
+            "total": 3,
+            "passed": 1,
+            "failed": 1,
+            "pending": 1,
+            "failedNames": ["lint"],
+            "available": true
+          },
+          "mergeQueue": {
+            "inQueue": false,
+            "position": null
+          }
+        }
+      },
+      {
+        "repository": "conformance/app",
+        "number": 43,
+        "status": {
+          "url": "https://github.com/conformance/app/pull/43",
+          "title": "Queue the release",
+          "state": "open",
+          "isDraft": false,
+          "headBranch": "release",
+          "baseBranch": "main",
+          "headSha": "2222222222222222222222222222222222222222",
+          "headRepository": "conformance/app",
+          "mergeable": "mergeable",
+          "reviewDecision": "approved",
+          "checks": {
+            "state": "success",
+            "total": 2,
+            "passed": 2,
+            "failed": 0,
+            "pending": 0,
+            "failedNames": [],
+            "available": true
+          },
+          "mergeQueue": {
+            "inQueue": true,
+            "position": 2
+          }
+        }
+      }
+    ],
+    "inaccessible": {
+      "repository": "conformance/private",
+      "number": 7
+    }
+  }
+}

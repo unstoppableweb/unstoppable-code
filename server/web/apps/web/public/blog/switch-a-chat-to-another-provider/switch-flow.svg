@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="600" viewBox="0 0 880 600" role="img" aria-labelledby="t d">
+  <title id="t">Switch a started chat to another provider</title>
+  <desc id="d">Diagram: in a started chat, pick a model from another provider in the model picker, confirm Switch chat in the Switch this chat to model dialog, and the new model picks up the conversation so far as history while your files stay unchanged. Claude, Codex, Cursor and GitHub Copilot can switch in place; Ollama and OpenCode need a new chat.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#526677"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="880" height="600" rx="24" fill="#F7F6F1"/>
+  <text x="40" y="62" font-family="Inter, Arial, sans-serif" font-size="36" font-weight="600" fill="#142638">Switch a started chat's provider</text>
+  <text x="40" y="100" font-family="Inter, Arial, sans-serif" font-size="25" fill="#526677">Claude, Codex, Cursor and GitHub Copilot</text>
+  <rect x="40" y="130" width="800" height="78" rx="14" fill="#FFFFFF" stroke="#D8DDD9" stroke-width="2"/>
+  <text x="440" y="178" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="27" fill="#142638">Pick a model from another provider</text>
+  <path d="M440 210 L440 252" stroke="#526677" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+  <rect x="40" y="258" width="800" height="92" rx="14" fill="#E9EEFD" stroke="#315CD8" stroke-width="2"/>
+  <text x="440" y="298" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="27" font-weight="600" fill="#142638">Switch this chat to &lt;model&gt;?</text>
+  <text x="440" y="333" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="24" fill="#142638">Choose Switch chat</text>
+  <path d="M440 352 L440 394" stroke="#526677" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+  <rect x="40" y="400" width="800" height="100" rx="14" fill="#DDEEE7" stroke="#25735E" stroke-width="2"/>
+  <text x="440" y="440" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="27" fill="#142638">Same chat, new model, the conversation so far</text>
+  <text x="440" y="476" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="24" fill="#526677">Your files aren't changed</text>
+  <text x="40" y="546" font-family="Inter, Arial, sans-serif" font-size="22" fill="#526677">Desktop app only. Ollama and OpenCode still need a new chat.</text>
+  <text x="40" y="576" font-family="Inter, Arial, sans-serif" font-size="22" fill="#526677">Wait for running turns, queued messages, questions and plans first.</text>
+</svg>

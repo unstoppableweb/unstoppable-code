@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">What Private memory keeps separate</title>
+  <desc id="desc">With Private memory on, a project's chats read and save only the project's own memory. Memory saved for you across projects, other projects and organization memory are no longer shared with it, in either direction. Memory shared before the setting was turned on is not moved, and Claude Code and Codex native memory are separate.</desc>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">One project, its own memory</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Private memory on, version 1.8.0</text>
+    <rect x="52" y="160" width="330" height="290" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="206" font-size="27" font-weight="600">Not shared with it</text>
+    <text x="80" y="256" font-size="23">Memory saved for you</text>
+    <text x="80" y="288" font-size="23" fill="#526677">across projects</text>
+    <text x="80" y="340" font-size="23">Other projects</text>
+    <text x="80" y="392" font-size="23">Your chat-history profile</text>
+    <text x="80" y="432" font-size="23">Organization memory</text>
+    <rect x="458" y="160" width="370" height="290" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="486" y="206" font-size="27" font-weight="600">Private project</text>
+    <text x="486" y="256" font-size="23">Chats get context from</text>
+    <text x="486" y="288" font-size="23">this project's memory</text>
+    <text x="486" y="340" font-size="23">Searches look only here</text>
+    <text x="486" y="392" font-size="23">New memories stay here</text>
+    <path d="M396 305 L444 305" stroke="#6B4A00" stroke-width="4" fill="none"/>
+    <path d="M410 285 L430 325" stroke="#6B4A00" stroke-width="4" fill="none"/>
+    <rect x="52" y="480" width="776" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="522" font-size="23">Off by default. Memory already shared isn't moved or deleted.</text>
+    <text x="80" y="558" font-size="23">Claude Code and Codex keep their own native memory.</text>
+  </g>
+</svg>

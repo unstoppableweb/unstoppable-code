@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="790" viewBox="0 0 880 790" role="img" aria-labelledby="title desc">
+  <title id="title">From a total to a reason</title>
+  <desc id="desc">Sort chats in the Cost panel by Highest cost. Open the Session breakdown: the Cost tab shows where it went; the Context and Activity tabs show why. The result is a change to try next time.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M1 1 6 4 1 7" fill="none" stroke="#526677" stroke-width="1.4"/></marker>
+  </defs>
+  <rect width="880" height="790" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">From a total to a reason</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Which chat, where it went, then why.</text>
+    <rect x="52" y="152" width="776" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="83" y="195" font-size="30" font-weight="600">Cost panel</text>
+    <text x="83" y="230" font-size="24" fill="#526677">Sort chats by Highest cost</text>
+    <path d="M440 262v36" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="52" y="312" width="776" height="96" rx="12" fill="#E9EEFD"/>
+    <text x="83" y="355" font-size="30" font-weight="600">Session breakdown: Cost</text>
+    <text x="83" y="390" font-size="24" fill="#526677">Where it went: turns, subagents, delegations, background</text>
+    <path d="M246 422v36" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/><path d="M634 422v36" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="52" y="472" width="374" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="83" y="516" font-size="30" font-weight="600">Context</text>
+    <text x="83" y="552" font-size="24" fill="#526677">Peak, compactions</text>
+    <rect x="454" y="472" width="374" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="485" y="516" font-size="30" font-weight="600">Activity</text>
+    <text x="485" y="552" font-size="24" fill="#526677">Top tools, models, slow turns</text>
+    <path d="M246 596v18H634v-18M440 614" fill="none" stroke="#526677" stroke-width="2"/><path d="M440 614v22" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="152" y="650" width="576" height="70" rx="10" fill="#DDEEE7"/>
+    <path d="m178 685 10 10 18-22" fill="none" stroke="#25735E" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="226" y="696" font-size="29" font-weight="500">A change to try next time</text>
+    <text x="440" y="764" text-anchor="middle" font-size="23" fill="#526677">The panel shows where to look. The decision is yours.</text>
+  </g>
+</svg>

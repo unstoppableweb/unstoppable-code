@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="760" viewBox="0 0 880 760" role="img" aria-labelledby="title desc">
+  <title id="title">Moving an AI Site Builder site to Unstoppable Code</title>
+  <desc id="desc">Moving a site in six steps: download your site as a ZIP from Your websites, unzip it, add the folder as a project in Unstoppable Code, connect the Unstoppable Domains MCP server, edit and preview with an agent, then publish to your domain.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="760" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">From the builder to Unstoppable Code</text>
+    <text x="52" y="116" font-size="24" fill="#526677">Do steps 1 to 4 once. Repeat 5 and 6 for every update.</text>
+    <rect x="52" y="150" width="370" height="120" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="78" y="198" font-size="27" font-weight="600">1. Download</text>
+    <text x="78" y="236" font-size="21">Your websites › Download site</text>
+    <rect x="458" y="150" width="370" height="120" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="484" y="198" font-size="27" font-weight="600">2. Unzip</text>
+    <text x="484" y="236" font-size="21">site/ is your website</text>
+    <rect x="52" y="320" width="370" height="120" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="78" y="368" font-size="27" font-weight="600">3. Add project</text>
+    <text x="78" y="406" font-size="21">Add project › Existing folder</text>
+    <rect x="458" y="320" width="370" height="120" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="484" y="368" font-size="27" font-weight="600">4. Connect MCP</text>
+    <text x="484" y="406" font-size="21">Unstoppable Domains server</text>
+    <rect x="52" y="490" width="370" height="120" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="78" y="538" font-size="27" font-weight="600">5. Edit and preview</text>
+    <text x="78" y="576" font-size="21">Ask the agent, check it locally</text>
+    <rect x="458" y="490" width="370" height="120" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="484" y="538" font-size="27" font-weight="600">6. Publish</text>
+    <text x="484" y="576" font-size="21">Upload to your domain</text>
+    <path d="M422 210 H 454" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M643 270 C 643 300, 237 290, 237 316" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M422 380 H 454" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M643 440 C 643 470, 237 460, 237 486" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M422 550 H 454" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M643 610 C 643 660, 237 660, 237 614" stroke="#526677" stroke-width="3" stroke-dasharray="8 6" fill="none" marker-end="url(#arrow)"/>
+    <text x="440" y="700" text-anchor="middle" font-size="22" fill="#526677">Your published site stays online the whole time.</text>
+  </g>
+</svg>

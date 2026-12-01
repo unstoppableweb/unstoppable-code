@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "surface": "web",
+  "root": "web",
+  "workspaces": [
+    "apps/web",
+    "packages/protocol",
+    "packages/artifact-crypto",
+    "packages/plugin-interop",
+    "packages/agent-actions",
+    "packages/remote-session",
+    "packages/agent-transcript",
+    "packages/memory-engine",
+    "packages/memory-consolidation",
+    "packages/core-transport",
+    "packages/core-client",
+    "packages/ui-shared",
+    "packages/ui-rich",
+    "packages/app-core",
+    "packages/ipc-canopy-client",
+    "packages/app-state",
+    "packages/ui-app",
+    "packages/backend-logging",
+    "packages/events/email",
+    "packages/events/email-templates",
+    "packages/pubsub",
+    "packages/pipeline-interop",
+    "packages/mcp-oauth-core"
+  ],
+  "excludedTestScopes": [
+    "delegation tree budget golden minting through the hosted billing session-token route",
+    "legacy client entitlements contract golden comparing the hosted billing entitlements route",
+    "cloud run tests loading packages/core-runtime or packages/execution-engine, which the web export omits",
+    "cloud run telemetry runbook cross-check reading docs/pipelines-cloud-runbook.md, which the web export omits",
+    "web performance core stub test reading apps/web/tests/performance, which the web export omits",
+    "shared package tests needing desktop workspaces or build scripts the web export omits",
+    "protocol package tests needing @canopy/desktop-shared, which the web export omits"
+  ],
+  "distribution": false
+}

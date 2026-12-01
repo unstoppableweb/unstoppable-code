@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">Three tabs, three questions</title>
+  <desc id="desc">The Workflows page has three tabs. Runs answers what ran and what is waiting for me, with pipeline runs, automation runs and watchers in one list. Schedule answers what runs when, with a calendar of automations. Library answers what I can run, with automations, pipelines and shared items. Automations and pipelines open in one editor with Definition, Trigger and Runs sections.</desc>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Three tabs, three questions</text>
+    <text x="52" y="118" font-size="25" fill="#526677">The Workflows page in the desktop app.</text>
+    <rect x="52" y="152" width="776" height="118" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="200" font-size="31" font-weight="600">Runs</text>
+    <text x="250" y="200" font-size="27">What ran, and what's waiting for me?</text>
+    <text x="250" y="240" font-size="23" fill="#526677">Pipeline runs, automation runs and watchers</text>
+    <rect x="52" y="290" width="776" height="118" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="338" font-size="31" font-weight="600">Schedule</text>
+    <text x="250" y="338" font-size="27">What runs when?</text>
+    <text x="250" y="378" font-size="23" fill="#526677">A calendar of automations, by project</text>
+    <rect x="52" y="428" width="776" height="118" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="476" font-size="31" font-weight="600">Library</text>
+    <text x="250" y="476" font-size="27">What can I run?</text>
+    <text x="250" y="516" font-size="23" fill="#526677">Automations, pipelines and shared items</text>
+    <text x="440" y="600" text-anchor="middle" font-size="23" fill="#526677">Both kinds open in one editor: Definition, Trigger, Runs.</text>
+  </g>
+</svg>

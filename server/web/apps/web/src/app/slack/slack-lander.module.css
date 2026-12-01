@@ -1,0 +1,75 @@
+/*
+ * `/slack` in the public marketing shell: the download page's column and
+ * lede type (`unstoppable-download-page.module.css`), centered, with the same
+ * 132px gap under the header as the homepage hero. The title is the shared
+ * display `Heading`.
+ */
+.page {
+  display: flex;
+  width: min(640px, 100% - 48px);
+  margin: 0 auto;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+  padding: 132px 0 160px;
+  color: var(--bg-inverse);
+  font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
+  text-align: center;
+}
+
+.lede {
+  margin: 0 0 8px;
+  color: var(--fg-secondary);
+  font-size: 18px;
+  line-height: 26px;
+  text-wrap: pretty;
+}
+
+/*
+ * The shared content block both layouts render (CAN-7689): the result notice,
+ * then the two numbered step cards, one column as wide as the list. Cards
+ * read left to right inside the centered page. Each card is a `Surface`
+ * (`card`, with a `guidance-step` number) that lays out its own row, so this
+ * module only spaces the list and the text inside each card.
+ */
+.content {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 16px;
+  text-align: start;
+}
+
+.status {
+  width: 100%;
+}
+
+.steps {
+  display: flex;
+  margin: 0;
+  padding: 0;
+  flex-direction: column;
+  gap: 12px;
+  list-style: none;
+}
+
+.stepBody {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stepText {
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: 14px;
+  line-height: 20px;
+  text-wrap: pretty;
+}
+
+.stepAction {
+  display: flex;
+  margin-top: 12px;
+}

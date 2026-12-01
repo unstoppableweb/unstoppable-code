@@ -1,0 +1,1 @@
+ALTER TYPE "LedgerEntryType" ADD VALUE 'OPERATION';

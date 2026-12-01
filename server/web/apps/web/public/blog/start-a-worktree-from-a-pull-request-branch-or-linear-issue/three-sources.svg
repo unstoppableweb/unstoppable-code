@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">Three places to start a worktree from</title>
+  <desc id="desc">From the Home composer's branch picker, a pull request checks out its branch, an existing branch is checked out as is, and a Linear issue uses the branch name Linear suggests; each starts a new worktree and chat.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Pick where the work starts</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Home branch picker, desktop version 1.0.0</text>
+    <rect x="52" y="160" width="330" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="206" font-size="27" font-weight="600">PRs</text>
+    <text x="78" y="244" font-size="23" fill="#526677">Checks out the PR's branch</text>
+    <rect x="52" y="292" width="330" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="338" font-size="27" font-weight="600">Branches</text>
+    <text x="78" y="376" font-size="23" fill="#526677">Checks out the branch as is</text>
+    <rect x="52" y="424" width="330" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="470" font-size="27" font-weight="600">Issues</text>
+    <text x="78" y="508" font-size="23" fill="#526677">Uses Linear's branch name</text>
+    <rect x="500" y="276" width="328" height="142" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="526" y="330" font-size="27" font-weight="600">New worktree</text>
+    <text x="526" y="372" font-size="23">and chat on that branch</text>
+    <path d="M382 215 C440 215 440 300 494 300" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M382 347 L494 347" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M382 479 C440 479 440 394 494 394" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="52" y="594" font-size="23" fill="#526677">PRs need GitHub connected; Issues need Linear.</text>
+  </g>
+</svg>

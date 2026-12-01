@@ -1,0 +1,42 @@
+{
+  "name": "unstoppable-code-device-relay",
+  "private": true,
+  "version": "0.26.8",
+  "license": "MIT",
+  "description": "Device relay source build",
+  "engines": {
+    "node": "^24.22.1 || >=26.12.1"
+  },
+  "packageManager": "pnpm@12.11.2",
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "24.22.1",
+      "onFail": "error"
+    },
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.11.2",
+      "onFail": "download"
+    }
+  },
+  "workspaces": [
+    "packages/protocol",
+    "packages/backend-logging",
+    "apps/device-relay"
+  ],
+  "dependencies": {
+    "zod": "4.3.6"
+  },
+  "devDependencies": {
+    "@swc/core": "^1.15.40",
+    "@swc/jest": "0.2.39",
+    "esbuild": "^0.25.12",
+    "ws": "^8.20.0"
+  },
+  "scripts": {
+    "build:public": "node scripts/public-build/device-relay.mjs build",
+    "typecheck:public": "node scripts/public-build/device-relay.mjs typecheck",
+    "test:public": "node scripts/public-build/device-relay.mjs test"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "canopy-billing-enabled": false,
+  "canopy-desktop-posthog-autocapture-enabled": false,
+  "canopy-desktop-posthog-capture-enabled": false,
+  "canopy-desktop-posthog-session-replay-sample-rate": 0,
+  "canopy-desktop-shared-containers": false,
+  "canopy-desktop-slack-orchestrator-requests": false,
+  "canopy-digests-enabled": false,
+  "canopy-shared-auto-model-routing": false,
+  "canopy-shared-container-external-sharing": false,
+  "canopy-web-sso-redirect": false
+}

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="850" viewBox="0 0 880 850" role="img" aria-labelledby="title desc">
+  <title id="title">What Merge does on a pull request</title>
+  <desc id="desc">When the base branch has no merge queue, Merge merges the pull request directly. When it uses a GitHub merge queue, the Git setting Agent merge queue eviction handling decides. Always starts an agent chat that queues the pull request and watches it. When project hook is absent, the default, starts the chat unless an active PR Removed From Merge Queue hook covers the repository, in which case the pull request is added to the queue. Never adds it to the queue. The agent chat tries at most three fix cycles by default, with new commits only, and never force-pushes or bypasses the queue.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="850" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">What Merge does on a pull request</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Desktop app, version 1.21.0</text>
+    <rect x="52" y="150" width="330" height="76" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="185" font-size="27" font-weight="600">No merge queue</text>
+    <text x="76" y="213" font-size="23" fill="#526677">on the base branch</text>
+    <rect x="512" y="150" width="316" height="76" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="538" y="197" font-size="27" font-weight="600">Merged directly</text>
+    <path d="M382 188 L506 188" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="52" y="292" font-size="29" font-weight="600">With a GitHub merge queue</text>
+    <text x="52" y="326" font-size="23" fill="#526677">The Git setting Agent merge queue eviction handling decides.</text>
+    <rect x="52" y="352" width="330" height="76" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="399" font-size="27" font-weight="600">Always</text>
+    <rect x="512" y="352" width="316" height="76" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="538" y="387" font-size="27" font-weight="600">Agent chat</text>
+    <text x="538" y="415" font-size="23" fill="#526677">queues it and watches it</text>
+    <path d="M382 390 L506 390" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="452" width="330" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="490" font-size="25" font-weight="600">When project hook</text>
+    <text x="76" y="524" font-size="25" font-weight="600">is absent (default)</text>
+    <rect x="512" y="452" width="316" height="96" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="538" y="490" font-size="25" font-weight="600">Agent chat, or queue</text>
+    <text x="538" y="524" font-size="23" fill="#526677">if a removal hook runs</text>
+    <path d="M382 500 L506 500" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="572" width="330" height="76" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="619" font-size="27" font-weight="600">Never</text>
+    <rect x="512" y="572" width="316" height="76" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="538" y="607" font-size="27" font-weight="600">Added to the queue</text>
+    <text x="538" y="635" font-size="23" fill="#526677">through GitHub</text>
+    <path d="M382 610 L506 610" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="684" width="776" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="76" y="722" font-size="23">The agent chat tries at most three fix cycles by default,</text>
+    <text x="76" y="752" font-size="23">with new commits only. It never force-pushes, bypasses</text>
+    <text x="76" y="782" font-size="23">the queue or removes another pull request from it.</text>
+  </g>
+</svg>

@@ -1,0 +1,112 @@
+{
+  "name": "unstoppable-code-server",
+  "private": true,
+  "version": "0.26.8",
+  "license": "MIT",
+  "description": "Web server source build",
+  "engines": {
+    "node": "^24.22.1 || >=26.12.1"
+  },
+  "packageManager": "pnpm@12.11.2",
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "24.22.1",
+      "onFail": "error"
+    },
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.11.2",
+      "onFail": "download"
+    }
+  },
+  "workspaces": [
+    "apps/web",
+    "packages/protocol",
+    "packages/artifact-crypto",
+    "packages/plugin-interop",
+    "packages/agent-actions",
+    "packages/remote-session",
+    "packages/agent-transcript",
+    "packages/memory-engine",
+    "packages/memory-consolidation",
+    "packages/core-transport",
+    "packages/core-client",
+    "packages/ui-shared",
+    "packages/ui-rich",
+    "packages/app-core",
+    "packages/ipc-canopy-client",
+    "packages/app-state",
+    "packages/ui-app",
+    "packages/backend-logging",
+    "packages/events/email",
+    "packages/events/email-templates",
+    "packages/pubsub",
+    "packages/pipeline-interop",
+    "packages/mcp-oauth-core"
+  ],
+  "dependencies": {
+    "@dnd-kit/core": "^6.3.1",
+    "@dnd-kit/sortable": "^10.0.0",
+    "@dnd-kit/utilities": "^3.2.2",
+    "@linear/sdk": "^79.0.0",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "ansi_up": "^6.0.6",
+    "js-yaml": "^4.1.1",
+    "markdown-to-jsx": "^9.9.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "recharts": "^3.8.1",
+    "slate": "^0.123.0",
+    "slate-history": "^0.113.1",
+    "slate-react": "^0.123.0",
+    "tar": "^7.5.22",
+    "tldts": "7.4.3",
+    "tsx": "^4.21.0",
+    "typescript": "npm:@typescript/typescript6@6.0.2",
+    "yauzl": "^2.10.0",
+    "yazl": "^3.3.1",
+    "zod": "4.3.6",
+    "zustand": "^5.0.11"
+  },
+  "devDependencies": {
+    "@jest/globals": "^30.4.1",
+    "@playwright/test": "1.64.1",
+    "@swc/core": "^1.15.40",
+    "@swc/jest": "0.2.39",
+    "@tailwindcss/postcss": "^4.0.0",
+    "@types/jest": "^30.0.0",
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^24.10.13",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/yauzl": "^2.10.3",
+    "@types/yazl": "^3.3.1",
+    "@typescript/native": "npm:typescript@7.0.2",
+    "colorjs.io": "^0.6.1",
+    "esbuild": "^0.25.12",
+    "google-auth-library": "^9.6.3",
+    "jest": "^30.2.0",
+    "jest-environment-jsdom": "^30.2.0",
+    "micromark": "^4.0.2",
+    "micromark-extension-gfm": "^3.0.0",
+    "postcss": "^8.5.32",
+    "sharp": "^0.34.5"
+  },
+  "publicTarballs": {
+    "xlsx": {
+      "version": "0.20.3",
+      "resolved": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
+      "integrity": "sha512-oLDq3jw7AcLqKWH2AhCpVTZl8mf6X2YReP+Neh0SJUzV/BdZYjth94tG5toiMB1PPrYtxOCfaoUCkvtuH+3AJA=="
+    }
+  },
+  "scripts": {
+    "build:public": "node scripts/public-build/web.mjs build",
+    "typecheck:public": "node scripts/public-build/web.mjs typecheck",
+    "test:public": "node scripts/public-build/web.mjs test",
+    "start:public": "node scripts/public-build/web.mjs start",
+    "migrate:public": "node scripts/public-build/web.mjs migrate",
+    "selfhost:create-admin": "node scripts/public-build/web.mjs create-admin"
+  }
+}

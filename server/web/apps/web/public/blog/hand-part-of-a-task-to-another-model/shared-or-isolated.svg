@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">Shared or isolated workspace for a delegate</title>
+  <desc id="desc">A shared delegate reads and searches the chat's worktree and edits only the paths the parent allows; its changes land directly in the worktree. An isolated delegate works in a clean checkout of the last commit; Show changes lists its edits, and the parent applies them all at once or discards them. Approval settings apply in both.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Where a delegate's edits go</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Workspace on the delegate's card</text>
+    <rect x="52" y="150" width="370" height="330" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="196" font-size="29" font-weight="600">Shared with parent</text>
+    <text x="80" y="244" font-size="23">Reads and searches the</text>
+    <text x="80" y="276" font-size="23">chat's worktree</text>
+    <text x="80" y="324" font-size="23">Edits only allowed paths</text>
+    <text x="80" y="372" font-size="23">Changes land directly,</text>
+    <text x="80" y="404" font-size="23">tracked by Git</text>
+    <text x="80" y="452" font-size="23" fill="#526677">Good for reviews and search</text>
+    <rect x="458" y="150" width="370" height="330" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="486" y="196" font-size="29" font-weight="600">Isolated</text>
+    <text x="486" y="244" font-size="23">Clean checkout of the</text>
+    <text x="486" y="276" font-size="23">last commit</text>
+    <text x="486" y="324" font-size="23">Show changes lists edits</text>
+    <text x="486" y="372" font-size="23">Parent applies all at once</text>
+    <text x="486" y="404" font-size="23">or discards</text>
+    <text x="486" y="452" font-size="23" fill="#526677">Good for edits you'll check</text>
+    <rect x="52" y="510" width="776" height="90" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="550" font-size="23">Your approval settings apply to every command and file change.</text>
+    <text x="80" y="582" font-size="23">A failed apply leaves the main worktree unchanged.</text>
+  </g>
+</svg>

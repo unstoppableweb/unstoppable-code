@@ -1,0 +1,483 @@
+Third-Party Notices
+===================
+
+Generated for the device relay source. This source tree does not
+redistribute the locked dependencies listed below; each is fetched from
+its own registry under its own license. Third-party files vendored in
+this tree are listed first with their license text.
+
+Vendored third-party files
+==========================
+
+None.
+
+pnpm dependencies
+=================
+
+@colors/colors
+Version: 1.6.0
+License: MIT
+
+@dabh/diagnostics
+Version: 2.0.8
+License: MIT
+
+@google-cloud/common
+Version: 8.0.1
+License: Apache-2.0
+
+@google-cloud/logging-api
+Version: 0.3.0
+License: Apache-2.0
+
+@google-cloud/logging-winston
+Version: 7.0.1
+License: Apache-2.0
+
+@google-cloud/logging
+Version: 12.0.1
+License: Apache-2.0
+
+@google-cloud/paginator
+Version: 7.0.1
+License: Apache-2.0
+
+@google-cloud/projectify
+Version: 6.0.1
+License: Apache-2.0
+
+@google-cloud/promisify
+Version: 4.0.0
+License: Apache-2.0
+
+@google-cloud/promisify
+Version: 6.0.1
+License: Apache-2.0
+
+@grpc/grpc-js
+Version: 1.14.4
+License: Apache-2.0
+
+@grpc/proto-loader
+Version: 0.8.1
+License: Apache-2.0
+
+@js-sdsl/ordered-map
+Version: 4.4.2
+License: MIT
+
+@opentelemetry/api
+Version: 1.9.1
+License: Apache-2.0
+
+@protobufjs/aspromise
+Version: 1.1.2
+License: BSD-3-Clause
+
+@protobufjs/base64
+Version: 1.1.2
+License: BSD-3-Clause
+
+@protobufjs/codegen
+Version: 2.0.5
+License: BSD-3-Clause
+
+@protobufjs/eventemitter
+Version: 1.1.1
+License: BSD-3-Clause
+
+@protobufjs/fetch
+Version: 1.1.1
+License: BSD-3-Clause
+
+@protobufjs/float
+Version: 1.0.2
+License: BSD-3-Clause
+
+@protobufjs/path
+Version: 1.1.2
+License: BSD-3-Clause
+
+@protobufjs/pool
+Version: 1.1.0
+License: BSD-3-Clause
+
+@protobufjs/utf8
+Version: 1.1.1
+License: BSD-3-Clause
+
+@so-ric/colorspace
+Version: 1.1.6
+License: MIT
+
+@types/node
+Version: 20.19.43
+License: MIT
+
+@types/triple-beam
+Version: 1.3.5
+License: MIT
+
+agent-base
+Version: 7.1.4
+License: MIT
+
+ansi-regex
+Version: 5.0.1
+License: MIT
+
+ansi-styles
+Version: 4.3.0
+License: MIT
+
+arrify
+Version: 2.0.1
+License: MIT
+
+async
+Version: 3.2.6
+License: MIT
+
+base64-js
+Version: 1.5.1
+License: MIT
+
+bignumber.js
+Version: 9.3.1
+License: MIT
+
+buffer-equal-constant-time
+Version: 1.0.1
+License: BSD-3-Clause
+
+cliui
+Version: 8.0.1
+License: ISC
+
+color-convert
+Version: 2.0.1
+License: MIT
+
+color-convert
+Version: 3.1.3
+License: MIT
+
+color-name
+Version: 1.1.4
+License: MIT
+
+color-name
+Version: 2.1.0
+License: MIT
+
+color-string
+Version: 2.1.4
+License: MIT
+
+color
+Version: 5.0.3
+License: MIT
+
+data-uri-to-buffer
+Version: 4.0.1
+License: MIT
+
+debug
+Version: 4.4.3
+License: MIT
+
+dot-prop
+Version: 6.0.1
+License: MIT
+
+duplexify
+Version: 4.1.3
+License: MIT
+
+ecdsa-sig-formatter
+Version: 1.0.11
+License: Apache-2.0
+
+ee-first
+Version: 1.1.1
+License: MIT
+
+emoji-regex
+Version: 8.0.0
+License: MIT
+
+enabled
+Version: 2.0.0
+License: MIT
+
+end-of-stream
+Version: 1.4.5
+License: MIT
+
+escalade
+Version: 3.2.0
+License: MIT
+
+extend
+Version: 3.0.2
+License: MIT
+
+fecha
+Version: 4.2.3
+License: MIT
+
+fetch-blob
+Version: 3.2.0
+License: MIT
+
+fn.name
+Version: 1.1.0
+License: MIT
+
+formdata-polyfill
+Version: 4.0.10
+License: MIT
+
+gaxios
+Version: 7.3.1
+License: Apache-2.0
+
+gcp-metadata
+Version: 9.0.3
+License: Apache-2.0
+
+get-caller-file
+Version: 2.0.5
+License: ISC
+
+google-auth-library
+Version: 11.0.2
+License: Apache-2.0
+
+google-gax
+Version: 6.0.2
+License: Apache-2.0
+
+google-logging-utils
+Version: 2.0.1
+License: Apache-2.0
+
+has-flag
+Version: 4.0.0
+License: MIT
+
+html-entities
+Version: 2.6.0
+License: MIT
+
+http-proxy-agent
+Version: 7.0.2
+License: MIT
+
+https-proxy-agent
+Version: 7.0.6
+License: MIT
+
+inherits
+Version: 2.0.4
+License: ISC
+
+is-fullwidth-code-point
+Version: 3.0.0
+License: MIT
+
+is-obj
+Version: 2.0.0
+License: MIT
+
+is-stream
+Version: 2.0.1
+License: MIT
+
+json-bigint
+Version: 1.0.0
+License: MIT
+
+jwa
+Version: 2.0.1
+License: MIT
+
+jws
+Version: 4.0.1
+License: MIT
+
+kuler
+Version: 2.0.0
+License: MIT
+
+lodash.camelcase
+Version: 4.3.0
+License: MIT
+
+lodash.mapvalues
+Version: 4.6.0
+License: MIT
+
+logform
+Version: 2.7.0
+License: MIT
+
+long
+Version: 5.3.2
+License: Apache-2.0
+
+ms
+Version: 2.1.3
+License: MIT
+
+node-domexception
+Version: 1.0.0
+License: MIT
+
+node-fetch
+Version: 3.3.2
+License: MIT
+
+object-hash
+Version: 3.0.0
+License: MIT
+
+on-finished
+Version: 2.4.1
+License: MIT
+
+once
+Version: 1.4.0
+License: ISC
+
+one-time
+Version: 1.0.0
+License: MIT
+
+proto3-json-serializer
+Version: 4.0.2
+License: Apache-2.0
+
+protobufjs
+Version: 7.6.4
+License: BSD-3-Clause
+
+pump
+Version: 3.0.3
+License: MIT
+
+pumpify
+Version: 2.0.1
+License: MIT
+
+readable-stream
+Version: 3.6.2
+License: MIT
+
+require-directory
+Version: 2.1.1
+License: MIT
+
+retry-request
+Version: 9.0.1
+License: MIT
+
+safe-buffer
+Version: 5.2.1
+License: MIT
+
+safe-stable-stringify
+Version: 2.5.0
+License: MIT
+
+stack-trace
+Version: 0.0.10
+License: MIT
+
+stream-events
+Version: 1.0.5
+License: MIT
+
+stream-shift
+Version: 1.0.3
+License: MIT
+
+string-width
+Version: 4.2.3
+License: MIT
+
+string_decoder
+Version: 1.3.0
+License: MIT
+
+strip-ansi
+Version: 6.0.1
+License: MIT
+
+stubs
+Version: 3.0.0
+License: MIT
+
+supports-color
+Version: 8.1.1
+License: MIT
+
+teeny-request
+Version: 11.0.1
+License: Apache-2.0
+
+text-hex
+Version: 1.0.0
+License: MIT
+
+triple-beam
+Version: 1.4.1
+License: MIT
+
+undici-types
+Version: 6.21.0
+License: MIT
+
+util-deprecate
+Version: 1.0.2
+License: MIT
+
+web-streams-polyfill
+Version: 3.3.3
+License: MIT
+
+winston-transport
+Version: 4.9.0
+License: MIT
+
+winston
+Version: 3.19.0
+License: MIT
+
+wrap-ansi
+Version: 7.0.0
+License: MIT
+
+wrappy
+Version: 1.0.2
+License: ISC
+
+ws
+Version: 8.22.0
+License: MIT
+
+y18n
+Version: 5.0.8
+License: ISC
+
+yargs-parser
+Version: 21.1.1
+License: ISC
+
+yargs
+Version: 17.7.2
+License: MIT
+
+zod
+Version: 4.3.6
+License: MIT

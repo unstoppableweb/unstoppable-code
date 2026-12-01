@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="700" viewBox="0 0 880 700" role="img" aria-labelledby="title desc">
+  <title id="title">Seven reviewer tracks, one review</title>
+  <desc id="desc">The branch diff and its context go to seven reviewer tracks in parallel: two repository compliance reviews on Claude and Codex models, four bug reviews (two on Opus, two on GPT-5.5) and a Codex security review. Each track validates its own findings. Opus merges them into one scored review, which is posted to the pull request and published as a report.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="700" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">One branch, seven reviewers</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Code Review Multi-Provider, desktop version 0.26.10</text>
+    <rect x="52" y="150" width="776" height="72" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="196" font-size="25">Branch diff, instructions, pull request threads, tickets</text>
+    <path d="M440 226 L440 260" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="266" width="244" height="150" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="74" y="306" font-size="25" font-weight="600">Compliance</text>
+    <text x="74" y="342" font-size="23">Claude</text>
+    <text x="74" y="376" font-size="23">Codex</text>
+    <rect x="318" y="266" width="244" height="150" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="340" y="306" font-size="25" font-weight="600">Bugs</text>
+    <text x="340" y="342" font-size="23">Opus A and B</text>
+    <text x="340" y="376" font-size="23">GPT-5.5 A and B</text>
+    <rect x="584" y="266" width="244" height="150" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="606" y="306" font-size="25" font-weight="600">Security</text>
+    <text x="606" y="342" font-size="23">Codex Security</text>
+    <text x="606" y="376" font-size="23">Review</text>
+    <text x="52" y="452" font-size="23" fill="#526677">Each track validates its own findings before handing them on.</text>
+    <path d="M440 466 L440 500" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="232" y="506" width="416" height="80" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="258" y="546" font-size="25" font-weight="600">Opus merges one review</text>
+    <text x="258" y="574" font-size="22" fill="#526677">score out of 10, findings by track</text>
+    <path d="M440 590 L440 618" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="210" y="660" font-size="24">Pull request review and a published report</text>
+  </g>
+</svg>

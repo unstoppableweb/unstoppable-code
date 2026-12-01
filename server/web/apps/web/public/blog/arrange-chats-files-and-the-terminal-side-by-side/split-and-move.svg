@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">Three ways to change the layout</title>
+  <desc id="desc">The More group actions menu splits a group up, down, left or right, or moves the whole group to a new window. Right-clicking a tab moves that tab into a new split, when its group has more than one tab. Dragging a tab to the edge of a group splits it; dropping in the centre adds the tab to the group.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Split and move panels</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Three starting points, the same grid</text>
+    <rect x="52" y="150" width="430" height="120" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="194" font-size="27" font-weight="600">More group actions</text>
+    <text x="78" y="232" font-size="23">Split group, New window, Full screen</text>
+    <rect x="52" y="290" width="430" height="120" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="334" font-size="27" font-weight="600">Right-click a tab</text>
+    <text x="78" y="372" font-size="23">Split up, down, left or right</text>
+    <rect x="52" y="430" width="430" height="120" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="474" font-size="27" font-weight="600">Drag a tab</text>
+    <text x="78" y="512" font-size="23">To an edge to split, the centre to join</text>
+    <path d="M486 210 L 600 330" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M486 350 L 600 350" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M486 490 L 600 370" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="610" y="270" width="220" height="160" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="634" y="334" font-size="27" font-weight="600">A new split</text>
+    <text x="634" y="372" font-size="23">beside the group</text>
+    <text x="52" y="600" font-size="23" fill="#526677">Tab-menu splits need at least two tabs in the group.</text>
+  </g>
+</svg>

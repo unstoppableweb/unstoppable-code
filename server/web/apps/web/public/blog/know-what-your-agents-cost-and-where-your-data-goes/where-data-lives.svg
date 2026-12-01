@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="1010" viewBox="0 0 880 1010" role="img" aria-labelledby="title desc">
+  <title id="title">Where agent data lives, and which control covers it</title>
+  <desc id="desc">Three places agent data can go. On your machine: cost records, which hold numbers and ids but no prompts, replies or file paths and are not uploaded, shown in the Cost panel; and project memory, which Private memory keeps inside one project. Sent to improve the app: usage analytics, session recordings, error reports, active use count and personalized feature rollouts, each with its own Usage data switch that an organization can turn off for members, plus the skill safety check, which stays each person's choice. Kept by your AI provider: Claude Code and Codex memory and your provider's billing, which these settings do not control. Desktop app.</desc>
+  <rect width="880" height="1010" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Where agent data lives</text>
+    <text x="52" y="116" font-size="25" fill="#526677">And which control in the desktop app covers it</text>
+
+    <rect x="52" y="150" width="776" height="300" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="196" font-size="30" font-weight="600">On your machine</text>
+    <rect x="80" y="220" width="720" height="104" rx="10" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="104" y="260" font-size="25" font-weight="600">Cost records → Cost panel</text>
+    <text x="104" y="298" font-size="23" fill="#526677">Numbers and ids; no prompts, replies or file paths</text>
+    <rect x="80" y="336" width="720" height="96" rx="10" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="104" y="376" font-size="25" font-weight="600">Project memory → Private memory</text>
+    <text x="104" y="412" font-size="23" fill="#526677">Keeps one project's memory inside that project</text>
+
+    <rect x="52" y="474" width="776" height="320" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="520" font-size="30" font-weight="600">Sent to improve the app</text>
+    <text x="80" y="556" font-size="23" fill="#526677">Settings, Privacy, Usage data: one switch each</text>
+    <rect x="80" y="576" width="720" height="128" rx="10" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="104" y="614" font-size="23">Usage analytics · Session recordings</text>
+    <text x="104" y="648" font-size="23">Error reports · Active use count</text>
+    <text x="104" y="682" font-size="23">Personalized feature rollouts</text>
+    <text x="104" y="740" font-size="23" font-weight="600">An organization can turn these five off</text>
+    <text x="104" y="774" font-size="23" fill="#526677">Skill safety check stays each person's choice</text>
+
+    <rect x="52" y="818" width="776" height="136" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="864" font-size="30" font-weight="600">Kept by your AI provider</text>
+    <text x="80" y="904" font-size="23">Claude Code and Codex memory, and your billing:</text>
+    <text x="80" y="936" font-size="23" fill="#526677">outside these settings</text>
+
+    <text x="52" y="984" font-size="21" fill="#526677">Desktop app. Usage data switches start on; Private memory starts off.</text>
+  </g>
+</svg>

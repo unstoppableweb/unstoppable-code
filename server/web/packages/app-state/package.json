@@ -1,0 +1,41 @@
+{
+  "name": "@canopy/app-state",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Shared Zustand store factories and the CanopyClientProvider consumed by the desktop and web feature UI. Stores are created per injected CanopyClient.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./client-store-lifecycle": "./src/client-store-lifecycle.ts",
+    "./personal-organization-upgrade": "./src/personal-organization-upgrade/index.ts",
+    "./terminal": "./src/terminal/index.ts",
+    "./script-actions": "./src/script-actions/index.ts",
+    "./cost": "./src/cost/index.ts",
+    "./bots": "./src/bots/index.ts",
+    "./billing": "./src/billing.ts",
+    "./billing/credits": "./src/billing/credits/index.ts",
+    "./provider-choice": "./src/provider-choice/index.ts",
+    "./provider-keys": "./src/provider-keys/index.ts",
+    "./shared-artifacts": "./src/shared-artifacts/index.ts",
+    "./settings": "./src/settings/index.ts",
+    "./ledger-feed": "./src/ledger-feed.ts",
+    "./lifecycle-journal": "./src/lifecycle-journal/index.ts",
+    "./worktree-discard": "./src/worktree-discard/index.ts",
+    "./conversation": "./src/conversation/index.ts",
+    "./conversation/conformance": "./src/conversation/conformance.ts",
+    "./core-cowork": "./src/core-cowork/index.ts",
+    "./cloud-pipeline-runs": "./src/cloud-pipeline-runs/index.ts"
+  },
+  "dependencies": {
+    "@canopy/app-core": "workspace:*",
+    "@canopy/protocol": "workspace:*",
+    "node-diff3": "3.2.1",
+    "zustand": "^5.0.11"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  }
+}

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="820" viewBox="0 0 880 820" role="img" aria-labelledby="title desc">
+  <title id="title">What a new agent chat starts with</title>
+  <desc id="desc">Three inputs feed one new session. Settings, Instructions adds overall text plus any matching scoped cards. An agent, when one is chosen, supplies its base model, its instructions and its plugins. Customize statuses add Active items to every new chat, keep Available items one slash away, and keep Disabled items off. These are the starting choices; a running chat keeps its instructions block, while tool availability can change.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#315CD8"/>
+    </marker>
+  </defs>
+  <rect width="880" height="820" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">What a new agent chat starts with</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Three layers, applied when the session is created.</text>
+
+    <rect x="52" y="150" width="776" height="122" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="194" font-size="29" font-weight="600">Settings › Instructions</text>
+    <text x="80" y="232" font-size="23" fill="#526677">Overall text, then matching scoped cards</text>
+    <text x="80" y="260" font-size="23" fill="#526677">by harness, model or project type</text>
+
+    <rect x="52" y="292" width="776" height="122" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="336" font-size="29" font-weight="600">Agent, when one is chosen</text>
+    <text x="80" y="374" font-size="23" fill="#526677">Base model, its own instructions and</text>
+    <text x="80" y="402" font-size="23" fill="#526677">plugins added on top of the chat's</text>
+
+    <rect x="52" y="434" width="776" height="122" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="478" font-size="29" font-weight="600">Customize statuses</text>
+    <text x="80" y="516" font-size="23" fill="#526677">Active joins every new chat, Available waits</text>
+    <text x="80" y="544" font-size="23" fill="#526677">for a slash, Disabled stays off</text>
+
+    <path d="M440 562 L440 618" stroke="#315CD8" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+
+    <rect x="52" y="626" width="776" height="122" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="672" font-size="31" font-weight="600">New session</text>
+    <text x="80" y="712" font-size="24">The starting model, system prompt and tools</text>
+
+    <text x="440" y="792" text-anchor="middle" font-size="23" fill="#526677">Running and resumed chats keep their instructions.</text>
+  </g>
+</svg>

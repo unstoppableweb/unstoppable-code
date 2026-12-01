@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="820" viewBox="0 0 880 820" role="img" aria-labelledby="title desc">
+  <title id="title">Comment on a plan, let the agent revise it, then implement</title>
+  <desc id="desc">Four steps. First, the agent proposes a plan and asks "Implement this plan?". Second, you comment on passages in the Plan panel; comments you haven't sent are marked Not sent. Third, choosing "Address 2 comments first" sends them and the agent revises the plan. Fourth, the prompt asks "Implement the revised plan?" and you choose "Yes, implement this plan". Implementing without sending leaves your comments Not sent.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="820" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Comment, revise, then implement</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Desktop app, version 1.17.0.</text>
+    <rect x="52" y="150" width="776" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="196" font-size="29" font-weight="600">1. The agent proposes a plan</text>
+    <text x="80" y="236" font-size="23">The prompt asks "Implement this plan?"</text>
+    <rect x="52" y="300" width="776" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="346" font-size="29" font-weight="600">2. I comment in the Plan panel</text>
+    <text x="80" y="386" font-size="23">Comments I haven't sent are marked Not sent</text>
+    <rect x="52" y="450" width="776" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="496" font-size="29" font-weight="600">3. "Address 2 comments first"</text>
+    <text x="80" y="536" font-size="23">The comments go to the agent, and it revises the plan</text>
+    <rect x="52" y="600" width="776" height="110" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="646" font-size="29" font-weight="600">4. "Implement the revised plan?"</text>
+    <text x="80" y="686" font-size="23">I choose "Yes, implement this plan"</text>
+    <path d="M440 260 V 296" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M440 410 V 446" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M440 560 V 596" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="440" y="766" text-anchor="middle" font-size="23" fill="#526677">Implementing without sending leaves comments Not sent.</text>
+  </g>
+</svg>

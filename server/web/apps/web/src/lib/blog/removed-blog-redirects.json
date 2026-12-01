@@ -1,0 +1,42 @@
+[
+  {
+    "source": "/blog/page/17",
+    "destination": "/blog",
+    "sheetRow": null
+  },
+  {
+    "source": "/blog/categories/announcements/article/try-unstoppable-before-signing-up",
+    "destination": "/support/accounts-and-billing/ai-credits-and-usage-limits",
+    "sheetRow": null
+  },
+  {
+    "source": "/blog/authors/michael-williams",
+    "destination": "/blog",
+    "sheetRow": null
+  },
+  {
+    "source": "/blog/categories/pricing/article/cursor-pricing-vs-unstoppable-code",
+    "destination": "/blog/categories/education/article/ai-ide-vs-agentic-development-environment",
+    "sheetRow": null
+  },
+  {
+    "source": "/blog/categories/education/article/what-ai-coding-costs-in-2026",
+    "destination": "/blog/categories/education/article/ai-subscription-vs-api-subsidy",
+    "sheetRow": null
+  },
+  {
+    "source": "/blog/categories/pricing/article/what-multiple-ai-agents-cost",
+    "destination": "/blog/categories/education/article/ai-subscription-vs-api-subsidy",
+    "sheetRow": null
+  },
+  {
+    "source": "/blog/categories/tool-comparisons/article/windsurf-vs-cursor-vs-unstoppable-code",
+    "destination": "/blog/categories/education/article/ai-ide-vs-agentic-development-environment",
+    "sheetRow": null
+  },
+  {
+    "source": "/blog/categories/education/article/hidden-costs-of-ai-tools",
+    "destination": "/blog/categories/education/article/ai-subscription-vs-api-subsidy",
+    "sheetRow": null
+  }
+]

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "eventId": "e5f6a7b8-c9d0-5e1f-8a2b-4c5d6e7f8091",
+  "eventType": "EMAIL_SEND_REQUESTED",
+  "occurredAt": "2026-07-29T19:56:01.708Z",
+  "producer": "CANOPY_WEB",
+  "brand": "UNSTOPPABLE_CODE",
+  "recipients": [{ "email": "owner@example.com", "name": null }],
+  "payload": {
+    "template": "top-up-failed",
+    "amountUsd": 25,
+    "paymentIntentId": "pi_topup_2",
+    "reason": null
+  }
+}

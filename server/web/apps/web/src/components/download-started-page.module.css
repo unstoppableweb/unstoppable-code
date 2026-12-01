@@ -1,0 +1,126 @@
+/*
+ * CAN-447 /download/started composition. Intentional exception to DESIGN.md's
+ * "Reject these defaults" rule: the user explicitly requested Orca's centered
+ * confirmation and large two-column cards with bottom actions. Tokens only;
+ * no literal colors, gradients, motion, or combined outline and elevation.
+ */
+.root {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 848px;
+  margin: 0 auto;
+  padding: 64px 24px 96px;
+  color: var(--fg-primary);
+}
+
+.heading {
+  margin: 0;
+  font-size: 32px;
+  line-height: 40px;
+  font-weight: var(--font-weight-semibold);
+  text-align: center;
+}
+
+.lede {
+  margin: 12px 0 0;
+  color: var(--fg-secondary);
+  text-align: center;
+}
+
+.recovery {
+  color: var(--fg-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.community {
+  margin-top: 48px;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.card {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 20px;
+  height: 100%;
+  min-height: 240px;
+  padding: 24px;
+  border: var(--border-hairline) solid var(--line-base);
+  border-radius: 16px;
+  background: var(--bg-secondary);
+  color: var(--fg-primary);
+  overflow-wrap: anywhere;
+}
+
+.cardLink {
+  text-decoration: none;
+  transition: none;
+}
+
+.cardLink:hover {
+  border-color: var(--fg-tertiary);
+}
+
+.cardText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cardAction {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border: var(--border-hairline) solid var(--line-base);
+  border-radius: 8px;
+  background: var(--bg-tertiary);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: var(--font-weight-medium);
+}
+
+.cardName {
+  margin: 0;
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: var(--font-weight-semibold);
+}
+
+.cardNote {
+  margin: 0;
+  font-size: 14px;
+  line-height: 24px;
+  color: var(--fg-secondary);
+}
+
+.icon {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  inline-size: 32px;
+  block-size: 32px;
+}
+
+@media (min-width: 640px) {
+  .heading {
+    font-size: 40px;
+    line-height: 48px;
+  }
+
+  .grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

@@ -1,0 +1,25 @@
+INSERT INTO "ai_gateway_models" (
+  "client_model_id",
+  "gateway_id",
+  "label",
+  "recommended_harness",
+  "context_window",
+  "supports_prompt_caching",
+  "supported_thinking_levels",
+  "tool_schema_profile",
+  "sort_order"
+) VALUES
+  ('claude-fable-5', 'anthropic/claude-fable-5', 'Fable 5 1M', 'claude', 1000000, true, ARRAY['low','medium','high','xhigh','max','ultra']::"AiGatewayThinkingLevel"[], 'standard', 10),
+  ('claude-opus-5', 'anthropic/claude-opus-5', 'Opus 5 1M', 'claude', 1000000, true, ARRAY['low','medium','high','xhigh','max','ultra']::"AiGatewayThinkingLevel"[], 'standard', 20),
+  ('claude-sonnet-4.5', 'anthropic/claude-sonnet-4.5', 'Sonnet 5', 'claude', 200000, true, ARRAY['low','medium','high','xhigh','max','ultra']::"AiGatewayThinkingLevel"[], 'standard', 30),
+  ('claude-haiku-4.5', 'anthropic/claude-haiku-4.5', 'Haiku 4.5', 'claude', 200000, true, ARRAY['low','medium','high','xhigh','max']::"AiGatewayThinkingLevel"[], 'standard', 40),
+  ('gpt-5.6-sol', 'openai/gpt-5.6-sol', 'GPT 5.6 Sol', 'codex', 1100000, false, ARRAY['low','medium','high','xhigh','max','ultra']::"AiGatewayThinkingLevel"[], 'standard', 50),
+  ('gpt-5.6-terra', 'openai/gpt-5.6-terra', 'GPT 5.6 Terra', 'codex', 1100000, false, ARRAY['low','medium','high','xhigh','max','ultra']::"AiGatewayThinkingLevel"[], 'standard', 60),
+  ('gpt-5.6-luna', 'openai/gpt-5.6-luna', 'GPT 5.6 Luna', 'codex', 1100000, false, ARRAY['low','medium','high','xhigh','max']::"AiGatewayThinkingLevel"[], 'standard', 70),
+  ('gpt-5.5', 'openai/gpt-5.5', 'GPT 5.5', 'codex', 400000, false, ARRAY['low','medium','high','xhigh']::"AiGatewayThinkingLevel"[], 'standard', 80),
+  ('deepseek-v4-pro', 'deepseek/deepseek-v4-pro', 'DeepSeek V4 Pro', 'codex', 1000000, false, ARRAY['low','medium','high','xhigh']::"AiGatewayThinkingLevel"[], 'standard', 90),
+  ('kimi-k2-thinking', 'moonshotai/kimi-k2-thinking', 'Kimi K2 Thinking', 'codex', 216000, false, ARRAY['low','medium','high','xhigh']::"AiGatewayThinkingLevel"[], 'standard', 100),
+  ('minimax-m3', 'minimax/minimax-m3', 'MiniMax M3', 'codex', 1000000, false, ARRAY['low','medium','high','xhigh']::"AiGatewayThinkingLevel"[], 'standard', 110),
+  ('deepseek-v4-flash', 'deepseek/deepseek-v4-flash', 'DeepSeek V4 Flash', 'codex', 1000000, false, ARRAY['low','medium','high','xhigh']::"AiGatewayThinkingLevel"[], 'standard', 120),
+  ('glm-5.2', 'zai/glm-5.2', 'GLM-5.2', 'codex', 1000000, false, ARRAY['low','medium','high','xhigh']::"AiGatewayThinkingLevel"[], 'standard', 130),
+  ('kimi-k3', 'moonshotai/kimi-k3', 'Kimi K3', 'codex', 1000000, false, ARRAY['low','medium','high','xhigh']::"AiGatewayThinkingLevel"[], 'flat', 140);

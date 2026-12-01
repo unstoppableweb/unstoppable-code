@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "eventId": "d8e58ce7-3b1a-5b5e-9ba8-093dce4e05f2",
+  "eventType": "EMAIL_SEND_REQUESTED",
+  "occurredAt": "2026-08-21T13:00:00.000Z",
+  "producer": "CANOPY_WEB",
+  "brand": "UNSTOPPABLE_CODE",
+  "recipients": [{ "email": "owner@example.com", "name": "Ada Lovelace" }],
+  "payload": {
+    "template": "work-digest",
+    "digestId": "d7e281ee-eaf0-467d-b23d-b29cc931f491",
+    "subjectType": "user",
+    "cadence": "weekly",
+    "subjectName": "Ada Lovelace",
+    "periodStart": "2026-08-10T00:00:00.000Z",
+    "periodEnd": "2026-08-17T00:00:00.000Z",
+    "headline": "A productive week across three projects",
+    "executiveSummaryMarkdown": "You **shipped** two improvements and opened one follow-up.",
+    "viewUrl": "https://app.example.com/share/digests/c7e281ee-eaf0-467d-b23d-b29cc931f492",
+    "unsubscribeUrl": "https://app.example.com/digests/unsubscribe?token=signed",
+    "turnCount": 42,
+    "worktreeCount": 3,
+    "pullRequestsMerged": 2,
+    "planCount": 4,
+    "contributorCount": 1,
+    "variant": "full",
+    "totalCostUsd": 30.5,
+    "previousTotalCostUsd": 25,
+    "previousPullRequestsMerged": 1,
+    "previousPlanCount": 3,
+    "previousWorktreeCount": 2
+  }
+}

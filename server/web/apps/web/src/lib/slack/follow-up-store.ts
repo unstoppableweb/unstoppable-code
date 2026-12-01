@@ -1,0 +1,211 @@
+// ---------------------------------------------------------------------------
+// Slack thread follow-ups (CAN-7832): who may keep talking to the bot in a
+// thread without a new mention, and the stops that end that.
+//
+// There is no table of its own. A conversation is the
+// `slack_mention_dispatches` rows for one team, app, channel, root thread and
+// sender; each row's `source` says whether it sent a mention or a follow-up.
+//
+// - A message is eligible when the latest mention row older than it is not
+//   stopped, and it was written no more than 30 minutes after the anchor: the
+//   latest posted reply (`final_kind` `reply`), the latest posted result after
+//   an acknowledgment (`result_kind` `reply`), or the latest send still
+//   waiting for its reply or result. With no anchor it is not eligible.
+// - A stop marks the latest mention row older than the stop; the next mention
+//   that reaches a send writes a new mention row, which reopens the window.
+//
+// Every operation is one statement. Nothing here logs: callers log outcomes
+// from a closed list, never which thread has a live conversation.
+// ---------------------------------------------------------------------------
+
+import 'server-only';
+import { z } from 'zod';
+
+/** How long after the bot's last reply a follow-up is still answered. */
+export const SLACK_FOLLOW_UP_WINDOW_MS = 30 * 60_000;
+
+/** One person's conversation with the bot in one thread. */
+export interface SlackConversationKey {
+  readonly teamId: string;
+  readonly appId: string;
+  readonly channelId: string;
+  /** The root of the thread; a top-level mention's own `ts`. */
+  readonly threadTs: string;
+  readonly senderUserId: string;
+}
+
+/** The message being judged. */
+export interface SlackFollowUpMessage {
+  /** Its Slack `ts`: only mentions older than it count. */
+  readonly messageTs: string;
+  /** Slack's `event_time`, whole seconds. */
+  readonly eventTime: Date;
+}
+
+/** A ✋ on one of the bot's replies. */
+export interface SlackFollowUpReactionStop {
+  readonly teamId: string;
+  readonly appId: string;
+  readonly channelId: string;
+  /** The reacted message: a row's `final_message_ts` or `result_message_ts`. */
+  readonly replyTs: string;
+  /** Only the asker's own reaction matches. */
+  readonly reactorUserId: string;
+  /** The reaction's `event_time`: only mentions before it are stopped. */
+  readonly eventTime: Date;
+  readonly now: Date;
+}
+
+/** What the events endpoint uses. */
+export interface SlackFollowUpIngressStore {
+  isEligible(
+    key: SlackConversationKey,
+    message: SlackFollowUpMessage,
+  ): Promise<boolean>;
+  /** Stops the asker's conversation that owns the reply; a miss is a no-op. */
+  stopByReaction(input: SlackFollowUpReactionStop): Promise<void>;
+}
+
+/** What the dispatch worker uses. */
+export interface SlackFollowUpDispatchStore {
+  isEligible(
+    key: SlackConversationKey,
+    message: SlackFollowUpMessage,
+  ): Promise<boolean>;
+  /**
+   * Stops the conversation's latest mention older than `beforeMessageTs`,
+   * keeping an earlier stop's time; no mention row is a no-op.
+   */
+  stopConversation(
+    key: SlackConversationKey,
+    beforeMessageTs: string,
+    now: Date,
+  ): Promise<void>;
+}
+
+export interface SlackFollowUpStore
+  extends SlackFollowUpIngressStore, SlackFollowUpDispatchStore {}
+
+/** The eligibility read's one row. */
+export interface SlackFollowUpWindow {
+  /** The latest older mention isn't stopped; null when there is none. */
+  readonly open: boolean | null;
+  readonly anchor: Date | null;
+}
+
+/** The rule applied to the eligibility read; pure, for the tests. */
+export function isSlackFollowUpEligible(
+  window: SlackFollowUpWindow,
+  eventTime: Date,
+): boolean {
+  return (
+    window.open === true &&
+    window.anchor !== null &&
+    eventTime.getTime() <= window.anchor.getTime() + SLACK_FOLLOW_UP_WINDOW_MS
+  );
+}
+
+/**
+ * The upper `ts` bound for a reaction: anything posted before the second
+ * after its `event_time`, which Slack sends in whole seconds.
+ */
+export function slackReactionTsBound(eventTime: Date): string {
+  return String(Math.floor(eventTime.getTime() / 1000) + 1);
+}
+
+const WindowRowsSchema = z.array(
+  z.object({ open: z.boolean().nullable(), anchor: z.date().nullable() }),
+);
+
+export const PRISMA_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
+  isEligible: async (key, message) => {
+    const { prisma } = await import('@/lib/prisma');
+    const { Prisma } = await import('../../../generated/client');
+    // Served by the (team, channel, thread, sender) index. `message_ts` is a
+    // validated Slack ts, so the numeric cast orders rows as Slack did.
+    const rows = WindowRowsSchema.parse(
+      await prisma.$queryRaw(Prisma.sql`
+        WITH conv AS (
+          SELECT "source", "message_ts", "follow_ups_stopped_at",
+                 "final_kind", "final_posted_at", "reply_completed_at",
+                 "result_kind", "result_posted_at", "sent_at"
+            FROM "slack_mention_dispatches"
+           WHERE "team_id" = ${key.teamId}
+             AND "app_id" = ${key.appId}
+             AND "channel_id" = ${key.channelId}
+             AND "thread_ts" = ${key.threadTs}
+             AND "sender_user_id" = ${key.senderUserId}
+        )
+        SELECT (SELECT "follow_ups_stopped_at" IS NULL FROM conv
+                 WHERE "source" = 'mention'
+                   AND "message_ts"::numeric < ${message.messageTs}::numeric
+                 ORDER BY "message_ts"::numeric DESC LIMIT 1) AS "open",
+               GREATEST(
+                 (SELECT max("final_posted_at") FROM conv
+                   WHERE "final_kind" = 'reply'),
+                 (SELECT max("result_posted_at") FROM conv
+                   WHERE "result_kind" = 'reply'),
+                 (SELECT max("sent_at") FROM conv
+                   WHERE "reply_completed_at" IS NULL)
+               ) AS "anchor"
+      `),
+    );
+    const row = rows[0];
+    return row !== undefined && isSlackFollowUpEligible(row, message.eventTime);
+  },
+  stopConversation: async (key, beforeMessageTs, now) => {
+    const { prisma } = await import('@/lib/prisma');
+    const { Prisma } = await import('../../../generated/client');
+    await prisma.$executeRaw(Prisma.sql`
+      UPDATE "slack_mention_dispatches"
+         SET "follow_ups_stopped_at" = COALESCE("follow_ups_stopped_at", ${now}),
+             "updated_at" = now()
+       WHERE "id" = (
+         SELECT "id" FROM "slack_mention_dispatches"
+          WHERE "team_id" = ${key.teamId}
+            AND "app_id" = ${key.appId}
+            AND "channel_id" = ${key.channelId}
+            AND "thread_ts" = ${key.threadTs}
+            AND "sender_user_id" = ${key.senderUserId}
+            AND "source" = 'mention'
+            AND "message_ts"::numeric < ${beforeMessageTs}::numeric
+          ORDER BY "message_ts"::numeric DESC
+          LIMIT 1
+       )
+    `);
+  },
+  stopByReaction: async (input) => {
+    const { prisma } = await import('@/lib/prisma');
+    const { Prisma } = await import('../../../generated/client');
+    const bound = slackReactionTsBound(input.eventTime);
+    // The reacted row is found through the (team, channel, final ts) or
+    // (team, channel, result ts) index: a ✋ on the acknowledgment or on the
+    // result it promised. Its sender must be the reactor, so only the asker's
+    // own ✋ counts.
+    await prisma.$executeRaw(Prisma.sql`
+      UPDATE "slack_mention_dispatches"
+         SET "follow_ups_stopped_at" = COALESCE("follow_ups_stopped_at", ${input.now}),
+             "updated_at" = now()
+       WHERE "id" = (
+         SELECT m."id"
+           FROM "slack_mention_dispatches" r
+           JOIN "slack_mention_dispatches" m
+             ON m."team_id" = r."team_id"
+            AND m."app_id" = r."app_id"
+            AND m."channel_id" = r."channel_id"
+            AND m."thread_ts" = r."thread_ts"
+            AND m."sender_user_id" = r."sender_user_id"
+          WHERE r."team_id" = ${input.teamId}
+            AND r."app_id" = ${input.appId}
+            AND r."channel_id" = ${input.channelId}
+            AND (r."final_message_ts" = ${input.replyTs}
+                 OR r."result_message_ts" = ${input.replyTs})
+            AND r."sender_user_id" = ${input.reactorUserId}
+            AND m."source" = 'mention'
+            AND m."message_ts"::numeric < ${bound}::numeric
+          ORDER BY m."message_ts"::numeric DESC
+          LIMIT 1
+       )
+    `);
+  },
+};

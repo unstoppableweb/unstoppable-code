@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="560" viewBox="0 0 880 560" role="img" aria-labelledby="title desc">
+  <title id="title">How your ChatGPT dot reaches your computer</title>
+  <desc id="desc">You call your ChatGPT dot from your phone. Your dot connects to Unstoppable Code over MCP after you sign in and choose what it can do. Unstoppable Code passes the work to the computer you approved, where your repositories, tasks and agents run. You approve the computer once, on the computer, and can pause or revoke access at any time.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="560" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">How it connects</text>
+    <text x="52" y="116" font-size="23" fill="#526677">Your voice in, real work on your own computer</text>
+    <rect x="52" y="170" width="220" height="200" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="76" y="214" font-size="26" font-weight="600">You</text>
+    <text x="76" y="252" font-size="21" fill="#526677">Calling your</text>
+    <text x="76" y="280" font-size="21" fill="#526677">ChatGPT dot</text>
+    <text x="76" y="308" font-size="21" fill="#526677">from your phone</text>
+    <rect x="330" y="170" width="220" height="200" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="354" y="214" font-size="26" font-weight="600">Unstoppable</text>
+    <text x="354" y="246" font-size="26" font-weight="600">Code</text>
+    <text x="354" y="284" font-size="21" fill="#526677">Your sign-in and</text>
+    <text x="354" y="312" font-size="21" fill="#526677">the access you</text>
+    <text x="354" y="340" font-size="21" fill="#526677">chose</text>
+    <rect x="608" y="170" width="220" height="200" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="632" y="214" font-size="26" font-weight="600">Your computer</text>
+    <text x="632" y="252" font-size="21" fill="#526677">Repos, tasks</text>
+    <text x="632" y="280" font-size="21" fill="#526677">and agents, right</text>
+    <text x="632" y="308" font-size="21" fill="#526677">where you left</text>
+    <text x="632" y="336" font-size="21" fill="#526677">them</text>
+    <path d="M272 270 L324 270" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="276" y="256" font-size="17" fill="#526677">MCP</text>
+    <path d="M550 270 L602 270" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="420" width="776" height="90" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="458" font-size="22">You approve the computer once, on the computer itself.</text>
+    <text x="80" y="490" font-size="22">Pause or revoke access whenever you like.</text>
+  </g>
+</svg>

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "eventId": "0e8af7d2-3c52-5f85-9ce2-3866cf247117",
+  "eventType": "EMAIL_SEND_REQUESTED",
+  "occurredAt": "2026-09-15T12:00:00.000Z",
+  "producer": "CANOPY_WEB",
+  "brand": "UNSTOPPABLE_CODE",
+  "recipients": [{ "email": "owner@example.com", "name": "Ada Lovelace" }],
+  "payload": {
+    "template": "generic-template",
+    "templateKey": "payment-method-removed",
+    "templateDataJson": "{\"card\":{\"brand\":\"Visa\",\"last4\":\"4242\"},\"attempts\":[1,2],\"notified\":true,\"note\":null}",
+    "businessKey": "pm_123"
+  }
+}

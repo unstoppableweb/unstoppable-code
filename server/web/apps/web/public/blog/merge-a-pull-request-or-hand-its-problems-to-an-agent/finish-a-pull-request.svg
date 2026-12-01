@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="680" viewBox="0 0 880 680" role="img" aria-labelledby="title desc">
+  <title id="title">Finishing a pull request from the status bar</title>
+  <desc id="desc">From the worktree status bar: Merge merges a clean, mergeable pull request. Unresolved comments open a warning offering View pull request on GitHub, Triage review comments or Merge anyway. Merge conflicts show Resolve, Commit and Push, which starts an agent chat. Failed checks show Fix next to the CI badge, which starts an agent chat to fix them.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="680" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">What the status bar offers</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Pull request on GitHub, desktop version 0.26.12</text>
+    <rect x="52" y="150" width="300" height="96" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="78" y="192" font-size="26" font-weight="600">Ready to merge</text>
+    <text x="78" y="226" font-size="23" fill="#526677">clean worktree</text>
+    <path d="M356 198 L452 198" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="458" y="150" width="370" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="484" y="206" font-size="26" font-weight="600">Merge</text>
+    <rect x="52" y="270" width="300" height="96" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="78" y="312" font-size="26" font-weight="600">Open comments</text>
+    <text x="78" y="346" font-size="23" fill="#526677">or unknown state</text>
+    <path d="M356 318 L452 318" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="458" y="270" width="370" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="484" y="312" font-size="24">Triage review comments</text>
+    <text x="484" y="346" font-size="24">or Merge anyway</text>
+    <rect x="52" y="390" width="300" height="96" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="78" y="432" font-size="26" font-weight="600">Merge conflicts</text>
+    <text x="78" y="466" font-size="23" fill="#526677">reported by GitHub</text>
+    <path d="M356 438 L452 438" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="458" y="390" width="370" height="96" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="484" y="432" font-size="24">Resolve, Commit &amp; Push</text>
+    <text x="484" y="466" font-size="23" fill="#526677">agent chat</text>
+    <rect x="52" y="510" width="300" height="96" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="78" y="552" font-size="26" font-weight="600">Checks failed</text>
+    <text x="78" y="586" font-size="23" fill="#526677">CI badge</text>
+    <path d="M356 558 L452 558" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="458" y="510" width="370" height="96" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="484" y="552" font-size="24">Fix</text>
+    <text x="484" y="586" font-size="23" fill="#526677">agent chat</text>
+    <text x="52" y="648" font-size="22" fill="#526677">Read what an agent changed before you merge.</text>
+  </g>
+</svg>

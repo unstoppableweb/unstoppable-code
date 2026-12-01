@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">Pair the mobile app with your desktop</title>
+  <desc id="desc">Enable Remote Control in the desktop app to show a six-digit code, enter it in the mobile app's Workspaces tab and tap Connect, then read and steer that computer's chats from the phone. The desktop app has to stay running; the code expires after 10 minutes.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Pair your phone with the desktop</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Unstoppable mobile app version 1.0</text>
+    <rect x="52" y="152" width="360" height="150" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="194" font-size="23" fill="#526677">Desktop app</text>
+    <text x="78" y="232" font-size="27" font-weight="600">Enable Remote Control</text>
+    <text x="78" y="270" font-size="23" fill="#526677">shows a six-digit code</text>
+    <path d="M414 227 L462 227" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="468" y="152" width="360" height="150" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="494" y="194" font-size="23" fill="#526677">Mobile app, Workspaces</text>
+    <text x="494" y="232" font-size="27" font-weight="600">Enter the code</text>
+    <text x="494" y="270" font-size="23" fill="#526677">and tap Connect</text>
+    <path d="M648 304 L648 350" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="356" width="776" height="150" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="78" y="400" font-size="27" font-weight="600">Steer that computer's chats from the phone</text>
+    <text x="78" y="440" font-size="23" fill="#526677">read a conversation, send a message,</text>
+    <text x="78" y="474" font-size="23" fill="#526677">stop a turn or start a new conversation</text>
+    <text x="52" y="560" font-size="23" fill="#526677">The desktop app has to stay running and online.</text>
+    <text x="52" y="594" font-size="23" fill="#526677">The code expires after 10 minutes.</text>
+  </g>
+</svg>

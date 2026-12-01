@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="560" viewBox="0 0 880 560" role="img" aria-labelledby="title desc">
+  <title id="title">Secrets and approval modes</title>
+  <desc id="desc">In Ask and Accept edits, the agent uses secrets only through its tools, every command with secrets shows an approval card and output is redacted. In Full access, commands run without a card, and in Claude and Codex chats the agent's own commands also get the secrets, so it could print one and redaction is best effort.</desc>
+  <rect x="0" y="0" width="880" height="560" rx="24" fill="#F7F6F1"/>
+  <text x="40" y="66" font-family="Inter, Arial, sans-serif" font-size="36" font-weight="600" fill="#142638">Secrets and approval modes</text>
+  <text x="40" y="104" font-family="Inter, Arial, sans-serif" font-size="25" fill="#526677">What you see before a command uses a secret</text>
+  <rect x="40" y="150" width="380" height="270" rx="16" fill="#DDEEE7" stroke="#25735E" stroke-width="2"/>
+  <text x="62" y="196" font-family="Inter, Arial, sans-serif" font-size="27" font-weight="600" fill="#142638">Ask, Accept edits</text>
+  <text x="62" y="242" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">Every command with secrets</text>
+  <text x="62" y="272" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">shows a card first:</text>
+  <text x="62" y="302" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">"Run a command with secrets?"</text>
+  <text x="62" y="348" font-family="Inter, Arial, sans-serif" font-size="23" fill="#526677">Only the tools get values;</text>
+  <text x="62" y="378" font-family="Inter, Arial, sans-serif" font-size="23" fill="#526677">output is redacted</text>
+  <rect x="460" y="150" width="380" height="270" rx="16" fill="#FBEFD9" stroke="#6B4A00" stroke-width="2"/>
+  <text x="482" y="196" font-family="Inter, Arial, sans-serif" font-size="27" font-weight="600" fill="#142638">Full access</text>
+  <text x="482" y="242" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">Commands run without</text>
+  <text x="482" y="272" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">a card</text>
+  <text x="482" y="318" font-family="Inter, Arial, sans-serif" font-size="23" fill="#6B4A00">In Claude and Codex chats,</text>
+  <text x="482" y="348" font-family="Inter, Arial, sans-serif" font-size="23" fill="#6B4A00">the agent's own commands</text>
+  <text x="482" y="378" font-family="Inter, Arial, sans-serif" font-size="23" fill="#6B4A00">also get the secrets, so</text>
+  <text x="482" y="408" font-family="Inter, Arial, sans-serif" font-size="23" fill="#6B4A00">it could print one</text>
+  <rect x="40" y="450" width="800" height="70" rx="16" fill="#FFFFFF" stroke="#D8DDD9" stroke-width="2"/>
+  <text x="62" y="494" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">Saved approval rules never answer these cards for you.</text>
+</svg>

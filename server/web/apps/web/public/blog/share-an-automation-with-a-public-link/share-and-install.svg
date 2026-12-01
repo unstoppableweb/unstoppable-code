@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="660" viewBox="0 0 880 660" role="img" aria-labelledby="title desc">
+  <title id="title">Sharing an automation and installing it from a public link</title>
+  <desc id="desc">The author picks Public in Share automation and copies the link; secrets and input values are never included. Anyone can open the public page and review what the automation does and needs. Install opens the desktop app, where the recipient picks a project and installs a disabled copy. The recipient then reviews the schedule and enables it.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="660" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">From one person's app to another's</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Public automation links, version 1.7.1</text>
+    <rect x="52" y="160" width="360" height="170" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="78" y="204" font-size="27" font-weight="600">1. Author shares</text>
+    <text x="78" y="246" font-size="23" fill="#526677">Sharing scope: Public</text>
+    <text x="78" y="282" font-size="23" fill="#526677">Copy link</text>
+    <rect x="468" y="160" width="360" height="170" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="494" y="204" font-size="27" font-weight="600">2. Anyone reviews</text>
+    <text x="494" y="246" font-size="23" fill="#526677">What it does, what it</text>
+    <text x="494" y="282" font-size="23" fill="#526677">needs, dependencies</text>
+    <rect x="52" y="380" width="360" height="170" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="424" font-size="27" font-weight="600">3. Install in the app</text>
+    <text x="78" y="466" font-size="23" fill="#526677">Pick a project, then</text>
+    <text x="78" y="502" font-size="23" fill="#526677">Install disabled</text>
+    <rect x="468" y="380" width="360" height="170" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="494" y="424" font-size="27" font-weight="600">4. Set it up</text>
+    <text x="494" y="466" font-size="23" fill="#526677">Review the schedule,</text>
+    <text x="494" y="502" font-size="23" fill="#526677">then enable it</text>
+    <path d="M412 245 L462 245" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M648 330 L232 374" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M412 465 L462 465" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="52" y="610" font-size="22" fill="#526677">Secrets and input values are never included in a shared automation.</text>
+  </g>
+</svg>

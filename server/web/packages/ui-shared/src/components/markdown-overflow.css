@@ -1,0 +1,99 @@
+/* Keep intrinsic rich-content widths inside the reading column. Native scrollbars
+   inherit the host's theme and scrollbar visibility preference. */
+.canopy-markdown-scroll {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: auto;
+  overscroll-behavior-x: contain;
+}
+
+.canopy-markdown-scroll:focus-visible,
+.markdown-code-copy-host > pre:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: -2px;
+}
+
+.canopy-markdown-table > table {
+  width: 100%;
+  table-layout: auto;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
+.markdown-code-copy-host {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.markdown-code-copy-host > pre,
+.markdown-code-copy-host > pre > code {
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.markdown-code-copy-host > pre {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+/* KaTeX keeps indivisible notation in inline-block bases. Allow wrapping only
+   between those bases; a fraction/matrix wider than the column still scrolls. */
+.canopy-markdown-math[data-math-display='true'] > .katex-display {
+  width: auto;
+}
+
+.canopy-markdown-math[data-math-display='true']
+  .katex-display
+  > .katex
+  > .katex-html {
+  display: block;
+  width: fit-content;
+  min-width: 100%;
+  white-space: normal;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+/* Do not turn dense tables into columns of single letters in narrow panels. */
+.canopy-markdown-table > table th,
+.canopy-markdown-table > table td {
+  box-sizing: content-box;
+  min-width: 6ch;
+}
+
+.canopy-markdown-table > table [data-compact='true'] {
+  min-width: 0;
+  white-space: nowrap;
+}
+
+/* Numbered equations need their own line after wrapping; absolute positioning
+   can place the label on top of the first or last term. */
+.canopy-markdown-math[data-math-display='true']
+  .katex-display
+  > .katex
+  > .katex-html
+  > .katex-tag {
+  position: static;
+  display: block;
+  margin-top: 0.5em;
+  text-align: right;
+}
+
+@media (hover: none) {
+  .markdown-code-copy-host > .markdown-code-copy-control {
+    position: static;
+    display: flex;
+    justify-content: flex-end;
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .markdown-code-copy-control button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

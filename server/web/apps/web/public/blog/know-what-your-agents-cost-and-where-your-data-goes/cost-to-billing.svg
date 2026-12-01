@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="930" viewBox="0 0 880 930" role="img" aria-labelledby="title desc">
+  <title id="title">From agent work to a labeled cost</title>
+  <desc id="desc">Chat turns, subagents, delegations, workflow steps and background work feed one Cost panel total for a worktree, Cowork or Orchestrator entry. The By billing view then labels each part: Claude on an API key shows the amount Claude reports; Codex shows an estimate from published prices; subscription work is an estimate at API prices, not a charge; organization gateway and local model work shows tokens only, as Not priced. The figures come from records on your machine and are not an invoice.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="930" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">From agent work to a labeled cost</text>
+    <text x="52" y="116" font-size="25" fill="#526677">What the Cost panel adds up, and how exact each part is</text>
+
+    <rect x="52" y="150" width="776" height="150" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="194" font-size="28" font-weight="600">By source</text>
+    <text x="80" y="236" font-size="23">Chat turns · Subagents · Delegations</text>
+    <text x="80" y="272" font-size="23">Workflow steps (every attempt) · Background</text>
+
+    <path d="M440 303 L 440 338" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+
+    <rect x="52" y="344" width="776" height="96" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="386" font-size="28" font-weight="600">One total for the entry</text>
+    <text x="80" y="422" font-size="23" fill="#526677">Worktree, Cowork entry or Orchestrator entry</text>
+
+    <path d="M440 443 L 440 478" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+
+    <rect x="52" y="484" width="776" height="356" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="528" font-size="28" font-weight="600">By billing</text>
+    <rect x="80" y="548" width="720" height="62" rx="10" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="104" y="588" font-size="23">Claude on an API key: the amount Claude reports</text>
+    <rect x="80" y="622" width="720" height="62" rx="10" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="104" y="662" font-size="23">Codex: an estimate from published prices</text>
+    <rect x="80" y="696" width="720" height="62" rx="10" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="104" y="736" font-size="23">Subscription: estimate at API prices, not a charge</text>
+    <rect x="80" y="770" width="720" height="56" rx="10" fill="#F7F6F1" stroke="#D8DDD9"/>
+    <text x="104" y="806" font-size="23">Organization gateway, local model: Not priced</text>
+
+    <text x="52" y="884" font-size="21" fill="#526677">US dollars from records on your machine. Not an invoice: your</text>
+    <text x="52" y="912" font-size="21" fill="#526677">provider's billing page is the record of what you were charged.</text>
+  </g>
+</svg>

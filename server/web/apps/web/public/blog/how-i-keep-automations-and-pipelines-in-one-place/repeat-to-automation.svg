@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="820" viewBox="0 0 880 820" role="img" aria-labelledby="title desc">
+  <title id="title">From a repeated task to an automation</title>
+  <desc id="desc">Send a task from New task. Later, send a similar task in the same project. The app asks "Turn this into an automation?", with Not now and Create automation. Create automation opens a draft with the name, prompt and project filled in. Choose when it runs and save. Nothing is saved or scheduled until you save, and Settings, General, Suggestions turns the offer off.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M1 1 6 4 1 7" fill="none" stroke="#526677" stroke-width="1.4"/></marker>
+  </defs>
+  <rect width="880" height="820" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">From a repeated task to an automation</text>
+    <text x="52" y="118" font-size="25" fill="#526677">The offer only drafts. You decide when it runs.</text>
+    <g text-anchor="middle">
+      <rect x="140" y="148" width="600" height="80" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+      <text x="440" y="198" font-size="27">Send a task from New task</text>
+      <rect x="140" y="268" width="600" height="80" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+      <text x="440" y="318" font-size="27">Send a similar one in the same project</text>
+      <rect x="140" y="388" width="600" height="100" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+      <text x="440" y="430" font-size="28" font-weight="600">Turn this into an automation?</text>
+      <text x="440" y="466" font-size="23" fill="#526677">Not now · Create automation</text>
+      <rect x="140" y="528" width="600" height="80" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+      <text x="440" y="578" font-size="27">Draft with name, prompt and project</text>
+      <rect x="140" y="648" width="600" height="80" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+      <text x="440" y="698" font-size="27">Choose when it runs, then Save</text>
+    </g>
+    <path d="M440 230v34" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M440 350v34" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M440 490v34" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M440 610v34" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="440" y="784" text-anchor="middle" font-size="23" fill="#526677">Turn it off in Settings › General › Suggestions.</text>
+  </g>
+</svg>

@@ -1,0 +1,15 @@
+-- AlterEnum
+-- Adds the mid-period plan-change top-up charge kind used when an org upgrades
+-- its tier inside a paid period (`plan-change-service.ts`). Added in its own
+-- migration: a new enum value cannot be referenced in the same transaction it is
+-- created in.
+--
+-- Datastream: `billing_charges` is published with an explicit column list that
+-- already includes `kind` (see
+-- `manual-migrations/20260801_add_billing_refunds_to_datastream_publication/`).
+-- Adding an enum LABEL does not change the column list or the column's
+-- Datastream unified type (Postgres enums map to STRING), so no publication
+-- migration and no destination schema change are required — only a new string
+-- value appears in the existing `kind` column. This mirrors the finding recorded
+-- for `SEAT_PRORATION` in 20260730000000_add_seat_proration_charge_kind.
+ALTER TYPE "BillingChargeKind" ADD VALUE 'PLAN_CHANGE_PRORATION';

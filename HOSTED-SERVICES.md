@@ -1,9 +1,14 @@
 # What runs on our servers
 
 The Unstoppable Code desktop and mobile apps in this repository are open
-source. Some of their features rely on services we run, and those services stay
-closed source. This page lists each one: what it does, which features depend
-on it, what data it handles, and what you'd need to replace to run without it.
+source, and so is our server. The apps you download from us use services we
+run for some of their features. The source for two of them, the web app and
+the device relay, is in `server/`; the rest stay closed source. This page lists
+each one: what it does, which features depend on it, what data it handles, and
+what you'd need to replace to run without it.
+
+This page describes our hosted service. A server you run yourself handles its
+own data.
 
 It's written for two kinds of reader:
 
@@ -14,6 +19,11 @@ It's written for two kinds of reader:
 
 It covers the desktop and mobile apps. Browsing our website is covered by our
 [privacy policy](https://unstoppable.ai/privacy).
+
+Prebuilt apps, from our site or the app stores, always use our hosted service.
+To use a server you run, build the desktop app from source with
+`pnpm run build:selfhost`; see
+[Running without our services](#running-without-our-services).
 
 ## At a glance
 
@@ -120,8 +130,8 @@ How to stop each one:
   the Remote Control inventory.
 - **Feedback reports:** untick diagnostics before you send a report.
 - **Push notifications:** sign out of the mobile app.
-- **Update checks:** turn off **Check for updates automatically** in
-  **Settings → General → Updates**. The desktop app then checks only when you
+- **Update checks:** set **Automatic updates** to **Off** in
+  **Settings → About**. The desktop app then checks only when you
   click **Check for updates**. Builds from source don't check for updates.
   If the app can't read your settings, it keeps checking, so security fixes
   still arrive.
@@ -291,8 +301,9 @@ intake. It also hosts an MCP server that lets outside agents act for you.
 **Without it:** you can't sign in, so every feature that needs an account
 stops working.
 
-**Replacing it:** it's an HTTPS REST API. We don't publish a spec for it yet.
-See [Running without our services](#running-without-our-services).
+**Replacing it:** its source is in `server/web`, with a Docker Compose setup
+to run it. [Features](server/web/guide/features.md) lists what works on a
+server you run. See [Running without our services](#running-without-our-services).
 
 ### AI gateway and AI credits
 
@@ -321,7 +332,9 @@ selection, and organization memory.
 organization memory.
 
 **Replacing it:** use your own Anthropic- and OpenAI-compatible gateway for
-Claude Code and Codex chats. See the [AI gateway guide](docs/ai-gateway.md).
+Claude Code and Codex chats. See the [AI gateway guide](docs/ai-gateway.md). A
+server you run has no AI credits, and its hosted models need a model gateway
+you bring.
 
 ### Cloud agent service
 
@@ -337,7 +350,8 @@ billed to AI credits.
 **Without it:** cloud chats aren't available. Chats on your computer still
 work.
 
-**Replacing it:** there's no replacement today.
+**Replacing it:** there's no replacement today. It isn't part of the server
+source in `server/`.
 
 ### Device relay
 
@@ -354,7 +368,9 @@ device IDs and error reasons.
 
 **Without it:** Remote Control and Remote access don't work.
 
-**Replacing it:** it's a WebSocket relay.
+**Replacing it:** it's a WebSocket relay. Its source is in
+`server/device-relay`, and the server's Docker Compose setup builds and runs
+it.
 
 ### Email and push notifications
 
@@ -369,7 +385,8 @@ include a line from a chat summary or a branch name.
 
 **Without it:** you don't get email or push notifications.
 
-**Replacing it:** there's no replacement today.
+**Replacing it:** a server you run sends email through your own SMTP server.
+Push notifications aren't available on it.
 
 ### Updates and downloads
 
@@ -418,23 +435,27 @@ skill safety check off and shows skills as not checked.
 
 ## Running without our services
 
-| Feature                                 | Fully local | Bring your own | Hosted by us                          |
-| --------------------------------------- | ----------- | -------------- | ------------------------------------- |
-| Chats on your own plan                  | Yes         |                |                                       |
-| Local models                            | Yes         |                |                                       |
-| Worktrees, pipelines, and local memory  | Yes         |                |                                       |
-| Your own AI gateway                     |             | Yes            | Stores settings when you're signed in |
-| AI credits, hosted models, and **Auto** |             |                | Yes                                   |
-| Sign-in, organizations, and policies    |             |                | Yes                                   |
-| Remote Control and Remote access        |             |                | Yes                                   |
-| Cloud chats                             |             |                | Yes                                   |
-| Sharing and the marketplace             |             |                | Yes                                   |
-| Push notifications                      |             |                | Yes                                   |
+| Feature                                 | Fully local | Bring your own | Your own server                                                                                                               | Hosted by us                          |
+| --------------------------------------- | ----------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| Chats on your own plan                  | Yes         |                |                                                                                                                               |                                       |
+| Local models                            | Yes         |                |                                                                                                                               |                                       |
+| Worktrees, pipelines, and local memory  | Yes         |                |                                                                                                                               |                                       |
+| Your own AI gateway                     |             | Yes            |                                                                                                                               | Stores settings when you're signed in |
+| AI credits, hosted models, and **Auto** |             |                | No credits. Hosted models need your own gateway. [See Features](server/web/guide/features.md)                                 | Yes                                   |
+| Sign-in, organizations, and policies    |             |                | Yes. Invites need an SMTP server, and other sign-in providers need your own app. [See Features](server/web/guide/features.md) | Yes                                   |
+| Remote Control and Remote access        |             |                | With a desktop app built for it, not the mobile app. [See Features](server/web/guide/features.md)                             | Yes                                   |
+| Cloud chats                             |             |                | No                                                                                                                            | Yes                                   |
+| Sharing and the marketplace             |             |                | Shared artifacts work. [See Features](server/web/guide/features.md)                                                           | Yes                                   |
+| Push notifications                      |             |                | No                                                                                                                            | Yes                                   |
 
 "Fully local" means it works without our services. Chats on your own plan
-still go to your provider.
+still go to your provider. "Your own server" means the server in `server/`,
+run with a desktop app built for it.
 
-If you point the apps away from our services, you lose or need to replace:
+If you point the apps away from our services, here's what you lose or need to
+replace.
+
+With the local-only build:
 
 - [ ] Sign-in and accounts
 - [ ] Organization policies
@@ -443,6 +464,15 @@ If you point the apps away from our services, you lose or need to replace:
 - [ ] Sharing and the marketplace
 - [ ] Cloud chats
 - [ ] Push notifications
+
+With the self-host build and your own server:
+
+- [ ] Cloud chats
+- [ ] Push notifications
+- [ ] AI credits
+
+[Features](server/web/guide/features.md) has the full list for your own
+server.
 
 How to point the apps elsewhere:
 
@@ -459,13 +489,16 @@ How to point the apps elsewhere:
   services off, like the local-only build. See
   [Build for your own server](clients/desktop/README.md#build-for-your-own-server)
   for how to set the address.
+- **Server:** run `server/web` with Docker Compose. See the server's
+  [quickstart](server/web/README.md#quickstart).
 - **Mobile:** set the `UNSTOPPABLE_CODE_API_BASE_URL_PRODUCTION` and
   `UNSTOPPABLE_CODE_API_BASE_URL_STAGING` build defines. See the
   [mobile build instructions](clients/mobile/README.md).
 
 A replacement needs three kinds of service: an HTTPS REST API for accounts and
 cloud features, a WebSocket relay for Remote Control and Remote access, and an
-Anthropic- and OpenAI-compatible model gateway. We don't publish a spec for the web API yet.
+Anthropic- and OpenAI-compatible model gateway. The REST API and the relay are
+the two parts in `server/`. The model gateway is one you bring.
 
 ## Privacy, retention, and security
 
@@ -473,4 +506,4 @@ Our [privacy policy](https://unstoppable.ai/privacy) describes what we keep,
 how long we keep it, and how we use it. To report a security problem, see
 [SECURITY.md](SECURITY.md).
 
-Last reviewed: 2026-11-16
+Last reviewed: 2026-11-30

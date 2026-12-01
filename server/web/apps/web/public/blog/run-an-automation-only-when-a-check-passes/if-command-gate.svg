@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">How an If Command gates an automation</title>
+  <desc id="desc">When the schedule fires, the If Command runs first. Exit code 0 runs the action, and the command's standard output can be inserted into the prompt. Any other exit code skips the action and records the run as skipped. A timeout after 60 seconds or an error records the run as a failure. Reaching the output cap runs the action without waiting for an exit code.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">One check before the agent runs</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Automations, If Command (optional), version 0.26.11</text>
+    <rect x="52" y="150" width="240" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="192" font-size="27" font-weight="600">Schedule</text>
+    <text x="80" y="226" font-size="23" fill="#526677">fires</text>
+    <path d="M296 198 L364 198" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="370" y="150" width="458" height="96" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="398" y="192" font-size="27" font-weight="600">If Command runs</text>
+    <text x="398" y="226" font-size="23" fill="#526677">your shell check, up to 60 seconds</text>
+    <path d="M440 250 L190 322" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M600 250 L600 322" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="328" width="380" height="190" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="372" font-size="27" font-weight="600">Exit 0</text>
+    <text x="80" y="414" font-size="23">The action runs</text>
+    <text x="80" y="450" font-size="23">Output can go into</text>
+    <text x="80" y="484" font-size="23">the prompt</text>
+    <rect x="460" y="328" width="368" height="190" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="488" y="372" font-size="27" font-weight="600">Any other exit</text>
+    <text x="488" y="414" font-size="23">The action is skipped</text>
+    <text x="488" y="450" font-size="23">Recorded as skipped,</text>
+    <text x="488" y="484" font-size="23">not failed</text>
+    <rect x="52" y="540" width="776" height="56" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="576" font-size="23">Output cap reached: action runs. Timeout or spawn error: failure.</text>
+  </g>
+</svg>

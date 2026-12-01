@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">Three statuses for everything you install</title>
+  <desc id="desc">Three statuses for an installed skill, plugin, MCP server or collection. Active means it is added to every new chat. Available means it stays installed and out of new chats, and you call it with a slash when you need it. Disabled means it is installed but turned off everywhere, including collections, subagents and pipelines.</desc>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Three statuses for everything you install</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Skills, plugins, MCP servers and collections in Customize.</text>
+    <rect x="52" y="152" width="776" height="118" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="200" font-size="31" font-weight="600">Active</text>
+    <text x="270" y="200" font-size="27">Added to every new chat</text>
+    <text x="270" y="240" font-size="23" fill="#526677">Example: test conventions skill, GitHub server</text>
+    <rect x="52" y="290" width="776" height="118" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="338" font-size="31" font-weight="600">Available</text>
+    <text x="270" y="338" font-size="27">Installed; call it with / when needed</text>
+    <text x="270" y="378" font-size="23" fill="#526677">Example: a release notes skill</text>
+    <rect x="52" y="428" width="776" height="118" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="476" font-size="31" font-weight="600">Disabled</text>
+    <text x="270" y="476" font-size="27">Installed, but turned off everywhere</text>
+    <text x="270" y="516" font-size="23" fill="#526677">Also in collections, subagents and pipelines</text>
+    <text x="440" y="600" text-anchor="middle" font-size="23" fill="#526677">Changes apply from the next chat or turn. Names are examples.</text>
+  </g>
+</svg>

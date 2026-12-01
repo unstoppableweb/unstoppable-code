@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="720" viewBox="0 0 880 720" role="img" aria-labelledby="title desc">
+  <title id="title">Who you can message</title>
+  <desc id="desc">From a subagent's chat, the To control sends a message to the subagent itself, to its parent with a reference to the subagent attached, or to the root chat. Messaging needs managed delegation; Claude Code and Codex subagents are view-only.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M1 1 6 4 1 7" fill="none" stroke="#526677" stroke-width="1.4"/></marker>
+  </defs>
+  <rect width="880" height="720" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Who you can message</text>
+    <text x="52" y="118" font-size="25" fill="#526677">The To control in a subagent's chat.</text>
+    <rect x="52" y="150" width="776" height="80" rx="12" fill="#E9EEFD"/>
+    <path d="M80 176h28v21H93l-9 8v-8h-4z" fill="none" stroke="#315CD8" stroke-width="3" stroke-linejoin="round"/>
+    <text x="130" y="201" font-size="29" font-weight="600">A subagent's chat</text>
+    <path d="M96 230v352" fill="none" stroke="#526677" stroke-width="2"/>
+    <path d="M96 314h46" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M96 444h46" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M96 574h46" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="156" y="266" width="672" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="184" y="306" font-size="28" font-weight="600">This subagent</text>
+    <text x="184" y="342" font-size="23" fill="#526677">Starts a new run, or waits so you can steer or interrupt</text>
+    <rect x="156" y="396" width="672" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="184" y="436" font-size="28" font-weight="600">Its parent</text>
+    <text x="184" y="472" font-size="23" fill="#526677">Sent with a reference to this subagent</text>
+    <rect x="156" y="526" width="672" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="184" y="566" font-size="28" font-weight="600">Root chat</text>
+    <text x="184" y="602" font-size="23" fill="#526677">A normal message to the main chat</text>
+    <text x="440" y="676" text-anchor="middle" font-size="22" fill="#526677">Needs managed delegation. Claude Code and Codex subagents are view-only.</text>
+  </g>
+</svg>

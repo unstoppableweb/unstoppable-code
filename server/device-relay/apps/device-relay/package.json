@@ -1,0 +1,27 @@
+{
+  "name": "@canopy/device-relay",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Stateless WebSocket relay for end-to-end encrypted device-to-device frames.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/server.ts"
+  },
+  "dependencies": {
+    "@canopy/backend-logging": "workspace:*",
+    "@canopy/protocol": "workspace:*",
+    "ws": "^8.20.0"
+  },
+  "devDependencies": {
+    "@swc/jest": "0.2.39",
+    "@types/jest": "^30.0.0",
+    "@types/node": "^20",
+    "@types/ws": "^8.18.1",
+    "@typescript/native": "npm:typescript@7.0.2",
+    "esbuild": "^0.25.12",
+    "jest": "^30.3.0",
+    "tsx": "^4.21.0",
+    "typescript": "npm:@typescript/typescript6@6.0.2"
+  }
+}

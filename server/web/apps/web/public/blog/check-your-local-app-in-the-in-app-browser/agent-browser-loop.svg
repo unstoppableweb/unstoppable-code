@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">The agent's browser loop in version 0.26.0</title>
+  <desc id="desc">The agent changes the code, reloads the local page, clicks, fills fields and presses keys, then reads console messages, failed network requests and a screenshot before reporting. The in-app browser loads only localhost, 127.0.0.1 and ::1; other addresses open in your external browser.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">The agent checks its own change</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Browser actions in a worktree chat, version 0.26.0</text>
+    <rect x="52" y="160" width="360" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="206" font-size="27" font-weight="600">1. Change the code</text>
+    <text x="78" y="242" font-size="23" fill="#526677">in the worktree</text>
+    <path d="M416 215 L462 215" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="468" y="160" width="360" height="110" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="494" y="206" font-size="27" font-weight="600">2. Reload the page</text>
+    <text x="494" y="242" font-size="23" fill="#526677">open, navigate, reload</text>
+    <path d="M648 274 L648 316" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="468" y="322" width="360" height="110" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="494" y="368" font-size="27" font-weight="600">3. Use the page</text>
+    <text x="494" y="404" font-size="23" fill="#526677">click, fill, press a key</text>
+    <path d="M464 377 L418 377" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="322" width="360" height="110" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="78" y="368" font-size="27" font-weight="600">4. Read the result</text>
+    <text x="78" y="404" font-size="23" fill="#526677">console, failures, screenshot</text>
+    <rect x="52" y="470" width="776" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="78" y="514" font-size="23">Loads only localhost, 127.0.0.1 and ::1 in this release.</text>
+    <text x="78" y="550" font-size="23">Other addresses open in your external browser.</text>
+  </g>
+</svg>

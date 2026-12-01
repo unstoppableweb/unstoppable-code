@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="790" viewBox="0 0 880 790" role="img" aria-labelledby="title desc">
+  <title id="title">The life of one workflow</title>
+  <desc id="desc">Repeat a task and choose Create automation, or describe the steps to the Workflow Assistant. Set its trigger and an optional If command. Use a matrix job to run one job across several variants. Watch its runs in Runs and answer any that are Waiting for you. Share it with a public link, and the recipient chooses Install and enable to get their own copy, which is turned on when installed.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#526677"/>
+    </marker>
+  </defs>
+  <rect width="880" height="790" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">The life of one workflow</text>
+    <text x="52" y="118" font-size="25" fill="#526677">From a first draft to a shared copy.</text>
+    <rect x="52" y="152" width="776" height="82" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="187" font-size="28" font-weight="600">1. Start it</text>
+    <text x="80" y="218" font-size="23" fill="#526677">Create automation, or ask the Workflow Assistant</text>
+    <rect x="52" y="270" width="776" height="82" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="305" font-size="28" font-weight="600">2. Decide when it runs</text>
+    <text x="80" y="336" font-size="23" fill="#526677">Trigger, plus an optional If command</text>
+    <rect x="52" y="388" width="776" height="82" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="423" font-size="28" font-weight="600">3. Scale the steps</text>
+    <text x="80" y="454" font-size="23" fill="#526677">A matrix job runs one job across variants</text>
+    <rect x="52" y="506" width="776" height="82" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="541" font-size="28" font-weight="600">4. Watch its runs</text>
+    <text x="80" y="572" font-size="23" fill="#526677">Runs tab: Respond when it's Waiting for you</text>
+    <rect x="52" y="624" width="776" height="82" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="659" font-size="28" font-weight="600">5. Share it</text>
+    <text x="80" y="690" font-size="23" fill="#526677">Public link; the recipient chooses Install and enable</text>
+    <text x="440" y="752" text-anchor="middle" font-size="23" fill="#526677">An installed copy is turned on as soon as it is installed.</text>
+  </g>
+  <g fill="none" stroke="#526677" stroke-width="3">
+    <path d="M440 234V266" marker-end="url(#arrow)"/>
+    <path d="M440 352V384" marker-end="url(#arrow)"/>
+    <path d="M440 470V502" marker-end="url(#arrow)"/>
+    <path d="M440 588V620" marker-end="url(#arrow)"/>
+  </g>
+</svg>

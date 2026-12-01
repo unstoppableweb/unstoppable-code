@@ -1,7 +1,7 @@
 # Published to the public repository as .github/workflows/verify-source.yml.
 # A light, dependency-free check that each published commit carries the files
 # every export must include. Exports are built and tested privately before
-# publication; this workflow never installs, builds, or runs client code.
+# publication; this workflow never installs, builds, or runs published code.
 name: Verify source
 
 on:
@@ -38,6 +38,25 @@ jobs:
           for client in "${clients[@]}"; do
             for file in LICENSE README.md; do
               test -s "$client$file" || { echo "::error file=$client$file::Missing or empty"; exit 1; }
+            done
+          done
+
+      - name: Check the server has a license and readme
+        run: |
+          set -euo pipefail
+          # The server was first published after the clients, so older commits
+          # have no server folder. When it exists, both parts are required.
+          if [ ! -e server ] && [ ! -L server ]; then
+            echo "No server source in this commit"
+            exit 0
+          fi
+          shopt -s nullglob
+          for root in server/web server/device-relay; do
+            [ -d "$root" ] || { echo "::error::Missing $root"; exit 1; }
+          done
+          for root in server/*/; do
+            for file in LICENSE README.md; do
+              test -s "$root$file" || { echo "::error file=$root$file::Missing or empty"; exit 1; }
             done
           done
 

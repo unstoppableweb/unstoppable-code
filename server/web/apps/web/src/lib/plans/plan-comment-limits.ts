@@ -1,0 +1,2 @@
+export const MAX_COMMENT_THREADS = 1000;
+export const MAX_COMMENTS_PER_THREAD = 500;

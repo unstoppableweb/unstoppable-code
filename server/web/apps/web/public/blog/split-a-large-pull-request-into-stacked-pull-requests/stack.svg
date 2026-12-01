@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">The pull requests a split creates</title>
+  <desc id="desc">Child pull requests 1 to 3 each merge into the integration branch, either directly or by stacking on the child they depend on. The integration pull request, titled with the original title plus (split), targets the original base branch. The original pull request is closed with a link to the integration pull request.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">What a split leaves behind</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Child names are examples.</text>
+    <rect x="52" y="150" width="330" height="80" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="200" font-size="25">[1/3] Refactor parser</text>
+    <rect x="52" y="260" width="330" height="80" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="310" font-size="25">[2/3] Add new option</text>
+    <rect x="52" y="370" width="330" height="80" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="420" font-size="25">[3/3] Docs and tests</text>
+    <path d="M217 258 L 217 234" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="232" y="252" font-size="20" fill="#526677">depends on</text>
+    <path d="M386 190 L 476 280" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M386 410 L 476 330" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="486" y="250" width="342" height="110" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="510" y="294" font-size="26" font-weight="600">Integration PR</text>
+    <text x="510" y="332" font-size="23">Original title (split)</text>
+    <path d="M657 364 L 657 424" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="486" y="434" width="342" height="70" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="510" y="478" font-size="25">Original base branch</text>
+    <rect x="52" y="480" width="330" height="80" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="76" y="516" font-size="23">Original PR: closed,</text>
+    <text x="76" y="546" font-size="23">links the integration PR</text>
+    <text x="52" y="604" font-size="23" fill="#526677">Merge children into the integration branch in order, then the integration PR.</text>
+  </g>
+</svg>

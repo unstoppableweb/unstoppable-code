@@ -1,0 +1,20 @@
+# Kept out of the image build: settings and secrets (.env reaches the
+# containers at run time, never through the image), the Compose files and
+# local runtime data, and build output.
+#
+# BuildKit reads Dockerfile.dockerignore; the classic builder and other
+# builders read only .dockerignore. Keep the two files byte-identical.
+.env
+.env.*
+**/.env
+**/.env.*
+.git
+**/node_modules
+**/.next
+**/dist
+**/*.tsbuildinfo
+apps/web/generated
+# Local runtime data and the Compose files themselves.
+compose.yaml
+compose.*.yaml
+Caddyfile

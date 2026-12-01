@@ -1,0 +1,2163 @@
+.root {
+  min-height: 100vh;
+  overflow-x: clip;
+  background: var(--bg-secondary);
+  color: var(--fg-primary);
+  font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
+  /* Inherited by every heading, paragraph, and label on the landing. */
+  text-wrap: pretty;
+  /* The sticky header's height. The header and the phone menu derive from it,
+     and so do the main min-height and the public-body offset in
+     `unstoppable-marketing-pages.module.css`, whose `.marketingMain` always
+     renders inside this root. `.navDropdown`'s `top` is set by hand. */
+  --uc-header-height: 65px;
+}
+
+/*
+ * Mode-aware color aliases for this stylesheet.
+ *
+ * `--primitive-*` ramps are byte-identical in `[data-theme='unstoppable']`
+ * and `[data-theme='unstoppable'].dark` (see
+ * packages/ui-shared/src/styles/generated-theme-tokens.css) - only the
+ * semantic layer (`--bg-*`, `--fg-*`, `--line-*`) inverts. A primitive
+ * referenced straight from a declaration is therefore exactly as mode-blind
+ * as a raw hex literal, so every non-semantic color in this sheet is bound
+ * here first and re-pointed in the `:global(.dark)` block below.
+ * `scripts/brand/check-theme-token-usage.mjs` enforces both halves.
+ *
+ * Why `--uc-` and not a bare `--u-`: CSS Modules scope CLASS names, never
+ * custom properties. `unstoppable-marketing-pages.module.css` renders its
+ * `.marketingMain` INSIDE this sheet's `.root` (see
+ * unstoppable-marketing-shell.tsx), so any alias name the two sheets shared
+ * would be one inherited cascade with two owners - and the two already
+ * disagreed by a hair on `--u-ink-on-inverse` (accent-200 there, blue-200
+ * here). Hoisting the shared names into a third sheet was the alternative,
+ * but Next.js only allows global CSS at the root layout, so that would make
+ * these marketing-only aliases visible to every unrelated surface - the
+ * opposite of the containment wanted here. Per-module prefixes (`--uc-` for
+ * this sheet, `--um-` for the marketing pages) make the collision structurally
+ * impossible instead, and each sheet stays self-contained.
+ * `scripts/brand/check-theme-token-usage.mjs` verifies either shape: it keys
+ * off any custom property that binds a `--primitive-*` ramp, whatever it is
+ * named, and now also requires the dark definition to sit on the same selector
+ * as the light one.
+ *
+ * Two surface families live in this sheet, and they move in OPPOSITE
+ * directions between modes:
+ *
+ *   page    - painted with --bg-secondary / --bg-primary / --bg-base / --bg-depth
+ *             (white in light, near-black in dark). Ink must get LIGHTER in dark.
+ *   inverse - painted with --bg-inverse
+ *             (black in light, white in dark). Ink must get DARKER in dark.
+ *
+ * Aliases suffixed `-on-inverse` belong to the second family.
+ * Aliases with the same value in both blocks are intentionally mode-agnostic
+ * (saturated mid-tones that clear 3:1 against both surface families); they are
+ * restated in the dark block so the decision stays explicit and reviewable.
+ */
+.root {
+  --uc-accent-solid: var(--primitive-accent-500);
+  --uc-accent-soft: var(--primitive-accent-400);
+  --uc-accent-hover: var(--primitive-blue-400);
+  --uc-accent-text: var(--primitive-accent-500);
+  --uc-accent-wash: var(--primitive-accent-500);
+  --uc-on-accent-ink: var(--bg-secondary);
+  /*
+   * The composer submit control. `--uc-send-idle` is the ENABLED resting
+   * surface, so it has to hold `--uc-on-accent-ink` (white in both modes) at the
+   * 3:1 that WCAG 1.4.11 asks of the arrow glyph: accent-400 (#3A78FF) is
+   * 3.95:1, where the previous blue-100 (#A7C8FF) was 1.70:1. The pale tone
+   * moves to `--uc-send-disabled`, which is what it always read as - and
+   * disabled controls are exempt from the contrast minimums.
+   */
+  --uc-send-idle: var(--primitive-accent-400);
+  --uc-send-disabled: var(--primitive-blue-100);
+  --uc-card-hover-line: var(--primitive-blue-150);
+  --uc-hairline-tint: var(--primitive-blue-0);
+  --uc-brand-gradient-from: var(--primitive-accent-500);
+  --uc-brand-gradient-to: var(--primitive-purple-400);
+  --uc-positive-soft: var(--primitive-green-200);
+  --uc-positive-strong: var(--primitive-green-350);
+  --uc-positive-text: var(--primitive-green-700);
+  --uc-positive-on-inverse: var(--primitive-green-300);
+  --uc-special-solid: var(--primitive-purple-350);
+  --uc-special-text: var(--primitive-purple-400);
+  /*
+   * Ink for `.partial`, which paints it on `--uc-attention-surface`. In light
+   * mode that surface is orange-25 (#FFE2D3), so the ink has to be a dark end
+   * of the ramp: orange-700 (#A52200) is 6.04:1, where orange-200 (#FF956E)
+   * was 1.75:1 and left the glyph effectively invisible. Dark mode inverts
+   * both halves and is handled in the `.dark` block below.
+   */
+  --uc-attention-text: var(--primitive-orange-700);
+  --uc-attention-line: var(--primitive-orange-200);
+  --uc-attention-surface: var(--primitive-orange-25);
+  --uc-attention-on-inverse: var(--primitive-orange-200);
+  --uc-lift-on-inverse: var(--primitive-cyan-950);
+  --uc-lift-ink-on-inverse: var(--primitive-blue-25);
+  --uc-ink-on-inverse: var(--primitive-blue-200);
+  --uc-mono-ink-on-inverse: var(--primitive-blue-350);
+  --uc-rule-on-inverse: var(--primitive-blue-350);
+  --uc-code-ink-on-inverse: var(--primitive-blue-0);
+  --uc-code-keyword-on-inverse: var(--primitive-purple-200);
+  --uc-code-string-on-inverse: var(--primitive-accent-150);
+  --uc-splash-surface: var(--primitive-blue-0);
+  --uc-splash-line: var(--primitive-blue-25);
+  --uc-splash-ink: var(--primitive-cyan-950);
+  --uc-splash-accent-text: var(--primitive-accent-500);
+}
+
+:global(.dark) .root {
+  --uc-accent-solid: var(--primitive-accent-500);
+  --uc-accent-soft: var(--primitive-accent-400);
+  --uc-accent-hover: var(--primitive-blue-400);
+  --uc-accent-text: var(--primitive-accent-350);
+  --uc-accent-wash: var(--primitive-accent-350);
+  --uc-on-accent-ink: var(--fg-primary);
+  /* Same pair as the light block above; see the note there. */
+  --uc-send-idle: var(--primitive-accent-400);
+  --uc-send-disabled: var(--primitive-blue-100);
+  --uc-card-hover-line: var(--primitive-blue-150);
+  --uc-hairline-tint: var(--primitive-accent-900);
+  --uc-brand-gradient-from: var(--primitive-accent-500);
+  --uc-brand-gradient-to: var(--primitive-purple-400);
+  --uc-positive-soft: var(--primitive-green-200);
+  --uc-positive-strong: var(--primitive-green-350);
+  --uc-positive-text: var(--primitive-green-200);
+  --uc-positive-on-inverse: var(--primitive-green-700);
+  --uc-special-solid: var(--primitive-purple-350);
+  --uc-special-text: var(--primitive-purple-200);
+  --uc-attention-text: var(--primitive-orange-100);
+  --uc-attention-line: var(--primitive-orange-200);
+  --uc-attention-surface: color-mix(
+    in oklab,
+    var(--primitive-orange-200) 18%,
+    transparent
+  );
+  --uc-attention-on-inverse: var(--primitive-orange-700);
+  --uc-lift-on-inverse: var(--primitive-blue-0);
+  --uc-lift-ink-on-inverse: var(--primitive-accent-800);
+  --uc-ink-on-inverse: var(--primitive-accent-700);
+  --uc-mono-ink-on-inverse: var(--primitive-accent-700);
+  --uc-rule-on-inverse: var(--primitive-accent-600);
+  --uc-code-ink-on-inverse: var(--primitive-cyan-950);
+  --uc-code-keyword-on-inverse: var(--primitive-purple-700);
+  --uc-code-string-on-inverse: var(--primitive-accent-700);
+  --uc-splash-surface: var(--primitive-cyan-950);
+  --uc-splash-line: var(--primitive-cyan-900);
+  --uc-splash-ink: var(--primitive-blue-0);
+  --uc-splash-accent-text: var(--primitive-accent-200);
+}
+
+.root,
+.root * {
+  box-sizing: border-box;
+}
+
+.root ::selection {
+  background: var(--uc-accent-solid);
+  color: var(--uc-on-accent-ink);
+}
+
+.root a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.root button,
+.root a {
+  -webkit-tap-highlight-color: transparent;
+  /* Controls are never text to select. */
+  user-select: none;
+}
+
+.header {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  height: var(--uc-header-height);
+  border-bottom: 0.5px solid transparent;
+  background: var(--bg-secondary);
+  transition: border-color 160ms ease;
+}
+
+/* The divider appears only once the page has scrolled under the header. */
+.header[data-scrolled='true'] {
+  border-bottom-color: var(--line-base);
+}
+
+/* Figma 48:16874: a 1200px column, logo | centered nav | actions, 24px apart. */
+.headerInner {
+  display: flex;
+  width: min(1200px, 100% - 48px);
+  height: 100%;
+  margin: 0 auto;
+  align-items: center;
+  gap: 24px;
+}
+
+.brandLogo {
+  display: block;
+  width: 150px;
+  height: 32px;
+  flex: none;
+  color: var(--bg-inverse);
+}
+
+.desktopNav {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex: 1 1 0;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: var(--bg-inverse);
+  font-size: 14px;
+  font-weight: var(--font-weight-medium);
+  line-height: 20px;
+}
+
+.desktopNav > a,
+.loginButton,
+.tryButton {
+  position: relative;
+  transition:
+    opacity 160ms ease,
+    background-color 160ms ease;
+}
+
+/* Same 32px capsule geometry as the header pills (Figma 57:27983). The label
+   never wraps: a capsule has a fixed height, so a folded label would spill out
+   of it. A nav that runs out of room overflows instead. */
+.desktopNav > a {
+  display: inline-flex;
+  height: 32px;
+  min-height: 32px;
+  align-items: center;
+  padding: 0 14px;
+  white-space: nowrap;
+  border-radius: 999px;
+  font-size: 14px;
+  font-weight: var(--font-weight-medium);
+  line-height: 20px;
+}
+
+/* Every primary-nav item (Marketplace, Pricing, Domains) shares the dropdown
+   triggers' hover wash. */
+.desktopNav > a:hover {
+  background: var(--bg-base);
+}
+
+/* The current section (Marketplace on the public share pages) holds that wash.
+   Background only: selection never changes the label weight. */
+.desktopNav > a[aria-current='page'] {
+  background: var(--bg-base);
+}
+
+.navDropdownItem {
+  position: relative;
+  display: inline-flex;
+}
+
+.navDropdownItem::after {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  display: none;
+  width: 960px;
+  height: 28px;
+  content: '';
+}
+
+.navDropdownItem:hover::after,
+.navDropdownItem:focus-within::after {
+  display: block;
+}
+
+:where(.header) [data-control='marketing-nav-disclosure'] {
+  display: inline-flex;
+  height: 32px;
+  min-height: 32px;
+  align-items: center;
+  gap: 4px;
+  padding: 0 14px;
+  white-space: nowrap;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  font-weight: var(--font-weight-medium);
+  line-height: 20px;
+  cursor: pointer;
+}
+
+:where(.header) [data-control='marketing-nav-disclosure']:hover,
+:where(.header)
+  [data-control='marketing-nav-disclosure'][aria-expanded='true'] {
+  background: var(--bg-base);
+}
+
+/*
+ * Centered on the viewport rather than under its trigger: the header is
+ * sticky at the top, so fixed positioning keeps the panel under the nav.
+ */
+.navDropdown {
+  position: fixed;
+  top: 55px;
+  left: 50%;
+  z-index: 60;
+  width: 960px;
+  max-width: calc(100vw - 48px);
+  border: 0.5px solid color-mix(in oklab, var(--bg-inverse) 6%, transparent);
+  border-radius: 18px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-xl);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translate(-50%, -8px);
+  transition:
+    opacity 120ms ease,
+    transform 120ms ease,
+    visibility 120ms ease;
+}
+
+/* Bridges the gap under the triggers so the pointer can travel into the panel. */
+.navDropdown::before {
+  content: '';
+  position: absolute;
+  top: -12px;
+  right: 0;
+  left: 0;
+  height: 12px;
+}
+
+.navDropdownMenu {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  overflow: hidden;
+  border-radius: inherit;
+}
+
+.navDropdownMenu[hidden] {
+  display: none;
+}
+
+.navDropdownUseCaseColumns {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.navDropdownOpen {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translate(-50%, 0);
+}
+
+.navDropdownColumn {
+  min-width: 0;
+  padding: 24px 16px 18px;
+}
+
+.navDropdownColumn:not(:first-child) {
+  border-left: 0.5px solid var(--bg-disabled);
+}
+
+.navDropdownColumnSpanTwo {
+  grid-column: span 2;
+}
+
+.navDropdownColumn > p {
+  margin: 0 0 12px;
+  padding: 0 14px;
+  color: var(--fg-tertiary);
+  font-size: 13px;
+}
+
+.navDropdownColumn > div {
+  display: flex;
+  flex-direction: column;
+}
+
+.navDropdownLinksTwoColumns {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 16px;
+}
+
+.navDropdownColumn a {
+  display: flex;
+  min-width: 0;
+  min-height: 48px;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 8px 14px;
+  border-radius: 10px;
+}
+
+.navDropdownColumn a:hover,
+.navDropdownColumn a:focus-visible {
+  background: var(--bg-base);
+  outline: none;
+}
+
+.navDropdownColumn strong {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: var(--font-weight-medium);
+  line-height: 19px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.navDropdownColumn span {
+  overflow: hidden;
+  color: var(--fg-tertiary);
+  font-size: 12px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.navDropdownUseCaseColumns .navDropdownColumn strong,
+.navDropdownUseCaseColumns .navDropdownColumn span {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+}
+
+.headerActions {
+  display: flex;
+  margin-left: auto;
+  align-items: center;
+  gap: 12px;
+}
+
+/* Keep the existing capsule while swapping only its download behavior. */
+.headerSmartDownload,
+.headerSmartDownload > div {
+  width: auto;
+  max-width: none;
+}
+
+.headerSmartDownload > div > :is(button, a) {
+  width: auto;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 18px;
+  border: 0.5px solid
+    color-mix(in oklab, var(--bg-inverse) 28%, var(--uc-accent-solid));
+  border-radius: 999px;
+  background: var(--uc-accent-solid);
+  color: var(--uc-on-accent-ink) !important;
+  font-size: 14px;
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+
+/* Figma 57:27983 / 57:27985: 32px capsules, 14px side padding (design 16px, tightened on request). */
+.loginButton,
+.tryButton {
+  display: inline-flex;
+  height: 32px;
+  min-height: 32px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 14px;
+  border-radius: 999px;
+  font-size: 14px;
+  font-weight: var(--font-weight-medium);
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.loginButton {
+  position: relative;
+  background: var(--bg-secondary);
+  color: var(--bg-inverse) !important;
+  box-shadow: var(--shadow-xs);
+}
+
+/* Figma 65:8259: a single 0.5px ring of 12% ink, drawn in the shadow's band. */
+.loginButton::after {
+  content: '';
+  position: absolute;
+  inset: -0.5px;
+  border: 0.5px solid color-mix(in oklab, var(--bg-inverse) 12%, transparent);
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.loginButton:hover {
+  background: var(--bg-base);
+}
+
+/* Same treatment as the hero's accent pill (Figma 57:27985 / 57:28008). */
+.tryButton {
+  border: 0.5px solid
+    color-mix(in oklab, var(--bg-inverse) 28%, var(--uc-accent-solid));
+  background: var(--uc-accent-solid);
+  color: var(--uc-on-accent-ink) !important;
+  /* Same treatment as the hero Download button (Figma 65:8256). */
+  box-shadow: none;
+  filter: drop-shadow(
+      0 2px 24px color-mix(in oklab, var(--bg-inverse) 8%, transparent)
+    )
+    drop-shadow(
+      0 2px 8px color-mix(in oklab, var(--bg-inverse) 4%, transparent)
+    );
+}
+
+/* Hover lifts the fill with an 8% white wash on an overlay, faded in. */
+.tryButton::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 0.5px solid
+    color-mix(in oklab, var(--uc-on-accent-ink) 20%, transparent);
+  border-top-color: color-mix(
+    in oklab,
+    var(--uc-on-accent-ink) 40%,
+    transparent
+  );
+  border-bottom-color: color-mix(
+    in oklab,
+    var(--uc-on-accent-ink) 32%,
+    transparent
+  );
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.tryButton:hover::after {
+  background: color-mix(in oklab, var(--uc-on-accent-ink) 8%, transparent);
+}
+
+/* Icon-only repository link: the capsule's hit area and hover, no label. */
+.headerSourceLink {
+  position: relative;
+  display: inline-flex;
+  width: 32px;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  color: var(--bg-inverse) !important;
+}
+
+.headerSourceLink:hover {
+  background: var(--bg-secondary);
+}
+
+:where(.header) [data-control='marketing-nav-menu'] {
+  display: none;
+  width: 32px;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--bg-inverse);
+}
+
+:where(.header) [data-control='marketing-nav-menu'] svg {
+  width: 20px;
+  height: 20px;
+}
+
+/*
+ * The open menu keeps the page's own layout: the 24px side inset, 8% ink
+ * hairlines, the sections' type scale, and the header's capsule buttons.
+ */
+.mobileMenu {
+  position: absolute;
+  top: var(--uc-header-height);
+  right: 0;
+  left: 0;
+  z-index: 49;
+  display: flex;
+  height: calc(100dvh - var(--uc-header-height));
+  flex-direction: column;
+  overflow-y: auto;
+  padding: 8px 24px 24px;
+  background: var(--bg-secondary);
+  /* No visible scrollbar (touch devices overlay theirs anyway), so the
+     list growing past the fold never shifts it and both insets stay 24px. */
+  scrollbar-width: none;
+  user-select: none;
+}
+
+.mobileMenu::-webkit-scrollbar {
+  display: none;
+}
+
+/* Submenus slide open and fade in, like the FAQ rows. */
+.mobileMenu > nav > details {
+  interpolate-size: allow-keywords;
+}
+
+.mobileMenu > nav > details::details-content {
+  height: 0;
+  overflow: hidden;
+  transition:
+    height 250ms ease-out,
+    content-visibility 250ms allow-discrete;
+}
+
+.mobileMenu > nav > details[open]::details-content {
+  height: auto;
+}
+
+.mobileMenu > nav > details[open] .mobileSubmenu {
+  animation: mobile-submenu-in 200ms ease-out 40ms both;
+}
+
+@keyframes mobile-submenu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.mobileMenu nav {
+  display: flex;
+  flex-direction: column;
+}
+
+.mobileMenu > nav > a,
+.mobileMenu > nav > details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 0;
+  border-bottom: 0.5px solid
+    color-mix(in oklab, var(--bg-inverse) 8%, transparent);
+  color: var(--bg-inverse);
+  font-size: 18px;
+  font-weight: var(--font-weight-medium);
+  line-height: 24px;
+  cursor: pointer;
+  list-style: none;
+}
+
+/* Full-width rows take the accent ink and an underline for the current section.
+   A background pill does not suit them, and colour alone would not mark the
+   row for a reader who cannot tell the accent from the body ink. */
+.mobileMenu > nav > a[aria-current='page'] {
+  color: var(--uc-accent-text);
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 6px;
+}
+
+.mobileMenu summary::-webkit-details-marker {
+  display: none;
+}
+
+.mobileSubmenu {
+  display: grid;
+  padding: 16px 0 20px;
+  gap: 24px;
+  border-bottom: 0.5px solid
+    color-mix(in oklab, var(--bg-inverse) 8%, transparent);
+}
+
+.mobileSubmenu section > p {
+  margin: 0 0 4px;
+  color: var(--fg-tertiary);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.mobileSubmenu section > a {
+  display: flex;
+  padding: 8px 0;
+  color: var(--bg-inverse);
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.mobileMenuActions {
+  display: grid;
+  margin-top: auto;
+  padding-top: 24px;
+  gap: 12px;
+}
+
+.mobileMenuActions a {
+  position: relative;
+  display: flex;
+  height: 44px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--bg-secondary);
+  color: var(--bg-inverse);
+  font-size: 16px;
+  font-weight: var(--font-weight-medium);
+  line-height: 24px;
+  box-shadow: var(--shadow-xs);
+}
+
+/* Same single 0.5px ring as the header's Log in button. */
+.mobileMenuActions a::after {
+  content: '';
+  position: absolute;
+  inset: -0.5px;
+  border: 0.5px solid color-mix(in oklab, var(--bg-inverse) 12%, transparent);
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+/* The primary is the hero's large accent button: darkened ring, two soft
+   ambient shadows, and a white inset highlight around the edge. */
+.mobileMenuActions a:last-child {
+  border: 0.5px solid
+    color-mix(in oklab, var(--bg-inverse) 28%, var(--uc-accent-solid));
+  background: var(--uc-accent-solid);
+  color: var(--uc-on-accent-ink);
+  box-shadow: none;
+  filter: drop-shadow(
+      0 2px 24px color-mix(in oklab, var(--bg-inverse) 8%, transparent)
+    )
+    drop-shadow(
+      0 2px 8px color-mix(in oklab, var(--bg-inverse) 4%, transparent)
+    );
+}
+
+.mobileMenuActions a:last-child::after {
+  inset: 0;
+  border: 0.5px solid
+    color-mix(in oklab, var(--uc-on-accent-ink) 20%, transparent);
+  border-top-color: color-mix(
+    in oklab,
+    var(--uc-on-accent-ink) 40%,
+    transparent
+  );
+  border-bottom-color: color-mix(
+    in oklab,
+    var(--uc-on-accent-ink) 32%,
+    transparent
+  );
+}
+
+.hero {
+  display: flex;
+  min-height: 818px;
+  flex-direction: column;
+  align-items: center;
+  padding: clamp(156px, 21vh, 200px) 24px 56px;
+  text-align: center;
+}
+
+.workHero {
+  min-height: 720px;
+  padding-bottom: 80px;
+}
+
+.workHeroComposer {
+  width: min(720px, 100%);
+  margin-top: 38px;
+}
+
+.workHeroComposer textarea,
+.workHeroComposer :global([data-chat-textarea]) {
+  text-align: left;
+}
+
+.workHeroActions {
+  display: flex;
+  width: min(720px, 100%);
+  margin-top: 28px;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+}
+
+.workHeroActions p {
+  margin: 0;
+  color: var(--fg-tertiary);
+  font-size: 16px;
+  line-height: 25px;
+  text-wrap: pretty;
+}
+
+.workHeroComposer .workComposer {
+  margin-top: 0;
+}
+
+.workComposerFallback {
+  width: 100%;
+  min-height: 168px;
+}
+
+.workComposer {
+  display: flex;
+  width: min(720px, 100%);
+  margin-top: 38px;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.workPromptForm {
+  width: 100%;
+}
+
+.workPrompt {
+  display: flex;
+  width: min(720px, 100%);
+  min-height: 112px;
+  margin: 0 auto;
+  padding: 24px;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  border: 0.5px solid var(--bg-disabled);
+  border-radius: 24px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-sm);
+  color: var(--fg-disabled);
+  font-size: 20px;
+  line-height: 28px;
+  text-align: left;
+}
+
+.workPrompt button {
+  display: grid;
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
+  place-items: center;
+  border: 0;
+  border-radius: 999px;
+  background: var(--uc-send-idle);
+  color: var(--uc-on-accent-ink);
+  cursor: pointer;
+  font-size: 29px;
+  font-weight: 300;
+  line-height: 1;
+  transition:
+    background-color 160ms ease,
+    transform 160ms ease;
+}
+
+.workPrompt button:hover:not(:disabled),
+.workPrompt button:focus-visible {
+  background: var(--uc-accent-solid);
+  outline: none;
+  transform: translateY(-1px);
+}
+
+.workPrompt button:disabled {
+  background: var(--uc-send-disabled);
+  cursor: default;
+}
+
+.workUseCases {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.workUseCases button {
+  display: flex;
+  min-height: 104px;
+  padding: 16px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 9px;
+  border: 0.5px solid var(--bg-disabled);
+  border-radius: 22px;
+  background: var(--bg-secondary);
+  color: var(--bg-inverse);
+  text-align: left;
+  transition:
+    border-color 120ms ease,
+    box-shadow 120ms ease,
+    transform 120ms ease;
+}
+
+/* Keep composer-first prompts compact without compressing the desktop offer. */
+.workHeroComposer .workUseCases button,
+.productHomepageHeroWithComposer .workUseCases button {
+  min-height: 76px;
+  padding: 12px;
+  border-radius: 16px;
+}
+
+.workUseCases button:hover,
+.workUseCases button:focus-visible {
+  border-color: var(--uc-card-hover-line);
+  box-shadow: var(--shadow-sm);
+  outline: none;
+  transform: translateY(-2px);
+}
+
+.workUseCases svg {
+  margin-bottom: auto;
+  color: var(--uc-accent-text);
+}
+
+.workUseCases img {
+  margin-bottom: auto;
+  object-fit: contain;
+}
+
+.providerStrip .providerMark {
+  width: 42px;
+  height: 42px;
+}
+
+.workUseCases strong {
+  font-size: 16px;
+  font-weight: 550;
+  line-height: 21px;
+}
+
+.workUseCases span {
+  color: var(--fg-tertiary);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.workComposer > .providerStrip {
+  margin-top: 12px;
+}
+
+.heroIntro {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+}
+
+.staticAnnouncement {
+  margin: 0;
+  cursor: default;
+  transition: none;
+}
+
+.staticAnnouncement:hover {
+  box-shadow: var(--shadow-sm);
+  transform: none;
+}
+
+.hero h1 {
+  width: 100%;
+  max-width: 1080px;
+  margin: 0;
+  color: var(--bg-inverse);
+  font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
+  font-size: 72px;
+  font-weight: 400;
+  line-height: 76px;
+  text-wrap: balance;
+}
+
+.hero h1 span {
+  display: block;
+  white-space: nowrap;
+}
+
+/*
+ * CAN-2585: keep the shared platform-aware download behavior from CAN-1727,
+ * but fit it to this landing's compact platform-action row. Windows visitors
+ * get the same primary treatment as Mac visitors instead of having to discover
+ * Windows in the supporting compatibility links.
+ */
+
+/*
+ * Internal-stream hero row: one link pill + "Book a demo", so two columns
+ * rather than the public row's three. The 3-across rule above fills the 624px
+ * max width exactly, so a 2-across row needs explicit centering or it hugs the
+ * left edge.
+ */
+
+.providerStrip,
+.providerStripCompact {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.providerStrip {
+  min-height: 84px;
+  margin-top: 12px;
+  padding: 4px;
+}
+
+.providerPrefix {
+  color: var(--fg-tertiary);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.providerTiles {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.providerTile,
+.cliTile {
+  display: inline-flex;
+  height: 48px;
+  align-items: center;
+  justify-content: center;
+  border: 0.5px solid var(--bg-disabled);
+  border-radius: 14px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-2xs);
+}
+
+.providerTile {
+  width: 48px;
+  overflow: hidden;
+}
+
+.providerTileLink {
+  position: relative;
+  isolation: isolate;
+  cursor: pointer;
+  transition:
+    border-color 180ms ease,
+    box-shadow 180ms ease,
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.providerTileLink::before {
+  position: absolute;
+  z-index: 0;
+  inset: 3px;
+  border-radius: 11px;
+  content: '';
+  opacity: 0;
+  transform: scale(0.55);
+  transition:
+    opacity 180ms ease,
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.providerTileLink[data-provider='claude']::before {
+  background: radial-gradient(circle, rgb(217 119 87 / 22%), transparent 72%);
+}
+
+.providerTileLink[data-provider='openai']::before {
+  background: radial-gradient(
+    circle,
+    color-mix(in oklab, var(--uc-accent-wash) 20%, transparent),
+    transparent 72%
+  );
+}
+
+.providerTileLink:hover,
+.providerTileLink:focus-visible {
+  border-color: color-mix(in oklab, var(--uc-accent-wash) 34%, transparent);
+  box-shadow: var(--shadow-sm);
+  outline: none;
+  transform: translateY(-4px) scale(1.07);
+}
+
+.providerTileLink:hover::before,
+.providerTileLink:focus-visible::before {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.providerTileLink:active {
+  transform: translateY(-1px) scale(0.98);
+}
+
+.providerTileLink .providerMark {
+  position: relative;
+  z-index: 1;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.providerTileLink[data-provider='claude']:hover .providerMark,
+.providerTileLink[data-provider='claude']:focus-visible .providerMark {
+  transform: scale(1.12) rotate(-6deg);
+}
+
+.providerTileLink[data-provider='openai']:hover .providerMark,
+.providerTileLink[data-provider='openai']:focus-visible .providerMark {
+  transform: scale(1.12) rotate(8deg);
+}
+
+.cliTile {
+  padding: 0 14px;
+  color: var(--bg-inverse);
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.providerMark {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+}
+
+.providerMark > svg {
+  width: 100%;
+  height: 100%;
+  color: var(--bg-inverse);
+}
+
+.providerStripCompact .providerTile,
+.providerStripCompact .cliTile {
+  height: 68px;
+  border-color: color-mix(in oklab, var(--bg-secondary) 12%, transparent);
+  border-radius: 19px;
+  background: color-mix(in oklab, var(--bg-secondary) 7%, transparent);
+  box-shadow: none;
+}
+
+.providerStripCompact .providerTile {
+  width: 68px;
+}
+
+.providerStripCompact .providerMark {
+  width: 38px;
+  height: 38px;
+}
+
+.providerStripCompact .providerMark > svg {
+  color: var(--bg-secondary);
+}
+
+.providerStripCompact .cliTile {
+  width: 100%;
+  padding: 0 8px;
+  grid-column: 1 / -1;
+  color: var(--bg-secondary);
+  font-size: 13px;
+}
+
+.websiteBuilderShowcase {
+  width: min(1132px, calc(100% - 48px));
+  margin: 24px auto 72px;
+}
+
+.websiteBuilderShowcase > h2 {
+  display: flex;
+  margin: 0 0 20px;
+  align-items: center;
+  gap: 12px;
+  color: var(--fg-tertiary);
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 38px;
+}
+
+.websiteBuilderShowcase > h2 span {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  color: var(--uc-accent-text);
+}
+
+.websiteBuilderShowcase > h2 span svg {
+  width: 100%;
+  height: 100%;
+}
+
+.websiteBuilderSection {
+  width: 100%;
+  min-height: 560px;
+  padding: 64px 64px 48px;
+  overflow: hidden;
+  border: 0.5px solid var(--bg-disabled);
+  border-radius: 32px;
+  background: var(--bg-primary);
+  box-shadow: var(--shadow-lg);
+}
+
+.websiteBuilderSection > h3 {
+  margin: 0;
+  font-size: 48px;
+  font-weight: 400;
+  line-height: 56px;
+  text-wrap: balance;
+}
+
+.websiteBuilderSection > p {
+  margin: 16px 0 0;
+  color: var(--fg-tertiary);
+  font-size: 18px;
+  line-height: 28px;
+}
+
+.websiteBuilderComposer {
+  width: min(720px, 100%);
+  margin: 48px 0 0;
+}
+
+.websiteBuilderComposer > .workPrompt {
+  width: 100%;
+  max-width: 720px;
+  padding: 16px 16px 16px 20px;
+  border-radius: 20px;
+}
+
+.websiteBuilderInputShell {
+  position: relative;
+  min-width: 0;
+  min-height: 48px;
+  flex: 1 1 auto;
+  align-self: stretch;
+}
+
+.websiteBuilderInputShell textarea {
+  display: block;
+  width: 100%;
+  min-height: 48px;
+  max-height: 144px;
+  margin: 0;
+  padding: 0;
+  overflow-x: hidden;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--bg-inverse);
+  font: inherit;
+  line-height: 24px;
+  resize: none;
+  text-align: left;
+}
+
+.websiteBuilderInputShell textarea::placeholder {
+  color: transparent;
+}
+
+.websiteBuilderPlaceholder {
+  position: absolute;
+  inset: 0;
+  min-height: 48px;
+  overflow: hidden;
+  color: var(--fg-disabled);
+  line-height: 24px;
+  pointer-events: none;
+  text-align: left;
+}
+
+.websiteBuilderPlaceholderIncoming,
+.websiteBuilderPlaceholderOutgoing {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  display: block;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.websiteBuilderPlaceholderIncoming {
+  animation: website-builder-placeholder-in 150ms ease-in-out both;
+  animation-delay: 150ms;
+}
+
+.websiteBuilderPlaceholderOutgoing {
+  animation: website-builder-placeholder-out 150ms ease-in-out both;
+}
+
+@keyframes website-builder-placeholder-in {
+  from {
+    opacity: 0;
+    filter: blur(2px);
+    transform: translateY(4px);
+  }
+
+  to {
+    opacity: 1;
+    filter: blur(0);
+    transform: translateY(0);
+  }
+}
+
+@keyframes website-builder-placeholder-out {
+  from {
+    opacity: 1;
+    filter: blur(0);
+    transform: translateY(0);
+  }
+
+  to {
+    opacity: 0;
+    filter: blur(2px);
+    transform: translateY(-4px);
+  }
+}
+
+.websiteBuilderComposer .workPrompt > button {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  place-items: center;
+  border: 0;
+  border-radius: 999px;
+  background: var(--uc-accent-solid);
+  color: var(--uc-on-accent-ink);
+  cursor: pointer;
+  font-size: 24px;
+  transition:
+    background-color 160ms ease,
+    transform 160ms ease;
+}
+
+.websiteBuilderComposer .workPrompt > button:hover:not(:disabled),
+.websiteBuilderComposer .workPrompt > button:focus-visible {
+  background: var(--uc-accent-solid);
+  outline: none;
+  transform: translateY(-1px);
+}
+
+.websiteBuilderComposer .workPrompt > button:disabled {
+  background: var(--uc-send-disabled);
+  cursor: default;
+}
+
+.websiteBuilderExamplesFrame {
+  position: relative;
+  width: 100%;
+  margin-top: 12px;
+}
+
+:is(
+  :where(.websiteBuilderExamplesFrame)
+    [data-control='marketing-site-examples-previous'],
+  :where(.websiteBuilderExamplesFrame)
+    [data-control='marketing-site-examples-next']
+) {
+  position: absolute;
+  z-index: 2;
+  top: 50%;
+  display: grid;
+  width: 36px;
+  height: 36px;
+  place-items: center;
+  border: 0.5px solid var(--bg-disabled);
+  border-radius: 999px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-xs);
+  color: var(--fg-secondary);
+  cursor: pointer;
+  transform: translateY(-50%);
+  transition:
+    box-shadow 140ms ease,
+    transform 140ms ease;
+}
+
+:is(
+  :where(.websiteBuilderExamplesFrame)
+    [data-control='marketing-site-examples-previous'],
+  :where(.websiteBuilderExamplesFrame)
+    [data-control='marketing-site-examples-next']
+):hover,
+:is(
+  :where(.websiteBuilderExamplesFrame)
+    [data-control='marketing-site-examples-previous'],
+  :where(.websiteBuilderExamplesFrame)
+    [data-control='marketing-site-examples-next']
+):focus-visible {
+  box-shadow: var(--shadow-sm);
+  color: var(--uc-accent-text);
+  outline: 2px solid var(--uc-accent-solid);
+  outline-offset: 2px;
+}
+
+:where(.websiteBuilderExamplesFrame)
+  [data-control='marketing-site-examples-previous'] {
+  left: -44px;
+}
+
+:where(.websiteBuilderExamplesFrame)
+  [data-control='marketing-site-examples-next'] {
+  right: -44px;
+}
+
+.websiteBuilderExamples {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  margin: -4px -2px -6px;
+  padding: 4px 2px 6px;
+  gap: 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-behavior: smooth;
+  scroll-padding: 2px;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+}
+
+.websiteBuilderExamples::-webkit-scrollbar {
+  display: none;
+}
+
+.websiteBuilderExamples button {
+  display: flex;
+  min-width: 0;
+  min-height: 112px;
+  box-sizing: border-box;
+  padding: 20px;
+  flex: 0 0 calc((100% - 36px) / 4);
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 20px;
+  border: 0;
+  border-radius: 20px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-2xs);
+  color: var(--bg-inverse);
+  cursor: pointer;
+  scroll-snap-align: start;
+  text-align: left;
+  transition:
+    background-color 140ms ease,
+    box-shadow 140ms ease,
+    transform 140ms ease;
+}
+
+.websiteBuilderExamples button:hover,
+.websiteBuilderExamples button:focus-visible {
+  background: var(--bg-primary);
+  box-shadow: var(--shadow-sm);
+  outline: 2px solid var(--uc-accent-solid);
+  outline-offset: -2px;
+  transform: translateY(-2px);
+}
+
+.websiteBuilderExampleIcon {
+  display: inline-flex;
+  width: 24px;
+  min-height: 24px;
+  flex: 0 0 24px;
+  align-items: center;
+  justify-content: center;
+  color: var(--uc-accent-text);
+}
+
+.websiteBuilderExampleCopy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.websiteBuilderExamples strong {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 20px;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+}
+
+.websiteBuilderExamples small {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--fg-tertiary);
+  font-size: 13px;
+  line-height: 18px;
+  text-wrap: balance;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/*
+ * Mirrors the unstoppable.ai storefront footer, measured on the live site:
+ * base-grey surface with a 1px top rule, 80px top padding, a 162px brand
+ * column beside five 211px link columns that start 40px down, 13px medium
+ * headings, 13px links on a 34px pitch, then a 1px rule, the policy row, and a 12px copyright.
+ */
+.landingFooter {
+  border-top: 0.5px solid var(--bg-disabled);
+  background: var(--bg-secondary);
+  color: var(--bg-inverse);
+}
+
+/*
+ * Dark footer, used after an inverse section so the page ends in one color.
+ * Ink is the page surface (white in light mode) at the same relative
+ * strengths the light footer uses for headings, links, rules, and the
+ * copyright.
+ */
+.landingFooterDark {
+  border-top: 0;
+  background: var(--bg-inverse);
+  color: var(--bg-secondary);
+}
+
+.landingFooterDark .footerBrandColumn > a,
+.landingFooterDark .footerNav h2 {
+  color: var(--bg-secondary);
+}
+
+.landingFooterDark .footerNav a,
+.landingFooterDark .footerUtilityLinks a,
+.landingFooterDark .footerBottom > p {
+  color: color-mix(in oklab, var(--bg-secondary) 64%, transparent);
+}
+
+.landingFooterDark .footerNav a:hover,
+.landingFooterDark .footerUtilityLinks a:hover {
+  color: var(--bg-secondary);
+}
+
+.landingFooterDark .footerDivider {
+  background: color-mix(in oklab, var(--bg-secondary) 12%, transparent);
+}
+
+.footerTop,
+.footerDivider,
+.footerBottom {
+  width: min(1216px, calc(100% - 40px));
+  margin-right: auto;
+  margin-left: auto;
+}
+
+.footerTop {
+  display: grid;
+  padding-top: 80px;
+  grid-template-columns: 162px minmax(0, 1fr);
+}
+
+.footerBrandColumn {
+  display: flex;
+  min-height: 304px;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.footerBrandColumn > a {
+  display: inline-flex;
+  padding: 2px 0 0 2px;
+  color: var(--bg-inverse);
+}
+
+.footerBrandColumn > a svg {
+  width: 36px;
+  height: 36px;
+}
+
+.footerNav {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+}
+
+.footerNav section {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+  padding-left: 40px;
+}
+
+.footerNav h2 {
+  margin: 0 0 6px;
+  color: var(--bg-inverse);
+  font-size: 13px;
+  font-weight: var(--font-weight-medium);
+  line-height: 23px;
+}
+
+.footerNav a,
+.footerUtilityLinks a {
+  color: var(--fg-tertiary);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+}
+
+.footerNav a:hover,
+.footerUtilityLinks a:hover {
+  color: var(--bg-inverse);
+}
+
+.footerDivider {
+  height: 1px;
+  margin-top: 80px;
+  background: var(--bg-disabled);
+}
+
+.footerBottom {
+  padding: 24px 0 56px;
+}
+
+.footerUtilityLinks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+}
+
+.footerBottom > p {
+  margin: 16px 0 0;
+  color: var(--fg-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.productHomepageMain {
+  overflow: hidden;
+}
+
+.productHomepageHero {
+  min-height: 0;
+  padding-top: clamp(128px, 17vh, 168px);
+  padding-bottom: 48px;
+}
+
+.productHomepageHeroWithComposer {
+  min-height: 0;
+  padding-top: clamp(96px, 12vh, 128px);
+  padding-bottom: 48px;
+}
+
+.productHomepageHero.productHomepageHeroWithComposer h1 {
+  font-size: clamp(42px, 5vw, 64px);
+  line-height: 1.05;
+}
+
+.productHomepageHero.productHomepageHeroWithComposer .workComposer {
+  margin-top: 0;
+}
+
+.productHomepageHero .heroIntro {
+  max-width: 1120px;
+}
+
+.productHomepageHero h1 {
+  max-width: 1050px;
+  font-size: clamp(52px, 6vw, 76px);
+  line-height: 1.01;
+}
+
+.productHomepageHero h1 span {
+  white-space: normal;
+}
+
+.productComposerIntroCopy {
+  width: min(760px, calc(100% - 32px));
+  margin: 26px auto 0;
+  color: var(--fg-tertiary);
+  font-size: 18px;
+  line-height: 29px;
+  text-align: center;
+  text-wrap: pretty;
+}
+
+.productHomepageHero .workComposer {
+  margin-top: 32px;
+}
+
+.productHomepageHero [data-testid='mobile-product-downloads'] p:empty {
+  display: none;
+}
+
+.productHomepageHero
+  [data-testid='mobile-product-downloads']
+  [data-testid='mobile-app-qr-promo']
+  > div:has(> [data-testid='mobile-app-qr']) {
+  border: 0.5px solid var(--line-base);
+  border-radius: 16px;
+}
+
+.productHomepageHeroWithComposer > [data-testid='marketing-hero-actions'] {
+  margin: 24px auto 0;
+}
+
+/* The narrowest desktop band. With Pricing in the nav and the widest actions
+   pair ("Request status" + "Request access"), the five nav items need about
+   512px and the row has 505px at 1025px, or 490px where a classic scrollbar
+   takes its 15px gutter. Tighter capsules free 40px. Past about 1047px the
+   14px padding fits again in that worst case; the band runs a little wider to
+   leave room for a wider scrollbar or font. */
+@media (min-width: 1025px) and (max-width: 1080px) {
+  .desktopNav > a,
+  :where(.header) [data-control='marketing-nav-disclosure'] {
+    padding: 0 10px;
+  }
+}
+
+@media (max-width: 1024px) {
+  /* Marketing scrollbars overlay; a reserved gutter leaves a blank edge. */
+  :global(html):has(.root) {
+    scrollbar-gutter: auto;
+  }
+
+  .productHomepageHero:not(.productHomepageHeroWithComposer),
+  .productHomepageHero:not(.productHomepageHeroWithComposer)
+    .productComposerIntroCopy {
+    text-align: left;
+  }
+
+  .productHomepageHero:not(.productHomepageHeroWithComposer)
+    .productComposerIntroCopy {
+    width: 100%;
+  }
+
+  /* The header keeps the page's 24px side inset (`100% - 48px`), no extra padding. */
+  .headerInner {
+    padding: 0;
+  }
+
+  .desktopNav,
+  .headerSmartDownload,
+  .headerSourceLink,
+  .tryButton {
+    display: none;
+  }
+
+  .loginButton {
+    display: inline-flex;
+    margin-left: auto;
+    background: var(--uc-accent-solid);
+    color: var(--uc-on-accent-ink) !important;
+    box-shadow: none;
+  }
+
+  /* The glyph, not the 32px hit area, aligns with the header's right edge. */
+  :where(.header) [data-control='marketing-nav-menu'] {
+    display: inline-flex;
+    margin-right: -8.5px;
+  }
+
+  /* The open menu carries its own Download, so the header's steps aside. */
+  .header[data-menu-open='true'] .tryButton,
+  .header[data-menu-open='true'] .headerSmartDownload {
+    display: none;
+  }
+}
+
+/* Below this the logo, Download, and menu control cannot share the row. */
+@media (max-width: 359px) {
+  .tryButton,
+  .headerSmartDownload {
+    display: none;
+  }
+
+  .websiteBuilderExamples button {
+    flex-basis: calc((100% - 24px) / 3);
+  }
+
+  .footerTop {
+    padding-top: 80px;
+    grid-template-columns: 112px minmax(0, 1fr);
+    gap: 36px;
+  }
+
+  .footerNav {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 36px 28px;
+  }
+
+  .footerNav section {
+    padding-left: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .headerInner {
+    gap: 10px;
+    padding: 0;
+  }
+
+  .brandLogo {
+    width: 148px;
+    height: 32px;
+  }
+
+  /* Same 32px capsule as on desktop. */
+  .tryButton {
+    margin-left: auto;
+  }
+
+  .websiteBuilderShowcase {
+    width: calc(100% - 48px);
+    margin: 16px auto 48px;
+  }
+
+  .websiteBuilderShowcase > h2 {
+    margin-bottom: 16px;
+    font-size: 28px;
+    line-height: 34px;
+  }
+
+  .websiteBuilderSection {
+    width: 100%;
+    min-height: 0;
+    margin: 0;
+    padding: 24px 16px;
+    border-radius: 24px;
+  }
+
+  .websiteBuilderSection > h3 {
+    font-size: 34px;
+    line-height: 42px;
+  }
+
+  .websiteBuilderSection > p {
+    font-size: 16px;
+    line-height: 24px;
+  }
+
+  .websiteBuilderComposer {
+    margin-top: 32px;
+  }
+
+  .websiteBuilderComposer > .workPrompt {
+    width: 100%;
+    min-height: 112px;
+    padding: 16px 56px 16px 20px;
+  }
+
+  .websiteBuilderComposer .workPrompt > button {
+    right: 16px;
+    bottom: 16px;
+  }
+
+  .websiteBuilderExamples {
+    display: grid;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    overflow: visible;
+    scroll-snap-type: none;
+  }
+
+  :is(
+    :where(.websiteBuilderExamplesFrame)
+      [data-control='marketing-site-examples-previous'],
+    :where(.websiteBuilderExamplesFrame)
+      [data-control='marketing-site-examples-next']
+  ) {
+    display: none;
+  }
+
+  .websiteBuilderExamples button {
+    width: 100%;
+    min-height: 128px;
+    padding: 18px;
+    flex-basis: auto;
+    border-radius: 18px;
+    gap: 16px;
+  }
+
+  .websiteBuilderExamples strong {
+    -webkit-line-clamp: 2;
+  }
+
+  .hero.productHomepageHero,
+  .hero.productHomepageHeroWithComposer {
+    min-height: 0;
+    padding: 96px 16px 48px;
+  }
+
+  .hero.productHomepageHero h1 {
+    font-size: 42px;
+    line-height: 44px;
+  }
+
+  .hero.productHomepageHeroWithComposer {
+    padding-top: 64px;
+  }
+
+  .hero.productHomepageHeroWithComposer h1 {
+    font-size: 36px;
+    line-height: 40px;
+  }
+
+  .productHomepageHeroWithComposer .productComposerIntroCopy {
+    margin-top: 12px;
+  }
+
+  .productHomepageHeroWithComposer > div:last-child {
+    margin-top: 16px;
+  }
+
+  .productHomepageHeroWithComposer .workComposer {
+    gap: 12px;
+  }
+
+  .productHomepageHeroWithComposer .workPrompt {
+    min-height: 112px;
+  }
+
+  .productComposerIntroCopy {
+    width: 100%;
+    margin-top: 22px;
+    font-size: 16px;
+    line-height: 25px;
+  }
+
+  .productHomepageHero .workComposer {
+    margin-top: 28px;
+  }
+
+  .productHomepageHero
+    [data-testid='mobile-product-downloads']
+    [data-testid='mobile-app-qr-promo'] {
+    width: auto;
+    padding: 0;
+  }
+
+  .productHomepageHero
+    [data-testid='mobile-product-downloads']
+    [data-testid='mobile-app-qr-promo']
+    > div:has(> [data-testid='mobile-app-qr']) {
+    display: none;
+  }
+
+  .hero {
+    min-height: auto;
+    align-items: stretch;
+    padding: clamp(80px, 11vh, 96px) 16px 60px;
+  }
+
+  .workHero {
+    min-height: auto;
+    padding: 80px 16px 40px;
+  }
+
+  .workHeroActions {
+    margin-top: 20px;
+  }
+
+  .workHero .heroIntro,
+  .workComposer,
+  .workHeroComposer {
+    width: calc(100vw - 32px);
+    align-self: center;
+  }
+
+  .workHero .heroIntro {
+    transform: translateX(3px);
+  }
+
+  .workComposer {
+    margin: 24px auto 0;
+    gap: 16px;
+  }
+
+  .workHeroComposer {
+    margin-top: 20px;
+  }
+
+  .workPrompt {
+    position: relative;
+    width: 100%;
+    min-height: 122px;
+    box-sizing: border-box;
+    padding: 16px 20px;
+    align-items: flex-start;
+    border-radius: 22px;
+    font-size: 16px;
+    line-height: 23px;
+  }
+
+  .workPrompt button {
+    position: absolute;
+    right: 20px;
+    bottom: 16px;
+  }
+
+  .workUseCases {
+    display: grid;
+    width: 100%;
+    margin-left: 0;
+    padding: 0;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    overflow: visible;
+  }
+
+  .workUseCases button {
+    box-sizing: border-box;
+    width: auto;
+    height: 158px;
+    min-width: 0;
+    min-height: 158px;
+    padding: 18px;
+    border-radius: 18px;
+  }
+
+  .workHeroComposer .workUseCases button,
+  .productHomepageHeroWithComposer .workUseCases button {
+    height: auto;
+    min-height: 64px;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .workHeroComposer .workUseCases strong,
+  .productHomepageHeroWithComposer .workUseCases strong {
+    font-size: var(--text-s);
+    line-height: var(--text-s--line-height);
+  }
+
+  .workHeroComposer .workUseCases svg,
+  .productHomepageHeroWithComposer .workUseCases svg {
+    flex: none;
+    width: 24px;
+    height: 24px;
+    margin: 0;
+  }
+
+  .workHeroComposer .workUseCases img,
+  .productHomepageHeroWithComposer .workUseCases img {
+    flex: none;
+    width: auto;
+    max-width: 60px;
+    height: 24px;
+    margin: 0;
+  }
+
+  .workComposer > .providerStrip {
+    margin-top: 8px;
+  }
+
+  .workComposer .providerTiles {
+    gap: 4px;
+  }
+
+  .heroIntro {
+    gap: 20px;
+  }
+
+  .hero h1 {
+    font-size: 28px;
+    line-height: 34px;
+  }
+
+  .hero h1 span {
+    white-space: normal;
+  }
+
+  .providerStrip {
+    min-height: 112px;
+    margin-top: 16px;
+    gap: 10px;
+  }
+
+  .providerPrefix {
+    flex-basis: 100%;
+    text-align: center;
+  }
+
+  .providerStripCompact .providerTile,
+  .providerStripCompact .cliTile {
+    height: 60px;
+    border-radius: 17px;
+  }
+
+  .providerStripCompact .providerTile {
+    width: 60px;
+  }
+
+  .providerStripCompact .cliTile {
+    padding: 0 14px;
+    font-size: 13px;
+  }
+
+  .footerTop,
+  .footerDivider,
+  .footerBottom {
+    width: calc(100% - 32px);
+  }
+
+  .footerTop {
+    padding-top: 48px;
+    grid-template-columns: 1fr;
+    gap: 44px;
+  }
+
+  .footerBrandColumn {
+    min-height: 0;
+  }
+
+  .footerNav {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 36px 24px;
+  }
+
+  .footerNav section {
+    gap: 2px;
+  }
+
+  .footerNav a {
+    display: flex;
+    min-height: 44px;
+    align-items: center;
+  }
+
+  .footerDivider {
+    margin-top: 56px;
+  }
+
+  .footerBottom {
+    padding-bottom: 40px;
+  }
+}
+
+/* `animation-duration`, `animation-iteration-count`, and `transition-duration`
+ * are deliberately ABSENT here: `@canopy/ui-shared/styles/canopy-tokens.css`
+ * (imported by `app/globals.css`) already applies all three under this same
+ * media query to `*, *::before, *::after`, which strictly contains this
+ * subtree. Restating them bought nothing.
+ *
+ * `scroll-behavior` is the one the global rule does not carry, and it is doing
+ * real work: `.websiteBuilderExamples` above is a `scroll-snap-type: x
+ * proximity` rail declared `scroll-behavior: smooth`, so without this the
+ * snap-back and focus-scroll animations keep running for a visitor who asked
+ * for reduced motion. */
+@media (prefers-reduced-motion: reduce) {
+  .root *,
+  .root *::before,
+  .root *::after {
+    scroll-behavior: auto !important;
+  }
+}
+
+/* The shared strip owns both sides of the gap between prompts and features. */
+.hero.workHero,
+.hero.productHomepageHeroWithComposer {
+  min-height: 0;
+  padding-bottom: 0;
+}
+
+.workHero + section {
+  padding-top: 0;
+}
+
+.workHero + section > div:first-of-type {
+  margin-top: 0;
+}

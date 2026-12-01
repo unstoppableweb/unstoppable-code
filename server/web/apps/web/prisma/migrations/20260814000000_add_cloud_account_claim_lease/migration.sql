@@ -1,0 +1,35 @@
+-- ---------------------------------------------------------------------------
+-- Resume lease for the cloud account claim (REG-2785).
+--
+-- `resumeAccountClaim` admitted EVERY resumer of a stale unsettled claim, and
+-- the only winner election was the settle `updateMany` — which runs AFTER the
+-- two Core calls. For a claim already carrying a context account (a run that
+-- died between step 2 and step 3, or whose 60s staleness window elapsed
+-- mid-flight), concurrent resumers therefore all ran adopt-or-create against an
+-- empty profile list and each bought a Core billing profile; the CAS loser then
+-- logged an orphan it could not undo. The both-blank state was already safe —
+-- the context-account CAS loser throws before reaching billing — so this closes
+-- the half-provisioned half of the race.
+--
+-- A resumer now CASes `claim_resumed_at` before touching Core and proceeds only
+-- on `count = 1`. The stamp doubles as the staleness clock (basis =
+-- `claim_resumed_at` ?? `created_at`), so the window restarts per resume attempt
+-- rather than per row creation — a lease renewal, not just a marker.
+--
+-- Nullable with no default, so this is purely additive: NULL reads as "never
+-- resumed" and falls back to `created_at`, which is exactly the old behaviour
+-- for every existing row. No backfill.
+--
+-- Deliberately NOT indexed: the read is always by `id` (or by the `user_id`
+-- unique index) on a singleton-per-user table, so the column is only ever
+-- projected and CASed on an already-located row.
+--
+-- PUBLICATION REVIEW (per CLAUDE.md / docs/web-datastream-publication-changes.md):
+-- `datastream_publication` uses explicit per-table column lists and
+-- `cloud_accounts` is deliberately not a member of it. Adding a column to an
+-- UNPUBLISHED table changes no publication membership and no column list, so no
+-- `apps/web/manual-migrations/` change is required.
+-- ---------------------------------------------------------------------------
+
+-- AlterTable
+ALTER TABLE "cloud_accounts" ADD COLUMN     "claim_resumed_at" TIMESTAMP(3);

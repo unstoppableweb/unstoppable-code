@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="760" viewBox="0 0 880 760" role="img" aria-labelledby="title desc">
+  <title id="title">What an approved plan shows after Implement</title>
+  <desc id="desc">After you implement an approved plan, its header and Activity card read "Implementing in chat", and Open replaces Execute so you can jump to that chat. When the turn completes, the plan reads "Finished in chat". If the chat fails or is stopped, the plan stays Approved with a note such as "Chat failed" or "Chat stopped", with View chat and Execute to try again; after a finish, More actions offers "Implement again in chat". Finished means the turn ended, not that the plan was checked.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="760" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">After I choose Implement</text>
+    <text x="52" y="118" font-size="25" fill="#526677">The plan's header and its Activity card, version 1.17.0.</text>
+    <rect x="52" y="150" width="776" height="130" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="198" font-size="31" font-weight="600">"Implementing in chat"</text>
+    <text x="80" y="240" font-size="23">Open replaces Execute and takes me to that chat</text>
+    <rect x="52" y="360" width="368" height="210" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="410" font-size="29" font-weight="600">"Finished in chat"</text>
+    <text x="80" y="452" font-size="23">The implementing turn</text>
+    <text x="80" y="484" font-size="23">completed</text>
+    <text x="80" y="536" font-size="23" fill="#526677">Open still goes to the chat</text>
+    <rect x="460" y="360" width="368" height="210" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="488" y="410" font-size="29" font-weight="600">"Chat failed"</text>
+    <text x="488" y="452" font-size="23">or "Chat stopped"; the</text>
+    <text x="488" y="484" font-size="23">plan stays Approved</text>
+    <text x="488" y="536" font-size="23" fill="#526677">View chat, or Execute again</text>
+    <path d="M236 280 V 356" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M644 280 V 356" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="440" y="640" text-anchor="middle" font-size="23" fill="#526677">After a finish, retries sit under More actions.</text>
+    <text x="440" y="684" text-anchor="middle" font-size="23" fill="#526677">Finished means the turn ended, not that the plan was checked.</text>
+  </g>
+</svg>

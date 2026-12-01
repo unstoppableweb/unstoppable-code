@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="760" viewBox="0 0 880 760" role="img" aria-labelledby="title desc">
+  <title id="title">From your history to a first task</title>
+  <desc id="desc">The app finds the folders in your Claude Code, Claude Desktop and Codex history. Let's get started shows your accounts and recent projects. Import turns the checked folders into projects while the folders stay where they are. You land on New Task in the project you used most recently. The first page imports projects only; chats can be imported later from Settings, General.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M1 1 6 4 1 7" fill="none" stroke="#526677" stroke-width="1.4"/></marker>
+  </defs>
+  <rect width="880" height="760" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">From your history to a first task</text>
+    <text x="52" y="118" font-size="25" fill="#526677">What a new install does with your existing work.</text>
+    <g text-anchor="middle">
+      <rect x="110" y="150" width="660" height="100" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+      <text x="440" y="192" font-size="27">Folders in your Claude Code,</text>
+      <text x="440" y="228" font-size="27">Claude Desktop and Codex history</text>
+      <rect x="110" y="290" width="660" height="100" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+      <text x="440" y="332" font-size="29" font-weight="600">Let's get started</text>
+      <text x="440" y="368" font-size="23" fill="#526677">Your accounts and recent projects</text>
+      <rect x="110" y="430" width="660" height="100" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+      <text x="440" y="472" font-size="27">Import the checked projects</text>
+      <text x="440" y="508" font-size="23" fill="#526677">Folders stay where they are</text>
+      <rect x="110" y="570" width="660" height="90" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+      <text x="440" y="624" font-size="27">New Task in your most recent project</text>
+    </g>
+    <path d="M440 252v34" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M440 392v34" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M440 532v34" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="440" y="716" text-anchor="middle" font-size="23" fill="#526677">Projects only. Chats come later, from Settings › General.</text>
+  </g>
+</svg>

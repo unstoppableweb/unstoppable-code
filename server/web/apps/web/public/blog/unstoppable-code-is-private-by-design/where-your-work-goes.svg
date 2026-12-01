@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="852" viewBox="0 0 880 852" role="img" aria-labelledby="title desc">
+  <title id="title">Where your work and data go</title>
+  <desc id="desc">Three zones. Stays on your computer: your code and projects, transcripts and context, memories and preferences, pipelines and skills, worktrees and branches, and the code graph. Goes straight to your AI provider or gateway: with your own Claude, ChatGPT or Cursor subscription, or your own AI gateway, prompts go from your computer to them and don't pass through us. Reaches us only when you use the feature: hosted models on AI credits, Remote Control, cloud chats, sharing and the marketplace, and activity sharing, which starts off. While Remote Control is on, which it is by default, a list of your skills and pipelines is kept in your account.</desc>
+  <rect width="880" height="852" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Where your work and data go</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Most of it never leaves your computer.</text>
+
+    <rect x="52" y="152" width="776" height="236" rx="14" fill="#DDEEE7" stroke="#2E7D5B"/>
+    <text x="84" y="200" font-size="29" font-weight="600">Stays on your computer</text>
+    <text x="84" y="234" font-size="22" fill="#2E5A47">The default for everything below</text>
+    <g font-size="24">
+      <text x="84" y="286">• Code and projects</text>
+      <text x="84" y="324">• Transcripts and context</text>
+      <text x="84" y="362">• Memories and preferences</text>
+      <text x="470" y="286">• Pipelines and skills</text>
+      <text x="470" y="324">• Worktrees and branches</text>
+      <text x="470" y="362">• The code graph</text>
+    </g>
+
+    <rect x="52" y="412" width="776" height="150" rx="14" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="84" y="460" font-size="29" font-weight="600">Goes straight to your provider or gateway</text>
+    <text x="84" y="506" font-size="24">With your own Claude, ChatGPT or Cursor subscription,</text>
+    <text x="84" y="540" font-size="24">or your own AI gateway, prompts go straight there, not through us.</text>
+
+    <rect x="52" y="586" width="776" height="198" rx="14" fill="#FBEFD9" stroke="#8A6200"/>
+    <text x="84" y="634" font-size="29" font-weight="600">Reaches us only when you use it</text>
+    <g font-size="24">
+      <text x="84" y="684">• Hosted models on AI credits</text>
+      <text x="84" y="722">• Remote Control (sealed end to end)</text>
+      <text x="512" y="684">• Cloud chats and sharing</text>
+      <text x="512" y="722">• Activity sharing (starts Off)</text>
+      <text x="84" y="760">• A list of your skills and pipelines, while Remote Control is on</text>
+    </g>
+    <text x="52" y="828" font-size="21" fill="#526677">The full list, feature by feature, is in HOSTED-SERVICES.md on GitHub.</text>
+  </g>
+</svg>

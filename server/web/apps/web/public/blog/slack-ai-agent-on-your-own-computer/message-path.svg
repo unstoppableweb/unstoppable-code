@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="720" viewBox="0 0 880 720" role="img" aria-labelledby="title desc">
+  <title id="title">From a Slack mention to your computer and back</title>
+  <desc id="desc">Slack sends the mention to the Unstoppable service, which checks Slack's signature, stores the text encrypted and finds the sender's linked computer. The service sends the message through the device relay over an end-to-end encrypted session; the relay forwards encrypted bytes it cannot read. On your computer, the agent does the work with your model, files and tools. The reply returns the same way and is posted in the Slack thread.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="720" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">From a Slack mention to your computer</text>
+    <text x="52" y="116" font-size="25" fill="#526677">and the reply back to the thread</text>
+
+    <rect x="52" y="152" width="340" height="180" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="196" font-size="23" fill="#526677">Slack</text>
+    <text x="78" y="236" font-size="27" font-weight="600">@unstoppable</text>
+    <text x="78" y="274" font-size="21" fill="#526677">a mention in a thread</text>
+    <text x="78" y="306" font-size="21" fill="#526677">gets its reply there</text>
+
+    <path d="M396 214 L482 214" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="404" y="200" font-size="18" fill="#526677">mention</text>
+    <path d="M482 290 L396 290" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="414" y="318" font-size="18" fill="#526677">reply</text>
+
+    <rect x="488" y="152" width="340" height="180" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="514" y="196" font-size="23" fill="#526677">Unstoppable service</text>
+    <text x="514" y="236" font-size="21">checks Slack's signature</text>
+    <text x="514" y="270" font-size="21">stores the text encrypted</text>
+    <text x="514" y="304" font-size="21">finds your linked computer</text>
+
+    <path d="M658 336 L658 388" stroke="#526677" stroke-width="3" fill="none" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+    <text x="644" y="358" font-size="18" fill="#526677" text-anchor="end">end-to-end</text><text x="644" y="380" font-size="18" fill="#526677" text-anchor="end">encrypted session</text>
+
+    <rect x="488" y="394" width="340" height="150" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="514" y="438" font-size="23" fill="#526677">Device relay</text>
+    <text x="514" y="478" font-size="21">forwards encrypted bytes</text>
+    <text x="514" y="512" font-size="21">and can't read them</text>
+
+    <path d="M484 469 L396 469" stroke="#526677" stroke-width="3" fill="none" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+
+    <rect x="52" y="394" width="340" height="208" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="78" y="438" font-size="23" fill="#526677">Your computer</text>
+    <text x="78" y="478" font-size="27" font-weight="600">The agent</text>
+    <text x="78" y="516" font-size="21">your model and keys</text>
+    <text x="78" y="550" font-size="21">your repositories, files</text>
+    <text x="78" y="580" font-size="21">and tools</text>
+
+    <text x="52" y="652" font-size="21" fill="#526677">Your app connects out to the relay, so no inbound port is opened.</text>
+    <text x="52" y="684" font-size="21" fill="#526677">If the computer is offline, the sender is told and nothing is queued.</text>
+  </g>
+</svg>

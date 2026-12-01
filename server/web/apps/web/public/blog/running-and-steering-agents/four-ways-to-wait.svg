@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="770" viewBox="0 0 880 770" role="img" aria-labelledby="title desc">
+  <title id="title">Four ways a chat can wait</title>
+  <desc id="desc">A scheduled message you write is sent into the same chat at a date and time, once the chat is idle. A scheduled wake-up resumes the chat after 1 minute to 1 hour with the agent&#8217;s note. A command watch re-runs a short command: exit code 0 resumes the chat with success, 1 tries again, any other code resumes it with failure. A watcher on another chat or an automation run wakes the chat with that chat&#8217;s final message, up to 8,000 characters. The agent sets up wake-ups, command watches and watchers when you ask, and all of them survive an app restart.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="770" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Four ways a chat can wait</text>
+    <text x="52" y="118" font-size="25" fill="#526677">The conversation stays in one chat throughout</text>
+    <rect x="52" y="160" width="330" height="112" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="76" y="204" font-size="28" font-weight="600">Scheduled message</text>
+    <text x="76" y="240" font-size="23" fill="#526677">you pick date and time</text>
+    <path d="M386 216 H434" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="440" y="160" width="388" height="112" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="464" y="204" font-size="25" font-weight="600" fill="#142638">Sent into the same chat</text>
+    <text x="464" y="236" font-size="23" fill="#526677">once the chat is idle</text>
+    <rect x="52" y="292" width="330" height="112" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="336" font-size="28" font-weight="600">Scheduled wake-up</text>
+    <text x="76" y="372" font-size="23" fill="#526677">1 minute to 1 hour</text>
+    <path d="M386 348 H434" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="440" y="292" width="388" height="112" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="464" y="336" font-size="25" font-weight="600" fill="#142638">Chat resumes</text>
+    <text x="464" y="368" font-size="23" fill="#526677">with the agent&#8217;s note</text>
+    <rect x="52" y="424" width="330" height="112" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="468" font-size="28" font-weight="600">Command watch</text>
+    <text x="76" y="504" font-size="23" fill="#526677">re-runs a short command</text>
+    <path d="M386 480 H434" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="440" y="424" width="388" height="112" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="464" y="468" font-size="25" font-weight="600" fill="#142638">Exit 0: resumes, success</text>
+    <text x="464" y="500" font-size="23" fill="#526677">Exit 1: retry · other: failure</text>
+    <rect x="52" y="556" width="330" height="112" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="600" font-size="28" font-weight="600">Watcher</text>
+    <text x="76" y="636" font-size="23" fill="#526677">another chat or automation</text>
+    <path d="M386 612 H434" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="440" y="556" width="388" height="112" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="464" y="600" font-size="25" font-weight="600" fill="#142638">Chat wakes with that</text>
+    <text x="464" y="632" font-size="23" fill="#526677">chat&#8217;s final message</text>
+    <text x="52" y="712" font-size="23" fill="#526677">Blue: you set it. White: the agent sets it when you ask.</text>
+    <text x="52" y="744" font-size="23" fill="#526677">Agent-set waits survive a restart; none fire with the app closed.</text>
+  </g>
+</svg>

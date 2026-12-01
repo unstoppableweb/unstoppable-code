@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">The Codex default and one chat's context window</title>
+  <desc id="desc">Settings, Codex, Default context window offers Model default, Up to 272k at standard pricing, and Maximum, and sets the window new Codex chats use. Each chat can then change its own window from the Context window control in the composer's usage popover, with presets or a custom size, applied to the next message. Delegated agents and pipeline steps use each model's default.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Default first, then per chat</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Codex context window, version 1.20.0</text>
+    <rect x="52" y="150" width="360" height="300" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="196" font-size="29" font-weight="600">Settings › Codex</text>
+    <text x="80" y="240" font-size="23" fill="#526677">Default context window</text>
+    <text x="80" y="292" font-size="25">Model default</text>
+    <text x="80" y="338" font-size="25">Up to 272k</text>
+    <text x="80" y="370" font-size="23" fill="#526677">Standard pricing</text>
+    <text x="80" y="416" font-size="25">Maximum</text>
+    <rect x="468" y="150" width="360" height="300" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="496" y="196" font-size="29" font-weight="600">One Codex chat</text>
+    <text x="496" y="240" font-size="23" fill="#526677">Composer usage popover</text>
+    <text x="496" y="292" font-size="25">Context window:</text>
+    <text x="496" y="330" font-size="25">presets or Custom</text>
+    <text x="496" y="400" font-size="23" fill="#526677">Applies to your next</text>
+    <text x="496" y="430" font-size="23" fill="#526677">message</text>
+    <path d="M412 300 L462 300" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="480" width="776" height="100" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="520" font-size="23">Above 272k, requests cost more or use a ChatGPT plan's limits faster.</text>
+    <text x="80" y="556" font-size="23">Delegated agents and pipeline steps keep each model's default.</text>
+  </g>
+</svg>

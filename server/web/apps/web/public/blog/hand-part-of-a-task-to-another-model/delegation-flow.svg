@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="660" viewBox="0 0 880 660" role="img" aria-labelledby="title desc">
+  <title id="title">A worktree chat hands tasks to managed delegates</title>
+  <desc id="desc">With Delegate tasks set to Only when requested or When useful, a worktree chat starts delegates on other models, for example Codex and Claude. Each gets a card in the chat with its model, workspace, permissions, usage and Stop. A task over the Maximum concurrent subagents limit, 5 by default, waits as Queued and starts when a slot frees. Models are examples.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="660" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">One chat, delegates on other models</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Managed delegation, version 1.8.0</text>
+    <rect x="52" y="200" width="250" height="170" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="248" font-size="29" font-weight="600">Worktree chat</text>
+    <text x="78" y="290" font-size="23" fill="#526677">Delegate tasks:</text>
+    <text x="78" y="322" font-size="23" fill="#526677">Only when requested</text>
+    <text x="78" y="352" font-size="23" fill="#526677">or When useful</text>
+    <rect x="400" y="150" width="428" height="96" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="428" y="192" font-size="27" font-weight="600">Delegate on Codex</text>
+    <text x="428" y="226" font-size="23" fill="#526677">its own card: model, usage, Stop</text>
+    <rect x="400" y="266" width="428" height="96" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="428" y="308" font-size="27" font-weight="600">Delegate on Claude</text>
+    <text x="428" y="342" font-size="23" fill="#526677">its own card: model, usage, Stop</text>
+    <rect x="400" y="382" width="428" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="428" y="424" font-size="27" font-weight="600">Over the limit: Queued</text>
+    <text x="428" y="458" font-size="23" fill="#526677">starts when a slot frees</text>
+    <path d="M302 260 L394 200" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M302 290 L394 312" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M302 330 L394 426" stroke="#526677" stroke-width="3" stroke-dasharray="10 8" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="510" width="776" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="552" font-size="23">Off by default. Up to 5 active delegates per chat unless you raise it</text>
+    <text x="80" y="588" font-size="23">(64 at most). Each delegate uses its own tokens. Models are examples.</text>
+  </g>
+</svg>

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="600" viewBox="0 0 880 600" role="img" aria-labelledby="title desc">
+  <title id="title">The default layout for a new worktree</title>
+  <desc id="desc">Chat on the left, taking most of the width; Activity in a column on the right; Terminal below the chat, collapsed. Seven panel kinds: Chat, Files, Terminal, Activity, Browser, File Explorer and Activity card, with Terminal, Activity, Browser and File Explorer limited to one per worktree.</desc>
+  <rect width="880" height="600" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">A new worktree's starting layout</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Desktop 0.28.0: groups of panels you can rearrange</text>
+    <rect x="52" y="150" width="400" height="250" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="196" font-size="30" font-weight="600">Chat</text>
+    <text x="80" y="236" font-size="23" fill="#526677">Most of the width</text>
+    <rect x="472" y="150" width="140" height="330" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="490" y="196" font-size="26" font-weight="600">Activity</text>
+    <rect x="52" y="420" width="400" height="60" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="459" font-size="25">Terminal, collapsed</text>
+    <text x="640" y="176" font-size="25" font-weight="600">Panel kinds</text>
+    <text x="640" y="214" font-size="23">Chat</text>
+    <text x="640" y="246" font-size="23">Files</text>
+    <text x="640" y="278" font-size="23">Activity card</text>
+    <text x="640" y="322" font-size="23" fill="#526677">One per worktree:</text>
+    <text x="640" y="354" font-size="23">Terminal</text>
+    <text x="640" y="386" font-size="23">Activity</text>
+    <text x="640" y="418" font-size="23">Browser</text>
+    <text x="640" y="450" font-size="23">File Explorer</text>
+    <text x="52" y="552" font-size="23" fill="#526677">A diagram, not a screenshot. Add panel lists what isn't open yet.</text>
+  </g>
+</svg>

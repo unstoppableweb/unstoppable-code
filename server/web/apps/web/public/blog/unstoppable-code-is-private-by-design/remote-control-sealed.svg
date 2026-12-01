@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="630" viewBox="0 0 880 630" role="img" aria-labelledby="title desc">
+  <title id="title">Remote Control, sealed end to end</title>
+  <desc id="desc">Your phone or browser and your computer seal every message with keys only they hold. Our relay passes the sealed messages along but can't read them and doesn't store them. Our web app only hands your phone a short-lived pass to reach the relay. Your computer dials out, so it opens no ports. No one can control your computer until you allow it, and you can revoke any device at any time.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+    <g id="lock">
+      <rect x="-13" y="-4" width="26" height="20" rx="4" fill="#2E7D5B"/>
+      <path d="M-7 -4v-6a7 7 0 0 1 14 0v6" fill="none" stroke="#2E7D5B" stroke-width="3.5"/>
+    </g>
+  </defs>
+  <rect width="880" height="630" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Remote Control, sealed end to end</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Our relay passes along messages it can't open.</text>
+
+    <rect x="52" y="152" width="210" height="80" rx="12" fill="#FFFFFF" stroke="#D8DDD9" stroke-dasharray="6 5"/>
+    <text x="157" y="186" font-size="22" font-weight="600" text-anchor="middle">Our web app</text>
+    <text x="157" y="216" font-size="19" fill="#526677" text-anchor="middle">Hands out a pass</text>
+    <path d="M157 236 V284" stroke="#526677" stroke-width="2.5" stroke-dasharray="6 5" fill="none" marker-end="url(#arrow)"/>
+
+    <rect x="52" y="292" width="210" height="150" rx="14" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="157" y="352" font-size="25" font-weight="600" text-anchor="middle">Your phone</text>
+    <text x="157" y="384" font-size="25" font-weight="600" text-anchor="middle">or browser</text>
+    <text x="157" y="420" font-size="19" fill="#526677" text-anchor="middle">Holds its own key</text>
+
+    <rect x="335" y="292" width="210" height="150" rx="14" fill="#FBEFD9" stroke="#8A6200"/>
+    <text x="440" y="342" font-size="25" font-weight="600" text-anchor="middle">Our relay</text>
+    <text x="440" y="380" font-size="21" text-anchor="middle">Can't read it</text>
+    <text x="440" y="412" font-size="21" text-anchor="middle">Doesn't store it</text>
+
+    <rect x="618" y="292" width="210" height="150" rx="14" fill="#DDEEE7" stroke="#2E7D5B"/>
+    <text x="723" y="352" font-size="25" font-weight="600" text-anchor="middle">Your</text>
+    <text x="723" y="384" font-size="25" font-weight="600" text-anchor="middle">computer</text>
+    <text x="723" y="420" font-size="19" fill="#526677" text-anchor="middle">Holds its own key</text>
+
+    <path d="M270 367 H327" stroke="#526677" stroke-width="3" fill="none" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+    <path d="M553 367 H610" stroke="#526677" stroke-width="3" fill="none" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+    <use href="#lock" x="298" y="336"/>
+    <use href="#lock" x="581" y="336"/>
+    <text x="440" y="268" font-size="20" fill="#2E5A47" text-anchor="middle">Sealed messages only</text>
+
+    <g font-size="23">
+      <text x="52" y="508">• Your computer dials out, so it opens no ports.</text>
+      <text x="52" y="548">• No one can control your computer until you allow it.</text>
+      <text x="52" y="588">• You can see who's connected and revoke any device.</text>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="600" viewBox="0 0 880 600" role="img" aria-labelledby="t d">
+  <title id="t">See who can read a shared plan, then stop sharing</title>
+  <desc id="d">Diagram: selecting Shared on a plan in the plan panel or on the Plans card opens the Share plan dialog, which shows who can see it, the link and Copy link. Selecting Stop sharing and confirming removes the shared copy, so teammates lose access and an open copy reads This plan is no longer shared with you. The audience of a share can't be changed; stop sharing and share again instead.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#526677"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="880" height="600" rx="24" fill="#F7F6F1"/>
+  <text x="40" y="62" font-family="Inter, Arial, sans-serif" font-size="36" font-weight="600" fill="#142638">Check access, then take the plan back</text>
+  <text x="40" y="100" font-family="Inter, Arial, sans-serif" font-size="25" fill="#526677">For a plan you already shared, in desktop v1.21.0</text>
+  <rect x="40" y="130" width="800" height="78" rx="14" fill="#FFFFFF" stroke="#D8DDD9" stroke-width="2"/>
+  <text x="440" y="168" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="27" font-weight="600" fill="#142638">Select Shared</text>
+  <text x="440" y="196" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="23" fill="#526677">In the plan panel or on the Plans card</text>
+  <path d="M440 210 L440 246" stroke="#526677" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+  <rect x="40" y="252" width="800" height="112" rx="14" fill="#E9EEFD" stroke="#315CD8" stroke-width="2"/>
+  <text x="440" y="292" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="27" font-weight="600" fill="#142638">Share plan</text>
+  <text x="440" y="324" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">Who can see it: a team or your organization</text>
+  <text x="440" y="352" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">The link and Copy link. Opening it sends nothing.</text>
+  <path d="M440 366 L440 402" stroke="#526677" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+  <text x="460" y="392" font-family="Inter, Arial, sans-serif" font-size="23" fill="#526677">Stop sharing, then confirm</text>
+  <rect x="40" y="408" width="800" height="112" rx="14" fill="#DDEEE7" stroke="#25735E" stroke-width="2"/>
+  <text x="440" y="448" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="27" font-weight="600" fill="#142638">Teammates lose access right away</text>
+  <text x="440" y="480" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">An open copy reads: This plan is no longer</text>
+  <text x="440" y="508" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="23" fill="#142638">shared with you</text>
+  <text x="40" y="560" font-family="Inter, Arial, sans-serif" font-size="22" fill="#526677">The audience can't be changed: stop sharing, then share again.</text>
+</svg>

@@ -1,0 +1,49 @@
+packages:
+  - packages/protocol
+  - packages/backend-logging
+  - apps/device-relay
+nodeLinker: hoisted
+packageImportMethod: clone-or-copy
+verifyDepsBeforeRun: false
+allowBuilds:
+  '@swc/core': false
+  esbuild: false
+  fsevents: false
+  protobufjs: false
+  unrs-resolver: false
+patchedDependencies: {}
+permissions:
+  dotenv:
+    skills: false
+  fallow:
+    skills: false
+overrides:
+  tar: ^7.5.21
+  fast-xml-parser: ^5.10.1
+  dompurify: 3.4.17
+  undici@6: 6.29.1
+  undici@7: 7.30.2
+  proxy-addr: ^2.0.8
+  hono: ^4.13.16
+  '@hono/node-server@1': ^1.19.18
+minimumReleaseAgeExclude:
+  - '@anthropic-ai/claude-agent-sdk@0.3.321'
+  - '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.321'
+  - '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.321'
+  - '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.321'
+  - '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.321'
+  - '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.321'
+  - '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.321'
+  - '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.321'
+  - '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.321'
+  - '@anthropic-ai/sdk@1.7.0'
+  - '@better-auth/core@1.7.16'
+  - '@better-auth/drizzle-adapter@1.7.16'
+  - '@better-auth/kysely-adapter@1.7.16'
+  - '@better-auth/memory-adapter@1.7.16'
+  - '@better-auth/mongo-adapter@1.7.16'
+  - '@better-auth/prisma-adapter@1.7.16'
+  - '@better-auth/telemetry@1.7.16'
+  - better-auth@1.7.16
+  - better-call@1.4.5
+  - electron@45.3.3

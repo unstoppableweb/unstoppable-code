@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="760" viewBox="0 0 880 760" role="img" aria-labelledby="title desc">
+  <title id="title">What an agent can do in the built-in browser</title>
+  <desc id="desc">What an agent can do in the built-in browser in version 1.15.0. Act on the page: click, fill, type, choose options, tick checkboxes, hover, scroll and drag, including inside frames. Handle files: downloads land in the task's files, can be saved into the project after approval or attached to the chat, and pages can be saved as PDFs. Uploads ask first, every time, unless you saved a rule for that site. You step in for sign-ins, two-factor codes, human checks and picking your own files.</desc>
+  <rect width="880" height="760" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">What the agent can do in the browser</text>
+    <text x="52" y="118" font-size="25" fill="#526677">New in the desktop app, version 1.15.0.</text>
+    <rect x="52" y="150" width="776" height="130" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="196" font-size="29" font-weight="600">Act on the page</text>
+    <text x="80" y="234" font-size="23">Click, fill, type, choose options, tick checkboxes,</text>
+    <text x="80" y="264" font-size="23">hover, scroll and drag, including inside frames</text>
+    <rect x="52" y="300" width="776" height="130" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="346" font-size="29" font-weight="600">Handle files</text>
+    <text x="80" y="384" font-size="23">Download, save a copy into the project, attach to chat,</text>
+    <text x="80" y="414" font-size="23">save a page as a PDF</text>
+    <rect x="52" y="450" width="776" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="496" font-size="29" font-weight="600">Uploads ask first</text>
+    <text x="80" y="536" font-size="23">Every time, in every mode, unless you saved a rule</text>
+    <rect x="52" y="580" width="776" height="110" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="626" font-size="29" font-weight="600">You step in</text>
+    <text x="80" y="666" font-size="23">Sign-ins, two-factor codes, human checks, your own files</text>
+    <text x="440" y="730" text-anchor="middle" font-size="23" fill="#526677">Desktop app only. Uploading project files isn't available on Windows yet.</text>
+  </g>
+</svg>

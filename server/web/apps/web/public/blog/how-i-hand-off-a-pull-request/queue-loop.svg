@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="820" viewBox="0 0 880 820" role="img" aria-labelledby="title desc">
+  <title id="title">From Merge to merged</title>
+  <desc id="desc">Click Merge, and the agent queues the pull request and checks it every minute. If it merges, the chat reports what happened. If the queue removes it because the base branch moved or there is a conflict, the agent fixes it in a new commit and queues it again, up to three times. If the base branch is already broken, or a person removed it, the agent stops and reports.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M1 1 6 4 1 7" fill="none" stroke="#526677" stroke-width="1.4"/></marker>
+  </defs>
+  <rect width="880" height="820" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">From Merge to merged</text>
+    <text x="52" y="118" font-size="25" fill="#526677">You click Merge. The agent handles the queue.</text>
+    <rect x="52" y="152" width="776" height="80" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="440" y="203" font-size="30" font-weight="600" text-anchor="middle">You click Merge</text>
+    <path d="M440 244v32" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="52" y="288" width="776" height="100" rx="12" fill="#E9EEFD"/>
+    <text x="440" y="332" font-size="30" font-weight="600" text-anchor="middle">Agent queues the pull request</text>
+    <text x="440" y="368" font-size="24" fill="#526677" text-anchor="middle">and checks it every minute</text>
+    <path d="M400 400 186 458" fill="none" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/><path d="M440 400v58" fill="none" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/><path d="M480 400l214 58" fill="none" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <g text-anchor="middle">
+      <rect x="52" y="472" width="240" height="112" rx="12" fill="#DDEEE7"/>
+      <text x="172" y="537" font-size="29" font-weight="600">Merged</text>
+      <rect x="320" y="472" width="240" height="112" rx="12" fill="#FFFFFF" stroke="#315CD8" stroke-width="2"/>
+      <text x="440" y="518" font-size="26" font-weight="600">Removed:</text>
+      <text x="440" y="554" font-size="22" fill="#526677">base moved, conflict</text>
+      <rect x="588" y="472" width="240" height="112" rx="12" fill="#FBEFD9"/>
+      <text x="708" y="512" font-size="26" font-weight="600">Removed:</text>
+      <text x="708" y="548" font-size="21" fill="#6B4A00">base already broken,</text>
+      <text x="708" y="573" font-size="21" fill="#6B4A00">or by a person</text>
+      <g font-size="22" fill="#526677">
+        <text x="172" y="630">Chat reports</text>
+        <text x="172" y="660">what happened</text>
+        <text x="440" y="630">Fix in a new commit,</text>
+        <text x="440" y="660">queue again (3 tries)</text>
+        <text x="708" y="630">Stop and</text>
+        <text x="708" y="660">report to you</text>
+      </g>
+    </g>
+    <text x="440" y="760" text-anchor="middle" font-size="23" fill="#526677">A flaky check gets one more try. No force-pushes, no skipped checks.</text>
+  </g>
+</svg>

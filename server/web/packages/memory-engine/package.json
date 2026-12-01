@@ -1,0 +1,14 @@
+{
+  "name": "@canopy/memory-engine",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Portable orchestration core for organization-scoped durable memory.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./redact": "./src/redact.ts"
+  }
+}

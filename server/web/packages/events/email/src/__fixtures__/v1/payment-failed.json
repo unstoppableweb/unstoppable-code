@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "eventId": "d4e5f6a7-b8c9-5d0e-9f1a-3b4c5d6e7f80",
+  "eventType": "EMAIL_SEND_REQUESTED",
+  "occurredAt": "2026-07-29T19:56:01.708Z",
+  "producer": "CANOPY_WEB",
+  "brand": "UNSTOPPABLE_CODE",
+  "recipients": [
+    { "email": "owner@example.com", "name": "Margaret Hamilton" },
+    { "email": "admin@example.com", "name": "Radia Perlman" }
+  ],
+  "payload": {
+    "template": "payment-failed",
+    "subscriptionId": "sub_123",
+    "productKey": null,
+    "periodStart": "2026-07-01T00:00:00.000Z",
+    "attempt": 2,
+    "nextRetryAt": "2026-07-03T00:00:00.000Z",
+    "reason": "card_declined"
+  }
+}

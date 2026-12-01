@@ -1,0 +1,476 @@
+// ---------------------------------------------------------------------------
+// A cloud chat's queued messages over the web core (CAN-6092).
+//
+// With `canopy-web-core-client` on, the REST binding's sends go over
+// `core.chat.message.send` revision 2, whose receipt carries what REST's
+// accepted turn does; its Cancel, Edit and Send now on a queued message call
+// `core.chat.queue.entry.*` with the entry's revision (CAN-5841) instead of
+// the conversation routes; and the editor's hold acquires, renews and
+// releases as an update `lock`, timed by Core's clock from the receipt. The
+// binding keeps its outbox, queue state and retry rules; only the request
+// changes. These stay on REST: a send the web core cannot carry (a connection
+// without revision 2, non-text content, a thinking reset), the Retry of a
+// send whose answer was lost (REST's recovery replays it), a Send now that
+// stops the running turn or runs on kept settings (the web core's force
+// carries neither), reorder (the web core refuses a move), and a hold
+// released as the page hides or the binding tears down (a keepalive request).
+// While the connection is offline a send is refused, not posted over REST,
+// and one made during its first connect waits for it to settle (CAN-7248).
+// ---------------------------------------------------------------------------
+
+import { secretRequestCapabilityHeaders } from '@/lib/cloud-client/agent-secret-requests';
+import { CLOUD_TURN_DELIVERY_ATTEMPT_HEADER } from '@/lib/backend-api/request-headers';
+import {
+  CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION,
+  CORE_INSTRUCTION_DEFINITIONS,
+  type CanopyErrorPayload,
+} from '@canopy/protocol/canopy-core';
+import {
+  ConversationCommandRecoveredError,
+  type ConversationQueueRoute,
+} from '@/lib/cloud-client/session-v2/store';
+import { QUEUED_EDIT_HOLD_REJECTIONS } from '@/lib/cloud/queued-edit-hold-rejections';
+import { isQueueRetryExpired } from '@/lib/cloud/queue-retry-expired';
+import { isQueueEditHoldEnded } from '@/lib/cloud/queue-edit-hold-ended';
+import {
+  createKeyedWriteHistory,
+  isUnknownKeyedWriteOutcome,
+} from '@canopy/app-state/core-cowork';
+import { ConversationTransportError } from '@/lib/cloud-client/transport/conversation-v2-transport-contract';
+import {
+  parseConversationSendReceipt,
+  type ConversationCoreError,
+} from '@/lib/cloud/conversation-v2-wire';
+import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
+import {
+  noteWebCoreCloudChatAutoRouting,
+  refreshWebCoreCloudChatQueue,
+} from '@/lib/web-core-client/cloud-chat-threads';
+import { STATUS_BY_KIND, type WebCoreChatTarget } from './web-core-requests';
+
+/** A chat on the live web core connection. */
+export interface WebCoreQueueTarget extends WebCoreChatTarget {
+  readonly connection: WebCoreConnection;
+}
+
+const METHOD = {
+  cancel: 'core.chat.queue.entry.cancel',
+  promote: 'core.chat.queue.entry.force',
+  edit: 'core.chat.queue.entry.update',
+} as const;
+
+const CommandReceipt =
+  CORE_INSTRUCTION_DEFINITIONS['core.chat.queue.entry.cancel'].result;
+const LockReceipt =
+  CORE_INSTRUCTION_DEFINITIONS['core.chat.queue.entry.update'].result;
+const SendParams =
+  CORE_INSTRUCTION_DEFINITIONS['core.chat.message.send'].params;
+const SendReceipt =
+  CORE_INSTRUCTION_DEFINITIONS['core.chat.message.send'].result;
+
+type HoldCode =
+  | 'TURN_EDIT_HELD'
+  | 'TURN_EDIT_HOLD_EXPIRED'
+  | 'TURN_EDIT_HOLD_MISMATCH'
+  | 'QUEUED_EDIT_HOLDS_UNSUPPORTED';
+
+// A no-longer-queued refusal has no Core code here (Core's carries the turn),
+// so it reads as the generic hold failure.
+const HOLD_CODE_BY_REASON = new Map<string, HoldCode>(
+  (
+    [
+      'TURN_EDIT_HELD',
+      'TURN_EDIT_HOLD_EXPIRED',
+      'TURN_EDIT_HOLD_MISMATCH',
+    ] as const
+  ).map((code) => [QUEUED_EDIT_HOLD_REJECTIONS[code], code]),
+);
+
+/** A refusal as the REST transport's error, so the retry rules still read it. */
+function transportError(
+  payload: CanopyErrorPayload,
+  coreError?: ConversationCoreError,
+  /**
+   * A send: uncertain on any 5xx or 408, as REST's send is (a cut-off answer
+   * reads as internal), and when the connection closed under it (cancelled).
+   */
+  send = false,
+  /**
+   * A queue command whose earlier attempt under the same key ended unknown:
+   * it stays unconfirmed however this one is answered (CAN-7196).
+   */
+  earlierUnknown = false,
+): ConversationTransportError {
+  const status = STATUS_BY_KIND[payload.kind] ?? 500;
+  const unconfirmed = earlierUnknown || isUnknownKeyedWriteOutcome(payload);
+  const { details, retry } = payload;
+  // The REST route's own code, which the composer's copy and retry rules read.
+  const code =
+    typeof details === 'object' && details !== null
+      ? Reflect.get(details, 'cloudCode')
+      : undefined;
+  return new ConversationTransportError(payload.message, {
+    status,
+    // Only a resend may follow; `after_refresh` reads the state again first.
+    retryable:
+      payload.retry.kind === 'same_request' ||
+      payload.retry.kind === 'same_idempotency_key',
+    // A keyed call with no answer may have applied: retried under its key.
+    uncertain: send
+      ? status >= 500 || status === 408 || payload.kind === 'cancelled'
+      : unconfirmed ||
+        payload.kind === 'unavailable' ||
+        payload.kind === 'deadline_exceeded',
+    // Only an answer that never came may read as unconfirmed; a refusal the
+    // core answered keeps its own words (CAN-7196).
+    ...(send ? {} : { unconfirmed }),
+    // Core refused an edit for its ended hold: no attempt under the key
+    // landed or can. Only that exact reason, asking for nothing again
+    // (CAN-7196).
+    ...(send || !isQueueEditHoldEnded(details) || retry.kind !== 'never'
+      ? {}
+      : { holdGone: true }),
+    ...(coreError === undefined ? {} : { coreError }),
+    ...(typeof code === 'string' ? { code } : {}),
+    ...('delayMs' in retry && typeof retry.delayMs === 'number'
+      ? { retryAfterMs: retry.delayMs }
+      : {}),
+  });
+}
+
+/** A v2 chat's send or continuation refused while the web core is offline (CAN-7248). */
+export const WEB_CORE_OFFLINE_SEND =
+  "Cloud chats are offline. Your message wasn't sent.";
+
+/** Settles once the connection's first connect does: online, offline or closed. */
+const connectSettled = (connection: WebCoreConnection): Promise<void> =>
+  new Promise((resolve) => {
+    const stop = connection.subscribe(() => {
+      if (connection.getSnapshot().state === 'connecting') return;
+      stop();
+      resolve();
+    });
+  });
+
+/**
+ * The queue route for the binding of `chatId` (the chat's external id), or
+ * REST while `target` answers null: the flag is off or the chat is shared.
+ */
+export function webCoreQueueRoute(
+  target: (chatId: string) => WebCoreQueueTarget | null,
+): ConversationQueueRoute {
+  // Queue commands whose answer never came, by key: Save again goes under
+  // the same key, so a refusal of that retry proves nothing (CAN-7196).
+  const unknownCommands = createKeyedWriteHistory();
+  // Requests still out, by key. The host gives up on a command at its own
+  // bound without stopping it, so Save again can send the same key while an
+  // earlier attempt is still out: that attempt may land after the retry is
+  // refused, so the key is unknown from then on (CAN-7196).
+  const commandsOut = new Map<string, number>();
+  const scoped = (to: WebCoreQueueTarget, entryId: string, key: string) => ({
+    scope: { workspaceId: to.workspaceId, worktreeId: to.worktreeId },
+    chatId: to.chatId,
+    commandId: key,
+    entryId,
+    _meta: { idempotencyKey: key },
+  });
+  const route: ConversationQueueRoute = {
+    send({ binding, input }) {
+      const to = target(binding.chatId);
+      const { content, thinkingEffort, cloudAttachments } = input;
+      if (to === null || binding.protocolVersion !== 2) return null;
+      // Offline, as on desktop, the send is refused rather than posted over
+      // REST (CAN-7248); its failed row keeps the prompt and its Retry.
+      const { state } = to.connection.getSnapshot();
+      if (state === 'connecting')
+        return connectSettled(to.connection).then(() =>
+          route.send({ binding, input }),
+        );
+      if (state === 'offline' || state === 'closed')
+        return Promise.reject(
+          new ConversationTransportError(WEB_CORE_OFFLINE_SEND, {
+            status: 503,
+            retryable: false,
+          }),
+        );
+      if (
+        // Retry of a send whose answer was lost: REST's route asks Core for
+        // the accepted turn before it reconciles capabilities again, so the
+        // replay keeps its first bundle rather than conflicting on its key.
+        input.retryUncertain === true ||
+        (to.connection.schemaRevision?.('core.chat.message.send') ?? 1) <
+          CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION ||
+        typeof content !== 'string' ||
+        // A null effort resets thinking, which the web core's send cannot.
+        (thinkingEffort !== undefined && typeof thinkingEffort !== 'string')
+      )
+        return null;
+      const key = input.clientRequestId;
+      const modelConfig = {
+        ...(thinkingEffort === undefined
+          ? {}
+          : { thinkingLevel: thinkingEffort }),
+        ...(input.fastMode === undefined ? {} : { fastMode: input.fastMode }),
+      };
+      const params = SendParams.safeParse({
+        scope: { workspaceId: to.workspaceId, worktreeId: to.worktreeId },
+        chatId: to.chatId,
+        commandId: key,
+        messageId: key,
+        _meta: { idempotencyKey: key },
+        text: content,
+        ...(cloudAttachments === undefined
+          ? {}
+          : {
+              attachments: cloudAttachments.map((attachment) => ({
+                attachmentId:
+                  typeof attachment === 'object' && attachment !== null
+                    ? Reflect.get(attachment, 'attachmentId')
+                    : undefined,
+              })),
+            }),
+        ...(input.modelDefinitionId === undefined
+          ? {}
+          : { model: input.modelDefinitionId }),
+        ...(Object.keys(modelConfig).length === 0 ? {} : { modelConfig }),
+        ...(input.fileReferences === undefined
+          ? {}
+          : { fileReferences: input.fileReferences }),
+        revision: CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION,
+      });
+      // Anything the web core's send cannot carry keeps REST's.
+      if (!params.success) return null;
+      return (async () => {
+        const reply = await to.connection.invoker.request(
+          'core.chat.message.send',
+          params.data,
+          // This browser can answer the agent's secret requests.
+          {
+            headers: {
+              ...secretRequestCapabilityHeaders(),
+              [CLOUD_TURN_DELIVERY_ATTEMPT_HEADER]:
+                input.deliveryRetry === true ? 'retry' : 'initial',
+            },
+          },
+        );
+        if (!reply.ok) throw transportError(reply.error, undefined, true);
+        const receipt = SendReceipt.safeParse(reply.value).data;
+        if (
+          receipt?.sessionId === undefined ||
+          receipt.entityId === undefined ||
+          receipt.messageId === undefined ||
+          (receipt.outcome !== 'applied' &&
+            receipt.outcome !== 'already_applied')
+        )
+          // Its turn is unknown: a retry under its key finds it.
+          throw new ConversationTransportError('Unreadable send receipt', {
+            uncertain: true,
+          });
+        const { sessionId, commandId, entityId, messageId } = receipt;
+        // The chat's thread writes its transcript: its timer takes the chip.
+        if (receipt.autoRouting !== undefined)
+          noteWebCoreCloudChatAutoRouting(
+            binding.chatId,
+            messageId,
+            receipt.autoRouting,
+          );
+        const value = parseConversationSendReceipt({
+          protocolVersion: 2,
+          sessionId,
+          acceptedStateVersion: String(receipt.revision),
+          replayed: receipt.outcome === 'already_applied',
+          turn: {
+            turnId: entityId,
+            clientRequestId: commandId,
+            userMessageId: messageId,
+          },
+          message: { id: messageId, clientRequestId: commandId, role: 'USER' },
+          modelDefinitionId: receipt.modelDefinitionId,
+          modelSelectionMode: receipt.modelSelectionMode,
+          autoRouting: receipt.autoRouting,
+          modelRoutingNotice: receipt.modelRoutingNotice,
+          ...receipt.capabilities,
+        });
+        // Another session took it (a worktree rebuild): delivered, and the
+        // binding follows, as REST's sessionRebound says.
+        return sessionId === binding.sessionId
+          ? { binding, value }
+          : { binding, value, rebound: true as const };
+      })();
+    },
+
+    command({ binding, turnId, operation, input }) {
+      if (
+        input.interruptTurnId !== undefined ||
+        input.runOnKeptSettings === true ||
+        (operation === 'edit' && typeof input.content !== 'string')
+      )
+        return null;
+      const to = target(binding.chatId);
+      if (to === null) return null;
+      // The revision is fixed on the command with its id, so a retry under
+      // the same key sends the same params (an edit that applied but lost
+      // its answer replays rather than reading as key reuse).
+      const {
+        content,
+        holdId,
+        commandId,
+        expectedStateVersion,
+        entryRevision,
+      } = input;
+      const recovered = (
+        code: ConversationCommandRecoveredError['code'],
+        details?: unknown,
+      ) =>
+        new ConversationCommandRecoveredError(
+          code,
+          expectedStateVersion,
+          isQueueRetryExpired(details) ? 'retry_expired' : undefined,
+        );
+      return (async () => {
+        const out = commandsOut.get(commandId) ?? 0;
+        if (out > 0) unknownCommands.markUnknown(commandId);
+        commandsOut.set(commandId, out + 1);
+        const reply = await to.connection.invoker
+          .request(METHOD[operation], {
+            ...scoped(to, turnId, commandId),
+            ...(entryRevision === undefined ? {} : { entryRevision }),
+            ...(operation === 'edit'
+              ? {
+                  mutation: {
+                    kind: 'edit',
+                    text: content,
+                    ...(holdId === undefined ? {} : { acquisitionId: holdId }),
+                  },
+                }
+              : {}),
+          })
+          .catch((error: unknown) => {
+            unknownCommands.markUnknown(commandId);
+            throw error;
+          })
+          .finally(() => {
+            const left = (commandsOut.get(commandId) ?? 1) - 1;
+            if (left > 0) commandsOut.set(commandId, left);
+            else commandsOut.delete(commandId);
+          });
+        if (!reply.ok) {
+          if (reply.error.code === 'core.chat.revisionConflict')
+            throw recovered(
+              'CONVERSATION_VERSION_CONFLICT',
+              reply.error.details,
+            );
+          if (reply.error.code === 'core.chat.entryNotQueued')
+            throw recovered('TURN_NOT_QUEUED');
+          throw transportError(
+            reply.error,
+            undefined,
+            false,
+            unknownCommands.unknown(commandId, reply.error),
+          );
+        }
+        unknownCommands.settle(commandId);
+        // A stale entry revision: the entry was edited since this tab read it.
+        if (CommandReceipt.safeParse(reply.value).data?.outcome === 'conflict')
+          throw recovered('CONVERSATION_VERSION_CONFLICT');
+        // An edit moves the entry's text and revision, not the queued ids
+        // the thread follows: its queue reads them again (CAN-6509).
+        if (operation === 'edit') refreshWebCoreCloudChatQueue(binding.chatId);
+      })();
+    },
+
+    editHold({ binding, turnId, stateVersion, input }) {
+      const to = target(binding.chatId);
+      if (to === null) return null;
+      const holdError = (
+        code: HoldCode | undefined,
+        payload: CanopyErrorPayload,
+      ) =>
+        transportError(
+          payload,
+          code === undefined || stateVersion === null
+            ? undefined
+            : {
+                code,
+                metadata: {
+                  protocolVersion: 2,
+                  sessionId: binding.sessionId,
+                  turnId,
+                  stateVersion,
+                },
+              },
+        );
+      // An acquire keeps the hold client's key, so a keyed retry replays the
+      // same hold, as REST's clientKey does; each renew is its own call.
+      const key =
+        input.operation === 'acquire' ? input.clientKey : crypto.randomUUID();
+      return (async () => {
+        const reply = await to.connection.invoker.request(
+          'core.chat.queue.entry.update',
+          {
+            ...scoped(to, turnId, key),
+            mutation: {
+              kind: 'lock',
+              locked: true,
+              ...(input.operation === 'renew'
+                ? { acquisitionId: input.holdId }
+                : {}),
+            },
+          },
+        );
+        if (!reply.ok) {
+          const details = reply.error.details;
+          throw holdError(
+            typeof details === 'object' &&
+              details !== null &&
+              Reflect.get(details, 'reason') === 'queued_edit_holds_unsupported'
+              ? 'QUEUED_EDIT_HOLDS_UNSUPPORTED'
+              : undefined,
+            reply.error,
+          );
+        }
+        const receipt = LockReceipt.safeParse(reply.value).data;
+        if (receipt?.outcome === 'applied') {
+          const { acquisitionId, expiresAt, serverTime } = receipt;
+          if (
+            typeof acquisitionId !== 'string' ||
+            typeof expiresAt !== 'string' ||
+            typeof serverTime !== 'string'
+          )
+            throw new Error('Unreadable queued edit hold');
+          return {
+            protocolVersion: 2 as const,
+            sessionId: binding.sessionId,
+            turnId,
+            holdId: acquisitionId,
+            expiresAt,
+            serverTime,
+          };
+        }
+        const reason = receipt?.reason ?? 'The entry could not be held.';
+        throw holdError(HOLD_CODE_BY_REASON.get(reason), {
+          kind: 'conflict',
+          message: reason,
+          retry: { kind: 'never' },
+        });
+      })();
+    },
+
+    releaseHold({ binding, turnId, holdId }) {
+      const to = target(binding.chatId);
+      if (to === null) return null;
+      const key = crypto.randomUUID();
+      return (async () => {
+        const reply = await to.connection.invoker.request(
+          'core.chat.queue.entry.update',
+          {
+            ...scoped(to, turnId, key),
+            mutation: { kind: 'lock', locked: false, acquisitionId: holdId },
+          },
+        );
+        if (!reply.ok) throw transportError(reply.error);
+      })();
+    },
+  };
+  return route;
+}

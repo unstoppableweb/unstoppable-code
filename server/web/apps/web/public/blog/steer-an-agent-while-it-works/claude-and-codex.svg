@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="660" viewBox="0 0 880 660" role="img" aria-labelledby="title desc">
+  <title id="title">What happens after Steer in Claude and Codex chats</title>
+  <desc id="desc">In a Claude chat, a steered message is Pending until Claude picks it up. While Pending it can be edited, cancelled, which keeps it as a Cancelled row with Resend and Queue, or moved back to the queue. Then it reads Picked up. In a Codex chat, the message goes straight into the running turn and can't be withdrawn. Either way, picked-up messages show a Steering title in the transcript.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="660" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">After you press Steer</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Claude holds it; Codex takes it at once</text>
+    <text x="52" y="176" font-size="29" font-weight="600">Claude</text>
+    <rect x="52" y="196" width="340" height="190" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="78" y="240" font-size="27" font-weight="600">Pending</text>
+    <text x="78" y="282" font-size="23" fill="#526677">Not read yet. You can</text>
+    <text x="78" y="318" font-size="23">Edit, Cancel or Queue</text>
+    <text x="78" y="356" font-size="23" fill="#526677">Cancel keeps the text</text>
+    <rect x="488" y="196" width="340" height="190" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="514" y="240" font-size="27" font-weight="600">Picked up</text>
+    <text x="514" y="282" font-size="23" fill="#526677">Shows with a Steering</text>
+    <text x="514" y="314" font-size="23" fill="#526677">title in the transcript</text>
+    <path d="M392 291 L482 291" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="52" y="446" font-size="29" font-weight="600">Codex</text>
+    <rect x="52" y="466" width="340" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="510" font-size="27" font-weight="600">Sent into the turn</text>
+    <text x="78" y="548" font-size="23" fill="#526677">No Pending stage</text>
+    <rect x="488" y="466" width="340" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="514" y="510" font-size="27" font-weight="600">Can't be withdrawn</text>
+    <text x="514" y="548" font-size="23" fill="#526677">No edit or cancel</text>
+    <path d="M392 521 L482 521" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="52" y="626" font-size="22" fill="#526677">If delivery can't be confirmed, the row reads Delivery uncertain and isn't resent.</text>
+  </g>
+</svg>

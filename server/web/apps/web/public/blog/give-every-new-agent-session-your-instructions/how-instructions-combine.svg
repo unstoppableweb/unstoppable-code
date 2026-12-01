@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="700" viewBox="0 0 880 700" role="img" aria-labelledby="title desc">
+  <title id="title">How instructions are put together</title>
+  <desc id="desc">How instructions are put together for a new session. The overall text comes first. Each matching Append card is added in list order. The first matching Replace card replaces everything and stops. The result is added to the system prompt when the session starts.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="700" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">One block per new session</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Settings, Instructions, desktop version 1.5.0</text>
+    <rect x="52" y="150" width="500" height="88" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="190" font-size="27" font-weight="600">Overall instructions</text>
+    <text x="80" y="222" font-size="22" fill="#526677">Every session in the section</text>
+    <rect x="52" y="262" width="500" height="88" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="302" font-size="27" font-weight="600">+ each matching Append</text>
+    <text x="80" y="334" font-size="22" fill="#526677">In list order</text>
+    <rect x="52" y="374" width="500" height="88" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="414" font-size="27" font-weight="600">First matching Replace</text>
+    <text x="80" y="446" font-size="22" fill="#526677">Replaces everything and stops</text>
+    <rect x="600" y="262" width="228" height="200" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="714" y="330" font-size="25" font-weight="600" text-anchor="middle">User Overall</text>
+    <text x="714" y="364" font-size="25" font-weight="600" text-anchor="middle">Preferences</text>
+    <text x="714" y="404" font-size="21" fill="#526677" text-anchor="middle">in the system</text>
+    <text x="714" y="432" font-size="21" fill="#526677" text-anchor="middle">prompt</text>
+    <path d="M552 306 L594 340" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M552 418 L594 390" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="52" y="520" font-size="23">A scope matches on any selected Harness, model or Project type.</text>
+    <text x="52" y="556" font-size="23">A card with nothing selected matches every session.</text>
+    <rect x="52" y="586" width="776" height="76" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="632" font-size="23">Added only when a new session starts; running chats keep theirs.</text>
+  </g>
+</svg>

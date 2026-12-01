@@ -1,0 +1,88 @@
+@import 'tailwindcss';
+@import '@canopy/ui-shared/styles/canopy-tokens.web.css';
+@import '@canopy/ui-shared/styles/panels.css';
+@import '@canopy/ui-shared/styles/toast-stack.css';
+@import '@canopy/ui-shared/styles/streaming-text.css';
+@plugin "@tailwindcss/typography";
+
+/* The site theme is toggled by next-themes setting a `dark` class on <html>
+ * (see ThemeProvider in app/layout.tsx). Tailwind v4's `dark:` variant is
+ * media-query-driven by default, which ignores that class — every dark:
+ * utility must follow the toggle, not the OS preference. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Tailwind v4 only auto-detects utility classes inside this app's own source
+ * tree (see the matching note in canopy-tokens.css, which registers the
+ * ui-shared package the same way). The shared @canopy/ui-app feature
+ * components (CodeShell, WorktreeTopBar, ActivityPanel, …) ship their own
+ * class strings — including arbitrary values like min-h-[43px], h-[26px],
+ * max-w-[50cqw], and @container/prbar — that would otherwise be silently
+ * dropped from the built CSS whenever no in-app source happens to repeat
+ * them (CAN-1485: the shared worktree top bar rendered collapsed on portal
+ * because of exactly that). Register the package source tree explicitly. */
+@source '../../../../packages/ui-app/src';
+@source '../../../../packages/ui-rich/src';
+
+/* Landing-page hero glyph field: faint terminal characters that gently
+ * twinkle behind the hero. Opacity-only (GPU-cheap), disabled when the
+ * user prefers reduced motion. */
+@keyframes glyph-twinkle {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.glyph-twinkle {
+  animation: glyph-twinkle 6s ease-in-out infinite;
+}
+
+/* Floating provider glyphs in the hero: gentle vertical drift, staggered per
+ * glyph via Tailwind animation-delay utilities. Transform-only (GPU-cheap). */
+@keyframes glyph-float {
+  0%,
+  100% {
+    transform: translateY(-6px);
+  }
+  50% {
+    transform: translateY(6px);
+  }
+}
+
+.glyph-float {
+  animation: glyph-float 8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glyph-twinkle,
+  .glyph-float {
+    animation: none;
+  }
+}
+
+/* Web portal-specific styles. Shared themes, utilities, animations, base
+ * elements, scrollbars, UI scale, and reduced-motion behavior live in
+ * @canopy/ui-shared/styles/canopy-tokens.web.css. */
+
+/* Tailwind v4's preflight no longer sets `cursor: pointer` on buttons the way
+ * v3 did, so enabled buttons render with the default arrow and don't read as
+ * clickable. Restore the pointer app-wide for every enabled button / ARIA
+ * button. Disabled controls are excluded so they keep the default cursor (and
+ * any explicit `disabled:cursor-not-allowed` utility still wins). Links (`<a
+ * href>`) already get a pointer from the browser's UA stylesheet. Desktop
+ * keeps the native app arrow instead (see canopy-tokens.css). */
+@layer base {
+  button:not(:disabled):not([aria-disabled='true']),
+  [role='button']:not([aria-disabled='true']) {
+    cursor: pointer;
+  }
+}
+
+/* Reserve the scrollbar gutter so locking body scroll (the mobile menu) or a
+ * page growing past the fold never shifts the content sideways. */
+html {
+  scrollbar-gutter: stable;
+}

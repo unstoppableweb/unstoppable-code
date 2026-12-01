@@ -1,0 +1,1581 @@
+/*
+ * Static mockup of the desktop app window shown inside the homepage hero.
+ *
+ * Every dimension is a fixed pixel value taken from the Figma reference
+ * (node 48:16961, 1080x700); the parent scales the whole window. Colors come
+ * only from the semantic theme roles so the mock inverts with the page's
+ * light/dark mode. Where the reference paints a translucent tint over the
+ * page, the tint is expressed as a color-mix of two semantic roles rather
+ * than a literal alpha color.
+ */
+.window {
+  position: relative;
+  box-sizing: border-box;
+  user-select: none;
+  display: flex;
+  flex-direction: column;
+  width: 1080px;
+  height: 700px;
+  overflow: hidden;
+  border-radius: 16px;
+  background: color-mix(in oklab, var(--bg-inverse) 4%, var(--bg-primary));
+  color: var(--fg-primary);
+  font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 20px;
+  text-align: left;
+  user-select: none;
+}
+
+.window * {
+  box-sizing: border-box;
+}
+
+.window p {
+  margin: 0;
+}
+
+.window svg {
+  display: block;
+  flex: none;
+}
+
+.truncate {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------------------------------------------------------------- sidebar */
+
+.windowBar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  width: 100%;
+  height: 40px;
+}
+
+.frame {
+  display: flex;
+  flex: 1 0 0;
+  align-items: stretch;
+  min-height: 1px;
+}
+
+.sidebar {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 220.5px;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* Right padding is trimmed so the chip's hover box sits 8px from the edge, matching its top inset. */
+.titlebar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 20px;
+  width: 220.5px;
+  height: 40px;
+  padding: 0 12.5px 0 16px;
+}
+
+/* Three 12px lights, 10px apart, vertically centered in the 15px row. */
+.trafficLights {
+  display: block;
+  flex: none;
+  width: 56px;
+  height: 12px;
+  margin: 1.5px 0;
+}
+
+.trafficLights > svg {
+  display: block;
+}
+
+.titleActions {
+  display: flex;
+  flex: 1 0 0;
+  align-items: center;
+  gap: 16px;
+  min-width: 1px;
+  color: var(--fg-tertiary);
+}
+
+.titleNav {
+  display: flex;
+  flex: 1 0 0;
+  align-items: center;
+  gap: 12px;
+  min-width: 1px;
+}
+
+/* 24px hover targets drawn around the 15px glyphs without moving them. */
+.titleButton {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin: -4.5px;
+  border-radius: 6px;
+}
+
+.titleNavForward {
+  opacity: 0.42;
+}
+
+.titleChip {
+  color: var(--fg-tertiary);
+}
+
+.sidebarBody {
+  display: flex;
+  flex: 1 0 0;
+  flex-direction: column;
+  min-height: 1px;
+  overflow: hidden;
+}
+
+.contextRow {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 5px 14.5px 0 6px;
+  color: var(--fg-tertiary);
+}
+
+.contextPicker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+  padding: 5px 8px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--fg-primary);
+}
+
+.nav {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  padding: 5px 6px 8px;
+}
+
+.navRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 10px;
+  color: var(--fg-secondary);
+}
+
+.navLabel {
+  flex: 1 0 0;
+  min-width: 1px;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--fg-secondary);
+}
+
+.workspaces {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  padding: 0 6px;
+}
+
+.sectionLabel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 5px 8px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-tertiary);
+}
+
+.projectRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 10px;
+}
+
+.avatar {
+  display: flex;
+  flex: none;
+}
+
+.projectIcon {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 5px;
+  color: var(--fg-emphasis);
+}
+
+.projectLogo {
+  display: block;
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--bg-inverse);
+}
+
+.projectLogo g {
+  fill: var(--bg-secondary);
+}
+
+.projectIconCowork {
+  background: var(--bg-special);
+}
+
+/* Solid project marks: paint every shape of the glyph in its own ink. */
+.projectIcon svg path,
+.projectIcon svg circle {
+  fill: currentColor;
+}
+
+.projectName {
+  flex: 1 0 0;
+  min-width: 1px;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--fg-primary);
+}
+
+.chatRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 10px;
+}
+
+.chatRowTall {
+  padding: 7px 8px;
+}
+
+.chatRowSelected {
+  background: var(--bg-selected);
+}
+
+.chatText {
+  display: flex;
+  flex: 1 0 0;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 1px;
+  white-space: nowrap;
+}
+
+.chatTitle {
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--fg-secondary);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.chatTitleSelected {
+  line-height: 16px;
+  color: var(--fg-primary);
+}
+
+.chatBranch {
+  font-size: 10px;
+  line-height: 14px;
+  white-space: pre;
+  color: var(--fg-tertiary);
+}
+
+.rowDot {
+  flex: none;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--fg-quaternary);
+}
+
+.rowAge {
+  flex: none;
+  font-size: 10px;
+  line-height: 20px;
+  color: var(--fg-tertiary);
+}
+
+.doneCheck {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 20px;
+  color: var(--fg-positive);
+}
+
+.attentionDot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fg-attention);
+}
+
+.chatDiffAdded {
+  color: var(--fg-positive);
+}
+
+.dotSlot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 20px;
+}
+
+/* Live 3x3 thinking spinner: each dot pulses on its own offset of one 0.9s loop. */
+.liveSpinner {
+  display: grid;
+  grid-template-columns: repeat(3, 1.5px);
+  gap: 1.5px;
+}
+
+.liveSpinnerDot {
+  width: 1.5px;
+  height: 1.5px;
+  background: var(--bg-accent);
+  animation: live-spinner-dot 0.9s ease-in-out infinite both;
+  animation-play-state: var(--marketing-decoration-play-state, paused);
+}
+
+@keyframes live-spinner-dot {
+  0%,
+  100% {
+    opacity: 0.2;
+  }
+
+  50% {
+    opacity: 1;
+  }
+}
+
+.rowSpacer {
+  flex: none;
+  width: 100%;
+  height: 12px;
+}
+
+.sidebarFooter {
+  flex: none;
+  width: 100%;
+  padding: 8.5px 6px 8px;
+  border-top: 0.5px solid var(--line-base);
+}
+
+.accountRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 8px;
+  border-radius: 10px;
+  color: var(--fg-tertiary);
+}
+
+/* Only the settings control on the account row is interactive. */
+.settingsButton {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-right: -4px;
+  border-radius: 6px;
+}
+
+.accountName {
+  flex: 1 0 0;
+  min-width: 1px;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--fg-secondary);
+}
+
+/* -------------------------------------------------------------- main pane */
+
+.main {
+  display: flex;
+  flex: 1 0 0;
+  align-items: stretch;
+  min-width: 1px;
+  margin: 0 6px 6px 0;
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--bg-primary);
+  box-shadow: var(--shadow-xs);
+}
+
+.topbar {
+  display: flex;
+  flex: 1 0 0;
+  align-items: center;
+  gap: 12px;
+  min-width: 1px;
+  height: 100%;
+  padding: 0 10px 0 8px;
+}
+
+.breadcrumb {
+  display: flex;
+  flex: 1 0 0;
+  align-items: center;
+  gap: 8px;
+  min-width: 1px;
+}
+
+.crumb {
+  font-size: 12px;
+  line-height: 20px;
+  white-space: nowrap;
+  color: var(--fg-primary);
+}
+
+.crumbMuted {
+  color: var(--fg-tertiary);
+}
+
+.crumbSeparator {
+  display: flex;
+  color: var(--fg-quaternary);
+}
+
+.topbarActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+.openIn {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 24px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-2xs);
+}
+
+.openInLabel {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  gap: 6px;
+  padding: 0 9px;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  color: var(--fg-primary);
+}
+
+.openInIcon {
+  display: block;
+  width: 15px;
+  height: 15px;
+}
+
+.openInCaret {
+  display: flex;
+  align-items: center;
+}
+
+.openInDivider {
+  width: 0.5px;
+  height: 16px;
+  background: var(--line-base);
+}
+
+.openInCaretButton {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 25px;
+  height: 25px;
+  color: var(--fg-primary);
+}
+
+/* Split button: the label (up to the divider) and the caret hover independently. */
+.openInLabel,
+.openInCaretButton {
+  transition: background-color 120ms ease;
+}
+
+.openInLabel:hover,
+.openInCaretButton:hover {
+  background: color-mix(in oklab, var(--bg-inverse) 5%, transparent);
+}
+
+.launch {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 8px;
+  background: var(--bg-accent);
+  color: var(--fg-emphasis);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.topbarLink {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  margin-right: 6px;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  color: var(--fg-secondary);
+}
+
+.topbarLink[data-tone='accent'] {
+  color: var(--fg-accent);
+}
+
+.topbarMore {
+  display: flex;
+  flex: none;
+  color: var(--fg-tertiary);
+}
+
+.chatColumn {
+  display: flex;
+  flex: 1 0 0;
+  flex-direction: column;
+  align-items: center;
+  min-width: 1px;
+  height: 100%;
+  overflow: hidden;
+}
+
+.tabbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 40px;
+  padding: 0 10px;
+  border-bottom: 0.5px solid var(--line-base);
+}
+
+.tabs {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.tab {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 24px;
+  padding: 4px 8px 4px 6px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+  color: var(--fg-tertiary);
+}
+
+.tabActive {
+  background: color-mix(in oklab, var(--bg-inverse) 6%, transparent);
+  font-size: 11px;
+  color: var(--fg-primary);
+}
+
+.tabIcon {
+  color: var(--fg-tertiary);
+}
+
+.squareButton {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-2xs);
+  color: var(--fg-secondary);
+}
+
+.messages {
+  display: flex;
+  flex: 1 0 0;
+  flex-direction: column;
+  align-items: center;
+  gap: 28px;
+  width: 100%;
+  min-height: 1px;
+  padding: 14px 64px 36px;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.messages::-webkit-scrollbar {
+  display: none;
+}
+
+.transcript {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+}
+
+.userBubble {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  justify-content: space-between;
+  width: 100%;
+  padding: 8px 11px;
+  overflow: hidden;
+  border-radius: 12px;
+  /* Same grey as the active tab and the Activity chip. */
+  background: color-mix(in oklab, var(--bg-inverse) 6%, transparent);
+}
+
+.userText {
+  flex: 1 0 0;
+  min-width: 1px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-primary);
+}
+
+.assistant {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  width: 100%;
+  padding: 0 11px;
+}
+
+.answer {
+  width: 100%;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-primary);
+  overflow-wrap: break-word;
+}
+
+.answer p {
+  min-height: 18px;
+}
+
+.answer strong {
+  font-weight: 450;
+}
+
+.fileCard {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 8px 8px 11px;
+  border-radius: 12px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-xs);
+}
+
+.fileCardName {
+  flex: 1 0 0;
+  min-width: 1px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-primary);
+}
+
+.fileCardUndo {
+  flex: none;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--fg-tertiary);
+}
+
+.workedFor {
+  width: 100%;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--fg-tertiary);
+}
+
+.statusRowEnd {
+  margin-left: auto;
+}
+
+.statusRow {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 6px 6px 0;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--fg-tertiary);
+}
+
+.composerWrap {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  padding: 0 64px 10px;
+}
+
+.composer {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  width: 100%;
+  height: 80px;
+  padding: 7px;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-xs);
+}
+
+/* The hero composer is one row: add, the prompt, then mic or send. */
+.composerRow {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  height: auto;
+}
+
+.composerRow .placeholder {
+  flex: 1 0 0;
+  width: auto;
+  min-width: 1px;
+}
+
+.placeholder {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 4px;
+}
+
+.placeholderText {
+  flex: 1 0 0;
+  min-width: 1px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-tertiary);
+}
+
+/* The live prompt field: styled like the placeholder line, one row tall. */
+.composerInput {
+  flex: 1 0 0;
+  user-select: text;
+  min-width: 1px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg-primary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 16px;
+  resize: none;
+  outline: none;
+  overflow: hidden;
+}
+
+.composerInput::placeholder {
+  color: var(--fg-tertiary);
+}
+
+:where(.composer) [data-control='marketing-hero-send'] {
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+:where(.composer) [data-control='marketing-hero-send']:not(:disabled) {
+  background: var(--bg-accent);
+  color: var(--fg-emphasis);
+}
+
+:where(.composer) [data-control='marketing-hero-send']:disabled {
+  cursor: default;
+}
+
+.answerLink {
+  color: var(--fg-accent) !important;
+  font-weight: var(--font-weight-medium);
+}
+
+.answerLink:hover {
+  text-decoration: underline;
+}
+
+/* Hover affordances so the chrome feels like the real app. */
+.navRow,
+.projectRow,
+.chatRow,
+.settingsButton,
+.titleButton,
+.tab,
+.squareButton,
+.roundButton,
+.modelChip,
+.openIn,
+.launch,
+.titleChip,
+.activityChip {
+  transition: background-color 120ms ease;
+}
+
+/* A wash between rest and the selected state (7.5%), so hover reads without competing. */
+.navRow:hover,
+.projectRow:hover,
+.chatRow:not(.chatRowSelected):hover,
+.settingsButton:hover,
+.titleButton:hover,
+.tab:not(.tabActive):hover,
+.squareButton:hover,
+.modelChip:hover,
+.roundButton:not(.roundButtonFilled):hover {
+  background: color-mix(in oklab, var(--bg-inverse) 5%, transparent);
+}
+
+.launch:hover {
+  opacity: 0.9;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.roundButton,
+:where(.composer) [data-control='marketing-hero-send'] {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 100px;
+  color: var(--fg-secondary);
+}
+
+.roundButtonRaised {
+  overflow: hidden;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-2xs);
+}
+
+.roundButtonFilled,
+:where(.composer) [data-control='marketing-hero-send'] {
+  background: var(--bg-muted);
+  color: var(--fg-tertiary);
+}
+
+.roundButton.micButton,
+.roundButton.micButton:hover {
+  background: var(--bg-accent);
+  color: var(--fg-emphasis);
+}
+
+.toolbarMiddle {
+  display: flex;
+  flex: 1 0 0;
+  align-items: center;
+  gap: 4px;
+  min-width: 1px;
+}
+
+.spinner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  color: var(--fg-accent);
+}
+
+.toolbarRight {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+}
+
+.modelChip {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 24px;
+  padding: 4px 10px 4px 6px;
+  border-radius: 100px;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  color: var(--fg-primary);
+}
+
+/*
+ * The frontier card capture (Figma 64:46473) draws the composer at 318x132
+ * with 16px type and 28px controls rather than scaling the live 12px one.
+ */
+
+.composerLarge {
+  position: relative;
+  box-sizing: border-box;
+  overflow: visible;
+  width: 318px;
+  height: 132px;
+  padding: 12px;
+  border-radius: 16px;
+}
+
+.composerLarge .placeholderText {
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.composerLarge .toolbar {
+  gap: 10px;
+}
+
+.composerLarge .toolbarMiddle,
+.composerLarge .toolbarRight {
+  gap: 6px;
+}
+
+.composerLarge
+  :is(.roundButton, :where(.composer) [data-control='marketing-hero-send']) {
+  width: 28px;
+  height: 28px;
+}
+
+.composerLarge .modelChip {
+  height: 28px;
+  padding: 4px 12px 4px 6px;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+/* --------------------------------------------------------- activity panel */
+
+.activity {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 300px;
+  height: 100%;
+  overflow: hidden;
+  border-left: 0.5px solid var(--line-base);
+}
+
+.activityHeader {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  height: 40.5px;
+  padding: 0 10px;
+  border-top: 0.5px solid var(--line-base);
+  border-bottom: 0.5px solid var(--line-base);
+}
+
+.panelList {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 100%;
+  padding: 8px 14px;
+}
+
+.panelItem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 28px;
+  color: var(--fg-primary);
+}
+
+.panelItem > svg {
+  color: var(--fg-tertiary);
+}
+
+.panelItem > :last-child {
+  margin-left: auto;
+  font-size: 11px;
+}
+
+.panelValue {
+  color: var(--fg-tertiary);
+}
+
+.activityChip {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 24px;
+  padding: 4px 8px 4px 6px;
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--bg-inverse) 6%, transparent);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  color: var(--fg-primary);
+}
+
+/* Lower-right browser split: inert chrome and a small ecommerce preview. */
+.browserPane {
+  display: flex;
+  width: 100%;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-primary);
+  color: var(--fg-primary);
+}
+
+.browserPaneHeader {
+  display: flex;
+  height: 32px;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  border-bottom: 0.5px solid var(--line-base);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.browserNavigation {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  color: var(--fg-tertiary);
+}
+
+.browserUrl {
+  min-width: 0;
+  flex: 1;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  font-size: 9px;
+  line-height: 12px;
+  color: var(--fg-primary);
+}
+
+.shopPreview {
+  min-height: 0;
+  flex: 1;
+  padding: 0 10px 10px;
+  background: var(--bg-secondary);
+}
+
+.shopHeader {
+  display: flex;
+  height: 28px;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+  line-height: 16px;
+}
+
+.shopCart {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-secondary);
+}
+
+.shopCollection {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 0;
+  border-top: 0.5px solid var(--line-base);
+}
+
+.shopCollection p {
+  font-size: 12px;
+  font-weight: var(--font-weight-medium);
+  line-height: 16px;
+}
+
+.shopCollection > span {
+  font-size: 9px;
+  line-height: 12px;
+  color: var(--fg-secondary);
+}
+
+.shopProducts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.shopProductArt {
+  display: flex;
+  height: 68px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  color: var(--fg-tertiary);
+  font-size: 30px;
+  filter: saturate(0.5);
+}
+
+.shopProducts p,
+.shopProducts span {
+  font-size: 9px;
+  line-height: 12px;
+}
+
+.shopProducts p {
+  margin-top: 4px;
+}
+
+.shopProducts span {
+  color: var(--fg-secondary);
+}
+
+/* ------------------------------------------------------------------------ */
+/* "Stay on the frontier" captures: worktree deck and review passes          */
+/* ------------------------------------------------------------------------ */
+
+/* Shared reset for the captures, which render outside the app window. */
+.deck,
+.review {
+  position: relative;
+  box-sizing: border-box;
+  user-select: none;
+  color: var(--fg-primary);
+  font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
+  font-weight: 400;
+  text-align: left;
+}
+
+.deck *,
+.review * {
+  box-sizing: border-box;
+}
+
+.deck p,
+.review p {
+  margin: 0;
+}
+
+.deck svg,
+.review svg {
+  display: block;
+  flex: none;
+}
+
+/*
+ * Smaller, readable foreground cards; a limited, still perspective backdrop
+ * suggests many concurrent PRs without filling the feature panel.
+ */
+.deck {
+  position: relative;
+  width: 318px;
+  height: 296px;
+  isolation: isolate;
+}
+
+.deckForeground {
+  position: absolute;
+  top: 26px;
+  left: 25px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 268px;
+  gap: 8px;
+}
+
+.deckCard {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  width: 100%;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-md);
+}
+
+.deckProvider {
+  display: flex;
+  flex: none;
+  padding-top: 2px;
+  color: var(--fg-primary);
+}
+
+.deckCard .deckTitle {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.deckCard .deckSub,
+.deckCard .deckStats {
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.deckCard .deckStatus {
+  line-height: 18px;
+}
+
+.deckIcon {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 24px;
+  color: var(--fg-special);
+}
+
+/*
+ * Static for now: 3x3 accent dots at 100% and 20%, frozen on one of three
+ * frames of the product's spinner (Figma 64:46771 is frame 0).
+ */
+.deckSpinner {
+  display: grid;
+  grid-template-columns: repeat(3, 2px);
+  gap: 2px;
+}
+
+.deckSpinnerDot {
+  width: 2px;
+  height: 2px;
+  background: var(--bg-accent);
+  opacity: 0.2;
+}
+
+/* Frame 0: the edge midpoints. */
+.deckSpinner[data-frame='0'] .deckSpinnerDot:nth-child(2n) {
+  opacity: 1;
+}
+
+/* Frame 1: the corners and the center. */
+.deckSpinner[data-frame='1'] .deckSpinnerDot:nth-child(2n + 1) {
+  opacity: 1;
+}
+
+/* Frame 2: the center column. */
+.deckSpinner[data-frame='2'] .deckSpinnerDot:nth-child(3n + 2) {
+  opacity: 1;
+}
+
+.deckText {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 1px;
+}
+
+.deckTitle {
+  font-size: 16px;
+  line-height: 24px;
+  color: var(--fg-primary);
+}
+
+.deckSub {
+  font-size: 13px;
+  line-height: 22px;
+  white-space: pre;
+  color: var(--fg-secondary);
+}
+
+.deckMeta {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.deckStatus {
+  color: var(--fg-secondary);
+  font-size: 11px;
+  line-height: 22px;
+}
+
+.deckStats {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 22px;
+  white-space: nowrap;
+}
+
+.deckAdded {
+  color: var(--fg-positive);
+}
+
+.deckRemoved {
+  color: var(--fg-destructive);
+}
+
+/*
+ * Review capture (Figma 65:9832): two 56px pass rows and a severity summary,
+ * stacked 8px apart at the capture's 318px width.
+ */
+.review {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 318px;
+}
+
+.reviewPass {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  height: 56px;
+  padding: 0 16px;
+  border-radius: 16px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-xl);
+}
+
+/* Progress: a 4% ink wash that fades out toward the row's left edge. */
+.reviewProgress {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  border-radius: 16px 0 0 16px;
+  background: linear-gradient(
+    to left,
+    color-mix(in oklab, var(--bg-inverse) 4%, transparent),
+    transparent
+  );
+  pointer-events: none;
+}
+
+.reviewPass > .deckIcon {
+  color: var(--fg-primary);
+}
+
+.reviewPass > .deckTitle {
+  flex: 1 1 0;
+  min-width: 1px;
+}
+
+.reviewPercent {
+  flex: none;
+  font-size: 16px;
+  line-height: 24px;
+  white-space: nowrap;
+  color: var(--fg-accent);
+}
+
+.reviewSummary {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  border-radius: 16px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-xl);
+}
+
+.reviewSeverity {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 4px;
+  align-items: center;
+  min-width: 1px;
+  padding: 12px 0;
+}
+
+.reviewSeverity + .reviewSeverity {
+  border-left: 0.5px solid
+    color-mix(in oklab, var(--bg-inverse) 8%, transparent);
+}
+
+.reviewSeverityLabel {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--fg-secondary);
+}
+
+.reviewSeverityCount {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+  line-height: 24px;
+  color: var(--fg-primary);
+}
+
+/* Severity glyphs are the design's exports, masked so they take token colors. */
+.reviewSeverityIcon {
+  display: block;
+  width: 16px;
+  height: 16px;
+  mask-position: center;
+  mask-repeat: no-repeat;
+  mask-size: 16px 16px;
+}
+
+.reviewSeverityIcon[data-tone='minor'] {
+  background: var(--fg-primary);
+  mask-image: url('/landing/home/severity-minor.svg');
+}
+
+.reviewSeverityIcon[data-tone='important'] {
+  background: var(--fg-attention);
+  mask-image: url('/landing/home/severity-important.svg');
+}
+
+.reviewSeverityIcon[data-tone='critical'] {
+  background: var(--fg-destructive);
+  mask-image: url('/landing/home/severity-critical.svg');
+}
+
+/*
+ * Design hairline: a true 0.5px ring of 12% ink drawn in the same band as
+ * the shadow token's spread ring (an outline would snap to 1px in Chrome).
+ */
+.composerLarge::after,
+.deckCard::after,
+.reviewPass::after,
+.reviewSummary::after {
+  content: '';
+  position: absolute;
+  inset: -0.5px;
+  border: 0.5px solid color-mix(in oklab, var(--bg-inverse) 12%, transparent);
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .liveSpinnerDot {
+    animation: none;
+  }
+}
+
+/*
+ * Quiet capture: the review capture's rows, dimmed while an agent works and
+ * at full strength with an attention dot when it waits on the visitor.
+ */
+.quietRow > .deckIcon {
+  color: var(--fg-primary);
+}
+
+.quietRow[data-quiet-state='working'],
+.quietRow[data-quiet-state='idle'] {
+  opacity: 0.45;
+  box-shadow: var(--shadow-md);
+}
+
+.quietText {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 1px;
+}
+
+.quietText > .deckTitle {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.quietNote {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--fg-tertiary);
+}
+
+.quietRow[data-quiet-state='waiting'] .quietNote {
+  color: var(--fg-attention);
+}
+
+.quietDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--fg-attention);
+}

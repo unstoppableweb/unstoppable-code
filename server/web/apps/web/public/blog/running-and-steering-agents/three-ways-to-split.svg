@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="700" viewBox="0 0 880 700" role="img" aria-labelledby="title desc">
+  <title id="title">Three ways to split work off a chat</title>
+  <desc id="desc">Fork chat and Branch Chat, beside a finished turn&#8217;s timer, copy the chat into a new tab in the same worktree or into a new worktree on its own branch; you follow the copy in its own tab. Start forked agent and Start branched agent let the agent do the same when you ask; the new chat opens with Continue, the original keeps going, and the original can&#8217;t read the new chat. Managed delegation, a Labs experiment that is off by default, starts a delegate on another model with a card, Steer and Stop, and the parent chat tracks its work. A fork shares files; a branch gets its own worktree.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="700" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Three ways to split work off a chat</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Only managed delegation reports back to the chat</text>
+    <rect x="52" y="160" width="330" height="140" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="204" font-size="28" font-weight="600">Fork chat</text>
+    <text x="76" y="240" font-size="23" fill="#526677">or Branch Chat buttons,</text>
+    <text x="76" y="270" font-size="23" fill="#526677">after a finished turn</text>
+    <path d="M386 230 H434" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="440" y="160" width="388" height="140" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="464" y="204" font-size="25" font-weight="600" fill="#142638">Copy in a new tab, or in</text>
+    <text x="464" y="236" font-size="23" fill="#526677">a new worktree on its branch</text>
+    <text x="464" y="268" font-size="23" fill="#6B4A00">You follow it in its own tab</text>
+    <rect x="52" y="320" width="330" height="140" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="364" font-size="28" font-weight="600">Start forked agent</text>
+    <text x="76" y="400" font-size="23" fill="#526677">or Start branched agent,</text>
+    <text x="76" y="430" font-size="23" fill="#526677">when you ask the agent</text>
+    <path d="M386 390 H434" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="440" y="320" width="388" height="140" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="464" y="364" font-size="25" font-weight="600" fill="#142638">Opens with Continue</text>
+    <text x="464" y="396" font-size="23" fill="#526677">and the original keeps going</text>
+    <text x="464" y="428" font-size="23" fill="#6B4A00">The original can&#8217;t read it</text>
+    <rect x="52" y="480" width="330" height="140" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="524" font-size="28" font-weight="600">Managed delegation</text>
+    <text x="76" y="560" font-size="23" fill="#526677">Labs experiment,</text>
+    <text x="76" y="590" font-size="23" fill="#526677">off by default</text>
+    <path d="M386 550 H434" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="440" y="480" width="388" height="140" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="464" y="524" font-size="25" font-weight="600" fill="#142638">Delegate on another model</text>
+    <text x="464" y="556" font-size="23" fill="#526677">with a card, Steer and Stop</text>
+    <text x="464" y="588" font-size="23" fill="#25735E">The parent tracks its work</text>
+    <text x="52" y="662" font-size="23" fill="#526677">A fork shares files; a branch gets its own worktree.</text>
+  </g>
+</svg>

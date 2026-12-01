@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="660" viewBox="0 0 880 660" role="img" aria-labelledby="title desc">
+  <title id="title">How the Pipeline Assistant changes a pipeline</title>
+  <desc id="desc">You describe the pipeline or the change. The Pipeline Assistant reads the open pipeline and any built-in action definitions it needs, then writes the full YAML. The YAML is validated: if it is invalid, the editor is unchanged and the errors go back to the assistant; if it is valid, the editor updates and the pipeline is saved. Bundled, project and shared pipelines are read-only, so the assistant makes a new draft instead.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="660" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Describe it, check it, save it</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Pipeline Assistant, desktop version 0.26.12</text>
+    <rect x="52" y="150" width="360" height="100" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="194" font-size="26" font-weight="600">You describe it</text>
+    <text x="78" y="228" font-size="23" fill="#526677">a new pipeline or a change</text>
+    <path d="M416 200 L462 200" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="468" y="150" width="360" height="100" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="494" y="194" font-size="26" font-weight="600">Assistant writes YAML</text>
+    <text x="494" y="228" font-size="23" fill="#526677">after reading what's open</text>
+    <path d="M648 254 L648 296" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="468" y="302" width="360" height="80" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="494" y="352" font-size="26" font-weight="600">Validated first</text>
+    <path d="M560 386 L330 446" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M700 386 L700 446" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="452" width="400" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="78" y="496" font-size="25" font-weight="600">Invalid</text>
+    <text x="78" y="532" font-size="23">Editor unchanged, errors back</text>
+    <rect x="480" y="452" width="348" height="110" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="506" y="496" font-size="25" font-weight="600">Valid</text>
+    <text x="506" y="532" font-size="23">Editor updates and saves</text>
+    <text x="52" y="616" font-size="22" fill="#526677">Bundled, project and shared pipelines are read-only: it makes a new draft.</text>
+  </g>
+</svg>

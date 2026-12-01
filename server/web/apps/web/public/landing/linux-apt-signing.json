@@ -1,0 +1,6 @@
+{
+  "manifestKeyId": "sha256:aec0436a2cf33872a39c944a369078034ec1bcdc701bb58974093d9a82304c3b",
+  "fingerprint": "EAEE5CCCD96A3DA70419CB615BD91FB78426D5B4",
+  "overlapFingerprints": [],
+  "publicKeyUrl": "/landing/linux-release-apt-signing.gpg"
+}

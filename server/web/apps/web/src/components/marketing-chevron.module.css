@@ -1,0 +1,25 @@
+.chevron {
+  flex: none;
+}
+
+.chevron line {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 375ms ease;
+}
+
+.chevron[data-expanded='true'] .left,
+:global(details[open]) > summary .chevron .left {
+  transform: rotate(-90deg);
+}
+
+.chevron[data-expanded='true'] .right,
+:global(details[open]) > summary .chevron .right {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chevron line {
+    transition-duration: 0s !important;
+  }
+}

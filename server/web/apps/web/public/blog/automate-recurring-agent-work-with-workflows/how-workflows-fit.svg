@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="770" viewBox="0 0 880 770" role="img" aria-labelledby="title desc">
+  <title id="title">How the pieces fit</title>
+  <desc id="desc">A schedule, a one-time run or Run fires a scheduled workflow. An optional If command runs first: exit 0 runs the action and any other exit records the run as Skipped. The action is a chat prompt, which can include the command's output, or an on-demand workflow, whose jobs can expand into matrix variants. Every run, including waiting, failed, skipped and missed ones, appears in the Runs tab.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#526677"/>
+    </marker>
+  </defs>
+  <rect width="880" height="770" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">How the pieces fit</text>
+    <text x="52" y="118" font-size="25" fill="#526677">One scheduled workflow, from trigger to run history.</text>
+    <rect x="52" y="152" width="776" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="194" font-size="29" font-weight="600">Trigger</text>
+    <text x="80" y="230" font-size="23" fill="#526677">A schedule, a one-time run, or Run by hand</text>
+    <rect x="52" y="288" width="776" height="96" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="330" font-size="29" font-weight="600">If command (optional)</text>
+    <text x="80" y="366" font-size="23" fill="#526677">Exit 0 runs the action. Any other exit: Skipped.</text>
+    <rect x="52" y="424" width="370" height="116" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="466" font-size="29" font-weight="600">Chat prompt</text>
+    <text x="80" y="502" font-size="23" fill="#526677">Can include the</text>
+    <text x="80" y="528" font-size="23" fill="#526677">command's output</text>
+    <rect x="458" y="424" width="370" height="116" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="486" y="466" font-size="29" font-weight="600">On demand workflow</text>
+    <text x="486" y="502" font-size="23" fill="#526677">Jobs and steps; a matrix</text>
+    <text x="486" y="528" font-size="23" fill="#526677">job runs several variants</text>
+    <rect x="52" y="580" width="776" height="96" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="622" font-size="29" font-weight="600">Runs tab</text>
+    <text x="80" y="658" font-size="23" fill="#526677">Waiting for you · Failed · Skipped · Missed</text>
+    <text x="440" y="726" text-anchor="middle" font-size="23" fill="#526677">Labels are from desktop version 1.21.0.</text>
+  </g>
+  <g fill="none" stroke="#526677" stroke-width="3">
+    <path d="M440 248V284" marker-end="url(#arrow)"/>
+    <path d="M237 384V420" marker-end="url(#arrow)"/>
+    <path d="M643 384V420" marker-end="url(#arrow)"/>
+    <path d="M237 540V576" marker-end="url(#arrow)"/>
+    <path d="M643 540V576" marker-end="url(#arrow)"/>
+  </g>
+</svg>

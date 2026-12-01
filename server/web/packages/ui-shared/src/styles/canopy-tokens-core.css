@@ -1,0 +1,2863 @@
+@import './app-icons.css';
+
+:root {
+  /* Document canvases retain their own surfaces across app appearances.
+   * Resolve selection with the matching default light/dark bg-muted value. */
+  --bg-selection-paper: rgba(0, 0, 0, 0.075);
+  --bg-selection-dark: rgba(255, 255, 255, 0.105);
+
+  /* Chat column geometry, shared by every host so a transcript reads at one
+   * width on desktop and web. The composer shell includes the composer's
+   * 16px side gutters on each side. */
+  --chat-reading-width: 736px;
+  --chat-composer-shell-width: calc(var(--chat-reading-width) + 32px);
+
+  /* The effective interface-scale zoom (desktop only). The desktop renderer
+   * overrides it inline on <html> with the live Electron zoom factor so CSS
+   * that must stay in physical units (the macOS traffic-light reservation)
+   * can divide by it; the web app leaves it at 1. */
+  --ui-zoom: 1;
+
+  /* One physical-pixel-safe UI hairline. Standard-density displays need one
+   * CSS pixel; Retina-class displays can resolve a crisp half-pixel stroke.
+   * These static values are the web fallback: the desktop renderer overrides
+   * the token inline with `1 / devicePixelRatio` px, which is exactly one
+   * device pixel at every interface-scale zoom on every display. */
+  --border-hairline: 1px;
+}
+
+/* Width is intentionally animated for the user's chat-width setting so text
+ * reflows together with the composer, without scaling the text itself. */
+@media (prefers-reduced-motion: no-preference) {
+  .chat-width-transition {
+    transition: max-width 200ms ease-out;
+  }
+}
+
+@media only screen and (-webkit-min-device-pixel-ratio: 2),
+  only screen and (min-resolution: 192dpi) {
+  :root {
+    --border-hairline: 0.5px;
+  }
+}
+
+/* Tailwind v4 only auto-detects utility classes inside the consuming app's
+ * own source tree. The shared @canopy/ui-shared components ship class strings
+ * (including arbitrary values like text-3xs, bg-accent/[0.12], and
+ * [mask-image:...]) that the desktop renderer references inline, but the web
+ * portal does not. Without an explicit @source directive Tailwind silently
+ * drops every utility that only appears under packages/ui-shared/src, which
+ * is why shared rows render with default font sizes and missing selected/
+ * hover backgrounds. Registering the package source tree here lets every
+ * consumer of canopy-tokens.css pick up the same utilities. The path is
+ * relative to this CSS file. */
+@source "../components";
+@source "../primitives";
+@source "../icons";
+@source "../lib";
+
+/* Tailwind v4 theme mapping. Surface utilities use `bg-*`; content color
+ * utilities use the custom literal `fg-*` namespace below. The `--color-fg-*`
+ * entries also make cross-role uses explicit, for example `bg-fg-secondary`
+ * for a neutral status dot. */
+@theme inline {
+  /* Shared viewport/body-overlay stacking tiers. See docs/stacking-tiers.md
+   * for the global-vs-local rule and exception policy. Tailwind v4's
+   * `--z-index-*` namespace emits the matching `z-*` utilities. */
+  --z-index-sticky: 100;
+  --z-index-drawer: 200;
+  --z-index-modal: 300;
+  --z-index-dropdown: 400;
+  --z-index-toast: 500;
+  --z-index-tooltip: 600;
+  --z-index-spotlight: 700;
+
+  /* Default UI borders and dividers use the UI Kit hairline stroke. Explicit
+   * widths such as border-2 remain unchanged. */
+  --default-border-width: var(--border-hairline);
+
+  --font-sans:
+    var(--font-inter, 'Inter'), -apple-system, BlinkMacSystemFont, 'Segoe UI',
+    Roboto, sans-serif;
+  --font-mono:
+    var(--font-jetbrains-mono, 'JetBrains Mono'), 'Fira Code', 'SF Mono',
+    monospace;
+
+  /* Keep a narrow three-weight hierarchy: regular body copy at 400, quiet UI
+   * emphasis at 450, and true bold emphasis at 500. Map heavier Tailwind
+   * utilities to 500 so they remain restrained without becoming invisible. */
+  --font-weight-thin: 400;
+  --font-weight-extralight: 400;
+  --font-weight-light: 400;
+  --font-weight-normal: 400;
+  --font-weight-medium: 450;
+  --font-weight-semibold: 450;
+  --font-weight-bold: 500;
+  --font-weight-extrabold: 500;
+  --font-weight-black: 500;
+
+  /* Compact product typography. The product scale uses xs/s/m for 13/14/16px,
+   * plus caption (12px) and two dense sizes below xs. All are rem-based so desktop UI scaling
+   * applies consistently. */
+  --text-3xs: 0.625rem;
+  --text-3xs--line-height: 0.875rem;
+  --text-2xs: 0.6875rem;
+  --text-2xs--line-height: 0.9375rem;
+  /* 12px for the line under a Settings row's title (2026-11-25). */
+  --text-caption: 0.75rem;
+  --text-caption--line-height: 1rem;
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.125rem;
+  --text-s: 0.875rem;
+  --text-s--line-height: 1.25rem;
+  --text-m: 1rem;
+  --text-m--line-height: 1.5rem;
+  /* Tailwind's text-sm and text-base duplicate text-s and text-m; remove them
+   * so the scale has one name per size. */
+  --text-sm: initial;
+  --text-base: initial;
+
+  --color-line-depth: var(--line-depth);
+  --color-line-base: var(--line-base);
+  --color-line-primary: var(--line-primary);
+  --color-line-secondary: var(--line-secondary);
+  --color-line-tertiary: var(--line-tertiary);
+  --color-line-quaternary: var(--line-quaternary);
+  --color-line-transparent: var(--line-transparent);
+  --color-line-disabled: var(--line-disabled);
+  --color-line-selected: var(--line-selected);
+  --color-line-focus: var(--line-focus);
+  --color-line-accent: var(--line-accent);
+  --color-line-destructive: var(--line-destructive);
+  --color-line-attention: var(--line-attention);
+  --color-line-positive: var(--line-positive);
+  --color-line-special: var(--line-special);
+  /* `base` must NOT be registered in the global `--color-*` namespace: a
+   * `--color-base` entry makes Tailwind generate `text-base` as a color
+   * utility (`color: var(--bg-base)` — text painted with the page
+   * background), easily mistaken for a font size (CAN-1589).
+   * Register it only in the property-scoped namespaces actually consumed
+   * by the codebase: bg-base (+ opacity modifiers), border-b-base,
+   * ring-offset-base, and from-base. */
+  --background-color-base: var(--bg-base);
+  --background-color-depth: var(--bg-depth);
+  /* Generic generated hue for compact indicators. Unlike `accent`, this
+   * remains blue when the product accent changes. */
+  --color-blue: var(--primitive-blue-500);
+  --border-color-base: var(--bg-base);
+  --ring-offset-color-base: var(--bg-base);
+  --gradient-color-base: var(--bg-base);
+  --color-primary: var(--bg-primary);
+  --color-card: var(--bg-card);
+  --color-secondary: var(--bg-secondary);
+  --background-color-tertiary: var(--bg-tertiary);
+  --background-color-quaternary: var(--bg-quaternary);
+  --color-subtle: var(--bg-subtle);
+  --color-muted: var(--bg-muted);
+  --color-transparent: var(--bg-transparent);
+  --color-disabled: var(--bg-disabled);
+  --color-selected: var(--bg-selected);
+  --color-inverse: var(--bg-inverse);
+  --color-tooltip-inverse: var(--bg-tooltip-inverse);
+  --color-accent: var(--bg-accent);
+  --color-accent-hover: var(--bg-accent-hover);
+  --color-accent-muted: var(--bg-accent-muted);
+  --color-accent-subtle: var(--bg-accent-subtle);
+  --color-destructive: var(--bg-destructive);
+  --color-destructive-hover: var(--bg-destructive-hover);
+  --color-destructive-muted: var(--bg-destructive-muted);
+  --color-destructive-subtle: var(--bg-destructive-subtle);
+  --color-attention: var(--bg-attention);
+  --color-attention-muted: var(--bg-attention-muted);
+  --color-positive: var(--bg-positive);
+  --color-positive-muted: var(--bg-positive-muted);
+  --color-special: var(--bg-special);
+  --color-special-muted: var(--bg-special-muted);
+  --color-sidebar: var(--bg-sidebar);
+  --color-popover: var(--bg-popover);
+  --color-success: var(--bg-success);
+  --color-success-subtle: var(--bg-success-subtle);
+  --color-warning: var(--bg-warning);
+  --color-warning-subtle: var(--bg-warning-subtle);
+  --color-info: var(--bg-info);
+  --color-info-subtle: var(--bg-info-subtle);
+  --color-special-subtle: var(--bg-special-subtle);
+  /* Modal/drawer backdrop: black with theme-tuned opacity in both modes. */
+  --color-overlay-scrim: var(--overlay-scrim);
+
+  --color-fg-primary: var(--fg-primary);
+  --color-fg-secondary: var(--fg-secondary);
+  --color-fg-tertiary: var(--fg-tertiary);
+  --color-fg-quaternary: var(--fg-quaternary);
+  --color-fg-disabled: var(--fg-disabled);
+  --color-fg-selected: var(--fg-selected);
+  --color-fg-emphasis: var(--fg-emphasis);
+  --color-fg-accent: var(--fg-accent);
+  --color-fg-destructive: var(--fg-destructive);
+  --color-fg-attention: var(--fg-attention);
+  --color-fg-positive: var(--fg-positive);
+  --color-fg-special: var(--fg-special);
+  --color-fg-success: var(--fg-success);
+  --color-fg-warning: var(--fg-warning);
+  --color-fg-success-strong: var(--fg-success-strong);
+  --color-fg-warning-strong: var(--fg-warning-strong);
+  --color-fg-destructive-strong: var(--fg-destructive-strong);
+  --color-fg-special-strong: var(--fg-special-strong);
+  --color-fg-accent-strong: var(--fg-accent-strong);
+  --color-fg-info: var(--fg-info);
+  --color-fg-blue: var(--fg-blue);
+  --color-fg-purple: var(--fg-purple);
+  --color-fg-orange: var(--fg-orange);
+  --color-fg-tooltip-inverse: var(--fg-tooltip-inverse);
+
+  /* Run states and git file statuses use the intent roles, whose hues are
+   * fixed in every theme: see OPERATIONAL_STATUS_COLORS. */
+
+  /* Border radius - from design system */
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-2xl: 20px;
+  --radius-3xl: 24px;
+  /* The sidebar row corner (worktree, workspace header, cowork, chat, and
+   * footer rows): between the 8px control and the 12px surface so a 32px row
+   * reads as a row, not a pill. Owned by the row primitives; a control nested
+   * inside a row takes this less its inset. */
+  --radius-row: 10px;
+  /* The composer drawer's rows: a 28px capsule button's 14px corner plus
+   * the row's 4px inset, so the buttons sit nested in the row (a closed 36px
+   * row is itself a capsule). The drawer adds its own 4px padding. */
+  --radius-drawer-row: calc(14px + 4px);
+  --radius-drawer: calc(var(--radius-drawer-row) + 4px);
+  /* A key cap nested at the end of a rounded control: the control's corner
+   * less the cap's inset there, so the two arcs share a centre. The 18px cap
+   * sits 5px inside a 28px field, 7px inside a 32px one, 4px inside a
+   * tooltip and 9px inside a 36px option row. A cap on its own line, or in a
+   * capsule button, stays a capsule. Owned by `Kbd`'s `nest` prop. */
+  --radius-kbd-field: calc(var(--radius-row) - 5px);
+  --radius-kbd-field-md: calc(var(--radius-row) - 7px);
+  --radius-kbd-tooltip: calc(var(--radius-md) - 4px);
+  --radius-kbd-option-row: calc(var(--radius-lg) - 9px);
+  /* An icon button nested at the end of a field: the field's corner less the
+   * button's inset, so the two arcs share a centre. The 24px button sits 2px
+   * inside a 28px field and 4px inside a 32px one; the 28px button sits 4px
+   * inside a 36px field. Owned by `FieldButton` (`SearchField.tsx`). */
+  --radius-field-button: calc(var(--radius-row) - 2px);
+  --radius-field-button-md: calc(var(--radius-row) - 4px);
+  --radius-field-button-lg: calc(var(--radius-lg) - 4px);
+  --radius-full: 9999px;
+
+  /* Shadows - from UI Kit. These must live in Tailwind's theme namespace;
+   * :root aliases do not change the values Tailwind emits for shadow-* utilities. */
+  --shadow-2xs: var(--shadow-surface-xxs);
+  --shadow-xs: var(--shadow-surface-xs);
+  --shadow-sm: var(--shadow-surface-sm);
+  --shadow-md: var(--shadow-surface-md);
+  --shadow-lg: var(--shadow-surface-lg);
+  --shadow-xl: var(--shadow-surface-xl);
+  --shadow-bubble: var(--shadow-bubble-edge);
+  /* Form field edge at rest, and its neutral focused state: a grey ink edge
+   * with a soft line-base halo, replacing the resting edge in one box-shadow.
+   * Neutral on purpose; accent is reserved for the primary action. */
+  --shadow-field: var(--effect-ring-base);
+  --shadow-field-focus:
+    0 0 0 1px var(--fg-tertiary), 0 0 0 4px var(--line-base);
+  /* An invalid field keeps one colour family: the destructive edge at rest,
+   * and the focus geometry (edge + soft halo) in destructive roles while
+   * focused, replacing the neutral focus rather than stacking on it. */
+  --shadow-field-invalid: inset 0 0 0 1px var(--line-destructive);
+  --shadow-field-invalid-focus:
+    0 0 0 1px var(--line-destructive), 0 0 0 4px var(--bg-destructive-subtle);
+  --shadow-focus: var(--effect-ring-focus);
+  --shadow-tooltip: var(--shadow-tooltip);
+
+  /* A soft ease-out, the iOS drawer curve: fast to answer, long to settle.
+   * Emits `ease-drawer`. */
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  /* Animations */
+  --animate-accordion-down: accordion-down 0.2s ease-out;
+  --animate-accordion-up: accordion-up 0.2s ease-out;
+  --animate-fade-in: fade-in 0.25s cubic-bezier(0, 0, 0.2, 1);
+  --animate-slide-up: slide-up 0.25s cubic-bezier(0, 0, 0.2, 1);
+  --animate-scale-in: scale-in 0.2s cubic-bezier(0, 0, 0.2, 1);
+  --animate-collapse-in: collapse-in 0.25s cubic-bezier(0, 0, 0.2, 1);
+  --animate-slide-in-left: slide-in-left 0.25s cubic-bezier(0, 0, 0.2, 1);
+  --animate-slide-in-right: slide-in-right 0.25s cubic-bezier(0, 0, 0.2, 1);
+  /* CometSpinner: one unhurried turn of the comet ring every 1.2s. */
+  --animate-comet-spin: comet-spin 1.2s linear infinite;
+  /* RunningGlyph: a working glyph (the Orchestrator's orbit) turns at half
+   * the comet's pace, so a 16px glyph reads as working, not frantic. */
+  --animate-glyph-spin: comet-spin 2.4s linear infinite;
+  /* ProgressBar while indeterminate: a third of the track sweeps across it
+   * and leaves before the next pass, on the dot spinners' cycle. */
+  --animate-progress-indeterminate: progress-indeterminate 1.2s
+    cubic-bezier(0.4, 0, 0.2, 1) infinite;
+
+  @keyframes accordion-down {
+    from {
+      height: 0;
+    }
+    to {
+      height: var(--radix-accordion-content-height);
+    }
+  }
+  @keyframes accordion-up {
+    from {
+      height: var(--radix-accordion-content-height);
+    }
+    to {
+      height: 0;
+    }
+  }
+  @keyframes fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  @keyframes slide-up {
+    from {
+      transform: translateY(8px);
+      opacity: 0;
+    }
+    to {
+      transform: translateY(0);
+      opacity: 1;
+    }
+  }
+  @keyframes scale-in {
+    from {
+      transform: scale(0.95);
+      opacity: 0;
+    }
+    to {
+      transform: scale(1);
+      opacity: 1;
+    }
+  }
+
+  @keyframes floating-menu-enter {
+    from {
+      opacity: 0;
+      transform: scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+  @keyframes collapse-in {
+    from {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+  @keyframes slide-in-left {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(0);
+    }
+  }
+  @keyframes slide-in-right {
+    from {
+      transform: translateX(100%);
+    }
+    to {
+      transform: translateX(0);
+    }
+  }
+
+  @keyframes progress-indeterminate {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(300%);
+    }
+  }
+
+  @keyframes comet-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+}
+
+/* Sidebar text is medium weight (Daniil, 2026-11-25): the main sidebar and
+ * the Settings rail are both `.app-sidebar-material`, and their rows, section
+ * and group labels, second lines and banners all read at the product medium.
+ * Rows ask for `font-normal`; this outranks it. The size stays the product
+ * `text-s` (14px): 13px was tried and reverted the same day. */
+.app-sidebar-material,
+.app-sidebar-material .text-s,
+.app-sidebar-material .font-normal {
+  font-weight: var(--font-weight-medium);
+}
+
+/* Sidebar disclosures are intentionally immediate. Keep children in normal
+ * flow and avoid motion on this frequently used navigation interaction. */
+.sidebar-fade-presence {
+  pointer-events: auto;
+}
+
+.sidebar-fade-presence-inner {
+  min-height: 0;
+}
+
+/* Use these instead of Tailwind's `group-has-*`. It compiles to
+ * `.x:is(:where(.group):has(…) *)`, and Chromium then restyles the whole
+ * `main` subtree on every DOM insert or removal, so each streamed chat reply
+ * restyles every transcript table. The same selector without `:is()` matches
+ * the same elements at the same specificity and stays local. */
+@custom-variant group-focus-visible-inside (:where(.group):has(:focus-visible) &);
+@custom-variant option-focus-visible-inside (:where(.group\/option):has(:focus-visible) &);
+@custom-variant workspace-header-actions-focused (:where(.group\/workspace-header):has([data-workspace-header-actions]:focus-within) &);
+
+/* Inline chips scale with the surrounding text and sit on its baseline. */
+/*
+ * A masked multiline secret (the secret request form): the field keeps its
+ * value, line breaks included, and only draws it as dots, which a password
+ * input cannot do for multiline text.
+ */
+@utility secret-text-mask {
+  -webkit-text-security: disc;
+}
+
+@utility canopy-inline-chip-geometry {
+  padding: 0.125em 0.5em 0.042em 0.417em;
+  vertical-align: 0.0625em;
+  font-size: 0.857em;
+  line-height: 1.5;
+}
+
+/* Literal foreground utilities. These intentionally use `fg-*` instead of
+ * Tailwind's overloaded `text-*` namespace, and support the same opacity
+ * modifiers and variants as built-in color utilities. */
+@utility fg-* {
+  color: --value(--color-fg-*);
+  color: --alpha(--value(--color-fg-*) / --modifier([percentage]));
+  color: --alpha(--value(--color-fg-*) / calc(--modifier(integer) * 1%));
+}
+
+/* Literal line utilities apply semantic line tokens to dedicated rule
+ * elements without coupling them to border or background utility names. */
+@utility line-* {
+  background-color: --value(--color-line-*);
+  background-color: --alpha(--value(--color-line-*) / --modifier([percentage]));
+  background-color: --alpha(
+    --value(--color-line-*) / calc(--modifier(integer) * 1%)
+  );
+}
+
+/* Tailwind ships a static `bg-transparent` utility. Bind the canonical name
+ * back to the generated theme role so all `bg-*` colors share one source. */
+@utility bg-transparent {
+  background-color: var(--bg-transparent);
+}
+
+/* The composer work card's reveal: wiped up from the pills' edge (closed:
+ * clipped to nothing from the top), whole when open. */
+@utility drawer-card-clip-closed {
+  clip-path: inset(100% 0 0 0);
+}
+
+@utility drawer-card-clip-open {
+  clip-path: inset(0 0 0 0);
+}
+
+/* Canonical selected-tab underline. Keeping this as a named utility prevents
+ * component-specific border colors from drifting away from the accent line. */
+/* The usage meter's hover fill (UsageIndicator): drawn at its open width
+ * and revealed from the ring's 32px circle, so the reveal never relayouts.
+ * Closed shows the right 32px as a circle; open shows the whole pill. */
+@utility usage-weekly-fill-closed {
+  clip-path: inset(0 0 0 calc(100% - 32px) round 16px);
+}
+
+@utility usage-weekly-fill-open {
+  clip-path: inset(0 round 16px);
+}
+
+@utility tab-accent-line {
+  border-bottom-color: var(--line-accent);
+}
+
+/* The hairline between rows of a settings box starts where the row's text
+ * starts and runs to the box's right edge (Daniil, 2026-11-25). The rows span
+ * the box edge to edge, so the line is each row's own bottom border with its
+ * leading part left clear: 16px for a plain row, and the 16px mark column plus
+ * its 16px gap more for a row that leads with a mark. Between two rows whose
+ * text starts at different edges the line starts at the nearer one, so it
+ * always reaches over the text of both (Daniil, 2026-11-26). */
+@utility settings-row-dividers {
+  & > * {
+    border-image: linear-gradient(
+        to right,
+        transparent var(--settings-divider-inset, 1rem),
+        var(--line-base) var(--settings-divider-inset, 1rem)
+      )
+      1;
+  }
+
+  /* Both rows lead with a mark: the line starts at their shared text edge.
+   * A marked row above a plain one keeps the plain 16px start. (`:has()`
+   * cannot nest, so the rule names the pair that moves the line instead of
+   * the pair that does not.) */
+  & > *:has([data-settings-row-mark]):has(+ * [data-settings-row-mark]) {
+    --settings-divider-inset: 3rem;
+  }
+
+  /* A wide mark (a card network's) has a 32px column. */
+  &
+    > *:has([data-settings-row-mark='wide']):has(
+      + * [data-settings-row-mark='wide']
+    ) {
+    --settings-divider-inset: 4rem;
+  }
+
+  /* A row that is one button fills edge to edge on hover, so the lines at its
+   * top (the row before it draws that one) and bottom run edge to edge too. */
+  & > *:has([data-settings-control='row']:hover),
+  & > *:has(+ * [data-settings-control='row']:hover) {
+    --settings-divider-inset: 0px;
+  }
+}
+
+/* A sub-row's hairline starts where its text starts too. The sub-row begins
+ * at the row's text edge already, so only a sub-row that leads with a mark
+ * leaves the mark column and its gap clear. */
+@utility settings-sub-row-divider {
+  &:has([data-settings-row-mark]) {
+    border-image: linear-gradient(
+        to right,
+        transparent 2rem,
+        var(--line-base) 2rem
+      )
+      1;
+  }
+}
+
+/* A `fill` settings box (`SettingsRowsGroup fill`) grows into its section so
+ * its minimum stays content-based, but draws its surface as a layer that ends
+ * at its last child's bottom edge, so the unused height under the footer stays
+ * transparent. Without anchor positioning the layer covers the whole box. The
+ * component paints the layer with the settings surface utilities. */
+@utility settings-fill-box {
+  position: relative;
+  isolation: isolate;
+  anchor-scope: --settings-fill-end;
+
+  & > :last-child {
+    anchor-name: --settings-fill-end;
+  }
+
+  &::before {
+    position: absolute;
+    inset: 0;
+    z-index: -1; /* z-exception: the box surface sits under its own rows */
+    content: '';
+  }
+
+  @supports (anchor-name: --settings-fill-end) {
+    &::before {
+      bottom: anchor(--settings-fill-end bottom);
+    }
+  }
+}
+
+/* The scrolling list in a `fill` settings box: it grows up to its rows'
+ * height and scrolls past it, and keeps 7rem, or its rows when they are
+ * shorter, before the page scrolls instead. A short viewport (a small window
+ * or a large UI scale) lets the page scroll every row: a nested 7rem scroller
+ * can be shorter than one wrapped row, which keyboard focus could then never
+ * reveal whole. At 40rem and below, the first-run page's header and footer
+ * already hold the list at its 7rem floor. Desktop UI scale is Chromium zoom,
+ * which shrinks the CSS viewport, so the query follows it. */
+@utility settings-fill-list {
+  flex: 1 1 0px;
+  max-height: max-content;
+  min-height: calc-size(max-content, min(size, 7rem));
+  overflow-y: auto;
+
+  @media (max-height: 40rem) {
+    flex: none;
+    max-height: none;
+    overflow-y: visible;
+  }
+}
+
+/* Shared underline tabs use one uninterrupted divider for the list and draw
+ * an accent indicator only beneath the selected trigger. Horizontal spacing
+ * belongs to the list gap rather than trigger padding so the selected line is
+ * exactly as wide as its label/control. Hidden scrollbars keep an overflowing
+ * tab row scrollable without reserving a gutter between buttons and divider. */
+.canopy-tab-list {
+  position: relative;
+  border-bottom: 0;
+  column-gap: 32px !important;
+  scrollbar-width: none;
+}
+
+.canopy-tab-list::after {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 0; /* z-exception: tab underline stays within its tab list */
+  border-bottom: var(--default-border-width) solid var(--line-base);
+  content: '';
+  pointer-events: none;
+}
+
+.canopy-tab-list::-webkit-scrollbar {
+  display: none;
+}
+
+.canopy-tab-trigger {
+  position: relative;
+  border: 0;
+  padding-right: 0 !important;
+  padding-bottom: 16px !important;
+  padding-left: 0 !important;
+  touch-action: manipulation;
+}
+
+/* Enlarge the pointer/touch target without changing the trigger's measured
+ * width, label spacing, or selected-indicator geometry. */
+.canopy-tab-trigger::before {
+  position: absolute;
+  inset: 0 -8px;
+  content: '';
+}
+
+.canopy-tab-trigger[aria-selected='true']::after {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 1; /* z-exception: selected tab indicator stays within its tab */
+  height: 2px;
+  border-radius: 0;
+  background: var(--line-accent);
+  content: '';
+}
+
+/* Color highlights are navigational feedback, not decorative motion. A zero
+ * duration keeps hover/selection backgrounds attached to a fast cursor while
+ * leaving transform, opacity, disclosure, and progress animations available. */
+.transition-colors {
+  transition-duration: 0ms !important;
+  transition-delay: 0ms !important;
+}
+
+/* Compatibility aliases for established app role names. Canonical generated
+ * roles (`bg-*`, `fg-*`, `line-*`, shadows, effects, and so on) are declared
+ * directly in generated-theme-tokens.css and bind to generated primitives. */
+/*
+ * A part of the page that shows a color mode of its own carries
+ * `data-color-scope="light"` or `"dark"` (the System color mode preview in
+ * Settings, Appearance, which draws both side by side). The generated theme
+ * tokens select it; the blocks below that derive tokens from those, or that
+ * differ by mode, list it beside `:root` so the derived values are worked out
+ * again inside it instead of inherited from the document's mode.
+ */
+:root,
+[data-color-scope] {
+  /* Generic hue roles backed by the generated UI Kit primitives. */
+  --fg-blue: var(--primitive-blue-600);
+  --fg-purple: var(--fg-special);
+  --fg-orange: var(--primitive-orange-600);
+
+  --bg-card: var(--bg-primary);
+  --bg-activity-card-hover: var(--bg-secondary);
+  --bg-accent-hover: var(--primitive-accent-600);
+  --bg-accent-subtle: var(--bg-accent-muted);
+  --bg-destructive-hover: var(--primitive-red-600);
+  --bg-destructive-subtle: var(--bg-destructive-muted);
+  --bg-sidebar: var(--bg-depth);
+  --bg-popover: var(--bg-secondary);
+  --bg-success: var(--bg-positive);
+  --bg-success-subtle: var(--bg-positive-muted);
+  --bg-warning: var(--bg-attention);
+  --bg-warning-subtle: var(--bg-attention-muted);
+  --bg-special-subtle: var(--bg-special-muted);
+  /* Info is blue in every theme: special keeps purple. The solid takes the
+   * step whose white text matches the solid special surface. */
+  --bg-info: var(--primitive-blue-500);
+  --bg-info-subtle: color-mix(in srgb, var(--fg-info) 16%, transparent);
+
+  --fg-success: var(--fg-positive);
+  --fg-warning: var(--fg-attention);
+  /* fg-info and the -strong intent inks are generated per theme, so they
+   * clear 4.5:1 on page surfaces and on their own tint (token-graph.mjs). */
+
+  /* The inverse tooltip tone: a reversed black sheet in light mode. Dark mode
+   * swaps it for the regular tooltip surface instead of a white sheet. */
+  --bg-tooltip-inverse: var(--bg-inverse);
+  --fg-tooltip-inverse: var(--bg-base);
+
+  /* The chat bubble's whole edge: one hairline. A bubble on a light page takes
+   * no `shadow-sm`: that recipe's own half-pixel ring and blurred layers sat
+   * beside the hairline and read as a heavier 1px line. */
+  --shadow-bubble-edge: 0 0 0 var(--border-hairline) var(--line-base);
+}
+
+:root.dark,
+[data-color-scope='dark'] {
+  /* On a near-black page the `shadow-sm` layers vanish, so the inset hairline
+   * alone draws the edge. */
+  --shadow-bubble-edge:
+    inset 0 0 0 var(--border-hairline) var(--line-secondary),
+    var(--shadow-surface-sm);
+  --bg-activity-card-hover: var(--bg-quaternary);
+  --bg-tooltip-inverse: var(--bg-quaternary);
+  --fg-tooltip-inverse: var(--fg-primary);
+  --fg-blue: var(--primitive-blue-300);
+  --fg-orange: var(--primitive-orange-300);
+}
+
+/* Codex fast-mode chip treatment, shared by the desktop renderer and the web
+   portal via the shared ChatComposerToolbar. Defined once in a theme-neutral
+   :root block (not per-theme): `var(--fg-info)` is substituted at use-time, so
+   the chip's active highlight tracks the active mode's info ink on every
+   surface. Mirrors the desktop definitions in
+   apps/desktop-app/src/renderer/src/styles/globals.css (kept there too, with
+   identical values, so desktop is unaffected) — but web only imports this shared
+   file, so without these the portal fast-mode chip's active style resolved to
+   nothing. */
+:root,
+[data-color-scope] {
+  --codex-fast-mode-foreground: var(--fg-info);
+  --codex-fast-mode-background: color-mix(
+    in srgb,
+    var(--fg-info) 15%,
+    transparent
+  );
+}
+
+/* ============================================
+   Base Styles
+   ============================================ */
+* {
+  border-color: var(--line-base);
+}
+
+body {
+  background-color: var(--bg-base);
+  color: var(--fg-primary);
+  font-family: var(--font-sans);
+  font-weight: var(--font-weight-normal);
+  /* The font files stop at 500; never fake a heavier weight or an italic. */
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* App chrome behaves like native controls. Opt in on the body so public
+ * web pages keep normal browser selection; the body marker also covers
+ * portalled menus, dialogs, and tooltips. Do not apply this to every descendant:
+ * readable regions must be able to restore selection through inheritance.
+ * Keep this scope explicit: a body :has() descendant lookup invalidates the
+ * document during transcript updates.
+ * Base-layer rules keep explicit select-text/select-none utilities authoritative.
+ */
+@layer base {
+  /* Chromium 156's UA if(media()) rule retains a MediaQuerySet on every
+   * thead/tfoot restyle. Avoid that rule while preserving print behavior.
+   * Remove this workaround once Electron ships Chromium 158 or later. */
+  thead,
+  tfoot {
+    break-inside: auto;
+  }
+
+  @media print {
+    thead,
+    tfoot {
+      break-inside: avoid;
+    }
+  }
+
+  /* Two quick taps on a control must not zoom the page on touch screens.
+   * Pinch zoom still works. Zero specificity, so a gesture surface's own
+   * `touch-action` (a slider, a resize handle) always wins. */
+  :where(
+    a,
+    button,
+    input,
+    label,
+    select,
+    textarea,
+    [role='button'],
+    [role='checkbox'],
+    [role='radio'],
+    [role='switch'],
+    [role='tab']
+  ) {
+    touch-action: manipulation;
+  }
+
+  /* Keep native selection theme-aware without recoloring syntax or links. */
+  @media (forced-colors: none) {
+    /* Let descendants inherit the highlight. A universal descendant highlight
+     * rule makes Chromium restyle the whole transcript as the caret moves. */
+    :where(body[data-app-selection])::selection {
+      background-color: var(--bg-muted);
+      color: currentColor;
+    }
+
+    :where(body[data-app-selection])
+      :where([data-selection-surface='paper'])::selection,
+    :where(body[data-app-selection])
+      :where([data-selection-surface='paper'])
+      ::selection {
+      background-color: var(--bg-selection-paper);
+    }
+
+    :where(body[data-app-selection])
+      :where([data-selection-surface='dark'])::selection,
+    :where(body[data-app-selection])
+      :where([data-selection-surface='dark'])
+      ::selection {
+      background-color: var(--bg-selection-dark);
+    }
+  }
+
+  :where(body[data-app-selection]) {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  :where(body[data-app-selection] input),
+  :where(body[data-app-selection] textarea),
+  :where(body[data-app-selection] [contenteditable='']),
+  :where(body[data-app-selection] [contenteditable='true']),
+  :where(body[data-app-selection] [contenteditable='plaintext-only']),
+  :where(body[data-app-selection] [data-chat-window]),
+  :where(body[data-app-selection] [data-selectable]),
+  :where(body[data-app-selection] .prose),
+  :where(body[data-app-selection] pre),
+  :where(body[data-app-selection] code),
+  :where(body[data-app-selection] samp),
+  :where(body[data-app-selection] .font-mono),
+  :where(body[data-app-selection] .monaco-editor),
+  :where(body[data-app-selection] [role='alert']) {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+
+  /* Controls inside readable regions remain controls; inline prose links and
+   * rich preview details deliberately retain their region's selection. */
+  :where(body[data-app-selection] button),
+  :where(body[data-app-selection] [role='button']),
+  :where(body[data-app-selection] [role='tab']),
+  :where(body[data-app-selection] [role='menuitem']),
+  :where(body[data-app-selection] [role='menuitemcheckbox']),
+  :where(body[data-app-selection] [role='menuitemradio']),
+  :where(body[data-app-selection] [role='option']) {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+
+/* Monaco paints selection in overlay elements, rather than ::selection.
+ * These variables cover both the single-file and diff editors. The app scope
+ * outranks Monaco's injected theme so load order and focus do not restore blue.
+ */
+@media (forced-colors: none) {
+  body[data-app-selection] .monaco-editor:not(.hc-black, .hc-light) {
+    --vscode-editor-selectionBackground: var(--bg-muted);
+    --vscode-editor-inactiveSelectionBackground: var(--bg-muted);
+  }
+}
+
+/*
+ * Wrapped UI text avoids a lone word on its last line. `text-wrap-style`
+ * inherits, so one value on the root reaches cards, menus, tooltips, dialogs
+ * and settings, portals included. It only moves line breaks: `truncate` and
+ * `whitespace-nowrap` text never wraps, and a `text-balance` or `text-wrap`
+ * utility still wins on its own element.
+ *
+ * Plain breaks stay where moving words hurts or isn't wanted: code, whose
+ * breaks are exact; fields and editors, where each keystroke would shift the
+ * words above the caret; numeric columns; and the chat itself
+ * (`data-chat-window`: transcript and composer), where streamed text would
+ * pull words already on screen between lines. Menus and tooltips opened from
+ * the chat render outside it and stay pretty. `@layer base` and `:where()`
+ * keep all of this below any utility a component sets.
+ */
+@layer base {
+  :root {
+    text-wrap-style: pretty;
+  }
+
+  :where(
+    pre,
+    code,
+    kbd,
+    samp,
+    .font-mono,
+    .tabular-nums,
+    textarea,
+    input,
+    [contenteditable],
+    [data-chat-window]
+  ) {
+    text-wrap-style: auto;
+  }
+}
+
+/* Tooltips use one quiet typographic voice. Apply the regular weight to the
+ * semantic surface and every rich-content descendant so local emphasis
+ * utilities cannot reintroduce the 450 weight inside a tooltip. Native
+ * OS/browser `title` tooltips remain platform-controlled. */
+[role='tooltip'],
+[role='tooltip'] * {
+  font-weight: var(--font-weight-normal) !important;
+}
+
+/* Browser defaults and the typography plugin otherwise introduce bold
+ * weights independently of Tailwind's font-* utility tokens. The typography
+ * plugin emits its prose rule outside a cascade layer, so this matching
+ * unlayered default must follow it. Explicit weight utilities opt out and keep
+ * their requested weight. The substring checks also cover responsive/state
+ * variants such as `sm:font-medium`. */
+:where(b, strong):not(
+  [class*='font-thin'],
+  [class*='font-extralight'],
+  [class*='font-light'],
+  [class*='font-normal'],
+  [class*='font-medium'],
+  [class*='font-semibold'],
+  [class*='font-bold'],
+  [class*='font-extrabold'],
+  [class*='font-black'],
+  [class*='font-[']
+) {
+  font-weight: var(--font-weight-bold);
+}
+
+.prose :where(h1, h2, h3, h4, h5, h6, th) {
+  font-weight: var(--font-weight-medium);
+}
+
+/* Prose rules, table lines and captions use theme tokens on both hosts, with
+ * or without `prose-invert`, instead of the plugin's fixed grays. */
+.prose {
+  --tw-prose-hr: var(--line-base);
+  --tw-prose-quote-borders: var(--line-base);
+  --tw-prose-th-borders: var(--line-base);
+  --tw-prose-td-borders: var(--line-secondary);
+  --tw-prose-captions: var(--fg-tertiary);
+  --tw-prose-invert-hr: var(--line-base);
+  --tw-prose-invert-quote-borders: var(--line-base);
+  --tw-prose-invert-th-borders: var(--line-base);
+  --tw-prose-invert-td-borders: var(--line-secondary);
+  --tw-prose-invert-captions: var(--fg-tertiary);
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+/* GitHub-style PR label pills. The label color math is precomputed in JS
+   (`PrLabelBadge`) and handed in via CSS custom properties so the light/dark
+   switch stays here. Light mode is a solid fill with contrasting text; dark
+   mode uses GitHub's Primer treatment: a translucent label-color tint with a
+   lightened, label-hued border and text. */
+.canopy-pr-label {
+  background-color: var(--pr-label-bg);
+  color: var(--pr-label-fg);
+  border: var(--border-hairline) solid var(--pr-label-border);
+}
+
+.dark .canopy-pr-label {
+  background-color: var(--pr-label-bg-dark);
+  color: var(--pr-label-fg-dark);
+  border-color: var(--pr-label-border-dark);
+}
+
+/* Custom scrollbar. Thickness lives in the scrollbar-geometry block above.
+ *
+ * The `:not()` guard there keeps the scroller-style probe in
+ * `useAlwaysVisibleScrollbars.ts` on genuinely native scrollbars: any
+ * `::-webkit-scrollbar` rule matching an element makes Chromium give it a
+ * custom, space-taking scrollbar, which would make the probe report "always
+ * show" on every machine. */
+
+/* Every custom-scrollbar rule carries the probe exclusion: ANY
+   `::-webkit-scrollbar*` style matching an element makes Chromium give it a
+   custom, space-taking scrollbar, so a single unguarded rule here would make
+   the scroller-style probe report "always show" on overlay-mode machines. */
+:not([data-native-scrollbar-probe])::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Where a vertical and a horizontal scrollbar meet, Chromium paints a white
+   square by default; let the surface show through instead. */
+:not([data-native-scrollbar-probe])::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Scrollbars show the arrow. A styled scrollbar takes its scroller's cursor,
+   so the prompt box's `cursor-text` showed the text cursor over its bar.
+   Chromium ignores `cursor` on `::-webkit-scrollbar` itself; the thumb and
+   the track each honour their own. */
+:not([data-native-scrollbar-probe])::-webkit-scrollbar-thumb,
+:not([data-native-scrollbar-probe])::-webkit-scrollbar-track {
+  cursor: default;
+}
+
+/*
+ * The overlay rail is absolutely positioned against its wrapper, so the
+ * wrapper needs a positioning context. `:where()` keeps this at zero
+ * specificity, and `@layer base` keeps it below Tailwind's `utilities` layer,
+ * so a caller passing its own position utility (e.g. the chat transcript's
+ * `absolute inset-0`) wins. Both parts are load-bearing: a hard-coded
+ * `relative` class loses because Tailwind orders `.relative` after
+ * `.absolute`, and an UNLAYERED rule here would beat every layered utility
+ * no matter its specificity.
+ */
+@layer base {
+  :where([data-overlay-scroll-area]) {
+    position: relative;
+  }
+}
+
+/*
+ * Search fields never draw the browser's own clear button (Chromium's blue
+ * ×) or search decoration, in any field of either app. A field that offers
+ * clearing renders the shared muted icon button instead (PickerSearchInput
+ * `onClear`). Layered, so a field's own utilities still apply.
+ */
+@layer base {
+  input[type='search']::-webkit-search-cancel-button,
+  input[type='search']::-webkit-search-decoration {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+}
+
+/*
+ * A number field never draws the browser's own spin buttons (Chromium's
+ * boxed arrows, white on a dark page). `TextInput` draws the app's two
+ * chevrons at the field's end instead and marks its input with
+ * `data-number-field`; arrow keys step the value as before. Layered, so a
+ * field's own utilities still apply.
+ */
+@layer base {
+  input[data-number-field] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+  input[data-number-field]::-webkit-inner-spin-button,
+  input[data-number-field]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    appearance: none;
+    margin: 0;
+  }
+}
+
+/*
+ * Scrollbar geometry, in ONE place for both the overlay rails and the native
+ * `::-webkit-scrollbar` long tail, switched by the `data-scrollbars` mode that
+ * `useAlwaysVisibleScrollbars` stamps on the document root.
+ *
+ * Overlay mode (macOS "When scrolling"): a slim 6px thumb that grows to 8px on
+ * hover — the affordance matters because the bar is otherwise hidden.
+ *
+ * Always mode: the OS draws a permanent, chunkier scrollbar, so ours matches
+ * that thickness instead of staying a hairline. The size comes from the
+ * platform's measured track width (`--canopy-native-scrollbar-width`, 15px on
+ * macOS) less a 3px inset per side, which is the proportion macOS uses for its
+ * own knob. It does NOT grow on hover — native always-visible scrollbars keep
+ * a fixed width and only deepen in colour.
+ *
+ * Every mode keeps the thumb at least 2px in from the nearest edge.
+ */
+:root {
+  --canopy-scrollbar-thumb-inset: 2px;
+  --canopy-scrollbar-thumb-size: 6px;
+  --canopy-scrollbar-rail-size: 10px;
+}
+
+:root[data-scrollbars='always'] {
+  --canopy-scrollbar-thumb-inset: 3px;
+  --canopy-scrollbar-thumb-size: calc(
+    var(--canopy-native-scrollbar-width, 15px) - 6px
+  );
+  --canopy-scrollbar-rail-size: var(--canopy-native-scrollbar-width, 15px);
+}
+
+[data-overlay-scrollbar],
+[data-sidebar-scrollbar] {
+  width: var(--canopy-scrollbar-rail-size);
+}
+
+[data-overlay-scrollbar-thumb],
+[data-sidebar-scrollbar-thumb] {
+  width: var(--canopy-scrollbar-thumb-size);
+  right: var(--canopy-scrollbar-thumb-inset);
+}
+
+/* Native scrollbars on surfaces not yet using OverlayScrollArea follow the
+   same thickness, and get the same >=2px inset via a transparent border the
+   background is clipped inside. */
+:not([data-native-scrollbar-probe])::-webkit-scrollbar {
+  width: var(--canopy-scrollbar-rail-size);
+  height: var(--canopy-scrollbar-rail-size);
+}
+
+/* A native scrollbar usually runs down the inside edge of a rounded card
+   (the main page, a panel), so its ends stop clear of the card's 10px
+   corners: 8px of track plus the thumb's own 2px inset, the same 8px the
+   menus give their overlay thumbs. `:where()` keeps the rule at the track's
+   own specificity, so a page that moves its track below a pinned bar
+   (the Marketplace) still sets its own top. */
+:root {
+  --canopy-scrollbar-track-end-inset: 8px;
+}
+
+:where(:not([data-native-scrollbar-probe]))::-webkit-scrollbar-track:vertical {
+  margin-block: var(--canopy-scrollbar-track-end-inset);
+}
+
+:where(
+    :not([data-native-scrollbar-probe])
+  )::-webkit-scrollbar-track:horizontal {
+  margin-inline: var(--canopy-scrollbar-track-end-inset);
+}
+
+/*
+ * A control or label the top bar sheds as it narrows (the header's priority
+ * tiers, a button's label dropping to its icon) eases its width and opacity
+ * down to nothing and back instead of popping in and out. It stays in the
+ * layout at zero width, since `display: none` cannot animate, with a negative
+ * start or end margin cancelling the gap beside it, and clips its content
+ * while it is shut (`overflow-clip` on the item's shut state, so a control's
+ * own popover is never cut off while it shows). `interpolate-size` lets
+ * `width: auto` animate; it is set only here and on the top bar, so no other
+ * transition to or from an automatic size starts animating. Hover feedback
+ * stays instant (docs/design/motion.md), so no colour is in the list.
+ */
+/* The top bar's scope: a shed control's own button eases its width through
+   Button's `easesWidth`, since the shared button takes no custom class. */
+.canopy-shed-scope,
+.canopy-shed {
+  interpolate-size: allow-keywords;
+  /* Long and even enough to read as a morph: a short, front-loaded curve
+     finished in a frame or two and looked like a jump. */
+  --canopy-shed-duration: 260ms;
+  --canopy-shed-ease: cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.canopy-shed {
+  transition-property:
+    width, margin-inline, padding-inline, opacity, visibility;
+  transition-duration: var(--canopy-shed-duration);
+  transition-timing-function: var(--canopy-shed-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .canopy-shed {
+    transition-duration: 0s;
+  }
+}
+
+/*
+ * MorphLabel: a header button's label (or icon) folding away as the top bar
+ * narrows, and back. A one-column grid eases its track between 0fr and 1fr,
+ * which animates in every browser (a width to or from `auto` animates only
+ * in Chromium). The shape morphs on a strong ease-in-out; the ink, which
+ * enters and leaves, rides a strong ease-out with a light scale and blur.
+ * Exits (220ms) are quicker than entrances (280ms), and the text arrives a
+ * beat after the width so it is never cut mid-letter. Transitions, not
+ * keyframes, so a resize that reverses mid-way retargets smoothly.
+ *
+ * A gap beside the label never animates: with `data-morph-gap`, a fixed
+ * -6px margin cancels the parent's 6px gap and the ink pads it back inside
+ * the clip, so it folds away with the label.
+ */
+.canopy-morph,
+.canopy-morph-pad {
+  --canopy-morph-shape: cubic-bezier(0.65, 0, 0.35, 1);
+  --canopy-morph-ink: cubic-bezier(0.23, 1, 0.32, 1);
+  --canopy-morph-in: 280ms;
+  --canopy-morph-out: 220ms;
+}
+
+.canopy-morph {
+  display: inline-grid;
+  white-space: nowrap;
+}
+
+.canopy-morph[data-morph-gap='start'] {
+  margin-inline-start: -6px;
+}
+
+.canopy-morph[data-morph-gap='end'] {
+  margin-inline-end: -6px;
+}
+
+/* The clip's cut edge always feathers. The fade sits on 12px of padding the
+   negative margin keeps out of the layout, so an open label shows every
+   letter at full ink. */
+.canopy-morph-clip {
+  display: inline-flex;
+  min-width: 0;
+  overflow: clip;
+  padding-inline-end: 12px;
+  margin-inline-end: -12px;
+  mask-image: linear-gradient(to right, #000 calc(100% - 12px), transparent);
+}
+
+.canopy-morph-ink {
+  display: inline-flex;
+  align-items: center;
+  transform-origin: left center;
+}
+
+.canopy-morph[data-morph-gap='start'] .canopy-morph-ink {
+  padding-inline-start: 6px;
+}
+
+.canopy-morph[data-morph-gap='end'] .canopy-morph-ink {
+  padding-inline-end: 6px;
+}
+
+/* Closed (the default for a label shown when wide). */
+.canopy-morph {
+  grid-template-columns: 0fr;
+  visibility: hidden;
+  transition:
+    grid-template-columns var(--canopy-morph-out) var(--canopy-morph-shape),
+    visibility var(--canopy-morph-out);
+}
+
+.canopy-morph .canopy-morph-ink {
+  opacity: 0;
+  scale: 0.92;
+  filter: blur(2px);
+  transition:
+    opacity calc(var(--canopy-morph-out) * 0.6) var(--canopy-morph-ink),
+    scale calc(var(--canopy-morph-out) * 0.6) var(--canopy-morph-ink),
+    filter calc(var(--canopy-morph-out) * 0.6) var(--canopy-morph-ink);
+}
+
+/* Open (the default for a part shown when narrow). */
+.canopy-morph[data-morph-show='narrow'] {
+  grid-template-columns: 1fr;
+  visibility: visible;
+  transition:
+    grid-template-columns var(--canopy-morph-in) var(--canopy-morph-shape),
+    visibility 0s;
+}
+
+.canopy-morph[data-morph-show='narrow'] .canopy-morph-ink {
+  opacity: 1;
+  scale: 1;
+  filter: none;
+  transition:
+    opacity calc(var(--canopy-morph-in) * 0.8) var(--canopy-morph-ink)
+      calc(var(--canopy-morph-in) * 0.2),
+    scale calc(var(--canopy-morph-in) * 0.8) var(--canopy-morph-ink)
+      calc(var(--canopy-morph-in) * 0.2),
+    filter calc(var(--canopy-morph-in) * 0.8) var(--canopy-morph-ink)
+      calc(var(--canopy-morph-in) * 0.2);
+}
+
+/* The inset a content-width button (Button's `contentWidth`) takes from
+   MorphLabel content: the 28px circle's 7px narrow, the capsule's 12px wide,
+   on the same timing as the label. */
+.canopy-morph-pad {
+  display: inline-flex;
+  align-items: center;
+  padding-inline: 7px;
+  transition: padding-inline var(--canopy-morph-out) var(--canopy-morph-shape);
+}
+
+@container topbar (width >= 640px) {
+  .canopy-morph[data-morph-at='topbar-640'][data-morph-show='wide'] {
+    grid-template-columns: 1fr;
+    visibility: visible;
+    transition:
+      grid-template-columns var(--canopy-morph-in) var(--canopy-morph-shape),
+      visibility 0s;
+  }
+
+  .canopy-morph[data-morph-at='topbar-640'][data-morph-show='wide']
+    .canopy-morph-ink {
+    opacity: 1;
+    scale: 1;
+    filter: none;
+    transition:
+      opacity calc(var(--canopy-morph-in) * 0.8) var(--canopy-morph-ink)
+        calc(var(--canopy-morph-in) * 0.2),
+      scale calc(var(--canopy-morph-in) * 0.8) var(--canopy-morph-ink)
+        calc(var(--canopy-morph-in) * 0.2),
+      filter calc(var(--canopy-morph-in) * 0.8) var(--canopy-morph-ink)
+        calc(var(--canopy-morph-in) * 0.2);
+  }
+
+  .canopy-morph[data-morph-at='topbar-640'][data-morph-show='narrow'] {
+    grid-template-columns: 0fr;
+    visibility: hidden;
+    transition:
+      grid-template-columns var(--canopy-morph-out) var(--canopy-morph-shape),
+      visibility var(--canopy-morph-out);
+  }
+
+  .canopy-morph[data-morph-at='topbar-640'][data-morph-show='narrow']
+    .canopy-morph-ink {
+    opacity: 0;
+    scale: 0.92;
+    filter: blur(2px);
+    transition:
+      opacity calc(var(--canopy-morph-out) * 0.6) var(--canopy-morph-ink),
+      scale calc(var(--canopy-morph-out) * 0.6) var(--canopy-morph-ink),
+      filter calc(var(--canopy-morph-out) * 0.6) var(--canopy-morph-ink);
+  }
+
+  .canopy-morph-pad[data-morph-at='topbar-640'] {
+    padding-inline: 12px;
+    transition: padding-inline var(--canopy-morph-in) var(--canopy-morph-shape);
+  }
+}
+
+@container prbar (width >= 560px) {
+  .canopy-morph[data-morph-at='prbar-560'][data-morph-show='wide'] {
+    grid-template-columns: 1fr;
+    visibility: visible;
+    transition:
+      grid-template-columns var(--canopy-morph-in) var(--canopy-morph-shape),
+      visibility 0s;
+  }
+
+  .canopy-morph[data-morph-at='prbar-560'][data-morph-show='wide']
+    .canopy-morph-ink {
+    opacity: 1;
+    scale: 1;
+    filter: none;
+    transition:
+      opacity calc(var(--canopy-morph-in) * 0.8) var(--canopy-morph-ink)
+        calc(var(--canopy-morph-in) * 0.2),
+      scale calc(var(--canopy-morph-in) * 0.8) var(--canopy-morph-ink)
+        calc(var(--canopy-morph-in) * 0.2),
+      filter calc(var(--canopy-morph-in) * 0.8) var(--canopy-morph-ink)
+        calc(var(--canopy-morph-in) * 0.2);
+  }
+}
+
+/* While the window itself is being resized, the bar's width changes on every
+   frame: shed controls and folding labels take their new size in the frame
+   their breakpoint is crossed, so nothing trails the window edge. The mark
+   comes from `window-resize-marker.ts`; `!important` outranks the container
+   query states above, which set their own transitions. */
+.canopy-shed-scope[data-window-resizing] .canopy-shed,
+.canopy-shed-scope[data-window-resizing] .canopy-morph,
+.canopy-shed-scope[data-window-resizing] .canopy-morph-ink,
+.canopy-shed-scope[data-window-resizing] .canopy-morph-pad {
+  transition: none !important;
+}
+
+/* Reduced motion: gentler, not none. Sizes snap; the text still fades. */
+@media (prefers-reduced-motion: reduce) {
+  .canopy-morph,
+  .canopy-morph[data-morph-show],
+  .canopy-morph-pad,
+  .canopy-morph-pad[data-morph-at] {
+    transition: none;
+  }
+
+  .canopy-morph .canopy-morph-ink,
+  .canopy-morph[data-morph-show] .canopy-morph-ink {
+    scale: 1;
+    filter: none;
+    transition: opacity 120ms ease-out;
+  }
+}
+
+/* "Never" hides the visual affordance without disabling wheel, touch,
+   keyboard, or programmatic scrolling on native-scrollbar holdouts. */
+:root[data-scrollbar-behavior='never']
+  :not([data-native-scrollbar-probe])::-webkit-scrollbar {
+  display: none;
+}
+
+/* Explicit visibility policies override Chromium's OS-derived native thumb
+   fading for holdout scroll areas. Hover and scroll activity are marked per
+   element by useScrollbarBehavior's shared capture listeners. */
+:root[data-scrollbar-behavior='hover']
+  :not([data-native-scrollbar-probe])::-webkit-scrollbar-thumb,
+:root[data-scrollbar-behavior='scroll']
+  :not([data-native-scrollbar-probe])::-webkit-scrollbar-thumb {
+  background-color: transparent;
+}
+
+:root[data-scrollbar-behavior='hover']
+  [data-native-scrollbar-hovered='true']::-webkit-scrollbar-thumb,
+:root[data-scrollbar-behavior='scroll']
+  [data-native-scrollbar-scrolling='true']::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--fg-quaternary) 50%, transparent);
+}
+
+/*
+ * Overlay scrollbar motion, matching the desktop sidebar exactly: the rail
+ * owns hover so the full 10px hit area grows the 6px thumb to 8px and deepens
+ * it from half-strength `--fg-quaternary` to full, rather than only the visible
+ * thumb pixels reacting. It grows by `scale` from its right edge rather than
+ * by `width`, so the motion runs on the compositor; the hovered corner is
+ * narrowed to 3px across first, so the scaled thumb lands on a true 4px round
+ * end.
+ */
+[data-overlay-scrollbar] {
+  transition: opacity 200ms ease-out;
+}
+
+[data-overlay-scrollbar-thumb] {
+  transform-origin: right center;
+  transition:
+    scale 250ms ease-out,
+    background-color 250ms ease-out;
+}
+
+[data-overlay-scrollbar]:hover [data-overlay-scrollbar-thumb] {
+  scale: calc(8 / 6) 1;
+  border-radius: 3px / 4px;
+  background-color: var(--fg-quaternary);
+}
+
+/*
+ * Lines that change thickness on hover by `scale` rather than `width`, so the
+ * motion runs on the compositor. The line inside every resize divider
+ * (`ResizeRailIndicator`) is a 2px box drawn at half its width at rest, and
+ * full while its `group` handle is hovered or a drag is in progress; the
+ * sidebar's 2px group rail doubles while hovered or its group is expanded.
+ * The resize line keeps its trailing edge still, where a 1px line centered in
+ * the 8px handle has always been drawn (Chromium snaps its half-pixel offset
+ * forward), so it thickens toward the leading side as it always has.
+ * Wherever a line is scaled, its corner is first divided across the scaled
+ * axis by the same factor, so it lands on the true round end of a line that
+ * thickness. Hover matches Tailwind's `group-hover`, which applies only where
+ * hover exists.
+ */
+[data-resize-rail-indicator='vertical'] {
+  transform-origin: right center;
+  scale: 0.5 1;
+  border-radius: 1px / 0.5px;
+}
+
+[data-resize-rail-indicator='horizontal'] {
+  transform-origin: center bottom;
+  scale: 1 0.5;
+  border-radius: 0.5px / 1px;
+}
+
+[data-resize-rail-indicator][data-active='true'] {
+  scale: none;
+  border-radius: var(--radius-full);
+}
+
+[data-group-rail-line][data-expanded='true'] {
+  scale: 2 1;
+  border-radius: 1px / 2px;
+}
+
+@media (hover: hover) {
+  .group:hover [data-resize-rail-indicator] {
+    scale: none;
+    border-radius: var(--radius-full);
+  }
+
+  .group\/group-rail:hover [data-group-rail-line] {
+    scale: 2 1;
+    border-radius: 1px / 2px;
+  }
+}
+
+/*
+ * Native scrollbars borrow the sidebar's colours — the same 6px pill in
+ * `--fg-quaternary` at half strength, deepening to full on hover. System mode
+ * leaves Chromium's OS-derived visibility intact; explicit policies above
+ * control the resting thumb colour for native-scrollbar holdouts.
+ */
+/* One rule, longhands only: the `background` SHORTHAND resets `background-clip`
+   back to `border-box`, which silently cancelled the transparent-border inset
+   below and painted the thumb across the full rail width. */
+:not([data-native-scrollbar-probe])::-webkit-scrollbar-thumb {
+  border: var(--canopy-scrollbar-thumb-inset) solid transparent;
+  background-color: color-mix(in srgb, var(--fg-quaternary) 50%, transparent);
+  background-clip: padding-box;
+  border-radius: var(--radius-full);
+  transition: background-color 0.2s ease-out;
+}
+
+:not([data-native-scrollbar-probe])::-webkit-scrollbar-thumb:hover {
+  background-color: var(--fg-quaternary);
+}
+
+.scrollbar-hide {
+  scrollbar-width: none; /* Firefox / Chromium 121+ */
+}
+.scrollbar-hide::-webkit-scrollbar {
+  display: none; /* Chromium (overrides global ::-webkit-scrollbar) */
+}
+
+/* Focus visible styles */
+.focus-ring {
+  outline: none;
+}
+
+.focus-ring:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+/* An invalid dropdown (a `combobox` trigger or a native `select`) draws its
+ * focus with the destructive field halo (`DROPDOWN_INVALID_CLASS`), so the
+ * accent outline stays off: one colour family. Any other invalid element
+ * keeps the outline, since it may have no halo of its own. Unlayered like the
+ * rule above, which a utility cannot override. */
+:is(select, [role='combobox']).focus-ring[aria-invalid='true']:focus-visible {
+  outline: none;
+}
+
+/* A DataTable wider than its card scrolls inside it (CAN-4258). The side
+ * that hides columns fades, so the overflow stays discoverable while overlay
+ * scrollbars are hidden at rest; `DataTableFrame` sets the attribute only
+ * while the table is wider than the card. The focused region drops the fade
+ * so its inset ring stays whole. */
+/*
+ * A plain DataTable's hairlines under its header and between rows. Its rows
+ * bleed 8px into the surface inset for their hover fill, so a row border
+ * would overshoot the text; the line is drawn on the cells instead and stops
+ * where the text does, like the surface's own section dividers. The
+ * header's line rides on the pinned header, so it stays while rows scroll.
+ * A row's lines give way beside an activatable row's rounded hover fill.
+ */
+.data-table-plain-row + .data-table-plain-row > td {
+  background-image: linear-gradient(var(--line-base), var(--line-base));
+  background-repeat: no-repeat;
+  background-position: top;
+  background-size: 100% var(--border-hairline);
+}
+
+.data-table-plain-row + .data-table-plain-row > td:first-child {
+  background-position: right top;
+  background-size: calc(100% - 0.5rem) var(--border-hairline);
+}
+
+.data-table-plain-row + .data-table-plain-row > td:last-child {
+  background-position: left top;
+  background-size: calc(100% - 0.5rem) var(--border-hairline);
+}
+
+/* The header's line is a hard stop in a full-height gradient: a hairline
+ * tile placed at the cell's foot lands on a half pixel and is snapped off. */
+.data-table-plain-head > th {
+  background-image: linear-gradient(
+    to top,
+    var(--line-base) var(--border-hairline),
+    transparent var(--border-hairline)
+  );
+  background-repeat: no-repeat;
+  background-size: 100% 100%;
+}
+
+.data-table-plain-head > th:first-child {
+  background-position: right;
+  background-size: calc(100% - 0.5rem) 100%;
+}
+
+.data-table-plain-head > th:last-child {
+  background-position: left;
+  background-size: calc(100% - 0.5rem) 100%;
+}
+
+.data-table-plain-row-activatable:hover > td,
+.data-table-plain-row-activatable:hover + .data-table-plain-row > td,
+.data-table-plain-row[aria-current='true'] > td,
+.data-table-plain-row[aria-current='true'] + .data-table-plain-row > td {
+  background-image: none;
+}
+
+.data-table-scroll {
+  --data-table-fade: 2rem;
+}
+
+.data-table-scroll[data-overflow='end'] {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    black calc(100% - var(--data-table-fade)),
+    transparent
+  );
+  mask-image: linear-gradient(
+    to right,
+    black calc(100% - var(--data-table-fade)),
+    transparent
+  );
+}
+
+.data-table-scroll[data-overflow='start'] {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent,
+    black var(--data-table-fade)
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    black var(--data-table-fade)
+  );
+}
+
+.data-table-scroll[data-overflow='both'] {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent,
+    black var(--data-table-fade),
+    black calc(100% - var(--data-table-fade)),
+    transparent
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    black var(--data-table-fade),
+    black calc(100% - var(--data-table-fade)),
+    transparent
+  );
+}
+
+/* A one-line label too long for its box fades out over its last 8px instead
+ * of ending in "…", like a fill tab's title (panels.css), so a narrow row
+ * keeps more of its letters. Only a label that overflows fades: its own
+ * inline scroll timeline is active only then, and the animation bound to it
+ * lifts the `none` override. Without scroll timelines the label keeps the
+ * plain ellipsis, so a label that fits never loses its last letters. The
+ * mask covers the content box only, so a label that reserves space for hover
+ * actions with its own right padding fades out before that space rather than
+ * running under them. */
+.truncate-fade {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+@supports (animation-timeline: scroll()) {
+  .truncate-fade {
+    --truncate-fade-no-mask: none;
+    text-overflow: clip;
+    -webkit-mask-image: var(
+      --truncate-fade-no-mask,
+      linear-gradient(
+        to right,
+        #000 calc(100% - var(--truncate-fade-length, 8px)),
+        transparent
+      )
+    );
+    mask-image: var(
+      --truncate-fade-no-mask,
+      linear-gradient(
+        to right,
+        #000 calc(100% - var(--truncate-fade-length, 8px)),
+        transparent
+      )
+    );
+    -webkit-mask-origin: content-box;
+    mask-origin: content-box;
+    -webkit-mask-clip: content-box;
+    mask-clip: content-box;
+    animation: truncate-fade-overflow 1ms linear both;
+    animation-timeline: scroll(self inline);
+  }
+}
+
+@keyframes truncate-fade-overflow {
+  from,
+  to {
+    --truncate-fade-no-mask: initial;
+  }
+}
+
+.data-table-scroll[data-overflow]:focus-visible,
+.data-table-scroll[data-overflow]:has(:focus-visible) {
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+/* The same ring drawn inside the control, for full-bleed rows in a scrolling
+ * or clipping container (a job list, a tree), where an outside ring would be
+ * cut off at the container's edges. Use with `focus-ring`. */
+.focus-ring-inset:focus-visible {
+  outline-offset: -2px;
+}
+
+/* The ring around a row, for a toggle whose `::before` stretches its hit area
+ * over the row while other controls sit beside it (a collapsed turn summary
+ * and its outcome control). Use with `focus-ring`. */
+.focus-ring-stretched:focus-visible {
+  outline: none;
+}
+
+.focus-ring-stretched:focus-visible::before {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+/* Stretched targets in a scroll viewport keep the same ring inside the row. */
+.focus-ring-stretched.focus-ring-inset:focus-visible::before {
+  outline-offset: -2px;
+}
+
+/* Rows in a menu, picker or context menu show keyboard focus the way they
+ * show hover, as a fill, never as the ring (DESIGN.md, Interaction states).
+ * This holds for every menu, including rows that also carry `focus-ring`;
+ * the hover fill is the default below. Controls inside a row (a favorite
+ * star, a clear button) keep the ring. */
+:is([role='menu'], [role='listbox'])
+  :is(
+    [role='menuitem'],
+    [role='menuitemradio'],
+    [role='menuitemcheckbox'],
+    [role='option']
+  ):focus-visible {
+  outline: none;
+}
+
+/* The default fill sits in `base`, under Tailwind's utilities, so a row's own
+ * background (selected, accent, a tone's hover) still wins over it. */
+@layer base {
+  :is([role='menu'], [role='listbox'])
+    :is(
+      [role='menuitem'],
+      [role='menuitemradio'],
+      [role='menuitemcheckbox'],
+      [role='option']
+    ):focus-visible {
+    background-color: var(--bg-subtle);
+  }
+}
+
+/*
+ * Textarea resize grip. Chromium draws its grip flush in the corner, where a
+ * rounded field's arc cuts through it, and CSS cannot move it. Keep the native
+ * resize behavior but repaint the resizer: two 1px diagonal strokes in the
+ * quaternary ink, 5px from each edge, so a 1px field border keeps 4px of clear
+ * space around the grip. The strokes end where the 8px corner arc has already
+ * straightened, so the arc stays clear too. Other engines keep their native
+ * grip.
+ */
+.field-resize-grip::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.field-resize-grip::-webkit-resizer {
+  background-color: transparent;
+  background-image:
+    linear-gradient(
+      135deg,
+      transparent 0 calc(50% - 0.5px),
+      var(--fg-quaternary) calc(50% - 0.5px) calc(50% + 0.5px),
+      transparent calc(50% + 0.5px)
+    ),
+    linear-gradient(
+      135deg,
+      transparent 0 calc(50% - 0.5px),
+      var(--fg-quaternary) calc(50% - 0.5px) calc(50% + 0.5px),
+      transparent calc(50% + 0.5px)
+    );
+  background-size:
+    8px 8px,
+    4px 4px;
+  background-position:
+    right 5px bottom 5px,
+    right 5px bottom 5px;
+  background-repeat: no-repeat;
+}
+
+/*
+ * Canonical dropdown/popover entry motion. Positioning is fixed with numeric
+ * top/left coordinates so transform remains exclusively available for scale.
+ * The shared React primitive withholds `data-positioned=true` until collision
+ * geometry and the final transform origin have been resolved.
+ */
+.canopy-floating-menu {
+  z-index: var(
+    --z-index-dropdown
+  ); /* z-exception: CSS backing for the shared dropdown tier */
+  max-width: calc(100vw - 16px);
+  /* Menus open over desktop titlebar strips, which are window-drag regions;
+     Electron's drag mask ignores z-order, so the menu must opt out or its
+     rows there drag the window instead of clicking. Ignored by browsers. */
+  -webkit-app-region: no-drag;
+}
+
+/* A menu with nothing in it never draws: an empty surface is a stray pill
+ * under its trigger. A caller should not offer a menu it has no rows for
+ * (hide or disable the trigger); this is the backstop. It covers both
+ * bodies: rows directly in the surface, and rows in the surface's overlay
+ * scroll area. */
+.canopy-floating-menu:empty,
+.canopy-floating-menu:has(
+  > [data-overlay-scroll-area]
+    > [data-floating-menu-scroll-viewport]
+    > [data-overlay-scroll-content]:empty
+) {
+  display: none;
+}
+
+.canopy-floating-menu-content {
+  width: max-content;
+  min-width: min(10rem, calc(100vw - 16px));
+  max-width: min(20rem, calc(100vw - 16px));
+}
+
+/*
+ * Action menus and listboxes scroll inside the surface content box rather
+ * than on the rounded outer layer. The surface's canonical 4px padding is
+ * therefore also the scrollbar's top, right, and bottom inset. Clipping both
+ * layers prevents the native thumb from entering the 12px corner arcs during
+ * overscroll. The native `auto` gutter is intentionally overflow-aware:
+ * non-scrolling menus keep symmetric content insets, while Chromium reserves
+ * scrollbar space during actual overflow in the same layout pass that resolves
+ * `overflow-y`. This avoids component state, stale resize measurements, and
+ * ResizeObserver feedback loops as filtering or collision height changes.
+ *
+ * Manual composites own their internal list viewport and opt out through
+ * data-scroll-viewport=false, avoiding nested/double-painted scrollbars.
+ */
+.canopy-floating-menu[data-scroll-viewport='true'] {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+  /*
+   * The surface's vertical padding moves INTO the scroll content: leaving it
+   * on the surface parks a band of surface color below the last visible row,
+   * which reads as a stray light strip under a mid-clipped row. With the
+   * viewport running edge to edge, rows scroll under the rounded corners
+   * instead, and the same 4px breathing room rides with the content.
+   */
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.canopy-floating-menu-scroll-content {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.canopy-floating-menu-scroll-viewport {
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  border-radius: var(--radius-md);
+}
+
+/*
+ * Flagship picker anatomy. Width follows intrinsic labels between the shared
+ * minimum/trigger floor and 320px/viewport cap. Long labels truncate at the cap. Searchable
+ * manual composites use their list as the sole native scroll viewport. Its
+ * native `auto` gutter matches the managed action-menu viewport: short lists
+ * retain symmetric row insets, while an actual overflow reserves scrollbar
+ * space in the same layout pass without stale measurement state.
+ */
+.canopy-picker-menu {
+  display: flex;
+  width: max-content;
+  min-width: min(
+    max(
+      var(--canopy-picker-trigger-width, 0px),
+      var(--canopy-picker-minimum-width, 10rem)
+    ),
+    var(--canopy-picker-maximum-width, 20rem),
+    calc(100vw - 16px)
+  );
+  max-width: min(var(--canopy-picker-maximum-width, 20rem), calc(100vw - 16px));
+  flex-direction: column;
+  overflow: hidden;
+  /*
+   * Vertical surface pad parks a dead band under a mid-clipped row (same
+   * failure mode as action menus). Zero it so the list scrolls under the
+   * rounded corners; horizontal `p-1` inset stays. Top/bottom breathing room
+   * lives on search/footer and `.canopy-picker-menu-list-content`.
+   */
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+/*
+ * A popover's footer band (`Surface variant="popover-footer"`). The popover
+ * draws its edge as the inset ring in --shadow-xl, which paints under its
+ * children's fills, so the band's fill would cover the edge along the sides
+ * and foot. Repeat the surface shadow over the band, clipped to the band
+ * below its own top border, so the edge draws around the whole popover. The
+ * band's foot follows the popover's 12px corners.
+ */
+.canopy-popover-footer {
+  position: relative;
+  border-bottom-left-radius: var(--radius-lg);
+  border-bottom-right-radius: var(--radius-lg);
+}
+
+.canopy-popover-footer::after {
+  content: '';
+  position: absolute;
+  inset: -1rem 0 0;
+  border-radius: inherit;
+  box-shadow: var(--shadow-xl);
+  clip-path: inset(1rem 0 0);
+  pointer-events: none;
+}
+
+/* Keep the surface's inset edge above the opaque provider rail. Repeat the
+ * shell's own shadow-xl clipped to the inside; the shell already paints outer
+ * elevation. */
+.canopy-model-picker-shell::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  box-shadow: var(--shadow-xl);
+  clip-path: inset(0);
+  pointer-events: none;
+}
+
+/*
+ * The picker list scrolls behind a shared OverlayScrollArea: its native
+ * scrollbar is hidden and never participates in layout, so option rows keep
+ * symmetric left/right insets while the overlay thumb rides 2px in from the
+ * surface edge.
+ */
+/* Keep native picker scrollbars hidden; OverlayScrollArea controls its rail
+ * visibility according to the app or system scrollbar setting. */
+.canopy-picker-menu,
+.canopy-picker-menu * {
+  scrollbar-width: none;
+}
+
+.canopy-picker-menu::-webkit-scrollbar,
+.canopy-picker-menu *::-webkit-scrollbar {
+  display: none !important;
+}
+
+.canopy-picker-menu-list {
+  overscroll-behavior: contain;
+  border-radius: var(--radius-md);
+}
+
+/*
+ * List-content owns the 4px gap under the search/tabs divider and under the
+ * last row (including footerless menus) so scrolling to the end never crops
+ * the final option against the viewport edge.
+ */
+.canopy-picker-menu-list-content {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+/* Highlighted model rows add a 1px gap; keep the last visible inset at 4px. */
+.canopy-model-picker-highlight-selection .canopy-picker-menu-list-content {
+  padding-bottom: 3px;
+}
+
+/*
+ * Optional compact picker tabs consume the same content grid as every picker.
+ * Intrinsic tab widths share spare space without shrinking, so normal-width
+ * labels remain complete; on a narrower viewport the header scrolls
+ * horizontally instead of clipping ambiguous fragments. Keyboard focus
+ * scrolls the active tab into view. Selection is an accent underline that
+ * sits on the shared bottom rail (not a filled capsule) — same cue language
+ * as panel tabs.
+ */
+.canopy-picker-menu-tabs {
+  display: flex;
+  /* No width:100% — with -mx-1 that freezes the border box at the padded
+   * content width and leaves an 8px gap on the right. Auto width + negative
+   * margins expands to the surface edges like search/footer. */
+  min-width: 0;
+  align-items: stretch;
+  gap: 1px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.canopy-picker-menu-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.canopy-picker-menu-tab {
+  flex: 1 0 auto;
+}
+
+.canopy-picker-menu-tab[data-active='true']::after {
+  content: '';
+  position: absolute;
+  right: 0.5rem;
+  /* Sit fully inside the tab — tabs use overflow-y: hidden, so a
+   * bottom: -1px indicator was half-clipped and thickness changes looked like
+   * a no-op on localhost. */
+  bottom: 0;
+  left: 0.5rem;
+  z-index: 1;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--fg-accent);
+}
+
+.canopy-floating-menu[data-positioned='true'] {
+  animation: floating-menu-enter 250ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: opacity, transform;
+}
+
+/* Opt-out for high-frequency surfaces (sidebar context menus): the menu
+ * appears immediately with no entry motion. */
+.canopy-floating-menu.canopy-floating-menu-no-motion[data-positioned='true'] {
+  animation: none;
+}
+
+.markdown-code-copy-host:hover > .markdown-code-copy-control,
+.markdown-code-copy-host:focus-within > .markdown-code-copy-control {
+  pointer-events: auto;
+  opacity: 1;
+}
+
+.markdown-code-copy-button::before {
+  display: block;
+  width: 14px;
+  height: 14px;
+  background-color: currentColor;
+  content: '';
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='9' y='9' width='13' height='13' rx='2' ry='2'/%3E%3Cpath d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/%3E%3C/svg%3E");
+  mask-position: center;
+  mask-repeat: no-repeat;
+  mask-size: 14px 14px;
+}
+
+.markdown-code-copy-button[data-copied='true']::before {
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E");
+}
+
+/* Reduced motion support */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .canopy-floating-menu[data-positioned='true'] {
+    animation: none;
+  }
+}
+
+/* Base type size. The root font size stays the browser default (16px) so
+ * the rem scale follows a reader's browser font-size preference on web. The
+ * desktop "Interface scale" preference is NOT a font-size scale: it is a
+ * uniform Electron page zoom applied by the main process
+ * (apps/desktop-app/src/main/lib/ui-zoom.ts), so every CSS pixel — text,
+ * controls, radii, icons, insets, shadows — grows together. The renderer only
+ * records the selection as `data-ui-scale` on <html> and publishes
+ * `--ui-zoom` / `--border-hairline` (see `:root` above and
+ * apps/desktop-app/src/renderer/src/lib/theme.ts). The web app zooms
+ * natively through the browser and never sets either.
+ */
+
+/* ---------------------------------------------------------------------------
+ * Shared sidebar row styles (desktop sidebar + web portal rail)
+ * ------------------------------------------------------------------------ */
+
+/* Worktree creation reserves the exact 20px leading slot used by ordinary
+ * sidebar rows. A fixed 16px rounded rectangle previews the incoming icon
+ * without introducing a second loader or shifting the label. */
+.sidebar-icon-skeleton {
+  position: relative;
+  display: inline-block;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--fg-quaternary) 24%, transparent);
+}
+
+.sidebar-icon-skeleton::after {
+  position: absolute;
+  inset: 0;
+  content: '';
+  background: color-mix(in srgb, var(--fg-quaternary) 20%, transparent);
+  opacity: 0;
+}
+
+/* Cut the usage-alert halo out of the avatar itself. A background-colored ring
+ * looks like a solid white/gray border when the sidebar material is
+ * translucent; this mask lets the actual material below show through. */
+.sidebar-account-avatar-attention-mask {
+  -webkit-mask-image: radial-gradient(
+    circle 4px at calc(100% + 1px) 1px,
+    transparent 0 3.75px,
+    black 4px
+  );
+  mask-image: radial-gradient(
+    circle 4px at calc(100% + 1px) 1px,
+    transparent 0 3.75px,
+    black 4px
+  );
+}
+
+@keyframes sidebar-icon-skeleton-shade {
+  0%,
+  100% {
+    opacity: 0;
+  }
+
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar-icon-skeleton::after {
+    animation: sidebar-icon-skeleton-shade 1200ms ease-in-out infinite;
+  }
+}
+
+/* Skeletons (`Skeleton`) draw through skullet, whose
+ * stylesheet the token entry points import. Its blocks and measured bones read
+ * these properties: the muted surface in every theme, a slow pulse rather than
+ * a sweep, and capsule bars over text that run from the cap height to the
+ * baseline, the height of a line's capitals (10px for 14px type), so a bar
+ * reads as text rather than as a pill. They are set on skullet's own
+ * elements, not the root, so a surface that redefines `--bg-muted` reaches
+ * its skeletons. The pulse never starts under reduced motion; the fill stays. */
+[skullet-bar],
+[skullet-loading],
+[skullet-rect] {
+  --skullet-base: var(--bg-muted);
+  --skullet-highlight: var(--bg-subtle);
+  --skullet-animation: pulse;
+  --skullet-speed: slow;
+  --skullet-radius: 9999px;
+  --skullet-text-top: cap-height;
+  --skullet-text-bottom: baseline;
+}
+
+/* An element kept as itself inside a measured skeleton (`SKELETON_KEEP`)
+ * sits outside skullet's scope, but would still inherit the transparent text
+ * fill its container gets. Each kept element draws in its own ink. */
+[skullet-loading] [skullet-own] {
+  -webkit-text-fill-color: currentcolor;
+}
+
+/* skullet draws a measured icon as one block at the icon's own corners,
+ * which are square; it takes the small radius, like an icon tile. The
+ * radius only reaches the unseen measured copy. */
+[skullet-loading] svg {
+  border-radius: var(--radius-sm);
+}
+
+/* Low-fidelity measured skeletons (`Skeleton`): a tinted badge reads as a
+ * plain grey block (`data-skeleton-chip`), lists and quotes lose their indent so their lines align
+ * with the rest, and the details `Skeleton` marks (separators, status dots,
+ * an icon beside a line of text) are left out of the measured copy. */
+[data-skeleton-fidelity='low'] [data-skeleton-chip],
+[data-skeleton-fidelity='low'] [skullet-loading] :is(code, kbd, mark) {
+  background-color: transparent !important;
+  border-color: transparent !important;
+}
+
+[data-skeleton-fidelity='low'] [skullet-loading] :is(code, kbd, mark) {
+  padding-inline: 0 !important;
+}
+
+[data-skeleton-fidelity='low'] [skullet-loading] :is(ul, ol, blockquote) {
+  margin-left: 0 !important;
+  padding-left: 0 !important;
+  border-left-width: 0 !important;
+  list-style: none !important;
+}
+
+[data-skeleton-fidelity='low'] [skullet-loading] * {
+  scrollbar-width: none;
+}
+
+[data-skeleton-fidelity='low'] [skullet-loading] *::-webkit-scrollbar {
+  display: none;
+}
+
+[data-skeleton-fidelity='low'] [data-skeleton-drop] {
+  display: none !important;
+}
+
+/* An empty slot `Skeleton` leaves out (`skullet-ignore`) measures at its own
+ * size: without the sample line skullet writes into empty text elements. */
+[data-skeleton-fidelity='low']
+  [skullet-loading]
+  [skullet-ignore]:empty::before {
+  content: none !important;
+}
+
+/* A hidden label (`canopy-reserved-label`): a loading `Button` (resting and
+ * busy labels) and a labeled `CopyButton` (resting and copied labels) lay
+ * both labels in one grid cell so the button keeps one width, and draw the
+ * label that is not showing from `data-reserved-label`, so it holds its
+ * width without adding text to the DOM. */
+.canopy-reserved-label::before {
+  content: attr(data-reserved-label);
+}
+
+/* Shimmering status text (`canopy-text-shimmer`), for work in progress such
+ * as a focused sidebar row's "Running setup…": a primary-ink band sweeps
+ * across text drawn in its own color. The band holds the full primary ink
+ * (white in dark, black in light) across its middle third, with a soft edge
+ * each side: a band that only touched full strength at one point read as a
+ * faint grey pass. The gradient paints the glyphs through
+ * `background-clip: text`; `currentColor` still reads the element's `color`
+ * because only the fill is made transparent. At rest (reduced motion) the
+ * visible window holds no band, so the text reads in its plain color. */
+.canopy-text-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    currentColor 0%,
+    currentColor 35%,
+    var(--fg-primary) 45%,
+    var(--fg-primary) 55%,
+    currentColor 65%,
+    currentColor 100%
+  );
+  background-size: 250% 100%;
+  background-position: 100% 0;
+  background-clip: text;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+/* A stronger shimmer for the clean chat look's live step (`ShimmerCopies`):
+ * the words rest in the quaternary ink and a soft primary band sweeps across
+ * them in one continuous, linear pass, a seamless 2-width tile moving one
+ * tile every 2.4 s with eased edges. Rows set `--canopy-shimmer-delay` from
+ * the document clock so a row that remounts picks up the sweep where it was.
+ *
+ * The sweep runs on the compositor; nothing repaints while it runs. The
+ * element keeps its words (layout, selection, accessible text) with their
+ * glyphs unpainted, and two `aria-hidden` copies beneath its content draw
+ * them instead: one in the quaternary ink through the inverse of the band,
+ * one in primary ink through the band. Each copy's window is four widths
+ * wide and slides by `transform` while the copy inside slides back, so only
+ * the band mask moves. The copies add up (`plus-lighter`) inside the
+ * isolated layers, so each glyph pixel gets its coverage once in the blended
+ * ink. The masks hold the alpha that lands each point on the oklab mix the
+ * gradient this replaced painted (it repainted its text every frame), one
+ * pair for light themes (toward black) and one for dark (toward white), so
+ * the pixels match it within a few levels. The copies drop their own inks,
+ * backgrounds, borders and icons, as that gradient fill did, and sit beneath
+ * the element's content, where it painted, so a code badge's tint still
+ * falls on the glyphs. */
+:root,
+[data-color-scope] {
+  --canopy-shimmer-strong-band: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgb(0 0 0 / 0) 22%,
+    rgb(0 0 0 / 0.068) 24%,
+    rgb(0 0 0 / 0.134) 26%,
+    rgb(0 0 0 / 0.2) 28%,
+    rgb(0 0 0 / 0.265) 30%,
+    rgb(0 0 0 / 0.329) 32%,
+    rgb(0 0 0 / 0.441) 34%,
+    rgb(0 0 0 / 0.55) 36%,
+    rgb(0 0 0 / 0.654) 38%,
+    rgb(0 0 0 / 0.753) 40%,
+    rgb(0 0 0 / 0.847) 42%,
+    rgb(0 0 0 / 0.92) 44%,
+    rgb(0 0 0 / 0.976) 46%,
+    rgb(0 0 0 / 0.997) 48%,
+    rgb(0 0 0 / 1) 50%,
+    rgb(0 0 0 / 0.997) 52%,
+    rgb(0 0 0 / 0.976) 54%,
+    rgb(0 0 0 / 0.92) 56%,
+    rgb(0 0 0 / 0.847) 58%,
+    rgb(0 0 0 / 0.753) 60%,
+    rgb(0 0 0 / 0.654) 62%,
+    rgb(0 0 0 / 0.55) 64%,
+    rgb(0 0 0 / 0.441) 66%,
+    rgb(0 0 0 / 0.329) 68%,
+    rgb(0 0 0 / 0.265) 70%,
+    rgb(0 0 0 / 0.2) 72%,
+    rgb(0 0 0 / 0.134) 74%,
+    rgb(0 0 0 / 0.068) 76%,
+    rgb(0 0 0 / 0) 78%,
+    transparent 100%
+  );
+  --canopy-shimmer-strong-ink: linear-gradient(
+    90deg,
+    #000 0%,
+    rgb(0 0 0 / 1) 22%,
+    rgb(0 0 0 / 0.932) 24%,
+    rgb(0 0 0 / 0.866) 26%,
+    rgb(0 0 0 / 0.8) 28%,
+    rgb(0 0 0 / 0.735) 30%,
+    rgb(0 0 0 / 0.671) 32%,
+    rgb(0 0 0 / 0.559) 34%,
+    rgb(0 0 0 / 0.45) 36%,
+    rgb(0 0 0 / 0.346) 38%,
+    rgb(0 0 0 / 0.247) 40%,
+    rgb(0 0 0 / 0.153) 42%,
+    rgb(0 0 0 / 0.08) 44%,
+    rgb(0 0 0 / 0.024) 46%,
+    rgb(0 0 0 / 0.003) 48%,
+    rgb(0 0 0 / 0) 50%,
+    rgb(0 0 0 / 0.003) 52%,
+    rgb(0 0 0 / 0.024) 54%,
+    rgb(0 0 0 / 0.08) 56%,
+    rgb(0 0 0 / 0.153) 58%,
+    rgb(0 0 0 / 0.247) 60%,
+    rgb(0 0 0 / 0.346) 62%,
+    rgb(0 0 0 / 0.45) 64%,
+    rgb(0 0 0 / 0.559) 66%,
+    rgb(0 0 0 / 0.671) 68%,
+    rgb(0 0 0 / 0.735) 70%,
+    rgb(0 0 0 / 0.8) 72%,
+    rgb(0 0 0 / 0.866) 74%,
+    rgb(0 0 0 / 0.932) 76%,
+    rgb(0 0 0 / 1) 78%,
+    #000 100%
+  );
+}
+
+:root.dark,
+[data-color-scope='dark'] {
+  --canopy-shimmer-strong-band: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgb(0 0 0 / 0) 22%,
+    rgb(0 0 0 / 0.046) 24%,
+    rgb(0 0 0 / 0.092) 26%,
+    rgb(0 0 0 / 0.138) 28%,
+    rgb(0 0 0 / 0.186) 30%,
+    rgb(0 0 0 / 0.233) 32%,
+    rgb(0 0 0 / 0.32) 34%,
+    rgb(0 0 0 / 0.409) 36%,
+    rgb(0 0 0 / 0.499) 38%,
+    rgb(0 0 0 / 0.59) 40%,
+    rgb(0 0 0 / 0.683) 42%,
+    rgb(0 0 0 / 0.761) 44%,
+    rgb(0 0 0 / 0.84) 46%,
+    rgb(0 0 0 / 0.919) 48%,
+    rgb(0 0 0 / 1) 50%,
+    rgb(0 0 0 / 0.919) 52%,
+    rgb(0 0 0 / 0.84) 54%,
+    rgb(0 0 0 / 0.761) 56%,
+    rgb(0 0 0 / 0.683) 58%,
+    rgb(0 0 0 / 0.59) 60%,
+    rgb(0 0 0 / 0.499) 62%,
+    rgb(0 0 0 / 0.409) 64%,
+    rgb(0 0 0 / 0.32) 66%,
+    rgb(0 0 0 / 0.233) 68%,
+    rgb(0 0 0 / 0.186) 70%,
+    rgb(0 0 0 / 0.138) 72%,
+    rgb(0 0 0 / 0.092) 74%,
+    rgb(0 0 0 / 0.046) 76%,
+    rgb(0 0 0 / 0) 78%,
+    transparent 100%
+  );
+  --canopy-shimmer-strong-ink: linear-gradient(
+    90deg,
+    #000 0%,
+    rgb(0 0 0 / 1) 22%,
+    rgb(0 0 0 / 0.954) 24%,
+    rgb(0 0 0 / 0.908) 26%,
+    rgb(0 0 0 / 0.862) 28%,
+    rgb(0 0 0 / 0.814) 30%,
+    rgb(0 0 0 / 0.767) 32%,
+    rgb(0 0 0 / 0.68) 34%,
+    rgb(0 0 0 / 0.591) 36%,
+    rgb(0 0 0 / 0.501) 38%,
+    rgb(0 0 0 / 0.41) 40%,
+    rgb(0 0 0 / 0.317) 42%,
+    rgb(0 0 0 / 0.239) 44%,
+    rgb(0 0 0 / 0.16) 46%,
+    rgb(0 0 0 / 0.081) 48%,
+    rgb(0 0 0 / 0) 50%,
+    rgb(0 0 0 / 0.081) 52%,
+    rgb(0 0 0 / 0.16) 54%,
+    rgb(0 0 0 / 0.239) 56%,
+    rgb(0 0 0 / 0.317) 58%,
+    rgb(0 0 0 / 0.41) 60%,
+    rgb(0 0 0 / 0.501) 62%,
+    rgb(0 0 0 / 0.591) 64%,
+    rgb(0 0 0 / 0.68) 66%,
+    rgb(0 0 0 / 0.767) 68%,
+    rgb(0 0 0 / 0.814) 70%,
+    rgb(0 0 0 / 0.862) 72%,
+    rgb(0 0 0 / 0.908) 74%,
+    rgb(0 0 0 / 0.954) 76%,
+    rgb(0 0 0 / 1) 78%,
+    #000 100%
+  );
+}
+
+.canopy-text-shimmer-strong {
+  position: relative;
+  isolation: isolate;
+  color: var(--fg-quaternary);
+  -webkit-text-fill-color: transparent;
+}
+
+.canopy-shimmer-layers {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  isolation: isolate;
+  pointer-events: none;
+  user-select: none;
+}
+
+.canopy-shimmer-window {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  /* Four widths, so a 25% copy is exactly the element's width. At rest
+   * (no animation) the window and its copy sit on their first frame. */
+  width: 400%;
+  transform: translateX(-50%);
+  -webkit-mask-size: 50% 100%;
+  mask-size: 50% 100%;
+  -webkit-mask-repeat: repeat-x;
+  mask-repeat: repeat-x;
+}
+
+.canopy-shimmer-window[data-shimmer-layer='ink'] {
+  -webkit-mask-image: var(--canopy-shimmer-strong-ink);
+  mask-image: var(--canopy-shimmer-strong-ink);
+}
+
+.canopy-shimmer-window[data-shimmer-layer='band'] {
+  mix-blend-mode: plus-lighter;
+  -webkit-mask-image: var(--canopy-shimmer-strong-band);
+  mask-image: var(--canopy-shimmer-strong-band);
+}
+
+.canopy-shimmer-copy {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 25%;
+  min-width: 0;
+  max-width: none;
+  margin: 0;
+  transform: translateX(200%);
+}
+
+/* The copy lays its children out as the element does: each level passes
+ * the element's own layout down (an absolutely placed child ignores its
+ * container's padding and gap, so the layers and windows are unaffected). */
+.canopy-shimmer-layers,
+.canopy-shimmer-window,
+.canopy-shimmer-copy {
+  display: inherit;
+  flex-direction: inherit;
+  flex-wrap: inherit;
+  align-items: inherit;
+  justify-content: inherit;
+  gap: inherit;
+  grid-template-columns: inherit;
+  grid-template-rows: inherit;
+  padding: inherit;
+  overflow: inherit;
+  text-overflow: inherit;
+  white-space: inherit;
+  text-align: inherit;
+}
+
+.canopy-shimmer-copy,
+.canopy-shimmer-copy * {
+  color: inherit;
+  -webkit-text-fill-color: currentColor;
+  background: none;
+  border-color: transparent;
+  box-shadow: none;
+  outline: none;
+  text-decoration-color: transparent;
+}
+
+.canopy-shimmer-copy :is(svg, img, canvas, video) {
+  visibility: hidden;
+}
+
+[data-shimmer-layer='band'] > .canopy-shimmer-copy {
+  color: var(--fg-primary);
+}
+
+@keyframes canopy-text-shimmer-sweep-window {
+  from {
+    transform: translateX(-50%);
+  }
+  to {
+    transform: none;
+  }
+}
+
+@keyframes canopy-text-shimmer-sweep-copy {
+  from {
+    transform: translateX(200%);
+  }
+  to {
+    transform: none;
+  }
+}
+
+@keyframes canopy-text-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0% 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .canopy-text-shimmer {
+    animation: canopy-text-shimmer 2s linear infinite;
+  }
+
+  .canopy-shimmer-window {
+    animation: canopy-text-shimmer-sweep-window 2.4s linear infinite;
+    animation-delay: var(--canopy-shimmer-delay, 0s);
+  }
+
+  .canopy-shimmer-copy {
+    animation: canopy-text-shimmer-sweep-copy 2.4s linear infinite;
+    animation-delay: var(--canopy-shimmer-delay, 0s);
+  }
+}
+
+/* Without motion the band would sit still over part of the words, so the
+ * live step shows in plain secondary ink instead. */
+@media (prefers-reduced-motion: reduce) {
+  .canopy-text-shimmer-strong {
+    color: var(--fg-secondary);
+    -webkit-text-fill-color: currentColor;
+  }
+
+  .canopy-text-shimmer-strong > .canopy-shimmer-layers {
+    display: none;
+  }
+}
+
+/* CometSpinner (`components/CometSpinner.tsx`): a ring whose ink fades in
+ * along a conic gradient toward a round head. The geometry is adapted from
+ * the `Comet` spinner in loading-dev 0.3.5
+ * (https://github.com/jakubkrehel/loading), used under the MIT License:
+ *
+ * Copyright (c) 2026 Jakub Krehel
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included
+ * in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ *
+ * The stroke is 12% of the spinner's size, with a 1.5px floor so the ring
+ * stays legible at sidebar sizes. */
+.canopy-comet-tail {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background: conic-gradient(from 0deg, transparent, currentColor);
+  -webkit-mask: radial-gradient(
+    farthest-side,
+    transparent calc(100% - var(--canopy-comet-stroke)),
+    #000 0
+  );
+  mask: radial-gradient(
+    farthest-side,
+    transparent calc(100% - var(--canopy-comet-stroke)),
+    #000 0
+  );
+}
+
+.canopy-comet-head {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: var(--canopy-comet-stroke);
+  height: var(--canopy-comet-stroke);
+  border-radius: 9999px;
+  background: currentColor;
+  transform: translateX(-50%);
+}
+
+/* Fade scrolling settings rows beneath the fixed Back control (and the
+ * search field pinned under it) by masking the moving viewport itself. The
+ * material remains visible through the mask, and the custom scrollbar stays
+ * fully opaque as the viewport's sibling. The fade grows with the first
+ * 0.75rem of scroll, so at rest nothing at the top of the list (the scope
+ * picker) is dimmed; where scroll-driven animation is unsupported there is
+ * no fade at all. */
+@property --settings-nav-scroll-fade {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+@keyframes settings-nav-scroll-fade {
+  from {
+    --settings-nav-scroll-fade: 0px;
+  }
+  to {
+    --settings-nav-scroll-fade: 0.75rem;
+  }
+}
+.settings-nav-scroll-mask {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    black var(--settings-nav-scroll-fade)
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    black var(--settings-nav-scroll-fade)
+  );
+  animation: settings-nav-scroll-fade linear both;
+  animation-timeline: scroll(self);
+  animation-range: 0 0.75rem;
+}
+
+/* Visibility and document lifecycle. Keep the resting glyph and
+ * accessible running state; inactive effects own no ticking animations or
+ * forced layers. This also covers a reduced-motion preference changed live. */
+[data-canopy-motion-active='false'],
+[data-canopy-motion-active='false'] * {
+  animation: none !important;
+  will-change: auto !important;
+}
+.canopy-text-shimmer-strong[data-canopy-motion-active='false'] {
+  color: var(--fg-secondary);
+  -webkit-text-fill-color: currentColor;
+}
+.canopy-text-shimmer-strong[data-canopy-motion-active='false']
+  > .canopy-shimmer-layers {
+  display: none;
+}
+
+/* Allow inactive transcript subtrees to skip rendering while interactive rows
+   retain their focus-ring paint and enlarged touch hit areas. */
+@utility content-auto {
+  content-visibility: auto;
+}
+
+@utility content-visible {
+  content-visibility: visible;
+}
+
+/* The work drawer is app chrome: all its actions keep the default arrow. */
+[data-testid='composer-work-drawer'] button,
+[data-testid='composer-work-drawer'] button:disabled,
+[data-testid='composer-work-drawer'] [role='button'],
+[data-testid='completed-work-dialog'] button,
+[data-testid='completed-work-dialog'] button:disabled {
+  cursor: default;
+}
+
+@utility sidebar-selection-toolbar-presence {
+  opacity: 0;
+  transform: translateY(25%);
+  visibility: hidden;
+  pointer-events: none;
+  transition-property: opacity, transform, visibility;
+  transition-duration: 140ms, 140ms, 0s;
+  transition-timing-function: var(--ease-drawer);
+  transition-delay: 0s, 0s, 140ms;
+}
+
+.sidebar-selection-toolbar-presence[data-state='open'] {
+  opacity: 1;
+  transform: translateY(0);
+  visibility: visible;
+  pointer-events: auto;
+  transition-duration: 180ms, 180ms, 0s;
+  transition-delay: 0s;
+}
+
+/* Navigation/selection by keyboard should respond at once. */
+.sidebar-selection-toolbar-presence[data-motion='instant'] {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-selection-toolbar-presence,
+  .sidebar-selection-toolbar-presence[data-state='open'] {
+    transform: none;
+    transition-property: opacity, visibility;
+    transition-duration: 100ms, 0s;
+  }
+
+  .sidebar-selection-toolbar-presence {
+    transition-delay: 0s, 100ms;
+  }
+
+  .sidebar-selection-toolbar-presence[data-state='open'] {
+    transition-delay: 0s;
+  }
+}
+
+/* Typography spaces prose children with margins. Compact document readers
+ * preserve their existing fenced-code rhythm and respect not-prose. */
+.prose.canopy-compact-prose
+  :where(pre):not(:where([class~='not-prose'], [class~='not-prose'] *)) {
+  margin-block: calc(var(--spacing) * 1.5);
+}
+
+/* Rendered Markdown retains its document rhythm, including nested lists and
+ * adjacent block margins that collapse in prose flow. */
+.prose.canopy-description-prose
+  :where(p, ul, ol, blockquote):not(
+    :where([class~='not-prose'], [class~='not-prose'] *)
+  ) {
+  margin-block: var(--spacing);
+}
+
+.prose.canopy-description-prose > :first-child {
+  margin-block-start: 0;
+}
+
+.prose.canopy-description-prose > :last-child {
+  margin-block-end: 0;
+}
+
+.prose.canopy-readme-prose :is(h1, h2, h3) {
+  margin-block: var(--readme-heading-start) var(--readme-heading-end);
+}
+
+.canopy-readme-prose h1 {
+  --readme-heading-start: calc(var(--spacing) * 4);
+  --readme-heading-end: calc(var(--spacing) * 2);
+}
+
+.canopy-readme-prose h2 {
+  --readme-heading-start: calc(var(--spacing) * 3);
+  --readme-heading-end: calc(var(--spacing) * 1.5);
+}
+
+.canopy-readme-prose h3 {
+  --readme-heading-start: calc(var(--spacing) * 2);
+  --readme-heading-end: var(--spacing);
+}
+
+.prose.canopy-readme-prose :is(p, ul, ol) {
+  margin-block: calc(var(--spacing) * 1.5);
+}
+
+.canopy-composer-work-drawer {
+  --radius-drawer-row: var(--radius-lg);
+  --radius-drawer: var(--radius-xl);
+}
+
+.canopy-feed-summary-prose {
+  margin-top: var(--spacing);
+}
+
+.canopy-memory-prose p + p {
+  margin-block-start: calc(var(--spacing) * 2);
+}
+
+.canopy-memory-prose pre {
+  margin-block: var(--spacing);
+}
+
+/* Active status marks communicate ongoing work without changing their size. */
+@keyframes canopy-status-pulse {
+  50% {
+    opacity: 0.5;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .canopy-status-pulse {
+    animation: canopy-status-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  }
+}
+
+/* Background work (AgentStateGlyph): a deeper blink than the status
+ * pulse, because in the compact sidebar an idle row shows the same grey dot
+ * at rest. Opacity only, so it stays on the compositor; useContinuousMotion
+ * pauses it offscreen and in hidden windows. Under reduced motion the glyph
+ * draws a ring instead of this dot. */
+@keyframes canopy-background-pulse {
+  50% {
+    opacity: 0.15;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .canopy-background-pulse {
+    animation: canopy-background-pulse 2.4s ease-in-out infinite;
+  }
+}
+
+[skullet-loading][data-inline-static] {
+  --skullet-animation: none;
+}
+
+/* The media viewer's ground (MediaViewer): black in both modes, as in a
+ * photo viewer, so a picture reads against the same ground whatever the
+ * app's appearance. The scope re-points the ink, fill and line tokens to
+ * white on that black, so the shared controls on it (Button, the thumbnail
+ * strip) draw unchanged.
+ *
+ * Token adapter, a documented exception to "no raw color values"
+ * (docs/design/colors.md, Never): no role is constant across themes, and a
+ * theme-following role (bg-inverse turns white in dark) would put the
+ * picture on a different ground per theme. The values are white alphas over
+ * black only, and nothing outside this scope reads them. */
+@utility media-scope {
+  --fg-primary: rgb(255 255 255 / 0.94);
+  --fg-secondary: rgb(255 255 255 / 0.72);
+  --fg-tertiary: rgb(255 255 255 / 0.56);
+  --fg-quaternary: rgb(255 255 255 / 0.4);
+  --fg-disabled: rgb(255 255 255 / 0.28);
+  --bg-subtle: rgb(255 255 255 / 0.1);
+  --bg-muted: rgb(255 255 255 / 0.16);
+  --bg-secondary: rgb(255 255 255 / 0.08);
+  /* The secondary control surface (the stage's Open in default app button):
+   * a light theme fills it white, which hid the button's white label. */
+  --bg-quaternary: rgb(255 255 255 / 0.14);
+  --line-base: rgb(255 255 255 / 0.16);
+  --line-secondary: rgb(255 255 255 / 0.14);
+  /* The secondary surface's hairline ring and its shadow's inset highlight
+   * read as a white outline on the black ground, where no shadow shows; the
+   * fill alone separates the control, so both go. */
+  --border-hairline: 0px;
+  --shadow-surface-sm: 0 0 #0000;
+  /* Opaque: at 94% the app's own text still read through around a picture.
+   * Named so the strip's current-thumbnail ring can cut its gap in it. */
+  --media-ground: rgb(0 0 0);
+  background-color: var(--media-ground);
+  color: var(--fg-primary);
+}

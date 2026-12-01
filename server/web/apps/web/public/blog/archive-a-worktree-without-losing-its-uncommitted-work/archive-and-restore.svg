@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">Archive, look, restore</title>
+  <desc id="desc">Archiving saves a worktree's commits, staged and unstaged edits and untracked files with its chats, then removes it from disk. The archive's Changes tab shows each saved file's diff. Restore recreates the saved state in a new worktree. Ignored files, empty folders and submodule working folders are not saved, and archives are kept for the retention period, 7 days by default.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Archive, look, restore</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Archived worktrees, desktop version 1.2.0</text>
+    <rect x="52" y="160" width="232" height="230" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="204" font-size="29" font-weight="600">Archive</text>
+    <text x="76" y="250" font-size="23">Commits</text>
+    <text x="76" y="286" font-size="23">Edits, staged</text>
+    <text x="76" y="316" font-size="23">and unstaged</text>
+    <text x="76" y="352" font-size="23">Untracked files</text>
+    <rect x="324" y="160" width="232" height="230" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="348" y="204" font-size="29" font-weight="600">Look</text>
+    <text x="348" y="250" font-size="23">Changes tab:</text>
+    <text x="348" y="286" font-size="23">each saved</text>
+    <text x="348" y="316" font-size="23">file's diff</text>
+    <rect x="596" y="160" width="232" height="230" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="620" y="204" font-size="29" font-weight="600">Restore</text>
+    <text x="620" y="250" font-size="23">New worktree</text>
+    <text x="620" y="286" font-size="23">with the saved</text>
+    <text x="620" y="316" font-size="23">Git state and</text>
+    <text x="620" y="352" font-size="23">its chats</text>
+    <path d="M284 275 L318 275" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M556 275 L590 275" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="440" width="776" height="140" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="76" y="482" font-size="23">Not saved: ignored files, empty folders, submodule working folders.</text>
+    <text x="76" y="518" font-size="23">Conflicts or Git LFS files stop the archive and keep the worktree.</text>
+    <text x="76" y="554" font-size="23">Kept for the retention period, 7 days by default.</text>
+  </g>
+</svg>

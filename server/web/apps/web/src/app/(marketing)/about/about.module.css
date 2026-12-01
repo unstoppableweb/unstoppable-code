@@ -1,0 +1,360 @@
+/* Marketing-shell ancestors own the --um-* and --uc-* tokens used here. */
+.aboutPage {
+  background: var(--bg-secondary);
+  color: var(--fg-primary);
+}
+
+.hero,
+.origin,
+.productVision,
+.future,
+.implementation,
+.finalCta {
+  width: min(1160px, calc(100% - 80px));
+  margin: 0 auto;
+}
+
+.hero {
+  display: grid;
+  min-height: 760px;
+  padding: 168px 0 112px;
+  grid-template-columns: minmax(0, 1.45fr) minmax(320px, 0.55fr);
+  align-items: end;
+  gap: 72px;
+  border-bottom: 0.5px solid var(--bg-disabled);
+}
+
+.hero > p,
+.origin > div:first-child > p,
+.productVisionIntro > p,
+.futureStatement > p,
+.implementation > div > p {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--fg-tertiary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.hero h1 {
+  max-width: 820px;
+  margin: 0;
+  font-size: clamp(58px, 7.8vw, 104px);
+  font-weight: 560;
+  line-height: 0.92;
+  text-wrap: balance;
+}
+
+.hero h1 em {
+  color: var(--um-accent-text);
+  font-style: normal;
+}
+
+.heroCopy {
+  padding-bottom: 8px;
+}
+
+.heroCopy p,
+.originStory p,
+.futureCopy p {
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: 17px;
+  line-height: 1.65;
+}
+
+.heroCopy a,
+.finalCta a:first-child {
+  display: inline-flex;
+  min-height: 52px;
+  margin-top: 28px;
+  padding: 0 22px;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  border-radius: 999px;
+  background: var(--um-accent-solid);
+  color: var(--um-on-accent-ink);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.origin {
+  display: grid;
+  padding: 136px 0;
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1fr);
+  gap: 72px 96px;
+}
+
+.origin h2,
+.productVision h2,
+.future h2,
+.implementation h2,
+.finalCta h2 {
+  margin: 14px 0 0;
+  font-size: clamp(42px, 5vw, 68px);
+  font-weight: 580;
+  line-height: 1;
+  text-wrap: balance;
+}
+
+.originStory {
+  display: grid;
+  align-content: end;
+  gap: 22px;
+}
+
+.metric {
+  display: flex;
+  min-height: 220px;
+  padding: 32px 40px;
+  grid-column: 1 / -1;
+  align-items: flex-end;
+  justify-content: space-between;
+  border-radius: 28px;
+  background: var(--bg-inverse);
+  color: var(--bg-secondary);
+}
+
+.metric strong {
+  font-size: clamp(96px, 15vw, 180px);
+  font-weight: 560;
+  line-height: 0.74;
+}
+
+.metric span {
+  max-width: 180px;
+  color: var(--bg-disabled);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.productVision {
+  padding: 120px 0;
+  border-top: 0.5px solid var(--bg-disabled);
+}
+
+.productVisionIntro {
+  max-width: 820px;
+}
+
+.productVisionIntro > span,
+.implementation > div > span {
+  display: block;
+  max-width: 650px;
+  margin-top: 24px;
+  color: var(--fg-tertiary);
+  font-size: 17px;
+  line-height: 1.6;
+}
+
+.productCards {
+  display: grid;
+  margin-top: 72px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.productCards article {
+  min-height: 330px;
+  padding: 28px;
+  border: 0.5px solid var(--bg-disabled);
+  border-radius: 22px;
+  background: var(--bg-primary);
+}
+
+.productCards article > span {
+  color: var(--um-accent-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+
+.productCards h3 {
+  margin: 100px 0 0;
+  font-size: 25px;
+  font-weight: 600;
+}
+
+.productCards p {
+  margin: 16px 0 0;
+  color: var(--fg-tertiary);
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.future {
+  display: grid;
+  padding: 140px 0;
+  grid-template-columns: minmax(0, 1.15fr) minmax(320px, 0.85fr);
+  gap: 96px;
+  border-top: 0.5px solid var(--bg-disabled);
+}
+
+.futureCopy {
+  display: grid;
+  align-content: end;
+  gap: 22px;
+}
+
+.implementation {
+  display: grid;
+  padding: 72px;
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 0.72fr);
+  align-items: center;
+  gap: 88px;
+  border-radius: 32px;
+  background: var(--bg-inverse);
+  color: var(--bg-secondary);
+}
+
+.implementation > div > p {
+  color: var(--uc-positive-on-inverse);
+}
+
+.implementation > div > span {
+  color: var(--bg-disabled);
+}
+
+.implementation ul {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  gap: 12px;
+  list-style: none;
+}
+
+.implementation li {
+  display: grid;
+  min-height: 64px;
+  padding: 15px 18px;
+  grid-template-columns: 22px 1fr;
+  align-items: center;
+  gap: 12px;
+  border: 0.5px solid color-mix(in oklab, var(--bg-secondary) 14%, transparent);
+  border-radius: 14px;
+  color: var(--bg-disabled);
+  font-size: 13px;
+  line-height: 19px;
+}
+
+.implementation li svg {
+  color: var(--uc-positive-on-inverse);
+}
+
+.finalCta {
+  padding: 160px 0;
+  text-align: center;
+}
+
+.finalCta > p {
+  margin: 0;
+  color: var(--um-accent-text);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.finalCta h2 {
+  max-width: 900px;
+  margin-right: auto;
+  margin-left: auto;
+}
+
+.finalCta > div {
+  display: flex;
+  margin-top: 36px;
+  align-items: center;
+  justify-content: center;
+  gap: 24px;
+}
+
+.finalCta a:first-child {
+  margin: 0;
+}
+
+.finalCta a:last-child {
+  color: var(--fg-secondary);
+  font-size: 13px;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+@media (max-width: 900px) {
+  .hero,
+  .origin,
+  .future,
+  .implementation {
+    grid-template-columns: 1fr;
+  }
+
+  .hero {
+    min-height: 0;
+    gap: 48px;
+  }
+
+  .origin,
+  .future {
+    gap: 48px;
+  }
+
+  .productCards {
+    grid-template-columns: 1fr;
+  }
+
+  .productCards article {
+    min-height: 240px;
+  }
+
+  .productCards h3 {
+    margin-top: 64px;
+  }
+}
+
+@media (max-width: 640px) {
+  .hero,
+  .origin,
+  .productVision,
+  .future,
+  .implementation,
+  .finalCta {
+    width: calc(100% - 32px);
+  }
+
+  .hero {
+    padding: 132px 0 80px;
+  }
+
+  .hero h1 {
+    font-size: 52px;
+  }
+
+  .origin,
+  .productVision,
+  .future,
+  .finalCta {
+    padding-top: 88px;
+    padding-bottom: 88px;
+  }
+
+  .metric {
+    min-height: 260px;
+    padding: 28px;
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .productCards {
+    margin-top: 48px;
+  }
+
+  .implementation {
+    padding: 40px 24px;
+    gap: 48px;
+    border-radius: 24px;
+  }
+
+  .finalCta > div {
+    flex-direction: column;
+  }
+}

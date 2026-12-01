@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">Fork or branch a chat after a finished turn</title>
+  <desc id="desc">From a finished agent turn, Fork copies the chat into a new tab in the same worktree, keeping the model context, so both tabs share the same files. Branch creates a new worktree from the current branch, copies the chat into it and gives the branch a name generated from the conversation, so the original worktree is left alone. Uncommitted changes stay in the original worktree.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Fork or branch after a turn</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Chat buttons, desktop 0.25.3</text>
+    <rect x="240" y="152" width="400" height="100" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="268" y="196" font-size="28" font-weight="600">A finished agent turn</text>
+    <text x="268" y="232" font-size="23">Fork and Branch beside its timer</text>
+    <path d="M340 252 L 220 318" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M540 252 L 660 318" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="328" width="370" height="200" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="76" y="372" font-size="28" font-weight="600">Fork chat</text>
+    <text x="76" y="410" font-size="23">New tab, same worktree</text>
+    <text x="76" y="444" font-size="23">Model context kept</text>
+    <text x="76" y="478" font-size="23">Shares the same files</text>
+    <rect x="458" y="328" width="370" height="200" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="482" y="372" font-size="28" font-weight="600">Branch chat</text>
+    <text x="482" y="410" font-size="23">New worktree from</text>
+    <text x="482" y="444" font-size="23">the current branch</text>
+    <text x="482" y="478" font-size="23">Branch named from the chat</text>
+    <text x="52" y="584" font-size="23" fill="#526677">Uncommitted changes stay in the original worktree.</text>
+  </g>
+</svg>

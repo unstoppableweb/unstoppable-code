@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="700" viewBox="0 0 880 700" role="img" aria-labelledby="title desc">
+  <title id="title">How a matrix job expands into variants</title>
+  <desc id="desc">The os axis (macos, windows) and the provider axis (claude, codex) make four combinations. Exclude removes windows with claude. Include adds linux with codex, marked experimental. The job runs as four variants, up to three at once, with fail fast off. A run can generate at most 256 variants.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="700" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">One job, four variants</text>
+    <text x="52" y="118" font-size="25" fill="#526677">strategy.matrix, desktop version 1.1.0</text>
+    <rect x="52" y="150" width="340" height="160" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="192" font-size="27" font-weight="600">Axes</text>
+    <text x="76" y="238" font-size="23">os: macos, windows</text>
+    <text x="76" y="276" font-size="23">provider: claude, codex</text>
+    <rect x="52" y="330" width="340" height="76" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="76" y="376" font-size="23">exclude: windows + claude</text>
+    <rect x="52" y="426" width="340" height="76" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="76" y="472" font-size="23">include: linux + codex</text>
+    <rect x="482" y="150" width="346" height="70" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="506" y="194" font-size="25">macos / claude</text>
+    <rect x="482" y="236" width="346" height="70" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="506" y="280" font-size="25">macos / codex</text>
+    <rect x="482" y="322" width="346" height="70" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="506" y="366" font-size="25">windows / codex</text>
+    <rect x="482" y="408" width="346" height="70" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="506" y="452" font-size="23">linux / codex (experimental)</text>
+    <path d="M392 314 L466 314" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="540" width="776" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="582" font-size="23">max_parallel: 3 runs up to three variants at once. fail_fast: false</text>
+    <text x="76" y="618" font-size="23">lets every variant finish. At most 256 variants per run.</text>
+  </g>
+</svg>

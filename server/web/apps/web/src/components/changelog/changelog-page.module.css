@@ -1,0 +1,164 @@
+/* Theme tokens come from the global @canopy/ui-shared styles, so the page
+   renders the same inside the marketing shell and the neutral public shell.
+   The marketing shell's fixed header needs the large top offset; the neutral
+   shell's header is in normal flow, so `.pagePlain` uses a short one. */
+.page {
+  width: min(1040px, calc(100% - 80px));
+  margin: 0 auto;
+  padding: 144px 0 96px;
+  color: var(--fg-primary);
+}
+
+.pagePlain {
+  padding-top: 48px;
+}
+
+.header {
+  padding-bottom: 40px;
+  border-bottom: var(--border-hairline) solid var(--line-primary);
+}
+
+.eyebrow {
+  margin: 0 0 16px;
+  color: var(--fg-tertiary);
+}
+
+.header h1 {
+  margin: 0;
+  text-wrap: pretty;
+}
+
+.lede {
+  max-width: 640px;
+  margin: 20px 0 0;
+  color: var(--fg-secondary);
+}
+
+.empty {
+  padding: 48px 0;
+  margin: 0;
+  color: var(--fg-secondary);
+}
+
+.releases {
+  display: flex;
+  flex-direction: column;
+}
+
+.version a:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 4px;
+  border-radius: 2px;
+}
+
+.pagination {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 20px;
+  padding: 24px 0;
+}
+
+.older {
+  margin-left: auto;
+}
+
+.release {
+  display: grid;
+  grid-template-columns: 176px minmax(0, 1fr);
+  gap: 64px;
+  padding: 64px 0;
+  border-bottom: var(--border-hairline) solid var(--line-primary);
+  scroll-margin-top: 96px;
+}
+
+.meta {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  position: sticky;
+  top: 104px;
+  align-self: start;
+  padding-top: 8px;
+}
+
+.version {
+  margin: 0;
+  scroll-margin-top: 96px;
+}
+
+.version a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.version a:hover,
+.version a:focus-visible {
+  text-decoration: underline;
+}
+
+.meta time {
+  color: var(--fg-secondary);
+}
+
+.body {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 32px;
+  overflow-wrap: anywhere;
+}
+
+.headline {
+  margin: 0;
+  color: var(--fg-secondary);
+  text-wrap: pretty;
+}
+
+.detail h3 {
+  margin: 0 0 12px;
+}
+
+.detail ul {
+  margin: 0;
+  padding-left: 20px;
+  color: var(--fg-secondary);
+  list-style: disc;
+}
+
+.detail li + li {
+  margin-top: 12px;
+}
+
+.detail li::marker {
+  color: var(--fg-tertiary);
+}
+
+@media (max-width: 720px) {
+  .page {
+    width: calc(100% - 40px);
+    padding: 112px 0 80px;
+  }
+
+  .pagePlain {
+    padding-top: 32px;
+  }
+
+  .release {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+    padding: 40px 0;
+  }
+
+  .meta {
+    position: static;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    padding-top: 0;
+  }
+
+  .body {
+    gap: 24px;
+  }
+}

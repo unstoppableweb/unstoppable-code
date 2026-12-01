@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "source": "packages/ui-shared/src/assets/fonts/inter/InterVariable-Italic.woff2",
+  "sourceSha256": "e564f652916db6c139570fefb9524a77c4d48f30c92928de9db19b6b5c7a262a",
+  "href": "/landing/fonts/inter/inter-variable-italic.e564f652916db6c1.woff2",
+  "bytes": 387976,
+  "style": "italic",
+  "cssWeightRange": "400 500",
+  "transformation": "none; byte-identical copy of the shared canonical source",
+  "license": {
+    "source": "packages/ui-shared/src/assets/fonts/inter/LICENSE.txt",
+    "sha256": "262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a"
+  }
+}

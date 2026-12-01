@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="620" viewBox="0 0 880 620" role="img" aria-labelledby="title desc">
+  <title id="title">Local HTML files in the built-in browser</title>
+  <desc id="desc">You type a local file path, or an agent opens one; the built-in browser loads the page with its styles, scripts and images, with no server. A web page can't navigate to a local file, and Open in external browser is off for local files. The path is an example.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="620" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">A local page, no server</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Built-in browser, version 1.8.0</text>
+    <rect x="52" y="160" width="330" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="204" font-size="27" font-weight="600">You type a path</text>
+    <text x="78" y="242" font-size="23" fill="#526677">/Users/you/site/index.html</text>
+    <rect x="52" y="300" width="330" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="344" font-size="27" font-weight="600">An agent opens it</text>
+    <text x="78" y="382" font-size="23" fill="#526677">same browser tools</text>
+    <rect x="478" y="220" width="350" height="130" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="506" y="268" font-size="29" font-weight="600">Page loads</text>
+    <text x="506" y="306" font-size="23">with its styles, scripts,</text>
+    <text x="506" y="336" font-size="23">images and local links</text>
+    <path d="M382 215 L472 262" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M382 355 L472 310" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="450" width="776" height="120" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="494" font-size="23">A web page can't navigate to a local file.</text>
+    <text x="80" y="530" font-size="23">Open in external browser is off for local files. Desktop only.</text>
+  </g>
+</svg>

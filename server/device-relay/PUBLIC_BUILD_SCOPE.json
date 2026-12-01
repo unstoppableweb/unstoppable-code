@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "surface": "web",
+  "root": "device-relay",
+  "workspaces": [
+    "packages/protocol",
+    "packages/backend-logging",
+    "apps/device-relay"
+  ],
+  "excludedTestScopes": [
+    "protocol package tests needing @canopy/desktop-shared, which the web export omits"
+  ],
+  "distribution": false
+}

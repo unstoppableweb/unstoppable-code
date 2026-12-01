@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="620" viewBox="0 0 880 620" role="img" aria-labelledby="title desc">
+  <title id="title">What the command palette searches</title>
+  <desc id="desc">Typing in the command palette returns grouped matches by name, for chats, worktrees, plans and commands, and an In content section that matches what was written in chats and plans. Tool output, thinking and deleted worktrees are not searched.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="620" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">One search, two kinds of match</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Command palette, desktop version 0.29.0</text>
+    <rect x="52" y="160" width="230" height="150" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="214" font-size="29" font-weight="600">Cmd+K</text>
+    <text x="80" y="256" font-size="23" fill="#526677">Type a word</text>
+    <text x="80" y="288" font-size="23" fill="#526677">or a name</text>
+    <rect x="360" y="150" width="468" height="150" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="388" y="196" font-size="27" font-weight="600">Matches by name</text>
+    <text x="388" y="238" font-size="23">Chats, Worktrees, Plans,</text>
+    <text x="388" y="272" font-size="23">Commands and more</text>
+    <rect x="360" y="326" width="468" height="150" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="388" y="372" font-size="27" font-weight="600">In content</text>
+    <text x="388" y="414" font-size="23">What you and the agent wrote</text>
+    <text x="388" y="448" font-size="23">in chats, archives and plans</text>
+    <path d="M282 220 L354 220" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M282 270 C320 270 320 400 354 400" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="506" width="776" height="72" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="550" font-size="23">Not searched: tool output, thinking, deleted worktrees.</text>
+  </g>
+</svg>

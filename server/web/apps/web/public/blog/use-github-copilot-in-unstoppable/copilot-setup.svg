@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="700" viewBox="0 0 880 700" role="img" aria-labelledby="title desc">
+  <title id="title">Connect GitHub Copilot in four steps</title>
+  <desc id="desc">In Settings, Experiments, select Connect Copilot. The app downloads the Copilot runtime, you sign in to GitHub in your browser, and the section shows Copilot connected. Copilot models then appear in the model picker. Your Copilot plan and usage limits apply; macOS and Windows only.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="700" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Connect GitHub Copilot</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Settings › Experiments, desktop version 1.8.0</text>
+    <rect x="52" y="150" width="776" height="84" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="188" font-size="27" font-weight="600">1. Select Connect Copilot</text>
+    <text x="80" y="220" font-size="23" fill="#526677">in the GitHub Copilot section</text>
+    <path d="M440 236 L440 262" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="266" width="776" height="84" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="304" font-size="27" font-weight="600">2. The app downloads the Copilot runtime</text>
+    <text x="80" y="336" font-size="23" fill="#526677">the section shows the size and progress</text>
+    <path d="M440 352 L440 378" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="382" width="776" height="84" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="420" font-size="27" font-weight="600">3. Sign in to GitHub in your browser</text>
+    <text x="80" y="452" font-size="23" fill="#526677">Change account and Disconnect Copilot come later</text>
+    <path d="M440 468 L440 494" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="498" width="776" height="84" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="536" font-size="27" font-weight="600">4. Copilot connected</text>
+    <text x="80" y="568" font-size="23" fill="#526677">Copilot models appear in the model picker</text>
+    <text x="52" y="636" font-size="23" fill="#526677">Your Copilot plan and usage limits apply.</text>
+    <text x="52" y="668" font-size="23" fill="#526677">macOS and Windows only.</text>
+  </g>
+</svg>

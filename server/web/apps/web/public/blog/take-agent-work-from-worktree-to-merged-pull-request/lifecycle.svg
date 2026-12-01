@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="920" viewBox="0 0 880 920" role="img" aria-labelledby="title desc">
+  <title id="title">The stages of a change, from worktree to merged pull request</title>
+  <desc id="desc">Seven stages in order. Start a worktree from a pull request, branch or Linear issue, or from a chosen base branch. Check the turn card and Changed files, reading each diff and discarding one file if needed. Review with the Code Review workflows, which combine Claude and Codex reviewers into one report. Split a large change into a stack of smaller pull requests with Split PR. Respond to failed checks, reviews and conflicts with hooks and the pull request buttons. Merge, with or without a merge queue, where an agent chat can see the merge through. Clean up with Archive or Delete, which save the Git state for restore. Desktop app version 1.21.0; the app must be running to watch GitHub.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="920" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">From worktree to merged pull request</text>
+    <text x="52" y="118" font-size="25" fill="#526677">One change, seven stages, in the desktop app</text>
+    <rect x="52" y="150" width="220" height="74" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="197" font-size="29" font-weight="600">Start</text>
+    <text x="300" y="182" font-size="25" font-weight="600">Pull request, branch or Linear issue</text>
+    <text x="300" y="212" font-size="23" fill="#526677">or a chosen base branch, from Home</text>
+    <path d="M162 227 L162 244" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="246" width="220" height="74" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="293" font-size="29" font-weight="600">Check</text>
+    <text x="300" y="278" font-size="25" font-weight="600">Turn card and Changed files</text>
+    <text x="300" y="308" font-size="23" fill="#526677">read each diff, discard one file</text>
+    <path d="M162 323 L162 340" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="342" width="220" height="74" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="389" font-size="29" font-weight="600">Review</text>
+    <text x="300" y="374" font-size="25" font-weight="600">Code Review workflows</text>
+    <text x="300" y="404" font-size="23" fill="#526677">Claude and Codex reviewers, one report</text>
+    <path d="M162 419 L162 436" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="438" width="220" height="74" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="485" font-size="29" font-weight="600">Split</text>
+    <text x="300" y="470" font-size="25" font-weight="600">Split PR, for a large change</text>
+    <text x="300" y="500" font-size="23" fill="#526677">a stack of smaller pull requests</text>
+    <path d="M162 515 L162 532" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="534" width="220" height="74" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="581" font-size="29" font-weight="600">Respond</text>
+    <text x="300" y="566" font-size="25" font-weight="600">Hooks and pull request buttons</text>
+    <text x="300" y="596" font-size="23" fill="#526677">failed checks, reviews, conflicts</text>
+    <path d="M162 611 L162 628" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="630" width="220" height="74" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="76" y="677" font-size="29" font-weight="600">Merge</text>
+    <text x="300" y="662" font-size="25" font-weight="600">Merge, with or without a queue</text>
+    <text x="300" y="692" font-size="23" fill="#526677">an agent chat can see it through</text>
+    <path d="M162 707 L162 724" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="726" width="220" height="74" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="76" y="773" font-size="29" font-weight="600">Clean up</text>
+    <text x="300" y="758" font-size="25" font-weight="600">Archive or Delete</text>
+    <text x="300" y="788" font-size="23" fill="#526677">Git state saved for restore</text>
+    <text x="52" y="850" font-size="23" fill="#526677">Desktop app, version 1.21.0. The app must be running to</text>
+    <text x="52" y="880" font-size="23" fill="#526677">watch GitHub. Split and Review are optional stages.</text>
+  </g>
+</svg>

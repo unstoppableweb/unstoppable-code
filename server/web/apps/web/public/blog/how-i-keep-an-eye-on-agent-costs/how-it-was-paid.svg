@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">How it was paid</title>
+  <desc id="desc">The By billing view groups cost into three kinds. API key: the amount Claude reports, or an estimate for Codex. Subscription and AI Credits: estimated at API prices, not a charge. Organization gateway and local models: tokens only, shown as Not priced.</desc>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">How it was paid</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Switch the Cost panel from By source to By billing.</text>
+    <rect x="52" y="156" width="776" height="122" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="83" y="205" font-size="29" font-weight="600">API key</text>
+    <text x="83" y="245" font-size="24" fill="#526677">Claude: the amount the provider reports.</text>
+    <text x="520" y="245" font-size="24" fill="#526677">Codex: an estimate.</text>
+    <rect x="52" y="298" width="776" height="122" rx="12" fill="#E9EEFD"/>
+    <text x="83" y="347" font-size="29" font-weight="600">Subscription, AI Credits</text>
+    <text x="83" y="387" font-size="24" fill="#526677">Estimated at API prices. Not what you were charged.</text>
+    <rect x="52" y="440" width="776" height="122" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="83" y="489" font-size="29" font-weight="600">Organization gateway, local model</text>
+    <text x="83" y="529" font-size="24" fill="#526677">Tokens only, shown as Not priced.</text>
+    <text x="440" y="606" text-anchor="middle" font-size="23" fill="#526677">Your provider's billing page is still the record of charges.</text>
+  </g>
+</svg>

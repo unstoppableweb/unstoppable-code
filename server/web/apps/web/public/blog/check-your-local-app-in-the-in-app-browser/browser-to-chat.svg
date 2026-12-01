@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="660" viewBox="0 0 880 660" role="img" aria-labelledby="title desc">
+  <title id="title">From the in-app browser to the chat draft</title>
+  <desc id="desc">The Browser tab sends four kinds of item to the chat draft: a picked element with its locators, text and attributes; console and network entries; screenshots from Snapshots; and recorded steps as a Playwright script. Each item is added to the draft of the current chat, and nothing is sent until you send the message.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="660" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Point at it, then hand it over</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Browser tab, desktop version 0.26.0</text>
+    <rect x="52" y="150" width="420" height="88" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="190" font-size="26" font-weight="600">Picked element</text>
+    <text x="78" y="222" font-size="23" fill="#526677">locators, text, attributes</text>
+    <rect x="52" y="256" width="420" height="88" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="296" font-size="26" font-weight="600">Console and Network</text>
+    <text x="78" y="328" font-size="23" fill="#526677">one entry at a time</text>
+    <rect x="52" y="362" width="420" height="88" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="402" font-size="26" font-weight="600">Snapshots</text>
+    <text x="78" y="434" font-size="23" fill="#526677">captured screenshots</text>
+    <rect x="52" y="468" width="420" height="88" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="508" font-size="26" font-weight="600">Recording</text>
+    <text x="78" y="540" font-size="23" fill="#526677">steps as a Playwright script</text>
+    <path d="M476 194 L566 326" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M476 300 L566 340" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M476 406 L566 364" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M476 512 L566 380" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="572" y="270" width="256" height="150" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="598" y="320" font-size="29" font-weight="600">Chat draft</text>
+    <text x="598" y="360" font-size="23">attached, with a</text>
+    <text x="598" y="392" font-size="23">confirmation</text>
+    <text x="52" y="612" font-size="23" fill="#526677">Nothing is sent until you write your message and send it.</text>
+  </g>
+</svg>

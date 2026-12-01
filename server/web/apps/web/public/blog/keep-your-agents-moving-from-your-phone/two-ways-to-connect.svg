@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="760" viewBox="0 0 880 760" role="img" aria-labelledby="title desc">
+  <title id="title">Two ways to connect</title>
+  <desc id="desc">Two routes from a phone to one computer. In the Unstoppable mobile app, choose Find computers, pick the computer, compare the code and choose Allow on the computer. In the phone's browser, scan the QR code from Remote Control on the computer, sign in with the same account and finish pairing. Both end at the desktop app, where the agents run; the desktop app has to stay running and online.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#526677"/>
+    </marker>
+  </defs>
+  <rect width="880" height="760" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Two ways to connect</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Both routes steer the desktop app on your computer.</text>
+
+    <rect x="52" y="152" width="370" height="300" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="198" font-size="29" font-weight="600">Mobile app</text>
+    <text x="80" y="232" font-size="23" fill="#526677">iPhone and Android</text>
+    <text x="80" y="290" font-size="23">1. Find computers</text>
+    <text x="80" y="334" font-size="23">2. Pick the computer</text>
+    <text x="80" y="378" font-size="23">3. Compare the code</text>
+    <text x="80" y="422" font-size="23">4. Allow on the computer</text>
+
+    <rect x="458" y="152" width="370" height="300" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="486" y="198" font-size="29" font-weight="600">Phone's browser</text>
+    <text x="486" y="232" font-size="23" fill="#526677">Nothing to install</text>
+    <text x="486" y="290" font-size="23">1. Scan the QR code</text>
+    <text x="486" y="334" font-size="23">2. Sign in, same account</text>
+    <text x="486" y="378" font-size="23">3. If asked, check the</text>
+    <text x="486" y="414" font-size="23">code and tap Connect</text>
+
+    <path d="M237 452V528" fill="none" stroke="#526677" stroke-width="3" marker-end="url(#arrow)"/>
+    <path d="M643 452V528" fill="none" stroke="#526677" stroke-width="3" marker-end="url(#arrow)"/>
+
+    <rect x="52" y="540" width="776" height="128" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="586" font-size="29" font-weight="600">Your computer: the desktop app</text>
+    <text x="80" y="622" font-size="23" fill="#526677">Open, online, signed in to the same account,</text>
+    <text x="80" y="650" font-size="23" fill="#526677">Remote Control on. The agents run here.</text>
+
+    <text x="52" y="716" font-size="23" fill="#526677">The QR code and link expire after 10 minutes. You pair once.</text>
+  </g>
+</svg>

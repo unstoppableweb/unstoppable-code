@@ -1,0 +1,288 @@
+{
+  "version": 1,
+  "currency": "usd",
+  "tokenUnit": "per_1m_tokens",
+  "source": {
+    "pricingUrl": "https://developers.openai.com/api/docs/pricing",
+    "codexPricingUrl": "https://developers.openai.com/codex/pricing",
+    "codexSpeedUrl": "https://developers.openai.com/codex/speed",
+    "fetchedAt": "2026-11-17T19:00:15.865Z",
+    "generatedBy": "scripts/update-openai-pricing.mjs"
+  },
+  "cache": {
+    "maxAgeSeconds": 3600,
+    "staleWhileRevalidateSeconds": 86400
+  },
+  "basis": {
+    "tokenPricing": "openai_api_standard",
+    "fastModePricing": "codex_credit_adjusted_standard_equivalent",
+    "notes": [
+      "Standard token rates mirror the OpenAI API pricing page; Batch, Flex, Priority, and regional-processing uplifts are intentionally excluded.",
+      "Codex Fast mode is modeled as Codex credit-adjusted Standard-equivalent pricing using the multipliers from the Codex speed documentation.",
+      "Cache-creation input uses the model cache-write rate when published, and otherwise falls back to uncached input pricing.",
+      "Long-context pricing is applied only when a model entry includes an explicit longContext rule with a payload-defined threshold."
+    ]
+  },
+  "serviceTierAliases": {
+    "default": "standard",
+    "standard": "standard",
+    "priority": "fast",
+    "fast": "fast"
+  },
+  "models": {
+    "gpt-6.2-astra": {
+      "model": "gpt-6.2-astra",
+      "displayName": "GPT-6.2 Astra",
+      "standard": {
+        "input": 8,
+        "cachedInput": 0.4,
+        "cacheWriteInput": 10,
+        "output": 40
+      },
+      "longContext": {
+        "inputTokenThresholdExclusive": 272000,
+        "inputMultiplier": 2,
+        "cachedInputMultiplier": 2,
+        "cacheWriteInputMultiplier": 2,
+        "outputMultiplier": 1.5
+      },
+      "codexFast": {
+        "supported": true,
+        "standardCostMultiplier": 2,
+        "appliesTo": ["tokens"]
+      }
+    },
+    "gpt-6.2-sol": {
+      "model": "gpt-6.2-sol",
+      "displayName": "GPT-6.2 Sol",
+      "standard": {
+        "input": 2,
+        "cachedInput": 0.1,
+        "cacheWriteInput": 2.5,
+        "output": 10
+      },
+      "longContext": {
+        "inputTokenThresholdExclusive": 272000,
+        "inputMultiplier": 2,
+        "cachedInputMultiplier": 2,
+        "cacheWriteInputMultiplier": 2,
+        "outputMultiplier": 1.5
+      },
+      "codexFast": {
+        "supported": true,
+        "standardCostMultiplier": 2,
+        "appliesTo": ["tokens"]
+      }
+    },
+    "gpt-6-astra": {
+      "model": "gpt-6-astra",
+      "displayName": "GPT-6 Astra",
+      "standard": {
+        "input": 10,
+        "cachedInput": 1,
+        "cacheWriteInput": 12.5,
+        "output": 50
+      },
+      "longContext": {
+        "inputTokenThresholdExclusive": 272000,
+        "inputMultiplier": 2,
+        "cachedInputMultiplier": 2,
+        "cacheWriteInputMultiplier": 2,
+        "outputMultiplier": 1.5
+      },
+      "codexFast": {
+        "supported": true,
+        "standardCostMultiplier": 2.5,
+        "appliesTo": ["tokens"]
+      }
+    },
+    "gpt-6.1-sol": {
+      "model": "gpt-6.1-sol",
+      "displayName": "GPT-6.1 Sol",
+      "standard": {
+        "input": 2,
+        "cachedInput": 0.1,
+        "cacheWriteInput": 2.5,
+        "output": 10
+      },
+      "longContext": {
+        "inputTokenThresholdExclusive": 272000,
+        "inputMultiplier": 2,
+        "cachedInputMultiplier": 2,
+        "cacheWriteInputMultiplier": 2,
+        "outputMultiplier": 1.5
+      },
+      "codexFast": {
+        "supported": true,
+        "standardCostMultiplier": 2.5,
+        "appliesTo": ["tokens"]
+      }
+    },
+    "gpt-6.1-terra": {
+      "model": "gpt-6.1-terra",
+      "displayName": "GPT-6.1 Terra",
+      "standard": {
+        "input": 1,
+        "cachedInput": 0.05,
+        "cacheWriteInput": 1.25,
+        "output": 5
+      },
+      "longContext": {
+        "inputTokenThresholdExclusive": 272000,
+        "inputMultiplier": 2,
+        "cachedInputMultiplier": 2,
+        "cacheWriteInputMultiplier": 2,
+        "outputMultiplier": 1.5
+      },
+      "codexFast": {
+        "supported": true,
+        "standardCostMultiplier": 2.5,
+        "appliesTo": ["tokens"]
+      }
+    },
+    "gpt-6-sol": {
+      "model": "gpt-6-sol",
+      "displayName": "GPT-6 Sol",
+      "standard": {
+        "input": 2,
+        "cachedInput": 0.2,
+        "cacheWriteInput": 2.5,
+        "output": 10
+      },
+      "longContext": {
+        "inputTokenThresholdExclusive": 272000,
+        "inputMultiplier": 2,
+        "cachedInputMultiplier": 2,
+        "cacheWriteInputMultiplier": 2,
+        "outputMultiplier": 1.5
+      },
+      "codexFast": {
+        "supported": true,
+        "standardCostMultiplier": 2.5,
+        "appliesTo": ["tokens"]
+      }
+    },
+    "gpt-6-luna": {
+      "model": "gpt-6-luna",
+      "displayName": "GPT-6 Luna",
+      "standard": {
+        "input": 0.1,
+        "cachedInput": 0.01,
+        "cacheWriteInput": 0.125,
+        "output": 0.5
+      },
+      "longContext": {
+        "inputTokenThresholdExclusive": 272000,
+        "inputMultiplier": 2,
+        "cachedInputMultiplier": 2,
+        "cacheWriteInputMultiplier": 2,
+        "outputMultiplier": 1.5
+      },
+      "codexFast": {
+        "supported": true,
+        "standardCostMultiplier": 2.5,
+        "appliesTo": ["tokens"]
+      }
+    },
+    "gpt-5.6-sol": {
+      "model": "gpt-5.6-sol",
+      "displayName": "GPT-5.6 Sol",
+      "standard": {
+        "input": 4,
+        "cachedInput": 0.4,
+        "cacheWriteInput": 5,
+        "output": 20
+      },
+      "longContext": {
+        "inputTokenThresholdExclusive": 272000,
+        "inputMultiplier": 2,
+        "cachedInputMultiplier": 2,
+        "cacheWriteInputMultiplier": 2,
+        "outputMultiplier": 1.5
+      },
+      "codexFast": {
+        "supported": true,
+        "standardCostMultiplier": 2.5,
+        "appliesTo": ["tokens"]
+      }
+    },
+    "gpt-5.6-terra": {
+      "model": "gpt-5.6-terra",
+      "displayName": "GPT-5.6 Terra",
+      "standard": {
+        "input": 2,
+        "cachedInput": 0.2,
+        "cacheWriteInput": 2.5,
+        "output": 12
+      },
+      "longContext": {
+        "inputTokenThresholdExclusive": 272000,
+        "inputMultiplier": 2,
+        "cachedInputMultiplier": 2,
+        "cacheWriteInputMultiplier": 2,
+        "outputMultiplier": 1.5
+      },
+      "codexFast": {
+        "supported": true,
+        "standardCostMultiplier": 2.5,
+        "appliesTo": ["tokens"]
+      }
+    },
+    "gpt-5.6-luna": {
+      "model": "gpt-5.6-luna",
+      "displayName": "GPT-5.6 Luna",
+      "standard": {
+        "input": 0.2,
+        "cachedInput": 0.02,
+        "cacheWriteInput": 0.25,
+        "output": 1.2
+      },
+      "longContext": {
+        "inputTokenThresholdExclusive": 272000,
+        "inputMultiplier": 2,
+        "cachedInputMultiplier": 2,
+        "cacheWriteInputMultiplier": 2,
+        "outputMultiplier": 1.5
+      },
+      "codexFast": {
+        "supported": true,
+        "standardCostMultiplier": 2.5,
+        "appliesTo": ["tokens"]
+      }
+    },
+    "gpt-5.5": {
+      "model": "gpt-5.5",
+      "displayName": "GPT-5.5",
+      "standard": {
+        "input": 5,
+        "cachedInput": 0.5,
+        "output": 30
+      },
+      "longContext": {
+        "inputTokenThresholdExclusive": 272000,
+        "inputMultiplier": 2,
+        "cachedInputMultiplier": 2,
+        "cacheWriteInputMultiplier": 2,
+        "outputMultiplier": 1.5
+      },
+      "codexFast": {
+        "supported": true,
+        "standardCostMultiplier": 2.5,
+        "appliesTo": ["tokens"]
+      }
+    }
+  },
+  "unpricedModels": {
+    "gpt-5.3-codex-spark": {
+      "model": "gpt-5.3-codex-spark",
+      "reason": "not_available_in_api_pricing",
+      "note": "OpenAI API pricing does not list GPT-5.3-Codex-Spark."
+    }
+  },
+  "billableTools": {
+    "webSearchCall": {
+      "unit": "per_1k_calls",
+      "standardUsd": 10
+    }
+  }
+}

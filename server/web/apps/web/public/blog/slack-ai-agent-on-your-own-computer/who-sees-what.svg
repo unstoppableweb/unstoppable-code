@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="700" viewBox="0 0 880 700" role="img" aria-labelledby="title desc">
+  <title id="title">Who sees what when you mention @unstoppable</title>
+  <desc id="desc">Slack has the thread and the reply, like any message. The Unstoppable service handles messages to and from your computer on their way through: your mention, follow-ups, thread messages the agent asks for, and the reply. Mentions are stored encrypted, their text is cleared after 24 hours and the record is deleted after 7 days; the reply is not stored, and other channel messages are dropped on arrival. The device relay sees only encrypted bytes. Your model provider sees what the agent sends it, as with any chat. Your computer keeps your code, files, tool output and the full conversation.</desc>
+  <rect width="880" height="700" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Who sees what</text>
+    <text x="52" y="116" font-size="25" fill="#526677">when you mention @unstoppable in Slack</text>
+
+    <rect x="52" y="148" width="776" height="88" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="200" font-size="25" font-weight="600">Slack</text>
+    <text x="300" y="184" font-size="21">The thread and the reply,</text>
+    <text x="300" y="214" font-size="21" fill="#526677">like any Slack message</text>
+
+    <rect x="52" y="248" width="776" height="118" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="78" y="300" font-size="25" font-weight="600">Unstoppable</text>
+    <text x="78" y="330" font-size="25" font-weight="600">service</text>
+    <text x="300" y="282" font-size="21">Messages to and from your computer, in transit</text>
+    <text x="300" y="314" font-size="21" fill="#526677">Mentions stored encrypted, text cleared after 24 hours,</text>
+    <text x="300" y="344" font-size="21" fill="#526677">record deleted after 7 days. Reply not stored.</text>
+
+    <rect x="52" y="378" width="776" height="88" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="430" font-size="25" font-weight="600">Device relay</text>
+    <text x="300" y="414" font-size="21">Encrypted bytes only</text>
+    <text x="300" y="444" font-size="21" fill="#526677">It can't read the session</text>
+
+    <rect x="52" y="478" width="776" height="88" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="516" font-size="25" font-weight="600">Your model</text>
+    <text x="78" y="546" font-size="25" font-weight="600">provider</text>
+    <text x="300" y="514" font-size="21">What the agent sends it</text>
+    <text x="300" y="544" font-size="21" fill="#526677">As with any chat. Nothing, for a local model</text>
+
+    <rect x="52" y="578" width="776" height="88" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="78" y="630" font-size="25" font-weight="600">Your computer</text>
+    <text x="300" y="614" font-size="21">Your code, files and tool output,</text>
+    <text x="300" y="644" font-size="21" fill="#526677">and the full conversation in the app</text>
+  </g>
+</svg>

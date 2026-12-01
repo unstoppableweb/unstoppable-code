@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="860" viewBox="0 0 880 860" role="img" aria-labelledby="title desc">
+  <title id="title">Tell me when it merges</title>
+  <desc id="desc">Ask the agent to tell you when a pull request merges. The desktop app checks GitHub about every 45 seconds and wakes the same chat when the pull request merges, closes without merging, or is removed from the merge queue. Check results alone don't wake it, and the app must be running.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M1 1 6 4 1 7" fill="none" stroke="#526677" stroke-width="1.4"/></marker>
+  </defs>
+  <rect width="880" height="860" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Tell me when it merges</text>
+    <text x="52" y="118" font-size="25" fill="#526677">A watcher wakes the same chat.</text>
+    <rect x="52" y="152" width="776" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <path d="M80 186h28v21H93l-9 8v-8h-4z" fill="none" stroke="#315CD8" stroke-width="3" stroke-linejoin="round"/>
+    <text x="130" y="212" font-size="29" font-weight="500">“Tell me when this pull request merges.”</text>
+    <path d="M440 260v34" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="52" y="306" width="776" height="100" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="440" y="350" font-size="29" font-weight="600" text-anchor="middle">The desktop app checks GitHub</text>
+    <text x="440" y="386" font-size="24" fill="#526677" text-anchor="middle">about every 45 seconds</text>
+    <path d="M400 418 186 470" fill="none" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/><path d="M440 418v52" fill="none" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/><path d="M480 418l214 52" fill="none" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <g text-anchor="middle">
+      <rect x="52" y="484" width="240" height="112" rx="12" fill="#DDEEE7"/>
+      <text x="172" y="549" font-size="28" font-weight="600">Merged</text>
+      <rect x="320" y="484" width="240" height="112" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+      <text x="440" y="531" font-size="26" font-weight="600">Closed without</text>
+      <text x="440" y="565" font-size="26" font-weight="600">merging</text>
+      <rect x="588" y="484" width="240" height="112" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+      <text x="708" y="531" font-size="26" font-weight="600">Removed from</text>
+      <text x="708" y="565" font-size="26" font-weight="600">the queue</text>
+    </g>
+    <path d="M186 608 400 660" fill="none" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/><path d="M440 608v52" fill="none" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/><path d="M694 608 480 660" fill="none" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="52" y="674" width="776" height="100" rx="12" fill="#E9EEFD"/>
+    <text x="440" y="718" font-size="29" font-weight="600" text-anchor="middle">The same chat wakes up</text>
+    <text x="440" y="754" font-size="24" fill="#526677" text-anchor="middle">with the merge commit or the removal reason</text>
+    <text x="440" y="822" text-anchor="middle" font-size="23" fill="#526677">Check results alone don't wake it. The app must be running.</text>
+  </g>
+</svg>

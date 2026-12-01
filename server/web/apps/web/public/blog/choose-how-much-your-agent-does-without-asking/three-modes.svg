@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="660" viewBox="0 0 880 660" role="img" aria-labelledby="title desc">
+  <title id="title">Three approval modes</title>
+  <desc id="desc">The three approval modes in version 1.5.0. Ask prompts before every tool call a rule doesn't cover. Auto approves file writes inside the project folder and prompts for everything else. Full approves everything without prompting and skips the safety rules. Saved deny rules and the safety rules apply in Ask and Auto.</desc>
+  <rect width="880" height="660" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">How often the agent asks</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Approval modes, desktop version 1.5.0</text>
+    <rect x="52" y="150" width="776" height="110" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="194" font-size="30" font-weight="600">Ask</text>
+    <text x="80" y="234" font-size="23">Prompts before every tool call a rule doesn't cover</text>
+    <rect x="52" y="280" width="776" height="110" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="324" font-size="30" font-weight="600">Auto</text>
+    <text x="80" y="364" font-size="23">Approves file writes inside the project folder, asks for the rest</text>
+    <rect x="52" y="410" width="776" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="454" font-size="30" font-weight="600">Full (Full Access in Settings)</text>
+    <text x="80" y="494" font-size="23">Approves everything without prompting, no safety rules</text>
+    <rect x="52" y="540" width="776" height="84" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="576" font-size="23">In Ask and Auto, saved deny rules and the safety rules</text>
+    <text x="80" y="606" font-size="23">for risky commands always apply.</text>
+  </g>
+</svg>

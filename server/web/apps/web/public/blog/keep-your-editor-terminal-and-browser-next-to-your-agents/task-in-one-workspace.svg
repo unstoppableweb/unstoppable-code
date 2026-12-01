@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="1058" viewBox="0 0 880 1058" role="img" aria-labelledby="title desc">
+  <title id="title">A task in one desktop workspace</title>
+  <desc id="desc">Seven steps, each beside the worktree&#8217;s chat: prepare the repository with Overview readiness checks and Settings, Environments; arrange the screen with panels you split, collapse and save as the default; point the agent at code with Cmd+L or Ctrl+L selection chips and Code Graph; share files, where edits combine on save and you pick a version for lines you both changed; run approved scripts by typing an exclamation mark or using a header pin; check the result in the built-in browser; and find chats and plans again with Cmd+K and its In content results.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="1058" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">A task in one desktop workspace</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Every step happens beside the worktree&#8217;s chat</text>
+    <rect x="52" y="150" width="776" height="92" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="80" y="188" font-size="28" font-weight="600">1. Prepare the repository</text>
+    <text x="80" y="224" font-size="23" fill="#526677">Overview readiness checks and Settings, Environments</text>
+    <path d="M440 245 L 440 270" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="274" width="776" height="92" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="312" font-size="28" font-weight="600">2. Arrange the screen</text>
+    <text x="80" y="348" font-size="23" fill="#526677">Panels you split, collapse and save as the default</text>
+    <path d="M440 369 L 440 394" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="398" width="776" height="92" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="436" font-size="28" font-weight="600">3. Point the agent at code</text>
+    <text x="80" y="472" font-size="23" fill="#526677">Cmd+L or Ctrl+L selection chips, and Code Graph</text>
+    <path d="M440 493 L 440 518" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="522" width="776" height="92" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="560" font-size="28" font-weight="600">4. Share files</text>
+    <text x="80" y="596" font-size="23" fill="#526677">Edits combine on save; same lines: pick a version</text>
+    <path d="M440 617 L 440 642" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="646" width="776" height="92" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="684" font-size="28" font-weight="600">5. Run your commands</text>
+    <text x="80" y="720" font-size="23" fill="#526677">Type ! for approved scripts, or use a header pin</text>
+    <path d="M440 741 L 440 766" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="770" width="776" height="92" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="808" font-size="28" font-weight="600">6. Check the result</text>
+    <text x="80" y="844" font-size="23" fill="#526677">The built-in browser, for you and the agent</text>
+    <path d="M440 865 L 440 890" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="894" width="776" height="92" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="932" font-size="28" font-weight="600">7. Find it again</text>
+    <text x="80" y="968" font-size="23" fill="#526677">Cmd+K, with In content for chats and plans</text>
+    <text x="52" y="1030" font-size="23" fill="#526677">Desktop app. Each step has its own post with the details.</text>
+  </g>
+</svg>

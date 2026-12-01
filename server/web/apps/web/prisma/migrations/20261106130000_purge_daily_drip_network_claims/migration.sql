@@ -1,0 +1,25 @@
+-- ---------------------------------------------------------------------------
+-- Empty the daily AI-credit drip network claims (CAN-4771).
+--
+-- The daily free-credit grant, its opt-in preference and its per-network claim
+-- limit are removed from the web app in this release. `daily_drip_network_claims`
+-- held hashed (HMAC) network keys with a 30-day retention promise that the
+-- removed `pruneNetworkClaims` expiry sweep used to keep; deleting every row
+-- here discharges that promise.
+--
+-- It is data-only (no DDL), idempotent, and safe to re-run. The table and the
+-- `users.daily_credit_drip_*` and `billing_plans.daily_drip_cap_credits`
+-- columns stay in place until the contract release (CAN-TBD-contract-release),
+-- which removes them once no previous-release pod reads them.
+--
+-- Safe for previous-release pods during the rolling deploy: every plan's cap is
+-- 0 (20261104180000_zero_daily_drip_cap), so their `ensureDailyDripGrant`
+-- returns `not_eligible` before claiming a slot, and their plan admin API still
+-- refuses a non-zero cap. Their expiry sweep's prune of this table becomes a
+-- no-op. DELETE (not TRUNCATE) avoids an ACCESS EXCLUSIVE lock that would block
+-- that sweep.
+--
+-- public.daily_drip_network_claims is excluded from Datastream, so this
+-- requires no publication change.
+-- ---------------------------------------------------------------------------
+DELETE FROM "daily_drip_network_claims";

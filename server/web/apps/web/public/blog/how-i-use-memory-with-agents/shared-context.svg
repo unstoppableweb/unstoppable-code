@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="790" viewBox="0 0 880 790" role="img" aria-labelledby="title desc">
+  <title id="title">Useful context can travel</title>
+  <desc id="desc">Chat A saves a note to personal or workspace memory. Chat B retrieves relevant notes. The notes provide saved context, not a live view of other chats.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M1 1 6 4 1 7" fill="none" stroke="#526677" stroke-width="1.4"/></marker>
+  </defs>
+  <rect width="880" height="790" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Useful context can travel</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Each chat retrieves relevant saved notes.</text>
+    <rect x="52" y="159" width="776" height="98" rx="12" fill="#E9EEFD"/>
+    <text x="83" y="220" font-size="33" font-weight="500">Chat A</text>
+    <text x="295" y="220" font-size="28">“Remember this preference.”</text>
+    <path d="M440 272v45" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="474" y="304" font-size="24" fill="#526677">Save</text>
+    <rect x="52" y="339" width="776" height="200" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="83" y="386" font-size="27" fill="#526677">Memory</text>
+    <path d="M440 407v98" stroke="#D8DDD9" stroke-width="2"/>
+    <text x="83" y="440" font-size="31" font-weight="500">Personal</text>
+    <text x="83" y="482" font-size="25" fill="#526677">How I like to work</text>
+    <text x="474" y="440" font-size="31" font-weight="500">Workspace</text>
+    <text x="474" y="482" font-size="25" fill="#526677">What this project needs</text>
+    <path d="M440 555v45" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="474" y="587" font-size="24" fill="#526677">Retrieve</text>
+    <rect x="52" y="621" width="776" height="84" rx="12" fill="#DDEEE7"/>
+    <text x="83" y="674" font-size="33" font-weight="500">Chat B</text>
+    <text x="295" y="673" font-size="28">Starts with saved context</text>
+    <text x="440" y="752" text-anchor="middle" font-size="25" fill="#526677">Saved context, not a live view of other chats.</text>
+  </g>
+</svg>

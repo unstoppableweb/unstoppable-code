@@ -1,0 +1,2 @@
+-- Curated MCP catalog data is intentionally not seeded through migrations.
+-- Maintainers prepare and submit reviewed catalog data through the admin API.

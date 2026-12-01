@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="700" viewBox="0 0 880 700" role="img" aria-labelledby="title desc">
+  <title id="title">When you and the agent edit the same file</title>
+  <desc id="desc">When you and the agent edit the same file. You have unsaved edits and the agent changes the file. If you changed different lines, saving combines both sets of changes. If you changed the same passage, you see both wordings and pick one with Keep mine or Use Unstoppable Code's, one passage at a time, and every other change from both of you is kept. Nothing is written until you save. Text files, line by line, up to 2 MB or 50,000 lines.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="700" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">You and the agent, one file</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Desktop app, from version 1.16.1.</text>
+    <rect x="52" y="150" width="776" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="196" font-size="29" font-weight="600">Your unsaved edits + the agent's change</text>
+    <text x="80" y="236" font-size="23">Nothing is written until you save</text>
+    <rect x="52" y="330" width="370" height="170" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="376" font-size="29" font-weight="600">Different lines</text>
+    <text x="80" y="416" font-size="23">Save combines</text>
+    <text x="80" y="448" font-size="23">both sets of changes</text>
+    <rect x="458" y="330" width="370" height="170" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="486" y="376" font-size="29" font-weight="600">Same passage</text>
+    <text x="486" y="416" font-size="23">Keep mine or</text>
+    <text x="486" y="448" font-size="23">Use Unstoppable Code's,</text>
+    <text x="486" y="480" font-size="23">one passage at a time</text>
+    <path d="M237 260 V 326" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M643 260 V 326" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="440" y="570" text-anchor="middle" font-size="23" fill="#526677">Every other change from both of you is kept.</text>
+    <text x="440" y="610" text-anchor="middle" font-size="23" fill="#526677">Text files, line by line, up to 2 MB or 50,000 lines.</text>
+  </g>
+</svg>

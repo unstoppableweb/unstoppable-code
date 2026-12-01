@@ -1,0 +1,41 @@
+.key {
+  color: var(--fg-secondary);
+  font-size: 12px;
+  line-height: 20px;
+  text-align: left;
+}
+
+.summary {
+  width: fit-content;
+  font-weight: var(--font-weight-medium);
+}
+
+.centered {
+  text-align: center;
+}
+
+.centered .summary {
+  margin-inline: auto;
+  list-style-position: inside;
+}
+
+.key[open] .summary {
+  margin-bottom: 6px;
+}
+
+.fingerprint {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+/* The fingerprint is the public key's download link. Two classes outrank
+   the marketing shell's unlayered `.root a { text-decoration: none }`, so the
+   link keeps its underline on every page that renders the signing keys. */
+.key .fingerprint a {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.fingerprint code {
+  font-family: var(--font-mono), monospace;
+}

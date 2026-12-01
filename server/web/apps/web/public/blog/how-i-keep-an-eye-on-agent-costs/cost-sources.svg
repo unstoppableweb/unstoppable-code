@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="660" viewBox="0 0 880 660" role="img" aria-labelledby="title desc">
+  <title id="title">Where the cost comes from</title>
+  <desc id="desc">Chat turns, subagents, delegations, pipeline steps and background jobs all feed one Cost panel total for a worktree, Cowork or App Advisor entry. Observed cost from records on your machine, not an invoice.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M1 1 6 4 1 7" fill="none" stroke="#526677" stroke-width="1.4"/></marker>
+  </defs>
+  <rect width="880" height="660" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Where the cost comes from</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Everything the agents in one entry did.</text>
+    <g font-size="28" font-weight="500" text-anchor="middle">
+      <rect x="52" y="156" width="240" height="92" rx="10" fill="#FFFFFF" stroke="#D8DDD9"/>
+      <text x="172" y="212">Chat turns</text>
+      <rect x="320" y="156" width="240" height="92" rx="10" fill="#FFFFFF" stroke="#D8DDD9"/>
+      <text x="440" y="212">Subagents</text>
+      <rect x="588" y="156" width="240" height="92" rx="10" fill="#FFFFFF" stroke="#D8DDD9"/>
+      <text x="708" y="212">Delegations</text>
+      <rect x="52" y="272" width="374" height="110" rx="10" fill="#FFFFFF" stroke="#D8DDD9"/>
+      <text x="239" y="320">Pipeline steps</text>
+      <text x="239" y="356" font-size="22" font-weight="400" fill="#526677">every attempt, including retries</text>
+      <rect x="454" y="272" width="374" height="110" rx="10" fill="#FFFFFF" stroke="#D8DDD9"/>
+      <text x="641" y="320">Background jobs</text>
+      <text x="641" y="356" font-size="22" font-weight="400" fill="#526677">titles, commits, pull request text</text>
+    </g>
+    <path d="M440 398v42" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="52" y="456" width="776" height="112" rx="12" fill="#E9EEFD"/>
+    <text x="440" y="505" font-size="33" font-weight="600" text-anchor="middle">Cost panel</text>
+    <text x="440" y="543" font-size="24" text-anchor="middle" fill="#526677">One worktree, Cowork or App Advisor entry</text>
+    <text x="440" y="618" text-anchor="middle" font-size="23" fill="#526677">Observed cost from records on your machine. Not an invoice.</text>
+  </g>
+</svg>

@@ -1,0 +1,1914 @@
+/**
+ * Golden: the Slack reply consumer (CAN-7608).
+ *
+ * Drives `handleSlackReplyJob` over an in-memory reply store with a fake
+ * clock, a scripted resolver, a scripted computer session (turn states, a
+ * closed tab) and a recording Slack API whose thread keeps what Slack
+ * accepted. Pins at most one final post per event across redeliveries,
+ * restarts and unknown Slack results (the reservation, its restamp and the
+ * keyed read-back); one approval and one terminal status; the deadline, the
+ * attempt backstop, the not-found grace and the silent expiry; that a changed
+ * link or a gate that reads off never reads the computer or posts; that only
+ * the final answer of a completed turn is posted, escaped, truncated and
+ * mentioning the sender; the session release on every path; and that no log
+ * line carries text, tokens, or Slack user or channel IDs. A thread
+ * follow-up answered with exactly the no-reply marker posts nothing (or its
+ * task handoff note alone), removes 👀 and never confirms the final slot; a
+ * mention never honors the marker. A reply whose turn armed a completion
+ * watcher is an acknowledgment: 👀 stays, and the first watcher-fired turn
+ * after it that no other row claimed posts its answer once in the result
+ * slot, replay-safe like the final post, under the same consent check and
+ * deadline. CAN-8124: no row ever gets ✅ (👀 is only removed); a DM row's
+ * posts carry no mention and it never honors the marker; a mention or DM row
+ * sets the thread's status back to `active` at its first release point
+ * (completion, a confirmed approval or acknowledgment) unless another row of
+ * the thread still holds it, and a failed status call never changes the
+ * outcome.
+ *
+ * What it does not prove: the Prisma store's SQL (the claim against the
+ * database clock, the guarded writes); the memory store stands in for it.
+ */
+
+import { inspect } from 'node:util';
+import type { HostedSlackTurnStatus } from '@canopy/protocol/remote-control/channels';
+import { SLACK_NO_REPLY_MARKER } from '@canopy/protocol/remote-control/channels';
+import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';
+import { slackDispatchSourceOf } from '@/lib/slack/dispatch-store';
+import type { SlackSessionOpenResult } from '@/lib/mcp-server/remotes/direct/slack-orchestrator';
+import type { SlackEventKey } from '@/lib/slack/event-store';
+import type { SlackMentionTarget } from '@/lib/slack/link/resolve';
+import {
+  handleSlackReplyJob,
+  slackReplyOutcomes,
+  SLACK_REPLY_ATTEMPT_CUTOFF,
+  SLACK_REPLY_CLAIM_LEASE_MS,
+  SLACK_REPLY_DEADLINE_MS,
+  SLACK_REPLY_EXPIRY_MS,
+  SLACK_REPLY_NOT_FOUND_GRACE_MS,
+  SLACK_REPLY_OPEN_TIMEOUT_MS,
+  SLACK_REPLY_RATE_LIMIT_WAIT_MAX_MS,
+  SLACK_REPLY_READBACK_AFTER_MS,
+  SLACK_REPLY_READBACK_FLOOR_MS,
+  SLACK_REPLY_SLACK_CALL_TIMEOUT_MS,
+  SLACK_REPLY_WORK_TIMEOUT_MS,
+  type SlackReplyDeps,
+} from '@/lib/slack/reply';
+import {
+  finalAnswerText,
+  findArmedResultWatcher,
+  formatSlackReplyBody,
+  isSlackNoReplyAnswer,
+  markdownToMrkdwn,
+  SLACK_REPLY_BODY_MAX,
+} from '@/lib/slack/reply-format';
+import type { SlackReplyJob } from '@/lib/slack/reply-publisher';
+import type {
+  SlackReplyFinalKind,
+  SlackReplyRow,
+  SlackReplyStore,
+} from '@/lib/slack/reply-store';
+import type {
+  SlackApiResult,
+  SlackKeyedMessageResult,
+} from '@/lib/slack/web-api';
+
+// The session opener's module graph loads the Prisma client; nothing here
+// reaches it, the memory store stands in.
+jest.mock('@/lib/prisma', () => ({ prisma: {} }));
+
+const START = Date.UTC(2026, 10, 24, 12, 0, 0);
+const PRODUCT = 'Unstoppable Code';
+const ORIGIN = 'https://unstoppable.example';
+const SENDER = 'U0SENDER1';
+const CHANNEL = 'C0SECRET1';
+const BOT = 'U0BOTUSER';
+const BOT_TOKEN = 'xoxb-secret-token';
+const SECRET_TEXT = 'the secret answer text';
+const KEY: SlackEventKey = { teamId: 'T0001', appId: 'A0001', eventId: 'Ev01' };
+const FINAL_KEY = 'T0001/A0001/Ev01:final';
+const APPROVAL_KEY = 'T0001/A0001/Ev01:approval';
+const RESULT_KEY = 'T0001/A0001/Ev01:result';
+const DISPATCH_TOOL = 'mcp__uc_app_advisor__DispatchAction';
+
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
+let clock: number;
+let row: Mutable<SlackReplyRow> | null;
+let claimToken: string | null;
+let claimedAt: number | null;
+let tokenSeq: number;
+
+interface Post {
+  readonly method: string;
+  readonly args: Record<string, unknown>;
+}
+let posts: Post[];
+/** What Slack holds in the thread: keyed bot messages and their `ts`. */
+let thread: Array<{ key: string; ts: string; user: string }>;
+/** How the next `postMessage` calls end; default: accepted. */
+let postAnswers: Array<
+  'ok' | 'unknown_accepted' | 'unknown_dropped' | SlackApiResult
+>;
+let readAnswers: SlackKeyedMessageResult[];
+let resolveAnswer: () => Promise<SlackMentionTarget>;
+let resolves: number;
+let opens: number;
+let releases: number;
+let openAnswer: () => Promise<SlackSessionOpenResult | null>;
+let statuses: HostedSlackTurnStatus[];
+let replyMessages: readonly RemoteControlChatMessage[] | null;
+/** The tab after the Slack message, and the result turn's status and reply. */
+let following: readonly RemoteControlChatMessage[] | null;
+let resultStatuses: HostedSlackTurnStatus[];
+let resultReplyMessages: readonly RemoteControlChatMessage[] | null;
+/** Watcher messages another row of the tab already claimed. */
+let takenResults: Set<string>;
+let followingReads: number;
+let botTokenAnswer: () => Promise<{
+  botToken: string;
+  botUserId: string;
+  scopes: string[];
+} | null>;
+let onReserveFinal: (() => void) | null;
+/** CAN-8124: the agent-session status calls, apart from `posts`. */
+let statusCalls: Array<Record<string, unknown>>;
+let statusAnswers: SlackApiResult[];
+/** Other rows of the same thread, for the status holder check. */
+let otherRows: Array<Mutable<SlackReplyRow>>;
+let holderFails: boolean;
+const logs: Array<{
+  level: string;
+  message: string;
+  meta?: Record<string, unknown>;
+}> = [];
+
+function rowFixture(): Mutable<SlackReplyRow> {
+  return {
+    ...KEY,
+    channelId: CHANNEL,
+    threadTs: '1700000000.000100',
+    messageTs: '1700000000.000200',
+    senderUserId: SENDER,
+    userId: 7,
+    slackAccountLinkId: 11,
+    remoteId: '11111111-1111-4111-8111-111111111111',
+    relayDeviceId: 'relay-device-1',
+    chatId: 'slack-chat-1',
+    userMessageId: 'slack-msg-1',
+    sentAt: new Date(START),
+    source: 'mention',
+    replyAttempts: 0,
+    finalKind: null,
+    finalReservedAt: null,
+    finalPostedAt: null,
+    finalMessageTs: null,
+    approvalReservedAt: null,
+    approvalPostedAt: null,
+    resultExpectedAt: null,
+    resultMessageId: null,
+    resultKind: null,
+    resultReservedAt: null,
+    resultPostedAt: null,
+    resultMessageTs: null,
+    slackRetryAt: null,
+    replyOutcome: null,
+    replyCompletedAt: null,
+    senderTeamId: 'T0SENDER',
+    enterpriseId: null,
+  };
+}
+
+function linked(
+  overrides: { linkId?: number; remoteId?: string; online?: boolean } = {},
+): SlackMentionTarget {
+  return {
+    ok: true,
+    userId: 7,
+    linkId: overrides.linkId ?? 11,
+    connection: { id: 3, externalId: 'conn-1' },
+    desktop: {
+      remoteId: overrides.remoteId ?? '11111111-1111-4111-8111-111111111111',
+      relayDeviceId: 'relay-device-1',
+      name: 'Work laptop',
+      online: overrides.online ?? true,
+    },
+  };
+}
+
+function assistant(
+  text: string,
+  overrides: Partial<RemoteControlChatMessage> = {},
+): RemoteControlChatMessage {
+  return {
+    messageId: `m-${Math.random()}`,
+    chatId: 'slack-chat-1',
+    role: 'assistant',
+    status: 'complete',
+    text,
+    createdAtMs: START,
+    ...overrides,
+  };
+}
+
+const held = (token: string): boolean => row !== null && claimToken === token;
+
+/** The memory store: the Prisma store's semantics on the fake clock. */
+const store: SlackReplyStore = {
+  load: async () =>
+    row === null
+      ? null
+      : {
+          ...row,
+          finalKind: row.finalKind,
+        },
+  claim: async (_key, token, leaseMs) => {
+    if (row === null || row.replyCompletedAt !== null) {
+      return { ok: false, reason: 'completed' };
+    }
+    if (claimedAt !== null && clock - claimedAt < leaseMs) {
+      return { ok: false, reason: 'held' };
+    }
+    claimToken = token;
+    claimedAt = clock;
+    row.replyAttempts += 1;
+    return { ok: true, attempts: row.replyAttempts };
+  },
+  release: async (_key, token) => {
+    if (claimToken === token) {
+      claimToken = null;
+      claimedAt = null;
+    }
+  },
+  reserveFinal: async (_key, token, kind, now) => {
+    onReserveFinal?.();
+    if (row === null || !held(token)) return { result: 'claim_lost' };
+    if (row.finalKind !== null) {
+      return {
+        result: 'already',
+        kind: row.finalKind,
+        reservedAt: row.finalReservedAt,
+        postedAt: row.finalPostedAt,
+      };
+    }
+    row.finalKind = kind;
+    row.finalReservedAt = now;
+    return { result: 'reserved' };
+  },
+  restampFinal: async (_key, token, now) => {
+    if (row === null || !held(token) || row.finalKind === null)
+      return 'claim_lost';
+    row.finalReservedAt = now;
+    return 'ok';
+  },
+  confirmFinal: async (_key, token, ts, now) => {
+    if (row === null || !held(token) || row.finalKind === null)
+      return 'claim_lost';
+    row.finalPostedAt = now;
+    row.finalMessageTs = ts;
+    return 'ok';
+  },
+  clearFinal: async (_key, token, reservedAt) => {
+    if (row === null || !held(token)) return 'claim_lost';
+    if (row.finalReservedAt?.getTime() !== reservedAt.getTime())
+      return 'claim_lost';
+    row.finalKind = null;
+    row.finalReservedAt = null;
+    return 'ok';
+  },
+  reserveApproval: async (_key, token, now) => {
+    if (row === null || !held(token)) return 'claim_lost';
+    if (row.approvalReservedAt !== null) return 'already';
+    row.approvalReservedAt = now;
+    return 'reserved';
+  },
+  confirmApproval: async (_key, token, now) => {
+    if (row === null || !held(token)) return 'claim_lost';
+    row.approvalPostedAt = now;
+    return 'ok';
+  },
+  clearApproval: async (_key, token) => {
+    if (row === null || !held(token)) return 'claim_lost';
+    row.approvalReservedAt = null;
+    return 'ok';
+  },
+  expectResult: async (_key, token, now) => {
+    if (row === null || !held(token)) return 'claim_lost';
+    row.resultExpectedAt = now;
+    return 'ok';
+  },
+  claimResultMessage: async (_key, token, messageId) => {
+    if (row === null || !held(token)) return 'claim_lost';
+    if (row.resultMessageId !== null)
+      return row.resultMessageId === messageId ? 'claimed' : 'taken';
+    if (takenResults.has(messageId)) return 'taken';
+    row.resultMessageId = messageId;
+    return 'claimed';
+  },
+  reserveResult: async (_key, token, kind, now) => {
+    if (row === null || !held(token)) return 'claim_lost';
+    if (row.resultKind !== null) return 'already';
+    row.resultKind = kind;
+    row.resultReservedAt = now;
+    return 'reserved';
+  },
+  restampResult: async (_key, token, now) => {
+    if (row === null || !held(token) || row.resultReservedAt === null)
+      return 'claim_lost';
+    row.resultReservedAt = now;
+    return 'ok';
+  },
+  confirmResult: async (_key, token, ts, now) => {
+    if (row === null || !held(token) || row.resultReservedAt === null)
+      return 'claim_lost';
+    row.resultPostedAt = now;
+    row.resultMessageTs = ts;
+    return 'ok';
+  },
+  clearResult: async (_key, token, reservedAt) => {
+    if (row === null || !held(token)) return 'claim_lost';
+    if (row.resultReservedAt?.getTime() !== reservedAt.getTime())
+      return 'claim_lost';
+    row.resultKind = null;
+    row.resultReservedAt = null;
+    return 'ok';
+  },
+  setSlackRetryAt: async (_key, token, at) => {
+    if (row === null || !held(token)) return 'claim_lost';
+    row.slackRetryAt = at;
+    return 'ok';
+  },
+  // The Prisma query's semantics over `row` and `otherRows`.
+  hasOtherStatusHolder: async (key, thread, sentAfter) => {
+    if (holderFails) throw new Error('database down');
+    const candidates = row === null ? otherRows : [row, ...otherRows];
+    return candidates.some(
+      (other) =>
+        other.teamId === key.teamId &&
+        other.appId === key.appId &&
+        other.channelId === thread.channelId &&
+        other.threadTs === thread.threadTs &&
+        other.eventId !== key.eventId &&
+        (other.source === 'mention' || other.source === 'direct_message') &&
+        other.replyCompletedAt === null &&
+        other.approvalPostedAt === null &&
+        other.sentAt.getTime() > sentAfter.getTime() &&
+        !(
+          other.finalKind === 'reply' &&
+          other.finalPostedAt !== null &&
+          other.resultExpectedAt !== null
+        ),
+    );
+  },
+  complete: async (_key, token, outcome, now) => {
+    if (row === null || !held(token) || row.replyCompletedAt !== null) {
+      return 'claim_lost';
+    }
+    row.replyCompletedAt = now;
+    row.replyOutcome = outcome;
+    claimToken = null;
+    claimedAt = null;
+    return 'ok';
+  },
+};
+
+function slackTsNow(): string {
+  return (clock / 1000).toFixed(6);
+}
+
+function metadataKey(args: Record<string, unknown>): string {
+  const metadata = args.metadata;
+  if (typeof metadata !== 'object' || metadata === null) return '';
+  const payload: unknown = Reflect.get(metadata, 'event_payload');
+  if (typeof payload !== 'object' || payload === null) return '';
+  const key: unknown = Reflect.get(payload, 'key');
+  return typeof key === 'string' ? key : '';
+}
+
+const deps = (): SlackReplyDeps => ({
+  store,
+  resolve: async () => {
+    resolves += 1;
+    return resolveAnswer();
+  },
+  openSession: async (input) => {
+    opens += 1;
+    if (!input.online) return { ok: false, code: 'host_offline' };
+    const scripted = await openAnswer();
+    if (scripted !== null) return scripted;
+    return sessionResult();
+  },
+  botToken: async () => botTokenAnswer(),
+  slack: {
+    postMessage: async (_token, message) => {
+      const args = { ...message };
+      posts.push({ method: 'postMessage', args });
+      const answer = postAnswers.shift() ?? 'ok';
+      const ts = slackTsNow();
+      if (answer === 'ok' || answer === 'unknown_accepted') {
+        thread.push({ key: metadataKey(args), ts, user: BOT });
+      }
+      if (answer === 'ok') return { ok: true, body: { ts } };
+      if (answer === 'unknown_accepted' || answer === 'unknown_dropped') {
+        return { ok: false, error: 'request_failed' };
+      }
+      return answer;
+    },
+    findKeyedBotMessage: async (_token, target) => {
+      posts.push({ method: 'read', args: { ...target } });
+      const scripted = readAnswers.shift();
+      if (scripted !== undefined) return scripted;
+      const oldest = Number(target.oldest ?? '0');
+      const latest = Number(target.latest ?? 'Infinity');
+      const match = thread.find(
+        (message) =>
+          message.key === target.key &&
+          message.user === target.botUserId &&
+          Number(message.ts) >= oldest &&
+          Number(message.ts) <= latest,
+      );
+      return match === undefined
+        ? { found: false }
+        : { found: true, ts: match.ts };
+    },
+    setAgentSessionStatus: async (_token, target) => {
+      statusCalls.push({ ...target });
+      return statusAnswers.shift() ?? { ok: true, body: {} };
+    },
+    removeReaction: async (_token, target) => {
+      posts.push({ method: 'removeReaction', args: { ...target } });
+      return { ok: true, body: {} };
+    },
+  },
+  copy: { product: PRODUCT, origin: ORIGIN },
+  dispatchActionToolNames: new Set([DISPATCH_TOOL]),
+  logger: {
+    info: (message, meta) => logs.push({ level: 'info', message, meta }),
+    warn: (message, meta) => logs.push({ level: 'warn', message, meta }),
+    error: (message, meta) => logs.push({ level: 'error', message, meta }),
+  },
+  now: () => new Date(clock),
+  sleep: async (ms, signal) => {
+    if (signal.aborted) return;
+    clock += ms;
+  },
+  newToken: () => {
+    tokenSeq += 1;
+    return `00000000-0000-4000-8000-${String(tokenSeq).padStart(12, '0')}`;
+  },
+});
+
+function sessionResult(): SlackSessionOpenResult {
+  let index = 0;
+  let resultIndex = 0;
+  const isSlackMessage = (target: { userMessageId: string }): boolean =>
+    target.userMessageId === 'slack-msg-1';
+  return {
+    ok: true,
+    session: {
+      send: () => Promise.reject(new Error('unused')),
+      turnStatus: async (target) => {
+        if (!isSlackMessage(target)) {
+          const status = resultStatuses[
+            Math.min(resultIndex, resultStatuses.length - 1)
+          ] ?? { state: 'running' };
+          resultIndex += 1;
+          return status;
+        }
+        const status = statuses[Math.min(index, statuses.length - 1)] ?? {
+          state: 'running',
+        };
+        index += 1;
+        return status;
+      },
+      readReply: async (target) =>
+        isSlackMessage(target) ? replyMessages : resultReplyMessages,
+      readFollowing: async () => {
+        followingReads += 1;
+        return following;
+      },
+    },
+    release: () => {
+      releases += 1;
+    },
+  };
+}
+
+const JOB: SlackReplyJob = { schemaVersion: 1, ...KEY };
+
+function deliver(
+  options: { attempt?: number | null; signal?: AbortSignal } = {},
+): Promise<'ack' | 'nack'> {
+  return handleSlackReplyJob(
+    JOB,
+    {
+      deliveryAttempt:
+        options.attempt === null ? undefined : (options.attempt ?? 1),
+      signal: options.signal ?? new AbortController().signal,
+    },
+    deps(),
+  );
+}
+
+const finalPosts = () =>
+  posts.filter(
+    (post) =>
+      post.method === 'postMessage' && metadataKey(post.args) === FINAL_KEY,
+  );
+const resultPosts = () =>
+  posts.filter(
+    (post) =>
+      post.method === 'postMessage' && metadataKey(post.args) === RESULT_KEY,
+  );
+const approvalPosts = () =>
+  posts.filter(
+    (post) =>
+      post.method === 'postMessage' && metadataKey(post.args) === APPROVAL_KEY,
+  );
+const reads = () => posts.filter((post) => post.method === 'read');
+const textOf = (post: Post | undefined): string =>
+  typeof post?.args.text === 'string' ? post.args.text : '';
+const outcome = () => row?.replyOutcome ?? null;
+
+function completed(...messages: RemoteControlChatMessage[]): void {
+  statuses = [{ state: 'completed', worktreeId: 'slack-entry', closed: true }];
+  replyMessages = messages;
+}
+
+function reserveAs(kind: SlackReplyFinalKind, at: number): void {
+  if (row === null) throw new Error('no row');
+  row.finalKind = kind;
+  row.finalReservedAt = new Date(at);
+}
+
+beforeEach(() => {
+  clock = START + 60_000;
+  row = rowFixture();
+  claimToken = null;
+  claimedAt = null;
+  tokenSeq = 0;
+  posts = [];
+  thread = [];
+  postAnswers = [];
+  readAnswers = [];
+  resolveAnswer = async () => linked();
+  resolves = 0;
+  opens = 0;
+  releases = 0;
+  openAnswer = async () => null;
+  statuses = [{ state: 'running' }];
+  replyMessages = [];
+  following = [];
+  resultStatuses = [{ state: 'running' }];
+  resultReplyMessages = [];
+  takenResults = new Set();
+  followingReads = 0;
+  botTokenAnswer = async () => ({
+    botToken: BOT_TOKEN,
+    botUserId: BOT,
+    scopes: [],
+  });
+  onReserveFinal = null;
+  statusCalls = [];
+  statusAnswers = [];
+  otherRows = [];
+  holderFails = false;
+  logs.length = 0;
+});
+
+afterEach(() => {
+  jest.useRealTimers();
+  // Hygiene: the session is released exactly as often as it was opened OK.
+  expect(releases).toBeLessThanOrEqual(opens);
+  // Data rules: no text, tokens, or Slack user or channel IDs in a log line.
+  const recorded = inspect(logs, { depth: 8 });
+  for (const sentinel of [
+    SECRET_TEXT,
+    BOT_TOKEN,
+    SENDER,
+    CHANNEL,
+    BOT,
+    'narration',
+  ]) {
+    expect(recorded).not.toContain(sentinel);
+  }
+});
+
+describe('the reply', () => {
+  it('posts the final answer once, mentioning the sender, then removes 👀 and releases the status', async () => {
+    completed(assistant(`Here is **${SECRET_TEXT}**.`));
+    expect(await deliver()).toBe('ack');
+    expect(finalPosts()).toHaveLength(1);
+    expect(textOf(finalPosts()[0])).toBe(
+      `<@${SENDER}> Here is *${SECRET_TEXT}*.`,
+    );
+    expect(finalPosts()[0]?.args.threadTs).toBe('1700000000.000100');
+    expect(outcome()).toBe('replied');
+    expect(row?.finalMessageTs).not.toBeNull();
+    // CAN-8124: no ✅; the reply is the signal.
+    const swaps = posts.filter((post) => post.method.endsWith('Reaction'));
+    expect(swaps.map((post) => [post.method, post.args.name])).toEqual([
+      ['removeReaction', 'eyes'],
+    ]);
+    expect(swaps[0]?.args.timestamp).toBe('1700000000.000200');
+    expect(statusCalls).toEqual([
+      { channel: CHANNEL, threadTs: '1700000000.000100', status: 'active' },
+    ]);
+    expect(releases).toBe(1);
+    // A completed row acks every later copy with no Slack call.
+    posts = [];
+    statusCalls = [];
+    expect(await deliver()).toBe('ack');
+    expect(posts).toEqual([]);
+    expect(statusCalls).toEqual([]);
+  });
+
+  it('reads the answer from a tab the desktop auto-closed', async () => {
+    statuses = [
+      { state: 'running' },
+      { state: 'completed', worktreeId: 'e', closed: true },
+    ];
+    replyMessages = [assistant('done')];
+    expect(await deliver()).toBe('ack');
+    expect(textOf(finalPosts()[0])).toBe(`<@${SENDER}> done`);
+  });
+
+  it('posts only the final answer: narration, empty and cancelled messages are left out', async () => {
+    completed(
+      assistant('Let me check the narration first.'),
+      assistant('   '),
+      assistant('The answer.'),
+      assistant('narration that was cancelled', { status: 'cancelled' }),
+      assistant(''),
+    );
+    expect(await deliver()).toBe('ack');
+    expect(textOf(finalPosts()[0])).toBe(`<@${SENDER}> The answer.`);
+  });
+
+  it('posts turn_stopped for a failed or cancelled turn, never its partial text', async () => {
+    for (const state of ['failed', 'cancelled'] as const) {
+      row = rowFixture();
+      posts = [];
+      statuses = [{ state, worktreeId: 'e' }];
+      replyMessages = [assistant('Let me check the narration…')];
+      expect(await deliver()).toBe('ack');
+      expect(outcome()).toBe('turn_stopped');
+      expect(textOf(finalPosts()[0])).toBe(
+        `<@${SENDER}> The Orchestrator stopped before it replied. Check ${PRODUCT} on your computer.`,
+      );
+      expect(posts.some((post) => post.method === 'addReaction')).toBe(false);
+    }
+  });
+
+  it('posts turn_stopped for a completed turn with nothing to show', async () => {
+    completed(assistant(''));
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('turn_stopped');
+  });
+});
+
+describe('the task handoff', () => {
+  const taskCall = (
+    result: unknown,
+    input: unknown = {
+      action: {
+        type: 'projects.create_task',
+        title: 'Fix <the> bug',
+        projectId: 'p',
+      },
+    },
+  ): RemoteControlChatMessage =>
+    assistant('', {
+      parts: [
+        {
+          kind: 'tool_use',
+          data: {
+            toolUseId: 't1',
+            toolName: DISPATCH_TOOL,
+            input: JSON.stringify(input),
+            result,
+          },
+        },
+      ],
+    });
+  const ok = {
+    output: JSON.stringify({
+      ok: true,
+      result: {
+        address: { projectId: 'p', taskId: 't', chatId: 'c' },
+        taskCreated: true,
+      },
+    }),
+    isError: false,
+  };
+
+  it('appends the note to the answer', async () => {
+    completed(taskCall(ok), assistant('Started it.'));
+    expect(await deliver()).toBe('ack');
+    expect(textOf(finalPosts()[0])).toBe(
+      `<@${SENDER}> Started it.\n\nStarted a task in ${PRODUCT} on your computer: *Fix &lt;the&gt; bug*`,
+    );
+  });
+
+  it('posts the note alone when there is no answer', async () => {
+    completed(taskCall(ok));
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('replied');
+    expect(textOf(finalPosts()[0])).toContain('Started a task');
+  });
+
+  it('adds nothing for a failed, truncated or foreign call', async () => {
+    for (const message of [
+      taskCall({ ...ok, isError: true }),
+      taskCall({ output: '{"ok":true,"result":{"taskCreated":false}}' }),
+      taskCall(ok, '{"action":{"type":"projects.create_ta'),
+      taskCall(ok, { action: { type: 'projects.create_task_chat' } }),
+    ]) {
+      row = rowFixture();
+      posts = [];
+      completed(message, assistant('Answer.'));
+      expect(await deliver()).toBe('ack');
+      expect(textOf(finalPosts()[0])).toBe(`<@${SENDER}> Answer.`);
+    }
+  });
+
+  it('posts the note alone for a follow-up answered with the marker, also on redelivery', async () => {
+    if (row !== null) row.source = 'follow_up';
+    completed(taskCall(ok), assistant(SLACK_NO_REPLY_MARKER));
+    postAnswers = ['unknown_accepted'];
+    expect(await deliver()).toBe('nack');
+    clock += SLACK_REPLY_READBACK_FLOOR_MS;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(finalPosts()).toHaveLength(1);
+    expect(reads()).toHaveLength(1);
+    expect(textOf(finalPosts()[0])).not.toContain(SLACK_NO_REPLY_MARKER);
+    expect(textOf(finalPosts()[0])).toContain('Started a task');
+    expect(outcome()).toBe('replied');
+  });
+
+  it('reads an unpaired tool_result by its toolUseId', async () => {
+    completed(
+      taskCall(undefined),
+      assistant('', {
+        parts: [{ kind: 'tool_result', data: { toolUseId: 't1', ...ok } }],
+      }),
+      assistant('Done.'),
+    );
+    expect(await deliver()).toBe('ack');
+    expect(textOf(finalPosts()[0])).toContain('*Fix &lt;the&gt; bug*');
+  });
+});
+
+describe('thread follow-ups', () => {
+  const reactionCalls = () =>
+    posts
+      .filter((post) => post.method.endsWith('Reaction'))
+      .map((post) => [post.method, post.args.name]);
+
+  it('posts nothing for the marker, removes 👀 with no ✅, and leaves the window alone', async () => {
+    for (const answer of [
+      SLACK_NO_REPLY_MARKER,
+      `  \`${SLACK_NO_REPLY_MARKER}\`\n`,
+    ]) {
+      row = rowFixture();
+      row.source = 'follow_up';
+      posts = [];
+      completed(assistant(answer));
+      expect(await deliver()).toBe('ack');
+      expect(posts.filter((post) => post.method === 'postMessage')).toEqual([]);
+      expect(reactionCalls()).toEqual([['removeReaction', 'eyes']]);
+      expect(outcome()).toBe('no_reply_needed');
+      expect(row?.finalKind).toBeNull();
+      expect(row?.finalPostedAt).toBeNull();
+    }
+  });
+
+  it('a redelivery before the completion write ends the same way', async () => {
+    if (row !== null) row.source = 'follow_up';
+    completed(assistant(SLACK_NO_REPLY_MARKER));
+    expect(await deliver()).toBe('ack');
+    if (row !== null) {
+      row.replyCompletedAt = null;
+      row.replyOutcome = null;
+    }
+    posts = [];
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(posts.filter((post) => post.method === 'postMessage')).toEqual([]);
+    expect(outcome()).toBe('no_reply_needed');
+  });
+
+  it('a mention answered with the marker posts it as text', async () => {
+    completed(assistant(SLACK_NO_REPLY_MARKER));
+    expect(await deliver()).toBe('ack');
+    expect(finalPosts()).toHaveLength(1);
+    expect(outcome()).toBe('replied');
+  });
+
+  it('a follow-up with an ordinary answer, or the marker inside one, posts and extends the window', async () => {
+    for (const answer of [
+      'Yes, that is the branch.',
+      `Sure. ${SLACK_NO_REPLY_MARKER}`,
+    ]) {
+      row = rowFixture();
+      row.source = 'follow_up';
+      posts = [];
+      completed(assistant(answer));
+      expect(await deliver()).toBe('ack');
+      expect(finalPosts()).toHaveLength(1);
+      expect(reactionCalls()).toEqual([['removeReaction', 'eyes']]);
+      // A follow-up row never touches the status.
+      expect(statusCalls).toEqual([]);
+      expect(outcome()).toBe('replied');
+      expect(row?.finalPostedAt).not.toBeNull();
+    }
+  });
+
+  it('matches only the whole marker, and reads an unknown source as a mention', () => {
+    expect(isSlackNoReplyAnswer(SLACK_NO_REPLY_MARKER)).toBe(true);
+    expect(isSlackNoReplyAnswer(` \`${SLACK_NO_REPLY_MARKER}\` `)).toBe(true);
+    expect(isSlackNoReplyAnswer(`\`\`${SLACK_NO_REPLY_MARKER}\`\``)).toBe(
+      false,
+    );
+    expect(isSlackNoReplyAnswer(`${SLACK_NO_REPLY_MARKER}.`)).toBe(false);
+    expect(slackDispatchSourceOf('follow_up')).toBe('follow_up');
+    expect(slackDispatchSourceOf('mention')).toBe('mention');
+    expect(slackDispatchSourceOf('reaction')).toBe('mention');
+  });
+});
+
+describe('results after an acknowledgment', () => {
+  const watchedTask = (
+    receipt: Record<string, unknown> = {
+      address: { projectId: 'p', taskId: 't', chatId: 'c' },
+      taskCreated: true,
+      chatCreated: true,
+      input: {
+        disposition: 'started',
+        messageId: 'm',
+        watcherReceipts: [{ watcherId: 'w', disposition: 'created' }],
+      },
+    },
+    action: Record<string, unknown> = {
+      type: 'projects.create_task',
+      title: 'Improve the settings container',
+      projectId: 'p',
+      initialMessage: 'Go',
+      watchers: [{}],
+    },
+    isError = false,
+  ): RemoteControlChatMessage =>
+    assistant('', {
+      parts: [
+        {
+          kind: 'tool_use',
+          data: {
+            toolUseId: 't1',
+            toolName: DISPATCH_TOOL,
+            input: JSON.stringify({ action }),
+            result: {
+              output: JSON.stringify({ ok: true, result: receipt }),
+              isError,
+            },
+          },
+        },
+      ],
+    });
+  const prompt = (
+    messageId: string,
+    overrides: Partial<RemoteControlChatMessage> = {},
+  ): RemoteControlChatMessage => ({
+    messageId,
+    chatId: 'slack-chat-1',
+    role: 'user',
+    status: 'complete',
+    text: 'prompt',
+    createdAtMs: START,
+    ...overrides,
+  });
+  const fired = (messageId: string): RemoteControlChatMessage =>
+    prompt(messageId, { watcherFired: { kind: 'Chat finished' } });
+  const reactionCalls = () =>
+    posts
+      .filter((post) => post.method.endsWith('Reaction'))
+      .map((post) => [post.method, post.args.name]);
+  /** A row whose acknowledgment Slack already confirmed. */
+  const acknowledged = (): void => {
+    if (row === null) throw new Error('no row');
+    row.finalKind = 'reply';
+    row.finalReservedAt = new Date(START);
+    row.finalPostedAt = new Date(START);
+    row.resultExpectedAt = new Date(START);
+    statuses = [{ state: 'completed', worktreeId: 'slack-entry' }];
+  };
+
+  it('releases the status once the acknowledgment is confirmed, not on result polls', async () => {
+    completed(watchedTask(), assistant('On it.'));
+    expect(await deliver()).toBe('nack');
+    expect(finalPosts()).toHaveLength(1);
+    expect(statusCalls).toEqual([
+      { channel: CHANNEL, threadTs: '1700000000.000100', status: 'active' },
+    ]);
+    clock += 90_000;
+    expect(await deliver({ attempt: 2 })).toBe('nack');
+    clock += 10_000;
+    expect(await deliver({ attempt: 3 })).toBe('nack');
+    expect(statusCalls).toHaveLength(1);
+  });
+
+  it('releases the status when a confirmed acknowledgment is read back', async () => {
+    completed(watchedTask(), assistant('On it.'));
+    postAnswers = ['unknown_accepted'];
+    expect(await deliver()).toBe('nack');
+    expect(statusCalls).toEqual([]);
+    clock += SLACK_REPLY_READBACK_FLOOR_MS;
+    if (row !== null) row.resultExpectedAt = new Date(START);
+    expect(await deliver({ attempt: 2 })).toBe('nack');
+    expect(row?.finalPostedAt).not.toBeNull();
+    expect(statusCalls).toHaveLength(1);
+  });
+
+  it('posts the acknowledgment, keeps 👀, then posts the watcher turn result once and removes 👀', async () => {
+    completed(
+      watchedTask(),
+      assistant(`On it: ${SECRET_TEXT}. I'll post the result here.`),
+    );
+    expect(await deliver()).toBe('nack');
+    expect(finalPosts()).toHaveLength(1);
+    expect(textOf(finalPosts()[0])).toContain("I'll post the result here.");
+    expect(textOf(finalPosts()[0])).toContain(
+      'Started a task in Unstoppable Code on your computer: *Improve the settings container*',
+    );
+    expect(row?.resultExpectedAt).not.toBeNull();
+    expect(row?.replyCompletedAt).toBeNull();
+    expect(reactionCalls()).toEqual([]);
+
+    // No watcher turn yet: one attempt polls the tab through its wait
+    // window, nothing posts, and the row stays open.
+    clock += 90_000;
+    const readsBefore = followingReads;
+    expect(await deliver({ attempt: 2 })).toBe('nack');
+    expect(resultPosts()).toEqual([]);
+    expect(followingReads - readsBefore).toBeGreaterThan(1);
+    expect(opens).toBe(2);
+
+    // The person's own message is skipped; the watcher's turn answers.
+    following = [
+      assistant('ack'),
+      prompt('thanks-1'),
+      assistant('You are welcome.'),
+      fired('w-1'),
+    ];
+    resultStatuses = [
+      { state: 'running', worktreeId: 'slack-entry' },
+      { state: 'completed', worktreeId: 'slack-entry' },
+    ];
+    resultReplyMessages = [assistant('Done: the container is tidier.')];
+    clock += 90_000;
+    expect(await deliver({ attempt: 3 })).toBe('ack');
+    expect(row?.resultMessageId).toBe('w-1');
+    expect(resultPosts()).toHaveLength(1);
+    expect(textOf(resultPosts()[0])).toBe(
+      `<@${SENDER}> Done: the container is tidier.`,
+    );
+    expect(resultPosts()[0]?.args.threadTs).toBe('1700000000.000100');
+    expect(row?.resultMessageTs).not.toBeNull();
+    expect(finalPosts()).toHaveLength(1);
+    expect(outcome()).toBe('result');
+    expect(reactionCalls()).toEqual([['removeReaction', 'eyes']]);
+    posts = [];
+    expect(await deliver({ attempt: 4 })).toBe('ack');
+    expect(posts).toEqual([]);
+  });
+
+  it('finishes at the reply when no watcher was armed or its call failed', async () => {
+    for (const message of [
+      watchedTask({ taskCreated: true, input: { watcherReceipts: [] } }),
+      watchedTask(undefined, undefined, true),
+      watchedTask({ taskCreated: true }),
+    ]) {
+      row = rowFixture();
+      posts = [];
+      completed(message, assistant('Started it.'));
+      expect(await deliver()).toBe('ack');
+      expect(outcome()).toBe('replied');
+      expect(row?.resultExpectedAt).toBeNull();
+    }
+  });
+
+  it('claims the first watcher turn no other row of the tab took', async () => {
+    acknowledged();
+    takenResults = new Set(['w-1']);
+    following = [
+      fired('w-1'),
+      prompt('cont', { continuesTurn: true }),
+      fired('w-2'),
+    ];
+    resultStatuses = [{ state: 'completed', worktreeId: 'slack-entry' }];
+    resultReplyMessages = [assistant('Result two.')];
+    expect(await deliver()).toBe('ack');
+    expect(row?.resultMessageId).toBe('w-2');
+    expect(textOf(resultPosts()[0])).toBe(`<@${SENDER}> Result two.`);
+  });
+
+  it('posts turn_stopped once for a result turn that failed', async () => {
+    acknowledged();
+    following = [fired('w-1')];
+    resultStatuses = [{ state: 'failed', worktreeId: 'slack-entry' }];
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('result_turn_stopped');
+    expect(textOf(resultPosts()[0])).toContain('stopped before it replied');
+    expect(reactionCalls()).toEqual([]);
+  });
+
+  it('posts the deadline status in the result slot when no result came within 2 h', async () => {
+    acknowledged();
+    clock = START + SLACK_REPLY_DEADLINE_MS;
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('result_deadline');
+    expect(textOf(resultPosts()[0])).toBe(
+      `<@${SENDER}> Still running. Check ${PRODUCT} on your computer for the reply.`,
+    );
+    expect(opens).toBe(0);
+  });
+
+  it('finds a result send Slack accepted after an unknown answer and never re-posts it', async () => {
+    acknowledged();
+    following = [fired('w-1')];
+    resultStatuses = [{ state: 'completed', worktreeId: 'slack-entry' }];
+    resultReplyMessages = [assistant('Done.')];
+    postAnswers = ['unknown_accepted'];
+    expect(await deliver()).toBe('nack');
+    expect(await deliver({ attempt: 2 })).toBe('nack');
+    clock += SLACK_REPLY_READBACK_FLOOR_MS;
+    expect(await deliver({ attempt: 3 })).toBe('ack');
+    expect(resultPosts()).toHaveLength(1);
+    expect(reads()).toHaveLength(1);
+    expect(reads()[0]?.args.key).toBe(RESULT_KEY);
+    expect(outcome()).toBe('result');
+  });
+
+  it('re-posts once a result send Slack never got', async () => {
+    acknowledged();
+    following = [fired('w-1')];
+    resultStatuses = [{ state: 'completed', worktreeId: 'slack-entry' }];
+    resultReplyMessages = [assistant('Done.')];
+    postAnswers = ['unknown_dropped'];
+    expect(await deliver()).toBe('nack');
+    clock += SLACK_REPLY_READBACK_FLOOR_MS;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(resultPosts()).toHaveLength(2);
+    expect(thread.filter((message) => message.key === RESULT_KEY)).toHaveLength(
+      1,
+    );
+  });
+
+  it('finishes a confirmed status with its own kind after a crash: no ✅', async () => {
+    acknowledged();
+    if (row === null) throw new Error('no row');
+    row.resultKind = 'deadline';
+    row.resultReservedAt = new Date(START);
+    row.resultPostedAt = new Date(START);
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('result_deadline');
+    expect(posts).toEqual([]);
+    expect(opens).toBe(0);
+  });
+
+  it('never switches a reserved result to the deadline status: not found past the deadline ends post_unknown', async () => {
+    acknowledged();
+    if (row === null) throw new Error('no row');
+    row.resultKind = 'reply';
+    row.resultReservedAt = new Date(START + 60_000);
+    clock = START + SLACK_REPLY_DEADLINE_MS;
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('result:post_unknown');
+    expect(resultPosts()).toEqual([]);
+    expect(reads()).toHaveLength(1);
+    expect(opens).toBe(0);
+  });
+
+  it('re-posts a carried status with the same text and key', async () => {
+    acknowledged();
+    if (row === null) throw new Error('no row');
+    row.resultKind = 'turn_stopped';
+    row.resultReservedAt = new Date(START + 60_000);
+    clock = START + 60_000 + SLACK_REPLY_READBACK_FLOOR_MS;
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('result_turn_stopped');
+    expect(textOf(resultPosts()[0])).toContain('stopped before it replied');
+    expect(opens).toBe(0);
+  });
+
+  it('ends link_changed with no result post and no session once consent ended', async () => {
+    acknowledged();
+    following = [fired('w-1')];
+    resolveAnswer = async () => ({ ok: false, reason: 'not_linked' });
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('link_changed');
+    expect(posts).toEqual([]);
+    expect(opens).toBe(0);
+  });
+
+  it('detects a watcher only from a successful project or bot send receipt that created it', () => {
+    const tools = new Set([DISPATCH_TOOL]);
+    const send = (disposition: string): RemoteControlChatMessage =>
+      watchedTask(
+        { watcherReceipts: [{ watcherId: 'w', disposition }] },
+        { type: 'projects.send_message', text: 'Go' },
+      );
+    expect(findArmedResultWatcher([send('created')], tools)).toBe(true);
+    // An earlier send already holds a deduplicated watcher's result.
+    expect(findArmedResultWatcher([send('deduplicated')], tools)).toBe(false);
+    expect(findArmedResultWatcher([watchedTask()], tools)).toBe(true);
+    expect(findArmedResultWatcher([watchedTask()], new Set(['Other']))).toBe(
+      false,
+    );
+    expect(
+      findArmedResultWatcher(
+        [
+          watchedTask(undefined, {
+            type: 'pipeline.run',
+            watchers: [{}],
+          }),
+        ],
+        tools,
+      ),
+    ).toBe(false);
+  });
+});
+
+describe('replay safety', () => {
+  it('posts once across a restart after the claim', async () => {
+    claimToken = 'crashed-copy';
+    claimedAt = clock;
+    completed(assistant('Answer.'));
+    expect(await deliver()).toBe('nack');
+    expect(posts).toEqual([]);
+    clock += SLACK_REPLY_CLAIM_LEASE_MS;
+    expect(await deliver()).toBe('ack');
+    expect(finalPosts()).toHaveLength(1);
+  });
+
+  it('finds a timed-out send Slack accepted and never re-posts it', async () => {
+    completed(assistant('Answer.'));
+    postAnswers = ['unknown_accepted'];
+    expect(await deliver()).toBe('nack');
+    expect(row?.finalKind).toBe('reply');
+    // Before the floor: no read, no post.
+    clock += SLACK_REPLY_READBACK_FLOOR_MS - 1;
+    expect(await deliver()).toBe('nack');
+    expect(reads()).toHaveLength(0);
+    clock += 1;
+    expect(await deliver()).toBe('ack');
+    expect(finalPosts()).toHaveLength(1);
+    expect(reads()).toHaveLength(1);
+    expect(outcome()).toBe('replied');
+    expect(posts.some((post) => post.method === 'removeReaction')).toBe(true);
+  });
+
+  it('skips a send whose reservation write ran late, then posts once', async () => {
+    completed(assistant('Answer.'));
+    onReserveFinal = () => {
+      clock += 8_000;
+    };
+    expect(await deliver()).toBe('nack');
+    expect(finalPosts()).toHaveLength(0);
+    expect(row?.finalKind).toBe('reply');
+    onReserveFinal = null;
+    clock += SLACK_REPLY_READBACK_FLOOR_MS;
+    expect(await deliver()).toBe('ack');
+    expect(finalPosts()).toHaveLength(1);
+    expect(outcome()).toBe('replied');
+  });
+
+  it('re-posts once a send Slack never got, and finds a second unknown send', async () => {
+    completed(assistant('Answer.'));
+    postAnswers = ['unknown_dropped', 'unknown_accepted'];
+    expect(await deliver()).toBe('nack');
+    clock += SLACK_REPLY_READBACK_FLOOR_MS + 60_000;
+    // Not found: restamp, re-read the answer, post again under the same key.
+    expect(await deliver()).toBe('nack');
+    expect(finalPosts()).toHaveLength(2);
+    expect(row?.finalReservedAt?.getTime()).toBe(clock);
+    // Far from the first send: the restamped window still finds the second.
+    clock += SLACK_REPLY_READBACK_FLOOR_MS + 5 * 60_000;
+    expect(await deliver()).toBe('ack');
+    expect(finalPosts()).toHaveLength(2);
+    expect(outcome()).toBe('replied');
+  });
+
+  it('treats a read-back stopped at the page cap as unresolved, never not found', async () => {
+    reserveAs('reply', clock);
+    clock += SLACK_REPLY_READBACK_FLOOR_MS;
+    readAnswers = [{ incomplete: true }];
+    completed(assistant('Answer.'));
+    expect(await deliver()).toBe('nack');
+    expect(finalPosts()).toHaveLength(0);
+    expect(opens).toBe(0);
+    // Unresolvable by the deadline: post_unknown, no post.
+    clock = START + SLACK_REPLY_DEADLINE_MS;
+    readAnswers = [{ incomplete: true }];
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('replied:post_unknown');
+    expect(finalPosts()).toHaveLength(0);
+  });
+
+  it('completes post_unknown at once on a permanent read error', async () => {
+    reserveAs('deadline', clock);
+    clock += SLACK_REPLY_READBACK_FLOOR_MS;
+    readAnswers = [{ error: 'not_in_channel' }];
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('deadline:post_unknown');
+    expect(finalPosts()).toHaveLength(0);
+  });
+
+  it('completes post_failed on a permanent post error and never retries', async () => {
+    completed(assistant('Answer.'));
+    postAnswers = [{ ok: false, error: 'is_archived' }];
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('replied:post_failed');
+    expect(row?.finalKind).toBeNull();
+    expect(await deliver()).toBe('ack');
+    expect(finalPosts()).toHaveLength(1);
+  });
+
+  it('clears the reservation on a transient refusal, then posts on the next copy', async () => {
+    completed(assistant('Answer.'));
+    postAnswers = [{ ok: false, error: 'service_unavailable' }];
+    expect(await deliver()).toBe('nack');
+    expect(row?.finalKind).toBeNull();
+    expect(await deliver()).toBe('ack');
+    expect(finalPosts()).toHaveLength(2);
+    expect(outcome()).toBe('replied');
+  });
+
+  it('treats internal_error as unknown: a send Slack accepted is found, not re-posted', async () => {
+    completed(assistant('Answer.'));
+    postAnswers = [{ ok: false, error: 'internal_error' }];
+    expect(await deliver()).toBe('nack');
+    expect(row?.finalKind).toBe('reply');
+    // Slack documents that the call may have succeeded; here it did.
+    thread.push({
+      key: metadataKey(finalPosts()[0]?.args ?? {}),
+      ts: slackTsNow(),
+      user: BOT,
+    });
+    clock += SLACK_REPLY_READBACK_FLOOR_MS;
+    expect(await deliver()).toBe('ack');
+    expect(finalPosts()).toHaveLength(1);
+    expect(outcome()).toBe('replied');
+  });
+
+  it('never switches kinds: a reply not found past the deadline ends post_unknown', async () => {
+    reserveAs('reply', START + SLACK_REPLY_DEADLINE_MS - 60_000);
+    clock = START + SLACK_REPLY_DEADLINE_MS;
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('replied:post_unknown');
+    expect(finalPosts()).toHaveLength(0);
+    expect(opens).toBe(0);
+  });
+
+  it('re-posts a carried status with the same text and key', async () => {
+    reserveAs('deadline', clock);
+    clock += SLACK_REPLY_READBACK_FLOOR_MS;
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('deadline');
+    expect(textOf(finalPosts()[0])).toContain('Still running.');
+    expect(opens).toBe(0);
+  });
+
+  it('posts nothing after the claim is lost', async () => {
+    completed(assistant('Answer.'));
+    onReserveFinal = () => {
+      claimToken = 'another-copy';
+    };
+    expect(await deliver()).toBe('nack');
+    expect(finalPosts()).toHaveLength(0);
+  });
+
+  it('finishes a confirmed post after a crash: the reaction, then complete', async () => {
+    reserveAs('reply', clock);
+    if (row) row.finalPostedAt = new Date(clock);
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('replied');
+    expect(finalPosts()).toHaveLength(0);
+    expect(posts.map((post) => post.method)).toEqual(['removeReaction']);
+    expect(resolves).toBe(0);
+  });
+
+  it('nacks, releases the session and posts nothing after a work timeout mid-wait', async () => {
+    jest.useFakeTimers();
+    let pending = 0;
+    openAnswer = async () => ({
+      ok: true,
+      session: {
+        send: () => Promise.reject(new Error('unused')),
+        turnStatus: () => {
+          pending += 1;
+          return new Promise<HostedSlackTurnStatus>(() => undefined);
+        },
+        readReply: async () => null,
+        readFollowing: async () => null,
+      },
+      release: () => {
+        releases += 1;
+      },
+    });
+    const result = deliver();
+    await jest.advanceTimersByTimeAsync(SLACK_REPLY_WORK_TIMEOUT_MS + 1);
+    expect(await result).toBe('nack');
+    expect(pending).toBe(1);
+    expect(releases).toBe(1);
+    expect(claimToken).toBeNull();
+    expect(finalPosts()).toHaveLength(0);
+    expect(logs.some((log) => log.message === 'slack_reply.stopped')).toBe(
+      true,
+    );
+  });
+
+  it('releases a session whose open settles after its timeout', async () => {
+    jest.useFakeTimers();
+    let settle: ((value: SlackSessionOpenResult) => void) | undefined;
+    openAnswer = () =>
+      new Promise((resolve) => {
+        settle = resolve;
+      });
+    const result = deliver();
+    await jest.advanceTimersByTimeAsync(SLACK_REPLY_OPEN_TIMEOUT_MS + 1);
+    expect(await result).toBe('nack');
+    settle?.(sessionResult());
+    await jest.advanceTimersByTimeAsync(0);
+    expect(releases).toBe(1);
+    expect(finalPosts()).toHaveLength(0);
+  });
+});
+
+describe('deadlines and statuses', () => {
+  it('posts the approval status once across many redeliveries', async () => {
+    statuses = [{ state: 'waiting_on_user' }];
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      expect(await deliver({ attempt })).toBe('nack');
+    }
+    expect(approvalPosts()).toHaveLength(1);
+    expect(textOf(approvalPosts()[0])).toBe(
+      `<@${SENDER}> Waiting for your approval in ${PRODUCT} on your computer.`,
+    );
+    expect(row?.approvalPostedAt).not.toBeNull();
+    // The approval never decides the row's outcome.
+    completed(assistant('Approved and done.'));
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('replied');
+  });
+
+  it('posts the deadline status once at attempt 95, before the 2 h clock', async () => {
+    statuses = [{ state: 'running' }];
+    expect(await deliver({ attempt: SLACK_REPLY_ATTEMPT_CUTOFF - 1 })).toBe(
+      'nack',
+    );
+    expect(finalPosts()).toHaveLength(0);
+    expect(await deliver({ attempt: SLACK_REPLY_ATTEMPT_CUTOFF })).toBe('ack');
+    expect(outcome()).toBe('deadline');
+    expect(textOf(finalPosts()[0])).toBe(
+      `<@${SENDER}> Still running. Check ${PRODUCT} on your computer for the reply.`,
+    );
+    expect(await deliver({ attempt: SLACK_REPLY_ATTEMPT_CUTOFF + 1 })).toBe(
+      'ack',
+    );
+    expect(finalPosts()).toHaveLength(1);
+  });
+
+  it('never fires the backstop on reply_attempts or an unset deliveryAttempt', async () => {
+    if (row) row.replyAttempts = 500;
+    expect(await deliver({ attempt: null })).toBe('nack');
+    expect(finalPosts()).toHaveLength(0);
+    clock = START + SLACK_REPLY_DEADLINE_MS;
+    expect(await deliver({ attempt: null })).toBe('ack');
+    expect(outcome()).toBe('deadline');
+  });
+
+  it('posts the deadline status for a computer that stayed offline', async () => {
+    resolveAnswer = async () => linked({ online: false });
+    expect(await deliver()).toBe('nack');
+    expect(opens).toBe(0);
+    clock = START + SLACK_REPLY_DEADLINE_MS;
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('deadline');
+    expect(opens).toBe(0);
+  });
+
+  it('waits out the not-found grace, then posts the not-found status', async () => {
+    statuses = [{ state: 'not_found' }];
+    clock = START + SLACK_REPLY_NOT_FOUND_GRACE_MS - 1;
+    expect(await deliver()).toBe('nack');
+    expect(finalPosts()).toHaveLength(0);
+    clock = START + SLACK_REPLY_NOT_FOUND_GRACE_MS;
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('not_found');
+    expect(textOf(finalPosts()[0])).toBe(
+      `<@${SENDER}> Couldn't find this request on your computer anymore. Mention me again if you still need help.`,
+    );
+  });
+
+  it('expires a row first seen 3 h past sent_at with no post and no session', async () => {
+    clock = START + SLACK_REPLY_EXPIRY_MS;
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('expired');
+    expect(posts).toEqual([]);
+    expect(opens).toBe(0);
+    expect(resolves).toBe(0);
+  });
+
+  it('posts nothing after a terminal status, even when the turn completes later', async () => {
+    clock = START + SLACK_REPLY_DEADLINE_MS;
+    expect(await deliver()).toBe('ack');
+    completed(assistant('Late answer.'));
+    expect(await deliver()).toBe('ack');
+    expect(finalPosts()).toHaveLength(1);
+    expect(outcome()).toBe('deadline');
+  });
+
+  it('stores a long Retry-After and skips Slack and the computer until it passes', async () => {
+    completed(assistant('Answer.'));
+    postAnswers = [{ ok: false, error: 'ratelimited', retryAfterMs: 30_000 }];
+    expect(await deliver()).toBe('nack');
+    expect(row?.slackRetryAt?.getTime()).toBe(clock + 30_000);
+    posts = [];
+    const opened = opens;
+    clock += 29_000;
+    expect(await deliver()).toBe('nack');
+    expect(posts).toEqual([]);
+    expect(opens).toBe(opened);
+    clock += 1_000;
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('replied');
+  });
+
+  it('waits out a short Retry-After once in the handler', async () => {
+    completed(assistant('Answer.'));
+    postAnswers = [{ ok: false, error: 'ratelimited', retryAfterMs: 2_000 }];
+    expect(await deliver()).toBe('ack');
+    expect(finalPosts()).toHaveLength(2);
+    expect(row?.slackRetryAt).toBeNull();
+  });
+});
+
+describe('consent', () => {
+  it('ends link_changed with no post and no session, past the deadline too', async () => {
+    for (const at of [clock, START + SLACK_REPLY_DEADLINE_MS]) {
+      row = rowFixture();
+      clock = at;
+      resolveAnswer = async () => ({ ok: false, reason: 'not_linked' });
+      expect(await deliver()).toBe('ack');
+      expect(outcome()).toBe('link_changed');
+    }
+    expect(posts).toEqual([]);
+    expect(opens).toBe(0);
+  });
+
+  it('retries a gate that reads off without reading the computer, then ends silently', async () => {
+    for (const reason of ['not_enabled', 'slack_unavailable'] as const) {
+      row = rowFixture();
+      clock = START + 60_000;
+      resolveAnswer = async () => ({ ok: false, reason });
+      expect(await deliver()).toBe('nack');
+      expect(opens).toBe(0);
+      clock = START + SLACK_REPLY_DEADLINE_MS;
+      expect(await deliver()).toBe('ack');
+      expect(outcome()).toBe('link_changed');
+    }
+    expect(posts).toEqual([]);
+  });
+
+  it('stops when the link or the computer differs from the mapping', async () => {
+    for (const target of [
+      linked({ linkId: 12 }),
+      linked({ remoteId: 'other' }),
+    ]) {
+      row = rowFixture();
+      resolveAnswer = async () => target;
+      expect(await deliver()).toBe('ack');
+      expect(outcome()).toBe('link_changed');
+    }
+    expect(opens).toBe(0);
+    expect(posts).toEqual([]);
+  });
+
+  it('does not re-post a carried status once the link changed', async () => {
+    reserveAs('deadline', clock);
+    clock += SLACK_REPLY_READBACK_FLOOR_MS;
+    resolveAnswer = async () => ({ ok: false, reason: 'connection_revoked' });
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('link_changed');
+    expect(finalPosts()).toHaveLength(0);
+  });
+
+  it('completes install_disabled, and nacks a token refresh error', async () => {
+    botTokenAnswer = async () => {
+      throw new Error('refresh failed');
+    };
+    expect(await deliver()).toBe('nack');
+    botTokenAnswer = async () => null;
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('install_disabled');
+    expect(posts).toEqual([]);
+  });
+
+  it('re-resolves with the event sender facts', async () => {
+    const inputs: unknown[] = [];
+    const base = deps();
+    completed(assistant('Answer.'));
+    await handleSlackReplyJob(
+      JOB,
+      { deliveryAttempt: 1, signal: new AbortController().signal },
+      {
+        ...base,
+        resolve: async (input) => {
+          inputs.push(input);
+          return linked();
+        },
+      },
+    );
+    expect(inputs).toEqual([
+      {
+        appId: 'A0001',
+        installTeamId: 'T0001',
+        userTeamId: 'T0SENDER',
+        slackUserId: SENDER,
+        enterpriseId: null,
+      },
+    ]);
+  });
+});
+
+describe('formatting', () => {
+  it('escapes model text: no broadcast, mention or non-http link', () => {
+    const out = markdownToMrkdwn(
+      '<!here> <!channel> <@U123> [click](javascript:alert(1)) [x](https://a.example/p?q=1&r=2|3)',
+    );
+    expect(out).not.toMatch(/<[!@#]/);
+    expect(out).toContain('&lt;!here&gt;');
+    expect(out).toContain('[click](javascript:alert(1))');
+    expect(out).toContain('<https://a.example/p?q=1&amp;r=2%7C3|x>');
+    expect(out.match(/<https:/g)).toHaveLength(1);
+    // Link text that reads as another address shows the real target.
+    expect(markdownToMrkdwn('[www.bank.example](https://evil.example/x)')).toBe(
+      '<https://evil.example/x>',
+    );
+    expect(markdownToMrkdwn('[the docs](https://a.example/d)')).toBe(
+      '<https://a.example/d|the docs>',
+    );
+    expect(
+      markdownToMrkdwn('[Sign in at bank.example.](https://evil.example/x)'),
+    ).toBe('<https://evil.example/x>');
+    expect(markdownToMrkdwn('[**bank.example**](https://evil.example/x)')).toBe(
+      '<https://evil.example/x>',
+    );
+    // A non-ASCII top-level label, and a target with userinfo.
+    expect(markdownToMrkdwn('[trusted.c\u043em](https://evil.example/x)')).toBe(
+      '<https://evil.example/x>',
+    );
+    expect(markdownToMrkdwn('[trusted\u3002com](https://evil.example/x)')).toBe(
+      '<https://evil.example/x>',
+    );
+    expect(
+      markdownToMrkdwn('[x](https://trusted.example@evil.example/x)'),
+    ).not.toMatch(/<https:/);
+  });
+
+  it('keeps word-internal and spaced markers as text', () => {
+    expect(markdownToMrkdwn('snake_case_name and 2 * 3 * 4')).toBe(
+      'snake_case_name and 2 * 3 * 4',
+    );
+    expect(markdownToMrkdwn('**unbalanced and _open')).toBe(
+      '**unbalanced and _open',
+    );
+    expect(markdownToMrkdwn('**b** __b__ *i* _i_ ~~s~~')).toBe(
+      '*b* *b* _i_ _i_ ~s~',
+    );
+  });
+
+  it('converts blocks and passes code through escaped', () => {
+    expect(
+      markdownToMrkdwn('# Title\n- one\n> quote\n`a<b`\n```\nx < y\n```'),
+    ).toBe('*Title*\n• one\n> quote\n`a&lt;b`\n```\nx &lt; y\n```');
+    expect(markdownToMrkdwn('| a | b |\n|---|---|\n| 1 | 2 |')).toBe(
+      '```\n| a | b |\n|---|---|\n| 1 | 2 |\n```',
+    );
+  });
+
+  it('truncates with the note, never splitting a link, entity or surrogate pair', () => {
+    const link = '[docs](https://docs.example/a)';
+    const source = `${'word & '.repeat(400)}${link} ${'😀'.repeat(3000)}`;
+    const { body, truncated } = formatSlackReplyBody(source);
+    expect(truncated).toBe(true);
+    expect(body.length).toBeLessThanOrEqual(SLACK_REPLY_BODY_MAX);
+    expect(body).not.toMatch(/&(?!amp;|lt;|gt;)/);
+    expect(body).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(body).not.toMatch(/<https:\/\/docs\.example\/a(?!\|docs>)/);
+  });
+
+  it('closes a fence a cut leaves open', () => {
+    const source = `\`\`\`\n${'line of code\n'.repeat(600)}\`\`\``;
+    const { body, truncated } = formatSlackReplyBody(source);
+    expect(truncated).toBe(true);
+    expect(body.endsWith('```')).toBe(true);
+    expect(body.length).toBeLessThanOrEqual(SLACK_REPLY_BODY_MAX);
+  });
+
+  it('adds the truncation note to a long reply', async () => {
+    completed(assistant(`${SECRET_TEXT} `.repeat(400)));
+    expect(await deliver()).toBe('ack');
+    const text = textOf(finalPosts()[0]);
+    expect(text.startsWith(`<@${SENDER}> `)).toBe(true);
+    expect(
+      text.endsWith(
+        `_The rest of this reply is in ${PRODUCT} on your computer._`,
+      ),
+    ).toBe(true);
+    expect(text.length).toBeLessThan(4_000);
+  });
+
+  it('picks the final answer only from assistant messages', () => {
+    expect(finalAnswerText([assistant('x', { role: 'user' })])).toBeNull();
+  });
+});
+
+describe('direct messages and the status (CAN-8124)', () => {
+  const ACTIVE = {
+    channel: CHANNEL,
+    threadTs: '1700000000.000100',
+    status: 'active',
+  };
+  const other = (
+    overrides: Partial<Mutable<SlackReplyRow>> = {},
+  ): Mutable<SlackReplyRow> => ({
+    ...rowFixture(),
+    eventId: 'Ev02',
+    messageTs: '1700000000.000300',
+    senderUserId: 'U0SENDER2',
+    ...overrides,
+  });
+
+  it('a DM reply, its approval and its statuses carry no mention, and the marker is text', async () => {
+    if (row !== null) row.source = 'direct_message';
+    statuses = [{ state: 'waiting_on_user' }];
+    expect(await deliver()).toBe('nack');
+    expect(textOf(approvalPosts()[0])).toBe(
+      `Waiting for your approval in ${PRODUCT} on your computer.`,
+    );
+    completed(assistant(SLACK_NO_REPLY_MARKER));
+    expect(await deliver()).toBe('ack');
+    expect(textOf(finalPosts()[0])).toBe(SLACK_NO_REPLY_MARKER);
+    expect(outcome()).toBe('replied');
+
+    for (const [setup, expected] of [
+      [
+        () => {
+          statuses = [{ state: 'failed', worktreeId: 'e' }];
+        },
+        `The Orchestrator stopped before it replied. Check ${PRODUCT} on your computer.`,
+      ],
+      [
+        () => {
+          statuses = [{ state: 'not_found' }];
+          clock = START + SLACK_REPLY_DEADLINE_MS / 2;
+        },
+        "Couldn't find this request on your computer anymore. Message me again if you still need help.",
+      ],
+      [
+        () => {
+          clock = START + SLACK_REPLY_DEADLINE_MS;
+        },
+        `Still running. Check ${PRODUCT} on your computer for the reply.`,
+      ],
+    ] as const) {
+      row = rowFixture();
+      row.source = 'direct_message';
+      posts = [];
+      clock = START + 60_000;
+      setup();
+      expect(await deliver()).toBe('ack');
+      expect(textOf(finalPosts()[0])).toBe(expected);
+    }
+  });
+
+  it('sets active on reply, status and failure outcomes, never for install_disabled', async () => {
+    for (const source of ['mention', 'direct_message'] as const) {
+      for (const setup of [
+        () => completed(assistant('Answer.')),
+        () => {
+          statuses = [{ state: 'cancelled', worktreeId: 'e' }];
+        },
+        () => {
+          completed(assistant('Answer.'));
+          postAnswers = [{ ok: false, error: 'channel_not_found' }];
+        },
+      ]) {
+        row = rowFixture();
+        row.source = source;
+        statusCalls = [];
+        setup();
+        expect(await deliver()).toBe('ack');
+        expect(statusCalls).toEqual([ACTIVE]);
+      }
+    }
+    expect(outcome()).toBe('replied:post_failed');
+    row = rowFixture();
+    statusCalls = [];
+    botTokenAnswer = async () => null;
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('install_disabled');
+    expect(statusCalls).toEqual([]);
+  });
+
+  it('sets active once on a confirmed approval, not on later polls', async () => {
+    statuses = [{ state: 'waiting_on_user' }];
+    expect(await deliver()).toBe('nack');
+    expect(statusCalls).toEqual([ACTIVE]);
+    expect(await deliver({ attempt: 2 })).toBe('nack');
+    expect(await deliver({ attempt: 3 })).toBe('nack');
+    expect(statusCalls).toEqual([ACTIVE]);
+  });
+
+  it('skips while another row of the thread holds the status, from any sender', async () => {
+    otherRows = [other()];
+    completed(assistant('Answer.'));
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('replied');
+    expect(statusCalls).toEqual([]);
+  });
+
+  it('a holder parked on an approval or an acknowledgment, older than 3 h, finished, or a follow-up does not block', async () => {
+    const parked = [
+      other({ approvalPostedAt: new Date(START) }),
+      other({
+        finalKind: 'reply',
+        finalReservedAt: new Date(START),
+        finalPostedAt: new Date(START),
+        resultExpectedAt: new Date(START),
+      }),
+      other({ sentAt: new Date(START + 60_000 - SLACK_REPLY_EXPIRY_MS) }),
+      other({ replyCompletedAt: new Date(START), replyOutcome: 'replied' }),
+      other({ source: 'follow_up' }),
+      other({ threadTs: '1700000000.009900' }),
+    ];
+    for (const holder of parked) {
+      row = rowFixture();
+      otherRows = [holder];
+      statusCalls = [];
+      completed(assistant('Answer.'));
+      expect(await deliver()).toBe('ack');
+      expect(statusCalls).toEqual([ACTIVE]);
+    }
+  });
+
+  it('of two rows finishing one after the other, the first skips and the second sets active', async () => {
+    const second = other();
+    otherRows = [second];
+    completed(assistant('First.'));
+    expect(await deliver()).toBe('ack');
+    expect(statusCalls).toEqual([]);
+    const first = row;
+    if (first === null) throw new Error('no row');
+    row = second;
+    otherRows = [first];
+    completed(assistant('Second.'));
+    expect(await deliver()).toBe('ack');
+    expect(row?.replyOutcome).toBe('replied');
+    expect(statusCalls).toEqual([ACTIVE]);
+  });
+
+  it('a failed holder read or status call never changes the outcome; an unavailable view logs nothing', async () => {
+    holderFails = true;
+    completed(assistant('Answer.'));
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('replied');
+    expect(statusCalls).toEqual([]);
+
+    holderFails = false;
+    for (const [error, logged] of [
+      ['feature_disabled', false],
+      ['ratelimited', true],
+      ['request_failed', true],
+    ] as const) {
+      row = rowFixture();
+      logs.length = 0;
+      statusAnswers = [{ ok: false, error }];
+      completed(assistant('Answer.'));
+      expect(await deliver()).toBe('ack');
+      expect(outcome()).toBe('replied');
+      const failures = logs.filter(
+        (entry) => entry.message === 'slack_reply.status_failed',
+      );
+      expect(failures).toEqual(
+        logged
+          ? [
+              {
+                level: 'warn',
+                message: 'slack_reply.status_failed',
+                meta: expect.objectContaining({ slackError: error }),
+              },
+            ]
+          : [],
+      );
+    }
+  });
+
+  it('reads an unknown source as a mention, and a DM as itself', async () => {
+    expect(slackDispatchSourceOf('direct_message')).toBe('direct_message');
+    expect(slackDispatchSourceOf('something_new')).toBe('mention');
+    if (row !== null) row.source = slackDispatchSourceOf('something_new');
+    completed(assistant('Answer.'));
+    expect(await deliver()).toBe('ack');
+    expect(textOf(finalPosts()[0])).toBe(`<@${SENDER}> Answer.`);
+    expect(statusCalls).toEqual([ACTIVE]);
+  });
+});
+
+describe('hygiene', () => {
+  it('fits every outcome in 48 characters', () => {
+    expect(slackReplyOutcomes()).toContain('no_reply_needed');
+    for (const value of slackReplyOutcomes()) {
+      expect(value.length).toBeLessThanOrEqual(48);
+    }
+  });
+
+  it('keeps the read-back floor above the longest send a stop can leave in flight', () => {
+    expect(SLACK_REPLY_READBACK_FLOOR_MS).toBeGreaterThan(
+      2 * SLACK_REPLY_SLACK_CALL_TIMEOUT_MS +
+        SLACK_REPLY_RATE_LIMIT_WAIT_MAX_MS,
+    );
+  });
+
+  it('keeps the claim lease and the read-back window past the longest run', () => {
+    const inFlightSend =
+      2 * SLACK_REPLY_SLACK_CALL_TIMEOUT_MS +
+      SLACK_REPLY_RATE_LIMIT_WAIT_MAX_MS;
+    // A stopped run releases its claim at once, so the read-back floor (pinned
+    // above) guards its last send; the lease covers a run that is not stopped.
+    expect(SLACK_REPLY_CLAIM_LEASE_MS).toBeGreaterThan(
+      SLACK_REPLY_WORK_TIMEOUT_MS + inFlightSend,
+    );
+    // A send lands within the window after the stamp it was reserved under.
+    expect(SLACK_REPLY_READBACK_AFTER_MS).toBeGreaterThan(inFlightSend);
+  });
+
+  it('acks a malformed job and a missing row, nacks a load error', async () => {
+    expect(
+      await handleSlackReplyJob(
+        null,
+        { deliveryAttempt: 1, signal: new AbortController().signal },
+        deps(),
+      ),
+    ).toBe('ack');
+    row = null;
+    expect(await deliver()).toBe('ack');
+    const base = deps();
+    expect(
+      await handleSlackReplyJob(
+        JOB,
+        { deliveryAttempt: 1, signal: new AbortController().signal },
+        {
+          ...base,
+          store: { ...store, load: () => Promise.reject(new Error('db down')) },
+        },
+      ),
+    ).toBe('nack');
+  });
+
+  it('nacks on shutdown without posting', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    completed(assistant('Answer.'));
+    expect(await deliver({ signal: controller.signal })).toBe('nack');
+    expect(finalPosts()).toHaveLength(0);
+  });
+
+  it('releases the session on every refusal and result path', async () => {
+    for (const status of [
+      { state: 'timed_out_marker' },
+      { state: 'waiting_on_user' },
+      { state: 'not_found' },
+    ]) {
+      row = rowFixture();
+      releases = 0;
+      opens = 0;
+      statuses =
+        status.state === 'timed_out_marker'
+          ? [{ state: 'running' }]
+          : [
+              {
+                state:
+                  status.state === 'not_found'
+                    ? 'not_found'
+                    : 'waiting_on_user',
+              },
+            ];
+      await deliver();
+      expect(releases).toBe(opens);
+    }
+    openAnswer = async () => ({ ok: false, code: 'hosted_capacity' });
+    row = rowFixture();
+    expect(await deliver()).toBe('nack');
+    expect(finalPosts()).toHaveLength(0);
+  });
+});

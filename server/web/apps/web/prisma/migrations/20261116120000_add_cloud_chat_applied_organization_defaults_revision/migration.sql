@@ -1,0 +1,23 @@
+-- CAN-6237: cloud chats in a workspace an organization owns load that
+-- organization's default skills and plugins beside the workspace's own.
+--
+-- `cloud_chats.applied_organization_defaults_revision` records the owner
+-- organization's `organization_capability_defaults.revision` a chat's
+-- capability bundle was last built against. A chat whose value differs from
+-- its organization's current revision rebuilds its bundle before its next
+-- turn, as `applied_defaults_revision` does for the workspace's own defaults.
+--
+-- No backfill. NULL means built with no organization layer. Organization
+-- defaults stay empty until the settings page ships, so no existing chat is
+-- behind; once an organization sets defaults, each of its chats rebuilds once.
+--
+-- PUBLICATION REVIEW (docs/web-datastream-publication-changes.md):
+-- `cloud_chats` is in neither `init` nor any dated `_add_` publication
+-- migration, so this additive operational column needs no manual publication
+-- migration and no external Datastream configuration change.
+--
+-- Rollback: the column is new and optional. Dropping it only makes chats in
+-- organization workspaces rebuild once when it comes back.
+
+-- AlterTable
+ALTER TABLE "cloud_chats" ADD COLUMN     "applied_organization_defaults_revision" INTEGER;

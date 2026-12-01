@@ -1,0 +1,427 @@
+{
+  "type": "record",
+  "name": "EmailSendRequested",
+  "fields": [
+    {
+      "name": "schemaVersion",
+      "type": "int"
+    },
+    {
+      "name": "eventId",
+      "type": "string"
+    },
+    {
+      "name": "eventType",
+      "type": "string"
+    },
+    {
+      "name": "occurredAt",
+      "type": "string"
+    },
+    {
+      "name": "producer",
+      "type": "string"
+    },
+    {
+      "name": "brand",
+      "type": "string"
+    },
+    {
+      "name": "recipients",
+      "type": {
+        "type": "array",
+        "items": {
+          "type": "record",
+          "name": "Recipient",
+          "fields": [
+            {
+              "name": "email",
+              "type": "string"
+            },
+            {
+              "name": "name",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "payload",
+      "type": [
+        {
+          "type": "record",
+          "name": "RenewalReceiptPayload",
+          "fields": [
+            {
+              "name": "template",
+              "type": "string"
+            },
+            {
+              "name": "subscriptionId",
+              "type": "string"
+            },
+            {
+              "name": "productKey",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            },
+            {
+              "name": "amountUsd",
+              "type": "double"
+            },
+            {
+              "name": "periodStart",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            },
+            {
+              "name": "periodEnd",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            },
+            {
+              "name": "paymentIntentId",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "TopUpReceiptPayload",
+          "fields": [
+            {
+              "name": "template",
+              "type": "string"
+            },
+            {
+              "name": "amountUsd",
+              "type": "double"
+            },
+            {
+              "name": "paymentIntentId",
+              "type": "string"
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "AutoTopUpReceiptPayload",
+          "fields": [
+            {
+              "name": "template",
+              "type": "string"
+            },
+            {
+              "name": "amountUsd",
+              "type": "double"
+            },
+            {
+              "name": "paymentIntentId",
+              "type": "string"
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "PaymentFailedPayload",
+          "fields": [
+            {
+              "name": "template",
+              "type": "string"
+            },
+            {
+              "name": "subscriptionId",
+              "type": "string"
+            },
+            {
+              "name": "productKey",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            },
+            {
+              "name": "periodStart",
+              "type": "string"
+            },
+            {
+              "name": "attempt",
+              "type": "int"
+            },
+            {
+              "name": "nextRetryAt",
+              "type": "string"
+            },
+            {
+              "name": "reason",
+              "type": "string"
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "TopUpFailedPayload",
+          "fields": [
+            {
+              "name": "template",
+              "type": "string"
+            },
+            {
+              "name": "amountUsd",
+              "type": "double"
+            },
+            {
+              "name": "paymentIntentId",
+              "type": "string"
+            },
+            {
+              "name": "reason",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "WorkDigestPayload",
+          "fields": [
+            {
+              "name": "template",
+              "type": "string"
+            },
+            {
+              "name": "digestId",
+              "type": "string"
+            },
+            {
+              "name": "subjectType",
+              "type": "string"
+            },
+            {
+              "name": "cadence",
+              "type": "string"
+            },
+            {
+              "name": "subjectName",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            },
+            {
+              "name": "periodStart",
+              "type": "string"
+            },
+            {
+              "name": "periodEnd",
+              "type": "string"
+            },
+            {
+              "name": "headline",
+              "type": "string"
+            },
+            {
+              "name": "executiveSummaryMarkdown",
+              "type": "string"
+            },
+            {
+              "name": "viewUrl",
+              "type": "string"
+            },
+            {
+              "name": "unsubscribeUrl",
+              "type": "string"
+            },
+            {
+              "name": "turnCount",
+              "type": "double"
+            },
+            {
+              "name": "worktreeCount",
+              "type": "double"
+            },
+            {
+              "name": "pullRequestsMerged",
+              "type": "double"
+            },
+            {
+              "name": "planCount",
+              "type": "double"
+            },
+            {
+              "name": "contributorCount",
+              "type": "double"
+            },
+            {
+              "name": "variant",
+              "type": "string"
+            },
+            {
+              "name": "totalCostUsd",
+              "type": [
+                "null",
+                "double"
+              ],
+              "default": null
+            },
+            {
+              "name": "previousTotalCostUsd",
+              "type": [
+                "null",
+                "double"
+              ],
+              "default": null
+            },
+            {
+              "name": "previousPullRequestsMerged",
+              "type": [
+                "null",
+                "double"
+              ],
+              "default": null
+            },
+            {
+              "name": "previousPlanCount",
+              "type": [
+                "null",
+                "double"
+              ],
+              "default": null
+            },
+            {
+              "name": "previousWorktreeCount",
+              "type": [
+                "null",
+                "double"
+              ],
+              "default": null
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "InvitePayload",
+          "fields": [
+            {
+              "name": "template",
+              "type": "string"
+            },
+            {
+              "name": "kind",
+              "type": "string"
+            },
+            {
+              "name": "inviteCode",
+              "type": "string"
+            },
+            {
+              "name": "inviteUrl",
+              "type": "string"
+            },
+            {
+              "name": "senderName",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            },
+            {
+              "name": "organizationName",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            },
+            {
+              "name": "groupName",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            },
+            {
+              "name": "role",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            },
+            {
+              "name": "planName",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            },
+            {
+              "name": "personalMessage",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            },
+            {
+              "name": "expiresAt",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "GenericTemplatePayload",
+          "fields": [
+            {
+              "name": "template",
+              "type": "string"
+            },
+            {
+              "name": "templateKey",
+              "type": "string"
+            },
+            {
+              "name": "templateDataJson",
+              "type": "string"
+            },
+            {
+              "name": "businessKey",
+              "type": "string"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

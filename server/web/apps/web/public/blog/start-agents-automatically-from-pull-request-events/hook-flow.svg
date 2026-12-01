@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="760" viewBox="0 0 880 760" role="img" aria-labelledby="title desc">
+  <title id="title">From a pull request event to agent work</title>
+  <desc id="desc">The desktop app checks each worktree's pull request on GitHub. An event such as failed checks, a new review with inline comments or merge conflicts matches a hook. The hook then starts an agent chat, a pipeline or a shell command in that worktree.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="760" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">From a pull request event to agent work</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Hooks, desktop 0.25.3</text>
+    <rect x="52" y="156" width="776" height="80" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="205" font-size="25">The app checks each worktree's pull request on GitHub</text>
+    <path d="M440 236 L 440 274" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="284" width="776" height="210" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="76" y="326" font-size="27" font-weight="600">An event matches a hook, for example</text>
+    <text x="76" y="364" font-size="23">PR Checks Finished With Failures</text>
+    <text x="76" y="398" font-size="23">New PR Review With Inline Comments</text>
+    <text x="76" y="432" font-size="23">PR Merge Conflicts Detected</text>
+    <text x="76" y="466" font-size="23">Pre-commit Failure</text>
+    <path d="M250 494 L 160 542" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M440 494 L 440 542" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M630 494 L 720 542" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="552" width="236" height="110" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="76" y="596" font-size="27" font-weight="600">chat</text>
+    <text x="76" y="632" font-size="22">starts an agent</text>
+    <rect x="322" y="552" width="236" height="110" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="346" y="596" font-size="27" font-weight="600">pipeline</text>
+    <text x="346" y="632" font-size="22">runs with inputs</text>
+    <rect x="592" y="552" width="236" height="110" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="616" y="596" font-size="27" font-weight="600">command</text>
+    <text x="616" y="632" font-size="22">runs in the worktree</text>
+    <text x="52" y="712" font-size="22" fill="#526677">The desktop app has to be running; events are noticed on its next check.</text>
+  </g>
+</svg>

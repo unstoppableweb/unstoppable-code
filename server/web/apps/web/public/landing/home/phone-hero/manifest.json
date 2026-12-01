@@ -1,0 +1,215 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "e8cff497d40e58576fdce81f1125f0dbf9635b54",
+  "sourceSha256": {
+    "apps/web/src/components/unstoppable-home-app-window.tsx": "e0afed9474dec8d54ca6729b26c388931978c99b1535cb49fbae5d7013f85ff5",
+    "apps/web/src/components/unstoppable-home-app-window.module.css": "5611bd5ba06d61d8bc5209536c50e2b15365bfb44e16e8fecf3bf21b25356891",
+    "apps/web/src/components/unstoppable-home-sections.tsx": "00f9d3e0b4a9417a0b4799f222edc278bd1fef154840f5f33f3405e0c7647906",
+    "apps/web/src/components/unstoppable-home-sections.module.css": "867b27cd392e87b4b8291adb9a428410d9a0bb78059be4668f77f4fe9d23edfd",
+    "packages/ui-shared/src/assets/fonts/inter/InterVariable.woff2": "693b77d4f32ee9b8bfc995589b5fad5e99adf2832738661f5402f9978429a8e3",
+    "packages/ui-shared/src/assets/fonts/inter/InterVariable-Italic.woff2": "e564f652916db6c139570fefb9524a77c4d48f30c92928de9db19b6b5c7a262a"
+  },
+  "chromium": "145.0.7632.6",
+  "sharp": "0.34.5",
+  "source": "home-hero-panel from /code; reduced motion, loaded fonts/images, initial seeded chat",
+  "assets": [
+    {
+      "theme": "light",
+      "viewportWidth": 320,
+      "dpr": 1,
+      "file": "phone-hero-light-320-1x.webp",
+      "width": 272,
+      "height": 184,
+      "cssWidth": 272,
+      "cssHeight": 182.234375,
+      "sha256": "3ddec02602e0b638e6cd994c277295255efa7007a3f037f94f11c657b766a549"
+    },
+    {
+      "theme": "light",
+      "viewportWidth": 390,
+      "dpr": 1,
+      "file": "phone-hero-light-390-1x.webp",
+      "width": 342,
+      "height": 230,
+      "cssWidth": 342,
+      "cssHeight": 229.125,
+      "sha256": "708192674cf2fbe74545d7a139cb1d5b144ce4b2a981089f66a3f5e16ae71ad5"
+    },
+    {
+      "theme": "light",
+      "viewportWidth": 639,
+      "dpr": 1,
+      "file": "phone-hero-light-639-1x.webp",
+      "width": 591,
+      "height": 397,
+      "cssWidth": 591,
+      "cssHeight": 395.96875,
+      "sha256": "4ceb4804b35a8c9317ca3988895f830b4a710abc8c0fb3aa7dd79cfe5525d465"
+    },
+    {
+      "theme": "light",
+      "viewportWidth": 320,
+      "dpr": 2,
+      "file": "phone-hero-light-320-2x.webp",
+      "width": 544,
+      "height": 368,
+      "cssWidth": 272,
+      "cssHeight": 182.234375,
+      "sha256": "38c86c9f4962ff2173348357fdc7beb72a50bf4ba14b6d3369c9e10bf3e56f9f"
+    },
+    {
+      "theme": "light",
+      "viewportWidth": 390,
+      "dpr": 2,
+      "file": "phone-hero-light-390-2x.webp",
+      "width": 684,
+      "height": 460,
+      "cssWidth": 342,
+      "cssHeight": 229.125,
+      "sha256": "a4852bd320a1807e878d6da5dafcd2678c7cce965839e8f2030711cc0345e99f"
+    },
+    {
+      "theme": "light",
+      "viewportWidth": 639,
+      "dpr": 2,
+      "file": "phone-hero-light-639-2x.webp",
+      "width": 1182,
+      "height": 794,
+      "cssWidth": 591,
+      "cssHeight": 395.96875,
+      "sha256": "c99ffcfa4384db9637bea988c66ccaff5ea03bc3185ed9abf5f3f77fa0adb4d9"
+    },
+    {
+      "theme": "light",
+      "viewportWidth": 320,
+      "dpr": 3,
+      "file": "phone-hero-light-320-3x.webp",
+      "width": 816,
+      "height": 552,
+      "cssWidth": 272,
+      "cssHeight": 182.234375,
+      "sha256": "c2bccc461217f6eb38cb4a241c98bca61cdf65fc5fb30ef6f8cf03c4d03ca138"
+    },
+    {
+      "theme": "light",
+      "viewportWidth": 390,
+      "dpr": 3,
+      "file": "phone-hero-light-390-3x.webp",
+      "width": 1026,
+      "height": 690,
+      "cssWidth": 342,
+      "cssHeight": 229.125,
+      "sha256": "98638374bb062e06af9356ccff6fd5b748136b77af34672a442ddef135dd6198"
+    },
+    {
+      "theme": "light",
+      "viewportWidth": 639,
+      "dpr": 3,
+      "file": "phone-hero-light-639-3x.webp",
+      "width": 1773,
+      "height": 1191,
+      "cssWidth": 591,
+      "cssHeight": 395.96875,
+      "sha256": "19be24e883ee40552e44e6cd976ebdc4c7103ca478200f2efe3f9e41385abead"
+    },
+    {
+      "theme": "dark",
+      "viewportWidth": 320,
+      "dpr": 1,
+      "file": "phone-hero-dark-320-1x.webp",
+      "width": 272,
+      "height": 184,
+      "cssWidth": 272,
+      "cssHeight": 182.234375,
+      "sha256": "8aacd2756226760bc77d554d2ef18b13508ad81c344a8f272a698f84ef72d0ff"
+    },
+    {
+      "theme": "dark",
+      "viewportWidth": 390,
+      "dpr": 1,
+      "file": "phone-hero-dark-390-1x.webp",
+      "width": 342,
+      "height": 230,
+      "cssWidth": 342,
+      "cssHeight": 229.125,
+      "sha256": "1b9cd5557cc232de00cb6dee5f408d98b11f125745f651b0b21d6ec78d111af4"
+    },
+    {
+      "theme": "dark",
+      "viewportWidth": 639,
+      "dpr": 1,
+      "file": "phone-hero-dark-639-1x.webp",
+      "width": 591,
+      "height": 397,
+      "cssWidth": 591,
+      "cssHeight": 395.96875,
+      "sha256": "0353cf9fa94371397a1c6ee7ebdea7740998895a88ebada19122cafdeb91ac08"
+    },
+    {
+      "theme": "dark",
+      "viewportWidth": 320,
+      "dpr": 2,
+      "file": "phone-hero-dark-320-2x.webp",
+      "width": 544,
+      "height": 368,
+      "cssWidth": 272,
+      "cssHeight": 182.234375,
+      "sha256": "6894907a641877a69032bfa11f2a996450f71b6f34d247155491d596769db306"
+    },
+    {
+      "theme": "dark",
+      "viewportWidth": 390,
+      "dpr": 2,
+      "file": "phone-hero-dark-390-2x.webp",
+      "width": 684,
+      "height": 460,
+      "cssWidth": 342,
+      "cssHeight": 229.125,
+      "sha256": "c52591f02cbb608a911e255d0c39402af7903bb5c972f13e549cfb93eb426838"
+    },
+    {
+      "theme": "dark",
+      "viewportWidth": 639,
+      "dpr": 2,
+      "file": "phone-hero-dark-639-2x.webp",
+      "width": 1182,
+      "height": 794,
+      "cssWidth": 591,
+      "cssHeight": 395.96875,
+      "sha256": "b219379ad4890996427c0b1d3a9e6d781145503c969bd488edf84e6254e52d8d"
+    },
+    {
+      "theme": "dark",
+      "viewportWidth": 320,
+      "dpr": 3,
+      "file": "phone-hero-dark-320-3x.webp",
+      "width": 816,
+      "height": 552,
+      "cssWidth": 272,
+      "cssHeight": 182.234375,
+      "sha256": "1798c1a130e12cc69f320d0fb3d8c244e45ddc03e27ce82b4fcfa43ba34c3b51"
+    },
+    {
+      "theme": "dark",
+      "viewportWidth": 390,
+      "dpr": 3,
+      "file": "phone-hero-dark-390-3x.webp",
+      "width": 1026,
+      "height": 690,
+      "cssWidth": 342,
+      "cssHeight": 229.125,
+      "sha256": "539ee2c4028ba81e9a685419cd90d647aeb250d201819f016deee9e7d8598338"
+    },
+    {
+      "theme": "dark",
+      "viewportWidth": 639,
+      "dpr": 3,
+      "file": "phone-hero-dark-639-3x.webp",
+      "width": 1773,
+      "height": 1191,
+      "cssWidth": 591,
+      "cssHeight": 395.96875,
+      "sha256": "00e9e9a3e7983ae457e82c39cd6d28fee75215d8935622dc0b61dd97d8f0ed88"
+    }
+  ]
+}

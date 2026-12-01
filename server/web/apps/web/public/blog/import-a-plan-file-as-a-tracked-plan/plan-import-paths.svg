@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="620" viewBox="0 0 880 620" role="img" aria-labelledby="title desc">
+  <title id="title">Three ways a plan file reaches Plans</title>
+  <desc id="desc">A Markdown or text plan file reaches Plans in one of three ways: imported from the Search tab or Browse, suggested by a banner after a chat turn writes or mentions a matching file, or imported by the agent when asked. In Plans it gets the same Copy, Explore and Execute controls as a plan from plan mode. Browse can read files outside the worktree. Detection only suggests; nothing is imported until you choose it.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="620" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">From a plan file to a tracked plan</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Desktop version 0.26.11, Markdown and plain-text files</text>
+    <rect x="52" y="150" width="400" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="192" font-size="26" font-weight="600">Import plan</text>
+    <text x="78" y="226" font-size="23" fill="#526677">Search or Browse…</text>
+    <rect x="52" y="266" width="400" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="308" font-size="26" font-weight="600">Banner after a chat turn</text>
+    <text x="78" y="342" font-size="23" fill="#526677">a matching file, then Import</text>
+    <rect x="52" y="382" width="400" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="78" y="424" font-size="26" font-weight="600">Ask the agent</text>
+    <text x="78" y="458" font-size="23" fill="#526677">Import @file as a plan</text>
+    <path d="M456 198 L536 292" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M456 314 L536 314" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M456 430 L536 336" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="542" y="214" width="286" height="200" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="568" y="260" font-size="29" font-weight="600">Plans</text>
+    <text x="568" y="306" font-size="24">Copy</text>
+    <text x="568" y="342" font-size="24">Explore</text>
+    <text x="568" y="378" font-size="24">Execute</text>
+    <rect x="52" y="510" width="776" height="64" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="78" y="550" font-size="23">Detection only suggests: nothing is imported until you choose it.</text>
+  </g>
+</svg>

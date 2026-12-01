@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="740" viewBox="0 0 880 740" role="img" aria-labelledby="title desc">
+  <title id="title">One tree per chat</title>
+  <desc id="desc">A main chat hands work to three subagents. One is idle while its two helpers run, one is awaiting approval, and one is done. The Needs attention filter shows subagents awaiting approval or failed.</desc>
+  <rect width="880" height="740" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">One tree per chat</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Every card shows its status and model.</text>
+    <rect x="290" y="150" width="300" height="80" rx="12" fill="#E9EEFD"/>
+    <text x="440" y="200" font-size="30" font-weight="600" text-anchor="middle">Main chat</text>
+    <path d="M440 230v34M172 264H708M172 264v40M440 264v40M708 264v40" fill="none" stroke="#526677" stroke-width="2"/>
+    <rect x="52" y="304" width="240" height="116" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="74" y="346" font-size="25" font-weight="600">Update API types</text>
+    <text x="74" y="378" font-size="21" fill="#526677">Idle · 2 active below</text>
+    <text x="74" y="404" font-size="19" fill="#526677">model and changes</text>
+    <rect x="320" y="304" width="240" height="116" rx="12" fill="#FBEFD9" stroke="#C9962E" stroke-width="2"/>
+    <text x="342" y="346" font-size="25" font-weight="600">Migrate tests</text>
+    <text x="342" y="378" font-size="21" fill="#6B4A00">Awaiting approval</text>
+    <text x="342" y="404" font-size="19" fill="#6B4A00">model and changes</text>
+    <rect x="588" y="304" width="240" height="116" rx="12" fill="#DDEEE7"/>
+    <text x="610" y="346" font-size="25" font-weight="600">Update docs</text>
+    <text x="610" y="378" font-size="21" fill="#25735E">Done</text>
+    <text x="610" y="404" font-size="19" fill="#526677">model and changes</text>
+    <path d="M172 420v26M110 446H234M110 446v28M234 446v28" fill="none" stroke="#526677" stroke-width="2"/>
+    <rect x="52" y="474" width="116" height="84" rx="10" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="110" y="508" font-size="22" font-weight="600" text-anchor="middle">Helper</text>
+    <text x="110" y="538" font-size="19" fill="#315CD8" text-anchor="middle">Running</text>
+    <rect x="176" y="474" width="116" height="84" rx="10" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="234" y="508" font-size="22" font-weight="600" text-anchor="middle">Helper</text>
+    <text x="234" y="538" font-size="19" fill="#315CD8" text-anchor="middle">Running</text>
+    <rect x="320" y="474" width="508" height="84" rx="10" fill="none" stroke="#C9962E" stroke-width="2" stroke-dasharray="6 6"/>
+    <text x="574" y="508" font-size="22" font-weight="600" text-anchor="middle" fill="#6B4A00">Needs attention</text>
+    <text x="574" y="538" font-size="20" text-anchor="middle" fill="#6B4A00">awaiting approval or failed</text>
+    <text x="440" y="626" text-anchor="middle" font-size="23" fill="#526677">Open any card to read its chat, see its changes, or focus its branch.</text>
+    <text x="440" y="676" text-anchor="middle" font-size="21" fill="#526677">Task names are examples.</text>
+  </g>
+</svg>

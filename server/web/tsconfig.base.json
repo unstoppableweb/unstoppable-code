@@ -1,0 +1,146 @@
+{
+  "compilerOptions": {
+    "lib": [
+      "ES2020",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowSyntheticDefaultImports": true,
+    "esModuleInterop": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": [],
+    "noUnusedLocals": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitOverride": true,
+    "resolveJsonModule": true,
+    "paths": {
+      "@canopy/protocol": [
+        "./packages/protocol/src/index.ts"
+      ],
+      "@canopy/protocol/*": [
+        "./packages/protocol/src/*"
+      ],
+      "@canopy/artifact-crypto": [
+        "./packages/artifact-crypto/src/index.ts"
+      ],
+      "@canopy/artifact-crypto/*": [
+        "./packages/artifact-crypto/src/*"
+      ],
+      "@canopy/plugin-interop": [
+        "./packages/plugin-interop/src/index.ts"
+      ],
+      "@canopy/plugin-interop/*": [
+        "./packages/plugin-interop/src/*"
+      ],
+      "@canopy/backend-logging": [
+        "./packages/backend-logging/src/index.ts"
+      ],
+      "@canopy/backend-logging/*": [
+        "./packages/backend-logging/src/*"
+      ],
+      "@canopy/email-events": [
+        "./packages/events/email/src/index.ts"
+      ],
+      "@canopy/email-events/*": [
+        "./packages/events/email/src/*"
+      ],
+      "@canopy/email-templates": [
+        "./packages/events/email-templates/src/index.ts"
+      ],
+      "@canopy/pubsub": [
+        "./packages/pubsub/src/index.ts"
+      ],
+      "@canopy/pubsub/*": [
+        "./packages/pubsub/src/*"
+      ],
+      "@canopy/agent-actions": [
+        "./packages/agent-actions/src/index.ts"
+      ],
+      "@canopy/agent-actions/*": [
+        "./packages/agent-actions/src/*"
+      ],
+      "@canopy/remote-session": [
+        "./packages/remote-session/src/index.ts"
+      ],
+      "@canopy/agent-transcript": [
+        "./packages/agent-transcript/src/index.ts"
+      ],
+      "@canopy/agent-transcript/*": [
+        "./packages/agent-transcript/src/*"
+      ],
+      "@canopy/app-core": [
+        "./packages/app-core/src/index.ts"
+      ],
+      "@canopy/app-core/*": [
+        "./packages/app-core/src/*"
+      ],
+      "@canopy/ipc-canopy-client": [
+        "./packages/ipc-canopy-client/src/index.ts"
+      ],
+      "@canopy/ipc-canopy-client/*": [
+        "./packages/ipc-canopy-client/src/*"
+      ],
+      "@canopy/app-state": [
+        "./packages/app-state/src/index.ts"
+      ],
+      "@canopy/app-state/*": [
+        "./packages/app-state/src/*"
+      ],
+      "@canopy/ui-app": [
+        "./packages/ui-app/src/index.ts"
+      ],
+      "@canopy/ui-app/*": [
+        "./packages/ui-app/src/*"
+      ],
+      "@canopy/core-client": [
+        "./packages/core-client/src/index.ts"
+      ],
+      "@canopy/core-client/*": [
+        "./packages/core-client/src/*"
+      ],
+      "@canopy/core-transport": [
+        "./packages/core-transport/src/index.ts"
+      ],
+      "@canopy/core-transport/*": [
+        "./packages/core-transport/src/*"
+      ],
+      "@canopy/ui-shared": [
+        "./packages/ui-shared/src/index.ts"
+      ],
+      "@canopy/ui-shared/*": [
+        "./packages/ui-shared/src/*"
+      ],
+      "@canopy/ui-rich": [
+        "./packages/ui-rich/src/index.ts"
+      ],
+      "@canopy/ui-rich/*": [
+        "./packages/ui-rich/src/*"
+      ],
+      "@canopy/brand/current": [
+        "./.cache/brand/current/desktop-brand.ts"
+      ],
+      "@canopy/brand/web": [
+        "./.cache/brand/web-brands.ts"
+      ],
+      "@canopy/pipeline-interop": [
+        "./packages/pipeline-interop/src/index.ts"
+      ],
+      "@canopy/pipeline-interop/*": [
+        "./packages/pipeline-interop/src/*"
+      ],
+      "@canopy/mcp-oauth-core": [
+        "./packages/mcp-oauth-core/src/index.ts"
+      ],
+      "@canopy/memory-consolidation": [
+        "./packages/memory-consolidation/src/index.ts"
+      ],
+      "@canopy/memory-consolidation/*": [
+        "./packages/memory-consolidation/src/*"
+      ]
+    }
+  }
+}

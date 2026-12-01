@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="710" viewBox="0 0 880 710" role="img" aria-labelledby="title desc">
+  <title id="title">One request, a saved routine</title>
+  <desc id="desc">Babysit this PR retrieves a saved workflow. Review, fix, and verify until the pull request is ready for merge. Merging needs separate authorization.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M1 1 6 4 1 7" fill="none" stroke="#526677" stroke-width="1.4"/></marker>
+  </defs>
+  <rect width="880" height="710" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">One request, a saved routine</text>
+    <text x="52" y="118" font-size="25" fill="#526677">A familiar phrase carries the process.</text>
+    <rect x="52" y="158" width="776" height="104" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <path d="M80 193h28v21H93l-9 8v-8h-4z" fill="none" stroke="#315CD8" stroke-width="3" stroke-linejoin="round"/>
+    <text x="133" y="223" font-size="37" font-weight="500">“Babysit this PR”</text>
+    <path d="M440 277v40" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="52" y="348" font-size="26" fill="#526677">Saved workflow</text>
+    <g font-size="31" font-weight="500" text-anchor="middle">
+      <rect x="52" y="378" width="220" height="88" rx="10" fill="#E9EEFD"/>
+      <text x="162" y="433">Review</text>
+      <rect x="330" y="378" width="220" height="88" rx="10" fill="#E9EEFD"/>
+      <text x="440" y="433">Fix</text>
+      <rect x="608" y="378" width="220" height="88" rx="10" fill="#E9EEFD"/>
+      <text x="718" y="433">Verify</text>
+    </g>
+    <path d="M285 422h30" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M563 422h30" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <path d="M718 480v29H440v25" fill="none" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="228" y="550" width="424" height="70" rx="10" fill="#DDEEE7"/>
+    <path d="m253 585 10 10 18-22" fill="none" stroke="#25735E" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="303" y="596" font-size="31" font-weight="500">Ready for merge</text>
+    <text x="440" y="671" text-anchor="middle" font-size="25" fill="#526677">Merging needs separate authorization.</text>
+  </g>
+</svg>

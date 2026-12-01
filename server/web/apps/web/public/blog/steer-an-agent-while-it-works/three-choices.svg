@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">Three ways to handle a message sent during a turn</title>
+  <desc id="desc">A message sent while the agent's turn is running becomes a Queued row. Leave it and it is sent after the turn ends. Interrupt stops the turn and sends the message next. Steer hands the message to the running turn, which keeps going. Steer is offered for Claude and Codex chats.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">A message sent mid-turn</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Desktop app, version 1.7.1</text>
+    <rect x="52" y="150" width="250" height="300" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="200" font-size="29" font-weight="600">Queued</text>
+    <text x="80" y="244" font-size="23" fill="#526677">You send while</text>
+    <text x="80" y="274" font-size="23" fill="#526677">the agent works</text>
+    <text x="80" y="330" font-size="23" fill="#526677">Each row offers</text>
+    <text x="80" y="362" font-size="25">Steer</text>
+    <text x="80" y="396" font-size="25">Interrupt</text>
+    <rect x="370" y="150" width="458" height="86" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="396" y="190" font-size="25" font-weight="600">Leave it</text>
+    <text x="396" y="222" font-size="23" fill="#526677">Sent after the turn ends</text>
+    <rect x="370" y="257" width="458" height="86" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="396" y="297" font-size="25" font-weight="600">Interrupt</text>
+    <text x="396" y="329" font-size="23" fill="#526677">Stops the turn, sends this next</text>
+    <rect x="370" y="364" width="458" height="86" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="396" y="404" font-size="25" font-weight="600">Steer</text>
+    <text x="396" y="436" font-size="23" fill="#526677">Joins the turn, which keeps going</text>
+    <path d="M302 300 L364 193" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M302 300 L364 300" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M302 300 L364 407" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="490" width="776" height="100" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="532" font-size="23">Steer is offered for Claude and Codex chats.</text>
+    <text x="80" y="566" font-size="23" fill="#526677">Other harnesses keep the queue and Interrupt.</text>
+  </g>
+</svg>

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="820" viewBox="0 0 880 820" role="img" aria-labelledby="title desc">
+  <title id="title">Five chats, one flow</title>
+  <desc id="desc">Auto-scope keeps tickets agent-ready. Auto-implement starts building one ready ticket. The task router runs each task through QA, and it also takes tasks from you. A PR merges only after you watch the recording and say it works. On the side, the Slack CI bot fixes small breakages and the release approver approves release PRs.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M1 1 6 4 1 7" fill="none" stroke="#526677" stroke-width="1.4"/></marker>
+  </defs>
+  <rect width="880" height="820" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Five chats, one flow</text>
+    <text x="52" y="118" font-size="25" fill="#526677">I talk to the task router. The others keep it supplied.</text>
+    <g font-size="20" font-weight="600" fill="#526677" letter-spacing="1.5">
+      <text x="52" y="174">MAIN FLOW</text>
+      <text x="560" y="174">ON THE SIDE</text>
+    </g>
+    <rect x="52" y="192" width="460" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="232" font-size="28" font-weight="600">Auto-scope</text>
+    <text x="80" y="268" font-size="23" fill="#526677">Keeps tickets agent-ready</text>
+    <path d="M282 296v28" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="52" y="332" width="460" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="372" font-size="28" font-weight="600">Auto-implement</text>
+    <text x="80" y="408" font-size="23" fill="#526677">Starts building one ready ticket</text>
+    <path d="M282 436v28" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="52" y="472" width="460" height="96" rx="12" fill="#E9EEFD" stroke="#315CD8" stroke-width="2"/>
+    <text x="80" y="512" font-size="28" font-weight="600">Task router</text>
+    <text x="80" y="548" font-size="23" fill="#526677">Runs each task through QA</text>
+    <path d="M282 576v28" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <rect x="52" y="612" width="460" height="96" rx="12" fill="#DDEEE7"/>
+    <text x="80" y="652" font-size="28" font-weight="600">Your OK, then merge</text>
+    <text x="80" y="688" font-size="23" fill="#526677">Only after you say it works</text>
+    <rect x="544" y="144" width="300" height="300" rx="14" fill="none" stroke="#B9C2C8" stroke-width="1.5" stroke-dasharray="6 6"/>
+    <rect x="560" y="192" width="268" height="96" rx="12" fill="#FBEFD9"/>
+    <text x="584" y="232" font-size="26" font-weight="600">Slack CI bot</text>
+    <text x="584" y="268" font-size="21" fill="#6B4A00">Fixes small breakages</text>
+    <rect x="560" y="332" width="268" height="96" rx="12" fill="#FBEFD9"/>
+    <text x="584" y="372" font-size="26" font-weight="600">Release approver</text>
+    <text x="584" y="408" font-size="21" fill="#6B4A00">Approves release PRs</text>
+    <rect x="560" y="472" width="268" height="96" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="584" y="512" font-size="26" font-weight="600">You</text>
+    <text x="584" y="548" font-size="21" fill="#526677">Say what to build</text>
+    <path d="M552 520h-30" stroke="#526677" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="440" y="770" text-anchor="middle" font-size="23" fill="#526677">Small CI fixes merge on their own once AI review and CI pass.</text>
+  </g>
+</svg>

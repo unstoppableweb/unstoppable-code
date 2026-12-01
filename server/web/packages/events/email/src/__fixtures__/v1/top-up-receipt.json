@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "eventId": "b2c3d4e5-f6a7-5b8c-9d0e-1f2a3b4c5d6e",
+  "eventType": "EMAIL_SEND_REQUESTED",
+  "occurredAt": "2026-07-29T19:56:01.708Z",
+  "producer": "CANOPY_WEB",
+  "brand": "UNSTOPPABLE_CODE",
+  "recipients": [{ "email": "owner@example.com", "name": "Grace Hopper" }],
+  "payload": {
+    "template": "top-up-receipt",
+    "amountUsd": 25,
+    "paymentIntentId": "pi_topup_1"
+  }
+}

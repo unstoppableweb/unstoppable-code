@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="620" viewBox="0 0 880 620" role="img" aria-labelledby="t d">
+  <title id="t">Where imported T3 Code and OpenCode chats land</title>
+  <desc id="d">Diagram: T3 Code threads that ran on Claude or Codex, with that agent's record on your computer, continue in place. Other T3 Code threads and every OpenCode chat import as history only, read-only messages you can hand off to a new session. The source stores are only read, and project folders stay where they are.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#526677"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="880" height="620" rx="24" fill="#F7F6F1"/>
+  <text x="40" y="62" font-family="Inter, Arial, sans-serif" font-size="36" font-weight="600" fill="#142638">Where imported chats land</text>
+  <text x="40" y="100" font-family="Inter, Arial, sans-serif" font-size="25" fill="#526677">Settings › General › Import projects</text>
+  <rect x="40" y="130" width="380" height="110" rx="14" fill="#FFFFFF" stroke="#D8DDD9" stroke-width="2"/>
+  <text x="230" y="174" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="27" font-weight="600" fill="#142638">T3 Code thread</text>
+  <text x="230" y="210" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="23" fill="#526677">on Claude or Codex</text>
+  <rect x="460" y="130" width="380" height="110" rx="14" fill="#FFFFFF" stroke="#D8DDD9" stroke-width="2"/>
+  <text x="650" y="174" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="27" font-weight="600" fill="#142638">OpenCode chat, or</text>
+  <text x="650" y="210" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="23" fill="#526677">another T3 Code thread</text>
+  <path d="M230 242 L230 318" stroke="#526677" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+  <path d="M650 242 L650 318" stroke="#526677" stroke-width="2.5" fill="none" marker-end="url(#arrow)"/>
+  <rect x="40" y="324" width="380" height="120" rx="14" fill="#DDEEE7" stroke="#25735E" stroke-width="2"/>
+  <text x="230" y="374" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="29" font-weight="600" fill="#142638">Continues in place</text>
+  <text x="230" y="410" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="23" fill="#526677">Keep chatting</text>
+  <rect x="460" y="324" width="380" height="120" rx="14" fill="#E9EEFD" stroke="#315CD8" stroke-width="2"/>
+  <text x="650" y="374" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="29" font-weight="600" fill="#142638">History only</text>
+  <text x="650" y="410" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="23" fill="#526677">Read-only, hand off to go on</text>
+  <rect x="40" y="474" width="800" height="70" rx="14" fill="#FBEFD9" stroke="#6B4A00" stroke-width="2"/>
+  <text x="440" y="518" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="22" fill="#142638">Commit and push first: Code project chats open in a new worktree</text>
+  <text x="40" y="590" font-family="Inter, Arial, sans-serif" font-size="22" fill="#526677">The source stores are only read. Project folders stay where they are.</text>
+</svg>

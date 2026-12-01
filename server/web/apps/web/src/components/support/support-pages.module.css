@@ -1,0 +1,311 @@
+/*
+ * Help-center layout for the `/support` markdown silo. Hero, eyebrow, and
+ * heading typography come from shared marketing and typography utilities; this
+ * module owns only the support-specific search, category grid, article list,
+ * and single-column article reading layout.
+ *
+ * `--um-accent-*` tokens are scoped to `.pageHero`; the article page sits
+ * outside that scope, so accent references fall back to the theme accent.
+ */
+
+.lead {
+  max-width: 640px;
+  margin: 20px 0 0;
+  color: var(--fg-tertiary);
+}
+
+.searchForm {
+  display: flex;
+  width: min(100%, 640px);
+  gap: 10px;
+  margin-top: 32px;
+}
+
+.searchInput {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 48px;
+  padding: 0 16px;
+  border: 0.5px solid var(--bg-disabled);
+  border-radius: 12px;
+  background: var(--bg-primary);
+  color: var(--fg-primary);
+}
+
+.searchInput:focus-visible,
+:where(.searchForm) [data-control='support-search']:focus-visible,
+.contactButton:focus-visible,
+.contactMoreLink:focus-visible,
+.categoryCard:focus-visible,
+.articleLink:focus-visible,
+.breadcrumbLink:focus-visible {
+  outline: 2px solid var(--um-accent-text, var(--fg-accent));
+  outline-offset: 3px;
+}
+
+:where(.searchForm) [data-control='support-search'] {
+  flex: 0 0 auto;
+  min-height: 48px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--um-accent-solid);
+  color: var(--um-on-accent-ink);
+  cursor: pointer;
+}
+
+.section {
+  margin-top: 56px;
+}
+
+.sectionHeading {
+  margin: 0 0 20px;
+  color: var(--bg-inverse);
+}
+
+.categoryGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.categoryCard {
+  display: flex;
+  height: 100%;
+  flex-direction: column;
+  gap: 8px;
+  padding: 20px;
+  border: 0.5px solid var(--bg-disabled);
+  border-radius: 16px;
+  background: var(--bg-primary);
+  color: inherit;
+  text-decoration: none;
+  transition:
+    border-color 150ms ease,
+    transform 150ms ease;
+}
+
+.categoryCard:hover {
+  border-color: var(--um-accent-text, var(--fg-accent));
+  transform: translateY(-1px);
+}
+
+.categoryTitle {
+  margin: 0;
+  color: var(--bg-inverse);
+}
+
+.categoryDescription {
+  margin: 0;
+  color: var(--fg-tertiary);
+}
+
+.categoryCount {
+  margin-top: auto;
+  color: var(--fg-tertiary);
+}
+
+.articleList {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  border-top: 0.5px solid var(--bg-disabled);
+  list-style: none;
+}
+
+.articleListItem {
+  border-bottom: 0.5px solid var(--bg-disabled);
+}
+
+.articleLink {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 18px 0;
+  color: inherit;
+  text-decoration: none;
+}
+
+.articleLinkTitle {
+  color: var(--bg-inverse);
+}
+
+.articleLink:hover .articleLinkTitle {
+  color: var(--um-accent-text, var(--fg-accent));
+}
+
+.articleLinkDescription {
+  color: var(--fg-tertiary);
+}
+
+.emptyState {
+  margin: 0;
+  color: var(--fg-tertiary);
+}
+
+.breadcrumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 28px;
+  padding: 0;
+  color: var(--fg-tertiary);
+  list-style: none;
+}
+
+.breadcrumbLink {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  color: var(--bg-inverse);
+  text-decoration: none;
+}
+
+.breadcrumbLink:hover {
+  color: var(--fg-tertiary);
+}
+
+.articlePage {
+  /* The sticky marketing header's height, as `.publicContent` binds it in
+     unstoppable-marketing-pages.module.css. */
+  --public-header-offset: var(--uc-header-height);
+
+  width: min(100%, 840px);
+  margin: 0 auto;
+  padding: 80px 40px 120px;
+}
+
+.articleTitle {
+  margin: 0;
+  color: var(--bg-inverse);
+  text-wrap: balance;
+}
+
+.articleMeta {
+  margin: 20px 0 0;
+  color: var(--fg-tertiary);
+}
+
+.articleBody {
+  margin-top: 40px;
+  min-width: 0;
+}
+
+/* A heading opened by its anchor clears the sticky header, as on the
+   marketing pages. */
+.articleBody :is(h2, h3) {
+  scroll-margin-top: calc(var(--public-header-offset) + 16px);
+}
+
+.articleHero {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-top: 32px;
+  aspect-ratio: 1200 / 630;
+  border-radius: 16px;
+  object-fit: cover;
+}
+
+/* Bold marks interface labels in a support article, so a link needs its own
+   cue. Two classes outrank the landing sheet's `.root a` reset. */
+.articlePage .articleBody a {
+  color: var(--um-accent-text, var(--fg-accent));
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.articleFooter {
+  margin-top: 56px;
+  padding-top: 24px;
+  border-top: 0.5px solid var(--bg-disabled);
+}
+
+.contactCta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px 40px;
+  margin-top: 72px;
+  padding-top: 40px;
+  border-top: 0.5px solid var(--bg-disabled);
+}
+
+.contactHeading {
+  margin-bottom: 8px;
+}
+
+.contactBody {
+  max-width: 520px;
+  margin: 0;
+  color: var(--fg-tertiary);
+}
+
+.contactAddress {
+  color: var(--bg-inverse);
+  overflow-wrap: anywhere;
+}
+
+.contactActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 24px;
+}
+
+/* Two classes: the landing sheet's `.root a` resets link ink to inherit. */
+.contactCta .contactButton {
+  display: inline-flex;
+  min-height: 48px;
+  align-items: center;
+  padding: 0 24px;
+  border-radius: 999px;
+  background: var(--bg-inverse);
+  color: var(--bg-primary);
+  text-decoration: none;
+}
+
+.contactMoreLink {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  color: var(--bg-inverse);
+  text-decoration: none;
+}
+
+.contactMoreLink:hover {
+  color: var(--fg-tertiary);
+}
+
+@media (max-width: 640px) {
+  .searchForm {
+    flex-direction: column;
+  }
+
+  .section {
+    margin-top: 40px;
+  }
+
+  .categoryGrid {
+    grid-template-columns: 1fr;
+  }
+
+  .articlePage {
+    padding: 56px 16px 84px;
+  }
+
+  .contactCta {
+    margin-top: 56px;
+    padding-top: 32px;
+  }
+
+  .articleBody {
+    margin-top: 32px;
+  }
+}

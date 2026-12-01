@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="600" viewBox="0 0 880 600" role="img" aria-labelledby="title desc">
+  <title id="title">Loading an installed tool into a running chat</title>
+  <desc id="desc">You ask for an installed skill or MCP server the chat doesn't have; the agent searches what is installed, enables the match for this chat, and the turn resumes with your request. It never installs anything new.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="600" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Ask, enable, continue</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Deferred plugin loading, desktop version 0.29.0</text>
+    <rect x="52" y="160" width="236" height="230" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="206" font-size="27" font-weight="600">You ask</text>
+    <text x="76" y="248" font-size="23">for a skill or</text>
+    <text x="76" y="280" font-size="23">MCP server the</text>
+    <text x="76" y="312" font-size="23">chat lacks</text>
+    <rect x="322" y="160" width="236" height="230" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="346" y="206" font-size="27" font-weight="600">Agent finds</text>
+    <text x="346" y="248" font-size="23">it among what's</text>
+    <text x="346" y="280" font-size="23">installed and</text>
+    <text x="346" y="312" font-size="23">enables it</text>
+    <rect x="592" y="160" width="236" height="230" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="616" y="206" font-size="27" font-weight="600">Chat resumes</text>
+    <text x="616" y="248" font-size="23">with the item</text>
+    <text x="616" y="280" font-size="23">and your request</text>
+    <path d="M288 275 L316 275" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M558 275 L586 275" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="52" y="430" width="776" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="474" font-size="23">Installed items only: nothing is installed or signed in.</text>
+    <text x="80" y="510" font-size="23">Off per chat with the Deferred plugins switch.</text>
+  </g>
+</svg>

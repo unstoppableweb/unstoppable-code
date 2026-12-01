@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="760" viewBox="0 0 880 760" role="img" aria-labelledby="title desc">
+  <title id="title">Four ways a plan becomes a tracked plan</title>
+  <desc id="desc">A plan becomes a tracked plan in four ways: plan mode in a chat, which can start from Home, Create task or a Linear issue; the Import plan dialog, with From your chats, All files and Browse; the Track plan notice after a chat turn writes or mentions a plan file; or asking the agent to import a file. Every tracked plan is listed in the Plans card, where you review, comment, revise, copy and execute it. Import saves a copy, so later edits to the file don't update the plan.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="760" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Four ways a plan gets tracked</text>
+    <text x="52" y="118" font-size="25" fill="#526677">Each one ends in the same Plans card</text>
+
+    <rect x="52" y="160" width="400" height="112" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="203" font-size="28" font-weight="600">Plan mode in a chat</text>
+    <text x="76" y="242" font-size="23" fill="#526677">from Home, Create task or Linear</text>
+
+    <rect x="52" y="292" width="400" height="112" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="335" font-size="28" font-weight="600">Import plan dialog</text>
+    <text x="76" y="374" font-size="23" fill="#526677">From your chats, All files, Browse…</text>
+
+    <rect x="52" y="424" width="400" height="112" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="467" font-size="28" font-weight="600">Track plan notice</text>
+    <text x="76" y="506" font-size="23" fill="#526677">after a turn writes a plan file</text>
+
+    <rect x="52" y="556" width="400" height="112" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="599" font-size="28" font-weight="600">Ask the agent</text>
+    <text x="76" y="638" font-size="23" fill="#526677">Import @&lt;file&gt; as a plan</text>
+
+    <path d="M456 216 L554 380" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M456 348 L554 400" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M456 480 L554 428" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M456 612 L554 448" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+
+    <rect x="560" y="300" width="268" height="228" rx="12" fill="#E9EEFD" stroke="#315CD8" stroke-width="2"/>
+    <text x="584" y="346" font-size="30" font-weight="600">Plans card</text>
+    <text x="584" y="390" font-size="23" fill="#526677">Review and comment</text>
+    <text x="584" y="424" font-size="23" fill="#526677">Revise, then check</text>
+    <text x="584" y="458" font-size="23" fill="#526677">Copy as Markdown</text>
+    <text x="584" y="492" font-size="23" fill="#526677">Execute</text>
+
+    <text x="52" y="720" font-size="23" fill="#6B4A00">Import saves a copy: later edits to the file don't update the plan.</text>
+  </g>
+</svg>

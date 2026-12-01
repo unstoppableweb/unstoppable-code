@@ -1,0 +1,15 @@
+-- AlterEnum
+-- Adds the negative credit-clawback ledger type written when a CREDIT_TOP_UP
+-- charge is refunded or charged back (`refund-service.ts`). Structurally an
+-- expiry row (FIFO-consumes the live tail, clamped so the balance never goes
+-- negative) — distinct from `REFUND`, which is a POSITIVE credit.
+--
+-- Added in its own migration: a new enum value cannot be referenced in the same
+-- transaction it is created in.
+--
+-- Datastream: `ai_credit_ledger_entries` is published WHOLE-TABLE, and adding an
+-- enum LABEL does not change the column list or the column's Datastream unified
+-- type (Postgres enums map to STRING), so no publication migration and no
+-- destination schema change are required — only a new string value appears in
+-- the existing `transaction_type` column.
+ALTER TYPE "AiCreditTransactionType" ADD VALUE 'REFUND_CLAWBACK';

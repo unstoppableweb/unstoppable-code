@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="620" viewBox="0 0 880 620" role="img" aria-labelledby="title desc">
+  <title id="title">What an agent combines and where it appears</title>
+  <desc id="desc">An agent has a name and a model ID that wrap a base model, instructions and plugins. It appears in the Agents group of model pickers and can be named in pipelines. At run time the base model runs with the instructions added to its system prompt and the plugins turned on alongside the chat's own.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="620" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">One agent, chosen like a model</text>
+    <text x="52" y="116" font-size="25" fill="#526677">Agents, desktop 0.28.0</text>
+    <rect x="52" y="150" width="400" height="340" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="78" y="196" font-size="29" font-weight="600">Name and model ID</text>
+    <text x="78" y="230" font-size="22" fill="#526677">agent_model_ followed by your ID</text>
+    <rect x="78" y="252" width="348" height="62" rx="10" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="100" y="292" font-size="24">Claude, Codex or Ollama model</text>
+    <rect x="78" y="326" width="348" height="62" rx="10" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="100" y="366" font-size="24">Instructions</text>
+    <rect x="78" y="400" width="348" height="62" rx="10" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="100" y="440" font-size="24">Plugins, skills, MCP servers</text>
+    <path d="M456 250 L 516 220" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M456 390 L 516 420" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <rect x="526" y="160" width="302" height="120" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="550" y="204" font-size="26" font-weight="600">Model pickers</text>
+    <text x="550" y="242" font-size="23">Agents group</text>
+    <rect x="526" y="360" width="302" height="120" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="550" y="404" font-size="26" font-weight="600">Pipelines</text>
+    <text x="550" y="442" font-size="23">Named by model ID</text>
+    <text x="52" y="548" font-size="23" fill="#526677">At run time: the base model, plus your instructions,</text>
+    <text x="52" y="580" font-size="23" fill="#526677">with your plugins added to the chat's own.</text>
+  </g>
+</svg>

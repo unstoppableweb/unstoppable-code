@@ -1,0 +1,527 @@
+/*
+ * Product mockups inside the homepage power-user feature tiles
+ * (see unstoppable-home-mockups.tsx). Based on Figma with a simplified cost
+ * dashboard for the numbered steps; colors
+ * are design-system tokens only:
+ *   #fafafa card surface        -> --bg-primary
+ *   rgba(0,0,0,.64) secondary   -> --fg-secondary
+ *   rgba(0,0,0,.4/.48) tertiary -> --fg-quaternary
+ *   rgba(0,0,0,.06) active tab  -> --bg-subtle
+ *   #ea0000 / #00882d deltas    -> --fg-destructive / --fg-positive
+ *   #2264ff "Show more"         -> --fg-accent
+ *   card rings / shadows        -> --shadow-2xs / --shadow-xl (the 12% ink
+ *                                  hairline is drawn by the tile's mock wrapper)
+ */
+.card {
+  position: relative;
+  box-sizing: border-box;
+  user-select: none;
+  overflow: hidden;
+  border-radius: 16px;
+  background: var(--bg-primary);
+  box-shadow: var(--shadow-xl);
+  color: var(--fg-primary);
+  font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
+  font-weight: 400;
+  text-align: left;
+}
+
+.card p {
+  margin: 0;
+}
+
+/* 12px fade into the card surface along the bottom edge (Figma 57:28785). */
+.cardFade {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 12px;
+  background: linear-gradient(to bottom, transparent, var(--bg-primary));
+}
+
+/* ------------------------------------------------------------------------ */
+/* Organization dashboard artwork (420 x 288)                               */
+/* ------------------------------------------------------------------------ */
+
+.dashboard {
+  width: 420px;
+  height: 288px;
+}
+
+.dashboardHeader {
+  position: absolute;
+  top: 24px;
+  left: 24px;
+  display: flex;
+  width: 372px;
+  align-items: center;
+  gap: 12px;
+}
+
+.orgLogo {
+  display: block;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  color: var(--bg-inverse);
+}
+
+.orgLogoInk {
+  fill: var(--bg-secondary);
+}
+
+.orgCopy {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 0;
+  flex-direction: column;
+}
+
+.orgName {
+  font-size: 20px;
+  line-height: 28px;
+}
+
+.orgMeta {
+  color: var(--fg-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  white-space: pre;
+}
+
+.tabs {
+  position: absolute;
+  top: 90px;
+  left: 24px;
+  display: flex;
+  width: 372px;
+  align-items: center;
+  gap: 6px;
+}
+
+.tab {
+  display: inline-flex;
+  height: 26px;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px 3px 5px;
+  border-radius: 8px;
+  color: var(--fg-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.tab[data-active='true'] {
+  background: var(--bg-subtle);
+  color: var(--fg-primary);
+}
+
+.tabIcon {
+  display: flex;
+  width: 13px;
+  height: 13px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Hover affordances so the captures feel like the live product. */
+.tab,
+.stat,
+.feedEntry,
+.feedMore,
+.moreIcon {
+  transition: background-color 120ms ease;
+}
+
+.tab:not([data-active='true']):hover {
+  background: color-mix(in oklab, var(--bg-inverse) 3%, transparent);
+}
+
+.stat:hover {
+  background: var(--bg-base);
+}
+
+.feedMore:hover {
+  text-decoration: underline;
+}
+
+.statGrid {
+  position: absolute;
+  top: 144px;
+  left: 24px;
+  display: flex;
+  width: 372px;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.statRow {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Metric card: ring, 10px radius, label / value / period footer. */
+.stat {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 0;
+  height: 116px;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+  padding-top: 12px;
+  border-radius: 10px;
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-2xs);
+}
+
+.stat[data-compact='true'] {
+  gap: 6px;
+  padding-top: 10px;
+}
+
+.statBody {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 12px;
+}
+
+.stat[data-compact='true'] .statBody {
+  gap: 0;
+  padding: 0 10px;
+}
+
+.statLabel {
+  color: var(--fg-secondary);
+  min-height: 32px;
+  font-size: 12px;
+  line-height: 16px;
+  text-wrap: pretty;
+}
+
+.stat[data-compact='true'] .statLabel {
+  font-size: 10px;
+}
+
+.statValue {
+  font-size: 20px;
+  line-height: 28px;
+  white-space: nowrap;
+}
+
+.statFooter {
+  margin-top: auto;
+  padding: 6px 12px;
+  border-top: 0.5px solid color-mix(in oklab, var(--bg-inverse) 4%, transparent);
+  border-radius: 0 0 10px 10px;
+  background: linear-gradient(
+    to bottom,
+    color-mix(in oklab, var(--bg-inverse) 3%, transparent),
+    transparent
+  );
+  color: var(--fg-quaternary);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.stat[data-compact='true'] .statFooter {
+  padding: 4px 10px;
+}
+
+.statDelta[data-tone='bad'] {
+  color: var(--fg-destructive);
+}
+
+.statDelta[data-tone='good'] {
+  color: var(--fg-positive);
+}
+
+/* Restore the original full organization artwork without changing step 4. */
+.dashboard[data-variant='organization'] {
+  width: 600px;
+  height: 424px;
+}
+
+.dashboard[data-variant='organization'] .dashboardHeader {
+  top: 43.5px;
+  left: 80px;
+  width: 440px;
+  gap: 16px;
+}
+
+.dashboard[data-variant='organization'] .orgLogo {
+  width: 36px;
+  height: 36px;
+}
+
+.dashboard[data-variant='organization'] .orgName {
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.dashboard[data-variant='organization'] .orgMeta {
+  font-size: 11px;
+}
+
+.dashboard[data-variant='organization'] .tabs {
+  top: 107.5px;
+  left: 80px;
+  width: 440px;
+}
+
+.dashboard[data-variant='organization'] .tab {
+  height: 24px;
+  gap: 6px;
+  padding: 4px 8px 4px 6px;
+  font-size: 11px;
+}
+
+.dashboard[data-variant='organization'] .statGrid {
+  top: 155.5px;
+  left: 80px;
+  width: 440px;
+}
+
+.dashboard[data-variant='organization'] .stat {
+  height: auto;
+}
+
+.dashboard[data-variant='organization'] .statLabel {
+  min-height: 0;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.dashboard[data-variant='organization'] .statValue {
+  font-size: 14px;
+  line-height: 24px;
+}
+
+.dashboard[data-variant='organization'] .statFooter {
+  margin-top: 0;
+  padding: 4px 12px;
+  font-size: 10px;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Team feed (305 x 460, top corners only; the tile clips the bottom)       */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * 460px are visible before the tile clips the card; the extra height keeps the
+ * card's bottom edge out of sight at every scale, and the fade sits just above
+ * the clip line so the content dissolves like the other captures.
+ */
+.feed {
+  position: relative;
+  display: flex;
+  width: 305px;
+  height: 520px;
+  flex-direction: column;
+  gap: 24px;
+  padding: 24px;
+  border-radius: 16px 16px 0 0;
+}
+
+.feedFade {
+  position: absolute;
+  top: 424px;
+  right: 0;
+  left: 0;
+  height: 36px;
+  background: linear-gradient(to bottom, transparent, var(--bg-primary));
+}
+
+.feedEntryGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.feedDivider {
+  width: 100%;
+  height: 0.5px;
+  background: color-mix(in oklab, var(--bg-inverse) 12%, transparent);
+}
+
+.feedEntry {
+  display: flex;
+  width: 256px;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.feedHeader {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 12px;
+}
+
+.feedAuthor {
+  position: relative;
+  min-width: 0;
+  height: 34px;
+  flex: 1 1 0;
+}
+
+.feedName,
+.feedAction {
+  position: absolute;
+  right: 0;
+  left: 0;
+  overflow: hidden;
+  line-height: 16px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.feedName {
+  top: 0;
+  font-size: 12px;
+  font-weight: var(--font-weight-medium);
+}
+
+.feedAction {
+  top: 18px;
+  color: var(--fg-secondary);
+  font-size: 11px;
+}
+
+.moreIcon {
+  display: flex;
+  width: 15px;
+  height: 15px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-secondary);
+}
+
+.feedBody {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.feedTitle {
+  font-weight: var(--font-weight-medium);
+}
+
+.feedText {
+  color: var(--fg-secondary);
+}
+
+.feedMore {
+  color: var(--fg-accent);
+  font-weight: var(--font-weight-medium);
+}
+
+.feedFooter {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-secondary);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.branchIcon {
+  display: flex;
+  width: 11px;
+  height: 11px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-tertiary);
+}
+
+.feedBranch {
+  min-width: 0;
+  flex: 1 1 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.feedAge {
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Digest (600 x 424)                                                       */
+/* ------------------------------------------------------------------------ */
+
+.digest {
+  width: 600px;
+  height: 424px;
+}
+
+.digestDate,
+.digestTitle,
+.digest > .statRow,
+.digestSection {
+  position: absolute;
+  left: 80px;
+  width: 440px;
+}
+
+.digestDate {
+  top: 43.5px;
+  color: var(--fg-secondary);
+  font-size: 10px;
+  line-height: 16px;
+}
+
+.digestTitle {
+  top: 67.5px;
+  font-size: 18px;
+  line-height: 24px;
+}
+
+.digest > .statRow {
+  top: 111.5px;
+}
+
+.digestSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.digestSummary {
+  top: 243.5px;
+}
+
+.digestHighlights {
+  top: 379.5px;
+}
+
+.digestHeading {
+  height: 24px;
+  font-size: 14px;
+  line-height: 24px;
+}
+
+.digestText,
+.digestList {
+  color: var(--fg-secondary);
+  font-size: 10px;
+  line-height: 16px;
+}
+
+.digestList {
+  margin: 0;
+  padding-left: 15px;
+}

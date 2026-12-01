@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="640" viewBox="0 0 880 640" role="img" aria-labelledby="title desc">
+  <title id="title">The nine code graph tools in three groups</title>
+  <desc id="desc">Status and building: GetCodeGraphContext and BuildOrUpdateCodeGraph. Finding code: QueryCodeGraph, SearchCodeGraph, ExplainCodeSymbol and GetImpactRadius. Reviewing a change against a base branch: DetectChangedSymbols, CompareChangeImpact and GetReviewContext. Only BuildOrUpdateCodeGraph builds; the others read the graph that exists.</desc>
+  <rect width="880" height="640" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">Nine tools, three jobs</text>
+    <text x="52" y="116" font-size="25" fill="#526677">What an agent can ask the graph</text>
+    <rect x="52" y="150" width="776" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="76" y="192" font-size="26" font-weight="600">Status and building</text>
+    <text x="76" y="232" font-size="23">GetCodeGraphContext, BuildOrUpdateCodeGraph</text>
+    <rect x="52" y="280" width="776" height="140" rx="12" fill="#E9EEFD" stroke="#315CD8"/>
+    <text x="76" y="322" font-size="26" font-weight="600">Finding code</text>
+    <text x="76" y="362" font-size="23">QueryCodeGraph, SearchCodeGraph,</text>
+    <text x="76" y="394" font-size="23">ExplainCodeSymbol, GetImpactRadius</text>
+    <rect x="52" y="440" width="776" height="110" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="76" y="482" font-size="26" font-weight="600">Reviewing a change against a base</text>
+    <text x="76" y="522" font-size="23">DetectChangedSymbols, CompareChangeImpact, GetReviewContext</text>
+    <text x="52" y="596" font-size="23" fill="#526677">Only BuildOrUpdateCodeGraph builds; the rest read what exists.</text>
+  </g>
+</svg>

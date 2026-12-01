@@ -1,0 +1,19 @@
+# HTTPS for the `tls` profile. Caddy gets a certificate for CANOPY_DOMAIN
+# automatically; the domain's DNS must point at this server, and ports 80 and
+# 443 must be reachable from the internet.
+#
+# reverse_proxy passes the Host header through unchanged, which the server
+# needs to recognize its own address. It replaces X-Forwarded-For with the
+# address it saw, so CANOPY_TRUSTED_PROXY_HOPS stays at its default, 0.
+
+{$CANOPY_DOMAIN} {
+	# Remote Control connections go to the device relay. With this, set
+	# DEVICE_RELAY_URL=wss://<your domain> in .env.
+	handle /v2/connect {
+		reverse_proxy device-relay:8080
+	}
+
+	handle {
+		reverse_proxy web:3000
+	}
+}

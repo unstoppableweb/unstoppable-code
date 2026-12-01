@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="700" viewBox="0 0 880 700" role="img" aria-labelledby="title desc">
+  <title id="title">How an upload is approved</title>
+  <desc id="desc">How an upload is approved. The agent asks to attach a project file to a page. A card in the chat asks, for example, Upload app.zip to dashboard.example?, even in Full Access. You approve it, or remember that site for the chat, the project or everywhere. The file is attached to the page's file field, and the page can use it straight away. File and site names are examples.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#526677"/></marker>
+  </defs>
+  <rect width="880" height="700" rx="16" fill="#F7F6F1"/>
+  <g font-family="Inter, Arial, sans-serif" fill="#142638">
+    <text x="52" y="74" font-size="36" font-weight="600">How an upload is approved</text>
+    <text x="52" y="118" font-size="25" fill="#526677">The chat names the file and the site first.</text>
+    <rect x="52" y="150" width="776" height="110" rx="12" fill="#FFFFFF" stroke="#D8DDD9"/>
+    <text x="80" y="196" font-size="29" font-weight="600">1. The agent asks to attach a file</text>
+    <text x="80" y="236" font-size="23">A project file, a download or a chat attachment</text>
+    <rect x="52" y="300" width="776" height="110" rx="12" fill="#FBEFD9" stroke="#6B4A00"/>
+    <text x="80" y="346" font-size="29" font-weight="600">2. The chat asks you</text>
+    <text x="80" y="386" font-size="23">“Upload app.zip to dashboard.example?”</text>
+    <rect x="52" y="450" width="776" height="110" rx="12" fill="#DDEEE7" stroke="#25735E"/>
+    <text x="80" y="496" font-size="29" font-weight="600">3. Approve it, or remember the site</text>
+    <text x="80" y="536" font-size="23">The file is attached; the page can use it now</text>
+    <path d="M440 260 V 296" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <path d="M440 410 V 446" stroke="#526677" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="440" y="616" text-anchor="middle" font-size="23" fill="#526677">Full Access still asks. File and site names are examples.</text>
+    <text x="440" y="652" text-anchor="middle" font-size="23" fill="#526677">Rules can also be added in Settings, Approvals.</text>
+  </g>
+</svg>
