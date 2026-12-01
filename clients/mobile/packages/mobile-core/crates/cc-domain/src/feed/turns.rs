@@ -307,7 +307,9 @@ fn tool_category(part: &Part) -> StepCategory {
         "Monitor" => C::Monitor,
         "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "TodoWrite" => C::Tasks,
         "Task" | "Agent" | "SendMessage" | "TaskOutput" => C::Agent,
-        "AskUserQuestion" => C::AskUser,
+        // `tool_family` already gives these names `ask-user`; this covers a
+        // part without a family.
+        _ if super::is_ask_user_tool(name) => C::AskUser,
         _ if name.starts_with("mcp__") => C::Mcp,
         _ => C::Other,
     }

@@ -634,7 +634,10 @@ impl Actor {
             chat: chat.clone(),
             advisor,
             registry: None,
-            projection: None,
+            // An Orchestrator chat's projection (`app-advisor:settings-view`)
+            // is browser-only: this core always runs as a mobile controller,
+            // whose profile refuses it, so it reads as none without the call.
+            projection: advisor.then_some(Ok(Value::Null)),
             preferences: None,
             projects: None,
             first: None,
@@ -650,9 +653,7 @@ impl Actor {
             part: Part::Projection,
             result,
         };
-        if advisor {
-            self.composer_call("app-advisor:settings-view", vec![], make);
-        } else {
+        if !advisor {
             self.composer_call(
                 "desktop:session-snapshot",
                 vec![json!({

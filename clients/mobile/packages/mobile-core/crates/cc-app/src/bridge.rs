@@ -657,6 +657,10 @@ impl Inner {
             .clone()
             .filter(|relay| relay.alive())
     }
+    /// [`RelayConnector::rearm`]: for a step the person took.
+    pub(crate) fn rearm_relay(&self) {
+        self.relays.rearm();
+    }
     async fn ensure_relay(&self) -> Result<Arc<dyn RelayPort>> {
         if let Some(relay) = self.current_relay() {
             return Ok(relay);
@@ -665,6 +669,8 @@ impl Inner {
         if let Some(relay) = self.current_relay() {
             return Ok(relay);
         }
+        // A replaced connector refuses the open: no token for it.
+        self.relays.usable()?;
         let (generation, number) = {
             let mut slot = lock(&self.relay);
             slot.openings += 1;
@@ -1056,7 +1062,10 @@ impl Inner {
                                 flag.store(
                                     matches!(
                                         end.code,
-                                        "peer_offline" | "undeliverable" | "relay_closed"
+                                        "peer_offline"
+                                            | "undeliverable"
+                                            | "relay_closed"
+                                            | "relay_replaced"
                                     ),
                                     Ordering::SeqCst,
                                 );

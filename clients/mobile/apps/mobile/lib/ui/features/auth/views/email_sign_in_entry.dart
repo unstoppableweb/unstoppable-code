@@ -8,8 +8,11 @@ import 'package:provider/provider.dart';
 
 /// Probe failures/old servers hide only this entry, preserving social access.
 class EmailSignInEntry extends StatefulWidget {
-  const EmailSignInEntry({required this.enabled, super.key});
+  const EmailSignInEntry({required this.enabled, this.topGap = 12, super.key});
   final bool enabled;
+
+  /// The gap above the button: none when no provider button sits above it.
+  final double topGap;
   @override
   State<EmailSignInEntry> createState() => _EmailSignInEntryState();
 }
@@ -48,7 +51,7 @@ class _EmailSignInEntryState extends State<EmailSignInEntry>
       return const SizedBox.shrink();
     }
     return Padding(
-      padding: const EdgeInsets.only(top: 12),
+      padding: EdgeInsets.only(top: widget.topGap),
       child: OutlinedButton.icon(
         icon: const Icon(Icons.email_outlined),
         label: const Text('Continue with email'),
@@ -56,7 +59,10 @@ class _EmailSignInEntryState extends State<EmailSignInEntry>
             ? null
             : () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
-                  builder: (_) => EmailAuthScreen(repository: repository),
+                  builder: (_) => EmailAuthScreen(
+                    repository: repository,
+                    signUpClosed: auth.signInOptions.signUpClosed,
+                  ),
                 ),
               ),
       ),

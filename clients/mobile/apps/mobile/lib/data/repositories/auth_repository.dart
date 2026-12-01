@@ -3,6 +3,7 @@ import 'package:mobile/config/app_config.dart';
 import 'package:mobile/data/models/apple_native_result.dart';
 import 'package:mobile/data/models/auth_session.dart';
 import 'package:mobile/data/models/auth_user.dart';
+import 'package:mobile/data/models/sign_in_options.dart';
 import 'package:mobile/data/models/social_provider.dart';
 import 'package:mobile/data/models/social_sign_in_result.dart';
 import 'package:mobile/data/services/api_client.dart';
@@ -222,6 +223,8 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
 
   @override
   Future<bool> emailAuthAvailable() => _emailAuth.available();
+  @override
+  Future<SignInOptions> signInOptions() => _emailAuth.signInOptions();
   @override
   Future<void> signUpWithEmail(String email, String password) =>
       _emailAuth.signUp(email, password);
@@ -533,7 +536,7 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
   /// already completed, nonce mismatch), so this message names the causes a
   /// user can do something about rather than claiming a specific one.
   static String _messageForOAuthError(String error) {
-    switch (error) {
+    switch (error.toLowerCase()) {
       case 'two_factor_required':
         // Reached only if the server omitted a challenge token (older backend);
         // the interactive TOTP flow handles the normal case upstream.
@@ -545,6 +548,9 @@ final class HttpAuthRepository implements AuthRepository, EmailAuthRepository {
         return 'Sign-in timed out or was interrupted. Please try again.';
       case 'no_session':
         return 'Sign-in did not complete. Please try again.';
+      // Closed sign-up refused a new account (CAN-8123).
+      case 'sign_up_closed':
+        return signUpClosedMessage;
       // `access_denied` never reaches here — signInWithSocial returns null for
       // it, because a deliberate cancellation is not a failure.
       //

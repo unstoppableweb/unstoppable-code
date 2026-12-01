@@ -1,3 +1,4 @@
+import 'package:mobile/data/models/sign_in_options.dart';
 import 'package:mobile/data/models/social_sign_in_result.dart';
 
 sealed class EmailSignInResult {
@@ -16,6 +17,9 @@ final class EmailSignInComplete extends EmailSignInResult {
 
 abstract interface class EmailAuthRepository {
   Future<bool> emailAuthAvailable();
+
+  /// What the server offers: email, providers, and closed sign-up.
+  Future<SignInOptions> signInOptions();
   Future<void> signUpWithEmail(String email, String password);
   Future<void> verifyEmailCode(String email, String code);
   Future<void> requestEmailPasswordReset(String email);

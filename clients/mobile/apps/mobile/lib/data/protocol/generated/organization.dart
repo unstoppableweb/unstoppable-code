@@ -166,10 +166,12 @@ class EnforcedSyncScopes {
 }
 
 class OrganizationDetail {
-  const OrganizationDetail({this.allowExternalContainerSharing, required this.canViewUsageStats, this.enforceMemberDataSharing, this.enforcedSync, required this.githubConnection, required this.id, this.isPersonal, this.logoUrl, required this.members, required this.name, required this.subTeams, required this.usageStatsMinRole, required this.viewerRole});
+  const OrganizationDetail({this.allowExternalContainerSharing, this.allowPublicArtifactSharing, required this.canViewUsageStats, this.enforceMemberDataSharing, this.enforcedSync, required this.githubConnection, required this.id, this.isPersonal, this.logoUrl, required this.members, required this.name, required this.subTeams, required this.usageStatsMinRole, required this.viewerRole});
 
   /// Whether members may share worktrees and Cowork work with people outside the organization by email. Off unless an owner or admin turns it on. Optional for the same back-compat reason as `enforceMemberDataSharing`; the service always populates it.
   final bool? allowExternalContainerSharing;
+  /// Whether members may turn on public links for shared artifacts this organization governs (CAN-8018), as on  {@link  OrganizationConfigDetail } . Optional for the same back-compat reason; the service always populates it.
+  final bool? allowPublicArtifactSharing;
   /// Whether the viewer's role currently clears `usageStatsMinRole`.
   final bool canViewUsageStats;
   /// Master switch for data-sharing enforcement. A sibling of `enforcedSync`, not a key inside it, so flipping the master never has to resend the scopes. Optional here for the same back-compat reason as `enforcedSync`; the service always populates it, and the settings surface reads the required field on  {@link  OrganizationConfigDetail }  instead.
@@ -192,6 +194,7 @@ class OrganizationDetail {
 
   factory OrganizationDetail.fromJson(Map<String, dynamic> json) => OrganizationDetail(
         allowExternalContainerSharing: json['allowExternalContainerSharing'] as bool?,
+        allowPublicArtifactSharing: json['allowPublicArtifactSharing'] as bool?,
         canViewUsageStats: json['canViewUsageStats'] as bool,
         enforceMemberDataSharing: json['enforceMemberDataSharing'] as bool?,
         enforcedSync: json['enforcedSync'] == null ? null : EnforcedSyncScopes.fromJson(json['enforcedSync'] as Map<String, dynamic>),

@@ -121,11 +121,15 @@ fn tool_results(messages: &[&Presented], turn: &Turn) -> Vec<ToolResult> {
     out
 }
 
-const BREAK_TOOLS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
+/// A question, under any of its names, or the plan exit: the tool calls a
+/// turn's steps break at (`clean-turn-steps.tsx` `partRole`).
+fn is_break_tool(name: &str) -> bool {
+    name == "ExitPlanMode" || super::is_ask_user_tool(name)
+}
 
 fn is_step(part: &Part) -> bool {
     match part.kind.as_str() {
-        "tool_use" => !part.tool_name().is_some_and(|n| BREAK_TOOLS.contains(&n)),
+        "tool_use" => !part.tool_name().is_some_and(is_break_tool),
         "thinking" => part.thinking_text().is_some(),
         "agent" => true,
         _ => false,
@@ -133,7 +137,7 @@ fn is_step(part: &Part) -> bool {
 }
 
 fn is_break(part: &Part) -> bool {
-    part.kind == "tool_use" && part.tool_name().is_some_and(|n| BREAK_TOOLS.contains(&n))
+    part.kind == "tool_use" && part.tool_name().is_some_and(is_break_tool)
 }
 
 /// `_hasBody`: words, files or a failure besides its steps.

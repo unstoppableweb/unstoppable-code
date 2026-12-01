@@ -8,10 +8,12 @@
 //! [`rows`]). Remote Control keeps the Dart grouping; a behavior change goes
 //! to both until cleanup C5. Words the leaf widgets draw from these facts
 //! (run words, tool labels, turn durations) stay in the shared Dart widgets.
+mod ask_user;
 pub mod rows;
 mod turn_ends;
 pub mod turns;
 
+pub use ask_user::is_ask_user_tool;
 pub use rows::{Projection, Row, ToolResult, project};
 pub use turn_ends::end_reasons;
 pub use turns::{StepCategory, TurnTimer};
@@ -184,14 +186,17 @@ fn has_reference(block: &DvMap) -> bool {
 
 /// `_toolFamily`.
 fn tool_family(name: &Dv) -> Option<&'static str> {
-    Some(match name.as_str()? {
+    let name = name.as_str()?;
+    if is_ask_user_tool(name) {
+        return Some("ask-user");
+    }
+    Some(match name {
         "Read" | "ReadLines" | "read_file" => "read",
         "Edit" | "MultiEdit" | "file_change" | "apply_patch" => "edit",
         "Write" | "write_file" => "write",
         "Bash" | "PowerShell" | "command" | "exec_command" | "shell_command" => "bash",
         "Grep" | "grep" => "grep",
         "Glob" | "glob" => "glob",
-        "AskUserQuestion" => "ask-user",
         "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "TaskStop" => "todo",
         "Agent" | "Task" | "SendMessage" | "Workflow" | "TaskOutput" => "agent",
         "Skill" => "skill",

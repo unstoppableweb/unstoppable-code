@@ -60,6 +60,6 @@ pub fn open(
             store: store.clone(),
         }),
         store,
-        relays: Arc::new(adapters::WebSocketRelays),
+        relays: Arc::new(adapters::WebSocketRelays::default()),
     })
 }

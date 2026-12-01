@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:mobile/data/models/account_organizations.dart';
 import 'package:mobile/data/models/auth_session.dart';
 import 'package:mobile/data/models/auth_user.dart';
+import 'package:mobile/data/models/sign_in_options.dart';
 import 'package:mobile/data/models/social_provider.dart';
 import 'package:mobile/data/models/social_sign_in_result.dart';
 import 'package:mobile/data/models/workspace_context.dart';
@@ -111,7 +112,7 @@ final class AuthViewModel extends ChangeNotifier {
   String? _errorMessage;
   String? _pendingChallenge;
   String? _pendingVerifier;
-  bool _emailEntryAvailable = false;
+  SignInOptions _signInOptions = SignInOptions.unknown;
   int _emailEntryGeneration = 0;
   bool _upgradingGuest = false;
 
@@ -131,7 +132,11 @@ final class AuthViewModel extends ChangeNotifier {
   /// preferences, follow this rather than [status].
   bool get hasAccount => _status == AuthStatus.authenticated && !isGuest;
 
-  bool get emailEntryAvailable => _emailEntryAvailable;
+  bool get emailEntryAvailable => _signInOptions.emailEnabled;
+
+  /// What the server offers, from the same probe as [emailEntryAvailable].
+  /// [SignInOptions.unknown] until it answers.
+  SignInOptions get signInOptions => _signInOptions;
 
   EmailAuthRepository? get emailAuthRepository => switch (repository) {
     final EmailAuthRepository emailRepository => emailRepository,
@@ -141,9 +146,10 @@ final class AuthViewModel extends ChangeNotifier {
   Future<void> loadEmailEntry() async {
     if (_disposed) return;
     final generation = ++_emailEntryGeneration;
-    final enabled = await emailAuthRepository?.emailAuthAvailable() ?? false;
+    final options =
+        await emailAuthRepository?.signInOptions() ?? SignInOptions.unknown;
     if (_disposed || generation != _emailEntryGeneration) return;
-    _emailEntryAvailable = enabled;
+    _signInOptions = options;
     notifyListeners();
   }
 

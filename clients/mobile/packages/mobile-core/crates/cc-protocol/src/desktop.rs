@@ -747,9 +747,9 @@ fn summaries(snapshot: &Map<String, Value>, fallbacks: &Fallbacks) -> Vec<ChatSu
                 .as_str()
                 .filter(|s| matches!(*s, "worktree" | "standalone"))
                 .map(str::to_owned),
-            display_title: string(get(c, "description")).unwrap_or_else(|| {
-                string(get(c, "title")).unwrap_or_else(|| fallbacks.untitled_chat.clone())
-            }),
+            // The chat header's order: the desktop's custom name, its
+            // generated description, then the title from the first prompt.
+            display_title: chat_title(c, &fallbacks.untitled_chat),
             workspace_local_id: string(get(c, "workspaceLocalId")),
             worktree_local_id: string(get(c, "worktreeLocalId")),
             created_at: string(get(c, "createdAt")),

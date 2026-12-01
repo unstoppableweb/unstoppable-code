@@ -47,6 +47,12 @@ fn contract(code: &str) -> bool {
     )
 }
 
+/// Whether the relay replaced this core's connection with another of the
+/// same device; nothing automatic reconnects after it.
+pub(crate) fn replaced(f: &RpcFailure) -> bool {
+    f.kind == FailureKind::Local && f.code == "relay_replaced"
+}
+
 /// The HTTP status of an access failure (`DesktopRelayAccessException`):
 /// sign-in, plan or account problems the relay-token route reports.
 pub(crate) fn access_status(f: &RpcFailure) -> Option<u16> {
@@ -74,6 +80,8 @@ fn described(f: &RpcFailure) -> Option<String> {
         },
         FailureKind::Local if contract(&f.code) => return None,
         FailureKind::Local if f.code == "account_required" => words(FailureText::Access),
+        // The transport's reason is not for users; these words say how to recover.
+        FailureKind::Local if replaced(f) => words(FailureText::RelayReplaced),
         // Transport messages already carry the Dart wording (cc-protocol).
         FailureKind::Local => message
             .or_else(|| local(&f.code).map(words))

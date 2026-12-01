@@ -229,6 +229,11 @@ impl RelayConnector for TestRelays {
         });
         Box::pin(async move { Ok(relay) })
     }
+    /// The scripted relay never replaces a socket.
+    fn usable(&self) -> Result<()> {
+        Ok(())
+    }
+    fn rearm(&self) {}
 }
 
 /// An account relay that lists the one computer while it is open.

@@ -19,6 +19,12 @@ cc-protocol = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
+[dev-dependencies]
+# `tests/relay_recovery_golden.rs` scripts the relay connector.
+cc-protocol.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true
 

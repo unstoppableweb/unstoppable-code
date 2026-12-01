@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile/ui/features/device_link/chats_view_model.dart';
@@ -9,7 +11,9 @@ import '../support/fake_desktop_computer.dart';
 // Golden: a Computer connect chat on a connected computer shows the chat's
 // transcript and its sibling chats, a sent message reaches the computer and
 // the reply the computer streams back renders in the transcript, and the tabs
-// sheet switches to another chat's transcript. The production Rust core
+// sheet switches to another chat's transcript. A question the desktop's own
+// question tool asks shows its card and a question row, and answering it
+// writes one answer. The production Rust core
 // connects to a scripted desktop that supplies the replies and pushes.
 void main() {
   for (final mode in [ThemeMode.light, ThemeMode.dark]) {
@@ -111,6 +115,113 @@ void main() {
           findsOneWidget,
         );
         expect(find.byKey(const ValueKey('composer-stop')), findsNothing);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      });
+
+      // CAN-8100: the desktop's own question tool asks through a pending
+      // question record, like the provider's AskUserQuestion. The card
+      // answers it once, and its transcript call is a question row.
+      testWidgets('shows and answers a question the desktop tool asks', (
+        tester,
+      ) async {
+        await openChat(tester, 'chat-pkce');
+        final question = {
+          'requestId': 'request-1',
+          'chatId': 'chat-pkce',
+          'toolUseId': 'toolu_ask',
+          'questions': [
+            {
+              'question': 'Which flow should ship first?',
+              'options': ['PKCE', 'Device code'],
+              'control': 'buttons',
+            },
+          ],
+        };
+        computer.push({
+          'type': 'message.upserted',
+          'chatId': 'chat-pkce',
+          'message': fakeMessage('ask-1', 'assistant', [
+            {
+              'type': 'tool_use',
+              'toolUseId': 'toolu_ask',
+              'toolName': 'mcp__canopy_ui__AskUserQuestion',
+              'input': jsonEncode({'questions': question['questions']}),
+            },
+          ]),
+        });
+        computer.push({
+          'type': 'pending_question.upserted',
+          'question': question,
+        });
+        computer.push({
+          'type': 'runtime.patched',
+          'chatId': 'chat-pkce',
+          'runtime': fakeRuntime('awaiting_input'),
+        });
+        // The turn waits on the question, so the screen never settles.
+        Future<void> pumpRunning() async {
+          for (var i = 0; i < 10; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 20)),
+            );
+            await tester.pump(const Duration(milliseconds: 100));
+          }
+        }
+
+        await pumpRunning();
+        expect(find.text('Which flow should ship first?'), findsOneWidget);
+        expect(find.byKey(const ValueKey('message-ask-1')), findsOneWidget);
+        expect(find.byKey(const ValueKey('run-ask-1')), findsNothing);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('message-ask-1')),
+            matching: find.byIcon(Icons.help_outline),
+          ),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.text('Device code'));
+        await pumpRunning();
+        await tester.tap(
+          find.byKey(const ValueKey('question-submit-request-1')),
+        );
+        await pumpRunning();
+        final answers = [
+          for (final call in computer.calls)
+            if (call.channel == 'chat:command')
+              if (call.args.single case {
+                'command': {'type': 'chat.answer_question'} && final command,
+              })
+                command,
+        ];
+        expect(answers, hasLength(1));
+        expect(answers.single, {
+          'type': 'chat.answer_question',
+          'chatId': 'chat-pkce',
+          'questionId': 'request-1',
+          'answers': [
+            {
+              'question': 'Which flow should ship first?',
+              'selectedOptions': ['Device code'],
+            },
+          ],
+        });
+
+        // The desktop settles the record; the card leaves.
+        computer.push({
+          'type': 'pending_question.upserted',
+          'question': {
+            ...question,
+            'answers': (answers.single as Map)['answers'],
+            'answeredAt': 1767225600000,
+          },
+        });
+        await pumpRunning();
+        expect(
+          find.byKey(const ValueKey('question-submit-request-1')),
+          findsNothing,
+        );
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox());
       });

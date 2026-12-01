@@ -2,14 +2,23 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:mobile/data/models/sign_in_options.dart';
 import 'package:mobile/data/repositories/email_auth_repository.dart';
 import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
 import 'package:mobile/ui/features/auth/view_models/email_auth_view_model.dart';
 import 'package:provider/provider.dart';
 
 class EmailAuthScreen extends StatefulWidget {
-  const EmailAuthScreen({required this.repository, super.key});
+  const EmailAuthScreen({
+    required this.repository,
+    required this.signUpClosed,
+    super.key,
+  });
   final EmailAuthRepository repository;
+
+  /// Under closed sign-up only an invite, opened in a browser, creates an
+  /// account, so this screen offers sign-in only (CAN-8123).
+  final bool signUpClosed;
 
   @override
   State<EmailAuthScreen> createState() => _EmailAuthScreenState();
@@ -336,12 +345,27 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
                           ),
                         if (step == EmailAuthStep.signIn ||
                             step == EmailAuthStep.verified) ...[
-                          TextButton(
-                            onPressed: _model.busy
-                                ? null
-                                : () => _go(EmailAuthStep.signUp),
-                            child: const Text('Create an account'),
-                          ),
+                          if (widget.signUpClosed)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              child: Text(
+                                signUpClosedMessage,
+                                key: const Key('emailSignUpClosed'),
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            )
+                          else
+                            TextButton(
+                              onPressed: _model.busy
+                                  ? null
+                                  : () => _go(EmailAuthStep.signUp),
+                              child: const Text('Create an account'),
+                            ),
                           TextButton(
                             onPressed: _model.busy
                                 ? null
@@ -368,7 +392,11 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
                                   : () {
                                       _email.clear();
                                       _model.changeEmail('');
-                                      _go(EmailAuthStep.signUp);
+                                      _go(
+                                        widget.signUpClosed
+                                            ? EmailAuthStep.signIn
+                                            : EmailAuthStep.signUp,
+                                      );
                                     },
                               child: const Text('Use a different email'),
                             ),

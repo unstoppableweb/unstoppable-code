@@ -9,8 +9,7 @@ import 'package:mobile/config/app_config.dart';
 import 'package:mobile/config/demo_mode.dart';
 import 'package:mobile/data/models/social_provider.dart';
 import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
-import 'package:mobile/ui/features/auth/views/social_sign_in_buttons.dart';
-import 'package:mobile/ui/features/auth/views/email_sign_in_entry.dart';
+import 'package:mobile/ui/features/auth/views/sign_in_methods.dart';
 
 /// Social sign-in and server-gated native email authentication.
 ///
@@ -360,9 +359,12 @@ class _SignInScreenState extends State<SignInScreen> {
         ],
         const SizedBox(height: 24),
         // One screen for new and returning users: the first OAuth sign-in
-        // with any provider creates the account (CAN-4424).
+        // with any provider creates the account (CAN-4424). Under closed
+        // sign-up only an invite creates one, in a browser (CAN-8123).
         Text(
-          'Sign in or create an account',
+          viewModel.signInOptions.signUpClosed
+              ? 'Sign in'
+              : 'Sign in or create an account',
           style: theme.textTheme.headlineSmall?.copyWith(
             fontWeight: AppTypography.emphasisWeight,
             fontVariations: AppTypography.emphasisVariations,
@@ -380,12 +382,11 @@ class _SignInScreenState extends State<SignInScreen> {
           ),
           const SizedBox(height: 16),
         ],
-        SocialSignInButtons(
+        SignInMethods(
           enabled: !isBusy,
           onSocial: _signInWithSocial,
           onApple: _signInWithApple,
         ),
-        EmailSignInEntry(enabled: !isBusy),
         if (isBusy) ...[
           const SizedBox(height: 24),
           const Center(

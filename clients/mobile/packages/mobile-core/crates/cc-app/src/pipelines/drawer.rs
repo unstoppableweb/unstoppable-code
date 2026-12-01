@@ -121,7 +121,12 @@ struct ReadOp {
     generation: u64,
     chat: ChatRef,
     retry_after: Option<Duration>,
+    /// What this read settles: host refreshes, and actions that finished
+    /// before it started, so it can reflect them.
     conts: Vec<Cont>,
+    /// Actions that finished while this read was in flight. It may predate
+    /// their effect, so they settle on the read after it.
+    late: Vec<u64>,
 }
 
 struct ActOp {
@@ -488,7 +493,16 @@ impl Actor {
         if let Some(read) = drawer.read
             && let Some(op) = drawer.reads.get_mut(&read)
         {
-            op.conts.extend(cont);
+            // That read started before this action took effect: read again
+            // once it lands, so the action's result shows (a stopped task
+            // leaves the list), and settle the action on that read.
+            match cont {
+                Some(Cont::Act(act)) => {
+                    drawer.dirty = true;
+                    op.late.push(act);
+                }
+                cont => op.conts.extend(cont),
+            }
             return;
         }
         // A fresh read supersedes a scheduled retry; its own failure
@@ -506,6 +520,7 @@ impl Actor {
                 chat: chat.clone(),
                 retry_after: None,
                 conts: cont.into_iter().collect(),
+                late: Vec::new(),
             },
         );
         self.spawn(move |inner, computer, _| async move {
@@ -647,10 +662,31 @@ impl Actor {
             }
             self.notify();
         }
+        let mut conts = read.conts;
+        let late = read.late.into_iter().map(Cont::Act);
         if refresh {
+            // An action that finished during this read settles on the read
+            // again, which starts after it and so sees its result: its Stop
+            // settles once the stopped task has left the list. What this
+            // read covers settles on it, even when an unrelated change
+            // asks for the read again.
             self.drawer_refresh(token, None);
+            let again = self.drawers.get_mut(&token).and_then(|drawer| {
+                let read = drawer.read?;
+                drawer.reads.get_mut(&read)
+            });
+            match again {
+                Some(again) => again.conts.extend(late),
+                // No read can start (transcript recovery paused reads):
+                // the action settles now, as one that finishes while
+                // paused does, and the drawer reads once it is ready.
+                None => conts.extend(late),
+            }
+        } else {
+            // A newer generation dropped this read's results.
+            conts.extend(late);
         }
-        for cont in read.conts {
+        for cont in conts {
             self.resolve(token, Some(cont));
         }
     }

@@ -240,6 +240,16 @@ pub trait RelayConnector: Send + Sync {
         platform: &'a str,
         notify: Notify,
     ) -> BoxFuture<'a, Result<Arc<dyn RelayPort>>>;
+    /// Fails `relay_replaced` once another connection of this device
+    /// replaced one of this connector's sockets, as [`RelayConnector::open`]
+    /// then does: checked before a relay token is fetched for nothing.
+    fn usable(&self) -> Result<()>;
+    /// Lets sockets open again after a replacement. Only for a step the
+    /// person took (Try again, a tap on a computer, an explicit connect or
+    /// reconnect, another account bound): an automatic reconnect
+    /// would take the relay back, and the two connections would replace
+    /// each other in turn.
+    fn rearm(&self);
 }
 
 /// One open account relay socket. Dropping the last handle closes it.

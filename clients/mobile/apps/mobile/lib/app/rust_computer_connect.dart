@@ -119,6 +119,15 @@ final class RustComputerConnectTransport implements ComputerConnectTransport {
           .toString()
           .substring(0, 16);
       final directory = Directory('${store.root.path}/$scope');
+      // This is the one place the app opens this store, and `_cores` keeps
+      // it to one open per origin. The Rust core keeps one core per store
+      // per process: another open of the same path closes the core held
+      // here, so a background isolate, a push handler or another engine
+      // must not open it. When Android drops the activity but keeps the
+      // process, the next engine's isolate opens it again here, and that
+      // open closes the core the previous engine left behind. The core
+      // resolves the store's directory to tell spellings of one path apart
+      // from other stores, so the directory must exist before the open.
       await directory.create(recursive: true);
       final core = await ComputerConnectCore.open(
         origin: origin,

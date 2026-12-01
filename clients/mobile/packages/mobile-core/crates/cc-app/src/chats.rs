@@ -2054,21 +2054,33 @@ async fn read_chat(
     current: impl Fn() -> bool,
 ) -> std::result::Result<Option<(Dv, Dv)>, OpenError> {
     let rpc = OpenError::Rpc;
+    // Three rounds instead of four. The scope and the focus go out
+    // together (the arbiter keeps their order on the wire; the desktop
+    // applies each declaration on its own), so the desktop has the interest
+    // before state is read. The page is read only after the state: the
+    // desktop serves the two reads concurrently, and a page older than the
+    // state would miss a message whose push the state's revision already
+    // covers. A page at or past the state's revision loses nothing: the
+    // buffered pushes after it apply on top.
     let scope = json!({"kind": "scopes", "scopes": [scope_of(chat)]});
-    if write(inner, peer, SCOPES, scope, &current)
-        .await
+    let Some(scoped) = inner
+        .write_interest_while(peer, Holder::Chats, SCOPES, vec![scope], &current)
         .map_err(rpc)?
-        .is_none()
-    {
+    else {
         return Ok(None);
-    }
+    };
     let focus = json!({"focused": [target_of(chat)], "warm": []});
-    if write(inner, peer, INTEREST, focus, &current)
-        .await
+    let Some(focused) = inner
+        .write_interest_while(peer, Holder::Chats, INTEREST, vec![focus], &current)
         .map_err(rpc)?
-        .is_none()
-        || !current()
-    {
+    else {
+        return Ok(None);
+    };
+    let ended = || Err(cc_protocol::rpc::ended("session_ended"));
+    let (scoped, focused) = tokio::join!(scoped, focused);
+    scoped.unwrap_or_else(|_| ended()).map_err(rpc)?;
+    focused.unwrap_or_else(|_| ended()).map_err(rpc)?;
+    if !current() {
         return Ok(None);
     }
     let snapshot = dto::desktop_value(

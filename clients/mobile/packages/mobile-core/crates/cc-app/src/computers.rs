@@ -210,6 +210,8 @@ struct Recovery {
 
 struct Connecting {
     rev: u64,
+    /// [`Actor::rearms`] when it started.
+    rearm: u64,
     recovering: bool,
     /// The recovery generation of a recovery attempt.
     recovery: Option<u64>,
@@ -281,6 +283,8 @@ enum Flow {
     /// `findComputers`: waiting for the relay.
     Discovering {
         flow: u64,
+        /// [`Actor::rearms`] when it started.
+        rearm: u64,
     },
     /// `findComputers`: connecting saved computers one at a time.
     AutoConnect {
@@ -328,6 +332,16 @@ struct Actor {
     finding: bool,
     access_denied: bool,
     access_status: Option<u16>,
+    /// The relay replaced this core's connection with another one of the
+    /// same device (`relay_replaced`). Terminal for everything automatic:
+    /// reconnecting would take the relay back from it, and the two would
+    /// replace each other. Only a step the person takes clears it
+    /// ([`Actor::rearm`]).
+    replaced: bool,
+    /// Counts [`Actor::rearm`]s. A `relay_replaced` from an attempt that
+    /// started before the latest one is stale: the person's step came after
+    /// it and opens the relay again.
+    rearms: u64,
     error: Option<(NoticeCode, String)>,
     unreadable: bool,
     // The app's lifecycle, kept while no account is bound and across
@@ -391,6 +405,8 @@ impl Actor {
             busy: false,
             finding: false,
             access_denied: false,
+            replaced: false,
+            rearms: 0,
             access_status: None,
             error: None,
             unreadable: false,
@@ -528,6 +544,7 @@ impl Actor {
                     if self.account.is_some() {
                         self.reset(false);
                     }
+                    self.rearm();
                     self.account = Some(account);
                     self.account_binding = self.binding;
                     self.watch_scope(&scope);
@@ -581,7 +598,15 @@ impl Actor {
 
     fn command(&mut self, command: Command) {
         match command {
-            Command::FindComputers => self.find_computers(),
+            // Rearmed only when the step goes ahead: a refused tap leaves
+            // the replacement terminal.
+            Command::FindComputers => {
+                if !self.busy && self.foreground && self.live() {
+                    self.rearm();
+                }
+                self.find_computers();
+            }
+            // `connect` rearms once it admits the tap.
             Command::Connect(id) => self.connect(&id),
             Command::Select(id) => self.select(&id),
             Command::Disconnect(id) => self.disconnect(&id),
@@ -696,6 +721,21 @@ impl Actor {
         }
     }
 
+    /// Whether a person's connect (`connect`) or reconnect of `id` can start
+    /// an attempt, or retry one still running: only then may it rearm
+    /// ([`Actor::rearm`]). In the background, with the account's scope
+    /// ended, or for a suspended link, or a reconnect of a computer never
+    /// connected, it starts nothing and leaves a replacement terminal. A
+    /// busy link is admitted: its attempt, if refused before this step,
+    /// runs again ([`Actor::connect_done`]).
+    fn link_admits(&self, id: &str, connect: bool) -> bool {
+        self.live()
+            && self.foreground
+            && self
+                .link(id)
+                .is_some_and(|l| !l.suspended && (connect || l.target))
+    }
+
     /// `connectWith`.
     fn link_connect_with(&mut self, id: &str) -> Option<u64> {
         let link = self.link_mut(id)?;
@@ -724,6 +764,7 @@ impl Actor {
         }
         let scope = self.scope.clone()?;
         let (epoch, relay_open, foreground) = (self.epoch, self.relay_open, self.foreground);
+        let rearm = self.rearms;
         let denied = self
             .access_denied
             .then(|| self.access_status.unwrap_or(401));
@@ -750,6 +791,7 @@ impl Actor {
             rev,
             recovering,
             recovery: recovering.then_some(link.recovery.generation),
+            rearm,
             abort,
         });
         let mut stopped = link.stopped.clone();
@@ -823,15 +865,27 @@ impl Actor {
     }
 
     fn connect_done(&mut self, id: &str, rev: u64, relay_was_open: bool, result: Result<()>) {
+        let rearms = self.rearms;
         let Some(link) = self.link_mut(id) else {
             return;
         };
         let attempt = link.connecting.take_if(|c| c.rev == rev);
         let current = rev == link.revision;
         let restored = current && result.is_ok() && link.online();
+        let mut restart = false;
         if current && let Err(e) = &result {
             let recovering = attempt.as_ref().is_some_and(|c| c.recovering);
-            if let Some(status) = failures::access_status(e) {
+            let stale = attempt.as_ref().is_some_and(|c| c.rearm != rearms);
+            if failures::replaced(e) && !stale {
+                // Terminal, as `replaced` says: no recovery. Still the same
+                // computer, so unlike an access failure it keeps `host_name`.
+                link.error = Some(failures::connection_failure(e));
+                link.phase = LinkPhase::Failed;
+                link.recovery_expired = true;
+                link.code = None;
+                self.replaced = true;
+                self.recovery_cancel(id);
+            } else if let Some(status) = failures::access_status(e) {
                 link.error = Some(failures::connection_failure(e));
                 link.host_name = None;
                 link.phase = LinkPhase::Failed;
@@ -852,6 +906,11 @@ impl Actor {
                     LinkPhase::Failed
                 };
                 link.code = None;
+                // Refused before the person's later step, which found the
+                // computer busy with this attempt: it runs now. Only this
+                // branch can see it: `relay_replaced` carries no access
+                // status.
+                restart = stale && !recovering && failures::replaced(e);
             }
         }
         // The recovery attempt this connect was, if any, has finished.
@@ -859,6 +918,9 @@ impl Actor {
             self.recovery_done(id, generation, restored);
         }
         self.flow_settled(id, rev);
+        if restart {
+            self.link_reconnect(id);
+        }
     }
 
     /// `retryNow`.
@@ -1000,11 +1062,17 @@ impl Actor {
         match intent {
             LinkIntent::Connect => {
                 self.remember(id);
+                if self.link_admits(id, true) {
+                    self.rearm();
+                }
                 self.link_connect_with(id);
             }
             LinkIntent::Cancel => self.link_disconnect(id),
             LinkIntent::RetryNow => self.link_retry_now(id),
             LinkIntent::Reconnect => {
+                if self.link_admits(id, false) {
+                    self.rearm();
+                }
                 self.link_reconnect(id);
             }
             LinkIntent::DisconnectAndClear => self.link_disconnect_and_clear(id),
@@ -1171,6 +1239,7 @@ impl Actor {
         self.epoch = old.epoch + 1;
         self.tokens = old.tokens;
         self.flows = old.flows;
+        self.rearms = old.rearms;
         self.teardown = teardown;
         // The app's lifecycle outlives the account: the next binding starts
         // hidden, with the background grace still running or the sessions
@@ -1294,6 +1363,22 @@ impl Actor {
         });
     }
 
+    /// After a replacement, a step the person took (Try again, a tap on a
+    /// computer, an explicit connect or reconnect, another account bound)
+    /// may take the relay back: the other connection stops on its own, as
+    /// this one did, so the two don't trade it in turn. Saved computers
+    /// reconnect again, as after access denial, and a `relay_replaced` from
+    /// an attempt started before this step is stale ([`Actor::rearms`]).
+    fn rearm(&mut self) {
+        self.rearms += 1;
+        if let Some(inner) = self.inner.upgrade() {
+            inner.rearm_relay();
+        }
+        if std::mem::take(&mut self.replaced) {
+            self.reset_recovery();
+        }
+    }
+
     fn reset_recovery(&mut self) {
         let ids: Vec<String> = self
             .saved
@@ -1335,7 +1420,10 @@ impl Actor {
         };
         self.flows += 1;
         let (epoch, flow) = (self.epoch, self.flows);
-        self.flow = Flow::Discovering { flow };
+        self.flow = Flow::Discovering {
+            flow,
+            rearm: self.rearms,
+        };
         let (inbox, mut teardown) = (self.inbox.clone(), self.teardown.clone());
         tokio::spawn(async move {
             let _ = teardown.wait_for(|done| *done).await;
@@ -1368,7 +1456,10 @@ impl Actor {
     }
 
     fn discovered(&mut self, flow: u64, result: Result<RelaySnapshot>) {
-        if !matches!(self.flow, Flow::Discovering { flow: f } if f == flow) {
+        let Flow::Discovering { flow: f, rearm } = self.flow else {
+            return;
+        };
+        if f != flow {
             return;
         }
         if !self.foreground {
@@ -1398,7 +1489,13 @@ impl Actor {
                 };
                 self.auto_connect();
             }
+            // Refused before a later step of the person's: not terminal, and
+            // nothing to report. That step opens the relay for its own
+            // computer; the others wait for the next discovery (a resume or
+            // Try again), as nothing schedules one here.
+            Err(e) if failures::replaced(&e) && rearm != self.rearms => self.finish_discovery(),
             Err(e) => {
+                self.replaced |= failures::replaced(&e);
                 match failures::access_status(&e) {
                     Some(status) => self.deny_access(status),
                     None => {
@@ -1503,6 +1600,8 @@ impl Actor {
             self.set_error(CopyKey::ComputerUnavailable);
             return;
         };
+        // A tap on a computer the relay lists: the person's step goes ahead.
+        self.rearm();
         self.busy = true;
         self.connecting_id = Some(id.to_owned());
         self.error = None;
@@ -1633,6 +1732,7 @@ impl Actor {
             || !self.foreground
             || self.busy
             || self.access_denied
+            || self.replaced
             || self.unreadable
             || self.retry.is_some()
         {
@@ -1741,7 +1841,7 @@ impl Actor {
                 discover = true;
             }
         }
-        if discover && !self.busy && !self.access_denied && self.foreground {
+        if discover && !self.busy && !self.access_denied && !self.replaced && self.foreground {
             let retry = self.retry.take();
             self.timer_cancel(retry);
             self.find_computers();

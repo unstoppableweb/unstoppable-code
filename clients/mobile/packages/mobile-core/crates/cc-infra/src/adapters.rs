@@ -2,7 +2,7 @@
 use crate::{
     auth::Auth,
     error::Result,
-    relay::Relay,
+    relay::{Relay, Replacement, replaced_error},
     session::{self, Session},
     store::{Store, identity::Identity},
 };
@@ -11,7 +11,14 @@ use cc_app::ports::{
     Notify, PeerSession, RelayConnector, RelayPort, SessionEnd, SignInStep, StorePort,
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::sync::mpsc;
 
 /// Hosted auth bound to the store that holds its session.
@@ -198,8 +205,17 @@ impl StorePort for Store {
     }
 }
 
-/// Opens relay v2 WebSockets.
-pub(crate) struct WebSocketRelays;
+/// Opens relay v2 WebSockets, until one is replaced by another connection
+/// of this device: then every open fails `relay_replaced` until
+/// [`RelayConnector::rearm`], so this core and the other connection don't
+/// take the relay from each other in turn.
+#[derive(Default)]
+pub(crate) struct WebSocketRelays {
+    replaced: Arc<AtomicBool>,
+    /// Sockets opened, numbering each: only the latest may record a
+    /// replacement ([`Replacement`]).
+    opened: Arc<AtomicU64>,
+}
 
 impl RelayConnector for WebSocketRelays {
     fn open<'a>(
@@ -211,10 +227,25 @@ impl RelayConnector for WebSocketRelays {
         notify: Notify,
     ) -> BoxFuture<'a, Result<Arc<dyn RelayPort>>> {
         Box::pin(async move {
+            self.usable()?;
+            let replacement = Replacement {
+                replaced: self.replaced.clone(),
+                opened: self.opened.clone(),
+                socket: self.opened.fetch_add(1, Ordering::SeqCst) + 1,
+            };
             let relay: Arc<dyn RelayPort> =
-                Arc::new(Relay::open(token, seed, name, platform, notify).await?);
+                Arc::new(Relay::open(token, seed, name, platform, notify, replacement).await?);
             Ok(relay)
         })
+    }
+    fn usable(&self) -> Result<()> {
+        if self.replaced.load(Ordering::SeqCst) {
+            return Err(replaced_error());
+        }
+        Ok(())
+    }
+    fn rearm(&self) {
+        self.replaced.store(false, Ordering::SeqCst);
     }
 }
 

@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:mobile/data/models/social_provider.dart';
@@ -7,14 +6,19 @@ import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 
 /// The provider buttons: Unstoppable, Google, GitHub, and Sign in with Apple
 /// on iOS. Shared by the sign-in screen and the screen a guest signs in from
-/// (CAN-2872), so both offer the same providers in the same order.
+/// (CAN-2872), so both offer the same providers in the same order. Only the
+/// [providers] the server offers are shown (CAN-8123).
 class SocialSignInButtons extends StatelessWidget {
   const SocialSignInButtons({
     super.key,
+    required this.providers,
     required this.enabled,
     required this.onSocial,
     required this.onApple,
   });
+
+  /// The buttons to show, in display order, already filtered for platform.
+  final List<SocialProvider> providers;
 
   /// False while a sign-in is in flight.
   final bool enabled;
@@ -83,62 +87,62 @@ class SocialSignInButtons extends StatelessWidget {
       );
     }
 
+    Widget buttonFor(SocialProvider provider) => switch (provider) {
+      SocialProvider.unstoppable => providerButton(
+        key: const Key('signInUnstoppable'),
+        label: 'Continue with Unstoppable',
+        logo: SvgPicture.asset(
+          'assets/logos/unstoppable-domains.svg',
+          height: authIconSize,
+        ),
+        onPressed: !enabled ? null : () => onSocial(SocialProvider.unstoppable),
+      ),
+      // Google's 4-color "G" stays full-color per Google's sign-in branding
+      // guidelines (a recolored monochrome mark is not permitted).
+      SocialProvider.google => providerButton(
+        label: 'Continue with Google',
+        logo: SvgPicture.asset('assets/logos/google.svg', height: authIconSize),
+        onPressed: !enabled ? null : () => onSocial(SocialProvider.google),
+      ),
+      // GitHub's mark is monochrome; tint it to the button's label color so it
+      // reads white on light backgrounds and dark on dark ones.
+      SocialProvider.github => providerButton(
+        label: 'Continue with GitHub',
+        logo: SvgPicture.asset(
+          'assets/logos/github.svg',
+          height: authIconSize,
+          colorFilter: ColorFilter.mode(authLabel, BlendMode.srcIn),
+        ),
+        onPressed: !enabled ? null : () => onSocial(SocialProvider.github),
+      ),
+      // Sign in with Apple is iOS-only (native authorization sheet); the
+      // caller filters it out elsewhere. It goes through the same
+      // providerButton as Google/GitHub, drawing Apple's own logo
+      // (AppleLogoPainter) tinted to the label color. A custom Sign in with
+      // Apple button is permitted by Apple's HIG as long as it uses the Apple
+      // logo, approved wording, and adequate size/prominence — all met here
+      // (official mark, "Sign in with Apple", 48pt, equal weight).
+      SocialProvider.apple => providerButton(
+        key: const Key('signInApple'),
+        label: 'Sign in with Apple',
+        logo: SizedBox(
+          width: authIconSize * (25 / 31), // Apple logo aspect ratio
+          height: authIconSize,
+          child: CustomPaint(painter: AppleLogoPainter(color: authLabel)),
+        ),
+        onPressed: enabled ? onApple : null,
+      ),
+    };
+
+    // 12px between the offered buttons only, so a missing provider leaves no
+    // stray gap.
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        providerButton(
-          key: const Key('signInUnstoppable'),
-          label: 'Continue with Unstoppable',
-          logo: SvgPicture.asset(
-            'assets/logos/unstoppable-domains.svg',
-            height: authIconSize,
-          ),
-          onPressed: !enabled
-              ? null
-              : () => onSocial(SocialProvider.unstoppable),
-        ),
-        const SizedBox(height: 12),
-        // Google's 4-color "G" stays full-color per Google's sign-in branding
-        // guidelines (a recolored monochrome mark is not permitted).
-        providerButton(
-          label: 'Continue with Google',
-          logo: SvgPicture.asset(
-            'assets/logos/google.svg',
-            height: authIconSize,
-          ),
-          onPressed: !enabled ? null : () => onSocial(SocialProvider.google),
-        ),
-        const SizedBox(height: 12),
-        // GitHub's mark is monochrome; tint it to the button's label color so it
-        // reads white on light backgrounds and dark on dark ones.
-        providerButton(
-          label: 'Continue with GitHub',
-          logo: SvgPicture.asset(
-            'assets/logos/github.svg',
-            height: authIconSize,
-            colorFilter: ColorFilter.mode(authLabel, BlendMode.srcIn),
-          ),
-          onPressed: !enabled ? null : () => onSocial(SocialProvider.github),
-        ),
-        // Sign in with Apple is iOS-only (native authorization sheet). It goes
-        // through the same providerButton as Google/GitHub, drawing Apple's own
-        // logo (AppleLogoPainter) tinted to the label color. A custom Sign in
-        // with Apple button is permitted by Apple's HIG as long as it uses the
-        // Apple logo, approved wording, and adequate size/prominence — all met
-        // here (official mark, "Sign in with Apple", 48pt, equal weight).
-        if (defaultTargetPlatform == TargetPlatform.iOS) ...[
-          const SizedBox(height: 12),
-          providerButton(
-            key: const Key('signInApple'),
-            label: 'Sign in with Apple',
-            logo: SizedBox(
-              width: authIconSize * (25 / 31), // Apple logo aspect ratio
-              height: authIconSize,
-              child: CustomPaint(painter: AppleLogoPainter(color: authLabel)),
-            ),
-            onPressed: enabled ? onApple : null,
-          ),
+        for (final (index, provider) in providers.indexed) ...[
+          if (index > 0) const SizedBox(height: 12),
+          buttonFor(provider),
         ],
       ],
     );

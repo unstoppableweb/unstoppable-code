@@ -1,3 +1,4 @@
+use crate::copy::computers::{FailureText, failure_text};
 pub use cc_protocol::FailureKind;
 use cc_protocol::RpcFailure;
 
@@ -28,10 +29,17 @@ impl CoreFailure {
 
 impl From<RpcFailure> for CoreFailure {
     fn from(e: RpcFailure) -> Self {
+        // `relay_replaced` reaches the app in the failure table's words: the
+        // transport's reason does not say how to recover.
+        let message = if crate::failures::replaced(&e) {
+            Some(failure_text(FailureText::RelayReplaced).into())
+        } else {
+            e.message
+        };
         Self {
             kind: e.kind,
             code: e.code,
-            message: e.message,
+            message,
             status: e.status,
             protocol_version: e.protocol_version,
             retry_after: e.retry_after,

@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:mobile/data/models/sign_in_options.dart';
 import 'package:mobile/data/services/api_client.dart';
 
 sealed class EmailPasswordProof {
@@ -45,6 +46,7 @@ final class EmailAuthException implements Exception {
       'This is a commonly used password. Attackers try these first, so choose a different one.',
     'EMAIL_AUTH_UNAVAILABLE' =>
       "Email sign-in isn't available right now. Choose another sign-in method.",
+    'SIGN_UP_CLOSED' => signUpClosedMessage,
     _ => 'Something went wrong. Try again.',
   };
 }
@@ -54,6 +56,19 @@ final class EmailAuthException implements Exception {
 final class EmailAuthApiService {
   const EmailAuthApiService({required this.apiClient});
   final ApiClient apiClient;
+
+  /// The sign-in probe in full (CAN-8123). A failed probe or an older
+  /// server's 404 answers [SignInOptions.unknown]: social sign-in stays usable.
+  Future<SignInOptions> signInOptions() async {
+    try {
+      final body = await apiClient
+          .getJson('/api/mobile/email-auth', retryTransient: false)
+          .timeout(const Duration(seconds: 10));
+      return SignInOptions.fromProbe(body);
+    } catch (_) {
+      return SignInOptions.unknown;
+    }
+  }
 
   Future<bool> available() async {
     try {

@@ -175,6 +175,56 @@ void main() {
       });
     }
 
+    // CAN-8123: the probe lists the providers this server offers, so one it
+    // doesn't configure (which would fail on tap) is not shown, and closed
+    // sign-up drops "create an account" from the heading.
+    testWidgets('shows only the providers the server offers', (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final requests = <http.Request>[];
+      final auth = AuthViewModel(
+        repository: HttpAuthRepository(
+          sessionStore: InMemorySessionStore(),
+          service: AuthApiService(
+            apiClient: ApiClient(
+              baseUrl: 'https://production.test',
+              httpClient: MockClient((request) async {
+                requests.add(request);
+                return http.Response(
+                  jsonEncode({
+                    'enabled': false,
+                    'providers': ['google', 'apple'],
+                    'signUpClosed': true,
+                  }),
+                  200,
+                );
+              }),
+            ),
+          ),
+        ),
+      );
+      addTearDown(auth.dispose);
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: auth,
+          child: MaterialApp(theme: AppTheme.light, home: const SignInScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(requests.map((r) => r.url.path), ['/api/mobile/email-auth']);
+      expect(find.text('Continue with Google'), findsOneWidget);
+      expect(find.text('Continue with Unstoppable'), findsNothing);
+      expect(find.text('Continue with GitHub'), findsNothing);
+      // Apple is native and iOS-only; the test platform is Android.
+      expect(find.byKey(const Key('signInApple')), findsNothing);
+      expect(find.text('Continue with email'), findsNothing);
+      expect(find.text('Sign in'), findsOneWidget);
+      expect(find.text('Sign in or create an account'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
     for (final flow in [
       'success',
       'verification',

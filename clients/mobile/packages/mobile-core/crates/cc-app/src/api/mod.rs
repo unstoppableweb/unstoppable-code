@@ -123,7 +123,7 @@ pub use worktrees::{
 use crate::{account::Scope, bridge::Inner};
 use std::{
     future::Future,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 use tokio::{
     runtime::{Handle, Runtime},
@@ -152,6 +152,20 @@ pub struct Config {
 #[derive(Clone)]
 pub struct Core {
     inner: Arc<CoreInner>,
+}
+
+/// A [`Core`] that does not keep it open: the process-wide registry of
+/// open cores holds these.
+#[derive(Clone)]
+pub struct WeakCore {
+    inner: Weak<CoreInner>,
+}
+
+impl WeakCore {
+    /// The core, unless every handle to it was dropped.
+    pub fn upgrade(&self) -> Option<Core> {
+        self.inner.upgrade().map(|inner| Core { inner })
+    }
 }
 
 pub(crate) struct CoreInner {
@@ -275,6 +289,11 @@ impl Core {
     pub(crate) fn from_inner(inner: CoreInner) -> Self {
         Self {
             inner: Arc::new(inner),
+        }
+    }
+    pub fn downgrade(&self) -> WeakCore {
+        WeakCore {
+            inner: Arc::downgrade(&self.inner),
         }
     }
     pub fn auth(&self) -> AuthService {

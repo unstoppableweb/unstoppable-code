@@ -87,6 +87,7 @@ pub(crate) enum FailureText {
     RelayOutdated,
     InvalidRelay,
     RelayClosed,
+    RelayReplaced,
     Shutdown,
     IdentityUnreadable,
 }
@@ -120,6 +121,12 @@ pub(crate) fn failure_text(text: FailureText) -> &'static str {
         FailureText::RelayOutdated => "The connection service is out of date. Try again later.",
         FailureText::InvalidRelay => "Invalid relay URL.",
         FailureText::RelayClosed => "The relay disconnected.",
+        // Automatic reconnects stop once replaced; the person's own step
+        // reconnects (`Actor::rearm`). The words name no control: the
+        // Computers screen offers Try again, a chat offers Reconnect.
+        FailureText::RelayReplaced => {
+            "Another connection from this device took over. Connect again to continue."
+        }
         FailureText::Shutdown => "The connection ended.",
         FailureText::IdentityUnreadable => {
             "The saved device identity could not be read. It was preserved."

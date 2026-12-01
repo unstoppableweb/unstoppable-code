@@ -17,16 +17,22 @@
 //! `deviceLinkObject`/`deviceLinkString` failure, `cast` for another
 //! cast); an older page applies only at the held transcript revision, and
 //! a fresh newest page at the same revision keeps the older pages already
-//! loaded. Expected values are the Dart `DeviceChatState`'s. A break would
-//! show a chat out of step with the desktop.
+//! loaded. Expected values are the Dart `DeviceChatState`'s. A question
+//! the desktop's own tool asks (`mcp__canopy_ui__AskUserQuestion` and its
+//! other Canopy names) is a pending decision until its answer settles it,
+//! and its transcript call is a question step that ends the turn's steps,
+//! as the provider's `AskUserQuestion` is (CAN-8100). A break would show a
+//! chat out of step with the desktop.
 //!
 //! Fixture: `tests/fixtures/chat_revision.json` (plain JSON; `$number` and
 //! `$date` tags as the core's bridge form).
 use cc_domain::{
     chat::{Applied, ChatRef, ChatState, Thrown, Uids, object},
     dart::{Dv, DvMap},
+    feed::{FeedText, Row, StepCategory, present, project, turns},
 };
 use serde_json::{Map, Number, Value, json};
+use std::collections::{BTreeMap, HashSet};
 
 fn dv(value: &Value) -> Dv {
     match value {
@@ -296,4 +302,139 @@ fn an_older_page_of_another_transcript_revision_is_history() {
         json!({"outcome": outcome, "state": state.as_ref().map(digest)}),
         recorded["expect"]
     );
+}
+
+/// A question the desktop's own question tool asked, as the desktop stores
+/// it: a `pendingQuestions` record, the chat `awaiting_input`, and the tool
+/// call in the transcript under one of the tool's Canopy names (CAN-8100).
+fn canopy_question_case(tool: &str) -> (Value, Value) {
+    let snapshot = json!({
+        "schemaVersion": 1, "projectId": "ws", "worktreeId": "wt", "revision": 4,
+        "tabsFile": {
+            "tabs": [{"id": "chat-q", "title": "Questions"}],
+            "pendingQuestions": [{
+                "requestId": "request-1", "chatId": "chat-q", "toolUseId": "toolu_1",
+                "questions": [{
+                    "question": "Which option do you pick?",
+                    "options": ["A", "B"], "control": "buttons",
+                }],
+            }],
+        },
+        "runtimeByChatId": {"chat-q": {"status": "awaiting_input", "queuedMessageIds": []}},
+    });
+    let page = json!({
+        "transcriptRevision": 2, "totalMessages": 2,
+        "messages": [
+            {"id": "user-1", "role": "user", "timestamp": 1,
+             "blocks": [{"type": "text", "text": "Ask me first"}]},
+            {"id": "assistant-1", "role": "assistant", "timestamp": 2, "blocks": [
+                {"type": "tool_use", "toolUseId": "toolu_0", "toolName": "Bash",
+                 "input": "{\"command\":\"ls\"}"},
+                {"type": "tool_use", "toolUseId": "toolu_1", "toolName": tool,
+                 "input": "{\"questions\":[{\"question\":\"Which option do you pick?\",\"options\":[\"A\",\"B\"]}]}"},
+            ]},
+        ],
+    });
+    (snapshot, page)
+}
+
+/// Message rows when nothing breaks the turn: its steps stay in one row.
+const STEPS_ONLY: usize = 1;
+
+/// The steps the assistant message counts and the message rows the feed
+/// shows: a question ends the steps in its own row.
+fn question_feed(state: &ChatState) -> (Vec<(StepCategory, u32)>, usize) {
+    let text = FeedText {
+        additional: String::new(),
+    };
+    let presented: Vec<_> = state
+        .messages
+        .iter()
+        .filter_map(|m| present(m, &text, &BTreeMap::new()))
+        .collect();
+    let messages: Vec<_> = presented.iter().collect();
+    let rows = project(&messages, true, &HashSet::new(), &HashSet::new()).rows;
+    (
+        turns::summarize(&messages[1..]),
+        rows.iter()
+            .filter(|r| matches!(r, Row::Message { .. }))
+            .count(),
+    )
+}
+
+#[test]
+fn a_canopy_question_is_a_pending_decision_and_a_question_step() {
+    let chat = ChatRef {
+        project_id: "ws".into(),
+        worktree_id: "wt".into(),
+        id: "chat-q".into(),
+        title: "Questions".into(),
+    };
+    let hydrate = |tool: &str| {
+        let (snapshot, page) = canopy_question_case(tool);
+        let (snapshot, page) = (dv(&snapshot), dv(&page));
+        let mut state = ChatState::new(chat.clone());
+        let mut uids = Uids::default();
+        state
+            .hydrate(
+                object(&snapshot).unwrap(),
+                object(&page).unwrap(),
+                &mut uids,
+            )
+            .expect("hydrates");
+        (state, uids)
+    };
+
+    let (mut state, mut uids) = hydrate("mcp__canopy_ui__AskUserQuestion");
+    assert!(state.has_pending_decision(), "the question needs input");
+    assert!(state.awaiting_input());
+
+    // The phone's answer settles it once; the same push again changes nothing.
+    let answered = dv(&json!({
+        "projectId": "ws", "worktreeId": "wt", "baseRevision": 4, "revision": 5,
+        "changes": [{"type": "pending_question.upserted", "question": {
+            "requestId": "request-1", "chatId": "chat-q", "toolUseId": "toolu_1",
+            "questions": [{"question": "Which option do you pick?", "options": ["A", "B"]}],
+            "answers": [{"question": "Which option do you pick?", "selectedOptions": ["A"]}],
+            "answeredAt": 1767225600000_i64,
+        }}],
+    }));
+    let event = object(&answered).unwrap();
+    assert_eq!(state.apply(event, &mut uids), Ok(Applied::Done));
+    assert!(!state.has_pending_decision(), "the answer settles it");
+    let settled = digest(&state);
+    assert_eq!(state.apply(event, &mut uids), Ok(Applied::Done));
+    assert_eq!(digest(&state), settled, "a replayed answer is ignored");
+
+    // Every Canopy name of the question tool shows as the provider's does.
+    let provider = question_feed(&hydrate("AskUserQuestion").0);
+    assert_eq!(
+        provider,
+        (vec![(StepCategory::Bash, 1), (StepCategory::AskUser, 1)], 2)
+    );
+    for tool in [
+        "mcp__canopy_ui__AskUserQuestion",
+        "mcp__canopy__AskUserQuestion",
+        "mcp__canopy_pipeline_editor__AskUserQuestion",
+        "canopy_ask_user_question",
+        "canopy_ui: AskUserQuestion",
+    ] {
+        assert_eq!(question_feed(&hydrate(tool).0), provider, "{tool}");
+    }
+    // Other tools stay ordinary steps: App Advisor's question tool, another
+    // MCP server's tool, and another Cursor server's `AskUserQuestion`.
+    for (tool, category) in [
+        (
+            "mcp__canopy_app_advisor__AskUserQuestion",
+            StepCategory::Mcp,
+        ),
+        ("mcp__github__create_issue", StepCategory::Mcp),
+        ("github: AskUserQuestion", StepCategory::Other),
+    ] {
+        assert_eq!(
+            question_feed(&hydrate(tool).0),
+            (vec![(StepCategory::Bash, 1), (category, 1)], STEPS_ONLY),
+            "{tool}"
+        );
+    }
 }
