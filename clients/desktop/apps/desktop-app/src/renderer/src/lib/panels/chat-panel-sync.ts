@@ -49,6 +49,7 @@
  * its chat group is seeded with the active chat tab's binding, or empty —
  * so these only exist transiently in pre-rework in-memory layouts.)
  */
+import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import { useChatStore, type ChatTab } from '@/stores/chatStore';
 import {
   hasPendingAttentionLanding,
@@ -1372,7 +1373,9 @@ function runSweep(): void {
       string,
       { projectId: string; worktreeId: string }
     >();
-    const selected = chatState.selectedWorktree;
+    // A paired computer's task open in this window (CAN-8042) is shown
+    // as the selected task is.
+    const selected = activeChatSelection(chatState);
     if (selected) {
       selections.set(`${selected.projectId}/${selected.worktreeId}`, selected);
     }
@@ -1879,15 +1882,16 @@ export function initChatPanelSync(): void {
   });
 
   let previousChatChats = useChatStore.getState().worktreeChats;
-  let previousChatSelection = useChatStore.getState().selectedWorktree;
+  let previousChatSelection = activeChatSelection(useChatStore.getState());
   let previousClosingChatTabs = useChatStore.getState().closingChatTabs;
   unsubscribeChat = useChatStore.subscribe((state) => {
     const chatsChanged = state.worktreeChats !== previousChatChats;
-    const selectionChanged = state.selectedWorktree !== previousChatSelection;
+    const selectionChanged =
+      activeChatSelection(state) !== previousChatSelection;
     const closingTabsChanged =
       state.closingChatTabs !== previousClosingChatTabs;
     previousChatChats = state.worktreeChats;
-    previousChatSelection = state.selectedWorktree;
+    previousChatSelection = activeChatSelection(state);
     previousClosingChatTabs = state.closingChatTabs;
     if (!syncing && (chatsChanged || selectionChanged || closingTabsChanged)) {
       scheduleSweep();
@@ -1945,7 +1949,7 @@ export function registerChatPanelSyncOwner(worktreeKey: string): () => void {
  */
 export function getChatPanelSyncOwnerKeys(): string[] {
   const keys = new Set<string>();
-  const selected = useChatStore.getState().selectedWorktree;
+  const selected = activeChatSelection(useChatStore.getState());
   if (selected) {
     keys.add(`${selected.projectId}/${selected.worktreeId}`);
   }

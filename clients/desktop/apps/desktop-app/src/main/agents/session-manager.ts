@@ -1,4 +1,7 @@
-import { accountResolutionSignature } from './turn-account-resolution';
+import {
+  accountResolutionSignature,
+  withArtifactRepublishRunNote,
+} from './turn-account-resolution';
 import { randomUUID } from 'node:crypto';
 import { stopRunningSecretCommands } from '../agent-secrets/running-commands';
 import { getRawOpenCodeModelId } from '@canopy/execution-engine/lib/opencode-models';
@@ -152,6 +155,7 @@ function pluginSelectionsSignature(
     | 'worktreeId'
     | 'accountResolution'
     | 'sharedConnectionWrites'
+    | 'artifactRepublishAutomationId'
   >,
 ): string {
   // An automation's turn resolves accounts unattended (CAN-6232); a session
@@ -1206,11 +1210,14 @@ async function getOrCreateSessionImpl(
     : (opts.globalInstructionsBlock ?? '');
   const effectiveOpts: AgentSessionOptions = {
     ...sessionIdentityOpts,
-    systemPromptAppend:
+    // CAN-8019 (A3): a turn holding a republish grant is told the action.
+    systemPromptAppend: withArtifactRepublishRunNote(
       appendUserOverallPreferencesBlock(
         opts.systemPromptAppend,
         globalInstructionsSnapshot,
       ) ?? opts.systemPromptAppend,
+      opts,
+    ),
   };
   // Stale session routing reaches neither the account proxy choice nor the
   // spawned session (CAN-4200).
@@ -4011,6 +4018,16 @@ export function getSessionCodeGraphToolsAdvertised(
 ): boolean | undefined {
   return sessions.get(sessionKey(projectId, worktreeId, chatId))
     ?.codeGraphToolsAdvertised;
+}
+
+/** The instructions (system prompt append) the active session runs with. */
+export function getSessionSystemPromptAppend(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+): string | undefined {
+  return sessions.get(sessionKey(projectId, worktreeId, chatId))
+    ?.systemPromptAppend;
 }
 
 export function getSessionGlobalInstructionsSnapshot(

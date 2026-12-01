@@ -14,6 +14,7 @@ import { isHistoricalDelegateWatchToolName } from '@canopy/execution-engine/lib/
 import {
   getCanonicalAppAdvisorToolKey,
   isAppAdvisorLedgerToolKey,
+  isAppAdvisorMemoryToolKey,
   isAppAdvisorToolName,
 } from './app-advisor-tools';
 import {
@@ -163,8 +164,13 @@ export function getRemoteControlChatToolFamily(
     return 'watcher';
   }
   // App Advisor's names for the Agent Ledger tools: every surface records
-  // into the same Ledger, so they share the Ledger family below.
-  if (appAdvisorKey !== null && isAppAdvisorLedgerToolKey(appAdvisorKey)) {
+  // into the same Ledger, so they share the Ledger family below. A Bot
+  // chat's memory tools share the memory tools' family the same way.
+  if (
+    appAdvisorKey !== null &&
+    (isAppAdvisorLedgerToolKey(appAdvisorKey) ||
+      isAppAdvisorMemoryToolKey(appAdvisorKey))
+  ) {
     return 'canopy';
   }
   if (isAppAdvisorToolName(toolName)) return 'app-advisor';

@@ -80,12 +80,21 @@ function describeRunningResources(resources: {
 }
 
 export function SplitPreflightModal({
+  projectId,
   worktreeId,
   runningResources,
   readiness,
   onStart,
   onCancel,
 }: SplitPreflightModalProps): JSX.Element {
+  const worktreeName =
+    useProjectsStore((state) => {
+      const project = state.projects.find((item) => item.id === projectId);
+      return project && project.type !== 'cowork'
+        ? project.worktrees.find((worktree) => worktree.uuid === worktreeId)
+            ?.displayName
+        : undefined;
+    }) ?? 'Worktree';
   const hasRunningResources =
     runningResources.terminals > 0 ||
     runningResources.browsers > 0 ||
@@ -97,7 +106,7 @@ export function SplitPreflightModal({
       inset="flush"
       onClose={onCancel}
       title="Start Split PR"
-      subtitle={`Worktree ${worktreeId}`}
+      subtitle={`Worktree ${worktreeName}`}
       maxWidth="lg"
       dataTestId="split-preflight-modal"
     >

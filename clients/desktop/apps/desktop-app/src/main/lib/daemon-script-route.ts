@@ -1,3 +1,4 @@
+import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { join, relative } from 'node:path';
@@ -381,7 +382,12 @@ export function isDaemonScriptRunLogPlace(scope: {
         getResolvedCanopyDataDir().path,
         resolveScriptRunDir(scope.workspaceId, scope.worktreeId),
       ) ===
-      join('workspaces', scope.workspaceId, 'script-runs', scope.worktreeId)
+      join(
+        'workspaces',
+        scope.workspaceId,
+        'script-runs',
+        worktreeStorageKey(scope.workspaceId, scope.worktreeId),
+      )
     );
   } catch {
     return false;

@@ -976,13 +976,9 @@ function CustomizeTabSectionsBody(
       scope: snapshotScope,
       members: statusMembers,
     });
-  // A host-held snapshot is reported after render; this render already uses
-  // `statusMembers`, so the list never waits for the host. A context-only
-  // change reports once something is pinned: a remount whose context has not
-  // resolved yet leaves the held snapshot for the context that follows.
-  const reportSnapshot =
-    snapshotChanged &&
-    (snapshot.scope !== snapshotScope || Object.keys(statusMembers).length > 0);
+  // Retire the held snapshot even before the new scope has ready rows.
+  // Otherwise a quick A → B → A can restore A's old pinned membership.
+  const reportSnapshot = snapshotChanged;
   useEffect(() => {
     if (installedStatusSnapshot !== undefined && reportSnapshot)
       onInstalledStatusSnapshotChange?.({
@@ -1102,8 +1098,11 @@ function CustomizeTabSectionsBody(
   // tile, never in a page banner. Keyed by row id; a success clears it.
   // Failures belong to the authority that sent the command. Drop them in
   // the render that changes scope and ignore callbacks from earlier commits.
-  const statusScope =
-    entryStatus?.statusScope ?? entryStatus?.removalScope ?? '';
+  const statusAuthority = entryStatus?.statusScope ?? entryStatus?.removalScope;
+  const statusScope = useMemo(
+    () => ({ contextKey, statusAuthority }),
+    [contextKey, statusAuthority],
+  );
   const [statusFailureState, setStatusFailureState] = useState<{
     scope: typeof statusScope;
     byEntry: ReadonlyMap<string, StatusFailure>;
@@ -2776,6 +2775,7 @@ function CustomizeTabSectionsBody(
       })();
       const row = (unshareItem?: CustomizeRowMenuItem): ReactNode => (
         <CustomizeInstalledRow
+          key={contextKey}
           entry={entry}
           brandName={brandName}
           sectionId={section.id}
@@ -2961,6 +2961,7 @@ function CustomizeTabSectionsBody(
       searchActive,
       tab,
       statusFailureFor,
+      contextKey,
       recordStatusOutcome,
       statusScope,
       supportedUpdateKinds,

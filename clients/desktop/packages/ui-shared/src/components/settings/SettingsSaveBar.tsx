@@ -1,4 +1,11 @@
-import { createContext, useContext, type JSX, type ReactNode } from 'react';
+import {
+  createContext,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  type JSX,
+  type ReactNode,
+} from 'react';
 import { createPortal } from 'react-dom';
 
 /**
@@ -32,8 +39,22 @@ export function SettingsSaveBar({
   dataTestId,
 }: SettingsSaveBarProps): JSX.Element {
   const slot = useContext(SettingsSaveBarSlotContext);
+  // The bar is drawn in the card's slot, outside its page. A page kept alive
+  // out of view (a hidden `Activity`) stops its effects, so the bar goes out
+  // of view with it here and comes back when the page does.
+  const barRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const node = barRef.current;
+    if (node === null) return undefined;
+    node.hidden = false;
+    return (): void => {
+      node.hidden = true;
+    };
+    // Every render: the bar's element changes when the slot arrives.
+  });
   const bar = (
     <div
+      ref={barRef}
       data-testid={dataTestId}
       data-settings-save-bar=""
       className={`relative z-10 bg-secondary ${slot ? '' : 'sticky bottom-0'}`}

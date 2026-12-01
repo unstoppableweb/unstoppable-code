@@ -9,8 +9,6 @@ import {
   ModelProviderIcon,
   ProgressBar,
   ToggleSwitch,
-  ProviderStatusDot,
-  type ProviderStatusDotTone,
 } from '@canopy/ui-shared';
 import { DeviceBackendIcon } from '@canopy/ui-shared/icons';
 import type {
@@ -30,8 +28,12 @@ import {
   SettingsSegmentedControl,
 } from '../SettingsLayout';
 import { AccountProxyErrorMessage } from './AccountProxyErrorMessage';
-import { accountProxyProviderLabel } from './accountProxyCopy';
-import { StatusLabel } from '@canopy/ui-shared/components';
+import {
+  ACCOUNT_PROXY_PAGE_DESCRIPTION,
+  ACCOUNT_PROXY_SETTINGS_TITLE,
+  accountProxyProviderLabel,
+} from './accountProxyCopy';
+import { SettingsMarkLabel, StatusLabel } from '@canopy/ui-shared/components';
 
 export type AccountProxyMode = 'server' | 'local';
 
@@ -186,18 +188,6 @@ export function AccountProxyLocalSetup({
   );
 }
 
-const DOT_TONE: Readonly<
-  Record<AccountProxyLocalRuntime['phase'], ProviderStatusDotTone>
-> = {
-  running: 'connected',
-  starting: 'idle',
-  installing: 'idle',
-  stopped: 'idle',
-  'not-installed': 'idle',
-  unsupported: 'idle',
-  error: 'failed',
-};
-
 function localStatusLine(local: AccountProxyLocalRuntime): ReactNode {
   switch (local.phase) {
     case 'running':
@@ -250,28 +240,31 @@ export function AccountProxyLocalConnection({
   };
 
   return (
-    <SettingsSection title="Connection">
+    <SettingsSection
+      title={ACCOUNT_PROXY_SETTINGS_TITLE}
+      description={ACCOUNT_PROXY_PAGE_DESCRIPTION}
+      dataTestId="settings-account-proxy-section"
+    >
       <SettingsGroup>
         <SettingsRow
           dataTestId="account-proxy-local-connection"
           label={
-            <span className="inline-flex items-center gap-2">
-              <DeviceBackendIcon size="sm" aria-hidden />
-              On this device
-              <ProviderStatusDot tone={DOT_TONE[local.phase]} />
-            </span>
-          }
-          description={
-            status.error ? (
-              <>
-                {localStatusLine(local)}{' '}
-                <ErrorText testId="account-proxy-local-connection-error">
-                  {errorMessage(status.error)}
-                </ErrorText>
-              </>
-            ) : (
-              localStatusLine(local)
-            )
+            <SettingsMarkLabel
+              mark={<DeviceBackendIcon size="md" />}
+              title="On this device"
+              subtitle={
+                status.error ? (
+                  <>
+                    {localStatusLine(local)}{' '}
+                    <ErrorText testId="account-proxy-local-connection-error">
+                      {errorMessage(status.error)}
+                    </ErrorText>
+                  </>
+                ) : (
+                  localStatusLine(local)
+                )
+              }
+            />
           }
           control={
             running ? (
@@ -420,7 +413,7 @@ function PendingSignInRow({
             )}
           </ErrorText>
         ) : (
-          'Finish signing in in your browser. This row updates when you do.'
+          'Finish signing in with your browser. This row updates when you do.'
         )
       }
       control={

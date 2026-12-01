@@ -16,7 +16,7 @@ import { canonicalizePossiblyMissingPath } from './worktree-registration-removal
 import { isDeepStrictEqual } from 'node:util';
 import { isAbsolute, relative } from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { RmOptions, Stats } from 'node:fs';
 import {
   link,
@@ -46,7 +46,15 @@ import {
   getWorktreeDataDir,
 } from './paths';
 import { logMainProcessWarn } from './main-process-logging';
+import { archivedContainerIdOfWorktree } from './archived-container-of-worktree';
 import { createSerialQueue } from './w5-file-store';
+import { validateId } from './validation';
+import {
+  isSavedWorktreeReference,
+  runWithCapturedWorktreeKeys,
+  type CapturedWorktreeKeys,
+  worktreeSavedReferences,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 
 export const destructiveArchiveOutcomeSchema = z.object({
   success: z.boolean(),
@@ -504,6 +512,22 @@ function recoveryRequired(
   return error;
 }
 
+function ambiguousSavedReferenceRecovery(
+  workspaceId: string,
+  worktreeId: string,
+): W5CommitRefusedError {
+  return new W5CommitRefusedError(
+    'recovery-required',
+    'Multiple destructive recovery journals exist for this worktree. Preserve them for manual recovery.',
+    {
+      workspaceId,
+      worktreeId,
+      phase: 'lifecycle-journal',
+      check: 'multiple-saved-reference-slots',
+    },
+  );
+}
+
 /**
  * CAN-5335: an unattributable refusal, distinct from {@link recoveryRequired}.
  * It names the entry and its stat identity so the user can quarantine it.
@@ -728,9 +752,21 @@ export function readDestructiveRecovery(
   workspaceId: string,
   worktreeId?: string,
 ): Promise<DestructiveRecoveryRecord | null> {
-  return withSharedJournalAccess(() =>
-    readSlotRecovery(workspaceId, worktreeId),
-  );
+  return withSharedJournalAccess(async () => {
+    if (worktreeId === undefined)
+      return readSlotRecovery(workspaceId, undefined);
+    let found: DestructiveRecoveryRecord | null = null;
+    for (const savedReference of worktreeSavedReferences(
+      workspaceId,
+      worktreeId,
+    )) {
+      const record = await readSlotRecovery(workspaceId, savedReference);
+      if (!record) continue;
+      if (found) throw ambiguousSavedReferenceRecovery(workspaceId, worktreeId);
+      found = record;
+    }
+    return found;
+  });
 }
 async function readSlotRecovery(
   workspaceId: string,
@@ -765,7 +801,8 @@ export async function findCompletedDestructiveArchive(
   const matches = (record: DestructiveRecoveryRecord): boolean =>
     record.state === 'completed' &&
     record.workspaceId === workspaceId &&
-    record.worktreeId === worktreeId &&
+    record.worktreeId !== undefined &&
+    isSavedWorktreeReference(workspaceId, worktreeId, record.worktreeId) &&
     (createdAt === undefined || record.createdAt === createdAt);
   if (latest && matches(latest)) return latest;
   return withSharedJournalAccess(async () => {
@@ -856,7 +893,8 @@ export async function assertNoDestructiveRecovery(
     (record) =>
       !(
         worktreeId !== undefined &&
-        record.worktreeId === worktreeId &&
+        record.worktreeId !== undefined &&
+        isSavedWorktreeReference(workspaceId, worktreeId, record.worktreeId) &&
         (canResumeFailedChildArchive(record) ||
           (!includeCleanup && canResumeInterruptedArchive(record)))
       ),
@@ -919,6 +957,9 @@ export async function readBlockingDestructiveRecoveries(
   worktreeId?: string,
   includeCleanup = false,
 ): Promise<DestructiveRecoveryRecord[]> {
+  // Refuses when more than one saved reference's slot holds a record.
+  if (worktreeId !== undefined)
+    await readDestructiveRecovery(workspaceId, worktreeId);
   return filterBlockingDestructiveRecoveries(
     await readWorkspaceDestructiveRecoveries(workspaceId),
     worktreeId,
@@ -938,7 +979,11 @@ export async function filterBlockingDestructiveRecoveries(
     if (
       (worktreeId === undefined ||
         record.worktreeId === undefined ||
-        record.worktreeId === worktreeId) &&
+        isSavedWorktreeReference(
+          record.workspaceId,
+          worktreeId,
+          record.worktreeId,
+        )) &&
       (record.state !== 'completed' ||
         (includeCleanup && record.cleanupRequired)) &&
       (!active ||
@@ -973,6 +1018,45 @@ export function readWorkspaceDestructiveRecoveries(
 }
 
 /**
+ * Read unfinished worktree lifecycle journals that can identify a removed
+ * worktree by its published storage key. This deliberately reuses the shared
+ * journal scan so discovery sees the same complete, strictly parsed journal
+ * set as recovery callers. Non-authoritative callers should treat scan errors
+ * as a discovery miss and pass the original selector through unchanged.
+ */
+export async function readRemovedWorktreeDestructiveRecoveries(
+  workspaceId: string,
+  publishedStorageKey: string,
+): Promise<DestructiveRecoveryRecord[]> {
+  const records = await readWorkspaceDestructiveRecoveries(workspaceId);
+  const matches: DestructiveRecoveryRecord[] = [];
+
+  for (const record of records) {
+    if (
+      (record.operation !== 'worktree-archive' &&
+        record.operation !== 'worktree-delete') ||
+      (record.state === 'completed' && record.cleanupRequired !== true)
+    )
+      continue;
+
+    const worktreeId = record.worktreeId;
+    if (worktreeId === undefined) continue;
+    const storageKey = record.capturedKeys?.storageKey ?? worktreeId;
+    try {
+      validateId(worktreeId, 'worktreeId');
+      validateId(storageKey, 'worktreeId');
+    } catch {
+      // Invalid persisted IDs are inspection evidence, not lookup authority.
+      continue;
+    }
+
+    if (storageKey === publishedStorageKey) matches.push(record);
+  }
+
+  return matches;
+}
+
+/**
  * Conservative, non-throwing guard for retention and purge janitors. A
  * supersedable deletion journal ({@link isSupersedableDeletion}) is resolved:
  * its child archives and resumable steps keep their own journals.
@@ -981,6 +1065,13 @@ export async function hasUnresolvedDestructiveRecovery(
   workspaceId: string,
   worktreeId?: string,
 ): Promise<boolean> {
+  // Refuses when more than one saved reference's slot holds a record.
+  if (worktreeId !== undefined)
+    try {
+      await readDestructiveRecovery(workspaceId, worktreeId);
+    } catch {
+      return true;
+    }
   return (await readDestructiveRecoveryProtection(workspaceId)).protects(
     worktreeId,
   );
@@ -1024,7 +1115,11 @@ export async function readDestructiveRecoveryProtection(
           workspaceProtected ||
           (worktreeId === undefined
             ? worktreeKeys.size > 0
-            : worktreeKeys.has(retentionScopeKey(workspaceId, worktreeId))),
+            : // A record saved before the UUID switch names its worktree by
+              // the old id, the worktree's storage key.
+              worktreeSavedReferences(workspaceId, worktreeId).some((saved) =>
+                worktreeKeys.has(retentionScopeKey(workspaceId, saved)),
+              )),
       };
     });
   } catch {
@@ -1095,6 +1190,163 @@ async function readSetAsideRetentionHoldKeys(
 }
 
 /**
+ * CAN-7284: a multi-copy Set aside first renames in a scoped folder already
+ * holding this record, then moves each copy into it under its original name.
+ * Written once; the folder name alone is the retention hold.
+ */
+export const SET_ASIDE_RECORD_FILE = 'set-aside.json';
+const SHA256 = /^[a-f0-9]{64}$/;
+export const setAsideRecordSchema = z.strictObject({
+  version: z.literal(1),
+  operationId: z.string().uuid(),
+  workspaceId: z.string().min(1),
+  worktreeId: z.string().min(1),
+  revision: z.string().regex(SHA256),
+  copies: z
+    .array(
+      z.strictObject({
+        name: z.string().regex(LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN),
+        sha256: z.string().regex(SHA256),
+        size: z.number().int().nonnegative(),
+      }),
+    )
+    .min(1),
+});
+export type SetAsideRecord = z.infer<typeof setAsideRecordSchema>;
+
+export interface SetAsideRecordFolder {
+  folderName: string;
+  record: SetAsideRecord;
+  /** Some listed copy is still live with its recorded digest; clears itself when the last one moves. */
+  unfinished: boolean;
+}
+
+export function setAsideRecordFolderName(
+  record: Pick<SetAsideRecord, 'workspaceId' | 'worktreeId' | 'operationId'>,
+): string {
+  const stamp = new Date().toISOString().replace(/[-:.]/g, '');
+  return `${setAsideLifecycleJournalPrefix(record.workspaceId, record.worktreeId)}${stamp}-${randomUUID().slice(0, 8)}-${record.operationId}`;
+}
+
+/**
+ * The record folders of a project, or of one of its worktrees. Folders whose
+ * record can't be read or doesn't match its name are returned as `unreadable`.
+ * Throws only when the quarantine folder itself can't be listed. The caller
+ * holds journal access.
+ */
+export async function inspectSetAsideRecordFolders(
+  workspaceId: string,
+  worktreeId?: string,
+): Promise<{ folders: SetAsideRecordFolder[]; unreadable: string[] }> {
+  const folders: SetAsideRecordFolder[] = [];
+  const unreadable: string[] = [];
+  const directory = getW5QuarantinedLifecycleDir();
+  const stat = await lstat(directory).catch((error: unknown) => {
+    if (missing(error)) return null;
+    throw error;
+  });
+  if (!stat) return { folders, unreadable };
+  if (!stat.isDirectory() || stat.isSymbolicLink())
+    throw new Error('The lifecycle quarantine directory cannot be verified.');
+  const workspaceKey = retentionScopeKey(workspaceId);
+  // A record of a journal saved before the UUID switch names its worktree by
+  // the old ID, the worktree's storage key.
+  const worktreeKeys =
+    worktreeId === undefined
+      ? undefined
+      : new Set(
+          worktreeSavedReferences(workspaceId, worktreeId).map((saved) =>
+            retentionScopeKey(workspaceId, saved),
+          ),
+        );
+  for (const name of await readdir(directory)) {
+    const scope = SET_ASIDE_LIFECYCLE_JOURNAL_SCOPE.exec(name);
+    const worktreeKey = scope?.[2];
+    if (
+      !scope ||
+      scope[1] !== workspaceKey ||
+      (worktreeKeys !== undefined &&
+        (worktreeKey === undefined || !worktreeKeys.has(worktreeKey)))
+    )
+      continue;
+    try {
+      const entry = await lstat(join(directory, name));
+      // CAN-7014's single tagged files are holds, not records.
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const record = setAsideRecordSchema.parse(
+        JSON.parse(
+          await readFile(join(directory, name, SET_ASIDE_RECORD_FILE), 'utf8'),
+        ),
+      );
+      if (
+        record.workspaceId !== workspaceId ||
+        retentionScopeKey(workspaceId, record.worktreeId) !== scope[2] ||
+        !name.endsWith(`-${record.operationId}`)
+      )
+        throw new Error('The set-aside record does not match its folder.');
+      folders.push({
+        folderName: name,
+        record,
+        unfinished: await hasLiveRecordedCopy(record),
+      });
+    } catch {
+      unreadable.push(name);
+    }
+  }
+  return { folders, unreadable };
+}
+
+async function hasLiveRecordedCopy(record: SetAsideRecord): Promise<boolean> {
+  for (const copy of record.copies) {
+    const path = join(journalDirectory(), copy.name);
+    const stat = await lstat(path).catch((error: unknown) => {
+      if (missing(error)) return null;
+      throw error;
+    });
+    if (
+      stat?.isFile() &&
+      stat.size === copy.size &&
+      createHash('sha256')
+        .update(await readFile(path))
+        .digest('hex') === copy.sha256
+    )
+      return true;
+  }
+  return false;
+}
+
+/**
+ * CAN-7284 fence: unfinished Set aside records of a project's worktrees, or
+ * of one worktree. Fails open: a read failure is logged and fences nothing,
+ * since every live copy still refuses on its own.
+ */
+export async function readUnfinishedSetAsideRecords(
+  workspaceId: string,
+  worktreeId?: string,
+): Promise<SetAsideRecordFolder[]> {
+  try {
+    return await withSharedJournalAccess(async () => {
+      const { folders, unreadable } = await inspectSetAsideRecordFolders(
+        workspaceId,
+        worktreeId,
+      );
+      if (unreadable.length)
+        logMainProcessWarn('Unreadable set-aside records are not fenced', {
+          workspaceId,
+          unreadable,
+        });
+      return folders.filter((folder) => folder.unfinished);
+    });
+  } catch (error) {
+    logMainProcessWarn('Set-aside records could not be read; not fencing', {
+      workspaceId,
+      error,
+    });
+    return [];
+  }
+}
+
+/**
  * Older domain journals are evidence for inspection, never a new operation's
  * authority.
  *
@@ -1118,11 +1370,14 @@ export async function assertNoLegacyArchiveRecovery(
     await import('./archived-container-git');
   const { readArchivedContainerRecoveryEvidence } =
     await import('./archived-container-recovery');
+  // A pre-switch row's interrupted archive left these under its old name.
+  let containerId = worktreeId;
   let legacyJournal = false;
   try {
+    containerId = await archivedContainerIdOfWorktree(workspaceId, worktreeId);
     legacyJournal = await readArchivedContainerRecoveryEvidence(
       workspaceId,
-      worktreeId,
+      containerId,
     );
   } catch {
     await refuseInterruptedArchiveJournal(
@@ -1133,7 +1388,7 @@ export async function assertNoLegacyArchiveRecovery(
   }
   const staged = await readArchivedGitStagedDescriptor(
     workspaceId,
-    worktreeId,
+    containerId,
     options?.readOnly ? { readOnly: true } : undefined,
   );
   if (!staged && !legacyJournal) return;
@@ -1626,7 +1881,13 @@ async function assertChildArchiveResumable(
         (previous.operation === 'worktree-delete' ||
           isInterruptedPreGitCaptureArchive(previous))
       )) ||
-    input.worktreeId !== previous.worktreeId ||
+    input.worktreeId === undefined ||
+    previous.worktreeId === undefined ||
+    !isSavedWorktreeReference(
+      previous.workspaceId,
+      input.worktreeId,
+      previous.worktreeId,
+    ) ||
     input.createdAt !== previous.createdAt ||
     !isRecordedProjectDirectory(identity, previous.directoryIdentity)
   )
@@ -1673,58 +1934,84 @@ async function assertArchiveCleanupRecovery(
   createdAt: string | undefined,
   archiveManifestVersion: 2 | 3,
 ): Promise<void> {
-  const completed = (phase: string): boolean =>
-    record.steps.some((step) => step.phase === phase && step.state === 'done');
-  // v3 recovery may defer Git registrations; the cleanup tail never retries them.
-  const requiredPhases =
-    archiveManifestVersion === 3
-      ? ['retained-git-cleanup', 'pipeline-cleanup', 'retained-manifest-commit']
-      : [
-          'git-worktree-removal',
-          'quarantine-directory-removal',
-          'pipeline-cleanup',
-          'retained-manifest-commit',
-          'git-capture-completion',
-        ];
-  if (
-    record.operation !== 'worktree-archive' ||
-    !record.worktreeId ||
-    !createdAt ||
-    record.createdAt !== createdAt ||
-    !record.directoryIdentity ||
-    !requiredPhases.every(completed) ||
-    record.steps.some(
-      (step) =>
-        step.state !== 'done' &&
-        !isArchiveCleanupPhase(step.phase) &&
-        !(
-          archiveManifestVersion === 3 &&
-          step.phase === 'git-capture' &&
-          step.state === 'failed'
-        ),
-    ) ||
-    !isRecordedProjectDirectory(
-      await projectDirectoryIdentity(record.workspaceId),
-      record.directoryIdentity,
-    ) ||
-    (await directoryIdentity(
-      getWorkspaceWorktreeDir(record.workspaceId, record.worktreeId),
-    )) !== null
-  )
+  const captured = capturedKeysForJournal(record);
+  if (!captured)
     throw recoveryRequired(record, 'assert-archive-cleanup-recovery');
-  const metadata = getWorktreeDataDir(record.workspaceId, record.worktreeId);
-  const actual = await directoryIdentity(metadata);
-  const owned = record.ownedPaths.find((entry) => entry.path === metadata);
-  if (
-    actual !== null &&
-    !matchesRecordedDirectoryIdentity(
-      owned?.identity,
-      actual,
-      hostOperatingSystem(),
-    ) &&
-    !(await isRecreatedEmptyMetadata(record, metadata))
-  )
-    throw recoveryRequired(record, 'assert-archive-cleanup-recovery');
+  return runWithCapturedWorktreeKeys(captured, async () => {
+    const completed = (phase: string): boolean =>
+      record.steps.some(
+        (step) => step.phase === phase && step.state === 'done',
+      );
+    // v3 recovery may defer Git registrations; the cleanup tail never retries them.
+    const requiredPhases =
+      archiveManifestVersion === 3
+        ? [
+            'retained-git-cleanup',
+            'pipeline-cleanup',
+            'retained-manifest-commit',
+          ]
+        : [
+            'git-worktree-removal',
+            'quarantine-directory-removal',
+            'pipeline-cleanup',
+            'retained-manifest-commit',
+            'git-capture-completion',
+          ];
+    if (
+      record.operation !== 'worktree-archive' ||
+      !record.worktreeId ||
+      !createdAt ||
+      record.createdAt !== createdAt ||
+      !record.directoryIdentity ||
+      !requiredPhases.every(completed) ||
+      record.steps.some(
+        (step) =>
+          step.state !== 'done' &&
+          !isArchiveCleanupPhase(step.phase) &&
+          !(
+            archiveManifestVersion === 3 &&
+            step.phase === 'git-capture' &&
+            step.state === 'failed'
+          ),
+      ) ||
+      !isRecordedProjectDirectory(
+        await projectDirectoryIdentity(record.workspaceId),
+        record.directoryIdentity,
+      ) ||
+      (await directoryIdentity(
+        getWorkspaceWorktreeDir(record.workspaceId, record.worktreeId),
+      )) !== null
+    )
+      throw recoveryRequired(record, 'assert-archive-cleanup-recovery');
+    const metadata = getWorktreeDataDir(record.workspaceId, record.worktreeId);
+    const actual = await directoryIdentity(metadata);
+    const owned = record.ownedPaths.find((entry) => entry.path === metadata);
+    if (
+      actual !== null &&
+      !matchesRecordedDirectoryIdentity(
+        owned?.identity,
+        actual,
+        hostOperatingSystem(),
+      ) &&
+      !(await isRecreatedEmptyMetadata(record, metadata))
+    )
+      throw recoveryRequired(record, 'assert-archive-cleanup-recovery');
+  });
+}
+
+function capturedKeysForJournal(
+  record: DestructiveRecoveryRecord,
+): CapturedWorktreeKeys | undefined {
+  const worktreeId = record.worktreeId;
+  if (!worktreeId) return undefined;
+  return {
+    workspaceId: record.workspaceId,
+    worktreeId,
+    ...(record.capturedKeys ?? {
+      storageKey: worktreeId,
+      checkoutName: worktreeId,
+    }),
+  };
 }
 
 /**
@@ -1857,6 +2144,7 @@ export async function withDestructiveLifecycle<T>(
     trigger?: ArchiveTrigger;
     workspaceId: string;
     worktreeId?: string;
+    capturedKeys?: Pick<CapturedWorktreeKeys, 'storageKey' | 'checkoutName'>;
     createdAt?: string;
     /** Internal needs-repair rollback may have intentionally removed the row. */
     allowMissingRow?: boolean;
@@ -1875,9 +2163,38 @@ export async function withDestructiveLifecycle<T>(
   work: () => Promise<T>,
 ): Promise<T> {
   await assertNoLifecycleArchiveResolution(input.workspaceId, input.worktreeId);
+  const admissionCapture =
+    input.worktreeId !== undefined && input.capturedKeys
+      ? {
+          workspaceId: input.workspaceId,
+          worktreeId: input.worktreeId,
+          ...input.capturedKeys,
+        }
+      : undefined;
   const previous =
     input.exactJournal?.record ??
-    (await readDestructiveRecovery(input.workspaceId, input.worktreeId));
+    (await runWithCapturedWorktreeKeys(admissionCapture, () =>
+      readDestructiveRecovery(input.workspaceId, input.worktreeId),
+    ));
+  const previousCaptured = previous
+    ? capturedKeysForJournal(previous)
+    : undefined;
+  // An unfinished journal, or the exact journal a cleanup resumes, keeps the
+  // keys it captured; otherwise the caller's keys name the worktree.
+  const captured = input.worktreeId
+    ? previous &&
+      (previous.state !== 'completed' || input.exactJournal !== undefined) &&
+      previousCaptured
+      ? { ...previousCaptured, worktreeId: input.worktreeId }
+      : {
+          workspaceId: input.workspaceId,
+          worktreeId: input.worktreeId,
+          ...(input.capturedKeys ?? {
+            storageKey: input.worktreeId,
+            checkoutName: input.worktreeId,
+          }),
+        }
+    : undefined;
   const resumingArchiveCleanup =
     previous !== null &&
     (previous.state !== 'completed' || input.exactJournal !== undefined) &&
@@ -1902,6 +2219,8 @@ export async function withDestructiveLifecycle<T>(
     !supersededDeletion
   ) {
     if (!resumingArchiveCleanup)
+      throw recoveryRequired(previous, 'destructive-lifecycle-admission');
+    if (!captured && !capturedKeysForJournal(previous))
       throw recoveryRequired(previous, 'destructive-lifecycle-admission');
     await assertArchiveCleanupRecovery(
       previous,
@@ -1936,7 +2255,9 @@ export async function withDestructiveLifecycle<T>(
       ? previous.directoryIdentity
       : await projectDirectoryIdentity(input.workspaceId, true);
   if (resumedFailure) {
-    await assertChildArchiveResumable(resumedFailure, input, identity);
+    await runWithCapturedWorktreeKeys(captured, () =>
+      assertChildArchiveResumable(resumedFailure, input, identity),
+    );
     logMainProcessWarn('W5 destructive lifecycle resumes a failed archive', {
       operationId: resumedFailure.operationId,
       workspaceId: resumedFailure.workspaceId,
@@ -1978,7 +2299,15 @@ export async function withDestructiveLifecycle<T>(
               ? { parentOperation: parent.record.operation }
               : {}),
             workspaceId: input.workspaceId,
-            worktreeId: input.worktreeId,
+            worktreeId: previous?.worktreeId ?? input.worktreeId,
+            ...(captured
+              ? {
+                  capturedKeys: {
+                    storageKey: captured.storageKey,
+                    checkoutName: captured.checkoutName,
+                  },
+                }
+              : {}),
             createdAt: input.createdAt,
             directoryIdentity: identity,
             state: 'active',
@@ -2026,14 +2355,16 @@ export async function withDestructiveLifecycle<T>(
         )
           throw recoveryRequired(lifecycle.record, 'check-identity');
       }
-      if (
-        resumingArchiveCleanup &&
-        input.worktreeId &&
-        (await directoryIdentity(
-          getWorkspaceWorktreeDir(input.workspaceId, input.worktreeId),
-        )) !== null
-      )
-        throw recoveryRequired(lifecycle.record, 'check-identity');
+      if (resumingArchiveCleanup && input.worktreeId) {
+        const worktreeId = input.worktreeId;
+        const worktreePath = captured
+          ? runWithCapturedWorktreeKeys(captured, () =>
+              getWorkspaceWorktreeDir(input.workspaceId, worktreeId),
+            )
+          : getWorkspaceWorktreeDir(input.workspaceId, worktreeId);
+        if ((await directoryIdentity(worktreePath)) !== null)
+          throw recoveryRequired(lifecycle.record, 'check-identity');
+      }
       for (const owned of lifecycle.record.ownedPaths) {
         const actual = await directoryIdentity(owned.path);
         // A resumed cleanup's paths are another lifecycle's.
@@ -2065,8 +2396,13 @@ export async function withDestructiveLifecycle<T>(
   if (resumingArchiveCleanup && previous) {
     lifecycle.record.state = 'active';
     if (!input.exactJournal) lifecycle.record.cleanupRequired = false;
-    if (input.worktreeId) {
-      const metadata = getWorktreeDataDir(input.workspaceId, input.worktreeId);
+    const worktreeId = input.worktreeId;
+    if (worktreeId) {
+      const metadata = captured
+        ? runWithCapturedWorktreeKeys(captured, () =>
+            getWorktreeDataDir(input.workspaceId, worktreeId),
+          )
+        : getWorktreeDataDir(input.workspaceId, worktreeId);
       if (!lifecycle.record.ownedPaths.some((entry) => entry.path === metadata))
         lifecycle.record.ownedPaths.push({ path: metadata, identity: null });
       const actual = await directoryIdentity(metadata);
@@ -2083,62 +2419,67 @@ export async function withDestructiveLifecycle<T>(
       previous.steps.some((step) => step.phase === 'canonical-row-removal');
     await lifecycle.checkIdentity();
   }
-  return context.run(lifecycle, async () => {
-    running.add(lifecycle);
-    advanceLifecycleGeneration(lifecycle);
-    try {
-      if (resumingArchiveCleanup)
-        await assertNoDestructiveRecovery(input.workspaceId, input.worktreeId);
-      const result = await work();
-      if (
-        lifecycle.failed ||
-        (resumingArchiveCleanup &&
-          lifecycle.record.steps.some((step) => step.state === 'pending'))
-      )
-        throw recoveryRequired(lifecycle.record);
-      if (lifecycle.record.steps.length) {
-        recordDeferredEffects(lifecycle);
-        lifecycle.record.state = 'completed';
-        lifecycle.record.outcome = input.projectOutcome
-          ? input.projectOutcome(result)
-          : result;
-        await save(lifecycle.record);
-      }
-      const parent = lifecycle.parent;
-      if (parent && lifecycle.parentStep) {
-        lifecycle.parentStep.state = 'done';
-        await parent.queue(() => save(parent.record));
-      }
-      return result;
-    } catch (error) {
-      rememberDestructiveFailure(error, lifecycle.record);
-      // CAN-5011: a failure outside those steps, such as the strict archive
-      // listing after the child archives, is step-free while they are its
-      // only steps.
-      if (
-        lifecycle.record.steps.length &&
-        lifecycle.record.state !== 'completed' &&
-        !isStepFreeDestructiveFailure(error)
-      )
-        await lifecycle
-          .queue(() => withdrawStepFreeJournal(lifecycle, error))
-          .catch(() => undefined);
-      recordDeferredEffects(lifecycle);
-      if (
-        lifecycle.record.steps.length &&
-        lifecycle.record.state !== 'completed'
-      ) {
-        lifecycle.record.state = 'recovery-required';
-        await save(lifecycle.record).catch(() => undefined);
-        report(lifecycle.record);
-      }
-      throw error;
-    } finally {
-      lifecycle.active = false;
-      running.delete(lifecycle);
+  const runLifecycle = (): Promise<T> =>
+    context.run(lifecycle, async () => {
+      running.add(lifecycle);
       advanceLifecycleGeneration(lifecycle);
-    }
-  });
+      try {
+        if (resumingArchiveCleanup)
+          await assertNoDestructiveRecovery(
+            input.workspaceId,
+            input.worktreeId,
+          );
+        const result = await work();
+        if (
+          lifecycle.failed ||
+          (resumingArchiveCleanup &&
+            lifecycle.record.steps.some((step) => step.state === 'pending'))
+        )
+          throw recoveryRequired(lifecycle.record);
+        if (lifecycle.record.steps.length) {
+          recordDeferredEffects(lifecycle);
+          lifecycle.record.state = 'completed';
+          lifecycle.record.outcome = input.projectOutcome
+            ? input.projectOutcome(result)
+            : result;
+          await save(lifecycle.record);
+        }
+        const parent = lifecycle.parent;
+        if (parent && lifecycle.parentStep) {
+          lifecycle.parentStep.state = 'done';
+          await parent.queue(() => save(parent.record));
+        }
+        return result;
+      } catch (error) {
+        rememberDestructiveFailure(error, lifecycle.record);
+        // CAN-5011: a failure outside those steps, such as the strict archive
+        // listing after the child archives, is step-free while they are its
+        // only steps.
+        if (
+          lifecycle.record.steps.length &&
+          lifecycle.record.state !== 'completed' &&
+          !isStepFreeDestructiveFailure(error)
+        )
+          await lifecycle
+            .queue(() => withdrawStepFreeJournal(lifecycle, error))
+            .catch(() => undefined);
+        recordDeferredEffects(lifecycle);
+        if (
+          lifecycle.record.steps.length &&
+          lifecycle.record.state !== 'completed'
+        ) {
+          lifecycle.record.state = 'recovery-required';
+          await save(lifecycle.record).catch(() => undefined);
+          report(lifecycle.record);
+        }
+        throw error;
+      } finally {
+        lifecycle.active = false;
+        running.delete(lifecycle);
+        advanceLifecycleGeneration(lifecycle);
+      }
+    });
+  return runWithCapturedWorktreeKeys(captured, runLifecycle);
 }
 
 /** Stage in the next existing step's durable save, without adding an effect. */
@@ -3074,41 +3415,6 @@ export function isVerifiedProtectedPathIdentity(identity: string): boolean {
 }
 
 /**
- * Worktree ids an unfinished destructive journal of this project still names
- * (CAN-5334 Q7): a new worktree must not take one, since the journal would
- * then block it and never resume. Unreadable journals are skipped; their
- * scanners refuse on their own.
- */
-export async function listUnfinishedDestructiveWorktreeIds(
-  workspaceId: string,
-): Promise<Set<string>> {
-  const ids = new Set<string>();
-  let names: string[];
-  try {
-    names = await readdir(journalDirectory());
-  } catch {
-    return ids;
-  }
-  for (const name of names) {
-    if (!/^([a-f0-9]{64}|[a-f0-9-]{36})\.json$/.test(name)) continue;
-    try {
-      const record = journalSchema.parse(
-        JSON.parse(await readFile(join(journalDirectory(), name), 'utf8')),
-      );
-      if (
-        record.workspaceId === workspaceId &&
-        record.worktreeId !== undefined &&
-        record.state !== 'completed'
-      )
-        ids.add(record.worktreeId);
-    } catch {
-      // Not this guard's evidence to judge.
-    }
-  }
-  return ids;
-}
-
-/**
  * Removes the copy of the stranded record a discard superseded, once every
  * target is gone. Only a copy of that record for this worktree is removed.
  */
@@ -3130,7 +3436,8 @@ export async function retireSupersededDestructiveRecord(
   if (
     record.operationId !== operationId ||
     record.workspaceId !== workspaceId ||
-    record.worktreeId !== worktreeId
+    record.worktreeId === undefined ||
+    !isSavedWorktreeReference(workspaceId, worktreeId, record.worktreeId)
   )
     throw recoveryRequired(record);
   await rm(path, { force: true });
@@ -3195,6 +3502,8 @@ export async function withWorktreeDiscardLifecycle<T>(
     supersede?: DestructiveRecoveryRecord;
     resume?: DestructiveRecoveryRecord;
     ownedPaths: DestructiveRecoveryRecord['ownedPaths'];
+    /** Keys captured from the row at admission; a resume keeps its journal's. */
+    capturedKeys?: Pick<CapturedWorktreeKeys, 'storageKey' | 'checkoutName'>;
     /** Authoritative row read; null once the row is removed. */
     readCreatedAt: () => Promise<string | null>;
     projectOutcome: (result: T) => unknown;
@@ -3203,9 +3512,15 @@ export async function withWorktreeDiscardLifecycle<T>(
 ): Promise<T> {
   if (current()) throw recoveryRequired(current()?.record);
   await assertNoArchiveResolution(input.workspaceId, input.worktreeId);
-  const previous = await readDestructiveRecovery(
-    input.workspaceId,
-    input.worktreeId,
+  const admissionCapture = input.capturedKeys
+    ? {
+        workspaceId: input.workspaceId,
+        worktreeId: input.worktreeId,
+        ...input.capturedKeys,
+      }
+    : undefined;
+  const previous = await runWithCapturedWorktreeKeys(admissionCapture, () =>
+    readDestructiveRecovery(input.workspaceId, input.worktreeId),
   );
   const unfinished =
     previous !== null && previous.state !== 'completed' ? previous : null;
@@ -3248,13 +3563,18 @@ export async function withWorktreeDiscardLifecycle<T>(
           ? { supersedesArchives: input.supersede.supersedesArchives }
           : {}),
         workspaceId: input.workspaceId,
-        worktreeId: input.worktreeId,
+        worktreeId: previous?.worktreeId ?? input.worktreeId,
+        ...(input.capturedKeys ? { capturedKeys: input.capturedKeys } : {}),
         createdAt: input.createdAt,
         directoryIdentity: identity,
         state: 'active',
         steps: [],
         ownedPaths: input.ownedPaths,
       };
+  const journalCapture = capturedKeysForJournal(record);
+  const captured = journalCapture
+    ? { ...journalCapture, worktreeId: input.worktreeId }
+    : undefined;
   const supersedes = resumed
     ? supersededDiscardOperationId(resumed)
     : input.supersede?.operationId;
@@ -3300,55 +3620,57 @@ export async function withWorktreeDiscardLifecycle<T>(
       }
     },
   };
-  return context.run(lifecycle, async () => {
-    running.add(lifecycle);
-    advanceLifecycleGeneration(lifecycle);
-    try {
-      if (!resumed) {
-        // Copy aside first: a crash before the claim leaves both files with
-        // the same record, which a retry supersedes again.
-        await mkdir(journalDirectory(), { recursive: true, mode: 0o700 });
-        // A completed earlier incarnation keeps its outcome, as B5's does.
-        const completed = previous?.state === 'completed' ? previous : null;
-        for (const kept of [input.supersede, completed])
-          if (kept)
-            await writeFileAtomically(
-              join(journalDirectory(), `${kept.operationId}.json`),
-              JSON.stringify(kept),
-              { durable: true, mode: 0o600 },
-            );
-        await lifecycle.checkIdentity();
-        record.steps.push({
-          phase: input.supersede
-            ? `${SUPERSEDE_PHASE_PREFIX}${input.supersede.operationId}`
-            : `${DISCARD_PHASE_PREFIX}begin`,
-          state: 'done',
-        });
-      } else await lifecycle.checkIdentity();
-      await save(record);
-      const result = await work();
-      if (lifecycle.failed) throw recoveryRequired(record);
-      record.state = 'completed';
-      record.outcome = input.projectOutcome(result);
-      await save(record);
-      return result;
-    } catch (error) {
-      if (record.steps.length && record.state !== 'completed') {
-        record.state = 'recovery-required';
-        await save(record).catch(() => undefined);
-        report(record);
-      } else if (!record.steps.length && input.supersede)
-        // Refused before the claim: the slot still holds the superseded record.
-        await retireStaleDiscardCopy(input.supersede, lifecycle).catch(
-          () => undefined,
-        );
-      throw error;
-    } finally {
-      lifecycle.active = false;
-      running.delete(lifecycle);
+  const run = (): Promise<T> =>
+    context.run(lifecycle, async () => {
+      running.add(lifecycle);
       advanceLifecycleGeneration(lifecycle);
-    }
-  });
+      try {
+        if (!resumed) {
+          // Copy aside first: a crash before the claim leaves both files with
+          // the same record, which a retry supersedes again.
+          await mkdir(journalDirectory(), { recursive: true, mode: 0o700 });
+          // A completed earlier incarnation keeps its outcome, as B5's does.
+          const completed = previous?.state === 'completed' ? previous : null;
+          for (const kept of [input.supersede, completed])
+            if (kept)
+              await writeFileAtomically(
+                join(journalDirectory(), `${kept.operationId}.json`),
+                JSON.stringify(kept),
+                { durable: true, mode: 0o600 },
+              );
+          await lifecycle.checkIdentity();
+          record.steps.push({
+            phase: input.supersede
+              ? `${SUPERSEDE_PHASE_PREFIX}${input.supersede.operationId}`
+              : `${DISCARD_PHASE_PREFIX}begin`,
+            state: 'done',
+          });
+        } else await lifecycle.checkIdentity();
+        await save(record);
+        const result = await work();
+        if (lifecycle.failed) throw recoveryRequired(record);
+        record.state = 'completed';
+        record.outcome = input.projectOutcome(result);
+        await save(record);
+        return result;
+      } catch (error) {
+        if (record.steps.length && record.state !== 'completed') {
+          record.state = 'recovery-required';
+          await save(record).catch(() => undefined);
+          report(record);
+        } else if (!record.steps.length && input.supersede)
+          // Refused before the claim: the slot still holds the superseded record.
+          await retireStaleDiscardCopy(input.supersede, lifecycle).catch(
+            () => undefined,
+          );
+        throw error;
+      } finally {
+        lifecycle.active = false;
+        running.delete(lifecycle);
+        advanceLifecycleGeneration(lifecycle);
+      }
+    });
+  return runWithCapturedWorktreeKeys(captured, run);
 }
 
 /** Fresh ownership evidence for startup's absent-registration repair. Unreadable evidence refuses repair. */

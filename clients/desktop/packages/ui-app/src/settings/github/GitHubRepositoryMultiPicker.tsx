@@ -386,7 +386,12 @@ export function GitHubRepositoryMultiPicker({
     const load = async (): Promise<void> => {
       try {
         const response = await loader.current({ query });
-        if (requestVersion.current === version) setPage(response);
+        if (requestVersion.current === version) {
+          setPage(response);
+          // The latest read wins: a failure kept from an earlier one (a
+          // desktop Settings page reads again each time it is shown) ends.
+          setError(null);
+        }
       } catch (err) {
         if (requestVersion.current === version)
           setError({

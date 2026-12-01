@@ -17,6 +17,8 @@ import type {
 } from '../ports';
 import type { ResolvedTerminalShell } from '../shells';
 import {
+  WORKER_TERMINAL_EVENTS_MAX_RECENT_EXITS,
+  WORKER_TERMINAL_EVENTS_MAX_TERMINALS,
   WORKER_TERMINAL_LOST_SIGNAL,
   WORKER_TERMINAL_RECORD_SCHEMA_REVISION,
   type WorkerTerminalRecordAttribution,
@@ -27,6 +29,8 @@ import {
   type WorkerTerminalAttachParams,
   type WorkerTerminalCreateParams,
   type WorkerTerminalCreateResult,
+  type WorkerTerminalEventsItem,
+  type WorkerTerminalEventsParams,
   type WorkerTerminalKillParams,
   type WorkerTerminalReleaseParams,
   type WorkerTerminalReleaseResult,
@@ -56,12 +60,30 @@ export type RemoteTerminalFrame =
       } | null;
     };
 
+/** One frame of a `worker.terminal.events` stream, as the client delivers it. */
+export type RemoteTerminalEventsFrame =
+  | { kind: 'item'; item: WorkerTerminalEventsItem }
+  | {
+      kind: 'end';
+      outcome: 'completed' | 'cancelled' | 'error';
+      error: { kind: string; code?: string } | null;
+    };
+
 /**
  * The `worker.terminal.*` calls remote terminals make, over whatever session
  * is current. Each call resolves that session itself, so a reconnect is
  * invisible here; a rejection carries the client's typed error.
  */
 export interface RemoteTerminalTransport {
+  /**
+   * Opens `worker.terminal.events` on the current session (CAN-8071), or
+   * resolves `null` when that session does not serve it: its terminals'
+   * status then comes from their attachments, as before.
+   */
+  events?(
+    params: WorkerTerminalEventsParams,
+    onFrame: (frame: RemoteTerminalEventsFrame) => void,
+  ): Promise<{ close(): void } | null>;
   create(
     params: WorkerTerminalCreateParams,
   ): Promise<WorkerTerminalCreateResult>;
@@ -104,6 +126,14 @@ export interface RemoteTerminalsOptions {
     readonly projectId: string;
     readonly worktreeId: string;
   }) => Promise<RemoteTerminalRecordAttribution | null>;
+  /**
+   * Whether a client needs this terminal's bytes from main (CAN-8072), such
+   * as a Remote Control session. Omitted, every terminal is read. Asked only
+   * while status comes from the events stream and the worker keeps the
+   * terminal's record: otherwise its attachment stays open. Call
+   * {@link RemoteTerminals.outputDemandChanged} when an answer changes.
+   */
+  readonly wantsOutput?: (terminalId: string) => boolean;
 }
 
 /** A terminal's record attribution, from a worker that keeps the record (CAN-7051). */
@@ -197,6 +227,12 @@ class OutputMirror {
     return this.bytes.toString('utf8');
   }
 
+  /** Holds nothing: the next attachment refills it from the worker's replay. */
+  public clear(): void {
+    this.bytes = Buffer.alloc(0);
+    this.end = 0;
+  }
+
   /** The bytes this window holds before `offset`. */
   public before(offset: number): Buffer {
     return this.bytes.subarray(
@@ -279,6 +315,16 @@ interface Mirror {
   heldIdle?: WorkerTerminalEvent;
   resource?: TerminalResourceHandle;
   attachment?: { close(): void };
+  /** An attachment is opening outside a reconnect. */
+  attaching: boolean;
+  /**
+   * Closed for lack of demand (CAN-8072): its output was dropped, and the
+   * next attachment's bytes up to `quietTo` are replay, not fresh output.
+   */
+  detached: boolean;
+  quietTo: number;
+  /** Replay reads and adoptions waiting on this terminal's attachment. */
+  readers: number;
   /** Writes and resizes reach the worker in order. */
   queue: Promise<void>;
   readonly exited: Promise<void>;
@@ -294,8 +340,8 @@ interface Mirror {
   capacityRetryMs?: number;
   /** Capacity refusals since the last item arrived; grows the wait. */
   capacityWaits: number;
-  /** Called after each delivery and at the end, while a caller waits on replay. */
-  progress?: () => void;
+  /** Called after each delivery and at the end, while callers wait on replay. */
+  readonly progress: Set<() => void>;
   /**
    * A live terminal adopted on restore: its persisted scrollback, until the
    * output it lacks from before `seededOffset` is persisted.
@@ -307,11 +353,54 @@ interface Mirror {
    * PTY's exit always is.
    */
   adopting?: { exit?: () => void };
+  /** Its place in registration order, against an events stream's open. */
+  readonly registration: number;
+  /** A create's new id, so no earlier lifetime shares it. */
+  readonly freshId: boolean;
+  /**
+   * The events stream's items for this id are this lifetime's: a recreate
+   * reuses its id, so an exit or status seen before its `added` may be the
+   * previous lifetime's.
+   */
+  eventsLifetime: boolean;
+  /** The attachment's latest running state, while status comes from it. */
+  attachRunning?: NonNullable<WorkerTerminalAttachItem['running']>;
+  /** When main first mirrored fresh output, used only without events. */
+  attachOutputAt?: number;
+  firstOutputAt?: number;
+  /** The last output position reported as `outputProgress`. */
+  progressSeq: number;
+  /** The events stream's exit, held while the attachment drains. */
+  pendingExit?: { exitCode: number | null; signal: string | null };
+  exitDrain?: ReturnType<typeof setTimeout>;
 }
+
+/** One terminal as the events stream last reported it. */
+interface TerminalView {
+  live: boolean;
+  running: boolean;
+  processName: string | null;
+  outputOffset: number;
+  firstOutputAt?: number;
+  exit?: { exitCode: number | null; signal: string | null };
+}
+
+interface EventsStream {
+  /** Mirrors registered before this count predate the open. */
+  readonly opened: number;
+  readonly view: Map<string, TerminalView>;
+  handle?: { close(): void };
+  ended: boolean;
+}
+
+/** Where mirrored terminals' status comes from (CAN-8071). */
+type StatusSource = 'pending' | 'events' | 'attach';
 
 const REATTACH_DELAYS_MS = [100, 500, 2_000];
 const KILL_EXIT_WAIT_MS = 3_000;
 const REPLAY_WAIT_MS = 5_000;
+/** How long an events exit waits for the attachment's last bytes. */
+const EXIT_DRAIN_MS = 2_000;
 
 function errorCode(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null) return undefined;
@@ -380,7 +469,9 @@ function withTimeout(promise: Promise<void>, ms: number): Promise<void> {
  * events the in-process engine emits and the client's terminal state, so
  * interfaces and persistence see these terminals as they see in-process
  * ones. The client keeps writing terminal state and accounting for the
- * process tree.
+ * process tree. Once status comes from the events stream, a recorded
+ * terminal's attachment stays open only while `wantsOutput` or a replay read
+ * needs its bytes (CAN-8072).
  *
  * A stream that ends before the terminal's exit reattaches from the last
  * byte. A terminal the daemon no longer has, or that cannot be reached
@@ -409,10 +500,37 @@ export class RemoteTerminals {
 
   private killing: Promise<void> | undefined;
 
-  public constructor(private readonly options: RemoteTerminalsOptions) {}
+  private statusSource: StatusSource;
+
+  /** Main's one events stream, open while it mirrors terminals. */
+  private events: EventsStream | undefined;
+
+  private eventsRetry: ReturnType<typeof setTimeout> | undefined;
+
+  /** Opens since the last snapshot; grows the reopen delay. */
+  private eventsFailures = 0;
+
+  private registrations = 0;
+
+  public constructor(private readonly options: RemoteTerminalsOptions) {
+    this.statusSource = options.transport.events ? 'pending' : 'attach';
+  }
 
   public has(terminalId: string): boolean {
     return this.mirrors.has(terminalId);
+  }
+
+  /** Whether a mirrored terminal has produced live output, without its bytes. */
+  public hasOutput(terminalId: string): boolean {
+    return this.mirrors.get(terminalId)?.firstOutputAt !== undefined;
+  }
+
+  /**
+   * Whether this terminal's `outputProgress` comes from the events stream,
+   * so main reads none of its bytes for a window's attention (CAN-8071).
+   */
+  public reportsProgress(terminalId: string): boolean {
+    return this.statusSource === 'events' && this.mirrors.has(terminalId);
   }
 
   public count(): number {
@@ -444,6 +562,56 @@ export class RemoteTerminals {
       replay: mirror.output.replay(),
       seq: mirror.output.endOffset,
     };
+  }
+
+  /**
+   * The replay, read from the worker when main dropped its bytes for lack
+   * of demand (CAN-8072): an attachment opens for it and is waited on,
+   * bounded, until it holds the output the events stream last reported,
+   * then closes unless wanted. A window main still holds, even while it
+   * reconnects, answers at once, as before.
+   */
+  public async readReplay(
+    terminalId: string,
+  ): Promise<TerminalAttachResponse | null> {
+    const mirror = this.mirrors.get(terminalId);
+    if (!mirror) return null;
+    if (!mirror.detached && mirror.output.endOffset >= mirror.quietTo)
+      return this.replay(terminalId);
+    const reported = Math.max(
+      mirror.seededOffset,
+      this.events?.view.get(terminalId)?.outputOffset ?? 0,
+    );
+    mirror.readers += 1;
+    try {
+      this.syncAttachment(mirror);
+      // Bytes before `quietTo` are never output again, so the replay holds them.
+      await this.replayed(
+        mirror,
+        Math.max(reported, mirror.quietTo),
+        () => mirror.attachment !== undefined,
+      );
+    } finally {
+      mirror.readers -= 1;
+    }
+    const replay = this.replay(terminalId);
+    this.syncAttachment(mirror);
+    return replay;
+  }
+
+  /** Re-asks `wantsOutput` for one terminal, or for every one. */
+  public outputDemandChanged(terminalId?: string): void {
+    if (terminalId === undefined) {
+      this.syncAttachments();
+      return;
+    }
+    const mirror = this.mirrors.get(terminalId);
+    if (mirror) this.syncAttachment(mirror);
+  }
+
+  /** Whether main holds this terminal's attachment and so emits its output. */
+  public readsOutput(terminalId: string): boolean {
+    return this.mirrors.get(terminalId)?.attachment !== undefined;
   }
 
   public replayText(terminalId: string): string | null {
@@ -529,6 +697,7 @@ export class RemoteTerminals {
       marksTruncation: false,
       seededOffset: 0,
       attribution,
+      freshId: true,
     });
     return session;
   }
@@ -924,6 +1093,7 @@ export class RemoteTerminals {
       replayTo?: number;
       persisted?: Buffer;
       attribution: RemoteTerminalRecordAttribution | null;
+      freshId?: boolean;
     },
   ): Promise<void> {
     let finish = (): void => undefined;
@@ -943,6 +1113,11 @@ export class RemoteTerminals {
       recorded: window.attribution !== null,
       persistence: window.attribution?.persistence ?? this.options.persistence,
       noCommandKills: 0,
+      attaching: false,
+      detached: false,
+      quietTo: 0,
+      readers: 0,
+      progress: new Set(),
       queue: Promise.resolve(),
       exited,
       finish,
@@ -951,7 +1126,12 @@ export class RemoteTerminals {
       failures: 0,
       capacityWaits: 0,
       ...(window.persisted && { persisted: window.persisted }),
+      registration: this.registrations,
+      freshId: window.freshId === true,
+      eventsLifetime: window.freshId === true,
+      progressSeq: window.seededOffset,
     };
+    this.registrations += 1;
     if (window.seed) {
       const seed = window.seed.subarray(
         Math.max(0, window.seed.length - window.seededOffset),
@@ -964,32 +1144,122 @@ export class RemoteTerminals {
     mirror.persistence.registerLiveSession(session);
     if (typeof window.pid === 'number' && Number.isInteger(window.pid))
       mirror.resource = this.options.resources.register(session, window.pid);
+    // Items that arrived while create or restore was in flight.
+    const view = this.events?.view.get(session.id);
+    if (view && (view.live || mirror.freshId)) {
+      mirror.eventsLifetime = true;
+      this.reconcile(mirror, view);
+    }
+    this.ensureEvents();
+    if (this.needsAttachment(mirror)) {
+      // A reader until adopted: a first events snapshot would detach it and
+      // drop the replay it waits for.
+      mirror.readers += 1;
+      try {
+        await this.openAttachment(mirror);
+        if (window.replayTo !== undefined)
+          await this.replayed(mirror, window.replayTo);
+      } finally {
+        mirror.readers -= 1;
+      }
+    } else {
+      // A replay read opens one later and reads the worker's own window.
+      mirror.detached = true;
+    }
+    mirror.adopting = undefined;
+    this.syncAttachment(mirror);
+    const { exit } = adopting;
+    if (exit) setTimeout(exit, 0);
+  }
+
+  private async replayed(
+    mirror: Mirror,
+    offset: number,
+    attached: () => boolean = () => true,
+  ): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let check = (): void => undefined;
+    await new Promise<void>((resolve) => {
+      check = (): void => {
+        if (mirror.done || (attached() && mirror.output.endOffset >= offset))
+          resolve();
+      };
+      mirror.progress.add(check);
+      timer = setTimeout(resolve, REPLAY_WAIT_MS);
+      check();
+    });
+    clearTimeout(timer);
+    mirror.progress.delete(check);
+  }
+
+  private notifyProgress(mirror: Mirror): void {
+    for (const check of Array.from(mirror.progress)) check();
+  }
+
+  /**
+   * Main reads a terminal's bytes only while something needs them
+   * (CAN-8072): status from its attachment (a session without the events
+   * stream, or before its first snapshot), client persistence of its
+   * output, a replay read or adoption, or a client `wantsOutput` names.
+   */
+  private needsAttachment(mirror: Mirror): boolean {
+    return (
+      this.statusSource !== 'events' ||
+      !mirror.recorded ||
+      mirror.readers > 0 ||
+      (this.options.wantsOutput?.(mirror.session.id) ?? true)
+    );
+  }
+
+  private syncAttachments(): void {
+    for (const mirror of Array.from(this.mirrors.values()))
+      this.syncAttachment(mirror);
+  }
+
+  /** Opens or closes the attachment to match `needsAttachment`. */
+  private syncAttachment(mirror: Mirror): void {
+    if (mirror.done || mirror.attaching || mirror.reconnecting) return;
+    if (this.needsAttachment(mirror)) {
+      if (!mirror.attachment) void this.openAttachment(mirror);
+      return;
+    }
+    // An exit the events stream reported waits for its last bytes.
+    if (!mirror.attachment || mirror.pendingExit) return;
+    const { attachment } = mirror;
+    mirror.attachment = undefined;
+    attachment.close();
+    this.detach(mirror);
+  }
+
+  /** No bytes are held while no attachment refreshes them. */
+  private detach(mirror: Mirror): void {
+    mirror.detached = true;
+    mirror.output.clear();
+    mirror.attachRunning = undefined;
+  }
+
+  private async openAttachment(mirror: Mirror): Promise<void> {
+    mirror.attaching = true;
+    if (mirror.detached) {
+      // What it printed meanwhile reaches readers as replay, not as output.
+      mirror.detached = false;
+      mirror.quietTo = Math.max(
+        mirror.quietTo,
+        mirror.progressSeq,
+        this.events?.view.get(mirror.session.id)?.outputOffset ?? 0,
+      );
+    }
     try {
       if (!(await this.attach(mirror, mirror.output.endOffset)))
         void this.reconnect(mirror);
     } catch (error) {
       if (isGone(error)) this.finish(mirror, null, WORKER_TERMINAL_LOST_SIGNAL);
       else void this.reconnect(mirror);
+    } finally {
+      mirror.attaching = false;
     }
-    if (window.replayTo !== undefined)
-      await this.replayed(mirror, window.replayTo);
-    mirror.adopting = undefined;
-    const { exit } = adopting;
-    if (exit) setTimeout(exit, 0);
-  }
-
-  private async replayed(mirror: Mirror, offset: number): Promise<void> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await new Promise<void>((resolve) => {
-      const check = (): void => {
-        if (mirror.done || mirror.output.endOffset >= offset) resolve();
-      };
-      mirror.progress = check;
-      timer = setTimeout(resolve, REPLAY_WAIT_MS);
-      check();
-    });
-    clearTimeout(timer);
-    mirror.progress = undefined;
+    this.notifyProgress(mirror);
+    this.syncAttachment(mirror);
   }
 
   /**
@@ -1007,7 +1277,13 @@ export class RemoteTerminals {
       attachment = await this.options.transport.attach(
         { scope: mirror.scope, terminalId, fromOffset },
         (frame) => {
-          if (ended || mirror.done) return;
+          // Closed for lack of demand: a later attachment owns the mirror.
+          if (
+            ended ||
+            mirror.done ||
+            (open && mirror.attachment !== attachment)
+          )
+            return;
           if (frame.kind === 'item') {
             this.receive(mirror, frame.item);
             return;
@@ -1015,6 +1291,11 @@ export class RemoteTerminals {
           ended = true;
           if (open) mirror.attachment = undefined;
           if (mirror.done) return;
+          // The events stream reported the exit: nothing more is coming.
+          if (mirror.pendingExit) {
+            this.finish(mirror, null, WORKER_TERMINAL_LOST_SIGNAL);
+            return;
+          }
           // The exit item closes a completed stream; anything else lost it.
           if (frame.error?.code === 'worker.terminal.notFound') {
             this.finish(mirror, null, WORKER_TERMINAL_LOST_SIGNAL);
@@ -1070,6 +1351,12 @@ export class RemoteTerminals {
         }
         await new Promise((resolve) => setTimeout(resolve, delay));
         if (mirror.done) return;
+        if (mirror.pendingExit) break;
+        // Unwanted now: the events stream still reports its status and loss.
+        if (!this.needsAttachment(mirror)) {
+          this.detach(mirror);
+          return;
+        }
         try {
           const attached = await this.attach(mirror, mirror.output.endOffset);
           if (mirror.done) return;
@@ -1084,10 +1371,13 @@ export class RemoteTerminals {
         }
       }
       // It may still run on the worker: ask it to stop before ending it here.
-      if (!gone && !mirror.done) await this.releaseLost(mirror);
+      if (!gone && !mirror.done && !mirror.pendingExit)
+        await this.releaseLost(mirror);
       this.finish(mirror, null, WORKER_TERMINAL_LOST_SIGNAL);
     } finally {
       mirror.reconnecting = false;
+      this.notifyProgress(mirror);
+      this.syncAttachment(mirror);
     }
   }
 
@@ -1195,11 +1485,12 @@ export class RemoteTerminals {
             Buffer.from(missing),
           );
       }
-      if (item.toOffset > mirror.seededOffset) {
+      const freshFrom = Math.max(mirror.seededOffset, mirror.quietTo);
+      if (item.toOffset > freshFrom) {
         const fresh =
-          item.fromOffset >= mirror.seededOffset
+          item.fromOffset >= freshFrom
             ? data
-            : data.subarray(mirror.seededOffset - item.fromOffset);
+            : data.subarray(freshFrom - item.fromOffset);
         mirror.persistence.appendTerminalOutput(
           session.projectId,
           session.worktreeId,
@@ -1216,39 +1507,388 @@ export class RemoteTerminals {
             seq: item.toOffset,
           },
         });
+        mirror.attachOutputAt ??= this.now();
+        if (this.statusSource === 'attach') this.noteFirstOutput(mirror);
       }
     }
-    if (
-      item.running &&
-      (item.running.running !== mirror.running ||
-        item.running.processName !== mirror.processName)
-    ) {
-      mirror.running = item.running.running;
-      mirror.processName = item.running.processName;
-      const event: WorkerTerminalEvent = {
-        type: 'runningChanged',
-        payload: {
-          projectId: session.projectId,
-          worktreeId: session.worktreeId,
-          terminalId: session.id,
-          kind: session.kind ?? 'shell',
-          running: item.running.running,
-          processName: item.running.processName,
-          ...(item.running.interruptedByUser !== undefined && {
-            interruptedByUser: item.running.interruptedByUser,
-          }),
-        },
-      };
-      // The worker sends its own idle before the exit item; after a kill
-      // that ends no command, that idle is no completion either.
-      mirror.heldIdle =
-        item.running.running || !this.killEndsNoCommand(mirror)
-          ? undefined
-          : event;
-      if (!mirror.heldIdle) this.options.emit(event);
+    // With the events stream, running state is its alone: two sources
+    // would reorder changes.
+    if (item.running) {
+      mirror.attachRunning = item.running;
+      if (this.statusSource === 'attach')
+        this.applyRunning(
+          mirror,
+          item.running.running,
+          item.running.processName,
+          item.running.interruptedByUser,
+        );
     }
+    // The attachment's own exit follows its last byte, so it still ends the
+    // terminal at once; the events stream's may overtake it.
     if (item.exit) this.finish(mirror, item.exit.code, item.exit.signal);
-    mirror.progress?.();
+    this.notifyProgress(mirror);
+  }
+
+  private applyRunning(
+    mirror: Mirror,
+    running: boolean,
+    processName: string | null,
+    interruptedByUser?: boolean,
+  ): void {
+    if (
+      mirror.done ||
+      (running === mirror.running && processName === mirror.processName)
+    )
+      return;
+    const { session } = mirror;
+    mirror.running = running;
+    mirror.processName = processName;
+    const event: WorkerTerminalEvent = {
+      type: 'runningChanged',
+      payload: {
+        projectId: session.projectId,
+        worktreeId: session.worktreeId,
+        terminalId: session.id,
+        kind: session.kind ?? 'shell',
+        running,
+        processName,
+        ...(interruptedByUser !== undefined && { interruptedByUser }),
+      },
+    };
+    // The worker sends its own idle before the exit; after a kill that ends
+    // no command, that idle is no completion either.
+    mirror.heldIdle =
+      running || !this.killEndsNoCommand(mirror) ? undefined : event;
+    if (!mirror.heldIdle) this.options.emit(event);
+  }
+
+  private target(mirror: Mirror): {
+    projectId: string;
+    worktreeId: string;
+    terminalId: string;
+  } {
+    const { session } = mirror;
+    return {
+      projectId: session.projectId,
+      worktreeId: session.worktreeId,
+      terminalId: session.id,
+    };
+  }
+
+  private noteFirstOutput(mirror: Mirror): void {
+    if (mirror.done || mirror.firstOutputAt !== undefined) return;
+    mirror.firstOutputAt = this.now();
+    this.options.emit({ type: 'firstOutput', payload: this.target(mirror) });
+  }
+
+  private reportProgress(mirror: Mirror, seq: number): void {
+    if (mirror.done || seq <= mirror.progressSeq) return;
+    mirror.progressSeq = seq;
+    this.options.emit({
+      type: 'outputProgress',
+      payload: { ...this.target(mirror), seq },
+    });
+  }
+
+  /**
+   * The events stream reported this lifetime's exit. It can overtake the
+   * attachment's last bytes, which Remote Control and the replay still
+   * need, so an open attachment has a bounded wait to deliver its own exit.
+   */
+  private exitFromEvents(
+    mirror: Mirror,
+    exitCode: number | null,
+    signal: string | null,
+  ): void {
+    if (mirror.done || mirror.pendingExit) return;
+    mirror.pendingExit = { exitCode, signal };
+    if (
+      !mirror.attachment &&
+      !mirror.attaching &&
+      !mirror.adopting &&
+      !mirror.reconnecting
+    ) {
+      this.finish(mirror, exitCode, signal);
+      return;
+    }
+    mirror.exitDrain = setTimeout(() => {
+      this.finish(mirror, exitCode, signal);
+    }, EXIT_DRAIN_MS);
+  }
+
+  /** Brings a mirror to what the events stream reports for its lifetime. */
+  private reconcile(mirror: Mirror, view: TerminalView): void {
+    if (view.firstOutputAt !== undefined) this.noteFirstOutput(mirror);
+    if (view.live) {
+      this.applyRunning(mirror, view.running, view.processName);
+      this.reportProgress(mirror, view.outputOffset);
+    } else if (view.exit) {
+      this.exitFromEvents(mirror, view.exit.exitCode, view.exit.signal);
+    }
+  }
+
+  /**
+   * Opens main's events stream while it mirrors a terminal (CAN-8071). One
+   * stream serves every terminal; it closes with the last mirror, so an idle
+   * daemon is never held open by it.
+   */
+  private ensureEvents(): void {
+    const { transport } = this.options;
+    if (
+      !transport.events ||
+      this.statusSource === 'attach' ||
+      this.events ||
+      this.eventsRetry !== undefined ||
+      this.mirrors.size === 0
+    )
+      return;
+    const stream: EventsStream = {
+      opened: this.registrations,
+      view: new Map(),
+      ended: false,
+    };
+    this.events = stream;
+    transport
+      .events({}, (frame) => {
+        this.receiveEvents(stream, frame);
+      })
+      .then(
+        (handle) => {
+          if (handle === null) {
+            if (this.events !== stream) return;
+            this.events = undefined;
+            this.useAttachStatus();
+            return;
+          }
+          if (this.events !== stream || stream.ended) {
+            handle.close();
+            return;
+          }
+          stream.handle = handle;
+        },
+        (error: unknown) => {
+          if (this.events !== stream) return;
+          this.events = undefined;
+          this.options.log('Daemon terminal events stream failed to open', {
+            code: errorCode(error) ?? null,
+          });
+          this.retryEvents();
+        },
+      );
+  }
+
+  /**
+   * The session does not serve the stream, or it keeps failing: status comes
+   * from the attachments until the last mirror ends.
+   */
+  private useAttachStatus(): void {
+    if (this.statusSource === 'attach') return;
+    this.statusSource = 'attach';
+    for (const mirror of Array.from(this.mirrors.values())) {
+      const running = mirror.attachRunning;
+      if (running)
+        this.applyRunning(
+          mirror,
+          running.running,
+          running.processName,
+          running.interruptedByUser,
+        );
+      if (mirror.attachOutputAt !== undefined) this.noteFirstOutput(mirror);
+    }
+    this.syncAttachments();
+  }
+
+  private retryEvents(delayMs?: number): void {
+    if (this.mirrors.size === 0 || this.eventsRetry !== undefined) return;
+    const delays = this.options.reattachDelaysMs ?? REATTACH_DELAYS_MS;
+    // Opens and ends without a snapshot: frozen status would be worse.
+    if (delayMs === undefined && this.eventsFailures >= delays.length) {
+      this.useAttachStatus();
+      return;
+    }
+    const delay =
+      delayMs ?? delays[Math.min(this.eventsFailures, delays.length - 1)] ?? 0;
+    this.eventsFailures += 1;
+    this.eventsRetry = setTimeout(() => {
+      this.eventsRetry = undefined;
+      this.ensureEvents();
+    }, delay);
+  }
+
+  /** With the last mirror: the next one asks the session it then finds. */
+  private closeEvents(): void {
+    clearTimeout(this.eventsRetry);
+    this.eventsRetry = undefined;
+    this.eventsFailures = 0;
+    if (this.options.transport.events) this.statusSource = 'pending';
+    const stream = this.events;
+    this.events = undefined;
+    if (!stream) return;
+    stream.ended = true;
+    stream.handle?.close();
+  }
+
+  private receiveEvents(
+    stream: EventsStream,
+    frame: RemoteTerminalEventsFrame,
+  ): void {
+    if (this.events !== stream || stream.ended) return;
+    if (frame.kind === 'end') {
+      stream.ended = true;
+      this.events = undefined;
+      // A stream that fell behind reopens at once for a fresh snapshot.
+      this.retryEvents(
+        frame.error?.code === 'worker.terminal.snapshotRequired'
+          ? 0
+          : undefined,
+      );
+      return;
+    }
+    const { item } = frame;
+    if (item.type === 'snapshot') {
+      this.applySnapshot(stream, item);
+      return;
+    }
+    const { view } = stream;
+    const mirror = this.mirrors.get(item.terminalId);
+    const own = mirror?.eventsLifetime === true ? mirror : undefined;
+    switch (item.type) {
+      case 'added':
+        view.set(item.terminalId, {
+          live: true,
+          running: false,
+          processName: null,
+          outputOffset: 0,
+        });
+        if (mirror) mirror.eventsLifetime = true;
+        return;
+      case 'running': {
+        const entry = view.get(item.terminalId);
+        if (entry?.live) {
+          entry.running = item.running;
+          entry.processName = item.processName;
+        }
+        if (own)
+          this.applyRunning(
+            own,
+            item.running,
+            item.processName,
+            item.interruptedByUser,
+          );
+        return;
+      }
+      case 'firstOutput': {
+        const entry = view.get(item.terminalId);
+        if (entry?.live) entry.firstOutputAt = item.at;
+        if (!own) return;
+        this.noteFirstOutput(own);
+        // Its offset follows within a second; at least one byte arrived.
+        this.reportProgress(
+          own,
+          Math.max(entry?.outputOffset ?? 0, own.progressSeq) + 1,
+        );
+        return;
+      }
+      case 'output': {
+        const entry = view.get(item.terminalId);
+        if (entry?.live)
+          entry.outputOffset = Math.max(entry.outputOffset, item.outputOffset);
+        if (own) this.reportProgress(own, item.outputOffset);
+        return;
+      }
+      case 'exit':
+        // Reinserted, so the oldest exits are the first pruned.
+        view.delete(item.terminalId);
+        view.set(item.terminalId, {
+          live: false,
+          running: false,
+          processName: null,
+          outputOffset: item.outputOffset,
+          exit: { exitCode: item.exitCode, signal: item.signal },
+        });
+        this.pruneView(view);
+        if (own) this.exitFromEvents(own, item.exitCode, item.signal);
+        return;
+      case 'interruptHint':
+        // A hint only: the Claude service applies its own turn state.
+        if (own)
+          this.options.emit({
+            type: 'interruptHint',
+            payload: this.target(own),
+          });
+        return;
+    }
+  }
+
+  /**
+   * Bounds the view on a long-lived stream: an exit other clients' terminals
+   * leave, or one main already ended, is only kept as the worker keeps its
+   * recent exits.
+   */
+  private pruneView(view: Map<string, TerminalView>): void {
+    let excess =
+      view.size -
+      WORKER_TERMINAL_EVENTS_MAX_TERMINALS -
+      WORKER_TERMINAL_EVENTS_MAX_RECENT_EXITS;
+    for (const [terminalId, entry] of view) {
+      if (excess <= 0) return;
+      if (entry.live || this.mirrors.has(terminalId)) continue;
+      view.delete(terminalId);
+      excess -= 1;
+    }
+  }
+
+  /**
+   * A snapshot replaces the stream's view. A terminal mirrored before the
+   * stream opened started before the snapshot was taken, so one it lacks,
+   * live or among the recent exits, is lost; a later mirror waits for its
+   * own items.
+   */
+  private applySnapshot(
+    stream: EventsStream,
+    snapshot: Extract<WorkerTerminalEventsItem, { type: 'snapshot' }>,
+  ): void {
+    this.statusSource = 'events';
+    this.eventsFailures = 0;
+    const { view } = stream;
+    view.clear();
+    for (const terminal of snapshot.terminals)
+      view.set(terminal.terminalId, {
+        live: true,
+        running: terminal.running,
+        processName: terminal.processName,
+        outputOffset: terminal.outputOffset,
+        ...(terminal.firstOutputAt !== undefined && {
+          firstOutputAt: terminal.firstOutputAt,
+        }),
+      });
+    // Oldest first: a later exit of the same id replaces an earlier one.
+    for (const exit of snapshot.recentExits)
+      if (!view.get(exit.terminalId)?.live)
+        view.set(exit.terminalId, {
+          live: false,
+          running: false,
+          processName: null,
+          outputOffset: exit.outputOffset,
+          exit: { exitCode: exit.exitCode, signal: exit.signal },
+        });
+    // A full snapshot may omit live terminals, so an absence proves nothing.
+    const complete =
+      snapshot.terminals.length < WORKER_TERMINAL_EVENTS_MAX_TERMINALS;
+    for (const mirror of Array.from(this.mirrors.values())) {
+      const entry = view.get(mirror.session.id);
+      if (mirror.registration < stream.opened) {
+        mirror.eventsLifetime = true;
+        if (entry) this.reconcile(mirror, entry);
+        else if (complete)
+          this.finish(mirror, null, WORKER_TERMINAL_LOST_SIGNAL);
+      } else if (entry && (entry.live || mirror.freshId)) {
+        mirror.eventsLifetime = true;
+        this.reconcile(mirror, entry);
+      }
+    }
+    // Status no longer needs the attachments: only demand keeps one open.
+    this.syncAttachments();
   }
 
   private finish(
@@ -1258,10 +1898,21 @@ export class RemoteTerminals {
   ): void {
     if (mirror.done) return;
     mirror.done = true;
+    clearTimeout(mirror.exitDrain);
+    // A loss main inferred, when the events stream already reported the exit.
+    const exit =
+      signal === WORKER_TERMINAL_LOST_SIGNAL && mirror.pendingExit
+        ? mirror.pendingExit
+        : { exitCode, signal };
     const { session } = mirror;
     if (this.mirrors.get(session.id) === mirror)
       this.mirrors.delete(session.id);
-    mirror.progress?.();
+    // This lifetime is over here: a recreate under its id must not read the
+    // stream's live entry, whose exit may still be on its way.
+    const viewed = this.events?.view.get(session.id);
+    if (viewed) viewed.live = false;
+    if (this.mirrors.size === 0) this.closeEvents();
+    this.notifyProgress(mirror);
     mirror.attachment?.close();
     mirror.attachment = undefined;
     mirror.resource?.unregister();
@@ -1269,13 +1920,13 @@ export class RemoteTerminals {
     const announce = (): void =>
       this.announceExit(
         mirror,
-        exitCode,
+        exit.exitCode,
         mirror.signalOverride ??
-          (mirror.cleanupPending && signal !== WORKER_TERMINAL_LOST_SIGNAL
+          (mirror.cleanupPending && exit.signal !== WORKER_TERMINAL_LOST_SIGNAL
             ? TERMINAL_WORKTREE_CLEANUP_SIGNAL
-            : signal),
+            : exit.signal),
         // `signal`, not the override: an override can outlive a failed kill.
-        this.killEndsNoCommand(mirror) || exitEndsNoCommand(signal),
+        this.killEndsNoCommand(mirror) || exitEndsNoCommand(exit.signal),
       );
     if (mirror.adopting) mirror.adopting.exit = announce;
     else announce();

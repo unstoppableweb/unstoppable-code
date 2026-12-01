@@ -11,6 +11,7 @@ import {
   isConclusiveAccountRead,
 } from '@canopy/desktop-shared/lib/canopy-cloud-account-read';
 import { ipcTerminalClient } from './ipc-terminal-client';
+import { publishDirectTerminalOutputProgress } from './terminal-output-progress';
 import { createWindowTerminalRouter } from './window-terminal-router';
 
 let windowRouter: TerminalClient | null = null;
@@ -25,6 +26,7 @@ function localTerminalClient(): TerminalClient {
     window: window.api.terminalWindow,
     observeOutput: (event, startedAt) =>
       recordTerminalOutputApplied(event.terminalId, event.seq, startedAt),
+    observeProgress: publishDirectTerminalOutputProgress,
   });
   return windowRouter;
 }

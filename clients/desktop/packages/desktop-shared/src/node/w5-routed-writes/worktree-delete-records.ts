@@ -5,17 +5,33 @@ import {
 } from '@canopy/protocol/remote-control/shell/worktree-recovery';
 import type { DestructiveRecoveryRecord } from '../w5-destructive-journal';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from 'node:path';
 import { LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN } from '@canopy/protocol/remote-control/shell/lifecycle-journal';
 import type { W5CommitLogFileStore } from '@canopy/core-runtime/node/w5/commit-log-file-store';
 import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
 import { currentW5CommitScope } from '@canopy/core-runtime/node/w5/commit-scope';
+import {
+  worktreeCheckoutNameOfRow,
+  worktreeStorageKeyOfRow,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { isJsonObject } from '@canopy/core-runtime/node/w5/file-store';
 import {
   readWorkspaceIndex,
   readWorkspaceManifest,
   readWorktreeList,
 } from '@canopy/core-runtime/node/workspace/read-formats';
+import {
+  includedMemberCheckouts,
+  memberCheckoutSweep,
+  type MemberCheckoutRepo,
+} from '@canopy/core-runtime/node/workspace/member-checkouts';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import { validateId } from '@canopy/execution-engine/node/lib/validation';
 import { isPathInside } from '@canopy/execution-engine/node/lib/path-safety';
@@ -39,14 +55,51 @@ export function deletionRecordPaths(workspaceId: string): {
   };
 }
 
+interface DeleteCheckout {
+  repositoryPath: string;
+  checkoutPath: string;
+}
+
 export interface WorktreeDeletePlan {
   workspaceId: string;
   worktreeId: string;
+  /** The target row's storage key, read while the row exists. */
+  storageKey: string;
   createdAt: string;
   description: string;
-  checkouts: Array<{ repositoryPath: string; checkoutPath: string }>;
+  checkouts: DeleteCheckout[];
   root: string;
   multiRepo: boolean;
+}
+
+/**
+ * The expected checkouts that `recorded` names, or `undefined` when it names
+ * any other or repeats one. An `exact` scope, and the root checkout always,
+ * must be named in full.
+ */
+function selectRecordedCheckouts(
+  expected: readonly DeleteCheckout[],
+  recorded: readonly DeleteCheckout[],
+  root: string,
+  exact: boolean,
+): DeleteCheckout[] | undefined {
+  const key = (entry: DeleteCheckout): string =>
+    JSON.stringify([entry.repositoryPath, entry.checkoutPath]);
+  const expectedKeys = new Set(expected.map(key));
+  const selected = new Set<string>();
+  for (const entry of recorded) {
+    const entryKey = key(entry);
+    if (!expectedKeys.has(entryKey) || selected.has(entryKey)) return undefined;
+    selected.add(entryKey);
+  }
+  if (
+    expected.some(
+      (entry) =>
+        (exact || entry.checkoutPath === root) && !selected.has(key(entry)),
+    )
+  )
+    return undefined;
+  return expected.filter((entry) => selected.has(key(entry)));
 }
 
 function timestamp(value: unknown): value is string {
@@ -128,24 +181,25 @@ export async function readWorktreeDeletePlan(
     await readRecord(store, paths.manifest),
   );
   const listRead = await readRecord(store, paths.list);
-  const list = readWorktreeList(listRead);
+  const list = readWorktreeList(listRead, workspaceId);
   if (
     manifest.authority !== 'ok' ||
     manifest.document.type !== workspace.type ||
     list.authority !== 'ok' ||
     !list.complete ||
-    new Set(list.worktrees.map((row) => row.id)).size !== list.worktrees.length
+    new Set(list.worktrees.map((row) => row.uuid)).size !==
+      list.worktrees.length
   )
     throw deleteRefusal(
       'Project settings or worktree records are incomplete or ambiguous.',
     );
   for (const row of list.worktrees) {
-    validateId(row.id, 'worktreeId');
+    validateId(row.uuid, 'worktreeId');
     if (!timestamp(row.createdAt) || !row.branchName)
       throw deleteRefusal('A worktree incarnation is unreadable.');
     validateLifecycle(row);
   }
-  const target = list.worktrees.find((row) => row.id === worktreeId);
+  const target = list.worktrees.find((row) => row.uuid === worktreeId);
   if (!target) throw deleteRefusal('The worktree was not found.');
   const config = manifest.document;
   const workspaceRecord = index.rawEntriesById.get(workspaceId);
@@ -157,106 +211,142 @@ export async function readWorktreeDeletePlan(
     'workspaces',
     workspaceId,
     'worktrees',
-    worktreeId,
+    worktreeCheckoutNameOfRow(target),
   );
-  let checkouts: WorktreeDeletePlan['checkouts'] = [];
-  const add = (repositoryPath: unknown, checkoutPath: string): void => {
+  const targets: Array<{ repositoryPath: string; member: boolean }> = [];
+  const add = (repositoryPath: unknown, member: boolean): string => {
     if (
       typeof repositoryPath !== 'string' ||
       !isAbsolute(repositoryPath) ||
       repositoryPath.includes('\0') ||
       isPathInside(root, repositoryPath) ||
-      checkouts.some(
-        (entry) => resolve(entry.repositoryPath) === resolve(repositoryPath),
+      targets.some(
+        (entry) =>
+          resolve(entry.repositoryPath) === resolve(repositoryPath) &&
+          // Members may share a repository (and its one checkout); nothing else may.
+          !(entry.member && member),
       )
     )
       throw deleteRefusal('The repository targets are unsafe or ambiguous.');
-    checkouts.push({ repositoryPath, checkoutPath });
+    targets.push({ repositoryPath, member });
+    return repositoryPath;
   };
-  if (workspace.type === 'single-repo') add(config.repoPath, root);
-  else {
+  // Layouts that a row's recorded checkouts may match as a whole. They differ
+  // only when members share a repository: one checkout per repository
+  // (grouped), or one per member (legacy, written before grouping).
+  let layouts: DeleteCheckout[][];
+  let sweep: DeleteCheckout[];
+  if (workspace.type === 'single-repo') {
+    sweep = [
+      { repositoryPath: add(config.repoPath, false), checkoutPath: root },
+    ];
+    layouts = [sweep];
+  } else {
     if (!Array.isArray(config.repos))
       throw deleteRefusal('The repository list is unreadable.');
-    const ids = new Set<string>();
+    const members: MemberCheckoutRepo[] = [];
     for (const repo of config.repos) {
       if (
         !isJsonObject(repo) ||
         typeof repo.id !== 'string' ||
-        ids.has(repo.id)
+        members.some((member) => member.id === repo.id)
       )
         throw deleteRefusal('The repository list is ambiguous.');
       validateId(repo.id, 'repoId');
-      ids.add(repo.id);
-      add(repo.repoPath, join(root, 'repos', repo.id));
+      members.push({ id: repo.id, repoPath: add(repo.repoPath, true) });
     }
-    if (config.sourceRepoPath !== undefined) add(config.sourceRepoPath, root);
+    const source: DeleteCheckout[] =
+      config.sourceRepoPath === undefined
+        ? []
+        : [
+            {
+              repositoryPath: add(config.sourceRepoPath, false),
+              checkoutPath: root,
+            },
+          ];
     const includedRepoIds = target.includedRepoIds;
     if (
       includedRepoIds !== undefined &&
       (!Array.isArray(includedRepoIds) ||
         new Set(includedRepoIds).size !== includedRepoIds.length ||
         includedRepoIds.some(
-          (id: unknown) => typeof id !== 'string' || !ids.has(id),
+          (id: unknown) =>
+            typeof id !== 'string' ||
+            !members.some((member) => member.id === id),
         ))
     )
       throw deleteRefusal('The worktree repository scope is unreadable.');
-    if (Array.isArray(includedRepoIds)) {
-      const includedPaths = new Set(
-        includedRepoIds.map((id: string) => join(root, 'repos', id)),
-      );
-      checkouts = checkouts.filter(
-        (entry) =>
-          entry.checkoutPath === root || includedPaths.has(entry.checkoutPath),
-      );
-    }
+    const included = new Set(
+      Array.isArray(includedRepoIds)
+        ? includedRepoIds.filter(
+            (id: unknown): id is string => typeof id === 'string',
+          )
+        : members.map((member) => member.id),
+    );
+    const checkout = (repositoryPath: string, id: string): DeleteCheckout => ({
+      repositoryPath,
+      checkoutPath: join(root, 'repos', id),
+    });
+    const groups = includedMemberCheckouts(members, included);
+    const grouped = groups.map((group) =>
+      checkout(group.repoPath, group.dirName),
+    );
+    const legacy = members
+      .filter((member) => included.has(member.id))
+      .map((member) => checkout(member.repoPath, member.id));
+    layouts = groups.some((group) => group.memberIds.length > 1)
+      ? [
+          [...grouped, ...source],
+          [...legacy, ...source],
+        ]
+      : [[...legacy, ...source]];
+    sweep = [
+      ...memberCheckoutSweep(members, included).map((member) =>
+        checkout(member.repoPath, member.id),
+      ),
+      ...source,
+    ];
   }
+  let checkouts = sweep;
   if (isJsonObject(target.creation)) {
-    const key = (entry: WorktreeDeletePlan['checkouts'][number]): string =>
-      JSON.stringify([entry.repositoryPath, entry.checkoutPath]);
-    const expected = new Set(checkouts.map(key));
     const recorded = target.creation.checkouts;
-    const selected = new Set<string>();
     if (!Array.isArray(recorded))
       throw deleteRefusal(
         'The recorded checkout targets disagree with project settings.',
       );
-    for (const entry of recorded) {
+    const recordedCheckouts = recorded.map((entry: unknown): DeleteCheckout => {
       if (
         !isJsonObject(entry) ||
         typeof entry.repositoryPath !== 'string' ||
         typeof entry.checkoutPath !== 'string'
       )
         throw deleteRefusal('Worktree creation needs recovery.');
-      const entryKey = key({
+      return {
         repositoryPath: entry.repositoryPath,
         checkoutPath: entry.checkoutPath,
-      });
-      if (!expected.has(entryKey) || selected.has(entryKey))
-        throw deleteRefusal(
-          'The recorded checkout targets disagree with project settings.',
-        );
-      selected.add(entryKey);
-    }
+      };
+    });
     // Only source-backed creation can filter repos through mutable canopy.json.
     // Pin that subset to creation; other scopes must remain exact.
-    if (
-      checkouts.some(
-        (entry) =>
-          (workspace.type === 'single-repo' ||
-            config.sourceRepoPath === undefined ||
-            target.includedRepoIds !== undefined ||
-            entry.checkoutPath === root) &&
-          !selected.has(key(entry)),
+    const exact =
+      workspace.type === 'single-repo' ||
+      config.sourceRepoPath === undefined ||
+      target.includedRepoIds !== undefined;
+    const selected = layouts
+      .map((layout) =>
+        selectRecordedCheckouts(layout, recordedCheckouts, root, exact),
       )
-    )
+      .find((selection) => selection !== undefined);
+    if (!selected)
       throw deleteRefusal(
         'The recorded checkout targets disagree with project settings.',
       );
-    checkouts = checkouts.filter((entry) => selected.has(key(entry)));
+    checkouts = selected;
   }
   return {
     workspaceId,
     worktreeId,
+    storageKey: worktreeStorageKeyOfRow(target),
     createdAt: target.createdAt,
     root,
     checkouts,
@@ -363,7 +453,8 @@ function lifecycleRefusal(
       operationId: record.operationId,
       attribution:
         record.workspaceId === plan.workspaceId &&
-        record.worktreeId === plan.worktreeId &&
+        (record.worktreeId === plan.worktreeId ||
+          record.worktreeId === plan.storageKey) &&
         record.createdAt === plan.createdAt
           ? 'subject'
           : 'other',
@@ -405,7 +496,9 @@ export async function assertDeleteLifecycleClear(
     if (
       record.workspaceId === plan.workspaceId &&
       (record.worktreeId === undefined ||
-        record.worktreeId === plan.worktreeId) &&
+        record.worktreeId === plan.worktreeId ||
+        // A journal written before the UUID switch names a legacy row by its old ID.
+        record.worktreeId === plan.storageKey) &&
       (record.state !== 'completed' || record.cleanupRequired)
     )
       throw lifecycleRefusal(plan, 'stranded-journal-scan', record);
@@ -420,13 +513,13 @@ export async function assertDeleteLifecycleClear(
   for (const path of [
     join(archive, 'recovery.staged.json'),
     join(archive, 'git-state.staged.json'),
-    join(dirname(plan.root), `.${plan.worktreeId}.archive-quarantine`),
+    join(dirname(plan.root), `.${basename(plan.root)}.archive-quarantine`),
     join(
       getCanopyDataDir(),
       'workspaces',
       plan.workspaceId,
       'worktree-data',
-      plan.worktreeId,
+      plan.storageKey,
       'archive-recovery-evidence',
     ),
   ]) {

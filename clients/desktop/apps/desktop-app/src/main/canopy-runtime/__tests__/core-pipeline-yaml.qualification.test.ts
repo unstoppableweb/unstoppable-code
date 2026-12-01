@@ -6,6 +6,8 @@ import { join } from 'node:path';
 let mockMemberRepoDir = '';
 let mockCoworkDir = '';
 let mockWorkspaceType: 'single-repo' | 'workspace' = 'workspace';
+// The worktree ID is its UUID; `wt` is only its name.
+const mockWorktreeId = '7b6f3c9e-2d41-4a8b-9c5e-1f0a2b3c4d5e';
 jest.mock('../../lib/sidebar-items', () => ({
   readAllSidebarItems: (): Promise<unknown> =>
     Promise.resolve({
@@ -13,7 +15,7 @@ jest.mock('../../lib/sidebar-items', () => ({
         {
           id: 'ws',
           type: mockWorkspaceType,
-          worktrees: [{ id: 'wt' }],
+          worktrees: [{ uuid: mockWorktreeId, displayName: 'wt' }],
         },
       ],
     }),
@@ -40,7 +42,7 @@ jest.mock('../../lib/resolve-worktree', () => ({
     worktreeId: string,
   ): { projectId: string; worktreeId: string } =>
     projectId === 'plan-explore-chat'
-      ? { projectId: 'ws', worktreeId: 'wt' }
+      ? { projectId: 'ws', worktreeId: mockWorktreeId }
       : { projectId, worktreeId },
 }));
 let mockRuntime: unknown;
@@ -100,7 +102,11 @@ const caller = (
 });
 const AGENT = caller('mcp');
 const WINDOW = caller('desktop');
-const memberScope = { workspaceId: 'ws', worktreeId: 'wt', repoId: 'member' };
+const memberScope = {
+  workspaceId: 'ws',
+  worktreeId: mockWorktreeId,
+  repoId: 'member',
+};
 
 function dispatcher(
   hidden: ReadonlySet<string> = new Set(),
@@ -125,7 +131,7 @@ function dispatcher(
 }
 
 const OWNER: AgentPlace = { workspaceId: 'owner-ws', worktreeId: 'owner-wt' };
-const ELSEWHERE: AgentPlace = { workspaceId: 'ws', worktreeId: 'wt' };
+const ELSEWHERE: AgentPlace = { workspaceId: 'ws', worktreeId: mockWorktreeId };
 
 /** `owned` is visible to agents only from the owning automation's place. */
 function placeDispatcher(owned: string): ReturnType<typeof dispatcher> {

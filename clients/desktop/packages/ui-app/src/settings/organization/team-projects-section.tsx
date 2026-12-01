@@ -223,14 +223,6 @@ function useManagedProject(
   const [busy, setBusy] = useState(false);
   const [stale, setStale] = useState(false);
   const [error, setError] = useState<SettingsFailure | null>(null);
-  const alive = useRef(true);
-
-  useEffect(() => {
-    alive.current = true;
-    return (): void => {
-      alive.current = false;
-    };
-  }, []);
 
   const replaceProject = (fresh: OrgProjectDetail): void => {
     onChanged(fresh);
@@ -250,13 +242,15 @@ function useManagedProject(
     if (busy || blocked) return;
     setBusy(true);
     setError(null);
+    // Settled whether or not the page is on screen: a desktop Settings page
+    // keeps this state while it is hidden and shows it again, so a request
+    // that answers meanwhile must not leave the rows busy, the confirmation
+    // open, or the editor on the revision it replaced.
     try {
       const fresh = await operation(project);
-      if (!alive.current) return;
       replaceProject(fresh);
       setDeleting(null);
     } catch (err) {
-      if (!alive.current) return;
       setDeleting(null);
       if (err instanceof TeamApiError && err.status === 409) {
         setError({ copy: STALE_MESSAGE });
@@ -267,16 +261,15 @@ function useManagedProject(
             detail.id,
             project.id,
           );
-          if (alive.current) replaceProject(fresh);
+          replaceProject(fresh);
         } catch (refreshError) {
-          if (alive.current)
-            setError(
-              staleFailure(
-                errorCopy.actionFailure(refreshError, {
-                  action: 'reload this project',
-                }),
-              ),
-            );
+          setError(
+            staleFailure(
+              errorCopy.actionFailure(refreshError, {
+                action: 'reload this project',
+              }),
+            ),
+          );
         }
       } else {
         setError(
@@ -284,7 +277,7 @@ function useManagedProject(
         );
       }
     } finally {
-      if (alive.current) setBusy(false);
+      setBusy(false);
     }
   };
 
@@ -297,19 +290,15 @@ function useManagedProject(
         detail.id,
         selected.id,
       );
-      if (!alive.current) return null;
       replaceProject(fresh);
       setStale(false);
       setError(null);
       return fresh;
     } catch (err) {
-      if (alive.current)
-        setError(
-          errorCopy.actionFailure(err, { action: 'reload this project' }),
-        );
+      setError(errorCopy.actionFailure(err, { action: 'reload this project' }));
       return null;
     } finally {
-      if (alive.current) setBusy(false);
+      setBusy(false);
     }
   };
 
@@ -348,7 +337,7 @@ function useManagedProject(
         // An archive may leave shared connections no active project uses;
         // the server lists them only for an owner or admin (CAN-6253).
         const offered = result.sharedConnectionsToDisconnect ?? [];
-        if (action === 'archive' && offered.length > 0 && alive.current)
+        if (action === 'archive' && offered.length > 0)
           setDisconnectOffer({
             projectName: result.name,
             connections: offered,
@@ -814,7 +803,10 @@ function ProjectList({
       if (alive.current && version === listVersion.current)
         setError(errorCopy.loadFailure(err));
     } finally {
-      if (alive.current) setPaging(false);
+      // Never guarded, here and below: `alive` is also false while a desktop
+      // Settings page is kept hidden, and a flag skipped then would still
+      // lock the list when the page is shown. Only results are guarded.
+      setPaging(false);
     }
   };
 
@@ -845,7 +837,7 @@ function ProjectList({
           ),
         );
     } finally {
-      if (alive.current) setRefreshing(false);
+      setRefreshing(false);
     }
   };
 
@@ -899,8 +891,7 @@ function ProjectList({
       return false;
     } finally {
       preferenceInFlight.current.delete(project.id);
-      if (alive.current)
-        setPreferencePending(new Set(preferenceInFlight.current));
+      setPreferencePending(new Set(preferenceInFlight.current));
     }
   };
 
@@ -932,7 +923,7 @@ function ProjectList({
         removeRow(row.summary.id);
       else setError(errorCopy.loadFailure(err));
     } finally {
-      if (alive.current) setOpening(null);
+      setOpening(null);
     }
   };
 
@@ -984,8 +975,7 @@ function ProjectList({
       );
     } finally {
       localControllers.current.delete(project.id);
-      if (alive.current)
-        setLocalPending(new Set(localControllers.current.keys()));
+      setLocalPending(new Set(localControllers.current.keys()));
     }
   };
 

@@ -9,12 +9,14 @@
  * A jsdom suite registered in scripts/golden-suites.mjs (CAN-4686) because no
  * Electron golden opens these pages: it mounts the real shared summary and agent page.
  */
-import type { JSX } from 'react';
+import { act, type JSX } from 'react';
 import { AgentDefinitionSummary } from '../AgentDefinitionSummary';
 import {
   AgentReadDetail,
   clearAgentDetailTabRestore,
 } from '../AgentReadDetail';
+import { CustomizeRowSplitButton } from '../CustomizeRowSplitButton';
+import type { InstalledItemMutationOutcome } from '../../lib/installed-item-status';
 import type { UnifiedPluginEntry } from '../../lib/unified-plugin-entry';
 import { createDomHarness, type DomHarness } from './domHarness';
 
@@ -398,5 +400,53 @@ describe("The agent page's fact hints", () => {
     ).toBe(
       'About Source: Saved on this computer. Only you can use it until you share it.',
     );
+  });
+});
+
+describe('The Customize row split action', () => {
+  it('keeps persistent effective-status feedback inside its fixed action column', async () => {
+    dom.render(
+      <CustomizeRowSplitButton
+        entryName="Long recommended MCP server"
+        idPrefix="layout"
+        testId="layout-menu"
+        action={{
+          label: 'Active',
+          accessibleName: 'Change Long recommended MCP server status',
+          tone: 'active',
+          statuses: [
+            {
+              targetKey: 'account-mcp:long',
+              targetKind: 'account-mcp',
+              current: 'active',
+              onChange: (): Promise<InstalledItemMutationOutcome> =>
+                Promise.resolve({
+                  ok: true,
+                  notices: [],
+                  effectiveStatus: 'active',
+                }),
+            },
+          ],
+        }}
+        items={[]}
+      />,
+    );
+
+    dom.click(dom.byTestId('layout-menu'));
+    dom.click(dom.byTestId('layout-menu-status-available'));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const feedback = dom.select('[role="status"]');
+    const column = feedback.parentElement;
+    expect(feedback.textContent).toBe(
+      'Saved. This account is still active in this scope.',
+    );
+    expect(column?.className).toContain('w-36');
+    expect(column?.className).toContain('shrink-0');
+    expect(column?.className).toContain('flex-col');
+    expect(dom.byTestId('layout-menu-split').parentElement).toBe(column);
+    expect(dom.byTestId('layout-menu-split').className).toContain('w-full');
   });
 });

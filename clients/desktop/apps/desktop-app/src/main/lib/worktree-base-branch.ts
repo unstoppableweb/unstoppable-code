@@ -1,5 +1,6 @@
 import { basename } from 'node:path';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import {
   IPC_CHANNELS,
   WORKSPACE_ROOT_REPO_ID,
@@ -182,8 +183,8 @@ function requireTarget(
       'Cowork projects do not have Git base branches.',
     );
   }
-  const worktree = project.worktrees.find(
-    (candidate) => candidate.id === request.worktreeId,
+  const worktree = project.worktrees.find((candidate) =>
+    isSavedReferenceOfWorktreeRow(candidate, request.worktreeId),
   );
   if (!worktree) {
     throw new WorktreeBaseBranchError(
@@ -512,8 +513,8 @@ export function mainWorktreeBaseBranchPorts(
     projectId: string,
     worktreeId: string,
   ) => Promise<WorktreeData | undefined> = async (projectId, worktreeId) =>
-    (await readWorkspaceWorktrees(projectId)).find(
-      (candidate) => candidate.id === worktreeId,
+    (await readWorkspaceWorktrees(projectId)).find((candidate) =>
+      isSavedReferenceOfWorktreeRow(candidate, worktreeId),
     ),
 ): WorktreeBaseBranchPorts {
   return {

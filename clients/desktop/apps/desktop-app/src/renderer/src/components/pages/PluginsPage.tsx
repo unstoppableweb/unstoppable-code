@@ -320,6 +320,13 @@ const CUSTOMIZE_SUPPORTED_UPDATE_KINDS: readonly CustomizeUpdateKind[] = [
   'automation',
   'collection',
 ];
+/**
+ * The test id of each connectable harness's row on Settings, Providers,
+ * where "Connect a harness" lands.
+ */
+const HARNESS_PROVIDER_ROW_TEST_IDS: Readonly<Record<'cursor', string>> = {
+  cursor: 'cursor-connection',
+};
 
 interface RowUnshareTarget {
   readonly kind: MarketplaceUnshareKind;
@@ -532,7 +539,7 @@ export function PluginsPage({
   // New Customize (CAN-6809, Labs): its own tabs, filter pills and one filter menu. Off, the
   // page is exactly as before.
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
-  // "Connect a harness…" points at the first harness Settings → Harnesses
+  // "Connect a harness…" points at the first harness Settings, Providers
   // still offers to connect, and hides once every harness is connected.
   const cursorHarness = useCursorHarnessState(discoveryEnabled);
   const harnessToConnect =
@@ -4172,7 +4179,10 @@ export function PluginsPage({
                               useNavigationStore
                                 .getState()
                                 .openSettings('harnesses', {
-                                  scrollTo: `harness-connect-${harnessToConnect}`,
+                                  scrollTo:
+                                    HARNESS_PROVIDER_ROW_TEST_IDS[
+                                      harnessToConnect
+                                    ],
                                 }),
                           }
                         : {}),
@@ -4336,6 +4346,7 @@ export function PluginsPage({
                         contextKey={JSON.stringify([
                           shareScopingContext,
                           capabilityInventory.viewerId,
+                          installedStatuses.sourceKey,
                         ])}
                         selectedEntryId={selectedEntryId}
                         onSelectEntry={handleSelectEntry}

@@ -10,8 +10,8 @@ import { create } from 'zustand';
 import { toAppError } from '@canopy/protocol/app-errors';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
-import { Divider, ToggleSwitch } from '@canopy/ui-shared/components';
-import { SlackIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { SettingsMarkLabel, ToggleSwitch } from '@canopy/ui-shared/components';
+import { SlackColorIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   SlackLinkHostProvider,
   SlackSettingsSlotsProvider,
@@ -28,7 +28,7 @@ import {
   getRemoteControlApi,
   useRemoteControlStore,
 } from '@/stores/remoteControlStore';
-import { SettingsRow } from '../SettingsLayout';
+import { SettingsGroup, SettingsRow, SettingsSection } from '../SettingsLayout';
 
 // ---------------------------------------------------------------------------
 // Desktop pieces of Account → Integrations → Slack (CAN-7606).
@@ -118,7 +118,8 @@ async function saveSlackListening(
  */
 function useSlackMentionsPreference(
   offered: boolean,
-  onLoadError: (failure: InlineFailure) => void,
+  /** Told `null` by a read that succeeds: the latest read wins. */
+  onLoadError: (failure: InlineFailure | null) => void,
 ): {
   readonly enabled: boolean | null;
   readonly saving: boolean;
@@ -139,7 +140,9 @@ function useSlackMentionsPreference(
       void window.api
         .loadPreferences({ view: 'persisted' })
         .then((preferences) => {
-          if (live) setEnabled(preferences.slackOrchestratorRequestsEnabled);
+          if (!live) return;
+          setEnabled(preferences.slackOrchestratorRequestsEnabled);
+          onLoadError(null);
         })
         .catch((cause: unknown) => {
           const appError = toAppError(resolveClientAppError(cause));
@@ -198,7 +201,7 @@ function SlackMentionsSwitchRow({
     });
   };
   return (
-    <div className="flex flex-col gap-3" data-settings-card-rows="">
+    <SettingsSection ariaLabel="Slack" dataTestId="account-device-card-slack">
       <DesktopErrorBanner
         errorSource={`${testIdPrefix}-error`}
         className=""
@@ -206,19 +209,17 @@ function SlackMentionsSwitchRow({
         {...(error?.details === undefined ? {} : { details: error.details })}
         testId={`${testIdPrefix}-error`}
       />
-      <div className="flex flex-col py-3">
+      <SettingsGroup>
         <SettingsRow
           label={
-            <span className="inline-flex items-center gap-2">
-              <SlackIcon
-                size="md"
-                className="shrink-0 fg-primary"
-                aria-hidden
-              />
-              {SLACK_MENTIONS_LABEL}
-            </span>
+            <SettingsMarkLabel
+              mark={
+                <SlackColorIcon size="md" className="shrink-0" aria-hidden />
+              }
+              title="Slack"
+              subtitle={SLACK_MENTIONS_HELPER}
+            />
           }
-          description={SLACK_MENTIONS_HELPER}
           htmlFor={testIdPrefix}
           dataTestId={`${testIdPrefix}-row`}
           control={
@@ -232,8 +233,8 @@ function SlackMentionsSwitchRow({
             />
           }
         />
-      </div>
-    </div>
+      </SettingsGroup>
+    </SettingsSection>
   );
 }
 
@@ -274,7 +275,10 @@ export function SlackMentionsFallback({
   const offered = useSlackMentionsOffered();
   const present = useSlackSectionPresence((state) => state.present);
   const [error, setError] = useState<InlineFailure | null>(null);
-  const preference = useSlackMentionsPreference(offered, setError);
+  // Apart from a save's failure: a later read that succeeds (the one made
+  // when Settings shows this page again, say) ends it, and only it.
+  const [loadError, setLoadError] = useState<InlineFailure | null>(null);
+  const preference = useSlackMentionsPreference(offered, setLoadError);
   const settledWithout =
     hostState === 'signed_out' ||
     hostState === 'error' ||
@@ -288,17 +292,18 @@ export function SlackMentionsFallback({
     if (wanted) setShown(true);
     else if (!settledWithout) setShown(false);
   }, [wanted, settledWithout]);
+  // Settings keeps this page while another is shown: leaving it ends the
+  // stay, as closing the page did. The effect above shows the row again on
+  // return while it is still wanted.
+  useEffect(() => (): void => setShown(false), []);
   if (!offered || !settledWithout || !(wanted || shown)) return null;
   return (
-    <div data-testid="account-device-card-slack">
-      <Divider />
-      <SlackMentionsSwitchRow
-        {...preference}
-        testIdPrefix="settings-slack-mentions-fallback"
-        error={error}
-        setError={setError}
-      />
-    </div>
+    <SlackMentionsSwitchRow
+      {...preference}
+      testIdPrefix="settings-slack-mentions-fallback"
+      error={error ?? loadError}
+      setError={setError}
+    />
   );
 }
 

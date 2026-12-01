@@ -6,6 +6,7 @@ import {
 } from '@canopy/desktop-instrumentation/client';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import { getWorktreeChatContext } from '../context';
+import { activeChatSelection } from '../active-chat-selection';
 import { getChatToastAttribution } from '../notifications';
 import { useGitHubStore } from '../../githubStore';
 import { isWebCoreScope } from '@/lib/chat-authority';
@@ -648,10 +649,10 @@ export const createQueueSlice: StateCreator<
     const attempt = Symbol(entryId);
     pendingEditLocks.set(attemptKey, attempt);
     updateEditing(null, true, entryId);
-    const selection = get().selectedWorktree;
+    const selection = activeChatSelection(get());
     const activeTabId = get().worktreeChats[key]?.activeTabId;
     const stillInContext = (): boolean => {
-      const current = get().selectedWorktree;
+      const current = activeChatSelection(get());
       return (
         current?.projectId === selection?.projectId &&
         current?.worktreeId === selection?.worktreeId &&

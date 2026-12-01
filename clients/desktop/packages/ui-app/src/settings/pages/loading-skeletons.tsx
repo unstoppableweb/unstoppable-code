@@ -57,7 +57,7 @@ export const HOSTED_SETTINGS_PAGE_SKELETONS: {
   'account.security': 'form',
   'account.model-providers': 'list',
   'account.ai-gateway': 'form',
-  'account.billing': 'cards',
+  'account.billing': 'form',
   'account.invoice': 'table',
   'account.labs': 'form',
   'account.appearance': 'form',

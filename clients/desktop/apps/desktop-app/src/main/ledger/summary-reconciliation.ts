@@ -8,6 +8,7 @@ import { getWorkspaceSummariesDir } from '../lib/paths';
 import { listRegisteredWorkspaceIds } from '../lib/workspace-registry';
 import { readWorktreeSummaryFile } from '../lib/worktree-summary-persistence';
 import { isSafeLedgerContainerId } from './lifecycle-containers';
+import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   DESKTOP_SUMMARY_PUBLICATION_HOST,
   isPublishableSummarySnapshot,
@@ -56,7 +57,8 @@ async function listDesktopSummaryScopes(): Promise<SummaryScope[]> {
     }
     for (const name of names) {
       if (!name.endsWith('.json')) continue;
-      const worktreeId = name.slice(0, -'.json'.length);
+      const storageKey = name.slice(0, -'.json'.length);
+      const worktreeId = worktreeIdForStorageKey(projectId, storageKey);
       if (isSafeLedgerContainerId(worktreeId)) {
         scopes.push({ projectId, worktreeId });
       }

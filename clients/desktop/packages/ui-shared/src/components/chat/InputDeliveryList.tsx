@@ -20,6 +20,7 @@ import { Tooltip } from '../../primitives/Tooltip';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import {
   AgentSentTitle,
+  useAgentSentBotTint,
   type AgentSentReceivingContext,
 } from './AgentSentTitle';
 import { useAgentSentReceivingContext } from './AgentSentReceivingContext';
@@ -77,6 +78,7 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
   reportErrorInHost,
 }: InputDeliveryRowProps): JSX.Element {
   const receivingContext = useAgentSentReceivingContext(explicitContext);
+  const botTint = useAgentSentBotTint(row.agentSent);
   const agentTitle = row.agentSent ? (
     <AgentSentTitle
       agentSent={row.agentSent}
@@ -489,8 +491,11 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
               tone={
                 row.watcherFired || steeringRequest?.variant === 'info'
                   ? 'info'
-                  : 'default'
+                  : botTint
+                    ? 'bot'
+                    : 'default'
               }
+              botColor={botTint}
             >
               {((row.state === 'pending' && row.canWithdraw) ||
                 row.state === 'cancelled') && (

@@ -1,5 +1,6 @@
 import { isOrchestratorLabel, ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { brandText } from '@/lib/brand';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 import type { AppError, AppErrorCode } from '@canopy/protocol/app-errors';
 import type { FeedbackReportTelemetry } from '@canopy/protocol/feedback-report';
 import {
@@ -483,6 +484,39 @@ export const useToastStore = create<ToastHistoryState>((set, get) => ({
     }));
   },
 }));
+
+const revocationListeners = new Set<
+  (revoked: (toast: Toast) => boolean) => void
+>();
+
+/**
+ * Tells a surface that holds its own copy of a toast, such as the open detail
+ * dialog, which toasts a paired computer's teardown revoked (CAN-8042).
+ */
+export function subscribeToastRevocations(
+  listener: (revoked: (toast: Toast) => boolean) => void,
+): () => void {
+  revocationListeners.add(listener);
+  return (): void => {
+    revocationListeners.delete(listener);
+  };
+}
+
+// A paired computer's chat toasts name its chat and quote its reply: they
+// leave the stack, notification history and any open dialog with its access
+// (CAN-8042).
+registerPairedTeardown('toasts and notification history', (drops) => {
+  const names = (toast: Toast): boolean =>
+    drops(toast.meta?.projectId) ||
+    drops(toast.meta?.chatId) ||
+    drops(toast.meta?.notificationScope?.projectId);
+  for (const toast of queue.getSnapshot())
+    if (names(toast)) queue.dismiss(toast.id);
+  useToastStore.setState((state) => ({
+    notifications: state.notifications.filter((entry) => !names(entry)),
+  }));
+  for (const listener of Array.from(revocationListeners)) listener(names);
+});
 
 let toastCounter = 0;
 

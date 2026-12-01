@@ -59,6 +59,29 @@ export function shareAudienceHelper(
 }
 
 /**
+ * The General access line for a resource that lands in Customize (CAN-8228):
+ * where each audience finds it, in the panel's one-line style. Who can open
+ * the link is the footer's status line.
+ */
+export function shareLandingDescription(
+  noun: string,
+  access:
+    | { readonly kind: 'team' | 'organization'; readonly name: string }
+    | { readonly kind: 'public' },
+): string {
+  if (access.kind === 'public')
+    return 'Anyone with the link can view it, and it may appear in public discovery and search';
+  const name = access.name.trim();
+  if (access.kind === 'team')
+    return name
+      ? `Members of ${name} can find this ${noun} in ${CUSTOMIZE_LABEL}`
+      : `Team members can find this ${noun} in ${CUSTOMIZE_LABEL}`;
+  return name
+    ? `Everyone at ${name} can find this ${noun} in ${CUSTOMIZE_LABEL}`
+    : `Everyone in the organization can find this ${noun} in ${CUSTOMIZE_LABEL}`;
+}
+
+/**
  * Result when the cloud copy landed but its public link did not. Nobody else
  * can see the resource yet, so the sentence says so without naming a
  * "private" audience the author never picked.

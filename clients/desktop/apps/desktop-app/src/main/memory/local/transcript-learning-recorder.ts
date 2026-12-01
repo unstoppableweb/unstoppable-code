@@ -3,6 +3,7 @@ import type { PreferencesData } from '@canopy/desktop-shared/types';
 import type { LearningTurn } from './transcript-learning-state';
 import { subscribeCommittedPreferences } from '../../lib/preferences-committed';
 import { resolveLocalMemoryScope } from './scope-resolver';
+import { resolveChatLearningPolicy } from './transcript-learning-policy';
 import {
   peekCanopyCloudAccount,
   peekCanopyCloudAccountId,
@@ -68,9 +69,8 @@ async function capture(
   accountId: string | null,
 ): Promise<CapturedTurn | null> {
   if (!(await chatLearningEnabled()) || !options.userMessageId) return null;
-  const { resolveLocalMemoryPolicy } = await import('./policy');
-  const policy = await resolveLocalMemoryPolicy(options);
-  if (policy.kind === 'blocked') return null;
+  const policy = await resolveChatLearningPolicy(options);
+  if (policy.kind === 'blocked' || policy.kind === 'bot') return null;
   const scope =
     policy.kind === 'scoped'
       ? { scope: 'workspace' as const, workspaceId: policy.workspaceId }

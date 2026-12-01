@@ -129,7 +129,14 @@ import {
   applyWorkspaceRecordsRemoval,
 } from './workspace-record-decision-port';
 import { getWorktreeItemStore } from './worktree-item-store';
-import { readWorkspaceConfigDetailed } from './workspace-persistence';
+import {
+  readWorkspaceConfigDetailed,
+  readWorkspaceWorktrees,
+} from './workspace-persistence';
+import {
+  captureWorktreeKeys,
+  runWithCapturedWorktreeKeys,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { getSidebarItemsPreserveWorkspaceIds } from './sidebar-items-preservation';
 import { validateId } from './validation';
 import { getChatSearchService } from '../chat-search/service';
@@ -1246,6 +1253,19 @@ async function deleteWorkspaceWithTerminalRetirement(
     } = await import('../browser/browser-profile-lifecycle');
     const browserRetirements =
       await prepareWorkspaceBrowserRetirement(workspaceId);
+    // The index removal drops the rows that map a legacy worktree's UUID to
+    // the storage key its saved browser retirement names; keep them for it.
+    const retiringRows = await readWorkspaceWorktrees(workspaceId, {
+      persistRemovalCleanup: false,
+    });
+    const retirementKeys = (
+      worktreeId: string,
+    ): ReturnType<typeof captureWorktreeKeys> | undefined => {
+      const row = retiringRows.find(
+        (candidate) => candidate.uuid === worktreeId,
+      );
+      return row ? captureWorktreeKeys(workspaceId, row) : undefined;
+    };
     // The project directory holds every worktree's graph.db, and an idle code
     // graph read worker keeps a read-only connection to it for minutes. Stop
     // them all (and refuse new ones) before non-W5 cleanup and the sidebar
@@ -1260,7 +1280,9 @@ async function deleteWorkspaceWithTerminalRetirement(
       ownerCommitted = true;
       for (const entry of browserRetirements)
         await destructiveStep('browser-retirement', () =>
-          commitTaskBrowserRetirement(workspaceId, entry.worktreeId),
+          runWithCapturedWorktreeKeys(retirementKeys(entry.worktreeId), () =>
+            commitTaskBrowserRetirement(workspaceId, entry.worktreeId),
+          ),
         );
       await destructiveStep('workspace-directory-removal', () =>
         getWorktreeItemStore().purge({

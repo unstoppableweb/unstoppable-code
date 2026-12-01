@@ -56,7 +56,7 @@ export function getWorkEntryRemovalLabels(
         'It leaves the sidebar with its messages and is kept until you delete it.',
       dialogDestructive: false,
       retentionSummary: `Archived ${CHATS} are kept until you delete them.`,
-      retentionDetail: `Archiving removes each ${CHAT} from the sidebar and keeps its messages until you delete the archive. Restore it from Archived and deleted.`,
+      retentionDetail: `Archiving removes each ${CHAT} from the sidebar and keeps its messages until you delete the archive. Restore it from its project's More page.`,
     };
   }
   const kept = dayCount(retentionDays);
@@ -65,7 +65,7 @@ export function getWorkEntryRemovalLabels(
     dialogBody: `It leaves the sidebar with its messages and is removed after ${kept}.`,
     dialogDestructive: true,
     retentionSummary: `Deleted ${CHATS} are kept for ${kept}, then removed.`,
-    retentionDetail: `Deleting removes each ${CHAT} from the sidebar. Its messages are kept for ${kept} in Archived and deleted, then removed.`,
+    retentionDetail: `Deleting removes each ${CHAT} from the sidebar. Its messages are kept for ${kept} on its project's More page, then removed.`,
   };
 }
 
@@ -82,7 +82,7 @@ export function getWorkEntryBatchCopy(
   if (mode === 'delete' && windows.size > 1) {
     return {
       retentionSummary: "Restorable for each project's retention window.",
-      retentionDetail: `Deleting removes each ${CHAT} from the sidebar. Its messages are kept for its project's retention window in Archived and deleted, then removed.`,
+      retentionDetail: `Deleting removes each ${CHAT} from the sidebar. Its messages are kept on its project's More page for the project's retention window, then removed.`,
     };
   }
   const [onlyDays] = windows;

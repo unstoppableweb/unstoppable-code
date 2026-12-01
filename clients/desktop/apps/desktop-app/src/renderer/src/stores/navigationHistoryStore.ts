@@ -2,7 +2,19 @@ import { create } from 'zustand';
 import { type WorktreeSelection } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { isCoworkChatTarget } from '@/lib/cowork';
-import { canNavigateToWorktreeFromSidebarItems } from '@/lib/worktreeNavigation';
+import {
+  canNavigateToWorktreeFromSidebarItems,
+  isPairedChatScope,
+} from '@/lib/worktreeNavigation';
+import { activeChatSelection } from '@/stores/chat/active-chat-selection';
+import {
+  isPairedAccountUnconfirmed,
+  pairedAccountGeneration,
+} from '@/stores/chat/paired-computer/account-generation';
+import {
+  canOpenPairedComputerTask,
+  isPairedComputerTaskReachable,
+} from '@/stores/oneWindowStore';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
 import { useSharedContainerReplicasStore } from '@/stores/sharedContainerReplicasStore';
 import { useChatStore } from '@/stores/chatStore';
@@ -45,6 +57,11 @@ export interface NavigationHistoryLocation {
     /** Absent for a personal container shared directly. */
     organizationId?: string;
   };
+  /**
+   * For a paired computer's task (CAN-8042): the paired account generation
+   * it was opened under. Another account's sign-in retires the entry.
+   */
+  pairedAccountGeneration?: number;
   /** Present when this location is a Marketplace category detail page. */
   pluginsBrowseSectionId?: string;
   /** Restores the type context of a retired Agents location. */
@@ -118,6 +135,7 @@ function locationsEqual(
     (a.worktree === null ||
       (a.worktree.projectId === b.worktree?.projectId &&
         a.worktree.worktreeId === b.worktree?.worktreeId)) &&
+    a.pairedAccountGeneration === b.pairedAccountGeneration &&
     (a.archivedContainer === null) === (b.archivedContainer === null) &&
     (a.archivedContainer === null ||
       (a.archivedContainer.workspaceId === b.archivedContainer?.workspaceId &&
@@ -228,7 +246,8 @@ function captureCurrentLocation(): NavigationHistoryLocation {
   if (page !== 'main' && page !== 'kanban') {
     return { page, worktree: null, archivedContainer: null };
   }
-  const selected = useChatStore.getState().selectedWorktree;
+  // A paired computer's task open here (CAN-8042) is a step as a task is.
+  const selected = activeChatSelection(useChatStore.getState());
   const worktree =
     selected && !isCoworkChatTarget(selected.projectId) ? selected : null;
   const sharedContainer =
@@ -238,6 +257,10 @@ function captureCurrentLocation(): NavigationHistoryLocation {
     worktree,
     archivedContainer: page === 'main' ? captureArchivedContainer() : null,
     ...(sharedContainer ? { sharedContainer } : {}),
+    ...(worktree !== null &&
+    isPairedChatScope(worktree.projectId, worktree.worktreeId)
+      ? { pairedAccountGeneration: pairedAccountGeneration() }
+      : {}),
   };
 }
 
@@ -295,11 +318,37 @@ function isLocationNavigable(location: NavigationHistoryLocation): boolean {
   if (location.worktree === null) {
     return true;
   }
+  // Restoring one opens it as the paired chat, which needs the switch on,
+  // the computer still paired, and the account it was opened under.
+  if (
+    isPairedChatScope(location.worktree.projectId, location.worktree.worktreeId)
+  ) {
+    return (
+      location.pairedAccountGeneration === pairedAccountGeneration() &&
+      canOpenPairedComputerTask(location.worktree.projectId)
+    );
+  }
   return canNavigateToWorktreeFromSidebarItems(
     projectsState.projects,
     location.worktree.projectId,
     location.worktree.worktreeId,
     projectsState.hasHydratedProjects,
+  );
+}
+
+function isPairedLocationAwaitingAccount(
+  location: NavigationHistoryLocation,
+): boolean {
+  return (
+    location.worktree !== null &&
+    isPairedChatScope(
+      location.worktree.projectId,
+      location.worktree.worktreeId,
+    ) &&
+    location.pairedAccountGeneration === pairedAccountGeneration() &&
+    isPairedAccountUnconfirmed() &&
+    // An unpaired computer, a sign-out or the switch off prune it instead.
+    isPairedComputerTaskReachable(location.worktree.projectId)
   );
 }
 
@@ -428,6 +477,11 @@ function planStep(
   let index = state.index;
   let target = index + direction;
   while (target >= 0 && target < entries.length) {
+    // A paired task waiting on an account check isn't gone: the step is
+    // refused and the entry kept, so it opens once the account is confirmed.
+    if (isPairedLocationAwaitingAccount(entries[target])) {
+      return { entries, index, target: null };
+    }
     if (isLocationNavigable(entries[target])) {
       return { entries, index, target };
     }
@@ -669,9 +723,14 @@ export function initNavigationHistoryTracking(): () => void {
     }
   });
   let lastSelection = useChatStore.getState().selectedWorktree;
+  let lastPairedChat = useChatStore.getState().pairedChatSelection;
   const unsubscribeChat = useChatStore.subscribe((state) => {
-    if (state.selectedWorktree !== lastSelection) {
+    if (
+      state.selectedWorktree !== lastSelection ||
+      state.pairedChatSelection !== lastPairedChat
+    ) {
       lastSelection = state.selectedWorktree;
+      lastPairedChat = state.pairedChatSelection;
       scheduleCommit();
     }
   });

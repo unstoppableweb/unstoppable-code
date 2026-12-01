@@ -536,7 +536,9 @@ export function classifyPipelineExecutionOwner(
   // Never optimistic: the opener waits for hydration before classifying, so
   // an unlisted project is gone rather than not yet loaded.
   if (project === undefined) return 'missing';
-  return project.worktrees.some((worktree) => worktree.id === owner.worktreeId)
+  return project.worktrees.some(
+    (worktree) => worktree.uuid === owner.worktreeId,
+  )
     ? 'code'
     : 'missing';
 }

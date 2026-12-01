@@ -12,6 +12,8 @@ import {
   VISUAL_PREVIEW_LIMITS,
   type VisualMeasureRequest,
   type VisualMeasureResult,
+  type VisualFirstScreenRequest,
+  type VisualFirstScreenResult,
   type VisualPreviewRequest,
   type VisualPreviewResult,
 } from '../../browser/visual-preview-types';
@@ -81,9 +83,26 @@ const PREVIEW: VisualPreviewResult = {
   timing: { queuedMs: 1, loadMs: 2, settleMs: 3, captureMs: 4, totalMs: 10 },
 };
 
+/** A first screen's PNG bytes (CAN-8231), as the offscreen service encodes them. */
+const FIRST_SCREEN_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+const FIRST_SCREEN = {
+  scope: {},
+  mode: 'firstScreen',
+  prepared: PREPARED,
+  appearance: 'light',
+  viewport: { width: 1280, height: 800 },
+  sizes: [
+    { width: 640, height: 400 },
+    { width: 320, height: 200 },
+  ],
+  maxBytes: 512 * 1024,
+  deadlineMs: 5000,
+} as const;
+
 interface Recorded {
   measure: VisualMeasureRequest[];
   preview: VisualPreviewRequest[];
+  firstScreen: VisualFirstScreenRequest[];
 }
 
 let root: string;
@@ -95,6 +114,9 @@ let measureAnswer: (
 let previewAnswer: (
   request: VisualPreviewRequest,
 ) => Promise<VisualPreviewResult>;
+let firstScreenAnswer: (
+  request: VisualFirstScreenRequest,
+) => Promise<VisualFirstScreenResult>;
 
 const renderHost: WorkerVisualHost = {
   measure: (request) => {
@@ -104,6 +126,10 @@ const renderHost: WorkerVisualHost = {
   preview: (request) => {
     recorded.preview.push(request);
     return previewAnswer(request);
+  },
+  firstScreen: (request) => {
+    recorded.firstScreen.push(request);
+    return firstScreenAnswer(request);
   },
 };
 const stageHost: CoreChatVisualStageHost = {
@@ -141,7 +167,7 @@ function query(
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'visual-render-'));
-  recorded = { measure: [], preview: [] };
+  recorded = { measure: [], preview: [], firstScreen: [] };
   staged = [];
   measureAnswer = (request): Promise<VisualMeasureResult> =>
     Promise.resolve({
@@ -152,6 +178,8 @@ beforeEach(() => {
       ]),
     });
   previewAnswer = (): Promise<VisualPreviewResult> => Promise.resolve(PREVIEW);
+  firstScreenAnswer = (): Promise<VisualFirstScreenResult> =>
+    Promise.resolve({ status: 'ok', png: FIRST_SCREEN_PNG });
   mockState.runtime = createDesktopRuntime({
     operationAdapter: createCoreOperationAdapter({
       ledgerPath: () => join(root, 'ledger.sqlite'),
@@ -278,6 +306,49 @@ describe('worker.visual.render on the desktop dispatcher (CAN-6040)', () => {
       payload: { kind: 'cancelled' },
     });
     expect(seen?.aborted).toBe(true);
+  });
+
+  it('captures a first screen (CAN-8231): the same request reaches the service and its PNG comes back as base64', async () => {
+    await expect(query(FIRST_SCREEN)).resolves.toEqual({
+      mode: 'firstScreen',
+      status: 'ok',
+      png: {
+        base64: Buffer.from(FIRST_SCREEN_PNG).toString('base64'),
+        bytes: FIRST_SCREEN_PNG.byteLength,
+      },
+    });
+    const [request] = recorded.firstScreen;
+    expect({ ...request, signal: undefined }).toEqual({
+      html: PREPARED.html,
+      viewport: FIRST_SCREEN.viewport,
+      appearance: 'light',
+      sizes: FIRST_SCREEN.sizes,
+      maxBytes: 512 * 1024,
+      deadlineMs: 5000,
+      signal: undefined,
+    });
+    expect(request?.signal).toBeInstanceOf(AbortSignal);
+    for (const status of ['busy', 'timeout', 'error'] as const) {
+      firstScreenAnswer = (): Promise<VisualFirstScreenResult> =>
+        Promise.resolve({ status, png: null });
+      await expect(query(FIRST_SCREEN)).resolves.toEqual({
+        mode: 'firstScreen',
+        status,
+        png: null,
+      });
+    }
+    // Encoded sizes and the byte cap stay within a poster's bounds.
+    for (const params of [
+      { ...FIRST_SCREEN, sizes: [{ width: 2000, height: 400 }] },
+      { ...FIRST_SCREEN, sizes: [] },
+      { ...FIRST_SCREEN, maxBytes: 512 * 1024 + 1 },
+      { ...FIRST_SCREEN, deadlineMs: 10_001 },
+      { ...FIRST_SCREEN, appearance: undefined },
+    ])
+      await expect(query(params)).rejects.toMatchObject({
+        payload: { kind: 'invalid_argument' },
+      });
+    expect(recorded.firstScreen).toHaveLength(4);
   });
 
   it('takes no host path: a request carrying unresolved image paths is refused', async () => {

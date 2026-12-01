@@ -72,7 +72,7 @@ export const PROJECT_READ_JSON_PROPERTIES: Record<string, AgentJson> = {
   taskId: {
     ...ID,
     description:
-      'Canonical task target from task discovery: optional for list_task_chats, required for reads.',
+      'Code-project task references accept the task ID, worktree name, or UUID; Cowork and bot task IDs are exact. Optional for list_task_chats, required for reads.',
   },
   chatId: {
     ...ID,

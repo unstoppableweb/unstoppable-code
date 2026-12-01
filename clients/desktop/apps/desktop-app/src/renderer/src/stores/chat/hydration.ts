@@ -1,5 +1,6 @@
 // Worktree chat hydration lifecycle: load/replay tracking, idle unload,
 // and hydration-preserving merges. Owns the hydration tracking registries.
+import { activeChatSelection } from './active-chat-selection';
 import type {
   ChatEvent,
   ChatQueueUpdatedEvent,
@@ -443,10 +444,8 @@ export function shouldKeepWorktreeChatHydrated(
   // until the person starts a new chat with it or discards it (CAN-6614).
   const scope = parseWorktreeChatKey(key);
   if (scope !== null && isCloudTaskDeleted(scope)) return true;
-  if (
-    state.selectedWorktree !== null &&
-    worktreeKey(state.selectedWorktree) === key
-  ) {
+  const shown = activeChatSelection(state);
+  if (shown !== null && worktreeKey(shown) === key) {
     return true;
   }
 

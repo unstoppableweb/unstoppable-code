@@ -15,6 +15,7 @@ import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import { CanopyAppDriver } from './canopyApp.mjs';
 import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
+import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
 import {
   closeCanopy,
   launchCanopy,
@@ -324,10 +325,17 @@ test.describe('daemon workflows with host steps', () => {
       electronApp = first.electronApp;
       await warmUp(first.window, userDataDir);
       const daemon = daemonPid(userDataDir);
+      // Chat events carry the worktree's ID, its row UUID. The stored
+      // pipeline names it by its old ID, as one saved before UUID IDs does.
+      const { id: worktreeId } = seededWorktreeIdentity(
+        userDataDir,
+        WORKSPACE_ID,
+        WORKTREE_BRANCH,
+      );
       // A turn in progress in the chat, so the wait step waits.
       const turn = {
         projectId: WORKSPACE_ID,
-        worktreeId: WORKTREE_BRANCH,
+        worktreeId,
         chatId: CHAT_ID,
         turnUserMessageId: TURN_MESSAGE_ID,
       };
@@ -352,7 +360,7 @@ test.describe('daemon workflows with host steps', () => {
       const resume = { ...turn, turnUserMessageId: RESUME_MESSAGE_ID };
       await injectChatEvent(electronApp, {
         projectId: WORKSPACE_ID,
-        worktreeId: WORKTREE_BRANCH,
+        worktreeId,
         chatId: CHAT_ID,
         providerType: 'claude',
         turnUserMessageId: RESUME_MESSAGE_ID,

@@ -23,9 +23,11 @@ import {
   MentionIcon,
   PageTextAddIcon,
   PencilIcon,
+  ShareIcon,
   StarIcon,
   TrashIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
+import { SHARED_ARTIFACT_COPY } from '../../shared-artifacts/shared-artifact-copy';
 
 /** Every row the file tree's right-click menu can show, in menu order. */
 export type FileTreeMenuKey =
@@ -37,6 +39,7 @@ export type FileTreeMenuKey =
   | 'open-in-app'
   | 'mention'
   | 'start-page'
+  | 'share-as-artifact'
   | 'cut'
   | 'copy'
   | 'paste'
@@ -61,6 +64,9 @@ export interface FileTreeMenuLabels {
   readonly mention: string;
   readonly setStartPage: string;
   readonly removeStartPage: string;
+  /** Shares a file; a folder's row reads `shareFolderAsSite`. */
+  readonly shareAsArtifact: string;
+  readonly shareFolderAsSite: string;
   readonly cut: string;
   readonly copy: string;
   readonly paste: string;
@@ -81,6 +87,8 @@ export const DEFAULT_FILE_TREE_MENU_LABELS: FileTreeMenuLabels = {
   mention: 'Mention in chat',
   setStartPage: 'Set as start page',
   removeStartPage: 'Remove start page',
+  shareAsArtifact: SHARED_ARTIFACT_COPY.shareAsArtifact,
+  shareFolderAsSite: SHARED_ARTIFACT_COPY.shareFolderAsSite,
   cut: 'Cut',
   copy: 'Copy',
   paste: 'Paste',
@@ -114,6 +122,16 @@ export interface FileTreeMenuOptions {
     readonly isStartPage: boolean;
     readonly onToggle: () => void;
   };
+  /**
+   * Share a file as an artifact (CAN-8219) or a folder as a site (CAN-8079).
+   * The host decides from its share control state and the file's kind, as
+   * the file viewer's Share button does; with `disabledReason` the row stays
+   * listed, disabled, and its tooltip says why.
+   */
+  readonly shareAsArtifact?: {
+    readonly onSelect: () => void;
+    readonly disabledReason?: string;
+  };
   readonly onCut?: () => void;
   readonly onCopy?: () => void;
   readonly onPaste?: () => void;
@@ -139,6 +157,7 @@ type FileTreeMenuGroup =
   | 'create'
   | 'open'
   | 'chat'
+  | 'share'
   | 'clipboard'
   | 'paths'
   | 'rename'
@@ -168,6 +187,7 @@ export function deriveFileTreeMenuItems(
   const labels = { ...DEFAULT_FILE_TREE_MENU_LABELS, ...options.labels };
   const isFile = options.targetKind === 'file';
   const isEntry = options.targetKind !== 'background';
+  const isFolder = options.targetKind === 'folder';
   const openIcon = <FileIcon />;
   const copyIcon = <CopyIcon />;
   const rows: FileTreeMenuRow[] = [];
@@ -255,6 +275,22 @@ export function deriveFileTreeMenuItems(
       icon: <StarIcon />,
     },
     options.startPage?.onToggle,
+  );
+  add(
+    isEntry,
+    {
+      group: 'share',
+      key: 'share-as-artifact',
+      label: isFolder ? labels.shareFolderAsSite : labels.shareAsArtifact,
+      icon: <ShareIcon />,
+      ...(options.shareAsArtifact?.disabledReason === undefined
+        ? {}
+        : {
+            disabled: true,
+            tooltip: options.shareAsArtifact.disabledReason,
+          }),
+    },
+    options.shareAsArtifact?.onSelect,
   );
   add(
     isEntry,

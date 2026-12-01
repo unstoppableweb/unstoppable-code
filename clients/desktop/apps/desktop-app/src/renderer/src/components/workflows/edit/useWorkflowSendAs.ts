@@ -56,7 +56,8 @@ export interface WorkflowSendAsStep {
 }
 
 export type WorkflowSendAsSaveResult =
-  | { readonly ok: true }
+  // `written`: whether it stored a changed choice.
+  | { readonly ok: true; readonly written: boolean }
   | { readonly ok: false; readonly message: string };
 
 interface SendStepLocation {
@@ -774,7 +775,7 @@ export function useWorkflowSendAs({
         );
       if (Object.keys(changed).length === 0) {
         setDraft(unwritten);
-        return { ok: true };
+        return { ok: true, written: false };
       }
       if (!saved || !pipeline) return { ok: false, message: SAVE_FAILED };
       setWriting(true);
@@ -807,7 +808,7 @@ export function useWorkflowSendAs({
           previous ? { ...previous, stored: now } : previous,
         );
         setDraft(unwritten);
-        return { ok: true };
+        return { ok: true, written: true };
       } catch (error: unknown) {
         reportClientAppError(error);
         return { ok: false, message: SAVE_FAILED };

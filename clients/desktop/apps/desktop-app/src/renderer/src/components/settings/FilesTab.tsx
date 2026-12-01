@@ -1,11 +1,4 @@
-import {
-  type JSX,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { type JSX, useCallback, useEffect, useRef, useState } from 'react';
 import type {
   CanopyApi,
   FileIndexingCustomGlob,
@@ -14,15 +7,20 @@ import type {
 } from '@canopy/desktop-shared/types';
 import {
   Button,
+  FormField,
+  DialogModal,
   ErrorState,
-  ToggleSwitch,
   FieldError,
-  DisclosureButton,
+  SettingsAddRow,
+  SettingsListItemRow,
+  SettingsMultiSelect,
+  ToggleSwitch,
 } from '@canopy/ui-shared/components';
-import { TrashIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { useCodeGraphExperimentEnabled } from '@/hooks/useCodeGraphExperimentEnabled';
 import { useFileTabUiStore } from '@/stores/fileTabUiStore';
 import { useFileListStore } from '@/stores/fileListStore';
 import { useFileLabelsStore } from '@/stores/fileLabelsStore';
+import { useNavigationStore } from '@/stores/navigationStore';
 import {
   getBuiltinRows,
   getCustomRows,
@@ -32,6 +30,9 @@ import {
   type FilesTabState,
 } from './filesTabState';
 import { FileLabelsSection } from './FileLabelsSection';
+import { FilesCodeGraphRows } from './FilesCodeGraphRows';
+import { OpenInAppsSection } from './OpenInAppsSection';
+import { PlanFilesSection } from './PlanFilesSection';
 import {
   SettingsGroup,
   SettingsPage,
@@ -40,6 +41,7 @@ import {
   SettingsSection,
   SettingsTextField,
 } from './SettingsLayout';
+import { holdsStoredPreferences } from './stored-preference-reads';
 
 /**
  * Generate a stable id for a new custom glob without depending on the
@@ -57,15 +59,27 @@ function makeCustomGlobId(): string {
 
 const SAVE_ERROR_MESSAGE = 'Unable to save Do not index settings.';
 
+// Thrown and caught here, never shown: it sends a save whose reply held
+// stand-ins down the failed-save path.
+const UNCONFIRMED_SAVE = 'The save was not confirmed.';
+
+/** Where the Changed files filter's "Edit labels" lands on this tab. */
+const LABELS_SECTION_TEST_ID = 'settings-files-labels-section';
+
+/**
+ * Settings › Files (redesign 2026-11-23): auto save and Code Graph, what
+ * search leaves out, file labels, plan files, and the apps in the "Open in"
+ * menu. It absorbs the former Applications and Plan detection pages and Code
+ * Graph's availability; every change saves at once.
+ */
 export function FilesTab(): JSX.Element {
+  const codeGraphEnabled = useCodeGraphExperimentEnabled();
   const labelsSectionExpandRequest = useFileLabelsStore(
     (s) => s.labelsSectionExpandRequest,
   );
   const consumeLabelsSectionExpandRequest = useFileLabelsStore(
     (s) => s.consumeLabelsSectionExpandRequest,
   );
-  const [labelsSectionExpandSignal, setLabelsSectionExpandSignal] =
-    useState<number>(0);
   const [loadVersion, setLoadVersion] = useState<number>(0);
   const [state, setState] = useState<FilesTabState>({ status: 'loading' });
   const latestSaveRequestIdRef = useRef<number>(0);
@@ -74,23 +88,37 @@ export function FilesTab(): JSX.Element {
     undefined,
   );
 
+  // The labels list is always on the tab now: a request to open it (the
+  // Changed files filter's Settings entry) brings it into view.
   useEffect(() => {
     if (consumeLabelsSectionExpandRequest()) {
-      setLabelsSectionExpandSignal((signal) => signal + 1);
+      useNavigationStore
+        .getState()
+        .showSettingsScrollTarget(LABELS_SECTION_TEST_ID);
     }
   }, [consumeLabelsSectionExpandRequest, labelsSectionExpandRequest]);
 
   useEffect((): (() => void) => {
     let cancelled = false;
     const api: CanopyApi = window.api;
-    setState({ status: 'loading' });
+    // Read again (the page coming back into view), the page keeps what it
+    // shows until the new values land.
+    setState((current) =>
+      current.status === 'ready' ? current : { status: 'loading' },
+    );
     void loadFilesTabState(api).then((nextState) => {
       if (!cancelled) {
         if (nextState.status === 'ready') {
           lastSavedFileIndexingRef.current = nextState.fileIndexing;
           latestCommittedSaveIdRef.current = latestSaveRequestIdRef.current;
         }
-        setState(nextState);
+        // A read that fails once the page has its values keeps them: the
+        // globs and labels are written whole, from what the host stored.
+        setState((current) =>
+          nextState.status === 'error' && current.status === 'ready'
+            ? current
+            : nextState,
+        );
       }
     });
     return () => {
@@ -137,7 +165,9 @@ export function FilesTab(): JSX.Element {
       });
 
       try {
-        await window.api.savePreferences({ fileIndexing: next });
+        const reply = await window.api.savePreferences({ fileIndexing: next });
+        // A reply that holds stand-ins confirms nothing was stored.
+        if (!holdsStoredPreferences(reply)) throw new Error(UNCONFIRMED_SAVE);
         if (requestId > latestCommittedSaveIdRef.current) {
           latestCommittedSaveIdRef.current = requestId;
           lastSavedFileIndexingRef.current = next;
@@ -173,18 +203,15 @@ export function FilesTab(): JSX.Element {
     [],
   );
 
-  const handleBuiltinToggle = useCallback(
-    (row: FilesTabBuiltinRow, next: boolean): void => {
+  const handleBuiltinsChange = useCallback(
+    (enabledIds: readonly string[]): void => {
       if (state.status !== 'ready') return;
-      const disabled = new Set(state.fileIndexing.disabledBuiltinGlobIds);
-      if (next) {
-        disabled.delete(row.id);
-      } else {
-        disabled.add(row.id);
-      }
+      const enabled = new Set(enabledIds);
       void persistFileIndexing({
         ...state.fileIndexing,
-        disabledBuiltinGlobIds: Array.from(disabled),
+        disabledBuiltinGlobIds: state.builtinRows
+          .map((row) => row.id)
+          .filter((id) => !enabled.has(id)),
       });
     },
     [persistFileIndexing, state],
@@ -238,7 +265,8 @@ export function FilesTab(): JSX.Element {
       });
       useFileLabelsStore.getState().setLabels(labels);
       try {
-        await window.api.savePreferences({ fileLabels: labels });
+        const reply = await window.api.savePreferences({ fileLabels: labels });
+        if (!holdsStoredPreferences(reply)) throw new Error(UNCONFIRMED_SAVE);
         setState((prev) => {
           if (prev.status !== 'ready') return prev;
           return { ...prev, labelsSaveStatus: 'idle' };
@@ -281,12 +309,8 @@ export function FilesTab(): JSX.Element {
   }
 
   return (
-    <SettingsPage
-      title="Files"
-      description="Configure file tabs and editing behavior."
-      dataTestId="settings-tab-files"
-    >
-      <SettingsSection title="Editing">
+    <SettingsPage title="Files" dataTestId="settings-tab-files">
+      <SettingsSection>
         <SettingsGroup>
           <SettingsRow
             label="Auto save"
@@ -302,6 +326,7 @@ export function FilesTab(): JSX.Element {
               />
             }
           />
+          {codeGraphEnabled && <FilesCodeGraphRows />}
         </SettingsGroup>
       </SettingsSection>
 
@@ -309,7 +334,7 @@ export function FilesTab(): JSX.Element {
         builtinRows={state.builtinRows}
         customRows={state.customRows}
         saveStatus={state.saveStatus}
-        onBuiltinToggle={handleBuiltinToggle}
+        onBuiltinsChange={handleBuiltinsChange}
         onAddCustomGlob={handleAddCustomGlob}
         onRemoveCustomGlob={handleRemoveCustomGlob}
       />
@@ -318,8 +343,11 @@ export function FilesTab(): JSX.Element {
         labels={state.fileLabels}
         saveStatus={state.labelsSaveStatus}
         onSave={handleSaveFileLabels}
-        expandRequest={labelsSectionExpandSignal}
       />
+
+      <PlanFilesSection />
+
+      <OpenInAppsSection />
     </SettingsPage>
   );
 }
@@ -328,53 +356,33 @@ interface DoNotIndexSectionProps {
   builtinRows: FilesTabBuiltinRow[];
   customRows: FileIndexingCustomGlob[];
   saveStatus: 'idle' | 'saving' | 'error';
-  onBuiltinToggle: (row: FilesTabBuiltinRow, next: boolean) => void;
+  onBuiltinsChange: (enabledIds: readonly string[]) => void;
   onAddCustomGlob: (pattern: string) => string | null;
   onRemoveCustomGlob: (id: string) => void;
 }
 
-/** The Do not index section: its lists sit behind the section disclosure. */
-function DoNotIndexSection(props: DoNotIndexSectionProps): JSX.Element {
-  const [expanded, setExpanded] = useState(false);
-  const enabledGlobs =
-    props.builtinRows.filter((r) => r.enabled).length +
-    props.customRows.filter((r) => r.enabled).length;
-  return (
-    <SettingsSection title="Search" dataTestId="settings-files-do-not-index">
-      <SettingsGroup>
-        <SettingsRow
-          label="Do not index"
-          description="Matching files stay in the file explorer but are hidden from Cmd+P and @ file mentions. The .git folder is always hidden."
-          control={
-            <DisclosureButton
-              open={expanded}
-              onToggle={() => setExpanded((v) => !v)}
-              closedLabel={`${enabledGlobs} glob${enabledGlobs === 1 ? '' : 's'} enabled`}
-              openLabel="Hide globs"
-              dataTestId="settings-files-do-not-index-toggle"
-            />
-          }
-        />
-        {expanded && <DoNotIndexLists {...props} />}
-      </SettingsGroup>
-    </SettingsSection>
-  );
-}
-
 /**
- * The built-in globs, each with its switch, then the custom globs under the
- * field that adds one. Mounted only while the section is open.
+ * Do not index: the twelve built-in globs as one quiet multi dropdown, your
+ * own patterns as a list, and Add pattern, which opens its field in a
+ * dialog.
  */
-function DoNotIndexLists({
+function DoNotIndexSection({
   builtinRows,
   customRows,
   saveStatus,
-  onBuiltinToggle,
+  onBuiltinsChange,
   onAddCustomGlob,
   onRemoveCustomGlob,
 }: DoNotIndexSectionProps): JSX.Element {
+  const [adding, setAdding] = useState(false);
   const [pendingPattern, setPendingPattern] = useState('');
   const [validationError, setValidationError] = useState<string | null>(null);
+
+  const closeAdd = useCallback((): void => {
+    setAdding(false);
+    setPendingPattern('');
+    setValidationError(null);
+  }, []);
 
   const handleAdd = useCallback((): void => {
     const error = onAddCustomGlob(pendingPattern);
@@ -382,50 +390,105 @@ function DoNotIndexLists({
       setValidationError(error);
       return;
     }
-    setPendingPattern('');
-    setValidationError(null);
-  }, [onAddCustomGlob, pendingPattern]);
+    closeAdd();
+  }, [closeAdd, onAddCustomGlob, pendingPattern]);
 
-  const showSaveError = saveStatus === 'error';
+  const errorText =
+    validationError ?? (saveStatus === 'error' ? SAVE_ERROR_MESSAGE : null);
 
-  const errorText = useMemo<string | null>(() => {
-    if (validationError) return validationError;
-    if (showSaveError) return SAVE_ERROR_MESSAGE;
-    return null;
-  }, [validationError, showSaveError]);
-
-  // Rows of the Do not index group: the built-in globs, the field that adds
-  // a custom glob, then the custom globs.
   return (
-    <>
-      {builtinRows.map((row) => (
+    <SettingsSection
+      title="Do not index"
+      description="Matching files stay in the file explorer but are hidden from Cmd+P and @ file mentions."
+      dataTestId="settings-files-do-not-index"
+    >
+      <SettingsGroup>
         <SettingsRow
-          key={row.id}
-          label={row.label}
-          htmlFor={`settings-files-builtin-switch-${row.id}`}
-          description={<span className="font-mono">{row.pattern}</span>}
-          dataTestId={`settings-files-builtin-${row.id}`}
+          label="Built-in patterns"
+          description="Dependency folders, caches and build output."
           control={
-            <ToggleSwitch
-              id={`settings-files-builtin-switch-${row.id}`}
-              checked={row.enabled}
-              label={row.label}
-              onChange={(next) => onBuiltinToggle(row, next)}
+            <SettingsMultiSelect
+              aria-label="Built-in patterns"
+              data-testid="settings-files-do-not-index-builtins"
+              options={builtinRows.map((row) => ({
+                value: row.id,
+                label: row.label,
+                testId: `settings-files-builtin-${row.id}`,
+              }))}
+              values={builtinRows.filter((r) => r.enabled).map((r) => r.id)}
+              onValuesChange={onBuiltinsChange}
             />
           }
+        >
+          {errorText !== null && !adding && (
+            <FieldError
+              id="settings-files-custom-error"
+              data-testid="settings-files-custom-error"
+            >
+              {errorText}
+            </FieldError>
+          )}
+        </SettingsRow>
+        {customRows.map((row) => (
+          <SettingsListItemRow
+            key={row.id}
+            label={<code className="break-all font-mono">{row.pattern}</code>}
+            dataTestId={`settings-files-custom-${row.id}`}
+            onRemove={() => onRemoveCustomGlob(row.id)}
+            removeLabel={`Remove ${row.pattern}`}
+          />
+        ))}
+        <SettingsAddRow
+          label="Add pattern"
+          aria-haspopup="dialog"
+          onClick={() => setAdding(true)}
+          data-testid="settings-files-do-not-index-add"
         />
-      ))}
-      <SettingsRow
-        label="Custom globs"
-        htmlFor="settings-files-custom-input-field"
-        description="Leave out more files by pattern."
-        control={
-          <>
+      </SettingsGroup>
+      {adding ? (
+        <DialogModal
+          title="Add pattern"
+          maxWidth="md"
+          onClose={closeAdd}
+          dataTestId="settings-files-custom-dialog"
+          footer={
+            <>
+              <Button
+                size="compact"
+                onClick={closeAdd}
+                data-testid="settings-files-custom-cancel"
+              >
+                Cancel
+              </Button>
+              <Button
+                size="compact"
+                variant="primary"
+                onClick={handleAdd}
+                data-testid="settings-files-custom-add"
+              >
+                Add pattern
+              </Button>
+            </>
+          }
+        >
+          <FormField
+            label="Pattern"
+            id="settings-files-custom-input-field"
+            description="A glob. Files whose path matches it are not indexed."
+            error={
+              errorText === null ? undefined : (
+                <span data-testid="settings-files-custom-error">
+                  {errorText}
+                </span>
+              )
+            }
+          >
             <SettingsTextField
               mono
               id="settings-files-custom-input-field"
               type="text"
-              width="md"
+              width="full"
+              autoFocus
               value={pendingPattern}
               onChange={(event) => {
                 setPendingPattern(event.target.value);
@@ -439,55 +502,16 @@ function DoNotIndexLists({
               }}
               placeholder="**/generated/**"
               aria-invalid={errorText !== null}
+              aria-describedby={
+                errorText === null
+                  ? undefined
+                  : 'settings-files-custom-input-field-error'
+              }
               data-testid="settings-files-custom-input"
             />
-            <Button
-              size="compact"
-              variant="secondary"
-              onClick={handleAdd}
-              data-testid="settings-files-custom-add"
-            >
-              Add glob
-            </Button>
-          </>
-        }
-      >
-        {errorText !== null && (
-          <FieldError
-            id="settings-files-custom-error"
-            data-testid="settings-files-custom-error"
-          >
-            {errorText}
-          </FieldError>
-        )}
-      </SettingsRow>
-
-      {customRows.length === 0 ? (
-        <p
-          className="text-s fg-secondary"
-          data-testid="settings-files-custom-empty"
-        >
-          No custom globs.
-        </p>
+          </FormField>
+        </DialogModal>
       ) : null}
-      {customRows.map((row) => (
-        <SettingsRow
-          key={row.id}
-          label={<code className="break-all font-mono">{row.pattern}</code>}
-          dataTestId={`settings-files-custom-${row.id}`}
-          control={
-            <Button
-              size="compact"
-              variant="secondary"
-              iconOnly
-              onClick={() => onRemoveCustomGlob(row.id)}
-              aria-label={`Remove ${row.pattern}`}
-            >
-              <TrashIcon size="sm" />
-            </Button>
-          }
-        />
-      ))}
-    </>
+    </SettingsSection>
   );
 }

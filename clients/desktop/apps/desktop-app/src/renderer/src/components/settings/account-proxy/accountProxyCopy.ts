@@ -157,7 +157,7 @@ export function accountProxyPoolNotice(
 ): string | null {
   if (status === null) return 'Checking the account proxy…';
   if (status.state !== 'connected' || status.error) {
-    return `Limits are unavailable. Check Settings > ${ACCOUNT_PROXY_SETTINGS_TITLE}.`;
+    return `Limits are unavailable. Check Settings → Providers → ${ACCOUNT_PROXY_SETTINGS_TITLE}.`;
   }
   if (accountProxyAccountsForHarness(status.accounts, harness).length === 0) {
     return `Add a ${accountProxyProviderLabel(harness)} account to the account proxy.`;

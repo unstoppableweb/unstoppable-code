@@ -960,3 +960,54 @@ describe('secure storage', () => {
     });
   });
 });
+
+describe('account changes made in the main process', () => {
+  it('tells every window when an App Advisor key save changes the account, and only then', async () => {
+    const { broadcastCanopyCloudAccountChanges } =
+      await import('../canopy-cloud/account-change-broadcast');
+    const { mainAdvisorCredentialActionHost } =
+      await import('../app-advisor/advisor-credential-actions-host');
+    const sent: string[] = [];
+    const stop = broadcastCanopyCloudAccountChanges((channel) => {
+      sent.push(channel);
+    });
+    try {
+      // App Advisor's own executor, not a Settings screen, which would
+      // announce the change in its window itself.
+      const advisor = mainAdvisorCredentialActionHost({
+        getMainWindow: () => null,
+        revealOllamaSettings: () => Promise.resolve(),
+      });
+      await advisor.saveCloudApiKey({ apiKey: 'csk_manual_one' });
+      expect(sent).toEqual([IPC_CHANNELS.canopyCloudAccountChanged]);
+      // The same account saved again changes no identity and tells no window.
+      await advisor.saveCloudApiKey({ apiKey: 'csk_manual_one' });
+      expect(sent).toEqual([IPC_CHANNELS.canopyCloudAccountChanged]);
+      // The same account signing in through the browser is a new session.
+      onBrowserOpen = (url): void => {
+        const state = new URL(url).searchParams.get('state') ?? '';
+        void callback(url, { code: 'auth-code', state });
+      };
+      await advisor.startCloudOAuthLogin();
+      expect(sent).toHaveLength(2);
+      // A manual key over that browser sign-in, still the same account, is
+      // another kind of credential, though it keeps the sign-in time.
+      await advisor.saveCloudApiKey({ apiKey: 'csk_manual_one' });
+      expect(sent).toHaveLength(3);
+      // Another account's key is another change.
+      await advisor.saveCloudApiKey({ apiKey: 'csk_manual_two' });
+      expect(sent).toHaveLength(4);
+      // A key the cloud refuses changes nothing and tells no window.
+      await advisor.saveCloudApiKey({ apiKey: 'csk_rejected' });
+      expect(sent).toHaveLength(4);
+      // Signing out is a change of identity too.
+      await advisor.disconnectCloudAccount();
+      expect(sent).toHaveLength(5);
+      expect(new Set(sent)).toEqual(
+        new Set([IPC_CHANNELS.canopyCloudAccountChanged]),
+      );
+    } finally {
+      stop();
+    }
+  });
+});

@@ -14,6 +14,7 @@ import type {
 import {
   getAppAdvisorRendererToolRequestOriginChatId,
   isPipelineEditorRendererToolRequest,
+  type AppAdvisorAction,
   type AppAdvisorRendererToolCancellation,
   type AppAdvisorRendererToolRequest,
   type PipelineEditorRendererToolRequest,
@@ -21,6 +22,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import type { InterimInMemoryBindingOptions } from '../renderer-relay/interim-in-memory-binding';
 import { appAdvisorActionSchema } from '../../app-advisor/definitions';
+import { sharingOpenDialogPresentationSchema } from '@canopy/desktop-shared/lib/sharing-action-schema';
 
 type LeaseEvent = 'did-navigate' | 'render-process-gone' | 'destroyed';
 const LEASE_EVENTS: readonly LeaseEvent[] = [
@@ -133,11 +135,29 @@ function pipelineEditorRequestFor(
   return isPipelineEditorRendererToolRequest(candidate) ? candidate : null;
 }
 
+/**
+ * The action a presentation call carries. Main builds every call: an agent's
+ * action is parsed with the agent schema before it is presented, so the one
+ * presented form the agent schema doesn't take is main's own resolved
+ * `sharing.open_dialog` artifact target (CAN-8018), which names a portable
+ * source locator main checked against the calling chat's scope.
+ */
+function presentedAction(
+  value: unknown,
+): { success: true; data: AppAdvisorAction } | { success: false } {
+  const action = appAdvisorActionSchema.safeParse(value);
+  if (action.success) return action;
+  const share = sharingOpenDialogPresentationSchema.safeParse(value);
+  return share.success && share.data.target.kind === 'artifact'
+    ? { success: true, data: share.data }
+    : { success: false };
+}
+
 function rendererRequestFor(
   call: InterfaceToolCall,
 ): AppAdvisorRendererToolRequest | null {
   if (call.toolName === 'ui.app_advisor.present') {
-    const action = appAdvisorActionSchema.safeParse(call.input.action);
+    const action = presentedAction(call.input.action);
     const {
       originWorktreeId,
       originProjectId,

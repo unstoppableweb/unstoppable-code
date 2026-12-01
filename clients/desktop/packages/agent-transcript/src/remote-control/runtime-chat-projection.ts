@@ -77,10 +77,11 @@ function toolFamilyField(
 function runtimeReceiptMetadata(
   output: string,
   isError: boolean,
+  toolName?: string,
   budget = { remaining: MAX_AGENT_ARTIFACT_METADATA_BYTES },
 ): { agentArtifacts?: AgentArtifactReceiptV1[] } {
   if (isError) return {};
-  const receipts = extractCanonicalAgentArtifacts(output);
+  const receipts = extractCanonicalAgentArtifacts(output, toolName);
   if (!receipts.length) return {};
   const bytes = new TextEncoder().encode(JSON.stringify(receipts)).byteLength;
   if (bytes > budget.remaining) return {};
@@ -397,16 +398,27 @@ function runtimeParts(
       continue;
     }
     if (block.type === 'tool_result') {
+      const toolUseId = readString(block, 'tool_use_id') ?? '';
+      const pairedToolUse: unknown = content.find(
+        (candidate): candidate is Record<string, unknown> =>
+          isRecord(candidate) &&
+          candidate.type === 'tool_use' &&
+          readString(candidate, 'id') === toolUseId,
+      );
+      const pairedToolName = isRecord(pairedToolUse)
+        ? readString(pairedToolUse, 'name')
+        : undefined;
       parts.push(
         stampRuntimeToolPart(
           withRuntimeToolVisual(
             {
               kind: 'tool_result',
               data: {
-                toolUseId: readString(block, 'tool_use_id') ?? '',
+                toolUseId,
                 ...runtimeReceiptMetadata(
                   toolResultText(block.content),
                   block.is_error === true,
+                  pairedToolName,
                   receiptBudget,
                 ),
                 output: truncateText(
@@ -532,7 +544,7 @@ function runtimeCodexMessage(input: {
         kind: 'tool_result',
         data: {
           toolUseId,
-          ...runtimeReceiptMetadata(result.output, result.isError),
+          ...runtimeReceiptMetadata(result.output, result.isError, toolName),
           output: truncateText(
             result.output,
             REMOTE_CONTROL_CHAT_PART_TEXT_MAX_CHARS,
@@ -632,6 +644,7 @@ function runtimeCodexMessage(input: {
             ...runtimeReceiptMetadata(
               output,
               status === 'failed' || (exitCode !== undefined && exitCode !== 0),
+              toolName,
             ),
             output: truncateText(
               output.length > 0

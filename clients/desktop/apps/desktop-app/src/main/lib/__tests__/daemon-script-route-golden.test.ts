@@ -6,6 +6,10 @@
  * daemon is covered by script-conformance.
  */
 import type * as CorePlatform from '@canopy/core-platform';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
+
+// The seeded version 1 row's ID is derived; `task` is only its name.
+const mockTaskWorktreeId = deriveWorktreeUuid('project', 'task', 'now');
 
 const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
 let mockDataRoot = '';
@@ -67,7 +71,7 @@ jest.mock('../../lib/sidebar-items', () => ({
           type: 'single-repo',
           name: 'project',
           repoPath: mockProjectPath,
-          worktrees: [{ id: 'task' }],
+          worktrees: [{ uuid: mockTaskWorktreeId, displayName: 'task' }],
           scripts: {
             echo: 'printf \'one\\ntwo\\n\'; printf \'%s %s\' "$SECRET_KEY" "$GH_TOKEN" > /dev/null',
             long: 'sleep 30',
@@ -168,6 +172,7 @@ import {
 } from '../script-runner';
 import { isDaemonScriptRunEligible } from '../daemon-script-route-context';
 import { withWorkspaceTargetArchiveDrain } from '../workspace-target-exclusion';
+import { hostRendererInView } from '../renderer-surface';
 
 const describePosix = process.platform === 'win32' ? describe.skip : describe;
 jest.setTimeout(60_000);
@@ -515,14 +520,14 @@ function runRequest(scriptName: string): unknown {
   return {
     target: 'project',
     projectId: 'project',
-    worktreeId: 'task',
+    worktreeId: mockTaskWorktreeId,
     scriptName,
   };
 }
 
 function runDirFiles(): string[] {
   try {
-    return readdirSync(resolveScriptRunDir('project', 'task'));
+    return readdirSync(resolveScriptRunDir('project', mockTaskWorktreeId));
   } catch {
     return [];
   }
@@ -655,7 +660,9 @@ beforeEach(() => {
 
 afterEach(async () => {
   try {
-    await drainWorktreeShellScripts('project', 'task').catch(() => undefined);
+    await drainWorktreeShellScripts('project', mockTaskWorktreeId).catch(
+      () => undefined,
+    );
     await runtime.shutdown();
     scanLedger(root);
   } finally {
@@ -756,7 +763,7 @@ describePosix('daemon script route (CAN-5087)', () => {
     const result = await runScript({
       target: 'project',
       projectId: 'project',
-      worktreeId: 'task',
+      worktreeId: mockTaskWorktreeId,
       scriptName: 'echo',
     });
     expect(result.success).toBe(true);
@@ -765,7 +772,7 @@ describePosix('daemon script route (CAN-5087)', () => {
 
   it('keeps interactive, background, shared-container and automation-home runs in process', async () => {
     const base: WorkerScriptExecuteParams = {
-      scope: { workspaceId: 'project', worktreeId: 'task' },
+      scope: { workspaceId: 'project', worktreeId: mockTaskWorktreeId },
       executionId: randomUUID(),
       context: { kind: 'project' },
       command: 'echo',
@@ -841,7 +848,7 @@ describePosix('daemon script route (CAN-5087)', () => {
     const result = await runScript({
       target: 'project',
       projectId: 'project',
-      worktreeId: 'task',
+      worktreeId: mockTaskWorktreeId,
       scriptName: 'echo',
     });
     expect(result.success).toBe(true);
@@ -853,7 +860,7 @@ describePosix('daemon script route (CAN-5087)', () => {
     const meta: unknown = JSON.parse(
       readFileSync(
         join(
-          resolveScriptRunDir('project', 'task'),
+          resolveScriptRunDir('project', mockTaskWorktreeId),
           files.find((name) => name.endsWith('.json')) ?? '',
         ),
         'utf8',
@@ -863,6 +870,43 @@ describePosix('daemon script route (CAN-5087)', () => {
       status: 'success',
       instanceId: desktopScriptWorker.logs.instanceId,
     });
+  });
+
+  it("routes the early access Orchestrator view's runs, not its shell's (CAN-8117)", async () => {
+    const orchestrator = new BrowserWindow();
+    const view = new BrowserWindow();
+    const stopHosting = hostRendererInView(
+      orchestrator.webContents,
+      () => view.webContents,
+    );
+    registerScriptHandlers(
+      {
+        dispatcher: runtime,
+        resolveCaller: () => ({
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'renderer',
+          authorityId: 'local',
+          interfaceKind: 'desktop',
+          grants: [],
+        }),
+      },
+      {
+        getMainWindow: () => main,
+        getAppAdvisorWindow: () => orchestrator,
+      },
+    );
+    try {
+      await expect(
+        invoke(IPC_CHANNELS.scriptRun, runRequest('echo'), view),
+      ).resolves.toMatchObject({ success: true });
+      expect(executes()).toHaveLength(1);
+      await expect(
+        invoke(IPC_CHANNELS.scriptRun, runRequest('echo'), orchestrator),
+      ).resolves.toMatchObject({ success: true });
+      expect(executes()).toHaveLength(1);
+    } finally {
+      stopHosting();
+    }
   });
 
   it('refuses a run whose worktree starts archiving while it waits for the daemon', async () => {
@@ -886,7 +930,7 @@ describePosix('daemon script route (CAN-5087)', () => {
     let settled = false;
     const drain = withWorkspaceTargetArchiveDrain(
       'project',
-      'task',
+      mockTaskWorktreeId,
       async (): Promise<void> => {
         while (!settled)
           await new Promise((resolve) => setTimeout(resolve, 10));
@@ -938,7 +982,7 @@ describePosix('daemon script route (CAN-5087)', () => {
     if (!run) throw new Error('The run never started.');
     await invoke(IPC_CHANNELS.scriptStop, {
       projectId: 'project',
-      worktreeId: 'task',
+      worktreeId: mockTaskWorktreeId,
       scriptKey: run.scriptKey,
     });
     const result = (await response) as ScriptRunResponse;
@@ -963,7 +1007,7 @@ describePosix('daemon script route (CAN-5087)', () => {
     }
     const [run] = tracked;
     if (!run) throw new Error('The run never started.');
-    await drainWorktreeShellScripts('project', 'task');
+    await drainWorktreeShellScripts('project', mockTaskWorktreeId);
     const result = (await response) as ScriptRunResponse;
     expect(result.success).toBe(false);
     const cancels = double.calls.filter(
@@ -971,14 +1015,14 @@ describePosix('daemon script route (CAN-5087)', () => {
     );
     // The routed run's own abort only stops it; the drain reaches its tree.
     expect(cancels[0]?.params).toEqual({
-      scope: { workspaceId: 'project', worktreeId: 'task' },
+      scope: { workspaceId: 'project', worktreeId: mockTaskWorktreeId },
       scriptKey: run.scriptKey,
       drain: true,
     });
   });
 
   it('worktree removal leaves the daemon alone without a live daemon run', async () => {
-    const dir = resolveScriptRunDir('project', 'task');
+    const dir = resolveScriptRunDir('project', mockTaskWorktreeId);
     mkdirSync(dir, { recursive: true });
     const now = new Date().toISOString();
     writeFileSync(
@@ -1005,7 +1049,7 @@ describePosix('daemon script route (CAN-5087)', () => {
         instanceId: 'app-instance',
       }),
     );
-    await drainWorktreeShellScripts('project', 'task');
+    await drainWorktreeShellScripts('project', mockTaskWorktreeId);
     expect(double.calls).toEqual([]);
     expect(mockGet).not.toHaveBeenCalled();
   });
@@ -1051,11 +1095,12 @@ describePosix('daemon script route (CAN-5087)', () => {
           return runs;
         });
       let drainSettled = false;
-      const drained = drainWorktreeShellScripts('project', 'task').finally(
-        () => {
-          drainSettled = true;
-        },
-      );
+      const drained = drainWorktreeShellScripts(
+        'project',
+        mockTaskWorktreeId,
+      ).finally(() => {
+        drainSettled = true;
+      });
       if (phase === 'sweeping') {
         await until(() => reading);
         refuse();
@@ -1089,7 +1134,7 @@ describePosix('daemon script route (CAN-5087)', () => {
       const found = await supervision.inspectProcess({ pid });
       if (found.state !== 'running') throw new Error('Sleeper not running.');
       const executionId = randomUUID();
-      const dir = resolveScriptRunDir('project', 'task');
+      const dir = resolveScriptRunDir('project', mockTaskWorktreeId);
       mkdirSync(dir, { recursive: true });
       const now = new Date().toISOString();
       writeFileSync(
@@ -1116,7 +1161,7 @@ describePosix('daemon script route (CAN-5087)', () => {
           writer: { pid, startIdentity: found.startIdentity },
         }),
       );
-      await drainWorktreeShellScripts('project', 'task');
+      await drainWorktreeShellScripts('project', mockTaskWorktreeId);
       const cancels = double.calls.filter(
         ({ name }) => name === 'worker.script.execution.cancel',
       );
@@ -1124,7 +1169,7 @@ describePosix('daemon script route (CAN-5087)', () => {
       // longer lists stop too. A drain waits for each run's process tree.
       expect(cancels.map(({ params }) => params)).toEqual([
         {
-          scope: { workspaceId: 'project', worktreeId: 'task' },
+          scope: { workspaceId: 'project', worktreeId: mockTaskWorktreeId },
           scriptKey: 'foreign',
           drain: true,
         },

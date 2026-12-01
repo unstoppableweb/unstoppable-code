@@ -29,6 +29,7 @@ import {
 } from './launchCanopy.mjs';
 import { initRepo, seedSingleRepoProject } from './parity/w5-fixtures.mjs';
 import { seedWorktreeChat } from './seeders/index.mjs';
+import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
 
 const UNSUPPORTED_VM_WARNING =
   "The vm module of Node.js is unsupported in Electron's renderer process";
@@ -350,10 +351,19 @@ test('desktop preload avoids renderer vm and still exposes the IPC bridge', asyn
 
 const RECOVERY_PROJECT_ID = 'recovery-proof';
 const RECOVERY_WORKTREE_ID = 'recovery-task';
-const RECOVERY_TARGET = {
-  projectId: RECOVERY_PROJECT_ID,
-  worktreeId: RECOVERY_WORKTREE_ID,
-};
+
+/**
+ * IPC target for the seeded recovery worktree. The name stays the storage
+ * key; callers address the row by the UUID every reader derives from it.
+ */
+function recoveryIpcTarget(userDataDir) {
+  const { id } = seededWorktreeIdentity(
+    userDataDir,
+    RECOVERY_PROJECT_ID,
+    RECOVERY_WORKTREE_ID,
+  );
+  return { projectId: RECOVERY_PROJECT_ID, worktreeId: id };
+}
 
 /** One project with one worktree, so a Files read reaches the daemon. */
 function seedRecoveryProject({ owner, userDataDir }) {
@@ -497,8 +507,6 @@ test.describe('native background service recovery', () => {
     const userDataDir = path.join(owner, 'data');
     const descriptorPath = path.join(userDataDir, 'runtime/core.json');
     const projectId = RECOVERY_PROJECT_ID;
-    const worktreeId = RECOVERY_TARGET.worktreeId;
-    const target = { projectId, worktreeId };
     const supervision = createSupervisionServices(process.platform);
     let bridge;
     let launched;
@@ -513,6 +521,8 @@ test.describe('native background service recovery', () => {
       assert(bridge.entries.every((entry) => entry.owned));
 
       seedRecoveryProject({ owner, userDataDir });
+      const target = recoveryIpcTarget(userDataDir);
+      const { worktreeId } = target;
       if (degradedStartup)
         expect(bridge.remove('packaged daemon')).toBe('removed');
       launched = await launchCanopy({
@@ -526,7 +536,7 @@ test.describe('native background service recovery', () => {
       ).toBeVisible();
       const sidebarRow = window
         .locator(
-          `[data-testid="worktree-row"][data-worktree-id="${worktreeId}"]`,
+          `[data-testid="worktree-row"][data-worktree-name="${RECOVERY_WORKTREE_ID}"]`,
         )
         .first();
       let lastGoodRowText;
@@ -761,7 +771,10 @@ test.describe('native background service recovery', () => {
                 expect.objectContaining({
                   id: projectId,
                   worktrees: expect.arrayContaining([
-                    expect.objectContaining({ id: worktreeId }),
+                    expect.objectContaining({
+                      uuid: worktreeId,
+                      displayName: RECOVERY_WORKTREE_ID,
+                    }),
                   ]),
                 }),
               ]),
@@ -1122,13 +1135,14 @@ test.describe('native background service recovery', () => {
       );
 
       seedRecoveryProject({ owner, userDataDir });
+      const recoveryTarget = recoveryIpcTarget(userDataDir);
       launched = await launchCanopy({ rootPath: runtimeRoot, userDataDir });
       const window = await launched.electronApp.firstWindow();
       await new CanopyAppDriver(window).waitForShell({ timeout: 30_000 });
       const readRoots = () =>
         window.evaluate(
           (request) => window.api.getFileTreeRoots(request),
-          RECOVERY_TARGET,
+          recoveryTarget,
         );
       // The startup handoff's spawn refuses the endpoint before it spawns,
       // then closes its W5 lease. The reason survives that close, and the
@@ -1256,7 +1270,7 @@ test.describe('native background service recovery', () => {
         (
           await restarted.evaluate(
             (request) => window.api.getFileTreeRoots(request),
-            RECOVERY_TARGET,
+            recoveryTarget,
           )
         ).roots.length,
       ).toBeGreaterThan(0);

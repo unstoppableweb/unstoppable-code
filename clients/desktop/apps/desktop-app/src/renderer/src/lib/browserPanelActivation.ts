@@ -26,6 +26,12 @@ export interface BrowserPanelActivationTarget {
   browserId: string;
   /** Chat panel the request originated from (placement hint). */
   originChatTabId?: string;
+  /**
+   * Browser whose page opened this one (a popup, a `target="_blank"` link or
+   * a new tab pressed in the page). The new tab opens beside it, for the
+   * chat it belongs to.
+   */
+  openerBrowserId?: string;
   /** False for agent-driven background work that must preserve user focus. */
   focus?: boolean;
   /**
@@ -42,7 +48,12 @@ export interface BrowserPanelActivationTarget {
    * mounted yet, so a focus request can never land later as focus theft.
    */
   queue?: boolean;
-  /** Background presentation must not split/collapse groups to place content. */
+  /**
+   * Background presentation keeps the selected tab, focus and maximize, and
+   * never collapses groups. It splits only when no group without chats has
+   * tabs: one non-activating split keeps the page out of the chat tab
+   * strips. An empty group is left alone, so a failed open can't remove it.
+   */
   preserveSelection?: boolean;
   /** Completes once the exact panel was selected/inserted, or insertion failed. */
   complete: (activated: boolean) => void;
@@ -68,6 +79,7 @@ export function requestBrowserPanel(
     placement?: BrowserPanelPlacement;
     queue?: boolean;
     preserveSelection?: boolean;
+    openerBrowserId?: string;
   },
 ): Promise<boolean> {
   if (listeners.size === 0 || !isInAppBrowserAvailable()) {
@@ -91,6 +103,9 @@ export function requestBrowserPanel(
         ...(options?.preserveSelection === undefined
           ? {}
           : { preserveSelection: options.preserveSelection }),
+        ...(options?.openerBrowserId === undefined
+          ? {}
+          : { openerBrowserId: options.openerBrowserId }),
         complete,
       });
     });

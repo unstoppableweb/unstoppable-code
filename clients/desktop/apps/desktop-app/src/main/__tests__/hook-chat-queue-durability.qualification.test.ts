@@ -1,7 +1,7 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import type {
   HookChatTabStartedEvent,
@@ -13,6 +13,7 @@ import type * as SharedTypes from '@canopy/desktop-shared/types';
 import type * as HookChatModule from '../lib/hook-chat';
 import type * as RecoveryModule from '../lib/hook-recovery';
 import type * as PlaceholderModule from '../lib/hook-chat-placeholders';
+import type * as PathsModule from '../lib/paths';
 import type { OperationRecord } from '@canopy/protocol/canopy-core';
 import type { HookQueueSavedEntry } from '@canopy/core-runtime/node/initiated-work';
 import {
@@ -250,6 +251,10 @@ let hookChat: typeof HookChatModule;
 function loadChat(): void {
   mockActivityListeners.clear();
   jest.isolateModules(() => {
+    // Fresh modules have no row source; main installs one at startup.
+    jest
+      .requireActual<typeof PathsModule>('../lib/paths')
+      .installDesktopWorktreeRowSource();
     const types = jest.requireActual<typeof SharedTypes>(
       '@canopy/desktop-shared/types',
     );
@@ -371,6 +376,29 @@ function queueId(identity: HookChatModule.HookChatLaunchIdentity): string {
 }
 function chatId(identity: HookChatModule.HookChatLaunchIdentity): string {
   return `chat-hook-${identity.operationId}-${identity.actionIndex}`;
+}
+const LEGACY_UUID = '5b0d7c1e-3a2f-5e4d-9c8b-7a6f5e4d3c2b';
+const legacyRow = {
+  uuid: LEGACY_UUID,
+  displayName: 'renamed',
+  storageKey: 'w',
+  branchName: 'feature',
+  createdAt: '2026-11-05T10:00:00Z',
+};
+/**
+ * Lists worktree `w` as one created before UUID IDs, where the row source
+ * reads it, so its saved references resolve. Returns the list path to remove.
+ */
+function writeLegacyWorktreeRow(): string {
+  const dataRoot = process.env.CANOPY_DATA_DIR;
+  if (!dataRoot) throw new Error('Jest sets a private data root.');
+  const listPath = join(dataRoot, 'workspaces', 'p', 'worktrees.json');
+  mkdirSync(dirname(listPath), { recursive: true });
+  writeFileSync(
+    listPath,
+    JSON.stringify({ version: 2, worktrees: [legacyRow] }),
+  );
+  return listPath;
 }
 
 beforeEach(() => {
@@ -609,6 +637,29 @@ it('keeps all seven queued edits across a restart', async () => {
     deferredToolsAllowed: false,
   });
   expect(mockCreatedTabs[0]).toMatchObject({ interfaceMode: 'claude-code' });
+});
+it('CAN-7153 starts a hook chat queued under the old name of a worktree by its UUID after a restart', async () => {
+  const identity = await runIdentity();
+  expect(await launch(identity)).toMatchObject({ status: 'queued' });
+  const listPath = writeLegacyWorktreeRow();
+  try {
+    await restart();
+    clearActivity();
+    await finished(queueId(identity));
+    expect(mockDispatches).toEqual([
+      expect.objectContaining({
+        chatId: chatId(identity),
+        worktreeId: LEGACY_UUID,
+      }),
+    ]);
+    expect(mockStartedEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ worktreeId: LEGACY_UUID }),
+      ]),
+    );
+  } finally {
+    rmSync(listPath, { force: true });
+  }
 });
 it('keeps recovered hook chats ahead of new ones on their worktree', async () => {
   const first = await runIdentity();
@@ -972,7 +1023,12 @@ describe('revalidateQueuedHookWork', () => {
     jest.mocked(readWorkspaceWorktreesDetailed).mockResolvedValue({
       authority: 'ok',
       worktrees: [
-        { id: 'w', branchName: 'feature', createdAt: '2026-11-05T10:00:00Z' },
+        {
+          uuid: 'w',
+          displayName: 'w',
+          branchName: 'feature',
+          createdAt: '2026-11-05T10:00:00Z',
+        },
       ],
     });
     jest.mocked(resolveHookForRun).mockResolvedValue({
@@ -1001,5 +1057,41 @@ describe('revalidateQueuedHookWork', () => {
       status: 'invalidated',
       message: "This hook's action changed, so the queued work was not run.",
     });
+  });
+  it('CAN-7153 keeps work queued under the old name of a worktree valid once its row is keyed by a UUID', async () => {
+    const identity = await runIdentity();
+    await launch(identity);
+    const listPath = writeLegacyWorktreeRow();
+    try {
+      jest.mocked(readWorkspaceWorktreesDetailed).mockResolvedValue({
+        authority: 'ok',
+        worktrees: [legacyRow],
+      });
+      jest.mocked(resolveHookForRun).mockResolvedValue({
+        hook: {
+          hookKey: 'project:pr:create',
+          triggerName: 'pr:create',
+          label: 'PR created',
+          target: 'project',
+          actions: [{ type: 'chat', prompt: 'Review' }],
+        },
+        cwd: '/project',
+        workspaceId: 'p',
+        repoStorageKey: 'project',
+      });
+      const recovery = jest.requireActual<typeof RecoveryModule>(
+        '../lib/hook-recovery',
+      );
+      expect(
+        await recovery.revalidateQueuedHookWork(
+          await queueOperation(queueId(identity)),
+          0,
+          'chat',
+          new AbortController().signal,
+        ),
+      ).toEqual(expect.objectContaining({ status: 'valid' }));
+    } finally {
+      rmSync(listPath, { force: true });
+    }
   });
 });

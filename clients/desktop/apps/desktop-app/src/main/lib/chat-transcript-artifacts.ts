@@ -2,6 +2,7 @@ import { isArtifactDispatchTool } from '@canopy/desktop-shared/lib/agent-artifac
 import {
   extractCanonicalAgentArtifacts,
   MAX_AGENT_ARTIFACT_OUTPUT_CHARS,
+  parseActionSuccessResult,
   serializeAgentArtifactReceipts,
 } from '@canopy/protocol/agent-artifacts';
 import { createHash, randomUUID } from 'node:crypto';
@@ -169,13 +170,29 @@ interface ToolResultVisuals {
 
 type ToolResultBlock = Extract<PersistedChatBlock, { type: 'tool_result' }>;
 
+function extractProvenanceCheckedArtifacts(
+  output: string,
+  toolName: string,
+): NonNullable<ToolResultBlock['agentArtifacts']> {
+  if (toolName.length > 0) {
+    if (!isArtifactDispatchTool(toolName)) return [];
+    const result = parseActionSuccessResult(output);
+    return result ? serializeAgentArtifactReceipts(result.agentArtifacts) : [];
+  }
+  return extractCanonicalAgentArtifacts(output);
+}
+
 /** Canonical agent artifact receipts for a tool result, as develop stores them. */
-function withCanonicalAgentArtifacts(block: ToolResultBlock): ToolResultBlock {
+function withCanonicalAgentArtifacts(
+  block: ToolResultBlock,
+  resolvedToolName?: string,
+): ToolResultBlock {
+  const effectiveToolName = resolvedToolName || block.toolName;
   const canonical = block.isError
     ? []
     : block.fullOutputRef
       ? serializeAgentArtifactReceipts(block.agentArtifacts)
-      : extractCanonicalAgentArtifacts(block.output);
+      : extractProvenanceCheckedArtifacts(block.output, effectiveToolName);
   const next = { ...block };
   delete next.agentArtifacts;
   if (canonical.length) next.agentArtifacts = canonical;
@@ -1404,16 +1421,37 @@ export class ChatTranscriptArtifacts {
   public async hydrateAgentArtifacts(
     chatId: string,
     message: PersistedChatMessage,
+    priorRecognizedToolUseIds?: ReadonlySet<string>,
   ): Promise<PersistedChatMessage> {
+    const hasCandidate = message.blocks.some(
+      (block) =>
+        block.type === 'tool_result' &&
+        !block.isError &&
+        block.fullOutputRef !== undefined &&
+        !block.agentArtifacts?.length &&
+        block.fullOutputRef.byteLength <= MAX_AGENT_ARTIFACT_OUTPUT_CHARS,
+    );
+    if (!hasCandidate) return message;
     let changed = false;
+    const recognizedToolUseIds = new Set<string>(priorRecognizedToolUseIds);
+    for (const block of message.blocks) {
+      if (block.type === 'tool_use' && isArtifactDispatchTool(block.toolName)) {
+        recognizedToolUseIds.add(block.toolUseId);
+      }
+    }
     const blocks: PersistedChatMessage['blocks'] = [];
     for (const block of message.blocks) {
+      const trustedTool =
+        block.type === 'tool_result' &&
+        (block.toolName.length > 0
+          ? isArtifactDispatchTool(block.toolName)
+          : recognizedToolUseIds.has(block.toolUseId));
       if (
         block.type !== 'tool_result' ||
         block.isError ||
         !block.fullOutputRef ||
         block.agentArtifacts?.length ||
-        !isArtifactDispatchTool(block.toolName) ||
+        !trustedTool ||
         block.fullOutputRef.byteLength > MAX_AGENT_ARTIFACT_OUTPUT_CHARS
       ) {
         blocks.push(block);
@@ -1432,7 +1470,10 @@ export class ChatTranscriptArtifacts {
           output += page.text;
           offset = page.nextOffset;
         }
-        const receipts = extractCanonicalAgentArtifacts(output);
+        const parsed = parseActionSuccessResult(output);
+        const receipts = parsed
+          ? serializeAgentArtifactReceipts(parsed.agentArtifacts)
+          : [];
         if (receipts.length) {
           blocks.push({ ...block, agentArtifacts: receipts });
           changed = true;
@@ -1633,6 +1674,12 @@ export class ChatTranscriptArtifacts {
     if (policy.kind === 'legacy')
       return this.externalizeToolOutput(chatId, message, created, visuals);
     const format4 = policy.kind === 'format4';
+    const toolNameByUseId = new Map<string, string>();
+    for (const block of message.blocks) {
+      if (block.type === 'tool_use' && block.toolName.length > 0) {
+        toolNameByUseId.set(block.toolUseId, block.toolName);
+      }
+    }
     const blocks: PersistedChatMessage['blocks'] = [];
     let blocksSinceYield = 0;
     for (const block of message.blocks) {
@@ -1644,7 +1691,14 @@ export class ChatTranscriptArtifacts {
       if (block.type === 'tool_result') {
         // Open and final tool output are stored alike, so a dry run verifies.
         blocks.push(
-          await this.prepareToolResult(chatId, block, policy, created, visuals),
+          await this.prepareToolResult(
+            chatId,
+            block,
+            policy,
+            created,
+            visuals,
+            toolNameByUseId.get(block.toolUseId),
+          ),
         );
         continue;
       }
@@ -2523,6 +2577,7 @@ export class ChatTranscriptArtifacts {
     policy: Exclude<TranscriptFieldPolicy, { kind: 'legacy' }>,
     created: CreatedArtifacts | undefined,
     visuals: ToolResultVisuals,
+    resolvedToolName?: string,
   ): Promise<PersistedChatBlock> {
     const overBudget =
       Buffer.byteLength(block.output, 'utf8') > TOOL_OUTPUT_INLINE_BYTES;
@@ -2535,7 +2590,7 @@ export class ChatTranscriptArtifacts {
     ) {
       // Canonicalize as a real write would, so a dry run matches the stored row.
       return {
-        ...withCanonicalAgentArtifacts(block),
+        ...withCanonicalAgentArtifacts(block, resolvedToolName),
         output: preview(block.output),
         outputTruncated: true,
         fullOutputRef: (await contentReference(block.output)).ref,
@@ -2556,6 +2611,9 @@ export class ChatTranscriptArtifacts {
         { blocks: [block] },
         created,
         visuals,
+        resolvedToolName
+          ? new Map([[block.toolUseId, resolvedToolName]])
+          : undefined,
       )
     ).blocks;
     if (prepared === undefined) throw new Error('Tool result was not prepared');
@@ -2570,7 +2628,14 @@ export class ChatTranscriptArtifacts {
     message: Row,
     created: CreatedArtifacts | undefined,
     visuals: ToolResultVisuals,
+    knownToolNames?: ReadonlyMap<string, string>,
   ): Promise<Row> {
+    const toolNameByUseId = new Map<string, string>(knownToolNames);
+    for (const block of message.blocks) {
+      if (block.type === 'tool_use' && block.toolName.length > 0) {
+        toolNameByUseId.set(block.toolUseId, block.toolName);
+      }
+    }
     const blocks: PersistedChatMessage['blocks'] = [];
     for (const block of message.blocks) {
       if (block.type !== 'tool_result') {
@@ -2590,10 +2655,13 @@ export class ChatTranscriptArtifacts {
             visuals.context,
           );
       if (promotion) visuals.promoted.push(promotion);
-      const promotedBlock = withCanonicalAgentArtifacts({
-        ...block,
-        ...(promotion ? { visualRef: promotion.reference } : {}),
-      });
+      const promotedBlock = withCanonicalAgentArtifacts(
+        {
+          ...block,
+          ...(promotion ? { visualRef: promotion.reference } : {}),
+        },
+        toolNameByUseId.get(block.toolUseId),
+      );
       if (block.fullOutputRef) {
         if (
           Buffer.byteLength(block.output, 'utf8') > TOOL_OUTPUT_INLINE_BYTES

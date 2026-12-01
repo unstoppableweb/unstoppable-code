@@ -78,7 +78,7 @@ export function environmentActionCatalog(
           type: 'string',
           required: false,
           description:
-            'Worktree id from worktree.list. Defaults to the current worktree.',
+            'Worktree name (for example salmon) or ID from worktree.list. Defaults to the current worktree.',
         },
         {
           name: 'includeArchived',

@@ -1,3 +1,4 @@
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { createW5RecordImageRepositories } from '@canopy/core-runtime/node/w5/record-image-repositories';
 import {
   consumeW5Metadata,
@@ -6,7 +7,7 @@ import {
   type PreparedW5Metadata,
 } from './w5-metadata-preparation';
 import { isW5ProjectionOnlyView } from './w5-fallback-read';
-import { afterW5Commit } from './w5-commit-scope';
+import { afterW5Apply, currentW5CommitScope } from './w5-commit-scope';
 import { isAbsolute } from 'node:path';
 import {
   normalizeHookInputMap,
@@ -69,9 +70,9 @@ import {
   type WorkspaceConfigOwnershipWrite,
 } from './workspace-persistence';
 import {
-  getWorkspaceExternalPath,
-  registerWorkspaceExternalPaths,
-  registerWorkspaceTypes,
+  beginWorkspaceRegistryRead,
+  publishWorkspaceRegistry,
+  resetWorkspaceRegistry,
 } from './workspace-registry';
 import { normalizeLegacyScriptFields } from './script-config';
 import {
@@ -168,6 +169,7 @@ export function getWorkspaceIndexRepository(): WorkspaceIndexRepository {
 
 export function __resetSidebarItemsStateForTests(): void {
   lastKnownSidebarItemIds = null;
+  resetWorkspaceRegistry();
   workspaceIndexRepository = createDesktopWorkspaceIndexRepository();
 }
 
@@ -191,7 +193,7 @@ async function readArchivedContainerCount(
 }
 
 /**
- * A code workspace whose `workspace.json` could not be read is reported as a
+ * An indexed workspace whose `workspace.json` could not be read is reported as a
  * load warning instead of an item built from the reader's default config
  * (no repositories, no settings). Every sidebar writer preserves warned
  * workspaces untouched, so a save can never persist that default over the
@@ -347,20 +349,47 @@ function toWorkspaceIndexEntry(item: SidebarItem): WorkspaceIndexEntry {
   return entry;
 }
 
+interface WorkspaceIndexWriteResult {
+  entries: WorkspaceIndexEntry[];
+  completeIndex: boolean;
+  removedIds: string[];
+}
+
 async function writeWorkspaceIndex(
   items: SidebarItem[],
   replaceWorkspaceOrder: boolean,
   preserveWorkspaceIds: ReadonlySet<string> = new Set(),
   preserveUnmentionedWorkspaceIds: boolean = false,
   deletedWorkspaceIds: ReadonlySet<string> = new Set(),
-): Promise<WorkspaceIndexEntry[]> {
+): Promise<WorkspaceIndexWriteResult> {
   return workspaceIndexRepository.update(({ entries: current, authority }) => {
     // The merge below drops every entry it did not read, so rewriting over an
     // unreadable index would erase the whole sidebar (CAN-3329); the
     // repository refuses that write.
     if (authority === 'unreadable') {
-      return { result: [], entries: [] };
+      return {
+        result: { entries: [], completeIndex: false, removedIds: [] },
+        entries: [],
+      };
     }
+    const outcome = (
+      entries: WorkspaceIndexEntry[],
+    ): {
+      result: WorkspaceIndexWriteResult;
+      entries: WorkspaceIndexEntry[];
+    } => {
+      const retained = new Set(entries.map(({ id }) => id));
+      return {
+        result: {
+          entries,
+          completeIndex: isAuthoritative(authority),
+          removedIds: current.flatMap(({ id }) =>
+            retained.has(id) ? [] : [id],
+          ),
+        },
+        entries,
+      };
+    };
     const incomingItemIds = new Set(items.map((item) => item.id));
     const effectivePreserveWorkspaceIds = new Set(preserveWorkspaceIds);
     if (preserveUnmentionedWorkspaceIds) {
@@ -402,7 +431,7 @@ async function writeWorkspaceIndex(
         ...entry,
         order,
       }));
-      return { result: normalized, entries: normalized };
+      return outcome(normalized);
     }
 
     const incomingById = new Map(incoming.map((entry) => [entry.id, entry]));
@@ -416,7 +445,7 @@ async function writeWorkspaceIndex(
     });
     merged.push(...incoming.filter((entry) => incomingById.has(entry.id)));
     const normalized = merged.map((entry, order) => ({ ...entry, order }));
-    return { result: normalized, entries: normalized };
+    return outcome(normalized);
   });
 }
 
@@ -513,6 +542,7 @@ async function readCoworkWorkspace(
       : {}),
     externalPath: configRead.config.externalPath,
   });
+  assertWorkspaceConfigReadable(configRead.authority);
   const config = configRead.config;
   return {
     id: entry.id,
@@ -750,9 +780,9 @@ async function resolveWorktreeEffective(
   const entries = await settleAll(
     worktrees.map(async (wt) => {
       try {
-        const wtPath = getWorkspaceWorktreeDir(workspaceId, wt.id);
-        const overrides = await resolver(wtPath, wt.id);
-        return [wt.id, overrides] as const;
+        const wtPath = getWorkspaceWorktreeDir(workspaceId, wt.uuid);
+        const overrides = await resolver(wtPath, wt.uuid);
+        return [wt.uuid, overrides] as const;
       } catch (error) {
         if (strict) throw workspaceStorageUnavailable(error);
         return null;
@@ -790,14 +820,19 @@ export async function resolveWorktreeEffectiveFor(
   assertWorkspaceConfigReadable(configRead.authority);
   if (worktreesRead.authority === 'unreadable')
     throw workspaceStorageUnavailable(worktreesRead.unserved);
-  const wanted = worktreeIds ? new Set(worktreeIds) : null;
+  // A requested id may be a saved reference (an old id); results are keyed
+  // by each row's UUID.
   const worktrees = worktreesRead.worktrees.filter(
-    (worktree) => !wanted || wanted.has(worktree.id),
+    (worktree) =>
+      !worktreeIds ||
+      worktreeIds.some((id) => isSavedReferenceOfWorktreeRow(worktree, id)),
   );
   // A partial list may have lost a requested row; it cannot prove it gone.
   if (
     worktreesRead.authority === 'partial' &&
-    worktreeIds?.some((id) => !worktrees.some((row) => row.id === id))
+    worktreeIds?.some(
+      (id) => !worktrees.some((row) => isSavedReferenceOfWorktreeRow(row, id)),
+    )
   )
     throw workspaceStorageUnavailable();
   const config = configRead.config;
@@ -914,28 +949,6 @@ function buildWorkspaceTypeMap(
   return workspaceTypes;
 }
 
-function buildWorkspaceExternalPathMap(
-  items: SidebarItem[],
-  failedWorkspaceIds: ReadonlySet<string> = new Set(),
-): Map<string, string> {
-  const workspaceExternalPaths = new Map<string, string>();
-  for (const item of items) {
-    if (item.externalPath !== undefined) {
-      workspaceExternalPaths.set(item.id, item.externalPath);
-    }
-  }
-  failedWorkspaceIds.forEach((workspaceId) => {
-    const previousExternalPath = getWorkspaceExternalPath(workspaceId);
-    if (
-      previousExternalPath !== null &&
-      !workspaceExternalPaths.has(workspaceId)
-    ) {
-      workspaceExternalPaths.set(workspaceId, previousExternalPath);
-    }
-  });
-  return workspaceExternalPaths;
-}
-
 function isEmptyTemporaryMultiRepoWorkspace(item: SidebarItem): boolean {
   return (
     item.type === 'multi-repo' &&
@@ -1020,10 +1033,21 @@ function createWorkspaceLoadWarning(
 export async function readWorkspaceIndexEntries(): Promise<
   WorkspaceIndexEntry[]
 > {
-  const index = await readWorkspaceIndex();
-  if (!isW5ProjectionOnlyView())
-    registerWorkspaceTypes(buildWorkspaceTypeMap(index));
-  return index;
+  return (await readWorkspaceIndexEntriesWithAuthority()).entries;
+}
+
+export async function readWorkspaceIndexEntriesWithAuthority(): Promise<{
+  entries: WorkspaceIndexEntry[];
+  authority: WorkspaceIndexAuthority;
+}> {
+  const read = beginWorkspaceRegistryRead(getWorkspacesRootDir());
+  const { entries, authority } = await workspaceIndexRepository.read();
+  if (!isW5ProjectionOnlyView() && !currentW5CommitScope())
+    publishWorkspaceRegistry(read, buildWorkspaceTypeMap(entries), new Map(), {
+      completeIndex: isAuthoritative(authority),
+      indexOnly: true,
+    });
+  return { entries, authority };
 }
 
 export async function readAllSidebarItems(options?: {
@@ -1034,10 +1058,13 @@ export async function readAllSidebarItems(options?: {
 
 /** Telemetry alone opts into discovery; ordinary sidebar/snapshot callers stay unchanged. */
 export async function readSidebarItemsForTelemetry(): Promise<SidebarItemsFile> {
+  const registryRead = beginWorkspaceRegistryRead(getWorkspacesRootDir());
   const metadata = await prepareW5Metadata({ kind: 'discovery' });
   if (metadata.status === 'fallback') return readAllSidebarItems();
   try {
-    return (await readAllSidebarItemsSnapshot(undefined, metadata)).file;
+    return (
+      await readAllSidebarItemsSnapshot(undefined, metadata, registryRead)
+    ).file;
   } finally {
     await metadata.join();
     metadata.close();
@@ -1103,6 +1130,7 @@ export interface SidebarItemsSnapshot {
    * projected into `file.items`.
    */
   indexedWorkspaceIds: string[];
+  indexedCoworkWorkspaceIds: string[];
   /** Each workspace's own reads, which `authority` folds together. */
   workspaceReads: Map<string, SidebarWorkspaceReads>;
   /**
@@ -1128,6 +1156,7 @@ export async function readAllSidebarItemsSnapshot(
     persistRemovalCleanup?: false;
   },
   metadata?: PreparedW5Metadata,
+  registryRead = beginWorkspaceRegistryRead(getWorkspacesRootDir()),
 ): Promise<SidebarItemsSnapshot> {
   const {
     entries: index,
@@ -1228,19 +1257,24 @@ export async function readAllSidebarItemsSnapshot(
       (warning): warning is SidebarItemsLoadWarning => warning !== undefined,
     );
 
-  // An unreadable index lists nothing; registering it forgets everything.
-  if (indexAuthority !== 'unreadable' && !isW5ProjectionOnlyView()) {
-    const externalPaths = new Map<string, string>();
+  if (!isW5ProjectionOnlyView() && !currentW5CommitScope()) {
+    const decidedRoots = new Map<string, string | null>();
     for (const { id } of index) {
-      // Only an ok or absent manifest read decides; otherwise keep the last.
-      const externalPath = isAuthoritative(workspaceReads.get(id)?.manifest)
-        ? manifestExternalPaths.get(id)
-        : (getWorkspaceExternalPath(id) ?? undefined);
-      if (externalPath !== undefined) externalPaths.set(id, externalPath);
+      if (isAuthoritative(workspaceReads.get(id)?.manifest))
+        decidedRoots.set(id, manifestExternalPaths.get(id) ?? null);
     }
-    registerWorkspaceTypes(buildWorkspaceTypeMap(index));
-    registerWorkspaceExternalPaths(externalPaths);
-    rememberSidebarItemIds(index);
+    if (
+      publishWorkspaceRegistry(
+        registryRead,
+        buildWorkspaceTypeMap(index),
+        decidedRoots,
+        {
+          completeIndex: isAuthoritative(indexAuthority),
+        },
+      ) &&
+      indexAuthority !== 'unreadable'
+    )
+      rememberSidebarItemIds(index);
   }
   return {
     file: {
@@ -1253,6 +1287,9 @@ export async function readAllSidebarItemsSnapshot(
     indexAuthority,
     ...(indexUnserved ? { indexUnserved } : {}),
     indexedWorkspaceIds: index.map((entry) => entry.id),
+    indexedCoworkWorkspaceIds: index.flatMap(({ id, type }) =>
+      type === 'cowork' ? [id] : [],
+    ),
     workspaceReads,
     storedFields,
   };
@@ -1344,6 +1381,7 @@ async function writeAdmittedSidebarItems(
     replaceOwnershipWorkspaceIds?: readonly string[];
   },
 ): Promise<SidebarItemsFile> {
+  const registryRead = beginWorkspaceRegistryRead(getWorkspacesRootDir());
   const preservedEmptyTemporary =
     options?.preserveEmptyTemporary === false
       ? { items, preserveWorkspaceIds: [] }
@@ -1368,7 +1406,11 @@ async function writeAdmittedSidebarItems(
   ).forEach((workspaceId) => {
     preserveWorkspaceIds.add(workspaceId);
   });
-  const writtenIndex = await writeWorkspaceIndex(
+  const {
+    entries: writtenIndex,
+    completeIndex,
+    removedIds,
+  } = await writeWorkspaceIndex(
     itemsToWrite,
     options?.replaceWorkspaceOrder === true,
     preserveWorkspaceIds,
@@ -1377,6 +1419,7 @@ async function writeAdmittedSidebarItems(
   );
 
   const replaceOwnership = new Set(options?.replaceOwnershipWorkspaceIds);
+  const decidedRoots = new Map<string, string | null>();
   // A failed project must not release admission while a sibling still writes.
   await settleAll(
     itemsToWrite.map(async (item) => {
@@ -1390,6 +1433,7 @@ async function writeAdmittedSidebarItems(
         preserveWorkspaceIds.add(item.id);
         return;
       }
+      decidedRoots.set(item.id, item.externalPath ?? null);
       if (item.type !== 'cowork') {
         try {
           await writeWorkspaceWorktrees(item.id, item.worktrees);
@@ -1423,12 +1467,16 @@ async function writeAdmittedSidebarItems(
       writtenWorkspaceIds.has(item.id) &&
       !writtenPreserveWorkspaceIds.has(item.id),
   );
-  await afterW5Commit(() => {
-    registerWorkspaceTypes(buildWorkspaceTypeMap(writtenIndex));
-    registerWorkspaceExternalPaths(
-      buildWorkspaceExternalPathMap(writtenItems, writtenPreserveWorkspaceIds),
-    );
-    rememberSidebarItemIds(writtenIndex);
+  await afterW5Apply(() => {
+    if (
+      publishWorkspaceRegistry(
+        registryRead,
+        buildWorkspaceTypeMap(writtenIndex),
+        decidedRoots,
+        { completeIndex, committed: true, removedIds },
+      )
+    )
+      rememberSidebarItemIds(writtenIndex);
   });
   const preservedWorkspaceIds = Array.from(writtenPreserveWorkspaceIds);
   return {
@@ -1528,9 +1576,11 @@ export async function renameWorkspaceIndexEntry(
 export async function removeWorkspaceIndexEntry(
   workspaceId: string,
 ): Promise<boolean> {
-  const remaining = await workspaceIndexRepository.update<
-    WorkspaceIndexEntry[] | null
-  >(({ entries, authority }) => {
+  const registryRead = beginWorkspaceRegistryRead(getWorkspacesRootDir());
+  const remaining = await workspaceIndexRepository.update<{
+    entries: WorkspaceIndexEntry[];
+    completeIndex: boolean;
+  } | null>(({ entries, authority }) => {
     // An unreadable index cannot show the entry; asking for a write makes
     // the repository refuse it (and record the refusal) instead.
     if (authority === 'unreadable') return { result: null, entries: [] };
@@ -1540,12 +1590,26 @@ export async function removeWorkspaceIndexEntry(
     const next = entries
       .filter((entry) => entry.id !== workspaceId)
       .map((entry, order) => ({ ...entry, order }));
-    return { result: next, entries: next };
+    return {
+      result: { entries: next, completeIndex: isAuthoritative(authority) },
+      entries: next,
+    };
   });
   if (!remaining) return false;
-  await afterW5Commit(() => {
-    registerWorkspaceTypes(buildWorkspaceTypeMap(remaining));
-    rememberSidebarItemIds(remaining);
+  await afterW5Apply(() => {
+    if (
+      publishWorkspaceRegistry(
+        registryRead,
+        buildWorkspaceTypeMap(remaining.entries),
+        new Map(),
+        {
+          completeIndex: remaining.completeIndex,
+          committed: true,
+          removedIds: [workspaceId],
+        },
+      )
+    )
+      rememberSidebarItemIds(remaining.entries);
   });
   return true;
 }
@@ -1685,13 +1749,13 @@ function validateWorktreeCompatibilitySymlinks(
       if (!isAbsolute(link.path)) {
         throw new SidebarItemsInvalidError(
           'compatibility-symlink',
-          `Invalid compatibilitySymlink.path for worktree ${workspaceId}/${worktree.id}: must be an absolute path`,
+          `Invalid compatibilitySymlink.path for worktree ${workspaceId}/${worktree.uuid}: must be an absolute path`,
         );
       }
       if (!isAbsolute(link.targetPath)) {
         throw new SidebarItemsInvalidError(
           'compatibility-symlink',
-          `Invalid compatibilitySymlink.targetPath for worktree ${workspaceId}/${worktree.id}: must be an absolute path`,
+          `Invalid compatibilitySymlink.targetPath for worktree ${workspaceId}/${worktree.uuid}: must be an absolute path`,
         );
       }
     }

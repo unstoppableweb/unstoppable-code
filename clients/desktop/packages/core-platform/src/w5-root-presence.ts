@@ -1,4 +1,5 @@
 import { readW5RootEvidence } from '@canopy/core-runtime/node/w5/service-history';
+import { isDaemonPreferencesWriter } from '@canopy/core-runtime/node/preferences/daemon-writer-row';
 import { randomUUID } from 'node:crypto';
 import type { PlatformProcessInspection } from '@canopy/core-runtime';
 import { lstat, realpath, readdir, unlink, writeFile } from 'node:fs/promises';
@@ -16,6 +17,12 @@ export interface W5RootPresence {
   isHeld(): boolean;
   close(): void;
 }
+
+/**
+ * A host peer file's `preferencesOwner` in a build whose compiled rows make
+ * the daemon the preferences writer (CAN-5722 F1c2). Earlier builds omit it.
+ */
+export const W5_PRESENCE_DAEMON_PREFERENCES_OWNER = 'daemon';
 
 export class W5RootPresenceBusyError extends Error {
   constructor(
@@ -140,6 +147,10 @@ export async function acquireW5RootPresence(
           pid: process.pid,
           startIdentity,
           hostKind,
+          // Additive: older parsers ignore it. Absent marks a pre-flip writer.
+          ...(isDaemonPreferencesWriter() && {
+            preferencesOwner: W5_PRESENCE_DAEMON_PREFERENCES_OWNER,
+          }),
         }),
         { flag: 'wx', mode: 0o600 },
       );

@@ -78,6 +78,12 @@ export interface WorkEntryRegistryTransaction<
     options?: WorkEntryRegistryWriteOptions,
   ): Promise<void>;
   assertAdmitted(): void;
+  /**
+   * Deletes the registry file in this queue slot, so a rollback can restore
+   * the absence of a registry the same transaction installed. The queue is
+   * the only writer, so nothing can replace that install before this runs.
+   */
+  removeRegistry(): Promise<void>;
   /** Signals the list once the queue settles: a registry change committed. */
   invalidateOnSettle(): void;
 }
@@ -108,11 +114,15 @@ export interface WorkEntryRepository<Row extends WorkEntryRegistryRow> {
     fn: (tx: WorkEntryRegistryTransaction<Row>) => Promise<T>,
     options?: WorkEntryRevisionGuard,
   ): Promise<T>;
+  /**
+   * Rewrites the row order; true when it wrote. With `ifPresent`, a missing
+   * registry stays missing and the call returns false.
+   */
   reorder(
     workspaceId: string,
     entryIds: readonly string[],
-    options?: WorkEntryRevisionGuard,
-  ): Promise<void>;
+    options?: WorkEntryRevisionGuard & { ifPresent?: boolean },
+  ): Promise<boolean>;
   /** Appends rows whose ids are new; true when any was appended. */
   appendRows(workspaceId: string, rows: readonly Row[]): Promise<boolean>;
   /**
@@ -291,6 +301,11 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
         },
         write: (file, writeOptions) => write(workspaceId, file, writeOptions),
         assertAdmitted: () => assertAdmitted(workspaceId),
+        removeRegistry: async () => {
+          assertAdmitted(workspaceId);
+          ports.assertWriter();
+          await io.unlink(ports.registryPath(workspaceId));
+        },
         invalidateOnSettle: () => {
           failedWriteInvalidations.add(workspaceId);
         },
@@ -331,6 +346,11 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
       transact(
         workspaceId,
         async (tx) => {
+          if (
+            options?.ifPresent &&
+            !(await io.exists(ports.registryPath(workspaceId)))
+          )
+            return false;
           const file = await tx.read();
           const entriesById = new Map(
             file.entries.map((entry) => [entry.id, entry]),
@@ -343,11 +363,12 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
             throw new Error('Work entry reorder does not match entries');
           }
           await tx.write({
-            version: 1,
+            ...file,
             entries: entryIds.flatMap(
               (entryId) => entriesById.get(entryId) ?? [],
             ),
           });
+          return true;
         },
         options,
       ),
@@ -362,7 +383,7 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
         });
         if (additions.length === 0) return false;
         await tx.write({
-          version: 1,
+          ...file,
           entries: [...file.entries, ...additions],
         });
         return true;
@@ -386,7 +407,7 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
             );
         }
         await tx.write({
-          version: 1,
+          ...file,
           entries: file.entries.filter((entry) => entry.id !== entryId),
         });
       }),

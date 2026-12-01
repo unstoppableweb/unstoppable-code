@@ -273,9 +273,14 @@ export class McpConfigRemovalEvidence {
     return (await this.readCustodyState(serverId, id)).receipt;
   }
 
-  async takeCustody(serverId: string, id: string): Promise<McpRemovalReceipt> {
+  async takeCustody(
+    serverId: string,
+    id: string,
+    validateCurrent?: () => Promise<void>,
+  ): Promise<McpRemovalReceipt> {
     this.host.assertAdmission();
     const { receipt, evidence } = await this.readCustodyState(serverId, id);
+    await validateCurrent?.();
     if (evidence === null && receipt.source !== null) {
       // The private exclusive directory and the repository lease exclude owned
       // races. This does not establish exclusion against another OS process.
@@ -291,8 +296,10 @@ export class McpConfigRemovalEvidence {
         throw new McpRemovalEvidenceError('source_changed');
     }
     // Also re-flush on prepared-receipt replay after a crash just after rename.
+    await validateCurrent?.();
     await this.host.flushCustody(serverId, id, receipt.source !== null);
     if (receipt.custody) return receipt;
+    await validateCurrent?.();
     const next = { ...receipt, custody: true };
     await this.host.writeReceipt(next, false);
     return next;
@@ -316,9 +323,11 @@ export class McpConfigRemovalEvidence {
   async confirmCredentials(
     serverId: string,
     id: string,
+    validateCurrent?: () => Promise<void>,
   ): Promise<McpRemovalReceipt> {
     this.host.assertAdmission();
     const receipt = await this.assertRemoved(serverId, id);
+    await validateCurrent?.();
     const next = receiptSchema.parse({ ...receipt, credentials: true });
     await this.host.writeReceipt(next, false);
     return next;
@@ -328,10 +337,12 @@ export class McpConfigRemovalEvidence {
     serverId: string,
     id: string,
     state: 'unresolved' | 'complete',
+    validateCurrent?: () => Promise<void>,
   ): Promise<McpRemovalReceipt> {
     this.host.assertAdmission();
     const receipt = await this.assertRemoved(serverId, id);
     if (!receipt.credentials) throw new McpRemovalEvidenceError('stage_order');
+    await validateCurrent?.();
     const next = receiptSchema.parse({ ...receipt, index: state });
     await this.host.writeReceipt(next, false);
     return next;

@@ -33,14 +33,39 @@ export const botDispatchJsonSchema: AgentActionFamilyJsonSchema = {
         'Public bot ID from bots.list, such as app_advisor; never an internal project ID.',
     },
     ...PROJECT_READ_JSON_PROPERTIES,
+    // Names other actions also take stay type-only; the strict schema
+    // enforces bots.propose's own values.
+    kind: {
+      type: 'string',
+      description: 'bots.propose: create or update.',
+    },
+    draft: {
+      type: 'object',
+      description:
+        'bots.propose create: name plus optional description, glyph, pins, showInSidebar, pinnedToTop.',
+    },
+    expectedRevision: {
+      type: 'integer',
+      description:
+        'bots.propose update: the revision from the Bot row bots.get or bots.list returned.',
+    },
+    patch: {
+      type: 'object',
+      description:
+        'bots.propose update: name, description, glyph, showInSidebar, pinnedToTop, or pins { add, remove }.',
+    },
   },
   allOf: [
-    requireFieldsFor(['bots.list_tasks', 'bots.list_task_chats'], ['botId']),
+    requireFieldsFor(
+      ['bots.get', 'bots.list_tasks', 'bots.list_task_chats'],
+      ['botId'],
+    ),
     requireFieldsFor(
       ['bots.send_message'],
       ['botId', 'taskId', 'chatId', 'text'],
     ),
     requireFieldsFor(['bots.create_task'], ['botId']),
+    requireFieldsFor(['bots.propose'], ['kind']),
     requireFieldsFor(
       ['bots.create_task_chat'],
       ['botId', 'taskId', 'initialMessage'],
@@ -86,9 +111,12 @@ export function createBotActionFamily<H>(
       capabilities?.botsRegistry === true
         ? BOT_REGISTRY_ACTION_CATALOG
         : BOT_ACTION_CATALOG,
+    // A proposal needs the Bot registry: none is offered without it.
     supportedTypes: (capabilities) =>
-      BOT_ACTION_TYPES.filter((type) =>
-        capabilities.actionTypes.includes(type),
+      BOT_ACTION_TYPES.filter(
+        (type) =>
+          capabilities.actionTypes.includes(type) &&
+          (type !== 'bots.propose' || capabilities.botsRegistry === true),
       ),
     actionSchema: botActionSchema,
     dispatchJsonSchema: (capabilities) =>

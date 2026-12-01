@@ -27,6 +27,11 @@ import {
   getTriggerTypes,
 } from '@canopy/execution-engine/types/pipeline';
 import { scheduleRunEvent } from '@canopy/desktop-shared/lib/schedule-run-event';
+import {
+  WORKFLOW_SCHEDULE_STOP_TEXT,
+  workflowScheduleAgentNotice,
+  workflowScheduleStop,
+} from '@canopy/desktop-shared/lib/workflow-schedule-destination';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type {
   AutomationCloudDestinationCandidate,
@@ -74,6 +79,7 @@ import {
   type ScheduleDraft,
   type ScheduleDraftSource,
 } from './useScheduleDrafts';
+import { scheduleRunsIn, type ScheduleRunsIn } from '@/lib/scheduleRunsIn';
 
 // A schedule's model alias that can't run (CAN-5782 follow-up). The row has
 // no model picker, so the fix is the workflow's default, or setting one in
@@ -147,8 +153,13 @@ function runCollectionIds(ran: Pipeline | null | undefined): Set<string> {
   );
 }
 
-const AGENT_ORIGIN_NOTICE =
-  "An agent created this workflow. Its runs keep the agent's restrictions.";
+// CAN-8149: which one the agent wrote, from what a run of it keeps now.
+const AGENT_ORIGIN_NOTICE = {
+  workflow:
+    "An agent created this workflow. Its runs keep the agent's restrictions.",
+  schedule:
+    "An agent created this schedule. Its runs keep the agent's restrictions.",
+} as const;
 const AGENT_ORIGIN_DUPLICATE = 'Duplicate the workflow to run it as yours.';
 const AGENT_ORIGIN_SAVE_FIRST =
   'Save your changes, then duplicate the workflow to run it as yours.';
@@ -330,6 +341,20 @@ export interface WorkflowSchedulesApi {
    */
   readonly addSchedule: (kind: 'schedule' | 'once') => void;
   /**
+   * One schedule's form, as the Trigger tab edits it, for the Designer's
+   * trigger Setup (CAN-7836 phase 07): its edits go to the same draft and
+   * save with the page.
+   */
+  readonly scheduleForm: (key: string) =>
+    | {
+        readonly state: FormState;
+        readonly saving: boolean;
+        readonly change: (next: FormState) => void;
+        /** Where it runs, and a cloud schedule's zone once its record loads. */
+        readonly runsIn: ScheduleRunsIn;
+      }
+    | undefined;
+  /**
    * The run values of the first schedule, else the ones the workflow kept
    * from its last (phase 08): what the steps' `inputs.*` stand for.
    */
@@ -374,6 +399,12 @@ export interface UseWorkflowSchedulesOptions {
   readonly pipelineDirty: boolean;
   /** The schedule an opener asked for, shown expanded (phase 07). */
   readonly focusScheduleId?: string;
+  /**
+   * Whether the Trigger section, where the schedule rows' forms are, is on
+   * screen. The shell keeps a visited section mounted, hidden: a hidden
+   * form doesn't scan its cron. Defaults to true.
+   */
+  readonly triggerShown?: boolean;
 }
 
 export function useWorkflowSchedules({
@@ -388,6 +419,7 @@ export function useWorkflowSchedules({
   onDeleteWorkflow,
   pipelineDirty,
   focusScheduleId,
+  triggerShown = true,
 }: UseWorkflowSchedulesOptions): WorkflowSchedulesApi {
   const projects = useProjectsStore((s) => s.projects);
   const pipelineId = info?.source === 'user' ? info.id : undefined;
@@ -1011,6 +1043,7 @@ export function useWorkflowSchedules({
       return (
         <ScheduleBody
           draft={draft}
+          active={triggerShown}
           runOn={runOn}
           inCloud={runOnValue === 'cloud'}
           moving={moving?.busy === true}
@@ -1104,6 +1137,7 @@ export function useWorkflowSchedules({
       required,
       rowError,
       setMove,
+      triggerShown,
     ],
   );
 
@@ -1113,9 +1147,47 @@ export function useWorkflowSchedules({
     (): PipelineTriggerScheduleRow[] =>
       drafts.drafts.map((draft) => {
         const { activity } = draft;
-        const agentOrigin = activity?.workflowSchedule?.agentOrigin === true;
+        const agentOrigin = workflowScheduleAgentNotice(
+          activity?.workflowSchedule,
+        );
         const installed =
           activity?.installedFrom?.capabilityPackage !== undefined;
+        // CAN-8150: main projects why its fires are skipped; the stored
+        // switch stays as the person set it.
+        const stop =
+          activity === null ? undefined : workflowScheduleStop(activity);
+        const agentNotice =
+          agentOrigin !== undefined ? (
+            <Notice
+              intent="neutral"
+              data-testid="workflow-schedule-agent-origin"
+              {...(!installed && onDuplicateWorkflow && !unsaved
+                ? {
+                    actions: (
+                      <NoticeButton onClick={onDuplicateWorkflow}>
+                        Duplicate
+                      </NoticeButton>
+                    ),
+                  }
+                : {})}
+            >
+              {installed
+                ? AGENT_ORIGIN_NOTICE[agentOrigin]
+                : unsaved
+                  ? `${AGENT_ORIGIN_NOTICE[agentOrigin]} ${AGENT_ORIGIN_SAVE_FIRST}`
+                  : `${AGENT_ORIGIN_NOTICE[agentOrigin]} ${AGENT_ORIGIN_DUPLICATE}`}
+            </Notice>
+          ) : null;
+        const stopNotice =
+          stop !== undefined ? (
+            <Notice
+              intent="attention"
+              data-testid="workflow-schedule-stopped"
+              data-stop={stop}
+            >
+              {WORKFLOW_SCHEDULE_STOP_TEXT[stop].notice}
+            </Notice>
+          ) : null;
         return {
           key: draft.key,
           summary:
@@ -1137,28 +1209,16 @@ export function useWorkflowSchedules({
             : draft.error
               ? { error: draft.error.message }
               : {}),
-          ...(agentOrigin
+          ...(activity?.workflowSchedule?.triggerStop !== undefined
+            ? { skipsTriggers: true }
+            : {}),
+          ...(stopNotice !== null || agentNotice !== null
             ? {
                 notice: (
-                  <Notice
-                    intent="neutral"
-                    data-testid="workflow-schedule-agent-origin"
-                    {...(!installed && onDuplicateWorkflow && !unsaved
-                      ? {
-                          actions: (
-                            <NoticeButton onClick={onDuplicateWorkflow}>
-                              Duplicate
-                            </NoticeButton>
-                          ),
-                        }
-                      : {})}
-                  >
-                    {installed
-                      ? AGENT_ORIGIN_NOTICE
-                      : unsaved
-                        ? `${AGENT_ORIGIN_NOTICE} ${AGENT_ORIGIN_SAVE_FIRST}`
-                        : `${AGENT_ORIGIN_NOTICE} ${AGENT_ORIGIN_DUPLICATE}`}
-                  </Notice>
+                  <>
+                    {stopNotice}
+                    {agentNotice}
+                  </>
                 ),
               }
             : {}),
@@ -1239,6 +1299,26 @@ export function useWorkflowSchedules({
     return byCollection;
   }, [edited]);
 
+  const scheduleForm = useCallback(
+    (key: string) => {
+      const draft = drafts.drafts.find((candidate) => candidate.key === key);
+      if (draft === undefined) return undefined;
+      const activity = draft.activity;
+      return {
+        state: draft.state,
+        saving: draft.saving,
+        // Where it runs, unknown while a move between them is in flight.
+        runsIn: scheduleRunsIn(
+          activity,
+          activity !== null && moves.get(activity.id)?.busy === true,
+        ),
+        change: (next: FormState): void =>
+          drafts.change(key, next, { origin: 'user' }),
+      };
+    },
+    [drafts, moves],
+  );
+
   return {
     schedulable,
     records,
@@ -1250,6 +1330,7 @@ export function useWorkflowSchedules({
     discard,
     triggers,
     addSchedule,
+    scheduleForm,
     firstScheduleInputs,
     editedFirstScheduleInputs,
     editedCollectionOverrides,
@@ -1258,6 +1339,8 @@ export function useWorkflowSchedules({
 
 interface ScheduleBodyProps {
   readonly draft: ScheduleDraft;
+  /** Whether its section is on screen: a hidden form doesn't scan. */
+  readonly active: boolean;
   /** Where it runs: the Run on field (CAN-6917). */
   readonly runOn: ReactNode;
   /**
@@ -1288,6 +1371,7 @@ interface ScheduleBodyProps {
 /** One schedule's editor: when it runs, then what it runs with. */
 function ScheduleBody({
   draft,
+  active,
   runOn,
   inCloud,
   moving,
@@ -1333,7 +1417,12 @@ function ScheduleBody({
         scope={scope}
         error={onUseWorkflowDefault ? null : error}
         fieldGroup="trigger"
+        active={active}
         showEnabledField={false}
+        // CAN-8150: its fires are skipped, so no next run time shows.
+        hideNextRun={
+          activity !== null && workflowScheduleStop(activity) !== undefined
+        }
         onChange={(next, meta): void =>
           meta.origin === 'mount' ? onMount(next) : onChange(next)
         }

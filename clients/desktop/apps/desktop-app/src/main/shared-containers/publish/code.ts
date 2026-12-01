@@ -247,7 +247,7 @@ const DEFAULT_DEPENDENCIES: PublishCodeRevisionDependencies = {
   resolveTitles: async ({ projectId, worktreeId }) => {
     const branchName =
       (await readWorkspaceWorktrees(projectId)).find(
-        (worktree) => worktree.id === worktreeId,
+        (worktree) => worktree.uuid === worktreeId,
       )?.branchName ?? worktreeId;
     return { publishedTitle: branchName, listTitle: branchName };
   },

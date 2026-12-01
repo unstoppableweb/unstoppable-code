@@ -245,6 +245,13 @@ export function hydratePersistedChatTab(
       id: msg.id,
       role: msg.role,
       ...(msg.hidden ? { hidden: true } : {}),
+      // A Bot's `[SILENCE]` reply keeps its quiet note after a reload (BOTS-05).
+      ...(msg.silent === true
+        ? {
+            silent: true,
+            ...(msg.silentInput ? { silentInput: msg.silentInput } : {}),
+          }
+        : {}),
       blocks: msg.blocks,
       timestamp: msg.timestamp,
       ...(msg.parentToolUseId ? { parentToolUseId: msg.parentToolUseId } : {}),

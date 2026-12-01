@@ -1,5 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  isSavedWorktreeReference,
+  worktreeIdForStorageKey,
+} from '../../w5/worktree-storage-keys';
+import {
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -402,7 +406,7 @@ export class TerminalRecordRepository {
       const envelope =
         isTerminalRecordEnvelope(parsed) &&
         parsed.scope.projectId === projectId &&
-        parsed.scope.worktreeId === worktreeId
+        isSavedWorktreeReference(projectId, worktreeId, parsed.scope.worktreeId)
           ? parsed
           : null;
       // An unreadable fence cannot hide a matching record. A parseable
@@ -446,7 +450,8 @@ export class TerminalRecordRepository {
         isRecordValue(parsed) &&
         isRecordValue(parsed.scope) &&
         parsed.scope.projectId === projectId &&
-        parsed.scope.worktreeId === worktreeId
+        typeof parsed.scope.worktreeId === 'string' &&
+        isSavedWorktreeReference(projectId, worktreeId, parsed.scope.worktreeId)
       ) {
         const fields = readFenceFields(parsed);
         if (
@@ -930,7 +935,8 @@ export class TerminalRecordRepository {
   }
 
   /**
-   * Worktrees with a valid record directory under a project. Read-only: a
+   * IDs of the worktrees with a valid record directory under a project; a
+   * directory is named by its worktree's storage key. Read-only: a
    * project-wide retirement re-lists them on every attempt and lets its
    * cutoff, not this list, keep a later worktree out.
    */
@@ -949,7 +955,7 @@ export class TerminalRecordRepository {
             return false;
           }
         })
-        .map((entry) => entry.name)
+        .map((entry) => worktreeIdForStorageKey(projectId, entry.name))
         .sort();
     } catch (error) {
       if (errorCode(error) === 'ENOENT') return [];
@@ -1047,7 +1053,11 @@ export class TerminalRecordRepository {
       if (
         !isTerminalRecordEnvelope(envelope) ||
         envelope.scope.projectId !== projectId ||
-        envelope.scope.worktreeId !== worktreeId ||
+        !isSavedWorktreeReference(
+          projectId,
+          worktreeId,
+          envelope.scope.worktreeId,
+        ) ||
         envelope.import.pending ||
         envelope.import.sourceSha256 !== parsed.sha256 ||
         envelope.import.from !== parsed.from

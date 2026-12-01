@@ -123,6 +123,7 @@ import {
   assertFinalNativeVaultBytes,
 } from './lib/native-vault-catalog.mjs';
 import { signNativeVaultBeforePin } from './lib/native-vault-signing.mjs';
+import { canopyBuildVersion } from './lib/canopy-build-version.mjs';
 import { buildOwnedChild } from './build-owned-child.mjs';
 import { buildWindowsPipeSecurity } from './build-windows-pipe-security.mjs';
 import {
@@ -384,7 +385,7 @@ try {
       // The app's __CANOPY_APP_VERSION__ expression, so each release
       // candidate's daemon and app report the same build (CAN-4729).
       __CANOPY_DAEMON_BUILD_VERSION__: JSON.stringify(
-        process.env.CANOPY_VERSION?.trim() || rootPackage.version,
+        canopyBuildVersion(process.env, rootPackage.version),
       ),
       __CANOPY_DAEMON_BUILD_BRAND_ID__: JSON.stringify(brand.id),
       ...daemonSecureDirectoryDefines({ brand }),

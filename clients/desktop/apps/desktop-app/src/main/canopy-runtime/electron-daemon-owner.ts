@@ -26,6 +26,7 @@ import {
   type ElectronDaemonConnectionService,
   type ElectronDaemonSession,
 } from './electron-daemon-connection';
+import { DAEMON_PIPELINE_OWNER_CLIENT_INSTANCE_ID } from './daemon-owner-identity';
 
 /*
  * Electron main's daemon owner session (CAN-5771, CAN-5095): a leased
@@ -34,8 +35,7 @@ import {
  * daemon and makes no runtime reads; those stay on the interface session.
  */
 
-export const DAEMON_PIPELINE_OWNER_CLIENT_INSTANCE_ID =
-  'electron-main:pipeline-owner';
+export { DAEMON_PIPELINE_OWNER_CLIENT_INSTANCE_ID };
 
 /**
  * What the owner session calls on the daemon: the lease, runtime reads, the

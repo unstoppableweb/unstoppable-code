@@ -7,10 +7,15 @@ export * from './package-manifest-text';
 export * from './shared-pipeline-id';
 export * from './public-pipeline-share-id';
 export * from './packaged-pipeline-id';
+export * from './workflow-provenance';
 import type {
   PipelineDistributionMode,
   PipelinePackageSummary,
 } from './package';
+import type {
+  WorkflowChangedByRow,
+  WorkflowCreatedByRow,
+} from './workflow-provenance';
 
 export const API_PIPELINE_TRIGGER_TYPES = [
   'dispatch',
@@ -289,6 +294,21 @@ export interface PipelineInfo extends PipelineIndexEntry {
    * of theirs as Workflow passes the event on. Desktop-local.
    */
   workflowTriggerCallers?: number;
+  /**
+   * CAN-7409 (BOTS-17): who made a user pipeline, for the Library's "Made
+   * by" line. Main derives it from the host-local provenance log on the
+   * window's list; absent when no maker is known. Never read from a request.
+   * Desktop-local.
+   */
+  madeBy?: WorkflowCreatedByRow;
+  /**
+   * CAN-7409 (BOTS-17 D14): the latest change to a user pipeline when an
+   * agent or Bot made it, with the host's time of that change, for the
+   * Library's "Changed by" note. Main derives it from the same host-local
+   * log as `madeBy`; absent when the latest change was a person's or none is
+   * known. Never read from a request. Desktop-local.
+   */
+  changedBy?: WorkflowChangedByRow;
 }
 
 /** Mirrors the web `OrganizationRole` enum: the caller's role in an org. */
@@ -325,6 +345,12 @@ export interface CanopyOrganizationSummary {
   allowExternalContainerSharing?: boolean;
   createdAt: string;
   updatedAt: string;
+  /**
+   * The organization's member count, for People with access (CAN-8242). Only
+   * the organization list sends it; older deployments and organizations
+   * embedded in a team summary omit it.
+   */
+  memberCount?: number;
 }
 
 export interface CanopyTeamSummary {
@@ -333,6 +359,11 @@ export interface CanopyTeamSummary {
   organization: CanopyOrganizationSummary;
   createdAt: string;
   updatedAt: string;
+  /**
+   * The team's member count, for People with access (CAN-8242). Only the
+   * team list sends it; older deployments and embedded teams omit it.
+   */
+  memberCount?: number;
 }
 
 /** Pipeline APIs retain their existing non-null names and richer team summary. */

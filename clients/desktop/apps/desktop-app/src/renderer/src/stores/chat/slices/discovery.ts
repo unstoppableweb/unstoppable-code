@@ -15,12 +15,13 @@ import {
   billingSeedFields,
   chatTabHasConversationContent,
   getDefaultPlugins,
+  usesStampedChatDefault,
 } from '../tab-utils';
 import { queueDesktopTryItSelectionUpdate } from '@/lib/tryItContinuationRunner';
 import { withRequiredPluginSelectionsForTarget } from '../surface';
 import { sanitizePluginSelectionsWithCachedSupport } from '../plugin-provider-support';
-import { worktreeKey } from '../utils';
 import {
+  canDiscoverAntigravityDefault,
   resolveLaneForTarget,
   resolveBillingSeed,
   resolvePersistedDefaultChatInterfaceMode,
@@ -252,20 +253,16 @@ export const createDiscoverySlice: StateCreator<
     });
   },
 
-  syncActiveEmptyTabToDefaults: async (): Promise<void> => {
+  syncActiveEmptyTabToDefaults: async (target): Promise<void> => {
     const modelDefaults = await get().ensureModelDefaultsLoaded();
-    const sel = get().selectedWorktree;
-    if (!sel) return;
+    const context = getWorktreeChatContext(get(), target);
+    if (!context) return;
+    const { selection: sel, key, activeTab } = context;
     // A cloud chat runs the model, thinking level and plugins its web core
     // holds; this computer's defaults never stand in for them (CAN-6365).
     if (isWebCoreScope(sel.projectId) || isPairedComputerId(sel.projectId))
       return;
 
-    const key = worktreeKey(sel);
-    const wc = get().worktreeChats[key];
-    if (!wc) return;
-
-    const activeTab = wc.tabs.find((t) => t.id === wc.activeTabId);
     if (!activeTab || activeTab.messages.length > 0) return;
 
     // File tabs are inert for chat-side state — never auto-rewrite their
@@ -385,13 +382,7 @@ export const createDiscoverySlice: StateCreator<
     // be dropped out of terminal mode, visibly changing the chat surface the
     // user configured. That trade is a product decision, so this stays
     // conservative until it is made rather than switching surfaces silently.
-    const modelIsOurs =
-      activeTab.modelExplicitlyChosen !== true &&
-      activeTab.billingExplicitlyChosen !== true &&
-      activeTab.interfaceMode !== 'claude-code' &&
-      (activeTab.model === undefined ||
-        (activeTab.defaultStampModel !== undefined &&
-          activeTab.model === activeTab.defaultStampModel));
+    const modelIsOurs = usesStampedChatDefault(activeTab);
 
     // `modelConfig` is taken alongside the model because MODELCONFIG WINS AT
     // DISPATCH. `resolveProviderModelConfig` resolves
@@ -405,14 +396,20 @@ export const createDiscoverySlice: StateCreator<
       modelIsOurs ? resolveTabDefaults(sel.projectId, modelDefaults) : {};
     const defaultModel = resolvedTabDefaults.model;
 
-    // Only the shipped Advisor default may follow settled lane facts under
-    // an early draft. This also covers late native credentials and sign-in;
-    // explicit picks/preferences and all other surfaces keep the draft pin.
+    const antigravityTransition =
+      modelIsOurs &&
+      defaultModel !== undefined &&
+      defaultModel !== activeTab.model &&
+      (getProviderForModel(defaultModel) === 'antigravity' ||
+        activeTab.providerType === 'antigravity');
+    // An automatically seeded model may follow settled Gemini or Advisor
+    // availability while the user types.
     const advisorLane = isBotProjectId(sel.projectId)
       ? resolveLaneForTarget(sel.projectId, modelDefaults)
       : undefined;
     const draftPinsTab =
       get().composerTextPresent[activeTab.id] === true &&
+      !antigravityTransition &&
       !(
         modelIsOurs &&
         (modelDefaults?.appAdvisorModel ?? DEFAULT_APP_ADVISOR_MODEL) ===
@@ -442,18 +439,26 @@ export const createDiscoverySlice: StateCreator<
     // usable tab intact until registry initialization or an explicit picker
     // choice supplies a provider; never reinterpret the stale id as Claude.
     if (modelIsOurs && nextModel && !nextProviderType) return;
+    const restampsAntigravity =
+      antigravityTransition || nextProviderType === 'antigravity';
+    const restampedThinking =
+      restampsAntigravity && activeTab.thinkingLevelExplicit && nextModel
+        ? clampThinkingLevelForModel(activeTab.thinkingLevel, nextModel)
+        : undefined;
     const nextThinking = modelIsOurs
       ? nextProviderType
         ? normalizeThinkingForProvider(
-            defaultThinking ?? activeTab.thinkingLevel,
+            restampedThinking ?? defaultThinking ?? activeTab.thinkingLevel,
             nextProviderType,
           )
         : (defaultThinking ?? activeTab.thinkingLevel)
       : activeTab.thinkingLevel;
-    const defaultInterfaceMode = resolvePersistedDefaultChatInterfaceMode(
+    const defaultInterfaceMode = canDiscoverAntigravityDefault(
       sel.projectId,
       modelDefaults,
-    );
+    )
+      ? activeTab.interfaceMode
+      : resolvePersistedDefaultChatInterfaceMode(sel.projectId, modelDefaults);
     const nextInterfaceMode =
       isClaudeTerminalEligibleChatTab({
         model: nextModel,
@@ -524,30 +529,18 @@ export const createDiscoverySlice: StateCreator<
           modelConfigForProviderSupportsFastMode(nextProviderType ?? 'claude')
             ? codexSpeedFields(tabRequestedCodexSpeed(activeTab))
             : {}),
-          // Thinking level: `setThinkingLevel` latches NOTHING — unlike
-          // `setModelAndWait` and `setFastMode` — so a tab whose only user edit
-          // is the level still reads as "ours" and there is no flag to test.
-          //
-          // Before `modelConfig` was carried here at all, the write touched
-          // `tab.thinkingLevel` but never `tab.modelConfig`, and `modelConfig`
-          // is what dispatch reads — so the user's level survived where it
-          // mattered. Rebuilding the config from global defaults silently took
-          // that away on both the composer and the dispatch side, and this sync
-          // now runs on every lane-fact settle rather than only on discovery
-          // events. Carrying the tab's level forward restores the prior
-          // guarantee.
-          //
-          // Routed through `clampThinkingLevelForModel` rather than copied raw:
-          // a re-stamp can move the tab to a model that does not support the
-          // old level, and an unclamped carry would dispatch an unsupported one.
-          ...(activeTab.modelConfig?.thinkingLevel && nextModel
-            ? {
-                thinkingLevel: clampThinkingLevelForModel(
-                  activeTab.modelConfig.thinkingLevel,
-                  nextModel,
-                ),
-              }
-            : {}),
+          // Gemini reconciliation uses the same effort for display and dispatch.
+          // Other lane changes retain the existing per-tab config behavior.
+          ...(restampsAntigravity
+            ? { thinkingLevel: nextThinking }
+            : activeTab.modelConfig?.thinkingLevel && nextModel
+              ? {
+                  thinkingLevel: clampThinkingLevelForModel(
+                    activeTab.modelConfig.thinkingLevel,
+                    nextModel,
+                  ),
+                }
+              : {}),
         }
       : resolvedNextModelConfig;
     const modelConfigUnchanged =
@@ -570,7 +563,7 @@ export const createDiscoverySlice: StateCreator<
       const currentWc = state.worktreeChats[key];
       if (!currentWc) return state;
       const updatedTabs = currentWc.tabs.map((tab) => {
-        if (tab.id !== currentWc.activeTabId) {
+        if (tab.id !== activeTab.id) {
           return tab;
         }
         const nextTab: ChatTab = {

@@ -1,5 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  botMemoryOriginForProject,
+  hasBotMemoryIndexMarkers,
+  withoutBotMemoryIndexSpans,
+} from '../memory/local/bot-memory-remote';
+import {
   type ChatSearchCatalogEntry,
   type ChatSearchChildLocator,
   type ChatSearchDocumentKind,
@@ -144,7 +149,9 @@ export function mapChatSearchCatalogRow(
 
 /** Converts arbitrary palette input into an FTS5-safe AND-prefix query. */
 export function sanitizeChatSearchQuery(query: string): string | null {
-  const tokens = query.match(/[A-Za-z0-9_\u0080-\uFFFF]+/g);
+  // U+E000 and U+E001 mark Bot memory text in the index (CAN-8201); a
+  // query never names them.
+  const tokens = query.match(/[A-Za-z0-9_\u0080-\uDFFF\uE002-\uFFFF]+/g);
   if (!tokens?.length) return null;
   return tokens.map((token) => `"${token}"*`).join(' ');
 }
@@ -157,6 +164,8 @@ export function parseChatSearchSnippet(markedSnippet: string): {
   let matchStart: number | null = null;
   const matchRanges: ChatSearchMatchRange[] = [];
   for (const character of markedSnippet) {
+    // Bot memory index marks (CAN-8201) are never shown.
+    if (character === '\uE000' || character === '\uE001') continue;
     if (character === MATCH_START) {
       if (matchStart === null) matchStart = snippet.length;
       continue;
@@ -196,6 +205,11 @@ export function normalizeQueryRequest(request: ChatSearchQueryRequest): {
 export interface AgentChatSearchFilter {
   projectId: string;
   excludeChatId: string;
+  /**
+   * A Bot's own history (CAN-7402): no chat's in-flight text, and the
+   * calling chat only through its committed text row, never excluded.
+   */
+  committedOnly?: boolean;
   documentId?: string;
   excerpt?: boolean;
 }
@@ -211,6 +225,18 @@ export function queryChatSearchDatabase(
   const normalized = normalizeQueryRequest(request);
   if (!normalized) return [];
   const start = Math.max(0, Math.trunc(offset));
+  // The calling chat stays excluded, except in a Bot's own history, which
+  // reads its committed row and never an in-flight row.
+  const callerChat = agent?.committedOnly
+    ? `AND (d.active_fts_rowid IS NULL OR chat_fts.rowid != d.active_fts_rowid)
+           AND (d.chat_id != ? OR chat_fts.rowid = d.body_fts_rowid)`
+    : 'AND d.chat_id != ?';
+  // A person's history search narrowed to one project (CAN-7402). Agent
+  // searches keep their trusted project filter and ignore this one.
+  const projectId =
+    agent === undefined && typeof request.projectId === 'string'
+      ? request.projectId
+      : undefined;
   const statement = db.prepare(
     `WITH matching AS MATERIALIZED (
        SELECT d.doc_id, d.project_id, d.worktree_id, d.chat_id, d.source,
@@ -225,11 +251,13 @@ export function queryChatSearchDatabase(
          AND (d.expires_at IS NULL OR d.expires_at > ?)
          ${
            agent
-             ? `AND d.project_id = ? AND d.chat_id != ?
+             ? `AND d.project_id = ? ${callerChat}
            AND d.document_kind = 'chat'
            AND d.source IN ('live', 'worktree-archive', 'cowork-archive', 'archived-container')
            ${agent.documentId === undefined ? '' : 'AND d.doc_id = ?'}`
-             : ''
+             : projectId === undefined
+               ? ''
+               : 'AND d.project_id = ?'
          }
      ), ranked AS (
        SELECT *, ROW_NUMBER() OVER (
@@ -262,7 +290,9 @@ export function queryChatSearchDatabase(
           agent.excludeChatId,
           ...(agent.documentId === undefined ? [] : [agent.documentId]),
         ]
-      : []),
+      : projectId === undefined
+        ? []
+        : [projectId]),
     normalized.limit,
     start,
     MATCH_START,
@@ -334,4 +364,90 @@ export function chatSearchQueryExceedsBodyThreshold(
     if (projectedBytes > thresholdBytes) return true;
   }
   return false;
+}
+
+const QUERY_TOKEN = /[A-Za-z0-9_\u0080-\uDFFF-￿]+/g;
+const WORD_START = /[A-Za-z0-9_\u0080-\uDFFF-￿]/;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Whether `text` has a word that starts with `token`, ignoring case. */
+function hasWordStartingWith(text: string, token: string): boolean {
+  const pattern = new RegExp(escapeRegExp(token), 'giu');
+  for (const match of text.matchAll(pattern)) {
+    const before = match.index === 0 ? '' : text[match.index - 1];
+    if (!WORD_START.test(before)) return true;
+  }
+  return false;
+}
+
+/**
+ * Paired chat search results without Bot memory (CAN-8201). A Bot chat hit
+ * whose indexed body holds marked Bot memory text stays only when every
+ * query word also occurs outside that text; its excerpt stays only when it
+ * shows no Bot memory text. A body that cannot be read drops the hit.
+ * Other hits are returned unchanged.
+ */
+export function withoutBotMemorySearchMatches(
+  readBodies: (docId: string) => string[],
+  response: unknown,
+  query: unknown,
+): unknown {
+  if (
+    typeof response !== 'object' ||
+    response === null ||
+    !('results' in response) ||
+    !Array.isArray(response.results)
+  )
+    return response;
+  const results: unknown[] = response.results;
+  const tokens =
+    typeof query === 'string' ? (query.match(QUERY_TOKEN) ?? []) : [];
+  let changed = false;
+  const kept: unknown[] = [];
+  for (const result of results) {
+    if (
+      typeof result !== 'object' ||
+      result === null ||
+      !('projectId' in result) ||
+      botMemoryOriginForProject(result.projectId) === 'other'
+    ) {
+      kept.push(result);
+      continue;
+    }
+    changed = true;
+    if (!('docId' in result) || typeof result.docId !== 'string') continue;
+    let bodies: string[];
+    try {
+      bodies = readBodies(result.docId);
+    } catch {
+      continue;
+    }
+    if (!bodies.some(hasBotMemoryIndexMarkers)) {
+      kept.push(result);
+      continue;
+    }
+    const title =
+      'title' in result && typeof result.title === 'string' ? result.title : '';
+    const outside = [title, ...bodies.map(withoutBotMemoryIndexSpans)].join(
+      '\n',
+    );
+    if (!tokens.every((token) => hasWordStartingWith(outside, token))) continue;
+    const snippet =
+      'snippet' in result && typeof result.snippet === 'string'
+        ? result.snippet
+        : '';
+    const shown = snippet
+      .split(SNIPPET_ELLIPSIS.trim())
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    kept.push(
+      shown.every((part) => outside.includes(part))
+        ? result
+        : { ...result, snippet: '', matchRanges: [] },
+    );
+  }
+  return changed ? { ...response, results: kept } : response;
 }

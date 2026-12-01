@@ -55,6 +55,24 @@ export interface KnownSettingsError {
 
 export const SETTINGS_LOAD_ERROR_COPY = "Couldn't load this. Try again.";
 
+/**
+ * A failed load shown in one settings row, in place of its subtitle. The
+ * row's title already names the setting, so the sentence says it is that
+ * setting which did not load, where a page's banner says "this".
+ */
+export const SETTINGS_ROW_LOAD_ERROR_COPY =
+  "Couldn't load this setting. Try again.";
+
+/**
+ * A failure's sentence for a settings row: the row's own load sentence in
+ * place of the page's, and every other sentence as it is.
+ */
+export function settingsRowFailureCopy(copy: string): string {
+  return copy === SETTINGS_LOAD_ERROR_COPY
+    ? SETTINGS_ROW_LOAD_ERROR_COPY
+    : copy;
+}
+
 export const SETTINGS_OFFLINE_ERROR_COPY =
   "You're offline. Check your connection and try again.";
 

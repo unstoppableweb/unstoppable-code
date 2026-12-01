@@ -129,4 +129,8 @@ export interface DisplayMessage {
   autoResume?: AutoResumeMetadata;
   /** A prompt whose turn was cancelled before it ran, such as one deleted from a cloud chat's queue (CAN-6689). */
   cancelled?: true;
+  /** A Bot's `[SILENCE]` reply (BOTS-05); renders as a quiet note. */
+  silent?: true;
+  /** What started the silent turn; `person` shows "No reply". */
+  silentInput?: 'person' | 'background';
 }

@@ -8,8 +8,13 @@ import {
   parseChatAgentSentInfo,
   STEER_TURN_ID_MAX_LENGTH,
 } from '@canopy/protocol/remote-control/shell';
+import { isOneWindowModesPatch } from '@canopy/protocol/remote-control/channels';
 import { parseAgentSenderProvenance } from '../agent-messaging/sender-context';
 import { CHAT_CUSTOM_TITLE_MAX_LENGTH } from '@canopy/protocol';
+import {
+  botIdForProjectId,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
 import { rendererContentsOf } from '../lib/renderer-surface';
 import { isFileDiffContext } from '@canopy/desktop-shared/types/code-review';
 import type { ChatTranscriptSearchResult } from '@canopy/desktop-shared/types';
@@ -79,8 +84,18 @@ import { registerIpcHandler } from './register';
 import {
   createChatCommandDispatchOptions,
   dispatchChatCommandForLegacyIpc,
+  dispatchTrustedChatCommand,
 } from '../canopy-runtime/core-chat-command-adapter';
-import { remoteBridgeCommitGuard } from '../remote-control/host/bridge-window';
+import {
+  remoteBridgeCommitGuard,
+  remoteBridgeIsOneWindow,
+} from '../remote-control/host/bridge-window';
+import {
+  isOneWindowCreateTargetActive,
+  isOneWindowCreateTargetRegistered,
+  ONE_WINDOW_CREATE_TARGET_UNAVAILABLE_REASON,
+  prepareOneWindowCreateTab,
+} from '../remote-control/host/remote-chat-create';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { isPersistedChatTab } from '../lib/chat-tabs-reader';
 import { validateId, validateMessageAnchorId } from '../lib/validation';
@@ -135,17 +150,6 @@ export { recordedChatInterest } from './chat-interest-registry';
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** Whether a `chat:command` request is a send that approves a plan review. */
-function approvesPlanReview(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  const command = value.command;
-  return (
-    isRecord(command) &&
-    command.type === 'chat.send_message' &&
-    command.planReviewApproval !== undefined
-  );
 }
 
 function isInterestSubscriber(
@@ -630,9 +634,19 @@ const COMMAND_KEYS: Record<ChatCommand['type'], ReadonlySet<string>> = {
     'notice',
   ]),
   'chat.set_approval_mode': new Set(['type', 'tabId', 'approvalMode']),
-  'chat.mark_read': new Set(['type', 'chatId']),
+  'chat.mark_read': new Set([
+    'type',
+    'chatId',
+    'attentionVersion',
+    'transcriptRevision',
+  ]),
   'chat.mark_unread': new Set(['type', 'chatId', 'manual']),
-  'chat.dismiss_attention': new Set(['type', 'chatId', 'attentionVersion']),
+  'chat.dismiss_attention': new Set([
+    'type',
+    'chatId',
+    'attentionVersion',
+    'transcriptRevision',
+  ]),
   'chat.send_message': new Set([
     'type',
     'chatId',
@@ -1185,10 +1199,14 @@ const AUTOMATION_DISPATCH_KEYS: ReadonlySet<string> = new Set([
   'presentation',
   'packageOverlay',
   'sharedConnectionWrites',
+  'artifactRepublishAutomationId',
 ]);
 
 /** The main-only automation send block's exact shape (CAN-4549). */
-function validateAutomationDispatch(value: unknown): void {
+function validateAutomationDispatch(
+  value: unknown,
+  automationId: string,
+): void {
   if (!isRecord(value) || value.version !== 1)
     failInvalidRequest('command.automationDispatch is malformed.');
   assertExactKeys(
@@ -1228,6 +1246,18 @@ function validateAutomationDispatch(value: unknown): void {
   )
     failInvalidRequest(
       'command.automationDispatch.sharedConnectionWrites is malformed.',
+    );
+  // CAN-8019: the automation whose republish grant the turn holds. Only the
+  // automation the send is attributed to can hold one through it.
+  if (
+    value.artifactRepublishAutomationId !== undefined &&
+    readBoundedString(
+      value.artifactRepublishAutomationId,
+      'command.automationDispatch.artifactRepublishAutomationId',
+    ) !== automationId
+  )
+    failInvalidRequest(
+      'command.automationDispatch.artifactRepublishAutomationId must be the sending automation.',
     );
 }
 
@@ -1638,7 +1668,10 @@ function validateCommand(
           failInvalidRequest(
             'An automation dispatch needs automation send attribution.',
           );
-        validateAutomationDispatch(command.automationDispatch);
+        validateAutomationDispatch(
+          command.automationDispatch,
+          sent.automationId,
+        );
       }
       if (command.agentSendSetup !== undefined) {
         if (
@@ -2329,9 +2362,15 @@ function validateCommand(
       failInvalidRequest('command.manual must be true when present.');
     }
   }
-  if (commandType === 'chat.dismiss_attention') {
+  if (
+    commandType === 'chat.dismiss_attention' ||
+    commandType === 'chat.mark_read'
+  ) {
     if (command.attentionVersion !== undefined) {
       readRevision(command.attentionVersion, 'command.attentionVersion');
+    }
+    if (command.transcriptRevision !== undefined) {
+      readRevision(command.transcriptRevision, 'command.transcriptRevision');
     }
   }
   if (commandType === 'chat.answer_question') {
@@ -3154,6 +3193,76 @@ export async function serveChatDelegationRead(
 }
 
 /**
+ * A `chat.create_tab` in a Bot project: refused when the host does not admit
+ * its scope, else the checks its commit repeats. Null for every other command
+ * and project.
+ */
+type BotTabCreateAdmission =
+  | { readonly kind: 'refused'; readonly result: ChatCommandResult }
+  | {
+      readonly kind: 'admitted';
+      /** The full scope check again; a refusal reason, or null. */
+      readonly verify: () => Promise<string | null>;
+      /** The Bot and account still current, checked as the write publishes. */
+      readonly isCurrent: () => boolean;
+    };
+
+async function botTabCreateAdmission(
+  value: unknown,
+): Promise<BotTabCreateAdmission | null> {
+  if (typeof value !== 'object' || value === null) return null;
+  const projectId: unknown = Reflect.get(value, 'projectId');
+  const worktreeId: unknown = Reflect.get(value, 'worktreeId');
+  const commandId: unknown = Reflect.get(value, 'commandId');
+  const command: unknown = Reflect.get(value, 'command');
+  if (
+    typeof projectId !== 'string' ||
+    !isBotProjectId(projectId) ||
+    typeof command !== 'object' ||
+    command === null ||
+    Reflect.get(command, 'type') !== 'chat.create_tab'
+  )
+    return null;
+  if (typeof worktreeId !== 'string' || typeof commandId !== 'string')
+    throw new InvalidChatStateRequestError('Invalid chat command request.');
+  const [{ assertBotChatScope }, { captureLocalBotEffectAdmission }] =
+    await Promise.all([
+      import('../bots/bot-chat-scope'),
+      import('../bots/bot-effect-admission'),
+    ]);
+  const verify = async (): Promise<string | null> => {
+    try {
+      await assertBotChatScope({ projectId, worktreeId }, 'create');
+      return null;
+    } catch (error) {
+      return error instanceof Error
+        ? error.message
+        : 'This Bot chat is not available.';
+    }
+  };
+  const admission = captureLocalBotEffectAdmission(
+    botIdForProjectId(projectId) ?? undefined,
+  );
+  const refusal = await verify();
+  if (refusal !== null)
+    return {
+      kind: 'refused',
+      result: { commandId, revision: 0, outcome: 'rejected', reason: refusal },
+    };
+  return {
+    kind: 'admitted',
+    verify,
+    isCurrent: (): boolean => {
+      try {
+        return admission.assertCurrent();
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
+/**
  * Register pure transport adapters around a structurally injected service.
  * Returns cleanup for tests/application shutdown; delivery never affects commit.
  */
@@ -3558,28 +3667,122 @@ export function registerChatStateHandlers(
   registerIpcHandler<[unknown], ChatCommandResult>(
     IPC_CHANNELS.chatCommand,
     async (event, value) => {
-      // A remote controller's send or new chat commits only while its
-      // pairing holds, so one in flight when it is removed never goes out
-      // (CAN-7872). This computer's own windows have no such guard. A send
-      // that approves a plan review is left as it was: its approval is a
-      // separate write before the send commits, which the check cannot hold
-      // (CAN-7877).
-      const canCommit = approvesPlanReview(value)
-        ? undefined
-        : remoteBridgeCommitGuard(event.sender);
+      // A remote controller's send, new chat, answer or plan approval commits
+      // only while its pairing holds, so one in flight when it is removed
+      // never goes out (CAN-7872, CAN-7877). This computer's own windows
+      // have no such guard. A plan approval is saved in the plan store just
+      // before its message commits; the pairing is checked before each write.
+      // Its answer to a secret or person-only question is refused
+      // (`remoteController`, CAN-7865).
+      const oneWindow = remoteBridgeIsOneWindow(event.sender);
+      const canCommit = remoteBridgeCommitGuard(event.sender);
+      // A new tab in a Bot project needs an active Bot and a Work Entry of
+      // its own (CAN-7400 F1, F2), for this computer's windows and Remote
+      // Control alike. The Primary scope's one tab is provisioned by the host.
+      // A one-window session's create admits only registered workspace
+      // targets, which no Bot project is, and keeps its own refusal reason.
       try {
+        const botCreate = oneWindow ? null : await botTabCreateAdmission(value);
+        if (botCreate?.kind === 'refused') return botCreate.result;
+        const dispatchOptions = createChatCommandDispatchOptions(
+          port,
+          runtime.dispatcher,
+          runtime.resolveCaller(event),
+        );
+        if (oneWindow) {
+          const validated = validateChatCommandRequest(value);
+          const isCreate = validated.command.type === 'chat.create_tab';
+          const createScope = {
+            projectId: validated.projectId,
+            worktreeId: validated.worktreeId,
+          };
+          if (isCreate) {
+            if (canCommit?.() !== true) {
+              return {
+                commandId: validated.commandId,
+                revision: 0,
+                outcome: 'rejected',
+                reason:
+                  'The paired session no longer authorizes this chat creation.',
+              };
+            }
+            if (!(await isOneWindowCreateTargetRegistered(createScope))) {
+              return {
+                commandId: validated.commandId,
+                revision: 0,
+                outcome: 'rejected',
+                reason: ONE_WINDOW_CREATE_TARGET_UNAVAILABLE_REASON,
+              };
+            }
+          }
+          return await dispatchTrustedChatCommand(validated, {
+            ...dispatchOptions,
+            // Thinking and speed reach the live session through
+            // the settings host, as this computer's setters do (CAN-8142).
+            ...(validated.command.type === 'chat.patch_tab_settings' &&
+            isOneWindowModesPatch(validated.command.patch)
+              ? { throughSettingsHost: true }
+              : {}),
+            ...(canCommit === undefined
+              ? {}
+              : {
+                  executionOptions: {
+                    remoteController: true,
+                    canCommitSend: canCommit,
+                    canCommitSettings: canCommit,
+                    canCommitCreate: isCreate
+                      ? (): boolean =>
+                          canCommit() &&
+                          isOneWindowCreateTargetActive(createScope)
+                      : canCommit,
+                    ...(isCreate
+                      ? {
+                          // A chat created from another computer's window
+                          // keeps this computer's selected tab; the new tab
+                          // becomes active only in a scope with none.
+                          preserveActiveTab: true,
+                          verifyCanCommitCreate: async (): Promise<
+                            string | null
+                          > =>
+                            (await isOneWindowCreateTargetRegistered(
+                              createScope,
+                            ))
+                              ? null
+                              : ONE_WINDOW_CREATE_TARGET_UNAVAILABLE_REASON,
+                          prepareCreateTab: prepareOneWindowCreateTab,
+                        }
+                      : {}),
+                  },
+                }),
+          });
+        }
+        // A Bot create repeats its admission as it commits, so a Bot turned
+        // off or deleted, or an entry removed, after the check above writes
+        // nothing; a remote create also needs its pairing then.
+        const botCommit =
+          botCreate === null
+            ? {}
+            : {
+                canCommitCreate: (): boolean =>
+                  (canCommit === undefined || canCommit()) &&
+                  botCreate.isCurrent(),
+                verifyCanCommitCreate: botCreate.verify,
+              };
         return await dispatchChatCommandForLegacyIpc(value, {
-          ...createChatCommandDispatchOptions(
-            port,
-            runtime.dispatcher,
-            runtime.resolveCaller(event),
-          ),
-          ...(canCommit === undefined
+          ...dispatchOptions,
+          ...(canCommit === undefined && botCreate === null
             ? {}
             : {
                 executionOptions: {
-                  canCommitSend: canCommit,
-                  canCommitCreate: canCommit,
+                  ...(canCommit === undefined
+                    ? {}
+                    : {
+                        remoteController: true,
+                        canCommitSend: canCommit,
+                        canCommitCreate: canCommit,
+                        canCommitSettings: canCommit,
+                      }),
+                  ...botCommit,
                 },
               }),
         });

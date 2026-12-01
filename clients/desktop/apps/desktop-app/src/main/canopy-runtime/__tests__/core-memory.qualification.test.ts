@@ -1,4 +1,21 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import * as parseRunner from '../../memory/local/parse-runner';
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import {
+  APP_ADVISOR_BOT_ID,
+  isBotId,
+  projectIdForBotId,
+} from '@canopy/protocol/chat-targets';
 import {
   recordUsageSignals,
   readUsage,
@@ -33,13 +50,17 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  promises as fsPromises,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { isPathInside } from '@canopy/execution-engine/node/lib/path-safety';
+import { getBotMemoryDir } from '../../lib/paths';
 import {
+  CORE_MEMORY_INSTRUCTION_DEFINITIONS,
   MEMORY_GRANTS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
@@ -48,10 +69,41 @@ import type {
   SearchHit,
 } from '@canopy/desktop-shared/types';
 import type { LocalMemoryPolicy } from '../../memory/local/policy';
-import { readMemoryFile, searchMemory } from '../../memory/local/store';
+import {
+  readMemoryFile,
+  readMemoryIndex,
+  searchMemory,
+} from '../../memory/local/store';
+import { readFirstEnableSource } from '../../memory/sync/first-enable';
 import { LocalMemoryScopeReadOnlyError } from '../../memory/local/scope-manifest';
 import {
+  assertBotMemoryScopePathContained,
+  isBotMemoryScopeDir,
+  MemoryPathNotContainedError,
+  readMemoryText,
+  writeMemoryFileAtomically,
+} from '@canopy/memory-store/memory-files';
+import {
+  readConsolidationState,
+  recordConsolidationRun,
+} from '../../memory/local/consolidation-state';
+import { withMemoryWriteLock } from '../../memory/local/edit-coordination';
+import { localMemoryStore } from '../../memory/local/memory-store';
+import {
+  deleteLocalMemoryFile,
+  listLocalMemoryFiles,
+  mutateLocalMemoryItem,
+  readLocalMemoryDocument,
+  updateLocalMemoryFile,
+} from '../../memory/local/explorer';
+import {
+  localMemoryScopeDir,
+  resolveLocalMemoryScope,
+  setLocalMemoryReplicaLocator,
+} from '../../memory/local/scope-resolver';
+import {
   createCoreMemoryAdapter,
+  type BotMemoryTurn,
   type CoreMemoryHost,
 } from '../core-memory-adapter';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
@@ -60,6 +112,7 @@ import {
   createDesktopRuntime,
   type DesktopCanopyDispatcher,
 } from '../desktop-runtime';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../desktop-runtime-identity';
 
 const caller = (
   grants: CanopyCallerDescriptor['grants'],
@@ -72,6 +125,18 @@ const caller = (
 });
 const READ = caller([MEMORY_GRANTS.read]);
 const WRITE = caller([MEMORY_GRANTS.write]);
+const ADVISOR_EXECUTOR = {
+  principalId: 'local-desktop-user',
+  interfaceKind: 'mcp',
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  clientInstanceId: 'agent-action:chat-1',
+} satisfies Omit<CanopyCallerDescriptor, 'grants'>;
+const ADVISOR_RELAY = {
+  principalId: 'local-desktop-renderer:app-advisor',
+  interfaceKind: 'desktop',
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  clientInstanceId: 'renderer-relay:advisor-window',
+} satisfies Omit<CanopyCallerDescriptor, 'grants'>;
 const CHAT = { workspaceId: 'ws', worktreeId: 'wt' };
 const SOURCE = { provider: 'claude', chatId: 'chat-1' };
 const meta = (key: string): { idempotencyKey: string } => ({
@@ -81,6 +146,8 @@ const meta = (key: string): { idempotencyKey: string } => ({
 interface Calls {
   saves: { scope: LocalMemoryScopeRequest; text: string; origin?: unknown }[];
   searches: LocalMemoryScopeRequest[][];
+  reads: { scope: LocalMemoryScopeRequest; fileKey: string }[];
+  turns: BotMemoryTurn[];
   usage: { scope: LocalMemoryScopeRequest; keys: string[] }[];
   seeded: string[];
   changed: LocalMemoryScopeRequest[];
@@ -93,10 +160,14 @@ function fakeHost(options: {
   hits?: SearchHit[];
   files?: Record<string, string>;
   saveError?: Error;
+  /** The host's local-turn answer; absent leaves the member off the host. */
+  localTurn?: (turn: BotMemoryTurn) => Promise<boolean>;
 }): { host: CoreMemoryHost; calls: Calls } {
   const calls: Calls = {
     saves: [],
     searches: [],
+    reads: [],
+    turns: [],
     usage: [],
     seeded: [],
     changed: [],
@@ -127,7 +198,10 @@ function fakeHost(options: {
         calls.searches.push([...scopes]);
         return Promise.resolve(options.hits ?? []);
       },
-      readFile: (_scope, fileKey) => Promise.resolve(options.files?.[fileKey]),
+      readFile: (scope, fileKey) => {
+        calls.reads.push({ scope, fileKey });
+        return Promise.resolve(options.files?.[fileKey]);
+      },
       recordUsage: (scope, keys) => {
         calls.usage.push({ scope, keys });
         return Promise.resolve();
@@ -139,6 +213,12 @@ function fakeHost(options: {
     },
     changed: (scope) => calls.changed.push(scope),
   };
+  const localTurn = options.localTurn;
+  if (localTurn)
+    host.isLocalPersonBotTurn = (turn): Promise<boolean> => {
+      calls.turns.push(turn);
+      return localTurn(turn);
+    };
   return { host, calls };
 }
 
@@ -161,6 +241,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await Promise.all(runtimes.splice(0).map((runtime) => runtime.shutdown()));
+  expect(isPathInside(tmpdir(), root)).toBe(true);
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -291,6 +372,467 @@ describe('core.memory on the desktop dispatcher (CAN-5993)', () => {
     ).rejects.toMatchObject({
       payload: { code: 'core.memory.scopeReadOnly', message: readOnly.message },
     });
+  });
+
+  it.each([
+    {
+      name: 'custom Bot',
+      botId: 'bot_01arz3ndektsv4rrffq69g5fav',
+      identity: ADVISOR_RELAY,
+    },
+    {
+      name: 'default Bot executor',
+      botId: APP_ADVISOR_BOT_ID,
+      identity: ADVISOR_EXECUTOR,
+    },
+  ] as const)(
+    'refuses $name memory save, search, and read without using user memory',
+    async ({ botId, identity }) => {
+      const { host, calls } = fakeHost({
+        policy: { kind: 'bot', botId },
+        files: { 'MEMORY.md': '# User memory' },
+      });
+      const runtime = runtimeWith(host);
+      const projectId = projectIdForBotId(botId);
+      const scope = { workspaceId: projectId, worktreeId: projectId };
+      const refusal = { payload: { code: 'core.memory.policyUnavailable' } };
+      const metadata = meta('bot-no-user-fallback');
+      await expect(
+        runtime.instruction(
+          'core.memory.entry.append',
+          {
+            scope,
+            memory: 'user',
+            content: 'Bot note',
+            source: SOURCE,
+            _meta: metadata,
+          },
+          { caller: { ...identity, grants: WRITE.grants }, metadata },
+        ),
+      ).rejects.toMatchObject(refusal);
+      await expect(
+        runtime.query(
+          'core.memory.search',
+          { scope, query: 'memory' },
+          { caller: { ...identity, grants: READ.grants } },
+        ),
+      ).rejects.toMatchObject(refusal);
+      await expect(
+        runtime.query(
+          'core.memory.entry.get',
+          { scope, memory: 'user', fileKey: 'MEMORY.md' },
+          { caller: { ...identity, grants: READ.grants } },
+        ),
+      ).rejects.toMatchObject(refusal);
+      expect(calls.saves).toEqual([]);
+      expect(calls.searches).toEqual([]);
+      expect(calls.usage).toEqual([]);
+      expect(calls.changed).toEqual([]);
+    },
+  );
+
+  const CUSTOM_BOT_ID = 'bot_01arz3ndektsv4rrffq69g5fav';
+  const botChat = (
+    botId: string,
+  ): { workspaceId: string; worktreeId: string } => {
+    if (!isBotId(botId)) throw new Error(`Not a Bot ID: ${botId}`);
+    const projectId = projectIdForBotId(botId);
+    return { workspaceId: projectId, worktreeId: projectId };
+  };
+  type Identity = Omit<CanopyCallerDescriptor, 'grants'>;
+  const GENERIC_AGENT: Identity = {
+    principalId: 'desktop-agent-memory',
+    clientInstanceId: 'desktop-main',
+    authorityId: 'local',
+    interfaceKind: 'mcp',
+  };
+  /** Save, search and read through every operation, each refused. */
+  async function expectBotRefusals(
+    runtime: DesktopCanopyDispatcher,
+    scope: { workspaceId: string; worktreeId: string },
+    identity: Identity,
+    key: string,
+    code:
+      | 'core.memory.policyUnavailable'
+      | 'core.memory.disabled' = 'core.memory.policyUnavailable',
+  ): Promise<unknown[]> {
+    const refusals: unknown[] = [];
+    const caught = async (run: Promise<unknown>): Promise<void> => {
+      const error = await run.then(
+        () => new Error('The Bot memory call was not refused.'),
+        (reason: unknown) => reason,
+      );
+      expect(error).toMatchObject({
+        payload: { kind: 'failed_precondition', code },
+      });
+      refusals.push(error instanceof Error ? error.message : error);
+    };
+    for (const memory of ['user', 'workspace', 'bot'] as const) {
+      const metadata = meta(`${key}-${memory}`);
+      await caught(
+        runtime.instruction(
+          'core.memory.entry.append',
+          {
+            scope,
+            memory,
+            content: 'Bot note',
+            source: SOURCE,
+            _meta: metadata,
+          },
+          { caller: { ...identity, grants: WRITE.grants }, metadata },
+        ),
+      );
+      await caught(
+        runtime.query(
+          'core.memory.entry.get',
+          { scope, memory, fileKey: 'MEMORY.md' },
+          { caller: { ...identity, grants: READ.grants } },
+        ),
+      );
+    }
+    await caught(
+      runtime.query(
+        'core.memory.search',
+        { scope, query: 'memory' },
+        { caller: { ...identity, grants: READ.grants } },
+      ),
+    );
+    return refusals;
+  }
+
+  it.each([
+    { name: 'renderer relay', identity: ADVISOR_RELAY, localTurn: undefined },
+    {
+      name: 'generic agent tools',
+      identity: GENERIC_AGENT,
+      localTurn: undefined,
+    },
+    {
+      name: 'executor with no turn origin from the host',
+      identity: ADVISOR_EXECUTOR,
+      localTurn: undefined,
+    },
+    {
+      name: 'executor on a Portal, paired-viewer or bridge turn',
+      identity: ADVISOR_EXECUTOR,
+      localTurn: (): Promise<boolean> => Promise.resolve(false),
+    },
+    {
+      name: 'executor whose turn origin cannot be read',
+      identity: ADVISOR_EXECUTOR,
+      localTurn: (): Promise<boolean> =>
+        Promise.reject(new Error('Turn origin unavailable')),
+    },
+  ])(
+    'gives a $name caller under a Bot policy no Bot memory and no user memory (R7-D01, R8-D02, R8-D04)',
+    async ({ identity, localTurn }) => {
+      for (const botId of [APP_ADVISOR_BOT_ID, CUSTOM_BOT_ID]) {
+        if (!isBotId(botId)) throw new Error(`Not a Bot ID: ${botId}`);
+        const { host, calls } = fakeHost({
+          policy: { kind: 'bot', botId },
+          files: { 'MEMORY.md': '# User memory' },
+          ...(localTurn ? { localTurn } : {}),
+        });
+        const refusals = await expectBotRefusals(
+          runtimeWith(host),
+          botChat(botId),
+          identity,
+          `refused-${botId}`,
+        );
+        // One answer, whatever the reason.
+        expect(new Set(refusals).size).toBe(1);
+        expect(calls.saves).toEqual([]);
+        expect(calls.searches).toEqual([]);
+        expect(calls.reads).toEqual([]);
+        expect(calls.usage).toEqual([]);
+        expect(calls.seeded).toEqual([]);
+        expect(calls.changed).toEqual([]);
+      }
+    },
+  );
+
+  it('serves a Bot’s own chat on a local person’s turn its Bot scope and user memory, with the Bot only from the policy', async () => {
+    const chat = botChat(CUSTOM_BOT_ID);
+    const { host, calls } = fakeHost({
+      policy: { kind: 'bot', botId: CUSTOM_BOT_ID },
+      files: { 'topics/plants.md': '# Plants', 'MEMORY.md': '# User memory' },
+      hits: [
+        { scope: 'bot', fileKey: 'topics/plants.md', snippet: 'fern' },
+        {
+          scope: 'user',
+          fileKey: 'MEMORY.md',
+          snippet: 'fern',
+          heading: 'Home',
+        },
+      ],
+      localTurn: (turn) =>
+        Promise.resolve(
+          turn.chatId === 'chat-1' && turn.projectId === chat.workspaceId,
+        ),
+    });
+    const runtime = runtimeWith(host);
+    const executor = (
+      grants: CanopyCallerDescriptor['grants'],
+    ): CanopyCallerDescriptor => ({ ...ADVISOR_EXECUTOR, grants });
+    const append = (memory: 'user' | 'workspace' | 'bot'): Promise<unknown> => {
+      const metadata = meta(`own-${memory}`);
+      return runtime.instruction(
+        'core.memory.entry.append',
+        {
+          scope: chat,
+          memory,
+          content: `A ${memory} note`,
+          source: SOURCE,
+          _meta: metadata,
+        },
+        { caller: executor(WRITE.grants), metadata },
+      );
+    };
+    await expect(append('bot')).resolves.toEqual({
+      memory: 'bot',
+      fileKey: 'inbox/note-1.md',
+    });
+    await expect(append('workspace')).resolves.toEqual({
+      memory: 'workspace',
+      fileKey: 'inbox/note-2.md',
+    });
+    await expect(append('user')).resolves.toEqual({
+      memory: 'user',
+      fileKey: 'inbox/note-3.md',
+    });
+    const bot = { scope: 'bot', botId: CUSTOM_BOT_ID } as const;
+    expect(calls.saves).toEqual([
+      { scope: bot, text: 'A bot note' },
+      { scope: bot, text: 'A workspace note' },
+      { scope: { scope: 'user' }, text: 'A user note' },
+    ]);
+    expect(calls.changed).toEqual([bot, bot, { scope: 'user' }]);
+
+    await expect(
+      runtime.query(
+        'core.memory.search',
+        { scope: chat, query: 'fern' },
+        { caller: executor(READ.grants) },
+      ),
+    ).resolves.toEqual({
+      hits: [
+        {
+          memory: 'bot',
+          fileKey: 'topics/plants.md',
+          heading: null,
+          snippet: 'fern',
+        },
+        {
+          memory: 'user',
+          fileKey: 'MEMORY.md',
+          heading: 'Home',
+          snippet: 'fern',
+        },
+      ],
+    });
+    // The Bot's own scope first, then user memory; never a project scope.
+    expect(calls.searches).toEqual([[bot, { scope: 'user' }]]);
+    expect(calls.usage).toEqual([
+      { scope: { scope: 'user' }, keys: ['MEMORY.md'] },
+      { scope: bot, keys: ['topics/plants.md'] },
+    ]);
+
+    for (const memory of ['bot', 'workspace'] as const)
+      await expect(
+        runtime.query(
+          'core.memory.entry.get',
+          { scope: chat, memory, fileKey: 'topics/plants.md' },
+          { caller: executor(READ.grants) },
+        ),
+      ).resolves.toEqual({
+        memory,
+        fileKey: 'topics/plants.md',
+        content: '# Plants',
+      });
+    await expect(
+      runtime.query(
+        'core.memory.entry.get',
+        { scope: chat, memory: 'user', fileKey: 'MEMORY.md' },
+        { caller: executor(READ.grants) },
+      ),
+    ).resolves.toMatchObject({ memory: 'user', content: '# User memory' });
+    expect(calls.reads).toEqual([
+      { scope: bot, fileKey: 'topics/plants.md' },
+      { scope: bot, fileKey: 'topics/plants.md' },
+      { scope: { scope: 'user' }, fileKey: 'MEMORY.md' },
+    ]);
+    // The host is asked about this chat's turn, for the Bot the policy found.
+    expect(new Set(calls.turns.map((turn) => JSON.stringify(turn)))).toEqual(
+      new Set([
+        JSON.stringify({
+          botId: CUSTOM_BOT_ID,
+          projectId: chat.workspaceId,
+          chatId: 'chat-1',
+        }),
+      ]),
+    );
+
+    // Another chat of the same Bot, not on a local turn, is refused.
+    await expectBotRefusals(
+      runtime,
+      chat,
+      { ...ADVISOR_EXECUTOR, clientInstanceId: 'agent-action:chat-2' },
+      'other-chat',
+    );
+    expect(calls.saves).toHaveLength(3);
+  });
+
+  it('answers the default Bot’s executor that memory is off with Bots off, and keeps its other callers on user memory as before (N1, R7-D06)', async () => {
+    const chat = {
+      workspaceId: APP_ADVISOR_PROJECT_ID,
+      worktreeId: APP_ADVISOR_PROJECT_ID,
+    };
+    const { host, calls } = fakeHost({
+      policy: { kind: 'unscoped' },
+      files: { 'MEMORY.md': '# User memory' },
+      localTurn: () => Promise.resolve(true),
+    });
+    const runtime = runtimeWith(host);
+    const refusals = await expectBotRefusals(
+      runtime,
+      chat,
+      ADVISOR_EXECUTOR,
+      'bots-off',
+      'core.memory.disabled',
+    );
+    expect(new Set(refusals)).toEqual(
+      new Set([
+        'Memory is off for this Bot. Do not call SaveMemory, SearchMemory or ReadMemory.',
+      ]),
+    );
+    expect(calls.saves).toEqual([]);
+    expect(calls.reads).toEqual([]);
+    const metadata = meta('bots-off-generic');
+    await expect(
+      runtime.instruction(
+        'core.memory.entry.append',
+        {
+          scope: chat,
+          memory: 'user',
+          content: 'Use pnpm.',
+          source: SOURCE,
+          _meta: metadata,
+        },
+        { caller: WRITE, metadata },
+      ),
+    ).resolves.toEqual({ memory: 'user', fileKey: 'inbox/note-1.md' });
+    expect(calls.saves).toEqual([
+      { scope: { scope: 'user' }, text: 'Use pnpm.' },
+    ]);
+  });
+
+  it('refuses the Bot scope to a chat that is not a Bot’s, and keeps its user and project memory', async () => {
+    for (const policy of [
+      { kind: 'unscoped' },
+      { kind: 'scoped', workspaceId: 'ws', privateMemory: false },
+    ] as const) {
+      const { host, calls } = fakeHost({
+        policy,
+        files: { 'MEMORY.md': '# Memory' },
+      });
+      const runtime = runtimeWith(host);
+      const metadata = meta(`non-bot-${policy.kind}`);
+      const refusal = {
+        payload: {
+          kind: 'failed_precondition',
+          code: 'core.memory.scopeUnavailable',
+          message: 'Bot memory is available only in a Bot’s own chat.',
+        },
+      };
+      await expect(
+        runtime.instruction(
+          'core.memory.entry.append',
+          {
+            scope: CHAT,
+            memory: 'bot',
+            content: 'x',
+            source: SOURCE,
+            _meta: metadata,
+          },
+          { caller: WRITE, metadata },
+        ),
+      ).rejects.toMatchObject(refusal);
+      await expect(
+        runtime.query(
+          'core.memory.entry.get',
+          { scope: CHAT, memory: 'bot', fileKey: 'MEMORY.md' },
+          { caller: READ },
+        ),
+      ).rejects.toMatchObject(refusal);
+      expect(calls.saves).toEqual([]);
+      expect(calls.reads).toEqual([]);
+      await expect(
+        runtime.query(
+          'core.memory.entry.get',
+          { scope: CHAT, memory: 'user', fileKey: 'MEMORY.md' },
+          { caller: READ },
+        ),
+      ).resolves.toEqual({
+        memory: 'user',
+        fileKey: 'MEMORY.md',
+        content: '# Memory',
+      });
+    }
+  });
+
+  it('takes no Bot ID on the wire, and chat learning never names a Bot scope', async () => {
+    const { host, calls } = fakeHost({
+      policy: { kind: 'bot', botId: CUSTOM_BOT_ID },
+      localTurn: () => Promise.resolve(true),
+    });
+    const runtime = runtimeWith(host);
+    const chat = botChat(CUSTOM_BOT_ID);
+    const metadata = meta('bot-id-field');
+    const invalid = { payload: { kind: 'invalid_argument' } };
+    // A request that also names a Bot, as a caller outside TypeScript could.
+    const botId = 'bot_01arz3ndektsv4rrffq69g5faw';
+    const appendWithBot = {
+      scope: chat,
+      memory: 'bot' as const,
+      content: 'x',
+      source: SOURCE,
+      botId,
+      _meta: metadata,
+    };
+    const getWithBot = {
+      scope: chat,
+      memory: 'bot' as const,
+      fileKey: 'MEMORY.md',
+      botId,
+    };
+    const searchWithBot = { scope: chat, query: 'x', botId };
+    await expect(
+      runtime.instruction('core.memory.entry.append', appendWithBot, {
+        caller: { ...ADVISOR_EXECUTOR, grants: WRITE.grants },
+        metadata,
+      }),
+    ).rejects.toMatchObject(invalid);
+    await expect(
+      runtime.query('core.memory.entry.get', getWithBot, {
+        caller: { ...ADVISOR_EXECUTOR, grants: READ.grants },
+      }),
+    ).rejects.toMatchObject(invalid);
+    await expect(
+      runtime.query('core.memory.search', searchWithBot, {
+        caller: { ...ADVISOR_EXECUTOR, grants: READ.grants },
+      }),
+    ).rejects.toMatchObject(invalid);
+    // Chat learning's own memory kind has no `bot`; the scheduler's
+    // `workspace` request still parses.
+    const learn =
+      CORE_MEMORY_INSTRUCTION_DEFINITIONS['core.memory.chats.learn'];
+    expect(learn.params.safeParse({ memory: 'bot' }).success).toBe(false);
+    expect(
+      learn.params.safeParse({ memory: 'workspace', workspaceId: 'ws' })
+        .success,
+    ).toBe(true);
+    expect(calls.policies).toBe(0);
+    expect(calls.saves).toEqual([]);
   });
 
   it('searches the scopes the policy allows and records usage as a side effect', async () => {
@@ -424,6 +966,7 @@ describe('core.memory.entry.append over the real store (CAN-5993)', () => {
     } finally {
       if (previous === undefined) delete process.env.CANOPY_DATA_DIR;
       else process.env.CANOPY_DATA_DIR = previous;
+      expect(isPathInside(tmpdir(), dataDir)).toBe(true);
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
@@ -499,6 +1042,7 @@ describe('saved memory consolidation and explorer status (CAN-6056)', () => {
     } finally {
       if (previous === undefined) delete process.env.CANOPY_DATA_DIR;
       else process.env.CANOPY_DATA_DIR = previous;
+      expect(isPathInside(tmpdir(), dataDir)).toBe(true);
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
@@ -943,6 +1487,7 @@ it('records one generic sync delta for a positive signal and reuses it on retry'
     ).toBe(1);
   } finally {
     setLocalMemoryReplicaHooks(null);
+    expect(isPathInside(tmpdir(), dir)).toBe(true);
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -977,6 +1522,668 @@ it('keeps missing signal counters unknown when legacy rows share an identity', a
       { citationCount: 1, usageSignalCount: 0 },
     );
   } finally {
+    expect(isPathInside(tmpdir(), dir)).toBe(true);
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+const rawBotMemoryTestId = `bot_${'1'.repeat(26)}`;
+if (!isBotId(rawBotMemoryTestId)) throw new Error('Invalid test Bot ID');
+const botMemoryTestId = rawBotMemoryTestId;
+const rawOtherBotMemoryTestId = `bot_${'2'.repeat(26)}`;
+if (!isBotId(rawOtherBotMemoryTestId)) throw new Error('Invalid test Bot ID');
+const otherBotMemoryTestId = rawOtherBotMemoryTestId;
+const botMemoryTestScope: LocalMemoryScopeRequest = {
+  scope: 'bot',
+  botId: botMemoryTestId,
+};
+
+it('rejects malformed Bot IDs before projecting a memory path', () => {
+  const previousDataDir = process.env.CANOPY_DATA_DIR;
+  const tempParent = tmpdir();
+  const ownedRoot = mkdtempSync(join(tempParent, 'bot-memory-malformed-id-'));
+  if (!isPathInside(tempParent, ownedRoot)) {
+    throw new Error('Malformed-ID test cleanup root escaped its temp parent');
+  }
+  const dataDir = join(ownedRoot, 'data');
+  try {
+    mkdirSync(dataDir);
+    process.env.CANOPY_DATA_DIR = dataDir;
+    const projectMalformedPath = (): unknown =>
+      Reflect.apply(getBotMemoryDir, undefined, ['bot_../x']);
+    expect(projectMalformedPath).toThrow('Malformed Bot ID');
+  } finally {
+    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previousDataDir;
+    rmSync(ownedRoot, { recursive: true, force: true });
+  }
+});
+
+it('keeps Bot scopes device-local while user and workspace scopes use replicas', async () => {
+  const previousDataDir = process.env.CANOPY_DATA_DIR;
+  process.env.CANOPY_DATA_DIR = root;
+  const replicaScopes: LocalMemoryScopeRequest[] = [];
+  setLocalMemoryReplicaLocator({
+    signedInAccountId: () => 'account',
+    replicaDir: (_accountId, scope) => {
+      replicaScopes.push(scope);
+      return join(
+        root,
+        'replicas',
+        scope.scope,
+        scope.scope === 'workspace' ? scope.workspaceId : 'user',
+      );
+    },
+  });
+  try {
+    const bot = resolveLocalMemoryScope(botMemoryTestScope);
+    expect(bot).toMatchObject({
+      dir: join(root, 'bots', botMemoryTestId, 'memory'),
+      location: 'device-local',
+      accountId: null,
+      signedInAccountId: 'account',
+    });
+    expect(localMemoryScopeDir(botMemoryTestScope)).toBe(
+      join(root, 'bots', botMemoryTestId, 'memory'),
+    );
+    expect(replicaScopes).toEqual([]);
+    expect(isBotMemoryScopeDir(bot.dir)).toBe(true);
+    expect(isBotMemoryScopeDir(join(root, 'user'))).toBe(false);
+    await expect(
+      assertBotMemoryScopePathContained(join(root, 'user')),
+    ).resolves.toBeUndefined();
+
+    const user = resolveLocalMemoryScope({ scope: 'user' });
+    const workspace = resolveLocalMemoryScope({
+      scope: 'workspace',
+      workspaceId: 'ws',
+    });
+    expect(user).toMatchObject({
+      dir: join(root, 'replicas', 'user', 'user'),
+      location: 'account-replica',
+    });
+    expect(workspace).toMatchObject({
+      dir: join(root, 'replicas', 'workspace', 'ws'),
+      location: 'account-replica',
+    });
+    expect(replicaScopes).toEqual([
+      { scope: 'user' },
+      { scope: 'workspace', workspaceId: 'ws' },
+    ]);
+  } finally {
+    setLocalMemoryReplicaLocator(null);
+    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previousDataDir;
+  }
+});
+
+type BotMemoryLinkLocation = 'bots' | 'bot' | 'memory';
+type BotMemoryLinkTarget = 'outside' | 'inside';
+const botMemoryLinkCases: readonly [
+  string,
+  BotMemoryLinkLocation,
+  BotMemoryLinkTarget,
+][] = [
+  ['bots/', 'bots', 'outside'],
+  ['bots/<botId>/', 'bot', 'outside'],
+  ['bots/<botId>/memory/', 'memory', 'outside'],
+  ['bots/<botId>/', 'bot', 'inside'],
+  ['bots/<botId>/memory/', 'memory', 'inside'],
+];
+
+async function installBotMemoryLink(
+  location: BotMemoryLinkLocation,
+  targetKind: BotMemoryLinkTarget,
+): Promise<{
+  ownedRoot: string;
+  previousDataDir: string | undefined;
+  linkedMemory: string;
+}> {
+  const previousDataDir = process.env.CANOPY_DATA_DIR;
+  const tempParent = tmpdir();
+  const ownedRoot = await mkdtemp(join(tempParent, 'bot-memory-golden-'));
+  if (!isPathInside(tempParent, ownedRoot)) {
+    throw new Error('Bot link test cleanup root escaped its temp parent');
+  }
+  const dataDir = join(ownedRoot, 'data');
+  const externalRoot = join(ownedRoot, 'external');
+  try {
+    await mkdir(dataDir);
+    await mkdir(externalRoot);
+    process.env.CANOPY_DATA_DIR = dataDir;
+    const botsRoot = join(dataDir, 'bots');
+    const botRoot = join(botsRoot, botMemoryTestId);
+    const memoryRoot = join(botRoot, 'memory');
+
+    let linkTarget: string;
+    let linkedMemory: string;
+    if (targetKind === 'outside') {
+      linkTarget = externalRoot;
+      linkedMemory =
+        location === 'bots'
+          ? join(externalRoot, botMemoryTestId, 'memory')
+          : location === 'bot'
+            ? join(externalRoot, 'memory')
+            : externalRoot;
+    } else {
+      const otherBotRoot = join(botsRoot, otherBotMemoryTestId);
+      linkedMemory = join(otherBotRoot, 'memory');
+      linkTarget = location === 'bot' ? otherBotRoot : linkedMemory;
+    }
+
+    await mkdir(linkedMemory, { recursive: true });
+    await writeFile(join(linkedMemory, 'MEMORY.md'), 'target Bot memory');
+
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    if (location === 'bots') {
+      await symlink(linkTarget, botsRoot, linkType);
+    } else if (location === 'bot') {
+      await mkdir(botsRoot, { recursive: true });
+      await symlink(linkTarget, botRoot, linkType);
+    } else {
+      await mkdir(botRoot, { recursive: true });
+      await symlink(linkTarget, memoryRoot, linkType);
+    }
+    return { ownedRoot, previousDataDir, linkedMemory };
+  } catch (error) {
+    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previousDataDir;
+    await rm(ownedRoot, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+it.each(botMemoryLinkCases)(
+  'refuses Bot memory reads and writes when %s links to %s',
+  async (_label, location, targetKind) => {
+    const { ownedRoot, previousDataDir, linkedMemory } =
+      await installBotMemoryLink(location, targetKind);
+    try {
+      const outcomes = await Promise.allSettled([
+        localMemoryStore.readIndex(botMemoryTestScope),
+        localMemoryStore.saveNote(botMemoryTestScope, {
+          text: 'Keep this Bot-only fact.',
+          source: { provider: 'claude', chatId: 'bot-memory-link-golden' },
+        }),
+      ]);
+      expect(outcomes).toHaveLength(2);
+      for (const outcome of outcomes) {
+        expect(outcome.status).toBe('rejected');
+        if (outcome.status === 'rejected') {
+          expect(outcome.reason).toBeInstanceOf(MemoryPathNotContainedError);
+        }
+      }
+      expect(await readFile(join(linkedMemory, 'MEMORY.md'), 'utf8')).toBe(
+        'target Bot memory',
+      );
+      expect(existsSync(join(linkedMemory, 'inbox'))).toBe(false);
+    } finally {
+      if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previousDataDir;
+      await rm(ownedRoot, { recursive: true, force: true });
+    }
+  },
+);
+
+describe('local memory filesystem isolation (HOLD-2)', () => {
+  const userScope = { scope: 'user' } satisfies LocalMemoryScopeRequest;
+  const botText = '# Bot memory\nThis fact stays in Bot memory.\n';
+  const userText = '# User memory\nThis fact belongs to the user.\n';
+  const directoryLink = process.platform === 'win32' ? 'junction' : 'dir';
+  let previousDataDir: string | undefined;
+  let dataDir: string;
+  let userDir: string;
+  let botDir: string;
+
+  beforeEach(async () => {
+    previousDataDir = process.env.CANOPY_DATA_DIR;
+    dataDir = join(await realpath(root), 'data');
+    userDir = join(dataDir, 'memory');
+    botDir = join(dataDir, 'bots', botMemoryTestId, 'memory');
+    await mkdir(botDir, { recursive: true });
+    process.env.CANOPY_DATA_DIR = dataDir;
+  });
+
+  afterEach(() => {
+    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previousDataDir;
+  });
+
+  it.each([
+    userScope,
+    { scope: 'workspace', workspaceId: 'hold2-fixture' },
+  ] satisfies LocalMemoryScopeRequest[])(
+    'refuses a $scope memory root linked into Bot storage',
+    async (scope) => {
+      const scopeDir =
+        scope.scope === 'user'
+          ? userDir
+          : join(dataDir, 'workspaces', scope.workspaceId, 'memory');
+      const linkTarget =
+        scope.scope === 'user' ? botDir : join(dataDir, 'bots');
+      const botIndex = join(linkTarget, 'MEMORY.md');
+      await writeFile(botIndex, botText);
+      await mkdir(dirname(scopeDir), { recursive: true });
+      await symlink(linkTarget, scopeDir, directoryLink);
+
+      await expect(localMemoryStore.readIndex(scope)).rejects.toBeInstanceOf(
+        MemoryPathNotContainedError,
+      );
+      await expect(readFirstEnableSource(scopeDir)).rejects.toBeInstanceOf(
+        MemoryPathNotContainedError,
+      );
+      await expect(
+        writeMemoryFileAtomically(
+          scopeDir,
+          join(scopeDir, 'MEMORY.md'),
+          userText,
+        ),
+      ).rejects.toBeInstanceOf(MemoryPathNotContainedError);
+      expect(await readFile(botIndex, 'utf8')).toBe(botText);
+    },
+  );
+
+  it('refuses a user index leaf linked into Bot storage without replacing it', async () => {
+    const botIndex = join(botDir, 'MEMORY.md');
+    const userIndex = join(userDir, 'MEMORY.md');
+    await mkdir(userDir);
+    await writeFile(botIndex, botText);
+    await symlink(botIndex, userIndex, 'file');
+
+    await expect(localMemoryStore.readIndex(userScope)).rejects.toBeInstanceOf(
+      MemoryPathNotContainedError,
+    );
+    await expect(
+      writeMemoryFileAtomically(userDir, userIndex, userText),
+    ).rejects.toBeInstanceOf(MemoryPathNotContainedError);
+    expect((await lstat(userIndex)).isSymbolicLink()).toBe(true);
+    expect(await readFile(botIndex, 'utf8')).toBe(botText);
+  });
+
+  it('reads user memory through a dotfiles root and leaf outside Bot storage', async () => {
+    const dotfilesMemory = join(await realpath(root), '.dotfiles', 'memory');
+    const dotfilesIndex = join(dotfilesMemory, 'index.md');
+    await mkdir(dotfilesMemory, { recursive: true });
+    await writeFile(dotfilesIndex, userText);
+    await symlink(dotfilesIndex, join(dotfilesMemory, 'MEMORY.md'), 'file');
+    await symlink(dotfilesMemory, userDir, directoryLink);
+
+    const result = await localMemoryStore.readIndex(userScope);
+    expect(result?.text).toContain(userText.trim());
+  });
+
+  it.each(['inside', 'outside'])(
+    'refuses a Bot index leaf linked %s its memory root',
+    async (location) => {
+      const target = join(location === 'inside' ? botDir : dataDir, 'index.md');
+      await writeFile(target, botText);
+      await symlink(target, join(botDir, 'MEMORY.md'), 'file');
+
+      await expect(readMemoryIndex(botDir)).rejects.toBeInstanceOf(
+        MemoryPathNotContainedError,
+      );
+      await expect(readFirstEnableSource(botDir)).rejects.toBeInstanceOf(
+        MemoryPathNotContainedError,
+      );
+    },
+  );
+
+  it('refuses a Bot topic behind a directory link even within its memory root', async () => {
+    const topicSource = join(botDir, 'topic-source');
+    const topics = join(botDir, 'topics');
+    await mkdir(topicSource);
+    await writeFile(join(topicSource, 'fixture.md'), botText);
+    await symlink(topicSource, topics, directoryLink);
+
+    await expect(
+      readMemoryText(join(topics, 'fixture.md'), botDir),
+    ).rejects.toBeInstanceOf(MemoryPathNotContainedError);
+  });
+
+  describe.each([
+    ['user', 'memory'],
+    ['project', join('workspaces', 'hold2-explorer', 'memory')],
+  ])('the Memory Explorer in a %s scope refuses links', (_label, relDir) => {
+    const refusal = 'Memory links cannot be edited.';
+    const outsideText = '# Outside\nNot memory.\n';
+    const sha = (text: string): string =>
+      createHash('sha256').update(text).digest('hex');
+    let scopeDir: string;
+    let outsideDir: string;
+    let outsideFile: string;
+
+    let parse: jest.SpyInstance;
+    beforeEach(async () => {
+      // The parse worker's script is not built under Jest; the refusals
+      // under test come before any parse.
+      parse = jest
+        .spyOn(parseRunner, 'parseMemoryDocumentInWorker')
+        .mockImplementation((fileKey, content) =>
+          Promise.resolve({
+            fileKey,
+            revision: sha(content),
+            items: [],
+          }),
+        );
+      scopeDir = join(dataDir, relDir);
+      outsideDir = join(await realpath(root), 'outside');
+      outsideFile = join(outsideDir, 'note.md');
+      await mkdir(outsideDir, { recursive: true });
+      await mkdir(join(scopeDir, 'topics'), { recursive: true });
+      await mkdir(join(scopeDir, 'inbox'), { recursive: true });
+      await writeFile(outsideFile, outsideText);
+    });
+
+    afterEach(() => parse.mockRestore());
+
+    async function expectAllRefused(fileKey: string): Promise<void> {
+      const request = { fileKey, revision: sha(outsideText) };
+      await expect(readLocalMemoryDocument(scopeDir, fileKey)).rejects.toThrow(
+        refusal,
+      );
+      await expect(
+        updateLocalMemoryFile(scopeDir, { ...request, body: 'Replaced.' }),
+      ).rejects.toThrow(refusal);
+      await expect(
+        mutateLocalMemoryItem(scopeDir, { ...request, itemId: '0:1' }),
+      ).rejects.toThrow(refusal);
+      // The index is never deletable; its refusal is not about links.
+      if (fileKey !== 'MEMORY.md') {
+        await expect(deleteLocalMemoryFile(scopeDir, request)).rejects.toThrow(
+          refusal,
+        );
+      }
+      expect(await readFile(outsideFile, 'utf8')).toBe(outsideText);
+    }
+
+    it.each(['topics', 'inbox'])(
+      'refuses a %s file linked outside the memory folder',
+      async (folder) => {
+        const leaf = join(scopeDir, folder, 'linked.md');
+        await symlink(outsideFile, leaf, 'file');
+        await expectAllRefused(`${folder}/linked.md`);
+        expect((await lstat(leaf)).isSymbolicLink()).toBe(true);
+      },
+    );
+
+    it('refuses a topic linked to a file inside the memory folder', async () => {
+      const real = join(scopeDir, 'topics', 'real.md');
+      const leaf = join(scopeDir, 'topics', 'alias.md');
+      await writeFile(real, outsideText);
+      await symlink(real, leaf, 'file');
+      await expectAllRefused('topics/alias.md');
+      expect((await lstat(leaf)).isSymbolicLink()).toBe(true);
+      expect(await readFile(real, 'utf8')).toBe(outsideText);
+    });
+
+    it('refuses a linked index without replacing the link', async () => {
+      const index = join(scopeDir, 'MEMORY.md');
+      await symlink(outsideFile, index, 'file');
+      await expectAllRefused('MEMORY.md');
+      expect((await lstat(index)).isSymbolicLink()).toBe(true);
+    });
+
+    it.each(['topics', 'inbox'])(
+      'refuses a %s folder relinked outside the memory folder',
+      async (folder) => {
+        await rm(join(scopeDir, folder), { recursive: true });
+        await symlink(outsideDir, join(scopeDir, folder), directoryLink);
+        await expectAllRefused(`${folder}/note.md`);
+        expect(await readdir(outsideDir)).toEqual(['note.md']);
+      },
+    );
+
+    it.each(['MEMORY.md', 'topics/gone.md'])(
+      'fails %s linked to a missing target as a missing file',
+      async (fileKey) => {
+        const leaf = join(scopeDir, fileKey);
+        await symlink(join(outsideDir, 'gone.md'), leaf, 'file');
+        const request = { fileKey, revision: sha(outsideText) };
+        await expect(
+          readLocalMemoryDocument(scopeDir, fileKey),
+        ).rejects.toHaveProperty('code', 'ENOENT');
+        await expect(
+          updateLocalMemoryFile(scopeDir, { ...request, body: 'Replaced.' }),
+        ).rejects.toHaveProperty('code', 'ENOENT');
+        expect(
+          (await listLocalMemoryFiles(scopeDir)).map((file) => file.fileKey),
+        ).toEqual([]);
+        expect((await lstat(leaf)).isSymbolicLink()).toBe(true);
+        expect(await readdir(outsideDir)).toEqual(['note.md']);
+      },
+    );
+
+    it('lists no linked file or folder', async () => {
+      await writeFile(join(scopeDir, 'topics', 'plain.md'), '# Plain\n');
+      await symlink(outsideFile, join(scopeDir, 'topics', 'linked.md'), 'file');
+      await rm(join(scopeDir, 'inbox'), { recursive: true });
+      await symlink(outsideDir, join(scopeDir, 'inbox'), directoryLink);
+      const files = await listLocalMemoryFiles(scopeDir);
+      expect(files.map((file) => file.fileKey)).toEqual(['topics/plain.md']);
+    });
+  });
+
+  describe.each([
+    ['user', userScope],
+    ['project', { scope: 'workspace', workspaceId: 'hold2-missing' }],
+  ] satisfies [string, LocalMemoryScopeRequest][])(
+    'a %s scope reads an unresolvable link as a missing file',
+    (_label, scope) => {
+      let scopeDir: string;
+      let gone: string;
+      const query = 'unresolvable fixture';
+
+      beforeEach(async () => {
+        scopeDir =
+          scope.scope === 'workspace'
+            ? join(dataDir, 'workspaces', scope.workspaceId, 'memory')
+            : userDir;
+        gone = join(await realpath(root), 'gone');
+        await mkdir(join(scopeDir, 'topics'), { recursive: true });
+        await mkdir(join(scopeDir, 'inbox'), { recursive: true });
+        await writeFile(
+          join(scopeDir, 'MEMORY.md'),
+          '# Index\nUnresolvable fixture index.\n',
+        );
+        await writeFile(
+          join(scopeDir, 'topics', 'kept.md'),
+          '# Kept\nUnresolvable fixture topic.\n',
+        );
+        await writeFile(
+          join(scopeDir, 'inbox', '20261127-000000-note.md'),
+          'Unresolvable fixture note.\n',
+        );
+      });
+
+      it.each([
+        ['MEMORY.md', 'a missing target'],
+        ['topics', 'a missing target'],
+        ['inbox', 'a missing target'],
+        ['MEMORY.md', 'a link loop'],
+        ['topics', 'a link loop'],
+        ['inbox', 'a link loop'],
+      ])('recalls and searches with %s linked to %s', async (entry, kind) => {
+        const linkPath = join(scopeDir, entry);
+        await rm(linkPath, { recursive: true });
+        // A loop links the entry to itself; the other kind to a path that
+        // was moved or deleted.
+        const target = kind === 'a link loop' ? linkPath : join(gone, entry);
+        await symlink(
+          target,
+          linkPath,
+          entry === 'MEMORY.md' ? 'file' : directoryLink,
+        );
+
+        const index = await localMemoryStore.readIndex(scope);
+        const recent = await localMemoryStore.readRecentNotes(scope);
+        const hits = await localMemoryStore.search([scope], query);
+
+        expect(index.text).toBe(
+          entry === 'MEMORY.md' ? '' : '# Index\nUnresolvable fixture index.',
+        );
+        expect(recent.map((note) => note.fileKey)).toEqual(
+          entry === 'inbox' ? [] : ['inbox/20261127-000000-note.md'],
+        );
+        expect(hits.map((hit) => hit.fileKey).sort()).toEqual(
+          [
+            'MEMORY.md',
+            'inbox/20261127-000000-note.md',
+            'topics/kept.md',
+          ].filter((fileKey) => !fileKey.startsWith(entry)),
+        );
+      });
+    },
+  );
+
+  it.each(['resolves', 'would resolve'])(
+    'refuses a project topics folder link that %s into Bot storage',
+    async (kind) => {
+      const scope = {
+        scope: 'workspace',
+        workspaceId: 'hold2-into-bots',
+      } satisfies LocalMemoryScopeRequest;
+      const scopeDir = join(dataDir, 'workspaces', scope.workspaceId, 'memory');
+      const botTopics = join(botDir, 'topics');
+      if (kind === 'resolves') {
+        await mkdir(botTopics);
+        await writeFile(join(botTopics, 'bot.md'), botText);
+      }
+      await mkdir(scopeDir, { recursive: true });
+      await symlink(botTopics, join(scopeDir, 'topics'), directoryLink);
+
+      await expect(
+        localMemoryStore.search([scope], 'Bot memory'),
+      ).rejects.toBeInstanceOf(MemoryPathNotContainedError);
+      await expect(
+        writeMemoryFileAtomically(
+          scopeDir,
+          join(scopeDir, 'topics', 'user.md'),
+          userText,
+        ),
+      ).rejects.toBeInstanceOf(MemoryPathNotContainedError);
+      expect(await readdir(botDir)).toEqual(
+        kind === 'resolves' ? ['topics'] : [],
+      );
+      if (kind === 'resolves') {
+        expect(await readdir(botTopics)).toEqual(['bot.md']);
+      }
+    },
+  );
+
+  it.each(['MEMORY.md', 'topics'])(
+    'refuses a Bot %s link whose target is missing',
+    async (entry) => {
+      await symlink(
+        join(dataDir, 'gone', entry),
+        join(botDir, entry),
+        entry === 'MEMORY.md' ? 'file' : directoryLink,
+      );
+
+      if (entry === 'MEMORY.md') {
+        await expect(readMemoryIndex(botDir)).rejects.toBeInstanceOf(
+          MemoryPathNotContainedError,
+        );
+      }
+      await expect(
+        searchMemory([{ scope: 'bot', dir: botDir }], 'Bot memory'),
+      ).rejects.toBeInstanceOf(MemoryPathNotContainedError);
+    },
+  );
+
+  it('keeps a consolidation outcome recorded outside the scope lock when a locked write runs before its commit', async () => {
+    await mkdir(userDir, { recursive: true });
+    const realRename = fsPromises.rename;
+    let interleaved = false;
+    const rename = jest
+      .spyOn(fsPromises, 'rename')
+      .mockImplementation(async (from, to) => {
+        if (!interleaved) {
+          interleaved = true;
+          // Any locked write on the scope sweeps abandoned write temp files
+          // before it runs; the recorder holds no lock, so its temp file
+          // must not look abandoned.
+          await withMemoryWriteLock(userDir, () => Promise.resolve());
+        }
+        await realRename(from, to);
+      });
+    try {
+      await recordConsolidationRun(userDir, {
+        result: 'success',
+        inputHash: 'a'.repeat(64),
+        at: '2026-11-27T00:00:00.000Z',
+      });
+    } finally {
+      rename.mockRestore();
+    }
+    expect(interleaved).toBe(true);
+    expect((await readConsolidationState(userDir))?.lastInputHash).toBe(
+      'a'.repeat(64),
+    );
+    expect(
+      (await readdir(userDir)).filter((name) => name.endsWith('.tmp')),
+    ).toEqual([]);
+  });
+
+  it('reads a user file a write replaced between the check and the open', async () => {
+    const target = join(userDir, 'MEMORY.md');
+    const replacement = join(userDir, '.replacement.tmp');
+    await mkdir(userDir);
+    await writeFile(target, userText);
+    await writeFile(replacement, 'Replaced user memory.\n');
+
+    const realOpen = fsPromises.open;
+    let replaced = false;
+    const open = jest
+      .spyOn(fsPromises, 'open')
+      .mockImplementation(async (path, ...options) => {
+        if (path === target && !replaced) {
+          // An atomic write lands after the check, before the open.
+          replaced = true;
+          await fsPromises.rename(replacement, target);
+        }
+        return realOpen(path, ...options);
+      });
+    try {
+      await expect(readMemoryText(target, userDir)).resolves.toBe(
+        'Replaced user memory.\n',
+      );
+      expect(replaced).toBe(true);
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it('refuses an opened file whose inode differs from the checked file', async () => {
+    const target = join(userDir, 'MEMORY.md');
+    const replacement = join(userDir, 'replacement.md');
+    await mkdir(userDir);
+    await writeFile(target, userText);
+    await writeFile(replacement, 'Different file contents.');
+    await expect(readMemoryText(target, userDir)).resolves.toBe(userText);
+
+    const realOpen = fsPromises.open;
+    const replacementHandle = await realOpen(replacement, 'r');
+    const open = jest
+      .spyOn(fsPromises, 'open')
+      .mockImplementation((path, ...options) =>
+        path === target
+          ? Promise.resolve(replacementHandle)
+          : realOpen(path, ...options),
+      );
+    const readReplacement = jest.spyOn(replacementHandle, 'readFile');
+    try {
+      expect((await replacementHandle.stat({ bigint: true })).ino).not.toBe(
+        (await fsPromises.stat(target, { bigint: true })).ino,
+      );
+      await expect(readMemoryText(target, userDir)).rejects.toBeInstanceOf(
+        MemoryPathNotContainedError,
+      );
+      expect(open.mock.calls.some(([path]) => path === target)).toBe(true);
+      expect(readReplacement).not.toHaveBeenCalled();
+    } finally {
+      readReplacement.mockRestore();
+      open.mockRestore();
+      await replacementHandle.close();
+    }
+  });
 });

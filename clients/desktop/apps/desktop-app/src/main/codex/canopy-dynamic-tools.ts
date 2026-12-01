@@ -663,6 +663,8 @@ export async function handleCanopyDynamicToolCall(
     effectiveRuntime,
     {
       toolUseId: `codex-${params.callId}`,
+      // Codex's own call id, which it resends for the same call.
+      toolUseIdStable: true,
       codexCallId: params.callId,
       ...(canonicalKey === 'preview_visual'
         ? {

@@ -215,6 +215,14 @@ export function providerSwitchFailedMessage(
   return `Couldn't switch to ${name}.`;
 }
 
+/**
+ * A subscription row's Connect couldn't open its sign-in, shown on that row
+ * so the list stays the way to retry or pick another provider.
+ */
+export function providerSignInFailedMessage(providerName: string): string {
+  return `Couldn't open the ${providerName} sign-in. Try again, or choose another provider.`;
+}
+
 /** The usage-limit notice's Resume action. */
 export function resumeAtLabel(timeLabel?: string): string {
   return timeLabel ? `Resume at ${timeLabel}` : 'Resume at reset';

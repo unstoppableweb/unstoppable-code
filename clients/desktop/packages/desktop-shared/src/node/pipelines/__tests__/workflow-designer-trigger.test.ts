@@ -10,8 +10,10 @@ import { BRAND } from '@canopy/brand/current';
 import { buildExpressionContext } from '@canopy/execution-engine/node/pipelines/executor/execution-context';
 import {
   projectWorkflowTrigger,
+  readWorkflowAsksFor,
   runContextRoots,
   setManualEntries,
+  setWorkflowAsksFor,
   WORKFLOW_MANUAL_ENTRIES,
   type WorkflowManualEntry,
   type WorkflowTriggerEditResult,
@@ -115,10 +117,17 @@ describe('workflow designer trigger card (CAN-4224)', () => {
           ? trigger.entries.filter((other) => other !== entry)
           : [...trigger.entries, entry];
         const once = setManualEntries(pipeline, toggled, options);
+        if (!once.ok && !has) {
+          // Turning an entry on is refused only for a step that reads event
+          // data, or how the run started, which that entry wouldn't give it
+          // (CAN-7836).
+          expect(trigger.entryData.length).toBeGreaterThan(0);
+          expect(['entry-data', 'entry-read']).toContain(once.refusal.kind);
+          continue;
+        }
         if (!once.ok) {
-          // Only turning an entry off is ever refused, and only for a cause
-          // the pipeline shows.
-          expect(has).toBe(true);
+          // Turning an entry off is refused only for a cause the pipeline
+          // shows.
           const usedBy = [
             ...trigger.stepEntries.values(),
             ...trigger.jobEntries.values(),
@@ -195,17 +204,23 @@ describe('workflow designer trigger card (CAN-4224)', () => {
       kind: 'entry-inputs',
       entry: 'approved-plan',
     });
-    // Adding Run is fine; it strands nothing.
-    expect(
-      getTriggerTypes(
-        applied(
-          setManualEntries(autopilot, ['run', 'approved-plan', 'new-task'], {
-            scheduled: false,
-            expressionRoots: ROOTS,
-          }),
-        ).on,
-      ),
-    ).toEqual(['dispatch', 'plan_ready', 'task_ready']);
+    // Adding Run is refused: “Resolve Active Plan Path” picks its plan by
+    // how the run started, and throws for a run started any other way.
+    const run = setManualEntries(
+      autopilot,
+      ['run', 'approved-plan', 'new-task'],
+      {
+        scheduled: false,
+        expressionRoots: ROOTS,
+      },
+    );
+    expect(run.ok ? null : run.refusal).toEqual({
+      kind: 'entry-read',
+      entry: 'run',
+      jobId: 'prepare_plan',
+      stepIndex: 2,
+      name: 'Resolve Active Plan Path',
+    });
   });
 
   it('keeps one entry, keeps Run while schedules start it, and never writes workflow', () => {
@@ -343,10 +358,13 @@ describe('workflow designer trigger card (CAN-4224)', () => {
     expect(kind(setManualEntries(bracket, ['run'], options))).toBe(
       'entry-read',
     );
-    // Adding an entry is still fine.
+    // Nor does one turn on: the card can't tell which entries such a
+    // condition keeps a step off (CAN-7836).
     expect(
-      setManualEntries(other, ['run', 'approved-plan', 'new-task'], options).ok,
-    ).toBe(true);
+      kind(
+        setManualEntries(other, ['run', 'approved-plan', 'new-task'], options),
+      ),
+    ).toBe('entry-read');
   });
 
   it('reads a job that runs for one entry only, and guards it', () => {
@@ -375,5 +393,74 @@ describe('workflow designer trigger card (CAN-4224)', () => {
       jobId: 'plan',
       name: 'Use the plan',
     });
+  });
+});
+
+describe('Trigger Setup: Asks for (CAN-7836 phase 07)', () => {
+  const ticket = { ticket: { type: 'string' as const, description: 'Ticket' } };
+  const two: Pipeline = {
+    name: 'p',
+    on: { dispatch: { inputs: ticket }, plan_ready: { inputs: ticket } },
+    jobs: { a: { steps: [{ run: 'echo hi' }] } },
+  };
+
+  it('reads equal lists as one, and writes it to every entry alike', () => {
+    expect(readWorkflowAsksFor(two)).toEqual({
+      kind: 'shared',
+      entries: ['run', 'approved-plan'],
+      inputs: ticket,
+    });
+    // Written back as read: nothing changes.
+    expect(setWorkflowAsksFor(two, 'all', ticket)).toBe(two);
+    const more = { ...ticket, urgent: { type: 'boolean' as const } };
+    const written = setWorkflowAsksFor(two, 'all', more);
+    expect(getTriggerInputDefs(written.on, 'dispatch')).toEqual(more);
+    expect(getTriggerInputDefs(written.on, 'plan_ready')).toEqual(more);
+    expect(readWorkflowAsksFor(written)).toEqual({
+      kind: 'shared',
+      entries: ['run', 'approved-plan'],
+      inputs: more,
+    });
+    expect(getTriggerTypes(written.on)).toEqual(getTriggerTypes(two.on));
+    expect({ ...written, on: two.on }).toEqual(two);
+  });
+
+  it('keeps differing lists per entry, and writes one entry alone', () => {
+    const split = setWorkflowAsksFor(two, 'approved-plan', undefined);
+    expect(readWorkflowAsksFor(split)).toEqual({
+      kind: 'per-entry',
+      lists: [
+        { entry: 'run', inputs: ticket },
+        { entry: 'approved-plan', inputs: undefined },
+      ],
+    });
+    expect(getTriggerInputDefs(split.on, 'dispatch')).toEqual(ticket);
+    expect(getTriggerTypes(split.on)).toEqual(getTriggerTypes(two.on));
+  });
+
+  it('holds Run’s top-level inputs, which an on: list would replace', () => {
+    // Top-level `inputs` predate `on:` inputs; the type no longer names them.
+    const topLevel: Pipeline = Object.assign(
+      {
+        name: 'p',
+        on: 'dispatch' as const,
+        jobs: { a: { steps: [{ run: 'echo hi' }] } },
+      },
+      { inputs: ticket },
+    );
+    expect(readWorkflowAsksFor(topLevel)).toEqual({ kind: 'held' });
+  });
+
+  it('reads every corpus workflow, and writes each list back unchanged', () => {
+    for (const { pipeline } of corpus) {
+      const asks = readWorkflowAsksFor(pipeline);
+      if (asks.kind === 'shared')
+        expect(setWorkflowAsksFor(pipeline, 'all', asks.inputs)).toBe(pipeline);
+      if (asks.kind === 'per-entry')
+        for (const list of asks.lists)
+          expect(setWorkflowAsksFor(pipeline, list.entry, list.inputs)).toBe(
+            pipeline,
+          );
+    }
   });
 });

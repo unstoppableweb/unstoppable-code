@@ -37,7 +37,9 @@ export {
 export { parseSettingsPathname, pathSegments } from './settings-path';
 export {
   SettingsNavGroups,
+  SettingsNavRowLink,
   type SettingsNavGroupsProps,
+  type SettingsNavRowLinkProps,
 } from './SettingsNavGroups';
 export {
   SettingsScopePicker,

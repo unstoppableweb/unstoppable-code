@@ -38,7 +38,8 @@ const SURFACE_NARROWING: Readonly<
 > = {
   main: null,
   'app-advisor': {
-    query: ['core.runtime.health.get'],
+    // The Bot registry reads name a Bot sender in agent-sent titles (BOTS-10).
+    query: ['core.bots.get', 'core.bots.list', 'core.runtime.health.get'],
     instruction: [
       'core.client.capabilities.register',
       'core.client.tools.register',

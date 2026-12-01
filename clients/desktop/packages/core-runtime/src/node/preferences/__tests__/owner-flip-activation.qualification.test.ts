@@ -151,7 +151,8 @@ function launch(at: string, overrides: Partial<Options> = {}): Options {
     // Refuses a flush of anything but an existing folder.
     syncDirectory: (path) =>
       Promise.resolve(statSync(path).isDirectory() ? 'flushed' : 'unsupported'),
-    flushRequiresWriteHandle: false,
+    // As the daemon passes it: Windows flushes a file only through a write handle.
+    flushRequiresWriteHandle: process.platform === 'win32',
     ownership: FLIPPED,
     clock: () => Date.parse('2026-11-26T12:00:00.000Z'),
     log: { error: jest.fn(), warn: jest.fn() },
@@ -475,6 +476,52 @@ describe('preference owner-flip activation (CAN-8052): T8', () => {
       ),
     ).resolves.toMatchObject({ kind: 'pending', step: 'envelope' });
     expect(existsSync(ownerFlipRecordFile(v1, 'preferences'))).toBe(false);
+  });
+
+  it('the version 2 save records the generation, so the host stamp after it writes nothing (CAN-8139)', async () => {
+    for (const failBackup of [false, true]) {
+      const root = newRoot();
+      seedPreFlip(root);
+      const preferences = openPreferences(root);
+      const outcome = await activatePreferencesOwnerFlip(
+        launch(root, {
+          repository: preferences.repository,
+          ...(failBackup && {
+            syncDirectory: (path: string): Promise<'flushed' | 'unsupported'> =>
+              Promise.resolve(
+                path.includes(join('backups', 'preferences'))
+                  ? 'unsupported'
+                  : 'flushed',
+              ),
+          }),
+        }),
+      );
+      expect(outcome.kind).toBe(failBackup ? 'pending' : 'activated');
+      await preferences.repository.flush();
+      const after = tree(root);
+      await expect(preferences.repository.stampGeneration()).resolves.toBe(
+        'present',
+      );
+      await preferences.repository.flush();
+      expect(tree(root)).toEqual(after);
+    }
+
+    // Its real job: an owned profile whose generation record went missing.
+    const root = newRoot();
+    seedPreFlip(root);
+    await activatePreferencesOwnerFlip(launch(root));
+    unlinkSync(join(root, GENERATION));
+    const relaunched = openPreferences(root);
+    await expect(
+      activatePreferencesOwnerFlip(
+        launch(root, { repository: relaunched.repository }),
+      ),
+    ).resolves.toEqual({ kind: 'active' });
+    await expect(relaunched.repository.stampGeneration()).resolves.toBe(
+      'stamped',
+    );
+    expect(read(root, GENERATION)).toMatchObject({ version: 1 });
+    expect(read(root, PRIMARY)).toMatchObject({ version: 2 });
   });
 });
 

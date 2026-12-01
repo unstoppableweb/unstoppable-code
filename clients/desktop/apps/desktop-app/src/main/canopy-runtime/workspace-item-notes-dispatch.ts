@@ -26,6 +26,7 @@ import {
   readPromptForProject,
 } from '../services/workspace-items-service';
 import {
+  admitTextItemWrite,
   runTextItemsCall,
   type TextItemsCall,
 } from './core-workspace-note-items-host';
@@ -266,6 +267,8 @@ export async function saveTextItemForIpc(
   if (requestedId !== undefined) validateId(requestedId, ID_LABEL[kind]);
   if (request.originWorktreeId !== undefined)
     validateId(request.originWorktreeId, 'originWorktreeId');
+  // Before the revision lookup, so a refused save reads nothing.
+  admitTextItemWrite(projectId, kind);
   const title = canonicalTitle(request.title, requestedId, kind);
   const content = canonicalContent(request.content);
   const saveOnce = async (): Promise<WorkspaceNoteItem> => {
@@ -403,6 +406,9 @@ export async function deleteTextItemForIpc(
   validateId(projectId, 'projectId');
   assertWritableScope(projectId);
   validateId(name, ID_LABEL[kind]);
+  // Before the revision lookup, so a refused delete reads nothing, even for
+  // a missing item.
+  admitTextItemWrite(projectId, kind);
   const itemId = workspaceTextItemId(kind, projectId, name);
   await writeQueue(kind, projectId, async () => {
     for (let attempt = 1; ; attempt += 1) {

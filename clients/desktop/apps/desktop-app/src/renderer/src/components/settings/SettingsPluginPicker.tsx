@@ -81,14 +81,14 @@ export function SettingsPluginPicker({
 
       {/* The shared dialog portals to the page body, so it is never a row
           of the settings group it opens from (the group pads and divides
-          every direct child). `PluginSelector`'s table blocks its skill,
-          plugin, and MCP server rows. No focus trap: the selector's own
-          collection editor opens in a dialog of its own outside this card. */}
+          every direct child). The selector's short list form: a setting
+          picks a few items, so it gets a search and a tick list, not the
+          Plugins table. The list blocks its rows from session replay. */}
       {open && (
         <DialogModal
           inset="flush"
           title={label}
-          maxWidth="2xl"
+          maxWidth="xl"
           onClose={handleClose}
           scrollableBody={false}
           footer={
@@ -106,6 +106,7 @@ export function SettingsPluginPicker({
             selections={draft}
             onChange={setDraft}
             selectionCopy={selectionCopy}
+            layout="list"
           />
         </DialogModal>
       )}

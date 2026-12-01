@@ -612,7 +612,10 @@ describe('PipelineOwnerRunContext', () => {
         worktreeId: 'worktree-1',
         chatId: 'pipeline:execution-1',
         cwd: worktree,
-        allowedActionTypes: ['pull_request.review.publish'],
+        allowedActionTypes: [
+          'pull_request.review.publish',
+          'shared_artifact.republish',
+        ],
         pipelineExecutionId: 'execution-1',
       },
     });

@@ -1,3 +1,9 @@
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
+import {
+  DEFAULT_WORKTREE_DISPLAY_NAME,
+  isDefaultWorktreeBranchName,
+  worktreeNameFromId,
+} from '@canopy/protocol/worktree-branch-names';
 import {
   readLedgerContainerLiveChats,
   type LedgerActorDirectory,
@@ -48,11 +54,50 @@ async function scopeNames(
             }),
           )
           .catch(() => []);
-        const worktree = worktrees.find(
-          (candidate) => candidate.id === container.worktreeId,
+        const worktree = worktrees.find((candidate) =>
+          isSavedReferenceOfWorktreeRow(candidate, container.worktreeId),
         );
+        const liveTaskName =
+          nonemptyName(worktree?.label) ?? nonemptyName(worktree?.branchName);
+        if (worktree !== undefined) {
+          return liveTaskName;
+        }
+
+        const archivedWorktree = await import('../lib/archived-containers')
+          .then(({ readArchivedContainerManifestIncludingExpired }) =>
+            readArchivedContainerManifestIncludingExpired(
+              projectId,
+              container.worktreeId,
+            ),
+          )
+          .catch(() => null);
+        if (
+          archivedWorktree === null ||
+          archivedWorktree.id !== container.worktreeId ||
+          archivedWorktree.projectId !== projectId ||
+          archivedWorktree.kind !== 'worktree'
+        ) {
+          return null;
+        }
+
+        const originalWorktree = archivedWorktree.originalWorktree;
+        const originalDisplayName = nonemptyName(originalWorktree?.displayName);
+        const worktreeName =
+          originalDisplayName ?? worktreeNameFromId(container.worktreeId);
+        const branchName =
+          nonemptyName(archivedWorktree.branchName) ??
+          nonemptyName(originalWorktree?.branchName);
+        const branchDisplayName =
+          branchName === null
+            ? null
+            : isDefaultWorktreeBranchName(branchName, worktreeName)
+              ? DEFAULT_WORKTREE_DISPLAY_NAME
+              : branchName;
         return (
-          nonemptyName(worktree?.label) ?? nonemptyName(worktree?.branchName)
+          nonemptyName(archivedWorktree.label) ??
+          branchDisplayName ??
+          originalDisplayName ??
+          worktreeNameFromId(container.worktreeId)
         );
       }
 

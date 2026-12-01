@@ -69,7 +69,7 @@ export function deriveWorktreeRowNamings(
   for (const project of projects) {
     if (project.type === 'cowork') continue;
     for (const worktree of project.worktrees) {
-      const key = `${project.id}/${worktree.id}`;
+      const key = `${project.id}/${worktree.uuid}`;
       const chatName =
         (key in live ? live[key] : worktree.chatBadges?.chatName?.trim()) ||
         undefined;

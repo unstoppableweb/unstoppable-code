@@ -19,6 +19,7 @@ import {
   readFilesystemWorkspaceIndexEntry,
   type FilesystemScopeResolver,
 } from '@canopy/core-runtime/node';
+import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   codeGraphBuildFailedError,
   codeGraphBuildRefusal,
@@ -252,7 +253,7 @@ export async function createDaemonCodeGraphModule(
       'workspaces',
       workspaceId,
       'worktree-data',
-      worktreeId,
+      worktreeStorageKey(workspaceId, worktreeId),
       'code-graph',
     );
   const dbPath = (workspaceId: string, worktreeId: string): string =>

@@ -17,6 +17,7 @@ import { worktreeKey } from '../utils';
 import type { StateCreator } from 'zustand';
 import type { ChatState, ChatStaleSessionSlice } from '../state';
 import { chatBackendFor } from '../backend';
+import { HandoffModelUnavailableError } from '@/lib/handoff-model-repair';
 
 /**
  * The replacement tab runs a NEW provider session, so the source chat's
@@ -111,7 +112,7 @@ export const createStaleSessionSlice: StateCreator<
     );
   },
 
-  handleStaleSessionHandOff: async (): Promise<void> => {
+  handleStaleSessionHandOff: async (options): Promise<void> => {
     const context = getActiveStaleSessionContext(get());
     if (!context) return;
 
@@ -131,7 +132,16 @@ export const createStaleSessionSlice: StateCreator<
       conversationText,
       kind: 'stale-session',
       chatId: sourceTab.id,
+      ...(options?.useDefaultModel === true
+        ? { useDefaultModel: true as const }
+        : {}),
     });
+    if (response.modelUnavailable) {
+      throw new HandoffModelUnavailableError(
+        response.modelUnavailable,
+        'stale-session',
+      );
+    }
     const summary = response.summary.trim();
     if (!summary) {
       throw new Error('Summary generation returned no content.');

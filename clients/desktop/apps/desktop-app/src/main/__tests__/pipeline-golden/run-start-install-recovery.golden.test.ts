@@ -164,6 +164,8 @@ async function relaunch(): Promise<void> {
   await shutdownPipelineProcessHost().catch(() => undefined);
   const previous = runtime;
   jest.resetModules();
+  // The relaunched main installs its worktree row source at startup.
+  (await import('../../lib/paths')).installDesktopWorktreeRowSource();
   await composeMain();
   await previous.shutdown();
 }

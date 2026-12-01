@@ -1,0 +1,619 @@
+import { posix } from 'node:path';
+import {
+  createCoreEventsModule,
+  defineRuntimeModule,
+  type CoreEventRecord,
+  type EventJournal,
+  type RuntimeModule,
+} from '@canopy/core-runtime';
+import {
+  createConfigCommitEvents,
+  configDocumentRevision,
+} from '@canopy/core-runtime/node/preferences/commit-events';
+import {
+  createDaemonPreferences,
+  type DaemonPreferences,
+  type DaemonStoredPreferences,
+} from '@canopy/core-runtime/node/preferences/daemon-document';
+import { isDaemonPreferencesWriter } from '@canopy/core-runtime/node/preferences/daemon-writer-row';
+import { createCoreConfigDocumentHandlers } from '@canopy/core-runtime/node/preferences/document-handlers';
+import {
+  logPreferencesWarning,
+  type PreferencesLog,
+} from '@canopy/core-runtime/node/preferences/document';
+import {
+  CHAT_SUMMARY_MODEL_SELECTION_MIGRATION_KEY,
+  DEFAULT_PREFERENCES,
+  DESKTOP_PREFERENCES_CODEC,
+  DOMAIN_PREFERENCES_RECORD_CODEC,
+  LOCAL_MEMORY_MODEL_FROM_SUMMARY_MIGRATION_KEY,
+  createPreferenceFormatMigrations,
+  installPreferencesNormalizationEnvironment,
+  type PreferenceMigrationLedger,
+  type PreferenceMigrationSnapshots,
+  type PreferenceMigrationStore,
+} from '@canopy/core-runtime/node/preferences/domain';
+import { PREFERENCES_BACKUPS_FOLDER } from '@canopy/core-runtime/node/preferences/family';
+import { openDaemonPreferenceMigrationLedger } from '@canopy/core-runtime/node/preferences/migration-ledger';
+import {
+  activatePreferencesOwnerFlip,
+  type PreferencesOwnerFlipOutcome,
+} from '@canopy/core-runtime/node/preferences/owner-flip-activation';
+import type {
+  PreferencesGenerationStamp,
+  PreferencesRepository,
+} from '@canopy/core-runtime/node/preferences/repository';
+import type { CanopyHandlerContext } from '@canopy/core-runtime/runtime/types';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
+import {
+  CONFIG_GRANTS,
+  CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
+  CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS,
+  CORE_CONFIG_EVENT_FAMILY,
+} from '@canopy/protocol/canopy-core';
+import type { PreferencesData } from '@canopy/protocol/preferences';
+import { USAGE_DATA_KEYS } from '@canopy/protocol/usage-data';
+import { createDaemonPreferenceModelFacts } from './preference-model-facts';
+import type { KeepAwakePreferenceSource } from './wake-lock';
+import { createWriteLatch, type WriteLatch } from './write-latch';
+
+/*
+ * The daemon's preference document (CAN-8106, CAN-5722 slice D2a): D1's
+ * module over the domain codec and the static model facts, its commit events
+ * on `core.events`, and the CAN-7926 operations. Inert: the daemon composes
+ * it only where the ownership rows make the daemon the preferences writer,
+ * which the compiled rows never do, so production composes nothing and
+ * Electron main stays the single writer. Composed, interface callers read
+ * the document and its client-local seed, the open write stays outside the
+ * profile's authority mode until the flip, and the proven owner writes on
+ * the owner path.
+ * At load (CAN-8139, slice F1a) it runs the owner-flip activation (CAN-8052)
+ * and saves at envelope version 2. Reads are served throughout; writes wait
+ * behind one latch until the activation admits them, the format migrations
+ * ran from the payload captured before it, and the generation is stamped.
+ */
+
+/** What a peer connection gets where the daemon serves the document. */
+export const DAEMON_PREFERENCE_CALLER_GRANTS = [
+  CONFIG_GRANTS.read,
+  CONFIG_GRANTS.documentWrite,
+  'core.events.read',
+] as const;
+
+/** What the proven owner gets there: the owner path. */
+export const DAEMON_PREFERENCE_OWNER_GRANTS = [
+  CONFIG_GRANTS.documentOwn,
+] as const;
+
+/** As the desktop default (`DEFAULT_PREFERENCES.keepSystemAwakeWhileAgentsActive`). */
+const KEEP_AWAKE_DEFAULT = true;
+
+/** The envelope the daemon saves once it owns preferences (r4 section 5). */
+const DAEMON_PREFERENCES_WRITE_VERSION = 2;
+
+/** The least time between two retries of a deferred activation. */
+const ACTIVATION_RETRY_MS = 10_000;
+
+/** A process on this data root, from its presence record, never this one. */
+export interface DaemonPreferencePeer {
+  /** The record's label: `electron`, `cli`, `daemon`, `unknown`, and so on. */
+  readonly hostKind: string;
+  /**
+   * The peer's build saves preferences through the daemon, as the flip
+   * builds do: the presence fact CAN-8141 adds. False until it lands.
+   */
+  readonly flipBuild: boolean;
+}
+
+/** Host kinds that never save preferences themselves. */
+const DAEMON_HOST_KINDS: ReadonlySet<string> = new Set(['daemon']);
+
+/**
+ * The activation's `preFlipWriters`: every live peer that may still save
+ * preferences itself. A peer without the flip-build fact counts, so a build
+ * from before the flip, or one that can't be identified, defers the flip.
+ */
+export function preFlipPreferenceWriters(
+  peers: readonly DaemonPreferencePeer[],
+): string[] {
+  return peers
+    .filter(
+      ({ hostKind, flipBuild }) =>
+        !flipBuild && !DAEMON_HOST_KINDS.has(hostKind),
+    )
+    .map(({ hostKind }) => hostKind);
+}
+
+/** The activation's own copies, as `owner-flip-activation.ts` names them. */
+const OWNER_FLIP_COPY = /^owner-flip-\d{8}T\d{9}Z-[0-9a-f]{8}$/;
+
+/**
+ * Trusted host proof for the activation's backup: only its own copies under
+ * the daemon's data root, which is never inside a checkout.
+ */
+function isOwnerFlipCopyOutsideCheckouts(
+  dataRootRelativePath: string,
+): boolean {
+  return (
+    posix.dirname(dataRootRelativePath) === PREFERENCES_BACKUPS_FOLDER &&
+    OWNER_FLIP_COPY.test(posix.basename(dataRootRelativePath))
+  );
+}
+
+export interface DaemonPreferenceLog extends PreferencesLog {
+  info(message: string, details: unknown): void;
+  warn(message: string, details: unknown): void;
+}
+
+export interface DaemonPreferenceDocumentOptions {
+  readonly dataRoot: string;
+  /** The runtime's `daemonEpoch`, shared by the commit event journal. */
+  readonly daemonEpoch: string;
+  /**
+   * W5e's journal where the daemon serves it: its `core.events` serves the
+   * `core.config` family too, so this document composes no second one.
+   */
+  readonly journal?: EventJournal<CoreEventRecord>;
+  /** The host platform the facts validate the focus shortcut for. */
+  readonly platform: string;
+  readonly syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>;
+  /** The rows that made the daemon the writer; the module checks every write against them. */
+  readonly ownership: readonly StorageOwnershipRow[];
+  /**
+   * Trusted test ledger for the raw-payload format migrations. Without one,
+   * each activation attempt opens the app's migration record (CAN-8140)
+   * before it captures the payload.
+   */
+  readonly migrationLedger?: PreferenceMigrationLedger;
+  /** Host fact: a file flush needs a handle opened for writing (Windows). */
+  readonly flushRequiresWriteHandle: boolean;
+  /** The other live processes on this data root, for `preFlipWriters`. */
+  readonly peers: () => Promise<readonly DaemonPreferencePeer[]>;
+  /** The least time between two retries of a deferred activation. */
+  readonly activationRetryMs?: number;
+  readonly clock?: () => number;
+  readonly log: DaemonPreferenceLog;
+}
+
+export interface DaemonPreferenceDocument {
+  readonly preferences: DaemonPreferences;
+  /** `core.config.document.*`, `.legacyClientLocal.get` and `.loadError.acknowledge`. */
+  readonly module: RuntimeModule;
+  /** The `core.events` modules this document adds: none on a shared journal. */
+  readonly events: readonly RuntimeModule[];
+  /** The keep-awake preference, read from this document. */
+  readonly keepAwake: KeepAwakePreferenceSource;
+  /** The one admission check every preferences write path asks first. */
+  readonly writes: Pick<WriteLatch, 'admit' | 'state'>;
+  /**
+   * Captures the stored payload, runs the owner-flip activation, and on an
+   * outcome that admits writes runs the format migrations that need the
+   * payload as stored (finding 8) from that capture, stamps the generation
+   * once and opens writes. The module's service runs it once at graph start,
+   * before the daemon serves; every outcome is logged, nothing is thrown.
+   * A later call only waits for a retry in flight.
+   */
+  load(): Promise<void>;
+  /**
+   * Retries a deferred activation: the host calls it on each new
+   * connection, and a refused write calls it too. At most one runs, and at
+   * most once every `activationRetryMs`: a call during an attempt, or sooner
+   * than that, runs once when both allow.
+   */
+  retryActivation(): void;
+}
+
+/** Every outcome but a deferral either admits writes or holds them until restart. */
+function logActivation(
+  log: DaemonPreferenceLog,
+  outcome: PreferencesOwnerFlipOutcome,
+): void {
+  switch (outcome.kind) {
+    case 'inert':
+      log.warn(
+        'The preferences owner flip is inert under these rows; preference saves are held.',
+        { outcome: outcome.kind },
+      );
+      return;
+    case 'deferred':
+      log.warn(
+        'An app from before the preferences owner flip is running; preference saves are held until it quits.',
+        { outcome: outcome.kind, peers: outcome.peers },
+      );
+      return;
+    case 'active':
+      log.info('The daemon owns preferences.', { outcome: outcome.kind });
+      return;
+    case 'owned-elsewhere':
+      log.warn(
+        'The preferences owner record names another owner; preference saves are held.',
+        { outcome: outcome.kind, owner: outcome.owner },
+      );
+      return;
+    case 'record-unreadable':
+      log.warn(
+        'The preferences owner record could not be read; preference saves are held.',
+        { outcome: outcome.kind, reason: outcome.reason },
+      );
+      return;
+    case 'activated':
+      log.info(
+        'The daemon took over preferences: backed up, saved at version 2 and recorded as the owner.',
+        { outcome: outcome.kind, backupPath: outcome.backup.backupPath },
+      );
+      return;
+    case 'pending':
+      // The activation logged the step's error.
+      log.warn(
+        'The daemon serves preferences without its owner record; the next launch retries it.',
+        { outcome: outcome.kind, step: outcome.step },
+      );
+      return;
+  }
+}
+
+function logStamp(
+  log: DaemonPreferenceLog,
+  stamp: PreferencesGenerationStamp,
+): void {
+  if (stamp === 'stamped' || stamp === 'present' || stamp === 'fresh')
+    log.info('The preferences generation is recorded.', { stamp });
+  else
+    logPreferencesWarning(
+      log,
+      'The preferences generation could not be recorded.',
+      { stamp },
+    );
+}
+
+/** A write handler that asks the latch first. */
+function gated<P, R>(
+  latch: WriteLatch,
+  handler: (params: P, context: CanopyHandlerContext) => Promise<R>,
+): (params: P, context: CanopyHandlerContext) => Promise<R> {
+  return async (params, context) => {
+    latch.admit('client');
+    return handler(params, context);
+  };
+}
+
+/** The typed preferences the format migrations read and patch. */
+function typed(record: DaemonStoredPreferences): PreferencesData {
+  return {
+    ...DEFAULT_PREFERENCES,
+    ...DESKTOP_PREFERENCES_CODEC.normalize(record, 'persisted'),
+  };
+}
+
+const recordOf = (value: object): Record<string, unknown> => ({ ...value });
+
+/** The format migrations the daemon runs at load, from the captured payload. */
+const LOAD_MIGRATION_KEYS = [
+  CHAT_SUMMARY_MODEL_SELECTION_MIGRATION_KEY,
+  LOCAL_MEMORY_MODEL_FROM_SUMMARY_MIGRATION_KEY,
+] as const;
+
+/**
+ * `ledger` with whether each load migration has run decided now, with the
+ * capture, before the activation's version 2 save. A record that can't be
+ * read counts as run, so the migrations skip and saves still open, as
+ * Electron main skips on a ledger it can't trust (r8 section 4). The version
+ * 2 save then marks them for every later launch (CAN-8140).
+ */
+async function decidedLedger(
+  ledger: PreferenceMigrationLedger,
+  log: DaemonPreferenceLog,
+): Promise<PreferenceMigrationLedger> {
+  const decided = new Map<string, boolean>();
+  for (const key of LOAD_MIGRATION_KEYS) {
+    try {
+      decided.set(key, await ledger.hasRun(key));
+    } catch (error) {
+      decided.set(key, true);
+      log.warn(
+        'The migration record could not be read; skipping a preference format migration.',
+        { key, error: String(error) },
+      );
+    }
+  }
+  return {
+    hasRun: (key) => {
+      const run = decided.get(key);
+      return run === undefined ? ledger.hasRun(key) : Promise.resolve(run);
+    },
+    markRun: async (key) => {
+      await ledger.markRun(key);
+      if (decided.has(key)) decided.set(key, true);
+    },
+  };
+}
+
+export function createDaemonPreferenceDocument(
+  options: DaemonPreferenceDocumentOptions,
+): DaemonPreferenceDocument {
+  const { log } = options;
+  // Process-wide: the daemon has no other codec host.
+  installPreferencesNormalizationEnvironment(
+    createDaemonPreferenceModelFacts({ platform: options.platform }),
+  );
+  const events = createConfigCommitEvents({
+    epoch: options.daemonEpoch,
+    ...(options.journal && { journal: options.journal }),
+  });
+  const preferences = createDaemonPreferences({
+    dataRoot: options.dataRoot,
+    codec: DOMAIN_PREFERENCES_RECORD_CODEC,
+    usageDataKeys: USAGE_DATA_KEYS,
+    syncDirectory: options.syncDirectory,
+    ownership: options.ownership,
+    writeVersion: DAEMON_PREFERENCES_WRITE_VERSION,
+    hooks: events.hooks,
+    log,
+  });
+  const { repository, codec } = preferences;
+  const handlers = createCoreConfigDocumentHandlers({ preferences, events });
+  const clock = options.clock ?? Date.now;
+  const retryMs = options.activationRetryMs ?? ACTIVATION_RETRY_MS;
+
+  // `deferred` retries; `held` waits for a restart; `admitted` is final.
+  let phase: 'loading' | 'deferred' | 'held' | 'admitted' = 'loading';
+  let lastAttemptAt = Number.NEGATIVE_INFINITY;
+  let attempting: Promise<void> | undefined;
+  // A trigger an attempt in flight or the interval held back, run once later:
+  // the app that deferred the flip may quit between two triggers.
+  let triggeredDuringAttempt = false;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let stopping = false;
+  const cancelRetryTimer = (): void => {
+    if (retryTimer === undefined) return;
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
+  };
+  const retryActivation = (): void => {
+    if (phase !== 'deferred' || stopping) return;
+    if (attempting !== undefined) {
+      triggeredDuringAttempt = true;
+      return;
+    }
+    const wait = lastAttemptAt + retryMs - clock();
+    if (wait > 0) {
+      retryTimer ??= setTimeout(() => {
+        retryTimer = undefined;
+        retryActivation();
+      }, wait);
+      retryTimer.unref?.();
+      return;
+    }
+    cancelRetryTimer();
+    log.info('The preferences owner flip is retried.', {});
+    // Never rejects: an attempt logs its own failure.
+    void run();
+  };
+  const latch = createWriteLatch({
+    message: "Preferences can't be saved yet.",
+    onRefused: retryActivation,
+  });
+
+  // The activation's version 2 save publishes its commit as any other does.
+  const activationRepository: Pick<
+    PreferencesRepository<DaemonStoredPreferences>,
+    'update' | 'hasPersistedState'
+  > = {
+    hasPersistedState: () => repository.hasPersistedState(),
+    update: (updater, onCommitted) => {
+      let previous: DaemonStoredPreferences | undefined;
+      return repository.update(
+        (latest) => {
+          previous = latest;
+          return updater(latest);
+        },
+        (committed) => {
+          if (previous !== undefined)
+            events.committed({ previous, next: committed });
+          onCommitted?.(committed);
+        },
+      );
+    },
+  };
+
+  const store: PreferenceMigrationStore = {
+    read: async () => typed(await repository.read('persisted')),
+    update: async (updater) => {
+      latch.admit('host');
+      let previous: DaemonStoredPreferences | undefined;
+      const change = await repository.update(
+        async (latest) => {
+          const patch = await updater(typed(latest));
+          if (patch === null) return null;
+          const record = recordOf(patch);
+          const next = codec.merge(latest, record, {
+            loadError: repository.peekLoadError(),
+            migrationTimestamp: () => repository.migrationTimestamp(),
+          });
+          // As the document handlers: an unchanged revision writes nothing.
+          if (configDocumentRevision(next) === configDocumentRevision(latest))
+            return null;
+          previous = latest;
+          return record;
+        },
+        (committed) => {
+          if (previous !== undefined)
+            events.committed({ previous, next: committed });
+        },
+      );
+      return typed(change.next);
+    },
+    peekLoadError: () => repository.peekLoadError(),
+    hasPersistedState: () => repository.hasPersistedState(),
+    readStoredPayload: () => repository.readStoredPayload(),
+  };
+
+  const attempt = async (): Promise<void> => {
+    lastAttemptAt = clock();
+    if (!isDaemonPreferencesWriter(options.ownership)) {
+      // Nothing is captured, and the app's migration record is never opened.
+      phase = 'held';
+      logActivation(log, { kind: 'inert' });
+      return;
+    }
+    let snapshots: PreferenceMigrationSnapshots;
+    let migrations: ReturnType<typeof createPreferenceFormatMigrations>;
+    let outcome: PreferencesOwnerFlipOutcome;
+    try {
+      // Per attempt: its "already version 2" fact must predate this
+      // attempt's conversion, never an earlier attempt's.
+      const ledger =
+        options.migrationLedger ??
+        (await openDaemonPreferenceMigrationLedger({
+          dataRoot: options.dataRoot,
+          log,
+        }));
+      // One read of the payload as stored, and which migrations are due,
+      // before the version 2 save normalizes it; through the silent restore
+      // of a downgrade reset.
+      migrations = createPreferenceFormatMigrations({
+        ledger: await decidedLedger(ledger, log),
+        store,
+      });
+      snapshots = await migrations.capturePreferenceMigrationSnapshots();
+      outcome = await activatePreferencesOwnerFlip({
+        dataRoot: options.dataRoot,
+        repository: activationRepository,
+        preFlipWriters: async () =>
+          preFlipPreferenceWriters(await options.peers()),
+        // Every write to the row goes through this repository's queue.
+        quiesce: (operation) => operation(),
+        isOutsideCheckouts: isOwnerFlipCopyOutsideCheckouts,
+        syncDirectory: options.syncDirectory,
+        flushRequiresWriteHandle: options.flushRequiresWriteHandle,
+        ownership: options.ownership,
+        clock,
+        log,
+      });
+    } catch (error) {
+      phase = 'deferred';
+      log.error(
+        'The preferences owner flip did not finish; preference saves are held and it is retried.',
+        error,
+      );
+      return;
+    }
+    logActivation(log, outcome);
+    if (outcome.kind === 'deferred') {
+      phase = 'deferred';
+      return;
+    }
+    if (
+      outcome.kind !== 'active' &&
+      outcome.kind !== 'activated' &&
+      outcome.kind !== 'pending'
+    ) {
+      phase = 'held';
+      return;
+    }
+    latch.admitHost();
+    try {
+      await migrations.migrateChatSummaryModelSelection(
+        snapshots.chatSummaryModelSelection,
+      );
+      await migrations.migrateLocalMemoryModelFromSummary(
+        snapshots.localMemoryModel,
+      );
+    } catch (error) {
+      // Saves open regardless. The app's record counts the version 2 save
+      // as the mark, so no later launch retries it (r8 section 4 residual).
+      log.error('Preference format migrations did not finish.', error);
+    }
+    // Once: the version 2 save already recorded it; this covers a lost record.
+    logStamp(log, await repository.stampGeneration(() => stopping));
+    phase = 'admitted';
+    latch.open();
+    log.info('Preference saves are open.', { outcome: outcome.kind });
+  };
+  const run = (): Promise<void> => {
+    const current = attempt()
+      .catch((error: unknown) => {
+        phase = 'deferred';
+        log.error('The preferences owner flip did not finish.', error);
+      })
+      .finally(() => {
+        attempting = undefined;
+        if (!triggeredDuringAttempt) return;
+        triggeredDuringAttempt = false;
+        retryActivation();
+      });
+    attempting = current;
+    return current;
+  };
+  // Runs once; a later call waits for a retry in flight.
+  const load = (): Promise<void> =>
+    attempting ?? (phase === 'loading' ? run() : Promise.resolve());
+
+  const keepAwake: KeepAwakePreferenceSource = {
+    read: async () => {
+      const value = (await repository.read('persisted'))
+        .keepSystemAwakeWhileAgentsActive;
+      return typeof value === 'boolean' ? value : KEEP_AWAKE_DEFAULT;
+    },
+  };
+
+  return {
+    preferences,
+    module: defineRuntimeModule({
+      name: 'core.config.document',
+      plane: 'core',
+      services: [
+        {
+          name: 'core.config.document',
+          plane: 'core',
+          // Runs at graph start, before the daemon publishes its endpoint.
+          migrations: [{ id: 'preferences', run: load }],
+          // After the dispatcher's drain, as Electron's quit: no queued save
+          // or the last-good refresh it started is cut short, and no retried
+          // activation starts or is cut short either.
+          stop: {
+            7: async (): Promise<void> => {
+              stopping = true;
+              cancelRetryTimer();
+              await attempting;
+              await repository.flush();
+            },
+          },
+        },
+      ],
+      definitions: {
+        queries: CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS,
+        instructions: CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
+        streams: {},
+      },
+      handlers: {
+        // Reads are served in every state.
+        queries: handlers.queries,
+        instructions: {
+          ...handlers.instructions,
+          'core.config.document.update': gated(
+            latch,
+            handlers.instructions['core.config.document.update'],
+          ),
+          'core.config.document.ownerUpdate': gated(
+            latch,
+            handlers.instructions['core.config.document.ownerUpdate'],
+          ),
+        },
+        streams: {},
+      },
+    }),
+    events: options.journal
+      ? []
+      : [
+          createCoreEventsModule({
+            journal: events.journal,
+            families: [CORE_CONFIG_EVENT_FAMILY],
+          }),
+        ],
+    keepAwake,
+    writes: latch,
+    load,
+    retryActivation,
+  };
+}

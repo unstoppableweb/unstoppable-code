@@ -85,12 +85,14 @@ const MOVED_WRITES = [
 ] as const;
 
 const BASE = {
-  id: 'wt',
+  uuid: 'wt',
+  displayName: 'wt',
   branchName: 'main-work',
   createdAt: '2026-11-08T00:00:00.000Z',
 } as unknown as WorktreeData;
 const CHILD = {
-  id: 'wt-child',
+  uuid: 'wt-child',
+  displayName: 'wt-child',
   branchName: 'child',
   createdAt: '2026-11-08T01:00:00.000Z',
   trackedBaseBranch: 'main-work',

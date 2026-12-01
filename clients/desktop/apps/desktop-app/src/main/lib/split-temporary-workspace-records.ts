@@ -1,6 +1,5 @@
 import type { WorkerTerminalRecordRetireParams } from '@canopy/protocol/canopy-core';
-import { join } from 'node:path';
-import { getWorktreeDataRootDir, getWorkspaceDir } from './paths';
+import { getWorktreeDataDir, getWorkspaceDir } from './paths';
 import {
   beginDirectoryDeletion,
   directoryRemovalOutcome,
@@ -101,7 +100,7 @@ async function stageSplitDestinationReservation(request: {
 }): Promise<void> {
   const identity = {
     ...request,
-    worktreeId: request.worktree.id,
+    worktreeId: request.worktree.uuid,
     createdAt: request.worktree.createdAt,
   };
   admit(identity);
@@ -114,7 +113,7 @@ async function stageSplitDestinationReservation(request: {
     if (
       !persisted.some(
         (row) =>
-          row.id === identity.worktreeId &&
+          row.uuid === identity.worktreeId &&
           row.createdAt === identity.createdAt,
       )
     ) {
@@ -150,7 +149,7 @@ export async function removeSplitDestinationRecord(
       request.workspaceId,
       {
         kind: 'split.destination.remove',
-        worktree: { id: request.worktreeId, createdAt: request.createdAt },
+        worktree: { uuid: request.worktreeId, createdAt: request.createdAt },
       },
       EXISTING_LIST,
     );
@@ -168,7 +167,7 @@ export async function markSplitRecoveryRecord(
 ): Promise<void> {
   admit(request);
   if (
-    request.fallbackWorktree.id !== request.worktreeId ||
+    request.fallbackWorktree.uuid !== request.worktreeId ||
     request.fallbackWorktree.createdAt !== request.createdAt
   ) {
     throw new SplitRecordRefusedError(
@@ -181,7 +180,7 @@ export async function markSplitRecoveryRecord(
       request.workspaceId,
       {
         kind: 'split.destination.recovery',
-        worktree: { id: request.worktreeId, createdAt: request.createdAt },
+        worktree: { uuid: request.worktreeId, createdAt: request.createdAt },
         fallbackWorktree: request.fallbackWorktree,
         healthIssue: request.healthIssue,
       },
@@ -190,7 +189,8 @@ export async function markSplitRecoveryRecord(
     if (
       !persisted.some(
         (row) =>
-          row.id === request.worktreeId && row.createdAt === request.createdAt,
+          row.uuid === request.worktreeId &&
+          row.createdAt === request.createdAt,
       )
     ) {
       throw splitReservationNotFound(request.workspaceId, request.worktreeId);
@@ -210,7 +210,7 @@ export async function promoteSplitDestinationRecord(
       request.workspaceId,
       {
         kind: 'split.destination.promote',
-        worktree: { id: request.worktreeId, createdAt: request.createdAt },
+        worktree: { uuid: request.worktreeId, createdAt: request.createdAt },
         branchName: request.branchName,
       },
       EXISTING_LIST,
@@ -228,7 +228,7 @@ export async function recordSplitArchiveDestination(request: {
 }): Promise<void> {
   const identity = {
     ...request,
-    worktreeId: request.worktree.id,
+    worktreeId: request.worktree.uuid,
     createdAt: request.worktree.createdAt,
   };
   admit(identity);
@@ -241,7 +241,7 @@ export async function recordSplitArchiveDestination(request: {
     if (
       !persisted.some(
         (row) =>
-          row.id === identity.worktreeId &&
+          row.uuid === identity.worktreeId &&
           row.createdAt === identity.createdAt,
       )
     ) {
@@ -320,7 +320,7 @@ export async function removeSplitCreatedWorkspace(request: {
             retirement,
           );
           await drainDirectoryEffects(
-            join(getWorktreeDataRootDir(request.workspaceId), worktreeId),
+            getWorktreeDataDir(request.workspaceId, worktreeId),
           );
         }
         await getWorktreeItemStore().purge({

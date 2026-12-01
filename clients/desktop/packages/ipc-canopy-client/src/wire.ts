@@ -21,8 +21,20 @@ export interface WireSidebarItem {
   readonly [field: string]: unknown;
 }
 
+/**
+ * `WorktreeData`. Hosts before remote protocol 29 send only `id`, the
+ * worktree's name; read the row through `hostWorktreeRowId` and
+ * `hostWorktreeRowName`.
+ */
 export interface WireWorktreeRef {
-  readonly id: string;
+  /** The worktree ID (`WorktreeData.uuid`). */
+  readonly uuid?: string;
+  /** The worktree name; its checkout directory is named after it. */
+  readonly displayName?: string;
+  /** An older host's worktree ID, which is also its name. */
+  readonly id?: string;
+  /** The old name-keyed ID a row created before the UUID switch keeps. */
+  readonly storageKey?: string;
   readonly createdAt?: string;
   /** Hook keys paused for this worktree (`WorktreeData.pausedHookKeys`). */
   readonly pausedHookKeys?: readonly string[];
@@ -239,6 +251,17 @@ export interface WirePendingQuestion {
   readonly toolUseId?: string;
 }
 
+/** `core.bots.list` fields the Orchestrator read uses (`bots:list`, CAN-7400). */
+export interface WireBotList {
+  readonly bots: readonly {
+    readonly botId: string;
+    readonly kind?: string;
+    readonly name?: string;
+    /** The registry's current Primary chat; null while a Bot has none. */
+    readonly primaryChatId?: string | null;
+  }[];
+}
+
 /** `ChatStateSnapshot` fields a tab close and the Orchestrator read (`chat:get-state`). */
 export interface WireChatState {
   readonly tabsFile: {
@@ -251,6 +274,8 @@ export interface WireChatState {
       readonly customTitle?: string;
       readonly createdAt?: string;
       readonly archivedAt?: string;
+      /** `primary` on a custom Bot's Primary chat (BOTS-04). */
+      readonly role?: string;
       readonly model?: string;
       readonly providerType?: string;
       readonly executionHarness?: string;

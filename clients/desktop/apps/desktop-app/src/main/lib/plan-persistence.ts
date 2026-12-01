@@ -25,6 +25,10 @@ import {
   isTrackedPlanData,
 } from '@canopy/desktop-shared/types';
 import {
+  isSavedWorktreeReference,
+  worktreeIdForSavedReference,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
   createPlanEngine,
   removePlanState,
   withPlanStateLock,
@@ -525,11 +529,12 @@ function buildPlanUsageEvent(
   const timestamp = new Date().toISOString();
   return {
     version: 1,
+    // Keep the dedupe ID's owner in its saved form.
     id: buildPlanUsageEventId(type, plan, request),
     type,
     timestamp,
     workspaceId: plan.projectId,
-    worktreeId: plan.worktreeId,
+    worktreeId: worktreeIdForSavedReference(plan.projectId, plan.worktreeId),
     provider: planSourceToUsageMetricProvider(plan.source),
     initiationSource: request.initiationSource ?? 'unknown',
     chatId: request.chatId,
@@ -962,7 +967,7 @@ function toPlanCommentThreadOwner(
 ): PlanCommentThreadOwner {
   return {
     projectId: plan.projectId,
-    worktreeId: plan.worktreeId,
+    worktreeId: worktreeIdForSavedReference(plan.projectId, plan.worktreeId),
     planId: plan.id,
     title: plan.title,
     latestRevisionNumber: plan.latestRevisionNumber,
@@ -1061,7 +1066,10 @@ export function waitForSubmittedPlanCommentThread(
       worktreeId: string,
       file: TrackedPlansFile,
     ): void {
-      if (projectId === ref.projectId && worktreeId === ref.worktreeId) {
+      if (
+        projectId === ref.projectId &&
+        isSavedWorktreeReference(projectId, worktreeId, ref.worktreeId)
+      ) {
         check(file);
       }
     }

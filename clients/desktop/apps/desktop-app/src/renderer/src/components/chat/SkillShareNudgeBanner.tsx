@@ -211,6 +211,7 @@ export function SkillShareNudgeBanner({
     return subscribeShareCompleted((request) => {
       if (
         request.target.kind === 'pipeline' ||
+        request.target.kind === 'artifact' ||
         shareTargetKey(request.target) !== key
       )
         return;

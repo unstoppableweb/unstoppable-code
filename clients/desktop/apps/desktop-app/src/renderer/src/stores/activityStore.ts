@@ -2670,7 +2670,7 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
             project.type === 'cowork'
               ? []
               : project.worktrees.map((worktree) =>
-                  worktreeKey(project.id, worktree.id),
+                  worktreeKey(project.id, worktree.uuid),
                 ),
           ),
       );
@@ -3313,6 +3313,9 @@ export const useActivityStore = create<ActivityState>((set, get) => ({
     worktreeId,
     chatIds,
   ): Promise<void> => {
+    // This computer's observability and live-task records say nothing about
+    // a paired computer's processes, and its ids never go to them (CAN-8042).
+    if (isPairedComputerId(projectId)) return;
     await get().reconcileBackgroundProcessesFromObservability(
       projectId,
       worktreeId,
@@ -3710,7 +3713,7 @@ registerLoadedChangedFilesRefresh(async (projectId, worktreeId, options) => {
   const createdAt =
     initialProject?.type === 'cowork'
       ? undefined
-      : initialProject?.worktrees.find((row) => row.id === worktreeId)
+      : initialProject?.worktrees.find((row) => row.uuid === worktreeId)
           ?.createdAt;
   const listed = (): boolean => {
     if (projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) return true;
@@ -3720,7 +3723,7 @@ registerLoadedChangedFilesRefresh(async (projectId, worktreeId, options) => {
       !!project &&
       project.type !== 'cowork' &&
       project.worktrees.some(
-        (row) => row.id === worktreeId && row.createdAt === createdAt,
+        (row) => row.uuid === worktreeId && row.createdAt === createdAt,
       ) &&
       !state.archivingWorktrees.has(key)
     );

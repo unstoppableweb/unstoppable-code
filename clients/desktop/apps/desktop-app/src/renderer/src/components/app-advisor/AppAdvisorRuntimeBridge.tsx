@@ -271,9 +271,14 @@ function RuntimeBridge({
             `The originating ${ORCHESTRATOR_LABEL} Work Entry is unavailable.`,
           );
         }
+        // The browser belongs to the calling Bot's Work Entry (BOTS-09).
         const advisorBrowserAction: AppAdvisorBrowserAction = {
           ...request.action,
-          projectId: APP_ADVISOR_PROJECT_ID,
+          projectId:
+            request.originProjectId !== undefined &&
+            isBotProjectId(request.originProjectId)
+              ? request.originProjectId
+              : APP_ADVISOR_PROJECT_ID,
           worktreeId: request.originWorktreeId,
         };
         action = advisorBrowserAction;
@@ -320,7 +325,12 @@ function RuntimeBridge({
       }
       const answer = await useAppAdvisorStore
         .getState()
-        .askUserQuestion(request.requestId, request.question, request.chatId);
+        .askUserQuestion(
+          request.requestId,
+          request.question,
+          request.chatId,
+          request.originProjectId,
+        );
       const uiState = await getBestEffortEnvelope(surface);
       if (answer === null) {
         return {

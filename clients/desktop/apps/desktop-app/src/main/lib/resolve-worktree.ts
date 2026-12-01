@@ -11,6 +11,7 @@ import {
   type WorktreeData,
 } from '@canopy/desktop-shared/types';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
@@ -36,7 +37,7 @@ import {
   getWorkspaceWorktreeSummaryFilePath,
   getCodeReviewChatTabsFilePath,
   getPlanExploreChatTabsFilePath,
-  getAppAdvisorHomeDir,
+  getBotHomeDirForProjectId,
   getDataDir,
   getSharedContainerRunRepoDir,
   getSharedContainerRunRootDir,
@@ -150,7 +151,8 @@ export function resolveWorktreeCwd(
     return getCoworkWorkspaceRootDir(resolveCoworkWorkspaceId(worktreeId));
   }
   if (isBotProjectId(projectId)) {
-    return getAppAdvisorHomeDir();
+    // Each Bot's own home (BOTS-03); its entries guard it before any effect.
+    return getBotHomeDirForProjectId(projectId);
   }
   if (isCoworkWorkspace(projectId)) {
     // Attached external folder when registered, otherwise the managed home.
@@ -336,7 +338,9 @@ export function resolveDetectedPlansFilePath(
 
 export interface PersistedWorktreeBranch {
   worktreeId: string;
+  worktreeName: string;
   branchName: string;
+  branchPromptSent: boolean;
 }
 
 const WORKTREE_READ_CALLER: CanopyCallerDescriptor = {
@@ -385,7 +389,12 @@ export async function readPersistedWorktreeBranch(
   const read = await readWorktreeRow(target);
   // Any row the list could not read leaves the branch unproven.
   return read?.listIsComplete
-    ? { worktreeId: target.worktreeId, branchName: read.row.branchName }
+    ? {
+        worktreeId: target.worktreeId,
+        worktreeName: worktreeNameOf(read.row),
+        branchName: read.row.branchName,
+        branchPromptSent: read.row.branchPromptSent === true,
+      }
     : null;
 }
 
@@ -407,13 +416,13 @@ export type BranchMatchResult =
 
 function branchMatchesWorktreePlaceholder(
   branchName: string,
-  worktreeId: string,
+  worktreeName: string,
 ): boolean {
-  return isDefaultWorktreeBranchName(branchName, worktreeId);
+  return isDefaultWorktreeBranchName(branchName, worktreeName);
 }
 
 /**
- * Check whether the worktree's git branch still matches the worktree ID
+ * Check whether the worktree's git branch still matches the worktree name
  * (i.e. the user has not yet renamed it). Git setup may append a numeric
  * suffix to the initial branch when the preferred worktree-id branch collides.
  *
@@ -422,7 +431,7 @@ function branchMatchesWorktreePlaceholder(
  */
 export async function doesBranchMatchWorktreeId(
   projectId: string,
-  worktreeId: string,
+  worktreeName: string,
   cwd: string,
 ): Promise<BranchMatchResult> {
   try {
@@ -435,7 +444,7 @@ export async function doesBranchMatchWorktreeId(
       await settleAll(
         repoEntries.map(async (entry) => {
           const branch = await getCurrentBranch(entry.repoPath).catch(() => '');
-          if (branchMatchesWorktreePlaceholder(branch, worktreeId)) {
+          if (branchMatchesWorktreePlaceholder(branch, worktreeName)) {
             matching.push(entry.repoId);
           }
         }),
@@ -447,7 +456,7 @@ export async function doesBranchMatchWorktreeId(
     }
 
     const branch = await getCurrentBranch(cwd);
-    return branchMatchesWorktreePlaceholder(branch, worktreeId)
+    return branchMatchesWorktreePlaceholder(branch, worktreeName)
       ? { matches: true }
       : { matches: false };
   } catch {

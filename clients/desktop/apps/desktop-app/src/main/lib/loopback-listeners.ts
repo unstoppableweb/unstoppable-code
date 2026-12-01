@@ -350,8 +350,11 @@ export function acceptedInodes(
 /**
  * Inodes of the listeners that could hold `connection` in their accept
  * queue, from the same /proc/net/tcp table: on its port, bound to its
- * address or to the wildcard. Empty unless the connection is queued, an
- * established row no process holds yet; a closing one is not.
+ * address or to the wildcard. Empty unless the connection is queued, a row
+ * no process holds yet; a closing one is not. Queued includes the listener's
+ * half-open entry: the dial connects on the listener's SYN-ACK, and on a
+ * loaded host the kernel may not have taken the dial's final ACK yet when
+ * the table is read.
  */
 export function queuedListenerInodes(
   table: string,
@@ -364,10 +367,10 @@ export function queuedListenerInodes(
     .filter((row) => row !== null);
   const addresses = new Set<string>();
   for (const row of rows) {
-    // State 01 is ESTABLISHED.
+    // State 01 is ESTABLISHED, 03 SYN_RECV.
     if (
       row.inode === '0' &&
-      row.state === '01' &&
+      (row.state === '01' || row.state === '03') &&
       isAcceptingRow(row, connection)
     )
       addresses.add(row.localAddress);

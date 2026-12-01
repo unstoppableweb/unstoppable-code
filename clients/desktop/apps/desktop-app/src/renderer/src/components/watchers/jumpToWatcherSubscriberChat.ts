@@ -11,6 +11,7 @@
 //    rather than silently failing.
 
 import type { AppAdvisorWatcherSummary } from '@canopy/desktop-shared/types';
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { useChatStore } from '@/stores/chatStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useProjectsStore } from '@/stores/projectsStore';
@@ -43,16 +44,17 @@ export function jumpToWatcherSubscriberChat(
     return { ok: true };
   }
 
-  const projects = useProjectsStore.getState().projects;
-  const exists = projects.some(
-    (project) =>
-      project.id === destination.projectId &&
-      project.type !== 'cowork' &&
-      project.worktrees.some(
-        (worktree) => worktree.id === destination.worktreeId,
-      ),
-  );
-  if (!exists) {
+  const project = useProjectsStore
+    .getState()
+    .projects.find((item) => item.id === destination.projectId);
+  // A watcher saved before the UUID switch names its worktree by the old ID.
+  const worktree =
+    project && project.type !== 'cowork'
+      ? project.worktrees.find((row) =>
+          isSavedReferenceOfWorktreeRow(row, destination.worktreeId),
+        )
+      : undefined;
+  if (!worktree) {
     return {
       ok: false,
       error: 'Destination worktree is no longer available.',
@@ -60,12 +62,10 @@ export function jumpToWatcherSubscriberChat(
   }
 
   useNavigationStore.getState().navigate('main');
-  useChatStore
-    .getState()
-    .selectWorktree(destination.projectId, destination.worktreeId);
+  useChatStore.getState().selectWorktree(destination.projectId, worktree.uuid);
   useChatStore.getState().switchTab(destination.chatId, {
     projectId: destination.projectId,
-    worktreeId: destination.worktreeId,
+    worktreeId: worktree.uuid,
   });
   return { ok: true };
 }

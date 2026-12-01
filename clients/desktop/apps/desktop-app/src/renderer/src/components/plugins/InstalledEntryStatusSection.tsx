@@ -16,7 +16,6 @@ import { useDesktopInstalledItemStatuses } from '@/hooks/useDesktopInstalledItem
 import {
   batchCopiesFor,
   batchOutcome,
-  batchRetryCurrent,
   batchPendingKeys,
   batchRemovalScope,
   batchStatusTargets,
@@ -118,7 +117,6 @@ export function InstalledEntryStatusSection({
     () => batchPendingKeys(controller.pendingKeys, batch, state),
     [controller.pendingKeys, batch, state],
   );
-  const retryCurrent = useMemo(() => batchRetryCurrent(batch), [batch]);
   // A lone copy takes the controller's own path, unbatched.
   const onSetStatus = useCallback(
     async (
@@ -165,7 +163,6 @@ export function InstalledEntryStatusSection({
       onUninstall={headerOwnsRemoval ? undefined : onUninstall}
       onUninstalled={onUninstalled}
       removalScope={removalScope}
-      retryCurrent={retryCurrent}
       onManageSource={onManageSource}
       testId="plugins-entry-detail-status"
     />

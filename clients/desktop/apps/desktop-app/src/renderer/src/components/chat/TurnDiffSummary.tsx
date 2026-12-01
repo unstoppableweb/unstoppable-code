@@ -1,4 +1,11 @@
-import { ControlButton } from '@canopy/ui-shared/components';
+import {
+  ControlButton,
+  SHARE_ACTION_LABEL,
+  ShareActionButton,
+  ShareStateCaption,
+  type ShareActionState,
+} from '@canopy/ui-shared/components';
+import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
 import {
   memo,
   useCallback,
@@ -37,6 +44,114 @@ import {
   useToolApprovalWait,
 } from '@canopy/ui-shared/components';
 import { RevertIcon as AppCatalogRevertIcon } from '@canopy/ui-shared/icons/AppIcons';
+import {
+  useNearViewport,
+  useSharedArtifactShareControl,
+  useSharedArtifactSourceShareState,
+} from '@canopy/ui-app/shared-artifacts';
+import { useChangedFileShareSource } from '@/lib/shared-artifacts/workspace-file-share-source';
+import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
+import {
+  requestShare,
+  useShareHostAvailable,
+} from '@/stores/shareRequestStore';
+
+/** Where a turn's changed files are shared from; null where they can't be. */
+type ChangedFileShareScope = {
+  readonly projectId: string;
+  readonly worktreeId: string;
+} | null;
+
+/**
+ * A changed file's artifact source and who can open it (CAN-8241), as its
+ * chip shows it for a created or presented file. The state is undefined
+ * while unknown, for a deleted file, or a file that can't be shared; it is
+ * only ever read for a resolved source.
+ */
+function useChangedFileShareState(
+  scope: ChangedFileShareScope,
+  file: ChangedFileInfo,
+  active = true,
+): {
+  readonly source: SharedArtifactSource | null;
+  readonly state: ShareActionState | undefined;
+} {
+  const source = useChangedFileShareSource(
+    file.status === 'deleted' ? null : scope,
+    file,
+    active,
+  );
+  const state = useSharedArtifactSourceShareState(source, active);
+  return { source, state };
+}
+
+/** Opens the share panel for a changed file, anchored to its Share button. */
+function shareChangedFile(
+  source: SharedArtifactSource,
+  filename: string,
+  anchor: HTMLButtonElement | null,
+): void {
+  requestShare(
+    { kind: 'artifact', source, title: filename },
+    {
+      source: 'artifact_card',
+      ...(anchor === null ? {} : { anchor }),
+      ...(anchor !== null && anchor.ownerDocument !== document
+        ? { ownerDocument: anchor.ownerDocument }
+        : {}),
+    },
+  );
+}
+
+/** How far outside the viewport a one-file header reads its share state. */
+const SHARE_STATE_LOAD_MARGIN = '1200px';
+
+/**
+ * A changed-file row's share state: the glyph and the audience alone. A row
+ * is one whole-row button, so it can't hold a Share button (CAN-8222).
+ */
+function ChangedFileShareState({
+  state,
+}: {
+  readonly state: ShareActionState;
+}): JSX.Element {
+  return (
+    <span className="flex min-w-0 max-w-2/5 shrink-0">
+      <ShareStateCaption
+        state={state}
+        text={state.label}
+        dataTestId="turn-changed-file-share-state"
+      />
+    </span>
+  );
+}
+
+/** The one-file header's Share button (CAN-8222). */
+function ChangedFileShareButton({
+  source,
+  state,
+  filename,
+}: {
+  readonly source: SharedArtifactSource;
+  readonly state: ShareActionState;
+  readonly filename: string;
+}): JSX.Element {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  return (
+    <span className="flex min-w-0 max-w-2/5 shrink-0">
+      <ShareActionButton
+        placement="inline"
+        ariaLabel={`${SHARE_ACTION_LABEL} ${filename}`}
+        shareState={state}
+        buttonRef={buttonRef}
+        dataTestId="turn-changed-file-share-state"
+        onClick={(): void =>
+          shareChangedFile(source, filename, buttonRef.current)
+        }
+      />
+    </span>
+  );
+}
 
 interface TurnDiffSummaryProps {
   /** Git changes captured for the turn; absent while it runs or when none. */
@@ -124,14 +239,27 @@ function SingleDiffFile({
   file,
   disabled,
   onOpen,
+  shareScope,
 }: {
   file: ChangedFileInfo;
   disabled: boolean;
   onOpen: () => void;
+  shareScope: ChangedFileShareScope;
 }): JSX.Element {
   const filename = getBaseName(file.path);
+  // Every turn's header stays mounted, so it reads only near the viewport;
+  // nothing is observed where it can't show a share state.
+  const [header, setHeader] = useState<HTMLSpanElement | null>(null);
+  const near = useNearViewport(
+    shareScope === null ? null : header,
+    SHARE_STATE_LOAD_MARGIN,
+  );
+  const share = useChangedFileShareState(shareScope, file, near);
   return (
-    <span className="flex min-w-0 flex-1 items-center gap-3 text-s">
+    <span
+      ref={setHeader}
+      className="flex min-w-0 flex-1 items-center gap-3 text-s"
+    >
       <ControlButton
         type="button"
         disabled={disabled}
@@ -143,6 +271,13 @@ function SingleDiffFile({
         {filename}
       </ControlButton>
       <LineCounts insertions={file.insertions} deletions={file.deletions} />
+      {share.state !== undefined && share.source !== null && (
+        <ChangedFileShareButton
+          source={share.source}
+          state={share.state}
+          filename={filename}
+        />
+      )}
     </span>
   );
 }
@@ -153,14 +288,18 @@ const FileCard = memo(function FileCard({
   onHover,
   onMove,
   onMouseLeave,
+  shareScope,
 }: {
   file: ChangedFileInfo;
   onOpen: (file: ChangedFileInfo) => void;
   onHover: (file: ChangedFileInfo, el: HTMLElement, clientX: number) => void;
   onMove: (el: HTMLElement, clientX: number) => void;
   onMouseLeave: () => void;
+  /** Rows mount only in view, so each reads its own share state. */
+  shareScope: ChangedFileShareScope;
 }): JSX.Element {
   const baseName = getBaseName(file.path);
+  const shareState = useChangedFileShareState(shareScope, file).state;
   const onClick = (): void => onOpen(file);
   const onMouseEnter = (event: React.MouseEvent<HTMLButtonElement>): void =>
     onHover(file, event.currentTarget, event.clientX);
@@ -182,6 +321,7 @@ const FileCard = memo(function FileCard({
       onMouseLeave={onMouseLeave}
       presentation="turn-file-row"
       aria-label={file.path}
+      aria-description={shareState?.label}
     >
       <span className="flex min-w-0 flex-1 items-center gap-2">
         <FileTypeIcon filename={baseName} />
@@ -197,6 +337,7 @@ const FileCard = memo(function FileCard({
           </span>
         </span>
       </span>
+      {shareState && <ChangedFileShareState state={shareState} />}
       <LineCounts insertions={file.insertions} deletions={file.deletions} />
     </ControlButton>
   );
@@ -257,6 +398,22 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
     );
   }, [pendingFiles, fileTarget, turnDiff, files]);
   const approvalWait = useToolApprovalWait();
+  // Changed files show who can open their artifact where this window can
+  // share them (CAN-8241), like the chips beside them.
+  const shareControl = useSharedArtifactShareControl(useShareHostAvailable());
+  const chatReadOnly = useWorkspaceIsReadOnly();
+  const shareProjectId = fileTarget?.projectId;
+  const shareWorktreeId = fileTarget?.worktreeId;
+  const shareScope = useMemo(
+    (): ChangedFileShareScope =>
+      shareControl.state === 'enabled' &&
+      !chatReadOnly &&
+      shareProjectId !== undefined &&
+      shareWorktreeId !== undefined
+        ? { projectId: shareProjectId, worktreeId: shareWorktreeId }
+        : null,
+    [chatReadOnly, shareControl.state, shareProjectId, shareWorktreeId],
+  );
   const waitingPending = useMemo(
     () =>
       new Set(
@@ -447,6 +604,7 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
             onHover={handleCardMouseEnter}
             onMove={updatePreviewSide}
             onMouseLeave={handleCardMouseLeave}
+            shareScope={shareScope}
           />
         ) : null;
       },
@@ -458,6 +616,7 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
     handleCardMouseEnter,
     updatePreviewSide,
     handleCardMouseLeave,
+    shareScope,
   ]);
 
   if (isPairedScope || totalCount === 0) return null;
@@ -521,6 +680,7 @@ export const TurnDiffSummary = memo(function TurnDiffSummary({
       file={singleFile}
       disabled={!selectedWorktree}
       onOpen={openChanges}
+      shareScope={shareScope}
     />
   ) : undefined;
 

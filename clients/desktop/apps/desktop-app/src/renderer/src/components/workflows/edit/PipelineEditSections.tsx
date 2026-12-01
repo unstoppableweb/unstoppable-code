@@ -9,7 +9,15 @@ import {
   type PipelineTriggerSchedules,
   type PipelineTriggerWorkflowApproval,
   type WorkflowRunFilters,
+  WorkflowHistory,
+  workflowHistoryModel,
+  type WorkflowHistoryNames,
+  type WorkflowHistoryState,
+  workflowScheduleAddedBy,
 } from '@canopy/ui-app/workflows';
+import type { WorkflowHistoryView } from '@canopy/protocol/pipelines';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { Notice } from '@canopy/ui-shared/components';
 import { useExecutionFeedStore } from '@/lib/workflows/execution-feed';
 import { automationRunKey } from '@/lib/workflows/run-feed';
@@ -22,16 +30,77 @@ import {
 import type { WorkflowEditTarget } from '@/lib/workflows/edit-target';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useProjectsStore } from '@/stores/projectsStore';
+import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
 import type { AutomationsPageBodyApi } from '../../pages/AutomationsPage';
 import {
   useAutomationRunHighlight,
   useRequestedAutomationRun,
 } from '../runs/useAutomationRunFocus';
 import { useWorkflowRunFeed } from '../runs/useWorkflowRunFeed';
+import { openAutomationRunDestination } from '../../automations/resolveAutomationRunDestination';
 import {
   useWorkflowRunRowActions,
   WorkflowRunsList,
 } from '../runs/WorkflowRunsList';
+
+type WorkflowHistoryRead = WorkflowHistoryView | 'loading' | 'error';
+
+/**
+ * A user workflow's History, read from main's provenance log whenever the
+ * workflow (`refreshKey`) or its schedules change; `'loading'` until it is
+ * read, and while no workflow is given. The renderer never supplies or
+ * edits the log.
+ */
+function useWorkflowHistoryView(
+  pipelineId: string | null,
+  refreshKey: unknown,
+  activities: AutomationsPageBodyApi['activities'],
+): WorkflowHistoryRead {
+  const [view, setView] = useState<WorkflowHistoryRead>('loading');
+  useEffect(() => {
+    if (pipelineId === null) return undefined;
+    let current = true;
+    void window.pipelines.history(pipelineId).then(
+      (result) => {
+        if (!current) return;
+        if (result.success && result.data) setView(result.data);
+        else if (result.success)
+          setView({ pipelineId, entries: [], dropped: 0 });
+        else setView('error');
+      },
+      (error: unknown) => {
+        reportClientAppError(error);
+        if (current) setView('error');
+      },
+    );
+    return (): void => {
+      current = false;
+    };
+  }, [pipelineId, refreshKey, activities]);
+  // Another workflow's History never stands in while this one is read.
+  if (pipelineId === null) return 'loading';
+  return typeof view === 'object' && view.pipelineId !== pipelineId
+    ? 'loading'
+    : view;
+}
+
+/** Project and schedule names as they are now, for History's wording. */
+function useWorkflowHistoryNames(
+  activities: AutomationsPageBodyApi['activities'],
+): WorkflowHistoryNames {
+  const projects = useProjectsStore((state) => state.projects);
+  return useMemo(
+    (): WorkflowHistoryNames => ({
+      projectName: (projectId) => {
+        const project = projects.find((entry) => entry.id === projectId);
+        return project ? getWorkspaceDisplayName(project) : undefined;
+      },
+      scheduleName: (scheduleId) =>
+        activities.find((activity) => activity.id === scheduleId)?.name,
+    }),
+    [activities, projects],
+  );
+}
 
 export interface PipelineTriggerSectionProps {
   readonly pipeline: PipelineInfo;
@@ -71,6 +140,26 @@ export function PipelineTriggerSection({
     () => hooksRunningPipeline(projects, pipeline),
     [pipeline, projects],
   );
+  // BOTS-17: each schedule's "Added by", from the workflow's History. Only
+  // this computer's own workflows keep one; until it is read, or when it
+  // can't be, the rows show no line.
+  const history = useWorkflowHistoryView(
+    schedules !== undefined && pipeline.source === 'user' ? pipeline.id : null,
+    pipeline,
+    automations.activities,
+  );
+  const names = useWorkflowHistoryNames(automations.activities);
+  const scheduleRows = useMemo(() => {
+    if (schedules === undefined) return undefined;
+    if (typeof history !== 'object') return schedules;
+    return {
+      ...schedules,
+      rows: schedules.rows.map((row) => {
+        const addedBy = workflowScheduleAddedBy(history, row.key, names);
+        return addedBy === undefined ? row : { ...row, addedBy };
+      }),
+    };
+  }, [history, names, schedules]);
   const automationRows = useMemo(
     () =>
       automationsRunningPipeline(automations.activities, pipeline, {
@@ -103,7 +192,7 @@ export function PipelineTriggerSection({
         })
       }
       {...(onEditTriggers ? { onEditStarts: onEditTriggers } : {})}
-      {...(schedules ? { schedules } : {})}
+      {...(scheduleRows ? { schedules: scheduleRows } : {})}
       {...(workflowApproval ? { workflowApproval } : {})}
     />
   );
@@ -239,6 +328,69 @@ export function PipelineRunsSection({
         }
       />
       {rowActions.dialogs}
+    </div>
+  );
+}
+
+export interface PipelineHistorySectionProps {
+  /** A user workflow's ID; only those keep a History. */
+  readonly pipelineId: string;
+  /** The listed row; a new one (after any save) reads the History again. */
+  readonly listed: PipelineInfo | undefined;
+  /** The schedules, for their names; a reload reads the History again. */
+  readonly activities: AutomationsPageBodyApi['activities'];
+}
+
+/**
+ * A user workflow's History (BOTS-17, CAN-7409), under its runs: read from
+ * main's provenance log whenever the workflow or its schedules change. The
+ * renderer never supplies or edits the log.
+ */
+export function PipelineHistorySection({
+  pipelineId,
+  listed,
+  activities,
+}: PipelineHistorySectionProps): JSX.Element {
+  const view = useWorkflowHistoryView(pipelineId, listed, activities);
+  const names = useWorkflowHistoryNames(activities);
+  const [openError, setOpenError] = useState<string | null>(null);
+  const state = useMemo((): WorkflowHistoryState => {
+    if (view === 'loading') return { kind: 'loading' };
+    if (view === 'error') return { kind: 'error' };
+    return {
+      kind: 'ready',
+      model: workflowHistoryModel(view, names, Date.now()),
+    };
+  }, [names, view]);
+  return (
+    <div className="flex flex-col gap-2 pt-8">
+      <WorkflowHistory
+        state={state}
+        onOpenChat={(chat): void => {
+          setOpenError(null);
+          void openAutomationRunDestination(
+            isBotProjectId(chat.projectId)
+              ? { kind: 'app-advisor-chat', chatId: chat.chatId }
+              : {
+                  kind: 'worktree-chat',
+                  projectId: chat.projectId,
+                  worktreeId: chat.worktreeId,
+                  chatId: chat.chatId,
+                },
+          ).then((result) => {
+            if (!result.ok) setOpenError(result.error);
+          });
+        }}
+      />
+      {openError !== null ? (
+        <Notice
+          intent="destructive"
+          errorSource="workflow-history-open-chat"
+          data-testid="workflow-history-open-error"
+        >
+          {openError}
+        </Notice>
+      ) : null}
     </div>
   );
 }

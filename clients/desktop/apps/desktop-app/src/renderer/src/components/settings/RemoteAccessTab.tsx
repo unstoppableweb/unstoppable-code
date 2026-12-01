@@ -4,12 +4,15 @@ import { REMOTE_CONTROL_LABEL } from '@canopy/protocol';
 import { toAppError } from '@canopy/protocol/app-errors';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
+  Button,
   ConfirmDialog,
+  EmptyState,
   Notice,
   NoticeButton,
   REMOTE_UPDATES_SWITCH_LABEL,
   ToggleSwitch,
 } from '@canopy/ui-shared/components';
+import { MacbookIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   RemoteControlDevices,
   type RemoteControlDevicesPorts,
@@ -26,23 +29,19 @@ import {
   inlineFailureText,
   type InlineFailure,
 } from '@/lib/inline-app-error';
-import {
-  SettingsGroup,
-  SettingsPage,
-  SettingsLoading,
-  SettingsRow,
-  SettingsSection,
-} from './SettingsLayout';
+import { SettingsPage, SettingsLoading, SettingsRow } from './SettingsLayout';
 import { openCloudAccountSettings } from '@/lib/navigation/settings-destinations';
 
 /**
- * B1 copy (CAN-5985). The helper names both ways to pair: holding the link
- * pairs without a second prompt, a code needs approval here.
+ * B1 copy (CAN-5985), shortened for the Settings redesign (2026-11-23): how
+ * to pair is explained where pairing happens, the Remote Control dialog.
  */
-const PAGE_DESCRIPTION =
-  'Control this computer from your other devices, or control your other computers from here.';
 const ALLOW_INCOMING_HELPER =
-  'A paired device can see and change everything on this computer, including running commands. Pair using the QR code or link, or approve a matching code on this computer.';
+  'Paired devices get full access, including running commands.';
+// One line: who installs, and the two things that keep it safe (it waits for
+// idle, and the update prompt on this computer can cancel).
+const ALLOW_UPDATES_HELPER =
+  'It restarts once nothing is running, and you can cancel here.';
 /** B3: turning Remote Control off keeps every pairing. */
 const TURN_OFF_MESSAGE =
   "Paired devices disconnect now and can't reconnect until you turn it back on. Their pairings are kept.";
@@ -57,7 +56,7 @@ const TURN_OFF_MESSAGE =
  */
 const INVENTORY_SYNC_LABEL = 'Sync lists to the web';
 const INVENTORY_SYNC_HELPER =
-  "Show this computer's plugin, MCP server and pipeline lists on the web while your other devices can control it. Only the lists are shared, not files or credentials.";
+  "Show this computer's plugin, MCP server and pipeline lists on the web.";
 // Shown only while the switch is on but nothing syncs, so an on switch
 // isn't read as syncing now.
 const INVENTORY_SYNC_PAUSED =
@@ -94,10 +93,12 @@ const INVENTORY_DELETE_FAILED =
   "Couldn't remove this computer's lists from the web yet. It tries again later, or after you sign in again.";
 
 /**
- * Settings → Remote Control: the single opt-in that lets this account's
- * other devices control this computer, the devices that can, and the
- * computers this one can control. Main owns every value; each action
- * returns the new state, which the store applies.
+ * Settings → Remote Control, in three sections: the switches (the single
+ * opt-in that lets this account's other devices control this computer, the
+ * updates it allows them under it, inventory sync), then the devices that
+ * can control this computer, then the computers this one can control. Main
+ * owns every value; each action returns the new state, which the store
+ * applies.
  */
 export function RemoteAccessTab(): JSX.Element {
   const {
@@ -179,10 +180,10 @@ export function RemoteAccessTab(): JSX.Element {
     [state.controllers, openRemoteControl],
   );
 
-  const page = (children: ReactNode): JSX.Element => (
+  const page = (children: ReactNode, titleHidden = false): JSX.Element => (
     <SettingsPage
       title={REMOTE_CONTROL_LABEL}
-      description={PAGE_DESCRIPTION}
+      titleHidden={titleHidden}
       dataTestId="settings-tab-remote-access"
     >
       {children}
@@ -291,21 +292,6 @@ export function RemoteAccessTab(): JSX.Element {
   if (!state.signedIn) {
     return page(
       <>
-        <Notice
-          intent="attention"
-          title="Sign in to pair devices"
-          data-testid="settings-remote-access-signed-out"
-          actions={
-            <NoticeButton
-              variant="primary"
-              onClick={() => openCloudAccountSettings()}
-            >
-              Open account settings
-            </NoticeButton>
-          }
-        >
-          Every device you pair must be signed in to the same account.
-        </Notice>
         {unreadNotice}
         {/* A failed save from the notice shows here too. */}
         <DesktopErrorBanner
@@ -315,7 +301,27 @@ export function RemoteAccessTab(): JSX.Element {
           {...(error?.details === undefined ? {} : { details: error.details })}
           testId="settings-remote-access-error"
         />
+        {/* Signed out is where the page starts, not a problem: the empty
+            state with the feature's own glyph and the one way forward, as
+            the hosted settings pages draw their signed-out state. */}
+        <EmptyState
+          testId="settings-remote-access-signed-out"
+          art={MacbookIcon}
+          title="Sign in to pair devices"
+          subtitle="Every device you pair must be signed in to the same account."
+          action={
+            <Button
+              variant="secondary"
+              size="compact"
+              onClick={() => openCloudAccountSettings()}
+            >
+              Open account settings
+            </Button>
+          }
+        />
       </>,
+      // Signed out the page is this one state, with no title over it.
+      true,
     );
   }
 
@@ -347,92 +353,90 @@ export function RemoteAccessTab(): JSX.Element {
       ) : null}
 
       {unreadNotice}
-      <SettingsSection>
-        <SettingsGroup>
-          <SettingsRow
-            label={ALLOW_INCOMING_LABEL}
-            description={ALLOW_INCOMING_HELPER}
-            htmlFor="settings-remote-access-allow-incoming"
-            dataTestId="settings-remote-access-allow-row"
-            control={
-              <ToggleSwitch
-                id="settings-remote-access-allow-incoming"
-                checked={state.allowIncoming}
-                label={ALLOW_INCOMING_LABEL}
-                dataTestId="settings-remote-access-allow-incoming"
-                disabled={savingAllow}
-                onChange={toggleAllow}
-              />
-            }
-          />
-          <SettingsRow
-            label={REMOTE_UPDATES_SWITCH_LABEL}
-            description="A paired computer can install this computer's updates. It restarts once nothing is running, and you can cancel from the update prompt here."
-            htmlFor="settings-remote-access-allow-updates"
-            dataTestId="settings-remote-access-allow-updates-row"
-            control={
-              <ToggleSwitch
-                id="settings-remote-access-allow-updates"
-                checked={state.allowIncoming && state.allowRemoteUpdates}
-                label={REMOTE_UPDATES_SWITCH_LABEL}
-                dataTestId="settings-remote-access-allow-updates"
-                disabled={savingUpdates || !state.allowIncoming}
-                onChange={toggleRemoteUpdates}
-              />
-            }
-          />
-          {webPreviewEnabled ? (
-            <SettingsRow
-              label={WEB_PREVIEW_LABEL}
-              description={WEB_PREVIEW_HELPER}
-              htmlFor="settings-remote-access-allow-web-preview"
-              dataTestId="settings-remote-access-allow-web-preview-row"
-              control={
-                <ToggleSwitch
-                  id="settings-remote-access-allow-web-preview"
-                  checked={state.allowIncoming && state.allowWebPreview}
-                  label={WEB_PREVIEW_LABEL}
-                  dataTestId="settings-remote-access-allow-web-preview"
-                  disabled={savingWebPreview || !state.allowIncoming}
-                  onChange={toggleWebPreview}
-                />
-              }
-            />
-          ) : null}
-          <SettingsRow
-            label={INVENTORY_SYNC_LABEL}
-            description={
-              !state.allowIncoming && inventorySyncEnabled
-                ? `${INVENTORY_SYNC_HELPER} ${INVENTORY_SYNC_PAUSED}`
-                : INVENTORY_SYNC_HELPER
-            }
-            htmlFor="settings-remote-access-inventory-sync"
-            dataTestId="settings-remote-access-inventory-sync-row"
-            control={
-              <ToggleSwitch
-                id="settings-remote-access-inventory-sync"
-                checked={inventorySyncEnabled}
-                label={INVENTORY_SYNC_LABEL}
-                dataTestId="settings-remote-access-inventory-sync"
-                // Turning it off (and deleting) never waits for Allow
-                // incoming; turning it on does.
-                disabled={
-                  savingInventorySync ||
-                  (!state.allowIncoming && !inventorySyncEnabled)
-                }
-                onChange={toggleInventorySync}
-              />
-            }
-          />
-        </SettingsGroup>
-      </SettingsSection>
-
       <RemoteControlDevices
         hosts={state.hosts}
         incoming={incoming}
         ports={devicePorts}
         testIdPrefix="settings-remote-access"
-      />
+      >
+        <SettingsRow
+          label={ALLOW_INCOMING_LABEL}
+          description={ALLOW_INCOMING_HELPER}
+          htmlFor="settings-remote-access-allow-incoming"
+          dataTestId="settings-remote-access-allow-row"
+          control={
+            <ToggleSwitch
+              id="settings-remote-access-allow-incoming"
+              checked={state.allowIncoming}
+              label={ALLOW_INCOMING_LABEL}
+              dataTestId="settings-remote-access-allow-incoming"
+              disabled={savingAllow}
+              onChange={toggleAllow}
+            />
+          }
+        />
+        <SettingsRow
+          label={REMOTE_UPDATES_SWITCH_LABEL}
+          description={ALLOW_UPDATES_HELPER}
+          htmlFor="settings-remote-access-allow-updates"
+          dataTestId="settings-remote-access-allow-updates-row"
+          control={
+            <ToggleSwitch
+              id="settings-remote-access-allow-updates"
+              checked={state.allowIncoming && state.allowRemoteUpdates}
+              label={REMOTE_UPDATES_SWITCH_LABEL}
+              dataTestId="settings-remote-access-allow-updates"
+              disabled={savingUpdates || !state.allowIncoming}
+              onChange={toggleRemoteUpdates}
+            />
+          }
+        />
+        {webPreviewEnabled ? (
+          <SettingsRow
+            label={WEB_PREVIEW_LABEL}
+            description={WEB_PREVIEW_HELPER}
+            htmlFor="settings-remote-access-allow-web-preview"
+            dataTestId="settings-remote-access-allow-web-preview-row"
+            control={
+              <ToggleSwitch
+                id="settings-remote-access-allow-web-preview"
+                checked={state.allowIncoming && state.allowWebPreview}
+                label={WEB_PREVIEW_LABEL}
+                dataTestId="settings-remote-access-allow-web-preview"
+                disabled={savingWebPreview || !state.allowIncoming}
+                onChange={toggleWebPreview}
+              />
+            }
+          />
+        ) : null}
+        <SettingsRow
+          label={INVENTORY_SYNC_LABEL}
+          // One line either way: while nothing syncs, the reason takes the
+          // helper's place.
+          description={
+            !state.allowIncoming && inventorySyncEnabled
+              ? INVENTORY_SYNC_PAUSED
+              : INVENTORY_SYNC_HELPER
+          }
+          htmlFor="settings-remote-access-inventory-sync"
+          dataTestId="settings-remote-access-inventory-sync-row"
+          control={
+            <ToggleSwitch
+              id="settings-remote-access-inventory-sync"
+              checked={inventorySyncEnabled}
+              label={INVENTORY_SYNC_LABEL}
+              dataTestId="settings-remote-access-inventory-sync"
+              // Turning it off (and deleting) never waits for Allow
+              // incoming; turning it on does.
+              disabled={
+                savingInventorySync ||
+                (!state.allowIncoming && !inventorySyncEnabled)
+              }
+              onChange={toggleInventorySync}
+            />
+          }
+        />
+      </RemoteControlDevices>
 
       {confirmingTurnOff ? (
         <ConfirmDialog

@@ -3,7 +3,8 @@ export type WorktreeArchiveRefusal =
   | 'kind-mismatch'
   | 'not-found'
   | 'busy'
-  | 'source-unavailable';
+  | 'source-unavailable'
+  | 'restore-finish-pending';
 
 /** An admission check refused the archive before any effect. */
 export class WorktreeArchiveRefusedError extends Error {

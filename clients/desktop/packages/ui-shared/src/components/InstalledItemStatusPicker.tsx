@@ -13,6 +13,7 @@ import {
   INSTALLED_ITEM_STATUS_COPY,
   INSTALLED_ITEM_STATUS_ORDER,
   installedItemStatusDescription,
+  type InstalledItemMutationOutcome,
 } from '../lib/installed-item-status';
 import { MenuItem, MenuItemIcon } from '../primitives/MenuItem';
 import { Menu } from '../primitives/Menu';
@@ -76,15 +77,60 @@ export function InstalledItemStatusIndicator({
   );
 }
 
+export type InstalledItemStatusChoice = (
+  status: InstalledItemStatus,
+) => void | Promise<InstalledItemMutationOutcome>;
+
+/** One picker choice at a time, shown only after the controller confirms a fresh read. */
+export function useInstalledItemStatusFeedback(
+  currentStatus: (key: string) => InstalledItemStatus | undefined,
+): {
+  readonly message: string | null;
+  readonly choose: (
+    key: string,
+    kind: InstalledItemTarget['kind'] | undefined,
+    status: InstalledItemStatus,
+    onChange: InstalledItemStatusChoice | undefined,
+  ) => void;
+} {
+  const choice = useRef(0);
+  const [saved, setSaved] = useState<{
+    key: string;
+    kind: InstalledItemTarget['kind'] | undefined;
+    requested: InstalledItemStatus;
+  } | null>(null);
+  const current = saved === null ? undefined : currentStatus(saved.key);
+  if (saved !== null && (current === undefined || current === saved.requested))
+    setSaved(null);
+  return {
+    message:
+      saved !== null && current !== undefined && current !== saved.requested
+        ? `Saved. This ${saved.kind === 'account-mcp' ? 'account' : 'item'} is still ${INSTALLED_ITEM_STATUS_COPY[current].label.toLowerCase()} in this scope.`
+        : null,
+    choose: (key, kind, requested, onChange) => {
+      const id = ++choice.current;
+      setSaved(null);
+      void onChange?.(requested)?.then((outcome) => {
+        if (
+          choice.current === id &&
+          outcome.ok &&
+          outcome.effectiveStatus !== undefined &&
+          outcome.effectiveStatus !== requested
+        )
+          setSaved({ key, kind, requested });
+      });
+    },
+  };
+}
+
 export interface InstalledItemStatusPickerProps {
   /** Names the item in the trigger's accessible name. */
   readonly itemName: string;
   readonly status: InstalledItemStatus;
   /** Omit to render the current status read-only. */
-  readonly onChange?: (status: InstalledItemStatus) => void;
+  readonly onChange?: InstalledItemStatusChoice;
   /** A write for this item is in flight. */
   readonly busy?: boolean;
-  readonly retryCurrent?: boolean;
   /** Why the status cannot change here; shown on hover and focus. */
   readonly disabledReason?: string;
   readonly testId?: string;
@@ -170,13 +216,13 @@ export function InstalledItemStatusPicker({
   status,
   onChange,
   busy = false,
-  retryCurrent = false,
   disabledReason,
   testId = 'installed-item-status-picker',
   menuPlacement = 'bottom-right',
   targetKind,
 }: InstalledItemStatusPickerProps): JSX.Element {
   const [open, setOpen] = useState(false);
+  const feedback = useInstalledItemStatusFeedback(() => status);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const copy = INSTALLED_ITEM_STATUS_COPY[status];
   const interactive = onChange !== undefined && disabledReason === undefined;
@@ -258,7 +304,9 @@ export function InstalledItemStatusPicker({
               data-testid={`${testId}-option-${option}`}
               onClick={(): void => {
                 setOpen(false);
-                if (!selected || retryCurrent) onChange(option);
+                // Display is scope-effective; the same choice can still save
+                // a different global intent than the project it inherits.
+                feedback.choose('item', targetKind, option, onChange);
               }}
             >
               <MenuItemIcon>
@@ -279,6 +327,14 @@ export function InstalledItemStatusPicker({
           );
         })}
       </Menu>
+      {feedback.message !== null && (
+        <span
+          role="status"
+          className="max-w-40 text-pretty text-xs fg-secondary"
+        >
+          {feedback.message}
+        </span>
+      )}
     </>
   );
 }

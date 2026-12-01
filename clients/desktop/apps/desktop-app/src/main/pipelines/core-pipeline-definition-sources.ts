@@ -1,3 +1,4 @@
+import { workflowInstallEvent } from './workflow-install-provenance';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import * as path from 'node:path';
 import {
@@ -296,7 +297,7 @@ async function projectCheckout(scope: CanopyWorkspaceScope): Promise<string> {
     (candidate) => candidate.id === workspaceId,
   );
   const worktrees = item && 'worktrees' in item ? item.worktrees : [];
-  if (!item || !worktrees.some((worktree) => worktree.id === worktreeId))
+  if (!item || !worktrees.some((worktree) => worktree.uuid === worktreeId))
     throw new PipelineDefinitionSourceError(
       'core.pipeline.scopeInvalid',
       'The workflow scope names an unknown worktree.',
@@ -804,7 +805,13 @@ export async function installSharedPipeline(
       await removePackageInstall(id);
     }
     await intent.finish(
-      [{ definitionId: result.data.id, revision: result.data.revision }],
+      [
+        {
+          definitionId: result.data.id,
+          revision: result.data.revision,
+          event: workflowInstallEvent(!write.replaces, result.data.updatedAt),
+        },
+      ],
       {
         remoteId: detail.id,
         sourceKind: 'shared',
@@ -1348,14 +1355,14 @@ export function desktopPipelineDefinitionWriter(): PipelineDefinitionWritePort {
       ? createStoredPipelineDefinitionWriter({
           owner: storedOwner,
           prepare: marker.prepare,
-          finalize: (saved) =>
+          finalize: (saved, previousName) =>
             isPipelineDefinitionClaimed(saved.id)
               ? {
                   ok: false,
                   reason: 'finalization_failed',
                   message: installWriteRefusal,
                 }
-              : marker.finalize(saved),
+              : marker.finalize(saved, previousName),
         })
       : store;
   };

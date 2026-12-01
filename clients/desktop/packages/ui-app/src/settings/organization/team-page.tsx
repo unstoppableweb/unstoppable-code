@@ -92,10 +92,10 @@ export interface TeamPageProps {
    */
   transcriptsContent?: ReactNode;
   /**
-   * Set when the viewer arrived here straight from redeeming an invite
-   * (`/organization/<id>?joined=1`). Renders a one-line confirmation so the
-   * join is stated outright rather than inferred from an org page the viewer
-   * has never seen before.
+   * Set when the address carries `/organization/<id>?joined=1`. Renders a
+   * one-line confirmation so a join is stated outright rather than inferred
+   * from an org page the viewer has never seen before. The web invite accept
+   * route no longer sets the flag (it lands on `/chat`, CAN-8240).
    */
   justJoined?: boolean;
   /**

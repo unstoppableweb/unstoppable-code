@@ -146,6 +146,9 @@ function ModelGatewayCard({
         latestRef.current = next;
         setGateway(next);
         setBaseUrlDraft(next.baseUrl);
+        // The latest read wins: a failure kept from an earlier one (a desktop
+        // Settings page reads again each time it is shown) ends with it.
+        setLoadError(null);
       } catch (err) {
         if (!cancelled) setLoadError(loadErrorCopy(err));
       }

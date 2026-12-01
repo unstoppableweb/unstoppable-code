@@ -344,6 +344,11 @@ export type ChoiceFieldProps = CheckboxProps & {
    * toggles, so a host's arrow keys can move through it.
    */
   readonly focusableWhenDisabled?: boolean;
+  /**
+   * In a `ChoiceList` row, a glyph or avatar between the mark and the text:
+   * the kind of thing the row picks (a plugin, a skill, a server).
+   */
+  readonly leading?: ReactNode;
 };
 
 export type ChoiceFieldLayout = 'inline' | 'row';
@@ -432,6 +437,7 @@ export const ChoiceField = forwardRef<HTMLInputElement, ChoiceFieldProps>(
       disabled,
       indeterminate,
       focusableWhenDisabled = false,
+      leading,
       ...props
     },
     ref,
@@ -488,6 +494,7 @@ export const ChoiceField = forwardRef<HTMLInputElement, ChoiceFieldProps>(
           onFocus={revealFocusedRow}
         >
           {mark}
+          {leading}
           <span className="min-w-0 flex-1">
             {label}
             {descriptionLine}

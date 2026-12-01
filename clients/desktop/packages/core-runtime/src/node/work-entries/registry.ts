@@ -9,6 +9,11 @@ export interface WorkEntryRegistryRow {
 export interface WorkEntryRegistryFile<Row extends WorkEntryRegistryRow> {
   version: 1;
   entries: Row[];
+  /**
+   * Durable evidence that a custom Bot's first Task committed, kept after
+   * that row is removed. Every writer carries it forward unchanged.
+   */
+  firstTaskCommitted?: true;
 }
 
 /**

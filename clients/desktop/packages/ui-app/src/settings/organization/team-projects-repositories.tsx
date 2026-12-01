@@ -122,6 +122,9 @@ export function TeamProjectsRepositories({
         if (!alive.current || version !== listVersion.current) return;
         setRepositories(page.repositories);
         setNextCursor(page.nextCursor);
+        // The latest read wins: a failure kept from an earlier one (a desktop
+        // Settings page reads again each time it is shown) ends with it.
+        setListError(null);
       } catch (error) {
         if (alive.current && version === listVersion.current)
           setListError(
@@ -234,7 +237,9 @@ export function TeamProjectsRepositories({
         );
     } finally {
       inFlight.current.delete(repository.id);
-      if (alive.current) setPending(new Map(inFlight.current));
+      // Never guarded: `alive` is also false while a kept page is hidden, and
+      // a switch left pending then would still be locked when it is shown.
+      setPending(new Map(inFlight.current));
     }
   };
 

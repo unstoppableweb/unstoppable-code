@@ -240,7 +240,9 @@ describe('schema versions and damaged files', () => {
         [context.ledgerId],
       );
       expect(
-        newer.findContainerScopes(created.entry.scope.container),
+        newer.findContainerScopes({
+          container: created.entry.scope.container,
+        }),
       ).toHaveLength(1);
 
       const writes: (() => unknown)[] = [

@@ -4,6 +4,7 @@ import {
   INTERFACE_TOOL_INPUT_MAX_BYTES,
   type InterfaceToolName,
 } from '@canopy/protocol/canopy-core';
+import type { InterfaceToolOutcome } from '@canopy/core-runtime/node/client';
 import {
   APP_ADVISOR_SURFACE_REQUEST_ACTION_TYPES,
   appAdvisorActionDisposition,
@@ -28,6 +29,31 @@ import {
 
 const PRESENTATION_ONLY_MESSAGE =
   'Only navigation, panel and window actions run through this tool.';
+
+/**
+ * CAN-8148: the window that took an agent's `pipeline.save` closed, reloaded
+ * or did not answer before the tool's deadline, so the editor may have saved
+ * or not. Said as unknown, never retryable: a retry could save twice.
+ */
+const PIPELINE_SAVE_UNKNOWN: AppAdvisorActionResponse = {
+  requestId: '',
+  ok: false,
+  result: { status: 'unknown' },
+  error: {
+    code: 'timeout',
+    message:
+      'The window did not report how the save ended (it may have closed, reloaded or stopped answering), so whether the workflow was saved is not known. Ask the person to check the open workflow for unsaved changes or a message above the editor, or read the UI state again before saying it saved.',
+    retryable: false,
+  },
+};
+
+function pipelineSaveOutcomeUnknown(outcome: InterfaceToolOutcome): boolean {
+  return (
+    !outcome.ok &&
+    (outcome.error.kind === 'deadline_exceeded' ||
+      outcome.error.kind === 'capability_unavailable')
+  );
+}
 
 const actionInputSchema = canopyJsonValueSchemaWithin(
   INTERFACE_TOOL_INPUT_MAX_BYTES,
@@ -143,7 +169,10 @@ export async function presentAppAdvisorAction(input: {
     ...audience,
     ...(signal ? { signal } : {}),
   });
-  const response = interfaceToolOutcomeToRendererResponse(outcome, request);
+  const response =
+    action.type === 'pipeline.save' && pipelineSaveOutcomeUnknown(outcome)
+      ? { ...PIPELINE_SAVE_UNKNOWN, requestId }
+      : interfaceToolOutcomeToRendererResponse(outcome, request);
   // A controlling computer's window describes that window, not this
   // computer's screen, so its state never becomes this computer's.
   if (response.ok && response.uiState && audience.audience === undefined)

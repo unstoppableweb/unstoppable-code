@@ -1,20 +1,14 @@
 'use client';
 
-import { marketplacePublicLinkPinnedAt } from '@canopy/protocol/marketplace';
-import type { SharedLinkKind } from './marketplaceShareLink';
-import { formatMonthDay } from '@canopy/ui-shared/lib/billing-format';
-
-import { useResourceContext } from '../capability/ResourceContext';
-
 import {
   type JSX,
   lazy,
   type ReactNode,
+  type RefObject,
   Suspense,
   useCallback,
   useEffect,
-  useId,
-  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -22,22 +16,19 @@ import type {
   ShareAudience,
   ShareOrganizationAccess,
 } from '@canopy/protocol/sharing';
+import type { PipelinePackageAnalysisSummary } from '@canopy/protocol/pipelines';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import type { PersonalOrganizationUpgradePort } from '@canopy/app-state/personal-organization-upgrade';
 import {
-  Stack,
   Button,
-  ConfirmDialog,
+  Disclosure,
   ErrorBanner,
   Notice,
-  NoticeButton,
-  OrgTeamPicker,
-  ShareAudienceSelector,
-  Tooltip,
   type ShareTarget,
-  type TooltipLink,
 } from '@canopy/ui-shared/components';
-import { TrashIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { UnshareIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { formatMonthDay } from '@canopy/ui-shared/lib/billing-format';
+import { useResourceContext } from '../capability/ResourceContext';
 import {
   CapabilityPackageDependencies,
   type CapabilityPackagePipelineAdd,
@@ -48,7 +39,9 @@ import {
   type CapabilityPackageRepairBinding,
 } from './capability-package/capability-package-repair';
 import {
-  shareAudienceHelper,
+  PUBLIC_SHARE_RETRY_LABEL,
+  publicShareDegradedLabel,
+  shareLandingDescription,
   type ShareLanding,
 } from './capability-package/share-copy';
 import {
@@ -56,36 +49,45 @@ import {
   type CapabilityPackageSharePort,
   useCapabilityPackageShare,
 } from './capability-package/useCapabilityPackageShare';
+import type { SharedLinkKind } from './marketplaceShareLink';
 import { RemovePublicLinkConfirmDialog } from './RemovePublicLinkConfirmDialog';
 import {
   PUBLIC_LINK_REMOVED_TOAST,
-  ShareDialogFrame,
   type ShareDialogLink,
   type ShareNotify,
-  sharePartialMessage,
-  shareSuccessNotice,
 } from './ShareDialogFrame';
 import {
   existingShareOwnerAudience,
   publicAudienceLocked,
+  SHARED_ORGANIZATION_FALLBACK_NAME,
+  SHARED_TEAM_FALLBACK_NAME,
 } from './deriveExistingShare';
 import { resourceContextRefusalMessage } from './share-refusal-copy';
 import {
   classifyShareFailure,
   shareFailureCopy,
   shareFailureRecovery,
-  type ShareFailureRecovery,
 } from './share-errors';
-import { useShareAudience } from './useShareAudience';
-import { useShareTargetSearch } from './useShareTargetSearch';
 import {
-  ContextChangedNotice,
-  contextLabel,
-  defaultOrganizationForContext,
-  useContextRebind,
-} from './defaultOrganizationForContext';
+  NOT_SHARED,
+  SHARE_PANEL_COPY,
+  type ShareAccess,
+  type ShareAccessChoice,
+  type ShareAccessKind,
+  type ShareAccessUnavailable,
+} from './share-panel/share-access';
+import {
+  SharePanel,
+  type SharePanelGateCopy,
+  type SharePanelMenuItem,
+  type SharePanelStopSharing,
+} from './share-panel/SharePanel';
+import {
+  useShareAccessOptions,
+  type ShareAccessGate,
+} from './share-panel/useShareAccessOptions';
 
-// Create a team opens from inside this dialog, never on first paint: keep the
+// Create a team opens from inside the panel, never on first paint: keep the
 // shared upgrade dialog and its store out of every route that can share.
 const InviteToOrganizationDialog = lazy(() =>
   import('./InviteToOrganizationDialog').then((module) => ({
@@ -94,22 +96,21 @@ const InviteToOrganizationDialog = lazy(() =>
 );
 
 /**
- * The one share dialog. Desktop Agents, Automations, Collections, Pipelines,
- * Plans, Plugins, Runs and Skills, and the web portal's skill, pipeline and
- * collection shares all render it.
+ * The one share UI for every resource that shares through `share()`:
+ * desktop Agents, Automations, Collections, Pipelines, Plugins, Skills and
+ * project templates, and the web's team and workspace template shares. Since
+ * CAN-8228 it renders only share panel v2 ({@link SharePanel}): the
+ * resource's current access is a state, and picking an audience in General
+ * access shares it at once through the host's `share()`, with no submit
+ * button and no form.
  *
- * It owns everything that is identical across resources: the parameterized
- * Team/Organization/Public selector, the team/organization pickers, account
- * gating (including the guest connect gate and the organization setup
- * statement for an account with no organization), the capability-package
- * dependency review, Remove public link, and the share lifecycle. It renders
- * through {@link ShareDialogFrame}: progress lives in the Share button, a
- * completed share closes the dialog and raises a toast through `notify`, and
- * errors stay inline above the footer. There is no Private audience: `private` is only the storage
- * value behind a public share and the owner's Personal lane. Callers
- * inject copy, the offered audiences, `share()` and genuinely
- * resource-specific sections. Nothing here touches `window.*`, so it is safe
- * in both hosts; the desktop binds its ports once in
+ * It owns what is identical across resources: account gating, the resource
+ * preflight, the Includes section (the capability-package review plus the
+ * host's own package controls), Changes not published with Publish update,
+ * the degraded public link and its retry, Remove public link and Stop
+ * sharing. Callers inject copy, the offered audiences, `share()` and
+ * genuinely resource-specific sections. Nothing here touches `window.*`, so
+ * it is safe in both hosts; the desktop binds its ports once in
  * `DesktopShareResourceDialog`.
  */
 export type ShareResourceScope = ShareAudience;
@@ -117,7 +118,7 @@ export type ShareResourceScope = ShareAudience;
 /** A team or organization the resource can be shared with. */
 export type ShareTargetSummary = ShareTarget;
 
-/** Cloud account state the dialog gates on. */
+/** Cloud account state the panel gates on. */
 export interface ShareResourceAccount {
   /** Policy and exception identity of the account that performs the share. */
   readonly organizationOwnershipPolicy?: {
@@ -128,28 +129,23 @@ export interface ShareResourceAccount {
   readonly connected: boolean;
   readonly capabilities: readonly string[];
   /**
-   * Stable account identity. When it changes, the dialog clears its team or
-   * organization selection, reloads the pickers and drops stale checks.
-   * Required only for hosts that can switch accounts while the dialog is open.
+   * Stable account identity. When it changes, a share in flight no longer
+   * applies and the audiences reload.
    */
   readonly id?: string;
-  /** A device-scoped guest: the dialog renders the connect gate instead. */
+  /** A device-scoped guest: the panel renders the connect gate instead. */
   readonly kind?: 'guest';
   /**
    * `false` when the account belongs to no organization: Team and
-   * Organization render disabled and the dialog offers organization setup.
+   * Organization are greyed out and the panel offers organization setup.
    * `undefined` (a host that does not report membership) means available.
    */
   readonly hasOrganization?: boolean;
-  /**
-   * `false` when the account belongs to no team: only Team renders disabled.
-   * A team always belongs to an organization, but an organization can have no
-   * teams. `undefined` means available.
-   */
+  /** `false` when the account belongs to no team. `undefined` means available. */
   readonly hasTeam?: boolean;
   /**
    * Advisory sharing access per organization, sent by the host for shipped
-   * builds. Every organization may share, so the dialog does not read it.
+   * builds. Every organization may share, so the panel does not read it.
    */
   readonly organizationAccess?: readonly ShareOrganizationAccess[];
 }
@@ -158,16 +154,16 @@ export interface ShareResourceAccount {
 export interface ShareResourceOutcome {
   /** Absolute (or server-relative) share link, when the audience mints one. */
   readonly shareUrl?: string;
-  /** Overrides the default success sentence — e.g. a partial failure. */
+  /** Overrides the default sentence for a pending or partial share. */
   readonly message?: string;
   /**
-   * The cloud copy landed but its public link did not. The dialog shows the
+   * The cloud copy landed but its public link did not. The panel shows the
    * degraded result and, with `retryPublicLink`, a retry.
    */
   readonly publicLinkFailed?: boolean;
   /**
    * `pending` when the host accepted the share but can't confirm it landed.
-   * The dialog closes with a warning toast, skips `onCompleted` and shows no
+   * The panel closes with a warning toast, skips `onCompleted` and copies no
    * link. Absent means confirmed.
    */
   readonly delivery?: 'confirmed' | 'pending';
@@ -181,7 +177,7 @@ export interface ShareResourceShareInput {
   /** Display name for the selected team or organization, when applicable. */
   readonly targetName?: string;
   /**
-   * Present only when the dialog has a capability-package port. The reviewed
+   * Present only when the panel has a capability-package port. The reviewed
    * selection to commit, or `null` when there is nothing to package.
    */
   readonly packageSelection?: CapabilityPackageSelection | null;
@@ -193,7 +189,7 @@ export interface ShareResourceShareInput {
 
 /**
  * Thrown by a host's `share()` when an update lost a conditional write: the
- * cloud copy changed since the author last shared it. The dialog shows the
+ * cloud copy changed since the author last shared it. The panel shows the
  * standard conflict copy instead of the raw reason.
  */
 export class ShareConflictError extends Error {
@@ -205,8 +201,8 @@ export class ShareConflictError extends Error {
 
 /**
  * Thrown by a host completion hook after it successfully compensates for a
- * local persistence failure by revoking the remote share. The dialog must
- * offer the real Share action again because no committed share remains.
+ * local persistence failure by revoking the remote share. The panel then
+ * reads the share as not landed.
  */
 export class ShareCompletionRolledBackError extends Error {
   readonly shareCompletionRolledBack = true;
@@ -238,20 +234,25 @@ export interface ShareResourceExistingShare {
    * link reads as Public while its team or organization stays the target.
    */
   readonly targetAudience?: 'team' | 'organization';
-  /** The public link no longer reflects the local copy. */
+  /** The public link no longer reflects the shared copy. */
   readonly publicLinkStale?: boolean;
   /** Last snapshot update time from authoritative share facts. */
   readonly publicLinkPinnedAt?: string;
+  /** When the shared copy was last published, for its version line. */
+  readonly publishedAt?: string;
   /**
-   * The share's current link, shown as Copy link in the footer from the
-   * moment the dialog opens. Hosts prefer the public link over a scoped one.
+   * The resource changed since it was last published: `true` shows Changes
+   * not published. `undefined` means the host can't tell, so Publish update
+   * stays offered; `false` hides it.
    */
+  readonly unpublishedChanges?: boolean;
+  /** The share's current link, shown as Copy link. */
   readonly link?: ShareDialogLink;
 }
 
 /** Compact host-observable state for integrations outside the shared UI. */
 export interface ShareResourceDialogState {
-  /** `null` until the author picks an audience (or none is usable). */
+  /** The current audience, or `null` while the resource isn't shared. */
   readonly audience: ShareResourceScope | null;
   readonly teamId?: string;
   readonly organizationId?: string;
@@ -303,50 +304,23 @@ export function existingShareLoadFailure(
 }
 
 /**
- * The resource-dependent copy — every sentence that names the thing being
+ * The resource-dependent copy: every sentence that names the thing being
  * shared. `shareResourceCopy` derives the standard set from the noun; hosts
- * override only where their resource genuinely differs. Control labels
- * (Share, Update, Done, Copy link) stay fixed so the dialog reads the
- * same everywhere, and so does the failure prefix. Success is the dialog's
- * own notice, whose copy comes from {@link shareSuccessNotice}.
+ * override only where their resource genuinely differs.
  */
 export interface ShareResourceCopy {
-  readonly accountLoading: string;
   readonly emptyState: string;
   readonly emptyAction: string;
   readonly guestState: string;
   readonly guestAction: string;
   readonly missingCapability: string;
-  readonly upgradeHint: string;
-  readonly scopeLegend: string;
-  readonly publicDescription: string;
-  readonly sharing: string;
-  readonly updating: string;
   readonly conflict: string;
-  readonly publicLinkStale: string;
-  readonly packageUnavailable: string;
   readonly preflightLoading: string;
-  readonly teamValidationError: string;
-  readonly organizationValidationError: string;
-  readonly teamSearchPlaceholder: string;
-  readonly teamLoading: string;
-  readonly teamEmpty: string;
-  readonly organizationSearchPlaceholder: string;
-  readonly organizationLoading: string;
-  readonly organizationEmpty: string;
-  /** Replaces the selector when an account with no organization can't share. */
-  readonly organizationRequired: string;
-  /** Under the selector when Team and Organization need an organization. */
-  readonly organizationHint: string;
-  /** Under the selector when an organization member belongs to no team. */
-  readonly teamHint: string;
-  /** Why Team and Organization are disabled in the Personal context. */
-  readonly personalContextHint: string;
   readonly organizationSetupAction: string;
   readonly organizationSetupFailed: string;
   readonly removePublicLink: string;
   readonly removePublicLinkFailed: string;
-  /** Under the selector when the share's owner rules out Public. */
+  /** Why Public can't be picked when the share's owner rules it out. */
   readonly publicLockedHint: string;
 }
 
@@ -356,46 +330,20 @@ function capitalize(value: string): string {
 
 /** Default copy for a resource, derived from its noun. */
 export function shareResourceCopy(noun: string): ShareResourceCopy {
-  const Noun = capitalize(noun);
   return {
-    accountLoading: 'Loading account…',
     emptyState: `Connect a cloud account to share this ${noun}.`,
     emptyAction: 'Open account settings',
     guestState: `Create an account to share this ${noun}.`,
     // There is no trial to start: signing in is the whole step.
     guestAction: 'Sign in',
     missingCapability: `This account does not support shared ${noun}s.`,
-    upgradeHint:
-      "Team and organization sharing isn't available for this account.",
-    scopeLegend: 'Sharing scope',
-    publicDescription: shareAudienceHelper(noun, 'public', {
-      includesDependencies: false,
-    }),
-    sharing: 'Sharing…',
-    updating: 'Updating…',
     conflict: `This ${noun} changed in the cloud since you last shared it. Close and reopen to review the latest version.`,
-    publicLinkStale: `The public link shows an older version of this ${noun}. Update to refresh it.`,
-    packageUnavailable: `Dependencies are not included when sharing from here. Recipients get the ${noun} definition only.`,
     preflightLoading: `Checking whether this ${noun} can be shared…`,
-    teamValidationError: `Select a team to share this ${noun}.`,
-    organizationValidationError: `Select an organization to share this ${noun}.`,
-    teamSearchPlaceholder: 'Search teams',
-    teamLoading: 'Still loading teams…',
-    teamEmpty: 'No teams found.',
-    organizationSearchPlaceholder: 'Search organizations',
-    organizationLoading: 'Still loading organizations…',
-    organizationEmpty: 'No organizations found.',
-    organizationRequired: `${Noun}s are shared with a team or organization. Set one up to start sharing.`,
-    organizationHint:
-      'Team and organization sharing start with an organization.',
-    teamHint: 'Team sharing starts with a team in your organization.',
-    personalContextHint:
-      'Switch to an organization to share with a team or organization.',
     organizationSetupAction: 'Set up an organization',
     organizationSetupFailed: 'Could not open that page. Try again.',
     removePublicLink: 'Remove public link',
     removePublicLinkFailed: 'Could not remove the public link.',
-    publicLockedHint: "Organization shares can't be made public yet.",
+    publicLockedHint: `A ${noun} shared with a team or organization can't be made public. Stop sharing it first.`,
   };
 }
 
@@ -404,14 +352,43 @@ export function shareFailureMessage(noun: string, reason: string): string {
   return `Failed to share ${noun}. ${reason}`.trim();
 }
 
-const TEAMS_CAPABILITY = 'teams-v1';
-const ORGANIZATIONS_CAPABILITY = 'organizations-v1';
 const PACKAGE_RECHECK_MESSAGE =
-  'Review the updated dependencies, then share again.';
+  'Review the updated contents, then pick the audience again.';
+const CONTEXT_CHANGED_MESSAGE = 'The sharing context changed. Try again.';
 
 function sharePendingMessage(noun: string): string {
   return `Your ${noun} is still being shared. Check its sharing status in a moment.`;
 }
+
+/** The Includes and Changes not published copy (CAN-8228). */
+export const SHARE_RESOURCE_COPY = {
+  includes: 'Includes',
+  includesOnly: (noun: string): string => `Only this ${noun}`,
+  includesMore: (noun: string, count: number): string =>
+    `This ${noun} and ${String(count)} more`,
+  checkingContents: (noun: string): string =>
+    `Checking what's included with this ${noun}…`,
+  contentsFailed: (noun: string): string =>
+    `Couldn't check what's included with this ${noun}. Try again under Includes.`,
+  contentsBlocked: (noun: string): string =>
+    `Fix what's listed under Includes to share this ${noun}.`,
+  notReady: (noun: string): string => `Getting this ${noun} ready to share…`,
+  changesNotPublished: 'Changes not published',
+  publishUpdate: 'Publish update',
+  publishing: 'Publishing…',
+  published: 'Update published',
+  versionFrom: (date: string): string => `Shared version from ${date}`,
+  versionUnknown: 'Shared version',
+  publicLinkVersion: (date: string): string =>
+    `Public link shows the version from ${date}`,
+  uncertain: (noun: string): string =>
+    `We couldn't confirm the last share of this ${noun}. Check its sharing status before trying again.`,
+  completionFailed: (noun: string): string =>
+    `Your ${noun} was shared, but this window couldn't finish updating.`,
+  signIn: 'Sign in',
+  createTeam: 'Create a team',
+  stopSharingToast: 'Sharing stopped',
+} as const;
 
 /** The dependency review, when the host can analyze locally. */
 export interface ShareResourceCapabilityPackage {
@@ -424,148 +401,113 @@ export interface ShareResourceCapabilityPackage {
     jobId: string;
     stepId: string;
   }) => string | null;
-  /**
-   * Offers Fix it with AI beside blocking problems. Absent when the host
-   * cannot repair this item (read-only, bundled, or no repair chat).
-   */
+  /** Offers Fix it with AI beside blocking problems. */
   readonly repair?: CapabilityPackageRepairBinding;
   /**
-   * `host` hands the review to `extraOptions` as `packageReview`, so a host
-   * can tuck it under its own Advanced disclosure. The dialog keeps it inline
-   * while the analysis failed, found blockers, or holds dismissed tokens, so
-   * collapsing never hides why Share is unavailable or an undo the author
-   * just earned. A placed review that finds nothing to copy, no setup
-   * requirements and nothing left out is omitted entirely. Defaults to
+   * `host` hands the review to `extraOptions` as `packageReview`, so the
+   * host places it among its own Includes rows. A review that fails, finds
+   * blockers or holds dismissals stays first in Includes. Defaults to
    * `inline`.
    */
   readonly placement?: 'inline' | 'host';
   /** Offers an "Add pipeline" control in the review's Pipelines group. */
   readonly pipelineAdd?: CapabilityPackagePipelineAdd;
+  /**
+   * The analysis depends on whether the share is public (an automation's
+   * pipeline files are kept to teams and organizations). Picking Anyone with
+   * the link then checks a public analysis before sharing.
+   */
+  readonly audienceSensitive?: boolean;
 }
 
 /** What a render-function `extraOptions` receives. */
 export interface ShareResourceExtraOptionsContext {
-  /** `null` until the author picks an audience. */
+  /** The current audience, or `null` while the resource isn't shared. */
   readonly scope: ShareResourceScope | null;
   readonly targetName?: string;
   readonly busy: boolean;
   /**
    * The dependency review, when `capabilityPackage.placement` is `host`,
-   * nothing in it blocks Share, and it has files, setup requirements or
-   * left-out selections to show. `null` otherwise.
+   * nothing in it blocks sharing, and it has something to show. `null`
+   * otherwise.
    */
   readonly packageReview: ReactNode;
 }
 
+/** Host copy and operation for Stop sharing, in the ⚙ menu. */
+export type ShareStopSharing = SharePanelStopSharing;
+
 export interface ShareResourceDialogProps {
   readonly personalOrganizationUpgradePort?: PersonalOrganizationUpgradePort;
-  /** Lower-case noun ("skill", "pipeline"). Drives the title and copy. */
+  /** Lower-case noun ("skill", "pipeline"). Drives the copy. */
   readonly resourceNoun: string;
-  /** Test-id prefix, e.g. `share-skill` for `share-skill-modal`. */
+  /** Test-id prefix; the panel is `${prefix}-panel`. */
   readonly testIdPrefix: string;
   /** Document that owns the modal portal/focus trap. */
   readonly ownerDocument?: Document;
+  /** The Share button the panel anchors to; without it, a small dialog. */
+  readonly anchorRef?: RefObject<HTMLElement | null>;
   /**
    * Cloud capability the resource's own CRUD requires, e.g. `skills-crud-v1`.
-   * Omit it for a resource with no account capability gate, because the host
-   * has already gated it through `CanopyCapabilities` (shared artifacts).
+   * Omit it for a resource with no account capability gate.
    */
   readonly requiredCapability?: string;
   /** Overrides over {@link shareResourceCopy}'s noun-derived defaults. */
   readonly copy?: Partial<ShareResourceCopy>;
-  /** Audiences this resource offers. A single audience hides the selector. */
+  /** Audiences this resource offers in General access. */
   readonly scopes: readonly ShareResourceScope[];
-  /** Navigation context supplies defaults and filtering, never authorization. */
+  /** Navigation context filters and explains, never authorizes. */
   readonly context?: WorkspaceContext;
-  /** Account organizations used to resolve the context default and notice. */
-  readonly contextOrganizations?: readonly ShareTargetSummary[];
-  /** Resource name shown under the title. */
+  /** The resource's name, the panel's title. */
   readonly subtitle?: string;
-  /** Resource-specific notes rendered above the scope selector. */
+  /** Resource-specific notes at the top of the panel. */
   readonly notes?: ReactNode;
   /**
-   * Host-owned availability beyond the account's team/organization
-   * capabilities and memberships, e.g. a resource whose Public audience is
-   * unavailable in this host.
+   * Host-owned availability beyond the account's team and organization
+   * capabilities, e.g. Public unavailable in this host.
    */
   readonly audienceAvailability?: Partial<Record<ShareAudience, boolean>>;
   /**
-   * Where a team or organization share shows up for the people it is shared
-   * with. `marketplace` adds the standard "can find this <noun> in the
-   * Marketplace" helper under Team and Organization. Omit it for a resource
-   * with no shared list of its own (plans, sessions).
+   * Where a share shows up for the people it is shared with. `marketplace`
+   * describes each audience as finding it in Customize, and public shares
+   * as appearing in public discovery and search.
    */
   readonly landing?: ShareLanding;
-  /**
-   * Helper sentence per audience, over the defaults: Public always has the
-   * standard helper, Team and Organization have one when `landing` is set.
-   */
-  readonly audienceDescriptions?: Partial<Record<ShareAudience, string>>;
-  /** Blocks Share while a host precondition is unmet. */
+  /** Blocks every access change while a host precondition is unmet. */
   readonly shareDisabled?: boolean;
-  /**
-   * Resource controls that don't depend on the team and organization
-   * audiences, rendered above the footer in every account-ready state,
-   * including the organization setup state an account with no organization
-   * sees (for example a public link a personal account may turn on).
-   */
-  readonly standaloneOptions?: ReactNode;
-  /** Resource-specific controls rendered below the dependency review. */
+  /** Why `shareDisabled`, and how to fix it, shown under General access. */
+  readonly shareDisabledReason?: ReactNode;
+  /** The host's own Includes rows, under the dependency review. */
   readonly extraOptions?:
     | ReactNode
     | ((context: ShareResourceExtraOptionsContext) => ReactNode);
-  /** Overrides the automatic width (`md`, or `lg` with a package port). */
-  readonly maxWidth?: 'md' | 'lg' | '2xl';
+  /** Overrides the collapsed Includes summary. */
+  readonly includesSummary?: string;
   /** The dependency review. Absent on hosts that cannot analyze locally. */
   readonly capabilityPackage?: ShareResourceCapabilityPackage;
-  /** Without a package port, render the "dependencies not included" note. */
-  readonly packageUnavailableNote?: boolean;
-  /** Re-sharing updates this share in place. */
+  /** The resource's current share, when it has one. */
   readonly existingShare?: ShareResourceExistingShare;
   /**
-   * The existing share's audience can't change here: every other audience
-   * renders disabled with `hint` as its reason and under the selector, the
-   * team and organization pickers are read-only, and the reopened share
-   * offers no Update. Ignored without `existingShare`.
+   * The share's audience can't change once shared: General access shows it
+   * locked with `hint` as the reason.
    */
   readonly audienceLocked?: { readonly hint: string };
-  /**
-   * The notice a reopened share opens on, over the automatic one. With it
-   * the dialog opens on the reopened view while `existingShare.link` is
-   * still resolving, with Copy link disabled until the link arrives, so the
-   * form never flashes Update.
-   */
-  readonly reopenedNotice?: ShareReopenedNotice;
-  /**
-   * Stop sharing on a reopened share: a destructive footer action that asks
-   * first, then runs `onStop`. A failure stays in the confirmation for a
-   * retry; success posts `toast` through `notify` and closes the dialog.
-   */
+  /** Stop sharing in the ⚙ menu, behind its confirmation. */
   readonly stopSharing?: ShareStopSharing;
-  /**
-   * A reopened share whose last update failed: the footer's primary runs
-   * `onRetry` instead of Done. A failure stays in the dialog with the retry
-   * still offered; on success the host re-renders with the synced share.
-   */
-  readonly retry?: {
-    readonly label: string;
-    readonly onRetry: () => Promise<void>;
-  };
   /**
    * The host's share operation keeps a team or organization share inside its
    * organization while workspace context policy applies, so it can't move to
-   * the personal owner Public needs. Public then renders disabled with
-   * `publicLockedHint` for such a share. The account's Personal organization
-   * is exempt.
+   * the personal owner Public needs. Public is then greyed out with
+   * `publicLockedHint`. The account's Personal organization is exempt.
    */
   readonly keepsOrganizationOwnership?: boolean;
-  /** Explicit binding keeps Marketplace policy and copy out of other share dialogs. */
+  /** Explicit binding keeps Marketplace policy and copy out of other shares. */
   readonly marketplace?: {
     readonly kind: SharedLinkKind;
     /** Stable local source identity, independent of publication results. */
     readonly resourceKey?: string;
   };
-  /** Resource eligibility checked before the scope controls render. */
+  /** Resource eligibility checked before General access is offered. */
   readonly preflight?: (
     assertCurrent?: () => void,
   ) => Promise<ShareResourcePreflightResult>;
@@ -584,107 +526,41 @@ export interface ShareResourceDialogProps {
     assertCurrent?: () => void,
   ) => Promise<ShareResourceOutcome>;
   /**
-   * Unpublishes an existing public share. With it, a resource whose
-   * `existingShare` is Public offers Remove public link (behind a confirm).
+   * Unpublishes an existing public link. A link with a team or organization
+   * under it is removed from the ⚙ menu; a link with no other audience is
+   * Stop sharing when the host has no other way to stop.
    */
   readonly revokePublicLink?: (assertCurrent?: () => void) => Promise<void>;
   /**
    * Opens organization setup for an account with no organization. Resolves
-   * `false` (or rejects) when the page could not be opened, which keeps the
-   * button and shows an inline retry sentence.
+   * `false` (or rejects) when the page could not be opened.
    */
   readonly onSetUpOrganization?: () => Promise<boolean>;
   readonly copyText: (text: string) => Promise<boolean>;
-  /**
-   * Posts a toast for an outcome that closes the dialog: a removed public
-   * link or an unconfirmed delivery. A landed share never toasts; the dialog
-   * stays open on its success notice. Share toasts are feedback to a click:
-   * hosts show them even with in-app notifications off.
-   */
+  /** Opens the link outside the app; without it there is no Open. */
+  readonly openLink?: (url: string) => void;
+  /** Posts a toast for an outcome that closes the panel. */
   readonly notify: ShareNotify;
   /** Maps a thrown value to a user-facing sentence. */
   readonly resolveErrorMessage?: (error: unknown) => string;
   readonly onClose: () => void;
-  /** Opens account settings from the not-connected empty state. */
+  /** Opens account settings from the not-connected gate. */
   readonly onOpenAccountSettings?: () => void;
   /** Opens the connect gate for a guest account. */
   readonly onConnect?: () => void;
-  /**
-   * Informational: fires the moment a share succeeds, before `onCompleted`
-   * runs. Hosts must not unmount the dialog from here.
-   */
+  /** Informational: fires the moment a share succeeds, before `onCompleted`. */
   readonly onShareSucceeded?: (result: {
     scope: ShareResourceScope;
     outcome: ShareResourceOutcome;
   }) => void;
   /**
-   * Runs after a successful share, before the dialog shows its success
-   * notice. If it throws, the dialog shows the error notice instead. Either
-   * way the dialog stays open until the author dismisses it through
-   * `onClose`, so hosts must not unmount it from here.
+   * Runs after a successful share. If it throws, the panel says the share
+   * landed but couldn't finish, with a retry. Hosts must not unmount the
+   * panel from here.
    */
   readonly onCompleted?: () => void | Promise<void>;
-  /** Fires whenever the audience or its target changes. */
-  readonly onAudienceChange?: () => void;
   /** Reports sanitized state for host integrations such as App Advisor. */
   readonly onStateChange?: (state: ShareResourceDialogState) => void;
-}
-
-/** The host's notice for a reopened share. */
-export interface ShareReopenedNotice {
-  /** `attention` for a share whose last update didn't land. */
-  readonly tone: 'positive' | 'attention';
-  readonly title: string;
-  /** Lines under the title, e.g. what the audience can do. */
-  readonly details?: readonly string[];
-}
-
-/** Host copy and operation for Stop sharing. */
-export interface ShareStopSharing {
-  /** The footer action and the confirmation's action. */
-  readonly label: string;
-  readonly confirm: {
-    readonly title: string;
-    /** Who loses access and what is deleted. */
-    readonly body: string;
-    readonly busyLabel: string;
-  };
-  readonly onStop: () => Promise<void>;
-  /** Success toast; the dialog closes. */
-  readonly toast: string;
-}
-
-type DialogState =
-  | { status: 'idle' }
-  | { status: 'sharing' }
-  // The share landed but its public link did not: the dialog stays open with
-  // the partial notice and Retry public link.
-  | {
-      status: 'partial';
-      outcome: ShareResourceOutcome;
-      retryError?: string;
-    }
-  // The share landed: the dialog stays open on the success notice, with the
-  // link and Copy link, until Done.
-  | { status: 'success'; completion: ShareCompletion }
-  | {
-      status: 'error';
-      message: string;
-      /** What the error notice offers, for a classified failure. */
-      recovery?: ShareFailureRecovery;
-      /** The remote share landed; only host completion remains retryable. */
-      completion?: ShareCompletion;
-    };
-
-interface ShareCompletion {
-  readonly completedScope: ShareResourceScope | null;
-  readonly outcome: ShareResourceOutcome;
-  readonly wasUpdate: boolean;
-  /**
-   * Stay open on the success notice. A dismissal that completes the share
-   * (Done on a partial share or a failed completion) closes instead.
-   */
-  readonly showSuccess: boolean;
 }
 
 type PreflightState =
@@ -698,38 +574,88 @@ function defaultErrorMessage(error: unknown): string {
     : 'Something went wrong.';
 }
 
+/** A team or organization target, with the shared fallback name. */
+function namedTarget(
+  target: ShareTarget | undefined,
+  kind: 'team' | 'organization',
+): ShareTarget {
+  const fallback =
+    kind === 'team'
+      ? SHARED_TEAM_FALLBACK_NAME
+      : SHARED_ORGANIZATION_FALLBACK_NAME;
+  if (target === undefined) return { id: '', name: fallback };
+  return target.name.trim() === '' ? { ...target, name: fallback } : target;
+}
+
 /**
- * Stable default for a host that reports no context organizations. A fresh
- * array per render would re-run the selection effect after every render and
- * clear the organization the author just picked.
+ * The General access a resource's existing share reads as. A public link
+ * whose owner can no longer keep it (a team or organization share under
+ * workspace policy) reads as that owner, since only that audience is
+ * offered; the ⚙ menu still removes the link.
  */
-const NO_CONTEXT_ORGANIZATIONS: readonly ShareTargetSummary[] = [];
+function existingShareAccess(
+  existing: ShareResourceExistingShare | undefined,
+  publicOwnerLocked: boolean,
+): ShareAccess {
+  if (existing === undefined) return NOT_SHARED;
+  const ownerAudience = existingShareOwnerAudience(existing);
+  if (existing.audience === 'public') {
+    if (publicOwnerLocked && ownerAudience !== undefined)
+      return {
+        kind: ownerAudience,
+        target: namedTarget(existing.target, ownerAudience),
+      };
+    return { kind: 'public' };
+  }
+  if (existing.audience === 'team' || existing.audience === 'organization')
+    return {
+      kind: existing.audience,
+      target: namedTarget(existing.target, existing.audience),
+    };
+  return NOT_SHARED;
+}
+
+function accessScope(access: ShareAccess): ShareResourceScope | null {
+  return access.kind === 'none' ? null : access.kind;
+}
+
+function shareInputFor(access: ShareAccessChoice): ShareResourceShareInput {
+  if (access.kind === 'public') return { scope: 'public' };
+  return {
+    scope: access.kind,
+    ...(access.kind === 'team'
+      ? { teamId: access.target.id }
+      : { organizationId: access.target.id }),
+    ...(access.target.name ? { targetName: access.target.name } : {}),
+  };
+}
+
+/** One failure the panel keeps beside General access after a pick. */
+interface ShareErrorState {
+  readonly signIn: boolean;
+}
 
 export function ShareResourceDialog({
   resourceNoun,
-  testIdPrefix,
+  testIdPrefix: p,
   ownerDocument,
+  anchorRef,
   requiredCapability,
   copy: copyOverrides,
   scopes,
   context,
-  contextOrganizations = NO_CONTEXT_ORGANIZATIONS,
   subtitle,
   notes,
   audienceAvailability,
   landing,
-  audienceDescriptions,
-  standaloneOptions,
-  extraOptions,
-  maxWidth,
   shareDisabled = false,
+  shareDisabledReason,
+  extraOptions,
+  includesSummary,
   capabilityPackage,
-  packageUnavailableNote = false,
   existingShare: rawExistingShare,
   audienceLocked,
-  reopenedNotice,
   stopSharing,
-  retry,
   marketplace,
   keepsOrganizationOwnership = false,
   preflight,
@@ -743,6 +669,7 @@ export function ShareResourceDialog({
   onSetUpOrganization,
   personalOrganizationUpgradePort,
   copyText,
+  openLink,
   resolveErrorMessage = defaultErrorMessage,
   onClose,
   onOpenAccountSettings,
@@ -750,57 +677,10 @@ export function ShareResourceDialog({
   notify,
   onShareSucceeded,
   onCompleted,
-  onAudienceChange,
   onStateChange,
 }: ShareResourceDialogProps): JSX.Element {
-  const [account, setAccount] = useState<ShareResourceAccount | null>(null);
-  const {
-    context: policyContext,
-    personalOrganizationId: contextPersonalOrganizationId,
-    ready: policyReady,
-  } = useResourceContext();
-  // Context policy applies once the host reports a context. Until the host
-  // knows whether it applies, keep an organization share off Public rather
-  // than offer a change the desktop may refuse.
-  const accountPolicy = account?.organizationOwnershipPolicy;
-  const personalOrganizationId = accountPolicy
-    ? accountPolicy.personalOrganizationId
-    : contextPersonalOrganizationId;
-  const policyMayApply = accountPolicy
-    ? accountPolicy.enabled
-    : policyContext !== undefined || policyReady === false;
-  // Ownership reads the raw share: the Personal renaming below is display only.
-  const publicOwnerLocked =
-    (keepsOrganizationOwnership || marketplace !== undefined) &&
-    policyMayApply &&
-    publicAudienceLocked(rawExistingShare, personalOrganizationId);
-  const publicOwnerLockedRef = useRef(publicOwnerLocked);
-  publicOwnerLockedRef.current = publicOwnerLocked;
-  const publicLockedHintId = useId();
-  const audienceLockedHintId = useId();
-  const existingPersonalOrganization =
-    personalOrganizationId !== null &&
-    (rawExistingShare?.targetAudience ?? rawExistingShare?.audience) ===
-      'organization' &&
-    rawExistingShare?.target?.id === personalOrganizationId;
-  const existingShare =
-    existingPersonalOrganization && rawExistingShare?.target
-      ? {
-          ...rawExistingShare,
-          target: { ...rawExistingShare.target, name: 'Personal' },
-        }
-      : rawExistingShare;
   const copy: ShareResourceCopy = {
     ...shareResourceCopy(resourceNoun),
-    ...(marketplace
-      ? {
-          scopeLegend: 'General access',
-          publicDescription:
-            'Anyone can open the link, and it can appear in public discovery.',
-          publicLockedHint:
-            "Organization shares can't be made public. Unshare it, then share it again as Public.",
-        }
-      : {}),
     ...copyOverrides,
   };
   const describeError = useCallback(
@@ -808,234 +688,191 @@ export function ShareResourceDialog({
       resourceContextRefusalMessage(error) ?? resolveErrorMessage(error),
     [resolveErrorMessage],
   );
-  const p = testIdPrefix;
-  const [accountLoading, setAccountLoading] = useState(true);
-  const [state, setState] = useState<DialogState>({ status: 'idle' });
-  const [confirmingStop, setConfirmingStop] = useState(false);
-  const [stopping, setStopping] = useState(false);
-  const [stopError, setStopError] = useState<string | null>(null);
-  const [retryingSync, setRetryingSync] = useState(false);
-  const [retrySyncError, setRetrySyncError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const offered = useMemo(
+    (): readonly ShareAccessKind[] =>
+      scopes.filter(
+        (scope): scope is ShareAccessKind =>
+          scope === 'team' || scope === 'organization' || scope === 'public',
+      ),
+    [scopes],
+  );
+
+  // The latest committed access and link, until the host reports its own.
+  const [committed, setCommitted] = useState<{
+    readonly access: ShareAccess;
+    readonly link: string | null;
+  } | null>(null);
+  const [partial, setPartial] = useState<{
+    readonly message: string;
+    readonly retryError: string | null;
+  } | null>(null);
   const [retryingPublic, setRetryingPublic] = useState(false);
-  const [finishing, setFinishing] = useState(false);
-  const [validationError, setValidationError] = useState<string | null>(null);
+  const [lastError, setLastError] = useState<ShareErrorState | null>(null);
+  const [completionError, setCompletionError] = useState<string | null>(null);
+  const [retryingCompletion, setRetryingCompletion] = useState(false);
+  const [publishing, setPublishing] = useState(false);
+  const [publishError, setPublishError] = useState<string | null>(null);
+  const [published, setPublished] = useState(false);
   const [confirmingRemovePublic, setConfirmingRemovePublic] = useState(false);
   const [removingPublic, setRemovingPublic] = useState(false);
   const [removePublicError, setRemovePublicError] = useState<string | null>(
     null,
   );
-  const [organizationSetupFailed, setOrganizationSetupFailed] = useState(false);
-  const [creatingTeam, setCreatingTeam] = useState(false);
-  const [setupPersonalId, setSetupPersonalId] = useState<string | null>(null);
-  const [setupAccountKey, setSetupAccountKey] = useState<string | null>(null);
-  const [promotedTarget, setPromotedTarget] =
-    useState<ShareTargetSummary | null>(null);
-  const [contextChangedLabel, setContextChangedLabel] = useState<string | null>(
-    null,
+  const [sharing, setSharing] = useState(false);
+  const [uncertain, setUncertain] = useState<ReadonlySet<string>>(
+    () => new Set(),
   );
-  const [openingOrganizationSetup, setOpeningOrganizationSetup] =
-    useState(false);
   const [preflightState, setPreflightState] = useState<PreflightState>(
     preflight ? { status: 'checking' } : { status: 'ready' },
   );
   const [preflightAttempt, setPreflightAttempt] = useState(0);
-  // The binding whose publication ended uncertain. It applies only while that
-  // binding stays selected.
-  const [uncertainBinding, setUncertainBinding] = useState<string | null>(null);
-  const mutationLifecycle = useRef({ active: true, generation: 0 });
-  const loadedAccountIdentity = useRef<string | null>(null);
-  const accountReload = useRef<Promise<void>>(Promise.resolve());
-  const accountReadPending = useRef(false);
-  const accountReadSucceeded = useRef(false);
-  const mutationPending = useRef(false);
-
-  const existingTarget = existingShare?.target ?? null;
-  // The audience the existing target belongs to. A team or organization share
-  // with a public link reads as Public, but its target is still that team or
-  // organization, so switching back to it keeps the selection.
-  const existingTargetAudience: 'team' | 'organization' | undefined =
-    existingShareOwnerAudience(existingShare);
-  const existingShareOwnerFixed =
-    existingTarget !== null ||
-    existingShare?.audience === 'team' ||
-    existingShare?.audience === 'organization';
-  const [selectedTeam, setSelectedTeam] = useState<ShareTargetSummary | null>(
-    existingTargetAudience === 'team' ? existingTarget : null,
-  );
-  const [selectedOrg, setSelectedOrg] = useState<ShareTargetSummary | null>(
-    existingTargetAudience === 'organization'
-      ? existingTarget
-      : ((): ShareTargetSummary | null => {
-          const id = defaultOrganizationForContext(
-            context,
-            contextOrganizations,
-          );
-          return id === null
-            ? null
-            : (contextOrganizations.find(
-                (organization) => organization.id === id,
-              ) ?? null);
-        })(),
-  );
-
+  const [creatingTeam, setCreatingTeam] = useState(false);
+  const [openingSetup, setOpeningSetup] = useState(false);
+  const [setupFailed, setSetupFailed] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
+  const mounted = useRef(true);
   useEffect(() => {
-    let cancelled = false;
-    // Reads can overlap (an ambient re-probe right after the dialog's own
-    // refresh); only the latest one issued applies.
-    let latest = 0;
-    const reload = (invalidateMutation = false): void => {
-      const interrupted = invalidateMutation && mutationPending.current;
-      if (invalidateMutation) mutationLifecycle.current.generation += 1;
-      const read = ++latest;
-      const superseded = (): boolean => cancelled || read !== latest;
-      setAccountLoading(true);
-      accountReadPending.current = true;
-      accountReadSucceeded.current = false;
-      accountReload.current = loadAccount()
-        .then((next) => {
-          if (superseded()) return;
-          accountReadSucceeded.current = true;
-          // Fence continuations immediately, even when React batches this
-          // account update with the response from the old account.
-          const identity = JSON.stringify([
-            next?.id,
-            next?.connected,
-            next?.capabilities,
-            next?.organizationOwnershipPolicy,
-          ]);
-          if (identity !== loadedAccountIdentity.current) {
-            mutationLifecycle.current.generation += 1;
-            loadedAccountIdentity.current = identity;
-          } else if (interrupted) {
-            // A signal can also follow a write whose response was discarded.
-            setPreflightAttempt((attempt) => attempt + 1);
-          }
-          setAccount(next);
-        })
-        // A failed read leaves the account as it was: a first read stays
-        // unavailable, and a failed re-read keeps the form the author is
-        // using instead of collapsing it. A sign-out resolves, so it clears.
-        .catch(() => undefined)
-        .finally(() => {
-          if (superseded()) return;
-          accountReadPending.current = false;
-          setAccountLoading(false);
-          if (interrupted) {
-            mutationPending.current = false;
-            setState({ status: 'idle' });
-            setRetryingPublic(false);
-            setRemovingPublic(false);
-            setFinishing(false);
-            setConfirmingRemovePublic(false);
-          }
-        });
-    };
-    reload();
-    const unsubscribe = subscribeAccountChanged?.((): void => reload(true));
+    mounted.current = true;
     return (): void => {
-      cancelled = true;
-      unsubscribe?.();
+      mounted.current = false;
     };
-  }, [loadAccount, subscribeAccountChanged]);
+  }, []);
 
-  const isGuest = account?.kind === 'guest';
-  const hasResourceCapability =
-    requiredCapability === undefined ||
-    account?.capabilities.includes(requiredCapability) === true;
-  const hasTeamsCapability =
-    account?.capabilities.includes(TEAMS_CAPABILITY) === true;
-  const hasOrganizationsCapability =
-    account?.capabilities.includes(ORGANIZATIONS_CAPABILITY) === true;
-  const accountReady =
-    account?.connected === true && hasResourceCapability && !isGuest;
-  const hasNoOrganization =
-    account?.hasOrganization === false && promotedTarget === null;
-  const hasNoTeam = hasNoOrganization || account?.hasTeam === false;
-  const accountKey = account?.id ?? null;
-  useEffect(() => {
-    setPromotedTarget(null);
-    setCreatingTeam(false);
-    setSetupAccountKey(null);
-    setSetupPersonalId(null);
-  }, [accountKey]);
-  const accountIdentityRef = useRef(accountKey);
-  accountIdentityRef.current = accountKey;
-  // A completed write belongs only to the context that initiated it. Keep
-  // publication facts out of this key: adopting a result must not cancel it.
-  const mutationContext = JSON.stringify([
-    marketplace?.kind,
-    marketplace?.resourceKey,
-    accountKey,
-    account?.connected,
-    account?.capabilities,
-    account?.organizationOwnershipPolicy,
-    ...(marketplace
-      ? [
-          policyReady,
-          policyMayApply,
-          personalOrganizationId,
-          audienceAvailability,
-        ]
-      : []),
+  const {
+    context: policyContext,
+    personalOrganizationId: contextPersonalOrganizationId,
+    ready: policyReady,
+  } = useResourceContext();
+  const [account, setAccount] = useState<ShareResourceAccount | null>(null);
+  const accountPolicy = account?.organizationOwnershipPolicy;
+  const personalOrganizationId = accountPolicy
+    ? accountPolicy.personalOrganizationId
+    : contextPersonalOrganizationId;
+  // Context policy applies once the host reports a context. Until the host
+  // knows whether it applies, keep an organization share off Public rather
+  // than offer a change the desktop may refuse.
+  const policyMayApply = accountPolicy
+    ? accountPolicy.enabled
+    : policyContext !== undefined || policyReady === false;
+  const publicOwnerLocked =
+    (keepsOrganizationOwnership || marketplace !== undefined) &&
+    policyMayApply &&
+    publicAudienceLocked(rawExistingShare, personalOrganizationId);
+  const publicOwnerLockedRef = useRef(publicOwnerLocked);
+  publicOwnerLockedRef.current = publicOwnerLocked;
+
+  const existingAccess = useMemo(
+    () => existingShareAccess(rawExistingShare, publicOwnerLocked),
+    [publicOwnerLocked, rawExistingShare],
+  );
+  // A host that reports its share again (or another one) wins over what this
+  // panel last committed.
+  const existingKey = JSON.stringify([
+    rawExistingShare?.audience,
+    rawExistingShare?.target?.id,
+    rawExistingShare?.link?.url,
   ]);
-  const mutationContextRef = useRef(mutationContext);
-  mutationContextRef.current = mutationContext;
-  useLayoutEffect(() => {
-    const lifecycle = mutationLifecycle.current;
-    lifecycle.active = true;
-    lifecycle.generation += 1;
-    mutationPending.current = false;
-    setState({ status: 'idle' });
-    setRetryingPublic(false);
-    setRemovingPublic(false);
-    setFinishing(false);
-    setConfirmingRemovePublic(false);
-    setRemovePublicError(null);
-    setCopied(false);
-    return (): void => {
-      lifecycle.active = false;
-      lifecycle.generation += 1;
-    };
-  }, [mutationContext]);
-  const captureMutation = useCallback((): (() => boolean) => {
-    const generation = mutationLifecycle.current.generation;
-    return (): boolean =>
-      mutationLifecycle.current.active &&
-      mutationLifecycle.current.generation === generation;
+  useEffect(() => {
+    setCommitted(null);
+  }, [existingKey]);
+  const access = committed?.access ?? existingAccess;
+  const link =
+    access.kind === 'none'
+      ? null
+      : (committed?.link ?? rawExistingShare?.link?.url ?? null);
+  const shared = access.kind !== 'none';
+
+  const unavailable = useMemo((): ShareAccessUnavailable => {
+    const reasons: {
+      team?: string;
+      organization?: string;
+      public?: string;
+    } = {};
+    if (audienceAvailability?.team === false)
+      reasons.team = SHARE_PANEL_COPY.teamsUnavailable;
+    if (audienceAvailability?.organization === false)
+      reasons.organization = SHARE_PANEL_COPY.organizationsUnavailable;
+    if (audienceAvailability?.public === false)
+      reasons.public = `Public links aren't available for this ${resourceNoun} here.`;
+    if (publicOwnerLocked) reasons.public = copy.publicLockedHint;
+    return reasons;
+  }, [
+    audienceAvailability,
+    copy.publicLockedHint,
+    publicOwnerLocked,
+    resourceNoun,
+  ]);
+
+  const describeAccess = useMemo(
+    () =>
+      landing === undefined
+        ? undefined
+        : (choice: ShareAccessChoice): string =>
+            shareLandingDescription(
+              resourceNoun,
+              choice.kind === 'public'
+                ? { kind: 'public' }
+                : { kind: choice.kind, name: choice.target.name },
+            ),
+    [landing, resourceNoun],
+  );
+
+  const locked =
+    audienceLocked !== undefined && shared
+      ? { reason: audienceLocked.hint }
+      : undefined;
+  const options = useShareAccessOptions({
+    enabled: locked === undefined,
+    offered,
+    current: access,
+    unavailable,
+    ...(context === undefined ? {} : { context }),
+    ...(requiredCapability === undefined ? {} : { requiredCapability }),
+    ...(describeAccess === undefined ? {} : { describe: describeAccess }),
+    reloadKey,
+    loadAccount,
+    ...(subscribeAccountChanged === undefined
+      ? {}
+      : { subscribeAccountChanged }),
+    listTeams,
+    listOrganizations,
+  });
+  const loadedAccount =
+    options.status === 'ready' || options.status === 'gate'
+      ? options.account
+      : null;
+  useEffect(() => {
+    setAccount(loadedAccount);
+  }, [loadedAccount]);
+  const accountReady = options.status === 'ready' || locked !== undefined;
+  const accountKey = loadedAccount?.id ?? null;
+
+  // A share bound to one account never applies to the next one.
+  const epoch = useRef(0);
+  const accountIdentity = JSON.stringify([
+    loadedAccount?.id,
+    loadedAccount?.connected,
+    loadedAccount?.capabilities,
+    loadedAccount?.organizationOwnershipPolicy,
+  ]);
+  useEffect(() => {
+    epoch.current += 1;
+  }, [accountIdentity]);
+  const captureEpoch = useCallback((): (() => boolean) => {
+    const at = epoch.current;
+    return (): boolean => mounted.current && epoch.current === at;
   }, []);
-  const reconcileObsoleteMutation = useCallback((): void => {
-    if (mutationLifecycle.current.active && !mutationPending.current) {
-      setPreflightAttempt((attempt) => attempt + 1);
-    }
-  }, []);
-  const upgradePersonalId =
-    account?.personalOrganizationId ?? personalOrganizationId;
-  const canCreateTeam =
-    personalOrganizationUpgradePort?.canPromote === true &&
-    upgradePersonalId !== null &&
-    accountKey !== null &&
-    !isGuest;
-  const accountUnavailableLabel =
-    account?.connected === true && !hasResourceCapability
-      ? copy.missingCapability
-      : copy.emptyState;
 
   useEffect(() => {
     if (!preflight || !accountReady) return undefined;
     let cancelled = false;
     setPreflightState({ status: 'checking' });
-    const isCurrent = captureMutation();
+    const isCurrent = captureEpoch();
     preflight((): void => {
-      if (!isCurrent())
-        throw new Error('The sharing context changed. Try again.');
+      if (!isCurrent()) throw new Error(CONTEXT_CHANGED_MESSAGE);
     })
       .then((result) => {
-        if (!cancelled) {
-          setPreflightState(result);
-          if (result.status === 'ready') setUncertainBinding(null);
-          if (result.status === 'blocked') setState({ status: 'idle' });
-        }
+        if (!cancelled) setPreflightState(result);
       })
       .catch((error: unknown) => {
         if (cancelled) return;
@@ -1056,8 +893,7 @@ export function ShareResourceDialog({
   }, [
     accountKey,
     accountReady,
-    captureMutation,
-    mutationContext,
+    captureEpoch,
     describeError,
     preflight,
     preflightAttempt,
@@ -1065,123 +901,22 @@ export function ShareResourceDialog({
   ]);
   const preflightReady = preflightState.status === 'ready';
 
-  // A Personal organization can't share with a team or organization until it
-  // becomes a team. Those scopes stay offered, disabled, so the author still
-  // sees every audience and which one Share will use.
-  const personalScopesLocked =
-    context?.kind === 'personal' && promotedTarget === null;
-  const personalLocks = (candidate: 'team' | 'organization'): boolean =>
-    personalScopesLocked &&
-    existingTargetAudience !== candidate &&
-    !(candidate === 'organization' && existingPersonalOrganization);
-  const offeredScopes = scopes;
-  const lockedAudience =
-    audienceLocked !== undefined ? existingShare?.audience : undefined;
-  const unlockedAvailability: Partial<Record<ShareAudience, boolean>> = {
-    ...audienceAvailability,
-    ...(publicOwnerLocked ? { public: false } : {}),
-    team:
-      !personalLocks('team') &&
-      hasTeamsCapability &&
-      !hasNoTeam &&
-      audienceAvailability?.team !== false,
-    organization:
-      !personalLocks('organization') &&
-      (existingPersonalOrganization ||
-        (hasOrganizationsCapability && !hasNoOrganization)) &&
-      audienceAvailability?.organization !== false,
-  };
-  // A locked share keeps only its own audience, usable even if the account
-  // lost it since: the view is read-only.
-  const availability: Partial<Record<ShareAudience, boolean>> =
-    lockedAudience === undefined
-      ? unlockedAvailability
-      : Object.fromEntries(
-          offeredScopes.map((audience) => [
-            audience,
-            audience === lockedAudience,
-          ]),
-        );
-  // A legacy public link on a locked owner opens on its owner's audience,
-  // never on the Public it can no longer keep.
-  const initialAudience =
-    existingShare?.audience === 'public' &&
-    publicOwnerLocked &&
-    existingTargetAudience !== undefined
-      ? existingTargetAudience
-      : existingShare?.audience;
-  const { audience: scope, setAudience } = useShareAudience({
-    offered: offeredScopes,
-    availability,
-    ...(initialAudience !== undefined ? { initial: initialAudience } : {}),
-    ready: accountReady,
-  });
-  // Explain the lock only where Public would otherwise be offered and usable.
-  const showPublicLockedHint =
-    publicOwnerLocked &&
-    offeredScopes.includes('public') &&
-    audienceAvailability?.public !== false;
-  const offersScopedAudience =
-    offeredScopes.includes('team') || offeredScopes.includes('organization');
-  // No organization: Team and Organization wait on organization setup, not
-  // on an upgrade, so the setup CTA replaces the upgrade hint.
-  const needsOrganization =
-    !personalScopesLocked &&
-    hasNoOrganization &&
-    offersScopedAudience &&
-    !existingPersonalOrganization;
-  const hasUsableAudience = offeredScopes.some(
-    (audience) => audience !== 'private' && availability[audience] !== false,
-  );
-  // Nothing to share with until an organization exists: the setup statement
-  // replaces the selector.
-  const needsSetupGate = needsOrganization && !hasUsableAudience;
-  // An organization member with no team: Team is disabled for a reason the
-  // upgrade and organization hints don't cover, so say why.
-  const needsTeam =
-    !personalScopesLocked &&
-    !needsOrganization &&
-    account?.hasTeam === false &&
-    offeredScopes.includes('team') &&
-    hasTeamsCapability;
-  const teamNeedsUpgrade =
-    !personalScopesLocked &&
-    !needsOrganization &&
-    (!hasTeamsCapability || audienceAvailability?.team === false);
-  const organizationNeedsUpgrade =
-    !personalScopesLocked &&
-    !needsOrganization &&
-    !existingPersonalOrganization &&
-    (!hasOrganizationsCapability ||
-      audienceAvailability?.organization === false);
-  // A public share that just landed offers removal at once, like a reopened
-  // one: the host's existing share may still describe the audience the share
-  // replaced. Other finished states keep it hidden until the share settles.
-  const canRemovePublicLink =
-    revokePublicLink !== undefined &&
-    (state.status === 'success'
-      ? state.completion.completedScope === 'public' &&
-        state.completion.outcome.shareUrl !== undefined
-      : state.status !== 'partial' &&
-        !(state.status === 'error' && state.completion !== undefined) &&
-        existingShare?.audience === 'public');
-
   const pkg = useCapabilityPackageShare({
     port: capabilityPackage?.port ?? null,
     enabled: accountReady && preflightReady,
   });
-
-  // Problems get fixed outside this dialog (installing a skill, editing a
-  // file), so a blocked review checks again on its own when the window
-  // regains focus, and when its analysis expires. There is no Recheck button.
-  const blockedPackageAnalysis =
-    pkg.active && pkg.analysis !== null && pkg.analysis.blockers.length > 0
-      ? pkg.analysis
-      : null;
+  const packageActive = pkg.active;
   const retryPackageAnalysis = pkg.retry;
   const packageAnalyzingRef = useRef(pkg.analyzing);
   packageAnalyzingRef.current = pkg.analyzing;
-  const packageBlocked = blockedPackageAnalysis !== null;
+  const blockedAnalysis =
+    pkg.active && pkg.analysis !== null && pkg.analysis.blockers.length > 0
+      ? pkg.analysis
+      : null;
+  // Problems get fixed outside the panel (installing a skill, editing a
+  // file), so a blocked review checks again when the window regains focus
+  // and when its analysis expires.
+  const packageBlocked = blockedAnalysis !== null;
   useEffect(() => {
     if (!packageBlocked) return undefined;
     const view = (ownerDocument ?? document).defaultView;
@@ -1192,13 +927,10 @@ export function ShareResourceDialog({
     view.addEventListener('focus', recheck);
     return (): void => view.removeEventListener('focus', recheck);
   }, [ownerDocument, packageBlocked, retryPackageAnalysis]);
-  const blockedPackageId = blockedPackageAnalysis?.analysisId;
-  const blockedPackageExpiresAt = blockedPackageAnalysis?.expiresAt;
+  const blockedExpiresAt = blockedAnalysis?.expiresAt;
   useEffect(() => {
-    if (blockedPackageExpiresAt === undefined) return undefined;
-    const remaining = Date.parse(blockedPackageExpiresAt) - Date.now();
-    // Only a future expiry schedules, so an analysis that arrives unreadable
-    // or already expired cannot start a re-analysis loop.
+    if (blockedExpiresAt === undefined) return undefined;
+    const remaining = Date.parse(blockedExpiresAt) - Date.now();
     if (!Number.isFinite(remaining) || remaining <= 0) return undefined;
     const timer = setTimeout(
       (): void => {
@@ -1207,345 +939,46 @@ export function ShareResourceDialog({
       Math.min(remaining, 2_147_483_647),
     );
     return (): void => clearTimeout(timer);
-  }, [blockedPackageExpiresAt, blockedPackageId, retryPackageAnalysis]);
+  }, [blockedExpiresAt, retryPackageAnalysis]);
 
-  // The re-check prompt only makes sense while the fresh analysis can still
-  // land; a failed one shows its own Retry copy instead.
-  const packageAnalysisFailed = pkg.failed;
-  useEffect(() => {
-    if (!packageAnalysisFailed) return;
-    setValidationError((current) =>
-      current === PACKAGE_RECHECK_MESSAGE ? null : current,
-    );
-  }, [packageAnalysisFailed]);
-
-  const onAudienceChangeRef = useRef(onAudienceChange);
-  onAudienceChangeRef.current = onAudienceChange;
-  const notifyAudienceChange = useCallback((): void => {
-    onAudienceChangeRef.current?.();
-  }, []);
-
-  const contextDefaultOrganizationId = defaultOrganizationForContext(
-    context,
-    contextOrganizations,
-  );
-  const contextDefaultOrganization =
-    publicOwnerLocked || contextDefaultOrganizationId === null
-      ? null
-      : (contextOrganizations.find(
-          (organization) => organization.id === contextDefaultOrganizationId,
-        ) ?? null);
-
-  useEffect(() => {
-    if (existingTargetAudience === 'organization') return;
-    setSelectedOrg((current) => {
-      if (current !== null) {
-        const refreshed = contextOrganizations.find(
-          (organization) => organization.id === current.id,
-        );
-        if (refreshed) return refreshed;
-      }
-      return contextDefaultOrganization;
-    });
-  }, [
-    accountKey,
-    contextDefaultOrganization,
-    contextOrganizations,
-    existingTargetAudience,
-  ]);
-
-  useContextRebind(
-    context,
-    (next) => {
-      const nextOrganizationId = defaultOrganizationForContext(
-        next,
-        contextOrganizations,
-      );
-      setSelectedOrg(
-        nextOrganizationId === null
-          ? null
-          : (contextOrganizations.find(
-              (organization) => organization.id === nextOrganizationId,
-            ) ?? null),
-      );
-      setSelectedTeam((current) =>
-        next.kind === 'organization' &&
-        current?.organizationId !== undefined &&
-        current.organizationId === next.organizationId
-          ? current
-          : null,
-      );
-      setValidationError(null);
-      setContextChangedLabel(contextLabel(next, contextOrganizations));
-      notifyAudienceChange();
-    },
-    existingShareOwnerFixed || state.status === 'sharing',
-  );
-
-  // A scope change drops the target, unless it lands back on the existing
-  // share's audience, whose target stays preselected.
-  const previousScope = useRef(scope);
-  const existingAudience = existingTargetAudience;
-  const existingTargetId = existingTarget?.id;
-  const existingTargetName = existingTarget?.name;
-  const existingTargetOrganizationId = existingTarget?.organizationId;
-  const existingTargetSecondaryLabel = existingTarget?.secondaryLabel;
-  useEffect(() => {
-    const target =
-      existingTargetId && existingTargetName
-        ? {
-            id: existingTargetId,
-            name: existingTargetName,
-            ...(existingTargetOrganizationId
-              ? { organizationId: existingTargetOrganizationId }
-              : {}),
-            ...(existingTargetSecondaryLabel
-              ? { secondaryLabel: existingTargetSecondaryLabel }
-              : {}),
-          }
-        : null;
-    setSelectedTeam(existingAudience === 'team' ? target : null);
-    setSelectedOrg(existingAudience === 'organization' ? target : null);
-  }, [
-    existingAudience,
-    existingTargetId,
-    existingTargetName,
-    existingTargetOrganizationId,
-    existingTargetSecondaryLabel,
-  ]);
-  useEffect(() => {
-    if (previousScope.current === scope) return;
-    previousScope.current = scope;
-    setSelectedTeam(
-      existingAudience === 'team' && scope === 'team' ? existingTarget : null,
-    );
-    setSelectedOrg(
-      existingAudience === 'organization' && scope === 'organization'
-        ? existingTarget
-        : scope === 'organization'
-          ? contextDefaultOrganization
-          : null,
-    );
-    setValidationError(null);
-    notifyAudienceChange();
-  }, [
-    contextDefaultOrganization,
-    existingAudience,
-    existingTarget,
-    notifyAudienceChange,
-    scope,
-  ]);
-
-  // A switch to another account is an audience change too: checks made for
-  // the previous account no longer apply. The first identity is not a switch.
-  const previousAccountKey = useRef(accountKey);
-  useEffect(() => {
-    const previous = previousAccountKey.current;
-    previousAccountKey.current = accountKey;
-    if (previous !== null && previous !== accountKey) {
-      setSelectedTeam(null);
-      setSelectedOrg(contextDefaultOrganization);
-      notifyAudienceChange();
-    }
-  }, [accountKey, contextDefaultOrganization, notifyAudienceChange]);
-
-  // The dialog's ports take the query as a string; the shared search hook
-  // passes `undefined` for an empty one.
-  const loadTeams = useCallback(
-    async (query?: string) => {
-      const rows = await listTeams(query ?? '');
-      if (context?.kind !== 'organization') return rows;
-      return rows.filter(
-        (row) =>
-          row.organizationId === undefined ||
-          row.organizationId === context.organizationId,
-      );
-    },
-    [context, listTeams],
-  );
-  const loadOrganizations = useCallback(
-    (query?: string) => listOrganizations(query ?? ''),
-    [listOrganizations],
-  );
-  const teams = useShareTargetSearch({
-    resetKey: accountKey,
-    enabled:
-      scope === 'team' &&
-      availability.team !== false &&
-      accountReady &&
-      hasTeamsCapability,
-    load: loadTeams,
-    formatError: resolveErrorMessage,
-  });
-  const orgs = useShareTargetSearch({
-    resetKey: accountKey,
-    enabled:
-      scope === 'organization' &&
-      availability.organization !== false &&
-      accountReady &&
-      hasOrganizationsCapability &&
-      !existingPersonalOrganization,
-    load: loadOrganizations,
-    formatError: resolveErrorMessage,
-  });
-
-  // A scoped owner is not proof of current membership. Only an unfiltered,
-  // successful load can invalidate a selection; a search omitting it cannot.
-  useEffect(() => {
-    if (!publicOwnerLocked) return;
-    if (
-      !teams.loading &&
-      teams.error === null &&
-      teams.search.trim() === '' &&
-      teams.resultQuery === '' &&
-      teams.items !== null
-    ) {
-      setSelectedTeam((current) =>
-        current !== null &&
-        !teams.items?.some((target) => target.id === current.id)
-          ? null
-          : current,
-      );
-    }
-    if (
-      !orgs.loading &&
-      orgs.error === null &&
-      orgs.search.trim() === '' &&
-      orgs.resultQuery === '' &&
-      orgs.items !== null
-    ) {
-      setSelectedOrg((current) =>
-        current !== null &&
-        !orgs.items?.some((target) => target.id === current.id)
-          ? null
-          : current,
-      );
-    }
-  }, [
-    publicOwnerLocked,
-    teams.loading,
-    teams.error,
-    teams.search,
-    teams.resultQuery,
-    teams.items,
-    orgs.loading,
-    orgs.error,
-    orgs.search,
-    orgs.resultQuery,
-    orgs.items,
-  ]);
-
-  const isBusy =
-    state.status === 'sharing' ||
-    retryingPublic ||
-    removingPublic ||
-    finishing ||
-    stopping ||
-    retryingSync;
-  // Hosts commonly cache the newly-created detail for public-link retry. Do
-  // not let that post-submit metadata turn a create result into "Updated".
-  // Async metadata loaded while the form is still idle can still establish
-  // update mode before submission.
-  const updateModeRef = useRef(existingShare !== undefined);
-  if (state.status === 'idle') {
-    updateModeRef.current = existingShare !== undefined;
-  }
-  const isUpdate = updateModeRef.current;
-  const packageActive = pkg.active;
-  const targetName =
-    scope === 'team'
-      ? selectedTeam?.name
-      : scope === 'organization'
-        ? selectedOrg?.name
-        : undefined;
-  const selectedTeamId = selectedTeam?.id;
-  const selectedOrganizationId = selectedOrg?.id;
-  // Everything a share attempt is bound to. A check or uncertain result for
-  // one binding never applies to another.
-  const bindingKey = JSON.stringify([
-    accountKey,
-    scope,
-    scope === 'team'
-      ? (selectedTeamId ?? null)
-      : scope === 'organization'
-        ? (selectedOrganizationId ?? null)
-        : null,
-  ]);
-  const bindingRef = useRef(bindingKey);
-  bindingRef.current = bindingKey;
-
-  // Fix it with AI: one launch at a time, snapshotted at click time. A launch
-  // that finishes after the subject or audience moved on leaves the dialog
-  // open, so it can never close or overwrite a newer review.
+  // Fix it with AI: one launch at a time; a launch that finishes after the
+  // review moved on leaves the panel open.
   const repair = capabilityPackage?.repair;
   const [repairPending, setRepairPending] = useState(false);
   const [repairFailed, setRepairFailed] = useState(false);
-  const repairPendingRef = useRef(false);
-  const repairMountedRef = useRef(true);
-  useEffect(() => {
-    repairMountedRef.current = true;
-    return (): void => {
-      repairMountedRef.current = false;
-    };
-  }, []);
   const repairAnalysis = pkg.analysis;
   useEffect(() => {
     setRepairFailed(false);
   }, [repairAnalysis]);
-  const repairSubjectKey = repair ? JSON.stringify(repair.subject) : null;
   const repairKey = JSON.stringify([
-    repairSubjectKey,
-    bindingKey,
+    repair ? JSON.stringify(repair.subject) : null,
     repairAnalysis?.analysisId ?? null,
   ]);
-  useEffect(() => {
-    setRepairFailed(false);
-  }, [repairKey]);
   const repairKeyRef = useRef(repairKey);
   repairKeyRef.current = repairKey;
-  // Offered beside a blocking analysis; a stale or running one keeps the
-  // button visible but disabled until the automatic recheck lands.
   const repairOffered =
     repair !== undefined &&
     pkg.active &&
     repairAnalysis !== null &&
     repairAnalysis.blockers.length > 0;
-  const [repairExpired, setRepairExpired] = useState(false);
-  useEffect(() => {
-    const expiresAt = Date.parse(repairAnalysis?.expiresAt ?? '');
-    const remaining = expiresAt - Date.now();
-    setRepairExpired(!Number.isFinite(remaining) || remaining <= 0);
-    if (!Number.isFinite(remaining) || remaining <= 0) return undefined;
-    const timer = setTimeout(
-      () => setRepairExpired(true),
-      Math.min(remaining, 2_147_483_647),
-    );
-    return (): void => clearTimeout(timer);
-  }, [repairAnalysis]);
   const canRepair =
-    repairOffered && !pkg.analyzing && !pkg.failed && !repairExpired;
+    repairOffered &&
+    !pkg.analyzing &&
+    !pkg.failed &&
+    Date.parse(repairAnalysis.expiresAt) > Date.now();
   const startRepair = useCallback((): void => {
-    if (
-      !repair ||
-      !canRepair ||
-      !repairAnalysis ||
-      Date.parse(repairAnalysis.expiresAt) <= Date.now()
-    )
-      return;
-    if (repairPendingRef.current) return;
+    if (!repair || !canRepair || !repairAnalysis || repairPending) return;
     const launchKey = repairKeyRef.current;
     let launch: Parameters<CapabilityPackageRepairBinding['open']>[0];
     try {
       const request = buildCapabilityPackageRepairRequest({
         binding: repair,
         audience: {
-          scope,
+          scope: accessScope(access),
           selected:
-            scope === 'team' && selectedTeam
-              ? { id: selectedTeam.id, name: selectedTeam.name }
-              : scope === 'organization' && selectedOrg
-                ? { id: selectedOrg.id, name: selectedOrg.name }
-                : null,
+            access.kind === 'team' || access.kind === 'organization'
+              ? { id: access.target.id, name: access.target.name }
+              : null,
         },
         analysis: repairAnalysis,
         dismissedInvocations: repairAnalysis.dismissedInvocations ?? [],
@@ -1555,633 +988,548 @@ export function ShareResourceDialog({
       setRepairFailed(true);
       return;
     }
-    repairPendingRef.current = true;
     setRepairPending(true);
     setRepairFailed(false);
     void Promise.resolve()
       .then(() => repair.open(launch))
       .then(
         () => {
-          repairPendingRef.current = false;
-          if (!repairMountedRef.current) return;
+          if (!mounted.current) return;
           setRepairPending(false);
           if (repairKeyRef.current === launchKey) onClose();
         },
         () => {
-          repairPendingRef.current = false;
-          if (!repairMountedRef.current) return;
+          if (!mounted.current) return;
           setRepairPending(false);
           if (repairKeyRef.current === launchKey) setRepairFailed(true);
         },
       );
-  }, [
-    canRepair,
-    onClose,
-    repair,
-    repairAnalysis,
-    scope,
-    selectedOrg,
-    selectedTeam,
-  ]);
+  }, [access, canRepair, onClose, repair, repairAnalysis, repairPending]);
+
+  // General access applies only once the contents are valid.
+  const contentsReason = ((): ReactNode => {
+    if (!accountReady || !preflightReady) return null;
+    if (shareDisabled)
+      return shareDisabledReason ?? SHARE_RESOURCE_COPY.notReady(resourceNoun);
+    if (!pkg.active) return null;
+    if (pkg.failed) return SHARE_RESOURCE_COPY.contentsFailed(resourceNoun);
+    if (pkg.blocked || packageBlocked)
+      return SHARE_RESOURCE_COPY.contentsBlocked(resourceNoun);
+    if (!pkg.ready) return SHARE_RESOURCE_COPY.checkingContents(resourceNoun);
+    return null;
+  })();
+
+  const busy = sharing || publishing || retryingPublic || removingPublic;
   const onStateChangeRef = useRef(onStateChange);
   onStateChangeRef.current = onStateChange;
   useEffect(() => {
     onStateChangeRef.current?.({
-      audience: scope,
-      ...(scope === 'team' && selectedTeamId ? { teamId: selectedTeamId } : {}),
-      ...(scope === 'organization' && selectedOrganizationId
-        ? { organizationId: selectedOrganizationId }
+      audience: accessScope(access),
+      ...(access.kind === 'team' ? { teamId: access.target.id } : {}),
+      ...(access.kind === 'organization'
+        ? { organizationId: access.target.id }
         : {}),
       available: accountReady,
-      busy: isBusy,
-      status:
-        state.status === 'partial'
-          ? 'success'
-          : finishing
-            ? 'sharing'
-            : state.status,
-      copied,
+      busy,
+      status: busy
+        ? 'sharing'
+        : lastError !== null || completionError !== null
+          ? 'error'
+          : committed !== null
+            ? 'success'
+            : 'idle',
+      copied: false,
     });
-  }, [
-    accountReady,
-    copied,
-    finishing,
-    isBusy,
-    scope,
-    selectedOrganizationId,
-    selectedTeamId,
-    state.status,
-  ]);
+  }, [access, accountReady, busy, committed, completionError, lastError]);
 
-  const notifyRef = useRef(notify);
-  notifyRef.current = notify;
+  /** Runs the host's completion hook; a failure keeps a retry in the panel. */
+  const complete = useCallback(async (): Promise<boolean> => {
+    try {
+      await onCompleted?.();
+      if (mounted.current) setCompletionError(null);
+      return true;
+    } catch (error: unknown) {
+      if (isShareCompletionRolledBackError(error)) throw error;
+      if (mounted.current)
+        setCompletionError(
+          `${SHARE_RESOURCE_COPY.completionFailed(resourceNoun)} ${describeError(error)}`.trim(),
+        );
+      return true;
+    }
+  }, [describeError, onCompleted, resourceNoun]);
 
   /**
-   * A share landed: run the host's completion hook, then show the success
-   * notice (or close, for a dismissal). If the hook throws, show the error
-   * notice instead.
+   * Shares at one audience through the host. Resolves the link to copy (or
+   * null) once it landed, and rejects with the sentence to show otherwise.
    */
-  const complete = useCallback(
-    async (completion: ShareCompletion): Promise<void> => {
-      const isCurrent = captureMutation();
-      mutationPending.current = true;
-      setFinishing(true);
-      try {
-        await onCompleted?.();
-      } catch (error: unknown) {
-        if (!isCurrent()) {
-          reconcileObsoleteMutation();
-          return;
-        }
-        const rolledBack = isShareCompletionRolledBackError(error);
-        if (rolledBack) updateModeRef.current = false;
-        setState({
-          status: 'error',
-          message: shareFailureMessage(resourceNoun, describeError(error)),
-          // A compensated completion failure left no remote share to finish.
-          // Return to the real Share action instead of persisting a revoked id.
-          ...(rolledBack ? {} : { completion }),
-        });
-        return;
-      } finally {
-        if (isCurrent()) {
-          mutationPending.current = false;
-          setFinishing(false);
-        }
-      }
-      if (!isCurrent()) {
-        reconcileObsoleteMutation();
-        return;
-      }
-      if (completion.showSuccess) {
-        setState({ status: 'success', completion });
-      } else {
-        onClose();
-      }
-    },
-    [
-      captureMutation,
-      reconcileObsoleteMutation,
-      describeError,
-      onClose,
-      onCompleted,
-      resourceNoun,
-    ],
-  );
-
-  const handleShare = useCallback(async (): Promise<void> => {
-    if (!accountReady || scope === null || accountReadPending.current) return;
-    const isCurrent = captureMutation();
-    if (scope === 'public' && publicOwnerLockedRef.current) {
-      setValidationError(copy.publicLockedHint);
-      return;
-    }
-    if (scope === 'team' && !selectedTeam) {
-      setValidationError(copy.teamValidationError);
-      return;
-    }
-    if (scope === 'organization' && !selectedOrg) {
-      setValidationError(copy.organizationValidationError);
-      return;
-    }
-    // Every share with a dependency review includes its package, so the
-    // dialog itself recovers when the reviewed analysis can no longer commit.
-    // A ready analysis can expire while this dialog remains open.
-    if (
-      packageActive &&
-      pkg.analysis &&
-      Date.parse(pkg.analysis.expiresAt) <= Date.now()
-    ) {
-      setValidationError(PACKAGE_RECHECK_MESSAGE);
-      pkg.retry();
-      return;
-    }
-    setValidationError(null);
-    setRemovePublicError(null);
-    setCopied(false);
-    pkg.resetProgress();
-    const wasUpdate = updateModeRef.current;
-    setState({ status: 'sharing' });
-    mutationPending.current = true;
-    let outcome: ShareResourceOutcome;
-    try {
-      outcome = await share({
-        scope,
-        ...(publicOwnerLocked && rawExistingShare?.audience === 'public'
-          ? { preservePublicLink: true }
-          : {}),
-        ...(marketplace || (keepsOrganizationOwnership && scope === 'public')
-          ? {
-              assertAllowed: (): void => {
-                if (!isCurrent())
-                  throw new Error('The sharing context changed. Try again.');
-                if (scope === 'public' && publicOwnerLockedRef.current)
-                  throw new Error(copy.publicLockedHint);
-              },
-            }
-          : {}),
-        ...(scope === 'team' && selectedTeam
-          ? { teamId: selectedTeam.id }
-          : {}),
-        ...(scope === 'organization' && selectedOrg
-          ? { organizationId: selectedOrg.id }
-          : {}),
-        ...(targetName ? { targetName } : {}),
-        ...(packageActive ? { packageSelection: pkg.selection() } : {}),
-      });
-    } catch (error: unknown) {
-      if (!isCurrent()) {
-        reconcileObsoleteMutation();
-        return;
-      }
-      mutationPending.current = false;
-      const failure =
-        error instanceof ShareConflictError
-          ? null
-          : classifyShareFailure(error);
+  const shareAt = useCallback(
+    async (
+      next: ShareAccessChoice,
+      { publish = false }: { readonly publish?: boolean } = {},
+    ): Promise<{ readonly link: string | null }> => {
+      if (contentsReason !== null)
+        throw new Error(
+          typeof contentsReason === 'string'
+            ? contentsReason
+            : SHARE_RESOURCE_COPY.contentsBlocked(resourceNoun),
+        );
+      const isCurrent = captureEpoch();
+      if (next.kind === 'public' && publicOwnerLockedRef.current)
+        throw new Error(copy.publicLockedHint);
+      const binding = JSON.stringify([
+        accountKey,
+        next.kind,
+        'target' in next ? next.target.id : null,
+      ]);
+      if (uncertain.has(binding))
+        throw new Error(SHARE_RESOURCE_COPY.uncertain(resourceNoun));
+      // A ready analysis can expire while the panel stays open.
       if (
-        failure?.commitState === 'unknown' ||
-        failure?.commitState === 'committed'
+        packageActive &&
+        pkg.analysis &&
+        Date.parse(pkg.analysis.expiresAt) <= Date.now()
       ) {
-        // Repeating an uncertain or landed share could create a duplicate.
-        setUncertainBinding(bindingRef.current);
+        pkg.retry();
+        throw new Error(PACKAGE_RECHECK_MESSAGE);
       }
-      setState({
-        status: 'error',
-        message:
+      let selection = packageActive ? pkg.selection() : undefined;
+      setLastError(null);
+      setPartial(null);
+      setPublished(false);
+      setRemovePublicError(null);
+      pkg.resetProgress();
+      if (publish) setPublishing(true);
+      else setSharing(true);
+      const settle = (): void => {
+        if (!mounted.current) return;
+        setSharing(false);
+        setPublishing(false);
+      };
+      // An audience-sensitive package was analyzed for the current audience;
+      // a move across public and not public checks the other analysis
+      // first, in either direction, and shares that one. That analysis is
+      // this share's alone: when the share doesn't go ahead, it's released.
+      let crossAudience: {
+        readonly analysisId: string;
+        readonly cancel: ((analysisId: string) => Promise<void>) | undefined;
+      } | null = null;
+      const releaseCrossAudience = (): void => {
+        if (crossAudience === null) return;
+        const { analysisId, cancel } = crossAudience;
+        crossAudience = null;
+        void cancel?.(analysisId).catch(() => undefined);
+      };
+      if (
+        capabilityPackage?.audienceSensitive === true &&
+        capabilityPackage.port !== null &&
+        selection !== undefined &&
+        selection !== null &&
+        (next.kind === 'public') !== (access.kind === 'public')
+      ) {
+        const port = capabilityPackage.port;
+        let analysis: PipelinePackageAnalysisSummary;
+        try {
+          analysis = await port.analyze({
+            dismissedInvocations: pkg.dismissedInvocations,
+            dismissedReferences: pkg.dismissedReferences,
+            pipelineSelections: pkg.selectedPipelineKeys,
+            audience: next.kind === 'public' ? 'public' : 'scoped',
+          });
+        } catch (error: unknown) {
+          settle();
+          if (!isCurrent()) throw new Error(CONTEXT_CHANGED_MESSAGE);
+          throw new Error(
+            shareFailureMessage(resourceNoun, describeError(error)),
+          );
+        }
+        crossAudience = {
+          analysisId: analysis.analysisId,
+          cancel: port.cancel,
+        };
+        // The panel may have moved on (another account, resource or
+        // audience) while this analysis ran.
+        if (!isCurrent()) {
+          settle();
+          releaseCrossAudience();
+          throw new Error(CONTEXT_CHANGED_MESSAGE);
+        }
+        if (analysis.blockers.length > 0) {
+          settle();
+          releaseCrossAudience();
+          throw new Error(
+            analysis.blockers.map((blocker) => blocker.message).join(' '),
+          );
+        }
+        selection = { ...selection, analysisId: analysis.analysisId, analysis };
+      }
+      let outcome: ShareResourceOutcome;
+      try {
+        outcome = await share({
+          ...shareInputFor(next),
+          ...(publicOwnerLockedRef.current &&
+          rawExistingShare?.audience === 'public'
+            ? { preservePublicLink: true }
+            : {}),
+          ...(marketplace ||
+          (keepsOrganizationOwnership && next.kind === 'public')
+            ? {
+                assertAllowed: (): void => {
+                  if (!isCurrent()) throw new Error(CONTEXT_CHANGED_MESSAGE);
+                  if (next.kind === 'public' && publicOwnerLockedRef.current)
+                    throw new Error(copy.publicLockedHint);
+                },
+              }
+            : {}),
+          ...(selection !== undefined ? { packageSelection: selection } : {}),
+        });
+      } catch (error: unknown) {
+        const failure =
+          error instanceof ShareConflictError
+            ? null
+            : classifyShareFailure(error);
+        // A share that may have landed consumed its analysis; any other
+        // failure leaves the cross-audience one unused.
+        if (
+          failure?.commitState !== 'unknown' &&
+          failure?.commitState !== 'committed'
+        )
+          releaseCrossAudience();
+        if (!isCurrent()) throw new Error(CONTEXT_CHANGED_MESSAGE);
+        if (
+          failure?.commitState === 'unknown' ||
+          failure?.commitState === 'committed'
+        )
+          // Repeating an uncertain or landed share could duplicate it.
+          setUncertain((current) => new Set([...current, binding]));
+        setLastError({
+          signIn:
+            failure !== null && shareFailureRecovery(failure) === 'sign-in',
+        });
+        // A connection, sign-in, plan or permission failure leaves the
+        // reviewed files valid; anything else re-reviews.
+        const keepsReview =
+          failure !== null &&
+          failure.kind !== 'dependency-review' &&
+          failure.kind !== 'unknown';
+        if (
+          packageActive &&
+          !(error instanceof ShareConflictError) &&
+          !keepsReview
+        )
+          pkg.retry();
+        throw new Error(
           error instanceof ShareConflictError
             ? copy.conflict
             : failure !== null
               ? (resourceContextRefusalMessage(error) ??
                 shareFailureCopy(resourceNoun, failure))
               : shareFailureMessage(resourceNoun, describeError(error)),
-        ...(failure !== null
-          ? { recovery: shareFailureRecovery(failure) }
-          : {}),
-      });
-      // A connection, sign-in, plan or permission failure leaves the reviewed
-      // files valid, so the selection stays. Anything that may mean main no
-      // longer holds the analysis (changed files, eviction, an unclassified
-      // error) re-reviews, since a still-`ready` review offers no Retry.
-      const keepsReview =
-        failure !== null &&
-        failure.kind !== 'dependency-review' &&
-        failure.kind !== 'unknown';
-      if (
-        packageActive &&
-        !(error instanceof ShareConflictError) &&
-        !keepsReview
-      ) {
-        pkg.retry();
+        );
+      } finally {
+        settle();
       }
-      return;
-    }
-    if (!isCurrent()) {
-      reconcileObsoleteMutation();
-      return;
-    }
-    mutationPending.current = false;
-    if (outcome.delivery === 'pending') {
-      // Accepted but unconfirmed: close without completion, success copy or a
-      // link, and never resubmit. The host's close path refreshes its lists.
-      setState({ status: 'idle' });
-      onClose();
-      notifyRef.current({
-        tone: 'warning',
-        message: outcome.message ?? sharePendingMessage(resourceNoun),
-      });
-      return;
-    }
-    onShareSucceeded?.({ scope, outcome });
-    if (outcome.publicLinkFailed === true) {
-      setState({ status: 'partial', outcome });
-      return;
-    }
-    setState({ status: 'idle' });
-    await complete({
-      completedScope: scope,
-      outcome,
-      wasUpdate,
-      showSuccess: true,
-    });
-  }, [
-    accountReady,
-    captureMutation,
-    reconcileObsoleteMutation,
-    complete,
-    copy.conflict,
-    copy.organizationValidationError,
-    copy.publicLockedHint,
-    copy.teamValidationError,
-    describeError,
-    keepsOrganizationOwnership,
-    marketplace,
-    onClose,
-    onShareSucceeded,
-    packageActive,
-    pkg,
-    publicOwnerLocked,
-    rawExistingShare?.audience,
-    resourceNoun,
-    scope,
-    selectedOrg,
-    selectedTeam,
-    share,
-    targetName,
-  ]);
+      if (!isCurrent()) throw new Error(CONTEXT_CHANGED_MESSAGE);
+      if (outcome.delivery === 'pending') {
+        // Accepted but unconfirmed: close without completion or a link,
+        // and never resubmit. The host's close path refreshes its lists.
+        onClose();
+        notify({
+          tone: 'warning',
+          message: outcome.message ?? sharePendingMessage(resourceNoun),
+        });
+        return { link: null };
+      }
+      onShareSucceeded?.({ scope: next.kind, outcome });
+      if (outcome.publicLinkFailed === true) {
+        setPartial({
+          message: outcome.message ?? publicShareDegradedLabel(resourceNoun),
+          retryError: null,
+        });
+        return { link: null };
+      }
+      try {
+        await complete();
+      } catch (error: unknown) {
+        // The host compensated by revoking the share: nothing landed.
+        throw new Error(
+          shareFailureMessage(resourceNoun, describeError(error)),
+        );
+      }
+      const landed = outcome.shareUrl ?? null;
+      if (mounted.current) {
+        setCommitted({ access: next, link: landed });
+        if (publish) setPublished(true);
+      }
+      return { link: landed };
+    },
+    [
+      access,
+      accountKey,
+      capabilityPackage,
+      captureEpoch,
+      complete,
+      contentsReason,
+      copy.conflict,
+      copy.publicLockedHint,
+      describeError,
+      keepsOrganizationOwnership,
+      marketplace,
+      notify,
+      onClose,
+      onShareSucceeded,
+      packageActive,
+      pkg,
+      rawExistingShare?.audience,
+      resourceNoun,
+      share,
+      uncertain,
+    ],
+  );
+
+  const onChangeAccess = useCallback(
+    (next: ShareAccessChoice): Promise<{ readonly link: string | null }> =>
+      shareAt(next),
+    [shareAt],
+  );
 
   const handleRetryPublic = useCallback((): void => {
-    if (!retryPublicLink || accountReadPending.current) return;
+    if (!retryPublicLink || retryingPublic) return;
     if (publicOwnerLockedRef.current) {
-      setState((current) =>
-        current.status === 'partial'
-          ? { ...current, retryError: copy.publicLockedHint }
-          : current,
+      setPartial((current) =>
+        current === null
+          ? current
+          : { ...current, retryError: copy.publicLockedHint },
       );
       return;
     }
-    const isCurrent = captureMutation();
-    mutationPending.current = true;
+    const isCurrent = captureEpoch();
     setRetryingPublic(true);
     retryPublicLink((): void => {
-      if (!isCurrent())
-        throw new Error('The sharing context changed. Try again.');
+      if (!isCurrent()) throw new Error(CONTEXT_CHANGED_MESSAGE);
       if (publicOwnerLockedRef.current) throw new Error(copy.publicLockedHint);
     })
       .then(async (outcome) => {
-        if (!isCurrent()) {
-          reconcileObsoleteMutation();
-          return;
-        }
-        mutationPending.current = false;
-        setRetryingPublic(false);
+        if (!isCurrent()) return;
         if (outcome.publicLinkFailed === true) {
-          setState({ status: 'partial', outcome });
+          setPartial({
+            message: outcome.message ?? publicShareDegradedLabel(resourceNoun),
+            retryError: null,
+          });
           return;
         }
-        // A retry is specifically completing public-link creation, so its
-        // success notice says "is now public" even though the scoped share
-        // now exists underneath it.
-        await complete({
-          completedScope: 'public',
-          outcome,
-          wasUpdate: false,
-          showSuccess: true,
+        await complete();
+        if (!mounted.current) return;
+        setPartial(null);
+        setCommitted({
+          access: { kind: 'public' },
+          link: outcome.shareUrl ?? null,
         });
+        if (outcome.shareUrl !== undefined) void copyText(outcome.shareUrl);
       })
       .catch((error: unknown) => {
-        if (!isCurrent()) {
-          reconcileObsoleteMutation();
-          return;
-        }
-        mutationPending.current = false;
-        // Keep the partial notice and Retry affordance, but explain why this
-        // attempt failed instead of silently returning to the same state.
-        setRetryingPublic(false);
-        setState((current) =>
-          current.status === 'partial'
-            ? {
-                ...current,
-                retryError: describeError(error),
-              }
-            : current,
+        if (!isCurrent()) return;
+        setPartial((current) =>
+          current === null
+            ? current
+            : { ...current, retryError: describeError(error) },
         );
+      })
+      .finally(() => {
+        if (mounted.current) setRetryingPublic(false);
       });
   }, [
-    captureMutation,
-    reconcileObsoleteMutation,
+    captureEpoch,
     complete,
     copy.publicLockedHint,
+    copyText,
     describeError,
+    resourceNoun,
     retryPublicLink,
+    retryingPublic,
   ]);
 
+  const removePublicLink = useCallback(async (): Promise<void> => {
+    if (!revokePublicLink) return;
+    const isCurrent = captureEpoch();
+    await revokePublicLink((): void => {
+      if (!isCurrent()) throw new Error(CONTEXT_CHANGED_MESSAGE);
+    });
+  }, [captureEpoch, revokePublicLink]);
+
+  const removingPublicRef = useRef(false);
   const handleRemovePublicLink = useCallback((): void => {
-    if (!revokePublicLink || accountReadPending.current) return;
-    const isCurrent = captureMutation();
-    mutationPending.current = true;
-    setRemovePublicError(null);
+    if (removingPublicRef.current) return;
+    removingPublicRef.current = true;
     setRemovingPublic(true);
-    setCopied(false);
-    revokePublicLink((): void => {
-      if (!isCurrent())
-        throw new Error('The sharing context changed. Try again.');
-    })
+    setRemovePublicError(null);
+    removePublicLink()
       .then(() => {
-        if (!isCurrent()) {
-          reconcileObsoleteMutation();
-          return;
-        }
-        mutationPending.current = false;
-        // The host clears its public share, so the dialog stays open and
-        // falls back to the unshared state, including right after a share
-        // whose completion has already run.
+        if (!mounted.current) return;
         setConfirmingRemovePublic(false);
-        setRemovingPublic(false);
-        setState({ status: 'idle' });
-        notifyRef.current({
-          tone: 'success',
-          message: PUBLIC_LINK_REMOVED_TOAST,
-        });
+        setCommitted(null);
+        notify({ tone: 'success', message: PUBLIC_LINK_REMOVED_TOAST });
       })
       .catch((error: unknown) => {
-        if (!isCurrent()) {
-          reconcileObsoleteMutation();
-          return;
-        }
-        mutationPending.current = false;
-        // The link is still there, so the dialog keeps its published state
-        // and the trash icon to try again.
-        setConfirmingRemovePublic(false);
-        setRemovingPublic(false);
+        if (!mounted.current) return;
         setRemovePublicError(
           `${copy.removePublicLinkFailed} ${describeError(error)}`.trim(),
         );
+      })
+      .finally(() => {
+        removingPublicRef.current = false;
+        if (mounted.current) setRemovingPublic(false);
       });
+  }, [copy.removePublicLinkFailed, describeError, notify, removePublicLink]);
+
+  const handlePublishUpdate = useCallback((): void => {
+    if (access.kind === 'none' || publishing) return;
+    setPublishError(null);
+    shareAt(access, { publish: true }).catch((error: unknown) => {
+      if (mounted.current) setPublishError(describeError(error));
+    });
+  }, [access, describeError, publishing, shareAt]);
+
+  // A public link with nothing under it ends with the link; one with a team
+  // or organization under it keeps that audience when the link goes.
+  const existingPublicLink = rawExistingShare?.audience === 'public';
+  const publicLinkHasOwner =
+    existingPublicLink &&
+    existingShareOwnerAudience(rawExistingShare) !== undefined;
+  const panelStopSharing = useMemo((): SharePanelStopSharing | undefined => {
+    if (!shared) return undefined;
+    if (stopSharing !== undefined) return stopSharing;
+    if (
+      revokePublicLink !== undefined &&
+      existingPublicLink &&
+      !publicLinkHasOwner &&
+      access.kind === 'public'
+    )
+      return {
+        body: SHARE_PANEL_COPY.stopSharingBody(resourceNoun),
+        onStop: removePublicLink,
+        toast: SHARE_RESOURCE_COPY.stopSharingToast,
+      };
+    return undefined;
   }, [
-    captureMutation,
-    reconcileObsoleteMutation,
-    copy.removePublicLinkFailed,
-    describeError,
+    access.kind,
+    existingPublicLink,
+    publicLinkHasOwner,
+    removePublicLink,
+    resourceNoun,
+    revokePublicLink,
+    shared,
+    stopSharing,
+  ]);
+  const menuItems = useMemo((): readonly SharePanelMenuItem[] => {
+    if (
+      revokePublicLink === undefined ||
+      !existingPublicLink ||
+      panelStopSharing?.onStop === removePublicLink
+    )
+      return [];
+    return [
+      {
+        key: 'remove-public-link',
+        label: copy.removePublicLink,
+        icon: <UnshareIcon />,
+        disabled: busy,
+        testId: `${p}-remove-public-link`,
+        onSelect: (): void => {
+          setRemovePublicError(null);
+          setConfirmingRemovePublic(true);
+        },
+      },
+    ];
+  }, [
+    busy,
+    copy.removePublicLink,
+    existingPublicLink,
+    p,
+    panelStopSharing,
+    removePublicLink,
     revokePublicLink,
   ]);
 
+  // Organization setup: an account that can't share with a team or
+  // organization yet is offered the step that fixes it.
+  const upgradePersonalId =
+    loadedAccount?.personalOrganizationId ?? personalOrganizationId;
+  const canCreateTeam =
+    personalOrganizationUpgradePort?.canPromote === true &&
+    upgradePersonalId !== null &&
+    accountKey !== null &&
+    loadedAccount?.kind !== 'guest';
+  const offersScoped =
+    offered.includes('team') || offered.includes('organization');
+  const needsSetup =
+    offersScoped &&
+    options.status === 'ready' &&
+    (context?.kind === 'personal' || loadedAccount?.hasOrganization === false);
   const handleSetUpOrganization = useCallback((): void => {
-    if (canCreateTeam && upgradePersonalId) {
-      setSetupPersonalId(upgradePersonalId);
-      setSetupAccountKey(accountKey);
+    if (canCreateTeam) {
       setCreatingTeam(true);
       return;
     }
-    if (!onSetUpOrganization || openingOrganizationSetup) return;
-    setOrganizationSetupFailed(false);
-    setOpeningOrganizationSetup(true);
+    if (!onSetUpOrganization || openingSetup) return;
+    setSetupFailed(false);
+    setOpeningSetup(true);
     onSetUpOrganization()
-      .then((opened) => setOrganizationSetupFailed(!opened))
-      .catch(() => setOrganizationSetupFailed(true))
-      .finally(() => setOpeningOrganizationSetup(false));
-  }, [
-    canCreateTeam,
-    upgradePersonalId,
-    accountKey,
-    onSetUpOrganization,
-    openingOrganizationSetup,
-  ]);
+      .then((opened) => setSetupFailed(!opened))
+      .catch(() => setSetupFailed(true))
+      .finally(() => setOpeningSetup(false));
+  }, [canCreateTeam, onSetUpOrganization, openingSetup]);
 
-  // Once a share lands, Done may only retry host completion. It never exposes
-  // the submit path again, so a transient local refresh failure cannot repeat
-  // the remote mutation.
-  const finishCommitted = useCallback(async (): Promise<void> => {
-    if (finishing) return;
-    if (state.status === 'success') {
-      onClose();
-      return;
-    }
-    if (state.status === 'error' && state.completion !== undefined) {
-      await complete({ ...state.completion, showSuccess: false });
-      return;
-    }
-    if (state.status === 'partial') {
-      await complete({
-        completedScope: scope,
-        outcome: state.outcome,
-        wasUpdate: updateModeRef.current,
-        showSuccess: false,
-      });
-    }
-  }, [complete, finishing, onClose, scope, state]);
-
-  const packageGate = pkg.active && !pkg.ready;
-  const publicationUncertain = uncertainBinding === bindingKey;
-  const submitDisabled =
-    isBusy ||
-    scope === null ||
-    shareDisabled ||
-    packageGate ||
-    publicationUncertain ||
-    !accountReady ||
-    !preflightReady ||
-    accountLoading ||
-    (scope === 'public' && publicOwnerLocked) ||
-    (scope === 'team' && (teams.loading || !selectedTeam)) ||
-    (scope === 'organization' && (orgs.loading || !selectedOrg));
-
-  const descriptions: Partial<Record<ShareAudience, string>> = {
-    ...(landing !== undefined
-      ? {
-          team: shareAudienceHelper(resourceNoun, 'team', {
-            landing,
-            ...(selectedTeam ? { targetName: selectedTeam.name } : {}),
-          }),
-          organization: shareAudienceHelper(resourceNoun, 'organization', {
-            landing,
-            ...(selectedOrg ? { targetName: selectedOrg.name } : {}),
-          }),
-        }
-      : {}),
-    public:
-      copyOverrides?.publicDescription ??
-      shareAudienceHelper(resourceNoun, 'public', {
-        // Mention dependency files only when the package carries some.
-        includesDependencies:
-          capabilityPackage?.mode !== 'reference' &&
-          pkg.hasContent &&
-          (pkg.analysis?.manifest?.resources.length ?? 0) > 0,
-      }),
-    ...audienceDescriptions,
-    ...(marketplace
-      ? {
-          public:
-            'Anyone can open the link, and it can appear in public discovery.',
-        }
-      : {}),
-  };
-
-  const organizationSetupLabel = canCreateTeam
-    ? 'Create a team'
-    : copy.organizationSetupAction;
-  const organizationSetupError = (
-    <ErrorBanner
-      errorSource="share-resource-dialog-organization-setup-failed"
-      className=""
-      error={copy.organizationSetupFailed}
-      testId={`${p}-set-up-organization-error`}
-    />
+  const gateCopy = useMemo(
+    (): Partial<Record<ShareAccessGate, SharePanelGateCopy>> => ({
+      guest: {
+        message: copy.guestState,
+        ...(onConnect
+          ? { action: { label: copy.guestAction, onClick: onConnect } }
+          : {}),
+      },
+      disconnected: {
+        message: copy.emptyState,
+        ...(onOpenAccountSettings
+          ? {
+              action: {
+                label: copy.emptyAction,
+                onClick: onOpenAccountSettings,
+              },
+            }
+          : {}),
+      },
+      unsupported: { message: copy.missingCapability },
+    }),
+    [
+      copy.emptyAction,
+      copy.emptyState,
+      copy.guestAction,
+      copy.guestState,
+      copy.missingCapability,
+      onConnect,
+      onOpenAccountSettings,
+    ],
   );
-  const organizationSetup = (
-    <div className="pt-2 empty:hidden">
-      <Stack gap="inline" data-testid={`${p}-organization-setup`}>
-        {(onSetUpOrganization || canCreateTeam) && (
-          <Button
-            className="self-start"
-            type="button"
-            variant="secondary"
-            size="compact"
-            data-testid={`${p}-set-up-organization`}
-            onClick={handleSetUpOrganization}
-            disabled={openingOrganizationSetup}
-          >
-            {organizationSetupLabel}
-          </Button>
-        )}
-        {organizationSetupFailed && organizationSetupError}
-      </Stack>
-    </div>
-  );
-  // The setup step offered under a disabled Team or Organization pill.
-  const organizationSetupAction =
-    onSetUpOrganization || canCreateTeam
-      ? {
-          text: organizationSetupLabel,
-          onClick: handleSetUpOrganization,
-          testId: `${p}-set-up-organization`,
-        }
-      : undefined;
-  const withSetupAction = (
-    label: string,
-  ): { label: string; action?: TooltipLink } =>
-    organizationSetupAction !== undefined
-      ? { label, action: organizationSetupAction }
-      : { label };
-  const scopedReason = personalScopesLocked
-    ? canCreateTeam
-      ? withSetupAction(
-          `Create a team to share this ${resourceNoun} with teammates.`,
-        )
-      : { label: copy.personalContextHint }
-    : needsOrganization
-      ? withSetupAction(copy.organizationHint)
-      : undefined;
-  const upgradeReason = { label: copy.upgradeHint };
-  const teamReason =
-    scopedReason ??
-    (teamNeedsUpgrade
-      ? upgradeReason
-      : needsTeam
-        ? { label: copy.teamHint }
-        : undefined);
-  const organizationReason =
-    scopedReason ?? (organizationNeedsUpgrade ? upgradeReason : undefined);
-  const unavailableReasons: Partial<
-    Record<ShareAudience, { label: string; action?: TooltipLink }>
-  > =
-    audienceLocked !== undefined && lockedAudience !== undefined
-      ? Object.fromEntries(
-          offeredScopes
-            .filter((audience) => audience !== lockedAudience)
-            .map((audience) => [audience, { label: audienceLocked.hint }]),
-        )
-      : {
-          ...(teamReason !== undefined ? { team: teamReason } : {}),
-          ...(organizationReason !== undefined
-            ? { organization: organizationReason }
-            : {}),
-        };
 
-  const gate = ((): ReactNode => {
-    // Only the first read replaces the form. Re-reading an account the dialog
-    // already has (an ambient re-probe, or its own access check) keeps the
-    // form mounted so nothing the author opened collapses; Share waits for it.
-    if (accountLoading && account === null) {
-      return <p className="text-s fg-secondary">{copy.accountLoading}</p>;
-    }
-    if (isGuest) {
-      return (
-        <Stack gap="item" data-testid={`${p}-guest-cta`}>
-          <p className="text-s fg-secondary">{copy.guestState}</p>
-          {onConnect && (
-            <Button
-              className="self-start"
-              type="button"
-              variant="secondary"
-              size="compact"
-              data-testid={`${p}-guest-cta-button`}
-              onClick={onConnect}
-            >
-              {copy.guestAction}
-            </Button>
-          )}
-        </Stack>
-      );
-    }
-    if (!accountReady) {
-      return (
-        <Stack gap="item" data-testid={`${p}-account-unavailable`}>
-          <p className="text-s fg-secondary">{accountUnavailableLabel}</p>
-          {onOpenAccountSettings && (
-            <Button
-              className="self-start"
-              type="button"
-              variant="secondary"
-              size="compact"
-              data-testid={`${p}-open-account-settings`}
-              onClick={onOpenAccountSettings}
-            >
-              {copy.emptyAction}
-            </Button>
-          )}
-        </Stack>
-      );
-    }
-    if (preflightState.status === 'checking') {
+  const blocked = ((): ReactNode => {
+    if (!accountReady || locked !== undefined) return undefined;
+    if (preflightState.status === 'checking')
       return (
         <p className="text-s fg-secondary" data-testid={`${p}-preflight`}>
           {copy.preflightLoading}
         </p>
       );
-    }
-    if (preflightState.status === 'blocked') {
+    if (preflightState.status === 'blocked')
       return (
-        <Stack gap="item">
+        <div className="flex flex-col items-start gap-2">
           {preflightState.body}
           {preflightState.action && (
             <Button
-              className="self-start"
               type="button"
               variant="secondary"
               size="compact"
               data-testid={`${p}-unavailable-action`}
-              onClick={() => {
+              onClick={(): void => {
                 if (preflightState.action?.retry === true) {
                   setPreflightAttempt((attempt) => attempt + 1);
                   return;
@@ -2192,255 +1540,18 @@ export function ShareResourceDialog({
               {preflightState.action.label}
             </Button>
           )}
-        </Stack>
+        </div>
       );
-    }
-    if (needsSetupGate) {
-      return (
-        <Stack gap="item">
-          <Stack gap="tight" data-testid={`${p}-organization-required`}>
-            <p className="text-s fg-secondary">{copy.organizationRequired}</p>
-            {organizationSetup}
-          </Stack>
-          {standaloneOptions}
-        </Stack>
-      );
-    }
-    return null;
+    return undefined;
   })();
 
-  const committed =
-    state.status === 'partial' ||
-    state.status === 'success' ||
-    (state.status === 'error' && state.completion !== undefined);
-  // Reopening Share on a resource that is already shared opens on the notice
-  // a share ends on: its link, Copy link and Done. Update stays offered, and
-  // a public link is removed from the trash icon on the link line; choosing
-  // another audience leaves the notice. A locked owner opens on its team or
-  // organization rather than Public, but its link is still the public one.
-  const reopenedAudience =
-    publicOwnerLocked && existingShare?.audience === 'public'
-      ? existingShare.targetAudience
-      : existingShare?.audience;
-  // A public share whose host has no link to show still opens here, so its
-  // link can be removed.
-  const reopenedShare =
-    state.status === 'idle' &&
-    gate === null &&
-    accountReady &&
-    preflightReady &&
-    existingShare !== undefined &&
-    scope === reopenedAudience &&
-    (existingShare.link !== undefined ||
-      canRemovePublicLink ||
-      reopenedNotice !== undefined)
-      ? existingShare
-      : undefined;
-  const audienceIsLocked = lockedAudience !== undefined;
-  const pickerDisabled = isBusy || committed || audienceIsLocked;
-
-  const handleStopSharing = async (): Promise<void> => {
-    if (stopSharing === undefined || stopping) return;
-    setStopping(true);
-    setStopError(null);
-    try {
-      await stopSharing.onStop();
-    } catch (error) {
-      setStopError(describeError(error));
-      setStopping(false);
-      return;
-    }
-    setStopping(false);
-    setConfirmingStop(false);
-    notifyRef.current({ tone: 'success', message: stopSharing.toast });
-    onClose();
-  };
-
-  const handleRetrySync = async (): Promise<void> => {
-    if (retry === undefined || retryingSync) return;
-    setRetryingSync(true);
-    setRetrySyncError(null);
-    try {
-      await retry.onRetry();
-    } catch (error) {
-      setRetrySyncError(describeError(error));
-    } finally {
-      setRetryingSync(false);
-    }
-  };
-  const scopeSection = (
-    <>
-      <ShareAudienceSelector
-        offered={offeredScopes}
-        availability={availability}
-        value={scope}
-        onChange={(next): void => {
-          setRemovePublicError(null);
-          setAudience(next);
-        }}
-        legend={copy.scopeLegend}
-        labelForAudience={
-          marketplace
-            ? (audience): string =>
-                audience === 'team'
-                  ? 'Team'
-                  : audience === 'organization'
-                    ? 'Organization'
-                    : audience === 'public'
-                      ? 'Public'
-                      : 'Private'
-            : undefined
-        }
-        descriptions={descriptions}
-        {...(showPublicLockedHint ||
-        organizationSetupFailed ||
-        audienceLocked !== undefined
-          ? {
-              hint: (
-                <>
-                  {audienceLocked !== undefined && audienceIsLocked && (
-                    <p
-                      id={audienceLockedHintId}
-                      className="text-xs fg-secondary"
-                      data-testid={`${p}-audience-locked-hint`}
-                    >
-                      {audienceLocked.hint}
-                    </p>
-                  )}
-                  {showPublicLockedHint && (
-                    <p
-                      id={publicLockedHintId}
-                      className="pt-2 text-xs fg-secondary"
-                      data-testid={`${p}-public-locked-hint`}
-                    >
-                      {copy.publicLockedHint}
-                    </p>
-                  )}
-                  {organizationSetupFailed && organizationSetupError}
-                </>
-              ),
-            }
-          : {})}
-        // Every offered scope stays visible; one the account can't use yet
-        // is disabled, with its reason in the pill's tooltip.
-        keepDisabledVisible
-        // A locked audience's hint is margin-free: the selector spaces it,
-        // and the selected pill carries the lock.
-        {...(audienceIsLocked ? { contentGap: 'inline', locked: true } : {})}
-        unavailableReasons={unavailableReasons}
-        {...(showPublicLockedHint || lockedAudience !== undefined
-          ? {
-              optionDescribedBy: {
-                ...(showPublicLockedHint ? { public: publicLockedHintId } : {}),
-                // The locked pill names why it can't change.
-                ...(lockedAudience !== undefined
-                  ? { [lockedAudience]: audienceLockedHintId }
-                  : {}),
-              },
-            }
-          : {})}
-        disabled={isBusy || committed}
-        dataTestId={`${p}-scope`}
-      />
-
-      {marketplace && existingShare?.audience === 'public' && (
-        <div
-          className="flex items-center gap-3 text-xs fg-secondary"
-          data-testid={`${p}-public-link-version`}
-        >
-          <span>
-            {marketplacePublicLinkPinnedAt(existingShare.publicLinkPinnedAt)
-              ? `Public link shows the version from ${formatMonthDay(existingShare.publicLinkPinnedAt ?? '')}`
-              : 'Public link shows a pinned version.'}
-          </span>
-          {scope === 'public' &&
-            existingShare.publicLinkStale &&
-            !publicOwnerLocked && (
-              <Button
-                size="compact"
-                variant="ghost"
-                data-testid={`${p}-public-link-update`}
-                disabled={submitDisabled || committed}
-                onClick={() => void handleShare()}
-              >
-                Update
-              </Button>
-            )}
-        </div>
-      )}
-      {marketplace &&
-        scope === 'public' &&
-        !publicOwnerLocked &&
-        !existingPersonalOrganization &&
-        (existingShare?.audience === 'team' ||
-          existingShare?.audience === 'organization') && (
-          <p
-            className="text-xs fg-secondary"
-            data-testid={`${p}-public-update-notice`}
-          >
-            People with the link see this version. Press Update to share later
-            edits.
-          </p>
-        )}
-
-      {scope === 'team' && (
-        <OrgTeamPicker
-          kind="team"
-          dataTestId={`${p}-team-picker`}
-          copy={{
-            placeholder: copy.teamSearchPlaceholder,
-            loading: copy.teamLoading,
-            empty: copy.teamEmpty,
-          }}
-          searchValue={teams.search}
-          onSearchChange={teams.setSearch}
-          loading={teams.loading}
-          error={teams.error}
-          disabled={pickerDisabled}
-          items={mergeTarget(teams.items ?? [], selectedTeam, teams.search)}
-          selectedId={selectedTeam?.id ?? null}
-          onSelect={(item): void => {
-            if (selectedTeam?.id !== item.id) notifyAudienceChange();
-            setSelectedTeam(item);
-            setValidationError(null);
-          }}
-        />
-      )}
-
-      {scope === 'organization' && (
-        <OrgTeamPicker
-          kind="organization"
-          dataTestId={`${p}-organization-picker`}
-          copy={{
-            placeholder: copy.organizationSearchPlaceholder,
-            loading: copy.organizationLoading,
-            empty: copy.organizationEmpty,
-          }}
-          searchValue={orgs.search}
-          onSearchChange={orgs.setSearch}
-          loading={orgs.loading}
-          error={orgs.error}
-          disabled={pickerDisabled}
-          items={mergeTarget(orgs.items ?? [], selectedOrg, orgs.search)}
-          selectedId={selectedOrg?.id ?? null}
-          onSelect={(item): void => {
-            if (selectedOrg?.id !== item.id) notifyAudienceChange();
-            setSelectedOrg(item);
-            setValidationError(null);
-          }}
-        />
-      )}
-      {validationError && state.status !== 'error' && (
-        <ErrorBanner
-          errorSource="share-resource-dialog-validation"
-          className=""
-          error={validationError}
-          testId={`${p}-validation-error`}
-        />
-      )}
-    </>
-  );
-
+  // The review, unless the host places it among its own rows. One that
+  // blocks, failed or holds dismissals stays first.
+  const packageNeedsAttention =
+    pkg.failed ||
+    packageBlocked ||
+    pkg.dismissedInvocations.length > 0 ||
+    pkg.dismissedReferences.length > 0;
   const packageReview = pkg.relevant ? (
     <CapabilityPackageDependencies
       analysis={pkg.analysis}
@@ -2473,149 +1584,285 @@ export function ShareResourceDialog({
       subjectLabel={resourceNoun}
       mode={capabilityPackage?.mode ?? 'package'}
       testIdPrefix={p}
-      disabled={isBusy || committed}
+      disabled={busy}
       {...(repairOffered ? { onFixWithAI: startRepair } : {})}
       fixWithAIDisabled={!canRepair}
       fixWithAIPending={repairPending}
       fixWithAIFailed={repairFailed}
     />
   ) : null;
-  // A review that blocks Share, or holds the author's dismissals and their
-  // undo, stays inline even when the host places it.
-  const packageNeedsAttention =
-    pkg.failed ||
-    (pkg.analysis?.blockers.length ?? 0) > 0 ||
-    pkg.dismissedInvocations.length > 0 ||
-    pkg.dismissedReferences.length > 0;
-  const hostPlacesPackageReview =
+  const hostPlacesReview =
     capabilityPackage?.placement === 'host' && !packageNeedsAttention;
-  // A host-placed review that finished with nothing to copy, nothing for
-  // recipients to set up, nothing left out and no pipeline to add has nothing
-  // to say, so the host gets no section. A blocked analysis can report a null manifest.
-  const packageManifest = pkg.analysis?.manifest;
-  const packageReviewEmpty =
+  const manifest = pkg.analysis?.manifest;
+  const reviewEmpty =
     !pkg.analyzing &&
-    packageManifest?.resources.length === 0 &&
+    manifest?.resources.length === 0 &&
     (pkg.analysis?.packagedPipelines?.length ?? 0) === 0 &&
     (pkg.analysis?.withheldFiles?.length ?? 0) === 0 &&
     (capabilityPackage?.pipelineAdd?.options.length ?? 0) === 0 &&
-    packageManifest.environmentRequirements.length === 0 &&
+    manifest.environmentRequirements.length === 0 &&
     (pkg.analysis?.unpackageableSelectionLabels?.length ?? 0) === 0;
+  const hostRows =
+    typeof extraOptions === 'function'
+      ? extraOptions({
+          scope: accessScope(access),
+          ...(access.kind === 'team' || access.kind === 'organization'
+            ? { targetName: access.target.name }
+            : {}),
+          busy,
+          packageReview:
+            hostPlacesReview && !reviewEmpty ? packageReview : null,
+        })
+      : extraOptions;
+  const includesBody =
+    hostPlacesReview || packageReview === null ? (
+      hostRows
+    ) : (
+      <>
+        {packageReview}
+        {hostRows}
+      </>
+    );
+  const hasIncludes =
+    capabilityPackage !== undefined || extraOptions !== undefined;
+  // Open on the first share, a one-line summary after; a problem that
+  // blocks sharing always shows.
+  // Hosts usually learn about an existing share in preflight, after mount,
+  // so the default follows the share until the person toggles it.
+  const [includesToggled, setIncludesToggled] = useState<boolean | null>(null);
+  const includesOpen = includesToggled ?? !shared;
+  const includesForcedOpen = packageNeedsAttention;
+  const resourceCount =
+    (manifest?.resources.length ?? 0) +
+    (pkg.analysis?.packagedPipelines?.length ?? 0);
+  const summary =
+    includesSummary ??
+    (pkg.analyzing || (pkg.active && pkg.analysis === null)
+      ? SHARE_RESOURCE_COPY.checkingContents(resourceNoun)
+      : resourceCount === 0
+        ? SHARE_RESOURCE_COPY.includesOnly(resourceNoun)
+        : SHARE_RESOURCE_COPY.includesMore(resourceNoun, resourceCount));
+  const includes = hasIncludes ? (
+    <Disclosure
+      variant="box"
+      label={SHARE_RESOURCE_COPY.includes}
+      {...(includesOpen || includesForcedOpen ? {} : { meta: summary })}
+      open={includesOpen || includesForcedOpen}
+      onOpenChange={(open): void => {
+        if (!includesForcedOpen) setIncludesToggled(open);
+      }}
+      dataTestId={`${p}-includes`}
+    >
+      {includesBody}
+    </Disclosure>
+  ) : null;
 
-  const contentSection = (
+  // Copies: an edited resource shows Changes not published and Publish
+  // update, with the version the audience has.
+  const copiesShare = landing !== undefined || marketplace !== undefined;
+  const publicStale =
+    access.kind === 'public' && rawExistingShare?.publicLinkStale === true;
+  // Once this panel published, the host's earlier answer is out of date.
+  const unpublished =
+    !published &&
+    committed === null &&
+    (rawExistingShare?.unpublishedChanges === true || publicStale);
+  const versionDate =
+    access.kind === 'public' && rawExistingShare?.publicLinkPinnedAt
+      ? rawExistingShare.publicLinkPinnedAt
+      : rawExistingShare?.publishedAt;
+  const versionLine =
+    versionDate === undefined
+      ? SHARE_RESOURCE_COPY.versionUnknown
+      : access.kind === 'public'
+        ? SHARE_RESOURCE_COPY.publicLinkVersion(formatMonthDay(versionDate))
+        : SHARE_RESOURCE_COPY.versionFrom(formatMonthDay(versionDate));
+  const offerPublish =
+    copiesShare &&
+    shared &&
+    committed === null &&
+    rawExistingShare !== undefined &&
+    rawExistingShare.unpublishedChanges !== false &&
+    !(access.kind === 'public' && publicOwnerLocked);
+  const publication =
+    copiesShare && shared && rawExistingShare !== undefined ? (
+      <div
+        className="flex items-center gap-3"
+        data-testid={`${p}-publication`}
+        data-unpublished={unpublished ? 'true' : undefined}
+      >
+        <div className="flex min-w-0 flex-1 flex-col">
+          {unpublished && (
+            <span
+              className="text-s font-medium fg-primary"
+              data-testid={`${p}-changes-not-published`}
+            >
+              {SHARE_RESOURCE_COPY.changesNotPublished}
+            </span>
+          )}
+          <span className="text-xs text-pretty fg-tertiary">
+            {published ? SHARE_RESOURCE_COPY.published : versionLine}
+          </span>
+        </div>
+        {(offerPublish || unpublished) && !published && (
+          <Button
+            type="button"
+            variant={unpublished ? 'secondary' : 'ghost'}
+            size="compact"
+            loading={publishing}
+            loadingLabel={SHARE_RESOURCE_COPY.publishing}
+            disabled={busy || contentsReason !== null}
+            data-testid={`${p}-publish-update`}
+            onClick={handlePublishUpdate}
+          >
+            {SHARE_RESOURCE_COPY.publishUpdate}
+          </Button>
+        )}
+      </div>
+    ) : null;
+
+  const panelNotice = (
     <>
-      {!hostPlacesPackageReview && packageReview}
-      {!capabilityPackage && packageUnavailableNote && (
-        <p
-          className="text-xs fg-secondary"
-          data-testid={`${p}-dependencies-unavailable`}
+      {partial !== null && (
+        <Notice
+          intent="attention"
+          data-testid={`${p}-public-link-failed`}
+          {...(retryPublicLink
+            ? {
+                actions: (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="compact"
+                    loading={retryingPublic}
+                    loadingLabel={PUBLIC_SHARE_RETRY_LABEL}
+                    data-testid={`${p}-retry-public`}
+                    onClick={handleRetryPublic}
+                  >
+                    {PUBLIC_SHARE_RETRY_LABEL}
+                  </Button>
+                ),
+              }
+            : {})}
         >
-          {copy.packageUnavailable}
-        </p>
+          {partial.retryError === null
+            ? partial.message
+            : `${partial.message} ${partial.retryError}`}
+        </Notice>
       )}
-
-      {typeof extraOptions === 'function'
-        ? extraOptions({
-            scope,
-            ...(targetName !== undefined ? { targetName } : {}),
-            busy: isBusy,
-            packageReview:
-              hostPlacesPackageReview && !packageReviewEmpty
-                ? packageReview
-                : null,
-          })
-        : extraOptions}
-      {standaloneOptions}
+      {completionError !== null && (
+        <Notice
+          intent="attention"
+          data-testid={`${p}-completion-failed`}
+          actions={
+            <Button
+              type="button"
+              variant="secondary"
+              size="compact"
+              loading={retryingCompletion}
+              loadingLabel={SHARE_PANEL_COPY.tryAgain}
+              onClick={(): void => {
+                setRetryingCompletion(true);
+                void complete()
+                  .catch((error: unknown) => {
+                    if (mounted.current)
+                      setCompletionError(describeError(error));
+                  })
+                  .finally(() => {
+                    if (mounted.current) setRetryingCompletion(false);
+                  });
+              }}
+            >
+              {SHARE_PANEL_COPY.tryAgain}
+            </Button>
+          }
+        >
+          {completionError}
+        </Notice>
+      )}
+      {publishError !== null && (
+        <Notice
+          intent="destructive"
+          errorSource="share-resource-publish"
+          data-testid={`${p}-publish-error`}
+        >
+          {publishError}
+        </Notice>
+      )}
+      {lastError?.signIn === true && onOpenAccountSettings !== undefined && (
+        <div className="flex">
+          <Button
+            type="button"
+            variant="secondary"
+            size="compact"
+            data-testid={`${p}-sign-in`}
+            onClick={onOpenAccountSettings}
+          >
+            {SHARE_RESOURCE_COPY.signIn}
+          </Button>
+        </div>
+      )}
+      {needsSetup && (canCreateTeam || onSetUpOrganization !== undefined) && (
+        <div
+          className="flex flex-col items-start gap-2"
+          data-testid={`${p}-organization-setup`}
+        >
+          <Button
+            type="button"
+            variant="secondary"
+            size="compact"
+            data-testid={`${p}-set-up-organization`}
+            disabled={openingSetup}
+            onClick={handleSetUpOrganization}
+          >
+            {canCreateTeam
+              ? SHARE_RESOURCE_COPY.createTeam
+              : copy.organizationSetupAction}
+          </Button>
+          {setupFailed && (
+            <ErrorBanner
+              errorSource="share-resource-dialog-organization-setup-failed"
+              className=""
+              error={copy.organizationSetupFailed}
+              testId={`${p}-set-up-organization-error`}
+            />
+          )}
+        </div>
+      )}
+      {confirmingRemovePublic && (
+        <RemovePublicLinkConfirmDialog
+          busy={removingPublic}
+          testIdPrefix={p}
+          errorMessage={removePublicError}
+          {...(ownerDocument === undefined ? {} : { ownerDocument })}
+          {...(rawExistingShare?.target
+            ? { remainingAudience: { name: rawExistingShare.target.name } }
+            : {})}
+          onCancel={(): void => {
+            if (removingPublic) return;
+            setConfirmingRemovePublic(false);
+          }}
+          onConfirm={handleRemovePublicLink}
+        />
+      )}
     </>
   );
 
-  // A locked owner can't refresh its public link through Public, so the
-  // stale notice would ask for an update that cannot succeed.
-  const showPublicLinkStale =
-    existingShare?.publicLinkStale === true &&
-    !publicOwnerLocked &&
-    !marketplace;
-  const notesSection =
-    notes !== undefined ||
-    showPublicLinkStale ||
-    contextChangedLabel !== null ? (
-      <>
-        {contextChangedLabel !== null && (
-          <ContextChangedNotice
-            label={contextChangedLabel}
-            data-testid={`${p}-context-changed`}
-          />
-        )}
-        {notes}
-        {showPublicLinkStale && (
-          <Notice intent="attention" data-testid={`${p}-public-link-stale`}>
-            {copy.publicLinkStale}
-          </Notice>
-        )}
-      </>
-    ) : undefined;
-
-  const sharingInProgress = state.status === 'sharing' || finishing;
-  const completion =
-    state.status === 'success' || state.status === 'error'
-      ? state.completion
-      : undefined;
-  const completedLink: ShareDialogLink | undefined = completion?.outcome
-    .shareUrl
-    ? {
-        url: completion.outcome.shareUrl,
-        kind: marketplace
-          ? 'item'
-          : completion.completedScope === 'public'
-            ? 'public'
-            : 'scoped',
-      }
-    : undefined;
-  // After a share, only the link it produced is offered: an earlier link of
-  // the resource may belong to the audience the share just replaced.
-  const displayedLink =
-    state.status === 'success'
-      ? completedLink
-      : (completedLink ?? existingShare?.link);
-  // The reopened view's own actions: the retry primary replaces Done, and
-  // Update is never offered on a locked audience.
-  const offeredRetry = reopenedShare !== undefined ? retry : undefined;
-  const offeredStop = reopenedShare !== undefined ? stopSharing : undefined;
-  const linkPending =
-    reopenedShare !== undefined &&
-    reopenedNotice !== undefined &&
-    displayedLink === undefined;
-  const actionError =
-    removePublicError !== null &&
-    canRemovePublicLink &&
-    (state.status === 'success' || reopenedShare !== undefined)
-      ? removePublicError
-      : offeredRetry !== undefined && retrySyncError !== null
-        ? retrySyncError
-        : null;
-
-  useEffect(() => {
-    if (!creatingTeam && promotedTarget && accountReady) {
-      previousScope.current = 'organization';
-      setAudience('organization');
-      setSelectedOrg(promotedTarget);
-      setSelectedTeam(null);
-    }
-  }, [creatingTeam, promotedTarget, accountReady, setAudience]);
-
   if (
     creatingTeam &&
-    setupAccountKey === accountKey &&
     canCreateTeam &&
     personalOrganizationUpgradePort &&
-    setupPersonalId &&
+    upgradePersonalId &&
     accountKey
   ) {
     return (
       <Suspense fallback={null}>
         <InviteToOrganizationDialog
-          key={`${accountKey}:${setupPersonalId}`}
-          target={{ kind: 'personal', personalOrganizationId: setupPersonalId }}
+          key={`${accountKey}:${upgradePersonalId}`}
+          target={{
+            kind: 'personal',
+            personalOrganizationId: upgradePersonalId,
+          }}
           accountKey={accountKey}
           contextOrganizationId={
             context?.kind === 'organization'
@@ -2624,257 +1871,58 @@ export function ShareResourceDialog({
           }
           port={personalOrganizationUpgradePort}
           ownerDocument={ownerDocument}
-          onPromoted={async (outcome) => {
-            const initiatingAccount = accountKey;
-            const refreshed = await loadAccount();
-            if (
-              accountIdentityRef.current !== initiatingAccount ||
-              refreshed?.id !== initiatingAccount
-            )
-              return;
-            setAccount(refreshed);
-            setPromotedTarget({
-              id: outcome.promotion.organizationId,
-              name: outcome.promotion.name,
-            });
+          onPromoted={(): Promise<void> => {
+            // The new team shows once the account reloads.
+            setReloadKey((key) => key + 1);
+            return Promise.resolve();
           }}
-          onClose={() => setCreatingTeam(false)}
+          onClose={(): void => setCreatingTeam(false)}
         />
       </Suspense>
     );
   }
 
-  // Remove public link is the trash icon at the end of the published
-  // notice's link line, on a reopened public share or one that just landed.
-  const removePublicLinkAction =
-    canRemovePublicLink &&
-    (state.status === 'success' || reopenedShare !== undefined) ? (
-      <Tooltip label={copy.removePublicLink}>
-        <Button
-          variant="ghost"
-          size="sm"
-          iconOnly
-          aria-label={copy.removePublicLink}
-          data-testid={`${p}-remove-public-link`}
-          onClick={(): void => setConfirmingRemovePublic(true)}
-          disabled={isBusy}
-        >
-          <TrashIcon aria-hidden />
-        </Button>
-      </Tooltip>
-    ) : null;
+  // Changes not published sits with the share it updates, above Includes.
+  const shareDetails =
+    publication === null && includes === null ? null : (
+      <>
+        {publication}
+        {includes}
+      </>
+    );
 
   return (
-    <ShareDialogFrame
-      title={`Share ${resourceNoun}`}
-      {...(subtitle !== undefined ? { subtitle } : {})}
-      maxWidth={maxWidth ?? (capabilityPackage ? 'lg' : 'md')}
+    <SharePanel
+      resourceNoun={resourceNoun}
       testIdPrefix={p}
-      ownerDocument={ownerDocument}
-      onDismiss={
-        committed
-          ? (): void => {
-              void finishCommitted();
-            }
-          : onClose
-      }
-      lifecycle={{
-        status: sharingInProgress
-          ? 'sharing'
-          : reopenedShare !== undefined
-            ? 'success'
-            : state.status === 'partial' ||
-                state.status === 'error' ||
-                state.status === 'success'
-              ? state.status
-              : 'idle',
-        committed:
-          committed ||
-          (reopenedShare !== undefined && offeredRetry === undefined),
-      }}
-      busy={removingPublic || stopping}
-      {...(gate !== null ? { gate } : {})}
-      {...(notesSection !== undefined ? { notes: notesSection } : {})}
-      scope={scopeSection}
-      content={contentSection}
-      {...(state.status === 'error' ? { errorMessage: state.message } : {})}
-      {...(actionError !== null ? { actionErrorMessage: actionError } : {})}
-      {...(state.status === 'error' &&
-      state.recovery === 'sign-in' &&
-      onOpenAccountSettings !== undefined
-        ? {
-            errorAction: (
-              <NoticeButton
-                data-testid={`${p}-sign-in`}
-                onClick={onOpenAccountSettings}
-              >
-                Sign in
-              </NoticeButton>
-            ),
-          }
-        : {})}
-      {...(state.status === 'partial'
-        ? {
-            partialMessage: `${state.outcome.message ?? sharePartialMessage(resourceNoun, targetName)}${state.retryError ? ` ${state.retryError}` : ''}`,
-          }
-        : {})}
-      {...(state.status === 'success'
-        ? {
-            success: shareSuccessNotice({
-              noun: resourceNoun,
-              scope: state.completion.completedScope,
-              ...(targetName !== undefined ? { targetName } : {}),
-              // Captured before the request started. `onCompleted` commonly
-              // writes the new remote id into the host, which re-renders this
-              // dialog as an existing share.
-              isUpdate: state.completion.wasUpdate,
-              ...(state.completion.outcome.message !== undefined
-                ? { message: state.completion.outcome.message }
-                : {}),
-              ...(state.completion.outcome.shareUrl !== undefined
-                ? { shareUrl: state.completion.outcome.shareUrl }
-                : {}),
-            }),
-          }
-        : reopenedShare !== undefined && reopenedNotice !== undefined
-          ? {
-              success: {
-                tone:
-                  reopenedNotice.tone === 'positive' ? 'success' : 'warning',
-                message: reopenedNotice.title,
-                ...(reopenedNotice.details !== undefined
-                  ? { details: reopenedNotice.details }
-                  : {}),
-                ...(reopenedShare.link !== undefined
-                  ? { link: reopenedShare.link.url }
-                  : {}),
-              },
-            }
-          : reopenedShare !== undefined
-            ? {
-                success: shareSuccessNotice({
-                  noun: resourceNoun,
-                  scope: reopenedShare.audience === 'public' ? 'public' : scope,
-                  ...(targetName !== undefined ? { targetName } : {}),
-                  isUpdate: false,
-                  reopened: true,
-                  ...(reopenedShare.link !== undefined
-                    ? { shareUrl: reopenedShare.link.url }
-                    : {}),
-                }),
-              }
-            : {})}
-      {...(removePublicLinkAction !== null
-        ? { successLinkAction: removePublicLinkAction }
-        : {})}
-      {...(retryPublicLink ? { onRetryPublic: handleRetryPublic } : {})}
-      retryingPublic={retryingPublic}
-      showSubmit={
-        offeredRetry !== undefined ||
-        (!committed &&
-          accountReady &&
-          preflightReady &&
-          !needsSetupGate &&
-          !(audienceIsLocked && reopenedShare !== undefined))
-      }
-      submitLabel={
-        offeredRetry !== undefined
-          ? offeredRetry.label
-          : isUpdate
-            ? 'Update'
-            : 'Share'
-      }
-      sharingLabel={
-        offeredRetry !== undefined
-          ? offeredRetry.label
-          : isUpdate
-            ? copy.updating
-            : copy.sharing
-      }
-      submitDisabled={offeredRetry !== undefined ? isBusy : submitDisabled}
-      submitBusy={retryingSync}
-      submitTestId={
-        offeredRetry !== undefined ? `${p}-retry-sync` : `${p}-submit`
-      }
-      onSubmit={(): void => {
-        void (offeredRetry !== undefined ? handleRetrySync() : handleShare());
-      }}
-      {...(offeredStop !== undefined
-        ? {
-            destructiveAction: {
-              label: offeredStop.label,
-              onClick: (): void => {
-                setStopError(null);
-                setConfirmingStop(true);
-              },
-              disabled: isBusy,
-              busy: stopping,
-              testId: `${p}-stop-sharing`,
-            },
-          }
-        : {})}
-      stage={pkg.progress}
-      {...(displayedLink ? { link: displayedLink } : {})}
-      linkPending={linkPending}
+      title={subtitle ?? capitalize(resourceNoun)}
+      {...(anchorRef === undefined ? {} : { anchorRef })}
+      {...(ownerDocument === undefined ? {} : { ownerDocument })}
+      access={access}
+      link={link}
+      owner={{ name: null, isYou: true }}
+      options={options}
+      gateCopy={gateCopy}
+      {...(locked === undefined ? {} : { locked })}
+      {...(blocked === undefined ? {} : { blocked })}
+      {...(contentsReason === null || blocked !== undefined
+        ? {}
+        : { accessDisabled: { reason: contentsReason } })}
+      {...(describeAccess === undefined ? {} : { describeAccess })}
+      {...(shareDetails === null ? {} : { includes: shareDetails })}
+      maxWidth={hasIncludes ? 'lg' : 'md'}
+      {...(notes === undefined ? {} : { notes })}
+      notice={panelNotice}
+      onChangeAccess={onChangeAccess}
+      {...(panelStopSharing === undefined
+        ? {}
+        : { stopSharing: panelStopSharing })}
+      menuItems={menuItems}
       copyText={copyText}
-      onLinkCopied={(): void => setCopied(true)}
-    >
-      {confirmingRemovePublic && (
-        <RemovePublicLinkConfirmDialog
-          busy={removingPublic}
-          testIdPrefix={p}
-          ownerDocument={ownerDocument}
-          // A public share with a team or organization owner keeps that
-          // audience; only a USER-owned one becomes private-only and hidden.
-          {...(existingShare?.target
-            ? {
-                remainingAudience: {
-                  name: existingShare.target.name,
-                  ...(existingPersonalOrganization ? { personal: true } : {}),
-                },
-              }
-            : {})}
-          onCancel={(): void => setConfirmingRemovePublic(false)}
-          onConfirm={handleRemovePublicLink}
-        />
-      )}
-      {confirmingStop && stopSharing !== undefined && (
-        <ConfirmDialog
-          title={stopSharing.confirm.title}
-          message={stopSharing.confirm.body}
-          confirmLabel={stopSharing.label}
-          busyLabel={stopSharing.confirm.busyLabel}
-          busy={stopping}
-          errorMessage={stopError}
-          errorSource="share-resource-stop"
-          destructive
-          onConfirm={(): void => {
-            void handleStopSharing();
-          }}
-          onCancel={(): void => {
-            setConfirmingStop(false);
-            setStopError(null);
-          }}
-          dataTestId={`${p}-stop-sharing-confirm`}
-          confirmTestId={`${p}-stop-sharing-confirm-action`}
-          cancelTestId={`${p}-stop-sharing-cancel`}
-          ownerDocument={ownerDocument}
-        />
-      )}
-    </ShareDialogFrame>
+      {...(openLink === undefined ? {} : { openLink })}
+      notify={notify}
+      resolveErrorMessage={describeError}
+      onClose={onClose}
+    />
   );
-}
-
-/**
- * Keeps a preselected target (an existing share's team) visible even before
- * a search returns it, so the picker never shows a selection it cannot draw.
- */
-function mergeTarget(
-  items: readonly ShareTargetSummary[],
-  selected: ShareTargetSummary | null,
-  search: string,
-): readonly ShareTargetSummary[] {
-  if (!selected || search.trim() !== '') return items;
-  if (items.some((item) => item.id === selected.id)) return items;
-  return [selected, ...items];
 }

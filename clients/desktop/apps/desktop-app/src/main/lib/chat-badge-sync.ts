@@ -174,13 +174,13 @@ export async function backfillMissingWorktreeChatBadges(
         continue;
       }
       try {
-        const file = await readChatTabsFile(item.id, worktree.id);
+        const file = await readChatTabsFile(item.id, worktree.uuid);
         // A concurrent live commit may have written newer badges than this
         // read saw; the backfill record keeps them and adds only the name.
         await recordWorktreeChatBadges({
           source: 'launch_backfill',
           workspaceId: item.id,
-          worktreeId: worktree.id,
+          worktreeId: worktree.uuid,
           summary: deriveWorktreeChatBadgesSummary(file),
         });
       } catch {

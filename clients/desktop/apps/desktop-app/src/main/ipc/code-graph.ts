@@ -464,7 +464,7 @@ async function loadWorktreeSummary(
   routed = false,
 ): Promise<CodeGraphUiSummaryResponse> {
   const { item } = await resolveWorkspace(request.workspaceId);
-  if (!item.worktrees.some((worktree) => worktree.id === request.worktreeId))
+  if (!item.worktrees.some((worktree) => worktree.uuid === request.worktreeId))
     throw new Error('worktree-not-found');
   const key = `${request.workspaceId}/${request.worktreeId}`;
   try {
@@ -749,7 +749,7 @@ export function registerCodeGraphHandlers(
         await resolveWorkspace(request.workspaceId).then(({ item }) => {
           if (
             !item.worktrees.some(
-              (worktree) => worktree.id === request.worktreeId,
+              (worktree) => worktree.uuid === request.worktreeId,
             )
           ) {
             throw new Error('worktree-not-found');
@@ -826,7 +826,7 @@ export function registerCodeGraphHandlers(
         await resolveWorkspace(request.workspaceId).then(({ item }) => {
           if (
             !item.worktrees.some(
-              (worktree) => worktree.id === request.worktreeId,
+              (worktree) => worktree.uuid === request.worktreeId,
             )
           ) {
             throw new Error('worktree-not-found');

@@ -55,6 +55,11 @@ export interface DaemonW5HostOptions {
   readonly workerEntry?: string;
   /** The runtime's `daemonEpoch`; given, the host composes commit events. */
   readonly daemonEpoch?: string;
+  /**
+   * Families other modules publish into the commit event journal, which its
+   * `core.events` serves too: the preference document's (CAN-8106).
+   */
+  readonly eventFamilies?: readonly string[];
   /** Defaults to `daemonW5ConfinementAddon()`. */
   readonly confinementAddon?: string;
   /** CAN-5786 must supply journal-qualified destination admission, never client data. */
@@ -118,6 +123,7 @@ export type { DaemonLocation as DaemonW5Location } from './companion-paths';
 export function composeDaemonW5Events(
   host: W5CommitEventHost,
   daemonEpoch: string,
+  eventFamilies: readonly string[] = [],
 ): Pick<Required<DaemonW5Host>, 'events' | 'modules'> {
   const events = createW5CommitEventSource({ host, epoch: daemonEpoch });
   return {
@@ -125,7 +131,7 @@ export function composeDaemonW5Events(
     modules: [
       createCoreEventsModule({
         journal: events.journal,
-        families: [CORE_WORKSPACE_EVENT_FAMILY],
+        families: [CORE_WORKSPACE_EVENT_FAMILY, ...eventFamilies],
         // The web core's refetch signal; this host's commit events carry it.
         unserved: [CORE_WORKSPACE_CHANGED_EVENT],
       }),
@@ -154,7 +160,7 @@ export const createDaemonW5Host: CreateDaemonW5Host = (options) => {
       getReceiptStore: options.getReceiptStore,
     }),
     ...(options.daemonEpoch !== undefined &&
-      composeDaemonW5Events(host, options.daemonEpoch)),
+      composeDaemonW5Events(host, options.daemonEpoch, options.eventFamilies)),
     open: async (): Promise<void> => {
       await host.recoveryReport();
     },

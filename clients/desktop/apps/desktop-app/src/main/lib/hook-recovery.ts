@@ -110,7 +110,7 @@ const WORKTREE_READ_RETRY_MAX_MS = 60_000;
 export async function readWorktreesAuthoritatively(
   workspaceId: string,
   signal: AbortSignal,
-): Promise<readonly { id: string }[]> {
+): Promise<readonly { uuid: string }[]> {
   for (let delay = WORKTREE_READ_RETRY_INITIAL_MS; ; ) {
     const read = await readWorkspaceWorktreesDetailed(workspaceId).catch(
       () => null,
@@ -141,7 +141,7 @@ export async function revalidateQueuedHookWork(
   const location = locate(operation);
   const { workspaceId, worktreeId, context } = location;
   const worktrees = await readWorktreesAuthoritatively(workspaceId, signal);
-  if (!worktrees.some((worktree) => worktree.id === worktreeId))
+  if (!worktrees.some((worktree) => worktree.uuid === worktreeId))
     return {
       status: 'invalidated',
       message: 'This worktree no longer exists.',
@@ -221,7 +221,7 @@ async function resume(
       "This hook's trigger details were not kept across the restart, so it was not run again.",
     );
   const worktrees = await readWorktreesAuthoritatively(workspaceId, signal);
-  if (!worktrees.some((worktree) => worktree.id === worktreeId))
+  if (!worktrees.some((worktree) => worktree.uuid === worktreeId))
     return invalidated('This worktree no longer exists.');
   let resolved: Awaited<ReturnType<typeof resolveHookForRun>>;
   try {

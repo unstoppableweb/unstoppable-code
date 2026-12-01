@@ -16,6 +16,8 @@ interface SidebarPageNavProps {
   readonly width?: number;
   readonly onResize?: (widthPx: number) => void;
   readonly backButtonRef?: Ref<HTMLButtonElement>;
+  /** Stays under Back while the list scrolls, such as a search field. */
+  readonly pinned?: ReactNode;
 }
 
 /**
@@ -35,6 +37,7 @@ export function SidebarPageNav({
   width = SIDEBAR_DEFAULT_WIDTH,
   onResize,
   backButtonRef,
+  pinned,
 }: SidebarPageNavProps): JSX.Element {
   return (
     <SharedSidebarPageNav
@@ -44,6 +47,7 @@ export function SidebarPageNav({
       scrollViewportTestId={scrollViewportTestId}
       onBack={onBack}
       backButtonRef={backButtonRef}
+      pinned={pinned}
       width={width}
       surface="app-material"
       controlsInDragRegion

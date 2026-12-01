@@ -41,6 +41,9 @@ import {
   type CloudCopyConsent,
 } from './cloud-copy-consents';
 import { CUSTOM_SOURCE_ID, getSkillsRootDir } from './paths';
+import { skillLinkGeneration } from './skill-link-log';
+import { logMainProcessWarn } from '../lib/main-process-logging';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
 import {
   isCopyableInstalledSkill,
   parseInstalledSkillEntry,
@@ -135,7 +138,13 @@ export interface PublishSkillDeps {
     beforeWrite?: () => void,
     options?: ShareSourceOptions,
   ) => Promise<SharedSkillDetail>;
-  writeLink: (localId: string, remote: ShareRemoteMetadata) => Promise<void>;
+  /** `since`: the skill link generation captured before the skill was read. */
+  writeLink: (
+    localId: string,
+    remote: ShareRemoteMetadata,
+    since: number,
+    options?: { replaceOnly?: boolean },
+  ) => Promise<void>;
   writeConsent: (localId: string, consent: CloudCopyConsent) => Promise<void>;
   now: () => string;
   /**
@@ -233,8 +242,13 @@ const defaultDeps: PublishSkillDeps = {
       beforeWrite,
       { allowInstalledSource: options?.installedSource === true },
     ),
-  writeLink: async (localId, remote) =>
-    (await import('./skill-service')).writeSkillRemoteMetadata(localId, remote),
+  writeLink: async (localId, remote, since, options) =>
+    (await import('./skill-service')).writeSkillRemoteMetadata(
+      localId,
+      remote,
+      since,
+      options,
+    ),
   writeConsent: (localId, consent) => {
     consentStore().set(localId, consent);
     return Promise.resolve();
@@ -304,10 +318,25 @@ export async function publishSkillToCloud(
     throw new CatalogHostRefusedError('publish-source-unsupported');
   const sourceId = installed?.sourceId ?? CUSTOM_SOURCE_ID;
   const skillName = installed?.skillName ?? entryId.slice(CUSTOM_PREFIX.length);
-  const skill = (await deps.loadSkills()).find(
-    (candidate) =>
-      candidate.sourceId === sourceId && candidate.name === skillName,
-  );
+  // A keep-in-step link write still waiting for the skill lock lands first,
+  // so the update below starts from the hash the cloud has.
+  await settleLinkWrites([...linkWrites.keys()], deps);
+  // Before the skill is read by name, so its link follows a rename.
+  const linkSince = skillLinkGeneration();
+  const named = (candidate: InstalledSkillInfo): boolean =>
+    candidate.sourceId === sourceId && candidate.name === skillName;
+  const landed = linkWritesLanded;
+  let skill = (await deps.loadSkills()).find(named);
+  // A keep-in-step write queued since that wait, or landed while the skill
+  // was read, is in the link read again below.
+  const queued = skill?.remote?.remoteId;
+  if (
+    queued !== undefined &&
+    (linkWrites.has(queued) || linkWritesLanded !== landed)
+  ) {
+    await settleLinkWrites([queued], deps);
+    skill = (await deps.loadSkills()).find(named);
+  }
   if (skill === undefined)
     throw new CatalogHostRefusedError('publish-entry-not-found');
   if (installed !== null && !isCopyableInstalledSkill(skill))
@@ -496,13 +525,17 @@ export async function publishSkillToCloud(
   // Creation is content-addressed and can return another publisher's row;
   // only a row this account can update is an author link.
   if (detail.canUpdate) {
-    await deps.writeLink(localId, {
-      accountId,
-      remoteId: detail.id,
-      contentHash: detail.contentHash,
-      shareScope: detail.shareScope,
-      sharedAt: detail.updatedAt,
-    });
+    await deps.writeLink(
+      localId,
+      {
+        accountId,
+        remoteId: detail.id,
+        contentHash: detail.contentHash,
+        shareScope: detail.shareScope,
+        sharedAt: detail.updatedAt,
+      },
+      linkSince,
+    );
     await deps.writeConsent(localId, {
       accountId,
       remoteId: detail.id,
@@ -560,9 +593,9 @@ const defaultUnpublishDeps: UnpublishSkillDeps = {
   // Consent first: if its write fails, the link stays and a retry can finish.
   clearLink: async (remoteId) => {
     consentStore().clearByRemoteId(remoteId);
-    (await import('./skill-service')).clearSkillRemoteMetadataByRemoteId(
-      remoteId,
-    );
+    await (
+      await import('./skill-service')
+    ).clearSkillRemoteMetadataByRemoteId(remoteId);
   },
 };
 
@@ -647,6 +680,11 @@ export type StaleCloudCopyReason =
 export interface KeepInStepOutcome {
   republished: string[];
   usedLastCopy: { name: string; reason: StaleCloudCopyReason }[];
+  /**
+   * Skills whose last link write failed. This send wrote it again; one that
+   * failed again isn't republished, as its stored hash is stale.
+   */
+  linkNotSaved?: string[];
 }
 
 /** What keeping copies in step calls; tests inject fakes. Defaults load lazily. */
@@ -692,6 +730,96 @@ const within = (
   allowed: readonly string[],
 ): boolean => files.every((file) => allowed.includes(file));
 
+/** A republished copy's link write, until it lands. */
+interface LinkWrite {
+  localId: string;
+  link: ShareRemoteMetadata;
+  since: number;
+  /** Settles when the write ends; never rejects. */
+  done: Promise<void>;
+  failed: boolean;
+}
+
+/**
+ * By remote id. The store stays the only source of a link's hash: whoever
+ * reads it waits for that remote's write first, and writes a failed one
+ * again (`settleLinkWrites`).
+ */
+const linkWrites = new Map<string, LinkWrite>();
+/** Counts landed link writes, so a read can tell one landed while it ran. */
+let linkWritesLanded = 0;
+
+/**
+ * Only over the link the republish started from, so a link cleared or
+ * replaced meanwhile (a share delete, a newer share) stands.
+ */
+function startLinkWrite(
+  write: Pick<LinkWrite, 'localId' | 'link' | 'since'>,
+  deps: Pick<KeepInStepDeps, 'writeLink'>,
+): LinkWrite {
+  const { remoteId } = write.link;
+  const entry: LinkWrite = { ...write, failed: false, done: Promise.resolve() };
+  entry.done = deps
+    .writeLink(write.localId, write.link, write.since, { replaceOnly: true })
+    .then(
+      () => {
+        linkWritesLanded += 1;
+        if (linkWrites.get(remoteId) === entry) linkWrites.delete(remoteId);
+      },
+      (error: unknown) => {
+        entry.failed = true;
+        logMainProcessWarn(
+          "[skills] A republished skill's share link wasn't saved; the next send writes it again",
+          error,
+        );
+        reportMainAppError(error, { source: 'skill.keep_in_step.link' });
+      },
+    );
+  linkWrites.set(remoteId, entry);
+  return entry;
+}
+
+/** The custom skill linked to a remote for this account. */
+function selectedSkill(
+  skills: readonly InstalledSkillInfo[],
+  remoteId: string,
+  accountId: string,
+): InstalledSkillInfo | undefined {
+  return skills.find(
+    (candidate) =>
+      candidate.sourceId === CUSTOM_SOURCE_ID &&
+      candidate.remote?.remoteId === remoteId &&
+      candidate.remote.accountId === accountId,
+  );
+}
+
+/**
+ * Waits for each remote's link write and writes a failed one again. Returns
+ * the remotes whose write had failed, and the link the cloud has for those
+ * still not saved.
+ */
+async function settleLinkWrites(
+  remoteIds: readonly string[],
+  deps: Pick<KeepInStepDeps, 'writeLink'>,
+): Promise<{
+  rewritten: Set<string>;
+  unsaved: Map<string, ShareRemoteMetadata>;
+}> {
+  const rewritten = new Set<string>();
+  const unsaved = new Map<string, ShareRemoteMetadata>();
+  for (const remoteId of remoteIds) {
+    let write = linkWrites.get(remoteId);
+    if (write === undefined) continue;
+    await write.done;
+    if (!write.failed) continue;
+    rewritten.add(remoteId);
+    write = startLinkWrite(write, deps);
+    await write.done;
+    if (write.failed) unsaved.set(remoteId, write.link);
+  }
+  return { rewritten, unsaved };
+}
+
 async function republishOne(
   skill: InstalledSkillInfo,
   link: ShareRemoteMetadata,
@@ -701,6 +829,7 @@ async function republishOne(
   deps: KeepInStepDeps,
   /** False once the send stopped waiting: no upload starts after that. */
   inTime: () => boolean,
+  linkSince: number,
 ): Promise<void> {
   const localId = `${CUSTOM_SOURCE_ID}/${skill.name}`;
   // A consent recorded before the audience gate never named one: ask again.
@@ -786,11 +915,20 @@ async function republishOne(
           : 'failed',
     );
   }
-  await deps.writeLink(localId, {
-    ...link,
-    contentHash: detail.contentHash,
-    sharedAt: detail.updatedAt,
-  });
+  // Republished once the cloud has it. The link waits for the skill lock,
+  // which may be held past the send's deadline; the next send waits for it.
+  startLinkWrite(
+    {
+      localId,
+      link: {
+        ...link,
+        contentHash: detail.contentHash,
+        sharedAt: detail.updatedAt,
+      },
+      since: linkSince,
+    },
+    deps,
+  );
 }
 
 /**
@@ -872,22 +1010,60 @@ export async function keepCloudSkillsInStep(
       return outcome;
     }
     const { accountId } = credentials;
-    const loaded = await inTime(deps.loadSkills());
+    const nameLastCopies = (
+      skills: readonly InstalledSkillInfo[],
+    ): KeepInStepOutcome => {
+      for (const remoteId of new Set(remoteIds)) {
+        const skill = selectedSkill(skills, remoteId, accountId);
+        if (skill !== undefined)
+          outcome.usedLastCopy.push({ name: skill.name, reason: 'timed_out' });
+      }
+      return outcome;
+    };
+    // A republish's link may still wait for the skill lock: the links read
+    // below must hold the hash the cloud has, or the update gets a 409.
+    // Read before a pending write is waited for, so one held past the deadline
+    // still names each selected skill as using its last copy.
+    const held = remoteIds.some((remoteId) => linkWrites.has(remoteId))
+      ? await inTime(deps.loadSkills())
+      : undefined;
+    if (held === null) return outcome;
+    const links = await inTime(settleLinkWrites(remoteIds, deps));
+    if (links === null)
+      return held === undefined ? outcome : nameLastCopies(held.value);
+    const linkSince = skillLinkGeneration();
+    const landed = linkWritesLanded;
+    let loaded = await inTime(deps.loadSkills());
     if (loaded === null) return outcome;
+    // Another send's link write queued or landed during that read: its
+    // links are read again once it lands.
+    const queued = remoteIds.filter(
+      (remoteId) =>
+        linkWrites.has(remoteId) && !links.value.unsaved.has(remoteId),
+    );
+    if (queued.length > 0 || linkWritesLanded !== landed) {
+      const settled = await inTime(settleLinkWrites(queued, deps));
+      const reread = settled === null ? null : await inTime(deps.loadSkills());
+      if (settled === null || reread === null)
+        return nameLastCopies(loaded.value);
+      for (const remoteId of settled.value.rewritten)
+        links.value.rewritten.add(remoteId);
+      for (const [remoteId, link] of settled.value.unsaved)
+        links.value.unsaved.set(remoteId, link);
+      loaded = reread;
+    }
     const linked = [...new Set(remoteIds)].flatMap((remoteId) => {
-      const skill = loaded.value.find(
-        (candidate) =>
-          candidate.sourceId === CUSTOM_SOURCE_ID &&
-          candidate.remote?.remoteId === remoteId &&
-          candidate.remote.accountId === accountId,
-      );
+      const skill = selectedSkill(loaded.value, remoteId, accountId);
       const link = skill?.remote;
-      return skill === undefined || link === undefined
-        ? []
-        : [{ remoteId, skill, link }];
+      if (skill === undefined || link === undefined) return [];
+      if (links.value.rewritten.has(remoteId))
+        (outcome.linkNotSaved ??= []).push(skill.name);
+      return [
+        { remoteId, skill, link, unsaved: links.value.unsaved.get(remoteId) },
+      ];
     });
     const pending: { name: string; work: Promise<void> }[] = [];
-    for (const { remoteId, skill, link } of linked) {
+    for (const { remoteId, skill, link, unsaved } of linked) {
       if (expired) {
         outcome.usedLastCopy.push({ name: skill.name, reason: 'timed_out' });
         continue;
@@ -907,8 +1083,15 @@ export async function keepCloudSkillsInStep(
         outcome.usedLastCopy.push({ name: skill.name, reason: 'failed' });
         continue;
       }
-      if (prepared === null || sha256(prepared.rawSkill) === link.contentHash)
+      if (prepared === null) continue;
+      // Its stored hash is stale, so nothing uploads; the turn goes with the
+      // cloud's copy, named when SKILL.md moved past it.
+      if (unsaved !== undefined) {
+        if (sha256(prepared.rawSkill) !== unsaved.contentHash)
+          outcome.usedLastCopy.push({ name: skill.name, reason: 'failed' });
         continue;
+      }
+      if (sha256(prepared.rawSkill) === link.contentHash) continue;
       pending.push({
         name: skill.name,
         work: republishOne(
@@ -919,6 +1102,7 @@ export async function keepCloudSkillsInStep(
           credentials.context,
           deps,
           () => !expired,
+          linkSince,
         ),
       });
     }

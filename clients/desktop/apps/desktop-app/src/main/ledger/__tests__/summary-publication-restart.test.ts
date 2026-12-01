@@ -68,6 +68,8 @@ const WORKTREE_STILL_LISTED: LedgerLifecyclePersistence = {
     Promise.resolve({
       status: 'ok',
       createdAtById: new Map([[SCOPE.worktreeId, TEST_CONTAINER_CREATED_AT]]),
+      idBySavedReference: new Map([[SCOPE.worktreeId, SCOPE.worktreeId]]),
+      rows: [{ id: SCOPE.worktreeId, createdAt: TEST_CONTAINER_CREATED_AT }],
     }),
   readArchivedContainer: (): Promise<LedgerArchivedContainerRead> =>
     Promise.resolve({ status: 'absent' }),

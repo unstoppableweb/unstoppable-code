@@ -31,6 +31,8 @@ function isWorkerRequest(
     typeof value.request.query === 'string' &&
     (value.request.limit === undefined ||
       typeof value.request.limit === 'number') &&
+    (value.request.projectId === undefined ||
+      typeof value.request.projectId === 'string') &&
     (value.now === undefined || typeof value.now === 'number') &&
     (value.offset === undefined || typeof value.offset === 'number') &&
     (value.agent === undefined ||
@@ -40,7 +42,9 @@ function isWorkerRequest(
         (value.agent.documentId === undefined ||
           typeof value.agent.documentId === 'string') &&
         (value.agent.excerpt === undefined ||
-          typeof value.agent.excerpt === 'boolean')))
+          typeof value.agent.excerpt === 'boolean') &&
+        (value.agent.committedOnly === undefined ||
+          typeof value.agent.committedOnly === 'boolean')))
   );
 }
 

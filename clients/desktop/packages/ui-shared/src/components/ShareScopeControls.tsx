@@ -62,6 +62,8 @@ export interface ShareTarget {
   readonly organizationId?: string;
   /** Rendered under the name — the owning organization, for a team. */
   readonly secondaryLabel?: string;
+  /** How many people belong to it, when the host knows; omitted otherwise. */
+  readonly memberCount?: number;
 }
 
 /** Tooltip content for an option the account can't use yet. */

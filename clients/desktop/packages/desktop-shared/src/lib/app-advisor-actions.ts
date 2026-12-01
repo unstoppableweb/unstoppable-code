@@ -1,4 +1,5 @@
 import { scriptPreferencesActionCatalog } from '@canopy/agent-actions/families/settings/script-preferences';
+import { SHARED_ARTIFACT_SITE_GUIDANCE } from '@canopy/protocol/shared-artifacts';
 import {
   CHAT_CREATION_ACTION_TYPES,
   PROJECT_MESSAGE_CONTROL_ACTION_TYPES,
@@ -38,7 +39,6 @@ import {
 } from '@canopy/protocol';
 import { PROFILE_ROLES } from '@canopy/protocol/plugin-catalog';
 import { SIDEBAR_ITEM_GROUP_NAME_LIMIT } from '@canopy/protocol/sidebar';
-import { NAVIGATION_MODES } from './navigation-mode';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   MEMBER_ORG_PROJECT_LIMIT,
@@ -106,6 +106,8 @@ export const APP_ADVISOR_REVISION_AGNOSTIC_ACTION_TYPES = [
   ...CHAT_CREATION_ACTION_TYPES,
   ...PROJECT_MESSAGE_CONTROL_ACTION_TYPES,
   ...BOT_ACTION_TYPES,
+  // A proposal changes no Bot; its accept checks the Bot's revision.
+  'bots.propose',
   // Note: preferences.set_global_plugin_selections is intentionally NOT
   // revision-agnostic — a full-replacement write from a stale advisor
   // snapshot could silently undo a newer user edit.
@@ -171,7 +173,6 @@ export const APP_ADVISOR_REVISION_AGNOSTIC_ACTION_TYPES = [
   // memory.rebuild, requires the current revision.
   'memory.list_snapshots',
   'settings.set_profile_role',
-  'settings.set_navigation_mode',
   'settings.open_memory_folder',
   'skills.open_manager',
   'skills.open_viewer',
@@ -394,6 +395,13 @@ const EXECUTION_FIELD: AppAdvisorActionField = {
 };
 
 /** How agents send a custom skill's supporting files (CAN-7498). */
+/**
+ * CAN-7370 (BOTS-16c): an agent's schedule change waits for the person's
+ * Allow in its chat.
+ */
+const SCHEDULE_CHANGE_ASKS =
+  ' With Bots on, the person is asked in this chat first, in every approval mode; a denial returns authorization_conflict and changes nothing.';
+
 const SKILL_SUPPORTING_FILES_DESCRIPTION =
   'Supporting text files saved beside SKILL.md. Each path is skill-relative with forward slashes, such as references/api.md or scripts/run.sh: no absolute paths, no "..", and not SKILL.md. Content is the full UTF-8 text. The Skills editor limits apply: up to 100 files, 2,000,000 characters each. skills.share_custom and skills.update_shared share these files with the skill.';
 
@@ -415,6 +423,7 @@ const PROJECT_BOT_ROWS = [
   ...PROJECT_DISCOVERY_ACTION_TYPES,
   ...PROJECT_READ_ACTION_TYPES,
   ...BOT_ACTION_TYPES,
+  'bots.propose',
 ].flatMap((type) =>
   [...PROJECT_ACTION_CATALOG, ...BOT_ACTION_CATALOG].filter(
     (entry) => entry.type === type,
@@ -1121,13 +1130,13 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'sharing.open_dialog',
       category: 'sharing',
       summary:
-        'Request the common skill, plugin or pipeline share dialog for user confirmation.',
+        'Request the common skill, plugin, pipeline or artifact share dialog for user confirmation.',
       fields: [
         field(
           'target',
           'object',
           true,
-          'Skill: { kind: "skill", name, sourceId? }; plugin: { kind: "plugin", marketplaceId, pluginName }. Skill source defaults to custom:app. Pipeline: { kind: "pipeline", source: "stored", pipelineId } or { kind: "pipeline", source: "project", pipelineId, projectId, worktreeId, relativePath, repoId? }.',
+          'Skill: { kind: "skill", name, sourceId? }; plugin: { kind: "plugin", marketplaceId, pluginName }. Skill source defaults to custom:app. Pipeline: { kind: "pipeline", source: "stored", pipelineId } or { kind: "pipeline", source: "project", pipelineId, projectId, worktreeId, relativePath, repoId? }. Artifact (a worktree chat only): { kind: "artifact", source: { type: "visual", visualId } } for a vis_ id ShowVisual returned in this chat, or { kind: "artifact", source: { type: "file", path } } for an HTML, Markdown, image (PNG, JPEG, GIF, WebP, SVG) or PDF file in this workspace, or a folder with index.html to share as a site (not the workspace root). An artifact target may add title (at most 256 characters) to suggest the artifact\'s title.',
         ),
       ],
       example: {
@@ -1136,8 +1145,22 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       },
       notes: [
         'Opens in the main window. The user confirms sharing in the app; this does not publish automatically.',
+        'An artifact target names no audience or public link: the user picks who can see it in the dialog. Its optional title is a suggestion the dialog proposes, which the user can change. A successful result means the dialog was requested, never that the artifact was shared, and carries no link.',
+        'When the user finishes an artifact share, the outcome (who can open it, or that it is not shared) and the link are posted to this chat as a new message.',
+        SHARED_ARTIFACT_SITE_GUIDANCE,
       ],
-      keywords: ['share', 'publish', 'skill', 'plugin', 'pipeline'],
+      keywords: [
+        'share',
+        'publish',
+        'skill',
+        'plugin',
+        'pipeline',
+        'artifact',
+        'visual',
+        'file',
+        'folder',
+        'site',
+      ],
     },
     {
       type: 'chat.set_harness',
@@ -1177,7 +1200,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
             .map((page) => `'${page}'`)
             .join(' | '),
           true,
-          'Available destination page. Workflows has three tabs: workflows opens Runs, workflows-schedule opens the calendar of scheduled automations and workflows-library opens the Library of pipelines and automations. The older ids still work: automations opens Library filtered to scheduled and one-time triggers, pipelines opens Library filtered to pipeline triggers, and watchers opens Runs filtered to watchers. For compatibility, mcp-account-connections opens MCP servers in Customize; prefer plugins.open_management with section mcp. Likewise, environments opens Settings → Environments; prefer navigation.open_settings with section environment.',
+          'Available destination page. Workflows has three tabs: workflows opens Runs, workflows-schedule opens the calendar of scheduled automations and workflows-library opens the Library of pipelines and automations. The older ids still work: automations opens Library filtered to scheduled and one-time triggers, pipelines opens Library filtered to pipeline triggers, and watchers opens Runs filtered to watchers. For compatibility, mcp-account-connections opens MCP servers in Customize; prefer plugins.open_management with section mcp. Likewise, environments opens Settings → Terminal at the Environments list; prefer navigation.open_settings with section environment.',
         ),
         field(
           'tab',
@@ -1355,7 +1378,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'section',
           'SettingsSection',
           false,
-          "Optional section such as canopy, account, display, privacy, app-advisor, terminal, chat, instructions, harnesses, approvals, git, mcp, plugins, codex, memory, code-graph, environment, experiments, feedback, or legal. Display includes Linear and GitHub chat enrichment modes. The environment section is Settings → Environments, where environments, their variables, and their runtime assignments are managed. With hosted account settings on, account opens Providers (LLM providers) only; open the cloud account, GitHub and Linear, notifications, or the personal catalog with settings.open and { scope: 'account', page: 'account' | 'integrations' | 'notifications' | 'profile' }; settings.open needs a signed-in, non-guest account. section notifications still works for any account and lands on the hosted Notifications page.",
+          "Optional section such as canopy, account, display, privacy, app-advisor, terminal, chat, instructions, harnesses, approvals, git, mcp, plugins, codex, memory, code-graph, environment, experiments, feedback, or legal. The environment section opens Settings → Terminal at the Environments list, where environments, their variables, and their runtime assignments are managed. account opens Providers (Claude, Codex, Ollama and the other providers); chat opens Models; approvals opens Permissions; instructions opens Personalization (instructions, memory and suggestions). Sections that left the rail open the tab holding their rows: claude, codex, ollama, account-proxy and harnesses open Providers, app-advisor opens Models, memory opens Personalization, and plugins and mcp open Advanced. With hosted account settings on, open the cloud account, GitHub and Linear, notifications, or the personal catalog with settings.open and { scope: 'account', page: 'account' | 'integrations' | 'notifications' | 'profile' }; settings.open needs a signed-in, non-guest account. section notifications still works for any account and lands on the hosted Notifications page.",
         ),
       ],
       example: { type: 'navigation.open_settings', section: 'harnesses' },
@@ -1366,9 +1389,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'settings',
         'preferences',
         'display',
-        'chat area data enrichment',
-        'linear previews',
-        'github previews',
         'config',
         'legal',
         'licenses',
@@ -1462,7 +1482,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyDesktopAccountProxy.key,
       category: 'settings',
       summary:
-        "Choose what goes through the connected account proxy on this device: Claude and Codex chats, subagents, and pipeline steps, and whether each chat's id is sent so the server keeps the chat on one account. Pass only the settings to change. Read the current values with account_proxy.status. Connecting stays with the user in Settings > Multi-account proxy.",
+        "Choose what goes through the connected account proxy on this device: Claude and Codex chats, subagents, and pipeline steps, and whether each chat's id is sent so the server keeps the chat on one account. Pass only the settings to change. Read the current values with account_proxy.status. Connecting stays with the user in Settings → Providers → Multi-account proxy.",
       fields: [
         field(
           'claude',
@@ -1498,7 +1518,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyDesktopAccountProxy.key,
       category: 'settings',
       summary:
-        "Read the account proxy (CLIProxyAPI): whether it is turned on, the connected server, its version, every account it shares with status, cooldown, and 5-hour and weekly limits, and its routing. Read-only. To connect, turn off, or remove an account, open Settings > Multi-account proxy with navigation.open_settings section 'account-proxy' and let the user act.",
+        "Read the account proxy (CLIProxyAPI): whether it is turned on, the connected server, its version, every account it shares with status, cooldown, and 5-hour and weekly limits, and its routing. Read-only. To connect, turn off, or remove an account, open Settings → Providers → Multi-account proxy with navigation.open_settings section 'account-proxy' and let the user act.",
       fields: [
         field(
           'refresh',
@@ -1849,7 +1869,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'no limit',
       ],
       notes: [
-        'Uses the same preference as Settings → Claude → Chat turns. Existing queries keep their limit; new queries, including Resume, use the new value. Other provider, helper, pipeline, and terminal limits are unchanged.',
+        'Uses the same preference as Settings → Providers → Claude → Maximum turns. Existing queries keep their limit; new queries, including Resume, use the new value. Other provider, helper, pipeline, and terminal limits are unchanged.',
       ],
     },
     {
@@ -1917,7 +1937,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'preferences',
       ],
       notes: [
-        'Persists the same ledgerAgentRecordingEnabled preference as the "Agents add to the Feed" switch in Settings → General. On by default.',
+        'Persists the same ledgerAgentRecordingEnabled preference as the "Agents add to the Feed" switch in Settings → Permissions. On by default.',
         'Existing entries, the Feed panel, the Feed page and entries the user writes are unaffected.',
         'Change it only when the user asks.',
       ],
@@ -1927,7 +1947,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'settings.set_skill_suggestions_enabled',
       category: 'settings',
       summary:
-        'Turn "Suggest skills for repeated requests" on or off: whether the app offers to turn a request the user keeps making into a skill. Suggestions also need Settings → General → "Show suggestions", the master switch for in-app suggestions, which the user changes in Settings.',
+        'Turn "Suggest skills for repeated requests" on or off: whether the app offers to turn a request the user keeps making into a skill. Suggestions also need the master switch for in-app suggestions, Settings → Personalization → "Show suggestions", which the user changes in Settings. That switch pauses skill suggestions while it is off and never changes this preference.',
       fields: [
         field(
           'enabled',
@@ -1952,7 +1972,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'preferences',
       ],
       notes: [
-        'Persists the same skillSuggestionsEnabled preference as the switch in Settings → Plugins → Skill suggestions. On by default.',
+        'Persists the skillSuggestionsEnabled preference. Settings has no switch for it. On by default.',
         'Turning it off deletes the local request history used for suggestions and clears open ones; dismissed and accepted suggestions stay resolved.',
         'Rejected while skill suggestions are not available on this desktop. Change it only when the user asks.',
       ],
@@ -2006,7 +2026,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'continuation',
       ],
       notes: [
-        'Uses the same validated preference write as Settings → Chat → Conversation handoff model. Newly unavailable selections are rejected before saving. Existing saved local IDs remain readable.',
+        'Sets Settings → Models → Small tasks model, so the model also runs chat titles, summaries, schedules and the other short jobs. Newly unavailable selections are rejected before saving. Existing saved local IDs remain readable.',
         'Change it only when the user asks.',
       ],
     },
@@ -2026,7 +2046,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'thinking level',
       ],
       notes: [
-        'Returns localMemoryModel, localMemoryThinkingLevel, and localMemoryModelSetByUser. When the user has not chosen a model, localMemoryModelSetByUser is false and localMemoryModel is the default for the connected providers.',
+        'Returns localMemoryModel, localMemoryThinkingLevel, and localMemoryModelSetByUser. While Settings → Models → Memory is Same as default, localMemoryModel is the default model and its thinking (or, when that model is unavailable, the default for the connected providers).',
       ],
     },
     {
@@ -2039,7 +2059,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'model',
           'string',
           true,
-          'Claude, Codex, or Ollama model ID or alias offered by Settings → Memory → Memory model.',
+          'Claude, Codex, or Ollama model ID or alias offered by Settings → Models → Memory.',
         ),
         field(
           'thinkingLevel',
@@ -2066,7 +2086,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'change model',
       ],
       notes: [
-        'Saves the same preferences as the Memory model row on the Memory settings tab and records the model as the user’s choice. Cursor and custom Agent models are not offered.',
+        'Saves the same choice as the Memory row on the Models settings tab (instead of Same as default) and records the model as the user’s choice. Cursor and custom Agent models are not offered.',
         'Saving works while local memory is off; the model is used once local memory is turned on. Ollama models are offered only while Ollama is running.',
       ],
     },
@@ -2104,7 +2124,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       notes: [
         'Registers or removes the app with the operating system; there is no saved preference. The result is the OS read-back, so a refusal (for example the Windows Startup apps switch) is reported as a failure.',
         'On macOS 13+, turning it on can leave it waiting for the user to allow it under System Settings → General → Login Items; the result then reports pendingApproval: true.',
-        'Unavailable on Linux and in development builds. Read settings.launchAtLogin (present while Settings → General is open) for the current state.',
+        'Unavailable on Linux and in development builds. Read settings.launchAtLogin (present while Settings → Advanced is open) for the current state.',
       ],
     },
     {
@@ -2418,40 +2438,9 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'onboarding',
       ],
       notes: [
-        'Persists the same profileRole preference as the Your Role section on the General settings tab, without replaying onboarding.',
+        'Persists the same profileRole preference as the Role row on the Personalization settings tab, without replaying onboarding.',
         'Changing the role refreshes curated plugin recommendations.',
         "roleDetail is dropped unless role is 'other'. Setting role to 'other' without roleDetail keeps any description the user already wrote.",
-      ],
-    },
-    {
-      type: 'settings.set_navigation_mode',
-      category: 'settings',
-      summary:
-        'Switch between Code mode (repository, branch, and worktree controls everywhere) and Work mode (plain language, developer controls one step away).',
-      fields: [
-        field(
-          'mode',
-          NAVIGATION_MODES.join(' | '),
-          true,
-          'The navigation mode to persist.',
-        ),
-      ],
-      example: { type: 'settings.set_navigation_mode', mode: 'work' },
-      keywords: [
-        'mode',
-        'navigation mode',
-        'work mode',
-        'code mode',
-        'developer mode',
-        'simple mode',
-        'non-technical',
-        'hide branches',
-        'hide repositories',
-        'show branches',
-      ],
-      notes: [
-        'Persists the same navigationMode preference as the Mode section on the General settings tab. The mode is seeded from the onboarding role and this action overrides it.',
-        'Work mode hides the New Task branch picker and the Add project Remote option (behind See more); Code mode shows them. Data models and capabilities never change with the mode.',
       ],
     },
     {
@@ -8657,7 +8646,10 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       fields: [],
       example: { type: 'pipeline.save' },
       keywords: ['pipeline', 'save'],
-      notes: ['Only works when the pipeline editor is mounted.'],
+      notes: [
+        'Only works when the pipeline editor is mounted; with no workflow open it fails with not_found and nothing is saved.',
+        'Answers with what the editor did: ok with result.status "saved" and result.changes (whether it wrote unsaved changes: the definition or its "Send as" accounts; it never writes schedule edits); execution_failed with result.status "partially_saved" when the definition was saved (result.changes as above) but its "Send as" accounts were not (do not save again for the definition; tell the person the reason the editor shows); validation_failed when the editor refused and nothing was saved, with its reason; in_progress when it waits for the person to confirm (not saved yet; do not save again); timeout when the outcome is not known (never assume it saved).',
+      ],
     },
     {
       type: 'pipeline.update',
@@ -9190,6 +9182,12 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'string',
           false,
           'Only return rows targeting this Bot ID.',
+        ),
+        field(
+          'createdBy',
+          "'me' | 'person' | 'any_agent'",
+          false,
+          'Only return rows whose maker is this chat or its Bot (me), a person, or any agent. Rows show createdBy when the maker is known; rows with no known maker match no value.',
         ),
         field('projectId', 'string', false, `${appName} project/workspace id.`),
         field('worktreeId', 'string', false, `${appName} worktree id.`),
@@ -10259,6 +10257,12 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'Only return rows targeting this Bot ID.',
         ),
         field(
+          'createdBy',
+          "'me' | 'person' | 'any_agent'",
+          false,
+          'Only return rows whose maker is this chat or its Bot (me), a person, or any agent. Rows show createdBy when the maker is known; rows with no known maker match no value.',
+        ),
+        field(
           'includeRuns',
           'boolean',
           false,
@@ -10321,7 +10325,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'automation.create',
       category: 'automations',
       summary:
-        'Create a new triggered activity with a scheduled cron trigger or one-time trigger that dispatches an Orchestrator prompt or a project-targeted action: a chat prompt (code projects provision an automation-owned worktree; cowork projects start a cowork chat) or a pipeline run (worktree-scoped on code projects, directory-scoped at the cowork root on cowork projects). A pipeline run of a user workflow (pipelineSource "user") is a schedule on that workflow\'s page.',
+        'Create a new triggered activity with a scheduled cron trigger or one-time trigger that dispatches an Orchestrator prompt or a project-targeted action: a chat prompt (code projects provision an automation-owned worktree; cowork projects start a cowork chat) or a pipeline run (worktree-scoped on code projects, directory-scoped at the cowork root on cowork projects). A pipeline run of a user workflow (pipelineSource "user") is a schedule on that workflow\'s page.' +
+        SCHEDULE_CHANGE_ASKS,
       fields: [
         field(
           'input',
@@ -10511,7 +10516,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'input.name must be non-empty. schedule is the persisted trigger field: either { kind: "cron", expression: "<five fields>", timezone: "local" } or { kind: "one_time", runAt: "<ISO timestamp>", timezone: "local" }.',
         'action variants are app_advisor_prompt { workEntryId?, sidebarGroupName?, prompt, approvalMode? }, standalone_prompt { chatProjectId, workEntryId?, sidebarGroupName?, prompt, approvalMode? }, worktree_prompt { workspaceId, baseWorktreeId?, baseBranch?, existingBranch?, existingWorktreeId?, sidebarGroupName?, prompt, planMode?, interfaceMode?, approvalMode? }, or worktree_pipeline { target?, workspaceId?, baseWorktreeId?, repoId?, pipelineId, pipelineSource?, inputs? }.',
         'To schedule a workflow, use worktree_pipeline with its pipelineId, its pipelineSource from pipeline.list and inputs for the inputs it declares. For a saved workflow (pipelineSource "user") this is what Add schedule on the workflow\'s Trigger tab creates, and the schedule shows on that page. Choose the target from where the user wants it to run: { kind: "global" } only for no project (the workflow must declare scope: global), otherwise the project\'s workspaceId with a project, new_worktree or task target. A repository workflow (pipelineSource "project") needs the project\'s workspaceId and, in a multi-repository project, the repoId of the repository it lives in. Schedule a shared workflow only as an installed copy the person has reviewed (pipelineSource "user"), never the live share, which its publisher can change. Pass the projects, tasks, chats and bots the workflow acts on as inputs (project_id, task_id, chat_id, bot_id), not fixed IDs in its steps. When no workflow fits multi-step work, create one with pipeline.create first.',
-        "A schedule an agent creates runs its workflow as Manual (dispatch), so a workflow an agent creates for schedules declares dispatch and workflow with the same inputs. An existing workflow without dispatch is refused with \"Workflow does not support dispatch triggers.\". Do not add dispatch to it unasked: that changes how its existing schedules run and drops the person's approval they need. Read its on block with pipeline.get and includeYaml: true. For a saved workflow that declares workflow but not dispatch, the person selects Approve for schedules on its page, then uses Add schedule on its Trigger tab (before approval a schedule can only be saved paused); a workflow from a package installed with an automation can\'t be approved, so the person asks its publisher for a version with a Manual trigger and reinstalls it; a workflow with neither trigger needs one added. A repository or shared workflow that declares workflow but not dispatch cannot run on a schedule for anyone until it has a Manual trigger (or a shared one is installed and the copy scheduled). Never recreate the work as a chat prompt automation. A workflow whose only trigger is Workflow runs on a schedule only after a person approves it on its page; agents cannot approve it, and a pipeline.create or pipeline.update write clears the approval (a workflow assistant edit saved in the editor counts as the person's save and approves it). The app also refuses an agent's schedule on a workflow someone installed, or on one another agent wrote with authority granted to it.",
+        "A schedule an agent creates runs its workflow as Manual (dispatch), so a workflow an agent creates for schedules declares dispatch and workflow with the same inputs. An existing workflow without dispatch is refused with \"This workflow has no Manual trigger, which an agent's schedules and runs need.\" Do not add dispatch to it unasked: that changes how its existing schedules run and drops the person's approval they need. Read its on block with pipeline.get and includeYaml: true. For a saved workflow that declares workflow but not dispatch, the person selects Approve for schedules on its page, then uses Add schedule on its Trigger tab (before approval a schedule can only be saved paused); a workflow from a package installed with an automation can\'t be approved, so the person asks its publisher for a version with a Manual trigger and reinstalls it; a workflow with neither trigger needs one added. A repository or shared workflow that declares workflow but not dispatch cannot run on a schedule for anyone until it has a Manual trigger (or a shared one is installed and the copy scheduled). Never recreate the work as a chat prompt automation. A workflow whose only trigger is Workflow runs on a schedule only after a person approves it on its page; agents cannot approve it, and a pipeline.create or pipeline.update write clears the approval (a workflow assistant edit saved in the editor counts as the person's save and approves it). The app also refuses an agent's schedule on a workflow someone installed, or on one another agent wrote with authority granted to it.",
         'In the automation editor, the destination plus a Chat/Pipeline choice picks the variant: Orchestrator is app_advisor_prompt, code project + Chat is worktree_prompt, code project + Pipeline is worktree_pipeline, cowork project + Chat is standalone_prompt (chatProjectId IS the cowork project id), and cowork project + Pipeline is worktree_pipeline with the cowork workspaceId.',
         'worktree_pipeline with a cowork workspaceId runs the pipeline directory-scoped at the cowork root without creating a worktree; baseWorktreeId and repoId must be omitted, and worktree-only pipelines (YAML scope: worktree) are rejected. On code projects the run provisions a fresh worktree (optionally from baseWorktreeId) and is worktree-scoped.',
         'worktree_pipeline target chooses where it runs; omit target to keep the behavior above. { kind: "global" } runs with no project in its own scratch folder: omit workspaceId, baseWorktreeId, repoId, and projectPipelineFilename; the pipeline must declare scope: global and cannot be a project pipeline (pipelineSource "project"). { kind: "new_worktree" } creates a fresh worktree each run on a code project. { kind: "task", taskId } runs in an existing worktree (code) or Work Entry (cowork) of workspaceId without creating anything. { kind: "project" } runs directory-scoped in the project folder of workspaceId without creating a task. Every kind except global requires workspaceId; baseWorktreeId applies only to new_worktree.',
@@ -10530,7 +10535,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'automation.update',
       category: 'automations',
       summary:
-        'Patch an existing triggered activity, including existing scheduled worktree chat messages. Any patch field is optional; the backend re-runs trigger and action validation when those fields are present.',
+        'Patch an existing triggered activity, including existing scheduled worktree chat messages. Any patch field is optional; the backend re-runs trigger and action validation when those fields are present.' +
+        SCHEDULE_CHANGE_ASKS,
       fields: [
         field('id', 'string', true, 'Existing triggered activity id.'),
         field(
@@ -10612,7 +10618,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'automation.delete',
       category: 'automations',
-      summary: 'Delete a triggered activity by id.',
+      summary: `Delete a triggered activity by id.${SCHEDULE_CHANGE_ASKS}`,
       fields: [field('id', 'string', true, 'Triggered activity id to delete.')],
       example: { type: 'automation.delete', id: 'activity-1' },
       keywords: [
@@ -10627,7 +10633,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'automation.disable',
       category: 'automations',
-      summary: 'Disable a triggered activity by id without deleting it.',
+      summary: `Disable a triggered activity by id without deleting it.${SCHEDULE_CHANGE_ASKS}`,
       fields: [
         field('id', 'string', true, 'Triggered activity id to disable.'),
       ],
@@ -10809,6 +10815,10 @@ const PAGES_REQUIRING_AVAILABILITY: ReadonlySet<NavigationPage> =
     'statistics',
     'audit',
     'workers',
+    // Behind `canopy-shared-artifacts` (CAN-8018).
+    'shared-artifacts',
+    // The Bots list, behind the Bots Labs experiment (BOTS-08).
+    'bots',
     'header-states',
     'worktree-states',
     'activity-states',

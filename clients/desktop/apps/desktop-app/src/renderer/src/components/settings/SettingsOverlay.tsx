@@ -7,176 +7,170 @@ import { useRemoteControlStore } from '@/stores/remoteControlStore';
 import { useSidebarStore } from '@/stores/sidebarStore';
 import { SETTINGS_SECTION_REPLAY_PRIVACY } from '@canopy/desktop-instrumentation/posthog-replay-surfaces';
 import {
-  isOllamaSupportedOnPlatform,
-  isVoiceDictationPlatform,
-} from '@canopy/desktop-shared/platform-capabilities';
-import {
   SettingsSaveBarSlotContext,
   Surface,
   WindowPage,
 } from '@canopy/ui-shared/components';
 import {
+  Activity,
   type ComponentType,
   type JSX,
+  type ReactNode,
   lazy,
-  type LazyExoticComponent,
   memo,
-  type RefObject,
-  Suspense,
   useCallback,
-  useDeferredValue,
+  useContext,
   useEffect,
-  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
-import { CanopyTab } from './CanopyTab';
 import {
-  type HostedRailSlots,
+  type HostedRailSearch,
+  type PersonalRailRenderer,
   SettingsNav,
   type SettingsSection,
 } from './SettingsNav';
 import { DesktopHostedSettingsProvider } from './hosted/DesktopSettingsHost';
+import { DesktopSettingsHostContext } from './hosted/desktop-settings-host-context';
 import { HostedSettingsNav } from './hosted/HostedSettingsNav';
 import { useHostedSettingsClient } from './hosted/hosted-settings-availability';
-import { hostedSettingsRouteKey } from './hosted/hosted-settings-location';
+import {
+  hostedSettingsRouteKey,
+  type HostedSettingsLocation,
+} from './hosted/hosted-settings-location';
+import { SettledPageSwap } from './SettledPageSwap';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { SettingsReplayPrivacyContext } from './settings-replay-privacy';
 import { beginSettingsScrollTarget } from './settings-scroll-target';
 import { SettingsSectionNavigationContext } from './settings-section-navigation';
 import { resolveSettingsSection } from './settings-section-resolution';
+import { settingsSectionAlias } from './catalog';
+
+/** Every page's code loader, so Settings can fetch them all ahead of use. */
+const settingsPageLoaders: (() => Promise<unknown>)[] = [];
+
+/**
+ * Loads every page's code. Settings calls it once it is open, so no page
+ * has code left to fetch by the time it is picked.
+ */
+function preloadSettingsPages(): void {
+  for (const load of settingsPageLoaders) {
+    // A page whose code did not arrive loads it again when it is opened,
+    // and shows the failure there.
+    void load().catch((error: unknown) => {
+      reportClientAppError(error);
+    });
+  }
+}
+
+/**
+ * A page in its own chunk. Once the chunk is in (`preloadSettingsPages`),
+ * the page renders as a plain component and never suspends: `lazy` suspends
+ * on its first render even for code already fetched, and React then holds
+ * the Suspense fallback for at least 300ms. A page opened before its code
+ * arrives still goes through `lazy`.
+ */
+function lazySettingsPage<P extends object>(
+  load: () => Promise<ComponentType<P>>,
+): ComponentType<P> {
+  let loaded: ComponentType<P> | null = null;
+  let loading: Promise<ComponentType<P>> | null = null;
+  const loadOnce = (): Promise<ComponentType<P>> => {
+    loading ??= load().then(
+      (component) => {
+        loaded = component;
+        return component;
+      },
+      (error: unknown) => {
+        // The next open tries again.
+        loading = null;
+        throw error;
+      },
+    );
+    return loading;
+  };
+  settingsPageLoaders.push(loadOnce);
+  const Lazy = lazy(() =>
+    loadOnce().then((component) => ({ default: component })),
+  );
+  return function SettingsLazyPage(props: P): JSX.Element {
+    // Chosen once per mount: switching to the plain component later would
+    // remount the page.
+    const [Page] = useState<ComponentType<P>>(() => loaded ?? Lazy);
+    return <Page {...props} />;
+  };
+}
 
 /**
  * Hosted account and organization settings content (CAN-4386). Its own
  * chunk, so the shared pages and their registry load only once a hosted
- * destination opens; the rail ships with the overlay.
+ * destination opens or Settings preloads its pages; the rail ships with the
+ * overlay.
  */
-const HostedSettingsContent = lazy(() =>
-  import('./hosted/HostedSettingsContent').then((module) => ({
-    default: module.HostedSettingsContent,
-  })),
+const HostedSettingsContent = lazySettingsPage(() =>
+  import('./hosted/HostedSettingsContent').then(
+    (module) => module.HostedSettingsContent,
+  ),
 );
 
-/**
- * Sections whose page code has loaded. General ships with the overlay; every
- * other page is its own chunk and joins the set when that chunk resolves.
- */
-const loadedSettingsSections = new Set<SettingsSection>(['canopy']);
-
-function lazySettingsPage<P extends object>(
-  section: SettingsSection,
-  load: () => Promise<ComponentType<P>>,
-): LazyExoticComponent<ComponentType<P>> {
-  return lazy(() =>
-    load().then((component) => {
-      loadedSettingsSections.add(section);
-      return { default: component };
-    }),
-  );
-}
-
-const PerformanceTab = lazySettingsPage('performance', () =>
+const PerformanceTab = lazySettingsPage(() =>
   import('./PerformanceTab').then((module) => module.PerformanceTab),
 );
-const KeyboardShortcutsTab = lazySettingsPage('shortcuts', () =>
+const KeyboardShortcutsTab = lazySettingsPage(() =>
   import('./KeyboardShortcutsTab').then(
     (module) => module.KeyboardShortcutsTab,
   ),
 );
-const DisplayTab = lazySettingsPage('display', () =>
+const DisplayTab = lazySettingsPage(() =>
   import('./DisplayTab').then((module) => module.DisplayTab),
 );
-const NotificationsTab = lazySettingsPage('notifications', () =>
+const NotificationsTab = lazySettingsPage(() =>
   import('./NotificationsTab').then((module) => module.NotificationsTab),
 );
-const AccountTab = lazySettingsPage('account', () =>
+const AccountTab = lazySettingsPage(() =>
   import('./AccountTab').then((module) => module.AccountTab),
 );
-const PrivacyTab = lazySettingsPage('privacy', () =>
+const PrivacyTab = lazySettingsPage(() =>
   import('./PrivacyTab').then((module) => module.PrivacyTab),
 );
-const ChatTab = lazySettingsPage('chat', () =>
+const ChatTab = lazySettingsPage(() =>
   import('./ChatTab').then((module) => module.ChatTab),
 );
-const MemoryTab = lazySettingsPage('memory', () =>
-  import('./MemoryTab').then((module) => module.MemoryTab),
-);
-const InstructionsTab = lazySettingsPage('instructions', () =>
+const InstructionsTab = lazySettingsPage(() =>
   import('./InstructionsTab').then((module) => module.InstructionsTab),
-);
-const PluginsTab = lazySettingsPage('plugins', () =>
-  import('./PluginsTab').then((module) => module.PluginsTab),
 );
 // Not platform-gated: Harnesses stays useful even without Ollama because AI
 // Gateway models may be configurable.
-const HarnessesTab = lazySettingsPage('harnesses', () =>
-  import('./HarnessesTab').then((module) => module.HarnessesTab),
-);
-const AppAdvisorTab = lazySettingsPage('app-advisor', () =>
-  import('./AppAdvisorTab').then((module) => module.AppAdvisorTab),
-);
-const FilesTab = lazySettingsPage('files', () =>
+const FilesTab = lazySettingsPage(() =>
   import('./FilesTab').then((module) => module.FilesTab),
 );
-const BrowserTab = lazySettingsPage('browser', () =>
+const BrowserTab = lazySettingsPage(() =>
   import('./BrowserTab').then((module) => module.BrowserTab),
 );
-const TerminalTab = lazySettingsPage('terminal', () =>
+const TerminalTab = lazySettingsPage(() =>
   import('./TerminalTab').then((module) => module.TerminalTab),
 );
-const PlanDetectionTab = lazySettingsPage('plan-detection', () =>
-  import('./PlanDetectionTab').then((module) => module.PlanDetectionTab),
-);
-const DictationTab = lazySettingsPage('dictation', () =>
-  import('./DictationTab').then((module) => module.DictationTab),
-);
-const CodexTab = lazySettingsPage('codex', () =>
-  import('./CodexTab').then((module) => module.CodexTab),
-);
-const ClaudeTab = lazySettingsPage('claude', () =>
-  import('./ClaudeTab').then((module) => module.ClaudeTab),
-);
-const OllamaTab = lazySettingsPage('ollama', () =>
-  import('./OllamaTab').then((module) => module.OllamaTab),
-);
-const AccountProxyTab = lazySettingsPage('account-proxy', () =>
-  import('./account-proxy/AccountProxyTab').then(
-    (module) => module.AccountProxyTab,
-  ),
-);
-const GitTab = lazySettingsPage('git', () =>
+const GitTab = lazySettingsPage(() =>
   import('./GitTab').then((module) => module.GitTab),
 );
-const EnvironmentsTab = lazySettingsPage('environment', () =>
-  import('./EnvironmentsTab').then((module) => module.EnvironmentsTab),
-);
-const ApplicationsTab = lazySettingsPage('applications', () =>
-  import('./ApplicationsTab').then((module) => module.ApplicationsTab),
-);
-const McpTab = lazySettingsPage('mcp', () =>
-  import('./McpTab').then((module) => module.McpTab),
-);
-const ApprovalsTab = lazySettingsPage('approvals', () =>
+const ApprovalsTab = lazySettingsPage(() =>
   import('./ApprovalsTab').then((module) => module.ApprovalsTab),
 );
-const CodeGraphTab = lazySettingsPage('code-graph', () =>
-  import('./CodeGraphTab').then((module) => module.CodeGraphTab),
-);
-const ExperimentsTab = lazySettingsPage('experiments', () =>
+const ExperimentsTab = lazySettingsPage(() =>
   import('./ExperimentsTab').then((module) => module.ExperimentsTab),
 );
-const RemoteAccessTab = lazySettingsPage('remote-access', () =>
+const RemoteAccessTab = lazySettingsPage(() =>
   import('./RemoteAccessTab').then((module) => module.RemoteAccessTab),
 );
-const LegalTab = lazySettingsPage('legal', () =>
-  import('./LegalTab').then((module) => module.LegalTab),
+// About shares General's module: its update rows use that page's state.
+const AboutTab = lazySettingsPage(() =>
+  import('./CanopyTab').then((module) => module.AboutTab),
 );
 
 interface SettingsSectionPageProps {
   readonly section: SettingsSection;
-  readonly claudeSettingsAvailable: boolean;
-  readonly codeGraphExperimentEnabled: boolean;
   readonly remoteAccessEnabled: boolean;
-  readonly onOpenPerformanceSettings: () => void;
 }
 
 /**
@@ -185,14 +179,10 @@ interface SettingsSectionPageProps {
  */
 const SettingsSectionPage = memo(function SettingsSectionPage({
   section,
-  claudeSettingsAvailable,
-  codeGraphExperimentEnabled,
   remoteAccessEnabled,
-  onOpenPerformanceSettings,
 }: SettingsSectionPageProps): JSX.Element {
   return (
     <>
-      {section === 'canopy' && <CanopyTab />}
       {section === 'performance' && <PerformanceTab />}
       {section === 'shortcuts' && <KeyboardShortcutsTab />}
       {section === 'display' && <DisplayTab />}
@@ -203,83 +193,52 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
         <RemoteAccessTab />
       )}
       {section === 'chat' && <ChatTab />}
-      {section === 'memory' && <MemoryTab />}
       {section === 'instructions' && <InstructionsTab />}
-      {section === 'harnesses' && <HarnessesTab />}
-      {section === 'plugins' && <PluginsTab />}
-      {section === 'app-advisor' && <AppAdvisorTab />}
       {section === 'files' && <FilesTab />}
       {section === 'browser' && <BrowserTab />}
       {section === 'terminal' && <TerminalTab />}
-      {section === 'plan-detection' && <PlanDetectionTab />}
-      {section === 'dictation' && isVoiceDictationPlatform(localPlatform()) && (
-        <DictationTab />
-      )}
-      {section === 'codex' && <CodexTab />}
-      {section === 'claude' && claudeSettingsAvailable && (
-        <ClaudeTab onOpenPerformanceSettings={onOpenPerformanceSettings} />
-      )}
-      {section === 'ollama' && isOllamaSupportedOnPlatform() && <OllamaTab />}
-      {section === 'account-proxy' && <AccountProxyTab />}
       {section === 'git' && <GitTab />}
-      {section === 'environment' && <EnvironmentsTab />}
-      {section === 'applications' && <ApplicationsTab />}
-      {section === 'mcp' && <McpTab />}
       {section === 'approvals' && <ApprovalsTab />}
-      {section === 'code-graph' && codeGraphExperimentEnabled && (
-        <CodeGraphTab />
-      )}
       {section === 'experiments' && <ExperimentsTab />}
-      {section === 'legal' && <LegalTab />}
+      {section === 'legal' && <AboutTab />}
     </>
   );
 });
 
-interface SettingsPageContentProps extends SettingsSectionPageProps {
-  readonly scrollContainerRef: RefObject<HTMLDivElement | null>;
+/** What the content area shows: a local section or a hosted page. */
+type SettingsContentPage =
+  | { readonly kind: 'local'; readonly section: SettingsSection }
+  | { readonly kind: 'hosted'; readonly location: HostedSettingsLocation };
+
+interface SettingsPagesProps {
+  readonly page: SettingsContentPage;
+  readonly pageKey: string;
+  readonly render: (page: SettingsContentPage) => ReactNode;
+  readonly onShow: () => void;
+  readonly active: boolean;
 }
 
 /**
- * The selected section's page. It mounts with each open, so the page Settings
- * opens on renders right away.
- *
- * A page whose code has loaded switches in with the nav. A page still loading
- * goes through `useDeferredValue` instead: the nav highlights the new section
- * at once and the page renders in the background, where loading suspends it,
- * so the current page stays on screen until the next one is ready. Rendering
- * that switch urgently showed the blank Suspense fallback, which React keeps
- * up for at least 300ms. Deferring a loaded page would only add a render.
+ * The pages, kept alive between visits. They are kept for one account only:
+ * signing in as someone else lets every kept page go, so no page shows what
+ * it read for the previous account while it reads again.
  */
-function SettingsPageContent({
-  section,
-  scrollContainerRef,
-  ...pageProps
-}: SettingsPageContentProps): JSX.Element {
-  const deferredSection = useDeferredValue(section);
-  const displayedSection = loadedSettingsSections.has(section)
-    ? section
-    : deferredSection;
-
-  // Each page opens at its top. The scroller is shared, so a page that
-  // renders in one pass would otherwise keep the previous page's offset.
-  useLayoutEffect(() => {
-    const scrollContainer = scrollContainerRef.current;
-    if (scrollContainer) {
-      scrollContainer.scrollTop = 0;
-    }
-  }, [displayedSection, scrollContainerRef]);
-
-  // Session replay: classify by the section on screen. `section` changes
-  // before a loading page is ready, while the previous page is still shown.
-  return (
-    <SettingsReplayPrivacyContext.Provider
-      value={SETTINGS_SECTION_REPLAY_PRIVACY[displayedSection]}
-    >
-      <Suspense fallback={<Surface variant="pane" extent="parent" />}>
-        <SettingsSectionPage section={displayedSection} {...pageProps} />
-      </Suspense>
-    </SettingsReplayPrivacyContext.Provider>
-  );
+function SettingsPages(props: SettingsPagesProps): JSX.Element {
+  const account = useContext(DesktopSettingsHostContext)?.account;
+  const accountId = account?.status === 'signed_in' ? account.accountId : null;
+  // Adjusted during render: the first account seen and a return to the same
+  // account (after signing out) keep the pages; another account does not.
+  const [identity, setIdentity] = useState({ accountId, generation: 0 });
+  if (accountId !== null && identity.accountId !== accountId) {
+    setIdentity({
+      accountId,
+      generation:
+        identity.accountId === null
+          ? identity.generation
+          : identity.generation + 1,
+    });
+  }
+  return <SettledPageSwap key={identity.generation} {...props} />;
 }
 
 interface SettingsOverlayProps {
@@ -312,6 +271,13 @@ function SettingsOverlayImpl({
   const sidebarWidth = useSidebarStore((state) => state.width);
   const setSidebarWidth = useSidebarStore((state) => state.setWidth);
   const [contentMounted, setContentMounted] = useState(open);
+  // Once Settings has opened, its pages stay alive while it is closed
+  // (hidden, their effects stopped), so the next open paints them at once
+  // and they read their values again.
+  const [contentKept, setContentKept] = useState(open);
+  if (contentMounted && !contentKept) setContentKept(true);
+  const contentKeptRef = useRef(contentKept);
+  contentKeptRef.current = contentKept;
   const [overlayVisible, setOverlayVisible] = useState(open);
   // Hosted account and organization settings, when this window offers them.
   const hostedClient = useHostedSettingsClient();
@@ -321,12 +287,14 @@ function SettingsOverlayImpl({
       // Experiments is always reachable: managed delegation and faster
       // window opening are plain preferences, not flagged capabilities, so
       // the tab is never empty even when every flagged experiment is off.
-      return resolveSettingsSection(section, localPlatform(), {
+      const resolved = resolveSettingsSection(section, localPlatform(), {
         claudeSettingsAvailable,
         codeGraphEnabled: codeGraphExperimentEnabled,
         remoteAccessEnabled: remoteAccessResolvable,
         hostedSettingsAvailable,
       });
+      // A section that left the rail opens the tab that holds its rows.
+      return settingsSectionAlias(resolved)?.tab ?? resolved;
     },
     [
       claudeSettingsAvailable,
@@ -350,7 +318,11 @@ function SettingsOverlayImpl({
   const navigateLocal = useCallback(
     (section: SettingsSection): void => {
       showLocalSettingsSection();
-      setActiveSection(section);
+      const alias = settingsSectionAlias(section);
+      setActiveSection(alias?.tab ?? section);
+      if (alias?.scrollTo !== undefined) {
+        useNavigationStore.getState().showSettingsScrollTarget(alias.scrollTo);
+      }
     },
     [showLocalSettingsSection],
   );
@@ -364,27 +336,61 @@ function SettingsOverlayImpl({
       key: open ? hostedSession.key + 1 : hostedSession.key,
     });
   }
-  const hostedRouteKey =
-    hostedLocation === null
-      ? null
-      : hostedSettingsRouteKey(hostedLocation.route);
-  // Each hosted page opens at its top, like the local pages.
-  useLayoutEffect(() => {
-    const scrollContainer = scrollContainerRef.current;
-    if (hostedRouteKey !== null && scrollContainer) {
-      scrollContainer.scrollTop = 0;
-    }
-  }, [hostedRouteKey]);
-  const openPerformanceSettings = useCallback(
-    (): void => setActiveSection('performance'),
-    [],
+  // The page the content area shows, and the key that names it: a hosted
+  // route, or a local section.
+  const contentPage = useMemo(
+    (): SettingsContentPage =>
+      hostedLocation !== null
+        ? { kind: 'hosted', location: hostedLocation }
+        : { kind: 'local', section: activeSection },
+    [hostedLocation, activeSection],
   );
+  const contentPageKey =
+    hostedLocation !== null
+      ? `hosted:${hostedSettingsRouteKey(hostedLocation.route)}`
+      : `local:${activeSection}`;
+  // Each page opens at its top. The scroller is shared, so a page would
+  // otherwise keep the previous page's offset.
+  const scrollContentToTop = useCallback((): void => {
+    const scrollContainer = scrollContainerRef.current;
+    if (scrollContainer) scrollContainer.scrollTop = 0;
+  }, []);
+  const renderContentPage = useCallback(
+    (page: SettingsContentPage): JSX.Element =>
+      page.kind === 'hosted' ? (
+        // Hosted pages bring their own widths (account reading width, wider
+        // Feed, Statistics, Projects and Memory), so they render straight
+        // into the scroller rather than a `SettingsPage` column.
+        <HostedSettingsContent location={page.location} />
+      ) : (
+        // Session replay classifies by the section on screen.
+        <SettingsReplayPrivacyContext.Provider
+          value={SETTINGS_SECTION_REPLAY_PRIVACY[page.section]}
+        >
+          <SettingsSectionPage
+            section={page.section}
+            remoteAccessEnabled={remoteAccessEnabled}
+          />
+        </SettingsReplayPrivacyContext.Provider>
+      ),
+    [remoteAccessEnabled],
+  );
+  // Once Settings is open and the first page is up, fetch the code of the
+  // rest, so picking a page never waits on its code.
+  useEffect(() => {
+    if (!contentMounted) return undefined;
+    const timer = window.setTimeout(preloadSettingsPages, 300);
+    return (): void => window.clearTimeout(timer);
+  }, [contentMounted]);
   const renderHostedRail = useCallback(
-    ({ appGroup, trailingGroups }: HostedRailSlots): JSX.Element => (
+    (
+      renderPersonalRail: PersonalRailRenderer,
+      search: HostedRailSearch,
+    ): JSX.Element => (
       <HostedSettingsNav
         open={open}
-        appGroup={appGroup}
-        trailingGroups={trailingGroups}
+        renderPersonalRail={renderPersonalRail}
+        query={search.query}
       />
     ),
     [open],
@@ -413,6 +419,19 @@ function SettingsOverlayImpl({
         );
     }
     setActiveSection(resolveVisibleSectionRef.current(initialSection));
+    // A request for a section that left the rail lands on the row that
+    // replaced it, unless the request named its own control.
+    const aliasTarget =
+      initialSection === undefined
+        ? undefined
+        : settingsSectionAlias(initialSection)?.scrollTo;
+    const navigation = useNavigationStore.getState();
+    if (
+      aliasTarget !== undefined &&
+      navigation.settingsScrollTarget === undefined
+    ) {
+      navigation.showSettingsScrollTarget(aliasTarget);
+    }
   }, [initialSection, settingsOpenRequest, open, hostedSettingsAvailable]);
 
   useEffect(() => {
@@ -484,7 +503,9 @@ function SettingsOverlayImpl({
       return;
     }
 
-    const delay = sidebarPageTransitionDelay();
+    // Pages kept from an earlier open have nothing to mount, so they show
+    // with the rail; the first open waits out the rail's motion.
+    const delay = contentKeptRef.current ? 0 : sidebarPageTransitionDelay();
     if (delay === 0) {
       setContentMounted(true);
       return;
@@ -535,30 +556,25 @@ function SettingsOverlayImpl({
           card the strip sits in the row above, so neither applies. */}
       <div
         ref={scrollContainerRef}
-        className={`page-scroll-gutter flex-1 overflow-auto ${''}`}
+        // `relative`: the page waiting to show is positioned against the
+        // scroller, so it lays out at the width it will show at.
+        className="page-scroll-gutter relative flex-1 overflow-auto"
       >
-        {contentMounted &&
-          (hostedLocation !== null ? (
-            // Hosted pages bring their own widths (account reading width,
-            // wider Feed, Statistics, Projects and Memory), so they render
-            // straight into the scroller rather than a `SettingsPage` column.
-            <Suspense fallback={<Surface variant="pane" extent="parent" />}>
-              <HostedSettingsContent location={hostedLocation} />
-            </Suspense>
-          ) : (
+        {contentKept && (
+          <Activity mode={contentMounted ? 'visible' : 'hidden'}>
             <SettingsSectionNavigationContext.Provider value={navigateLocal}>
               <SettingsSaveBarSlotContext.Provider value={saveBarSlot}>
-                <SettingsPageContent
-                  section={activeSection}
-                  scrollContainerRef={scrollContainerRef}
-                  claudeSettingsAvailable={claudeSettingsAvailable}
-                  codeGraphExperimentEnabled={codeGraphExperimentEnabled}
-                  remoteAccessEnabled={remoteAccessEnabled}
-                  onOpenPerformanceSettings={openPerformanceSettings}
+                <SettingsPages
+                  page={contentPage}
+                  pageKey={contentPageKey}
+                  render={renderContentPage}
+                  onShow={scrollContentToTop}
+                  active={contentMounted}
                 />
               </SettingsSaveBarSlotContext.Provider>
             </SettingsSectionNavigationContext.Provider>
-          ))}
+          </Activity>
+        )}
       </div>
       {/* A page's save bar renders here, under the scroll area: the card's
           full width, flush with its bottom, never over the content. */}
@@ -619,7 +635,7 @@ function SettingsOverlayImpl({
           always rendered (hidden without early access), so switching early
           access keeps the page mounted with its unsaved state. */}
         <div className="flex min-w-0 flex-1 flex-col">
-          <div className={'electron-drag h-11.5 shrink-0'} />
+          <div className="electron-drag h-11.5 shrink-0" />
           {content}
         </div>
       </div>

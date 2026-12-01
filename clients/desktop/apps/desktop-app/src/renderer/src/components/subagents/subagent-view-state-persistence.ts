@@ -3,6 +3,7 @@ import {
   type SubagentViewStatePersistence,
   type SubagentViewStateSnapshot,
 } from '@canopy/ui-app/subagents';
+import { namesPairedComputer } from '@/lib/paired-storage';
 
 type StoragePort = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
@@ -103,7 +104,9 @@ export function createSubagentViewStatePersistence(
   return {
     load(scopeKey: string): Promise<SubagentViewStateSnapshot | null> {
       const backing = storageFor(storage);
-      if (!backing) return Promise.resolve(null);
+      // A paired computer's view state is never stored (CAN-8042).
+      if (!backing || namesPairedComputer(scopeKey))
+        return Promise.resolve(null);
       try {
         const raw = backing.getItem(scopeStorageKey(scopeKey));
         if (raw === null) return Promise.resolve(null);
@@ -119,7 +122,7 @@ export function createSubagentViewStatePersistence(
     },
     save(scopeKey: string, snapshot: SubagentViewStateSnapshot): void {
       const backing = storageFor(storage);
-      if (!backing) return;
+      if (!backing || namesPairedComputer(scopeKey)) return;
       try {
         const recency =
           recencyByScope.get(scopeKey) ?? recencyForSnapshot(snapshot);

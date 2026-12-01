@@ -123,6 +123,7 @@ async function dispatchDesktopLegacyAction(
         },
       }
     : { action };
+  const baseAsk = runtime.worktreeActionRuntime.scheduleChangeAsk;
   // A Stop's abort signal reaches the action, so a long dispatch can end early.
   const actionRuntime = {
     ...runtime.worktreeActionRuntime,
@@ -131,6 +132,16 @@ async function dispatchDesktopLegacyAction(
       ...(context?.call ? { call: context.call } : {}),
     }),
     ...(context?.signal ? { signal: context.signal } : {}),
+    // CAN-7370: a schedule change asks in this chat first. The host's card
+    // window and provider carry over; an approval never does.
+    scheduleChangeAsk: {
+      ...(baseAsk?.getWindow ? { getWindow: baseAsk.getWindow } : {}),
+      ...(baseAsk?.provider ? { provider: baseAsk.provider } : {}),
+      ...(context?.toolUseId ? { toolUseId: context.toolUseId } : {}),
+      ...(createWithInlineWatchers
+        ? { requestedEnabled: requestedCreateEnabled }
+        : {}),
+    },
   };
   let response = await dispatchWorktreeAction(dispatchInput, actionRuntime);
   if (preArmedRunNowWatchers !== undefined) {
@@ -164,6 +175,7 @@ async function dispatchDesktopLegacyAction(
           'Automation was created, but its id could not be read for inline watcher setup.',
         );
     if (automationId && watcherSetup.ok && requestedCreateEnabled) {
+      // The person allowed this create, turned on, before it was saved.
       const enableResponse = await dispatchWorktreeAction(
         {
           action: {
@@ -172,7 +184,13 @@ async function dispatchDesktopLegacyAction(
             patch: { enabled: true },
           },
         },
-        actionRuntime,
+        {
+          ...actionRuntime,
+          scheduleChangeAsk: {
+            ...actionRuntime.scheduleChangeAsk,
+            approved: true,
+          },
+        },
       );
       if (enableResponse.ok) {
         response = enableResponse;

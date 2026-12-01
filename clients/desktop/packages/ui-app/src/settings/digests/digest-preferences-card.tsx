@@ -37,7 +37,7 @@ const SAVE_ACTION = 'save digest settings';
 const SAVE_ERROR_COPY = `Couldn't ${SAVE_ACTION}. Try again.`;
 
 /** A failed read offers Retry; a failed save is retried by saving again. */
-interface PreferencesError extends SettingsFailure {
+export interface DigestPreferencesError extends SettingsFailure {
   readonly retryLoad: boolean;
 }
 
@@ -89,22 +89,48 @@ function isUnavailable(error: unknown): boolean {
 }
 
 /**
- * The three digest cadence toggles for one subject (a user or an organization).
+ * One subject's digest preferences as read from the server, and the one way
+ * to write them. Shared by the cadence card and the account's single Work
+ * digest row, so both keep the same load, save and unavailable rules.
+ */
+export interface DigestPreferencesController {
+  /** False once the server said the surface does not exist (404 or 403). */
+  readonly available: boolean;
+  /** True until the first read settles. */
+  readonly loading: boolean;
+  /**
+   * Whether `preferences` came from the server. Until it does it holds
+   * placeholder defaults, and nothing may be written from it.
+   */
+  readonly resolved: boolean;
+  readonly preferences: DigestPreferencesValue;
+  /** The field a save is writing, or `null` while nothing saves. */
+  readonly savingField: string | null;
+  readonly error: DigestPreferencesError | null;
+  readonly retryLoad: () => void;
+  /**
+   * Writes `next` (the complete object) and shows the server's answer.
+   * Ignored until the value is resolved.
+   */
+  readonly save: (
+    next: DigestPreferencesValue,
+    savingKey: string,
+  ) => Promise<void>;
+}
+
+/**
+ * Reads and writes one owner's digest preferences.
  *
  * Self-gating is deliberate and is why no `digestsEnabled` prop is threaded
  * down from the server: every digest route is wrapped in `requireDigestsEnabled`
  * and answers 404 while the `canopy-digests-enabled` flag is off. A 404 here
- * therefore means "this surface does not exist yet", and the card renders
- * nothing — which keeps the flag's single source of truth on the server instead
+ * therefore means "this surface does not exist yet", and `available` turns
+ * false — which keeps the flag's single source of truth on the server instead
  * of duplicating it through six organization page components.
  */
-export function DigestPreferencesCard({
-  owner,
-  title,
-  description,
-  testIdPrefix,
-  footer,
-}: DigestPreferencesCardProps): JSX.Element | null {
+export function useDigestPreferences(
+  owner: DigestOwner,
+): DigestPreferencesController {
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy('digests');
   // The load effect keys on the owner's identity, not the object, so a parent
@@ -121,12 +147,15 @@ export function DigestPreferencesCard({
     DEFAULT_DIGEST_PREFERENCES,
   );
   const [savingField, setSavingField] = useState<string | null>(null);
-  const [error, setError] = useState<PreferencesError | null>(null);
+  const [error, setError] = useState<DigestPreferencesError | null>(null);
   // Bumped by Retry to read the preferences again.
   const [loadAttempt, setLoadAttempt] = useState(0);
   // Guards against a slow PATCH resolving after the component unmounts, and
   // against two rapid toggles racing each other's rollback.
   const mounted = useRef(true);
+  // Counts the saves: a read that started before one holds the preferences
+  // from before it, and must not put them back.
+  const savesRef = useRef(0);
 
   useEffect(() => {
     mounted.current = true;
@@ -137,6 +166,8 @@ export function DigestPreferencesCard({
 
   useEffect(() => {
     let active = true;
+    const saves = savesRef.current;
+    const current = (): boolean => active && saves === savesRef.current;
     const loadOwner: DigestOwner =
       organizationId === null
         ? ACCOUNT_DIGEST_OWNER
@@ -144,17 +175,20 @@ export function DigestPreferencesCard({
     const load = async (): Promise<void> => {
       try {
         const result = await readDigestPreferences(client, loadOwner);
-        if (!active) return;
+        if (!current()) return;
         const parsed = parsePreferences(result);
         if (parsed) {
           setPreferences(parsed);
           setResolved(true);
           setError(null);
+          // A read that answers means the surface exists again: a kept page
+          // reads once more each time it is shown, after a 404 too.
+          setAvailable(true);
         } else {
           setError({ copy: SETTINGS_LOAD_ERROR_COPY, retryLoad: true });
         }
       } catch (loadError) {
-        if (!active) return;
+        if (!current()) return;
         if (isUnavailable(loadError)) {
           setAvailable(false);
           return;
@@ -185,6 +219,7 @@ export function DigestPreferencesCard({
       setError(null);
       try {
         const result = await updateDigestPreferences(client, owner, next);
+        savesRef.current += 1;
         if (!mounted.current) return;
         // The route returns the full preference object, so replace state
         // wholesale rather than trusting the optimistic value.
@@ -213,11 +248,49 @@ export function DigestPreferencesCard({
           retryLoad: false,
         });
       } finally {
-        if (mounted.current) setSavingField(null);
+        // Never guarded: `mounted` is also false while a kept page is hidden,
+        // and a flag skipped then would still lock the rows when it is shown.
+        setSavingField(null);
       }
     },
     [client, errorCopy, owner, preferences, resolved],
   );
+
+  return {
+    available,
+    loading,
+    resolved,
+    preferences,
+    savingField,
+    error,
+    retryLoad,
+    save,
+  };
+}
+
+/**
+ * The three digest cadence toggles for one subject (a user or an organization),
+ * each with its anchor day where it has one. Renders nothing while the
+ * preferences load and when the surface does not exist for this viewer (see
+ * {@link useDigestPreferences}).
+ */
+export function DigestPreferencesCard({
+  owner,
+  title,
+  description,
+  testIdPrefix,
+  footer,
+}: DigestPreferencesCardProps): JSX.Element | null {
+  const {
+    available,
+    loading,
+    resolved,
+    preferences,
+    savingField,
+    error,
+    retryLoad,
+    save,
+  } = useDigestPreferences(owner);
 
   const handleToggle = useCallback(
     (field: 'daily' | 'weekly' | 'monthly'): void => {

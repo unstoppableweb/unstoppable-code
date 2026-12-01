@@ -1,3 +1,4 @@
+import { saveChatPluginSelections } from '@/lib/chatPluginSelectionSave';
 import {
   buildTryItCapabilityKey,
   isTryItCapability,
@@ -9,6 +10,7 @@ import type {
   ProviderModelSelection,
 } from '@canopy/desktop-shared/types';
 import { pluginSelectionsEqual } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { draftHasContent } from '@/lib/chat-draft-content';
 import {
   INSERT_CHAT_TEXT_EVENT,
@@ -141,6 +143,11 @@ export type TryItStageDestination =
 export interface TryItChatDeps {
   storage: TryItChatStorage | null;
   newId: () => string;
+  /** Current non-Cowork worktree rows, used to resolve saved launch locations. */
+  getCurrentWorktreeRows?: () => readonly {
+    projectId: string;
+    worktree: { uuid: string; storageKey?: string };
+  }[];
   /** The current destination, from the live selection; see `chooseTryItStageTarget`. */
   resolveTarget: (request: TryItChatRequest) => Promise<TryItStageDestination>;
   /** Creates an empty chat with `chatId`; never sends. */
@@ -158,6 +165,7 @@ export interface TryItChatDeps {
   openChat: (
     location: TryItChatLocation,
     chatId: string,
+    destination?: 'worktree' | 'standalone',
   ) => Promise<'opened' | 'missing'>;
   /** Whether the chat's composer, live or saved, holds any draft. */
   hasDraft: (chatId: string) => boolean;
@@ -404,22 +412,49 @@ export function createTryItChatLauncher(deps: TryItChatDeps): {
     // The current destination wins over any prior launch.
     let target = await deps.resolveTarget(request);
     guard();
+    const currentRowsByLocation = new Map<
+      string,
+      { uuid: string; storageKey?: string }
+    >();
+    for (const { projectId, worktree } of deps.getCurrentWorktreeRows?.() ??
+      []) {
+      currentRowsByLocation.set(
+        JSON.stringify([projectId, worktree.uuid]),
+        worktree,
+      );
+    }
+    const priorLocationMatches = (current: TryItChatLocation): boolean => {
+      if (!prior?.location) return false;
+      if (prior.destination !== 'worktree')
+        return sameLocation(prior.location, current);
+      const currentRow = currentRowsByLocation.get(
+        JSON.stringify([current.projectId, current.worktreeId]),
+      );
+      return currentRow
+        ? prior.location.projectId === current.projectId &&
+            isSavedReferenceOfWorktreeRow(currentRow, prior.location.worktreeId)
+        : sameLocation(prior.location, current);
+    };
     const allowUnselected = target.kind === 'standalone';
     if (
       target.kind === 'new-tab' &&
       prior?.status === 'staging' &&
       prior.location &&
-      sameLocation(prior.location, target.location)
+      priorLocationMatches(target.location)
     ) {
-      const opened = await deps.openChat(prior.location, prior.chatId);
+      const opened = await deps.openChat(
+        target.location,
+        prior.chatId,
+        'worktree',
+      );
       guard();
       if (
         opened === 'opened' &&
-        (deps.isCompatible?.(prior.location, prior.chatId, request) ?? true)
+        (deps.isCompatible?.(target.location, prior.chatId, request) ?? true)
       )
         target = {
           kind: 'existing',
-          location: prior.location,
+          location: target.location,
           chatId: prior.chatId,
         };
     }
@@ -429,7 +464,11 @@ export function createTryItChatLauncher(deps: TryItChatDeps): {
       prior.location
     ) {
       // Reuse this context's earlier fallback chat rather than another one.
-      const opened = await deps.openChat(prior.location, prior.chatId);
+      const opened = await deps.openChat(
+        prior.location,
+        prior.chatId,
+        'standalone',
+      );
       guard();
       if (
         opened === 'opened' &&
@@ -445,8 +484,7 @@ export function createTryItChatLauncher(deps: TryItChatDeps): {
       target.kind === 'existing' &&
       deps.isStageAccepted?.(
         target.chatId,
-        prior?.chatId === target.chatId &&
-          sameLocation(prior.location, target.location)
+        prior?.chatId === target.chatId && priorLocationMatches(target.location)
           ? (prior.stagingId ?? stagingKey)
           : stagingKey,
       ) &&
@@ -467,7 +505,7 @@ export function createTryItChatLauncher(deps: TryItChatDeps): {
       if (
         prior?.status === 'staging' &&
         prior.chatId === target.chatId &&
-        sameLocation(prior.location, target.location)
+        priorLocationMatches(target.location)
       ) {
         writeLaunch({ ...prior, status: 'staged' });
       }
@@ -481,7 +519,7 @@ export function createTryItChatLauncher(deps: TryItChatDeps): {
       prior?.status === 'staging' &&
       ((target.kind === 'standalone' && prior.destination === 'standalone') ||
         (target.kind !== 'standalone' &&
-          sameLocation(prior.location, target.location) &&
+          priorLocationMatches(target.location) &&
           (target.kind !== 'existing' || target.chatId === prior.chatId)));
     let launch: StagedDesktopTryItLaunch = {
       version: 2,
@@ -633,6 +671,7 @@ export function createTryItChatLauncher(deps: TryItChatDeps): {
 async function openStandaloneChat(
   location: TryItChatLocation,
   chatId: string,
+  destination?: 'worktree' | 'standalone',
 ): Promise<'opened' | 'missing'> {
   const project = useProjectsStore
     .getState()
@@ -643,19 +682,30 @@ async function openStandaloneChat(
   )
     return 'missing';
   if (project && project.type !== 'cowork') {
+    const worktree = project.worktrees.find((entry) =>
+      destination === 'worktree'
+        ? isSavedReferenceOfWorktreeRow(entry, location.worktreeId)
+        : entry.uuid === location.worktreeId,
+    );
     if (
       !selectionBelongsToContext(
         location,
         [project],
         getSidebarScopingContext(),
       ) ||
-      !project.worktrees.some((entry) => entry.id === location.worktreeId)
+      !worktree
     )
       return 'missing';
+    const currentLocation = {
+      projectId: location.projectId,
+      worktreeId: worktree.uuid,
+    };
     await useChatStore
       .getState()
-      .loadTabsForTarget(location.projectId, location.worktreeId);
-    return isEditableChatTab(findTab(location, chatId)) ? 'opened' : 'missing';
+      .loadTabsForTarget(currentLocation.projectId, currentLocation.worktreeId);
+    return isEditableChatTab(findTab(currentLocation, chatId))
+      ? 'opened'
+      : 'missing';
   }
   const store = useStandaloneChatStore.getState();
   await store.initialize();
@@ -752,7 +802,7 @@ async function resolveDesktopTarget(
   if (
     project &&
     project.type !== 'cowork' &&
-    !project.worktrees.some((entry) => entry.id === location.worktreeId)
+    !project.worktrees.some((entry) => entry.uuid === location.worktreeId)
   )
     throw new Error('The selected worktree is no longer available');
   // Decide only once the worktree's tabs are loaded.
@@ -894,6 +944,16 @@ const launcher = createTryItChatLauncher({
   storage: browserStorage(),
   newId: () => crypto.randomUUID(),
   resolveTarget: resolveDesktopTarget,
+  getCurrentWorktreeRows: () =>
+    useProjectsStore
+      .getState()
+      .projects.filter((project) => project.type !== 'cowork')
+      .flatMap((project) =>
+        project.worktrees.map((worktree) => ({
+          projectId: project.id,
+          worktree,
+        })),
+      ),
   createChat: async ({
     target,
     chatId,
@@ -1003,7 +1063,7 @@ const launcher = createTryItChatLauncher({
           pluginSelections,
         );
         if (!pluginSelectionsEqual(merged, tab.pluginSelections)) {
-          const response = await window.api.chat.updatePlugins({
+          const response = await saveChatPluginSelections({
             ...location,
             chatId,
             pluginSelections: merged,

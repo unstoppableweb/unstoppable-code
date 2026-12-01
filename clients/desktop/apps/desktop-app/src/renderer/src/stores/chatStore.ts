@@ -91,7 +91,10 @@ import { createApprovalsSlice } from './chat/slices/approvals';
 import { createStaleSessionSlice } from './chat/slices/stale-session';
 import { createDiscoverySlice } from './chat/slices/discovery';
 import { createUsageSlice } from './chat/slices/usage';
-import { createAttentionSlice } from './chat/slices/attention';
+import {
+  createAttentionSlice,
+  shownPairedPanelChatKey,
+} from './chat/slices/attention';
 import { createComposerSlice } from './chat/slices/composer';
 import { createDeferredToolsSlice } from './chat/slices/deferred-tools';
 import { createRevisionedSlice } from './chat/slices/revisioned';
@@ -103,8 +106,14 @@ import {
   useClaudeTerminalStore,
 } from '@/stores/claudeTerminalStore';
 import { useNavigationStore } from './navigationStore';
+import { usePanelLayoutStore } from './panelLayoutStore';
+import {
+  lastAcknowledgedShownPairedChat,
+  noteShownPairedChat,
+} from './chat/shown-paired-chat';
 import { subscribeChatPanelVisibility } from '@/lib/worktree-layout-prefs';
 import { setVisibleContext } from '@/lib/osNotifications';
+import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import { subscribeStandaloneChatArchiveOverlay } from './standaloneChatVisibility';
 import { subscribeAppAdvisorDockCover } from './appAdvisorDockCover';
 
@@ -433,7 +442,9 @@ function computeVisibleContext(state: ChatState): {
   worktreeKey: string | null;
   chatId: string | null;
 } {
-  const worktreeKeyValue = getVisibleWorktreeKey(state.selectedWorktree);
+  // A paired computer's task open in this window (CAN-8042) is on screen
+  // as a selected task is.
+  const worktreeKeyValue = getVisibleWorktreeKey(activeChatSelection(state));
   if (!worktreeKeyValue) {
     return { worktreeKey: null, chatId: null };
   }
@@ -475,16 +486,22 @@ export function initializeVisibleContextSync(): () => void {
   });
 
   // Also respond to navigation changes: `getVisibleWorktreeKey` returns null
-  // when the user is not on the 'main' page, so the visible context must
-  // re-evaluate when the page changes.
+  // when the user is not on the 'main' page or Settings covers it, so the
+  // visible context must re-evaluate when either changes.
   const unsubscribeNavigationStore = useNavigationStore.subscribe(
     (state, prev) => {
-      if (state.activePage !== prev.activePage) {
+      if (
+        state.activePage !== prev.activePage ||
+        state.settingsOpen !== prev.settingsOpen
+      ) {
         const next = computeVisibleContext(useChatStore.getState());
         lastVisibleWorktreeKey = next.worktreeKey;
         lastVisibleChatId = next.chatId;
         setVisibleContext(next.worktreeKey, next.chatId);
       }
+      // A chat that finished behind Settings is seen once Settings closes.
+      if (prev.settingsOpen && !state.settingsOpen)
+        useChatStore.getState().acknowledgeSelectedWorktreeAttention();
     },
   );
 
@@ -533,7 +550,19 @@ export function initializeVisibleContextSync(): () => void {
     }
   });
 
+  // A paired chat is read on its computer once its panel shows it (CAN-7866).
+  // Every acknowledgement of the shown chat records it, so a layout change
+  // that keeps it on screen sends nothing.
+  const unsubscribeShownPairedPanel = usePanelLayoutStore.subscribe(() => {
+    const state = useChatStore.getState();
+    const next = shownPairedPanelChatKey(state);
+    if (next === lastAcknowledgedShownPairedChat()) return;
+    if (next === null) noteShownPairedChat(null);
+    else state.acknowledgeShownPairedChat();
+  });
+
   disposeVisibleContextSync = (): void => {
+    unsubscribeShownPairedPanel();
     unsubscribeChatStore();
     unsubscribeAppAdvisorDockCover();
     unsubscribeNavigationStore();

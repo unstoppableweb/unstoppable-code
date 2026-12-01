@@ -112,6 +112,22 @@ function ambiguousWorktree(): CanopyOperationError {
   return invalidArgument('Workspace scope required for ambiguous worktree ID.');
 }
 
+/**
+ * A cloud project's settings revision (CAN-6093) on `core.workspace.get`:
+ * local hosts advertise none, so they refuse it before any other check.
+ */
+export function unservedCoreWorkspaceRevision(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: 'Desktop workspaces do not serve this revision.',
+    details: { unsupported: ['revision'], reason: 'unserved' },
+    retry: {
+      kind: 'after_refresh',
+      resource: 'core.runtime.manifest.get',
+    },
+  });
+}
+
 /** A failed storage read cannot prove that a workspace is gone. */
 export function workspaceStorageUnavailable(
   cause?: unknown,
@@ -486,7 +502,10 @@ export function sourceOverlayFields(manifest: {
 
 /** A worktree row the list read kept. */
 export interface CoreWorktreeRow {
-  readonly id: string;
+  /** The worktree's ID. */
+  readonly uuid: string;
+  /** Its generated name: the checkout folder's name. */
+  readonly displayName?: string;
   readonly branchName: string;
   readonly createdAt: string;
   readonly label?: string;
@@ -502,9 +521,11 @@ export function projectCoreWorktree(
   row: CoreWorktreeRow,
 ): CoreWorktree {
   return {
-    worktreeId: row.id,
+    worktreeId: row.uuid,
     workspaceId,
     name: row.label || row.branchName,
+    uuid: row.uuid,
+    ...(row.displayName ? { displayName: row.displayName } : {}),
     state: row.healthIssue
       ? 'error'
       : row.setupPhase === 'git-pending'
@@ -977,7 +998,7 @@ export function selectCoreWorkspaceWorktreeList(
   const worktreeId = scope?.worktreeId;
   const rows = list.rows.filter(
     (row) =>
-      (worktreeId === undefined || row.id === worktreeId) &&
+      (worktreeId === undefined || row.uuid === worktreeId) &&
       (organizationId === undefined || ownerOrganizationId === organizationId),
   );
   const filters: CoreWorkspaceFilters = [
@@ -991,13 +1012,13 @@ export function selectCoreWorkspaceWorktreeList(
     filters: [...filters, isPartialPage(rows.length, pageSize) && 'page'],
     resources: [
       { resource: collection, filters },
-      ...rows.map((row) => worktreeResource(workspaceId, row.id)),
+      ...rows.map((row) => worktreeResource(workspaceId, row.uuid)),
     ],
     project: () => ({
       collection,
       rows: rows.map((row) => ({
         item: projectCoreWorktree(workspaceId, row),
-        resource: worktreeResource(workspaceId, row.id).resource,
+        resource: worktreeResource(workspaceId, row.uuid).resource,
       })),
     }),
   };
@@ -1016,7 +1037,7 @@ export function selectCoreWorktreeListAcrossWorkspaces(
   );
   const rows = included.flatMap((workspace) =>
     (workspace.worktrees?.rows ?? [])
-      .filter((row) => worktreeId === undefined || row.id === worktreeId)
+      .filter((row) => worktreeId === undefined || row.uuid === worktreeId)
       .map((row) => ({ workspaceId: workspace.index.id, row })),
   );
   // Each workspace's list is its own resource; no collection spans them, so
@@ -1043,12 +1064,14 @@ export function selectCoreWorktreeListAcrossWorkspaces(
     ],
     resources: [
       ...collections,
-      ...rows.map((entry) => worktreeResource(entry.workspaceId, entry.row.id)),
+      ...rows.map((entry) =>
+        worktreeResource(entry.workspaceId, entry.row.uuid),
+      ),
     ],
     project: () => ({
       rows: rows.map((entry) => ({
         item: projectCoreWorktree(entry.workspaceId, entry.row),
-        resource: worktreeResource(entry.workspaceId, entry.row.id).resource,
+        resource: worktreeResource(entry.workspaceId, entry.row.uuid).resource,
       })),
     }),
   };
@@ -1092,7 +1115,7 @@ export function findCoreWorktreeAcrossWorkspaces<Row extends CoreWorktreeRow>(
   for (const workspace of sidebar.workspaces) {
     if (!isListedForWorktrees(workspace, organizationId)) continue;
     const row = workspace.worktrees?.rows.find(
-      (entry) => entry.id === worktreeId,
+      (entry) => entry.uuid === worktreeId,
     );
     if (!row) continue;
     if (match) throw ambiguousWorktree();
@@ -1106,7 +1129,7 @@ export function selectCoreWorktreeGet(
   workspaceId: string,
   row: CoreWorktreeRow,
 ): CoreWorkspaceSelection<CoreWorkspaceProjectedRow<CoreWorktree>> {
-  const projection = worktreeResource(workspaceId, row.id);
+  const projection = worktreeResource(workspaceId, row.uuid);
   return {
     filters: [],
     resources: [projection],
@@ -1134,7 +1157,7 @@ export async function projectCoreWorktreeGet(
     )
       throw worktreeNotFound();
     const row = (await reads.readWorktrees(workspaceId)).rows.find(
-      (entry) => entry.id === worktreeId,
+      (entry) => entry.uuid === worktreeId,
     );
     if (row) match = { workspaceId, row };
   } else {

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { AutoDeleteAttention } from '@canopy/protocol/remote-control/shell/auto-delete-attention';
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { AutoDeleteInspectionError } from '../auto-delete-inspection-error';
 import {
   autoArchiveAppError,
@@ -28,7 +29,11 @@ import {
   APP_ADVISOR_WORKTREE_ID,
   IPC_CHANNELS,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  BOT_PRIMARY_SCOPE_ID,
+  botIdForProjectId,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
 import { subscribeChatSessionActivity } from '../../agents/session-manager';
 import {
   LiveDelegationsError,
@@ -79,7 +84,13 @@ import {
   WorkspaceTargetAutoArchiveExcludedError,
   isWorkspaceTargetRemovalPending,
 } from '../workspace-target-exclusion';
-import { readArms, writeArms, withArmWriter } from './store';
+import {
+  guardArmsFile,
+  readArms as readStoredArms,
+  writeArms,
+  withArmWriter,
+} from './store';
+import { isCustomBotProject } from '../../bots/bot-entry-guard';
 import { subscribeAutoDeleteActivity } from './activity';
 import {
   filterBlockingDestructiveRecoveries,
@@ -107,6 +118,8 @@ const armedKeys = new Set<string>();
 /** Targets whose removal is in progress; projected, never persisted. */
 const removingKeys = new Set<string>();
 let requestEvaluation: (() => void) | undefined;
+/** Custom Bot arms the sweeper last skipped; logged once until they pass. */
+const refusedBotKeys = new Set<string>();
 const keyOf = (workspaceId: string, targetId: string): string =>
   `${workspaceId}\0${targetId}`;
 /** Where the arming chat lives: its recorded scope, else the target. */
@@ -161,7 +174,9 @@ async function candidateFor(
     };
   }
   if (!item) return undefined;
-  const worktree = item.worktrees.find((row) => row.id === targetId);
+  const worktree = item.worktrees.find((row) =>
+    isSavedReferenceOfWorktreeRow(row, targetId),
+  );
   if (!worktree) {
     if (!expectedIdentity) return undefined;
     const [incident] = await readAttention([workspaceId], {
@@ -184,7 +199,9 @@ async function candidateFor(
     surface: item.type,
     workspaceId,
     workspaceName: item.name,
-    targetId,
+    // An arm saved before the UUID switch names the row by its old ID; removal
+    // admits only the row's UUID. The arm itself stays under its saved key.
+    targetId: worktree.uuid,
     targetName: worktree.label?.trim() || worktree.branchName,
     createdAt: worktree.createdAt,
     lastTouchedAt: worktree.lastTouchedAt,
@@ -236,6 +253,21 @@ async function unavailableReason(
   return undefined;
 }
 
+/** Saved work may name a live worktree by any of its saved references. */
+function namesTarget(
+  candidate: AutoArchiveCandidate,
+  workspaceId: string | undefined,
+  targetId: string | undefined,
+): boolean {
+  return (
+    workspaceId === candidate.workspaceId &&
+    targetId !== undefined &&
+    (candidate.worktree
+      ? isSavedReferenceOfWorktreeRow(candidate.worktree, targetId)
+      : targetId === candidate.targetId)
+  );
+}
+
 async function recurringAutomation(
   candidate: AutoArchiveCandidate,
 ): Promise<string | undefined> {
@@ -244,8 +276,11 @@ async function recurringAutomation(
     (activity) =>
       activity.enabled &&
       activity.schedule.kind === 'cron' &&
-      collectScheduledAutomationTargetKeys([activity], new Set()).has(
-        keyOf(candidate.workspaceId, candidate.targetId),
+      [...collectScheduledAutomationTargetKeys([activity], new Set())].some(
+        (key) => {
+          const [workspaceId, targetId] = key.split('\0');
+          return namesTarget(candidate, workspaceId, targetId);
+        },
       ),
   );
   return activity
@@ -261,6 +296,10 @@ function sameIdentity(
     candidate.createdAt === arm.identity.createdAt &&
     (candidate.recoveryOnly ||
       candidate.worktree?.branchName === arm.identity.branchName) &&
+    // An arm saved before the UUID was recorded matches by the fields above.
+    (candidate.recoveryOnly ||
+      arm.identity.uuid === undefined ||
+      candidate.worktree?.uuid === arm.identity.uuid) &&
     (Boolean(candidate.worktree) || candidate.recoveryOnly === true) ===
       (arm.targetKind === 'worktree')
   );
@@ -293,10 +332,7 @@ async function pendingResumes(
       if (entry.status !== 'waiting' && entry.status !== 'resuming') continue;
       const target = entry.target;
       if (target.kind === 'chat') {
-        if (
-          target.projectId === candidate.workspaceId &&
-          target.worktreeId === candidate.targetId
-        )
+        if (namesTarget(candidate, target.projectId, target.worktreeId))
           count += 1;
         continue;
       }
@@ -306,10 +342,7 @@ async function pendingResumes(
       );
       // A missing state is reconciled as skipped by the queue; only a read
       // error (caught below) is unknown and keeps every target.
-      if (
-        state?.project_id === candidate.workspaceId &&
-        state.worktree_id === candidate.targetId
-      )
+      if (namesTarget(candidate, state?.project_id, state?.worktree_id))
         count += 1;
     }
     return count;
@@ -373,6 +406,48 @@ async function broadcast(workspaceId: string): Promise<void> {
   );
 }
 
+/**
+ * An arm saved before the UUID switch names its worktree by the old ID. Once
+ * the same incarnation's row is listed, it is keyed by the row's UUID, so its
+ * lookups, lease and removal all use the ID removal admits. Callers hold the
+ * arm writer.
+ */
+async function readArms(
+  workspaceId: string,
+): Promise<WorkEntryAutoDeleteArm[]> {
+  const arms = await readStoredArms(workspaceId);
+  if (!arms.some((arm) => arm.targetKind === 'worktree')) return arms;
+  const item = (await readAllSidebarItems()).items.find(
+    (candidate) => candidate.id === workspaceId,
+  );
+  const rows = item && item.type !== 'cowork' ? item.worktrees : [];
+  const current = new Map<string, WorkEntryAutoDeleteArm>();
+  let changed = false;
+  for (const arm of arms) {
+    const row =
+      arm.targetKind === 'worktree'
+        ? rows.find(
+            (row) =>
+              row.uuid !== arm.targetId &&
+              row.createdAt === arm.identity.createdAt &&
+              isSavedReferenceOfWorktreeRow(row, arm.targetId),
+          )
+        : undefined;
+    if (!row) {
+      current.set(arm.targetId, arm);
+      continue;
+    }
+    changed = true;
+    // An arm already keyed by the UUID was set after the switch; it wins.
+    if (!arms.some((other) => other.targetId === row.uuid))
+      current.set(row.uuid, { ...arm, targetId: row.uuid });
+  }
+  if (!changed) return arms;
+  const next = [...current.values()];
+  await writeArms(workspaceId, next);
+  return next;
+}
+
 async function replaceArm(
   workspaceId: string,
   arm: WorkEntryAutoDeleteArm | undefined,
@@ -419,6 +494,14 @@ export async function setWorkEntryAutoDeleteFromAgent(
   return withArmWriter(async () => {
     validateTarget(input);
     validateId(input.chatId, 'chatId');
+    if (
+      input.targetId === BOT_PRIMARY_SCOPE_ID &&
+      botIdForProjectId(input.workspaceId)?.startsWith('bot_')
+    ) {
+      const { PrimaryChatProtectedError } =
+        await import('../../bots/primary-chat');
+      throw new PrimaryChatProtectedError('auto_archive');
+    }
     const crossScope =
       input.chatScope &&
       (input.chatScope.projectId !== input.workspaceId ||
@@ -450,8 +533,10 @@ export async function setWorkEntryAutoDeleteFromAgent(
       return refuse('the worktree is being removed');
     const candidate = await candidateFor(input.workspaceId, input.targetId);
     if (!candidate) return refuse('the work entry no longer exists');
+    // An agent may name the worktree by its old ID; arms are keyed by its UUID.
+    const targetId = candidate.targetId;
     if (!input.enabled) {
-      await replaceArm(input.workspaceId, undefined, input.targetId);
+      await replaceArm(input.workspaceId, undefined, targetId);
       return {
         ok: true,
         message: `Auto-delete is off for ${describe(candidate)}.`,
@@ -470,7 +555,7 @@ export async function setWorkEntryAutoDeleteFromAgent(
       (await recurringAutomation(candidate));
     if (unavailable) return refuse(unavailable);
     const previous = (await readArms(input.workspaceId)).find(
-      (arm) => arm.targetId === input.targetId,
+      (arm) => arm.targetId === targetId,
     );
     const forceBranchPins =
       input.unmergedLocalBranchDelete === 'force' &&
@@ -488,7 +573,7 @@ export async function setWorkEntryAutoDeleteFromAgent(
           )
         : undefined;
     const arm: WorkEntryAutoDeleteArm = {
-      targetId: input.targetId,
+      targetId,
       targetKind: candidate.worktree ? 'worktree' : 'work-entry',
       mode: input.archive ? 'archive' : 'delete',
       teardown: input.teardown ?? DEFAULT_WORK_ENTRY_AUTO_DELETE_TEARDOWN,
@@ -502,11 +587,14 @@ export async function setWorkEntryAutoDeleteFromAgent(
       identity: {
         createdAt: candidate.createdAt,
         ...(candidate.worktree
-          ? { branchName: candidate.worktree.branchName }
+          ? {
+              branchName: candidate.worktree.branchName,
+              uuid: candidate.worktree.uuid,
+            }
           : {}),
       },
     };
-    await replaceArm(input.workspaceId, arm, input.targetId);
+    await replaceArm(input.workspaceId, arm, targetId);
     const waiting = await waitingFor(candidate);
     const state = previous
       ? await getChatStateService().getCompatibilityTabs(
@@ -663,6 +751,36 @@ async function branchPolicy(
       `branch ${unmerged.map(({ branchName }) => `“${branchName}”`).join(', ')} is not fully merged and unmergedLocalBranchDelete is error`,
     );
   return { kind: 'ask', unmerged };
+}
+
+/**
+ * A custom Bot's arms file and work entries sit in its folder (CAN-7448).
+ * Before the sweeper evaluates or publishes its arm, the Bot storage guard
+ * must pass. A refusal (the Bot is gone, Labs is off or its folder holds a
+ * link) keeps the arm as stored, restarts its settle window and skips it
+ * until the guard passes again, without holding up any other arm. Every
+ * other workspace returns false at once.
+ */
+async function botArmRefused(
+  workspaceId: string,
+  key: string,
+): Promise<boolean> {
+  if (!isCustomBotProject(workspaceId)) return false;
+  try {
+    await guardArmsFile(workspaceId);
+    refusedBotKeys.delete(key);
+    return false;
+  } catch (error) {
+    idleSince.delete(key);
+    if (!refusedBotKeys.has(key)) {
+      refusedBotKeys.add(key);
+      logMainProcessWarn(
+        'Auto-delete skipped a Bot whose folder is unavailable',
+        error,
+      );
+    }
+    return true;
+  }
 }
 
 async function evaluate(
@@ -938,9 +1056,14 @@ export function startWorkEntryAutoDeleteScheduler(): {
               for (const arm of await readArms(id))
                 armedKeys.add(keyOf(id, arm.targetId));
           }
+          const refused = new Set<string>();
           for (const key of [...armedKeys]) {
             const [workspaceId, targetId] = key.split('\0');
             if (!workspaceId || !targetId) continue;
+            if (await botArmRefused(workspaceId, key)) {
+              refused.add(workspaceId);
+              continue;
+            }
             const arm = (await readArms(workspaceId)).find(
               (arm) => arm.targetId === targetId,
             );
@@ -950,7 +1073,8 @@ export function startWorkEntryAutoDeleteScheduler(): {
           for (const workspaceId of new Set(
             [...armedKeys].map((key) => key.split('\0')[0]),
           )) {
-            if (workspaceId) await broadcast(workspaceId);
+            if (workspaceId && !refused.has(workspaceId))
+              await broadcast(workspaceId);
           }
         }
       })
@@ -1024,6 +1148,7 @@ export function startWorkEntryAutoDeleteScheduler(): {
       unsubscribers.forEach((unsubscribe) => unsubscribe());
       await running;
       idleSince.clear();
+      refusedBotKeys.clear();
     },
   };
 }

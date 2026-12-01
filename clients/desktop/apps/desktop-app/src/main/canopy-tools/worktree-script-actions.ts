@@ -123,7 +123,7 @@ async function resolveScriptTarget(
     };
   }
   const worktrees = await readWorkspaceWorktrees(projectId);
-  if (!worktrees.some((worktree) => worktree.id === worktreeId)) {
+  if (!worktrees.some((worktree) => worktree.uuid === worktreeId)) {
     return {
       response: failure(
         'not_found',

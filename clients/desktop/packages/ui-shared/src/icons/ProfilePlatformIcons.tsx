@@ -1,4 +1,5 @@
 import type { JSX, ReactNode } from 'react';
+import { GitHubIcon } from './AppIcons';
 import { XBrandIcon } from './XBrandIcon';
 import { ICON_SIZE_PX, isIconSize, type IconSize } from './icon-size';
 
@@ -83,6 +84,14 @@ export function GlobeOutlineIcon(props: PlatformIconProps): JSX.Element {
   );
 }
 
+/** GitHub's own mark, as the app draws it everywhere else. */
+function GitHubBrandIcon({
+  size = 24,
+  'aria-hidden': ariaHidden,
+}: PlatformIconProps): JSX.Element {
+  return <GitHubIcon size={size} aria-hidden={ariaHidden} />;
+}
+
 export interface PlatformMeta {
   icon: PlatformIcon;
   label: string;
@@ -95,7 +104,7 @@ export interface PlatformMeta {
  */
 const PLATFORM_META: Record<string, PlatformMeta> = {
   x: { icon: XBrandIcon, label: 'X' },
-  github: { icon: GitHubOutlineIcon, label: 'GitHub' },
+  github: { icon: GitHubBrandIcon, label: 'GitHub' },
   linkedin: { icon: LinkedInOutlineIcon, label: 'LinkedIn' },
   youtube: { icon: YouTubeOutlineIcon, label: 'YouTube' },
   website: { icon: GlobeOutlineIcon, label: 'Website' },

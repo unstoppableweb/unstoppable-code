@@ -86,17 +86,20 @@ export function createDesktopWorkspaceCommitEventHandlers(): WorkspaceCommitEven
       publishWorktreeListWrite(previous, next),
     publishWorktreeMembershipChange: () =>
       publishWorktreeLifecycleChange('worktree-list-membership'),
-    handleExternalWorktreeList: (workspaceId, read) => {
+    handleExternalWorktreeList: (workspaceId, read, previousWorktrees) => {
       // Only a complete list can tell a removed worktree from an unread row.
       if (read.authority === 'ok') {
         const worktrees = read.worktrees;
         trackDetachedWork(() =>
-          reconcileExternalWorktreeSnapshot(workspaceId, worktrees).catch(
-            (error: unknown) =>
-              logMainProcessWarn(
-                '[workspace-commit-events] external worktree cleanup failed',
-                { error },
-              ),
+          reconcileExternalWorktreeSnapshot(
+            workspaceId,
+            worktrees,
+            previousWorktrees,
+          ).catch((error: unknown) =>
+            logMainProcessWarn(
+              '[workspace-commit-events] external worktree cleanup failed',
+              { error },
+            ),
           ),
         );
       }

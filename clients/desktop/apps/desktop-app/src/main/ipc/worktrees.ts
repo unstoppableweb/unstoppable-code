@@ -201,6 +201,9 @@ export function registerWorktreeHandlers(
       if (request.worktreeId !== undefined) {
         validateId(request.worktreeId, 'worktreeId');
       }
+      if (request.worktreeName !== undefined) {
+        validateId(request.worktreeName, 'worktreeName');
+      }
       const response = (
         await projectedWorkspaceLifecycleCommands({
           dispatcher: runtime.dispatcher,
@@ -234,6 +237,9 @@ export function registerWorktreeHandlers(
               existingWorktreeIds: request.existingWorktreeIds,
               ...(request.worktreeId !== undefined && {
                 claimedWorktreeId: request.worktreeId,
+              }),
+              ...(request.worktreeName !== undefined && {
+                claimedWorktreeName: request.worktreeName,
               }),
               startPostCreateSetup: true,
               startProjectPostCreateSetup: startProjectWorktreePostCreateSetup,

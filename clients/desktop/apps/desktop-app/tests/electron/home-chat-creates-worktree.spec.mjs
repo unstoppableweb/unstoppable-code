@@ -967,7 +967,7 @@ test.describe('Home chat send', () => {
       const window = await electronApp.firstWindow();
       await new CanopyAppDriver(window).waitForShell({ timeout: 30_000 });
       const row = window.locator(
-        '[data-testid="worktree-row"][data-worktree-id="demo-main"]',
+        '[data-testid="worktree-row"][data-worktree-name="demo-main"]',
       );
       await row.click();
       await row.click({ button: 'right' });
@@ -1053,7 +1053,7 @@ test.describe('Home chat send', () => {
       const window = await electronApp.firstWindow();
       await new CanopyAppDriver(window).waitForShell({ timeout: 30_000 });
       const row = window.locator(
-        '[data-testid="worktree-row"][data-worktree-id="demo-main"]',
+        '[data-testid="worktree-row"][data-worktree-name="demo-main"]',
       );
       await row.click();
       await row.click({ button: 'right' });
@@ -1125,7 +1125,7 @@ test.describe('Home chat send', () => {
       const window = await electronApp.firstWindow();
       await new CanopyAppDriver(window).waitForShell({ timeout: 30_000 });
       const row = window.locator(
-        '[data-testid="worktree-row"][data-worktree-id="demo-main"]',
+        '[data-testid="worktree-row"][data-worktree-name="demo-main"]',
       );
       await row.click();
       await row.click({ button: 'right' });
@@ -1179,8 +1179,9 @@ test.describe('Home chat send', () => {
           const { items } = await window.api.loadProjects();
           return items
             .find((item) => item.id === projectId)
-            ?.worktrees?.find((worktree) => worktree.id === 'demo-main')
-            ?.trackedBaseBranch;
+            ?.worktrees?.find(
+              (worktree) => worktree.displayName === 'demo-main',
+            )?.trackedBaseBranch;
         }, `demo-${DEMO_APP_ID}`);
       expect(await savedBase()).toBe('retry-base');
 
@@ -1351,7 +1352,7 @@ test('combining repository worktrees opens a temporary destination and preserves
     let window = await electronApp.firstWindow();
     await new CanopyAppDriver(window).waitForShell({ timeout: 30_000 });
     const source = window.locator(
-      `[data-testid="worktree-row"][data-project-id="demo-${DEMO_APP_ID}"][data-worktree-id="demo-main"]`,
+      `[data-testid="worktree-row"][data-project-id="demo-${DEMO_APP_ID}"][data-worktree-name="demo-main"]`,
     );
     await source.click();
     await source.click({ button: 'right' });
@@ -1360,8 +1361,19 @@ test('combining repository worktrees opens a temporary destination and preserves
     await dialog
       .getByTestId('add-repo-to-worktree-modal-pill-existing')
       .click();
+    // The seeded row reads with a derived UUID, which keys the picker option.
+    const goCliWorktreeId = await window.evaluate(
+      async () =>
+        (await window.api.loadProjects()).items
+          .find((item) => item.id === 'demo-go-cli')
+          ?.worktrees.find((worktree) => worktree.displayName === 'demo-main')
+          ?.uuid,
+    );
+    expect(goCliWorktreeId).toEqual(expect.any(String));
     await dialog
-      .getByTestId('existing-worktree-picker-option-demo-go-cli-demo-main')
+      .getByTestId(
+        `existing-worktree-picker-option-demo-go-cli-${goCliWorktreeId}`,
+      )
       .click();
     await dialog.getByTestId('add-repo-to-worktree-modal-submit').click();
     await expect(dialog).toHaveCount(0, { timeout: 30_000 });
@@ -1494,6 +1506,11 @@ test.describe('Sidebar worktree create', () => {
         }),
       ).toHaveCount(1, { timeout: 30_000 });
       await expect(window.getByTestId('worktree-part')).toBeVisible();
+      // The checkout folder is named by the worktree's name; its id is a UUID.
+      const shownName = await createdRow
+        .first()
+        .getAttribute('data-worktree-name');
+      expect(shownName).toBeTruthy();
       await expect
         .poll(() =>
           execFileSync('git', ['worktree', 'list', '--porcelain'], {
@@ -1504,7 +1521,7 @@ test.describe('Sidebar worktree create', () => {
             .filter((line) => line.startsWith('worktree '))
             .map((line) => path.basename(line.slice('worktree '.length))),
         )
-        .toContain(shownId);
+        .toContain(shownName);
       // No other id ever stood in for it.
       expect(
         await window.evaluate(() => [...globalThis.__can6957SeenRowIds]),

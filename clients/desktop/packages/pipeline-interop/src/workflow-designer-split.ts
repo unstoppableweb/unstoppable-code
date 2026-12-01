@@ -20,7 +20,13 @@
  * A job with an `if` gets no implicit `success()` from the executor, so the
  * guard says it, and a failed `J` runs no path.
  */
-import { normalizeNeeds, type Job, type Pipeline, type Step } from './document';
+import {
+  normalizeNeeds,
+  type Job,
+  type Pipeline,
+  type PipelineScalar,
+  type Step,
+} from './document';
 import { parseRouterRoutes } from './router-step';
 
 export const SPLIT_ROUTER_USES = 'builtin/router';
@@ -256,4 +262,102 @@ export function routerLacksInput(step: Step): boolean {
     value === null ||
     (typeof value === 'string' && value.trim() === '');
   return blank(input.text) && blank(input.text_file);
+}
+
+/**
+ * The router inputs Split Setup edits (CAN-7836 phase 06). Its `routes`, its
+ * action and its ID change only through the split's path edits.
+ */
+export type WorkflowRouterField =
+  | 'text'
+  | 'criteria'
+  | 'model'
+  | 'system_prompt';
+
+/**
+ * What a router input holds, as Split Setup shows it: unset; text, read as
+ * the executor passes a `with` value to the action (`String(value)`, so a
+ * number shows as its digits); or held, a value its field can't show and
+ * write back. `null` (`criteria:` with no value) and objects are held, and
+ * so is a model that is an expression or spans lines, which the model
+ * picker can't show.
+ */
+export type WorkflowRouterValue =
+  | { readonly kind: 'unset' }
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'held'; readonly text: string };
+
+export function readWorkflowRouterInput(
+  step: Step,
+  key: WorkflowRouterField,
+): WorkflowRouterValue {
+  const input: unknown = step.with;
+  if (!isRecord(input) || !own(input, key)) return { kind: 'unset' };
+  const value = input[key];
+  if (value === undefined) return { kind: 'unset' };
+  if (
+    typeof value !== 'string' &&
+    typeof value !== 'number' &&
+    typeof value !== 'boolean'
+  )
+    return {
+      kind: 'held',
+      text: value === null ? '' : (JSON.stringify(value) ?? ''),
+    };
+  const text = String(value);
+  if (key === 'model' && (text.includes('${{') || /[\r\n]/.test(text)))
+    return { kind: 'held', text };
+  return { kind: 'text', text };
+}
+
+/**
+ * The router step with one Setup input set as typed. `text` keeps a blank
+ * as written, as the panel always has: the router refuses blank text when
+ * it runs, which Setup shows as a hint. The others remove a blank, and
+ * `undefined` removes any, so the action's default applies. Only that key
+ * changes, in its place, and a value that reads the same as the stored one
+ * returns the step unchanged.
+ */
+export function setWorkflowRouterInput(
+  step: Step,
+  key: WorkflowRouterField,
+  value: string | undefined,
+): Step {
+  const current = readWorkflowRouterInput(step, key);
+  const next = value === '' && key !== 'text' ? undefined : value;
+  if (
+    next === undefined
+      ? current.kind === 'unset'
+      : current.kind === 'text' && current.text === next
+  )
+    return step;
+  const entries: [string, PipelineScalar][] = Object.entries(
+    step.with ?? {},
+  ).filter(([name]) => next !== undefined || name !== key);
+  if (next !== undefined) {
+    const at = entries.findIndex(([name]) => name === key);
+    if (at >= 0) entries[at] = [key, next];
+    else entries.push([key, next]);
+  }
+  const result: Step = { ...step };
+  if (entries.length > 0) result.with = Object.fromEntries(entries);
+  else delete result.with;
+  return result;
+}
+
+/**
+ * Whether the router reads what it decides on from `text_file`, in place
+ * of `text` (`resolveText` in the router's runner: a nonblank `text_file`
+ * wins).
+ */
+export function workflowRouterReadsFile(step: Step): boolean {
+  const input: unknown = step.with;
+  if (!isRecord(input) || !own(input, 'text_file')) return false;
+  const value = input.text_file;
+  return (
+    (typeof value === 'string' ||
+      typeof value === 'number' ||
+      typeof value === 'boolean') &&
+    String(value).trim() !== ''
+  );
 }

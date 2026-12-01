@@ -638,6 +638,113 @@ export async function requestCanopyCloudJson<T>(
   });
 }
 
+/** A bounded, unparsed answer from {@link requestCanopyCloudRaw}. */
+export interface CanopyCloudRawResponse {
+  readonly status: number;
+  readonly contentType: string | null;
+  /**
+   * The body as UTF-8 text, or null when it exceeded `maxResponseBytes` or
+   * the request asked for `responseAs: 'bytes'`.
+   */
+  readonly text: string | null;
+  /**
+   * The same body as bytes (an artifact poster, CAN-8231); absent when it
+   * exceeded `maxResponseBytes`.
+   */
+  readonly bytes?: Uint8Array;
+  /** The response headers. */
+  readonly headers?: Headers;
+}
+
+/**
+ * One authenticated request whose status and body the caller interprets
+ * itself (shared artifacts, CAN-8018): a non-OK status is returned, not
+ * thrown, so a protocol error payload keeps its kind and code. Never retried
+ * and never redirected (`redirect: 'error'`), so the desktop key reaches only
+ * the configured cloud origin. Transport failures and timeouts throw
+ * `network-error`. The body is read up to `maxResponseBytes`; with
+ * `responseAs: 'bytes'` it is never decoded to text (a binary body,
+ * CAN-8238).
+ */
+export async function requestCanopyCloudRaw(
+  pathname: string,
+  init: {
+    readonly method: 'GET' | 'POST' | 'PUT';
+    readonly headers: Readonly<Record<string, string>>;
+    /** Absent for a `GET`. */
+    readonly body?: string | Uint8Array<ArrayBuffer>;
+    readonly timeoutMs: number;
+    readonly maxResponseBytes: number;
+    readonly credentialContext: CanopyCloudCredentialContext;
+    /** `bytes`: answer the body as bytes only, with `text` null. */
+    readonly responseAs?: 'bytes';
+  },
+): Promise<CanopyCloudRawResponse> {
+  if (!pathname.startsWith('/') || pathname.startsWith('//'))
+    throw new CanopyCloudClientError(
+      'invalid-response',
+      'Refused a cloud request path that is not origin-relative.',
+    );
+  const { baseUrl, apiKey } = init.credentialContext;
+  const url = buildCloudPath(baseUrl, pathname);
+  let handle: Awaited<ReturnType<typeof fetchCanopyCloud>> | null = null;
+  try {
+    handle = await fetchCanopyCloud(url, {
+      method: init.method,
+      body: init.body,
+      redirect: 'error',
+      timeoutMs: init.timeoutMs,
+      headers: {
+        ...init.headers,
+        Authorization: `Bearer ${apiKey}`,
+      },
+    });
+    const response = handle.response;
+    const declared = Number(response.headers.get('content-length') ?? NaN);
+    if (Number.isFinite(declared) && declared > init.maxResponseBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      return {
+        status: response.status,
+        contentType: response.headers.get('content-type'),
+        text: null,
+      };
+    }
+    const reader = response.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    if (reader) {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > init.maxResponseBytes) {
+          await reader.cancel().catch(() => undefined);
+          return {
+            status: response.status,
+            contentType: response.headers.get('content-type'),
+            text: null,
+          };
+        }
+        chunks.push(value);
+      }
+    }
+    const body = Buffer.concat(chunks, size);
+    return {
+      status: response.status,
+      contentType: response.headers.get('content-type'),
+      headers: response.headers,
+      text: init.responseAs === 'bytes' ? null : body.toString('utf8'),
+      // A Buffer already is a Uint8Array; no second copy.
+      bytes: body,
+    };
+  } catch (error) {
+    if (error instanceof CanopyCloudClientError) throw error;
+    throw networkErrorFromFailure(error, handle?.didTimeout());
+  } finally {
+    handle?.cleanup();
+  }
+}
+
 /** Ensure the caller's organization-local default Chats definition. */
 export async function ensureOrgDefaultChats(
   request: EnsureOrgDefaultChatsRequest,

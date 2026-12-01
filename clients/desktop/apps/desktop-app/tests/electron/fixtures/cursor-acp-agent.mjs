@@ -136,6 +136,8 @@ if (process.argv.includes('login')) {
 } else {
   let cwd;
   let promptId;
+  let promptCount = 0;
+  let interruptedPrompt;
   let cancelled = false;
   let loaded = false;
   let mcpServers = [];
@@ -527,6 +529,33 @@ if (process.argv.includes('login')) {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...data }) + '\n');
   const reply = (id, result) => send({ id, result });
 
+  async function reportShellFailure(status, preliminaryCompletion = false) {
+    const input = { command: 'echo example' };
+    update({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'shell',
+      title: 'Shell',
+      kind: 'execute',
+      status: 'pending',
+      rawInput: input,
+    });
+    const decision = await hook('Shell', input, { toolUseId: 'shell' });
+    if (decision.permission !== 'allow')
+      throw new Error('Expected shell approval');
+    if (preliminaryCompletion)
+      update({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'shell',
+        status: 'completed',
+      });
+    update({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'shell',
+      status: status,
+      rawOutput: { exitCode: 1 },
+    });
+  }
+
   async function hook(toolName, input, options = {}) {
     const encoded = cwd
       .replace(/[^a-zA-Z0-9]/g, '-')
@@ -612,6 +641,10 @@ if (process.argv.includes('login')) {
   async function prompt(id, params) {
     promptId = id;
     await writeFile(
+      path.join(process.env.CURSOR_DATA_DIR, 'fixture-prompt-count'),
+      String(++promptCount),
+    );
+    await writeFile(
       path.join(process.env.CURSOR_DATA_DIR, 'fixture-args.json'),
       JSON.stringify(process.argv.slice(2)),
     );
@@ -624,6 +657,70 @@ if (process.argv.includes('login')) {
       path.join(process.env.CURSOR_DATA_DIR, 'fixture-prompt.txt'),
       text,
     );
+    if (interruptedPrompt) {
+      const first = interruptedPrompt;
+      interruptedPrompt = undefined;
+      if (
+        first.sessionId !== params.sessionId ||
+        text.includes('CURSOR_CHAT_E2E_')
+      )
+        throw new Error(
+          'Recovery must continue the original session without replay',
+        );
+      if (first.text.endsWith('REJECTED_FOLLOWUP')) {
+        update({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'proxy-dispatch-overlap-1' },
+        });
+        send({
+          id,
+          error: { code: -32603, message: 'Continuation connection lost' },
+        });
+        return;
+      }
+      if (first.text.endsWith('HTTP2_RECEIPTS')) {
+        await mcpToolCall(
+          'same-id',
+          mcpServers.find((server) => server.name === 'fixture-mcp'),
+          'check',
+          { command: 'second' },
+          { requestPermission: true },
+        );
+      }
+      if (first.text.endsWith('FOLLOWUP_SHELL'))
+        await reportShellFailure('completed');
+      if (first.text.endsWith('PENDING_FOLLOWUP')) {
+        update({
+          sessionUpdate: 'tool_call',
+          toolCallId: 'followup-write',
+          title: 'Write',
+          kind: 'edit',
+          status: 'in_progress',
+        });
+        reply(id, { stopReason: 'end_turn' });
+        return;
+      }
+      const recovered = !first.text.includes('RESET_TWICE');
+      update({
+        sessionUpdate: 'agent_message_chunk',
+        content: {
+          type: 'text',
+          text: first.text.endsWith('PLAN_UNICODE')
+            ? 'proposal</proposed_plan>'
+            : first.text.endsWith('PLAN_SPLIT')
+              ? 'second part.</proposed_plan>'
+              : first.text.endsWith('PLAN_REPLACE')
+                ? '<proposed_plan>New proposal</proposed_plan>'
+                : recovered
+                  ? first.text.endsWith('PLAN_COMPLETE')
+                    ? 'The plan is ready.'
+                    : 'Finished the remaining work.'
+                  : '\n\nError: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)',
+        },
+      });
+      reply(id, { stopReason: 'end_turn' });
+      return;
+    }
     if (text.includes('CURSOR_DELEGATION_')) {
       await writeFile(
         path.join(process.env.CURSOR_DATA_DIR, 'fixture-history.json'),
@@ -1246,14 +1343,59 @@ if (process.argv.includes('login')) {
     // recorded decision must authorize exactly the invocation it was made
     // for. A permission request is sent only where each mode needs one, and
     // `duplicate` repeats the terminal notification without a second start.
+    const limit = ['max_tokens', 'max_turn_requests'].find(
+      (reason) =>
+        text.endsWith('LOST_HTTP_REPLY_' + reason) ||
+        text.endsWith('UNSETTLED_FALLBACK_' + reason),
+    );
+    const laterDenial = text.endsWith('HTTP2_LATER_PROXY_DENIAL');
+    const mixedDenial =
+      laterDenial || text.endsWith('HTTP2_OVERLAPPING_HTTP_DENIAL');
+    const noSettlement = text.includes('HTTP2_UNSETTLED_');
+    const amendedHttpError =
+      text.endsWith('HTTP2_AMENDED_HTTP_ERROR') ||
+      text.endsWith('HTTP2_AMENDED_FALLBACK_ERROR');
+    const completedHttpError =
+      amendedHttpError ||
+      text.endsWith('HTTP2_COMPLETED_HTTP_ERROR') ||
+      text.endsWith('HTTP2_COMPLETED_FALLBACK_ERROR');
+    const lostHttpReply =
+      completedHttpError ||
+      noSettlement ||
+      Boolean(limit) ||
+      text.endsWith('CURSOR_CHAT_E2E_HTTP2_LOST_HTTP_REPLY') ||
+      text.endsWith('CURSOR_CHAT_E2E_HTTP2_LOST_FALLBACK_REPLY');
+    const fallbackOnly =
+      text.endsWith('HTTP2_AMENDED_FALLBACK_ERROR') ||
+      text.endsWith('HTTP2_COMPLETED_FALLBACK_ERROR') ||
+      text.includes('HTTP2_UNSETTLED_FALLBACK') ||
+      text.endsWith('CURSOR_CHAT_E2E_HTTP2_LOST_FALLBACK_REPLY');
+    const overlapFailure = text.endsWith(
+      'CURSOR_CHAT_E2E_HTTP2_OVERLAPPING_HTTP_FAILURE',
+    );
+    const overlappingHttp =
+      mixedDenial ||
+      overlapFailure ||
+      text.endsWith('CURSOR_CHAT_E2E_HTTP2_OVERLAPPING_HTTP');
+    const failedStdio = text.endsWith('CURSOR_CHAT_E2E_HTTP2_FAILED_STDIO');
+    const recoverAfterStdio =
+      failedStdio || text.endsWith('CURSOR_CHAT_E2E_HTTP2_AFTER_STDIO');
+    const recoverAfterHttpFailure = text.endsWith(
+      'CURSOR_CHAT_E2E_HTTP2_AFTER_HTTP_FAILURE',
+    );
     if (
+      lostHttpReply ||
+      overlappingHttp ||
+      recoverAfterHttpFailure ||
+      recoverAfterStdio ||
       text.endsWith('CURSOR_CHAT_E2E_REUSED_ACP_DECISION') ||
       text.endsWith('CURSOR_CHAT_E2E_REAPPROVED_ACP_DECISION') ||
       text.endsWith('CURSOR_CHAT_E2E_DUPLICATE_ACP_COMPLETION')
     ) {
-      const reapproved = text.endsWith(
-        'CURSOR_CHAT_E2E_REAPPROVED_ACP_DECISION',
-      );
+      const reapproved =
+        overlappingHttp ||
+        recoverAfterStdio ||
+        text.endsWith('CURSOR_CHAT_E2E_REAPPROVED_ACP_DECISION');
       const duplicate = text.endsWith(
         'CURSOR_CHAT_E2E_DUPLICATE_ACP_COMPLETION',
       );
@@ -1269,10 +1411,20 @@ if (process.argv.includes('login')) {
         status: 'pending',
         rawInput: input,
       };
-      for (let attempt = 1; attempt <= 2; attempt += 1) {
+      for (
+        let attempt = 1;
+        attempt <=
+        (failedStdio || recoverAfterHttpFailure || lostHttpReply
+          ? 1
+          : mixedDenial && !laterDenial
+            ? 3
+            : 2);
+        attempt += 1
+      ) {
+        if (overlappingHttp) call.toolCallId = 'overlap-' + attempt;
         if (attempt === 1 || !duplicate)
           update({ sessionUpdate: 'tool_call', ...call });
-        if (attempt === 1 || reapproved)
+        if (!fallbackOnly && (attempt === 1 || reapproved))
           await new Promise((resolve) => {
             const requestId = `reused-acp-permission-${attempt}`;
             permissions.set(requestId, resolve);
@@ -1297,14 +1449,98 @@ if (process.argv.includes('login')) {
               },
             });
           });
+        if (overlappingHttp) continue;
+        if (lostHttpReply)
+          update({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'proxy-dispatch-overlap-1' },
+          });
+
+        if (noSettlement) continue;
+        if (amendedHttpError)
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: call.toolCallId,
+            status: 'completed',
+          });
         update({
           sessionUpdate: 'tool_call_update',
           toolCallId: call.toolCallId,
-          status: 'completed',
-          rawOutput: { ok: true },
+          status:
+            !completedHttpError &&
+            (failedStdio || recoverAfterHttpFailure || lostHttpReply)
+              ? 'failed'
+              : 'completed',
+          rawOutput: failedStdio
+            ? { error: 'Tool execution failed' }
+            : recoverAfterHttpFailure
+              ? { error: 'Authentication failed before proxy dispatch' }
+              : lostHttpReply
+                ? { error: 'Connection closed before the upstream reply' }
+                : { ok: true },
         });
       }
-      reply(id, { stopReason: 'end_turn' });
+      if (mixedDenial) {
+        for (const i of laterDenial ? [1, 2] : [1, 2, 3]) {
+          if (laterDenial && i === 2)
+            update({
+              sessionUpdate: 'tool_call',
+              ...call,
+              toolCallId: 'overlap-3',
+            });
+          update({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'proxy-dispatch-overlap-' + i },
+          });
+          if (i === 1)
+            update({
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'overlap-1',
+              status: 'failed',
+            });
+        }
+        update({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'overlap-2',
+          status: 'completed',
+          rawOutput: { value: 'confirmed-sibling-result' },
+        });
+        update({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'overlap-3',
+          status: 'failed',
+        });
+      } else if (overlappingHttp) {
+        for (const id of ['overlap-1', 'overlap-2']) {
+          update({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'proxy-dispatch-' + id },
+          });
+          update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: id,
+            status:
+              overlapFailure && id === 'overlap-1' ? 'failed' : 'completed',
+            rawOutput: { ok: !(overlapFailure && id === 'overlap-1') },
+          });
+        }
+      }
+      if (
+        lostHttpReply ||
+        overlappingHttp ||
+        recoverAfterStdio ||
+        recoverAfterHttpFailure
+      ) {
+        interruptedPrompt = { sessionId: params.sessionId, text };
+        update({
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: '\n\nError: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)',
+          },
+        });
+      }
+      reply(id, { stopReason: limit ?? 'end_turn' });
       return;
     }
     // Completion-backstop cases, parameterised as
@@ -1653,24 +1889,112 @@ if (process.argv.includes('login')) {
       return;
     }
     if (text.includes('CURSOR_CHAT_E2E_PROVIDER_ERROR')) {
+      if (text.includes('HTTP2'))
+        interruptedPrompt = { sessionId: params.sessionId, text };
+      if (text.endsWith('HTTP2_RECEIPTS')) {
+        await mcpToolCall(
+          'same-id',
+          mcpServers.find((server) => server.name === 'fixture-mcp'),
+          'check',
+          { command: 'first' },
+          { requestPermission: true },
+        );
+      }
+      if (
+        text.endsWith('HTTP2_FAILED_SHELL') ||
+        text.endsWith('HTTP2_NONZERO_SHELL') ||
+        text.endsWith('HTTP2_UPDATED_SHELL')
+      ) {
+        await reportShellFailure(
+          text.endsWith('HTTP2_FAILED_SHELL') ? 'failed' : 'completed',
+          text.endsWith('HTTP2_UPDATED_SHELL'),
+        );
+      }
+      if (text.endsWith('HTTP2_RECOVER')) {
+        const file = path.join(cwd, 'before-interruption.txt');
+        const input = { file_path: file, content: 'once' };
+        const toolCallId = 'before-interruption';
+        update({
+          sessionUpdate: 'tool_call',
+          toolCallId,
+          title: 'Write',
+          kind: 'edit',
+          status: 'pending',
+          rawInput: input,
+        });
+        const decision = await hook('Write', input, { toolUseId: toolCallId });
+        if (decision.permission !== 'allow')
+          throw new Error('Expected fixture write approval');
+        await writeFile(file, 'once', { flag: 'wx' });
+        update({
+          sessionUpdate: 'tool_call_update',
+          toolCallId,
+          status: 'completed',
+          rawOutput: { written: true },
+        });
+      }
+      if (text.includes('UNFINISHED')) {
+        update({
+          sessionUpdate: 'tool_call',
+          toolCallId: 'pending-write',
+          title: 'Write',
+          kind: 'edit',
+          status: 'in_progress',
+        });
+      }
+      if (text.endsWith('UNFINISHED_REUSED')) {
+        update({
+          sessionUpdate: 'tool_call',
+          toolCallId: 'pending-write',
+          title: 'Think',
+          kind: 'think',
+          status: 'completed',
+        });
+      }
+      if (text.includes('HTTP2_PLAN_')) {
+        update({
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: text.endsWith('PLAN_UNICODE')
+              ? 'İ<proposed_plan>Old proposal</PROPOSED_PLAN><proposed_plan>New '
+              : text.endsWith('PLAN_SPLIT')
+                ? '<proposed_plan>First part, '
+                : '<proposed_plan>Old proposal</proposed_plan>',
+          },
+        });
+      }
       await writeFile(
         path.join(process.env.CURSOR_DATA_DIR, 'fixture-history.json'),
         JSON.stringify({ remembered: false }),
       );
       update({
         sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'Starting the request.' },
+        content: {
+          type: 'text',
+          text: text.includes('HTTP2_PLAN_') ? '' : 'Starting the request.',
+        },
       });
-      // Exact observed pinned CLI error notification, followed by a normal
-      // prompt result: this must still end the Canopy turn as failed.
+      // Cursor sends both the provider envelope and ordinary prose as text.
+      const errorText = text.includes('PROVIDER_ERROR_HTTP2')
+        ? '\n\nError: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)'
+        : '\n\nError: RetriableError: [resource_exhausted] Error';
       update({
         sessionUpdate: 'agent_message_chunk',
         content: {
           type: 'text',
-          text: '\n\nError: RetriableError: [resource_exhausted] Error',
+          text: text.endsWith('QUOTED') ? 'Example:' + errorText : errorText,
         },
       });
-      reply(id, { stopReason: 'end_turn' });
+      if (text.endsWith('LATER_OUTPUT')) {
+        update({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'The connection recovered.' },
+        });
+      }
+      reply(id, {
+        stopReason: text.includes('HTTP2_STOP') ? 'cancelled' : 'end_turn',
+      });
       return;
     }
     if (text.includes('CURSOR_CHAT_E2E_SETTINGS_REQUIRED')) {
@@ -1681,6 +2005,113 @@ if (process.argv.includes('login')) {
       update({
         sessionUpdate: 'agent_message_chunk',
         content: { type: 'text', text: '\n\nCheck your settings to continue' },
+      });
+      reply(id, { stopReason: 'end_turn' });
+      return;
+    }
+    if (text.includes('CURSOR_WEB_DENIAL_')) {
+      for (const kind of ['fetch', 'search']) {
+        const fetch = kind === 'fetch';
+        const target = fetch ? 'https://example.invalid/help' : 'fixture topic';
+        const toolCallId = 'stream-' + kind;
+        update({
+          sessionUpdate: 'tool_call',
+          toolCallId,
+          status: 'pending',
+          kind,
+          title: fetch
+            ? 'Web Fetch: ' + target
+            : 'Web Search: "' + target + '"',
+          rawInput: fetch ? { url: target } : { searchTerm: target },
+        });
+        if (!text.includes('NO_DECISION')) {
+          const allowed = await new Promise((resolve) => {
+            const id = 'permission-' + kind;
+            permissions.set(id, resolve);
+            send({
+              id,
+              method: 'session/request_permission',
+              params: {
+                sessionId: 'cursor-fixture-session',
+                toolCall: {
+                  toolCallId: 'web_' + kind + '_1',
+                  kind,
+                  status: 'pending',
+                  title:
+                    (fetch ? 'Fetch ' : 'Web search: ') +
+                    target +
+                    (text.includes('MISMATCH') ? '/other' : ''),
+                },
+                options: [
+                  {
+                    optionId: 'allow-once',
+                    name: 'Allow once',
+                    kind: 'allow_once',
+                  },
+                  {
+                    optionId: 'reject-once',
+                    name: 'Reject',
+                    kind: 'reject_once',
+                  },
+                ],
+              },
+            });
+          });
+          if (allowed) throw new Error('Expected a denial');
+        }
+        const terminal = {
+          sessionUpdate: 'tool_call_update',
+          toolCallId,
+          status: 'completed',
+          rawOutput: text.includes('SERVICE_ERROR')
+            ? { error: 'Remote service returned HTTP 403' }
+            : { rejected: true, reason: 'User rejected' },
+        };
+        update(terminal);
+        if (text.includes('REPEATED')) update(terminal);
+        if (text.includes('THEN_SUCCESS'))
+          update({ ...terminal, rawOutput: { success: true } });
+      }
+      update({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Continued locally.' },
+      });
+      reply(id, { stopReason: 'end_turn' });
+      return;
+    }
+    if (text.includes('CURSOR_NATIVE_LINT_REPORT')) {
+      const toolCallId = 'lint-report';
+      const paths = text.includes('_NAMED') ? ['fixture.ts'] : [];
+      update({
+        sessionUpdate: 'tool_call',
+        toolCallId,
+        kind: 'read',
+        title: 'Read Lints',
+        status: 'pending',
+        rawInput: {},
+      });
+      update({
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        title: paths.length ? 'Read Lints `fixture.ts`' : 'Read Lints',
+        rawInput: { paths },
+      });
+      update({
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        status: 'in_progress',
+      });
+      update({
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        status: 'completed',
+        rawOutput: text.includes('_ERROR')
+          ? { error: 'Diagnostics unavailable' }
+          : { totalFiles: 0, totalDiagnostics: 0 },
+      });
+      update({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Continued after lint.' },
       });
       reply(id, { stopReason: 'end_turn' });
       return;

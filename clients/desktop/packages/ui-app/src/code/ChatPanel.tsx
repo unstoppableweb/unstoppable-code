@@ -50,6 +50,7 @@ import {
   QueuedMessageReason,
   UnsavedMessageEdits,
   useCompactQueue,
+  useComposerNoticeSlot,
   type UnsavedMessageEdit,
 } from '@canopy/ui-shared/components';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
@@ -988,10 +989,17 @@ export function ChatPanel({
     .filter((message) => message.retryBlockedReason === 'insufficient_credits')
     .map((message) => message.id)
     .join('|');
-  const creditHeld =
+  const creditHeldOffered =
     !queuedCreditNoticeHandled &&
     heldKey !== '' &&
     heldKey !== dismissedHeldKey;
+  // A member of the chat's one-notice slot from outside the composer's
+  // stack: it renders only while it holds the slot.
+  const creditHeldSlot = useComposerNoticeSlot(
+    creditHeldOffered ? 'credits-held' : null,
+    { label: 'chat-panel-credits-held' },
+  );
+  const creditHeld = creditHeldOffered && creditHeldSlot === 'shown';
   const queuedList =
     creditHeld ||
     (!compactQueue && waitingQueuedMessages.length > 0) ||

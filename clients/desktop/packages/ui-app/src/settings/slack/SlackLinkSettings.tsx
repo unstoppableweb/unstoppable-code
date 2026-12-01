@@ -1,23 +1,34 @@
 'use client';
 
-import { useEffect, useRef, useState, type JSX } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type JSX,
+  type ReactNode,
+} from 'react';
 import {
   Button,
   DelayedLoadingPlaceholder,
-  Divider,
+  DetailMoreMenu,
   ErrorBanner,
   Notice,
   NoticeButton,
+  SettingsButtonRow,
+  SettingsMarkLabel,
+  SettingsRowsGroup,
+  SettingsRowsRow,
   SettingsSelect,
+  StatusLabel,
 } from '@canopy/ui-shared/components';
 import {
-  SETTINGS_CARD_CLASS,
-  SETTINGS_CARD_GROUP_CLASS,
-  SETTINGS_CARD_ROW_CLASS,
-} from '@canopy/ui-shared/components/settings/SettingsCard';
-import { SlackIcon } from '@canopy/ui-shared/icons/AppIcons';
+  ComputerIcon,
+  LogoutIcon,
+  SlackColorIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
 import type {
-  AccountSlackLinks,
   SlackAccountLink,
   SlackLinkComputer,
 } from '@canopy/protocol/settings/account-slack-link';
@@ -39,32 +50,31 @@ import { withPrivacyClass } from '../account/privacy-class';
 import {
   isSlackCallbackOutcome,
   SLACK_ADD_FIRST_LINK_LABEL,
+  SLACK_ADD_TO_SLACK_LABEL,
   SLACK_CARD_TITLE,
   SLACK_CHANGE_COMPUTER_LABEL,
-  SLACK_COMPUTER_OFFLINE_LABEL,
+  SLACK_CONNECT_ANOTHER_LABEL,
   SLACK_CONNECTED_ANNOUNCEMENT,
-  SLACK_CONNECTED_LABEL,
+  SLACK_CONNECT_UNFINISHED_TITLE,
   SLACK_CONSENT_THIS_COMPUTER,
   SLACK_CONSENT_UNPICKED,
-  SLACK_CONNECT_UNFINISHED_TITLE,
   SLACK_CONTINUE_IN_BROWSER_TEXT,
   SLACK_LISTEN_SAVE_FAILED_TEXT,
   SLACK_NO_COMPUTER_TITLE,
-  SLACK_NOT_CONNECTED_LABEL,
-  SLACK_STATUS_LABELS,
   SLACK_THIS_COMPUTER_NOT_LISTENING_TEXT,
   SLACK_NOT_OFFERED_NEXT_STEP_TEXT,
   SLACK_UNAVAILABLE_TEXT,
   SLACK_UNPAIRED_CHANGE_TEXT,
   SLACK_USE_THIS_COMPUTER_LABEL,
+  slackActiveLinkText,
   slackAttentionText,
   slackCallbackOutcomeText,
   slackCardSubtitle,
   slackConnectRefusalText,
   slackConsentText,
+  slackLinkedCardSubtitle,
   slackMoveRefusalText,
   slackMovedElsewhereText,
-  SLACK_CONNECT_ANOTHER_LABEL,
   slackNewWorkspaceText,
   slackNoComputerText,
   slackOfflineLinkText,
@@ -79,42 +89,53 @@ import {
   type SlackThisComputerState,
 } from './slack-settings-host';
 import { useSlackLinks, type SlackLinksController } from './use-slack-links';
-import {
-  ProviderSectionHeader,
-  type ProviderSectionStatus,
-} from '../layout/ProviderSectionHeader';
+
+/**
+ * Slack's mark, in the row's mark column like GitHub's and Linear's, in
+ * Slack's own colors: the row names Slack as the thing being connected.
+ */
+const SLACK_MARK = <SlackColorIcon size="md" className="shrink-0" />;
 
 // ---------------------------------------------------------------------------
 // Account → Integrations → Slack (CAN-7606): link a Slack account to this
 // account and one computer paired for agents.
 //
-// One row per link, one decision per row. Recovery and change-computer
-// actions sit on one line under the text (the fix first, then Change
-// computer), and Disconnect sits beside the workspace details:
-// - active: the workspace and where mentions go;
+// The section says what a mention does once, in its first row. Under it,
+// one row per link, one line and at most one button each (Daniil,
+// 2026-11-26); Disconnect is in each row's More menu:
+// - active: the workspace and the computer its mentions start work on;
 // - paused: says so and points to External agents, where Pause and Resume
 //   live beside the connection's computer and access;
-// - needs attention: why, with the one button that fixes it (Connect again,
-//   Add to Slack, Change computer for an unpaired computer, or Turn on for
-//   this desktop when it isn't listening);
-// - offline computer: says so, with Change computer (and, on a desktop that
-//   isn't that computer, Use this computer), and the header dot turns amber.
+// - needs attention: why, in the attention ink, with the one button that
+//   fixes it (Connect again, Add to Slack, Change computer for an unpaired
+//   computer, or Turn on for this desktop when it isn't listening);
+// - offline computer: says so, with the one button that fixes it (Use this
+//   computer on a desktop that isn't that computer, else Change computer).
 // Change computer moves a link to another of the person's computers with no
-// new Slack sign-in (`account.slack.link.move`). The bot's offline reply
-// opens it (`?slack=change`).
-// Below the links, Connect. With no link yet it is the call to action: a
-// computer picker with Connect Slack, the consent line, and "Is your
-// workspace new to …? Add it to Slack first.", which opens `/slack` before
-// any connect attempt fails (CAN-7689). Once a workspace is connected it
-// folds into a quiet Connect another Slack workspace that opens the same
-// form; the bot's setup link (`?slack=connect`) opens it. On web the picker
-// lists the computers paired for agents, or the section says how to set one
-// up when there is none. On desktop it starts at this computer, which
-// Connect pairs and links itself, and lists the person's other computers,
-// which continue in the browser at Slack's consent page; the section reads
-// again until the link lands.
+// new Slack sign-in (`account.slack.link.move`). Where it is the fix it is
+// the row's button; on any other link that can move it is in the More menu.
+// Its picker opens under the row, with Save and Cancel. The bot's offline
+// reply opens it (`?slack=change`).
+// Then "Connect another workspace", a row that is itself the action, with
+// Add to Slack beside it for a workspace that doesn't have the app yet.
+// Where there is a computer to choose, the row opens the connect form
+// instead: the picker, Connect and Cancel. The bot's setup link
+// (`?slack=connect`) opens it.
+// With no link yet, Connect is the first row: a computer picker with Connect
+// Slack, the consent line, and "Is your workspace new to …? Add it to Slack
+// first.", which opens `/slack` before any connect attempt fails (CAN-7689).
+// On web the picker lists the computers paired for agents, or the section
+// says how to set one up when there is none. On desktop it starts at this
+// computer, which Connect pairs and links itself, and lists the person's
+// other computers, which continue in the browser at Slack's consent page;
+// the section reads again until the link lands.
 // A `?slack=` outcome shows once and leaves the address bar.
 // Other states: loading, load failure, and Unavailable (one line).
+//
+// State is said in the first row's one line, not in a notice: a connect
+// waiting on the browser, a link that moved to another computer, and an
+// outcome that is not a failure (a cancelled sign-in). A notice is for a
+// failure or for something to act on.
 // ---------------------------------------------------------------------------
 
 const SLACK_INSTALL_PATH = '/slack';
@@ -168,13 +189,8 @@ function useCallbackOutcome(): {
       scroll: false,
     });
   }, [raw, router, pathname]);
-  return {
-    outcome,
-    dismiss: () => setOutcome(null),
-    linked,
-    changeRequested,
-    connectRequested,
-  };
+  const dismiss = useCallback((): void => setOutcome(null), []);
+  return { outcome, dismiss, linked, changeRequested, connectRequested };
 }
 
 function OutcomeNotice({
@@ -205,11 +221,7 @@ function OutcomeNotice({
     );
   return (
     <Notice
-      intent={
-        outcome === 'not_installed' || outcome === 'forwarded_workspace'
-          ? 'attention'
-          : 'neutral'
-      }
+      intent="attention"
       onDismiss={onDismiss}
       data-testid="slack-link-outcome"
       actions={
@@ -223,6 +235,16 @@ function OutcomeNotice({
   );
 }
 
+/**
+ * An outcome that is news, not a problem (a cancelled sign-in, Slack not
+ * offered): the first row says it in its one line instead of a notice.
+ */
+function isQuietOutcome(
+  outcome: SlackCallbackNoticeOutcome | null,
+): outcome is 'cancelled' | 'unavailable' {
+  return outcome === 'cancelled' || outcome === 'unavailable';
+}
+
 function ConnectStateNotice({
   controller,
 }: {
@@ -232,18 +254,10 @@ function ConnectStateNotice({
   const state = controller.connectState;
   switch (state.kind) {
     case 'idle':
-      return null;
+    // The first row says these two in its one line of state.
     case 'continue_in_browser':
-      if (state.dismissed === true) return null;
-      return (
-        <Notice
-          intent="neutral"
-          onDismiss={controller.dismissConnectNotice}
-          data-testid="slack-link-continue-in-browser"
-        >
-          {SLACK_CONTINUE_IN_BROWSER_TEXT}
-        </Notice>
-      );
+    case 'moved_elsewhere':
+      return null;
     case 'start_refused':
       return (
         <Notice
@@ -276,16 +290,6 @@ function ConnectStateNotice({
           data-testid="slack-link-move-refused"
         >
           {slackMoveRefusalText(state.reason)}
-        </Notice>
-      );
-    case 'moved_elsewhere':
-      return (
-        <Notice
-          intent="neutral"
-          onDismiss={controller.dismissConnectNotice}
-          data-testid="slack-link-moved-elsewhere"
-        >
-          {slackMovedElsewhereText(state.computerName, brand.displayName)}
         </Notice>
       );
   }
@@ -399,8 +403,8 @@ function canChangeLink(
  * is done. On desktop, "This computer" moves it here when this computer is
  * paired and turns listening on, else runs the one-click Connect, which
  * pairs it and signs in to Slack again. Starting Connect counts as done: the
- * form closes and the section's notice shows Connect's progress and
- * outcome. So does a link that ended meanwhile: the refresh drops its row.
+ * form closes and the section shows Connect's progress and outcome. So does
+ * a link that ended meanwhile: the refresh drops its row.
  */
 function moveLinkFor(
   controller: SlackLinksController,
@@ -436,7 +440,7 @@ function moveLinkFor(
   };
 }
 
-/** Change computer, in place of the row's detail: the picker and Save. */
+/** Change computer, under the row's line: the picker, Save and Cancel. */
 function ChangeComputerForm({
   link,
   options,
@@ -467,7 +471,7 @@ function ChangeComputerForm({
       <SettingsSelect
         aria-label="Computer"
         placeholder="Choose a computer"
-        width="field"
+        width="wide"
         options={options}
         value={value}
         onValueChange={setValue}
@@ -558,20 +562,22 @@ function LinkRow({
   // On a desktop that isn't the offline computer, the one-click fix.
   const useThisComputer = offline && hostConnectsItself;
   const unpaired = isUnpairedLink(link);
-  // Offline or unpaired, moving is the fix, so it's a button; on a working
-  // link it's a quiet link under the text.
-  const moveIsTheFix = offline || unpaired;
+  // Offline or unpaired, moving is the fix, so Change computer is the row's
+  // button, unless Use this computer already is. On any other link that can
+  // move it sits in the More menu, so a row shows at most the one button
+  // that fixes it.
+  const changeIsTheFix = canChange && (offline || unpaired) && !useThisComputer;
+  const changeFormOpen = canChange && changing;
   const openExternalAgents = useOpenExternalAgents();
-  let detail: JSX.Element | null = null;
+  const workspace = workspaceLabel(link);
+  let detail: JSX.Element;
   if (attention)
     detail = (
-      <span data-testid="slack-link-attention">
-        {`${SLACK_STATUS_LABELS.needs_attention}. ${
-          unpaired && canChange
-            ? SLACK_UNPAIRED_CHANGE_TEXT
-            : slackAttentionText(link.attentionReason, brand.displayName)
-        }`}
-      </span>
+      <StatusLabel tone="attention" data-testid="slack-link-attention">
+        {unpaired && canChange
+          ? SLACK_UNPAIRED_CHANGE_TEXT
+          : slackAttentionText(link.attentionReason, brand.displayName)}
+      </StatusLabel>
     );
   else if (link.status === 'paused')
     detail = (
@@ -587,143 +593,166 @@ function LinkRow({
     );
   else if (offline)
     detail = (
-      <span className={privacy.blockClassName} data-testid="slack-link-offline">
+      <span
+        className={withPrivacyClass('wrap-anywhere', privacy.blockClassName)}
+        data-testid="slack-link-offline"
+      >
         {slackOfflineLinkText(link.computer.name, brand.displayName, canChange)}
       </span>
     );
-  return (
-    <div
-      className={`${SETTINGS_CARD_ROW_CLASS} flex-wrap`}
-      data-testid="slack-link-row"
-      data-slack-link-status={link.status}
-    >
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <p
-          className={withPrivacyClass(
-            'text-s font-medium wrap-anywhere fg-primary',
-            privacy.blockClassName,
-          )}
-        >
-          {workspaceLabel(link)}
-        </p>
-        <p
-          className="text-xs text-pretty wrap-anywhere fg-secondary"
-          data-testid="slack-link-runs-on"
-        >
-          Runs on:{' '}
-          <span className={privacy.blockClassName}>{link.computer.name}</span>
-        </p>
-        {detail !== null ? (
-          <p className="text-xs text-pretty fg-secondary">{detail}</p>
-        ) : null}
-        {/* Recovery and change-computer actions stay below the computer;
-            Disconnect sits beside the workspace details. */}
-        {canChange && changing ? (
-          <ChangeComputerForm
-            link={link}
-            options={options}
-            controller={controller}
-            onMove={moveLink}
-            onDone={() => onChangingChange(false)}
-          />
-        ) : canChange ||
-          attention ||
-          notListeningHere ||
-          useThisComputer ||
-          link.status === 'paused' ? (
-          <div
-            className="flex flex-wrap items-center gap-2 pt-1"
-            data-testid="slack-link-actions"
-          >
-            {attention && link.attentionReason === 'not_installed' ? (
-              <Button size="compact" onClick={openSlackInstall}>
-                Add to Slack
-              </Button>
-            ) : null}
-            {attention &&
-            link.attentionReason !== 'not_installed' &&
-            !(unpaired && canChange) ? (
-              <Button
-                size="compact"
-                variant="primary"
-                aria-disabled={controller.connecting}
-                onClick={() => {
-                  if (controller.connecting) return;
-                  // `null` is this computer, which the desktop connects itself.
-                  controller.connect(here ? null : link.computer.remoteId);
-                }}
-                data-testid="slack-link-connect-again"
-              >
-                Connect again
-              </Button>
-            ) : null}
-            {notListeningHere ? (
-              <Button
-                size="compact"
-                variant="primary"
-                aria-disabled={turningOn}
-                aria-busy={turningOn}
-                onClick={() => {
-                  if (turningOn) return;
-                  setTurningOn(true);
-                  void changeListening(true).finally(() => setTurningOn(false));
-                }}
-                data-testid="slack-link-turn-on"
-              >
-                Turn on
-              </Button>
-            ) : null}
-            {useThisComputer ? (
-              <Button
-                size="compact"
-                variant="primary"
-                aria-disabled={moving || controller.connecting}
-                aria-busy={moving}
-                onClick={() => {
-                  if (moving || controller.connecting) return;
-                  void moveLink(link, THIS_COMPUTER_OPTION);
-                }}
-                data-testid="slack-link-use-this-computer"
-              >
-                {SLACK_USE_THIS_COMPUTER_LABEL}
-              </Button>
-            ) : null}
-            {link.status === 'paused' ? (
-              <Button
-                size="compact"
-                onClick={openExternalAgents}
-                data-testid="slack-link-open-external-agents"
-              >
-                {`Open ${EXTERNAL_AGENTS_LABEL}`}
-              </Button>
-            ) : null}
-            {canChange ? (
-              <Button
-                size="compact"
-                variant={
-                  moveIsTheFix && !useThisComputer ? 'primary' : 'secondary'
-                }
-                onClick={() => onChangingChange(true)}
-                data-testid="slack-link-change"
-              >
-                {SLACK_CHANGE_COMPUTER_LABEL}
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
-      <Button
-        size="compact"
-        variant="ghost-destructive"
-        aria-disabled={busy || moving}
-        onClick={() => {
-          if (!busy && !moving) onDisconnect(link);
-        }}
-        data-testid="slack-link-disconnect"
+  else
+    detail = (
+      <span
+        className={withPrivacyClass('wrap-anywhere', privacy.blockClassName)}
+        data-testid="slack-link-runs-on"
       >
-        Disconnect
-      </Button>
-    </div>
+        {slackActiveLinkText(here ? null : link.computer.name)}
+      </span>
+    );
+  return (
+    <SettingsRowsRow
+      dataTestId="slack-link-row"
+      label={
+        <span
+          className={withPrivacyClass('wrap-anywhere', privacy.blockClassName)}
+          data-slack-link-status={link.status}
+        >
+          {workspace}
+        </span>
+      }
+      description={detail}
+      control={
+        <>
+          {/* Change computer's form takes the fix's place until Save or
+              Cancel. */}
+          {changeFormOpen ? null : (
+            <>
+              {attention && link.attentionReason === 'not_installed' ? (
+                <Button size="compact" onClick={openSlackInstall}>
+                  Add to Slack
+                </Button>
+              ) : null}
+              {attention &&
+              link.attentionReason !== 'not_installed' &&
+              !(unpaired && canChange) ? (
+                <Button
+                  size="compact"
+                  variant="secondary"
+                  aria-disabled={controller.connecting}
+                  onClick={() => {
+                    if (controller.connecting) return;
+                    // `null` is this computer, which the desktop connects
+                    // itself.
+                    controller.connect(here ? null : link.computer.remoteId);
+                  }}
+                  data-testid="slack-link-connect-again"
+                >
+                  Connect again
+                </Button>
+              ) : null}
+              {notListeningHere ? (
+                <Button
+                  size="compact"
+                  variant="secondary"
+                  aria-disabled={turningOn}
+                  aria-busy={turningOn}
+                  onClick={() => {
+                    if (turningOn) return;
+                    setTurningOn(true);
+                    void changeListening(true).finally(() =>
+                      setTurningOn(false),
+                    );
+                  }}
+                  data-testid="slack-link-turn-on"
+                >
+                  Turn on
+                </Button>
+              ) : null}
+              {useThisComputer ? (
+                <Button
+                  size="compact"
+                  variant="secondary"
+                  aria-disabled={moving || controller.connecting}
+                  aria-busy={moving}
+                  onClick={() => {
+                    if (moving || controller.connecting) return;
+                    void moveLink(link, THIS_COMPUTER_OPTION);
+                  }}
+                  data-testid="slack-link-use-this-computer"
+                >
+                  {SLACK_USE_THIS_COMPUTER_LABEL}
+                </Button>
+              ) : null}
+              {link.status === 'paused' ? (
+                <Button
+                  size="compact"
+                  onClick={openExternalAgents}
+                  data-testid="slack-link-open-external-agents"
+                >
+                  {`Open ${EXTERNAL_AGENTS_LABEL}`}
+                </Button>
+              ) : null}
+              {changeIsTheFix ? (
+                <Button
+                  size="compact"
+                  variant="secondary"
+                  onClick={() => onChangingChange(true)}
+                  data-testid="slack-link-change"
+                >
+                  {SLACK_CHANGE_COMPUTER_LABEL}
+                </Button>
+              ) : null}
+            </>
+          )}
+          {/* Disconnect is rare and final, so it sits in the row's More
+              menu, as on a connected provider's row; a row then shows at
+              most the one button that fixes it. Change computer joins it
+              on a link that works where it is. */}
+          <DetailMoreMenu
+            // Replay records attributes as they are, so where the host
+            // records it the menu's name leaves the workspace's name out.
+            name={privacy.blockClassName === '' ? workspace : 'this workspace'}
+            variant="ghost"
+            placement="bottom-right"
+            triggerTestId="slack-link-more"
+            menuTestId="slack-link-menu"
+            items={[
+              ...(canChange && !changeIsTheFix && !changeFormOpen
+                ? [
+                    {
+                      id: 'change-computer',
+                      label: SLACK_CHANGE_COMPUTER_LABEL,
+                      icon: <ComputerIcon size={16} aria-hidden />,
+                      testId: 'slack-link-change',
+                      onSelect: (): void => onChangingChange(true),
+                    },
+                  ]
+                : []),
+              {
+                id: 'disconnect',
+                label: 'Disconnect',
+                icon: <LogoutIcon size={16} aria-hidden />,
+                testId: 'slack-link-disconnect',
+                onSelect: (): void => {
+                  if (!busy && !moving) onDisconnect(link);
+                },
+                destructive: true,
+              },
+            ]}
+          />
+        </>
+      }
+    >
+      {changeFormOpen ? (
+        <ChangeComputerForm
+          link={link}
+          options={options}
+          controller={controller}
+          onMove={moveLink}
+          onDone={() => onChangingChange(false)}
+        />
+      ) : null}
+    </SettingsRowsRow>
   );
 }
 
@@ -732,41 +761,46 @@ function LinkRow({
  * above the actions so it never squeezes into a column beside them; the
  * section reads again on focus, so there's no Check again.
  */
-function NoComputerView(): JSX.Element {
+function NoComputerView({
+  status,
+  children,
+}: {
+  /** The section's state, when this is its first row. */
+  readonly status?: ReactNode;
+  readonly children?: ReactNode;
+}): JSX.Element {
   const brand = useSettingsBrand();
   const host = useSettingsHost();
   const navigation = host.useNavigation();
   const openExternalAgents = useOpenExternalAgents();
   return (
-    <div
-      className={`${SETTINGS_CARD_ROW_CLASS} flex-col items-stretch gap-3`}
-      data-testid="slack-link-no-computer"
+    <SettingsRowsRow
+      dataTestId="slack-link-no-computer"
+      label={SLACK_NO_COMPUTER_TITLE}
+      description={
+        status ?? slackNoComputerText(brand.displayName, EXTERNAL_AGENTS_LABEL)
+      }
+      control={
+        <>
+          <Button size="compact" variant="ghost" onClick={openExternalAgents}>
+            {`Open ${EXTERNAL_AGENTS_LABEL}`}
+          </Button>
+          <Button
+            size="compact"
+            variant="secondary"
+            onClick={() =>
+              navigation.openExternal(
+                `${host.webOrigin()}${DESKTOP_DOWNLOAD_PATH}`,
+              )
+            }
+          >
+            {`Download ${brand.displayName}`}
+          </Button>
+        </>
+      }
     >
-      <div className="flex flex-col gap-1">
-        <p className="text-s font-medium fg-primary">
-          {SLACK_NO_COMPUTER_TITLE}
-        </p>
-        <p className="text-xs text-pretty fg-secondary">
-          {slackNoComputerText(brand.displayName, EXTERNAL_AGENTS_LABEL)}
-        </p>
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <Button
-          size="compact"
-          variant="primary"
-          onClick={() =>
-            navigation.openExternal(
-              `${host.webOrigin()}${DESKTOP_DOWNLOAD_PATH}`,
-            )
-          }
-        >
-          {`Download ${brand.displayName}`}
-        </Button>
-        <Button size="compact" variant="ghost" onClick={openExternalAgents}>
-          {`Open ${EXTERNAL_AGENTS_LABEL}`}
-        </Button>
-      </div>
-    </div>
+      {children}
+    </SettingsRowsRow>
   );
 }
 
@@ -866,36 +900,55 @@ function usePickedComputer(
   };
 }
 
-/** Folds the connect form away once the person has a link. */
-
 /**
- * Connect. With no link yet it is the section's one call to action: the
- * computer picker with Connect Slack beside it, the consent line, and the Add
- * to Slack line for a workspace without the app. Once a workspace is
- * connected the links are what matter, so it folds into a quiet Connect
- * another Slack workspace that opens the same form, with Cancel.
+ * Connect. With no link yet it is the section's first row and its one call
+ * to action: the computer picker with Connect Slack beside it, the consent
+ * line, and the Add to Slack line for a workspace without the app.
+ *
+ * Once a workspace is connected the links are what matter, and the first row
+ * has said what a mention does, so it is the row "Connect another
+ * workspace", with Add to Slack beside it for a workspace that doesn't have
+ * the app yet. With no computer to choose, the row is the action itself.
+ * With one, it opens the same form, with Cancel.
  */
 function ConnectView({
   controller,
   links,
   computers,
   startExpanded,
+  status,
+  children,
 }: {
   readonly controller: SlackLinksController;
   readonly links: readonly SlackAccountLink[];
   readonly computers: readonly SlackLinkComputer[];
   /** The bot's setup link led here: open the form. */
   readonly startExpanded: boolean;
+  /** The section's state, when this is its first row: it takes the place
+   * of the consent line, which the person has already acted on. */
+  readonly status?: ReactNode;
+  /** Notices under the row, when it is the section's first row. */
+  readonly children?: ReactNode;
 }): JSX.Element {
   const brand = useSettingsBrand();
   const privacy = useSettingsPrivacy();
   const openSlackInstall = useOpenSlackInstall();
   const picker = usePickedComputer(controller, links, computers);
   const hasLinks = links.length > 0;
+  const picks = picker.options.length > 0;
   const { target } = picker;
   const [expanded, setExpanded] = useState(false);
+  // Once per request: this runs again when a desktop Settings page, kept
+  // mounted and hidden, is shown, and a form the person closed stays closed.
+  const expandedForRequest = useRef(false);
   useEffect(() => {
-    if (startExpanded) setExpanded(true);
+    if (!startExpanded) {
+      expandedForRequest.current = false;
+      return;
+    }
+    if (expandedForRequest.current) return;
+    expandedForRequest.current = true;
+    setExpanded(true);
   }, [startExpanded]);
   // A new link landed: its row says so, and the form folds away.
   const landed = useRef(controller.connectedCount);
@@ -904,35 +957,88 @@ function ConnectView({
     landed.current = controller.connectedCount;
     setExpanded(false);
   }, [controller.connectedCount]);
-  if (hasLinks && !expanded)
+  const connect = (): void => {
+    if (controller.connecting || target === undefined) return;
+    controller.connect(target.remoteId);
+  };
+  if (hasLinks && !(picks && expanded)) {
     return (
-      <div className={SETTINGS_CARD_ROW_CLASS} data-testid="slack-link-ready">
-        <Button
-          size="compact"
-          variant="secondary"
-          aria-expanded={false}
-          onClick={() => setExpanded(true)}
-          data-testid="slack-link-connect-another"
-        >
-          {SLACK_CONNECT_ANOTHER_LABEL}
-        </Button>
-      </div>
+      <SettingsButtonRow
+        trailing="add"
+        rowTestId="slack-link-ready"
+        data-testid={
+          picks ? 'slack-link-connect-another' : 'slack-link-connect'
+        }
+        aria-expanded={picks ? false : undefined}
+        aria-busy={picks ? undefined : controller.connecting}
+        label={SLACK_CONNECT_ANOTHER_LABEL}
+        description={
+          <span data-testid="slack-link-add-first">
+            {`${slackNewWorkspaceText(brand.displayName)} ${SLACK_ADD_FIRST_LINK_LABEL}`}
+          </span>
+        }
+        onClick={picks ? (): void => setExpanded(true) : connect}
+        action={
+          <Button
+            size="compact"
+            variant="secondary"
+            onClick={openSlackInstall}
+            data-testid="slack-link-add-to-slack"
+          >
+            {SLACK_ADD_TO_SLACK_LABEL}
+          </Button>
+        }
+      />
     );
+  }
+  // One paragraph: the consent line, then the Add to Slack line for a
+  // workspace without the app.
+  const consent = (
+    <>
+      <span data-testid="slack-link-consent">
+        {slackConsentText(
+          target === undefined
+            ? SLACK_CONSENT_UNPICKED
+            : (target.name ?? SLACK_CONSENT_THIS_COMPUTER),
+        )}
+      </span>{' '}
+      <span data-testid="slack-link-add-first">
+        {slackNewWorkspaceText(brand.displayName)}{' '}
+        <Button
+          onClick={openSlackInstall}
+          variant="link"
+          data-settings-control="link"
+        >
+          {SLACK_ADD_FIRST_LINK_LABEL}
+        </Button>
+      </span>
+    </>
+  );
   return (
-    <div
-      className={`${SETTINGS_CARD_ROW_CLASS} flex-wrap`}
-      data-testid="slack-link-ready"
-    >
-      <div className="flex min-w-0 flex-1 flex-col gap-2">
-        {/* Connect sits beside the picker it acts on. */}
-        <div className="flex flex-wrap items-center gap-2">
-          {picker.options.length > 0 ? (
+    <SettingsRowsRow
+      dataTestId="slack-link-ready"
+      label={
+        hasLinks ? (
+          SLACK_CONNECT_ANOTHER_LABEL
+        ) : (
+          <SettingsMarkLabel
+            mark={SLACK_MARK}
+            title={SLACK_CARD_TITLE}
+            subtitle={status ?? consent}
+          />
+        )
+      }
+      description={hasLinks ? consent : undefined}
+      control={
+        <>
+          {/* Connect sits beside the picker it acts on. */}
+          {picks ? (
             <SettingsSelect
               aria-label="Computer"
               placeholder="Choose a computer"
               // The 144px default cut "Choose a computer" and most computer
               // names short.
-              width="field"
+              width="wide"
               options={picker.options}
               value={picker.value}
               onValueChange={picker.pick}
@@ -942,13 +1048,11 @@ function ConnectView({
           ) : null}
           <Button
             size="compact"
-            variant="primary"
+            // Beside Cancel, Connect is the form's one filled button.
+            variant={hasLinks ? 'primary' : 'secondary'}
             aria-disabled={controller.connecting || target === undefined}
             aria-busy={controller.connecting}
-            onClick={() => {
-              if (controller.connecting || target === undefined) return;
-              controller.connect(target.remoteId);
-            }}
+            onClick={connect}
             data-testid="slack-link-connect"
           >
             {controller.connecting
@@ -967,30 +1071,11 @@ function ConnectView({
               Cancel
             </Button>
           ) : null}
-        </div>
-        {/* One paragraph: the consent line, then the Add to Slack line for
-            a workspace without the app. */}
-        <p className="text-xs text-pretty fg-secondary">
-          <span data-testid="slack-link-consent">
-            {slackConsentText(
-              target === undefined
-                ? SLACK_CONSENT_UNPICKED
-                : (target.name ?? SLACK_CONSENT_THIS_COMPUTER),
-            )}
-          </span>{' '}
-          <span data-testid="slack-link-add-first">
-            {slackNewWorkspaceText(brand.displayName)}{' '}
-            <Button
-              onClick={openSlackInstall}
-              variant="link"
-              data-settings-control="link"
-            >
-              {SLACK_ADD_FIRST_LINK_LABEL}
-            </Button>
-          </span>
-        </p>
-      </div>
-    </div>
+        </>
+      }
+    >
+      {children}
+    </SettingsRowsRow>
   );
 }
 
@@ -1057,12 +1142,20 @@ function DisconnectDialog({
   );
 }
 
+/**
+ * The section's rows. `status` (a connect waiting on the browser, a link
+ * that moved, a cancelled sign-in) is the first row's one line of state.
+ * `notices` (a failed connect, an action failure) sit under the first row,
+ * so they never become a row of their own.
+ */
 function SlackSectionBody({
   controller,
   onDisconnect,
   changeListening,
   changeRequested,
   connectRequested,
+  status,
+  notices,
 }: {
   readonly controller: SlackLinksController;
   readonly onDisconnect: (link: SlackAccountLink) => void;
@@ -1071,6 +1164,8 @@ function SlackSectionBody({
   readonly changeRequested: boolean;
   /** The bot's setup link led here: open the connect form. */
   readonly connectRequested: boolean;
+  readonly status: ReactNode;
+  readonly notices: ReactNode;
 }): JSX.Element | null {
   const host = useSlackLinkHost();
   const thisComputer = useSlackThisComputer();
@@ -1108,7 +1203,17 @@ function SlackSectionBody({
   if (data === null) {
     if (controller.loadError !== null)
       return (
-        <div className="py-3">
+        <SettingsRowsRow
+          dataTestId="slack-link-header"
+          label={
+            <SettingsMarkLabel
+              mark={SLACK_MARK}
+              title={SLACK_CARD_TITLE}
+              subtitle={slackCardSubtitle()}
+            />
+          }
+        >
+          {notices}
           <ErrorBanner
             errorSource="slack-link-load"
             className=""
@@ -1116,31 +1221,65 @@ function SlackSectionBody({
             details={controller.loadError.details}
             onRetry={() => controller.refresh()}
           />
-        </div>
+        </SettingsRowsRow>
       );
     return (
       <DelayedLoadingPlaceholder>
-        <p
-          className="py-3 text-xs fg-secondary"
-          data-testid="slack-link-loading"
+        <SettingsRowsRow
+          dataTestId="slack-link-header"
+          label={
+            <SettingsMarkLabel
+              mark={SLACK_MARK}
+              title={SLACK_CARD_TITLE}
+              subtitle={
+                <span data-testid="slack-link-loading">Loading Slack…</span>
+              }
+            />
+          }
         >
-          Loading Slack…
-        </p>
+          {notices}
+        </SettingsRowsRow>
       </DelayedLoadingPlaceholder>
     );
   }
   if (!data.available)
     return (
-      <p
-        className="py-3 text-xs text-pretty fg-secondary"
-        data-testid="slack-link-unavailable"
+      <SettingsRowsRow
+        dataTestId="slack-link-header"
+        label={
+          <SettingsMarkLabel
+            mark={SLACK_MARK}
+            title={SLACK_CARD_TITLE}
+            subtitle={
+              <span data-testid="slack-link-unavailable">
+                {SLACK_UNAVAILABLE_TEXT}
+              </span>
+            }
+          />
+        }
       >
-        {SLACK_UNAVAILABLE_TEXT}
-      </p>
+        {notices}
+      </SettingsRowsRow>
     );
+  const hasLinks = data.links.length > 0;
   const changing = changeable.some((link) => link.linkId === changingLinkId);
+  const noComputer = host.kind === 'inline' && data.computers.length === 0;
   return (
-    <div className="flex flex-col">
+    <>
+      {hasLinks ? (
+        <SettingsRowsRow
+          dataTestId="slack-link-header"
+          label={
+            <SettingsMarkLabel
+              mark={SLACK_MARK}
+              title={SLACK_CARD_TITLE}
+              subtitle={status ?? slackLinkedCardSubtitle()}
+            />
+          }
+        >
+          {notices}
+        </SettingsRowsRow>
+      ) : null}
       {data.links.map((link) => (
         <LinkRow
           key={link.linkId}
@@ -1158,18 +1297,22 @@ function SlackSectionBody({
       ))}
       {/* While a link's computer is being changed, a second picker for a new
           workspace below it would read as the same choice. */}
-      {changing ? null : host.kind === 'inline' &&
-        data.computers.length === 0 ? (
-        <NoComputerView />
+      {changing ? null : noComputer ? (
+        <NoComputerView status={hasLinks ? undefined : status}>
+          {hasLinks ? null : notices}
+        </NoComputerView>
       ) : (
         <ConnectView
           controller={controller}
           links={data.links}
           computers={data.computers}
           startExpanded={connectRequested}
-        />
+          status={hasLinks ? undefined : status}
+        >
+          {hasLinks ? null : notices}
+        </ConnectView>
       )}
-    </div>
+    </>
   );
 }
 
@@ -1179,7 +1322,10 @@ function SlackSectionBody({
  */
 function useReportSectionPresence(): void {
   const { onSectionPresence } = useSlackSettingsSlots();
-  useEffect(() => {
+  // Before paint: a desktop Settings page is kept mounted while hidden, and
+  // reports again each time it is shown. The host's own row for a page
+  // without this section must not show for a frame beside it.
+  useLayoutEffect(() => {
     if (onSectionPresence === undefined) return undefined;
     onSectionPresence(true);
     return (): void => onSectionPresence(false);
@@ -1229,52 +1375,6 @@ export interface SlackLinkSettingsProps {
   readonly userId: string;
 }
 
-/**
- * The header dot, as GitHub and Linear show theirs: red when a link needs a
- * fix, amber when a link's computer is offline, green when a link works,
- * grey when every link is paused, and a hollow ring with none. Nothing until
- * the first read, or when Slack is unavailable.
- *
- * On desktop, an active link to this computer also turns it red while this
- * computer isn't listening for Slack mentions. Web has no computer of its
- * own (`thisComputer` knows no device or listening value), so there the dot
- * follows each link's own status only.
- */
-function slackStatus(
-  data: AccountSlackLinks | null,
-  thisComputer: SlackThisComputerState,
-): ProviderSectionStatus | null {
-  if (data === null || !data.available) return null;
-  const { links } = data;
-  if (links.length === 0)
-    return { tone: 'signed-out', label: SLACK_NOT_CONNECTED_LABEL };
-  const notListeningHere = (link: SlackAccountLink): boolean =>
-    link.status === 'active' &&
-    thisComputer.listening === false &&
-    thisComputer.setListening !== undefined &&
-    isThisComputer(link.computer, thisComputer.deviceId);
-  if (
-    links.some(
-      (link) => link.status === 'needs_attention' || notListeningHere(link),
-    )
-  )
-    return { tone: 'failed', label: SLACK_STATUS_LABELS.needs_attention };
-  // A link whose computer is off can't start work until it's back or moves.
-  // A desktop is never offline to itself.
-  if (
-    links.some(
-      (link) =>
-        link.status === 'active' &&
-        !link.computer.online &&
-        !isThisComputer(link.computer, thisComputer.deviceId),
-    )
-  )
-    return { tone: 'limited', label: SLACK_COMPUTER_OFFLINE_LABEL };
-  if (links.some((link) => link.status === 'active'))
-    return { tone: 'connected', label: SLACK_CONNECTED_LABEL };
-  return { tone: 'idle', label: SLACK_STATUS_LABELS.paused };
-}
-
 /** The Slack section of the Integrations page. */
 export function SlackLinkSettings({
   userId,
@@ -1303,17 +1403,41 @@ export function SlackLinkSettings({
   };
   const cardActionError =
     disconnecting === null ? controller.actionError : null;
+  const brand = useSettingsBrand();
+  const { connectState } = controller;
+  const connectKind = connectState.kind;
+  const waitingOnBrowser = connectKind === 'continue_in_browser';
+  // A quiet outcome is about the last attempt, so the next one clears it.
+  const quietOutcome = isQuietOutcome(outcome) ? outcome : null;
+  useEffect(() => {
+    if (connectKind !== 'idle' && quietOutcome !== null) dismiss();
+  }, [connectKind, quietOutcome, dismiss]);
+  // The first row's one line of state: what the section waits on, else
+  // where Change computer moved a link, else what the last attempt came to
+  // when that is not a failure.
+  const status = waitingOnBrowser ? (
+    <span role="status" data-testid="slack-link-continue-in-browser">
+      {SLACK_CONTINUE_IN_BROWSER_TEXT}
+    </span>
+  ) : connectState.kind === 'moved_elsewhere' ? (
+    <span role="status" data-testid="slack-link-moved-elsewhere">
+      {slackMovedElsewhereText(connectState.computerName, brand.displayName)}
+    </span>
+  ) : quietOutcome !== null ? (
+    <span role="status" data-testid="slack-link-outcome">
+      {slackCallbackOutcomeText(quietOutcome, brand.displayName)}
+    </span>
+  ) : null;
+  const noticeOutcome = quietOutcome === null ? outcome : null;
   const hasNotice =
-    outcome !== null ||
-    (controller.connectState.kind !== 'idle' &&
-      !(
-        controller.connectState.kind === 'continue_in_browser' &&
-        controller.connectState.dismissed === true
-      )) ||
+    noticeOutcome !== null ||
+    connectKind === 'start_refused' ||
+    connectKind === 'connect_refused' ||
+    connectKind === 'move_refused' ||
     cardActionError !== null ||
     listenFailed;
   return (
-    <section className={SETTINGS_CARD_CLASS} data-testid="slack-link-card">
+    <section aria-label={SLACK_CARD_TITLE} data-testid="slack-link-card">
       {/* Rendered empty first, so the text that lands in it is read. */}
       <p
         role="status"
@@ -1324,57 +1448,43 @@ export function SlackLinkSettings({
           <span key={announcements}>{SLACK_CONNECTED_ANNOUNCEMENT}</span>
         )}
       </p>
-      <div className={SETTINGS_CARD_GROUP_CLASS}>
-        <ProviderSectionHeader
-          icon={
-            <SlackIcon
-              size="md"
-              className="order-last shrink-0 fg-primary"
-              aria-hidden
-            />
+      {/* Rows of one settings group, as GitHub's are: the state is in each
+          row's words, with no header and no status dot. */}
+      <SettingsRowsGroup>
+        <SlackSectionBody
+          controller={controller}
+          onDisconnect={setDisconnecting}
+          changeListening={changeListening}
+          changeRequested={changeRequested}
+          connectRequested={connectRequested}
+          status={status}
+          notices={
+            hasNotice ? (
+              <>
+                {noticeOutcome === null ? null : (
+                  <OutcomeNotice outcome={noticeOutcome} onDismiss={dismiss} />
+                )}
+                <ConnectStateNotice controller={controller} />
+                {cardActionError === null ? null : (
+                  <ErrorBanner
+                    errorSource="slack-link-action"
+                    className=""
+                    error={cardActionError.copy}
+                    details={cardActionError.details}
+                  />
+                )}
+                {listenFailed ? (
+                  <ErrorBanner
+                    errorSource="slack-link-listen"
+                    className=""
+                    error={SLACK_LISTEN_SAVE_FAILED_TEXT}
+                  />
+                ) : null}
+              </>
+            ) : null
           }
-          title={SLACK_CARD_TITLE}
-          status={slackStatus(controller.data, thisComputer)}
-          subtitle={slackCardSubtitle()}
-          testId="slack-link-header"
-          statusTestId="slack-link-status-dot"
         />
-        {/* Notices and rows sit under a hairline, as GitHub and Linear's
-            rows do. */}
-        <Divider />
-        <div className="flex flex-col">
-          {hasNotice ? (
-            <div className="flex flex-col gap-3 pt-3">
-              {outcome === null ? null : (
-                <OutcomeNotice outcome={outcome} onDismiss={dismiss} />
-              )}
-              <ConnectStateNotice controller={controller} />
-              {cardActionError === null ? null : (
-                <ErrorBanner
-                  errorSource="slack-link-action"
-                  className=""
-                  error={cardActionError.copy}
-                  details={cardActionError.details}
-                />
-              )}
-              {listenFailed ? (
-                <ErrorBanner
-                  errorSource="slack-link-listen"
-                  className=""
-                  error={SLACK_LISTEN_SAVE_FAILED_TEXT}
-                />
-              ) : null}
-            </div>
-          ) : null}
-          <SlackSectionBody
-            controller={controller}
-            onDisconnect={setDisconnecting}
-            changeListening={changeListening}
-            changeRequested={changeRequested}
-            connectRequested={connectRequested}
-          />
-        </div>
-      </div>
+      </SettingsRowsGroup>
       {disconnecting === null ? null : (
         <DisconnectDialog
           link={disconnecting}

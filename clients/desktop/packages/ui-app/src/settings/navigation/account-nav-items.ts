@@ -7,7 +7,6 @@ import {
   ForkSplitIcon,
   Globe,
   KeyIcon,
-  Lock,
   Mail,
   Network,
   McpIcon,
@@ -15,7 +14,6 @@ import {
   User,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { CUSTOMIZE_LABEL } from '@canopy/protocol/ui-labels';
-import { AI_CREDITS_LABEL } from '@canopy/ui-shared';
 import {
   ACCOUNT_PUBLIC_PROFILE_PATH,
   accountSettingsNavKeyForRoute,
@@ -37,7 +35,6 @@ export type AccountNavKey =
   | 'plugins'
   | 'mcp'
   | 'delegation'
-  | 'security'
   | 'model-providers'
   | 'ai-gateway'
   | 'billing'
@@ -68,10 +65,12 @@ export interface AccountNavItem {
  * is durable work content, not delivery configuration. Notifications keeps the
  * cadence/opt-in settings; Digests is where the reports themselves live.
  *
- * Integrations (GitHub for cloud work) follows Notifications and precedes
- * Security: it is a connection to a third party that works on the user's
- * behalf, which reads as a continuation of what leaves the account outward,
- * ahead of the controls that protect the account itself.
+ * Integrations (GitHub for cloud work) follows Notifications: it is a
+ * connection to a third party that works on the user's behalf, which reads as
+ * a continuation of what leaves the account outward.
+ *
+ * Security has no item of its own: how you sign in is the Account page's
+ * Sign-in section, and `/account/security` opens that page there.
  *
  * AI gateway sits directly above Billing: it is the other source of the
  * models agents run on, beside the AI credits Billing sells.
@@ -89,7 +88,7 @@ export const ACCOUNT_NAV_ITEMS: readonly AccountNavItem[] = [
   {
     key: 'account',
     label: 'Account',
-    description: 'Your name, photo and the email we use to reach you.',
+    description: 'Your name, photo and how you sign in.',
     href: '/account',
     icon: User,
   },
@@ -116,7 +115,9 @@ export const ACCOUNT_NAV_ITEMS: readonly AccountNavItem[] = [
   },
   {
     key: 'integrations',
-    label: 'Integrations',
+    // "Connections" since the Settings redesign (2026-11-23); the route,
+    // the page key and the GitHub return page keep "integrations".
+    label: 'Connections',
     description:
       'Connect the accounts agents use to work for you, such as GitHub.',
     href: '/account/integrations',
@@ -133,7 +134,7 @@ export const ACCOUNT_NAV_ITEMS: readonly AccountNavItem[] = [
   {
     key: 'plugins',
     label: 'Plugins',
-    description: `What loads into every new chat. Manage it in ${CUSTOMIZE_LABEL}.`,
+    description: `What is used in new chats. Manage it in ${CUSTOMIZE_LABEL}.`,
     href: '/account/plugins',
     icon: PluginsIcon,
   },
@@ -153,14 +154,6 @@ export const ACCOUNT_NAV_ITEMS: readonly AccountNavItem[] = [
     icon: ForkSplitIcon,
   },
   {
-    key: 'security',
-    label: 'Security',
-    description:
-      'Manage how you sign in, two-factor authentication and API keys.',
-    href: '/account/security',
-    icon: Lock,
-  },
-  {
     key: 'model-providers',
     label: 'Model providers',
     description: 'Use your own Claude and ChatGPT API keys in cloud chats.',
@@ -178,8 +171,8 @@ export const ACCOUNT_NAV_ITEMS: readonly AccountNavItem[] = [
     key: 'billing',
     // Keeps its `billing` key and `/account/billing` route, so desktop, email
     // and credit deep links keep working.
-    label: AI_CREDITS_LABEL,
-    description: 'Your AI Credits balance, payment methods and top-ups.',
+    label: 'Billing',
+    description: 'Your AI Credits, payment methods and billing history.',
     href: '/account/billing',
     icon: CreditCard,
   },
@@ -242,5 +235,7 @@ export function matchAccountNavKey(
   // External agents is a hosted web page, not a shared settings route.
   if (/^\/account\/external-agents(?:[/?#]|$)/.test(pathname ?? ''))
     return 'externalAgents';
-  return accountSettingsNavKeyForRoute(parseSettingsPathname(pathname));
+  const page = accountSettingsNavKeyForRoute(parseSettingsPathname(pathname));
+  // Security is the Account page opened at its Sign-in section.
+  return page === 'security' ? 'account' : page;
 }

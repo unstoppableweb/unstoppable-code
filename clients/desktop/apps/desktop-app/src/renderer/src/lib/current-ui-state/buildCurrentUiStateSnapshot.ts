@@ -827,21 +827,6 @@ export function buildCurrentUiStateSnapshot(
     };
   }
 
-  const navigationModeSlice = readObject(slices['settings.navigationMode']);
-  if (navigationModeSlice) {
-    const settings = snapshot.settings ?? {
-      open: nav.settingsOpen,
-      section: nav.settingsInitialSection,
-    };
-    snapshot.settings = {
-      ...settings,
-      navigationMode: {
-        loaded: readBoolean(navigationModeSlice.loaded) ?? false,
-        mode: readString(navigationModeSlice.mode) ?? null,
-      },
-    };
-  }
-
   const personalCatalog = readObject(slices['settings.personalCatalog']);
   if (personalCatalog) {
     const notice = personalCatalog.notice;
@@ -1155,7 +1140,7 @@ export function buildCurrentUiStateSnapshot(
     const worktree =
       project && project.type !== 'cowork'
         ? project.worktrees.find(
-            (item) => item.id === chat.selectedWorktree?.worktreeId,
+            (item) => item.uuid === chat.selectedWorktree?.worktreeId,
           )
         : undefined;
     const repoId = readString(reporter?.repoId);

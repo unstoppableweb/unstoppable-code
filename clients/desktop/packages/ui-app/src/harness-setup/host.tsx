@@ -3,6 +3,7 @@
 import { createContext, useContext, type JSX, type ReactNode } from 'react';
 import type { AppError } from '@canopy/protocol/app-errors';
 import type { HarnessSignInProvider } from '@canopy/protocol/remote-control/harness-setup';
+import type { SettingsRowFailure } from '@canopy/ui-shared/components';
 
 /**
  * A failure shown under a provider row: the host's own sentence for a known
@@ -12,6 +13,31 @@ import type { HarnessSignInProvider } from '@canopy/protocol/remote-control/harn
 export interface HarnessSetupFailure {
   readonly error: string | AppError;
   readonly details?: string;
+}
+
+/**
+ * A provider row's failure, for the row's own subtitle: the sentence takes
+ * the subtitle's place and the raw reason goes behind Copy details, so a
+ * failed row is still one row with nothing under it (Daniil, 2026-11-26).
+ * A structured error shows its title and copies its code and reference.
+ */
+export function harnessRowFailure(
+  failure: HarnessSetupFailure | null,
+  errorSource: string,
+): SettingsRowFailure | null {
+  if (failure === null) return null;
+  const { error } = failure;
+  const details =
+    failure.details ??
+    (typeof error === 'string'
+      ? undefined
+      : `${error.code} (${error.referenceId})`);
+  return {
+    message: typeof error === 'string' ? error : error.copy.title,
+    errorSource,
+    testId: errorSource,
+    ...(details === undefined ? {} : { details }),
+  };
 }
 
 /**
@@ -126,7 +152,7 @@ export function useHarnessSetupHost(): HarnessSetupHost {
 export interface HarnessSetupWording {
   /** The computer the rows set up, in running text. */
   readonly computer: string;
-  /** The note under a connected Copilot row. */
+  /** The hint on a connected Copilot row's Disconnect. */
   readonly copilotSignOutNote: string;
   /** Where the person opens a Cursor sign-in link the computer sent. */
   readonly cursorSignInDevice: string;

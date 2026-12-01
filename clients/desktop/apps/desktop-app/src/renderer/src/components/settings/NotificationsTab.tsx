@@ -1,14 +1,11 @@
 import type { JSX } from 'react';
-import { brandText } from '@/lib/brand';
 import { CloudDigestSettings } from './CloudDigestSettings';
 import { useHostedSettingsAvailable } from './hosted/hosted-settings-availability';
 import { useNotificationSettings } from './notification-settings';
 import {
-  CategoryRows,
-  InAppNotificationRows,
-  OsNotificationRows,
-  PromotionalNotificationRows,
-  PromotionalNotificationsLoadFailedNotice,
+  NotifyAboutSection,
+  PromotionalNotificationsSection,
+  ShowNotificationsDeviceRows,
 } from './NotificationDeviceSections';
 import {
   SettingsGroup,
@@ -17,6 +14,11 @@ import {
   SettingsSection,
 } from './SettingsLayout';
 
+/**
+ * Notifications without hosted settings: this computer's places and kinds,
+ * the same rows the hosted Notifications page shows on desktop. The phone
+ * and email rows are account settings, so they live only on the hosted page.
+ */
 export function NotificationsTab(): JSX.Element {
   const settings = useNotificationSettings();
   const hostedSettingsAvailable = useHostedSettingsAvailable();
@@ -31,44 +33,18 @@ export function NotificationsTab(): JSX.Element {
 
   return (
     <SettingsPage title="Notifications" dataTestId="settings-tab-notifications">
-      <SettingsSection title="In-app notifications">
-        <SettingsGroup>
-          <InAppNotificationRows settings={settings} />
-        </SettingsGroup>
-      </SettingsSection>
-
-      <SettingsSection title="OS notifications">
-        <SettingsGroup>
-          <OsNotificationRows settings={settings} />
-        </SettingsGroup>
-      </SettingsSection>
-
-      {settings.activationJourneyEnabled && (
-        <SettingsSection
-          title="Promotional notifications"
-          description={`Tips and product news from ${brandText.appName}, sent as OS notifications. Agent, approval, and failure alerts are not affected.`}
-          dataTestId="notifications-promotional-section"
-        >
-          <PromotionalNotificationsLoadFailedNotice settings={settings} />
-          <SettingsGroup>
-            <PromotionalNotificationRows settings={settings} />
-          </SettingsGroup>
-        </SettingsSection>
-      )}
-
       <SettingsSection
-        title="Categories"
-        description={
-          <>
-            Which events show a banner and which send an OS notification. Sounds
-            set to <em>Default</em> use the default sound above.
-          </>
-        }
+        title="Show notifications"
+        headingId="notifications-local-show-heading"
       >
         <SettingsGroup>
-          <CategoryRows settings={settings} />
+          <ShowNotificationsDeviceRows settings={settings} />
         </SettingsGroup>
       </SettingsSection>
+
+      <NotifyAboutSection settings={settings} />
+
+      <PromotionalNotificationsSection settings={settings} />
 
       {/*
        * Cloud-account settings, unlike every local preference above, so this

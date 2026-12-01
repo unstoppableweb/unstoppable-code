@@ -1,3 +1,4 @@
+import { isArtifactDispatchTool } from '@canopy/desktop-shared/lib/agent-artifact-projection';
 import {
   buildTurnIndex,
   isTranscriptTurnIndex,
@@ -3968,8 +3969,12 @@ export class TranscriptStreamStore {
         }
         const buildStart =
           isFirstTurn && context.placement.start.length > 0 ? 0 : startRank;
-        const rebuilt = await buildTurnIndex(
+        const hydratedMergedRows = await this.hydrateMessagesAgentArtifacts(
+          chatId,
           mergedRows,
+        );
+        const rebuilt = await buildTurnIndex(
+          hydratedMergedRows,
           buildStart,
           receiptTurns,
         );
@@ -4000,7 +4005,7 @@ export class TranscriptStreamStore {
     });
 
     const logicalIndex: TranscriptTurnIndex = {
-      version: 10,
+      version: 11,
       committedByteLength: index.committedByteLength,
       committedMessageCount: context.totalCount,
       turns,
@@ -5377,6 +5382,91 @@ export class TranscriptStreamStore {
         [];
       for (const message of active) if (await owns(message)) return true;
       return false;
+    });
+  }
+
+  /**
+   * The stored visual a `tool_result` block of this chat carries (CAN-8018):
+   * by its message and tool use, or by the `vis_` id `ShowVisual` returned.
+   * By message, the committed row is read before the active turn; by `vis_`
+   * id, the active turn is read first. The first match wins.
+   */
+  public async findVisualReference(
+    chatId: string,
+    match:
+      | { readonly messageId: string; readonly toolUseId: string }
+      | { readonly visualId: string },
+  ): Promise<
+    | {
+        messageId: string;
+        toolUseId: string;
+        reference: PersistedVisualReference;
+      }
+    | undefined
+  > {
+    return this.serial(chatId, async () => {
+      await this.load(chatId);
+      const find = async (
+        message: PersistedChatMessage,
+      ): Promise<
+        | {
+            messageId: string;
+            toolUseId: string;
+            reference: PersistedVisualReference;
+          }
+        | undefined
+      > => {
+        if ('messageId' in match && message.id !== match.messageId)
+          return undefined;
+        const expanded = message.blocksRef
+          ? await this.expandBlocks(chatId, message)
+          : message;
+        for (const block of expanded.blocks) {
+          if (block.type !== 'tool_result' || !block.visualRef) continue;
+          if (
+            'toolUseId' in match
+              ? block.toolUseId === match.toolUseId
+              : block.visualRef.visualId === match.visualId
+          )
+            return {
+              messageId: message.id,
+              toolUseId: block.toolUseId,
+              reference: block.visualRef,
+            };
+        }
+        return undefined;
+      };
+      const findActive = async (): Promise<
+        Awaited<ReturnType<typeof find>>
+      > => {
+        const active =
+          this.projectedActive(chatId)?.messages ??
+          (await this.active(chatId))?.messages ??
+          [];
+        for (const message of active) {
+          const found = await find(message);
+          if (found) return found;
+        }
+        return undefined;
+      };
+      if ('messageId' in match) {
+        const committed = await this.readCommittedMessage(
+          chatId,
+          match.messageId,
+        );
+        const found = committed ? await find(committed) : undefined;
+        return found ?? (await findActive());
+      }
+      // A `vis_` id is unique in its chat, and the agent usually names a
+      // visual its current turn just showed: try the active turn before
+      // scanning committed history.
+      const active = await findActive();
+      if (active) return active;
+      for await (const row of lines(this.path(chatId, 'jsonl'))) {
+        const found = await find(row.message);
+        if (found) return found;
+      }
+      return undefined;
     });
   }
 
@@ -7080,9 +7170,26 @@ export class TranscriptStreamStore {
     );
     const artifacts = this.artifacts;
     const owner = this.paths.owner(chatId);
+    const recognizedToolUseIds = new Set<string>();
+    const trackDispatchToolUses = (message: PersistedChatMessage): void => {
+      for (const block of message.blocks) {
+        if (
+          block.type === 'tool_use' &&
+          isArtifactDispatchTool(block.toolName)
+        ) {
+          recognizedToolUseIds.add(block.toolUseId);
+        }
+      }
+    };
     async function* withCanonicalReceipts(): AsyncGenerator<PersistedChatMessage> {
-      for await (const row of source)
-        yield await artifacts.hydrateAgentArtifacts(owner, row);
+      for await (const row of source) {
+        trackDispatchToolUses(row);
+        yield await artifacts.hydrateAgentArtifacts(
+          owner,
+          row,
+          recognizedToolUseIds,
+        );
+      }
     }
     const turns = [
       ...prefix,
@@ -7093,15 +7200,19 @@ export class TranscriptStreamStore {
         previous && previous.committedMessageCount < index.committedMessageCount
           ? previous.turns
           : [],
-        async (message) =>
-          artifacts.hydrateAgentArtifacts(
+        async (message) => {
+          const expanded = await this.expandBlocks(chatId, message);
+          trackDispatchToolUses(expanded);
+          return artifacts.hydrateAgentArtifacts(
             owner,
-            await this.expandBlocks(chatId, message),
-          ),
+            expanded,
+            recognizedToolUseIds,
+          );
+        },
       )),
     ];
     const next: TranscriptTurnIndex = {
-      version: 10,
+      version: 11,
       committedByteLength: index.committedByteLength,
       committedMessageCount: index.committedMessageCount,
       turns,
@@ -7285,13 +7396,43 @@ export class TranscriptStreamStore {
         index.committedMessageCount,
       );
       activeTail.push(...active);
+      const hydratedActiveTail = await this.hydrateMessagesAgentArtifacts(
+        chatId,
+        activeTail,
+      );
+      const activeRecognizedToolUseIds = new Set<string>();
+      for (const message of hydratedActiveTail) {
+        for (const block of message.blocks) {
+          if (
+            block.type === 'tool_use' &&
+            isArtifactDispatchTool(block.toolName)
+          ) {
+            activeRecognizedToolUseIds.add(block.toolUseId);
+          }
+        }
+      }
       records = [
         ...records.slice(0, activeTurn),
         ...(await buildTurnIndex(
-          activeTail,
+          hydratedActiveTail,
           activeStart,
           cached.turns,
-          (message) => this.expandBlocks(chatId, message),
+          async (message) => {
+            const expanded = await this.expandBlocks(chatId, message);
+            for (const block of expanded.blocks) {
+              if (
+                block.type === 'tool_use' &&
+                isArtifactDispatchTool(block.toolName)
+              ) {
+                activeRecognizedToolUseIds.add(block.toolUseId);
+              }
+            }
+            return this.artifacts.hydrateAgentArtifacts(
+              this.paths.owner(chatId),
+              expanded,
+              activeRecognizedToolUseIds,
+            );
+          },
         )),
       ];
     }
@@ -7673,6 +7814,47 @@ export class TranscriptStreamStore {
     return { ...page, messages };
   }
 
+  /** Hydrate recovered receipts on one row whose dispatch output is externalized. */
+  public async hydrateAgentArtifacts(
+    chatId: string,
+    message: PersistedChatMessage,
+    priorRecognizedToolUseIds?: ReadonlySet<string>,
+  ): Promise<PersistedChatMessage> {
+    return this.artifacts.hydrateAgentArtifacts(
+      this.paths.owner(chatId),
+      message,
+      priorRecognizedToolUseIds,
+    );
+  }
+
+  private async hydrateMessagesAgentArtifacts(
+    chatId: string,
+    messages: readonly PersistedChatMessage[],
+    recognizedToolUseIds: Set<string> = new Set(),
+  ): Promise<PersistedChatMessage[]> {
+    const owner = this.paths.owner(chatId);
+    const hydrated: PersistedChatMessage[] = [];
+    let changed = false;
+    for (const message of messages) {
+      for (const block of message.blocks) {
+        if (
+          block.type === 'tool_use' &&
+          isArtifactDispatchTool(block.toolName)
+        ) {
+          recognizedToolUseIds.add(block.toolUseId);
+        }
+      }
+      const next = await this.artifacts.hydrateAgentArtifacts(
+        owner,
+        message,
+        recognizedToolUseIds,
+      );
+      if (next !== message) changed = true;
+      hydrated.push(next);
+    }
+    return changed ? hydrated : [...messages];
+  }
+
   private async readPageWithActive(
     chatId: string,
     before?: number,
@@ -7683,127 +7865,69 @@ export class TranscriptStreamStore {
     anchored?: true;
   }> {
     return this.serial(chatId, async () => {
-      const loaded = await this.load(chatId);
-      const { index } = loaded;
-      const projection = this.projectedActive(chatId);
-      const activeSidecar = projection ? undefined : await this.active(chatId);
-      const activeMessages = projection
-        ? [...projection.messages]
-        : (activeSidecar?.messages ?? []);
-      const transcriptRevision =
-        projection?.transcriptRevision ?? index.transcriptRevision;
-      const anchors = activeSidecar?.activeRowAnchors;
-      if (anchors && anchors.size > 0) {
-        const context = await this.logicalReadContext(
-          chatId,
-          index,
-          activeMessages,
-          anchors,
-        );
-        const page =
-          options.view === 'turns'
-            ? await this.logicalTurnPage(
-                chatId,
-                index,
-                context,
-                before,
-                options,
-                transcriptRevision,
-              )
-            : await this.logicalRawPage(
-                chatId,
-                index,
-                context,
-                before,
-                transcriptRevision,
-              );
-        return {
-          page: await this.supplementReducerFrame(
-            chatId,
-            index,
-            page,
-            before,
-            options,
-            activeMessages,
-            context,
-          ),
-          activeMessages,
-          anchored: true,
-        };
-      }
-      const active: PersistedChatMessage[] = [];
-      for (const message of activeMessages) {
-        const existing = await this.committedCopy(chatId, loaded, message.id);
-        if (existing === undefined) active.push(message);
-        else if (!(await this.matchesCommitted(chatId, message, existing)))
-          throw new Error('Active message conflicts with committed history');
-      }
-      if (options.view === 'turns')
-        return {
-          page: await this.turnPage(
-            chatId,
-            index,
-            active,
-            before,
-            options,
-            transcriptRevision,
-          ),
-          activeMessages,
-        };
-      const totalMessages = index.committedMessageCount + active.length;
-      const end = before ?? index.committedMessageCount;
-      if (
-        !Number.isSafeInteger(end) ||
-        end < 0 ||
-        end > index.committedMessageCount
-      )
-        throw new Error('Invalid transcript page cursor');
-      const start = Math.max(0, end - TRANSCRIPT_PAGE_SIZE);
-      let committedPage: CommittedRecentPage;
-      if (before === undefined)
-        committedPage = await this.committedRecentPage(chatId, index);
-      else {
-        const messages: PersistedChatMessage[] = [];
-        const checkpoint = [...index.offsets]
-          .reverse()
-          .find((entry) => entry.ordinal <= start);
-        if (checkpoint && start < index.committedMessageCount) {
-          let ordinal = checkpoint.ordinal;
-          for await (const row of lines(
-            this.path(chatId, 'jsonl'),
-            checkpoint.offset,
-          )) {
-            if (ordinal >= start && ordinal < end) messages.push(row.message);
-            ordinal += 1;
-            if (ordinal >= Math.min(end, index.committedMessageCount)) break;
-          }
-        }
-        committedPage = { messages };
-      }
-      const messages = committedPage.messages;
-      if (before === undefined) messages.push(...active);
-      let latestHumanMessage =
-        [...active].reverse().find(isHumanAuthoredUserMessage) ??
-        committedPage.latestHumanMessage;
-      if (!latestHumanMessage && index.latestHuman) {
-        for await (const row of lines(
-          this.path(chatId, 'jsonl'),
-          index.latestHuman.offset,
-        )) {
-          latestHumanMessage = row.message;
-          break;
-        }
-      }
-      const page: TranscriptPage = {
-        messages,
-        totalMessages,
-        transcriptRevision,
-        ...(start > 0 ? { before: start } : {}),
-        ...(latestHumanMessage &&
-        !messages.some((message) => message.id === latestHumanMessage.id)
-          ? { latestHumanMessage }
-          : {}),
+      const raw = await this.readPageWithActiveRaw(chatId, before, options);
+      const recognizedToolUseIds = new Set<string>();
+      const messages = await this.hydrateMessagesAgentArtifacts(
+        chatId,
+        raw.page.messages,
+        recognizedToolUseIds,
+      );
+      const activeMessages = await this.hydrateMessagesAgentArtifacts(
+        chatId,
+        raw.activeMessages,
+        recognizedToolUseIds,
+      );
+      return {
+        ...raw,
+        page: { ...raw.page, messages },
+        activeMessages,
       };
+    });
+  }
+
+  private async readPageWithActiveRaw(
+    chatId: string,
+    before?: number,
+    options: ReducerFrameViewRequest = {},
+  ): Promise<{
+    page: TranscriptPage;
+    activeMessages: PersistedChatMessage[];
+    anchored?: true;
+  }> {
+    const loaded = await this.load(chatId);
+    const { index } = loaded;
+    const projection = this.projectedActive(chatId);
+    const activeSidecar = projection ? undefined : await this.active(chatId);
+    const activeMessages = projection
+      ? [...projection.messages]
+      : (activeSidecar?.messages ?? []);
+    const transcriptRevision =
+      projection?.transcriptRevision ?? index.transcriptRevision;
+    const anchors = activeSidecar?.activeRowAnchors;
+    if (anchors && anchors.size > 0) {
+      const context = await this.logicalReadContext(
+        chatId,
+        index,
+        activeMessages,
+        anchors,
+      );
+      const page =
+        options.view === 'turns'
+          ? await this.logicalTurnPage(
+              chatId,
+              index,
+              context,
+              before,
+              options,
+              transcriptRevision,
+            )
+          : await this.logicalRawPage(
+              chatId,
+              index,
+              context,
+              before,
+              transcriptRevision,
+            );
       return {
         page: await this.supplementReducerFrame(
           chatId,
@@ -7811,11 +7935,97 @@ export class TranscriptStreamStore {
           page,
           before,
           options,
+          activeMessages,
+          context,
+        ),
+        activeMessages,
+        anchored: true,
+      };
+    }
+    const active: PersistedChatMessage[] = [];
+    for (const message of activeMessages) {
+      const existing = await this.committedCopy(chatId, loaded, message.id);
+      if (existing === undefined) active.push(message);
+      else if (!(await this.matchesCommitted(chatId, message, existing)))
+        throw new Error('Active message conflicts with committed history');
+    }
+    if (options.view === 'turns')
+      return {
+        page: await this.turnPage(
+          chatId,
+          index,
           active,
+          before,
+          options,
+          transcriptRevision,
         ),
         activeMessages,
       };
-    });
+    const totalMessages = index.committedMessageCount + active.length;
+    const end = before ?? index.committedMessageCount;
+    if (
+      !Number.isSafeInteger(end) ||
+      end < 0 ||
+      end > index.committedMessageCount
+    )
+      throw new Error('Invalid transcript page cursor');
+    const start = Math.max(0, end - TRANSCRIPT_PAGE_SIZE);
+    let committedPage: CommittedRecentPage;
+    if (before === undefined)
+      committedPage = await this.committedRecentPage(chatId, index);
+    else {
+      const messages: PersistedChatMessage[] = [];
+      const checkpoint = [...index.offsets]
+        .reverse()
+        .find((entry) => entry.ordinal <= start);
+      if (checkpoint && start < index.committedMessageCount) {
+        let ordinal = checkpoint.ordinal;
+        for await (const row of lines(
+          this.path(chatId, 'jsonl'),
+          checkpoint.offset,
+        )) {
+          if (ordinal >= start && ordinal < end) messages.push(row.message);
+          ordinal += 1;
+          if (ordinal >= Math.min(end, index.committedMessageCount)) break;
+        }
+      }
+      committedPage = { messages };
+    }
+    const messages = committedPage.messages;
+    if (before === undefined) messages.push(...active);
+    let latestHumanMessage =
+      [...active].reverse().find(isHumanAuthoredUserMessage) ??
+      committedPage.latestHumanMessage;
+    if (!latestHumanMessage && index.latestHuman) {
+      for await (const row of lines(
+        this.path(chatId, 'jsonl'),
+        index.latestHuman.offset,
+      )) {
+        latestHumanMessage = row.message;
+        break;
+      }
+    }
+    const page: TranscriptPage = {
+      messages,
+      totalMessages,
+      transcriptRevision,
+      ...(start > 0 ? { before: start } : {}),
+      ...(latestHumanMessage &&
+      !messages.some((message) => message.id === latestHumanMessage.id)
+        ? { latestHumanMessage }
+        : {}),
+    };
+    return {
+      page: await this.supplementReducerFrame(
+        chatId,
+        index,
+        page,
+        before,
+        options,
+        active,
+      ),
+      activeMessages,
+    };
   }
 
   public async page(

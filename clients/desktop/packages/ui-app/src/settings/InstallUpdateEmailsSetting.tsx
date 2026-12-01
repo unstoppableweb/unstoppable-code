@@ -9,56 +9,85 @@ import {
 import { useCanopyClient } from '@canopy/app-state';
 import {
   DelayedLoadingPlaceholder,
-  ErrorBanner,
+  SettingsRowFailureActions,
+  SettingsRowFailureText,
+  type SettingsRowFailure,
   Skeleton,
+  SettingsMarkLabel,
   SettingsRowsRow,
   SettingsRowsSection,
 } from '@canopy/ui-shared/components';
-import {
-  SETTINGS_CARD_ROW_CLASS,
-  SettingsCardSwitch,
-} from '@canopy/ui-shared/components/settings/SettingsCard';
+import { RefreshIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { SettingsCardSwitch } from '@canopy/ui-shared/components/settings/SettingsCard';
+import { WORKFLOW_ITEM_LABEL } from '@canopy/ui-shared/lib/workflow-labels';
 import {
   settingsActionErrorCopy,
   settingsFailure,
   settingsLoadErrorCopy,
   type SettingsFailure,
+  settingsRowFailureCopy,
 } from './errors';
 
 /** The default frame's heading, exported so a host frame can reuse it. */
 export const INSTALL_UPDATE_EMAILS_TITLE = 'Update emails';
 
 const TOGGLE_ID = 'install-update-emails-toggle';
-const LABEL = "Updates to things I've installed";
-const DESCRIPTION =
-  'Get an email when someone updates a skill, workflow, automation or other item you installed.';
+const LABEL = 'Updates to installed items';
+const DESCRIPTION = `When a skill or ${WORKFLOW_ITEM_LABEL.toLowerCase()} you installed changes.`;
 
 const noop = (): void => undefined;
 
-/** The setting's row; `control` is absent while the value is unknown. */
+/**
+ * The setting's row, a plain settings row so it sits in any settings box as
+ * one of its rows; `control` is absent while the value is unknown.
+ */
 function InstallUpdateEmailsRow({
   control,
+  failure = null,
 }: {
   readonly control?: ReactNode;
+  /** A failed load or save: it takes the subtitle's place. */
+  readonly failure?: SettingsRowFailure | null;
 }): JSX.Element {
   return (
-    <div className={SETTINGS_CARD_ROW_CLASS}>
-      <div className="min-w-0 flex-1">
-        <SettingsRowsRow
-          label={LABEL}
-          description={DESCRIPTION}
-          htmlFor={control === undefined ? undefined : TOGGLE_ID}
-          control={control}
+    <SettingsRowsRow
+      label={
+        <SettingsMarkLabel
+          mark={<RefreshIcon size="md" className="shrink-0" />}
+          title={LABEL}
+          subtitle={
+            failure === null ? (
+              DESCRIPTION
+            ) : (
+              <SettingsRowFailureText failure={failure} />
+            )
+          }
         />
-      </div>
-    </div>
+      }
+      htmlFor={control === undefined ? undefined : TOGGLE_ID}
+      control={
+        failure === null ? (
+          control
+        ) : (
+          <>
+            <SettingsRowFailureActions failure={failure} />
+            {control}
+          </>
+        )
+      }
+    />
   );
 }
 
 type SettingState =
   | { readonly kind: 'loading' }
   // The load failed, so there is no real value to show or write.
-  | { readonly kind: 'locked'; readonly failure: SettingsFailure }
+  | {
+      readonly kind: 'locked';
+      readonly failure: SettingsFailure;
+      /** Try again is reading the value again; the failure stays meanwhile. */
+      readonly retrying: boolean;
+    }
   | {
       readonly kind: 'ready';
       /** Always the server's value, never the requested one. */
@@ -71,9 +100,8 @@ type SettingState =
     };
 
 /**
- * The account's "Updates to things I've installed" email preference
- * (CAN-2334), mounted on desktop Settings → Notifications and web Account →
- * Notifications.
+ * The account's "Updates to installed items" email preference (CAN-2334),
+ * the last row of the Notifications page's Email box on desktop and web.
  *
  * Renders nothing unless the host reports `installUpdateEmails`. Updates are
  * pessimistic: the switch shows the value the server returned, stays
@@ -81,9 +109,10 @@ type SettingState =
  * save fails. A failed load shows no switch at all, because a switch can only
  * say on or off and either would claim a value nobody read.
  *
- * The row and its error notice are the shared unit, styled like the other
- * Account → Notifications card rows. The section around them is host chrome:
- * by default a text heading, or the host's own frame through `renderFrame`.
+ * The row and its error notice are the shared unit, one row of a settings
+ * box. The section around them is host chrome: by default a text heading, or
+ * the caller's own frame through `renderFrame` (the Notifications page
+ * passes the row through into its Email box).
  */
 export function InstallUpdateEmailsSetting({
   renderFrame = renderDefaultFrame,
@@ -131,7 +160,13 @@ function InstallUpdateEmailsContent({
   }, []);
 
   const load = useCallback((): void => {
-    setState({ kind: 'loading' });
+    // A retry keeps the failed row in place, with Try again busy, until the
+    // read answers: the row never leaves for the moment the read takes.
+    setState((current) =>
+      current.kind === 'locked'
+        ? { ...current, retrying: true }
+        : { kind: 'loading' },
+    );
     client
       .query('account.installUpdateEmails.get', {})
       .then((preference) => {
@@ -149,6 +184,7 @@ function InstallUpdateEmailsContent({
           setState({
             kind: 'locked',
             failure: settingsFailure(caught, settingsLoadErrorCopy(caught)),
+            retrying: false,
           });
         }
       });
@@ -211,7 +247,7 @@ function InstallUpdateEmailsContent({
 
   const handleRetry = (): void => {
     if (state.kind === 'locked') {
-      load();
+      if (!state.retrying) load();
       return;
     }
     if (state.kind === 'ready' && state.failedRequest !== null) {
@@ -232,14 +268,6 @@ function InstallUpdateEmailsContent({
       aria-busy={state.kind === 'loading' || undefined}
       data-testid="install-update-emails-setting"
     >
-      <ErrorBanner
-        errorSource="install-update-emails-error"
-        className=""
-        error={error?.copy}
-        {...(error?.details === undefined ? {} : { details: error.details })}
-        onRetry={handleRetry}
-        testId="install-update-emails-error"
-      />
       {state.kind === 'loading' ? (
         <DelayedLoadingPlaceholder>
           <Skeleton
@@ -271,6 +299,20 @@ function InstallUpdateEmailsContent({
                 dataTestId="install-update-emails-toggle"
               />
             ) : undefined
+          }
+          failure={
+            error === null
+              ? null
+              : {
+                  message: settingsRowFailureCopy(error.copy),
+                  errorSource: 'install-update-emails-error',
+                  details: error.details,
+                  onRetry: handleRetry,
+                  ...(state.kind === 'locked'
+                    ? { retrying: state.retrying }
+                    : {}),
+                  testId: 'install-update-emails-error',
+                }
           }
         />
       )}

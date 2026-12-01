@@ -13,17 +13,27 @@
  * shows it, and hides the live page until the overlay closes.
  */
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
+import {
+  POSTHOG_REPLAY_BLOCK_CLASS,
+  POSTHOG_REPLAY_MASK_CLASS,
+} from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { useLayoutEffect, useRef, useState, type JSX } from 'react';
 import type { AppAdvisorDockRect } from '@canopy/desktop-shared/types';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
-import { Heading, TitlebarIconButton } from '@canopy/ui-shared/components';
+import { projectIdForBotId } from '@canopy/protocol/chat-targets';
+import {
+  BotGlyph,
+  Heading,
+  TitlebarIconButton,
+} from '@canopy/ui-shared/components';
 import {
   AppAdvisorIcon,
   ArchiveBoxIcon,
   EditBigIcon,
   ExternalIcon,
+  SearchIcon,
   SettingsIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { CoworkTopBar } from '@/components/panels/CoworkTopBar';
@@ -33,7 +43,11 @@ import {
   hasBrowserNativeViewOverlay,
   subscribeBrowserOverlayTopology,
 } from '@/lib/browserNativeOverlay';
+import { botHistorySearchProjectId } from '@/lib/bots/bot-history';
+import { useShownCustomBot } from '@/components/bots/useBotWorkspace';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
+import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
+import { useNavigationStore } from '@/stores/navigationStore';
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
 
 /** The Orchestrator's active Work Entry, as its page last reported it. */
@@ -67,9 +81,23 @@ function AppAdvisorDockTopBar(): JSX.Element {
   const openDocked = useAppAdvisorStore((s) => s.openDocked);
   const openSeparateWindow = useAppAdvisorStore((s) => s.openSeparateWindow);
   const activeWorkEntryId = useActiveWorkEntryId();
+  const openCommandPalette = useNavigationStore((s) => s.openCommandPalette);
+  // A custom Bot shows its own glyph and name, and its controls act on its
+  // own project (BOTS-09, 02-product-and-ux.md › Bot workspace).
+  const customBot = useShownCustomBot();
+  const shownProjectId =
+    customBot === null
+      ? APP_ADVISOR_PROJECT_ID
+      : projectIdForBotId(customBot.botId);
+  // The Orchestrator is the default Bot: with Bots on, Search history reads
+  // its own chats (CAN-7402).
+  const historyProjectId = botHistorySearchProjectId(
+    shownProjectId,
+    useLabsExperimentEnabled(BOTS_EXPERIMENT_ID),
+  );
   return (
     <CoworkTopBar
-      workspaceId={APP_ADVISOR_PROJECT_ID}
+      workspaceId={shownProjectId}
       readOnlyContent={{
         leadingAccessory: <CollapsedTitlebarToggle />,
         statusContent: (
@@ -77,37 +105,68 @@ function AppAdvisorDockTopBar(): JSX.Element {
             className="flex min-w-0 items-center gap-2 pl-1"
             data-testid="app-advisor-dock-title"
           >
-            <AppAdvisorIcon
-              size={16}
-              aria-hidden="true"
-              className="shrink-0 fg-secondary"
-            />
-            <Heading level={1} variant="title" truncate className="min-w-0">
-              {ORCHESTRATOR_LABEL}
-            </Heading>
+            {customBot === null ? (
+              <>
+                <AppAdvisorIcon
+                  size={16}
+                  aria-hidden="true"
+                  className="shrink-0 fg-secondary"
+                />
+                <Heading level={1} variant="title" truncate className="min-w-0">
+                  {ORCHESTRATOR_LABEL}
+                </Heading>
+              </>
+            ) : (
+              <>
+                <BotGlyph value={customBot.glyph} size="xs" />
+                <Heading level={1} variant="title" truncate className="min-w-0">
+                  <span className={POSTHOG_REPLAY_MASK_CLASS}>
+                    {customBot.name}
+                  </span>
+                </Heading>
+              </>
+            )}
           </div>
         ),
         trailingAccessory: (
           <div className="electron-drag flex shrink-0 items-center gap-1 pr-2.25">
             <div className="electron-no-drag flex items-center gap-1">
-              <TitlebarIconButton
-                icon={EditBigIcon}
-                aria-label="New chat"
-                data-testid="app-advisor-dock-new-chat"
-                onClick={(): void => openDocked({ newWorkEntry: true })}
-              />
-              <TitlebarIconButton
-                icon={ArchiveBoxIcon}
-                aria-label="Archived and deleted"
-                data-testid="app-advisor-dock-archived"
-                onClick={(): void => openDocked({ archivedOverview: {} })}
-              />
-              <TitlebarIconButton
-                icon={SettingsIcon}
-                aria-label={`${ORCHESTRATOR_LABEL} settings`}
-                data-testid="app-advisor-dock-settings"
-                onClick={(): void => openDocked({ openSettings: true })}
-              />
+              {historyProjectId !== null && (
+                <TitlebarIconButton
+                  icon={SearchIcon}
+                  aria-label="Search history"
+                  data-testid="app-advisor-dock-search-history"
+                  onClick={(): void =>
+                    openCommandPalette('', { historyProjectId })
+                  }
+                />
+              )}
+              {/* A custom Bot starts new chats from its tab strip's +.
+                  Its own Archived and deleted and Settings views are not
+                  built yet, and these open the Orchestrator's, so they stay
+                  hidden for it rather than switching Bots. */}
+              {customBot === null && (
+                <>
+                  <TitlebarIconButton
+                    icon={EditBigIcon}
+                    aria-label="New chat"
+                    data-testid="app-advisor-dock-new-chat"
+                    onClick={(): void => openDocked({ newWorkEntry: true })}
+                  />
+                  <TitlebarIconButton
+                    icon={ArchiveBoxIcon}
+                    aria-label="Archived and deleted"
+                    data-testid="app-advisor-dock-archived"
+                    onClick={(): void => openDocked({ archivedOverview: {} })}
+                  />
+                  <TitlebarIconButton
+                    icon={SettingsIcon}
+                    aria-label={`${ORCHESTRATOR_LABEL} settings`}
+                    data-testid="app-advisor-dock-settings"
+                    onClick={(): void => openDocked({ openSettings: true })}
+                  />
+                </>
+              )}
               {/* Pin, rename, archive, delete and groups stay in the
                   separate window's nav for now (see the step 1 plan). */}
               <TitlebarIconButton
@@ -119,7 +178,7 @@ function AppAdvisorDockTopBar(): JSX.Element {
             </div>
             {activeWorkEntryId !== null && (
               <OpenDropdown
-                projectId={APP_ADVISOR_PROJECT_ID}
+                projectId={shownProjectId}
                 worktreeId={activeWorkEntryId}
               />
             )}

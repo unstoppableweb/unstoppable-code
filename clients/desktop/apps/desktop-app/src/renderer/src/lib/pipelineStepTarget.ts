@@ -18,6 +18,23 @@ export interface StepTargetFormState {
   worktreeId: string;
 }
 
+/** Each scope, as the step editors label it. */
+export const TARGET_SCOPE_OPTIONS: readonly {
+  readonly value: StepTargetScope;
+  readonly label: string;
+}[] = [
+  { value: 'inherit', label: 'Inherit' },
+  { value: 'global', label: 'Global' },
+  { value: 'directory', label: 'Directory' },
+  { value: 'worktree', label: 'Worktree' },
+];
+
+export function parseStepTargetScope(
+  value: string,
+): StepTargetScope | undefined {
+  return TARGET_SCOPE_OPTIONS.find((option) => option.value === value)?.value;
+}
+
 export const EMPTY_TARGET_FORM: StepTargetFormState = {
   scope: 'inherit',
   path: '',
@@ -82,4 +99,15 @@ export function buildStepTargetFromForm(
         worktree: { id: form.worktreeId },
       };
   }
+}
+
+/**
+ * The step with `target` set to where it runs, every other field kept: the
+ * one write the Designer's Setup makes for it.
+ */
+export function withStepTarget<T extends { target?: PipelineRunTarget }>(
+  step: T,
+  target: PipelineRunTarget,
+): T {
+  return { ...step, target };
 }

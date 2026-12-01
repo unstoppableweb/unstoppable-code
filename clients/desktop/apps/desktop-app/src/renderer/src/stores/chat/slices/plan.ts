@@ -1,4 +1,10 @@
 import { isScopeRevisionedLive } from './revisioned';
+import { withCommandFailedNotice } from '../chat-state-notices';
+import {
+  CHAT_PLAN_SAVE_FAILED_TITLE,
+  CHAT_PLAN_SEND_FAILED_TITLE,
+  CHAT_STATE_COMMAND_FAILED_NOTICE,
+} from '../revisioned-copy';
 import {
   isPlanProposal,
   PLAN_EXIT_APPROVAL_MESSAGE,
@@ -43,6 +49,7 @@ import {
   getActiveWorktreeChatContext,
   updateCapturedChatTab,
 } from '../context';
+import { activeChatSelection } from '../active-chat-selection';
 import {
   recordCodeReviewOrigin,
   setCodeReviewChatVisibility,
@@ -188,6 +195,8 @@ async function approveResolvedPlanExit(
         planReviewApproval: { requestId, planId, revisionNumber },
         trackedPlanImplementation: implementation,
       },
+      // The plan review stays pending, so nothing but the news is lost.
+      { failureNotice: { title: CHAT_PLAN_SEND_FAILED_TITLE, scope: 'chat' } },
     );
     if (disposition !== 'accepted') return;
     set((state) => {
@@ -268,6 +277,7 @@ async function approveResolvedPlanExit(
       text,
       trackedPlanImplementation: implementation,
     },
+    { failureNotice: { title: CHAT_PLAN_SEND_FAILED_TITLE, scope: 'chat' } },
   );
 }
 
@@ -441,7 +451,7 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
     let osPlanPing: UnreadChatToastOptions | null = null;
 
     set((state) => {
-      const visibleKey = getVisibleWorktreeKey(state.selectedWorktree);
+      const visibleKey = getVisibleWorktreeKey(activeChatSelection(state));
       const entersUnread =
         !recovering && key !== visibleKey && !state.unreadWorktreeKeys.has(key);
       const nextUnread =
@@ -697,15 +707,12 @@ export const createPlanSlice: StateCreator<ChatState, [], [], ChatPlanSlice> = (
               (entry) => entry.id === event.chatId,
             );
             if (tab?.pendingPlanExitRequestId !== event.requestId) return state;
-            return {
-              chatStateNotices: {
-                ...state.chatStateNotices,
-                [key]: {
-                  kind: 'command_failed',
-                  message: 'Could not save this plan. Try again.',
-                },
-              },
-            };
+            return withCommandFailedNotice(state.chatStateNotices, key, {
+              kind: 'command_failed',
+              title: CHAT_PLAN_SAVE_FAILED_TITLE,
+              message: CHAT_STATE_COMMAND_FAILED_NOTICE,
+              chatId: event.chatId,
+            });
           });
         })
         .finally(() => {

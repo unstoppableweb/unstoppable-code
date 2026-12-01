@@ -12,7 +12,16 @@ import {
   APP_ADVISOR_TOOL_ENTRIES,
   getCanonicalAppAdvisorToolKey,
   isAppAdvisorLedgerToolKey,
+  isAppAdvisorMemoryToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
+import {
+  READ_BOT_CHAT_MEMORY_DESCRIPTION,
+  READ_BOT_CHAT_MEMORY_JSON_SCHEMA,
+  SAVE_BOT_CHAT_MEMORY_DESCRIPTION,
+  SAVE_BOT_CHAT_MEMORY_JSON_SCHEMA,
+  SEARCH_BOT_CHAT_MEMORY_DESCRIPTION,
+  SEARCH_MEMORY_JSON_SCHEMA,
+} from '@canopy/agent-actions';
 import type { DynamicToolCallParams } from '@canopy/execution-engine/node/codex-runtime/generated/v2/DynamicToolCallParams';
 import type { DynamicToolCallResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/DynamicToolCallResponse';
 import type { DynamicToolSpec } from '@canopy/execution-engine/node/codex-runtime/generated/v2/DynamicToolSpec';
@@ -104,6 +113,9 @@ const descriptions = {
   add_ledger_entry: APP_ADVISOR_ADD_LEDGER_ENTRY_DESCRIPTION,
   search_ledger_entries: APP_ADVISOR_SEARCH_LEDGER_ENTRIES_DESCRIPTION,
   update_ledger_entry: APP_ADVISOR_UPDATE_LEDGER_ENTRY_DESCRIPTION,
+  save_memory: SAVE_BOT_CHAT_MEMORY_DESCRIPTION,
+  search_memory: SEARCH_BOT_CHAT_MEMORY_DESCRIPTION,
+  read_memory: READ_BOT_CHAT_MEMORY_DESCRIPTION,
 } as const;
 
 const schemas = {
@@ -134,6 +146,9 @@ const schemas = {
   add_ledger_entry: addLedgerEntryJsonSchema,
   search_ledger_entries: searchLedgerEntriesJsonSchema,
   update_ledger_entry: updateLedgerEntryJsonSchema,
+  save_memory: SAVE_BOT_CHAT_MEMORY_JSON_SCHEMA,
+  search_memory: SEARCH_MEMORY_JSON_SCHEMA,
+  read_memory: READ_BOT_CHAT_MEMORY_JSON_SCHEMA,
 } as const;
 
 export function buildAppAdvisorDynamicToolSpecs(
@@ -145,6 +160,13 @@ export function buildAppAdvisorDynamicToolSpecs(
      * call re-checks the gate. Defaults to false.
      */
     includeLedger?: boolean;
+    /**
+     * Adds SaveMemory, SearchMemory and ReadMemory. Set only for a Bot chat
+     * session that started while the `bots` experiment was on (BOTS-25
+     * phase 02c); the memory adapter checks admission on every call.
+     * Defaults to false.
+     */
+    includeMemory?: boolean;
     /**
      * GetCurrentUiState is advertised only while the main window's interface
      * lease serves it (CAN-4131). Defaults to true.
@@ -161,6 +183,8 @@ export function buildAppAdvisorDynamicToolSpecs(
     (entry) =>
       (options.includeLedger === true ||
         !isAppAdvisorLedgerToolKey(entry.canonicalKey)) &&
+      (options.includeMemory === true ||
+        !isAppAdvisorMemoryToolKey(entry.canonicalKey)) &&
       (options.includeUiState !== false ||
         entry.canonicalKey !== 'get_current_ui_state') &&
       (options.includeShowFiles !== false ||
@@ -188,7 +212,7 @@ export async function handleAppAdvisorDynamicToolCall(
   runtime: AppAdvisorToolRuntime,
   context?: Pick<
     AppAdvisorToolContext,
-    'signal' | 'ledgerRuntime' | 'interfaceTools'
+    'signal' | 'ledgerRuntime' | 'interfaceTools' | 'memoryTools'
   >,
 ): Promise<DynamicToolCallResponse> {
   const canonicalKey = getCanonicalAppAdvisorToolKey(params.tool);
@@ -229,11 +253,20 @@ export async function handleAppAdvisorDynamicToolCall(
               ? { ledgerRuntime: context.ledgerRuntime }
               : {}),
           }
-        : canonicalKey === 'set_auto_archive'
+        : isAppAdvisorMemoryToolKey(canonicalKey)
           ? {
+              // A save's idempotency key derives from the call, so a resent
+              // call writes once.
               invocationId: `codex:${params.threadId}:${params.turnId}:${params.callId}`,
+              ...(context?.memoryTools
+                ? { memoryTools: context.memoryTools }
+                : {}),
             }
-          : {}),
+          : canonicalKey === 'set_auto_archive'
+            ? {
+                invocationId: `codex:${params.threadId}:${params.turnId}:${params.callId}`,
+              }
+            : {}),
     },
   );
 

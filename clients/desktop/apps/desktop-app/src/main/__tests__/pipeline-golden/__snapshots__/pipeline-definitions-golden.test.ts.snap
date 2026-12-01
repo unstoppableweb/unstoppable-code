@@ -333,7 +333,7 @@ exports[`agent actions lists and gets each source kind and refuses invalid defin
                 "pipelineId": "project--golden-project.yaml",
                 "projectId": "golden-ws",
                 "source": "project",
-                "worktreeId": "golden-wt",
+                "worktreeId": "<uuid>",
               },
               "operation": "pipeline.get",
               "relation": "found",
@@ -698,6 +698,9 @@ exports[`agent actions lists and gets each source kind and refuses invalid defin
               },
             },
             {
+              "createdBy": {
+                "kind": "person",
+              },
               "description": "",
               "enabled": true,
               "filePath": "",
@@ -788,7 +791,7 @@ exports[`agent actions lists and gets each source kind and refuses invalid defin
           "scope": {
             "cwd": "<worktree>",
             "projectId": "golden-ws",
-            "worktreeId": "golden-wt",
+            "worktreeId": "<uuid>",
           },
           "totalMatches": 7,
           "warnings": [],
@@ -857,6 +860,14 @@ exports[`agent actions lists and gets each source kind and refuses invalid defin
               "source": "curated",
             },
             {
+              "createdBy": {
+                "chat": {
+                  "chatId": "golden-chat",
+                  "projectId": "golden-ws",
+                  "worktreeId": "<uuid>",
+                },
+                "kind": "agent",
+              },
               "description": "",
               "enabled": true,
               "filePath": "",
@@ -901,6 +912,9 @@ exports[`agent actions lists and gets each source kind and refuses invalid defin
               },
             },
             {
+              "createdBy": {
+                "kind": "person",
+              },
               "description": "",
               "enabled": true,
               "filePath": "",
@@ -991,7 +1005,7 @@ exports[`agent actions lists and gets each source kind and refuses invalid defin
           "scope": {
             "cwd": "<worktree>",
             "projectId": "golden-ws",
-            "worktreeId": "golden-wt",
+            "worktreeId": "<uuid>",
           },
           "totalMatches": 8,
           "warnings": [],
@@ -1060,6 +1074,9 @@ exports[`agent actions lists and gets each source kind and refuses invalid defin
               "source": "curated",
             },
             {
+              "createdBy": {
+                "kind": "person",
+              },
               "description": "",
               "enabled": true,
               "filePath": "",
@@ -1131,7 +1148,7 @@ exports[`agent actions lists and gets each source kind and refuses invalid defin
           "scope": {
             "cwd": "<worktree>",
             "projectId": "golden-ws",
-            "worktreeId": "golden-wt",
+            "worktreeId": "<uuid>",
           },
           "totalMatches": 5,
           "warnings": [],
@@ -1208,7 +1225,7 @@ exports[`agent actions lists and gets each source kind and refuses invalid defin
           "scope": {
             "cwd": "<worktree>",
             "projectId": "golden-ws",
-            "worktreeId": "golden-wt",
+            "worktreeId": "<uuid>",
           },
           "totalMatches": 2,
           "warnings": [],
@@ -1264,7 +1281,7 @@ exports[`agent actions lists and gets each source kind and refuses invalid defin
           "scope": {
             "cwd": "<worktree>",
             "projectId": "golden-ws",
-            "worktreeId": "golden-wt",
+            "worktreeId": "<uuid>",
           },
           "totalMatches": 1,
           "warnings": [],
@@ -2301,6 +2318,9 @@ exports[`desktop IPC refuses invalid definitions on save without persisting them
           "filename": "<uuid>.yaml",
           "icon": "",
           "id": "<uuid>",
+          "madeBy": {
+            "kind": "person",
+          },
           "name": "Golden refused",
           "readonly": false,
           "revision": 1,

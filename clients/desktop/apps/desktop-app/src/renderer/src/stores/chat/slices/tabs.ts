@@ -13,7 +13,11 @@ import {
   isSameAgentArtifactCarryReceipt,
   normalizeAgentArtifactCarryByTurn,
 } from '@canopy/desktop-shared/lib/agent-artifacts';
-import { canNavigateToWorktreeFromSidebarItems } from '@/lib/worktreeNavigation';
+import {
+  canNavigateToWorktreeFromSidebarItems,
+  isPairedChatScope,
+} from '@/lib/worktreeNavigation';
+import { canOpenPairedComputerTask } from '../../oneWindowStore';
 import { refreshCarriedGitHubWorkflowRun } from '@/components/chat/agent-artifact-projection';
 import { useProjectsStore } from '../../projectsStore';
 import {
@@ -32,14 +36,19 @@ import {
   type WorktreeSelection,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { resolveClaudeForkResumePoint } from '@canopy/desktop-shared/lib/claude-fork-resume-point';
 import { sanitizeSystemInstructionText } from '@canopy/desktop-shared/lib/pending-system-instructions';
-import { canContinueOnOtherHarness } from '@/lib/chatProviderLock';
+import {
+  canContinueOnOtherHarness,
+  type BotPrimaryHandoffScope,
+} from '@/lib/chatProviderLock';
 import { normalizeChatCustomTitle } from '@/lib/chatTabLabel';
 import { getProviderLabel } from '@/lib/providerLabels';
 import type { ForkedPanelTabBinding } from '@canopy/desktop-shared/panels/fork-layout';
 import { withWorktreeRelocationInstruction } from '@canopy/desktop-shared/lib/pending-system-instructions';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { trackPairedRead } from '../paired-computer/account-generation';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { isCloudTaskDeleted } from '../web-core/task-deletions';
 import { flushPendingChatDraftWrites } from '@/lib/chatDraftStorage';
@@ -84,6 +93,7 @@ import {
   worktreeKey,
 } from '../utils';
 import {
+  antigravityDefaultScope,
   resolveBillingSeed,
   resolveDefaultChatInterfaceMode,
   resolveDeferredToolsAllowedDefault,
@@ -110,6 +120,7 @@ import {
   isTabAiCreditsRouted,
   resolveTabProviderType,
   selectMessagesForForkOrBranch,
+  usesStampedChatDefault,
 } from '../tab-utils';
 import { createSeededTabUsage } from '@/lib/chatUsageNormalization';
 import { sanitizePersistedChatMessages } from '@/lib/chatMessageSanitization';
@@ -245,6 +256,10 @@ import { reportRendererConsoleError } from '@/lib/renderer-error-logging';
 import { useFileTabUiStore } from '../../fileTabUiStore';
 import { useClaudeTerminalStore } from '@/stores/claudeTerminalStore';
 import { useIngestionLagStore } from '@/stores/ingestionLagStore';
+import {
+  isLabsExperimentEnabled,
+  useLabsExperimentsStore,
+} from '@/stores/labsExperimentsStore';
 import { useFileListStore } from '../../fileListStore';
 import type { StateCreator } from 'zustand';
 import type {
@@ -252,6 +267,7 @@ import type {
   ChatState,
   ChatTabsSlice,
   ContinueTabOnProviderResult,
+  HandoffSummaryRunOptions,
 } from '../state';
 import {
   beginOptimisticActiveTabSelection,
@@ -275,11 +291,34 @@ import {
   type ChatBackendScope,
 } from '../backend';
 import { chatScopeKey } from '../revisioned-sync';
-import { CHAT_STATE_COMMAND_FAILED_NOTICE } from '../revisioned-copy';
+import { activeChatSelection } from '../active-chat-selection';
+import {
+  CHAT_CLOSE_FAILED_TITLE,
+  CHAT_FILE_TAB_FAILED_TITLE,
+  CHAT_FORK_FAILED_TITLE,
+  CHAT_RENAME_FAILED_TITLE,
+  CHAT_STATE_COMMAND_FAILED_NOTICE,
+  CHAT_TAB_ORDER_FAILED_TITLE,
+} from '../revisioned-copy';
+
+// Tab-strip and sidebar changes report worktree-wide, so the failure shows in
+// the chat the user is looking at, not under a tab they haven't opened.
+const CLOSE_FAILURE_NOTICE = {
+  title: CHAT_CLOSE_FAILED_TITLE,
+  scope: 'worktree',
+} as const;
+const FILE_TAB_FAILURE_NOTICE = {
+  title: CHAT_FILE_TAB_FAILED_TITLE,
+  scope: 'worktree',
+} as const;
+const TAB_ORDER_FAILURE_NOTICE = {
+  title: CHAT_TAB_ORDER_FAILED_TITLE,
+  scope: 'worktree',
+} as const;
 
 /**
- * A refused archive keeps its tab open, and the chat says the change wasn't
- * saved, as a refused close command does, not only the console (CAN-6511).
+ * A refused archive keeps its tab open, and the chat says it wasn't closed,
+ * as a refused close command does, not only the console (CAN-6511).
  */
 function chatArchiveRefusedNotice(
   state: Pick<ChatState, 'chatStateNotices'>,
@@ -291,6 +330,7 @@ function chatArchiveRefusedNotice(
       ...state.chatStateNotices,
       [chatScopeKey(projectId, worktreeId)]: {
         kind: 'command_failed',
+        title: CHAT_CLOSE_FAILED_TITLE,
         message: CHAT_STATE_COMMAND_FAILED_NOTICE,
       },
     },
@@ -463,6 +503,7 @@ function dispatchFileTabCreation(
           result.revision,
         ),
       rollback: release,
+      failureNotice: FILE_TAB_FAILURE_NOTICE,
     },
   );
   void creation.then((disposition) => {
@@ -799,6 +840,8 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
 
   selectedWorktreeBeforeStandaloneChat: null,
 
+  pairedChatSelection: null,
+
   worktreeChats: {},
 
   closingChatTabs: {},
@@ -906,6 +949,12 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
   },
 
   selectWorktree: (projectId, worktreeId, options): void => {
+    // A paired computer's task (CAN-8042) is never the selection, whichever
+    // caller names it: it opens as the paired chat, or not at all.
+    if (isPairedComputerId(projectId) || isPairedComputerId(worktreeId)) {
+      get().openPairedChat(projectId, worktreeId);
+      return;
+    }
     flushPendingChatDraftWrites();
     if (
       !canNavigateToWorktreeFromSidebarItems(
@@ -933,6 +982,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     // calling this) doesn't disturb manual scroll position. The pending-
     // scroll consumer uses `nearest`, so already-visible cards are no-ops.
     const previous = get().selectedWorktree;
+    if (get().pairedChatSelection !== null) set({ pairedChatSelection: null });
     const isNewSelection =
       !previous ||
       previous.projectId !== projectId ||
@@ -1196,7 +1246,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
 
   deselectWorktree: (): void => {
     cancelWorktreeEntry();
-    set({ selectedWorktree: null });
+    set({ selectedWorktree: null, pairedChatSelection: null });
     scheduleIdleChatUnload();
     void window.api.github.setForegroundWorktree({
       projectId: null,
@@ -1204,8 +1254,48 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     });
   },
 
+  openPairedChat: (projectId, worktreeId): void => {
+    if (
+      !isPairedChatScope(projectId, worktreeId) ||
+      !canOpenPairedComputerTask(projectId)
+    )
+      return;
+    flushPendingChatDraftWrites();
+    // Leaving the local task tells main no task of this computer is in
+    // front; nothing of the paired task reaches it.
+    if (get().selectedWorktree !== null) get().deselectWorktree();
+    const current = get().pairedChatSelection;
+    if (current?.projectId !== projectId || current.worktreeId !== worktreeId) {
+      set({ pairedChatSelection: { projectId, worktreeId } });
+    }
+    recordWorktreeChatTouch(`${projectId}/${worktreeId}`);
+    scheduleIdleChatUnload();
+    // Reopened with its chats already loaded and on screen, the active chat
+    // is seen now; no page or panel change will acknowledge it.
+    // The whole load is tracked, so a read retried after an account notice
+    // waits for it to finish, then starts afresh.
+    const key = `${projectId}/${worktreeId}`;
+    const load = get().loadTabs();
+    trackPairedRead(key, load);
+    void load.then(() => {
+      const open = get().pairedChatSelection;
+      if (open?.projectId !== projectId || open.worktreeId !== worktreeId)
+        return;
+      get().acknowledgeSelectedWorktreeAttention();
+      // The load this open joined may have started before an account
+      // notice: its read then installs nothing and clears the scope's sync
+      // status. Read once more while the task is still open and may open.
+      if (
+        get().worktreeChats[key] === undefined &&
+        get().chatStateSync[key] === undefined &&
+        canOpenPairedComputerTask(projectId)
+      )
+        trackPairedRead(key, get().loadTabs());
+    });
+  },
+
   loadTabs: async (): Promise<void> => {
-    const sel = get().selectedWorktree;
+    const sel = activeChatSelection(get());
     if (!sel) return;
 
     const key = worktreeKey(sel);
@@ -1495,7 +1585,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           landedTabId === null
             ? mergedChatState.chatState
             : activateTabInChatState(mergedChatState.chatState, landedTabId);
-        const visibleKey = getVisibleWorktreeKey(state.selectedWorktree);
+        const visibleKey = getVisibleWorktreeKey(activeChatSelection(state));
         const {
           chatState: chatStateWithQuestionAttention,
           hasUnreadPendingQuestion,
@@ -1848,7 +1938,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           ...state.pendingApprovals,
           ...hydratedPendingApprovals,
         };
-        const visibleKey = getVisibleWorktreeKey(state.selectedWorktree);
+        const visibleKey = getVisibleWorktreeKey(activeChatSelection(state));
         const {
           chatState: chatStateWithQuestionAttention,
           hasUnreadPendingQuestion,
@@ -2268,7 +2358,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       set((state) => {
         const nextChats = { ...state.worktreeChats };
         const unread = new Set(state.unreadWorktreeKeys);
-        const visibleKey = getVisibleWorktreeKey(state.selectedWorktree);
+        const visibleKey = getVisibleWorktreeKey(activeChatSelection(state));
 
         const nextPendingQuestions = { ...state.pendingQuestions };
         const nextPendingApprovals = { ...state.pendingApprovals };
@@ -2742,7 +2832,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         ...(providerType ? { providerType } : {}),
         ...(latestTab.model ? { model: latestTab.model } : {}),
         // Keep the renderer's untouched-default marker across canonical creation.
-        ...(isBotProjectId(target.projectId) && latestTab.defaultStampModel
+        ...(latestTab.defaultStampModel &&
+        (isBotProjectId(target.projectId) ||
+          (usesStampedChatDefault(latestTab) &&
+            antigravityDefaultScope(target.projectId, get().modelDefaults)))
           ? { defaultStampModel: latestTab.defaultStampModel }
           : {}),
         ...(latestTab.modelConfig
@@ -2827,7 +2920,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             },
           };
         });
-        get().dismissChatStateNotice(target.projectId, target.worktreeId);
+        get().dismissChatStateNotice(
+          target.projectId,
+          target.worktreeId,
+          ensuredTab.id,
+        );
         const preservedActiveTabId = preservedActiveTabIdRef.current;
         if (preservedActiveTabId) {
           await get().dispatchChatCommand(target, {
@@ -3095,6 +3192,9 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
               ? { syncWarning: options.syncWarning }
               : {}),
           },
+          {
+            failureNotice: { title: CHAT_FORK_FAILED_TITLE, scope: 'worktree' },
+          },
         )
       : null;
 
@@ -3209,7 +3309,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
               });
             }
             if (disposition === 'accepted') {
-              get().dismissChatStateNotice(target.projectId, target.worktreeId);
+              get().dismissChatStateNotice(
+                target.projectId,
+                target.worktreeId,
+                forkedTabId,
+              );
             }
             if (disposition !== 'accepted') {
               throw new Error('Failed to persist the forked Codex thread');
@@ -3235,6 +3339,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     target?: ChatActionTarget,
     billingFramework?: 'subscription' | 'ai-credits',
     isStillWanted?: () => boolean,
+    handoffOptions?: HandoffSummaryRunOptions,
   ): Promise<ContinueTabOnProviderResult> => {
     const stale = (): ContinueTabOnProviderResult => ({
       status: 'refused',
@@ -3367,6 +3472,16 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         sourceTabId,
       );
 
+    // A custom Bot's Primary continues as its handoff while Bots is on; main
+    // makes the new chat the Primary. Read fresh at each check.
+    const botPrimaryScope = (): BotPrimaryHandoffScope => ({
+      worktreeId: sel.worktreeId,
+      botsEnabled: isLabsExperimentEnabled(
+        useLabsExperimentsStore.getState().snapshot,
+        BOTS_EXPERIMENT_ID,
+      ),
+    });
+
     // One predicate gates the row-enable decision, the confirm dialog and this
     // action, so they can never disagree.
     const eligibility = canContinueOnOtherHarness(
@@ -3376,6 +3491,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       },
       targetProviderType,
       sel.projectId,
+      botPrimaryScope(),
     );
     if (!eligibility.ok) {
       return { status: 'refused', message: eligibility.reason };
@@ -3426,10 +3542,19 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           conversationText,
           kind: 'continue-on-other-harness',
           chatId: sourceTabId,
+          ...(handoffOptions?.useDefaultModel === true
+            ? { useDefaultModel: true as const }
+            : {}),
         }),
         'Preparing the summary took too long. Try continuing this chat again.',
         HANDOFF_SUMMARY_TIMEOUT_MS,
       );
+      if (response.modelUnavailable) {
+        return {
+          status: 'handoff-model-unavailable',
+          unavailable: response.modelUnavailable,
+        };
+      }
       summary = response.summary.trim();
     } catch (error: unknown) {
       // Strip the `Error invoking remote method '<channel>':` wrapper Electron
@@ -3467,6 +3592,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       },
       targetProviderType,
       sel.projectId,
+      botPrimaryScope(),
     );
     if (!recheck.ok) {
       return { status: 'refused', message: recheck.reason };
@@ -3762,14 +3888,19 @@ ${summary}
 
     const continuationMetadata = toPersistedTab(continued);
     continuationMetadata.messages = [];
-    const canonicalCreation = await get().dispatchChatCommand(sel, {
-      type: 'chat.fork_tab',
-      sourceTabId,
-      targetTabId: continued.id,
-      ...(anchorMessageId ? { atMessageId: anchorMessageId } : {}),
-      cloneMode: 'continuation',
-      destinationTab: continuationMetadata,
-    });
+    // The caller reports the refused or failed continuation itself.
+    const canonicalCreation = await get().dispatchChatCommand(
+      sel,
+      {
+        type: 'chat.fork_tab',
+        sourceTabId,
+        targetTabId: continued.id,
+        ...(anchorMessageId ? { atMessageId: anchorMessageId } : {}),
+        cloneMode: 'continuation',
+        destinationTab: continuationMetadata,
+      },
+      { callerReportsFailure: true },
+    );
     if (canonicalCreation !== 'accepted') {
       // The dispatch drops the error behind its answer: a transport failure is
       // an IPC rejection main already recorded, and a conflict or rejection is
@@ -3955,7 +4086,7 @@ ${summary}
     const sourceWorktree =
       sourceProject && sourceProject.type !== 'cowork'
         ? sourceProject.worktrees.find(
-            (worktree) => worktree.id === sourceWorktreeId,
+            (worktree) => worktree.uuid === sourceWorktreeId,
           )
         : undefined;
     const sourceBranch = sourceSelectedRepoId
@@ -4033,7 +4164,7 @@ ${summary}
         // promise resolves. Mark that scope as a branch handoff immediately so
         // eager chat hydration cannot materialize a blank starter in the gap.
         onRegistered: (worktree) => {
-          beginPendingBranchHandoff(worktree.id);
+          beginPendingBranchHandoff(worktree.uuid);
         },
       });
     if (!created) {
@@ -4437,7 +4568,11 @@ ${summary}
             }
             if (disposition === 'accepted') {
               forkedThreadIdToRollback = null;
-              get().dismissChatStateNotice(target.projectId, target.worktreeId);
+              get().dismissChatStateNotice(
+                target.projectId,
+                target.worktreeId,
+                branchedTabId,
+              );
             }
             if (disposition !== 'accepted') {
               throw new Error('Failed to persist the branched Codex thread');
@@ -4591,7 +4726,9 @@ ${summary}
       };
       const creation =
         options?.activate === false
-          ? get().dispatchChatCommand(sel, command)
+          ? get().dispatchChatCommand(sel, command, {
+              failureNotice: FILE_TAB_FAILURE_NOTICE,
+            })
           : dispatchFileTabCreation(
               get,
               sel,
@@ -4744,6 +4881,7 @@ ${summary}
             fileViewMode: viewMode ?? null,
           },
         },
+        { failureNotice: FILE_TAB_FAILURE_NOTICE },
       );
     }
     return tabId;
@@ -4822,16 +4960,21 @@ ${summary}
             ...(diffContext ? { fileDiffContext: diffContext } : {}),
           },
         };
-        let disposition = await get().dispatchChatCommand(sel, command);
+        const options = { failureNotice: FILE_TAB_FAILURE_NOTICE };
+        let disposition = await get().dispatchChatCommand(
+          sel,
+          command,
+          options,
+        );
         if (
           (disposition === 'transport_failed' || disposition === 'conflict') &&
           (await waitForChatScopeLive(sel.projectId, sel.worktreeId))
         ) {
-          disposition = await get().dispatchChatCommand(sel, command);
+          disposition = await get().dispatchChatCommand(sel, command, options);
         }
         if (disposition === 'accepted') {
           rememberAppliedMode();
-          get().dismissChatStateNotice(sel.projectId, sel.worktreeId);
+          get().dismissChatStateNotice(sel.projectId, sel.worktreeId, tabId);
         }
       })();
       return;
@@ -5233,6 +5376,7 @@ ${summary}
                 closeToken,
                 result.revision,
               ),
+            failureNotice: CLOSE_FAILURE_NOTICE,
           },
         );
         if (disposition !== 'accepted') {
@@ -5319,6 +5463,7 @@ ${summary}
       void get().dispatchChatCommand(
         { projectId, worktreeId },
         { type: 'chat.close_tab', tabId, mode },
+        { failureNotice: CLOSE_FAILURE_NOTICE },
       );
     }
   },
@@ -5660,6 +5805,7 @@ ${summary}
             const disposition = await get().dispatchChatCommand(
               { projectId: sel.projectId, worktreeId: sel.worktreeId },
               replacementTabCommand(resolvedReplacementTab),
+              { failureNotice: CLOSE_FAILURE_NOTICE },
             );
             if (disposition === 'accepted') {
               finalizeClose(closeIds, null, resolvedReplacementTab);
@@ -5701,6 +5847,7 @@ ${summary}
                   activeCloseToken,
                   result.revision,
                 ),
+              failureNotice: CLOSE_FAILURE_NOTICE,
             },
           );
           if (disposition !== 'accepted') {
@@ -5796,7 +5943,7 @@ ${summary}
   },
 
   switchTab: (tabId, target): void => {
-    const sel = target ?? get().selectedWorktree;
+    const sel = target ?? activeChatSelection(get());
     if (!sel) return;
 
     const key = worktreeKey(sel);
@@ -5862,6 +6009,18 @@ ${summary}
             ]),
       ]);
     }
+
+    // Selecting a paired computer's chat reads it there too (CAN-7866), once
+    // the panels followed the switch: their sweep runs in a microtask queued
+    // with this commit.
+    if (isPairedComputerId(sel.projectId))
+      queueMicrotask(() =>
+        get().acknowledgeShownPairedChat({
+          projectId: sel.projectId,
+          worktreeId: sel.worktreeId,
+          chatId: tabId,
+        }),
+      );
 
     if (
       shouldRequestVisibleTabDiscovery({
@@ -5938,6 +6097,7 @@ ${summary}
         void get().dispatchChatCommand(
           { projectId: sel.projectId, worktreeId: sel.worktreeId },
           { type: 'chat.reorder_tabs', tabIds: orderedIds },
+          { failureNotice: TAB_ORDER_FAILURE_NOTICE },
         );
       }
     }
@@ -6003,6 +6163,7 @@ ${summary}
             onResult: (result): void => {
               settingsRevision = result.revision;
             },
+            failureNotice: TAB_ORDER_FAILURE_NOTICE,
           },
         );
         if (
@@ -6016,7 +6177,10 @@ ${summary}
               type: 'chat.reorder_tabs',
               tabIds: orderedIds,
             },
-            { expectedRevision: settingsRevision },
+            {
+              expectedRevision: settingsRevision,
+              failureNotice: TAB_ORDER_FAILURE_NOTICE,
+            },
           );
         }
       })();
@@ -6079,6 +6243,7 @@ ${summary}
         // Undo only our own optimistic value, so a newer canonical name that
         // arrived meanwhile is never overwritten.
         rollback: (): void => applyCustomTitle(optimistic, previous),
+        failureNotice: { title: CHAT_RENAME_FAILED_TITLE, scope: 'worktree' },
       },
     );
     if (disposition !== 'accepted') {
@@ -6372,6 +6537,11 @@ ${summary}
 
     cancelDelayedUnreadChatNotificationsForWorktree(projectId, worktreeId);
 
+    // Stop tracking the revisioned scope as idle unload does, before its tabs
+    // are dropped (release reads them). A still-live scope would make the
+    // next hydration of the same key — a restore that keeps the worktree's
+    // UUID — report 'installed' without querying, leaving it with no chats.
+    get().releaseChatScopeRevisioned(projectId, worktreeId);
     set((state) => removeWorktreeRuntimeState(state, projectId, worktreeId));
 
     blockedPersistenceKeys.delete(key);

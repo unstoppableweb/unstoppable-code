@@ -17,12 +17,18 @@ import {
   openingFocusTarget,
 } from '../lib/focusable';
 import {
+  playDialogExit,
+  prepareDialogExitStyles,
+  snapshotDialog,
+} from '../lib/dialog-exit-motion';
+import {
   DIALOG_INITIAL_FOCUS_TARGET_EVENT,
   DIALOG_INITIAL_FOCUS_TARGET_SELECTOR,
 } from '../lib/dialog-initial-focus';
 import { Button } from './Button';
 import { floatingSurfaceAnchor } from './Menu';
 import { useOverlayEscape } from './useOverlayEscape';
+import { ComposerNoticeOverlayBoundary } from './composer-notice-slot';
 import { CloseIcon as AppCatalogCloseIcon } from '../icons/AppIcons';
 
 /**
@@ -316,6 +322,27 @@ interface DialogModalBaseProps {
    */
   containment?: 'window' | 'parent';
   /**
+   * Fill the whole window: no margin, corner or shadow, at any width. For a
+   * dialog that is the only thing on screen once the window is little
+   * bigger than the card (first run's onboarding); its caller keeps clear
+   * of the window's own controls.
+   */
+  fillWindow?: boolean;
+  /**
+   * `blur` blurs the app behind the scrim. Only for a dialog that is the one
+   * thing to read until it is done (first run's onboarding): the app's rule
+   * is no blur (design review 2026-11-19 makes this the one exception).
+   */
+  backdrop?: 'scrim' | 'blur';
+  /**
+   * How the dialog opens and closes. `'default'`: it fades and rises in from
+   * 96% over 250ms and fades and settles away in 150ms (`docs/design/motion.md`).
+   * `'none'`: it appears and goes at once, for a dialog opened from the
+   * keyboard many times a day (the command and file palettes), where motion
+   * would only make it feel slower.
+   */
+  motion?: 'default' | 'none';
+  /**
    * Where the card sits vertically (default: `center`). `top` pins its top
    * edge a viewport-relative gap below the window's top, so a dialog whose
    * content changes height (switching panels) grows downward instead of
@@ -377,8 +404,8 @@ interface DialogModalBaseProps {
   /** A scoped host can prevent restoration after its chat/account has changed. */
   restoreFocusWhen?: () => boolean;
   /**
-   * @deprecated Dialogs always mount and unmount instantly. Retained for
-   * source compatibility with callers that previously opted out of motion.
+   * @deprecated Ignored; use `motion="none"` to open and close without
+   * motion. Retained for source compatibility with older callers.
    */
   noEnterAnimation?: boolean;
 }
@@ -915,6 +942,9 @@ export function DialogModal({
   overlayClassName = '',
   overlayDataTestId,
   containment = 'window',
+  fillWindow = false,
+  backdrop = 'scrim',
+  motion = 'default',
   placement = 'center',
   closeOnEscape = closeOnBackdrop,
   ownerDocument,
@@ -982,38 +1012,44 @@ export function DialogModal({
       ? 'max-w-95'
       : variant === 'confirm-wide'
         ? 'max-w-100'
-        : pageShape
+        : pageShape || fillWindow
           ? 'max-w-none'
           : maxWidthClasses[maxWidth];
   const renderCloseButton = showCloseButton && !confirmShape;
   // A full-bleed card on a phone clears the status bar and home indicator
-  // (web pages use `viewport-fit=cover`); `env()` is 0 everywhere else.
-  const overlayPadClass = pageShape
-    ? 'px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6 sm:pt-[max(1.5rem,env(safe-area-inset-top))] sm:pb-[max(1.5rem,env(safe-area-inset-bottom))]'
-    : maxWidth === 'full'
-      ? 'pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] sm:p-4'
-      : 'p-4';
+  // (web pages use `viewport-fit=cover`); `env()` is 0 everywhere else. A
+  // window-filling dialog (`fillWindow`) has no inset at all.
+  const overlayPadClass = fillWindow
+    ? 'p-0'
+    : pageShape
+      ? 'px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6 sm:pt-[max(1.5rem,env(safe-area-inset-top))] sm:pb-[max(1.5rem,env(safe-area-inset-bottom))]'
+      : maxWidth === 'full'
+        ? 'pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] sm:p-4'
+        : 'p-4';
   const placementClass =
     placement === 'top'
       ? `items-start ${TOP_PLACEMENT_PADDING_CLASS}`
       : 'items-center';
-  const resolvedMaxHeight =
-    maxHeight ??
-    (pageShape
-      ? '100%'
-      : placement === 'top'
-        ? TOP_PLACEMENT_MAX_HEIGHT
-        : 'min(80vh, 85dvh)');
-  const radiusClass =
-    maxWidth === 'full' && !pageShape
+  const resolvedMaxHeight = fillWindow
+    ? '100%'
+    : (maxHeight ??
+      (pageShape
+        ? '100%'
+        : placement === 'top'
+          ? TOP_PLACEMENT_MAX_HEIGHT
+          : 'min(80vh, 85dvh)'));
+  const radiusClass = fillWindow
+    ? 'rounded-none'
+    : maxWidth === 'full' && !pageShape
       ? 'rounded-none sm:rounded-2xl'
       : 'rounded-2xl';
   // Full-bleed on a phone means the height as well as the width.
-  const heightClass = pageShape
-    ? 'h-full'
-    : maxWidth === 'full'
-      ? 'h-full sm:h-auto'
-      : '';
+  const heightClass =
+    pageShape || fillWindow
+      ? 'h-full'
+      : maxWidth === 'full'
+        ? 'h-full sm:h-auto'
+        : '';
   const cardRef = useRef<HTMLDivElement | null>(null);
 
   // A mounted dialog must remain the top Escape boundary even when it is not
@@ -1054,15 +1090,44 @@ export function DialogModal({
     closeOnBackdrop ? onClose : undefined,
   );
 
+  // Close motion: the owner unmounts the dialog in one frame, so as it goes
+  // a copy of its last frame fades and settles away in its place
+  // (`dialog-exit-motion`). The copy is taken here, while the dialog is still
+  // on screen; it is drawn only if the dialog really left the document,
+  // which a development double mount does not.
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  const animated = motion === 'default';
+  useLayoutEffect(() => {
+    const node = overlayRef.current;
+    if (!node || !animated) return undefined;
+    const mountedIn = node.parentNode;
+    prepareDialogExitStyles(node.ownerDocument);
+    return (): void => {
+      const parent = node.parentNode ?? mountedIn;
+      const snapshot = snapshotDialog(node);
+      if (!snapshot || !parent) return;
+      queueMicrotask(() => {
+        if (!node.isConnected) playDialogExit(snapshot, parent);
+      });
+    };
+  }, [animated]);
+
   const overlay: JSX.Element = (
     <div
+      ref={overlayRef}
       data-canopy-browser-native-overlay="true"
       data-canopy-overlay-root="modal"
       // Whether the modal covers the window or only the pane it sits in, for
       // window-wide shortcuts that must hold still behind the first kind.
       data-canopy-overlay-containment={containment}
       data-testid={overlayDataTestId}
-      className={`${containment === 'parent' ? 'absolute' : 'fixed'} inset-0 z-modal flex ${placementClass} justify-center bg-overlay-scrim ${overlayPadClass} ${overlayClassName}`}
+      // Open motion: one fade for the scrim and everything on it, and the
+      // card rising from 96% under it, both over 250ms on the same curve, so
+      // the two arrive as one surface. The card has no fade of its own: it
+      // sits inside this one, and a second fade would multiply with it,
+      // holding the card back while the scrim is already in. Under reduced
+      // motion it appears at once, as every transition does.
+      className={`${containment === 'parent' ? 'absolute' : 'fixed'} inset-0 z-modal flex ${placementClass} justify-center bg-overlay-scrim ${animated ? 'transition-opacity duration-250 ease-drawer starting:opacity-0' : ''} ${backdrop === 'blur' ? 'backdrop-blur-md' : ''} ${overlayPadClass} ${overlayClassName}`}
       {...backdropDismiss}
     >
       {/* `electron-no-drag`: a card (a page's header and Close above all) can
@@ -1076,8 +1141,9 @@ export function DialogModal({
         aria-labelledby={id}
         aria-describedby={ariaDescribedBy}
         data-testid={dataTestId}
+        data-dialog-card=""
         tabIndex={focusCard ? -1 : undefined}
-        className={`electron-no-drag w-full ${widthClass} ${heightClass} flex flex-col overflow-hidden ${radiusClass} bg-card shadow-xl ${focusCard ? 'outline-none' : ''} ${className}`}
+        className={`electron-no-drag w-full ${widthClass} ${heightClass} flex flex-col overflow-hidden ${radiusClass} bg-card shadow-xl ${animated ? 'transition-[scale] duration-250 ease-drawer motion-safe:starting:scale-96' : ''} ${focusCard ? 'outline-none' : ''} ${className}`}
         style={{ maxHeight: resolvedMaxHeight, height, minHeight }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -1147,9 +1213,13 @@ export function DialogModal({
 
   // Portal so ancestor overflow/transform/stacking contexts cannot clip or
   // re-anchor the modal, including iOS Safari's fixed-in-scroll quirk (CAN-1294).
-  if (containment === 'parent') return overlay;
+  // A dialog opened from a composer notice is not one of its notices.
+  const bounded = (
+    <ComposerNoticeOverlayBoundary>{overlay}</ComposerNoticeOverlayBoundary>
+  );
+  if (containment === 'parent') return bounded;
   const targetContainer = portalContainer ?? targetDocument?.body;
-  return targetContainer ? createPortal(overlay, targetContainer) : overlay;
+  return targetContainer ? createPortal(bounded, targetContainer) : bounded;
 }
 
 interface WindowPageProps {
@@ -1248,7 +1318,10 @@ export function WindowPage({
   );
   const portalDocument =
     ownerDocument ?? (typeof document === 'undefined' ? undefined : document);
+  const bounded = (
+    <ComposerNoticeOverlayBoundary>{page}</ComposerNoticeOverlayBoundary>
+  );
   return !portal || portalDocument === undefined
-    ? page
-    : createPortal(page, portalDocument.body);
+    ? bounded
+    : createPortal(bounded, portalDocument.body);
 }

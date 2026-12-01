@@ -8,6 +8,7 @@ import { LoadingSpinner } from '@/components/shared/loading';
 import {
   BROWSER_NATIVE_VIEW_COVER_CHANGED_EVENT,
   BROWSER_NATIVE_VIEW_COVERED_ATTRIBUTE,
+  BROWSER_PAGE_AREA_ID_ATTRIBUTE,
   BROWSER_NATIVE_VIEW_FROZEN_ATTRIBUTE,
   hasBrowserNativeViewOverlay,
   subscribeBrowserOverlayTopology,
@@ -1158,6 +1159,7 @@ export function BrowserPane({
           variant="pane"
           ref={contentRef}
           data-testid="browser-page-area"
+          {...{ [BROWSER_PAGE_AREA_ID_ATTRIBUTE]: browserId }}
           // Where a live native view can show. The notification corner lifts
           // its toasts into an overlay layer above this area instead of
           // freezing the page. Freeze state must not feed this, or a frozen

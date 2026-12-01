@@ -1,9 +1,10 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import type {
   ExecutionSummary,
   PipelineInfo,
 } from '@canopy/execution-engine/types/pipeline';
+import type { WorkflowTarget } from '@canopy/pipeline-interop/workflow-target';
 import type { SharedAutomationSummary } from '@canopy/protocol/automations';
 import type { WorkflowLibraryRow } from '@canopy/ui-app/workflows';
 import { useSharedAutomationList } from '@/hooks/useSharedAutomationList';
@@ -18,6 +19,7 @@ import {
 } from '@/lib/workflows/library-projection';
 import { automationLibraryKey } from '@/lib/workflows/run-feed';
 import { useProjectsStore } from '@/stores/projectsStore';
+import { useWorkflowLastOpenedStore } from '@/stores/workflowLastOpenedStore';
 import type { AutomationsPageBodyApi } from '../../pages/AutomationsPage';
 import type { PipelinesPageListApi } from '../../pages/PipelinesPage';
 import { getAutomationNextRun } from '../../panels/automations/automations-panel-data';
@@ -57,6 +59,48 @@ function sharerOf(
   return { name: owner.name, isPerson: owner.type === 'user' };
 }
 
+const NO_WORKFLOW_TARGETS: ReadonlyMap<string, WorkflowTarget> = new Map();
+
+/**
+ * Where each automation runs (CAN-8107), by activity id, as main derives it
+ * from the automation's steps. The automations store lists without targets
+ * (its change broadcast carries none), so the Library reads them once per
+ * list change through the same `automations.list`. The last map stays up
+ * while the read for a changed list is in flight; a read that fails leaves
+ * that list's rows a dash rather than an earlier list's targets, and a
+ * response for a list no longer shown is dropped.
+ */
+function useWorkflowTargets(
+  activities: readonly ScheduledActivity[],
+): ReadonlyMap<string, WorkflowTarget> {
+  const [targets, setTargets] = useState(NO_WORKFLOW_TARGETS);
+  useEffect(() => {
+    const api =
+      typeof window !== 'undefined' ? window.api?.automations : undefined;
+    if (api === undefined) return undefined;
+    let live = true;
+    api.list({ includeWorkflowTargets: true }).then(
+      (response) => {
+        if (!live) return;
+        const next = new Map<string, WorkflowTarget>();
+        for (const activity of response.activities) {
+          if (activity.target !== undefined)
+            next.set(activity.id, activity.target);
+        }
+        setTargets(next);
+      },
+      () => {
+        // This list's targets are unknown: show dashes, not stale labels.
+        if (live) setTargets(NO_WORKFLOW_TARGETS);
+      },
+    );
+    return (): void => {
+      live = false;
+    };
+  }, [activities]);
+  return targets;
+}
+
 /**
  * The desktop Library rows (CAN-3981): the automations and pipelines the page
  * already loads, the shares visible in the current context, and the execution
@@ -78,6 +122,7 @@ export function useWorkflowLibraryRows(
   const currentWorktreeName =
     projectPlace.kind === 'worktree' ? projectPlace.worktreeName : undefined;
   const chatTitles = useChatTabTitles();
+  const lastOpened = useWorkflowLastOpenedStore((state) => state.openedAt);
   const sharedAutomations = useSharedAutomationList();
 
   // The tab bar counts the Library's rows on every tab, so the share lists
@@ -128,6 +173,7 @@ export function useWorkflowLibraryRows(
 
   const { scope, scopedActivities, recentRuns } = automations;
   const allActivities = automations.activities;
+  const workflowTargets = useWorkflowTargets(allActivities);
   return useMemo(() => {
     const projectsById = new Map(
       projects.map((project) => [project.id, project]),
@@ -202,12 +248,14 @@ export function useWorkflowLibraryRows(
         const project = projectsById.get(projectId);
         return project ? getWorkspaceDisplayName(project) : undefined;
       },
+      lastOpenedAt: (pipelineId) => lastOpened[pipelineId],
       chatTitle: (projectId, worktreeId, chatId) =>
         chatTitles[`${projectId}/${worktreeId}/${chatId}`],
       sharerForInstalled: (activity) =>
         activity.installedFrom
           ? sharersByRemoteId.get(activity.installedFrom.remoteId)
           : undefined,
+      workflowTarget: (activity) => workflowTargets.get(activity.id),
     });
     return {
       rows,
@@ -240,6 +288,8 @@ export function useWorkflowLibraryRows(
     sharedAutomations.automations,
     sharedAutomations.error,
     chatTitles,
+    lastOpened,
     allActivities,
+    workflowTargets,
   ]);
 }

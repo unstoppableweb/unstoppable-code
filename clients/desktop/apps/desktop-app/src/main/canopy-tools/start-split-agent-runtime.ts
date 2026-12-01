@@ -5,7 +5,11 @@ import {
   type ClaudeForkToolResult,
   type PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  BOT_PRIMARY_SCOPE_ID,
+  botIdForProjectId,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
 import { drainCurrentSessionEvents } from '../agents/session-event-router';
 import { resolvePersistedChatExecutionHarness } from '@canopy/desktop-shared/types';
 import {
@@ -147,6 +151,16 @@ export async function startSplitAgent(
   } = runtime;
   runtime.signal?.throwIfAborted();
   if (
+    sourceWorktreeId === BOT_PRIMARY_SCOPE_ID &&
+    botIdForProjectId(projectId)?.startsWith('bot_')
+  ) {
+    await getChatStateService().assertPrimaryTabsUnprotected(
+      { projectId, worktreeId: sourceWorktreeId },
+      [sourceChatId],
+      'fork',
+    );
+  }
+  if (
     kind === 'start_branched_agent' &&
     runtime.executionScope === 'directory'
   ) {
@@ -200,12 +214,19 @@ export async function startSplitAgent(
     })
   )
     throw new Error(AGENT_CHAT_INTERFACE_TEXTS.needsWindow);
+  const state = getChatStateService();
+  // Only a Bot root holds a Primary chat; other projects have none to protect.
+  if (isBotProjectId(projectId))
+    await state.assertPrimaryTabsUnprotected(
+      { projectId, worktreeId: sourceWorktreeId },
+      [sourceChatId],
+      'fork',
+    );
   await drainCurrentSessionEvents({
     projectId,
     worktreeId: sourceWorktreeId,
     chatId: sourceChatId,
   });
-  const state = getChatStateService();
   const tabs = await state.getCompatibilityTabs(
     {
       projectId,
@@ -490,6 +511,9 @@ export async function startSplitAgent(
           { [chatId]: sourceChatId },
           undefined,
           atMessageId ? { [chatId]: atMessageId } : undefined,
+          undefined,
+          undefined,
+          'fork',
         );
       } else {
         const persisted = await state.command({

@@ -73,6 +73,13 @@ export interface ElectronDaemonHealth {
   requireRestart(handoff: BackgroundServiceHandoffFailure): void;
   /** Startup backup failed safely; no reachability latch or save restriction. */
   noteBackupWarning(reason: BackgroundServiceBackupWarning): void;
+  /**
+   * Whether the preference outbox keeps settings changes for the service
+   * (CAN-8237). Advisory: no latch, retry or save restriction. Shown only
+   * while the `preferences` consumer is enabled, so a save held before the
+   * first attach attempt never flashes the notice.
+   */
+  noteSettingsHeld(held: boolean): void;
   /** Recovery handoff: one-way latch; no Try again or late reach can lift it. */
   beginRecovery(): void;
   /** Quit: ignores every later event and retry. */
@@ -113,6 +120,7 @@ export function createElectronDaemonHealth(
   let restartRequired = false;
   let handoffFailure: BackgroundServiceHandoffFailure | undefined;
   let backupWarning: BackgroundServiceBackupWarning | undefined;
+  let settingsKept = false;
   /** The first latched failure kept hidden by the current `reconnecting`. */
   let hiddenReason: BackgroundServiceUnreachableReason | undefined;
 
@@ -125,13 +133,16 @@ export function createElectronDaemonHealth(
     const recovery =
       state === 'unavailable' && restartRequired ? 'restart_app' : undefined;
     const handoff = recovery ? handoffFailure : undefined;
+    const settingsHeld =
+      settingsKept && consumers.has('preferences') ? true : undefined;
     if (
       state === status.state &&
       reason === status.reason &&
       retry === status.retry &&
       recovery === status.recovery &&
       handoff === status.handoff &&
-      backupWarning === status.backupWarning
+      backupWarning === status.backupWarning &&
+      settingsHeld === status.settingsHeld
     )
       return;
     const previous = status;
@@ -142,6 +153,7 @@ export function createElectronDaemonHealth(
       ...(recovery && { recovery }),
       ...(handoff && { handoff }),
       ...(backupWarning && { backupWarning }),
+      ...(settingsHeld && { settingsHeld }),
       sequence: previous.sequence + 1,
     };
     if (status.reason && status.reason !== previous.reason)
@@ -262,6 +274,11 @@ export function createElectronDaemonHealth(
       );
       update(status.state, status.retry, status.reason);
     },
+    noteSettingsHeld(held): void {
+      if (stopped || held === settingsKept) return;
+      settingsKept = held;
+      update(status.state, status.retry, status.reason);
+    },
     requireRestart(handoff): void {
       if (stopped) return;
       restartRequired = true;
@@ -282,6 +299,8 @@ export function createElectronDaemonHealth(
       // No lease is left to finish the restart it was hiding.
       else if (consumers.size === 0 && status.state === 'reconnecting')
         reached();
+      // The `preferences` consumer gates the held settings changes it shows.
+      else update(status.state, status.retry, status.reason);
     },
     retry(attempt): Promise<BackgroundServiceStatus> {
       if (

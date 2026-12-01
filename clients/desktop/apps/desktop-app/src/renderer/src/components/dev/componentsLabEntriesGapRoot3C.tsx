@@ -24,9 +24,9 @@ export const GAP_ROOT_3C_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   },
   {
     id: 'remote-control-mobile-app-promo',
-    name: 'Remote Control app offer',
+    name: 'Remote control app offer',
     group: 'Unified',
-    note: 'The Remote Control download offer both hosts share: store badges as links on web, as buttons on desktop; nothing when hidden or with no links.',
+    note: 'The Remote control download offer both hosts share: store badges as links on web, as buttons on desktop; nothing when hidden or with no links.',
     source: `${SRC}/RemoteControlMobileAppPromo.tsx`,
     prs: [],
     View: RemoteControlPromoSpecimen,

@@ -1,4 +1,6 @@
 import { TerminalChatControls } from '@canopy/ui-shared/components/chat';
+import { mintFenceTokenFor } from '@/stores/chat/paired-computer/dispatch-fence';
+import { ComposerNoticeScope } from '@canopy/ui-shared/components';
 import { ComposerWorkDrawerProvider } from './composer-work-drawer-context';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
 import {
@@ -177,7 +179,7 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
           project.id === selectedProjectId &&
           project.type !== 'cowork' &&
           project.worktrees.some(
-            (worktree) => worktree.id === selectedWorktree?.worktreeId,
+            (worktree) => worktree.uuid === selectedWorktree?.worktreeId,
           ),
       ),
   );
@@ -454,110 +456,137 @@ export const WorktreeChatSurface = memo(function WorktreeChatSurface({
             {/* The Claude interface modes live in the composer's + menu (via
               ChatContent's interfaceModeControl) rather than floating over
               the transcript. */}
-            <ComposerWorkDrawerProvider>
-              <DesktopSharedChatPanelBridge
-                chatId={chatTabId}
-                selectedWorktree={selectedWorktree}
-                transcript={transcript}
-                composerTab={composerTab}
-                onSend={(text): void => {
-                  void sendMessage(text, undefined, targetOverride);
-                }}
-                onStop={(): void => {
-                  void cancelSession(targetOverride);
-                }}
-                hostQueuedMessageEditor={queuedMessageEditor}
-                renderTranscript={() => (
-                  <ChatContent
-                    allowCursor={allowCursor}
-                    transcript={transcript}
-                    composerTab={composerTab}
-                    targetOverride={targetOverride}
-                    nativeSessionComposer
-                    hideComposer
-                    hideBranchActions={readOnly}
-                    searchShortcutActive={isActivePanel}
-                    findSurfaceVisible={isVisiblePanel}
-                    interfaceModeControl={interfaceModeControl}
-                    // A projected published chat carries no queue; the required
-                    // clear handler stays wired, every other turn action is off.
-                    {...(readOnly || chatQueueCancel === false
-                      ? {}
-                      : { onClearQueuedMessage: handleClearQueuedMessage })}
-                    {...(readOnly || chatQueueEdits !== true
-                      ? {}
-                      : {
-                          onForceQueuedMessage: handleForceQueuedMessage,
-                          onEditQueuedMessage: handleEditQueuedMessage,
-                        })}
-                    {...(readOnly || chatResetToPoint !== true
-                      ? {}
-                      : { onResetToPoint: handleResetToPoint })}
-                    scheduledMessages={scheduledMessages}
-                    onEditScheduledMessage={setEditingScheduledId}
-                    onClearScheduledMessage={handleClearScheduledMessage}
-                    onInterruptScheduledMessage={
-                      handleInterruptScheduledMessage
-                    }
-                    editingScheduledMessageId={editingScheduledId}
-                    runningScheduledMessageId={runningScheduledId}
-                    scheduledMessageError={scheduledMessageError}
-                    emptyStateCenter={hostEmptyStateCenter}
-                    emptyStateSuggestions={
-                      suggestionsEnabled && suggestedPrompts.length > 0 ? (
-                        <SuggestedPromptChips
-                          prompts={suggestedPrompts}
-                          surface={coworkProjectId === null ? 'chat' : 'cowork'}
-                          onSelect={(prompt): void => {
-                            const detail: InsertChatTextDetail = {
-                              text: prompt.text,
-                              targetTabId: chatTabId,
-                            };
-                            document.dispatchEvent(
-                              new CustomEvent(INSERT_CHAT_TEXT_EVENT, {
-                                detail,
-                              }),
-                            );
-                            markSuggestedPromptInserted(chatTabId);
-                          }}
-                        />
-                      ) : suggestionsEnabled ? (
-                        // Their room is kept while they are picked, so the
-                        // hint above does not move when they arrive.
-                        <SuggestedPromptsPlaceholder
-                          count={suggestedPromptsReservedCount}
-                          surface={coworkProjectId === null ? 'chat' : 'cowork'}
-                        />
-                      ) : undefined
-                    }
-                  />
-                )}
-                renderComposer={() =>
-                  readOnly ? null : (
-                    <ChatInput
+            {/* One composer notice at a time for this chat, across the
+                shared panel's queue list and the composer it renders. */}
+            <ComposerNoticeScope scopeKey={chatTabId}>
+              <ComposerWorkDrawerProvider>
+                <DesktopSharedChatPanelBridge
+                  chatId={chatTabId}
+                  selectedWorktree={selectedWorktree}
+                  transcript={transcript}
+                  composerTab={composerTab}
+                  onSend={(text): void => {
+                    // The press is the intent: a paired chat's send carries
+                    // its fence (CAN-8042).
+                    const pairedFence = mintFenceTokenFor(
+                      targetOverride?.projectId ?? '',
+                    );
+                    void sendMessage(
+                      text,
+                      undefined,
+                      targetOverride,
+                      undefined,
+                      pairedFence ? { pairedFence } : undefined,
+                    );
+                  }}
+                  onStop={(): void => {
+                    void cancelSession(targetOverride);
+                  }}
+                  hostQueuedMessageEditor={queuedMessageEditor}
+                  renderTranscript={() => (
+                    <ChatContent
                       allowCursor={allowCursor}
-                      tab={composerTab}
-                      userMessageHistory={userMessageHistory}
-                      interfaceModeControl={interfaceModeControl}
+                      transcript={transcript}
+                      composerTab={composerTab}
                       targetOverride={targetOverride}
                       nativeSessionComposer
-                      disableTerminalMode={!terminalPty}
-                      composerShortcutsEnabled={isActivePanel}
-                      cancelShortcutOwnerDocument={cancelShortcutOwnerDocument}
-                      cancelShortcutTargetRootRef={cancelShortcutTargetRootRef}
+                      hideComposer
+                      hideBranchActions={readOnly}
+                      searchShortcutActive={isActivePanel}
+                      findSurfaceVisible={isVisiblePanel}
+                      interfaceModeControl={interfaceModeControl}
+                      // A projected published chat carries no queue; the required
+                      // clear handler stays wired, every other turn action is off.
+                      {...(readOnly || chatQueueCancel === false
+                        ? {}
+                        : { onClearQueuedMessage: handleClearQueuedMessage })}
+                      {...(readOnly || chatQueueEdits !== true
+                        ? {}
+                        : {
+                            onForceQueuedMessage: handleForceQueuedMessage,
+                            onEditQueuedMessage: handleEditQueuedMessage,
+                          })}
+                      {...(readOnly || chatResetToPoint !== true
+                        ? {}
+                        : { onResetToPoint: handleResetToPoint })}
+                      scheduledMessages={scheduledMessages}
+                      onEditScheduledMessage={setEditingScheduledId}
+                      onClearScheduledMessage={handleClearScheduledMessage}
+                      onInterruptScheduledMessage={
+                        handleInterruptScheduledMessage
+                      }
+                      editingScheduledMessageId={editingScheduledId}
+                      runningScheduledMessageId={runningScheduledId}
+                      scheduledMessageError={scheduledMessageError}
+                      emptyStateCenter={hostEmptyStateCenter}
+                      emptyStateSuggestions={
+                        suggestionsEnabled && suggestedPrompts.length > 0 ? (
+                          <SuggestedPromptChips
+                            prompts={suggestedPrompts}
+                            surface={
+                              coworkProjectId === null ? 'chat' : 'cowork'
+                            }
+                            onSelect={(prompt): void => {
+                              const detail: InsertChatTextDetail = {
+                                text: prompt.text,
+                                targetTabId: chatTabId,
+                              };
+                              document.dispatchEvent(
+                                new CustomEvent(INSERT_CHAT_TEXT_EVENT, {
+                                  detail,
+                                }),
+                              );
+                              markSuggestedPromptInserted(chatTabId);
+                            }}
+                          />
+                        ) : suggestionsEnabled ? (
+                          // Their room is kept while they are picked, so the
+                          // hint above does not move when they arrive.
+                          <SuggestedPromptsPlaceholder
+                            count={suggestedPromptsReservedCount}
+                            surface={
+                              coworkProjectId === null ? 'chat' : 'cowork'
+                            }
+                          />
+                        ) : undefined
+                      }
                     />
-                  )
-                }
-              />
-            </ComposerWorkDrawerProvider>
+                  )}
+                  renderComposer={() =>
+                    readOnly ? null : (
+                      <ChatInput
+                        allowCursor={allowCursor}
+                        tab={composerTab}
+                        userMessageHistory={userMessageHistory}
+                        interfaceModeControl={interfaceModeControl}
+                        targetOverride={targetOverride}
+                        nativeSessionComposer
+                        disableTerminalMode={!terminalPty}
+                        composerShortcutsEnabled={isActivePanel}
+                        cancelShortcutOwnerDocument={
+                          cancelShortcutOwnerDocument
+                        }
+                        cancelShortcutTargetRootRef={
+                          cancelShortcutTargetRootRef
+                        }
+                      />
+                    )
+                  }
+                />
+              </ComposerWorkDrawerProvider>
+            </ComposerNoticeScope>
           </div>
         )}
-        <TryItSetupPaneHost
-          projectId={selectedWorktree.projectId}
-          worktreeId={selectedWorktree.worktreeId}
-          chatId={chatTabId}
-          visible={visible}
-        />
+        {/* Try it sets plugins up on this computer: a paired computer's
+            chat has none (CAN-8379). */}
+        {isPairedComputerId(selectedWorktree.projectId) ? null : (
+          <TryItSetupPaneHost
+            projectId={selectedWorktree.projectId}
+            worktreeId={selectedWorktree.worktreeId}
+            chatId={chatTabId}
+            visible={visible}
+          />
+        )}
       </div>
     </>
   );

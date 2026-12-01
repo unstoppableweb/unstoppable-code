@@ -16,7 +16,8 @@ export const LEDGER_SQL = {
   // Scopes are listed in the order they were minted.
   listScopes: `SELECT ${LEDGER_SCOPE_COLUMNS} FROM ledger_scopes ORDER BY rowid`,
   listContainerScopes: `SELECT ${LEDGER_SCOPE_COLUMNS} FROM ledger_scopes
-    WHERE container_kind = ? AND container_parent_id = ? AND container_item_id = ?
+    WHERE container_kind = ? AND container_parent_id = ?
+      AND container_item_id IN (SELECT value FROM json_each(?))
     ORDER BY rowid`,
   insertScope: `INSERT INTO ledger_scopes (ledger_id, authority_id, container_kind,
       container_parent_id, container_item_id, container_created_at, account_id, created_at)

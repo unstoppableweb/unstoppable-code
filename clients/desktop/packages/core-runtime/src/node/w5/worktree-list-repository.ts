@@ -1,7 +1,7 @@
 import {
-  isWorkspaceWorktreeReadRow,
   readWorktreeList,
-  type WorkspaceWorktreeReadRow,
+  type WorkspaceWorktreeReadRowWithIdentity,
+  type WorktreeListVersion,
 } from '../workspace/read-formats';
 import type { WorktreeReplicaState } from '@canopy/protocol/worktree-replica';
 import type { W5Resource } from './commit-log';
@@ -15,6 +15,12 @@ import { withW5RepositoryLock } from './repository-locks';
 import { diffW5Rows, equalW5Contents } from './revision-diff';
 import type { W5StorageTarget } from './storage-target';
 import {
+  readWorktreeRowIdentity,
+  worktreeRowUuid,
+  type WorktreeRowIdentity,
+} from './worktree-identity';
+import { worktreeSavedReferencesOfRow } from './worktree-storage-keys';
+import {
   parseWorktreeReplica,
   serializeWorktreeReplica,
 } from './worktree-replica-codec';
@@ -25,7 +31,9 @@ import {
 
 /** The list row fields the repository itself reads and writes. */
 export interface W5WorktreeListRow {
-  id: string;
+  uuid: string;
+  displayName: string;
+  storageKey?: string;
   branchName: string;
   createdAt: string;
   restoredFromFilesOnlyArchiveId?: string;
@@ -35,7 +43,7 @@ export interface W5WorktreeListRow {
 }
 
 /** A row this version reads, with its replica decoded. */
-export type W5WorktreeListReadRow = WorkspaceWorktreeReadRow & {
+export type W5WorktreeListReadRow = WorkspaceWorktreeReadRowWithIdentity & {
   replica: WorktreeReplicaState;
 };
 
@@ -54,9 +62,10 @@ export type WorktreeListRead<
        * not prove that a worktree is absent.
        */
       complete: boolean;
-      /** Ids of the rows left out that carry a string id. */
+      /** IDs of the rows left out that name one. */
       unreadableRowIds: string[];
       document: Record<string, unknown>;
+      version: WorktreeListVersion;
       raw: string;
     };
 
@@ -66,11 +75,12 @@ export type WorktreeListRead<
  * per-workspace lock, stale-snapshot filtering, sidebar-group reconciliation
  * and post-commit invalidation around it.
  *
+ * It reads list files of version 1 and 2 and writes version 2.
  * {@link replace} keeps what this version cannot read: unknown fields of the
- * file and of each row it keeps (matched by id), and rows without a string
- * `id`, `branchName` and `createdAt`, which stay after the rows written. A
- * known field a row leaves out is cleared. It never replaces an unreadable
- * list.
+ * file and of each row it keeps (matched by UUID; a version 1 row by its
+ * normalized UUID), and unreadable rows, which stay after the rows written. A
+ * known field a row leaves out is cleared, except a committed `storageKey`,
+ * which never changes. It never replaces an unreadable list.
  */
 export interface WorktreeListRepository<
   Row extends W5WorktreeListRow = W5WorktreeListRow,
@@ -123,19 +133,31 @@ export class WorktreeRegistryUnreadableError extends Error {
 
 const LIST_FILE_KEYS: ReadonlySet<string> = new Set(['version', 'worktrees']);
 
+/** A worktree list row's revision key: the UUID it names. */
+function worktreeRevisionKey(
+  workspaceId: string,
+): (row: Record<string, unknown>) => unknown {
+  return (row) => worktreeRowUuid(workspaceId, row) ?? row.id;
+}
+
 export function parseWorktreeList<Row extends W5WorktreeListRow>(
   raw: string,
   workspaceId: string,
   readRow: W5WorktreeListRowProjection<Row>,
 ): WorktreeListRead<Row> {
-  const read = readWorktreeList({ state: 'present', raw });
+  const read = readWorktreeList({ state: 'present', raw }, workspaceId);
   if (read.authority !== 'ok') return read;
   return {
     ...read,
     worktrees: read.worktrees.map((row) =>
       readRow({
         ...row,
-        replica: parseWorktreeReplica(row.replica, workspaceId, row.id),
+        replica: parseWorktreeReplica(
+          row.replica,
+          workspaceId,
+          row.uuid,
+          worktreeSavedReferencesOfRow(row),
+        ),
       }),
     ),
     raw,
@@ -145,6 +167,14 @@ export function parseWorktreeList<Row extends W5WorktreeListRow>(
 export function createWorktreeListRepository<Row extends W5WorktreeListRow>(
   deps: WorktreeListRepositoryDeps<Row>,
 ): WorktreeListRepository<Row> {
+  // A version 1 row's `id` is its name; rewritten rows never carry it.
+  const knownRowFields = new Set([
+    ...deps.knownRowFields,
+    'id',
+    'uuid',
+    'displayName',
+    'storageKey',
+  ]);
   return {
     async remove(workspaceId): Promise<void> {
       await withW5RepositoryLock(
@@ -166,6 +196,7 @@ export function createWorktreeListRepository<Row extends W5WorktreeListRow>(
             isJsonObject(old) ? old.worktrees : undefined,
             undefined,
             false,
+            worktreeRevisionKey(workspaceId),
           );
           await deps.store.remove(path, deps.storage, {
             operation: 'w5.worktree_list.remove',
@@ -215,33 +246,105 @@ export function createWorktreeListRepository<Row extends W5WorktreeListRow>(
           const previousRows: unknown[] = Array.isArray(document?.worktrees)
             ? document.worktrees
             : [];
-          const rowsById = new Map<string, Record<string, unknown>>();
-          for (const row of previousRows) {
-            if (isWorkspaceWorktreeReadRow(row) && !rowsById.has(row.id)) {
-              rowsById.set(row.id, row);
+          const previousVersion: WorktreeListVersion =
+            previous.authority === 'ok' ? previous.version : 2;
+          // Every previous row whose identity reads, readable or not, keeps
+          // that identity in version 2; a row whose identity cannot be read
+          // stays raw and fences the UUID it names.
+          const previousIdentities = previousRows.map(
+            (row): WorktreeRowIdentity | null =>
+              isJsonObject(row)
+                ? readWorktreeRowIdentity(workspaceId, previousVersion, row)
+                : null,
+          );
+          const uuidCounts = new Map<string, number>();
+          for (const identity of previousIdentities)
+            if (identity)
+              uuidCounts.set(
+                identity.uuid,
+                (uuidCounts.get(identity.uuid) ?? 0) + 1,
+              );
+          const committed = new Map<
+            string,
+            { raw: Record<string, unknown>; identity: WorktreeRowIdentity }
+          >();
+          const fencedUuids = new Set<string>();
+          previousRows.forEach((row, index) => {
+            const identity = previousIdentities[index];
+            if (!isJsonObject(row)) return;
+            if (!identity) {
+              const uuid = worktreeRowUuid(workspaceId, row);
+              if (uuid !== undefined) fencedUuids.add(uuid);
+              return;
             }
-          }
-          const writtenIds = new Set(worktrees.map((worktree) => worktree.id));
-          const needsIdentity = worktrees.some(
+            // Rows sharing one UUID cannot be addressed, so none is replaced.
+            if (uuidCounts.get(identity.uuid) !== 1)
+              fencedUuids.add(identity.uuid);
+            else committed.set(identity.uuid, { raw: row, identity });
+          });
+          // A fenced UUID has no committed row: its rows are kept, not replaced.
+          for (const uuid of fencedUuids) committed.delete(uuid);
+          const writableWorktrees = worktrees.filter(
+            (worktree) => !fencedUuids.has(worktree.uuid),
+          );
+          const writtenUuids = new Set(
+            writableWorktrees.map((worktree) => worktree.uuid),
+          );
+          const needsIdentity = writableWorktrees.some(
             (worktree) =>
-              rowsById.get(worktree.id)?.replica === undefined &&
+              committed.get(worktree.uuid)?.raw.replica === undefined &&
               (worktree.replica === undefined ||
                 worktree.replica.state === 'never-recorded'),
           );
           const context = needsIdentity
             ? await deps.localReplicaContext?.(workspaceId)
             : undefined;
+          /** A previous row kept as is, in version 2 form when its identity reads. */
+          const retained = (
+            row: Record<string, unknown>,
+            identity: WorktreeRowIdentity | null,
+          ): Record<string, unknown> => {
+            if (!identity) return row;
+            const kept: Record<string, unknown> = { ...row, ...identity };
+            delete kept.id;
+            return kept;
+          };
           const contents = JSON.stringify(
             withUnknownFields(
               {
-                version: 1,
+                version: 2,
                 worktrees: [
-                  ...worktrees.map((worktree) => {
-                    const old = rowsById.get(worktree.id);
+                  ...writableWorktrees.map((worktree) => {
+                    const previousRow = committed.get(worktree.uuid);
+                    const old = previousRow?.raw;
+                    // A committed row's name and storage key never change,
+                    // including an absent storage key.
+                    const written = {
+                      ...worktree,
+                      ...(previousRow
+                        ? { displayName: previousRow.identity.displayName }
+                        : {}),
+                    };
+                    delete written.storageKey;
+                    const storageKey = previousRow
+                      ? previousRow.identity.storageKey
+                      : worktree.storageKey;
+                    if (storageKey !== undefined)
+                      written.storageKey = storageKey;
+                    if (
+                      readWorktreeRowIdentity(workspaceId, 2, {
+                        uuid: written.uuid,
+                        displayName: written.displayName,
+                        storageKey: written.storageKey,
+                        createdAt: written.createdAt,
+                      }) === null
+                    )
+                      throw new Error('Invalid worktree identity write');
                     const previousReplica = parseWorktreeReplica(
                       old?.replica,
                       workspaceId,
-                      worktree.id,
+                      worktree.uuid,
+                      worktreeSavedReferencesOfRow(written),
                     );
                     const next =
                       old?.replica === undefined &&
@@ -254,12 +357,9 @@ export function createWorktreeListRepository<Row extends W5WorktreeListRow>(
                             context,
                           )
                         : worktree.replica;
-                    const row = withUnknownFields(
-                      worktree,
-                      old,
-                      deps.knownRowFields,
-                    );
+                    const row = withUnknownFields(written, old, knownRowFields);
                     delete row.replica;
+                    delete row.id;
                     // Replica identity is authority-owned. Omitted fields and malformed
                     // state survive every compatibility save, including stale ones.
                     const unchanged =
@@ -271,8 +371,12 @@ export function createWorktreeListRepository<Row extends W5WorktreeListRow>(
                       if (old?.replica !== undefined) row.replica = old.replica;
                     } else {
                       if (
-                        parseWorktreeReplica(next, workspaceId, worktree.id)
-                          .state !== 'recorded'
+                        parseWorktreeReplica(
+                          next,
+                          workspaceId,
+                          worktree.uuid,
+                          worktreeSavedReferencesOfRow(written),
+                        ).state !== 'recorded'
                       )
                         throw new Error('Invalid worktree replica write');
                       row.replica = serializeWorktreeReplica(
@@ -282,17 +386,25 @@ export function createWorktreeListRepository<Row extends W5WorktreeListRow>(
                     }
                     return row;
                   }),
-                  // A row that cannot be read is never shown, so no caller can
-                  // mean to remove it; a row written with its id replaces it.
-                  ...previousRows.filter(
-                    (row) =>
-                      !isWorkspaceWorktreeReadRow(row) &&
-                      !(
-                        isJsonObject(row) &&
-                        typeof row.id === 'string' &&
-                        writtenIds.has(row.id)
-                      ),
-                  ),
+                  // Unreadable previous rows stay after the rows written,
+                  // unless a written row with their UUID replaces them.
+                  ...previousRows.flatMap((row, index) => {
+                    if (!isJsonObject(row)) return [row];
+                    const identity = previousIdentities[index];
+                    if (
+                      identity &&
+                      committed.has(identity.uuid) &&
+                      typeof row.branchName === 'string'
+                    )
+                      return [];
+                    if (
+                      identity &&
+                      committed.has(identity.uuid) &&
+                      writtenUuids.has(identity.uuid)
+                    )
+                      return [];
+                    return [retained(row, identity)];
+                  }),
                 ],
               },
               document,
@@ -310,6 +422,7 @@ export function createWorktreeListRepository<Row extends W5WorktreeListRow>(
             isJsonObject(oldDocument) ? oldDocument.worktrees : undefined,
             isJsonObject(next) ? next.worktrees : undefined,
             false,
+            worktreeRevisionKey(workspaceId),
           );
           const advance: W5Resource[] = [
             ...(diff.collectionChanged

@@ -270,6 +270,7 @@ import {
   pushWorktreeRepository,
 } from '../canopy-runtime/worker-git-commit-push-dispatch';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -627,6 +628,7 @@ async function resolveRepoEntries(
   projectId: string,
   cwd: string,
 ): Promise<RepoEntry[]> {
+  await guardBotEntry(projectId, [cwd]);
   if (isMultiRepoWorkspace(projectId)) {
     const repoEntries = await listWorkspaceWorktreeRepoEntries(projectId, cwd);
     if (repoEntries.length === 0) {
@@ -3638,6 +3640,7 @@ export function registerGitHubHandlers(
       validatePrNumber(request.prNumber);
       const newBaseBranch = validateBaseBranchName(request.newBaseBranch);
 
+      await guardBotEntry(request.projectId);
       const cwd = resolveWorktreeCwd(request.projectId, request.worktreeId);
       let repoPath = cwd;
 
@@ -3810,6 +3813,9 @@ export function registerGitHubHandlers(
       'Preparing the split',
     );
     try {
+      // A custom Bot's split runs git in its home: the Bot entry guard runs
+      // first, inside the try, so a refusal still releases the lock below.
+      await guardBotEntry(request.projectId);
       const map = await executePrSplit({
         projectId: request.projectId,
         worktreeId: request.worktreeId,

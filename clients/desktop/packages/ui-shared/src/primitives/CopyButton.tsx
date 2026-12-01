@@ -59,6 +59,44 @@ export interface CopyButtonProps {
 }
 
 /**
+ * A copy control's label and its copied confirmation in one fixed-width
+ * slot, for a button whose copied state is set from outside it (the share
+ * panel's Copy link, which also copies when access widens).
+ *
+ * Both labels share one grid cell, so the button is as wide as the wider
+ * label in both states and never resizes when it confirms. The label not
+ * showing is drawn from an attribute, so the DOM text and accessible name
+ * are only the showing one; start alignment keeps the shorter label beside
+ * the glyph.
+ */
+export function CopiedLabelSwap({
+  label,
+  copiedLabel,
+  copied,
+}: {
+  readonly label: string;
+  readonly copiedLabel: string;
+  readonly copied: boolean;
+}): JSX.Element {
+  return (
+    <span className="inline-grid">
+      <span
+        aria-hidden={copied ? true : undefined}
+        className={`col-start-1 row-start-1 text-start ${copied ? 'invisible' : ''}`}
+      >
+        {copied ? <ReservedLabel label={label} /> : label}
+      </span>
+      <span
+        aria-hidden={copied ? undefined : true}
+        className={`col-start-1 row-start-1 text-start ${copied ? '' : 'invisible'}`}
+      >
+        {copied ? copiedLabel : <ReservedLabel label={copiedLabel} />}
+      </span>
+    </span>
+  );
+}
+
+/**
  * Copy-to-clipboard as the shared {@link Button}. The caller picks a variant
  * and size like any other action; the copy behavior and the timed copied
  * confirmation come from {@link useCopyToClipboard}.
@@ -144,25 +182,11 @@ function CopyButtonControl({
           aria-labelledby={copied ? undefined : ariaLabelledBy}
         >
           {glyph}
-          {/* Both labels share one grid cell, so the button is as wide as the
-              wider label in both states and never resizes when it confirms.
-              The label not showing is drawn from an attribute, so the DOM
-              text and accessible name are only the showing one; start
-              alignment keeps the shorter label beside the glyph. */}
-          <span className="inline-grid">
-            <span
-              aria-hidden={copied ? true : undefined}
-              className={`col-start-1 row-start-1 text-start ${copied ? 'invisible' : ''}`}
-            >
-              {copied ? <ReservedLabel label={label} /> : label}
-            </span>
-            <span
-              aria-hidden={copied ? undefined : true}
-              className={`col-start-1 row-start-1 text-start ${copied ? '' : 'invisible'}`}
-            >
-              {copied ? copiedLabel : <ReservedLabel label={copiedLabel} />}
-            </span>
-          </span>
+          <CopiedLabelSwap
+            label={label}
+            copiedLabel={copiedLabel}
+            copied={copied}
+          />
         </Button>
       )}
       {(copied || failed) && <CopyStatusRegion announcement={announcement} />}

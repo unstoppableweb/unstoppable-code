@@ -72,10 +72,13 @@ export function MessageImages({
   const access = useWorkspaceAccess();
   const readOnly = access.mode === 'read-only';
   const sealed = readOnly && access.reason === 'shared-container';
-  const { open: openViewer, viewer } = useDesktopMediaViewer(
-    chatTarget ?? undefined,
-    { canOpenExternal: !sealed },
-  );
+  const {
+    open: openViewer,
+    viewer,
+    tileLightbox,
+  } = useDesktopMediaViewer(chatTarget ?? undefined, {
+    canOpenExternal: !sealed,
+  });
   const media = useMemo(
     () =>
       attachments.flatMap((attachment) =>
@@ -97,10 +100,17 @@ export function MessageImages({
       openViewer(
         media,
         media.findIndex((item) => item.absolutePath === absolutePath),
+        { fromTile: true },
       );
     },
     [media, openViewer],
   );
+  // The tile's ramka trigger: its place in the viewer's set and its id.
+  const lightboxFor = (absolutePath: string): ReturnType<typeof tileLightbox> =>
+    tileLightbox(
+      absolutePath,
+      media.findIndex((item) => item.absolutePath === absolutePath),
+    );
   if (attachments.length === 0) return null;
   return (
     <>
@@ -142,7 +152,10 @@ export function MessageImages({
                     ? sealed
                       ? {}
                       : { onOpen }
-                    : { onOpen: (): void => openMedia(absolutePath) }),
+                    : {
+                        onOpen: (): void => openMedia(absolutePath),
+                        lightbox: lightboxFor(absolutePath),
+                      }),
               }}
             />
           );

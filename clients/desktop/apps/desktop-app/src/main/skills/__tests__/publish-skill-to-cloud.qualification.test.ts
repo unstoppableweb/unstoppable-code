@@ -36,10 +36,23 @@ import {
   type PublishSkillDeps,
   type UnpublishSkillDeps,
 } from '../publish-skill-to-cloud';
+import {
+  followSkillLinkMoves,
+  logSkillLinkMove,
+  skillLinkGeneration,
+} from '../skill-link-log';
+import { runSkillMutation } from '../skill-mutations';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
 
 jest.mock('../../canopy-cloud/client', () => ({
   ...jest.requireActual<object>('../../canopy-cloud/client'),
   requestCanopyCloudJson: jest.fn(),
+}));
+jest.mock('@canopy/desktop-instrumentation/electron/main', () => ({
+  ...jest.requireActual<object>(
+    '@canopy/desktop-instrumentation/electron/main',
+  ),
+  reportMainAppError: jest.fn(),
 }));
 jest.mock('../resource-lanes', () => ({
   ...jest.requireActual<object>('../resource-lanes'),
@@ -833,6 +846,30 @@ describe('publishing a desktop skill to the cloud (CAN-6176)', () => {
     expect(recorded.consents).toEqual([]);
   });
 
+  it('links the name a skill renamed while it publishes now has (CAN-8020)', async () => {
+    const before = skillLinkGeneration();
+    const links: [string | undefined, number, ShareRemoteMetadata][] = [];
+    const { deps } = fakes({
+      createSharedSkill: () => {
+        // The rename commits while the copy is in the cloud.
+        logSkillLinkMove('custom:app/helper', 'custom:app/helper-later');
+        return Promise.resolve(detail('remote-new'));
+      },
+      writeLink: (localId, remote, since) => {
+        links.push([followSkillLinkMoves(localId, since), since, remote]);
+        return Promise.resolve();
+      },
+    });
+    await publishSkillToCloud(ENTRY, PKG, deps, CHOSEN);
+    expect(links).toEqual([
+      [
+        'custom:app/helper-later',
+        before,
+        expect.objectContaining({ remoteId: 'remote-new' }),
+      ],
+    ]);
+  });
+
   describe('removing the cloud copy (D10)', () => {
     const LINK: ShareRemoteMetadata = {
       accountId: 'acct-1',
@@ -1048,6 +1085,374 @@ describe('publishing a desktop skill to the cloud (CAN-6176)', () => {
         },
       };
     }
+
+    it('reports a copy republished once the cloud has it, while its link waits for the skill lock and then follows a rename (CAN-8020)', async () => {
+      const links: [string | undefined, ShareRemoteMetadata][] = [];
+      const { deps } = inStep({
+        // As the real writer: under the skill lock.
+        writeLink: (localId, remote, since) =>
+          runSkillMutation(() => {
+            links.push([followSkillLinkMoves(localId, since), remote]);
+            return Promise.resolve();
+          }),
+      });
+      // A rename holds the lock past the send's deadline.
+      let release = (): void => {};
+      const rename = runSkillMutation(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      );
+
+      try {
+        await expect(
+          keepCloudSkillsInStep(['remote-old'], { timeoutMs: 1_000 }, deps),
+        ).resolves.toEqual({ republished: ['helper'], usedLastCopy: [] });
+        expect(links).toEqual([]);
+        logSkillLinkMove('custom:app/helper', 'custom:app/helper-later');
+      } finally {
+        // Released even when an assertion fails, so later cases get the lock.
+        release();
+        await rename;
+        await runSkillMutation(() => Promise.resolve());
+      }
+      expect(links).toEqual([
+        [
+          'custom:app/helper-later',
+          expect.objectContaining({ remoteId: 'remote-old' }),
+        ],
+      ]);
+    });
+
+    /** As the store: what a link write saved, read by the next `loadSkills`. */
+    function storeOf(first: ShareRemoteMetadata): {
+      overrides: Partial<KeepInStepDeps>;
+      updates: { expectedContentHash: string }[];
+      writes: [string, number][];
+      stored: () => ShareRemoteMetadata;
+      failWrites: (fail: boolean) => void;
+      holdWrites: () => () => void;
+    } {
+      let stored = first;
+      let fail = false;
+      let hold: Promise<void> = Promise.resolve();
+      const updates: { expectedContentHash: string }[] = [];
+      const writes: [string, number][] = [];
+      return {
+        overrides: {
+          loadSkills: () => Promise.resolve([installed(stored)]),
+          updateSharedSkill: (request) => {
+            updates.push(request);
+            // As the cloud answers: the hash of the SKILL.md it now holds.
+            return Promise.resolve(detail('remote-old', { contentHash: HASH }));
+          },
+          // As the real writer: under the skill lock.
+          writeLink: (_localId, remote, since) =>
+            runSkillMutation(async () => {
+              await hold;
+              writes.push([remote.contentHash, since]);
+              if (fail) throw new Error('read-only');
+              stored = remote;
+            }),
+        },
+        updates,
+        writes,
+        stored: () => stored,
+        failWrites: (next) => {
+          fail = next;
+        },
+        holdWrites: () => {
+          let release = (): void => {};
+          hold = new Promise((resolve) => {
+            release = resolve;
+          });
+          return release;
+        },
+      };
+    }
+
+    it('makes the next send wait for a republished link the skill lock holds, then skip the copy (CAN-8020)', async () => {
+      const store = storeOf(LINK);
+      const { deps } = inStep(store.overrides);
+      const release = store.holdWrites();
+
+      try {
+        await expect(
+          keepCloudSkillsInStep(['remote-old'], { timeoutMs: 1_000 }, deps),
+        ).resolves.toEqual({ republished: ['helper'], usedLastCopy: [] });
+        // Still held past this send's deadline: it updates nothing, and names
+        // the skill as using the copy the cloud already has.
+        await expect(
+          keepCloudSkillsInStep(['remote-old'], { timeoutMs: 200 }, deps),
+        ).resolves.toEqual({
+          republished: [],
+          usedLastCopy: [{ name: 'helper', reason: 'timed_out' }],
+        });
+        // Released while the next send waits: it reads the saved link.
+        setTimeout(release, 50);
+        await expect(
+          keepCloudSkillsInStep(['remote-old'], { timeoutMs: 1_000 }, deps),
+        ).resolves.toEqual({ republished: [], usedLastCopy: [] });
+      } finally {
+        release();
+        await runSkillMutation(() => Promise.resolve());
+      }
+
+      expect(store.updates).toHaveLength(1);
+      expect(store.writes.map(([hash]) => hash)).toEqual([HASH]);
+      expect(store.stored().contentHash).toBe(HASH);
+    });
+
+    it('names a republished copy whose link write failed on the next send, which writes it again and republishes nothing on a stale hash (CAN-8020)', async () => {
+      const report = jest.mocked(reportMainAppError);
+      report.mockClear();
+      const store = storeOf(LINK);
+      const { deps } = inStep(store.overrides);
+      const send = (): Promise<unknown> =>
+        keepCloudSkillsInStep(['remote-old'], {}, deps);
+      const failure = {
+        source: 'skill.keep_in_step.link',
+      };
+
+      store.failWrites(true);
+      await expect(send()).resolves.toEqual({
+        republished: ['helper'],
+        usedLastCopy: [],
+      });
+      // Written again and failing again: named, and not republished over the
+      // stale stored hash.
+      await expect(send()).resolves.toEqual({
+        republished: [],
+        usedLastCopy: [],
+        linkNotSaved: ['helper'],
+      });
+      expect(report).toHaveBeenCalledTimes(2);
+      expect(report).toHaveBeenLastCalledWith(expect.any(Error), failure);
+
+      store.failWrites(false);
+      await expect(send()).resolves.toEqual({
+        republished: [],
+        usedLastCopy: [],
+        linkNotSaved: ['helper'],
+      });
+      expect(store.stored().contentHash).toBe(HASH);
+      await expect(send()).resolves.toEqual({
+        republished: [],
+        usedLastCopy: [],
+      });
+
+      expect(store.updates).toHaveLength(1);
+      expect(store.writes.map(([hash]) => hash)).toEqual([HASH, HASH, HASH]);
+      // The same generation each time, so a rewrite still follows a rename.
+      expect(new Set(store.writes.map(([, since]) => since)).size).toBe(1);
+      expect(report).toHaveBeenCalledTimes(2);
+    });
+
+    it("names a skill as on its last copy when its link still isn't saved and its SKILL.md moved past the cloud copy (CAN-8020)", async () => {
+      const store = storeOf(LINK);
+      let raw = RAW;
+      const { deps } = inStep({
+        ...store.overrides,
+        readRawSkill: () => Promise.resolve(raw),
+      });
+      const send = (): Promise<unknown> =>
+        keepCloudSkillsInStep(['remote-old'], {}, deps);
+      store.failWrites(true);
+      try {
+        await expect(send()).resolves.toEqual({
+          republished: ['helper'],
+          usedLastCopy: [],
+        });
+        raw = `${RAW}Edited.\n`;
+        await expect(send()).resolves.toEqual({
+          republished: [],
+          usedLastCopy: [{ name: 'helper', reason: 'failed' }],
+          linkNotSaved: ['helper'],
+        });
+        expect(store.updates).toHaveLength(1);
+      } finally {
+        // Saves the link, so the next case starts with no failed write.
+        store.failWrites(false);
+        await send();
+        await runSkillMutation(() => Promise.resolve());
+      }
+    });
+
+    it("names every selected skill as on its last copy when one skill's link write is held past the send's deadline (CAN-8020)", async () => {
+      const store = storeOf(LINK);
+      // Edited since its last share: its stored hash isn't RAW's.
+      const other: InstalledSkillInfo = {
+        ...installed({ ...LINK, remoteId: 'remote-b' }),
+        name: 'other',
+      };
+      const { deps } = inStep({
+        ...store.overrides,
+        loadSkills: () => Promise.resolve([installed(store.stored()), other]),
+      });
+      const release = store.holdWrites();
+      try {
+        await expect(
+          keepCloudSkillsInStep(['remote-old'], { timeoutMs: 1_000 }, deps),
+        ).resolves.toEqual({ republished: ['helper'], usedLastCopy: [] });
+        await expect(
+          keepCloudSkillsInStep(
+            ['remote-old', 'remote-b'],
+            { timeoutMs: 200 },
+            deps,
+          ),
+        ).resolves.toEqual({
+          republished: [],
+          usedLastCopy: [
+            { name: 'helper', reason: 'timed_out' },
+            { name: 'other', reason: 'timed_out' },
+          ],
+        });
+        expect(store.updates).toHaveLength(1);
+      } finally {
+        release();
+        await runSkillMutation(() => Promise.resolve());
+      }
+    });
+
+    it('makes an explicit publish wait for a link write queued after its first wait, so it updates from the hash the cloud has (CAN-8020)', async () => {
+      const store = storeOf(LINK);
+      const { deps: keep } = inStep(store.overrides);
+      const release = store.holdWrites();
+      let first = true;
+      const { deps: publish } = fakes({
+        ...store.overrides,
+        // A send republishes the copy after the publish's wait, before it
+        // reads the skill's link.
+        loadSkills: async () => {
+          if (first) {
+            first = false;
+            await keepCloudSkillsInStep(['remote-old'], {}, keep);
+            setTimeout(release, 50);
+          }
+          return [installed(store.stored())];
+        },
+      });
+      try {
+        await publishSkillToCloud(ENTRY, PKG, publish, CHOSEN);
+      } finally {
+        release();
+        await runSkillMutation(() => Promise.resolve());
+      }
+
+      expect(store.updates.map((u) => u.expectedContentHash)).toEqual([
+        LINK.contentHash,
+        HASH,
+      ]);
+    });
+
+    it('makes an explicit publish read a link write again that landed while it read the skill, so it updates from the hash the cloud has (CAN-8020)', async () => {
+      const store = storeOf(LINK);
+      const { deps: keep } = inStep(store.overrides);
+      let first = true;
+      const { deps: publish } = fakes({
+        ...store.overrides,
+        // The read takes its links, then a send republishes the copy and its
+        // link lands before the read returns.
+        loadSkills: async () => {
+          const read = [installed(store.stored())];
+          if (first) {
+            first = false;
+            await keepCloudSkillsInStep(['remote-old'], {}, keep);
+            await runSkillMutation(() => Promise.resolve());
+          }
+          return read;
+        },
+      });
+      await publishSkillToCloud(ENTRY, PKG, publish, CHOSEN);
+      await runSkillMutation(() => Promise.resolve());
+
+      expect(store.updates.map((u) => u.expectedContentHash)).toEqual([
+        LINK.contentHash,
+        HASH,
+      ]);
+    });
+
+    it("makes a send read its links again when another send's link write lands while it reads the skills (CAN-8020)", async () => {
+      const store = storeOf(LINK);
+      const { deps: other } = inStep(store.overrides);
+      let first = true;
+      const { deps } = inStep({
+        ...store.overrides,
+        // The read takes its links, then another send republishes the copy
+        // and its link lands before the read returns.
+        loadSkills: async () => {
+          const read = [installed(store.stored())];
+          if (first) {
+            first = false;
+            await keepCloudSkillsInStep(['remote-old'], {}, other);
+            await runSkillMutation(() => Promise.resolve());
+          }
+          return read;
+        },
+      });
+
+      await expect(
+        keepCloudSkillsInStep(['remote-old'], { timeoutMs: 1_000 }, deps),
+      ).resolves.toEqual({ republished: [], usedLastCopy: [] });
+      expect(store.updates).toHaveLength(1);
+      await runSkillMutation(() => Promise.resolve());
+    });
+
+    it('makes a send write again a link write of another send that failed while it read the skills, and republish nothing over the old hash (CAN-8020)', async () => {
+      const store = storeOf(LINK);
+      const { deps: other } = inStep(store.overrides);
+      let first = true;
+      const { deps } = inStep({
+        ...store.overrides,
+        loadSkills: async () => {
+          const read = [installed(store.stored())];
+          if (first) {
+            first = false;
+            await keepCloudSkillsInStep(['remote-old'], {}, other);
+            await runSkillMutation(() => Promise.resolve());
+          }
+          return read;
+        },
+      });
+      store.failWrites(true);
+      try {
+        await expect(
+          keepCloudSkillsInStep(['remote-old'], { timeoutMs: 1_000 }, deps),
+        ).resolves.toEqual({
+          republished: [],
+          usedLastCopy: [],
+          linkNotSaved: ['helper'],
+        });
+        expect(store.updates).toHaveLength(1);
+      } finally {
+        store.failWrites(false);
+        await keepCloudSkillsInStep(['remote-old'], {}, other);
+        await runSkillMutation(() => Promise.resolve());
+      }
+    });
+
+    it('makes an explicit publish wait for a republished link the skill lock holds, so it updates from the hash the cloud has (CAN-8020)', async () => {
+      const store = storeOf(LINK);
+      const { deps: keep } = inStep(store.overrides);
+      const release = store.holdWrites();
+      try {
+        await expect(
+          keepCloudSkillsInStep(['remote-old'], { timeoutMs: 1_000 }, keep),
+        ).resolves.toEqual({ republished: ['helper'], usedLastCopy: [] });
+        const { deps: publish } = fakes(store.overrides);
+        setTimeout(release, 50);
+        await publishSkillToCloud(ENTRY, PKG, publish, CHOSEN);
+      } finally {
+        release();
+        await runSkillMutation(() => Promise.resolve());
+      }
+
+      expect(store.updates.map((u) => u.expectedContentHash)).toEqual([
+        LINK.contentHash,
+        HASH,
+      ]);
+    });
 
     it('republishes a skill whose SKILL.md moved, within its consent, against the last published hash', async () => {
       const { deps, recorded } = inStep();

@@ -1,4 +1,8 @@
 import type { WorktreeData } from '@canopy/desktop-shared/types';
+import {
+  captureWorktreeKeys,
+  type CapturedWorktreeKeys,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { reconcileTrackedWorkspaceWorktrees } from './github-poller';
 import {
   cleanupLiveWorktreeState,
@@ -10,6 +14,22 @@ import { notifyDesktopInventoryChanged } from '../services/desktop-inventory-syn
 import { notifyLedgerContainerRemovedExternally } from '../ledger/lifecycle';
 
 const inFlightCleanup = new Map<string, Promise<void>>();
+/**
+ * Each workspace's rows as main last saw them (a projects load or an earlier
+ * snapshot), so cleanup of a row another process removed keeps its storage
+ * key when the caller has no previous read (a commit stream's first event).
+ */
+const lastSeenRows = new Map<string, ReadonlyMap<string, WorktreeData>>();
+
+/** Remembers rows main loaded, for {@link reconcileExternalWorktreeSnapshot}. */
+export function rememberWorktreeRows(
+  workspaceId: string,
+  worktrees: readonly WorktreeData[],
+): void {
+  const known = new Map(lastSeenRows.get(workspaceId));
+  for (const row of worktrees) known.set(row.uuid, row);
+  lastSeenRows.set(workspaceId, known);
+}
 
 /**
  * Tells the Ledger that a worktree was deleted outside the app, such as
@@ -35,6 +55,7 @@ function notifyLedgerOfExternalRemoval(
 async function cleanupRemovedWorktree(
   workspaceId: string,
   worktreeId: string,
+  captured: CapturedWorktreeKeys,
 ): Promise<void> {
   try {
     await cleanupLiveWorktreeState(workspaceId, worktreeId);
@@ -52,6 +73,7 @@ async function cleanupRemovedWorktree(
   let warnings: string[];
   try {
     warnings = await cleanupPersistedWorktreeData(workspaceId, worktreeId, {
+      captured,
       observabilityMode: 'live-service',
       purgeObservabilityData: purgeLiveWorktreeObservabilityData,
     });
@@ -77,6 +99,7 @@ async function cleanupRemovedWorktree(
 export async function reconcileExternalWorktreeSnapshot(
   workspaceId: string,
   worktrees: readonly WorktreeData[],
+  previousWorktrees: readonly WorktreeData[] = [],
 ): Promise<void> {
   const { removedWorktreeIds } = reconcileTrackedWorkspaceWorktrees(
     workspaceId,
@@ -88,12 +111,25 @@ export async function reconcileExternalWorktreeSnapshot(
   // scheduleDesktopStructureChanged. Callers publish the membership change.
   notifyDesktopInventoryChanged(['pipelines']);
   const cleanups: Promise<void>[] = [];
+  const seen = lastSeenRows.get(workspaceId);
+  lastSeenRows.set(
+    workspaceId,
+    new Map(worktrees.map((row) => [row.uuid, row])),
+  );
   for (const worktreeId of removedWorktreeIds) {
+    const previousRow =
+      previousWorktrees.find((worktree) => worktree.uuid === worktreeId) ??
+      seen?.get(worktreeId);
+    // A row the watcher never saw was created after it started, so its storage key is its ID.
+    const captured = captureWorktreeKeys(
+      workspaceId,
+      previousRow ?? { uuid: worktreeId, displayName: worktreeId },
+    );
     const key = `${workspaceId}/${worktreeId}`;
     let cleanup = inFlightCleanup.get(key);
     if (!cleanup) {
       cleanup = withLinuxWorktreeWriterTracking(
-        () => cleanupRemovedWorktree(workspaceId, worktreeId),
+        () => cleanupRemovedWorktree(workspaceId, worktreeId, captured),
         JSON.stringify([workspaceId, worktreeId]),
       ).finally(() => {
         inFlightCleanup.delete(key);

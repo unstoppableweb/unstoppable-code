@@ -32,3 +32,23 @@ export function isRetainedItemExpired(
     expiresAtMs !== null && Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs
   );
 }
+
+/**
+ * The manifest fields retention expiry depends on. A locked container is an
+ * "Archived" item and never expires; an unlocked container is a "Deleted"
+ * item whose `expiresAt` the retention sweep honors. `expiresAt` only becomes
+ * meaningful again after an unlock recomputes it from the unlock time.
+ */
+export interface ArchiveRetentionExpiryInput {
+  expiresAt: string;
+  lockedAt?: string;
+}
+
+export function isArchivedContainerExpired(
+  manifest: ArchiveRetentionExpiryInput,
+  now: number,
+): boolean {
+  if (manifest.lockedAt !== undefined) return false;
+  const expiry = Date.parse(manifest.expiresAt);
+  return Number.isFinite(expiry) && expiry <= now;
+}

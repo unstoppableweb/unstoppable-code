@@ -88,6 +88,7 @@ import { getAntigravityModelEntries } from '@canopy/execution-engine/model-catal
 import { markAntigravityCatalogStale } from '../antigravity/models';
 import { assertAgentWorkerContext } from '../agent-runs/agent-worker-context';
 import { resolveAgentAttachmentsDirCandidates } from '../lib/agent-attachments';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 import {
   antigravityProfileDirectory,
   openAntigravityRuntime,
@@ -132,6 +133,24 @@ import type {
 const SNAPSHOT_GRACE_MS = 250;
 
 /** Personal Google subscriptions execute only inside the existing worker turn. */
+
+/**
+ * The folders this chat's earlier uploads may be in, for a history restore.
+ * A custom Bot's folders sit in its own home (CAN-7410): its entry guard
+ * runs before any of them is read.
+ */
+async function guardedAttachmentDirectories(
+  projectId: string,
+  worktreeId: string,
+): Promise<string[]> {
+  const directories = resolveAgentAttachmentsDirCandidates(
+    projectId,
+    worktreeId,
+  );
+  await guardBotEntry(projectId, directories);
+  return directories;
+}
+
 export class AntigravityProvider implements AgentProvider {
   createSession(
     opts: AgentSessionOptions,
@@ -776,7 +795,7 @@ export class AntigravityProvider implements AgentProvider {
         const history: AntigravityHistoricalAttachments | undefined =
           inherited.prompt && inherited.attachmentPaths.length > 0
             ? await readAntigravityHistoricalAttachments({
-                attachmentDirectories: resolveAgentAttachmentsDirCandidates(
+                attachmentDirectories: await guardedAttachmentDirectories(
                   opts.projectId,
                   opts.worktreeId,
                 ),

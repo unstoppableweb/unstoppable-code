@@ -91,6 +91,8 @@ export const NAVIGATION_PAGE_ROUTES = Object.freeze({
   environments: 'app://main/environments',
   workers: 'app://main/workers',
   kanban: 'app://main/kanban',
+  'shared-artifacts': 'app://main/shared-artifacts',
+  bots: 'app://main/bots',
   feed: 'app://main/feed',
   'header-states': 'app://main/header-states',
   'worktree-states': 'app://main/worktree-states',

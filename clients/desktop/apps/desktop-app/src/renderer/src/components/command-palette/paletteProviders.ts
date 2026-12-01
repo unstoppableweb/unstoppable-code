@@ -14,7 +14,12 @@ import {
   type WorktreeData,
   type WorktreeSummaryData,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
+import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
 import type { AgentModelDefinition } from '@canopy/execution-engine/types/agent-models';
 import type { PluginInfo } from '@canopy/execution-engine/types/plugins';
@@ -46,7 +51,7 @@ import type { CommandExecutionResult, PaletteCommand } from './paletteCommands';
 const CLOSE: CommandExecutionResult = { closePalette: true };
 
 export type WorktreeLabelResolver = (
-  worktree: Pick<WorktreeData, 'id' | 'branchName' | 'label'>,
+  worktree: Pick<WorktreeData, 'uuid' | 'displayName' | 'branchName' | 'label'>,
   project: Pick<SidebarItem, 'id' | 'type'>,
 ) => string;
 
@@ -111,7 +116,7 @@ export function buildWorktreeLabelIndex(
       continue;
     }
     for (const worktree of project.worktrees) {
-      byKey.set(`${project.id}/${worktree.id}`, {
+      byKey.set(`${project.id}/${worktree.uuid}`, {
         workspaceName: project.name,
         branchLabel: resolveWorktreeLabel(worktree, project),
       });
@@ -160,7 +165,7 @@ export function buildWorktreeItems(
         continue;
       }
       const projectId = project.id;
-      const worktreeId = worktree.id;
+      const worktreeId = worktree.uuid;
       const label = resolveWorktreeLabel(worktree, project);
       const summary = summaries[`${projectId}/${worktreeId}`];
       const summaryDescription = summary?.description.trim();
@@ -367,6 +372,14 @@ export async function navigateToChatCatalogEntry(
     return;
   }
   if (isBotProjectId(entry.projectId)) {
+    const botId = botIdForProjectId(entry.projectId);
+    if (botId !== null && botId !== APP_ADVISOR_BOT_ID) {
+      // A custom Bot's chat opens that Bot on its Primary chat in the Bot
+      // renderer, where it stays placed (BOTS-09). The window cannot select
+      // a custom Bot's chat by ID yet, so the Primary is the landing.
+      useAppAdvisorStore.getState().openBot(botId, { docked: false });
+      return;
+    }
     // App Advisor chats are live tabs in its own BrowserWindow; opening the
     // window with the target `chatId` selects that exact chat's tab (the
     // App-Advisor analog of the worktree `switchTab`).

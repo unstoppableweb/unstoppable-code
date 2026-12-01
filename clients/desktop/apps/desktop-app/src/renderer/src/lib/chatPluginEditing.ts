@@ -1,3 +1,4 @@
+import { saveChatPluginSelections } from '@/lib/chatPluginSelectionSave';
 import {
   getAgentModelSelectionId,
   type ChatTabPluginSelections,
@@ -237,7 +238,7 @@ export async function editChatPlugins(
       global !== undefined ||
       projectDefaults !== undefined ||
       organizationLayers.organization !== undefined;
-    const response = await window.api.chat.updatePlugins({
+    const response = await saveChatPluginSelections({
       ...target,
       pluginSelections: localSelections,
       ...(inherits ? { disabledGlobalPluginSelections: tombstones } : {}),
@@ -326,7 +327,7 @@ export async function setChatAuthPreferencesFromEffective(
       local.mcpHttpAuthPreferences = mcpHttpAuthPreferences;
     else delete local.mcpHttpAuthPreferences;
     const previous = JSON.stringify(tab.pluginSelections);
-    const response = await window.api.chat.updatePlugins({
+    const response = await saveChatPluginSelections({
       ...target,
       pluginSelections: local,
       deferredToolsAllowed: tab.deferredToolsAllowed,
@@ -377,7 +378,7 @@ export async function applyNewChatPluginSelections(
   },
 ): Promise<void> {
   const tombstones = plugins.disabledGlobalPluginSelections ?? {};
-  const response = await window.api.chat.updatePlugins({
+  const response = await saveChatPluginSelections({
     ...target,
     pluginSelections: plugins.pluginSelections,
     disabledGlobalPluginSelections: tombstones,

@@ -55,6 +55,19 @@ import {
 } from './lib/renderer-clipboard-permission';
 import { deriveDesktopIpcCaller } from './canopy-runtime/desktop-ipc-caller';
 import {
+  isLocalAppWindowSender,
+  registerBotProposalHandlers,
+} from './ipc/bot-proposals';
+import { isBotsExperimentEnabled } from './bots/gate';
+import {
+  getBotProposalNoticeDelivery,
+  getBotProposalService,
+  readBotProposalProjectNames,
+} from './bots/proposals-host';
+import { buildBotProposalView } from './bots/proposal-view';
+import { readVisibleBots } from './bots/visibility';
+import { admitBotWindowTarget } from './bots/bot-window-target';
+import {
   createDesktopRuntime,
   type DesktopCanopyDispatcher,
 } from './canopy-runtime/desktop-runtime';
@@ -75,6 +88,7 @@ import {
   handleProtocolUrl,
   notifyDeepLinkStartupUnlocked,
   queueApprovalsSettingsOpen,
+  queueWorkflowDraftOpen,
   setBillingReturnSender,
   setDeepLinkSender,
   setWebLinkSender,
@@ -370,6 +384,8 @@ import {
 } from './feature-flags';
 import { getLastBuiltFeatureFlagIdentity } from './feature-flags/context';
 import { installChatLearningFlagSource } from './memory/local/transcript-learning-gate';
+import { installBotMemoryFolderCommit } from './memory/local/bot-memory-folder-commit';
+import { installOrchestratorPrimaryProvisioning } from './bots/orchestrator-primary';
 import { subscribeTurnFeedbackFlush } from './feedback/turn-feedback-client';
 import { getClaudeTerminalSessionService } from './integration/claude-terminal-session-service';
 import { getClaudeWorkerSessionService } from './integration/claude-worker-session-service';
@@ -570,6 +586,10 @@ import {
   startW5FlipHandoff,
 } from './canopy-runtime/w5-flip-handoff';
 import {
+  noteUpdateInstallQuit,
+  stopOwnDaemonBeforeUpdateInstall,
+} from './canopy-runtime/own-daemon-update-stop';
+import {
   ipcWindowLabel,
   registerIpcSurface,
   sendToWebContents,
@@ -581,6 +601,7 @@ import {
   trackAppWindowBackground,
 } from './lib/window-material';
 import { sendToAllWindows, sendToWindowDetailed } from './lib/window-send';
+import { broadcastCanopyCloudAccountChanges } from './canopy-cloud/account-change-broadcast';
 import { subscribeCanopyCloudSessionStatus } from './canopy-cloud/session-status';
 import { validateWindowBounds } from './lib/window-state';
 import { getWindowTitleBarOptions } from './lib/window-title-bar';
@@ -769,6 +790,7 @@ import { recordDesktopInstanceEvent } from './lifecycle/desktop-instance-diagnos
 import {
   getAgentObservabilityAuditDir,
   getAgentObservabilitySnapshotPath,
+  installDesktopWorktreeRowSource,
 } from './lib/paths';
 import type { W5StoreArmHandle } from './e2e-fixtures/w5-daemon-record-store-arm';
 import {
@@ -2117,12 +2139,15 @@ function unlockStartupWork(): void {
     });
   startUpdater(
     () => mainWindow,
-    () =>
-      cleanupRuntimeResources('app-quit').catch(() => {
+    () => {
+      // CAN-8315: only this quit stops this build's daemon (see cleanup).
+      noteUpdateInstallQuit();
+      return cleanupRuntimeResources('app-quit').catch(() => {
         // Cleanup has crossed irreversible process-lifetime gates. The app
         // cannot safely remain open or retry the memoized cleanup promise.
         app.exit(0);
-      }),
+      });
+    },
     {
       isWorkflowDirty: (): boolean => unsavedCloseGuard.isDirty(),
       isPackageTransactionRunning: (): boolean =>
@@ -2705,6 +2730,13 @@ async function cleanupRuntimeResources(
       .catch(() => undefined);
     // A flip build's W5 sessions outlive the Files route until here.
     await stages.bestEffort('w5-daemon-handoff', disposeW5FlipHandoff);
+    // CAN-8315: after every daemon session closed, so its stop starts no
+    // reconnect or respawn, and before the main log closes. A no-op unless
+    // the updater's install hook began this quit.
+    await stages.bestEffort(
+      'own-daemon-update-stop',
+      stopOwnDaemonBeforeUpdateInstall,
+    );
     // Also closes the desktop integration server, which aliases this service.
     await stages.bestEffort('mcp-proxy', () =>
       getMcpHttpProxyService().shutdown(),
@@ -3230,6 +3262,7 @@ function sendAppAdvisorWindowCommand(command: AppAdvisorWindowCommand): void {
   // Selection intents are mutually exclusive — a newer one supersedes any
   // pending selection of every kind, not just its own type.
   const selectionCommandTypes = new Set<AppAdvisorWindowCommand['type']>([
+    'select_bot',
     'select_chat',
     'select_entry',
     'open_archived_container',
@@ -3254,6 +3287,37 @@ async function sendAppAdvisorWindowRequestCommands(
   ) => void = sendAppAdvisorWindowCommand,
 ): Promise<{ readonly archivedChat: boolean }> {
   let archivedChat = false;
+  // BOTS-09: one renderer hosts every Bot. A named Bot is admitted first
+  // (fail closed) and shown before anything else the request selects.
+  const botTarget = await admitBotWindowTarget(request, {
+    assertBotAvailable: async (projectId) => {
+      const { assertBotTurnHomeAvailable } = await import('./bots/bot-home');
+      return assertBotTurnHomeAvailable(projectId);
+    },
+    ensurePrimary: async (customBotId) => {
+      const [{ ensureBotPrimaryReady }, { captureLocalBotEffectAdmission }] =
+        await Promise.all([
+          import('./bots/primary-provisioning'),
+          import('./bots/bot-effect-admission'),
+        ]);
+      await ensureBotPrimaryReady(
+        customBotId,
+        captureLocalBotEffectAdmission(customBotId),
+      );
+    },
+    readSavedProjectName: async (projectId) => {
+      const { readSavedProjectName } = await import('./bots/identity-block');
+      return readSavedProjectName(projectId);
+    },
+  });
+  if (botTarget !== null)
+    send({
+      type: 'select_bot',
+      botId: botTarget.botId,
+      ...(botTarget.contextProject === undefined
+        ? {}
+        : { contextProject: botTarget.contextProject }),
+    });
   if (request?.userMessageId && !request.chatId) {
     throw new Error('userMessageId requires chatId.');
   }
@@ -5019,6 +5083,27 @@ async function openAppAdvisorApprovalsSettings(
 }
 
 /**
+ * The Orchestrator window's Workflows panel opens a new workflow draft for
+ * its Bot in the main window, where the editor lives (CAN-7371). Same window
+ * handling as the Approvals route above.
+ */
+async function openAppAdvisorWorkflowDraft(
+  sender: WebContents,
+  botId: string,
+): Promise<void> {
+  if (sender !== getAppAdvisorRendererSurface()?.webContents) {
+    throw new Error('Unexpected Orchestrator workflow draft request sender');
+  }
+  queueWorkflowDraftOpen(botId);
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    await ensureMainWindowFromPreferences();
+  }
+  if (appAdvisorHost?.placement === 'floating') {
+    await closeAppAdvisorWindow({ minimize: true });
+  }
+}
+
+/**
  * A paired computer's window switching back to this computer. No `steal`: the
  * user is already in this app.
  */
@@ -5145,6 +5230,16 @@ if (!hasSingleInstanceLock) {
       // host's own buffer against whatever window is current then — this
       // `window` may be gone by the time there is one.
       handleOrgProjectDeepLink(link);
+      return true;
+    }
+    if ('destination' in link && link.destination === 'workflow-draft') {
+      if (!mainWindowRendererReady || window.webContents.isDestroyed())
+        return false;
+      sendToWebContents(
+        window.webContents,
+        IPC_CHANNELS.appAdvisorWorkflowDraftOpen,
+        { botId: link.botId },
+      );
       return true;
     }
     if ('destination' in link && link.destination === 'settings') {
@@ -5321,6 +5416,8 @@ async function terminalScopeExists(
 
 void app.whenReady().then(async (): Promise<void> => {
   if (!hasSingleInstanceLock) return;
+  // Before any memory work starts, so no Bot memory commit runs by path.
+  installBotMemoryFolderCommit();
   try {
     await prepareCanopySecureStorage();
   } catch (error) {
@@ -5335,6 +5432,10 @@ void app.whenReady().then(async (): Promise<void> => {
   // secure folder is in place. A no-op in a normal build.
   void primeLocalOnlyEgressHostCaches();
   recordDesktopInstanceEvent({ event: 'app-ready' });
+  // Before W5 recovery and every service that builds worktree paths.
+  installDesktopWorktreeRowSource();
+  // Windows hear about account changes made here, too (CAN-8160).
+  broadcastCanopyCloudAccountChanges();
   let recoveryRefusal: { kind: 'refused'; message: string } | undefined;
   try {
     if (!(await runRequestedW5Recovery(getCanopyDataDir()))) {
@@ -6945,6 +7046,7 @@ void app.whenReady().then(async (): Promise<void> => {
           contents === appAdvisorViewContents),
       getAppAdvisorWindow,
       openAppAdvisorApprovalsSettings,
+      openAppAdvisorWorkflowDraft,
       openAppAdvisorWindow,
       ensureAppAdvisorWindow,
       closeAppAdvisorWindow,
@@ -6984,6 +7086,19 @@ void app.whenReady().then(async (): Promise<void> => {
         flushPendingAutoArchiveNotifications();
         unlockStartupWork();
         void getAppAdvisorWatcherService().reconcileAtStartup();
+        // CAN-8133: Bot proposal outcomes owed from before a restart.
+        void getBotProposalNoticeDelivery().flush();
+        // BOTS-56: a Bot left archiving by a quit or crash is active again.
+        void import('./bots/archive-host')
+          .then(({ getBotArchiveService }) =>
+            getBotArchiveService().recoverInterrupted(),
+          )
+          .catch((error: unknown) =>
+            logMainProcessWarn(
+              '[bots] Interrupted Bot archives could not be recovered.',
+              error,
+            ),
+          );
         replayHookChatPlaceholders(getMainWindow());
         void getAppAdvisorWatcherService()
           .resumePresenterHeldDeliveries()
@@ -7057,6 +7172,25 @@ void app.whenReady().then(async (): Promise<void> => {
   registerExecutionHandlers(() => mainWindow, getAppAdvisorRendererSurface);
   registerPluginHandlers();
   registerSkillHandlers();
+  // CAN-8133: the Bot proposal card answers only from this computer's own
+  // app windows: the same admission as the desktop caller, minus bridges.
+  registerBotProposalHandlers({
+    isTrustedSender: (event) =>
+      isLocalAppWindowSender(event, {
+        getAppWindows: () => [getMainWindow(), getAppAdvisorRendererSurface()],
+        resolveRemoteBridgeSender,
+        packagedRendererUrls: rendererOrigin.trustedRendererPageUrls(),
+        devServerUrl: is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined,
+      }),
+    isEnabled: isBotsExperimentEnabled,
+    service: getBotProposalService,
+    buildView: (record) =>
+      buildBotProposalView(record, {
+        readVisibleBots,
+        projectNames: readBotProposalProjectNames,
+      }),
+    flushNotices: () => getBotProposalNoticeDelivery().flush(),
+  });
 
   getWakeLockService().setEnabled(preferences.keepSystemAwakeWhileAgentsActive);
   configureMemoryDiagnostics({
@@ -7121,10 +7255,12 @@ void app.whenReady().then(async (): Promise<void> => {
   // Seed the codex app-server pool with the persisted idle timeout. Preference
   // side effects only run on save, so without this the pool (and every
   // connection created this launch) would run on the built-in default until
-  // the user next touched preferences.
+  // the user next touched preferences. Claude and Codex share one idle
+  // timeout, stored under claudeSessionIdleTimeoutMinutes (the value
+  // agentProcessIdleTimeoutMinutes reads, agent-idle-timeout.ts).
   getCodexRuntimeService()
     .admin()
-    .updateIdleTimeoutMinutes(preferences.codexAppServerIdleTimeoutMinutes);
+    .updateIdleTimeoutMinutes(preferences.claudeSessionIdleTimeoutMinutes);
   updateClaudeSessionIdleTimeoutMinutes(
     preferences.claudeSessionIdleTimeoutMinutes,
   );
@@ -7289,6 +7425,11 @@ void app.whenReady().then(async (): Promise<void> => {
     await runStartupStep('migration.built_in_browser_links', async () => {
       await migrateOpenAppLinksInBuiltInBrowserDefault();
     });
+    if (appIsQuitting) return;
+    // BOTS-20 (CAN-7420): after the Orchestrator's chat migrations above, so
+    // its Primary scope is written only once its Work Entries are in place.
+    // Does nothing while Bots are off; never blocks startup.
+    installOrchestratorPrimaryProvisioning();
     if (appIsQuitting) return;
     // CAN-5154: a profile without a generation record gets one in the background.
     void startPreferencesGenerationStamp();

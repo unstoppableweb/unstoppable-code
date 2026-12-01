@@ -19,6 +19,10 @@ import {
 } from '@canopy/protocol/mcp-servers';
 import { normalizeInstalledAt } from '@canopy/protocol/installed-items';
 import {
+  isSameWorkspaceContext,
+  type WorkspaceContext,
+} from '@canopy/protocol/workspace-context';
+import {
   accountMcpConnectionsEnabled,
   mergeAccountMcpInventory,
   withAccountMcpInventory,
@@ -56,7 +60,9 @@ import { mcpConfigRepository as configRepository } from '../mcp/config-store';
 import {
   McpConfigRemovalService,
   McpOrdinaryRemovalError,
+  type McpOrdinaryRemovalOptions,
 } from '../mcp/config-removal-service';
+import { sameMcpRemovalLeaf } from '../mcp/config-removal-evidence';
 import {
   MCP_REMOVAL_GRANT,
   type CanopyCallerDescriptor,
@@ -390,6 +396,12 @@ export async function rewriteMcpServerRefsOutcome(
 
 function removalService(
   caller?: CanopyCallerDescriptor,
+  validateCurrent?: () => Promise<void>,
+  finish?: {
+    serverId: string;
+    recoveryId: string;
+    context?: WorkspaceContext;
+  },
 ): McpConfigRemovalService {
   return new McpConfigRemovalService({
     repository: configRepository,
@@ -398,25 +410,71 @@ function removalService(
         caller?.authorityId === LOCAL_DESKTOP_AUTHORITY_ID &&
           caller.grants.includes(MCP_REMOVAL_GRANT),
       ),
-    clearServerCredentials: async (serverId) => {
-      await clearMcpOAuthTokensForServer(serverId);
+    clearServerCredentials: async (serverId, validateCurrent) => {
+      await clearMcpOAuthTokensForServer(serverId, validateCurrent);
     },
     clearConfigCredentials: clearMcpOAuthToken,
-    recordRecovery: async (serverId, recoveryId) => {
-      await updatePreferencesFile((current) => ({
-        pendingInstalledItemUninstalls: (
-          current.pendingInstalledItemUninstalls ?? []
-        ).map((intent) => {
+    recordRecovery: async (serverId, recoveryId, source) => {
+      await updatePreferencesFile(async (current) => {
+        const entries = current.pendingInstalledItemUninstalls ?? [];
+        const matching = entries.filter(
+          (intent) =>
+            intent.target.kind === 'mcp-server' &&
+            intent.target.serverId === serverId,
+        );
+        if (matching.length === 0) return {};
+        if (matching.length !== 1)
+          throw new Error('Device MCP uninstall recovery is ambiguous.');
+        const pending = matching[0];
+        if (finish) {
           if (
-            intent.target.kind !== 'mcp-server' ||
-            intent.target.serverId !== serverId
+            finish.serverId !== serverId ||
+            finish.recoveryId !== recoveryId ||
+            pending.mcpRemoval?.version !== 1 ||
+            pending.mcpRemoval.recoveryId !== recoveryId ||
+            (pending.context !== undefined &&
+              (finish.context === undefined ||
+                !isSameWorkspaceContext(pending.context, finish.context)))
           )
-            return intent;
-          if (intent.mcpRemoval && intent.mcpRemoval.recoveryId !== recoveryId)
-            throw new Error('Device MCP uninstall recovery identity changed.');
-          return { ...intent, mcpRemoval: { version: 1, recoveryId } };
-        }),
-      }));
+            throw new Error(
+              'Device MCP uninstall recovery belongs to another workspace scope.',
+            );
+        }
+        await validateCurrent?.();
+        if (
+          pending.mcpRemoval?.version === 1 &&
+          pending.mcpRemoval.recoveryId === recoveryId
+        ) {
+          if (finish?.context !== undefined && pending.context === undefined) {
+            const replacement = { ...pending, context: finish.context };
+            return {
+              pendingInstalledItemUninstalls: entries.map((intent) =>
+                intent === pending ? replacement : intent,
+              ),
+            };
+          }
+          return {};
+        }
+        if (
+          pending.mcpRemoval?.version === 1 ||
+          (pending.mcpRemoval?.version === 2 &&
+            source !== null &&
+            !sameMcpRemovalLeaf(pending.mcpRemoval.source, source))
+        )
+          throw new Error('Device MCP uninstall recovery identity changed.');
+        const replacement = {
+          ...pending,
+          ...(finish?.context !== undefined && pending.context === undefined
+            ? { context: finish.context }
+            : {}),
+          mcpRemoval: { version: 1 as const, recoveryId },
+        };
+        return {
+          pendingInstalledItemUninstalls: entries.map((intent) =>
+            intent === pending ? replacement : intent,
+          ),
+        };
+      });
     },
     removed: async (serverId) => {
       await forgetMcpServerHarnessInstalls(harnessInstallStore, serverId).catch(
@@ -429,6 +487,33 @@ function removalService(
       });
     },
   });
+}
+
+async function assertFinishDeviceMcpRemovalIntent(
+  serverId: string,
+  recoveryId: string,
+  context?: WorkspaceContext,
+): Promise<void> {
+  const matching = (
+    (await readPreferencesFile()).pendingInstalledItemUninstalls ?? []
+  ).filter(
+    (intent) =>
+      intent.target.kind === 'mcp-server' &&
+      intent.target.serverId === serverId,
+  );
+  if (matching.length !== 1)
+    throw new Error('Device MCP uninstall recovery is ambiguous.');
+  const pending = matching[0];
+  if (
+    pending.mcpRemoval?.version !== 1 ||
+    pending.mcpRemoval.recoveryId !== recoveryId ||
+    (pending.context !== undefined &&
+      (context === undefined ||
+        !isSameWorkspaceContext(pending.context, context)))
+  )
+    throw new Error(
+      'Device MCP uninstall recovery belongs to another workspace scope.',
+    );
 }
 
 /**
@@ -483,8 +568,41 @@ export function inspectDeviceMcpRemoval(
 export async function forceDeviceMcpRemoval(
   request: ForceMcpRemovalRequest,
   caller: CanopyCallerDescriptor,
+  validateCurrent?: () => Promise<void>,
 ): Promise<ForceMcpRemovalResult> {
-  const outcome = await removalService(caller).force(request);
+  const finishAdmission = request.finishUninstall
+    ? await import('../installed-items/installed-item-admission').then(
+        ({ captureInstalledItemMutationAdmission }) =>
+          captureInstalledItemMutationAdmission(),
+      )
+    : undefined;
+  const validateRepair =
+    validateCurrent === undefined && finishAdmission?.admission === undefined
+      ? undefined
+      : async (): Promise<void> => {
+          await validateCurrent?.();
+          await finishAdmission?.admission?.validateCurrent();
+        };
+  const finish =
+    request.finishUninstall && request.recoveryId
+      ? {
+          serverId: request.serverId,
+          recoveryId: request.recoveryId,
+          context: finishAdmission?.context,
+        }
+      : undefined;
+  if (finish) {
+    await validateRepair?.();
+    await assertFinishDeviceMcpRemovalIntent(
+      finish.serverId,
+      finish.recoveryId,
+      finish.context,
+    );
+  }
+  const outcome = await removalService(caller, validateRepair, finish).force(
+    request,
+    validateRepair,
+  );
   if (
     !request.finishUninstall ||
     outcome.status !== 'complete' ||
@@ -497,6 +615,13 @@ export async function forceDeviceMcpRemoval(
     const reconciled = await installedItemService.finishDeviceMcpRemoval(
       request.serverId,
       request.recoveryId,
+      finishAdmission?.context,
+      validateRepair === undefined
+        ? undefined
+        : {
+            requestedScope: finishAdmission?.admission.requestedScope ?? null,
+            validateCurrent: validateRepair,
+          },
     );
     return {
       ...outcome,
@@ -1938,32 +2063,58 @@ export function setInstalledMcpConfigEnabled(
   serverId: string,
   configId: string,
   enabled: boolean,
+  validateCurrent?: () => Promise<void>,
 ): Promise<McpServerFile> {
   if (!SAFE_ID_RE.test(serverId)) throw new Error('Invalid MCP server id.');
   return configRepository.withServerMutation(serverId, async () => {
+    await validateCurrent?.();
     const current = await configRepository.readServerForMutation(serverId);
     if (!current) throw new McpConfigNotFoundError('server');
     const { server } = current;
     const target = server.configs.find((config) => config.id === configId);
     if (!target) throw new McpConfigNotFoundError('config');
-    if (target.enabled === enabled) return current;
-    return writeMcpServer({
-      definition: server.definition,
-      configs: server.configs.map((config) =>
-        config.id === configId ? { ...config, enabled } : config,
-      ),
-    });
+    if (target.enabled === enabled)
+      return writeMcpServer(server, validateCurrent, {
+        preserveStoredDefinitionTimestamps: true,
+        indexOnly: true,
+      });
+    await validateCurrent?.();
+    return writeMcpServer(
+      {
+        definition: server.definition,
+        configs: server.configs.map((config) =>
+          config.id === configId ? { ...config, enabled } : config,
+        ),
+      },
+      validateCurrent,
+    );
   });
 }
 
 export async function uninstallInstalledDeviceMcpServer(
   id: string,
+  options?: McpOrdinaryRemovalOptions,
 ): Promise<void> {
   if (!id || !SAFE_ID_RE.test(id))
     throw new Error(`Invalid MCP server id: ${id}`);
-  await configRepository.withServerMutation(id, () =>
-    deleteMcpServerAndOAuthTokens(id),
-  );
+  try {
+    await removalService().remove(id, options);
+  } catch (error) {
+    if (!(error instanceof McpOrdinaryRemovalError)) throw error;
+    const phase =
+      error.phase === 'preflight'
+        ? 'removalPreflight'
+        : error.phase === 'revalidation'
+          ? 'removalRevalidation'
+          : error.phase;
+    throw recordMcpRefRewriteFailure(
+      error,
+      phase,
+      error.phase === 'preflight' && error.effects === 'none'
+        ? 'removalRefused'
+        : 'retirementFailed',
+    );
+  }
 }
 
 /** Re-checks ordinary removal under the per-server writer lease. */
@@ -1975,9 +2126,40 @@ export function confirmInstalledDeviceMcpServerAbsent(
   return removalService().confirmAbsent(id);
 }
 
+/** Removes only stale index state after the server file is confirmed absent. */
+export function reconcileInstalledDeviceMcpServerAbsent(
+  id: string,
+  validateCurrent?: () => Promise<void>,
+): Promise<boolean> {
+  if (!id || !SAFE_ID_RE.test(id))
+    throw new Error(`Invalid MCP server id: ${id}`);
+  return removalService().reconcileAbsent(id, validateCurrent);
+}
+
+/** Resume one saved, already-authorized custody receipt under current scope. */
+export function resumeInstalledDeviceMcpServerRemoval(
+  serverId: string,
+  recoveryId: string,
+  validateCurrent?: () => Promise<void>,
+): Promise<ForceMcpRemovalResult> {
+  return forceMcpRemovalThroughCore(
+    {
+      serverId,
+      mode: 'preserve-evidence',
+      recoveryId,
+    },
+    validateCurrent,
+  );
+}
+
 async function writeMcpServer(
   server: McpServerData &
     Pick<SaveMcpServerRequest, 'accountConnectionId' | 'accountRouting'>,
+  validateCurrent?: () => Promise<void>,
+  options: {
+    preserveStoredDefinitionTimestamps?: boolean;
+    indexOnly?: boolean;
+  } = {},
 ): Promise<McpServerFile> {
   if (
     server.accountConnectionId !== undefined &&
@@ -2032,6 +2214,8 @@ async function writeMcpServer(
       // CAN-5239: a stored copy keeps its date, even an empty legacy one; a
       // caller's date never backdates it. Only a fresh copy is dated now.
       resolvedDefinition.createdAt = stored ? stored.definition.createdAt : now;
+      if (stored && options.preserveStoredDefinitionTimestamps)
+        resolvedDefinition.updatedAt = stored.definition.updatedAt;
       const isCreate = !index.servers.some(
         (entry) => entry.id === resolvedDefinition.id,
       );
@@ -2106,6 +2290,8 @@ async function writeMcpServer(
       };
       return { server: resolvedServer, entry };
     },
+    validateCurrent,
+    { indexOnly: options.indexOnly },
   );
   await notifyConfigIndexChanged();
 

@@ -1,3 +1,10 @@
+import {
+  normalizeWorktreeRows,
+  readWorktreeRowIdentity,
+  worktreeRowUuid,
+  type WorktreeRowIdentity,
+} from '../w5/worktree-identity';
+
 /** Host-supplied read state; these formats perform no filesystem operations. */
 export type WorkspaceFileRead =
   | { state: 'absent' }
@@ -38,11 +45,28 @@ export type WorkspaceManifestRead =
   | { authority: 'unreadable' }
   | { authority: 'ok'; document: Record<string, unknown> };
 
-/** Only these three fields determine whether the existing format reads a row. */
-export interface WorkspaceWorktreeReadRow extends Record<string, unknown> {
-  id: string;
+/** A readable row, normalized to version 2: identity, branch and creation time. */
+export interface WorkspaceWorktreeReadRow
+  extends Record<string, unknown>, WorktreeRowIdentity {
+  /** A version 1 row's name; a normalized row is keyed by `uuid` instead. */
+  id?: never;
   branchName: string;
   createdAt: string;
+}
+
+/** A readable row with its identity; every read row is normalized to it. */
+export type WorkspaceWorktreeReadRowWithIdentity = WorkspaceWorktreeReadRow;
+
+/** The list file versions this build reads; it writes version 2. */
+export type WorktreeListVersion = 1 | 2;
+
+/** The list version of a parsed document, or `null` when it is not one. */
+export function worktreeListVersion(
+  document: Record<string, unknown>,
+): WorktreeListVersion | null {
+  return document.version === 1 || document.version === 2
+    ? document.version
+    : null;
 }
 
 export type WorktreeListRead =
@@ -50,11 +74,12 @@ export type WorktreeListRead =
   | { authority: 'unreadable' }
   | {
       authority: 'ok';
-      worktrees: WorkspaceWorktreeReadRow[];
+      worktrees: WorkspaceWorktreeReadRowWithIdentity[];
       /** An incomplete list cannot establish selected-id absence. */
       complete: boolean;
       unreadableRowIds: string[];
       document: Record<string, unknown>;
+      version: WorktreeListVersion;
     };
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
@@ -169,18 +194,26 @@ export function readWorkspaceManifest(
     : { authority: 'unreadable' };
 }
 
+/**
+ * Whether a raw row of a list file of the given version reads: a string
+ * `branchName` and a readable identity.
+ */
 export function isWorkspaceWorktreeReadRow(
   value: unknown,
-): value is WorkspaceWorktreeReadRow {
+  workspaceId: string,
+  version: WorktreeListVersion,
+): boolean {
   return (
     isJsonObject(value) &&
-    typeof value.id === 'string' &&
     typeof value.branchName === 'string' &&
-    typeof value.createdAt === 'string'
+    readWorktreeRowIdentity(workspaceId, version, value) !== null
   );
 }
 
-export function readWorktreeList(input: WorkspaceFileRead): WorktreeListRead {
+export function readWorktreeList(
+  input: WorkspaceFileRead,
+  workspaceId: string,
+): WorktreeListRead {
   if (input.state !== 'present') return { authority: input.state };
   let parsed: unknown;
   try {
@@ -188,26 +221,40 @@ export function readWorktreeList(input: WorkspaceFileRead): WorktreeListRead {
   } catch {
     return { authority: 'unreadable' };
   }
-  if (
-    !isJsonObject(parsed) ||
-    parsed.version !== 1 ||
-    !Array.isArray(parsed.worktrees)
-  ) {
+  if (!isJsonObject(parsed) || !Array.isArray(parsed.worktrees)) {
     return { authority: 'unreadable' };
   }
-  const worktrees = parsed.worktrees.filter(isWorkspaceWorktreeReadRow);
-  const unreadableRowIds = parsed.worktrees.flatMap((row) =>
-    !isWorkspaceWorktreeReadRow(row) &&
-    isJsonObject(row) &&
-    typeof row.id === 'string'
-      ? [row.id]
-      : [],
-  );
+  const version = worktreeListVersion(parsed);
+  if (version === null) return { authority: 'unreadable' };
+  const rows: unknown[] = parsed.worktrees;
+  const normalized = normalizeWorktreeRows(workspaceId, version, rows);
+  const worktrees: WorkspaceWorktreeReadRow[] = [];
+  const unreadableRowIds: string[] = [];
+  rows.forEach((raw, index) => {
+    const row = normalized[index];
+    if (
+      row &&
+      typeof row.branchName === 'string' &&
+      typeof row.createdAt === 'string'
+    ) {
+      worktrees.push({
+        ...row,
+        branchName: row.branchName,
+        createdAt: row.createdAt,
+      });
+      return;
+    }
+    const id = isJsonObject(raw)
+      ? worktreeRowUuid(workspaceId, raw)
+      : undefined;
+    if (id !== undefined) unreadableRowIds.push(id);
+  });
   return {
     authority: 'ok',
     worktrees,
-    complete: worktrees.length === parsed.worktrees.length,
+    complete: worktrees.length === rows.length,
     unreadableRowIds,
     document: parsed,
+    version,
   };
 }

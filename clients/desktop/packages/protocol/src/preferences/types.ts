@@ -35,6 +35,7 @@ import type { TelemetryShareScope } from '../telemetry';
 import type { TerminalPreset, TerminalShellProfileId } from '../terminal';
 import type { ThinkingLevel } from '../thinking';
 import type { UsageDataPreferences } from '../usage-data';
+import type { WorkspaceContext } from '../workspace-context';
 
 /**
  * Code vs Work navigation mode (CAN-1817).
@@ -126,6 +127,7 @@ export type AccountProxyRoutingStrategy =
 export type BillingLane =
   | 'claude-native'
   | 'codex-native'
+  | 'antigravity-native'
   | 'ai-credits'
   | 'ollama';
 
@@ -419,6 +421,52 @@ export interface ModelDefaultsByProvider {
   copilot?: ProviderModelSelection | null;
   antigravity?: ProviderModelSelection | null;
   opencode?: ProviderModelSelection | null;
+}
+
+/**
+ * A per-task row's stored "Same as default": the task runs on the default
+ * model and thinking. Stored in the row's field, a value no provider uses as
+ * a model id.
+ */
+export const SAME_AS_DEFAULT_TASK_MODEL = '@same-as-default';
+
+/**
+ * The model choices on Settings, Models (2026-11-23), beside the default
+ * model. Each per-task key (`summaryModel`, `codeReviewModel`,
+ * `branchNamingModel`, `appAdvisorModel`, ...) is projected from these when
+ * preferences are normalized, so every reader of a per-task key follows them.
+ * Writing a per-task key directly (an Orchestrator action, the Orchestrator
+ * settings dialog) chooses that row's model here.
+ *
+ * `null` is "Automatic" everywhere: each job keeps its own built-in model and
+ * thinking, so no setup costs more than before. A per-task row may also hold
+ * {@link SAME_AS_DEFAULT_TASK_MODEL}.
+ */
+export interface TaskModelChoices {
+  /**
+   * Chat titles, conversation handoff, cron and If Command generation, plan
+   * parsing and worktree summaries.
+   */
+  smallTasks: ChatModel | null;
+  /** Code review annotations and diagrams. */
+  codeReview: ChatModel | null;
+  /** Branch names, commit messages, pull request text and the split PR plan. */
+  gitWriting: ChatModel | null;
+  /** Consolidating and rebuilding local memories. */
+  memory: ChatModel | null;
+  /** New Orchestrator chats. */
+  orchestrator: ChatModel | null;
+}
+
+/** Every Models choice on its default, Automatic. */
+export function createDefaultTaskModelChoices(): TaskModelChoices {
+  return {
+    smallTasks: null,
+    codeReview: null,
+    gitWriting: null,
+    memory: null,
+    orchestrator: null,
+  };
 }
 
 /**
@@ -722,8 +770,22 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   groupChildBranchesWithBase: boolean;
   defaultChatProvider: AgentProviderType;
   defaultChatModelByProvider: ModelDefaultsByProvider;
+  /**
+   * The Default Bot model's provider (BOTS-03): what a new Bot chat starts
+   * on when it names no model. Absent until the `bots` Labs experiment seeds
+   * it once from `appAdvisorModel`; read only while that experiment is on.
+   */
+  defaultBotProvider?: AgentProviderType;
+  /** The Default Bot model per provider; seeded and read with {@link defaultBotProvider}. */
+  defaultBotModelByProvider?: ModelDefaultsByProvider;
   defaultWorktreeProvider: AgentProviderType;
   defaultWorktreeModelByProvider: ModelDefaultsByProvider;
+  /**
+   * Settings, Models: the small tasks model and the per-task models. The
+   * default model above is the one default for new chats on every surface
+   * (`defaultChat*` is projected from `defaultWorktree*`).
+   */
+  taskModels: TaskModelChoices;
   /** Per-surface default tool-approval mode, applied when a chat/tab has no explicit override. */
   approvalDefaults: ApprovalDefaults;
   /** Exact installed Claude plugin content that the person admitted to run Mods. */
@@ -916,6 +978,8 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   pendingInstalledItemUninstalls?: Array<{
     target: InstalledItemUninstallTarget;
     refs: InstalledItemRef[];
+    /** Scope that authorized this removal. Missing only on legacy recovery. */
+    context?: WorkspaceContext;
     /** Device-only custody retry. Absent on legacy intents; stages live in the receipt. */
     mcpRemoval?: McpRemovalRecovery;
   }>;

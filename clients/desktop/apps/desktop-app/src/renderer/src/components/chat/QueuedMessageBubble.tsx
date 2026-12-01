@@ -1,5 +1,6 @@
 import {
   AgentSentTitle,
+  useAgentSentBotTint,
   useAgentSentReceivingContext,
   type AgentSentReceivingContext,
 } from '@canopy/ui-shared';
@@ -117,6 +118,7 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
 }: QueuedMessageBubbleProps): JSX.Element {
   const receivingContext = useAgentSentReceivingContext(explicitContext);
   const agentSent = message.agentSent ?? message.dispatchOptions?.agentSent;
+  const botTint = useAgentSentBotTint(agentSent);
   const referenceSplit = message.text.startsWith(
     `${SUBAGENT_REFERENCE_PREFIX} `,
   )
@@ -280,8 +282,11 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
             tone={
               watcherFired || steeringRequest?.variant === 'info'
                 ? 'info'
-                : 'default'
+                : botTint
+                  ? 'bot'
+                  : 'default'
             }
+            botColor={botTint}
           >
             <QueuedMessageActions
               placement="corner"

@@ -69,6 +69,7 @@ const FIELDS = [
   'format4_duration_bucket',
   'format4_remaining_bucket',
   'format4_pause_reason',
+  'format4_lost_records_bucket',
   'format4_trigger',
 ];
 
@@ -99,6 +100,9 @@ function expectOnlyDeclaredFields(context: unknown): void {
   expect(CHAT_FORMAT4_PAUSE_REASONS).toContain(
     Reflect.get(context, 'format4_pause_reason'),
   );
+  expect(CHAT_FORMAT4_REMAINING_BUCKETS).toContain(
+    Reflect.get(context, 'format4_lost_records_bucket'),
+  );
   expect(CHAT_FORMAT4_TRIGGERS).toContain(
     Reflect.get(context, 'format4_trigger'),
   );
@@ -113,7 +117,7 @@ beforeEach(() => {
 });
 
 describe('format 4 telemetry payloads', () => {
-  it('declares exactly the seven content-free keys', () => {
+  it('declares exactly the eight content-free keys', () => {
     expect(DESKTOP_OPERATIONS['canopy.chat_storage_format4']).toEqual({
       kind: 'product',
       posthogEvent: 'chat:storage_format4_update',
@@ -161,6 +165,7 @@ describe('format 4 telemetry payloads', () => {
         format4_duration_bucket: 'none',
         format4_remaining_bucket: 'none',
         format4_pause_reason: 'none',
+        format4_lost_records_bucket: 'none',
         format4_trigger: 'load',
       },
       {
@@ -170,6 +175,7 @@ describe('format 4 telemetry payloads', () => {
         format4_duration_bucket: 'none',
         format4_remaining_bucket: 'none',
         format4_pause_reason: 'none',
+        format4_lost_records_bucket: 'none',
         format4_trigger: 'load',
       },
       {
@@ -179,6 +185,7 @@ describe('format 4 telemetry payloads', () => {
         format4_duration_bucket: 'none',
         format4_remaining_bucket: 'none',
         format4_pause_reason: 'none',
+        format4_lost_records_bucket: 'none',
         format4_trigger: 'load',
       },
       {
@@ -188,6 +195,7 @@ describe('format 4 telemetry payloads', () => {
         format4_duration_bucket: 'none',
         format4_remaining_bucket: 'none',
         format4_pause_reason: 'none',
+        format4_lost_records_bucket: 'none',
         format4_trigger: 'load',
       },
       {
@@ -197,6 +205,7 @@ describe('format 4 telemetry payloads', () => {
         format4_duration_bucket: '5s_30s',
         format4_remaining_bucket: 'none',
         format4_pause_reason: 'none',
+        format4_lost_records_bucket: 'none',
         format4_trigger: 'load',
       },
       {
@@ -206,6 +215,7 @@ describe('format 4 telemetry payloads', () => {
         format4_duration_bucket: 'none',
         format4_remaining_bucket: '6_20',
         format4_pause_reason: 'none',
+        format4_lost_records_bucket: 'none',
         format4_trigger: 'sweep',
       },
       {
@@ -215,6 +225,7 @@ describe('format 4 telemetry payloads', () => {
         format4_duration_bucket: 'none',
         format4_remaining_bucket: 'none',
         format4_pause_reason: 'battery',
+        format4_lost_records_bucket: 'none',
         format4_trigger: 'sweep',
       },
       {
@@ -224,6 +235,7 @@ describe('format 4 telemetry payloads', () => {
         format4_duration_bucket: 'none',
         format4_remaining_bucket: 'none',
         format4_pause_reason: 'none',
+        format4_lost_records_bucket: 'none',
         format4_trigger: 'sweep',
       },
       {
@@ -233,6 +245,7 @@ describe('format 4 telemetry payloads', () => {
         format4_duration_bucket: '1s_5s',
         format4_remaining_bucket: '0',
         format4_pause_reason: 'none',
+        format4_lost_records_bucket: 'none',
         format4_trigger: 'pre-handoff',
       },
       {
@@ -242,6 +255,7 @@ describe('format 4 telemetry payloads', () => {
         format4_duration_bucket: '5s_30s',
         format4_remaining_bucket: '21_100',
         format4_pause_reason: 'none',
+        format4_lost_records_bucket: 'none',
         format4_trigger: 'pre-handoff',
       },
       {
@@ -251,6 +265,7 @@ describe('format 4 telemetry payloads', () => {
         format4_duration_bucket: '5s_30s',
         format4_remaining_bucket: 'none',
         format4_pause_reason: 'none',
+        format4_lost_records_bucket: 'none',
         format4_trigger: 'pre-handoff',
       },
     ]);
@@ -595,6 +610,7 @@ describe('format 4 outcomes from the repository', () => {
       format4_duration_bucket: 'none',
       format4_remaining_bucket: 'none',
       format4_pause_reason: 'none',
+      format4_lost_records_bucket: 'none',
       format4_trigger: 'load',
     });
     expect(outcomes).toContainEqual({
@@ -782,6 +798,7 @@ describe('the quarantine of a legacy file no reader can recover (CAN-7851)', () 
       format4_duration_bucket: 'none',
       format4_remaining_bucket: 'none',
       format4_pause_reason: 'none',
+      format4_lost_records_bucket: 'none',
     });
     expect(
       chatFormat4Labels({
@@ -799,5 +816,31 @@ describe('the quarantine of a legacy file no reader can recover (CAN-7851)', () 
         reason: 'unrecoverable_journal',
       } as unknown as ChatFormat4Outcome).format4_reason,
     ).toBe('unrecoverable_journal');
+  });
+  it('reports the journal records a quarantine skipped in its own bucket, with the unrecoverable_journal reason when there were any (CAN-8009)', () => {
+    const labels = (lostRecords: unknown): Record<string, unknown> =>
+      chatFormat4Labels({
+        event: 'sweep_scope_quarantined',
+        lostRecords,
+      } as unknown as ChatFormat4Outcome);
+    expect(labels(0)).toMatchObject({
+      format4_reason: 'unrecoverable',
+      format4_lost_records_bucket: '0',
+      format4_remaining_bucket: 'none',
+    });
+    expect(labels(3)).toMatchObject({
+      format4_reason: 'unrecoverable_journal',
+      format4_lost_records_bucket: '1_5',
+      format4_remaining_bucket: 'none',
+    });
+    expect(labels(250)).toMatchObject({
+      format4_reason: 'unrecoverable_journal',
+      format4_lost_records_bucket: 'gt_100',
+    });
+    for (const odd of [undefined, 2.5, '7', Number.NaN])
+      expect(labels(odd)).toMatchObject({
+        format4_reason: 'unrecoverable',
+        format4_lost_records_bucket: 'none',
+      });
   });
 });

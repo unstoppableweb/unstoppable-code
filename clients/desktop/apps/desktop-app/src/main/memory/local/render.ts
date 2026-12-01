@@ -4,6 +4,8 @@ export {
   LOCAL_MEMORY_RECALL_BUDGET,
   renderLocalMemoryBlock,
   renderLocalMemoryRecall,
+  renderBotMemoryRecall,
+  type BotMemoryRecallInput,
   type LocalMemoryRecallInput,
   type RenderedLocalMemoryRecall,
 } from '@canopy/memory-consolidation/recall';

@@ -320,6 +320,8 @@ export interface CanopyInjectedToolTextResult {
 
 export interface CanopyInjectedToolContext {
   toolUseId?: string;
+  /** `toolUseId` is the provider's own id for the call, not a transport stand-in. */
+  toolUseIdStable?: boolean;
   codexCallId?: string;
   signal?: AbortSignal;
   imageBudgetBytes?: number;
@@ -1213,9 +1215,16 @@ async function executeSetAutoArchive(
     };
   }
 
-  await setAutoArchiveThroughCore(chat, parsed.data.enabled, {
-    ...(context?.invocationId ? { invocationId: context.invocationId } : {}),
-  });
+  try {
+    await setAutoArchiveThroughCore(chat, parsed.data.enabled, {
+      ...(context?.invocationId ? { invocationId: context.invocationId } : {}),
+    });
+  } catch (error) {
+    return {
+      text: error instanceof Error ? error.message : String(error),
+      isError: true,
+    };
+  }
   // The flag stays set; the archive waits until close-blocking work finishes.
   if (parsed.data.enabled) {
     const { chatCloseBlockReason } = await import('../agents/background-work');

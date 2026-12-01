@@ -1,4 +1,9 @@
 import {
+  resolveWorktreeStoreRoots,
+  type WorktreeChatRootKind,
+  type WorktreeStoreRoots,
+} from '@canopy/core-runtime/node/worktree/storage-layout';
+import {
   createW5RecordImagePaths,
   w5IndexImagePath,
   w5ManifestImagePath,
@@ -9,6 +14,11 @@ import { agentSecretAmbientEnvDirUnder } from '@canopy/execution-engine/node/cod
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'path';
 import { scriptRunFileStem } from '@canopy/core-runtime/node/script/run-log-stem';
+import {
+  installWorktreeRowSource,
+  worktreeCheckoutName,
+  worktreeStorageKey,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   PREFERENCES_BACKUPS_FOLDER,
   PREFERENCES_OWNER_RECORDS_FOLDER,
@@ -36,7 +46,18 @@ import {
   type AgentAuditTranscriptRequest,
   type PanelLayoutSurface,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+  isBotProjectId,
+  projectIdForCustomBotId,
+  type BotId,
+} from '@canopy/protocol/chat-targets';
+import { botMemoryDirUnder } from '@canopy/memory-store/bot-memory-paths';
+export {
+  botIdForMemoryScopeDir,
+  isBotMemoryScopeDir,
+} from '@canopy/memory-store/bot-memory-paths';
 export {
   getCursorRuntimeRootDir,
   getCursorRuntimeStateDir,
@@ -278,6 +299,16 @@ export function getLocalOnlyEgressLogPath(): string {
 /** Main-owned Bot identity registry, separate from every Bot workspace. */
 export function getBotsRegistryFilePath(): string {
   return join(getDataDir(), 'bots.json');
+}
+
+/** Agent-proposed Bot changes awaiting the person (CAN-8128). */
+export function getBotProposalsFilePath(): string {
+  return join(getDataDir(), 'bot-proposals.json');
+}
+
+/** What each Bot chat's provider session started with (CAN-8236). */
+export function getBotChatMemorySessionsFilePath(): string {
+  return join(getDataDir(), 'bot-chat-memory-sessions.json');
 }
 
 export function getMigrationsFilePath(): string {
@@ -765,14 +796,19 @@ export function getWorktreeSummaryFilePath(
   projectId: string,
   worktreeId: string,
 ): string {
-  return join(getWorktreeSummariesDir(projectId), `${worktreeId}.json`);
+  const storageKey = worktreeStorageKey(projectId, worktreeId);
+  return join(getWorktreeSummariesDir(projectId), `${storageKey}.json`);
 }
 
 /** Main-owned, content-free cost projection; never inside a checkout. */
 export function getEntryCostDir(projectId: string, scopeId: string): string {
   validateId(projectId, 'projectId');
   validateId(scopeId, 'scopeId');
-  return join(getChatWorkspaceRootDir(projectId), 'cost', scopeId);
+  return join(
+    getChatWorkspaceRootDir(projectId),
+    'cost',
+    worktreeStorageKey(projectId, scopeId),
+  );
 }
 
 export function getCostIndexCheckpointPath(): string {
@@ -794,7 +830,7 @@ export function getWorktreeAttachmentsDir(
     return join(
       getAppManagedChatWorkspaceDir(projectId),
       'attachments',
-      worktreeId,
+      worktreeStorageKey(projectId, worktreeId),
     );
   }
   return getWorkspaceWorktreeAttachmentsDir(projectId, worktreeId);
@@ -823,7 +859,10 @@ export function getWorktreeScriptRunDir(
   projectId: string,
   worktreeId: string,
 ): string {
-  return join(getWorktreeScriptRunsDir(projectId), worktreeId);
+  return join(
+    getWorktreeScriptRunsDir(projectId),
+    worktreeStorageKey(projectId, worktreeId),
+  );
 }
 
 function getWorkspaceScriptRunsDir(workspaceId: string): string {
@@ -834,7 +873,10 @@ export function getWorkspaceScriptRunDir(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  return join(getWorkspaceScriptRunsDir(workspaceId), worktreeId);
+  return join(
+    getWorkspaceScriptRunsDir(workspaceId),
+    worktreeStorageKey(workspaceId, worktreeId),
+  );
 }
 
 export function getWorktreeDataRootDir(workspaceId: string): string {
@@ -848,7 +890,10 @@ export function getWorktreeDataDir(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  return join(getWorktreeDataRootDir(workspaceId), worktreeId);
+  return join(
+    getWorktreeDataRootDir(workspaceId),
+    worktreeStorageKey(workspaceId, worktreeId),
+  );
 }
 
 export function getSharedContainerRunRootDir(containerId: string): string {
@@ -997,6 +1042,21 @@ export function getWorktreeShareCapabilityUsageCachePath(
   );
 }
 
+/**
+ * Which shared artifact each source in this worktree was last published as,
+ * per account (CAN-8018). Lives beside the worktree's other app data, never
+ * in the checkout, and goes with `worktree-data/{worktreeId}`.
+ */
+export function getWorktreeSharedArtifactSourcesPath(
+  workspaceId: string,
+  worktreeId: string,
+): string {
+  return join(
+    getWorktreeDataDir(workspaceId, worktreeId),
+    'shared-artifact-sources.json',
+  );
+}
+
 /** Ciphertext staging is app-owned and never placed in a user checkout. */
 export function getSharedContainerPublishStagingRootDir(): string {
   return join(getDataDir(), 'shared-container-publish-staging');
@@ -1018,13 +1078,19 @@ export function getWorktreePanelLayoutFilePath(
 /**
  * The worktree's last provider discovery (slash commands, MCP servers), kept
  * out of `worktrees.json`. Like the panel layout it lives in
- * `worktree-data/{worktreeId}/`, so archive and delete remove it.
+ * `worktree-data/{storageKey}/`, so archive and delete remove it. Callers
+ * hold the row, so the key joins directly: list reads and commits build one
+ * path per row and must not re-resolve each through the row cache.
  */
 export function getWorktreeDiscoveryFilePath(
   workspaceId: string,
-  worktreeId: string,
+  storageKey: string,
 ): string {
-  return join(getWorktreeDataDir(workspaceId, worktreeId), 'discovery.json');
+  return join(
+    getWorktreeDataRootDir(workspaceId),
+    storageKey,
+    'discovery.json',
+  );
 }
 
 /** Separate versioned layout-mode preference for one code/Cowork entity. */
@@ -1534,7 +1600,12 @@ export function getChatSkillPluginDir(
   worktreeId: string,
   chatId: string,
 ): string {
-  return join(getChatPluginsRootDir(), projectId, worktreeId, chatId);
+  return join(
+    getChatPluginsRootDir(),
+    projectId,
+    worktreeStorageKey(projectId, worktreeId),
+    chatId,
+  );
 }
 
 /** Root for the locally-materialized curated plugin marketplace and its sync state. */
@@ -1729,6 +1800,55 @@ export function getAppAdvisorHomeDir(): string {
 }
 
 /**
+ * Home directory of a custom Bot (BOTS-03): its turn's cwd and its own
+ * `AGENTS.md` instructions, beside its app-managed chat metadata in
+ * `app-workspaces/bot--<ulid>/`. Every directory projection reaches it
+ * through {@link getBotHomeDirForProjectId}. Throws for the default Bot,
+ * whose home is {@link getAppAdvisorHomeDir}.
+ */
+export function getCustomBotHomeDir(botId: BotId): string {
+  return join(
+    getAppManagedChatWorkspaceDir(projectIdForCustomBotId(botId)),
+    'home',
+  );
+}
+
+/**
+ * The home a Bot or Orchestrator chat works in (BOTS-03): a custom Bot's own
+ * home, and the Orchestrator home for the default Bot and any other project.
+ * A path only: every entry that reads, runs a process in, writes into or
+ * copies out of it runs its Bot entry guard (`bots/bot-entry-guard.ts`)
+ * first, which refuses a custom Bot while Labs is off, a deleted Bot, a link
+ * in its folder and a path outside it.
+ */
+export function getBotHomeDirForProjectId(projectId: string): string {
+  const botId = botIdForProjectId(projectId);
+  return botId === null || botId === APP_ADVISOR_BOT_ID
+    ? getAppAdvisorHomeDir()
+    : getCustomBotHomeDir(botId);
+}
+
+/**
+ * A custom Bot's settings (BOTS-03): its plugin selections, retention and
+ * definition version, beside its home and out of its agents' reach. Only
+ * `bots/bot-settings.ts` reads or writes it.
+ */
+export function getCustomBotSettingsFilePath(botId: BotId): string {
+  return join(
+    getAppManagedChatWorkspaceDir(projectIdForCustomBotId(botId)),
+    'settings.json',
+  );
+}
+
+/** A custom Bot's instruction-save receipt, as the Orchestrator's below. */
+export function getCustomBotInstructionSaveFilePath(botId: BotId): string {
+  return join(
+    getAppManagedChatWorkspaceDir(projectIdForCustomBotId(botId)),
+    'instruction-save.json',
+  );
+}
+
+/**
  * The Orchestrator's Slack conversations entry: the entry Slack sends land in
  * now and every entry ID it has had (CAN-7604). App-managed metadata, kept out
  * of the Orchestrator's home directory.
@@ -1781,6 +1901,15 @@ export function getWorkspaceMemoryDir(workspaceId: string): string {
 }
 
 /**
+ * One Bot's local memory store (`<data>/bots/<botId>/memory/`), outside the
+ * Bot's home folder so no app metadata lands in a checkout. Throws for a
+ * malformed Bot ID, so no caller can build a path from an unchecked value.
+ */
+export function getBotMemoryDir(botId: BotId): string {
+  return botMemoryDirUnder(getDataDir(), botId);
+}
+
+/**
  * Account replicas of synced memory scopes, one folder per account
  * (`memory-replicas/<accountId>/`), written only by the memory sync engine
  * and the local memory store through the scope resolver.
@@ -1816,6 +1945,14 @@ export function getWorkspaceWorktreesFilePath(workspaceId: string): string {
   return w5WorktreesImagePath(getWorkspacesRootDir(), workspaceId);
 }
 
+/** Points the worktree key seams at these lists; main calls it at startup. */
+export function installDesktopWorktreeRowSource(): () => void {
+  return installWorktreeRowSource({
+    worktreeListPath: (workspaceId) =>
+      getWorkspaceWorktreesFilePath(workspaceId),
+  });
+}
+
 /** Membership sidecar; item order stays in the owning registry. */
 export function getSidebarItemGroupsFilePath(workspaceId: string): string {
   validateId(workspaceId, 'workspace id');
@@ -1835,7 +1972,10 @@ export function getWorkspaceWorktreeDir(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  return join(getWorkspaceWorktreesRootDir(workspaceId), worktreeId);
+  return join(
+    getWorkspaceWorktreesRootDir(workspaceId),
+    worktreeCheckoutName(workspaceId, worktreeId),
+  );
 }
 
 export function getWorkspaceWorktreeRootRepoDir(
@@ -1861,6 +2001,19 @@ export function getWorkspaceWorktreeRepoDir(
     getWorkspaceWorktreeReposDir(workspaceId, worktreeId),
     repoDirName,
   );
+}
+
+export function getWorktreeStoreRoots(
+  workspaceId: string,
+  chatRootKind: WorktreeChatRootKind = isAppManagedChatWorkspace(workspaceId)
+    ? 'app-managed'
+    : 'workspace',
+): WorktreeStoreRoots {
+  return resolveWorktreeStoreRoots({
+    dataRoot: getDataDir(),
+    workspaceId,
+    chatRootKind,
+  });
 }
 
 /**
@@ -1894,6 +2047,11 @@ export function getWorkspaceWorkEntriesFilePath(workspaceId: string): string {
   return join(getChatWorkspaceRootDir(workspaceId), 'work-entries.json');
 }
 
+/** Secondary evidence of a Bot's first Task commit, beside its registry. */
+export function getBotFirstTaskRecordFilePath(workspaceId: string): string {
+  return join(getChatWorkspaceRootDir(workspaceId), 'first-task-committed');
+}
+
 export function getWorkspaceWorkEntryAutoDeleteFilePath(
   workspaceId: string,
 ): string {
@@ -1912,7 +2070,8 @@ export function getWorkspaceChatTabsFilePath(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  return join(getWorkspaceChatTabsDir(workspaceId), `${worktreeId}.json`);
+  const storageKey = worktreeStorageKey(workspaceId, worktreeId);
+  return join(getWorkspaceChatTabsDir(workspaceId), `${storageKey}.json`);
 }
 
 /** Durable semantic chat journal for one workspace/worktree scope. */
@@ -1920,7 +2079,8 @@ export function getWorkspaceChatJournalFilePath(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  return join(getWorkspaceChatJournalsDir(workspaceId), `${worktreeId}.jsonl`);
+  const storageKey = worktreeStorageKey(workspaceId, worktreeId);
+  return join(getWorkspaceChatJournalsDir(workspaceId), `${storageKey}.jsonl`);
 }
 
 /** Legacy single-repository alias; storage is workspace-aware. */
@@ -1943,9 +2103,10 @@ export function getWorkspaceChatArchivesFilePath(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  // The id becomes a file name: refuse traversal and separators (CAN-7346).
-  validateId(worktreeId, 'worktreeId');
-  return join(getWorkspaceChatArchivesDir(workspaceId), `${worktreeId}.json`);
+  const storageKey = worktreeStorageKey(workspaceId, worktreeId);
+  // The key becomes a file name: refuse traversal and separators (CAN-7346).
+  validateId(storageKey, 'worktreeId');
+  return join(getWorkspaceChatArchivesDir(workspaceId), `${storageKey}.json`);
 }
 
 /** Where a workspace's (or app workspace's) summary files live. */
@@ -1961,7 +2122,8 @@ export function getWorkspaceTrackedPlansFilePath(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  return join(getWorkspaceTrackedPlansDir(workspaceId), `${worktreeId}.json`);
+  const storageKey = worktreeStorageKey(workspaceId, worktreeId);
+  return join(getWorkspaceTrackedPlansDir(workspaceId), `${storageKey}.json`);
 }
 
 function getWorkspaceDetectedPlansDir(workspaceId: string): string {
@@ -1972,20 +2134,26 @@ export function getWorkspaceDetectedPlansFilePath(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  return join(getWorkspaceDetectedPlansDir(workspaceId), `${worktreeId}.json`);
+  const storageKey = worktreeStorageKey(workspaceId, worktreeId);
+  return join(getWorkspaceDetectedPlansDir(workspaceId), `${storageKey}.json`);
 }
 
 export function getWorkspaceWorktreeAttachmentsDir(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  return join(getWorkspaceDir(workspaceId), 'attachments', worktreeId);
+  return join(
+    getWorkspaceDir(workspaceId),
+    'attachments',
+    worktreeStorageKey(workspaceId, worktreeId),
+  );
 }
 export function getWorkspaceWorktreeSummaryFilePath(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  return join(getWorkspaceSummariesDir(workspaceId), `${worktreeId}.json`);
+  const storageKey = worktreeStorageKey(workspaceId, worktreeId);
+  return join(getWorkspaceSummariesDir(workspaceId), `${storageKey}.json`);
 }
 
 // ---------------------------------------------------------------------------
@@ -2086,7 +2254,8 @@ export function getWorkspaceSplitMapFilePath(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  return join(getWorkspaceSplitMapsDir(workspaceId), `${worktreeId}.json`);
+  const storageKey = worktreeStorageKey(workspaceId, worktreeId);
+  return join(getWorkspaceSplitMapsDir(workspaceId), `${storageKey}.json`);
 }
 
 /** Journals for organization project setups that have not finished. */

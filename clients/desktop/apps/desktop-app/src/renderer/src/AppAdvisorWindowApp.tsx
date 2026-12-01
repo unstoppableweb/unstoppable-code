@@ -1,5 +1,6 @@
 import { Surface } from '@canopy/ui-shared/components';
 import { MutedUserBubblesContext } from '@/components/chat/muted-user-bubbles-context';
+import { DesktopProviderSignInHost } from '@/components/auth/DesktopProviderSignInHost';
 import { ResumeQueueModal } from '@/components/usage-limit/ResumeQueueModal';
 /**
  * Root renderer mounted inside the standalone App Advisor `BrowserWindow`
@@ -103,11 +104,22 @@ import {
 } from '@/stores/panelLayoutStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
+import { projectIdForBotId } from '@canopy/protocol/chat-targets';
+import { useBotComposerContextStore } from '@/stores/bots/botComposerContextStore';
+import { BotsSnapshotProvider } from '@canopy/app-state/bots';
+import { activeBotProjectId } from '@/lib/bots/active-bot';
+import { ipcCanopyClient } from '@/client/ipc-canopy-client';
+import {
+  applyBotWriteAdmission,
+  isCustomBotWriteAdmitted,
+} from '@/stores/chat/bot-write-admission';
+import { BotWriteAdmissionSync } from '@/components/app-advisor/BotWriteAdmissionSync';
 import { SurfaceFindHost } from '@canopy/ui-app/find';
 import {
   AgentSentSenderOpenerProvider,
   getInAppNotificationContainerClasses,
 } from '@canopy/ui-shared';
+import { ClientBotIdentityDirectoryProvider } from '@canopy/ui-app/bot-identity';
 import { useEffect, useLayoutEffect, useRef, useState, type JSX } from 'react';
 
 const staleChatCatchUpHost: StaleChatCatchUpHost = {
@@ -118,9 +130,7 @@ const staleChatCatchUpHost: StaleChatCatchUpHost = {
 
 function getActiveBrowserId(entryId: string): string | null {
   const bucket =
-    useBrowserStore.getState().worktrees[
-      `${APP_ADVISOR_PROJECT_ID}/${entryId}`
-    ];
+    useBrowserStore.getState().worktrees[`${activeBotProjectId()}/${entryId}`];
   return bucket?.activeBrowserId ?? null;
 }
 
@@ -132,9 +142,9 @@ function getActiveBrowserId(entryId: string): string | null {
  */
 function resolveAppAdvisorFindFallback(): FindTarget | null {
   const standalone = useStandaloneChatStore.getState();
-  // Default Bot only: this popout owns the Orchestrator chat scope.
+  // The shown Bot only (BOTS-09): this renderer owns its chat scope.
   const entryId =
-    standalone.activeChatProjectId === APP_ADVISOR_PROJECT_ID &&
+    standalone.activeChatProjectId === activeBotProjectId() &&
     useAppAdvisorStore.getState().layout !== 'floating'
       ? standalone.activeWorkEntryId
       : null;
@@ -142,7 +152,7 @@ function resolveAppAdvisorFindFallback(): FindTarget | null {
     entryId === null
       ? null
       : (getPanelLayoutViewModel(
-          makeWorktreePanelKey(APP_ADVISOR_PROJECT_ID, entryId),
+          makeWorktreePanelKey(activeBotProjectId(), entryId),
         )?.activeGroupId ?? null);
   return resolveFallbackFindTarget(document, activeGroupId);
 }
@@ -341,9 +351,9 @@ export function AppAdvisorWindowApp(): JSX.Element {
       if (isShortcutEvent(event, 'w')) {
         event.preventDefault();
         const standalone = useStandaloneChatStore.getState();
-        // Default Bot only: this popout owns the Orchestrator chat scope.
+        // The shown Bot only (BOTS-09): this renderer owns its chat scope.
         const entryId =
-          standalone.activeChatProjectId === APP_ADVISOR_PROJECT_ID
+          standalone.activeChatProjectId === activeBotProjectId()
             ? standalone.activeWorkEntryId
             : null;
         // An archive view covers the grid; closing its hidden tab would
@@ -351,11 +361,15 @@ export function AppAdvisorWindowApp(): JSX.Element {
         const archived = useArchivedContainersStore.getState();
         const archiveOverlayOpen =
           standalone.archiveOverlayChatId !== null ||
-          selectArchivedViewerForSurface(archived.viewer, 'app-advisor') !==
-            null ||
+          selectArchivedViewerForSurface(
+            archived.viewer,
+            'app-advisor',
+            activeBotProjectId(),
+          ) !== null ||
           selectArchivedOverviewWorkspaceForSurface(
             archived.overview,
             'app-advisor',
+            activeBotProjectId(),
           ) !== null;
         if (
           entryId !== null &&
@@ -363,7 +377,7 @@ export function AppAdvisorWindowApp(): JSX.Element {
           useAppAdvisorStore.getState().layout !== 'floating'
         ) {
           const target = {
-            projectId: APP_ADVISOR_PROJECT_ID,
+            projectId: activeBotProjectId(),
             worktreeId: entryId,
           };
           if (hasCloseableTabForShortcut(target)) {
@@ -379,8 +393,8 @@ export function AppAdvisorWindowApp(): JSX.Element {
       if (isShortcutEvent(event, 't')) {
         event.preventDefault();
         const standalone = useStandaloneChatStore.getState();
-        // Default Bot only: this popout owns the Orchestrator chat scope.
-        if (standalone.activeChatProjectId !== APP_ADVISOR_PROJECT_ID) {
+        // The shown Bot only (BOTS-09): this renderer owns its chat scope.
+        if (standalone.activeChatProjectId !== activeBotProjectId()) {
           // Scoped bootstrap has not completed yet — safe no-op (the chord
           // stays consumed so it cannot fall through to anything else).
           return;
@@ -398,7 +412,7 @@ export function AppAdvisorWindowApp(): JSX.Element {
           return;
         }
         runNewTabShortcut({
-          projectId: APP_ADVISOR_PROJECT_ID,
+          projectId: activeBotProjectId(),
           worktreeId: entryId,
           target: event.target,
           createChatTab: (): void => {
@@ -409,8 +423,8 @@ export function AppAdvisorWindowApp(): JSX.Element {
       }
 
       const standalone = useStandaloneChatStore.getState();
-      // Default Bot only: this popout owns the Orchestrator chat scope.
-      if (standalone.activeChatProjectId !== APP_ADVISOR_PROJECT_ID) {
+      // The shown Bot only (BOTS-09): this renderer owns its chat scope.
+      if (standalone.activeChatProjectId !== activeBotProjectId()) {
         return;
       }
       const entryId = standalone.activeWorkEntryId;
@@ -493,7 +507,37 @@ export function AppAdvisorWindowApp(): JSX.Element {
         .catch(() => undefined)
         .then(async (): Promise<void> => {
           const standaloneStore = useStandaloneChatStore.getState();
-          await standaloneStore.initializeScoped(APP_ADVISOR_PROJECT_ID);
+          if (command.type === 'select_bot') {
+            // BOTS-09: one renderer hosts every Bot. Main admitted the Bot;
+            // this window re-reads the registry first so its own write guard
+            // admits the Bot before the scope loads, and stays put when it
+            // does not (fail closed). A custom Bot opens on its Primary chat,
+            // also when it is already shown on a Task.
+            const projectId = projectIdForBotId(command.botId);
+            if (projectId !== APP_ADVISOR_PROJECT_ID) {
+              const bots = ipcCanopyClient.bots;
+              if (bots !== undefined) applyBotWriteAdmission(await bots.list());
+              if (!isCustomBotWriteAdmitted(projectId)) return;
+            }
+            await standaloneStore.initializeScoped(projectId, {
+              openPrimary: true,
+            });
+            // Opened from a pinned project row: the composer offers that
+            // project as a removable chip for the next message.
+            if (command.contextProject !== undefined) {
+              useBotComposerContextStore
+                .getState()
+                .set(projectId, command.contextProject);
+            }
+            return;
+          }
+          // Composer focus keeps the shown Bot; every other command names
+          // the default Bot's chats and entries, so it shows that Bot first.
+          await standaloneStore.initializeScoped(
+            command.type === 'focus_composer'
+              ? (standaloneStore.scopedWorkspaceId ?? APP_ADVISOR_PROJECT_ID)
+              : APP_ADVISOR_PROJECT_ID,
+          );
           if (command.type === 'select_chat') {
             // Resolves the owning Work Entry through the Work Entries IPC and
             // selects entry + tab (archived chats open their transcript).
@@ -686,10 +730,17 @@ export function AppAdvisorWindowApp(): JSX.Element {
           bubbles are flat and muted; docked, it is a normal chat page. */}
       <MutedUserBubblesContext.Provider value={!docked}>
         <AgentSentSenderOpenerProvider opener={appAdvisorWindowSenderOpener}>
-          <AppAdvisorWorkspaceSurface
-            settingsModalOpen={settingsOpen}
-            onOpenSettings={(): void => setSettingsOpen(true)}
-          />
+          <ClientBotIdentityDirectoryProvider>
+            {/* This window's Bot registry read: which Bots it may write
+                for and show (BOTS-09). */}
+            <BotsSnapshotProvider>
+              <BotWriteAdmissionSync />
+              <AppAdvisorWorkspaceSurface
+                settingsModalOpen={settingsOpen}
+                onOpenSettings={(): void => setSettingsOpen(true)}
+              />
+            </BotsSnapshotProvider>
+          </ClientBotIdentityDirectoryProvider>
         </AgentSentSenderOpenerProvider>
       </MutedUserBubblesContext.Provider>
       <UsageLimitResumeModal />
@@ -718,6 +769,7 @@ export function AppAdvisorWindowApp(): JSX.Element {
         </OverlayLayerSlot>
       </div>
       <ResumeQueueModal />
+      <DesktopProviderSignInHost />
       {settingsOpen && (
         <AppAdvisorSettingsModal onClose={(): void => setSettingsOpen(false)} />
       )}

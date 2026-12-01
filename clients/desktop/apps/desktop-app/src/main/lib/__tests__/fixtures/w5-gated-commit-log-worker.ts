@@ -1,6 +1,8 @@
 import { existsSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { windowsW5ConfinedFileReader } from '@canopy/core-platform/w5-confined-read';
 import { createNodeW5Durability } from '@canopy/core-runtime/node/w5/commit-log/node-durability';
 import { runW5CommitLogWorker } from '@canopy/core-runtime/node/w5/commit-log/worker';
 
@@ -26,6 +28,11 @@ async function passGate(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 5));
 }
 
+const confinementAddon: unknown =
+  typeof data === 'object' && data !== null
+    ? Reflect.get(data, 'confinementAddon')
+    : undefined;
+
 void runW5CommitLogWorker(port, data, {
   durability: {
     syncDirectory: real.syncDirectory,
@@ -35,4 +42,9 @@ void runW5CommitLogWorker(port, data, {
     },
   },
   os: process.platform,
+  // win32: the production worker's confined capture reader, when the host names its addon.
+  confinedReader: windowsW5ConfinedFileReader(
+    hostOperatingSystem(),
+    typeof confinementAddon === 'string' ? confinementAddon : undefined,
+  ),
 });

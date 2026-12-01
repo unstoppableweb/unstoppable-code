@@ -1,3 +1,4 @@
+import type { BotId } from '@canopy/protocol/chat-targets';
 import type { MemoryConsolidationMetrics } from '@canopy/protocol/local-memory';
 /**
  * Host port for the Memory panel: the personal memories agents save on this
@@ -17,9 +18,15 @@ import type { MemoryConsolidationMetrics } from '@canopy/protocol/local-memory';
  * desktop adapter passes its results through unchanged.
  */
 
+/**
+ * `bot`: one Bot's memory. Only the desktop serves it, and only on this
+ * computer: main admits it from the local app window while Bots is on in
+ * Labs, so no other host mounts a Bot scope.
+ */
 export type LocalMemoryScope =
   | { readonly scope: 'user' }
-  | { readonly scope: 'workspace'; readonly workspaceId: string };
+  | { readonly scope: 'workspace'; readonly workspaceId: string }
+  | { readonly scope: 'bot'; readonly botId: BotId };
 
 export interface LocalMemoryFile {
   readonly fileKey: string;

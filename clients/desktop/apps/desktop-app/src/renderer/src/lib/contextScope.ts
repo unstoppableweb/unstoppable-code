@@ -1,5 +1,7 @@
 import { type SidebarItem } from '@canopy/desktop-shared/types';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { orgDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   isSameWorkspaceContext,
@@ -54,7 +56,12 @@ export function isWorkspaceIdInContext(
 ): boolean {
   if (context === undefined) return true;
   const workspace = workspaces.find((item) => item.id === workspaceId);
-  if (workspace === undefined) return isBotProjectId(workspaceId);
+  if (workspace === undefined)
+    return (
+      isBotProjectId(workspaceId) ||
+      (context.kind === 'organization' &&
+        workspaceId === orgDefaultCoworkWorkspaceId(context.organizationId))
+    );
   return isWorkspaceInContext(workspace, context, new Set(linkedPersonalIds));
 }
 
@@ -139,6 +146,17 @@ export async function switchContextForWorkspace(
 }
 
 /**
+ * A paired computer's task (CAN-8042) belongs to no context here: no switch
+ * can bring it into one, and its own open checks that it may still open.
+ */
+function opensOutsideContextScoping(workspaceId: string): boolean {
+  return (
+    isPairedComputerId(workspaceId) ||
+    isWorkspaceIdInScopingContext(workspaceId)
+  );
+}
+
+/**
  * Run `open` in `workspaceId`'s context: synchronously when the workspace is
  * already in the selected context (or scoping is off), otherwise after
  * {@link switchContextForWorkspace} lands. A rejected switch opens nothing.
@@ -147,7 +165,7 @@ export function openInWorkspaceContext(
   workspaceId: string,
   open: () => void,
 ): void {
-  if (isWorkspaceIdInScopingContext(workspaceId)) {
+  if (opensOutsideContextScoping(workspaceId)) {
     open();
     return;
   }
@@ -165,7 +183,7 @@ export async function openInWorkspaceContextAsync(
   workspaceId: string,
   open: () => void | Promise<unknown>,
 ): Promise<void> {
-  if (!isWorkspaceIdInScopingContext(workspaceId)) {
+  if (!opensOutsideContextScoping(workspaceId)) {
     const ready = await switchContextForWorkspace(workspaceId);
     if (!ready) return;
   }

@@ -29,6 +29,11 @@ export function rendererManualChunk(id: string): string | undefined {
   if (id.includes('/ui-shared/src/assets/store-badges')) {
     return 'store-badges';
   }
+  // ~300KB of base64 app window pictures, shown only by first run's
+  // welcome step, which loads them on its own.
+  if (id.includes('/ui-shared/src/assets/welcome-app-window')) {
+    return 'welcome-app-window';
+  }
   // Same reasoning as the badges: the QR encoder is reachable only
   // through that lazy banner, so keep it off the startup chunk.
   if (id.includes('/node_modules/qrcode/')) {
@@ -89,6 +94,7 @@ export const RENDERER_ON_DEMAND_CHUNKS: readonly string[] = [
   'vendor-pdfjs',
   'vendor-qrcode',
   'vendor-xyflow',
+  'welcome-app-window',
 ];
 
 interface RendererOutputChunk {

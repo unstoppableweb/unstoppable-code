@@ -110,6 +110,7 @@ export function createMemoryReplicaLocator(
   return {
     signedInAccountId,
     replicaDir: (accountId: string, scope: LocalMemoryScopeRequest) => {
+      if (scope.scope === 'bot') return null;
       if (scope.scope === 'user') {
         return registry.dirFor(accountId, { kind: 'user' });
       }

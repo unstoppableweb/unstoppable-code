@@ -6,7 +6,6 @@ import {
   ConfigAppAdvisorValueSchema,
   ConfigLedgerValueSchema,
   ConfigMemoryValueSchema,
-  ConfigNavigationValueSchema,
   ConfigProfileValueSchema,
   type ConfigGetResult,
   type ConfigUpdateParams,
@@ -49,7 +48,6 @@ export const ADVISOR_SETTINGS_ACTION_TYPES = [
   'settings.set_local_memory_model',
   'settings.set_managed_delegation_max_depth',
   'settings.set_managed_delegation_mode',
-  'settings.set_navigation_mode',
   'settings.set_profile_role',
   'settings.set_skill_suggestions_enabled',
 ] as const;
@@ -549,20 +547,6 @@ async function run(
     case 'settings.set_managed_delegation_mode':
     case 'settings.set_managed_delegation_max_depth':
       return setDelegation(action, host);
-    case 'settings.set_navigation_mode': {
-      const read = await host.read('navigation');
-      const saved = await host.update({
-        namespace: 'navigation',
-        expectedRevision: read.revision,
-        patch: { mode: action.mode },
-      });
-      return {
-        ok: true,
-        result: {
-          navigationMode: ConfigNavigationValueSchema.parse(saved.value).mode,
-        },
-      };
-    }
     case 'settings.set_profile_role': {
       const read = await host.read('profile');
       const saved = ConfigProfileValueSchema.parse(

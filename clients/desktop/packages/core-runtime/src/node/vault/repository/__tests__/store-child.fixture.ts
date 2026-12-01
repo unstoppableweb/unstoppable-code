@@ -2,7 +2,12 @@
 // folder it is given and prints the open result. With `commit-large`, it then
 // commits a 1 MB revision, for a parent that capped this process's file size.
 import { openVaultStore } from '../store';
-import { putIntent, recordingSecureFiles, sealedBox } from './store-fixtures';
+import {
+  putIntent,
+  recordingSecureFiles,
+  sealedBox,
+  storeFixtureClock,
+} from './store-fixtures';
 
 const [folder, mode] = process.argv.slice(2);
 if (!folder) throw new Error('usage: <vault folder> [commit-large]');
@@ -15,6 +20,7 @@ async function main(): Promise<void> {
     folder,
     platform: { os: 'darwin', secureFiles: recordingSecureFiles() },
     openBusyTimeoutMs: 0,
+    clock: storeFixtureClock,
   });
   if (result.kind !== 'opened') {
     process.stdout.write(JSON.stringify(result));

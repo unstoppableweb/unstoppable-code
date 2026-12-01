@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { BrowserWindow } from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { isWorktreeUuid } from '@canopy/protocol/uuid';
 const mockSent: { channel: string; payload: unknown }[] = [];
 jest.mock('../lib/window-send', () => ({
   sendToWindow: (_window: unknown, channel: string, payload: unknown): number =>
@@ -128,6 +129,8 @@ function git(cwd: string, args: string[]): string {
   }).trim();
 }
 
+// The seeded existing target: its ID is its UUID, its checkout and branch its name.
+const TASK_ID = 'c0ffee00-1234-4abc-8def-0123456789ab';
 function json(path: string, value: unknown): void {
   mkdirSync(join(path, '..'), { recursive: true });
   writeFileSync(path, JSON.stringify(value));
@@ -215,13 +218,20 @@ it.each(['single', 'multi'] as const)(
       repos: [],
     });
     json(join(data, 'workspaces', id, 'worktrees.json'), {
-      version: 1,
-      worktrees: [{ id: 'task', branchName: 'task', createdAt: 'now' }],
+      version: 2,
+      worktrees: [
+        {
+          uuid: TASK_ID,
+          displayName: 'task',
+          branchName: 'task',
+          createdAt: 'now',
+        },
+      ],
     });
     const request = {
       [id === 'single' ? 'projectId' : 'workspaceId']: id,
       clientRequestId: 'capture-1',
-      target: { mode: 'existing', worktreeId: 'task' },
+      target: { mode: 'existing', worktreeId: TASK_ID },
       ...(id === 'single'
         ? { scripts: { test: 'echo test' } }
         : { workspaceScripts: { test: 'echo test' } }),
@@ -235,7 +245,7 @@ it.each(['single', 'multi'] as const)(
     );
     expect(JSON.stringify(response)).toBe(
       JSON.stringify({
-        worktreeId: 'task',
+        worktreeId: TASK_ID,
         branchName: 'task',
         createdWorktree: false,
         ...(id === 'multi' ? { localRepoBindingsUpdated: false } : {}),
@@ -252,7 +262,7 @@ it.each(['single', 'multi'] as const)(
           payload: {
             clientRequestId: 'capture-1',
             [id === 'single' ? 'projectId' : 'workspaceId']: id,
-            worktreeId: 'task',
+            worktreeId: TASK_ID,
             branchName: 'task',
             createdWorktree: false,
           },
@@ -354,7 +364,7 @@ it('preserves create/remove/prune effects, branch reuse and hook suppression', a
 
 it('adds a new member before binding publication and removes it after binding removal, with fallback prune', async () => {
   const member = repo('new-member');
-  const target = { mode: 'existing', worktreeId: 'task' };
+  const target = { mode: 'existing', worktreeId: TASK_ID };
   await expect(
     ipc(IPC_CHANNELS.workspaceApplySourceChanges, {
       workspaceId: 'multi',
@@ -369,7 +379,7 @@ it('adds a new member before binding publication and removes it after binding re
       ],
     }),
   ).resolves.toEqual({
-    worktreeId: 'task',
+    worktreeId: TASK_ID,
     branchName: 'task',
     createdWorktree: false,
     localRepoBindingsUpdated: true,
@@ -390,7 +400,7 @@ it('adds a new member before binding publication and removes it after binding re
       repoRemovals: ['api'],
     }),
   ).resolves.toEqual({
-    worktreeId: 'task',
+    worktreeId: TASK_ID,
     branchName: 'task',
     createdWorktree: false,
     localRepoBindingsUpdated: true,
@@ -500,9 +510,34 @@ it.each(['single', 'multi'] as const)(
           target: { mode: 'new', existingWorktreeIds: [] },
         },
       );
+      // A new target's ID is a fresh UUID; the requested name is its display
+      // name, checkout and branch.
+      const worktreeId: unknown =
+        typeof response === 'object' && response !== null
+          ? Reflect.get(response, 'worktreeId')
+          : undefined;
+      if (!isWorktreeUuid(worktreeId))
+        throw new Error(
+          `Expected a UUID worktree ID, got ${String(worktreeId)}`,
+        );
+      const listed: unknown = JSON.parse(
+        readFileSync(join(data, 'workspaces', id, 'worktrees.json'), 'utf8'),
+      );
+      expect(listed).toHaveProperty('version', 2);
+      const listedRows: unknown =
+        typeof listed === 'object' && listed !== null
+          ? Reflect.get(listed, 'worktrees')
+          : undefined;
+      expect(listedRows).toContainEqual(
+        expect.objectContaining({
+          uuid: worktreeId,
+          displayName: 'new-target',
+          branchName: 'new-target',
+        }),
+      );
       expect(JSON.stringify(response)).toBe(
         JSON.stringify({
-          worktreeId: 'new-target',
+          worktreeId,
           branchName: 'new-target',
           createdWorktree: true,
           ...(id === 'multi' ? { localRepoBindingsUpdated: false } : {}),
@@ -519,7 +554,7 @@ it.each(['single', 'multi'] as const)(
             payload: {
               clientRequestId: 'capture-new',
               [id === 'single' ? 'projectId' : 'workspaceId']: id,
-              worktreeId: 'new-target',
+              worktreeId,
               branchName: 'new-target',
               createdWorktree: true,
             },
@@ -546,7 +581,7 @@ it.each(['single', 'multi'] as const)(
 // credential byte-for-byte.
 it('leaves a credentialed canopy.json entry byte-identical when a controller adds it back redacted', async () => {
   const member = repo('credentialed-member');
-  const target = { mode: 'existing', worktreeId: 'task' };
+  const target = { mode: 'existing', worktreeId: TASK_ID };
   const secret = 'tok-0123456789';
   const stored = `https://user:${secret}@example.invalid/org/cred.git?private_token=${secret}`;
   await ipc(IPC_CHANNELS.workspaceApplySourceChanges, {

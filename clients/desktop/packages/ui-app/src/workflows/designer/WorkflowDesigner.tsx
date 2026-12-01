@@ -42,6 +42,7 @@ import {
 } from './step-catalog';
 import { WorkflowStepPicker } from './WorkflowStepPicker';
 import type { WorkflowDesignerEntry } from './WorkflowTriggerPanel';
+import type { WorkflowDesignerCardLines } from './step-card-lines';
 
 // The designer's own structural model. The host passes a pipeline projection
 // that matches it; the designer never reads a pipeline document itself.
@@ -194,6 +195,17 @@ export interface WorkflowDesignerTriggerCard {
   readonly onDismiss: () => void;
   /** Steps that run for one entry only, by card key. */
   readonly stepEntries: ReadonlyMap<string, WorkflowDesignerEntry>;
+  /**
+   * Steps whose condition combines an entry filter with an additional rule,
+   * or limits the step to two entries, by card key.
+   */
+  readonly stepFilters?: ReadonlyMap<string, WorkflowDesignerStepFilter>;
+}
+
+/** A parsed step entry filter and any additional condition beside it. */
+export interface WorkflowDesignerStepFilter {
+  readonly entries: readonly WorkflowDesignerEntry[];
+  readonly rest?: string;
 }
 
 export interface WorkflowDesignerProps {
@@ -223,6 +235,12 @@ export interface WorkflowDesignerProps {
   };
   /** The trigger card, shown first when the host provides one. */
   readonly trigger?: WorkflowDesignerTriggerCard;
+  /**
+   * Each step card's detail and warning lines (phase 08), by card key: the
+   * fields its Setup shows, and its draft validation issue. A read-only
+   * workflow's host passes no warnings.
+   */
+  readonly cardLines?: ReadonlyMap<string, WorkflowDesignerCardLines>;
 }
 
 export interface WorkflowDesignerEditing {
@@ -454,6 +472,7 @@ function StackCard({
   detailFont = 'mono',
   conditions,
   entryNote,
+  warning,
   icon,
   selected,
   onSelect,
@@ -462,6 +481,8 @@ function StackCard({
   readonly task: string;
   readonly title: string;
   readonly detail?: string;
+  /** The step's draft validation issue, worded for the card. */
+  readonly warning?: string;
   /** A step's action ref shows in mono; an automation's place doesn't. */
   readonly detailFont?: 'mono' | 'sans';
   /** Keyed by where each comes from: a job and its step can match. */
@@ -512,6 +533,16 @@ function StackCard({
         ))}
         {entryNote !== undefined ? (
           <span className="truncate text-xs fg-tertiary">{entryNote}</span>
+        ) : null}
+        {warning !== undefined ? (
+          <span
+            className="inline-flex min-w-0 items-center gap-1 text-xs fg-warning"
+            data-testid="workflow-designer-card-warning"
+          >
+            <WarningIcon size="sm" aria-hidden="true" className="shrink-0" />
+            {/* It can quote a step's ID or model: never recorded. */}
+            <span className={`truncate ${REPLAY_BLOCK_CLASS}`}>{warning}</span>
+          </span>
         ) : null}
       </span>
     </ControlButton>
@@ -645,6 +676,8 @@ function GroupJobColumn({
         jobSteps: context.jobSteps,
         root: context.root,
         stepEntries: context.stepEntries,
+        stepFilters: context.stepFilters,
+        cardLines: context.cardLines,
       };
   return (
     <div
@@ -793,6 +826,8 @@ function UnsupportedGroup({
   );
 }
 
+const NO_CARD_LINES: ReadonlyMap<string, WorkflowDesignerCardLines> = new Map();
+
 interface RenderContext {
   /** Cards inside a column fill it; top-level cards keep the stack's width. */
   readonly nested: boolean;
@@ -809,13 +844,25 @@ interface RenderContext {
   /** The whole stack, to find the split a router card chooses between. */
   readonly root: readonly WorkflowDesignerNode[];
   readonly stepEntries: ReadonlyMap<string, WorkflowDesignerEntry>;
+  readonly stepFilters: ReadonlyMap<string, WorkflowDesignerStepFilter>;
+  /** Each step card's detail and warning lines, by card key. */
+  readonly cardLines: ReadonlyMap<string, WorkflowDesignerCardLines>;
 }
 
-const ONLY_FROM: Readonly<Record<WorkflowDesignerEntry, string>> = {
-  run: 'Only from a run',
-  'approved-plan': 'Only from an approved plan',
-  'new-task': 'Only from a new task',
+const ENTRY_NOUN: Readonly<Record<WorkflowDesignerEntry, string>> = {
+  run: 'a run',
+  'approved-plan': 'an approved plan',
+  'new-task': 'a new task',
 };
+
+function formatEntryNote(
+  entries: readonly WorkflowDesignerEntry[],
+): string | undefined {
+  const [first, second] = entries;
+  if (first === undefined) return undefined;
+  if (second === undefined) return `Only from ${ENTRY_NOUN[first]}`;
+  return `Only from ${ENTRY_NOUN[first]} or ${ENTRY_NOUN[second]}`;
+}
 
 /** Where a "+" after `node` inserts, or null when it offers none. */
 function insertionAfter(
@@ -958,6 +1005,125 @@ function StackNodes({
   );
 }
 
+/** The step card at `jobId`'s `stepIndex`, wherever the stack draws it. */
+function findStepCard(
+  nodes: readonly WorkflowDesignerNode[],
+  key: string,
+): WorkflowDesignerStepCard | null {
+  for (const node of nodes) {
+    if (node.kind === 'step' && node.key === key) return node;
+    const inner =
+      node.kind === 'parallel'
+        ? node.columns.flatMap((column) => column.nodes)
+        : node.kind === 'paths'
+          ? node.paths.flatMap((path) => path.nodes)
+          : node.kind === 'unsupported'
+            ? node.layers.flatMap((layer) => layer.flatMap((job) => job.nodes))
+            : [];
+    const found = findStepCard(inner, key);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** What a step card shows, for the details panel's header (CAN-7836). */
+export interface WorkflowDesignerStepHeader {
+  readonly number: number;
+  readonly task: string;
+  /** Authored: never recorded. */
+  readonly title: string;
+  readonly icon: ReactNode;
+  /** The card's own More menu, empty for a read-only workflow. */
+  readonly menuItems: readonly DetailMoreMenuItem[];
+}
+
+/**
+ * The selected step card's number, task, title, icon and menu, exactly as
+ * the stack draws them, so the panel names the step the way its card does.
+ * Null when the stack doesn't draw that step.
+ */
+export function workflowDesignerStepHeader(
+  stack: { readonly nodes: readonly WorkflowDesignerNode[] },
+  jobId: string,
+  stepIndex: number,
+  options: {
+    readonly editing?: WorkflowDesignerEditing;
+    readonly onSelectJob?: (jobId: string) => void;
+  } = {},
+): WorkflowDesignerStepHeader | null {
+  const key = `step:${jobId}:${String(stepIndex)}`;
+  const node = findStepCard(stack.nodes, key);
+  if (!node) return null;
+  const display = workflowStepDisplay(node);
+  const Icon = display.icon;
+  const items = stepMenuItems(node, {
+    jobSteps: countJobSteps(stack.nodes),
+    root: stack.nodes,
+    ...(options.editing ? { editing: options.editing } : {}),
+    ...(options.onSelectJob ? { onSelectJob: options.onSelectJob } : {}),
+  });
+  return {
+    number: numberCards(stack.nodes).get(key) ?? 0,
+    task: display.task,
+    title: display.title,
+    icon: <Icon size="sm" aria-hidden="true" />,
+    menuItems: items ?? [],
+  };
+}
+
+/**
+ * A step card's More menu: job settings from a job's first card, moving it
+ * within its job, and removing it (or its split). Null without editing.
+ */
+function stepMenuItems(
+  node: WorkflowDesignerStepCard,
+  context: Pick<RenderContext, 'editing' | 'onSelectJob' | 'jobSteps' | 'root'>,
+): DetailMoreMenuItem[] | null {
+  const editing = context.editing;
+  if (!editing) return null;
+  const count = context.jobSteps.get(node.jobId) ?? 0;
+  const items: DetailMoreMenuItem[] = [];
+  // Every job's settings open from its first card, in any layout.
+  const onSelectJob = context.onSelectJob;
+  if (node.stepIndex === 0 && onSelectJob)
+    items.push({
+      id: 'job-settings',
+      label: 'Job settings',
+      icon: <PipelineIcon size="sm" aria-hidden="true" />,
+      testId: 'workflow-designer-job-settings',
+      onSelect: () => onSelectJob(node.jobId),
+    });
+  if (node.stepIndex > 0)
+    items.push({
+      id: 'move-up',
+      label: 'Move up',
+      icon: <ChevronTopMediumIcon size="sm" aria-hidden="true" />,
+      testId: 'workflow-designer-move-up',
+      onSelect: () =>
+        editing.onMoveStep(node.jobId, node.stepIndex, node.stepIndex - 1),
+    });
+  if (node.stepIndex < count - 1)
+    items.push({
+      id: 'move-down',
+      label: 'Move down',
+      icon: <ChevronDownMediumIcon size="sm" aria-hidden="true" />,
+      testId: 'workflow-designer-move-down',
+      onSelect: () =>
+        editing.onMoveStep(node.jobId, node.stepIndex, node.stepIndex + 1),
+    });
+  if (node.split) items.push(...removeSplitItems(node.jobId, context));
+  else
+    items.push({
+      id: 'remove',
+      label: 'Remove step',
+      icon: <TrashIcon size="sm" aria-hidden="true" />,
+      testId: 'workflow-designer-remove',
+      destructive: true,
+      onSelect: () => editing.onRemoveStep(node.jobId, node.stepIndex),
+    });
+  return items;
+}
+
 function StackNode({
   node,
   context,
@@ -977,19 +1143,37 @@ function StackNode({
       if (node.jobCondition !== undefined)
         conditions.push({ source: 'job', text: node.jobCondition });
       const entry = context.stepEntries.get(node.key);
-      if (node.condition !== undefined && entry === undefined)
-        conditions.push({ source: 'step', text: node.condition });
+      const filter = context.stepFilters.get(node.key);
+      const entryNote =
+        entry !== undefined
+          ? formatEntryNote([entry])
+          : filter !== undefined
+            ? formatEntryNote(filter.entries)
+            : undefined;
+      if (node.condition !== undefined) {
+        if (entry === undefined && filter === undefined)
+          conditions.push({ source: 'step', text: node.condition });
+        else if (filter?.rest !== undefined)
+          conditions.push({ source: 'step', text: filter.rest });
+      }
       const number = context.numbers.get(node.key) ?? 0;
+      const lines = context.cardLines.get(node.key);
+      // A step with a Setup layout names its fields; one without keeps its
+      // action ref.
+      const detail = lines?.detail;
       const card = (
         <StackCard
           number={number}
           task={display.task}
           title={display.title}
-          {...(display.actionId !== undefined
-            ? { detail: display.actionId }
-            : {})}
+          {...(detail !== undefined
+            ? { detail: detail.text, detailFont: detail.mono ? 'mono' : 'sans' }
+            : display.actionId !== undefined
+              ? { detail: display.actionId }
+              : {})}
+          {...(lines?.warning !== undefined ? { warning: lines.warning } : {})}
           conditions={conditions}
-          {...(entry !== undefined ? { entryNote: ONLY_FROM[entry] } : {})}
+          {...(entryNote !== undefined ? { entryNote } : {})}
           icon={<Icon size="sm" aria-hidden="true" />}
           selected={context.selectedKey === node.key}
           {...(context.onSelectStep
@@ -1000,48 +1184,8 @@ function StackNode({
             : {})}
         />
       );
-      const editing = context.editing;
-      if (!editing) return card;
-      const count = context.jobSteps.get(node.jobId) ?? 0;
-      const items: DetailMoreMenuItem[] = [];
-      // Every job's settings open from its first card, in any layout.
-      const onSelectJob = context.onSelectJob;
-      if (node.stepIndex === 0 && onSelectJob)
-        items.push({
-          id: 'job-settings',
-          label: 'Job settings',
-          icon: <PipelineIcon size="sm" aria-hidden="true" />,
-          testId: 'workflow-designer-job-settings',
-          onSelect: () => onSelectJob(node.jobId),
-        });
-      if (node.stepIndex > 0)
-        items.push({
-          id: 'move-up',
-          label: 'Move up',
-          icon: <ChevronTopMediumIcon size="sm" aria-hidden="true" />,
-          testId: 'workflow-designer-move-up',
-          onSelect: () =>
-            editing.onMoveStep(node.jobId, node.stepIndex, node.stepIndex - 1),
-        });
-      if (node.stepIndex < count - 1)
-        items.push({
-          id: 'move-down',
-          label: 'Move down',
-          icon: <ChevronDownMediumIcon size="sm" aria-hidden="true" />,
-          testId: 'workflow-designer-move-down',
-          onSelect: () =>
-            editing.onMoveStep(node.jobId, node.stepIndex, node.stepIndex + 1),
-        });
-      if (node.split) items.push(...removeSplitItems(node.jobId, context));
-      else
-        items.push({
-          id: 'remove',
-          label: 'Remove step',
-          icon: <TrashIcon size="sm" aria-hidden="true" />,
-          testId: 'workflow-designer-remove',
-          destructive: true,
-          onSelect: () => editing.onRemoveStep(node.jobId, node.stepIndex),
-        });
+      const items = stepMenuItems(node, context);
+      if (items === null) return card;
       return (
         <div className="flex w-full items-center gap-1">
           <div className="min-w-0 flex-1">{card}</div>
@@ -1127,7 +1271,7 @@ function deletedCount(paths: readonly WorkflowDesignerPath[]): string {
  */
 function removeSplitItems(
   jobId: string,
-  context: RenderContext,
+  context: Pick<RenderContext, 'editing' | 'root'>,
 ): DetailMoreMenuItem[] {
   const editing = context.editing;
   const split = splitOf(jobId, context.root);
@@ -1260,6 +1404,7 @@ export function WorkflowDesigner({
   editing,
   notice,
   trigger,
+  cardLines,
 }: WorkflowDesignerProps): JSX.Element {
   const containerRef = useRef<HTMLDivElement>(null);
   const selectedKey = cardKeyOf(selection);
@@ -1388,6 +1533,8 @@ export function WorkflowDesigner({
     jobSteps,
     root: stack.nodes,
     stepEntries: trigger?.stepEntries ?? new Map(),
+    stepFilters: trigger?.stepFilters ?? new Map(),
+    cardLines: cardLines ?? NO_CARD_LINES,
     ...(editing ? { editing } : {}),
   };
 

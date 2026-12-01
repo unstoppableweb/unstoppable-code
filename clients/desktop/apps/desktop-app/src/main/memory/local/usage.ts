@@ -22,11 +22,17 @@
 // tracking unavailable), best-effort deletes the persisted store so the
 // fail-closed state survives a process restart, and the next successful
 // write recreates the store with a fresh tracking window.
-import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { rename, unlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { isRecord } from '../../lib/type-guards';
-import { ensureOwnerOnlyDir } from '@canopy/memory-store/memory-files';
+import {
+  ensureOwnerOnlyDir,
+  isBotMemoryScopeDir,
+  MemoryPathNotContainedError,
+  readMemoryText,
+  assertMemoryAccessContained,
+} from '@canopy/memory-store/memory-files';
 import { localMemoryReplicaHooks } from './replica-hooks';
 import { memoryFileIdentity } from '@canopy/memory-consolidation/topic-identity';
 
@@ -214,18 +220,51 @@ function usageFilePath(scopeDir: string): string {
   return join(scopeDir, USAGE_FILENAME);
 }
 
+type UsageAdmission = () => boolean | Promise<boolean>;
+
+class UsageWriteRefused extends Error {}
+
+async function assertUsageWriteAdmitted(
+  shouldContinue: UsageAdmission,
+): Promise<void> {
+  if (!(await shouldContinue())) throw new UsageWriteRefused();
+}
+
 async function writeFileAtomically(
   scopeDir: string,
+  filePath: string,
   content: string,
+  shouldContinue?: UsageAdmission,
 ): Promise<void> {
-  await ensureOwnerOnlyDir(scopeDir, { trustedScopeRoot: scopeDir });
-  const filePath = usageFilePath(scopeDir);
+  const admit =
+    shouldContinue &&
+    ((): Promise<void> => assertUsageWriteAdmitted(shouldContinue));
+  await assertMemoryAccessContained(scopeDir, filePath);
+  await ensureOwnerOnlyDir(dirname(filePath), {
+    trustedScopeRoot: scopeDir,
+    ...(admit ? { beforeMutation: admit } : {}),
+  });
   const temporaryPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    await writeFile(temporaryPath, content, { encoding: 'utf8', mode: 0o600 });
+    await assertMemoryAccessContained(scopeDir, temporaryPath);
+    if (admit) await admit();
+    await writeFile(temporaryPath, content, {
+      encoding: 'utf8',
+      flag: 'wx',
+      mode: 0o600,
+    });
+    await assertMemoryAccessContained(scopeDir, temporaryPath);
+    await assertMemoryAccessContained(scopeDir, filePath);
+    if (admit) await admit();
     await rename(temporaryPath, filePath);
   } catch (error) {
-    await unlink(temporaryPath).catch(() => undefined);
+    try {
+      await assertMemoryAccessContained(scopeDir, temporaryPath);
+      if (admit) await admit();
+      await unlink(temporaryPath).catch(() => undefined);
+    } catch {
+      // A refused scope is not touched for cleanup.
+    }
     throw error;
   }
 }
@@ -236,20 +275,14 @@ type UsageFileState =
   | { kind: 'corrupt' };
 
 async function loadUsageFileState(scopeDir: string): Promise<UsageFileState> {
-  let raw: string;
+  let raw: string | null;
   try {
-    raw = await readFile(usageFilePath(scopeDir), 'utf8');
+    raw = await readMemoryText(usageFilePath(scopeDir), scopeDir);
   } catch (error) {
-    if (
-      typeof error === 'object' &&
-      error !== null &&
-      'code' in error &&
-      error.code === 'ENOENT'
-    ) {
-      return { kind: 'missing' };
-    }
+    if (error instanceof MemoryPathNotContainedError) throw error;
     return { kind: 'corrupt' };
   }
+  if (raw === null) return { kind: 'missing' };
   const file = parseUsageFile(raw);
   return file === null ? { kind: 'corrupt' } : { kind: 'present', file };
 }
@@ -271,13 +304,18 @@ const failedMutationScopes = new Set<string>();
 
 function enqueueUsageMutation(
   scopeDir: string,
-  options: { createIfMissing: boolean },
+  options: {
+    createIfMissing: boolean;
+    shouldContinue?: UsageAdmission | undefined;
+  },
   mutate: (file: UsageFile) => void,
 ): Promise<void> {
   const chainKey = resolve(scopeDir);
   const previous = mutationChains.get(chainKey) ?? Promise.resolve();
   const next = previous.then(async (): Promise<void> => {
     try {
+      if (options.shouldContinue)
+        await assertUsageWriteAdmitted(options.shouldContinue);
       const diskState = await loadUsageFileState(scopeDir);
       // The missing-store early return must observe the real on-disk state
       // before the failure-flag override below: a mutation that declines to
@@ -309,9 +347,14 @@ function enqueueUsageMutation(
         };
       }
       mutate(file);
-      await writeFileAtomically(scopeDir, `${JSON.stringify(file, null, 2)}\n`);
+      await writeFileAtomically(
+        scopeDir,
+        usageFilePath(scopeDir),
+        `${JSON.stringify(file, null, 2)}\n`,
+        options.shouldContinue,
+      );
       failedMutationScopes.delete(chainKey);
-    } catch {
+    } catch (error) {
       // Usage is advisory; content remains intact when counters fail. But
       // the failure must disable pruning for the scope: flag it in-memory
       // and best-effort invalidate the persisted store so the old rows
@@ -319,10 +362,23 @@ function enqueueUsageMutation(
       // the deletion fails too, the in-memory flag still covers this
       // process; the swallow keeps SearchMemory's hot path non-throwing.
       failedMutationScopes.add(chainKey);
-      await unlink(usageFilePath(scopeDir)).catch(() => undefined);
+      if (error instanceof UsageWriteRefused) return;
+      if (error instanceof MemoryPathNotContainedError) throw error;
+      const usagePath = usageFilePath(scopeDir);
+      try {
+        await assertMemoryAccessContained(scopeDir, usagePath);
+        if (options.shouldContinue)
+          await assertUsageWriteAdmitted(options.shouldContinue);
+        await unlink(usagePath);
+      } catch {
+        // The in-process failure flag still disables pruning.
+      }
     }
   });
-  mutationChains.set(chainKey, next);
+  mutationChains.set(
+    chainKey,
+    next.catch(() => undefined),
+  );
   return next;
 }
 
@@ -346,12 +402,15 @@ function applyUsageCounts(
   counts: ReadonlyMap<string, number>,
   usedAt: string,
   signals?: ReadonlyMap<string, UsageSignals>,
+  shouldContinue?: UsageAdmission,
 ): Promise<void> {
   // A synced replica also sends its uses to the cloud (design §15).
-  localMemoryReplicaHooks()?.usageRecorded(scopeDir, counts, usedAt);
+  if (!isBotMemoryScopeDir(scopeDir)) {
+    localMemoryReplicaHooks()?.usageRecorded(scopeDir, counts, usedAt);
+  }
   return enqueueUsageMutation(
     scopeDir,
-    { createIfMissing: true },
+    { createIfMissing: true, shouldContinue },
     (file): void => {
       for (const [fileKey, count] of Array.from(counts)) {
         const existing = file.entries[fileKey];
@@ -443,7 +502,10 @@ interface PendingUsage {
 // never sees a store that is missing a recorded use.
 const pendingUsage = new Map<string, PendingUsage>();
 
-function flushPendingUsageFor(scopeDir: string): void {
+function flushPendingUsageFor(
+  scopeDir: string,
+  shouldContinue?: UsageAdmission,
+): void {
   const chainKey = resolve(scopeDir);
   const pending = pendingUsage.get(chainKey);
   if (!pending) return;
@@ -463,7 +525,21 @@ function flushPendingUsageFor(scopeDir: string): void {
     }
   }
   if (pending.counts.size === 0) return;
-  void applyUsageCounts(pending.scopeDir, pending.counts, pending.usedAt);
+  void applyUsageCounts(
+    pending.scopeDir,
+    pending.counts,
+    pending.usedAt,
+    undefined,
+    shouldContinue,
+  ).catch(() => undefined);
+}
+
+export async function flushPendingMemoryUsageForScope(
+  scopeDir: string,
+  shouldContinue?: UsageAdmission,
+): Promise<void> {
+  flushPendingUsageFor(scopeDir, shouldContinue);
+  await mutationChains.get(resolve(scopeDir));
 }
 
 /**
@@ -552,17 +628,18 @@ export async function seedEntry(
 export async function deleteUsageEntries(
   scopeDir: string,
   fileKeys: Iterable<string>,
+  shouldContinue?: UsageAdmission,
 ): Promise<void> {
   const normalizedKeys = Array.from(fileKeys)
     .map(normalizeFileKey)
     .filter((fileKey): fileKey is string => fileKey !== undefined);
   if (normalizedKeys.length === 0) return;
-  flushPendingUsageFor(scopeDir);
+  flushPendingUsageFor(scopeDir, shouldContinue);
   // Deleting rows never restarts tracking for a healthy store; a missing
   // store stays missing rather than being created just to delete from it.
   await enqueueUsageMutation(
     scopeDir,
-    { createIfMissing: false },
+    { createIfMissing: false, shouldContinue },
     (file): void => {
       for (const fileKey of normalizedKeys) {
         delete file.entries[fileKey];
@@ -573,9 +650,10 @@ export async function deleteUsageEntries(
 
 export async function readUsage(
   scopeDir: string,
+  options: { flush?: boolean } = {},
 ): Promise<MemoryUsageSnapshot> {
   const chainKey = resolve(scopeDir);
-  flushPendingUsageFor(scopeDir);
+  if (options.flush !== false) flushPendingUsageFor(scopeDir);
   // Join the per-scope mutation chain so any in-flight recordUsage write
   // settles before the read. Without this, a prune revalidation could
   // observe the pre-write zero-count snapshot for a topic whose usage bump
@@ -590,7 +668,10 @@ export async function readUsage(
     return { trackingSince: null, entries: new Map() };
   }
   const state = await loadUsageFileState(scopeDir);
-  if (state.kind !== 'present') {
+  if (
+    state.kind !== 'present' ||
+    (options.flush === false && pendingUsage.has(chainKey))
+  ) {
     // Absent or unreadable usage data is "unknown", never "zero". Callers
     // must not use this snapshot as pruning evidence; the next successful
     // write recreates the store with a fresh trackingSince.

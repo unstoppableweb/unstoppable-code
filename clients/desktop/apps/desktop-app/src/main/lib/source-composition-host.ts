@@ -145,7 +145,7 @@ async function admitWorktree(
       'worktrees-unavailable',
       "Couldn't read this project's worktrees. Try again.",
     );
-  if (!worktrees.some((worktree) => worktree.id === worktreeId))
+  if (!worktrees.some((worktree) => worktree.uuid === worktreeId))
     refuse('not-found', `Worktree ${worktreeId} not found.`);
 }
 

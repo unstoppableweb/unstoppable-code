@@ -1,6 +1,6 @@
 import type { JSX } from 'react';
 import { ComputerIcon } from '../icons/AppIcons';
-import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
+import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 import { Tooltip } from '../primitives/Tooltip';
 
 export interface RowComputerMarkerProps {
@@ -29,8 +29,9 @@ export function rowComputerMarkerLabel(
  * (CAN-7766), for `WorktreeRow`'s `trailingIconSlot`. No text on the row: the
  * computer's name, and why its work is unavailable, are the icon's accessible
  * name and its tooltip, shown on hover and on keyboard focus. Rows on this
- * computer carry no marker. The name is the person's own, so session replay
- * masks it, as it masks project and task titles.
+ * computer carry no marker. A computer's name often holds its owner's name,
+ * so session replay blocks the icon and its tooltip, as it blocks the name
+ * wherever it is shown (masking would keep the name's length and words).
  */
 export function RowComputerMarker({
   computerName,
@@ -39,13 +40,13 @@ export function RowComputerMarker({
 }: RowComputerMarkerProps): JSX.Element {
   const label = rowComputerMarkerLabel(computerName, unavailableReason);
   return (
-    <Tooltip label={<span className={REPLAY_MASK_CLASS}>{label}</span>}>
+    <Tooltip label={<span className={REPLAY_BLOCK_CLASS}>{label}</span>}>
       <span
         role="img"
         aria-label={label}
         tabIndex={0}
         data-testid={testId}
-        className={`${REPLAY_MASK_CLASS} focus-ring inline-flex size-4 items-center justify-center rounded-sm outline-none fg-tertiary`}
+        className={`${REPLAY_BLOCK_CLASS} focus-ring inline-flex size-4 items-center justify-center rounded-sm outline-none fg-tertiary`}
       >
         <ComputerIcon size="sm" aria-hidden="true" />
       </span>

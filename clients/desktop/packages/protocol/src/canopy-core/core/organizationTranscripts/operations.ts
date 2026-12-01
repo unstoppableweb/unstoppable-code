@@ -26,9 +26,18 @@ export const ORG_TRANSCRIPT_LIST_DEFAULT_LIMIT = 25;
 export const ORG_TRANSCRIPT_LIST_MAX_LIMIT = 100;
 /** A date range spans at most 366 days. */
 export const ORG_TRANSCRIPT_MAX_RANGE_DAYS = 366;
-/** Export caps: sessions, and plaintext bytes of bodies plus extras. */
-export const ORG_TRANSCRIPT_EXPORT_SESSION_LIMIT = 5000;
-export const ORG_TRANSCRIPT_EXPORT_BYTE_LIMIT = 1024 * 1024 * 1024;
+/** Export caps: sessions per export. */
+export const ORG_TRANSCRIPT_EXPORT_SESSION_LIMIT = 20_000;
+/**
+ * Transcript bytes one export reads: bodies (the selection rule's per-turn
+ * measure) plus the selected extras, uncompressed. This bounds the work, so
+ * an export finishes inside one attempt's 50-minute deadline: staging's
+ * one-read worker read a team's 7.0 GB day at 14.7 MB/s (2026-11-29), so
+ * 20 GiB takes about 24 minutes, about half the deadline.
+ */
+export const ORG_TRANSCRIPT_EXPORT_CONTENT_BYTE_LIMIT = 20 * 1024 ** 3;
+/** The download: the ZIP's bytes before encryption. */
+export const ORG_TRANSCRIPT_EXPORT_BYTE_LIMIT = 4 * 1024 ** 3;
 /** A Ready export can be downloaded for 7 days. */
 export const ORG_TRANSCRIPT_EXPORT_RETENTION_DAYS = 7;
 /** A single-session download is synchronous up to 50 MiB. */
@@ -74,7 +83,11 @@ const sessionFilterShape = {
   ...dateRangeShape,
   /** An opaque member ID the server issued (a user external ID). */
   memberUserId: z.uuid().optional(),
-  /** An opaque project ID the server issued (a workspace external ID). */
+  /**
+   * An opaque project ID the server issued (a workspace external ID). It
+   * matches every workspace with that project's name, since each member keeps
+   * their own workspace for a shared project.
+   */
   projectId: z.uuid().optional(),
   model: z.string().min(1).max(256).optional(),
 };

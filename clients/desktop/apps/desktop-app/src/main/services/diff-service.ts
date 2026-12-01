@@ -10,7 +10,10 @@ import type {
   RemoteControlDiffReadPayload,
 } from '@canopy/desktop-shared/types';
 import { getResolvedGitExecutableForSpawn } from '../lib/git-executable';
-import { resolveWorktreeCwd } from '../lib/resolve-worktree';
+import {
+  resolveWorktreeCwd,
+  resolveWorktreeTargetIds,
+} from '../lib/resolve-worktree';
 import {
   estimateUntrackedChanges,
   MAX_UNTRACKED_FILES,
@@ -28,6 +31,7 @@ import {
 import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { getSharedContainerReader } from '../shared-containers/read/reader';
 import { resolveSharedContainerViewerReadRoots } from '../shared-containers/read/viewer-root';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 const execFileAsync = promisify(execFile);
 type DiffReadSource = NonNullable<RemoteControlDiffReadPayload['source']>;
@@ -454,13 +458,29 @@ async function listChangedFilesAtPath(
   });
 }
 
+async function resolveDiffWorktreeCwd(
+  workspaceId: string,
+  worktreeId: string,
+  repoId?: string,
+): Promise<string> {
+  const target = resolveWorktreeTargetIds(workspaceId, worktreeId);
+  const resolvedProjectId = target?.projectId ?? workspaceId;
+  const cwd = resolveWorktreeCwd(
+    resolvedProjectId,
+    target?.worktreeId ?? worktreeId,
+    repoId,
+  );
+  await guardBotEntry(resolvedProjectId, [cwd]);
+  return cwd;
+}
+
 export async function listChangedFiles(
   workspaceId: string,
   worktreeId: string,
 ): Promise<RemoteControlChangedFile[]> {
   validateId(workspaceId, 'workspaceId');
   validateId(worktreeId, 'worktreeId');
-  const cwd = resolveWorktreeCwd(workspaceId, worktreeId);
+  const cwd = await resolveDiffWorktreeCwd(workspaceId, worktreeId);
   return listChangedFilesAtPath(cwd);
 }
 
@@ -520,7 +540,7 @@ export async function listCommittedChangedFiles(
 ): Promise<RemoteControlChangedFile[]> {
   validateId(workspaceId, 'workspaceId');
   validateId(worktreeId, 'worktreeId');
-  const cwd = resolveWorktreeCwd(workspaceId, worktreeId);
+  const cwd = await resolveDiffWorktreeCwd(workspaceId, worktreeId);
   return listCommittedChangedFilesAtPath(workspaceId, worktreeId, cwd);
 }
 
@@ -578,12 +598,9 @@ export async function listChangedFileSets(
       committed: sets.flatMap((set) => set.committed),
     };
   }
+  const cwd = await resolveDiffWorktreeCwd(workspaceId, worktreeId);
   if (isMultiRepoWorkspace(workspaceId)) {
-    const worktreePath = resolveWorktreeCwd(workspaceId, worktreeId);
-    const repos = await listWorkspaceWorktreeRepoEntries(
-      workspaceId,
-      worktreePath,
-    );
+    const repos = await listWorkspaceWorktreeRepoEntries(workspaceId, cwd);
     const sets = await mapWithConcurrency(repos, 4, async (repo) => {
       if (!(await isGitRepositoryRoot(repo.repoPath))) {
         return { uncommitted: [], committed: [] };
@@ -617,8 +634,8 @@ export async function listChangedFileSets(
     };
   }
   const [uncommitted, committed] = await Promise.all([
-    listChangedFiles(workspaceId, worktreeId),
-    listCommittedChangedFiles(workspaceId, worktreeId),
+    listChangedFilesAtPath(cwd),
+    listCommittedChangedFilesAtPath(workspaceId, worktreeId, cwd),
   ]);
   return {
     workspaceLocalId: workspaceId,
@@ -770,7 +787,7 @@ export async function readDiff(
       patch: sharedPatch,
     };
   }
-  const cwd = resolveWorktreeCwd(
+  const cwd = await resolveDiffWorktreeCwd(
     request.workspaceId,
     request.worktreeId,
     request.repoId,

@@ -23,6 +23,7 @@ import { addChatPanelToGroup } from '@/lib/panels/addChatPanel';
 import {
   activateBoundBrowserPanel,
   initBrowserPanelActivation,
+  registerShownPanelLayout,
 } from '@/lib/panels/browser-panel-activation';
 import { initBrowserPanelSync } from '@/lib/panels/browser-panel-sync';
 import { isBusyChatPanel, useBusyChatIds } from '@/lib/panels/busy-chat-panels';
@@ -96,6 +97,11 @@ import {
   type ChatPrefetchTarget,
 } from '@/stores/chat/chat-prefetch';
 import { useChatStore } from '@/stores/chatStore';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import {
+  botScopeAdmitsNewChats,
+  customBotIdForProject,
+} from '@/lib/bots/bot-workspace';
 import { useNavigationMode } from '@/stores/navigationModeStore';
 import { isLocalFileActionAvailable } from '@/lib/file-reveal';
 import { createChatTabHoverCardRenderer } from '@/lib/panels/chat-tab-preview';
@@ -302,6 +308,13 @@ export function PanelGridSurface({
   loadingLabel,
 }: PanelGridSurfaceProps): JSX.Element {
   const worktreeKey = makeWorktreePanelKey(projectId, worktreeId);
+  // A grid counts as on screen only while its page shows: it stays mounted
+  // under Settings and other page-like overlays.
+  const hostVisible = hostState.visible !== false;
+  useEffect(
+    () => (hostVisible ? registerShownPanelLayout(worktreeKey) : undefined),
+    [hostVisible, worktreeKey],
+  );
   const access = useWorkspaceAccess();
   const readOnly = access.mode === 'read-only';
   const readOnlyRunAllowed = access.mode === 'read-only' && access.runAllowed;
@@ -332,8 +345,11 @@ export function PanelGridSurface({
     workspaceFileSourceFor(worktreeId).onThisComputer;
   // A cloud task's first chat is the task: closing it would archive the
   // whole task, so a scope that can't close it keeps its tab. Paired-computer
-  // scopes cannot create, rename, or close chat tabs yet (CAN-7907).
-  const canCreateChatTab = scopeCapabilities.chatTabCreation !== false;
+  // scopes cannot create, rename, or close chat tabs yet (CAN-7907). A
+  // custom Bot's Primary scope holds only its Primary chat (CAN-7376).
+  const canCreateChatTab =
+    scopeCapabilities.chatTabCreation !== false &&
+    botScopeAdmitsNewChats(projectId, worktreeId);
   const rootChatTabKept = scopeCapabilities.chatRootTabLifecycle !== true;
   const rootChatId = webCoreLocalId(worktreeId);
   const withRootChatTabKept = useCallback(
@@ -350,6 +366,34 @@ export function PanelGridSurface({
             (canClose?.(tab) ?? true)
         : canClose,
     [rootChatId, rootChatTabKept, worktreeId],
+  );
+  // A custom Bot's Primary tab has no close button and cannot be dragged
+  // (BOTS-09, 02-product-and-ux.md › Bot workspace); main refuses closing
+  // or moving it either way.
+  const keepsBotPrimaryTab =
+    useLabsExperimentEnabled(BOTS_EXPERIMENT_ID) &&
+    customBotIdForProject(projectId) !== null;
+  const isBotPrimaryChatPanel = useCallback(
+    (tab: PanelTabModel): boolean =>
+      keepsBotPrimaryTab &&
+      tab.kind === 'chat' &&
+      useChatStore
+        .getState()
+        .worktreeChats[
+          `${projectId}/${worktreeId}`
+        ]?.tabs.find((chatTab) => chatTab.id === tab.instance?.chatTabId)
+        ?.role === 'primary',
+    [keepsBotPrimaryTab, projectId, worktreeId],
+  );
+  const withBotPrimaryTabKept = useCallback(
+    (
+      canClose: ((tab: PanelTabModel) => boolean) | undefined,
+    ): ((tab: PanelTabModel) => boolean) | undefined =>
+      keepsBotPrimaryTab
+        ? (tab): boolean =>
+            !isBotPrimaryChatPanel(tab) && (canClose?.(tab) ?? true)
+        : canClose,
+    [isBotPrimaryChatPanel, keepsBotPrimaryTab],
   );
   // That kept tab archives the whole task instead, after a confirmation, as
   // the task's sidebar row does (CAN-6511).
@@ -443,8 +487,8 @@ export function PanelGridSurface({
   );
   // Shared-container viewers retain Activity panels because they have no card.
   const unavailableForScope = useMemo(
-    () => panelKindsUnavailableFor(scopeCapabilities),
-    [scopeCapabilities],
+    () => panelKindsUnavailableFor(scopeCapabilities, projectId),
+    [scopeCapabilities, projectId],
   );
   const activityIsCard =
     useLabsExperimentEnabled('activity-card') &&
@@ -831,25 +875,30 @@ export function PanelGridSurface({
       // it, which is a write the read-only scope refuses. File tabs the
       // recipient opened share the chat panel kind and stay closable; main
       // accepts their discard on the viewer scope.
-      canCloseTab: withRootChatTabKept(
-        readOnly || !canCreateChatTab
-          ? (tab: PanelTabModel): boolean =>
-              (tab.kind !== 'chat' ||
-                (readOnly &&
-                  useChatStore
-                    .getState()
-                    .worktreeChats[
-                      `${projectId}/${worktreeId}`
-                    ]?.tabs.find((chatTab) => chatTab.id === tab.instance?.chatTabId)
-                    ?.kind === 'file')) &&
-              (!minimal || canCloseMinimalTab(tab))
-          : minimal
+      canDragTab: keepsBotPrimaryTab
+        ? (tab: PanelTabModel): boolean => !isBotPrimaryChatPanel(tab)
+        : undefined,
+      canCloseTab: withBotPrimaryTabKept(
+        withRootChatTabKept(
+          readOnly || !canCreateChatTab
             ? (tab: PanelTabModel): boolean =>
-                canCloseMinimalTab(tab) && !isBusyChatPanel(tab, busyChatIds)
-            : busyChatIds.size > 0
+                (tab.kind !== 'chat' ||
+                  (readOnly &&
+                    useChatStore
+                      .getState()
+                      .worktreeChats[
+                        `${projectId}/${worktreeId}`
+                      ]?.tabs.find((chatTab) => chatTab.id === tab.instance?.chatTabId)
+                      ?.kind === 'file')) &&
+                (!minimal || canCloseMinimalTab(tab))
+            : minimal
               ? (tab: PanelTabModel): boolean =>
-                  !isBusyChatPanel(tab, busyChatIds)
-              : undefined,
+                  canCloseMinimalTab(tab) && !isBusyChatPanel(tab, busyChatIds)
+              : busyChatIds.size > 0
+                ? (tab: PanelTabModel): boolean =>
+                    !isBusyChatPanel(tab, busyChatIds)
+                : undefined,
+        ),
       ),
       // No pop-out in read-only scopes: an auxiliary window renders outside
       // the access provider, so it would lose the read-only gating.
@@ -1008,6 +1057,10 @@ export function PanelGridSurface({
       renderTabStripAccessory,
       resolveFileTabPath,
       rootChatArchiveAction,
+      isBotPrimaryChatPanel,
+      keepsBotPrimaryTab,
+      withBotPrimaryTabKept,
+      withRootChatTabKept,
       startPageEnabled,
       startPageForTab,
       worktreeId,
@@ -1054,6 +1107,7 @@ export function PanelGridSurface({
           onClose={share.close}
           onShare={share.submit}
           checkEligibility={share.checkEligibility}
+          onUnshare={share.unshare}
           onShared={share.onShared}
         />
       )}

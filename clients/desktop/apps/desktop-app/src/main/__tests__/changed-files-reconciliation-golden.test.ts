@@ -14,8 +14,9 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   createDiffGoldenFixture,
+  diffGoldenWorktreeUuid,
   SINGLE_WS,
-  WORKTREE,
+  WORKTREE as WORKTREE_NAME,
   type DiffGoldenFixture,
 } from './helpers/diff-golden-fixtures';
 import { registerActivityGoldenHandlers } from './helpers/activity-golden-registration';
@@ -59,6 +60,8 @@ jest.mock('../ipc/register', () => ({
 let fixture: DiffGoldenFixture;
 let registration: ReturnType<typeof registerActivityGoldenHandlers>;
 const originalDataDir = process.env.CANOPY_DATA_DIR;
+/** The seeded worktree's ID: the UUID its legacy row was given. */
+const WORKTREE = diffGoldenWorktreeUuid(SINGLE_WS);
 const key = `${SINGLE_WS}/${WORKTREE}`;
 beforeAll(() => {
   fixture = createDiffGoldenFixture('can6090-reconciliation-');
@@ -152,8 +155,10 @@ async function installReader(read: Reader): Promise<ActivityStore> {
         order: 0,
         worktrees: [
           {
-            id: WORKTREE,
-            branchName: WORKTREE,
+            uuid: WORKTREE,
+            displayName: WORKTREE_NAME,
+            storageKey: WORKTREE_NAME,
+            branchName: WORKTREE_NAME,
             createdAt: '2026-11-13T00:00:00.000Z',
           },
         ],

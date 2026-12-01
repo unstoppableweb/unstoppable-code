@@ -3,13 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   ExternalAgentComputer,
-  ExternalAgentComputerList,
   ExternalAgentConnectionSummary,
 } from '@canopy/protocol/external-agents';
 import type { ExternalAgentComputersClient } from '@canopy/app-core';
-
-export type PortalOnlyComputer =
-  ExternalAgentComputerList['portalOnly'][number];
 
 /** How often a list that needs watching refreshes while the page is visible. */
 const POLL_MS = 10_000;
@@ -27,7 +23,6 @@ const IN_FLIGHT_STALE_MS = 30_000;
 export interface ExternalAgentComputersState {
   /** Null until the first successful load. */
   readonly computers: readonly ExternalAgentComputer[] | null;
-  readonly portalOnly: readonly PortalOnlyComputer[];
   /** The last explicit load failed and nothing has succeeded since. */
   readonly problem: boolean;
   /** An explicit load: it supersedes any request in flight. */
@@ -38,22 +33,17 @@ export interface ExternalAgentComputersState {
 
 /**
  * True when the list could still change in a way the person is waiting for:
- * nothing connected yet, a computer to connect, or one that is offline,
- * pending removal or still reached through Remote Control.
+ * nothing connected yet, a computer to connect, or one that is offline or
+ * pending removal.
  */
 export function computersNeedWatching(
-  state: Pick<ExternalAgentComputersState, 'computers' | 'portalOnly'>,
+  state: Pick<ExternalAgentComputersState, 'computers'>,
 ): boolean {
-  const { computers, portalOnly } = state;
+  const { computers } = state;
   if (computers === null) return false;
-  if (computers.length === 0 || portalOnly.length > 0) return true;
+  if (computers.length === 0) return true;
   return computers.some(
-    (computer) =>
-      !(
-        computer.agents === 'connected' &&
-        computer.online &&
-        !computer.viaPortal
-      ),
+    (computer) => !(computer.agents === 'connected' && computer.online),
   );
 }
 
@@ -64,14 +54,11 @@ function hasDeviceAccess(connection: ExternalAgentConnectionSummary): boolean {
 
 /**
  * The Agents notice: an active Tasks agent with device access, and no computer
- * it can work on yet. Computers still reached through Remote Control already
- * say "Needs connecting" on their rows, and agents still reach them.
+ * it can work on yet.
  */
 export function shouldShowConnectComputerNotice(
   connections: readonly ExternalAgentConnectionSummary[],
-  state:
-    | Pick<ExternalAgentComputersState, 'computers' | 'portalOnly'>
-    | undefined,
+  state: Pick<ExternalAgentComputersState, 'computers'> | undefined,
 ): boolean {
   if (state === undefined || state.computers === null) return false;
   const needsComputer = connections.some(
@@ -81,19 +68,15 @@ export function shouldShowConnectComputerNotice(
       hasDeviceAccess(connection),
   );
   if (!needsComputer) return false;
-  if (state.portalOnly.length > 0) return false;
-  return !state.computers.some(
-    (computer) => computer.agents === 'connected' || computer.viaPortal,
-  );
+  return !state.computers.some((computer) => computer.agents === 'connected');
 }
 
 interface ListSnapshot {
   readonly computers: readonly ExternalAgentComputer[] | null;
-  readonly portalOnly: readonly PortalOnlyComputer[];
   readonly problem: boolean;
 }
 
-const EMPTY: ListSnapshot = { computers: null, portalOnly: [], problem: false };
+const EMPTY: ListSnapshot = { computers: null, problem: false };
 
 /**
  * The External agents Computers list. It loads once, then refreshes itself on
@@ -130,11 +113,7 @@ export function useExternalAgentComputers(
       inFlightSinceRef.current = null;
       lastAppliedAtRef.current = Date.now();
       if (result.ok) {
-        apply({
-          computers: result.value.computers,
-          portalOnly: result.value.portalOnly,
-          problem: false,
-        });
+        apply({ computers: result.value.computers, problem: false });
       } else if (explicit) {
         apply({ ...snapshotRef.current, problem: true });
       }
@@ -239,7 +218,6 @@ export function useExternalAgentComputers(
 
   return {
     computers: snapshot.computers,
-    portalOnly: snapshot.portalOnly,
     problem: snapshot.problem,
     load,
     setPaused,

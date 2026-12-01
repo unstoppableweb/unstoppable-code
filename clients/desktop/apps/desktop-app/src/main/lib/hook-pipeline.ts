@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { OperationCancelRefusedError } from '@canopy/core-runtime/node/operations';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type { HookQueueHost } from '@canopy/core-runtime/node/initiated-work';
 import { getHookQueue } from './hook-initiated-work';
 import { revalidateQueuedHookWork } from './hook-recovery';
@@ -1021,13 +1022,20 @@ export function registerHookPipelineQueueHost(
           status: 'invalidated',
           message: 'This queued workflow was cancelled.',
         };
+      // Saved before the UUID switch, it names the worktree by its old ID.
+      const worktreeId = worktreeIdForSavedReference(
+        payload.projectId,
+        payload.worktreeId,
+      );
       const options = buildHookPipelineOptions({
         ...payload,
+        worktreeId,
         resolved,
         modelConfig: withCodexSpeed(undefined, payload.codexSpeed),
       });
       const invocation = buildInvocation({
         ...payload,
+        worktreeId,
         queueId: ref.queueId,
         resolved,
         options,

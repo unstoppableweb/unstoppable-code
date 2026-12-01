@@ -63,7 +63,7 @@ function PluginsSettingsContent({
 }
 
 /**
- * Settings → Plugins: what loads into every new chat, read-only, with the way
+ * Settings → Plugins: what is used in new chats, read-only, with the way
  * into Customize. Shared by desktop Settings and web account settings; the
  * host supplies the snapshot and the hand-off through
  * `CustomizeSettingsPortProvider`.

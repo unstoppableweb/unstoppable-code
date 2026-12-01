@@ -9,6 +9,7 @@ import {
 } from './families/projects/actions';
 import { PULL_REQUEST_ACTION_TYPES } from './families/pull-request/actions';
 import { PULL_REQUEST_REVIEW_ACTION_TYPES } from './families/pull-request-review/actions';
+import { SHARED_ARTIFACT_ACTION_TYPES } from './families/shared-artifacts/actions';
 import { TRANSCRIPT_READ_ACTION_TYPES } from './families/transcript-read/actions';
 import type { AgentActionHostCapabilities } from './surface/capabilities';
 import type { AgentActionSurface } from './surface/engine';
@@ -76,6 +77,9 @@ const ACTION_EFFECTS: ReadonlyMap<string, AgentActionEffect> = new Map<
   ...PULL_REQUEST_REVIEW_ACTION_TYPES.map(
     (type) => [type, 'external'] as const,
   ),
+  // CAN-8019: publishes to people outside the chat through an automation's
+  // standing grant, which a delegated child never holds.
+  ...SHARED_ARTIFACT_ACTION_TYPES.map((type) => [type, 'external'] as const),
   ['pipeline.execution_resume', 'external'],
   // Account configuration is the owner's, outside the chat's own work.
   ['settings.ai_gateway.connect', 'external'],

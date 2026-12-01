@@ -62,6 +62,7 @@ import {
 import { readSharedContainerRunEnvironment } from '../shared-containers/run-env-store';
 import { recordDaemonRoute } from '../canopy-runtime/daemon-route-telemetry';
 import { buildSharedContainerRunEnv } from '../lib/shared-container-run-env';
+import { guardBotEntry, isCustomBotProject } from '../bots/bot-entry-guard';
 
 export const MAX_TERMINAL_WRITE_BYTES = 64 * 1024;
 const MAX_TERMINAL_WRITE_RECEIPTS = 4096;
@@ -424,7 +425,7 @@ async function authorizeRelativeTerminalTarget(
     );
     if (authority !== 'ok' || config.type === 'cowork') throw new Error();
     const worktrees = await readWorkspaceWorktrees(request.projectId);
-    if (!worktrees.some((worktree) => worktree.id === request.worktreeId))
+    if (!worktrees.some((worktree) => worktree.uuid === request.worktreeId))
       throw new Error();
     if (
       request.selectedRepoId &&
@@ -477,6 +478,10 @@ export async function spawnTerminalAfterShellPrewarm(
     request.worktreeId,
     request.selectedRepoId,
   );
+  // Check the relative path before terminal resolution follows links.
+  await guardBotEntry(request.projectId, [
+    path.resolve(cwd, request.relativeCwd ?? ''),
+  ]);
   const directory = await stat(cwd).catch((error: unknown) => {
     if (
       typeof error === 'object' &&
@@ -601,6 +606,10 @@ async function restoreDaemonTerminal(
   }
   const { session } = persisted;
   const routing = await import('../terminal/daemon-terminal-route');
+  if (!routing.fitsDaemonTerminalId(request.terminalId)) {
+    recordDaemonRoute('terminals', 'legacy_id');
+    return null;
+  }
   const target = await routing.selectDaemonTerminalTarget(
     { projectId: session.projectId, worktreeId: session.worktreeId },
     route,
@@ -761,6 +770,9 @@ export async function restoreTerminalForRenderer(
   route?: DaemonTerminalRouteContext,
 ): Promise<TerminalSession> {
   if (session?.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID) {
+    if (session && isCustomBotProject(session.projectId)) {
+      await guardBotEntry(session.projectId, [session.cwd]);
+    }
     // A live daemon terminal stays there; a persisted one goes where the
     // eligibility rules send the next terminal.
     const daemon = workerTerminal.daemonTerminals;
@@ -924,8 +936,15 @@ function validateManagedSpawnRequest(
 
 export function spawnManagedTerminal(
   request: TerminalSpawnRequest & { cwd?: string },
-): TerminalSession {
+  botEntryGuarded = false,
+): TerminalSession | Promise<TerminalSession> {
   validateManagedSpawnRequest(request);
+  // BOTS-49: a custom Bot's managed terminal starts only after the Bot
+  // folder guard; every other project keeps the synchronous entry.
+  if (!botEntryGuarded && isCustomBotProject(request.projectId))
+    return guardManagedTerminalCwd(request).then(() =>
+      spawnManagedTerminal(request, true),
+    );
   return workerTerminal.create({
     projectId: request.projectId,
     worktreeId: request.worktreeId,
@@ -959,6 +978,24 @@ export function spawnManagedTerminal(
             }
           })(),
   });
+}
+
+/** The Bot folder guard for a custom Bot's managed terminal directory. */
+async function guardManagedTerminalCwd(
+  request: TerminalSpawnRequest & { cwd?: string },
+): Promise<void> {
+  const base =
+    request.cwd ??
+    resolveWorktreeCwd(
+      request.projectId,
+      request.worktreeId,
+      request.selectedRepoId,
+    );
+  const relativeCwd =
+    request.relativeCwd === '' ? undefined : request.relativeCwd;
+  await guardBotEntry(request.projectId, [
+    path.resolve(base, relativeCwd ?? ''),
+  ]);
 }
 
 /** Who asked for a managed Claude terminal, for its placement (CAN-5097 D4). */
@@ -1002,6 +1039,9 @@ export async function spawnPlacedManagedTerminal(
     fromRemoteBridge: placement.fromRemoteBridge === true,
   });
   if (!target) return spawnManagedTerminal(request);
+  if (isCustomBotProject(request.projectId)) {
+    await guardBotEntry(request.projectId, [request.cwd, target.rootPath]);
+  }
   await routing.sweepOrphanedDaemonManagedTerminals();
   try {
     const managed = await withWorkspaceTargetRuntimeStartReservation(

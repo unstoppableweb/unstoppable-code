@@ -8,6 +8,7 @@ import {
 } from '@canopy/desktop-shared/lib/structured-helper-query';
 import {
   getProviderForModel,
+  isOllamaModel,
   type PreferencesData,
 } from '@canopy/desktop-shared/types';
 import {
@@ -442,6 +443,19 @@ export type ScanModelChoice =
  * chat model, resolved for the partition owner's default Chats workspace.
  * A model that cannot run or that the owner's policy blocks skips the
  * partition; another model is never substituted.
+ *
+ * A chosen local (Ollama) Memory model is used while local memory is off
+ * too. The scan runs in the background and shows nobody its model, so a
+ * person who chose a local model for memory keeps their stored prompt
+ * excerpts on it, and the scan skips while it cannot run. (A profile whose
+ * local standalone chat default met a hosted code default at the move to
+ * one default keeps the local one as that default, `migratedLocalDefault`
+ * in the preference domain, so its scans follow the rule below.)
+ *
+ * A saved local default model is held to the same rule, as every send
+ * nobody sees is (`requireSavedLocalDefaultKept`): a new chat shows its model
+ * in the composer before anything is sent, a scan shows nobody, so it runs on
+ * a local model or skips (`isSavedDefaultModelLocal`).
  */
 export async function chooseScanModel(
   preferences: PreferencesData,
@@ -449,9 +463,12 @@ export async function chooseScanModel(
 ): Promise<ScanModelChoice> {
   const workspaceId = defaultCoworkWorkspaceIdFor(partition.owner);
   const localMemoryEnabled = preferences.localMemoryEnabled === true;
+  const localMemoryModelChosen =
+    preferences.localMemoryModelSetByUser === true &&
+    isOllamaModel(preferences.localMemoryModel);
   let helperModel: LocalMemoryHelperModel;
   try {
-    if (localMemoryEnabled) {
+    if (localMemoryEnabled || localMemoryModelChosen) {
       const { resolveLocalMemoryHelperModel } =
         await import('../memory/local/helper-model');
       helperModel = resolveLocalMemoryHelperModel(preferences);
@@ -462,12 +479,23 @@ export async function chooseScanModel(
         preferences,
         'chat',
         { workspaceId },
-        undefined,
+        // Suggestion scans use the background helper runner.
+        preferences.defaultChatProvider === 'antigravity'
+          ? 'claude'
+          : undefined,
         undefined,
         false,
       );
       if (resolution.outcome === 'no-dispatchable-model') {
         return { kind: 'skip', reason: 'no-dispatchable-model' };
+      }
+      if (
+        !isOllamaModel(resolution.selection.model) &&
+        (await (
+          await import('../lib/saved-local-default')
+        ).isSavedDefaultModelLocal('chat'))
+      ) {
+        return { kind: 'skip', reason: 'local-default-unavailable' };
       }
       const { helperModelForChatModel } =
         await import('../memory/local/helper-model');

@@ -25,7 +25,11 @@ jest.mock('../../ipc/app-advisor', (): object => ({
 const mockUpdateWorktree = jest.fn(
   (request: { workspaceId: string; worktreeId: string }) =>
     Promise.resolve({
-      worktree: { id: request.worktreeId, trackedBaseBranch: 'develop' },
+      worktree: {
+        uuid: request.worktreeId,
+        displayName: request.worktreeId,
+        trackedBaseBranch: 'develop',
+      },
       changed: true,
     }),
 );
@@ -127,9 +131,13 @@ function mainPorts(): WorktreeBaseBranchPorts {
       Promise.resolve(
         (
           mockStoredRows ?? [
-            { id: 'wt', trackedRepoBaseBranches: { 'repo-a': 'develop' } },
+            {
+              uuid: 'wt',
+              displayName: 'wt',
+              trackedRepoBaseBranches: { 'repo-a': 'develop' },
+            },
           ]
-        ).find((row) => row.id === worktreeId) as WorktreeData | undefined,
+        ).find((row) => row.uuid === worktreeId) as WorktreeData | undefined,
       ),
   );
 }
@@ -147,7 +155,7 @@ const ITEM = {
   type: 'single-repo',
   name: 'Project',
   repoPath: '/repo',
-  worktrees: [{ id: 'wt', branchName: 'feature' }],
+  worktrees: [{ uuid: 'wt', displayName: 'wt', branchName: 'feature' }],
 } as unknown as SidebarItem;
 
 function openPr(prNumber = 42, baseRefName = 'main'): WorktreePrStatus {
@@ -196,7 +204,8 @@ function fakePorts(overrides: Partial<WorktreeBaseBranchPorts> = {}): Recorded {
     writeTrackedBaseBranch: (request) => {
       writes.push(request);
       return Promise.resolve({
-        id: request.worktreeId,
+        uuid: request.worktreeId,
+        displayName: request.worktreeId,
         ...(request.repoId
           ? {
               trackedRepoBaseBranches: { [request.repoId]: request.baseBranch },
@@ -254,7 +263,7 @@ const MULTI_ITEM = {
   type: 'multi-repo',
   name: 'Project',
   repos: [{ id: 'repo-a' }, { id: 'repo-b' }],
-  worktrees: [{ id: 'wt', branchName: 'feature' }],
+  worktrees: [{ uuid: 'wt', displayName: 'wt', branchName: 'feature' }],
 } as unknown as SidebarItem;
 
 const MULTI_PRS = {
@@ -555,7 +564,8 @@ describe('SetBaseBranch in main (CAN-6024)', () => {
       {
         workspaceId: 'proj',
         worktree: {
-          id: 'wt',
+          uuid: 'wt',
+          displayName: 'wt',
           trackedRepoBaseBranches: { 'repo-a': 'develop' },
         },
       },
@@ -610,7 +620,8 @@ describe('SetBaseBranch in main (CAN-6024)', () => {
       readPrStatus: () => Promise.resolve(openPr()),
       writeTrackedBaseBranch: () =>
         Promise.resolve({
-          id: 'wt',
+          uuid: 'wt',
+          displayName: 'wt',
           trackedBaseBranch: 'release',
         } as unknown as WorktreeData),
     });
@@ -642,7 +653,11 @@ describe('SetBaseBranch in main (CAN-6024)', () => {
     // The first write's replayed row says develop; the worktree moved on to
     // release since, so nothing may take the renderer back to develop.
     mockStoredRows = [
-      { id: 'wt', trackedRepoBaseBranches: { 'repo-a': 'release' } },
+      {
+        uuid: 'wt',
+        displayName: 'wt',
+        trackedRepoBaseBranches: { 'repo-a': 'release' },
+      },
     ];
     const ports = mainPorts();
 
@@ -661,7 +676,8 @@ describe('SetBaseBranch in main (CAN-6024)', () => {
         {
           workspaceId: 'proj',
           worktree: {
-            id: 'wt',
+            uuid: 'wt',
+            displayName: 'wt',
             trackedRepoBaseBranches: { 'repo-a': 'release' },
           },
         },
@@ -676,7 +692,12 @@ describe('SetBaseBranch in main (CAN-6024)', () => {
           {
             ...ITEM,
             worktrees: [
-              { id: 'wt', branchName: 'feature', trackedBaseBranch: 'main' },
+              {
+                uuid: 'wt',
+                displayName: 'wt',
+                branchName: 'feature',
+                trackedBaseBranch: 'main',
+              },
             ],
           } as unknown as SidebarItem,
         ]),

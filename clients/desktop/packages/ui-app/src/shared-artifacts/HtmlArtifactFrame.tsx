@@ -48,10 +48,15 @@ export function HtmlArtifactFrame({
   markup,
   title,
   frame,
+  onNavigate,
+  scrollTarget,
 }: {
   readonly markup: string;
   readonly title: string;
   readonly frame: SharedArtifactFrameHost;
+  /** A site page's relative link clicks (CAN-8079); absent elsewhere. */
+  readonly onNavigate?: (href: string) => boolean;
+  readonly scrollTarget?: { readonly fragment: string; readonly key: number };
 }): JSX.Element {
   const theme = useAgentVisualHostTheme();
   const fits = useMemo(
@@ -70,8 +75,9 @@ export function HtmlArtifactFrame({
     );
   }
   return (
-    // Dynamic viewport units, so mobile browser bars don't clip the frame.
-    <div className="flex h-[calc(100dvh-12rem)] min-h-80 w-full flex-col">
+    // Fills the viewer's content area, which the viewer's page sizes to the
+    // window (CAN-8229), so the frame never scrolls the page as well.
+    <div className="flex min-h-0 w-full flex-1 flex-col">
       <AgentVisualFrame
         document={markup}
         title={title}
@@ -82,6 +88,8 @@ export function HtmlArtifactFrame({
         prioritized
         {...(frame.frameUrl === undefined ? {} : { frameUrl: frame.frameUrl })}
         remoteAssets={frame.remoteAssets}
+        {...(onNavigate === undefined ? {} : { onNavigate })}
+        {...(scrollTarget === undefined ? {} : { scrollTarget })}
         testIds={SHARED_ARTIFACT_FRAME_TEST_IDS}
       />
     </div>

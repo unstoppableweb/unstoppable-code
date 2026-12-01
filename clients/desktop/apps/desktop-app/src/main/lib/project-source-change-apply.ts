@@ -24,17 +24,29 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { BrowserWindow } from 'electron';
 import { isProjectStartPage } from '@canopy/protocol/start-page';
+import { isWorktreeUuid } from '@canopy/protocol/uuid';
+import { newWorktreeId } from '@canopy/core-runtime/node/w5/worktree-identity';
+import {
+  captureNewWorktreeKeys,
+  runWithCapturedWorktreeKeys,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { generateUniqueAnimalName } from './animals';
 import {
   getCanopyJsonPath,
   readCanopyJson,
   writeCanopyJson,
 } from './canopy-json';
-import { getWorktreeDataDir, getWorktreeDir } from './paths';
+import { runWorktreeNameProbeGit } from './git';
+import {
+  getWorktreeDataDir,
+  getWorktreeDir,
+  getWorkspaceWorktreesRootDir,
+} from './paths';
 import { ensureWorktreeMetadataDirectory } from './worktree-metadata-reservation';
 import { resolveProjectReferenceRepoPath } from './project-reference-repo';
 import { startProjectWorktreePostCreateSetup } from './project-worktree-runtime';
 import { detachedWorkCallback } from '@canopy/desktop-shared/node/lib/detached-work';
+import { collectReservedWorktreeNames } from '@canopy/desktop-shared/node/lib/worktree-name-reservations';
 import { validateAbsolutePath } from './validation';
 import { WORKTREE_LIST_STORAGE, withStorageAdmission } from './w5-storage';
 import {
@@ -222,7 +234,9 @@ async function ensureTargetProjectWorktree(
   );
   if (request.target.mode === 'existing') {
     const target = request.target;
-    const worktree = worktrees.find((entry) => entry.id === target.worktreeId);
+    const worktree = worktrees.find(
+      (entry) => entry.uuid === target.worktreeId,
+    );
     if (!worktree) {
       throw new WorkspaceSourceChangesRefusedError(
         'not-found',
@@ -231,31 +245,50 @@ async function ensureTargetProjectWorktree(
     }
 
     return {
-      worktreeId: worktree.id,
+      worktreeId: worktree.uuid,
       branchName: worktree.branchName,
       createdWorktree: false,
       referenceRepoPath,
-      worktreePath: getWorktreeDir(request.projectId, worktree.id),
+      worktreePath: getWorktreeDir(request.projectId, worktree.uuid),
     };
   }
 
-  const existingIds = new Set<string>(request.target.existingWorktreeIds);
-  for (const worktree of worktrees) {
-    existingIds.add(worktree.id);
-  }
+  const existingNames = new Set<string>(
+    request.target.existingWorktreeIds.filter((id) => !isWorktreeUuid(id)),
+  );
+  const reservedNames = await collectReservedWorktreeNames(
+    request.projectId,
+    getWorkspaceWorktreesRootDir(request.projectId),
+    worktrees,
+    {
+      repositoryPaths: [referenceRepoPath],
+      reserveBranchNames: true,
+      runGit: runWorktreeNameProbeGit,
+    },
+  );
+  for (const name of reservedNames) existingNames.add(name);
 
-  const worktreeId = generateUniqueAnimalName(existingIds);
-  const worktreePath = getWorktreeDir(request.projectId, worktreeId);
+  const displayName = generateUniqueAnimalName(existingNames);
+  const worktreeId = newWorktreeId();
+  const capturedKeys = captureNewWorktreeKeys(
+    request.projectId,
+    worktreeId,
+    displayName,
+  );
+  const worktreePath = runWithCapturedWorktreeKeys(capturedKeys, () =>
+    getWorktreeDir(request.projectId, worktreeId),
+  );
 
   transition?.beforeEffects?.();
-  await mkdir(dirname(worktreePath), { recursive: true });
-  await ensureWorktreeMetadataDirectory(
-    getWorktreeDataDir(request.projectId, worktreeId),
-  );
-  const branchName = await git.createWorktree(
-    referenceRepoPath,
-    worktreePath,
-    worktreeId,
+  const branchName = await runWithCapturedWorktreeKeys(
+    capturedKeys,
+    async () => {
+      await mkdir(dirname(worktreePath), { recursive: true });
+      await ensureWorktreeMetadataDirectory(
+        getWorktreeDataDir(request.projectId, worktreeId),
+      );
+      return git.createWorktree(referenceRepoPath, worktreePath, displayName);
+    },
   );
   const targetContext: TargetProjectContext = {
     worktreeId,
@@ -271,7 +304,8 @@ async function ensureTargetProjectWorktree(
       transition ? w5CompositionLocks({ lists: [request.projectId] }) : [],
       () =>
         appendTargetWorktree(request.projectId, {
-          id: worktreeId,
+          uuid: worktreeId,
+          displayName,
           branchName,
           createdAt: new Date().toISOString(),
         }),

@@ -19,6 +19,7 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type {
   TerminalAttachResponse,
   TerminalOutputEvent,
+  TerminalOutputProgressEvent,
   TerminalWindowApi,
   TerminalWindowRouteResponse,
   TerminalWindowStream,
@@ -26,9 +27,10 @@ import type {
 
 /**
  * Daemon terminals this window reads on its own connection at once. Main's
- * mirror holds up to 48 of the host's 64 attachments until CAN-8022 2b-5, so
- * the main and Orchestrator windows share the other 16 at 6 each, and hold
- * at most one per terminal (2 with both windows, under the host's 8).
+ * mirror can still hold up to 48 of the host's 64 attachments while Remote
+ * Control listens (CAN-8072), so the main and Orchestrator windows share
+ * the other 16 at 6 each, and hold at most one per terminal (2 with both
+ * windows, under the host's 8).
  */
 export const MAX_WINDOW_TERMINALS = 6;
 /** A dropped stream reattaches after each delay, then returns to the relay. */
@@ -78,6 +80,8 @@ export interface WindowTerminalRouterOptions {
     event: TerminalOutputEvent,
     startedAt: number,
   ) => void;
+  /** Live bytes read on the window's own connection, for its attention. */
+  readonly observeProgress?: (event: TerminalOutputProgressEvent) => void;
   readonly now?: () => number;
   readonly setTimeout?: (callback: () => void, delayMs: number) => void;
 }
@@ -118,10 +122,12 @@ const matches = (
  * with each daemon terminal main grants this window read on the window's own
  * connection, so main stops sending it that terminal's bytes.
  *
- * An attach still answers with main's replay at once. Once main grants the
- * terminal, the router delivers main's replay read after the grant and
- * streams live output from its `seq` (main mirrors the daemon's offsets), so
- * the history and its truncation marker read as before. A stream that ends reattaches from
+ * An attach still answers with main's replay, which main reads from the
+ * daemon first when it holds none of the terminal's bytes (CAN-8072). Once
+ * main grants the terminal, the router delivers main's replay read after
+ * the grant and streams live output from its `seq` (main mirrors the
+ * daemon's offsets; a `seq` of 0 streams the daemon's whole replay), so the
+ * history reads as before. A stream that ends reattaches from
  * its last byte, asking main to grant again first: a reconnect moves grants
  * to a new window instance. A refusal, or three failed reattaches, hands the
  * terminal back: main relays it again, and its replay fills what the stream
@@ -227,22 +233,42 @@ export function createWindowTerminalRouter(
   };
 
   /**
-   * Hands back a grant answered after its route was released. Checked in
-   * turn: a newer view that holds or awaits its own grant keeps it; one on
-   * the relay needs main's relay.
+   * Hands a released route's terminal back to main, in turn after its other
+   * asks, granted or not: a release also ends this window's ask for main's
+   * relay (CAN-8072), so main stops reading what no view here shows. A newer
+   * view on the relay asks again; the pane trims what it holds by `seq`. A
+   * late grant is kept for a newer view that holds or awaits its own.
    */
-  const releaseLateGrant = (
-    terminalId: string,
-    granted: TerminalWindowRouteResponse | null,
-  ): void => {
-    if (!granted) return;
-    void ask(terminalId, () =>
-      (routes.get(terminalId)?.phase ?? 'relay') === 'relay'
-        ? terminalWindow.release({ terminalId })
-        : Promise.resolve(),
-    ).catch((error: unknown) => {
+  const handBack = (terminalId: string, lateGrant: boolean): void => {
+    void ask(terminalId, async () => {
+      const view = routes.get(terminalId);
+      if (lateGrant && (view?.phase ?? 'relay') !== 'relay') return;
+      await terminalWindow.release({ terminalId });
+      if (view?.phase !== 'relay') return;
+      const replay = await relay.command('terminal.attach', { terminalId });
+      if (routes.get(terminalId) === view && view.phase === 'relay')
+        emit({
+          projectId: replay.session.projectId,
+          worktreeId: replay.session.worktreeId,
+          terminalId,
+          data: replay.replay,
+          seq: replay.seq,
+        });
+    }).catch((error: unknown) => {
       reportClientAppError(error);
     });
+  };
+
+  /**
+   * Hands back a grant answered after its route moved on. A route released
+   * meanwhile hands it back already: that hand-back waits for this answer.
+   */
+  const releaseLateGrant = (
+    route: Route,
+    granted: TerminalWindowRouteResponse | null,
+  ): void => {
+    if (granted && routes.get(route.terminalId) === route)
+      handBack(route.terminalId, true);
   };
 
   const closeStream = (route: Route): void => {
@@ -304,6 +330,13 @@ export function createWindowTerminalRouter(
       worktreeId: session.worktreeId,
       terminalId: route.terminalId,
       data: bytes,
+      seq: item.toOffset,
+    });
+    // Main sends no bytes for it: its watchers hear them here at once.
+    options.observeProgress?.({
+      projectId: session.projectId,
+      worktreeId: session.worktreeId,
+      terminalId: route.terminalId,
       seq: item.toOffset,
     });
   };
@@ -392,7 +425,7 @@ export function createWindowTerminalRouter(
       if (!current(route, generation)) return;
       const granted = ok ? await grant(route.terminalId) : null;
       if (!current(route, generation)) {
-        releaseLateGrant(route.terminalId, granted);
+        releaseLateGrant(route, granted);
         return;
       }
       if (!granted) break;
@@ -432,7 +465,7 @@ export function createWindowTerminalRouter(
     const generation = route.generation;
     const granted = await grant(route.terminalId);
     if (!current(route, generation)) {
-      releaseLateGrant(route.terminalId, granted);
+      releaseLateGrant(route, granted);
       return;
     }
     if (!granted) {
@@ -510,7 +543,8 @@ export function createWindowTerminalRouter(
     routes.delete(route.terminalId);
     closeStream(route);
     route.held.length = 0;
-    void releaseGrant(route);
+    route.grant = null;
+    handBack(route.terminalId, false);
     if (streaming() === 0) closeWhenIdle();
   };
 

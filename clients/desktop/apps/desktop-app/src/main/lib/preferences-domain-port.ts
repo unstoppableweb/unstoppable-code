@@ -147,9 +147,9 @@ export function createInProcessDomainPreferences(
 
 export interface DomainPreferencesSelection {
   /**
-   * The daemon-backed port (`createDaemonDomainPreferences` in the
-   * preference store, over `createDaemonPreferencesRoute`). Main passes none
-   * until the daemon owns preferences (the CAN-5722 flip).
+   * The daemon-backed port: the preference store's outbox around
+   * `createDaemonDomainPreferences`. Main passes it only under a
+   * daemon-owned preferences row (CAN-5722 F1c1).
    */
   readonly daemon?: DomainPreferencesPort;
 }

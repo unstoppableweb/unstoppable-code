@@ -6,6 +6,7 @@ import {
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-context';
 import type { ResourceContextInput } from '@canopy/execution-engine/lib/resource-context-policy';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   LanePartitioned,
@@ -69,8 +70,11 @@ export async function skillContextAllowed(
 export async function assertSkillContext(
   resource: ResourceContextInput['resource'],
   projectId?: string,
+  requestedContext?: WorkspaceContext,
 ): Promise<void> {
   if (!skillResourceContextEnabled()) return;
+  const context =
+    requestedContext ?? getWorkspaceContextService().getState().context;
   if (classifyResourceOwner(resource.owner, { strict: true }) === 'unknown')
     throw new Error('Skill unavailable (unknown-provenance)');
   let target: ResourceContextInput['target'];
@@ -82,7 +86,6 @@ export async function assertSkillContext(
   if (projectId && !appSurface) {
     const { resolveWorkspaceTarget, WorkspaceTargetResolutionError } =
       await import('../services/workspace-target');
-    const context = getWorkspaceContextService().getState().context;
     try {
       target = await resolveWorkspaceTarget(projectId, {
         ...(context.kind === 'organization'
@@ -97,14 +100,17 @@ export async function assertSkillContext(
   }
   const { getResourceContextPolicyService } =
     await import('../services/resource-context-policy-service');
-  const decision = await getResourceContextPolicyService().decide({
-    resource,
-    ...(target ? { target } : {}),
-    invocation: {
-      mode: 'foreground',
-      context: getWorkspaceContextService().getState().context,
+  const decision = await getResourceContextPolicyService().decide(
+    {
+      resource,
+      ...(target ? { target } : {}),
+      invocation: {
+        mode: 'foreground',
+        context,
+      },
     },
-  });
+    { readScope: requestedContext },
+  );
   if (!decision.allow)
     throw new Error(`Skill unavailable (${decision.reason})`);
 }

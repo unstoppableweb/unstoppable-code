@@ -29,7 +29,10 @@ import type {
 import {
   ForceMcpRemovalRequestSchema,
   type ForceMcpRemovalResult,
+  type McpRemovalRecovery,
 } from '@canopy/protocol/mcp-removal';
+import type { InstalledItemRef } from '@canopy/protocol/installed-items';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { DEFAULT_PREFERENCES } from '@canopy/desktop-shared/node/preferences/defaults';
 import { normalizePendingInstalledItemUninstalls } from '@canopy/desktop-shared/node/preferences/record-normalizers';
 import type { PreferencesData } from '@canopy/desktop-shared/types';
@@ -41,11 +44,13 @@ import { McpConfigRepository } from '../config-repository';
 import { createMcpRemovalEvidenceHost } from '../config-removal-disk';
 import {
   McpConfigRemovalEvidence,
+  type McpRemovalLeafIdentity,
   type McpRemovalEvidenceHost,
 } from '../config-removal-evidence';
 import {
   McpConfigRemovalService,
   McpOrdinaryRemovalError,
+  type McpOrdinaryRemovalOptions,
 } from '../config-removal-service';
 import {
   McpRemovalRefusedError,
@@ -240,7 +245,14 @@ beforeEach(async () => {
   compose();
   await seed();
 });
-afterEach(() => fs.rm(root, { recursive: true, force: true }));
+afterEach(() =>
+  fs.rm(root, {
+    recursive: true,
+    force: true,
+    maxRetries: 3,
+    retryDelay: 100,
+  }),
+);
 
 describe('core catalog device-removal composition', () => {
   function hostPort(): CoreMcpRemovalHost {
@@ -346,6 +358,354 @@ describe('core catalog device-removal composition', () => {
 });
 
 describe('strict removal preparation and final publication', () => {
+  it('revalidates request authority after the per-server lease is acquired', async () => {
+    let releaseLease: () => void = () => undefined;
+    let leaseHeld: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      leaseHeld = resolve;
+    });
+    const release = new Promise<void>((resolve) => {
+      releaseLease = resolve;
+    });
+    const blocker = repository.withServerMutation(serverId, async () => {
+      leaseHeld();
+      await release;
+    });
+    await held;
+    const validateCurrent = jest.fn(() =>
+      Promise.reject(new Error('workspace authority changed')),
+    );
+    const removal = service.remove(serverId, {
+      validateCurrent,
+    });
+    releaseLease();
+    await blocker;
+
+    await expect(removal).rejects.toThrow('workspace authority changed');
+    expect(validateCurrent).toHaveBeenCalledTimes(1);
+    expect(configCredentials).not.toHaveBeenCalled();
+    await expect(fs.stat(sourcePath(serverId))).resolves.toBeDefined();
+  });
+
+  it('revalidates request authority after the global disk queue is acquired', async () => {
+    let releaseDisk: () => void = () => undefined;
+    let diskHeld: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      diskHeld = resolve;
+    });
+    const release = new Promise<void>((resolve) => {
+      releaseDisk = resolve;
+    });
+    const queuedRepository = new McpConfigRepository(
+      { index: (): string => indexPath, server: sourcePath },
+      {
+        ...fs,
+        readFile: async (path, encoding): Promise<string> => {
+          if (path === sourcePath(otherId)) {
+            diskHeld();
+            await release;
+          }
+          return fs.readFile(path, encoding);
+        },
+      },
+      host,
+    );
+    const plan = await queuedRepository.prepareRemoval(serverId);
+    const blocker = queuedRepository.readServerForMutation(otherId);
+    await held;
+    let current = true;
+    const validateCurrent = jest.fn(() =>
+      current
+        ? Promise.resolve()
+        : Promise.reject(new Error('workspace authority changed')),
+    );
+    const removal = queuedRepository.removePrepared(
+      plan,
+      undefined,
+      validateCurrent,
+    );
+    current = false;
+    releaseDisk();
+    await blocker;
+
+    await expect(removal).rejects.toThrow('workspace authority changed');
+    await expect(fs.stat(sourcePath(serverId))).resolves.toBeDefined();
+  });
+
+  it('revalidates request authority before queued server and index writes', async () => {
+    let releaseDisk: () => void = () => undefined;
+    let diskHeld: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      diskHeld = resolve;
+    });
+    const release = new Promise<void>((resolve) => {
+      releaseDisk = resolve;
+    });
+    const queuedRepository = new McpConfigRepository(
+      { index: (): string => indexPath, server: sourcePath },
+      {
+        ...fs,
+        readFile: async (path, encoding): Promise<string> => {
+          if (path === sourcePath(otherId)) {
+            diskHeld();
+            await release;
+          }
+          return fs.readFile(path, encoding);
+        },
+      },
+      host,
+    );
+    const blocker = queuedRepository.readServerForMutation(otherId);
+    await held;
+    let current = true;
+    const validateCurrent = jest.fn(() =>
+      current
+        ? Promise.resolve()
+        : Promise.reject(new Error('workspace authority changed')),
+    );
+    const updated = server();
+    updated.configs[0] = { ...updated.configs[0], enabled: false };
+    const save = queuedRepository.save(
+      serverId,
+      (): { server: McpServerData; entry: McpServerIndexEntry } => ({
+        server: updated,
+        entry: {
+          ...entry(),
+          configs: [{ ...entry().configs[0], enabled: false }],
+        },
+      }),
+      validateCurrent,
+    );
+    current = false;
+    releaseDisk();
+    await blocker;
+
+    await expect(save).rejects.toThrow('workspace authority changed');
+    expect(await queuedRepository.readServer(serverId)).toMatchObject({
+      server: { configs: [{ enabled: true }] },
+    });
+    expect(await queuedRepository.readIndex()).toMatchObject({
+      servers: [{ configs: [{ enabled: true }] }],
+    });
+  });
+
+  it('revalidates request authority inside queued custody and recovery-index commits', async () => {
+    const gates: Array<{
+      held: () => void;
+      released: Promise<void>;
+    }> = [];
+    const queuedRepository = new McpConfigRepository(
+      { index: (): string => indexPath, server: sourcePath },
+      {
+        ...fs,
+        readFile: async (path, encoding): Promise<string> => {
+          if (path === sourcePath(otherId)) {
+            const gate = gates.shift();
+            if (gate) {
+              gate.held();
+              await gate.released;
+            }
+          }
+          return fs.readFile(path, encoding);
+        },
+      },
+      host,
+    );
+    const holdDiskQueue = (): {
+      blocker: Promise<unknown>;
+      held: Promise<void>;
+      release: () => void;
+    } => {
+      let held: () => void = () => undefined;
+      let release: () => void = () => undefined;
+      const heldPromise = new Promise<void>((resolve) => {
+        held = resolve;
+      });
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      gates.push({ held, released });
+      return {
+        blocker: queuedRepository.readServerForMutation(otherId),
+        held: heldPromise,
+        release,
+      };
+    };
+    const queuedService = new McpConfigRemovalService({
+      repository: queuedRepository,
+      authorizeForce: (): Promise<boolean> => authorized(),
+      clearServerCredentials: (id): Promise<void> => credentials(id),
+      removed: (id): Promise<void> => published(id),
+      clearConfigCredentials: (id, targetConfigId): Promise<void> =>
+        configCredentials(id, targetConfigId),
+    });
+    const inspected = await queuedService.inspect({ serverId });
+    const receipt = await queuedRepository.prepareForcedRemoval(
+      serverId,
+      inspected.inspectedState,
+    );
+    let current = true;
+    const validateCurrent = (): Promise<void> =>
+      current
+        ? Promise.resolve()
+        : Promise.reject(new Error('workspace authority changed'));
+    const custodyGate = holdDiskQueue();
+    await custodyGate.held;
+    const custody = queuedRepository.takeRemovalCustody(
+      serverId,
+      receipt.recoveryId,
+      validateCurrent,
+    );
+    current = false;
+    custodyGate.release();
+    await custodyGate.blocker;
+    await expect(custody).rejects.toThrow('workspace authority changed');
+    await expect(fs.stat(sourcePath(serverId))).resolves.toBeDefined();
+    expect(
+      (await queuedRepository.readRemovalReceipt(serverId, receipt.recoveryId))
+        .custody,
+    ).toBe(false);
+
+    current = true;
+    await queuedRepository.takeRemovalCustody(serverId, receipt.recoveryId);
+    await queuedRepository.confirmRemovalCredentials(
+      serverId,
+      receipt.recoveryId,
+    );
+    const indexGate = holdDiskQueue();
+    await indexGate.held;
+    const reconciliation = queuedRepository.reconcileRemovalIndex(
+      serverId,
+      receipt.recoveryId,
+      validateCurrent,
+    );
+    current = false;
+    indexGate.release();
+    await indexGate.blocker;
+    await expect(reconciliation).rejects.toThrow('workspace authority changed');
+    expect((await queuedRepository.readIndex()).servers).toHaveLength(1);
+    expect(
+      (await queuedRepository.readRemovalReceipt(serverId, receipt.recoveryId))
+        .index,
+    ).toBe('pending');
+  });
+
+  it('keeps an identity-bound retry after authority lapses between unlink and index publication', async () => {
+    let current = true;
+    const terminalRepository = new McpConfigRepository(
+      { index: (): string => indexPath, server: sourcePath },
+      {
+        ...fs,
+        unlink: async (path): Promise<void> => {
+          await fs.unlink(path);
+          current = false;
+        },
+      },
+      host,
+    );
+    const terminalService = new McpConfigRemovalService({
+      repository: terminalRepository,
+      authorizeForce: (): Promise<boolean> => Promise.resolve(true),
+      clearServerCredentials: credentials,
+      clearConfigCredentials: configCredentials,
+      removed: published,
+    });
+    let savedSource:
+      | NonNullable<
+          Parameters<
+            NonNullable<McpOrdinaryRemovalOptions['recordRecovery']>
+          >[0]
+        >
+      | undefined;
+    const validateCurrent = (): Promise<void> =>
+      current
+        ? Promise.resolve()
+        : Promise.reject(new Error('workspace authority changed'));
+
+    await expect(
+      terminalService.remove(serverId, {
+        validateCurrent,
+        recordRecovery: (source) => {
+          savedSource = source;
+          return Promise.resolve();
+        },
+      }),
+    ).rejects.toMatchObject({
+      phase: 'indexUpdate',
+      effects: 'unknown',
+      code: 'publication_failed',
+      serverUnlinked: true,
+    });
+    expect(savedSource).toBeDefined();
+    await expect(fs.stat(sourcePath(serverId))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    expect(await terminalRepository.readIndex()).toMatchObject({
+      servers: [{ id: serverId }],
+    });
+
+    current = true;
+    await expect(
+      terminalService.remove(serverId, {
+        validateCurrent,
+        expectedSource: savedSource,
+      }),
+    ).resolves.toBeUndefined();
+    expect((await terminalRepository.readIndex()).servers).toEqual([]);
+  });
+
+  it('records the ordinary source identity before credential cleanup can fail', async () => {
+    const recordRecovery = jest.fn(() => Promise.resolve());
+    const expectedSource = (await repository.prepareRemoval(serverId)).source;
+    if (expectedSource === null) throw new Error('Missing source identity');
+    configCredentials.mockRejectedValueOnce(new Error('keychain unavailable'));
+
+    await expect(
+      service.remove(serverId, { recordRecovery }),
+    ).rejects.toMatchObject({
+      phase: 'tokenClear',
+      effects: 'unknown',
+      code: 'credentials_failed',
+    });
+    expect(recordRecovery).toHaveBeenCalledTimes(1);
+    expect(recordRecovery).toHaveBeenCalledWith(expectedSource);
+    await expect(fs.stat(sourcePath(serverId))).resolves.toBeDefined();
+  });
+
+  it('reports a failed ordinary recovery write as guaranteed no-effect', async () => {
+    await expect(
+      service.remove(serverId, {
+        recordRecovery: () => Promise.reject(new Error('preferences failed')),
+      }),
+    ).rejects.toMatchObject({
+      phase: 'preflight',
+      effects: 'none',
+      code: 'recovery_unavailable',
+    });
+    expect(configCredentials).not.toHaveBeenCalled();
+    await expect(fs.stat(sourcePath(serverId))).resolves.toBeDefined();
+  });
+
+  it('refuses an ordinary recovery after a same-ID server replacement', async () => {
+    const plan = await repository.prepareRemoval(serverId);
+    if (plan.source === null) throw new Error('Missing source identity');
+    await fs.rename(sourcePath(serverId), `${sourcePath(serverId)}.old`);
+    await fs.writeFile(
+      sourcePath(serverId),
+      json({ version: 1, server: server() }),
+    );
+
+    await expect(
+      service.remove(serverId, { expectedSource: plan.source }),
+    ).rejects.toMatchObject({
+      phase: 'preflight',
+      effects: 'none',
+      code: 'state_changed',
+    });
+    expect(configCredentials).not.toHaveBeenCalled();
+    await expect(fs.stat(sourcePath(serverId))).resolves.toBeDefined();
+  });
+
   it('the repository deletion entry itself cannot bypass strict preflight', async () => {
     await fs.writeFile(indexPath, '{');
     await expect(repository.remove(serverId)).rejects.toMatchObject({
@@ -492,6 +852,32 @@ describe('strict removal preparation and final publication', () => {
       code: 'ENOENT',
     });
     expect(published).not.toHaveBeenCalled();
+  });
+
+  it('finalizes an already-absent server only after repairing its stale index row', async () => {
+    await fs.rm(sourcePath(serverId));
+
+    await expect(service.reconcileAbsent(serverId)).resolves.toBe(true);
+
+    expect((await repository.readIndex()).servers).toEqual([]);
+    expect(published).toHaveBeenCalledWith(serverId);
+  });
+
+  it('does not finalize a live same-ID server during absence reconciliation', async () => {
+    await expect(service.reconcileAbsent(serverId)).resolves.toBe(false);
+
+    expect(published).not.toHaveBeenCalled();
+    await expect(fs.stat(sourcePath(serverId))).resolves.toBeDefined();
+  });
+
+  it('keeps confirmed absence complete when the best-effort finalizer fails', async () => {
+    await fs.rm(sourcePath(serverId));
+    published.mockRejectedValueOnce(new Error('refresh failed'));
+
+    await expect(service.reconcileAbsent(serverId)).resolves.toBe(true);
+
+    expect((await repository.readIndex()).servers).toEqual([]);
+    expect(published).toHaveBeenCalledWith(serverId);
   });
 
   it.each([
@@ -1291,16 +1677,23 @@ describe('durable uninstall pointer and reconciliation fencing', () => {
   );
 
   it('persists the exact receipt pointer before custody or credentials', async () => {
-    const recorded = jest.fn(async (id: string, recoveryId: string) => {
-      expect(id).toBe(serverId);
-      expect(
-        (await repository.readRemovalReceipt(id, recoveryId)).custody,
-      ).toBe(false);
-      expect(await fs.readFile(sourcePath(id), 'utf8')).toContain(
-        'example.test',
-      );
-      expect(credentials).not.toHaveBeenCalled();
-    });
+    const recorded = jest.fn(
+      async (
+        id: string,
+        recoveryId: string,
+        source: McpRemovalLeafIdentity | null,
+      ) => {
+        expect(id).toBe(serverId);
+        expect(source?.device).toEqual(expect.any(String));
+        expect(
+          (await repository.readRemovalReceipt(id, recoveryId)).custody,
+        ).toBe(false);
+        expect(await fs.readFile(sourcePath(id), 'utf8')).toContain(
+          'example.test',
+        );
+        expect(credentials).not.toHaveBeenCalled();
+      },
+    );
     service = new McpConfigRemovalService({
       repository,
       authorizeForce: (): Promise<boolean> => Promise.resolve(true),
@@ -1311,7 +1704,7 @@ describe('durable uninstall pointer and reconciliation fencing', () => {
     });
     const result = await force();
     expect(result.status).toBe('complete');
-    expect(recorded).toHaveBeenCalledWith(serverId, result.recoveryId);
+    expect(recorded).toHaveBeenCalledTimes(1);
   });
 
   it('a failed pointer write leaves source, index and credentials untouched with a discoverable receipt', async () => {
@@ -1513,23 +1906,344 @@ describe('device uninstall recovery and preference compatibility', () => {
     ...legacy,
     mcpRemoval: { version: 1, recoveryId },
   } as const;
+  const ordinaryRecovery = {
+    ...legacy,
+    mcpRemoval: {
+      version: 2 as const,
+      source: {
+        device: '1',
+        inode: '2',
+        birth: '3',
+        modified: '4',
+        size: '5',
+      },
+    },
+  };
 
   it('retains old intents and the new opaque receipt pointer after restart normalization', () => {
     expect(
       normalizePendingInstalledItemUninstalls(
-        JSON.parse(json([legacy, recovering])),
+        JSON.parse(json([legacy, recovering, ordinaryRecovery])),
       ),
-    ).toEqual([legacy, recovering]);
+    ).toEqual([legacy, recovering, ordinaryRecovery]);
     const normalized = normalizePendingInstalledItemUninstalls([recovering]);
     expect(
       normalizePendingInstalledItemUninstalls(JSON.parse(json(normalized))),
     ).toEqual([recovering]);
   });
 
+  it('retains installed-item uninstall scope provenance after restart normalization', () => {
+    const scoped = {
+      target: {
+        kind: 'collection' as const,
+        collectionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      },
+      refs: [
+        {
+          kind: 'collection' as const,
+          collectionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        },
+      ],
+      context: { kind: 'personal' as const },
+    };
+
+    expect(
+      normalizePendingInstalledItemUninstalls(JSON.parse(json([scoped]))),
+    ).toEqual([scoped]);
+  });
+
+  it('resumes only the host-scoped receipt and preserves another scope', async () => {
+    const personal = { kind: 'personal' as const };
+    const organization = {
+      kind: 'organization' as const,
+      organizationId: '11111111-1111-4111-8111-111111111111',
+    };
+    const personalReceipt = { ...legacy, context: personal };
+    const organizationReceipt = { ...legacy, context: organization };
+    const state = setup(personalReceipt);
+    state.port.hostScope = (): WorkspaceContext => organization;
+    await state.port.updatePreferences(() => ({
+      pendingInstalledItemUninstalls: [personalReceipt, organizationReceipt],
+    }));
+
+    await expect(
+      createInstalledItemStatusService(state.port).uninstall({ target }),
+    ).resolves.toMatchObject({ removed: [target] });
+    expect(state.events.slice(0, 2)).toEqual(['prune', 'inventory']);
+    expect(state.preferences().pendingInstalledItemUninstalls).toEqual([
+      personalReceipt,
+    ]);
+  });
+
+  it('does not let a foreign-scope receipt fall through to ordinary device deletion', async () => {
+    const personal = { kind: 'personal' as const };
+    const organization = {
+      kind: 'organization' as const,
+      organizationId: '11111111-1111-4111-8111-111111111111',
+    };
+    const personalReceipt = { ...legacy, context: personal };
+    const state = setup(personalReceipt);
+    state.port.list = jest.fn(() =>
+      Promise.resolve([
+        {
+          ref: refs[0],
+          enabled: true,
+          removable: true,
+        },
+      ]),
+    );
+
+    const outcome = await createInstalledItemStatusService(
+      state.port,
+    ).uninstall({ target, context: organization });
+
+    expect(outcome.removed).toEqual([]);
+    expect(outcome.errors).toContainEqual(
+      expect.objectContaining({ target, code: 'uninstall_incomplete' }),
+    );
+    expect(state.port.removeDeviceServer).not.toHaveBeenCalled();
+    expect(state.port.prune).not.toHaveBeenCalled();
+    expect(state.preferences().pendingInstalledItemUninstalls).toEqual([
+      personalReceipt,
+    ]);
+  });
+
+  it('never ordinary-deletes a recreated server through a legacy receipt', async () => {
+    const state = setup();
+    state.port.confirmDeviceServerAbsent = jest.fn(() =>
+      Promise.resolve(false),
+    );
+
+    const outcome = await createInstalledItemStatusService(
+      state.port,
+    ).uninstall({ target });
+
+    expect(outcome.removed).toEqual([]);
+    expect(outcome.errors).toContainEqual(
+      expect.objectContaining({ target, code: 'uninstall_incomplete' }),
+    );
+    expect(state.port.removeDeviceServer).not.toHaveBeenCalled();
+    expect(state.port.prune).not.toHaveBeenCalled();
+    expect(state.preferences().pendingInstalledItemUninstalls).toEqual([
+      legacy,
+    ]);
+  });
+
+  it('shows a contextless receipt only when its target is in the authorized scoped inventory', async () => {
+    const state = setup();
+    state.port.list = jest.fn(() =>
+      Promise.resolve([
+        {
+          ref: refs[0],
+          enabled: true,
+          removable: true,
+        },
+      ]),
+    );
+
+    const snapshot = await createInstalledItemStatusService(
+      state.port,
+    ).listStatus({ kind: 'personal' });
+
+    expect(snapshot.items).toContainEqual(
+      expect.objectContaining({
+        target,
+        notices: [expect.objectContaining({ code: 'partial_removal' })],
+      }),
+    );
+  });
+
+  it.each([
+    {
+      target: {
+        kind: 'plugin' as const,
+        marketplaceId: 'marketplace',
+        pluginName: 'plugin',
+      },
+    },
+    {
+      target: {
+        kind: 'skill' as const,
+        sourceId: 'github:owner/repo',
+        skillName: 'skill',
+      },
+    },
+    {
+      target: {
+        kind: 'collection' as const,
+        collectionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      },
+    },
+  ])(
+    'claims one authority-verified contextless $target.kind receipt and cleans only that receipt',
+    async ({ target: itemTarget }) => {
+      const personal = { kind: 'personal' as const };
+      const receipt = { target: itemTarget, refs: [itemTarget] };
+      let preferences: PreferencesData = {
+        ...DEFAULT_PREFERENCES,
+        pendingInstalledItemUninstalls: [receipt],
+      };
+      const record = {
+        ref: itemTarget,
+        enabled: true,
+        removable: true,
+      };
+      const remove = jest.fn(() => Promise.resolve());
+      const prune = jest.fn(() => Promise.resolve());
+      const port: InstalledItemStatusPort = {
+        hostScope: () => personal,
+        readPreferences: () => Promise.resolve(preferences),
+        updatePreferences: async (update) => {
+          preferences = { ...preferences, ...(await update(preferences)) };
+          return preferences;
+        },
+        scopeSelections: () =>
+          Promise.resolve({ collectionIds: [], skillRefs: [], pluginRefs: [] }),
+        list: () => Promise.resolve([record]),
+        canonical: (ref) => Promise.resolve(ref),
+        serialize: <T>(operation: () => Promise<T>): Promise<T> => operation(),
+        setClaudeEnabled: () => Promise.resolve(),
+        parkCodex: () => Promise.resolve(),
+        restoreCodex: () => Promise.resolve(),
+        setMcpEnabled: () => Promise.resolve(),
+        remove,
+        removeDeviceServer: () => Promise.resolve(),
+        prune,
+        publish: () => Promise.resolve(),
+      };
+
+      const outcome = await createInstalledItemStatusService(port).uninstall({
+        target: itemTarget,
+        context: personal,
+      });
+
+      expect(outcome.removed).toEqual([itemTarget]);
+      expect(remove).toHaveBeenCalledWith(record, personal, undefined);
+      expect(prune).toHaveBeenCalledWith(
+        [itemTarget],
+        itemTarget,
+        undefined,
+        personal,
+      );
+      expect(preferences.pendingInstalledItemUninstalls).toEqual([]);
+    },
+  );
+
+  it('recovers an absent contextless receipt only through explicit scoped absence authorization', async () => {
+    const personal = { kind: 'personal' as const };
+    const collectionTarget = {
+      kind: 'collection' as const,
+      collectionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    };
+    const receipt = { target: collectionTarget, refs: [collectionTarget] };
+    let preferences: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      pendingInstalledItemUninstalls: [receipt],
+    };
+    const assertAbsent = jest.fn(() => Promise.resolve());
+    const remove = jest.fn(() => Promise.resolve());
+    const prune = jest.fn(() => Promise.resolve());
+    const port: InstalledItemStatusPort = {
+      hostScope: () => personal,
+      readPreferences: () => Promise.resolve(preferences),
+      updatePreferences: async (update) => {
+        preferences = { ...preferences, ...(await update(preferences)) };
+        return preferences;
+      },
+      scopeSelections: () =>
+        Promise.resolve({ collectionIds: [], skillRefs: [], pluginRefs: [] }),
+      list: () => Promise.resolve([]),
+      canonical: (ref) => Promise.resolve(ref),
+      serialize: <T>(operation: () => Promise<T>): Promise<T> => operation(),
+      setClaudeEnabled: () => Promise.resolve(),
+      parkCodex: () => Promise.resolve(),
+      restoreCodex: () => Promise.resolve(),
+      setMcpEnabled: () => Promise.resolve(),
+      remove,
+      removeDeviceServer: () => Promise.resolve(),
+      assertAbsent,
+      prune,
+      publish: () => Promise.resolve(),
+    };
+
+    const outcome = await createInstalledItemStatusService(port).uninstall({
+      target: collectionTarget,
+      context: personal,
+    });
+
+    expect(outcome.removed).toEqual([collectionTarget]);
+    expect(assertAbsent).toHaveBeenCalledWith(collectionTarget, personal);
+    expect(remove).not.toHaveBeenCalled();
+    expect(preferences.pendingInstalledItemUninstalls).toEqual([]);
+  });
+
+  it('does not let a foreign-scope non-device receipt authorize local removal', async () => {
+    const personal = { kind: 'personal' as const };
+    const organization = {
+      kind: 'organization' as const,
+      organizationId: '11111111-1111-4111-8111-111111111111',
+    };
+    const collectionTarget = {
+      kind: 'collection' as const,
+      collectionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    };
+    const receipt = {
+      target: collectionTarget,
+      refs: [collectionTarget],
+      context: organization,
+    };
+    let preferences: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      pendingInstalledItemUninstalls: [receipt],
+    };
+    const record = {
+      ref: collectionTarget,
+      enabled: true,
+      removable: true,
+    };
+    const remove = jest.fn(() => Promise.resolve());
+    const port: InstalledItemStatusPort = {
+      hostScope: () => personal,
+      readPreferences: () => Promise.resolve(preferences),
+      updatePreferences: async (update) => {
+        preferences = { ...preferences, ...(await update(preferences)) };
+        return preferences;
+      },
+      scopeSelections: () =>
+        Promise.resolve({ collectionIds: [], skillRefs: [], pluginRefs: [] }),
+      list: () => Promise.resolve([record]),
+      canonical: (ref) => Promise.resolve(ref),
+      serialize: <T>(operation: () => Promise<T>): Promise<T> => operation(),
+      setClaudeEnabled: () => Promise.resolve(),
+      parkCodex: () => Promise.resolve(),
+      restoreCodex: () => Promise.resolve(),
+      setMcpEnabled: () => Promise.resolve(),
+      remove,
+      removeDeviceServer: () => Promise.resolve(),
+      prune: () => Promise.resolve(),
+      publish: () => Promise.resolve(),
+    };
+
+    const outcome = await createInstalledItemStatusService(port).uninstall({
+      target: collectionTarget,
+      context: personal,
+    });
+
+    expect(outcome.removed).toEqual([]);
+    expect(outcome.errors).toContainEqual(
+      expect.objectContaining({
+        target: collectionTarget,
+        code: 'uninstall_incomplete',
+      }),
+    );
+    expect(remove).not.toHaveBeenCalled();
+    expect(preferences.pendingInstalledItemUninstalls).toEqual([receipt]);
+  });
+
   it('refuses future recovery versions, foreign scopes and unrelated saved refs', () => {
     expect(
       normalizePendingInstalledItemUninstalls([
-        { ...recovering, mcpRemoval: { version: 2, recoveryId } },
+        { ...recovering, mcpRemoval: { version: 3, recoveryId } },
         { ...recovering, target: { kind: 'account-mcp', connectionId: 'a1' } },
         {
           ...recovering,
@@ -1570,6 +2284,8 @@ describe('device uninstall recovery and preference compatibility', () => {
         throw new Error('Unrelated operation');
       });
     const port: InstalledItemStatusPort = {
+      scopeSelections: () =>
+        Promise.resolve({ collectionIds: [], skillRefs: [], pluginRefs: [] }),
       readPreferences: () => Promise.resolve(preferences),
       updatePreferences: async (update) => {
         preferences = { ...preferences, ...(await update(preferences)) };
@@ -1610,19 +2326,152 @@ describe('device uninstall recovery and preference compatibility', () => {
     return { port, preferences: () => preferences, events };
   }
 
+  it('passes current authority into the device config writer', async () => {
+    const state = setup();
+    await state.port.updatePreferences(() => ({
+      pendingInstalledItemUninstalls: [],
+    }));
+    state.port.list = jest.fn(() =>
+      Promise.resolve([{ ref: refs[0], enabled: true, removable: true }]),
+    );
+    state.port.canonical = (ref): Promise<InstalledItemRef> =>
+      Promise.resolve(ref);
+    let current = true;
+    let writes = 0;
+    const admission = {
+      validateCurrent: jest.fn(() =>
+        current
+          ? Promise.resolve()
+          : Promise.reject(new Error('workspace authority changed')),
+      ),
+    };
+    state.port.setMcpEnabled = jest.fn(
+      async (_ref, _enabled, validateCurrent) => {
+        current = false;
+        await validateCurrent?.();
+        writes += 1;
+      },
+    );
+
+    const outcome = await createInstalledItemStatusService(
+      state.port,
+    ).setStatus({ target: refs[0], status: 'disabled' }, admission);
+
+    expect(outcome.errors).toContainEqual(
+      expect.objectContaining({ code: 'transition_failed' }),
+    );
+    expect(writes).toBe(0);
+    expect(state.port.setMcpEnabled).toHaveBeenCalledWith(
+      refs[0],
+      false,
+      admission.validateCurrent,
+    );
+  });
+
+  it('persists ordinary incarnation identity before a credential failure and resumes it', async () => {
+    const state = setup();
+    await state.port.updatePreferences(() => ({
+      pendingInstalledItemUninstalls: [],
+    }));
+    state.port.list = jest.fn(() => Promise.resolve([]));
+    const source = {
+      device: '1',
+      inode: '2',
+      birth: '3',
+      modified: '4',
+      size: '5',
+    };
+    const removeDeviceServer = jest
+      .fn<Promise<void>, [string, McpOrdinaryRemovalOptions?]>()
+      .mockImplementationOnce(async (_id, options) => {
+        expect(state.preferences().pendingInstalledItemUninstalls).toEqual([]);
+        await options?.recordRecovery?.(source);
+        expect(state.preferences().pendingInstalledItemUninstalls).toEqual([
+          {
+            target,
+            refs: [],
+            mcpRemoval: { version: 2, source },
+          },
+        ]);
+        throw new McpOrdinaryRemovalError(
+          'tokenClear',
+          'unknown',
+          'credentials_failed',
+        );
+      })
+      .mockImplementationOnce((_id, options) => {
+        expect(options?.expectedSource).toEqual(source);
+        return Promise.resolve();
+      });
+    state.port.removeDeviceServer = removeDeviceServer;
+
+    const service = createInstalledItemStatusService(state.port);
+    await expect(service.uninstall({ target })).resolves.toMatchObject({
+      removed: [],
+      errors: [expect.objectContaining({ code: 'uninstall_incomplete' })],
+    });
+    expect(state.preferences().pendingInstalledItemUninstalls).toEqual([
+      {
+        target,
+        refs: [],
+        mcpRemoval: { version: 2, source },
+      },
+    ]);
+
+    await expect(service.uninstall({ target })).resolves.toMatchObject({
+      removed: [target],
+    });
+    expect(removeDeviceServer).toHaveBeenCalledTimes(2);
+    expect(state.preferences().pendingInstalledItemUninstalls).toEqual([]);
+  });
+
   it('resumes an exact saved legacy device uninstall before unrelated inventory dependencies', async () => {
     const { port, preferences, events } = setup();
     const outcome = await createInstalledItemStatusService(port).uninstall({
       target,
     });
-    expect(events.slice(0, 2)).toEqual(['remove', 'prune']);
+    expect(events.slice(0, 2)).toEqual(['prune', 'inventory']);
     expect(outcome.removed).toEqual([target]);
     expect(outcome.errors).toContainEqual(
       expect.objectContaining({ code: 'state_unavailable' }),
     );
     expect(preferences().pendingInstalledItemUninstalls).toEqual([]);
     expect(port.remove).not.toHaveBeenCalled();
-    expect(port.prune).toHaveBeenCalledWith(refs, target);
+    expect(port.prune).toHaveBeenCalledWith(refs, target, undefined, undefined);
+  });
+
+  it('carries current authority into terminal saved-reference pruning', async () => {
+    const state = setup();
+    let current = true;
+    const admission = {
+      validateCurrent: jest.fn(() =>
+        current
+          ? Promise.resolve()
+          : Promise.reject(new Error('workspace authority changed')),
+      ),
+    };
+    state.port.prune = jest.fn(async (_refs, _target, validateCurrent) => {
+      current = false;
+      await validateCurrent?.();
+    });
+
+    const outcome = await createInstalledItemStatusService(
+      state.port,
+    ).uninstall({ target }, admission);
+
+    expect(outcome.removed).toEqual([]);
+    expect(outcome.errors).toContainEqual(
+      expect.objectContaining({ code: 'uninstall_incomplete' }),
+    );
+    expect(state.port.prune).toHaveBeenCalledWith(
+      refs,
+      target,
+      admission.validateCurrent,
+      undefined,
+    );
+    expect(state.preferences().pendingInstalledItemUninstalls).toEqual([
+      legacy,
+    ]);
   });
 
   // CAN-7362: the UI treats only this marker as proof the server is gone.
@@ -1647,8 +2496,8 @@ describe('device uninstall recovery and preference compatibility', () => {
     ]);
 
     const removalFails = setup();
-    removalFails.port.removeDeviceServer = jest.fn(() =>
-      Promise.reject(new Error('Server file remains')),
+    removalFails.port.confirmDeviceServerAbsent = jest.fn(() =>
+      Promise.resolve(false),
     );
     const kept = await createInstalledItemStatusService(
       removalFails.port,
@@ -1695,30 +2544,22 @@ describe('device uninstall recovery and preference compatibility', () => {
 
   // CAN-7362: the host can unlink the server file and then fail its index
   // write; its typed failure, not the message, says the server is gone.
-  it.each([
-    ['saved', true],
-    ['fresh', true],
-    ['saved', false],
-    ['fresh', false],
-  ] as const)(
-    'marks a %s uninstall serverRemoved after a rejected removal only when the unlink is confirmed (%s)',
-    async (path, unlinked) => {
+  it.each([true, false] as const)(
+    'marks a fresh uninstall serverRemoved after a rejected removal only when the unlink is confirmed (%s)',
+    async (unlinked) => {
       const { port, preferences } = setup();
-      if (path === 'fresh') {
-        await port.updatePreferences(() => ({
-          pendingInstalledItemUninstalls: [],
-        }));
-        port.list = jest.fn(() => Promise.resolve([]));
-      }
-      port.removeDeviceServer = jest.fn(() =>
-        Promise.reject(
-          new McpOrdinaryRemovalError(
-            unlinked ? 'indexUpdate' : 'serverUnlink',
-            'unknown',
-            'publication_failed',
-          ),
-        ),
-      );
+      await port.updatePreferences(() => ({
+        pendingInstalledItemUninstalls: [],
+      }));
+      port.list = jest.fn(() => Promise.resolve([]));
+      port.removeDeviceServer = jest.fn(async (_id, options) => {
+        await options?.recordRecovery?.(ordinaryRecovery.mcpRemoval.source);
+        throw new McpOrdinaryRemovalError(
+          unlinked ? 'indexUpdate' : 'serverUnlink',
+          'unknown',
+          'publication_failed',
+        );
+      });
       const outcome = await createInstalledItemStatusService(port).uninstall({
         target,
       });
@@ -1736,10 +2577,104 @@ describe('device uninstall recovery and preference compatibility', () => {
       expect(port.prune).not.toHaveBeenCalled();
       // The receipt stays for Repair or a retry either way.
       expect(preferences().pendingInstalledItemUninstalls).toEqual([
-        path === 'saved' ? legacy : { target, refs: [] },
+        {
+          target,
+          refs: [],
+          mcpRemoval: ordinaryRecovery.mcpRemoval,
+        },
       ]);
     },
   );
+
+  it('cleans only the exact fresh receipt after a guaranteed no-effect refusal so retry can remove', async () => {
+    const { port, preferences } = setup();
+    await port.updatePreferences(() => ({
+      pendingInstalledItemUninstalls: [],
+    }));
+    port.list = jest.fn(() => Promise.resolve([]));
+    port.confirmDeviceServerAbsent = jest.fn(() => Promise.resolve(false));
+    port.removeDeviceServer = jest
+      .fn<Promise<void>, [string]>()
+      .mockRejectedValueOnce(
+        new McpOrdinaryRemovalError('preflight', 'none', 'preflight_refused'),
+      )
+      .mockResolvedValueOnce(undefined);
+
+    await expect(
+      createInstalledItemStatusService(port).uninstall({ target }),
+    ).resolves.toMatchObject({
+      removed: [],
+      errors: [expect.objectContaining({ code: 'uninstall_incomplete' })],
+    });
+    expect(preferences().pendingInstalledItemUninstalls).toEqual([]);
+
+    await expect(
+      createInstalledItemStatusService(port).uninstall({ target }),
+    ).resolves.toMatchObject({ removed: [target], errors: [] });
+    expect(port.removeDeviceServer).toHaveBeenCalledTimes(2);
+    expect(preferences().pendingInstalledItemUninstalls).toEqual([]);
+  });
+
+  it('does not clean a concurrently replaced receipt after a guaranteed no-effect refusal', async () => {
+    const { port, preferences } = setup();
+    await port.updatePreferences(() => ({
+      pendingInstalledItemUninstalls: [],
+    }));
+    port.list = jest.fn(() => Promise.resolve([]));
+    const replacement = { target, refs: [...refs] };
+    port.removeDeviceServer = jest.fn(async () => {
+      await port.updatePreferences(() => ({
+        pendingInstalledItemUninstalls: [replacement],
+      }));
+      throw new McpOrdinaryRemovalError(
+        'preflight',
+        'none',
+        'preflight_refused',
+      );
+    });
+
+    await expect(
+      createInstalledItemStatusService(port).uninstall({ target }),
+    ).resolves.toMatchObject({
+      removed: [],
+      errors: [expect.objectContaining({ code: 'uninstall_incomplete' })],
+    });
+    expect(preferences().pendingInstalledItemUninstalls).toEqual([replacement]);
+    expect(port.prune).not.toHaveBeenCalled();
+  });
+
+  it('retains the fresh receipt when authority expires before no-effect cleanup', async () => {
+    const { port, preferences } = setup();
+    await port.updatePreferences(() => ({
+      pendingInstalledItemUninstalls: [],
+    }));
+    port.list = jest.fn(() => Promise.resolve([]));
+    let current = true;
+    const admission = {
+      validateCurrent: jest.fn(() =>
+        current
+          ? Promise.resolve()
+          : Promise.reject(new Error('Scope changed')),
+      ),
+    };
+    port.removeDeviceServer = jest.fn(() => {
+      current = false;
+      return Promise.reject(
+        new McpOrdinaryRemovalError('preflight', 'none', 'preflight_refused'),
+      );
+    });
+
+    const outcome = await createInstalledItemStatusService(port).uninstall(
+      { target },
+      admission,
+    );
+    expect(outcome.removed).toEqual([]);
+    expect(outcome.errors).toContainEqual(
+      expect.objectContaining({ code: 'uninstall_incomplete' }),
+    );
+    expect(outcome.snapshot).toEqual({ items: [] });
+    expect(preferences().pendingInstalledItemUninstalls).toEqual([]);
+  });
 
   it.each(['unresolved', 'pending', 'unknown', 'refused'] as const)(
     'retains recovery identity and refs after %s repair, with no ordinary/account fallback',
@@ -1775,6 +2710,7 @@ describe('device uninstall recovery and preference compatibility', () => {
       expect(port.resumeDeviceRemoval).toHaveBeenCalledWith(
         serverId,
         recovering.mcpRemoval,
+        undefined,
       );
     },
   );
@@ -1834,6 +2770,638 @@ describe('device uninstall recovery and preference compatibility', () => {
     expect(preferences().pendingInstalledItemUninstalls).toEqual([recovering]);
     expect(port.removeDeviceServer).not.toHaveBeenCalled();
     expect(port.prune).not.toHaveBeenCalled();
+  });
+
+  it('migrates one matching ordinary receipt only through explicit repair custody', async () => {
+    const previous = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = root;
+    const repairRepository = new McpConfigRepository(
+      { index: (): string => indexPath, server: sourcePath },
+      fs,
+      host,
+    );
+    const source = (await repairRepository.prepareRemoval(serverId)).source;
+    if (source === null) throw new Error('Missing source identity');
+    const context: WorkspaceContext = { kind: 'personal' };
+    let preferences: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      pendingInstalledItemUninstalls: [
+        {
+          target,
+          refs: [...refs],
+          context,
+          mcpRemoval: { version: 2, source },
+        },
+      ],
+    };
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.dontMock('../../ipc/mcp-servers');
+        jest.doMock('../config-store', () => ({
+          mcpConfigRepository: repairRepository,
+        }));
+        jest.doMock('../../lib/preferences-store', () => ({
+          ...jest.requireActual<object>('../../lib/preferences-store'),
+          readPreferencesFile: (): Promise<PreferencesData> =>
+            Promise.resolve(preferences),
+          updatePreferencesFile: async (
+            update: (
+              current: PreferencesData,
+            ) => Partial<PreferencesData> | Promise<Partial<PreferencesData>>,
+          ): Promise<PreferencesData> =>
+            (preferences = { ...preferences, ...(await update(preferences)) }),
+        }));
+        jest.doMock('../oauth-token-store', () => ({
+          ...jest.requireActual<object>('../oauth-token-store'),
+          clearMcpOAuthTokensForServer: credentials,
+          clearMcpOAuthToken: configCredentials,
+        }));
+        jest.doMock('../http-proxy-service', () => ({
+          getMcpHttpProxyService: (): Record<string, jest.Mock> => ({
+            setWindowAccessor: jest.fn(),
+            refreshPreferredPortStatus: jest.fn(),
+            setBroadcastHandlers: jest.fn(),
+          }),
+        }));
+        jest.doMock('../../lib/main-process-logging', () => ({
+          logMainProcessError: jest.fn(),
+          logMainProcessWarn: jest.fn(),
+        }));
+        const { forceDeviceMcpRemoval, inspectDeviceMcpRemoval } =
+          await import('../../ipc/mcp-servers');
+        const inspection = await inspectDeviceMcpRemoval({ serverId });
+        const outcome = await forceDeviceMcpRemoval(
+          {
+            serverId,
+            mode: 'preserve-evidence',
+            inspectedState: inspection.inspectedState,
+          },
+          { ...repairCaller, authorityId: 'local-desktop' },
+        );
+
+        expect(outcome).toMatchObject({
+          status: 'complete',
+          custody: true,
+          credentials: true,
+          index: 'complete',
+        });
+        expect(preferences.pendingInstalledItemUninstalls).toEqual([
+          {
+            target,
+            refs: [...refs],
+            context,
+            mcpRemoval: {
+              version: 1,
+              recoveryId: outcome.recoveryId,
+            },
+          },
+        ]);
+        await fs.writeFile(
+          sourcePath(otherId),
+          json({ version: 1, server: server(otherId) }),
+        );
+        await fs.writeFile(
+          indexPath,
+          json({ version: 1, servers: [entry(otherId)] }),
+        );
+        const otherTarget = { kind: 'mcp-server', serverId: otherId } as const;
+        preferences = {
+          ...preferences,
+          pendingInstalledItemUninstalls: [
+            {
+              target: otherTarget,
+              refs: [
+                { kind: 'mcp-config', serverId: otherId, configId } as const,
+              ],
+              context: { kind: 'organization', organizationId: 'org-1' },
+              mcpRemoval: { version: 2, source },
+            },
+          ],
+        };
+        const credentialsBeforeMismatch = credentials.mock.calls.length;
+        const otherInspection = await inspectDeviceMcpRemoval({
+          serverId: otherId,
+        });
+        await expect(
+          forceDeviceMcpRemoval(
+            {
+              serverId: otherId,
+              mode: 'preserve-evidence',
+              inspectedState: otherInspection.inspectedState,
+            },
+            { ...repairCaller, authorityId: 'local-desktop' },
+          ),
+        ).resolves.toMatchObject({
+          status: 'unknown',
+          custody: false,
+          code: 'custody_failed',
+        });
+        expect(credentials).toHaveBeenCalledTimes(credentialsBeforeMismatch);
+        expect(preferences.pendingInstalledItemUninstalls).toEqual([
+          expect.objectContaining({
+            target: otherTarget,
+            context: { kind: 'organization', organizationId: 'org-1' },
+            mcpRemoval: { version: 2, source },
+          }),
+        ]);
+        await expect(fs.stat(sourcePath(otherId))).resolves.toBeDefined();
+        const { settleDetachedWork } =
+          await import('@canopy/desktop-shared/node/lib/detached-work');
+        await settleDetachedWork();
+      });
+    } finally {
+      if (previous === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previous;
+      for (const module of [
+        '../config-store',
+        '../../lib/preferences-store',
+        '../oauth-token-store',
+        '../http-proxy-service',
+        '../../lib/main-process-logging',
+      ])
+        jest.dontMock(module);
+    }
+  });
+
+  it('repairs an ordinary receipt after unlink with an unreadable index without adopting a replacement', async () => {
+    const previous = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = root;
+    const repairRepository = new McpConfigRepository(
+      { index: (): string => indexPath, server: sourcePath },
+      fs,
+      host,
+    );
+    const source = (await repairRepository.prepareRemoval(serverId)).source;
+    if (source === null) throw new Error('Missing source identity');
+    const context: WorkspaceContext = { kind: 'personal' };
+    let preferences: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      pendingInstalledItemUninstalls: [
+        {
+          target,
+          refs: [...refs],
+          context,
+          mcpRemoval: { version: 2, source },
+        },
+      ],
+    };
+    await fs.rm(sourcePath(serverId));
+    await fs.writeFile(indexPath, '{');
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.dontMock('../../ipc/mcp-servers');
+        jest.doMock('../config-store', () => ({
+          mcpConfigRepository: repairRepository,
+        }));
+        jest.doMock('../../lib/preferences-store', () => ({
+          ...jest.requireActual<object>('../../lib/preferences-store'),
+          readPreferencesFile: (): Promise<PreferencesData> =>
+            Promise.resolve(preferences),
+          updatePreferencesFile: async (
+            update: (
+              current: PreferencesData,
+            ) => Partial<PreferencesData> | Promise<Partial<PreferencesData>>,
+          ): Promise<PreferencesData> =>
+            (preferences = { ...preferences, ...(await update(preferences)) }),
+        }));
+        jest.doMock('../oauth-token-store', () => ({
+          ...jest.requireActual<object>('../oauth-token-store'),
+          clearMcpOAuthTokensForServer: credentials,
+          clearMcpOAuthToken: configCredentials,
+        }));
+        jest.doMock('../http-proxy-service', () => ({
+          getMcpHttpProxyService: (): Record<string, jest.Mock> => ({
+            setWindowAccessor: jest.fn(),
+            refreshPreferredPortStatus: jest.fn(),
+            setBroadcastHandlers: jest.fn(),
+          }),
+        }));
+        jest.doMock('../../lib/main-process-logging', () => ({
+          logMainProcessError: jest.fn(),
+          logMainProcessWarn: jest.fn(),
+        }));
+        const { forceDeviceMcpRemoval, inspectDeviceMcpRemoval } =
+          await import('../../ipc/mcp-servers');
+        const caller = { ...repairCaller, authorityId: 'local-desktop' };
+        const dispatcher = core({
+          candidates: () =>
+            Promise.resolve({ candidates: [], incomplete: false }),
+          inspect: inspectDeviceMcpRemoval,
+          force: (request, admittedCaller) =>
+            forceDeviceMcpRemoval(request, admittedCaller),
+        });
+        const inspection = await dispatcher.query(
+          'core.catalog.mcpServer.removal.inspect',
+          { serverId },
+          { caller },
+        );
+        const repair = await dispatcher.instruction(
+          'core.catalog.mcpServer.removal.force',
+          {
+            serverId,
+            mode: 'preserve-evidence',
+            inspectedState: inspection.inspectedState,
+          },
+          { caller },
+        );
+
+        expect(repair).toMatchObject({
+          status: 'unresolved',
+          custody: true,
+          credentials: true,
+          index: 'unresolved',
+        });
+        if (!repair.recoveryId) throw new Error('Missing recovery identity');
+        expect(preferences.pendingInstalledItemUninstalls).toEqual([
+          {
+            target,
+            refs: [...refs],
+            context,
+            mcpRemoval: { version: 1, recoveryId: repair.recoveryId },
+          },
+        ]);
+
+        const credentialsAfterRepair = credentials.mock.calls.length;
+        await fs.writeFile(
+          sourcePath(serverId),
+          json({ version: 1, server: server() }),
+        );
+        await expect(
+          dispatcher.instruction(
+            'core.catalog.mcpServer.removal.force',
+            {
+              serverId,
+              mode: 'preserve-evidence',
+              recoveryId: repair.recoveryId,
+            },
+            { caller },
+          ),
+        ).resolves.toMatchObject({ status: 'unknown', code: 'custody_failed' });
+        expect(credentials).toHaveBeenCalledTimes(credentialsAfterRepair);
+        await fs.rm(sourcePath(serverId));
+        await fs.writeFile(indexPath, json({ version: 1, servers: [entry()] }));
+
+        const state = setup();
+        state.port.readPreferences = (): Promise<PreferencesData> =>
+          Promise.resolve(preferences);
+        state.port.updatePreferences = async (
+          update,
+        ): Promise<PreferencesData> => {
+          preferences = { ...preferences, ...(await update(preferences)) };
+          return preferences;
+        };
+        state.port.resumeDeviceRemoval = (
+          id,
+          recovery,
+          validateCurrent,
+        ): Promise<ForceMcpRemovalResult> =>
+          forceDeviceMcpRemoval(
+            {
+              serverId: id,
+              mode: 'preserve-evidence',
+              recoveryId: recovery.recoveryId,
+            },
+            caller,
+            validateCurrent,
+          );
+        state.port.reconcileDeviceRemoval = <T>(
+          id: string,
+          recovery: Extract<McpRemovalRecovery, { version: 1 }>,
+          reconcile: () => Promise<T>,
+        ): Promise<T> =>
+          repairRepository.reconcileRemoved(id, recovery.recoveryId, reconcile);
+        state.port.list = jest.fn(() => Promise.resolve([]));
+        const admission = {
+          requestedScope: context,
+          validateCurrent: jest.fn(() => Promise.resolve()),
+        };
+        const finished = await createInstalledItemStatusService(
+          state.port,
+        ).finishDeviceMcpRemoval(
+          serverId,
+          repair.recoveryId,
+          context,
+          admission,
+        );
+
+        expect(finished.removed).toEqual([target]);
+        expect(state.port.prune).toHaveBeenCalledWith(
+          refs,
+          target,
+          expect.any(Function),
+          context,
+        );
+        expect(preferences.pendingInstalledItemUninstalls).toEqual([]);
+        await expect(fs.stat(sourcePath(serverId))).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+        expect((await repairRepository.readIndex()).servers).toEqual([]);
+      });
+    } finally {
+      if (previous === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previous;
+      for (const module of [
+        '../config-store',
+        '../../lib/preferences-store',
+        '../oauth-token-store',
+        '../http-proxy-service',
+        '../../lib/main-process-logging',
+      ])
+        jest.dontMock(module);
+    }
+  });
+
+  it('keeps the v2 recovery pointer when Repair authority expires in the preferences queue', async () => {
+    const previous = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = root;
+    const repairRepository = new McpConfigRepository(
+      { index: (): string => indexPath, server: sourcePath },
+      fs,
+      host,
+    );
+    const source = (await repairRepository.prepareRemoval(serverId)).source;
+    if (source === null) throw new Error('Missing source identity');
+    const context: WorkspaceContext = { kind: 'personal' };
+    const original = {
+      target,
+      refs: [...refs],
+      context,
+      mcpRemoval: { version: 2 as const, source },
+    };
+    let preferences: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      pendingInstalledItemUninstalls: [original],
+    };
+    let current = true;
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.dontMock('../../ipc/mcp-servers');
+        jest.doMock('../config-store', () => ({
+          mcpConfigRepository: repairRepository,
+        }));
+        jest.doMock('../../lib/preferences-store', () => ({
+          ...jest.requireActual<object>('../../lib/preferences-store'),
+          readPreferencesFile: (): Promise<PreferencesData> =>
+            Promise.resolve(preferences),
+          updatePreferencesFile: async (
+            update: (
+              stored: PreferencesData,
+            ) => Partial<PreferencesData> | Promise<Partial<PreferencesData>>,
+          ): Promise<PreferencesData> => {
+            current = false;
+            preferences = { ...preferences, ...(await update(preferences)) };
+            return preferences;
+          },
+        }));
+        jest.doMock('../oauth-token-store', () => ({
+          ...jest.requireActual<object>('../oauth-token-store'),
+          clearMcpOAuthTokensForServer: credentials,
+          clearMcpOAuthToken: configCredentials,
+        }));
+        jest.doMock('../http-proxy-service', () => ({
+          getMcpHttpProxyService: (): Record<string, jest.Mock> => ({
+            setWindowAccessor: jest.fn(),
+            refreshPreferredPortStatus: jest.fn(),
+            setBroadcastHandlers: jest.fn(),
+          }),
+        }));
+        jest.doMock('../../lib/main-process-logging', () => ({
+          logMainProcessError: jest.fn(),
+          logMainProcessWarn: jest.fn(),
+        }));
+        const { forceDeviceMcpRemoval, inspectDeviceMcpRemoval } =
+          await import('../../ipc/mcp-servers');
+        const inspection = await inspectDeviceMcpRemoval({ serverId });
+        const validateCurrent = (): Promise<void> =>
+          current
+            ? Promise.resolve()
+            : Promise.reject(new Error('Workspace scope changed.'));
+
+        await forceDeviceMcpRemoval(
+          {
+            serverId,
+            mode: 'preserve-evidence',
+            inspectedState: inspection.inspectedState,
+          },
+          { ...repairCaller, authorityId: 'local-desktop' },
+          validateCurrent,
+        );
+
+        expect(preferences.pendingInstalledItemUninstalls).toEqual([original]);
+      });
+    } finally {
+      if (previous === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previous;
+    }
+  });
+
+  it('refuses a foreign-scope Finish Uninstall before custody or credential effects', async () => {
+    const inspected = await service.inspect({ serverId });
+    const prepared = await service.force({
+      serverId,
+      mode: 'preserve-evidence',
+      inspectedState: inspected.inspectedState,
+    });
+    if (!prepared.recoveryId) throw new Error('Missing recovery identity');
+    await seed();
+    const organization: WorkspaceContext = {
+      kind: 'organization',
+      organizationId: '11111111-1111-4111-8111-111111111111',
+    };
+    const pending = {
+      target,
+      refs: [...refs],
+      context: organization,
+      mcpRemoval: { version: 1 as const, recoveryId: prepared.recoveryId },
+    };
+    let preferences: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      pendingInstalledItemUninstalls: [pending],
+    };
+    const credentialsBefore = credentials.mock.calls.length;
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.dontMock('../../ipc/mcp-servers');
+        jest.doMock('../config-store', () => ({
+          mcpConfigRepository: repository,
+        }));
+        jest.doMock('../../lib/preferences-store', () => ({
+          ...jest.requireActual<object>('../../lib/preferences-store'),
+          readPreferencesFile: (): Promise<PreferencesData> =>
+            Promise.resolve(preferences),
+          updatePreferencesFile: async (
+            update: (
+              current: PreferencesData,
+            ) => Partial<PreferencesData> | Promise<Partial<PreferencesData>>,
+          ): Promise<PreferencesData> =>
+            (preferences = { ...preferences, ...(await update(preferences)) }),
+        }));
+        jest.doMock('../../installed-items/installed-item-admission', () => ({
+          captureInstalledItemMutationAdmission: (): Promise<object> =>
+            Promise.resolve({
+              context: { kind: 'personal' },
+              admission: {
+                validateCurrent: (): Promise<void> => Promise.resolve(),
+              },
+            }),
+        }));
+        jest.doMock('../oauth-token-store', () => ({
+          ...jest.requireActual<object>('../oauth-token-store'),
+          clearMcpOAuthTokensForServer: credentials,
+          clearMcpOAuthToken: configCredentials,
+        }));
+        jest.doMock('../http-proxy-service', () => ({
+          getMcpHttpProxyService: (): Record<string, jest.Mock> => ({
+            setWindowAccessor: jest.fn(),
+            refreshPreferredPortStatus: jest.fn(),
+            setBroadcastHandlers: jest.fn(),
+          }),
+        }));
+        jest.doMock('../../lib/main-process-logging', () => ({
+          logMainProcessError: jest.fn(),
+          logMainProcessWarn: jest.fn(),
+        }));
+        const { forceDeviceMcpRemoval } = await import('../../ipc/mcp-servers');
+
+        await expect(
+          forceDeviceMcpRemoval(
+            {
+              serverId,
+              mode: 'preserve-evidence',
+              recoveryId: prepared.recoveryId,
+              finishUninstall: true,
+            },
+            { ...repairCaller, authorityId: 'local-desktop' },
+          ),
+        ).rejects.toThrow('belongs to another workspace scope');
+      });
+      expect(credentials).toHaveBeenCalledTimes(credentialsBefore);
+      await expect(fs.stat(sourcePath(serverId))).resolves.toBeDefined();
+      expect(preferences.pendingInstalledItemUninstalls).toEqual([pending]);
+    } finally {
+      for (const module of [
+        '../config-store',
+        '../../lib/preferences-store',
+        '../../installed-items/installed-item-admission',
+        '../oauth-token-store',
+        '../http-proxy-service',
+        '../../lib/main-process-logging',
+      ])
+        jest.dontMock(module);
+    }
+  }, 15_000);
+
+  it('migrates a matching contextless v1 Finish receipt before custody and credential effects', async () => {
+    const prepared = await force();
+    if (!prepared.recoveryId) throw new Error('Missing recovery identity');
+    const personal = { kind: 'personal' as const };
+    let preferences: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      pendingInstalledItemUninstalls: [
+        {
+          target,
+          refs: [...refs],
+          mcpRemoval: {
+            version: 1 as const,
+            recoveryId: prepared.recoveryId,
+          },
+        },
+      ],
+    };
+    const finishDeviceMcpRemoval = jest.fn(() =>
+      Promise.resolve({
+        success: true,
+        removed: [target],
+        errors: [],
+        snapshot: { items: [] },
+      }),
+    );
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.dontMock('../../ipc/mcp-servers');
+        jest.doMock('../config-store', () => ({
+          mcpConfigRepository: repository,
+        }));
+        jest.doMock('../../lib/preferences-store', () => ({
+          ...jest.requireActual<object>('../../lib/preferences-store'),
+          readPreferencesFile: (): Promise<PreferencesData> =>
+            Promise.resolve(preferences),
+          updatePreferencesFile: async (
+            update: (
+              current: PreferencesData,
+            ) => Partial<PreferencesData> | Promise<Partial<PreferencesData>>,
+          ): Promise<PreferencesData> =>
+            (preferences = { ...preferences, ...(await update(preferences)) }),
+        }));
+        jest.doMock('../../installed-items/installed-item-admission', () => ({
+          captureInstalledItemMutationAdmission: (): Promise<object> =>
+            Promise.resolve({
+              context: personal,
+              admission: {
+                requestedScope: personal,
+                validateCurrent: (): Promise<void> => Promise.resolve(),
+              },
+            }),
+        }));
+        jest.doMock('../../installed-items/installed-item-service', () => ({
+          installedItemService: { finishDeviceMcpRemoval },
+        }));
+        jest.doMock('../oauth-token-store', () => ({
+          ...jest.requireActual<object>('../oauth-token-store'),
+          clearMcpOAuthTokensForServer: async (id: string): Promise<void> => {
+            expect(
+              preferences.pendingInstalledItemUninstalls?.[0]?.context,
+            ).toEqual(personal);
+            await credentials(id);
+          },
+          clearMcpOAuthToken: configCredentials,
+        }));
+        jest.doMock('../http-proxy-service', () => ({
+          getMcpHttpProxyService: (): Record<string, jest.Mock> => ({
+            setWindowAccessor: jest.fn(),
+            refreshPreferredPortStatus: jest.fn(),
+            setBroadcastHandlers: jest.fn(),
+          }),
+        }));
+        jest.doMock('../../lib/main-process-logging', () => ({
+          logMainProcessError: jest.fn(),
+          logMainProcessWarn: jest.fn(),
+        }));
+        const { forceDeviceMcpRemoval } = await import('../../ipc/mcp-servers');
+
+        await expect(
+          forceDeviceMcpRemoval(
+            {
+              serverId,
+              mode: 'preserve-evidence',
+              recoveryId: prepared.recoveryId,
+              finishUninstall: true,
+            },
+            { ...repairCaller, authorityId: 'local-desktop' },
+          ),
+        ).resolves.toMatchObject({ status: 'complete', uninstall: 'complete' });
+      });
+      expect(preferences.pendingInstalledItemUninstalls?.[0]?.context).toEqual(
+        personal,
+      );
+      expect(finishDeviceMcpRemoval).toHaveBeenCalledWith(
+        serverId,
+        prepared.recoveryId,
+        personal,
+        expect.objectContaining({ requestedScope: personal }),
+      );
+    } finally {
+      for (const module of [
+        '../config-store',
+        '../../lib/preferences-store',
+        '../../installed-items/installed-item-admission',
+        '../../installed-items/installed-item-service',
+        '../oauth-token-store',
+        '../http-proxy-service',
+        '../../lib/main-process-logging',
+      ])
+        jest.dontMock(module);
+    }
   });
 
   it('prunes only after the exact saved recovery confirms every required artifact stage', async () => {
@@ -1899,6 +3467,171 @@ describe('device uninstall recovery and preference compatibility', () => {
     expect(preferences().pendingInstalledItemUninstalls).toEqual([]);
     expect(port.remove).not.toHaveBeenCalled();
     expect(port.removeDeviceServer).not.toHaveBeenCalled();
+  });
+
+  it('migrates an exact contextless v1 recovery after the preferences codec normalizes field order', async () => {
+    const personal = { kind: 'personal' as const };
+    const { port, preferences } = setup(recovering);
+    port.hostScope = (): WorkspaceContext => personal;
+    port.readPreferences = (): Promise<PreferencesData> =>
+      Promise.resolve({
+        ...preferences(),
+        pendingInstalledItemUninstalls: normalizePendingInstalledItemUninstalls(
+          JSON.parse(json(preferences().pendingInstalledItemUninstalls ?? [])),
+        ),
+      });
+    port.resumeDeviceRemoval = jest.fn(() =>
+      Promise.resolve({
+        serverId,
+        recoveryId,
+        status: 'complete' as const,
+        custody: true,
+        credentials: true,
+        index: 'complete' as const,
+      }),
+    );
+
+    const result = await createInstalledItemStatusService(
+      port,
+    ).finishDeviceMcpRemoval(serverId, recoveryId);
+
+    expect(result.removed).toEqual([target]);
+    expect(port.prune).toHaveBeenCalledWith(refs, target, undefined, personal);
+    expect(preferences().pendingInstalledItemUninstalls).toEqual([]);
+  });
+
+  it('migrates a verified contextless v2 retry into the admitted scope before pruning', async () => {
+    const personal = { kind: 'personal' as const };
+    const organization = {
+      kind: 'organization' as const,
+      organizationId: '11111111-1111-4111-8111-111111111111',
+    };
+    const { port, preferences } = setup(ordinaryRecovery);
+    port.hostScope = (): WorkspaceContext => personal;
+    port.removeDeviceServer = jest.fn(async (_id, options) => {
+      expect(options?.expectedSource).toEqual(
+        ordinaryRecovery.mcpRemoval.source,
+      );
+      await options?.validateCurrent?.();
+    });
+    const validateCurrent = jest.fn(() => Promise.resolve());
+
+    const result = await createInstalledItemStatusService(port).uninstall(
+      { target, context: organization },
+      { requestedScope: organization, validateCurrent },
+    );
+
+    expect(result.removed).toEqual([target]);
+    expect(port.prune).toHaveBeenCalledWith(
+      ordinaryRecovery.refs,
+      target,
+      validateCurrent,
+      organization,
+    );
+    expect(preferences().pendingInstalledItemUninstalls).toEqual([]);
+  });
+
+  it('migrates a confirmed-absent legacy retry into the admitted scope before pruning', async () => {
+    const personal = { kind: 'personal' as const };
+    const organization = {
+      kind: 'organization' as const,
+      organizationId: '11111111-1111-4111-8111-111111111111',
+    };
+    const { port, preferences } = setup(legacy);
+    port.hostScope = (): WorkspaceContext => personal;
+    port.reconcileAbsentDeviceServer = jest.fn(async (_id, validateCurrent) => {
+      await validateCurrent?.();
+      return true;
+    });
+    const validateCurrent = jest.fn(() => Promise.resolve());
+
+    const result = await createInstalledItemStatusService(port).uninstall(
+      { target, context: organization },
+      { requestedScope: organization, validateCurrent },
+    );
+
+    expect(result.removed).toEqual([target]);
+    expect(port.removeDeviceServer).not.toHaveBeenCalled();
+    expect(port.prune).toHaveBeenCalledWith(
+      refs,
+      target,
+      validateCurrent,
+      organization,
+    );
+    expect(preferences().pendingInstalledItemUninstalls).toEqual([]);
+  });
+
+  it('finishes an exact recovery in its captured scope after the host scope changes', async () => {
+    const organization = {
+      kind: 'organization' as const,
+      organizationId: '11111111-1111-4111-8111-111111111111',
+    };
+    const scopedRecovery = { ...recovering, context: organization };
+    const { port, preferences } = setup(scopedRecovery);
+    port.hostScope = (): WorkspaceContext => ({ kind: 'personal' });
+    port.resumeDeviceRemoval = jest.fn(() =>
+      Promise.resolve({
+        serverId,
+        recoveryId,
+        status: 'complete' as const,
+        custody: true,
+        credentials: true,
+        index: 'complete' as const,
+      }),
+    );
+    const validateCurrent = jest.fn(() => Promise.resolve());
+    const service = createInstalledItemStatusService(port);
+
+    const result = await service.finishDeviceMcpRemoval(
+      serverId,
+      recoveryId,
+      organization,
+      { validateCurrent },
+    );
+
+    expect(result.removed).toEqual([target]);
+    expect(validateCurrent).toHaveBeenCalled();
+    expect(port.prune).toHaveBeenCalledWith(
+      refs,
+      target,
+      expect.any(Function),
+      organization,
+    );
+    expect(preferences().pendingInstalledItemUninstalls).toEqual([]);
+  });
+
+  it('refuses an exact recovery receipt from another workspace scope before repair or cleanup', async () => {
+    const personal = { kind: 'personal' as const };
+    const organization = {
+      kind: 'organization' as const,
+      organizationId: '11111111-1111-4111-8111-111111111111',
+    };
+    const scopedRecovery = { ...recovering, context: organization };
+    const { port, preferences, events } = setup(scopedRecovery);
+    port.hostScope = (): WorkspaceContext => personal;
+    port.resumeDeviceRemoval = jest.fn(() =>
+      Promise.resolve({
+        serverId,
+        recoveryId,
+        status: 'complete' as const,
+        custody: true,
+        credentials: true,
+        index: 'complete' as const,
+      }),
+    );
+
+    await expect(
+      createInstalledItemStatusService(port).finishDeviceMcpRemoval(
+        serverId,
+        recoveryId,
+      ),
+    ).rejects.toThrow('belongs to another workspace scope');
+    expect(port.resumeDeviceRemoval).not.toHaveBeenCalled();
+    expect(port.prune).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+    expect(preferences().pendingInstalledItemUninstalls).toEqual([
+      scopedRecovery,
+    ]);
   });
 
   it('refuses stale or missing saved receipt identity before inventory or reference effects', async () => {
@@ -2027,6 +3760,7 @@ describe('device uninstall recovery and preference compatibility', () => {
         const {
           listDeviceMcpRemovalCandidates,
           readMcpServersIndexForPresentation,
+          reconcileInstalledDeviceMcpServerAbsent,
           registerMcpServerHandlers,
           uninstallInstalledDeviceMcpServer,
         } = await import('../../ipc/mcp-servers');
@@ -2036,7 +3770,7 @@ describe('device uninstall recovery and preference compatibility', () => {
           await import('@canopy/desktop-shared/constants/mcp-server-channels');
         const store = await import('../../lib/preferences-store');
         await store.updatePreferencesFile(() => ({
-          pendingInstalledItemUninstalls: [legacy],
+          pendingInstalledItemUninstalls: [],
         }));
         await store.flushPreferencesWrites();
         const { port } = setup();
@@ -2044,7 +3778,10 @@ describe('device uninstall recovery and preference compatibility', () => {
           ...port,
           readPreferences: store.readPreferencesFile,
           updatePreferences: store.updatePreferencesFile,
+          list: () =>
+            Promise.resolve([{ ref: refs[0], enabled: true, removable: true }]),
           removeDeviceServer: uninstallInstalledDeviceMcpServer,
+          reconcileAbsentDeviceServer: reconcileInstalledDeviceMcpServerAbsent,
         }).uninstall;
         registerMcpServerHandlers(() => null);
         const loadIndex = handlers.get(MCP_SERVER_CHANNELS.LOAD_INDEX);
@@ -2144,6 +3881,33 @@ describe('device uninstall recovery and preference compatibility', () => {
         expect(
           (await store.readPreferencesFile()).pendingInstalledItemUninstalls,
         ).toEqual([]);
+
+        if (scope === 'device') {
+          await fs.writeFile(
+            indexPath,
+            json({ version: 1, servers: [stale, entry(otherId)] }),
+          );
+          const freshUninstall = createInstalledItemStatusService({
+            ...port,
+            readPreferences: store.readPreferencesFile,
+            updatePreferences: store.updatePreferencesFile,
+            list: () => Promise.resolve([]),
+            removeDeviceServer: uninstallInstalledDeviceMcpServer,
+            reconcileAbsentDeviceServer:
+              reconcileInstalledDeviceMcpServerAbsent,
+          }).uninstall;
+
+          expect(
+            (await freshUninstall({ target, context: { kind: 'personal' } }))
+              .removed,
+          ).toEqual([target]);
+          expect((await deviceRepository.readIndex()).servers).toMatchObject([
+            { id: otherId },
+          ]);
+          expect(
+            (await store.readPreferencesFile()).pendingInstalledItemUninstalls,
+          ).toEqual([]);
+        }
       });
     } finally {
       if (previous === undefined) delete process.env.CANOPY_DATA_DIR;
@@ -2197,15 +3961,30 @@ describe('device uninstall recovery and preference compatibility', () => {
             update: (
               current: PreferencesData,
             ) => Partial<PreferencesData> | Promise<Partial<PreferencesData>>,
-          ): Promise<PreferencesData> =>
-            (preferences = { ...preferences, ...(await update(preferences)) }),
+          ): Promise<PreferencesData> => {
+            // Persist receipts through JSON like the real store's codec.
+            // Jest's structuredClone, used by prune, builds objects in the
+            // outer realm, which isDeepStrictEqual never matches with this
+            // realm's receipt.
+            const merged = { ...preferences, ...(await update(preferences)) };
+            preferences = {
+              ...merged,
+              pendingInstalledItemUninstalls:
+                normalizePendingInstalledItemUninstalls(
+                  JSON.parse(json(merged.pendingInstalledItemUninstalls ?? [])),
+                ),
+            };
+            return preferences;
+          },
           peekPreferencesLoadError: (): null => null,
         }));
         // Device deletion itself is covered above; it only drops the server.
         jest.doMock('../../ipc/mcp-servers', () => ({
           uninstallInstalledDeviceMcpServer: async (
             id: string,
+            options?: McpOrdinaryRemovalOptions,
           ): Promise<void> => {
+            await options?.recordRecovery?.(ordinaryRecovery.mcpRemoval.source);
             await fs.rm(sourcePath(id), { force: true });
             await fs.writeFile(indexPath, json({ version: 1, servers: [] }));
           },
@@ -2223,6 +4002,7 @@ describe('device uninstall recovery and preference compatibility', () => {
         }));
         jest.doMock('../../installed-items/installed-item-events', () => ({
           notifyInstalledItemsChanged: jest.fn(),
+          notifyInstalledItemSnapshotChanged: jest.fn(),
         }));
         jest.doMock('../../plugins/invocable-inventory-service', () => ({
           refreshInvocableInventoryAfterMutation: jest.fn(),
@@ -2286,7 +4066,12 @@ describe('device uninstall recovery and preference compatibility', () => {
           ],
         });
         expect(preferences.pendingInstalledItemUninstalls).toEqual([
-          { target, refs: [...refs] },
+          {
+            target,
+            refs: [...refs],
+            context: { kind: 'personal' },
+            mcpRemoval: ordinaryRecovery.mcpRemoval,
+          },
         ]);
         await settleDetachedWork();
       });

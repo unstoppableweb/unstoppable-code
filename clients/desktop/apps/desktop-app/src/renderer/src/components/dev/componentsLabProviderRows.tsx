@@ -121,7 +121,7 @@ const noop = (): void => undefined;
 export function RemoteControlPromoSpecimen(): JSX.Element {
   const brandDisplayName = useContext(LabBrandDisplayNameContext);
   return (
-    <SpecimenPanel title="Download offer inside a Remote Control panel">
+    <SpecimenPanel title="Download offer inside a Remote control panel">
       <SpecimenCell label="Both stores, badges as links (web)" wide>
         <div className="w-full max-w-xl">
           <RemoteControlMobileAppPromo

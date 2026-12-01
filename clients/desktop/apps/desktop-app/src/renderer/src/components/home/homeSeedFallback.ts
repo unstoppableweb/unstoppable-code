@@ -14,6 +14,7 @@ import {
 } from '@/stores/homeComposerStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import type { HomeScope } from './homeScope';
 import { isHomeSendTargetUsable } from './homeSendTarget';
 
 /**
@@ -39,6 +40,7 @@ export interface HomeSeedFallbackNotice {
 export interface HomeSeedFallbackNoticeInput {
   readonly record: HomeSeedFallbackRecord | null;
   readonly workspaceId: string | null;
+  readonly targetUsable: boolean;
   readonly projectLoadWarnings: readonly SidebarItemsLoadWarning[];
   readonly projects: readonly SidebarItem[];
 }
@@ -54,14 +56,15 @@ function lastPathSegment(filePath: string): string | null {
  * Resolves the notice for the current state, or null when it must not show:
  * no record, the target moved off the seeded project, the failed project has
  * no current warning (it loaded or is gone), the warning has no name, or the
- * seeded project is not listed.
+ * seeded project is not listed or cannot take a send.
  */
 export function resolveHomeSeedFallbackNotice(
   input: HomeSeedFallbackNoticeInput,
 ): HomeSeedFallbackNotice | null {
   const { record } = input;
   if (record === null) return null;
-  if (input.workspaceId !== record.seededWorkspaceId) return null;
+  if (!input.targetUsable || input.workspaceId !== record.seededWorkspaceId)
+    return null;
   const warning = input.projectLoadWarnings.find(
     (each) => each.workspaceId === record.unavailableWorkspaceId,
   );
@@ -85,7 +88,9 @@ export function resolveHomeSeedFallbackNotice(
 }
 
 /** The notice for the current state. Read-only; safe on every surface. */
-export function useHomeSeedFallback(): HomeSeedFallbackNotice | null {
+export function useHomeSeedFallback(
+  targetUsable: boolean,
+): HomeSeedFallbackNotice | null {
   const { record, workspaceId } = useHomeComposerStore(
     useShallow((state) => ({
       record: state.seedFallback,
@@ -103,11 +108,27 @@ export function useHomeSeedFallback(): HomeSeedFallbackNotice | null {
       resolveHomeSeedFallbackNotice({
         record,
         workspaceId,
+        targetUsable,
         projectLoadWarnings,
         projects,
       }),
-    [record, workspaceId, projectLoadWarnings, projects],
+    [record, workspaceId, targetUsable, projectLoadWarnings, projects],
   );
+}
+
+export function resolveHomeSeedWorkspace(
+  scope: Pick<HomeScope, 'projects'>,
+  preferredId: string | null,
+  isUsable: (workspaceId: string) => boolean,
+): string | null {
+  if (
+    preferredId !== null &&
+    scope.projects.some((project) => project.id === preferredId) &&
+    isUsable(preferredId)
+  ) {
+    return preferredId;
+  }
+  return scope.projects.find((project) => isUsable(project.id))?.id ?? null;
 }
 
 // Dismissals last for the session, so a later re-seed (for example after
@@ -138,15 +159,14 @@ export function isHomeSeedFallbackDismissed(
 }
 
 /**
- * Whether Home may move the draft back to the recovered project: nothing in
- * it is bound to the fallback project. Plain text carries over; attachments,
- * file and prompt mentions, a scheduled send, a workflow, a branch choice,
- * or a repo choice do not. `newWorktreeBaseTarget` is left out because
+ * Whether Home may follow the recovered project without changing the target
+ * of a draft the user has started. `newWorktreeBaseTarget` is left out because
  * loading branch targets fills it in without a user choice.
  */
 export function canHomeFollowRecoveredProject(
   state: Pick<
     HomeComposerState,
+    | 'text'
     | 'isSending'
     | 'attachments'
     | 'pendingAttachmentImportIds'
@@ -158,6 +178,7 @@ export function canHomeFollowRecoveredProject(
   >,
 ): boolean {
   return (
+    state.text.trim() === '' &&
     !state.isSending &&
     state.attachments.length === 0 &&
     state.pendingAttachmentImportIds.length === 0 &&

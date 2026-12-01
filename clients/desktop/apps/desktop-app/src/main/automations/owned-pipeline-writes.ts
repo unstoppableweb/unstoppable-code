@@ -55,3 +55,34 @@ export async function ownedPipelineSendSharedConnectionWrites(
     ? undefined
     : ownedPipelineSharedConnectionWrites(activity, caller.pipelineId);
 }
+
+/**
+ * CAN-8019: the automation id a converted chat automation's send step carries
+ * as its trusted republish context, under exactly the conditions the write
+ * list uses: the converter's own send step, in a run the automation started
+ * of the pipeline it owns, with no child run, and only while the automation
+ * holds an artifact binding. Any other pipeline, step or run carries none.
+ */
+export async function ownedPipelineSendArtifactRepublishAutomationId(
+  caller: OwnedPipelineSendCaller,
+): Promise<string | undefined> {
+  const { initiator } = caller;
+  if (
+    initiator?.kind !== 'automation' ||
+    caller.jobId !== CHAT_AUTOMATION_JOB ||
+    caller.stepId !== CHAT_AUTOMATION_SEND_STEP ||
+    caller.childId !== undefined ||
+    caller.pipelineId === undefined
+  )
+    return undefined;
+  const { getAutomationsService } = await import('./service');
+  const activity =
+    await getAutomationsService().findActivityForBackgroundAuthorization(
+      initiator.automationId,
+    );
+  return activity !== undefined &&
+    activity.artifactRepublish !== undefined &&
+    ownedPipelineId(activity) === caller.pipelineId
+    ? activity.id
+    : undefined;
+}

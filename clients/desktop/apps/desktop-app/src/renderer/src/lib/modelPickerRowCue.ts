@@ -4,9 +4,9 @@ import type {
 } from '@canopy/desktop-shared/types';
 import {
   isGatewayOnlyModel,
-  isGatewayRoutableModel,
   isOrgGatewayRoute,
 } from '@canopy/execution-engine/lib/gateway-model-availability';
+import { isHostedCreditsRoute } from '@canopy/desktop-shared/lib/default-model-lane';
 import {
   resolveModelPickerRowCue,
   type ModelPickerRowCue,
@@ -89,7 +89,7 @@ export function resolveDesktopModelRowCue(
   const routeSettled = creditsOnly
     ? creditsSettled
     : !availability.loading && creditsSettled;
-  const routable = isGatewayRoutableModel(model);
+  const routable = isHostedCreditsRoute(model);
   const nativeRoute =
     !creditsOnly && billingValue !== 'ai-credits' && availability.nativeAuth;
   const creditsRoute: ModelPickerRowFact = !routeSettled

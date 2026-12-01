@@ -129,7 +129,7 @@ const ORGANIZATION_PRIMARY_KEYS: readonly HeadlineMetricKey[] = [
  * done more efficiently would read as a regression.
  *
  * The digest email declares its own sets in
- * `apps/email-worker/src/email/templates/work-digest.tsx` and reimplements
+ * `packages/events/email-templates/src/templates/work-digest.tsx` and reimplements
  * this same resolver, because no shared package exists that a Node email
  * worker may import. The two are deliberately allowed to diverge on ranking
  * (see that file's doc blocks for the org `Turns`/`Plans` and `Contributors`

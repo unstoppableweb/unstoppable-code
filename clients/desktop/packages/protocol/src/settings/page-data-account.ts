@@ -5,7 +5,7 @@ import {
 import { CoreIntegrationProviderKeyListResultSchema } from '../canopy-core/core/integration/provider-key';
 import { z } from 'zod';
 import type { SettingsRoute } from './routes';
-import type { PublicProfileSettings } from './account';
+import { SOCIAL_PROVIDER_IDS, type PublicProfileSettings } from './account';
 import type {
   AccountDigestDetail,
   DigestArchiveItem,
@@ -230,12 +230,26 @@ export const accountIntegrationsPageDataSchema = z.looseObject({
   }),
 });
 
-/** `/account/security` → `SecurityPanel` props. */
+/**
+ * `/account/security` → `SecurityPanel` props.
+ *
+ * `linkableProviders` (CAN-7959) lists the social providers the panel may
+ * offer to link, in display order; absent means all of them (older servers).
+ * It limits the link action only: a linked provider not listed stays shown
+ * and can still be unlinked. Ids this build doesn't know are dropped rather
+ * than failing the page, so a newer server can add one.
+ */
 export const accountSecurityPageDataSchema = z.looseObject({
   kind: z.literal('account.security'),
   data: z.looseObject({
     brandDisplayName: z.string(),
     emailPasswordAuthEnabled: z.boolean(),
+    linkableProviders: z
+      .array(z.string())
+      .transform((ids) =>
+        SOCIAL_PROVIDER_IDS.filter((provider) => ids.includes(provider)),
+      )
+      .optional(),
   }),
 });
 

@@ -1,5 +1,9 @@
 import type { LocalMemoryScopeRequest } from '@canopy/desktop-shared/types';
-import { getUserMemoryDir, getWorkspaceMemoryDir } from '../../lib/paths';
+import {
+  getBotMemoryDir,
+  getUserMemoryDir,
+  getWorkspaceMemoryDir,
+} from '../../lib/paths';
 
 /**
  * Where a memory scope's files live, as the cloud memory sync design's
@@ -19,6 +23,12 @@ export interface ResolvedLocalMemoryScope {
    */
   signedInAccountId: string | null;
 }
+
+/** Scopes that the account memory sync engine can own. */
+export type LocalMemoryReplicaScopeRequest = Extract<
+  LocalMemoryScopeRequest,
+  { scope: 'user' | 'workspace' }
+>;
 
 /**
  * The account replicas this device holds. The sync engine (CAN-5185)
@@ -51,17 +61,34 @@ export function setLocalMemoryReplicaLocator(
 export function deviceLocalMemoryScopeDir(
   scope: LocalMemoryScopeRequest,
 ): string {
-  return scope.scope === 'user'
-    ? getUserMemoryDir()
-    : getWorkspaceMemoryDir(scope.workspaceId);
+  switch (scope.scope) {
+    case 'user':
+      return getUserMemoryDir();
+    case 'workspace':
+      return getWorkspaceMemoryDir(scope.workspaceId);
+    case 'bot':
+      return getBotMemoryDir(scope.botId);
+  }
 }
 
 function accountReplicaDir(
   accountId: string | null,
-  scope: LocalMemoryScopeRequest,
+  scope: LocalMemoryReplicaScopeRequest,
 ): string | null {
   if (accountId === null) return null;
   return replicaLocator?.replicaDir(accountId, scope) || null;
+}
+
+/** The account-aware folder for user or workspace memory. */
+export function replicaAwareLocalMemoryScopeDir(
+  scope: LocalMemoryReplicaScopeRequest,
+): string {
+  const accountId = replicaLocator?.signedInAccountId() ?? null;
+  const replicaDir = accountReplicaDir(accountId, scope);
+  if (replicaDir !== null) return replicaDir;
+  return scope.scope === 'workspace'
+    ? getWorkspaceMemoryDir(scope.workspaceId)
+    : getUserMemoryDir();
 }
 
 /**
@@ -73,6 +100,15 @@ export function resolveLocalMemoryScope(
   scope: LocalMemoryScopeRequest,
 ): ResolvedLocalMemoryScope {
   const signedInAccountId = replicaLocator?.signedInAccountId() ?? null;
+  if (scope.scope === 'bot') {
+    return {
+      scope,
+      dir: deviceLocalMemoryScopeDir(scope),
+      location: 'device-local',
+      accountId: null,
+      signedInAccountId,
+    };
+  }
   const replicaDir = accountReplicaDir(signedInAccountId, scope);
   return replicaDir !== null
     ? {
@@ -84,7 +120,10 @@ export function resolveLocalMemoryScope(
       }
     : {
         scope,
-        dir: deviceLocalMemoryScopeDir(scope),
+        dir:
+          scope.scope === 'workspace'
+            ? getWorkspaceMemoryDir(scope.workspaceId)
+            : getUserMemoryDir(),
         location: 'device-local',
         accountId: null,
         signedInAccountId,
@@ -93,8 +132,6 @@ export function resolveLocalMemoryScope(
 
 /** The folder {@link resolveLocalMemoryScope} picks for the scope. */
 export function localMemoryScopeDir(scope: LocalMemoryScopeRequest): string {
-  return (
-    accountReplicaDir(replicaLocator?.signedInAccountId() ?? null, scope) ??
-    deviceLocalMemoryScopeDir(scope)
-  );
+  if (scope.scope === 'bot') return deviceLocalMemoryScopeDir(scope);
+  return replicaAwareLocalMemoryScopeDir(scope);
 }

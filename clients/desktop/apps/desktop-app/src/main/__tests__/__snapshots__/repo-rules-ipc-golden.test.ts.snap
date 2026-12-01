@@ -811,7 +811,7 @@ exports[`CAN-4905 repo-rules IPC golden scans a selected checkout and a multi-re
       "revision": 0,
       "scanId": "<uuid>",
       "skipped": [],
-      "worktreeId": "feature-01",
+      "worktreeId": "fc643127-0b74-5b9b-9235-bc70e4aeed24",
     },
   },
 }

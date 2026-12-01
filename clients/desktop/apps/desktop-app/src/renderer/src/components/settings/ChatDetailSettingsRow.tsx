@@ -15,11 +15,12 @@ import { SettingsRow } from './SettingsLayout';
 const SAVE_ERROR_MESSAGE = 'Could not save this setting. Try again.';
 
 /**
- * Display → Appearance → "Chat detail": how much of an agent's work chats
- * show. The picker is shared with web Account → Appearance; this row saves
- * the choice to this computer's preferences, so open chats change as soon as
- * it does, and a change saved in another window shows here too. Saves are
- * optimistic and roll back to the last saved level if they fail.
+ * Appearance → "Chat detail": how much of an agent's work chats show, as
+ * one segmented control with the chosen level described under the label. The picker is shared with web Account →
+ * Appearance; this row saves the choice to this computer's preferences, so
+ * open chats change as soon as it does, and a change saved in another window
+ * shows here too. Saves are optimistic and roll back to the last saved level
+ * if they fail.
  */
 export function ChatDetailSettingsRow(): JSX.Element {
   const detail = useChatDetailStore((state) => state.detail);
@@ -44,11 +45,12 @@ export function ChatDetailSettingsRow(): JSX.Element {
   return (
     <SettingsRow
       label={CHAT_DETAIL_LABEL}
-      description={CHAT_DETAIL_COPY[detail].description}
+      description={hydrated ? CHAT_DETAIL_COPY[detail].description : undefined}
       dataTestId="settings-chat-detail-row"
       control={
         <ChatDetailControl
           value={hydrated ? detail : null}
+          disabled={!hydrated}
           onChange={handleChange}
         />
       }

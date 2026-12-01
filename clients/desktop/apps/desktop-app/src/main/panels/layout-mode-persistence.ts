@@ -8,6 +8,7 @@ import {
   savePanelLayoutModeFile,
   type PanelLayoutModeFileTarget,
 } from '@canopy/desktop-shared/node/lib/panel-layout-mode';
+import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { getWorktreePanelLayoutModeFilePath } from '../lib/paths';
 
 function target(
@@ -16,7 +17,9 @@ function target(
 ): PanelLayoutModeFileTarget {
   return {
     workspaceId: projectId,
-    worktreeId,
+    // The file sits under the worktree's storage key, which a row created
+    // before the UUID switch keeps; the path check compares that folder name.
+    worktreeId: worktreeStorageKey(projectId, worktreeId),
     filePath: getWorktreePanelLayoutModeFilePath(projectId, worktreeId),
   };
 }

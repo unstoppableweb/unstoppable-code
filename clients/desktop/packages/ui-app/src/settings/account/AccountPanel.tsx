@@ -6,18 +6,19 @@ import {
   type ChangeEvent,
   type FormEvent,
   type JSX,
+  type CSSProperties,
 } from 'react';
 import {
   Button,
-  SettingsRowsRow,
-  TextInput,
+  DelayedLoadingPlaceholder,
   ErrorBanner,
+  SettingsRowsGroup,
+  SettingsRowsRow,
+  SettingsRowsSection,
+  SettingsRowsValue,
+  Skeleton,
+  TextInput,
 } from '@canopy/ui-shared/components';
-import {
-  SETTINGS_CARD_ROW_CLASS,
-  SettingsCard,
-} from '@canopy/ui-shared/components/settings/SettingsCard';
-import { capitalizeFirstLetter } from '@canopy/ui-shared/lib';
 import {
   ALLOWED_AVATAR_MIME_TYPES,
   PROFILE_NAME_MAX_LENGTH,
@@ -25,53 +26,128 @@ import {
 } from '@canopy/protocol/settings/account';
 import { useSettingsPrivacy } from '../host';
 import { MemberAvatar } from '../organization/MemberAvatar';
+import { Pencil } from '@canopy/ui-shared/icons/AppIcons';
 import { useProfileEditor } from '../organization/profile/use-profile-editor';
+import { useAccountDeviceSlots } from './account-device-slots';
+import type {
+  AccountIdentityData,
+  AccountPageDataLoad,
+} from './account-page-data';
 import { withPrivacyClass } from './privacy-class';
+import { useFollowingDraft } from './use-following-draft';
 
 const AVATAR_INPUT_ACCEPT = ALLOWED_AVATAR_MIME_TYPES.join(',');
-const ROW_LABEL_CLASS = 'text-s font-medium fg-primary';
-const ROW_DESCRIPTION_CLASS = 'text-xs text-pretty fg-secondary';
+
+/**
+ * Hides a circle of the avatar under the 28px edit button, which sits 8px
+ * out from the avatar's top right corner: its center is 6px in from each
+ * edge, and the cut is the button's 14px radius plus a 3px gap.
+ */
+const AVATAR_CUTOUT_STYLE: CSSProperties = {
+  maskImage:
+    'radial-gradient(circle 17px at calc(100% - 6px) 6px, transparent 16.5px, black 17px)',
+};
 
 export interface AccountPanelProps {
   /** Signed-in user's current display name (server session). */
   initialName: string;
   /** Signed-in user's current avatar URL, or `null` for initials. */
   initialImage: string | null;
-  /** Signed-in user's global role (e.g. `ADMIN`), shown on the profile rows. */
-  role: string;
   /** Signed-in user's sign-in email, shown read-only. */
   email: string;
+  /**
+   * Show the host's device row (Switch account). Off for the loading
+   * skeleton's sample rows, which must not start the device's own reads.
+   */
+  deviceRows?: boolean;
 }
 
 /**
- * "Account" page content: one Profile section whose rows hold the owner's
- * photo, name, sign-in email and role. The public profile and billing
- * surfaces have their own pages, so this panel needs no data fetch. Kept
- * separate from `SecurityPanel` so each account page owns its content.
+ * The Account page's Profile section: the signed-in person shown large
+ * (photo, name, email) above the Name row, then this device's "Switch
+ * account" row where the host has one. The account's role
+ * is an organization fact with nothing to set, so it is not shown here.
  */
 export function AccountPanel({
   initialName,
   initialImage,
-  role,
   email,
+  deviceRows = true,
 }: AccountPanelProps): JSX.Element {
+  const slots = useAccountDeviceSlots();
   return (
-    <SettingsCard title="Profile" testId="account-profile-section">
-      <ProfileSection initialName={initialName} initialImage={initialImage} />
-      <AccountBasicsSection email={email} />
-      <div className={SETTINGS_CARD_ROW_CLASS}>
-        <div className={ROW_LABEL_CLASS}>Role</div>
-        <span className="text-s fg-secondary" data-testid="account-role">
-          {capitalizeFirstLetter(role.toLowerCase())}
-        </span>
-      </div>
-    </SettingsCard>
+    <SettingsRowsSection
+      ariaLabel="Profile"
+      dataTestId="account-profile-section"
+    >
+      <ProfileSection
+        initialName={initialName}
+        initialImage={initialImage}
+        email={email}
+        after={
+          slots !== null && deviceRows ? <slots.SwitchAccountRow /> : undefined
+        }
+      />
+    </SettingsRowsSection>
+  );
+}
+
+const SAMPLE_IDENTITY: AccountIdentityData = {
+  initialName: 'Your name',
+  initialImage: null,
+  role: 'USER',
+  email: 'name@example.com',
+};
+
+/**
+ * The Profile section for a route that reads the identity itself (Security):
+ * the sample rows under a skeleton while it loads, the load failure with
+ * Try again, then the section.
+ */
+export function AccountProfileSection({
+  identity,
+}: {
+  readonly identity: AccountPageDataLoad<AccountIdentityData>;
+}): JSX.Element {
+  if (identity.status === 'ready') {
+    return (
+      <AccountPanel
+        initialName={identity.data.initialName}
+        initialImage={identity.data.initialImage}
+        email={identity.data.email}
+      />
+    );
+  }
+  if (identity.status === 'error') {
+    return (
+      <SettingsRowsSection title="Profile" dataTestId="account-profile-section">
+        <ErrorBanner
+          errorSource="account-profile-section"
+          className=""
+          error={identity.error.copy}
+          details={identity.error.details}
+          onRetry={identity.retry}
+        />
+      </SettingsRowsSection>
+    );
+  }
+  return (
+    <DelayedLoadingPlaceholder>
+      <Skeleton loading label="Loading your profile">
+        <AccountPanel
+          initialName={SAMPLE_IDENTITY.initialName}
+          initialImage={SAMPLE_IDENTITY.initialImage}
+          email={SAMPLE_IDENTITY.email}
+          deviceRows={false}
+        />
+      </Skeleton>
+    </DelayedLoadingPlaceholder>
   );
 }
 
 /**
- * The read-only Email row: the address the user signs in with. Sign-in
- * methods, password and two-factor are managed on Security.
+ * The read-only Email row: the address the user signs in with. How they sign
+ * in is the Sign-in section's.
  */
 export function AccountBasicsSection({
   email,
@@ -80,29 +156,32 @@ export function AccountBasicsSection({
 }): JSX.Element {
   const { blockClassName } = useSettingsPrivacy();
   return (
-    <div
-      className={SETTINGS_CARD_ROW_CLASS}
-      data-testid="account-basics-section"
-    >
-      <div className="min-w-0">
-        <div className={ROW_LABEL_CLASS}>Email</div>
-        <p
-          className={withPrivacyClass(
-            `${ROW_DESCRIPTION_CLASS} truncate`,
-            blockClassName,
-          )}
-          data-testid="account-email"
-        >
-          {email}
-        </p>
-      </div>
-    </div>
+    <SettingsRowsRow
+      label="Email"
+      fact
+      dataTestId="account-basics-section"
+      control={
+        <span className={withPrivacyClass('min-w-0', blockClassName)}>
+          <SettingsRowsValue dataTestId="account-email">
+            {email}
+          </SettingsRowsValue>
+        </span>
+      }
+    />
   );
 }
 
 interface ProfileSectionProps {
   initialName: string;
   initialImage: string | null;
+  /**
+   * The sign-in email. When given, the section opens with the person shown
+   * large and centered (photo with an edit button on its corner, a name you
+   * edit in place, email) in place of the Photo and Name rows.
+   */
+  email?: string;
+  /** Rows after Photo and Name in the same group. */
+  after?: JSX.Element;
 }
 
 /**
@@ -113,13 +192,31 @@ interface ProfileSectionProps {
 export function ProfileSection({
   initialName,
   initialImage,
+  email,
+  after,
 }: ProfileSectionProps): JSX.Element {
   const [name, setName] = useState(initialName);
-  const [draft, setDraft] = useState(initialName);
   const [image, setImage] = useState<string | null>(initialImage);
+  // A host can paint this from the data it last read, then read again: the
+  // name and photo read again (changed elsewhere) replace what is shown.
+  // Compared with the last values read, not with what is shown: the same
+  // values in a new render must not undo what a save here answered since.
+  const [readName, setReadName] = useState(initialName);
+  if (readName !== initialName) {
+    setReadName(initialName);
+    setName(initialName);
+  }
+  const [readImage, setReadImage] = useState(initialImage);
+  if (readImage !== initialImage) {
+    setReadImage(initialImage);
+    setImage(initialImage);
+  }
+  // A name being typed is kept; untouched text follows the saved name.
+  const [draft, setDraft] = useFollowingDraft(name);
   const editor = useProfileEditor();
   const { blockClassName } = useSettingsPrivacy();
   const inputRef = useRef<HTMLInputElement>(null);
+  const cancelNameRef = useRef(false);
 
   const handlePick = (event: ChangeEvent<HTMLInputElement>): void => {
     const file = event.target.files?.[0];
@@ -162,54 +259,151 @@ export function ProfileSection({
 
   return (
     <>
-      <div className={SETTINGS_CARD_ROW_CLASS}>
-        <div className="min-w-0">
-          <div className={ROW_LABEL_CLASS}>Photo</div>
-          <p className={ROW_DESCRIPTION_CLASS}>
-            PNG, JPEG or GIF, shown wherever your name appears.
-          </p>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <MemberAvatar name={name} image={image} size="lg" />
-          <Button
-            size="compact"
-            variant="secondary"
-            onClick={() => inputRef.current?.click()}
-            disabled={editor.busy}
-            data-testid="profile-avatar-edit"
-          >
-            Change
-          </Button>
-          {image ? (
-            <Button
-              size="compact"
-              variant="secondary"
-              onClick={handleRemove}
-              disabled={editor.busy}
-              data-testid="profile-avatar-remove"
+      {email !== undefined ? (
+        <div
+          className="flex flex-col items-center gap-2 pb-2 pt-8 text-center"
+          data-testid="account-profile-header"
+        >
+          {/* The padding sets the name 12px under the avatar. */}
+          <div className="relative pb-1">
+            {/* The edit button's shape, plus a 3px gap, is cut out of the
+                avatar, so the button reads as set into its corner. */}
+            <span className="block" style={AVATAR_CUTOUT_STYLE}>
+              <MemberAvatar name={name} image={image} size="2xl" />
+            </span>
+            <span className="absolute -right-2 -top-2">
+              <Button
+                size="compact"
+                iconOnly
+                variant="secondary"
+                onClick={() => inputRef.current?.click()}
+                disabled={editor.busy}
+                aria-label="Change profile photo"
+                data-testid="profile-avatar-edit"
+              >
+                <Pencil size={14} />
+              </Button>
+            </span>
+            <input
+              ref={inputRef}
+              type="file"
+              accept={AVATAR_INPUT_ACCEPT}
+              className="sr-only"
+              data-testid="profile-avatar-input"
+              onChange={handlePick}
+            />
+          </div>
+          <div className="flex w-full min-w-0 flex-col items-center">
+            <form
+              className={withPrivacyClass('flex max-w-full', blockClassName)}
+              onSubmit={handleNameSubmit}
             >
-              Remove
-            </Button>
-          ) : null}
-          <input
-            ref={inputRef}
-            type="file"
-            accept={AVATAR_INPUT_ACCEPT}
-            className="sr-only"
-            data-testid="profile-avatar-input"
-            onChange={handlePick}
-          />
+              <TextInput
+                id="profile-name-input"
+                inPlace
+                align="center"
+                required
+                aria-label="Name"
+                maxLength={PROFILE_NAME_MAX_LENGTH}
+                value={draft}
+                disabled={editor.busy}
+                onChange={(event) => setDraft(event.target.value)}
+                onFocus={editor.clearError}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Escape') return;
+                  // Leaving the field saves; Escape leaves without saving.
+                  cancelNameRef.current = true;
+                  event.currentTarget.blur();
+                }}
+                onBlur={() => {
+                  if (cancelNameRef.current) {
+                    cancelNameRef.current = false;
+                    setDraft(name);
+                    return;
+                  }
+                  saveName();
+                }}
+                data-testid="profile-name-input"
+              />
+            </form>
+            <span
+              // `max-w-full`: a centred line that never wraps is as wide as
+              // its text, so a long address ran out of the page both ways.
+              className={withPrivacyClass(
+                'max-w-full truncate text-s fg-secondary',
+                blockClassName,
+              )}
+              title={email}
+              data-testid="account-email"
+            >
+              {email}
+            </span>
+          </div>
+          <div className="flex w-full flex-col items-center gap-2 pt-3">
+            {image ? (
+              <Button
+                size="compact"
+                variant="ghost"
+                onClick={handleRemove}
+                disabled={editor.busy}
+                data-testid="profile-avatar-remove"
+              >
+                Remove photo
+              </Button>
+            ) : null}
+            {after}
+          </div>
         </div>
-      </div>
-      <form className={SETTINGS_CARD_ROW_CLASS} onSubmit={handleNameSubmit}>
-        <div className="min-w-0 flex-1">
+      ) : null}
+      {email !== undefined ? null : (
+        <SettingsRowsGroup dataTestId="account-profile-rows">
+          <SettingsRowsRow
+            label="Photo"
+            description="PNG, JPEG or GIF, shown wherever your name appears."
+            dataTestId="account-photo-row"
+            control={
+              <>
+                <MemberAvatar name={name} image={image} size="lg" />
+                <Button
+                  size="compact"
+                  variant="secondary"
+                  onClick={() => inputRef.current?.click()}
+                  disabled={editor.busy}
+                  data-testid="profile-avatar-edit"
+                >
+                  Change
+                </Button>
+                {image ? (
+                  <Button
+                    size="compact"
+                    variant="secondary"
+                    onClick={handleRemove}
+                    disabled={editor.busy}
+                    data-testid="profile-avatar-remove"
+                  >
+                    Remove
+                  </Button>
+                ) : null}
+                <input
+                  ref={inputRef}
+                  type="file"
+                  accept={AVATAR_INPUT_ACCEPT}
+                  className="sr-only"
+                  data-testid="profile-avatar-input"
+                  onChange={handlePick}
+                />
+              </>
+            }
+          />
           <SettingsRowsRow
             label="Name"
             htmlFor="profile-name-input"
             description="How you appear on your profile and in organizations."
+            dataTestId="account-name-row"
             control={
-              <div
+              <form
                 className={withPrivacyClass('w-52 shrink-0', blockClassName)}
+                onSubmit={handleNameSubmit}
               >
                 <TextInput
                   id="profile-name-input"
@@ -223,22 +417,21 @@ export function ProfileSection({
                   onBlur={saveName}
                   data-testid="profile-name-input"
                 />
-              </div>
+              </form>
             }
           />
-        </div>
-      </form>
+          {after}
+        </SettingsRowsGroup>
+      )}
       {editor.error ? (
-        <div className="pb-3">
-          <ErrorBanner
-            errorSource="profile-section-editor"
-            className=""
-            error={editor.error.copy}
-            {...(editor.error.details !== undefined
-              ? { details: editor.error.details }
-              : {})}
-          />
-        </div>
+        <ErrorBanner
+          errorSource="profile-section-editor"
+          className=""
+          error={editor.error.copy}
+          {...(editor.error.details !== undefined
+            ? { details: editor.error.details }
+            : {})}
+        />
       ) : null}
     </>
   );

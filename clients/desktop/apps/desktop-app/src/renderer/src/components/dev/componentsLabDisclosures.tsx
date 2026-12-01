@@ -5,11 +5,10 @@ import {
   DisclosureChevron,
   DisclosureToggle,
   SidebarSectionToggle,
-  SidebarToggleRow,
+  SidebarMoreRow,
   type DisclosureChevronDirection,
   type DisclosureToggleVariant,
 } from '@canopy/ui-shared/components';
-import { ArchiveIcon, ChatIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   FocusOnMount,
   SpecimenCell,
@@ -342,57 +341,45 @@ function SidebarSectionToggleSection(): JSX.Element {
   );
 }
 
-function SidebarToggleRowSection(): JSX.Element {
+function SidebarMoreRowSection(): JSX.Element {
   const [expanded, setExpanded] = useState(false);
   return (
-    <SpecimenPanel title="SidebarToggleRow">
+    <SpecimenPanel title="SidebarMoreRow">
       <SpecimenGrid min={240}>
-        <SpecimenCell label="show all, closed">
+        <SpecimenCell label="more, closed">
           <div className="flex w-56">
-            <SidebarToggleRow
-              label="Show all"
+            <SidebarMoreRow
               expanded={false}
               onToggle={noop}
-              ariaLabel="Show all 12 chats"
-              count={12}
+              ariaLabel="More, show all 12 chats"
+              count={7}
             />
           </div>
         </SpecimenCell>
-        <SpecimenCell label="show all, open">
+        <SpecimenCell label="less, open">
           <div className="flex w-56">
-            <SidebarToggleRow
-              label="Show fewer"
+            <SidebarMoreRow
               expanded
               onToggle={noop}
-              ariaLabel="Show fewer chats"
-              count={12}
+              ariaLabel="Less, show fewer chats"
+              count={7}
             />
           </div>
         </SpecimenCell>
-        <SpecimenCell label="with a leading mark, closed">
+        <SpecimenCell label="named list, live">
           <div className="flex w-56">
-            <SidebarToggleRow
-              label="Archived (4)"
-              expanded={false}
-              onToggle={noop}
-              leading={<ArchiveIcon size="md" />}
-            />
-          </div>
-        </SpecimenCell>
-        <SpecimenCell label="with a leading mark, live">
-          <div className="flex w-56">
-            <SidebarToggleRow
-              label="Archived (4)"
+            <SidebarMoreRow
+              label="Archived"
+              count={4}
               expanded={expanded}
               onToggle={(): void => setExpanded((value) => !value)}
-              leading={<ChatIcon size="md" />}
             />
           </div>
         </SpecimenCell>
         <SpecimenCell label="long label truncates">
           <div className="flex w-36">
-            <SidebarToggleRow
-              label="Archived worktrees and their chats (128)"
+            <SidebarMoreRow
+              label="Archived worktrees and their chats"
               expanded={false}
               onToggle={noop}
               count={128}
@@ -410,7 +397,7 @@ export function DisclosuresSpecimen(): JSX.Element {
     <div className="flex flex-col gap-6">
       <DisclosureSection />
       <SidebarSectionToggleSection />
-      <SidebarToggleRowSection />
+      <SidebarMoreRowSection />
       <DisclosureToggleSection />
       <DisclosureButtonSection />
       <DisclosureChevronSection />

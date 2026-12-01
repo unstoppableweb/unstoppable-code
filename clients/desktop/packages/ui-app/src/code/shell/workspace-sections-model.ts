@@ -1,4 +1,7 @@
-import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import {
+  isPairedComputerId,
+  parseAuthorityQualifiedId,
+} from '@canopy/protocol/authority-qualified-id';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   NEW_WORKTREE_DISPLAY_NAME,
@@ -158,6 +161,35 @@ export function snapshotWorkspaceMatchesContext(
   );
 }
 
+/**
+ * Paired computers' rows, each computer's together in the order its rows
+ * come (its lowest `order` first), then by pin and order within it: a
+ * pinned row leads its own computer's rows, never another's (CAN-8093).
+ */
+function orderPairedWorktrees(
+  paired: readonly SnapshotWorktree[],
+): SnapshotWorktree[] {
+  const computerOf = (worktree: SnapshotWorktree): string =>
+    parseAuthorityQualifiedId(worktree.localId)?.authorityId ?? '';
+  const firstOrder = new Map<string, number>();
+  for (const worktree of paired) {
+    const computer = computerOf(worktree);
+    const order = worktree.order ?? 0;
+    const seen = firstOrder.get(computer);
+    if (seen === undefined || order < seen) firstOrder.set(computer, order);
+  }
+  return [...paired].sort((first, second) => {
+    const left = computerOf(first);
+    const right = computerOf(second);
+    if (left !== right)
+      return (
+        (firstOrder.get(left) ?? 0) - (firstOrder.get(right) ?? 0) ||
+        left.localeCompare(right)
+      );
+    return compareWorktrees(first, second);
+  });
+}
+
 export function partitionWorktrees(
   worktrees: readonly SnapshotWorktree[],
   workspaceLocalId: string,
@@ -174,7 +206,7 @@ export function partitionWorktrees(
   // their computer order so recency sorting never moves a peer ahead of local.
   const ordered = [
     ...orderWorktreesForSidebar(local, mode),
-    ...paired.sort(compareWorktrees),
+    ...orderPairedWorktrees(paired),
   ];
   return {
     visible: ordered.filter((worktree) => worktree.hidden !== true),
@@ -367,6 +399,8 @@ export interface PendingWorktreeCreate {
    */
   readonly key: string;
   readonly claimed: boolean;
+  /** The claimed checkout name the pending row shows, when `claimed`. */
+  readonly claimedName?: string;
   /** The workspace's worktree ids when the create was dispatched. */
   readonly baseline: ReadonlySet<string>;
   readonly groupId?: string;
@@ -384,24 +418,49 @@ export interface PendingWorktreeCreate {
   readonly attempt: { readonly selectionRevision: number };
 }
 
+/** A pending create's claims: the new worktree's id and checkout name. */
+export interface PendingWorktreeClaim {
+  readonly worktreeId: string;
+  readonly worktreeName: string;
+}
+
 /**
- * A pending create's claim: an id `pickUniqueAnimalName` draws for the
- * workspace's published `worktreeIdClaimPrefix`, or `undefined` when the
- * workspace does not publish one (a host that names every worktree itself).
- * The prefix is `''` in production, so presence is tested, not truthiness.
+ * A pending create's claims, or `undefined` when the workspace does not
+ * publish `worktreeIdClaimPrefix` (a host that names every worktree itself).
+ * The id is a fresh UUID, so the pending row keeps it once the host lists
+ * the worktree. The name is one `pickUniqueAnimalName` draws for the
+ * published prefix, which is `''` in production, so presence is tested, not
+ * truthiness.
  *
- * Only the ids this client can see are avoided. The host also skips ids that
- * archived or quarantined worktrees reserve, and then names the worktree
- * itself; the pending row re-keys once to the host's id. That rare swap is
- * accepted rather than publishing the host's reserved ids in the snapshot.
+ * Only the names this client can see are avoided. The host also skips names
+ * that archived or quarantined worktrees reserve, and then names the
+ * worktree itself; the pending row's name then changes once. That rare swap
+ * is accepted rather than publishing the host's reserved names in the
+ * snapshot.
  */
-export function claimPendingWorktreeId(
+export function claimPendingWorktree(
   workspace: Pick<SnapshotWorkspace, 'worktreeIdClaimPrefix'>,
-  existingIds: ReadonlySet<string>,
-): string | undefined {
+  existingNames: ReadonlySet<string>,
+): PendingWorktreeClaim | undefined {
   const prefix = workspace.worktreeIdClaimPrefix;
   if (prefix === undefined) return undefined;
-  return pickUniqueAnimalName(existingIds, { prefix });
+  return {
+    worktreeId: globalThis.crypto.randomUUID(),
+    worktreeName: pickUniqueAnimalName(existingNames, { prefix }),
+  };
+}
+
+/** The checkout names of a workspace's listed worktrees. */
+export function workspaceWorktreeNames(
+  workspaceLocalId: string,
+  worktrees: readonly SnapshotWorktree[],
+): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const worktree of worktrees) {
+    if (worktree.workspaceLocalId !== workspaceLocalId) continue;
+    names.add(worktree.displayName ?? worktree.localId);
+  }
+  return names;
 }
 
 /** The local id the pending row renders with (its React key and `data-worktree-id`). */
@@ -485,6 +544,9 @@ export function buildPendingCreateWorktree(
     workspaceLocalId: workspace.localId,
     branch: '',
     label: NEW_WORKTREE_DISPLAY_NAME,
+    ...(entry.claimedName === undefined
+      ? {}
+      : { displayName: entry.claimedName }),
     setupPhase: 'git-pending',
     createdAt: entry.createdAt,
     order: minOrder === undefined ? 0 : minOrder - 1,

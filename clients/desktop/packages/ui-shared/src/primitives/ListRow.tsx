@@ -633,7 +633,6 @@ const LIST_ROW_FRAME_LAYOUT = {
   'project-inline': 'flex items-center gap-3 py-2',
   'sidebar-account':
     'min-w-0 flex-1 focus-ring flex w-full items-center gap-2 overflow-hidden whitespace-nowrap rounded-row px-2 py-0 text-s font-normal fg-primary pointer-coarse:min-h-11',
-  'sidebar-archive': 'group relative flex min-w-0 items-center rounded-row',
   'changed-file': 'group flex items-center gap-2 px-3 py-1',
   // Focusable (the worktree row's frame takes the keyboard): the shared ring
   // on the row's own corners. Inset, because the rail clips its rows at the

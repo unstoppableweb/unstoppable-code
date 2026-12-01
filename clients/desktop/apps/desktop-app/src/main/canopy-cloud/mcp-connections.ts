@@ -15,6 +15,7 @@ import {
   requestCanopyCloudJson,
   resolveCanopyCloudCredentialContext,
   type CanopyCloudCredentialContext,
+  type CanopyCloudJsonRequestInit,
 } from './client';
 
 import type {
@@ -63,9 +64,10 @@ const CONNECTIONS_PATH = '/api/v1/mcp-connections';
 
 async function connectionRequest(
   path: string,
-  init: RequestInit = {},
+  init: CanopyCloudJsonRequestInit = {},
   boundCredentials?: CanopyCloudCredentialContext,
   editing = false,
+  validateCurrent?: () => Promise<void>,
 ): Promise<unknown> {
   const credentials =
     boundCredentials ?? (await resolveCanopyCloudCredentialContext());
@@ -90,6 +92,7 @@ async function connectionRequest(
     {
       ...init,
       credentialContext: credentials,
+      beforeRequest: validateCurrent,
     },
   );
   const current = await resolveCanopyCloudCredentialContext();
@@ -379,6 +382,7 @@ function editError(error: unknown): unknown {
 export async function updateAccountMcpConnection(
   id: string,
   request: UpdateAccountMcpConnectionRequest,
+  validateCurrent?: () => Promise<void>,
 ): Promise<AccountMcpConnection> {
   // A new token or header set is a secret: send it only under the account
   // the editor captured it for, exactly like a start.
@@ -400,6 +404,7 @@ export async function updateAccountMcpConnection(
       },
       credentials,
       true,
+      validateCurrent,
     );
   } catch (error) {
     throw editError(error);
@@ -422,6 +427,7 @@ export async function updateAccountMcpConnection(
 export async function removeAccountMcpConnection(
   id: string,
   { unlessConnected = false }: { unlessConnected?: boolean } = {},
+  validateCurrent?: () => Promise<void>,
 ): Promise<{ removed: boolean }> {
   if (unlessConnected) return abandonAccountMcpConnection(id);
   const editable = await accountMcpConnectionsEditable();
@@ -429,6 +435,9 @@ export async function removeAccountMcpConnection(
     await connectionRequest(
       `/${encodeURIComponent(id)}${editable ? '?remove=1' : ''}`,
       { method: 'DELETE' },
+      undefined,
+      false,
+      validateCurrent,
     );
   } catch (error) {
     if (

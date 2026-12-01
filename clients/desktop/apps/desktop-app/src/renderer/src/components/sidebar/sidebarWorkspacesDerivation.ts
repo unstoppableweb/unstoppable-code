@@ -168,7 +168,7 @@ export function buildWorktreeStatusMap(
     }
 
     for (const worktree of project.worktrees) {
-      const key = `${project.id}/${worktree.id}`;
+      const key = `${project.id}/${worktree.uuid}`;
       const isDone = worktree.status === 'done';
       const hasUnread =
         keys.unreadWorktreeKeys.has(key) ||

@@ -5,11 +5,13 @@ import type {
 } from '../../catalog/types';
 import { field } from '../projects/catalog';
 import {
+  botsGetActionSchema,
   botsGetLastAgentResponseActionSchema,
   botsGetLastUserMessageActionSchema,
   botsListActionSchema,
   botsListTaskChatsActionSchema,
   botsListTasksActionSchema,
+  botsProposeActionSchema,
   botsReadHistoryActionSchema,
   botWriteActionSchema,
   type BotAction,
@@ -22,6 +24,8 @@ const BOT_ID_FIELD = field(
   true,
   'Canonical bot ID returned by bots.list.',
 );
+const BOT_PRIMARY_ADDRESS_NOTE =
+  "For custom Bots, chatId: 'primary' names the Bot's current Primary chat. Primary rows have role: 'primary' and taskId: 'home'; taskId: 'home' is not a Task.";
 const BOT_LIST_PAGE_FIELDS: readonly AgentActionField[] = [
   field(
     'query',
@@ -77,17 +81,27 @@ const BOT_READ_ADDRESS_FIELDS: readonly AgentActionField[] = [
     'chatId',
     'string',
     true,
-    'Canonical retained chat ID returned by bots.list_task_chats for that task.',
+    "Canonical retained chat ID from bots.list_task_chats, or chatId: 'primary' for the Bot's current Primary chat. Primary rows have role: 'primary' and taskId: 'home'; taskId: 'home' is not a Task.",
   ),
 ];
 const BOT_DISCOVERY_NOTES: readonly string[] = [
-  'Read-only bot task and chat discovery. Use the canonical botId returned by bots.list; only Orchestrator is implemented on this surface today.',
+  'Read-only bot task and chat discovery. Use the canonical botId returned by bots.list; custom Bot actions follow their reported capabilities.',
   'Archived retention filters are unsupported and return unsupported_filter. Discovery lists retained active and done tasks and retained chats only.',
   'cursor_expired and cursor_context_changed require restarting from the first page without a cursor. Keep the bot, target, filters, sort, and order unchanged during continuation.',
 ];
 const BOT_LIST_NOTES: readonly string[] = [
   `Read-only bot catalog. Only ${ORCHESTRATOR_AGENT_NAME} is implemented on this surface today; use its canonical botId for task and chat discovery.`,
   'cursor_expired and cursor_context_changed require restarting from the first page without a cursor. Keep filters, sort, and order unchanged during continuation.',
+];
+const BOT_GET_NOTES: readonly string[] = [
+  'Read-only. Returns { bot } with the same row bots.list returns for that Bot, including the registry fields (kind, description, scope, pins, showInSidebar, revision) only while the registry capability is enabled. revision is the value bots.propose update takes as expectedRevision. No instructions or home fields.',
+  'An unknown, deleted, or not-yet-available Bot returns unknown_bot, never not_found. Caller Orchestrator access is checked on every call, as for bots.list.',
+];
+const BOT_PROPOSE_NOTES: readonly string[] = [
+  'Changes nothing. Records a proposal the person accepts or declines later and returns { proposalId }. Accepting runs the same create or update as the person saving it in Bot settings; agents cannot accept or decline.',
+  'kind create takes draft { name, description?, glyph?, pins?, showInSidebar?, pinnedToTop? }. kind update takes botId, the expectedRevision you read, and patch with at least one of name, description, glyph, showInSidebar, pinnedToTop, or pins { add?, remove? } (canonical project IDs). Nothing else is proposable: no instructions, approval mode, delegation or schedules, and a Bot is never deleted by proposal.',
+  'Names, pins and limits are checked now and again on accept. Pins name only projects this caller may discover. A stale expectedRevision is refused when the person accepts, not now; read the Bot first with bots.get and pass its revision unchanged, never a guess.',
+  'Proposals expire after 24 hours or when this chat is archived. Each chat may hold at most 5 open proposals (quota_exceeded). An unknown, deleted or unavailable Bot returns unknown_bot. Project agents need the Orchestrator access setting; available only while the Bots experiment is on.',
 ];
 const BOT_REGISTRY_LIST_FIELDS: readonly AgentActionField[] = [
   field(
@@ -98,13 +112,14 @@ const BOT_REGISTRY_LIST_FIELDS: readonly AgentActionField[] = [
   ),
 ];
 const BOT_REGISTRY_LIST_NOTES: readonly string[] = [
-  "With the registry capability enabled, every row includes kind ('default' for the Orchestrator or 'custom' for a user-created Bot), description (a string or null), scope ('default' for the default Bot, 'global' for a custom Bot with no caller-visible pins, otherwise 'pinned'), ordered pins ({ projectId, name } for only projects this caller may discover), and the raw showInSidebar preference.",
+  "With the registry capability enabled, every row includes kind ('default' for the Orchestrator or 'custom' for a user-created Bot), description (a string or null), scope ('default' for the default Bot, 'global' for a custom Bot with no caller-visible pins, otherwise 'pinned'), ordered pins ({ projectId, name } for only projects this caller may discover), the raw showInSidebar preference, and revision (the Bot's registry revision, which bots.propose update takes as expectedRevision).",
   'The list labels the default Bot Default, a custom Bot with no caller-visible pins Global, and a custom Bot with visible pins Pinned to projects. Pinning is placement, not authority: it may add project context but never grants access.',
-  'The `capabilities` object reports `listTasks`, `readChats`, `sendMessages`, `createTasks`, `createChats`, and `watchChats`. Custom Bots currently report only `listTasks` and `readChats` as available; `sendMessages`, `createTasks`, `createChats`, and `watchChats` remain unavailable until custom workspace execution is available. `taskCount` is a count when available and `null` when it cannot be provided; `null` is not zero.',
+  'The `capabilities` object reports `listTasks`, `readChats`, `sendMessages`, `createTasks`, `createChats`, and `watchChats`. Custom Bots report `listTasks`, `readChats`, `createTasks`, `createChats`, and `watchChats` as available; `sendMessages` stays unavailable until a custom Bot can run; `taskCount` is a count when available and `null` when it cannot be provided; `null` is not zero.',
   'cursor_expired and cursor_context_changed require restarting from the first page without a cursor. Keep filters, sort, and order unchanged during continuation.',
 ];
 const BOT_READ_NOTES: readonly string[] = [
   'Read-only explicit address from bots.list, bots.list_tasks, and bots.list_task_chats. No UI fields or expectedUiRevision; archived or unknown task/chat targets return not_found.',
+  BOT_PRIMARY_ADDRESS_NOTE,
   'Visible user/assistant text and basename-only file references only; no tool calls, tool results, thinking, hidden context, system/hook/info blocks, or child agents. Empty visible projections are excluded. Each message is capped at 8,000 characters with truncation marked.',
 ];
 
@@ -135,6 +150,58 @@ export const BOT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
     example: botsListActionSchema.parse({ type: 'bots.list' }),
     keywords: ['bots', 'catalog', 'available', 'advisor', 'read-only'],
     notes: BOT_LIST_NOTES,
+  },
+  {
+    type: 'bots.get',
+    category: 'bots',
+    summary: 'Read one visible bot by its canonical ID.',
+    fields: [BOT_ID_FIELD],
+    example: botsGetActionSchema.parse({
+      type: 'bots.get',
+      botId: 'app_advisor',
+    }),
+    keywords: ['bots', 'get', 'bot', 'details', 'registry', 'read-only'],
+    notes: BOT_GET_NOTES,
+  },
+  {
+    type: 'bots.propose',
+    category: 'bots',
+    summary:
+      'Propose a new Bot or a change to one for the person to accept; changes nothing now.',
+    fields: [
+      field('kind', 'create | update', true, 'What the proposal does.'),
+      field(
+        'draft',
+        'object',
+        false,
+        'Required for create: name plus optional description, glyph, pins, showInSidebar, pinnedToTop.',
+      ),
+      field(
+        'botId',
+        'string',
+        false,
+        'Required for update: canonical bot ID from bots.list.',
+      ),
+      field(
+        'expectedRevision',
+        'integer',
+        false,
+        'Required for update: the revision from the Bot row bots.get or bots.list returned.',
+      ),
+      field(
+        'patch',
+        'object',
+        false,
+        'Required for update: the fields to change, at least one.',
+      ),
+    ],
+    example: botsProposeActionSchema.parse({
+      type: 'bots.propose',
+      kind: 'create',
+      draft: { name: 'Release notes', description: 'Drafts release notes.' },
+    }),
+    keywords: ['bots', 'propose', 'create bot', 'new bot', 'edit bot', 'card'],
+    notes: BOT_PROPOSE_NOTES,
   },
   {
     type: 'bots.list_tasks',
@@ -180,14 +247,14 @@ export const BOT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
     type: 'bots.list_task_chats',
     category: 'bots',
     summary:
-      'List retained chat metadata for an explicit bot, optionally narrowed to one task.',
+      'List retained chat metadata for an explicit bot, with custom Bot home chats first and optional Task filtering.',
     fields: [
       BOT_ID_FIELD,
       field(
         'taskId',
         'string',
         false,
-        'Canonical task ID returned by bots.list_tasks; omit to list chats across the bot.',
+        "Canonical task ID returned by bots.list_tasks; for a custom Bot, home chats come first and taskId: 'home' lists only home chats. Omit to list chats across the bot.",
       ),
       ...BOT_DISCOVERY_PAGE_FIELDS,
       field(
@@ -235,6 +302,7 @@ export const BOT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
     keywords: ['bots', 'tasks', 'chats', 'runtime', 'queue', 'metadata'],
     notes: [
       ...BOT_DISCOVERY_NOTES,
+      BOT_PRIMARY_ADDRESS_NOTE,
       'List previews are omitted in this slice, including when includeLastUserMessage is true. Use bots.get_last_user_message for the canonical visible message.',
     ],
   },
@@ -415,7 +483,12 @@ export const BOT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
         'Explicit target ID from discovery; never replaced by caller scope.',
       ),
       field('taskId', 'string', true, 'Canonical task ID from discovery.'),
-      field('chatId', 'string', true, 'Canonical chat ID from discovery.'),
+      field(
+        'chatId',
+        'string',
+        true,
+        "Canonical chat ID from discovery, or chatId: 'primary' for the Bot's current Primary chat. Primary rows have role: 'primary' and taskId: 'home'; taskId: 'home' is not a Task.",
+      ),
       field(
         'text',
         'string',
@@ -441,8 +514,9 @@ export const BOT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
     notes: [
       'Sending starts or queues an input under shared tool approval and the target session policy; discovery is not permission to mutate.',
       'Returns AcceptedInputReceipt: canonical address, started with messageId or queued with queuedMessageId, acceptedAt, optional turnId, and watcherReceipts (created or deduplicated). Acceptance is not completion.',
+      BOT_PRIMARY_ADDRESS_NOTE,
       'No navigation or UI revision is required. Self-send is rejected. Sender context is captured by the host; do not supply sender or target settings.',
-      'Watchers are optional; sending alone creates none. Root chats and Orchestrator only; managed delegates cannot discover or dispatch sends.',
+      'Watchers are optional; sending alone creates none. Root chats only; managed delegates cannot discover or dispatch sends.',
       'Caller Orchestrator access is checked on every call; disabled access refuses the send.',
     ],
   },

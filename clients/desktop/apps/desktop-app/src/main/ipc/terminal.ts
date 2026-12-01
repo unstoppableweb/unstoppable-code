@@ -35,6 +35,8 @@ import {
   type ClaudeTerminalSyncTranscriptResponse,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { recordBotTerminalInput } from '../bots/memory-session';
+import { isOwnAppWindowMainFrame } from '../bots/local-person-sender';
 import type { WindowAccessors } from './index';
 import { sendToWindow } from '../lib/window-send';
 import {
@@ -53,12 +55,16 @@ import {
   spawnTerminalForRenderer,
   writeTerminal,
 } from '../services/terminal-service';
-import type { WorkerTerminalEvent } from '@canopy/core-runtime/node/terminal';
+import type {
+  RemoteTerminals,
+  WorkerTerminalEvent,
+} from '@canopy/core-runtime/node/terminal';
 import {
   TERMINAL_EVENT_CHANNELS,
   workerTerminal,
 } from '../terminal/worker-terminal';
 import { TerminalOutputDelivery } from '../terminal/output-delivery';
+import { terminalOutputDemand } from '../terminal/output-demand';
 import type { DaemonTerminalRouteContext } from '../terminal/daemon-terminal-route';
 import type {
   TerminalWindowAdmission,
@@ -95,7 +101,14 @@ async function replayFromRecord(
         indexed.session.worktreeId,
         'attaching to a terminal',
       );
-    return workerTerminal.replay(terminalId);
+    // An exited terminal main still holds replays from memory, not its seed.
+    const history =
+      workerTerminal.get(terminalId) === null
+        ? terminalPersistenceStore.getPersistedTerminalHistory(terminalId)
+        : null;
+    const response = workerTerminal.replay(terminalId);
+    // Says whether the window holds the history: CAN-8024's repaint contract.
+    return history === null ? response : { ...response, history };
   } finally {
     release();
   }
@@ -148,6 +161,24 @@ let admittedWindows: Pick<TerminalWindowAdmission, 'reads'> | undefined;
 /** Each admitted renderer, as the delivery filter's target names it. */
 const windowSendTargets = new WeakMap<object, IpcSendTarget>();
 
+/**
+ * A daemon terminal's replay for a window (CAN-8072). One that reads it on
+ * its own connection gets what main holds, nothing once main reads none of
+ * its bytes, and streams the daemon's own replay from that `seq`. Any other
+ * local window asks main to relay it, so main reads its bytes from then on.
+ */
+async function replayDaemonTerminal(
+  daemon: RemoteTerminals,
+  sender: IpcMainInvokeEvent['sender'] | undefined,
+  terminalId: string,
+): Promise<TerminalAttachResponse> {
+  const held = daemon.replay(terminalId);
+  if (held && sender && admittedWindows?.reads(sender, terminalId)) return held;
+  if (sender && resolveRemoteBridgeSender(sender) === null)
+    terminalOutputDemand.noteReplayAsked(sender, terminalId);
+  return (await daemon.readReplay(terminalId)) ?? replayFromRecord(terminalId);
+}
+
 const isOutputPayload = (value: unknown): value is TerminalOutputEvent =>
   typeof value === 'object' &&
   value !== null &&
@@ -161,6 +192,8 @@ const isOutputPayload = (value: unknown): value is TerminalOutputEvent =>
  * CAN-8070: a window that reads a terminal on its own connection gets no
  * bytes from main, only their `seq` for its attention and update watchers.
  * Observers still see the output, so Remote Control's copy is unchanged.
+ * CAN-8071: that `seq` comes from the daemon's events stream when it serves
+ * one, so main reads none of these bytes for it.
  */
 function omitOutputReadDirectly(
   target: object,
@@ -172,7 +205,11 @@ function omitOutputReadDirectly(
   if (!sendTarget || !admittedWindows.reads(target, event.terminalId))
     return false;
   // Progress means bytes arrived (the Linux update terminal reads it so).
-  if (event.data.length === 0) return true;
+  if (
+    event.data.length === 0 ||
+    workerTerminal.daemonTerminals?.reportsProgress(event.terminalId) === true
+  )
+    return true;
   const progress: TerminalOutputProgressEvent = {
     projectId: event.projectId,
     worktreeId: event.worktreeId,
@@ -187,6 +224,19 @@ export function registerTerminalHandlers(
   windowAccessors: WindowAccessors | (() => BrowserWindow | null),
 ): void {
   const accessors = normalizeTerminalWindowAccessors(windowAccessors);
+  // Input from this computer's own app window (the main window or the
+  // Orchestrator window), never the Remote Control bridge, another window or
+  // a call main cannot place: only such input is the person's for a Bot
+  // chat's memory (CAN-7385).
+  const fromLocalPersonWindow = (
+    event: IpcMainInvokeEvent | undefined,
+  ): boolean =>
+    event !== undefined &&
+    resolveRemoteBridgeSender(event.sender) === null &&
+    isOwnAppWindowMainFrame(event, [
+      accessors.getMainWindow(),
+      accessors.getAppAdvisorWindow(),
+    ]);
   const route = (
     channel: string,
     payload: WorkerTerminalEvent['payload'],
@@ -229,11 +279,21 @@ export function registerTerminalHandlers(
       output.push(event.payload);
       return;
     }
+    if (event.type === 'outputProgress') {
+      // Events-stream progress (CAN-8071) goes to every window that shows
+      // the terminal: main may read none of its bytes (CAN-8072). Windows
+      // order it by `seq`, so a copy beside relayed output is harmless.
+      route(IPC_CHANNELS.terminalOutputProgress, event.payload);
+      return;
+    }
+    // Main's own status hints; windows learn status from its other events.
+    if (event.type === 'firstOutput' || event.type === 'interruptHint') return;
     output.flushAll();
     const channel = TERMINAL_EVENT_CHANNELS[event.type];
     route(channel, event.payload);
     if (event.type === 'exit') {
       output.forget(event.payload.terminalId);
+      terminalOutputDemand.forget(event.payload.terminalId);
     }
   });
   getClaudeTerminalSessionService().setEventSender((channel, payload): void => {
@@ -301,6 +361,8 @@ export function registerTerminalHandlers(
 
   // CAN-5088: only this app's own windows may place a terminal in the
   // daemon; the remote-control bridge and Portal keep the in-process engine.
+  // CAN-8078: a window matches by its renderer, so the early access
+  // Orchestrator view qualifies wherever it is hosted and its shell does not.
   const routeContext = (
     event: Pick<IpcMainInvokeEvent, 'sender'> | null | undefined,
   ): DaemonTerminalRouteContext => ({
@@ -311,8 +373,8 @@ export function registerTerminalHandlers(
       [accessors.getMainWindow(), accessors.getAppAdvisorWindow()].some(
         (window) =>
           window !== null &&
-          window.webContents === event.sender &&
-          !window.isDestroyed(),
+          !window.isDestroyed() &&
+          rendererContentsOf(window.webContents) === event.sender,
       ),
   });
 
@@ -380,11 +442,14 @@ export function registerTerminalHandlers(
       if (!event || surface === null) return null;
       const { terminalWindowAdmission } =
         await import('../terminal/daemon-terminal-route');
-      return terminalWindowAdmission.route(
+      const granted = await terminalWindowAdmission.route(
         event.sender,
         surface,
         request.terminalId,
       );
+      // A landed grant reads it directly: main may stop reading its bytes.
+      terminalOutputDemand.changed(request.terminalId);
+      return granted;
     },
   );
 
@@ -402,6 +467,7 @@ export function registerTerminalHandlers(
         surface,
         request.terminalId,
       );
+      terminalOutputDemand.noteReleased(event.sender, request.terminalId);
     },
   );
 
@@ -425,7 +491,7 @@ export function registerTerminalHandlers(
   >(
     IPC_CHANNELS.terminalAttach,
     (
-      _event,
+      event,
       request,
     ): TerminalAttachResponse | Promise<TerminalAttachResponse> => {
       validateId(request.terminalId, 'terminalId');
@@ -438,7 +504,18 @@ export function registerTerminalHandlers(
           session.worktreeId,
           'attaching to a terminal',
         );
-        return workerTerminal.replay(request.terminalId);
+        const daemon = workerTerminal.daemonTerminals;
+        if (daemon?.has(request.terminalId))
+          return replayDaemonTerminal(
+            daemon,
+            event?.sender,
+            request.terminalId,
+          );
+        // A shell restored during an outage gains its recovered history.
+        return terminalPersistenceStore.replayHeldTerminal(
+          request.terminalId,
+          () => workerTerminal.replay(request.terminalId),
+        );
       }
       // Not live: its history is read from the record (CAN-7051).
       return replayFromRecord(request.terminalId);
@@ -493,6 +570,20 @@ export function registerTerminalHandlers(
         | TerminalWriteDisposition
         | Promise<TerminalWriteDisposition> => {
         let disposition: TerminalWriteDisposition;
+        // Who typed a Bot chat's terminal input decides the Bot memory of the
+        // prompt it becomes; recorded before the input reaches the CLI.
+        const session = workerTerminal.get(request.terminalId);
+        if (
+          session?.chatId !== undefined &&
+          isBotProjectId(session.projectId) &&
+          !isTerminalReplyOnly(request.data)
+        ) {
+          recordBotTerminalInput({
+            projectId: session.projectId,
+            chatId: session.chatId,
+            localPersonInput: fromLocalPersonWindow(event),
+          });
+        }
         try {
           disposition = writeTerminal(request);
         } catch (error: unknown) {
@@ -657,6 +748,7 @@ export function registerTerminalHandlers(
           ? accessors.getAppAdvisorWindow
           : accessors.getMainWindow,
         fromRemoteBridge: launchedFrom !== null,
+        fromLocalPersonWindow: fromLocalPersonWindow(event),
       });
       if (response.initialPromptSubmitted === true) {
         noteChatDriver(request.chatId, launchedFrom);

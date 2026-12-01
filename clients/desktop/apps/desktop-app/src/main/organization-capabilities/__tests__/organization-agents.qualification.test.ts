@@ -366,6 +366,19 @@ describe('organization Agents on this computer', () => {
     expect(personal.removed).toEqual([]);
   });
 
+  it('does not serve a cached project layer after its live read is refused', async () => {
+    const t = harness();
+    await t.service.layerFor('ws', projectScope('p1'));
+    await expect(
+      t.service.cachedLayerFor('ws', projectScope('p1')),
+    ).resolves.toBeDefined();
+
+    t.refuse();
+    await expect(
+      t.service.cachedLayerFor('ws', projectScope('p1')),
+    ).resolves.toBeNull();
+  });
+
   it('removes the copy when the organization no longer owns the Agent', async () => {
     const t = harness();
     await t.service.layerFor('ws', projectScope('p1'));

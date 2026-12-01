@@ -77,7 +77,15 @@ const canonicalChatReader: PipelineRunChatLinksReader = {
     ).tabs;
   },
   readTranscript(scope, chatId) {
-    return readChatTranscript(scope.projectId, scope.worktreeId, chatId);
+    return readChatTranscript(
+      scope.projectId,
+      scope.worktreeId,
+      chatId,
+      false,
+      {
+        hydrateAgentArtifacts: true,
+      },
+    );
   },
 };
 

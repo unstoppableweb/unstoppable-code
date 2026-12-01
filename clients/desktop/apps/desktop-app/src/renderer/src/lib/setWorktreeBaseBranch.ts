@@ -82,7 +82,7 @@ function requireTarget(request: SetWorktreeBaseBranchRequest): void {
     );
   }
   if (
-    !project.worktrees.some((worktree) => worktree.id === request.worktreeId)
+    !project.worktrees.some((worktree) => worktree.uuid === request.worktreeId)
   ) {
     throw new BaseBranchChangeError(
       'not_found',

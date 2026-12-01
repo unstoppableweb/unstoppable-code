@@ -29,6 +29,7 @@ import {
   type W5ReceiptStore,
 } from '../../w5/keyed-operation';
 import { recordLocalWorktreeReplica } from '../../w5/worktree-replica-record';
+import { deriveWorktreeUuid } from '../../w5/worktree-identity';
 import { createWorkspaceManifestRepository } from '../../w5/workspace-manifest-repository';
 import {
   createWorktreeListRepository,
@@ -54,6 +55,8 @@ import {
 } from '..';
 
 const exec = promisify(execFile);
+/** The `uuid` of the version 2 `combined` worktree row in {@link metadataFixture}. */
+const COMBINED_UUID = '3f6d2c1a-7b8e-4a90-b1c2-d3e4f5a6b7c8';
 const gitPathSpelling = (path: string): string =>
   process.platform === 'win32' ? path.replace(/\\/g, '/') : path;
 async function overwriteExistingFile(
@@ -409,7 +412,8 @@ it.each(['absolute', 'relative'])(
     ).toMatchObject({
       worktrees: [
         {
-          id: 'combined',
+          uuid: COMBINED_UUID,
+          displayName: 'combined',
           creation: {
             checkouts: [
               {
@@ -1391,9 +1395,10 @@ it.each([false, true])(
     };
     const path = join(oldRoot, 'repo');
     const authorityId = foreign ? 'f'.repeat(64) : transition.from.authorityId;
+    // A version 1 (legacy) row: its replica names the row's old name-keyed ID.
     const replica = recordLocalWorktreeReplica(
       'workspace',
-      { id: 'worktree', branchName: 'feature' },
+      { uuid: 'worktree', branchName: 'feature' },
       { authorityId, targetId: 'local', repoIds: ['repo'] },
     );
     const document = {
@@ -1461,7 +1466,10 @@ it.each([false, true])(
       authority: 'ok',
       worktrees: [
         {
-          id: 'worktree',
+          // The legacy row keeps its derived identity and old ID as storage key.
+          uuid: deriveWorktreeUuid('workspace', 'worktree', '2026-11-05'),
+          displayName: 'worktree',
+          storageKey: 'worktree',
           branchName: 'feature',
           replica: {
             state: 'recorded',
@@ -1654,9 +1662,15 @@ function metadataFixture(
     authorityId: transition.from.authorityId,
   });
   const listRaw = JSON.stringify({
-    version: 1,
+    version: 2,
     worktrees: [
-      { id: 'combined', branchName: 'feature', createdAt: 'now', ...fields },
+      {
+        uuid: COMBINED_UUID,
+        displayName: 'combined',
+        branchName: 'feature',
+        createdAt: 'now',
+        ...fields,
+      },
     ],
   });
   const files = new Map([
@@ -1698,7 +1712,11 @@ function metadataFixture(
           ? projection(row)
           : projection
             ? {
-                id: row.id,
+                uuid: row.uuid,
+                displayName: row.displayName,
+                ...(row.storageKey === undefined
+                  ? {}
+                  : { storageKey: row.storageKey }),
                 branchName: row.branchName,
                 createdAt: row.createdAt,
                 replica: row.replica,
@@ -1873,10 +1891,11 @@ it.each([false, true])(
     );
     const stored: unknown = JSON.parse(fixture.files.get('list') ?? 'null');
     expect(stored).toEqual({
-      version: 1,
+      version: 2,
       worktrees: [
         {
-          id: 'combined',
+          uuid: COMBINED_UUID,
+          displayName: 'combined',
           branchName: 'feature',
           createdAt: 'now',
           ...combinedPathFields(newRoot, external),
@@ -2143,9 +2162,15 @@ it.each([
     fixture.list,
   );
   expect(JSON.parse(fixture.files.get('list') ?? 'null')).toEqual({
-    version: 1,
+    version: 2,
     worktrees: [
-      { id: 'combined', branchName: 'feature', createdAt: 'now', ...fields },
+      {
+        uuid: COMBINED_UUID,
+        displayName: 'combined',
+        branchName: 'feature',
+        createdAt: 'now',
+        ...fields,
+      },
     ],
   });
 });
@@ -2188,7 +2213,7 @@ it.each(['local', 'foreign', 'unreadable'] as const)(
       kind === 'foreign' ? 'f'.repeat(64) : transition.from.authorityId;
     const recorded = recordLocalWorktreeReplica(
       'workspace',
-      { id: 'combined', branchName: 'feature' },
+      { uuid: COMBINED_UUID, branchName: 'feature' },
       { authorityId, targetId: 'local', repoIds: [] },
     );
     if (recorded.state !== 'recorded')
@@ -2199,8 +2224,9 @@ it.each(['local', 'foreign', 'unreadable'] as const)(
         : recorded;
     const fixture = metadataFixture(
       { replica, extension: { path: join(oldRoot, 'opaque') } },
-      ({ id, branchName, createdAt }) => ({
-        id,
+      ({ uuid, displayName, branchName, createdAt }) => ({
+        uuid,
+        displayName,
         branchName,
         createdAt,
         hostOnly: 'runtime projection',
@@ -2225,10 +2251,11 @@ it.each(['local', 'foreign', 'unreadable'] as const)(
     if (read.authority !== 'ok')
       throw new Error('readable owner document required');
     expect(read.document).toEqual({
-      version: 1,
+      version: 2,
       worktrees: [
         {
-          id: 'combined',
+          uuid: COMBINED_UUID,
+          displayName: 'combined',
           branchName: 'feature',
           createdAt: 'now',
           extension: { path: join(oldRoot, 'opaque') },
@@ -2255,7 +2282,7 @@ it.each(['local', 'foreign', 'unreadable'] as const)(
 it('preserves persisted replica authority against a synthetic host replica', async () => {
   const replica = recordLocalWorktreeReplica(
     'workspace',
-    { id: 'combined', branchName: 'feature' },
+    { uuid: COMBINED_UUID, branchName: 'feature' },
     { authorityId: 'f'.repeat(64), targetId: 'local', repoIds: [] },
   );
   const fixture = metadataFixture({ replica }, (row) => ({

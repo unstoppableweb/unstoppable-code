@@ -35,10 +35,12 @@ export { isDesktopW5ReadCacheSelected } from './w5-cached-workspace-services';
 
 /*
  * TRANSITIONAL (CAN-7155, W5 readers S-9): Electron main's per-workspace read
- * cache, a compatibility path in this process only; W10's core read model
- * (CAN-7153) replaces it. Selected on flip builds outside Windows (CAN-7646),
- * it is fed by the daemon-backed store's own decisions, each W5e plan before its
- * handlers, and broad refills, and warmed once the startup handoff is ready.
+ * cache, a compatibility path in this process only, kept as its accepted
+ * client cache (CAN-7153 q-1) while the daemon serves the same reads from
+ * its own W5 read model (CAN-8350). Selected on flip builds outside Windows
+ * (CAN-7646), it is fed by the daemon-backed store's own decisions, each W5e
+ * plan before its handlers, and broad refills, and warmed once the startup
+ * handoff is ready.
  * Seam A (PR 3, serving enabled by CAN-7646): workspace and worktree reads
  * are served from it (`w5-cached-workspace-services.ts`). Seam B (PRs 4a and
  * 4b, CAN-7835): main's direct readers and the Git-read admission check

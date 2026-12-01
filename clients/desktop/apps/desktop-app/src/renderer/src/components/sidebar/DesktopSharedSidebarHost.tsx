@@ -1,4 +1,5 @@
 import { useDesktopAutoDeleteAttention } from '@/components/worktree/useDesktopAutoDeleteAttention';
+import { DesktopBotsPinnedRows } from '@/components/bots/DesktopBotsPinnedRows';
 import { DesktopAutoDeleteAttention } from '@/components/worktree/DesktopAutoDeleteAttention';
 import { inlineFailureText } from '@/lib/inline-app-error';
 import {
@@ -53,8 +54,6 @@ import {
 } from '@/lib/openCoworkWorkEntryFromSidebar';
 import { reportRendererConsoleError } from '@/lib/renderer-error-logging';
 import { useCanopyDesktopPrSplitEnabled } from '@/hooks/useCanopyDesktopPrSplitEnabled';
-import { ArchivedContainerActionsMenu } from '@/components/archive/ArchivedContainerActionsMenu';
-import { offerRetainedArchiveDiscard } from '@/components/archive/offerRetainedArchiveDiscard';
 import { useSplitPrGatingPreferences } from '@/hooks/useSplitPrPreferences';
 import { useActivityStore } from '@/stores/activityStore';
 import {
@@ -70,6 +69,7 @@ import { openArchivedOverviewSurface } from '@/lib/archivedContainerNavigation';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useDesktopPendingProjects } from './desktopPendingProjects';
+import { useDesktopUnavailableProjects } from './desktopUnavailableProjects';
 import { useHomeComposerStore } from '@/stores/homeComposerStore';
 import {
   getAuthoritativeProjectsLoadEpoch,
@@ -220,8 +220,18 @@ import {
 } from '@/stores/remoteControlStore';
 import {
   appendPairedSidebarRows,
+  pairedChatScopeForRow,
+  pairedRowForChatScope,
   selectDeferredEmptyWorkspaceIds,
+  type PairedChatScope,
+  type PairedSidebarRows,
 } from '@/paired-computers/paired-sidebar-rows';
+import { useChatStore } from '@/stores/chatStore';
+import {
+  canOpenPairedComputerTask,
+  useOneWindowEnabled,
+} from '@/stores/oneWindowStore';
+import { dismissPageLikeViewers } from '@/lib/dismissPageLikeViewers';
 import { pairedSidebarRowCapabilities } from '@/paired-computers/paired-sidebar-capabilities';
 import {
   collectVisiblePairedDeviceIds,
@@ -246,7 +256,10 @@ import {
   OrgProjectPlaceholderSection,
 } from '../worktree/OrgProjectPlaceholderRow';
 import { useOrgDefaultChatsWorkspace } from './useOrgDefaultChatsWorkspace';
-import { useSelectedCoworkEntryId } from './useSelectedCoworkEntryId';
+import {
+  useMorePageOpen,
+  useSelectedCoworkEntryId,
+} from './useSelectedCoworkEntryId';
 import { useSidebarWorkspaces } from './useSidebarWorkspaces';
 import {
   resetDesktopRowLiveKeys,
@@ -490,12 +503,19 @@ export interface DesktopSelectionActions {
   readonly selectWorktree: (workspaceId: string, worktreeId: string) => void;
   /** Opens a paired computer's own window, by its relay device id. */
   readonly openPairedComputer: (deviceId: string) => void;
+  /**
+   * Opens a paired computer's task in this window (CAN-8042), or null while
+   * the one-window switch is off. Returns false when the task can't open
+   * now (the signed-in account is being checked, for one), leaving the
+   * current view as it was.
+   */
+  readonly openPairedChat: ((scope: PairedChatScope) => boolean) | null;
 }
 
 /**
- * A paired computer's task row (CAN-7766) opens that computer's own window,
- * as the app opens it today, and never becomes this window's selected task:
- * nothing about it is saved here (CAN-7767 opens it in this window).
+ * A paired computer's task row (CAN-7766) never becomes this window's
+ * selected task: with the one-window switch on it opens as the paired chat
+ * (CAN-8042), and with it off that computer's own window opens.
  */
 // eslint-disable-next-line react-refresh/only-export-components
 export function useDesktopSidebarRowOverrides(
@@ -566,7 +586,7 @@ export function deferEmptyWorkspaces(
 interface StoreWorktreeListing {
   readonly id: string;
   readonly type: string;
-  readonly worktrees?: ReadonlyArray<{ readonly id: string }>;
+  readonly worktrees?: ReadonlyArray<{ readonly uuid: string }>;
 }
 
 /**
@@ -615,7 +635,9 @@ export function isSnapshotWorktreeListed(
     (item) => item.id === worktree.workspaceLocalId,
   );
   if (!project || project.type === 'cowork') return true;
-  return (project.worktrees ?? []).some((item) => item.id === worktree.localId);
+  return (project.worktrees ?? []).some(
+    (item) => item.uuid === worktree.localId,
+  );
 }
 
 /**
@@ -690,7 +712,7 @@ export function overlayStorePresentation(
   for (const project of projects) {
     if (project.type === 'cowork') continue;
     for (const worktree of project.worktrees) {
-      worktreeById.set(`${project.id}/${worktree.id}`, worktree);
+      worktreeById.set(`${project.id}/${worktree.uuid}`, worktree);
     }
   }
   const worktrees = (snapshot.worktrees ?? []).map((worktree) => {
@@ -717,12 +739,36 @@ export function routeDesktopSidebarSelection(
   selection: SidebarSelection,
   snapshot: SessionViewModel,
   actions: DesktopSelectionActions,
+  pairedRows: Pick<PairedSidebarRows, 'rowRemoteWorkspaceIds'>,
+  /** Leaves the docked Orchestrator; skipped when nothing opens. */
+  leaveOrchestrator: () => void = () => undefined,
 ): void {
   if (!selection) return;
+  if (
+    selection.kind !== 'worktree' ||
+    pairedComputerAddress(selection.worktreeLocalId) === null
+  )
+    leaveOrchestrator();
   if (selection.kind === 'worktree') {
     const paired = pairedComputerAddress(selection.worktreeLocalId);
     if (paired !== null) {
-      actions.openPairedComputer(paired.deviceId);
+      const scope =
+        actions.openPairedChat === null
+          ? null
+          : pairedChatScopeForRow(
+              pairedRows,
+              selection.workspaceLocalId,
+              selection.worktreeLocalId,
+            );
+      if (scope === null || actions.openPairedChat === null) {
+        leaveOrchestrator();
+        actions.openPairedComputer(paired.deviceId);
+        return;
+      }
+      if (actions.openPairedChat(scope)) {
+        leaveOrchestrator();
+        actions.navigate('main');
+      }
       return;
     }
     // A cloud task opens through the cowork work-entry seam, which picks its
@@ -890,7 +936,7 @@ export const removeDesktopWorktreeInBatch = async (
     .projects.find((item) => item.id === workspaceId);
   const worktree =
     project && project.type !== 'cowork'
-      ? project.worktrees.find((item) => item.id === worktreeId)
+      ? project.worktrees.find((item) => item.uuid === worktreeId)
       : undefined;
   // The store returns without doing anything for an unknown worktree.
   if (!project || !worktree) throw new Error('Worktree was not found');
@@ -1125,6 +1171,11 @@ export function DesktopSharedSidebarHost({
   // Native background clones as the shared pending project rows (CAN-3591).
   // The progress pill and modal keep reporting the same jobs.
   const pendingProjects = useDesktopPendingProjects(scopingContext);
+  // Projects whose settings could not be read and have no row (CAN-7883).
+  const unavailableProjects = useDesktopUnavailableProjects(
+    scopingContext,
+    model.hiddenWorkspaceIds,
+  );
   const chatsWorkspaceState = useOrgDefaultChatsWorkspace(scopingContext);
   const chatsWorkspace = chatsWorkspaceState.workspace;
   // Lets a collapsed Chats section keep its selected chat's row.
@@ -1182,7 +1233,7 @@ export function DesktopSharedSidebarHost({
   const branchInfoWorktree =
     branchInfoProject && branchInfoProject.type !== 'cowork'
       ? branchInfoProject.worktrees.find(
-          (worktree) => worktree.id === branchInfoTarget?.worktreeId,
+          (worktree) => worktree.uuid === branchInfoTarget?.worktreeId,
         )
       : undefined;
   // Worktree removal confirms the way the legacy row did: Delete on a row
@@ -1213,7 +1264,7 @@ export function DesktopSharedSidebarHost({
       (item) => item.id === workspaceId,
     );
     if (!project || project.type === 'cowork') return null;
-    const worktree = project.worktrees.find((item) => item.id === worktreeId);
+    const worktree = project.worktrees.find((item) => item.uuid === worktreeId);
     if (!worktree) return null;
     const key = createDiffStatsKey(workspaceId, worktreeId);
     const stats = model.diffStats[key];
@@ -1648,7 +1699,7 @@ export function DesktopSharedSidebarHost({
           !project ||
           project.type === 'cowork' ||
           !project.worktrees.some(
-            (worktree) => worktree.id === request.worktreeId,
+            (worktree) => worktree.uuid === request.worktreeId,
           )
         ) {
           return false;
@@ -1679,7 +1730,7 @@ export function DesktopSharedSidebarHost({
         );
         return project && project.type !== 'cowork'
           ? project.worktrees.find(
-              (worktree) => worktree.id === inviteTarget.worktreeId,
+              (worktree) => worktree.uuid === inviteTarget.worktreeId,
             )
           : undefined;
       })()
@@ -1712,14 +1763,8 @@ export function DesktopSharedSidebarHost({
   const pendingReveal = useProjectsStore(
     (state) => state.pendingScrollToWorktree,
   );
-  const archivedByWorkspace = useArchivedContainersStore(
-    (state) => state.byWorkspace,
-  );
   const archivedProjectId = useArchivedContainersStore(
     (state) => state.viewer?.workspaceId ?? state.overview?.workspaceId,
-  );
-  const loadedArchivedWorkspaces = useArchivedContainersStore(
-    (state) => state.loadedWorkspaces,
   );
   const splitPrFeatureEnabled = useCanopyDesktopPrSplitEnabled();
   const { splitPrEnabled, splitPrThresholdLines } =
@@ -1755,10 +1800,10 @@ export function DesktopSharedSidebarHost({
       for (const worktree of project.worktrees) {
         const entry = resolveWorktreeLaunchEntry(
           project,
-          worktree.id,
+          worktree.uuid,
           appliedProjectWorktreeScripts,
         );
-        if (entry) entries.set(worktreeKey(project.id, worktree.id), entry);
+        if (entry) entries.set(worktreeKey(project.id, worktree.uuid), entry);
       }
     }
     return entries;
@@ -1945,7 +1990,7 @@ export function DesktopSharedSidebarHost({
               : project.worktrees
                   .map(
                     (worktree) =>
-                      `${worktree.id}${worktree.pinned === true ? '*' : ''}${
+                      `${worktree.uuid}${worktree.pinned === true ? '*' : ''}${
                         worktree.hidden === true ? '~' : ''
                       }${worktree.status === 'done' ? '!' : ''}${
                         worktree.branchGroupingOverride ?? ''
@@ -1969,17 +2014,28 @@ export function DesktopSharedSidebarHost({
   const appAdvisorDocked = useAppAdvisorStore(
     (s) => s.open && s.layout === 'docked',
   );
-  // A project's More page (or an archived worktree opened from it) covers
-  // the worktree: its More row is the selection, so no worktree row is.
-  const morePageOpen = useArchivedContainersStore(
-    (s) => s.overview !== null || s.viewer !== null,
-  );
+  const morePageOpen = useMorePageOpen();
+  // A paired computer's task open in this window is its row's selection.
+  const pairedChatSelection = useChatStore((s) => s.pairedChatSelection);
   const selection = useMemo<SidebarSelection>(() => {
     if (appAdvisorDocked) return null;
     if (activePage === 'main') {
       if (morePageOpen) return null;
+      const pairedRow =
+        pairedChatSelection === null
+          ? null
+          : pairedRowForChatScope(pairedRows, pairedChatSelection);
+      if (pairedRow !== null)
+        return {
+          kind: 'worktree',
+          workspaceLocalId: pairedRow.workspaceLocalId,
+          worktreeLocalId: pairedRow.localId,
+        };
       return parseDesktopWorktreeSelection(model.selectedWorktreeKey);
     }
+    // On the chat page too, an open More page is the selection (its More
+    // row), never the chat that was open beneath it.
+    if (activePage === 'chat' && morePageOpen) return null;
     if (activePage === 'chat' && activeWorkEntryId) {
       // A cloud task is a worktree row in the shared list (CAN-6099).
       return isWebCoreScope(activeChatProjectId)
@@ -2000,7 +2056,10 @@ export function DesktopSharedSidebarHost({
     appAdvisorDocked,
     model.selectedWorktreeKey,
     morePageOpen,
+    pairedChatSelection,
+    pairedRows,
   ]);
+  const oneWindowEnabled = useOneWindowEnabled();
   const selectionActions = useMemo<DesktopSelectionActions>(
     () => ({
       navigate: useNavigationStore.getState().navigate,
@@ -2019,8 +2078,21 @@ export function DesktopSharedSidebarHost({
           .openMachine(deviceId)
           .catch(reportClientAppError);
       },
+      openPairedChat: oneWindowEnabled
+        ? (scope): boolean => {
+            // A refused open leaves the current view as it was.
+            if (!canOpenPairedComputerTask(scope.projectId)) return false;
+            // As a local row click does: the chat replaces any archived or
+            // shared viewer over the main page.
+            dismissPageLikeViewers();
+            useChatStore
+              .getState()
+              .openPairedChat(scope.projectId, scope.worktreeId);
+            return true;
+          }
+        : null,
     }),
-    [model.onSelectWorktree],
+    [model.onSelectWorktree, oneWindowEnabled],
   );
   // Rows the list shows as cloud-backed, keyed `<workspace>/<worktree>`:
   // the snapshot's own and the web core's appended to it.
@@ -2040,7 +2112,7 @@ export function DesktopSharedSidebarHost({
       (project) =>
         project.id === workspaceId &&
         project.type !== 'cowork' &&
-        project.worktrees.some((worktree) => worktree.id === worktreeId),
+        project.worktrees.some((worktree) => worktree.uuid === worktreeId),
     );
   // Snapshot rows the store does not hold, by local id (the key the surface's
   // per-row capability lookup uses).
@@ -2055,7 +2127,7 @@ export function DesktopSharedSidebarHost({
                   project.id === worktree.workspaceLocalId &&
                   project.type !== 'cowork' &&
                   project.worktrees.some(
-                    (item) => item.id === worktree.localId,
+                    (item) => item.uuid === worktree.localId,
                   ),
               ),
           )
@@ -2106,19 +2178,23 @@ export function DesktopSharedSidebarHost({
     workspaceId: string,
     groupId: string | undefined,
     options: WorktreeCreateOptions | undefined,
-    onRegistered: (worktree: { readonly id: string }) => void,
+    onRegistered: (worktree: { readonly uuid: string }) => void,
   ): Promise<WorktreeCreateResult | undefined> => {
-    // The claim is a hint; `created.id` is what main actually used.
-    const claim =
-      options?.worktreeId === undefined
+    // The claims are hints; `created.id` is what main actually used.
+    const claim = {
+      ...(options?.worktreeId === undefined
         ? {}
-        : { worktreeId: options.worktreeId };
+        : { worktreeId: options.worktreeId }),
+      ...(options?.worktreeName === undefined
+        ? {}
+        : { worktreeName: options.worktreeName }),
+    };
     const created = groupId
       ? await useProjectsStore.getState().createWorktree(workspaceId, {
           ...claim,
           sidebarItemGroupId: groupId,
           onRegistered: (worktree): void => {
-            model.onSelectWorktree(workspaceId, worktree.id);
+            model.onSelectWorktree(workspaceId, worktree.uuid);
             onRegistered(worktree);
           },
         })
@@ -2162,7 +2238,7 @@ export function DesktopSharedSidebarHost({
       (worktree) => {
         if (registered) return;
         registered = true;
-        reportRegistered({ status: 'completed', worktreeId: worktree.id });
+        reportRegistered({ status: 'completed', worktreeId: worktree.uuid });
       },
     );
     // A failure before registration rejects here; one after it is reported.
@@ -2176,16 +2252,26 @@ export function DesktopSharedSidebarHost({
   const handleSelect = useCallback(
     (next: SidebarSelection): void => {
       // Choosing a row leaves the Orchestrator page, even the row that was
-      // selected before it opened.
-      const appAdvisor = useAppAdvisorStore.getState();
-      if (appAdvisor.open && appAdvisor.layout === 'docked') {
-        appAdvisor.closeDialog();
-      }
+      // selected before it opened, unless the row can't open now.
+      const leaveOrchestrator = (): void => {
+        const appAdvisor = useAppAdvisorStore.getState();
+        if (appAdvisor.open && appAdvisor.layout === 'docked') {
+          appAdvisor.closeDialog();
+        }
+      };
       if (snapshot) {
-        routeDesktopSidebarSelection(next, snapshot, selectionActions);
+        routeDesktopSidebarSelection(
+          next,
+          snapshot,
+          selectionActions,
+          pairedRows,
+          leaveOrchestrator,
+        );
+      } else {
+        leaveOrchestrator();
       }
     },
-    [selectionActions, snapshot],
+    [pairedRows, selectionActions, snapshot],
   );
 
   // Catalog placeholders are not workspaces — `partitionWorkspaces` drops them
@@ -2294,6 +2380,7 @@ export function DesktopSharedSidebarHost({
         renderContextEmptyState={() => <SidebarContextEmptyState />}
         additionalRows={additionalRows}
         pendingProjects={pendingProjects}
+        unavailableProjects={unavailableProjects}
         linkedPersonalWorkspaceIds={model.linkedPersonalWorkspaceIds}
         pointer="fine"
         // This host nests the surface INSIDE `AppSidebar`, which already renders
@@ -2422,9 +2509,9 @@ export function DesktopSharedSidebarHost({
           >();
           const defaultBranches = new Set<string>();
           for (const worktree of project.worktrees) {
-            const key = createDiffStatsKey(project.id, worktree.id);
+            const key = createDiffStatsKey(project.id, worktree.uuid);
             baseBranchByWorktreeId.set(
-              worktree.id,
+              worktree.uuid,
               key in model.baseBranches
                 ? model.baseBranches[key]
                 : resolveTrackedBaseBranchFallback(project.type, worktree),
@@ -2442,11 +2529,11 @@ export function DesktopSharedSidebarHost({
           >();
           for (const worktree of project.worktrees) {
             retainedParentByWorktreeId.set(
-              worktree.id,
+              worktree.uuid,
               worktree.branchGroupingParentWorktreeId,
             );
             overrideByWorktreeId.set(
-              worktree.id,
+              worktree.uuid,
               worktree.branchGroupingOverride,
             );
           }
@@ -2568,13 +2655,14 @@ export function DesktopSharedSidebarHost({
           void stopWorktreeScripts(workspaceId, worktreeId);
         }}
         renderWorktreeIdSlot={({ workspace, worktree, pinnedSurface }) => {
-          // A paired computer's task shows its id on that computer.
+          // A paired computer's task shows its name on that computer.
           const paired = pairedComputerAddress(worktree.localId);
-          if (paired !== null) return paired.localId;
+          if (paired !== null) return worktree.displayName ?? paired.localId;
           return contextMenuWorkspaceIds.has(workspace.localId) ? (
             <WorktreeLaunchIdSlot
               projectId={workspace.localId}
               worktreeId={worktree.localId}
+              worktreeName={worktree.displayName ?? worktree.localId}
               testId={pinnedTestId('worktree-row-stop-launch', pinnedSurface)}
             />
           ) : undefined;
@@ -2615,10 +2703,10 @@ export function DesktopSharedSidebarHost({
             return items;
           }
           const stored = project.worktrees.find(
-            (item) => item.id === worktree.localId,
+            (item) => item.uuid === worktree.localId,
           );
           if (!stored) return items;
-          const key = createDiffStatsKey(project.id, stored.id);
+          const key = createDiffStatsKey(project.id, stored.uuid);
           const { disabled, tooltip } = getSplitWorkspaceMenuState({
             hasActiveSession: model.activeSessionWorktreeKeys.has(key),
             hasActivePipelines:
@@ -2635,7 +2723,7 @@ export function DesktopSharedSidebarHost({
               label: 'Split project',
               icon: <SplitIcon />,
               onSelect: (): void =>
-                model.onSplitTemporaryWorkspace(project.id, stored.id),
+                model.onSplitTemporaryWorkspace(project.id, stored.uuid),
               disabled,
               tooltip,
               testId: pinnedTestId(
@@ -2710,18 +2798,18 @@ export function DesktopSharedSidebarHost({
               if (
                 latest &&
                 latest.type !== 'cowork' &&
-                latest.worktrees.find((row) => row.id === itemId)?.pinned
+                latest.worktrees.find((row) => row.uuid === itemId)?.pinned
               ) {
                 const pins = latest.worktrees.filter(
                   (row) => row.pinned && !row.hidden,
                 );
-                const remainder = pins.filter((row) => row.id !== itemId);
+                const remainder = pins.filter((row) => row.uuid !== itemId);
                 const index = drop.before
-                  ? remainder.findIndex((row) => row.id === drop.before)
+                  ? remainder.findIndex((row) => row.uuid === drop.before)
                   : drop.after
-                    ? remainder.findIndex((row) => row.id === drop.after) + 1
+                    ? remainder.findIndex((row) => row.uuid === drop.after) + 1
                     : -1;
-                const target = index >= 0 ? pins[index]?.id : undefined;
+                const target = index >= 0 ? pins[index]?.uuid : undefined;
                 if (target)
                   void useProjectsStore
                     .getState()
@@ -2817,7 +2905,6 @@ export function DesktopSharedSidebarHost({
         // Early access: Chats rows show their last-activity age.
         showChatActivityAge={earlyAccess}
         chatsRowStatusPlacement={earlyAccess ? 'leading' : 'trailing'}
-        compactListDisclosures={earlyAccess}
         hideWorkspaceCounts={earlyAccess}
         worktreeRowGap={earlyAccess ? 'hairline' : undefined}
         compactWorktreeHoverActions={earlyAccess}
@@ -2930,7 +3017,7 @@ export function DesktopSharedSidebarHost({
           );
           if (!project || project.type === 'cowork') return false;
           const worktree = project.worktrees.find(
-            (item) => item.id === worktreeId,
+            (item) => item.uuid === worktreeId,
           );
           if (!worktree) return false;
           return canShowStandaloneDeleteButton({
@@ -3178,6 +3265,11 @@ export function DesktopSharedSidebarHost({
             />
           ) : null;
         }}
+        // Bots pinned to a project (BOTS-08), under its header while Bots
+        // show; the legacy ProjectSection lists them the same way.
+        renderWorkspaceLeadingRows={(workspaceId) => (
+          <DesktopBotsPinnedRows projectId={workspaceId} />
+        )}
         archivedCount={(workspaceId) =>
           desktopArchivedCount(model.sortedProjects, workspaceId)
         }
@@ -3187,7 +3279,10 @@ export function DesktopSharedSidebarHost({
               workspaceId,
             ) ? (
             // A cloud project's archived tasks are the web core's (CAN-6511).
-            <CloudArchivedNavLink projectId={workspaceId} />
+            <CloudArchivedNavLink
+              projectId={workspaceId}
+              hiddenCount={hiddenWorktreeCount}
+            />
           ) : (
             <DesktopArchivedNavLink
               workspaceId={workspaceId}
@@ -3198,76 +3293,13 @@ export function DesktopSharedSidebarHost({
             />
           )
         }
-        // Local projects keep hidden worktrees on their More page; cloud and
-        // paired-only projects have no local More page, so they keep an inline
-        // Hidden row.
+        // Every project keeps hidden worktrees on its More page, a cloud one
+        // too (CloudArchivedTasksPage), so a project never shows two More
+        // rows. A paired-only project has no local More page, so it keeps
+        // its inline row.
         hiddenWorktreesPlacement={(workspaceId) =>
-          isWebCoreScope(workspaceId) || isPairedComputerId(workspaceId)
-            ? 'inline'
-            : 'more'
+          isPairedComputerId(workspaceId) ? 'inline' : 'more'
         }
-        archivedEntries={(workspaceId) =>
-          loadedArchivedWorkspaces[workspaceId]
-            ? (archivedByWorkspace[workspaceId] ?? []).map((entry) => ({
-                id: entry.id,
-                title: entry.label ?? entry.branchName ?? entry.id,
-                timestamp: new Date(entry.archivedAt).toLocaleString(),
-                locked: entry.lockedAt !== undefined,
-              }))
-            : undefined
-        }
-        onLoadArchived={(workspaceId) =>
-          isPairedComputerId(workspaceId)
-            ? Promise.resolve()
-            : useArchivedContainersStore
-                .getState()
-                .loadForWorkspace(workspaceId)
-        }
-        onViewArchived={(workspaceId, worktreeId) => {
-          if (isPairedComputerId(workspaceId) || isPairedComputerId(worktreeId))
-            return;
-          useArchivedContainersStore
-            .getState()
-            .openViewer(workspaceId, worktreeId);
-        }}
-        onRestoreArchived={(workspaceId, worktreeId) => {
-          if (isPairedComputerId(workspaceId) || isPairedComputerId(worktreeId))
-            return;
-          void useArchivedContainersStore
-            .getState()
-            .restore(workspaceId, worktreeId);
-        }}
-        onDeleteArchived={(workspaceId, worktreeId) => {
-          if (isPairedComputerId(workspaceId) || isPairedComputerId(worktreeId))
-            return;
-          const remove = (): void => {
-            void useArchivedContainersStore
-              .getState()
-              .deletePermanently(workspaceId, worktreeId)
-              .then((ok) =>
-                // CAN-5338: offer the discard when the deletion can't finish.
-                ok
-                  ? undefined
-                  : offerRetainedArchiveDiscard(
-                      workspaceId,
-                      worktreeId,
-                      remove,
-                    ),
-              );
-          };
-          remove();
-        }}
-        renderArchivedActions={(workspaceId, entry) => {
-          const summary = archivedByWorkspace[workspaceId]?.find(
-            (candidate) => candidate.id === entry.id,
-          );
-          return summary ? (
-            <ArchivedContainerActionsMenu
-              summary={summary}
-              testIdPrefix={`archived-worktree-${entry.id}`}
-            />
-          ) : null;
-        }}
         pendingRevealTarget={
           activePage !== 'kanban' && pendingReveal
             ? {

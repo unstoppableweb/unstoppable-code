@@ -8,6 +8,7 @@ import type { McpConfigRepository, McpRemovalPlan } from './config-repository';
 import {
   McpRemovalEvidenceError,
   McpRemovalPreparationError,
+  type McpRemovalLeafIdentity,
   type McpRemovalReceipt,
 } from './config-removal-evidence';
 import {
@@ -15,15 +16,47 @@ import {
   validateMcpRemovalId,
 } from './config-removal-policy';
 
+export interface McpOrdinaryRemovalOptions {
+  validateCurrent?(this: void): Promise<void>;
+  recordRecovery?(this: void, source: McpRemovalLeafIdentity): Promise<void>;
+  expectedSource?: McpRemovalLeafIdentity;
+}
+
+function sameSource(
+  left: McpRemovalLeafIdentity | null,
+  right: McpRemovalLeafIdentity | undefined,
+): boolean {
+  return (
+    left !== null &&
+    right !== undefined &&
+    left.device === right.device &&
+    left.inode === right.inode &&
+    left.birth === right.birth &&
+    left.modified === right.modified &&
+    left.size === right.size
+  );
+}
+
 export interface McpConfigRemovalServiceHost {
   repository: McpConfigRepository;
   /** Trusted caller/grant/approval decision for the stronger operation, not a request flag. */
   authorizeForce(serverId: string): Promise<boolean>;
   /** Exact server-scoped cleanup, implemented solely by the existing OAuth owner. */
-  clearServerCredentials(serverId: string): Promise<void>;
-  clearConfigCredentials(serverId: string, configId: string): Promise<void>;
+  clearServerCredentials(
+    serverId: string,
+    validateCurrent?: () => Promise<void>,
+  ): Promise<void>;
+  clearConfigCredentials(
+    serverId: string,
+    configId: string,
+    validateCurrent?: () => Promise<void>,
+  ): Promise<void>;
   /** Persist a pending uninstall's exact receipt pointer before custody, never stage claims. */
-  recordRecovery?(serverId: string, recoveryId: string): Promise<void>;
+  recordRecovery?(
+    serverId: string,
+    recoveryId: string,
+    source: McpRemovalLeafIdentity | null,
+  ): Promise<void>;
   /** Publish only confirmed removal; must not perform account deletion or prune refs. */
   removed(serverId: string): Promise<void>;
 }
@@ -97,8 +130,24 @@ export class McpConfigRemovalService {
     );
   }
 
+  /** Reconcile only an already-absent target; never deletes a live server. */
+  reconcileAbsent(
+    serverId: string,
+    validateCurrent?: () => Promise<void>,
+  ): Promise<boolean> {
+    validateMcpRemovalId(serverId);
+    return this.host.repository.reconcileAbsent(
+      serverId,
+      () => this.host.removed(serverId).catch((): void => undefined),
+      validateCurrent,
+    );
+  }
+
   /** Strict ordinary removal; no automatic escalation to evidence-preserving force. */
-  remove(serverId: string): Promise<void> {
+  remove(
+    serverId: string,
+    options: McpOrdinaryRemovalOptions = {},
+  ): Promise<void> {
     const repository = this.host.repository;
     return repository.withServerMutation(serverId, async () => {
       let plan: McpRemovalPlan;
@@ -113,17 +162,46 @@ export class McpConfigRemovalService {
             : 'preflight_unavailable',
         );
       }
-      await this.removeWithinLease(plan);
+      await options.validateCurrent?.();
+      if (
+        options.expectedSource !== undefined &&
+        plan.source !== null &&
+        !sameSource(plan.source, options.expectedSource)
+      )
+        throw new McpOrdinaryRemovalError('preflight', 'none', 'state_changed');
+      if (options.recordRecovery) {
+        if (plan.source === null)
+          throw new McpOrdinaryRemovalError(
+            'preflight',
+            'none',
+            'state_changed',
+          );
+        try {
+          await options.recordRecovery(plan.source);
+        } catch {
+          throw new McpOrdinaryRemovalError(
+            'preflight',
+            'none',
+            'recovery_unavailable',
+          );
+        }
+      }
+      await options.validateCurrent?.();
+      await this.removeWithinLease(plan, options.validateCurrent);
     });
   }
 
   /** Retirement prepares before rewriting refs and calls this without re-locking. */
-  async removeWithinLease(plan: McpRemovalPlan): Promise<void> {
+  async removeWithinLease(
+    plan: McpRemovalPlan,
+    validateCurrent?: () => Promise<void>,
+  ): Promise<void> {
     const { serverId } = plan;
+    await validateCurrent?.();
     const cleared = await Promise.allSettled(
       plan.configIds.map((configId) =>
         Promise.resolve().then(() =>
-          this.host.clearConfigCredentials(serverId, configId),
+          this.host.clearConfigCredentials(serverId, configId, validateCurrent),
         ),
       ),
     );
@@ -133,18 +211,23 @@ export class McpConfigRemovalService {
         'unknown',
         'credentials_failed',
       );
+    await validateCurrent?.();
     try {
-      await this.host.repository.removePrepared(plan, async (phase, run) => {
-        try {
-          return await run();
-        } catch {
-          throw new McpOrdinaryRemovalError(
-            phase,
-            'unknown',
-            'publication_failed',
-          );
-        }
-      });
+      await this.host.repository.removePrepared(
+        plan,
+        async (phase, run) => {
+          try {
+            return await run();
+          } catch {
+            throw new McpOrdinaryRemovalError(
+              phase,
+              'unknown',
+              'publication_failed',
+            );
+          }
+        },
+        validateCurrent,
+      );
     } catch (error) {
       if (error instanceof McpOrdinaryRemovalError) throw error;
       throw new McpOrdinaryRemovalError(
@@ -169,11 +252,19 @@ export class McpConfigRemovalService {
       });
   }
 
-  force(raw: unknown): Promise<ForceMcpRemovalResult> {
+  force(
+    raw: unknown,
+    validateCurrent?: () => Promise<void>,
+  ): Promise<ForceMcpRemovalResult> {
     const request = ForceMcpRemovalRequestSchema.parse(raw);
     const { serverId } = request;
     const repository = this.host.repository;
     return repository.withServerMutation(serverId, async () => {
+      try {
+        await validateCurrent?.();
+      } catch {
+        return result(serverId, 'refused', undefined, 'state_changed');
+      }
       // No disk-queue turn is held across authorization or OAuth cleanup.
       let authorized = false;
       try {
@@ -183,6 +274,11 @@ export class McpConfigRemovalService {
       }
       if (!authorized)
         return result(serverId, 'refused', undefined, 'authorization_required');
+      try {
+        await validateCurrent?.();
+      } catch {
+        return result(serverId, 'refused', undefined, 'state_changed');
+      }
       let receipt: McpRemovalReceipt | undefined;
       let custodyAttempted = false;
       try {
@@ -196,9 +292,15 @@ export class McpConfigRemovalService {
         if (id === undefined)
           return result(serverId, 'refused', undefined, 'state_changed');
         receipt = await repository.validateRemovalCustody(serverId, id);
-        await this.host.recordRecovery?.(serverId, id);
+        await validateCurrent?.();
+        await this.host.recordRecovery?.(serverId, id, receipt.source);
+        await validateCurrent?.();
         custodyAttempted = true;
-        receipt = await repository.takeRemovalCustody(serverId, id);
+        receipt = await repository.takeRemovalCustody(
+          serverId,
+          id,
+          validateCurrent,
+        );
       } catch (error) {
         if (error instanceof McpRemovalPreparationError)
           return {
@@ -228,19 +330,23 @@ export class McpConfigRemovalService {
       try {
         if (!receipt.credentials) {
           await repository.readRemovalRecovery(serverId, receipt.recoveryId);
-          await this.host.clearServerCredentials(serverId);
+          await validateCurrent?.();
+          await this.host.clearServerCredentials(serverId, validateCurrent);
           receipt = await repository.confirmRemovalCredentials(
             serverId,
             receipt.recoveryId,
+            validateCurrent,
           );
         }
       } catch {
         return result(serverId, 'unknown', receipt, 'credentials_failed');
       }
       try {
+        await validateCurrent?.();
         receipt = await repository.reconcileRemovalIndex(
           serverId,
           receipt.recoveryId,
+          validateCurrent,
         );
       } catch {
         return result(serverId, 'unknown', receipt, 'index_failed');
@@ -248,6 +354,11 @@ export class McpConfigRemovalService {
       if (receipt.index !== 'complete')
         return result(serverId, 'unresolved', receipt, 'index_unresolved');
       // Refresh failure cannot turn a confirmed removal into a replayable failure.
+      try {
+        await validateCurrent?.();
+      } catch {
+        return result(serverId, 'unknown', receipt, 'state_changed');
+      }
       await this.host.removed(serverId).catch((): void => undefined);
       return result(serverId, 'complete', receipt);
     });

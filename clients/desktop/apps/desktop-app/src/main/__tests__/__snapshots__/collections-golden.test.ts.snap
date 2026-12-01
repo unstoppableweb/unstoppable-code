@@ -770,6 +770,7 @@ exports[`with organization projects on, the unconfigured default apply a shared 
       "GET /api/v1/<brand-api>/collections/shared-upstream",
       "GET /api/v1/<brand-api>/collections/shared-upstream",
       "GET /api/v1/<brand-api>/collections/shared-upstream",
+      "GET /api/v1/<brand-api>/collections/shared-upstream",
       "POST /api/v1/shared-item-subscriptions/batch",
       "  upsert collection:shared:shared-upstream hash=<sha:1>",
     ],

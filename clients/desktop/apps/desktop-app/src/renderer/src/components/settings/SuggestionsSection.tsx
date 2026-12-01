@@ -5,37 +5,27 @@ import {
   NoticeButton,
   ToggleSwitch,
 } from '@canopy/ui-shared/components';
-import {
-  SettingsGroup,
-  SettingsRow,
-  SettingsSection,
-} from '@/components/settings/SettingsLayout';
+import { SettingsRow } from '@/components/settings/SettingsLayout';
 
-const SECTION_TITLE = 'Suggestions';
 const LABEL = 'Show suggestions';
 const HELPER =
-  'Offer suggestions, such as turning a repeated task into an automation, sharing a skill you use often, or trying plan mode. Turning this off hides suggestions and stops looking for them. It clears recorded tasks used for automation offers, but keeps skill suggestions and their request history.';
+  'Offer suggestions, such as turning a repeated task into an automation.';
 const SAVE_ERROR_MESSAGE = "Couldn't save this setting. Try again.";
 const DISMISS_ERROR_MESSAGE =
   "Couldn't save a Don't show again choice. It stays hidden until you restart.";
 const SWITCH_ID = 'settings-suggestions-switch';
 
 /**
- * Settings → General → Suggestions (CAN-4343): the one master switch for
- * in-app suggestions. Reads and saves `PreferencesData.suggestions` through
- * the shared suggestions store; producers clean up after a committed off.
+ * Personalization › Suggestions › "Show suggestions" (CAN-4343): the one
+ * switch for every in-app suggestion, and a pause. It saves only
+ * `PreferencesData.suggestions` through the shared suggestions store (turning
+ * it off clears recorded tasks used for automation offers). It never writes
+ * `skillSuggestionsEnabled`: that is the person's skill suggestion opt-out,
+ * whose off deletes their request history, so a saved opt-out stays saved
+ * and turning this switch on cannot resume scans of retained prompts. A kind
+ * someone does not want is dismissed on the suggestion itself.
  */
-export function SuggestionsSection(): JSX.Element {
-  return (
-    <SettingsSection title={SECTION_TITLE}>
-      <SettingsGroup>
-        <SuggestionsRow />
-      </SettingsGroup>
-    </SettingsSection>
-  );
-}
-
-function SuggestionsRow(): JSX.Element {
+export function ShowSuggestionsRow(): JSX.Element {
   const status = useSuggestionsStore((state) => state.status);
   const enabled = useSuggestionsStore((state) => state.enabled);
   const saving = useSuggestionsStore((state) => state.saving);

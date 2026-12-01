@@ -1,12 +1,27 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
 
+import {
+  FakeLeaseCore,
+  type LeaseTestClient,
+} from '../../__tests__/fixtures/lease-core';
 import { toCanopyClientError, CanopyClientError } from '../../errors';
+import { createCanopyClientLease } from '../../lease';
+import { createCanopyDaemonHostLaunch } from '../daemon-host';
+import { canopyConnectError } from '../endpoint';
 import {
   attachOrStartCanopyDaemon,
   type CanopyDaemonLaunchOptions,
   type CanopyDaemonLaunchResult,
 } from '../launcher';
-import type { CanopySpawnedDaemon } from '../launcher-ports';
+import type {
+  CanopyDaemonSupervisor,
+  CanopySpawnedDaemon,
+  CanopyStartupClaimPort,
+} from '../launcher-ports';
 import {
   canopyDaemonRefusal,
   canopyDaemonRefusalError,
@@ -1255,4 +1270,332 @@ it('attaches when secure layout and protocol both match', async () => {
   expect(
     await run(launch(world, { secureStorageLayout: 'nested-v1' })),
   ).toMatchObject({ value: 'client-1', started: false });
+});
+
+// CAN-8192: a stopping daemon unlinks its token before its descriptor.
+describe('a live descriptor whose token was withdrawn', () => {
+  const withdrawAt = (world: ScriptedDaemon, ms: number): void =>
+    void setTimeout(() => {
+      world.raw = null;
+      world.live.delete(7);
+    }, ms);
+
+  it('re-probes until the descriptor goes and the claim frees, then starts its own', async () => {
+    const world = new ScriptedDaemon();
+    world.publish(7);
+    world.token = null;
+    world.acquisitions = ['held', 'acquired'];
+    withdrawAt(world, 300);
+    expect(await run(launch(world))).toMatchObject({
+      value: 'client-1',
+      descriptor: descriptorFor(900),
+      started: true,
+    });
+    expect(world.count('token:')).toBeGreaterThan(2);
+    expect(world.count('acquire')).toBe(2);
+    expect(world.count('spawn')).toBe(1);
+    // Only the new daemon is attached, with its own token.
+    expect(world.count('attach')).toBe(1);
+    expect(world.endpoints[0]).toMatchObject({ auth: { secret: 'secret' } });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('reports the token read failure when the token stays absent until the deadline', async () => {
+    const world = new ScriptedDaemon();
+    world.publish(7);
+    world.token = null;
+    const outcome = await run(launch(world));
+    expect(outcome).toMatchObject({
+      error: {
+        kind: 'failed_precondition',
+        message: 'Core token read failed.',
+        retry: { kind: 'never' },
+      },
+    });
+    // The same redacted failure as before CAN-8192, never a timeout.
+    expect('error' in outcome && outcome.error.details).toEqual({
+      operation: 'read_token',
+    });
+    expect(world.count('token:')).toBeGreaterThan(5);
+    expect(world.count('attach') + world.count('acquire')).toBe(0);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('times out as before once the descriptor went but the claim stays held', async () => {
+    const world = new ScriptedDaemon();
+    world.publish(7);
+    world.token = null;
+    world.acquisitions = ['held'];
+    withdrawAt(world, 300);
+    expect(await run(launch(world))).toMatchObject({
+      error: { kind: 'deadline_exceeded', message: 'Core startup timed out.' },
+    });
+    expect(world.count('acquire')).toBeGreaterThan(1);
+    expect(world.count('spawn')).toBe(0);
+  });
+
+  it('stays cancelled when the caller aborts the wait', async () => {
+    const world = new ScriptedDaemon();
+    world.publish(7);
+    world.token = null;
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 300);
+    expect(await run(launch(world, { signal: abort.signal }))).toMatchObject({
+      error: { kind: 'cancelled' },
+    });
+    expect(world.count('attach') + world.count('acquire')).toBe(0);
+  });
+
+  it("re-probes its own child's withdrawn token, then reports the child's exit", async () => {
+    const world = new ScriptedDaemon();
+    // A publication rollback: the child retires its token, then its
+    // descriptor, then exits.
+    world.child = (pid): void =>
+      void setTimeout(() => {
+        world.publish(pid);
+        world.token = null;
+        setTimeout(() => {
+          world.raw = null;
+          world.exit(pid);
+        }, 300);
+      }, 10);
+    expect(await run(launch(world))).toMatchObject({
+      error: {
+        kind: 'unavailable',
+        message: 'Core exited before it was ready.',
+      },
+    });
+    expect(world.count('spawn')).toBe(1);
+    expect(world.count('token:')).toBeGreaterThan(1);
+    expect(world.count('attach')).toBe(0);
+  });
+
+  it('fails a malformed token at once, as today', async () => {
+    const world = new ScriptedDaemon();
+    world.publish(7);
+    world.gates.set('readToken', () =>
+      Promise.reject(
+        canopyConnectError('failed_precondition', '/private secret malformed'),
+      ),
+    );
+    expect(await run(launch(world))).toMatchObject({
+      error: {
+        kind: 'failed_precondition',
+        message: 'Core token read failed.',
+      },
+    });
+    expect(world.count('token:')).toBe(1);
+  });
+});
+
+describe('over the real daemon host descriptor source', () => {
+  const platform =
+    process.platform === 'win32'
+      ? 'win32'
+      : process.platform === 'darwin'
+        ? 'darwin'
+        : 'linux';
+  let root = '';
+  beforeEach(async () => {
+    jest.useRealTimers();
+    root = await realpath(await mkdtemp(join(tmpdir(), 'launcher-host-')));
+  });
+  afterEach(() => rm(root, { recursive: true, force: true, maxRetries: 10 }));
+
+  it('re-probes a token unlinked after the descriptor read, then starts once the stop finishes', async () => {
+    const runtime = join(root, 'runtime');
+    const descriptorFile = join(runtime, 'core.json');
+    const endpoint =
+      platform === 'win32'
+        ? {
+            kind: 'pipe' as const,
+            path: `\\\\.\\pipe\\launcher-${randomUUID()}`,
+          }
+        : { kind: 'socket' as const, path: join(runtime, 'core.sock') };
+    const live = new Map<number, string>();
+    const events: string[] = [];
+    const publish = async (pid: number, secret: string): Promise<string> => {
+      await mkdir(runtime, { recursive: true, mode: 0o700 });
+      const tokenRef = join(runtime, `core-${randomUUID()}.token`);
+      await writeFile(tokenRef, secret, { mode: 0o600 });
+      const raw = { ...descriptorFor(pid), endpoint, tokenRef };
+      await writeFile(descriptorFile, JSON.stringify(raw), { mode: 0o600 });
+      live.set(pid, `start-${pid}`);
+      return tokenRef;
+    };
+    const oldToken = await publish(7, 'b'.repeat(64));
+    // The daemon's stop order, one step per probe of pid 7: the token, then
+    // the descriptor; the claim stays held for one acquisition after that.
+    let inspections = 0;
+    let claimHeld = true;
+    const host = createCanopyDaemonHostLaunch({
+      dataRoot: root,
+      runtimeMode: 'dev',
+      executable: process.execPath,
+      platform,
+      supervision: {
+        childEnvironment: () => ({}),
+        inspectProcess: async ({ pid }) => {
+          events.push(`inspect:${pid}`);
+          // Each step lands between this probe's descriptor read and its token read.
+          if (pid === 7 && (inspections += 1) === 1) {
+            events.push('unlink');
+            await rm(oldToken);
+          } else if (pid === 7 && inspections === 2) {
+            events.push('withdraw');
+            await rm(descriptorFile);
+          }
+          const startIdentity = live.get(pid);
+          return startIdentity === undefined
+            ? { state: 'absent' }
+            : { state: 'running', startIdentity };
+        },
+      },
+      environmentSource: {},
+      prepareRuntime: async () => {
+        await mkdir(runtime, { recursive: true, mode: 0o700 });
+      },
+      expectedEndpoint: endpoint,
+      verifyPrivateFile: () => Promise.resolve(),
+    });
+    const handle = {};
+    const claim: CanopyStartupClaimPort = {
+      tryAcquire: () => {
+        const held = claimHeld;
+        claimHeld = false;
+        events.push(held ? 'acquire:held' : 'acquire:acquired');
+        return Promise.resolve(
+          held ? { kind: 'held' } : { kind: 'acquired', handle },
+        );
+      },
+      release: () => Promise.resolve('released'),
+    };
+    const supervisor: CanopyDaemonSupervisor = {
+      inspectProcess: (pid, signal) =>
+        host.ports.supervisor.inspectProcess(pid, signal),
+      spawnDaemon: async () => {
+        events.push('spawn');
+        await publish(900, 'c'.repeat(64));
+        return { pid: 900, exited: new Promise(() => {}) };
+      },
+      commitDaemon: () => void events.push('commit'),
+      terminateDaemon: () => Promise.resolve(),
+    };
+    const secrets: string[] = [];
+    const result = await attachOrStartCanopyDaemon<string>({
+      ...host,
+      ports: { descriptor: host.ports.descriptor, supervisor, claim },
+      attach: (target) => {
+        if (target.kind !== 'inMemory')
+          secrets.push(String(target.auth.secret));
+        return Promise.resolve(`client-${secrets.length}`);
+      },
+      dispose: () => {},
+      timeoutMs: 10_000,
+      probeIntervalMs: 10,
+    });
+    expect(result).toMatchObject({
+      value: 'client-1',
+      started: true,
+      descriptor: { pid: 900 },
+    });
+    expect(secrets).toEqual(['c'.repeat(64)]);
+    // Windows has no startup claim: it spawns once the descriptor goes.
+    const claimed =
+      platform === 'win32' ? [] : ['acquire:held', 'acquire:acquired'];
+    expect(events).toEqual([
+      'inspect:7',
+      'unlink',
+      'inspect:7',
+      'withdraw',
+      ...claimed,
+      'spawn',
+      'inspect:900',
+      'commit',
+    ]);
+  });
+});
+
+describe('a lease reconnecting through a slow graceful stop', () => {
+  /** Real I/O turns until `ready` holds. */
+  const turns = async (ready: () => boolean): Promise<void> => {
+    for (let turn = 0; turn < 200 && !ready(); turn += 1)
+      await new Promise((resolve) => setImmediate(resolve));
+    expect(ready()).toBe(true);
+  };
+
+  it('ends active on the client of the daemon the launcher starts', async () => {
+    jest.useFakeTimers({
+      doNotFake: [
+        'nextTick',
+        'setImmediate',
+        'clearImmediate',
+        'queueMicrotask',
+      ],
+    });
+    const core = new FakeLeaseCore();
+    const world = new ScriptedDaemon();
+    world.publish(7);
+    const clients: LeaseTestClient[] = [await core.connect()];
+    const errors: CanopyClientError[] = [];
+    const owner = createCanopyClientLease<LeaseTestClient>({
+      client: clients[0],
+      attach: async (attempt) =>
+        (
+          await attachOrStartCanopyDaemon<LeaseTestClient>({
+            dataRoot: '/private/data',
+            dataRootHash: HASH,
+            runtimeMode: 'production',
+            daemon: { executable: '/private/bin/canopy' },
+            ports: world,
+            attach: async (endpoint) => {
+              world.endpoints.push(endpoint);
+              const client = await core.connect();
+              clients.push(client);
+              return client;
+            },
+            dispose: (client) => client.close(),
+            platform: 'darwin',
+            timeoutMs: attempt.remainingMs(),
+            signal: attempt.signal,
+          })
+        ).value,
+      identity: {
+        clientInstanceId: 'c-1',
+        interfaceKind: 'test',
+        label: 'Test',
+      },
+      renewalIntervalMs: 15_000,
+      presence: () => ({ interactive: true, foreground: true }),
+      onError: (error) => void errors.push(error),
+    });
+    try {
+      await owner.acquire();
+      // Leases dropped and the token unlinked; W5 still stopping, so the
+      // descriptor and claim stay.
+      world.token = null;
+      world.acquisitions = ['held'];
+      core.retain = false;
+      core.servers[0].close();
+      await turns(() => owner.state === 'reconnecting');
+      await jest.advanceTimersByTimeAsync(2_000);
+      expect(owner.state).toBe('reconnecting');
+      expect(world.count('token:')).toBeGreaterThan(5);
+      expect(world.count('spawn')).toBe(0);
+      world.raw = null;
+      world.live.delete(7);
+      world.acquisitions = ['acquired'];
+      await jest.advanceTimersByTimeAsync(500);
+      await turns(
+        () => owner.state === 'active' && owner.client === clients[1],
+      );
+      expect(owner.lease?.leaseId).toBe('lease-2');
+      expect(world.count('spawn')).toBe(1);
+      expect(world.endpoints).toHaveLength(1);
+      expect(errors).toEqual([]);
+    } finally {
+      await owner.release('normal_shutdown');
+      await Promise.all(clients.map((client) => client.close()));
+    }
+  });
 });

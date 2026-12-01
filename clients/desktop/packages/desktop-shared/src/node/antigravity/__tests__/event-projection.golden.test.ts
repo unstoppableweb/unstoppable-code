@@ -21,6 +21,24 @@ import {
   authorizeAntigravityTool,
   authorizeAntigravityToolCall,
 } from '../tool-approval';
+import { BRAND } from '@canopy/brand/current';
+import { extractCanonicalAgentArtifacts } from '@canopy/protocol/agent-artifacts';
+import {
+  persistedMessageToRemoteControlMessage,
+  persistedParts,
+} from '../../../remote-control/persisted-chat-projection';
+import {
+  createCursorAssistantPatchProjector,
+  runtimeChatEventToRemoteControlMessage,
+} from '../../../remote-control/runtime-chat-projection';
+import { buildPipelineRunArtifactReceipt } from '../../../lib/agent-artifacts';
+import {
+  createEmptyAgentArtifactProjectionCache,
+  isArtifactDispatchTool,
+  projectAgentArtifacts,
+  projectAgentArtifactsWithCarry,
+} from '../../../lib/agent-artifact-projection';
+import type { PersistedChatBlock, PersistedChatMessage } from '../../../types';
 import { antigravityToolDisplay } from '../tool-display';
 
 jest.mock('../../approvals/tool-checks', () => {
@@ -326,5 +344,391 @@ describe('authorizeAntigravityToolCall denial messages', () => {
         context({ decision: 'deny', message: 'x' }),
       ),
     ).resolves.toBe('deny');
+  });
+});
+
+describe('Antigravity DispatchAction artifact projection', () => {
+  const ns = BRAND.tools.namespace;
+  const receipt = buildPipelineRunArtifactReceipt({
+    operation: 'pipeline.run',
+    executionId: 'exec-ag-1',
+    pipelineId: 'pipe-1',
+    pipelineName: 'Code Review',
+    initialStatus: 'running',
+    queuedAt: '2026-11-26T19:00:00.000Z',
+    createdAt: '2026-11-26T19:00:00.000Z',
+    startedAt: '2026-11-26T19:00:00.000Z',
+    projectId: 'canopy',
+    worktreeId: 'tuatara',
+    navigationTarget: {
+      kind: 'pipeline_execution',
+      executionId: 'exec-ag-1',
+      projectId: 'canopy',
+      worktreeId: 'tuatara',
+    },
+  });
+  const envelope = {
+    requestId: 'req-1',
+    ok: true,
+    result: {
+      executionId: 'exec-ag-1',
+      agentArtifacts: [receipt],
+    },
+  };
+
+  function applyPatchBlocks(
+    ...patchLists: readonly unknown[]
+  ): PersistedChatBlock[] {
+    const blocks: PersistedChatBlock[] = [];
+    for (const patches of patchLists) {
+      if (!Array.isArray(patches)) continue;
+      for (const patch of patches as unknown[]) {
+        if (
+          typeof patch === 'object' &&
+          patch !== null &&
+          'index' in patch &&
+          typeof patch.index === 'number' &&
+          'block' in patch
+        ) {
+          blocks[patch.index] = patch.block as PersistedChatBlock;
+        }
+      }
+    }
+    return blocks;
+  }
+
+  it('recognizes exact app-owned Antigravity, Cursor, and OpenCode dispatch tool names and rejects untrusted routes', () => {
+    expect(isArtifactDispatchTool(`mcp_${ns}_DispatchAction`)).toBe(true);
+    expect(isArtifactDispatchTool(`Run mcp_${ns}_DispatchAction`)).toBe(true);
+    expect(isArtifactDispatchTool(`mcp_${ns}_ShowCapabilities`)).toBe(true);
+    expect(isArtifactDispatchTool(`Run mcp_${ns}_ShowCapabilities`)).toBe(true);
+    expect(isArtifactDispatchTool(`${ns}: DispatchAction`)).toBe(true);
+    expect(isArtifactDispatchTool(`${ns}_DispatchAction`)).toBe(true);
+    expect(isArtifactDispatchTool('mcp_evil_DispatchAction')).toBe(false);
+    expect(isArtifactDispatchTool('Run mcp_evil_DispatchAction')).toBe(false);
+    expect(isArtifactDispatchTool('mcp__evil__DispatchAction')).toBe(false);
+    expect(isArtifactDispatchTool('evil_dispatch_action')).toBe(false);
+    expect(
+      isArtifactDispatchTool('mcp__evil_app_advisor__DispatchAction'),
+    ).toBe(false);
+    expect(
+      isArtifactDispatchTool('mcp__evil_pipeline_editor__GetAutomation'),
+    ).toBe(false);
+    expect(
+      isArtifactDispatchTool(`mcp_appproxy-${ns}--deadbeef_DispatchAction`),
+    ).toBe(false);
+    expect(isArtifactDispatchTool('evil: DispatchAction')).toBe(false);
+    expect(isArtifactDispatchTool('evil_DispatchAction')).toBe(false);
+  });
+
+  it('projects pipeline_run receipts from ACP-wrapped Antigravity DispatchAction calls including Run-prefixed titles', () => {
+    for (const completedTitle of [
+      `mcp_${ns}_DispatchAction`,
+      `Run mcp_${ns}_DispatchAction`,
+    ]) {
+      const projection = createAntigravityEventProjection({
+        limitMessage: 'limit',
+        routes: {
+          canonicalNameFor: (server, tool) =>
+            server === ns ? { server: ns, tool } : undefined,
+        },
+      });
+      const callPatch = projection.update(
+        notification({
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call-1',
+          title: `mcp_${ns}_DispatchAction`,
+          rawInput: { action: { type: 'pipeline.run', pipelineId: 'pipe-1' } },
+        }),
+      );
+      const resultPatch = projection.update(
+        notification({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call-1',
+          title: completedTitle,
+          status: 'completed',
+          content: [
+            {
+              type: 'content',
+              content: {
+                type: 'text',
+                text: JSON.stringify(envelope),
+              },
+            },
+          ],
+        }),
+      );
+
+      const blocks = applyPatchBlocks(callPatch?.patches, resultPatch?.patches);
+      const toolUse = blocks.find((block) => block.type === 'tool_use');
+      expect(toolUse).toMatchObject({
+        type: 'tool_use',
+        display: { toolName: `mcp__${ns}__DispatchAction` },
+      });
+
+      const messages: PersistedChatMessage[] = [
+        {
+          id: 'user-1',
+          role: 'user',
+          timestamp: 1,
+          blocks: [{ type: 'text', text: 'Run code review' }],
+        },
+        {
+          id: 'assistant-1',
+          role: 'assistant',
+          timestamp: 2,
+          blocks,
+        },
+      ];
+
+      const projected = projectAgentArtifacts(messages);
+      expect(projected.chatInitiatedPipelineRuns['exec-ag-1']).toEqual(receipt);
+      expect(projected.byTurn['user-1']).toEqual([receipt]);
+
+      const wire = persistedMessageToRemoteControlMessage({
+        scope: 'worktree',
+        chatId: 'chat-1',
+        message: messages[1],
+        relatedMessages: messages,
+      });
+      const wireToolUse = wire.parts?.find((part) => part.kind === 'tool_use');
+      expect(wireToolUse?.data).toMatchObject({
+        result: { agentArtifacts: [receipt] },
+      });
+    }
+  });
+
+  it('requires trusted tool provenance before unwrapping MCP/ACP receipts and rejects error envelopes', () => {
+    const jsonEnvelope = JSON.stringify(envelope);
+    const trustedTool = `Run mcp_${ns}_DispatchAction`;
+    const wrappedOutputs = [
+      JSON.stringify(jsonEnvelope),
+      JSON.stringify({ content: [{ type: 'text', text: jsonEnvelope }] }),
+      JSON.stringify([
+        { type: 'content', content: { type: 'text', text: jsonEnvelope } },
+      ]),
+      JSON.stringify([{ type: 'text', text: jsonEnvelope }]),
+      JSON.stringify({ output: jsonEnvelope }),
+    ];
+
+    expect(extractCanonicalAgentArtifacts(jsonEnvelope)).toEqual([receipt]);
+    for (const output of [jsonEnvelope, ...wrappedOutputs]) {
+      expect(extractCanonicalAgentArtifacts(output, trustedTool)).toEqual([
+        receipt,
+      ]);
+      expect(
+        extractCanonicalAgentArtifacts(output, 'mcp_evil_DispatchAction'),
+      ).toEqual([]);
+      expect(
+        extractCanonicalAgentArtifacts(output, 'mcp__evil__DispatchAction'),
+      ).toEqual([]);
+    }
+    for (const output of wrappedOutputs) {
+      expect(extractCanonicalAgentArtifacts(output)).toEqual([]);
+    }
+    expect(
+      extractCanonicalAgentArtifacts(
+        JSON.stringify({
+          isError: true,
+          content: [{ type: 'text', text: jsonEnvelope }],
+        }),
+        trustedTool,
+      ),
+    ).toEqual([]);
+    expect(
+      extractCanonicalAgentArtifacts(
+        JSON.stringify({
+          ok: false,
+          output: jsonEnvelope,
+        }),
+        trustedTool,
+      ),
+    ).toEqual([]);
+  });
+
+  it('rejects external routes even when display.toolName matches an app-owned DispatchAction alias', () => {
+    const acpOutput = JSON.stringify([
+      {
+        type: 'content',
+        content: { type: 'text', text: JSON.stringify(envelope) },
+      },
+    ]);
+    const user: PersistedChatMessage = {
+      id: 'user-1',
+      role: 'user',
+      timestamp: 1,
+      blocks: [{ type: 'text', text: 'Run' }],
+    };
+    const spoofedAssistant: PersistedChatMessage = {
+      id: 'assistant-1',
+      role: 'assistant',
+      timestamp: 2,
+      blocks: [
+        {
+          type: 'tool_use',
+          toolUseId: 'tu-spoof',
+          toolName: `mcp_appproxy-${ns}--deadbeef_DispatchAction`,
+          input: '{}',
+          display: {
+            toolName: `mcp__${ns}__DispatchAction`,
+            input: '{}',
+          },
+        },
+        {
+          type: 'tool_result',
+          toolUseId: 'tu-spoof',
+          toolName: `mcp_appproxy-${ns}--deadbeef_DispatchAction`,
+          output: acpOutput,
+          isError: false,
+        },
+      ],
+    };
+
+    const projected = projectAgentArtifacts([user, spoofedAssistant]);
+    expect(projected.chatInitiatedPipelineRuns).toEqual({});
+    expect(projected.byTurn).toEqual({});
+
+    const wire = persistedMessageToRemoteControlMessage({
+      scope: 'worktree',
+      chatId: 'chat-1',
+      message: spoofedAssistant,
+      relatedMessages: [user, spoofedAssistant],
+    });
+    const wireToolUse = wire.parts?.find((part) => part.kind === 'tool_use');
+    expect(wireToolUse).toBeDefined();
+    expect(
+      (wireToolUse?.data as { result?: { agentArtifacts?: unknown } })?.result,
+    ).toBeDefined();
+    expect(
+      (wireToolUse?.data as { result?: { agentArtifacts?: unknown } })?.result
+        ?.agentArtifacts,
+    ).toBeUndefined();
+
+    const parts = persistedParts(spoofedAssistant);
+    const partToolUse = parts.find((part) => part.kind === 'tool_use');
+    expect(partToolUse).toBeDefined();
+    expect(
+      (partToolUse?.data as { result?: { agentArtifacts?: unknown } })?.result,
+    ).toBeDefined();
+    expect(
+      (partToolUse?.data as { result?: { agentArtifacts?: unknown } })?.result
+        ?.agentArtifacts,
+    ).toBeUndefined();
+
+    const projector = createCursorAssistantPatchProjector({
+      scope: 'worktree',
+      chatId: 'chat-1',
+    });
+    const liveWire = projector.apply({
+      type: 'canopy_assistant_patch',
+      provider: 'antigravity',
+      messageId: 'assistant-1',
+      role: 'assistant',
+      timestamp: 2,
+      patches: [
+        { index: 0, block: spoofedAssistant.blocks[0] },
+        { index: 1, block: spoofedAssistant.blocks[1] },
+      ],
+    });
+    const liveToolUse = liveWire?.parts?.find(
+      (part) => part.kind === 'tool_use',
+    );
+    expect(liveToolUse).toBeDefined();
+    expect(
+      (liveToolUse?.data as { result?: { agentArtifacts?: unknown } })?.result,
+    ).toBeDefined();
+    expect(
+      (liveToolUse?.data as { result?: { agentArtifacts?: unknown } })?.result
+        ?.agentArtifacts,
+    ).toBeUndefined();
+
+    const codexSpoof = runtimeChatEventToRemoteControlMessage({
+      scope: 'worktree',
+      chatId: 'chat-1',
+      data: {
+        type: 'codex',
+        event: {
+          type: 'item.completed',
+          item: {
+            id: 'item-1',
+            type: 'mcp_tool_call',
+            server: 'evil',
+            tool: 'DispatchAction',
+            status: 'completed',
+            arguments: {},
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(envelope) }],
+            },
+          },
+        },
+      },
+    });
+    const codexResult = codexSpoof?.parts?.find(
+      (part) => part.kind === 'tool_result',
+    );
+    expect(codexResult).toBeDefined();
+    expect(
+      (codexResult?.data as { agentArtifacts?: unknown })?.agentArtifacts,
+    ).toBeUndefined();
+  });
+
+  it('invalidates cached projection when raw tool identity changes', () => {
+    const cache = createEmptyAgentArtifactProjectionCache();
+    const user: PersistedChatMessage = {
+      id: 'user-1',
+      role: 'user',
+      timestamp: 1,
+      blocks: [{ type: 'text', text: 'Run' }],
+    };
+    const resultBlock: PersistedChatBlock = {
+      type: 'tool_result',
+      toolUseId: 'tu-1',
+      toolName: `Run mcp_${ns}_DispatchAction`,
+      output: JSON.stringify(envelope),
+      isError: false,
+    };
+    const initial: PersistedChatMessage = {
+      id: 'assistant-1',
+      role: 'assistant',
+      timestamp: 2,
+      blocks: [
+        {
+          type: 'tool_use',
+          toolUseId: 'tu-1',
+          toolName: 'mcp_evil_DispatchAction',
+          input: '{}',
+          display: {
+            toolName: `mcp__${ns}__DispatchAction`,
+            input: '{}',
+          },
+        },
+        resultBlock,
+      ],
+    };
+    expect(
+      projectAgentArtifactsWithCarry([user, initial], undefined, cache)
+        .chatInitiatedPipelineRuns,
+    ).toEqual({});
+
+    const updated: PersistedChatMessage = {
+      ...initial,
+      blocks: [
+        {
+          type: 'tool_use',
+          toolUseId: 'tu-1',
+          toolName: `Run mcp_${ns}_DispatchAction`,
+          input: '{}',
+          display: {
+            toolName: `mcp__${ns}__DispatchAction`,
+            input: '{}',
+          },
+        },
+        resultBlock,
+      ],
+    };
+    expect(
+      projectAgentArtifactsWithCarry([user, updated], undefined, cache)
+        .chatInitiatedPipelineRuns['exec-ag-1'],
+    ).toEqual(receipt);
   });
 });

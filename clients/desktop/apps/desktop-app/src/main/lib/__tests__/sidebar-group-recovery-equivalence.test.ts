@@ -1,3 +1,4 @@
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import type * as Workers from '../../ledger/__tests__/fixtures/tsx-worker-threads';
 jest.mock('node:worker_threads', () =>
   jest
@@ -289,6 +290,20 @@ test.each(recoveryModes)(
         report.push({ offlineAfterRepair: authority });
         return { checkpoints, authority };
       };
+      const reservedId = fullCreation
+        ? fault[0]?.snapshot.groups.groups[0]?.memberIds[1]
+        : deriveWorktreeUuid(
+            'project',
+            'reserved-topic',
+            '2026-11-14T00:00:00.000Z',
+          );
+      if (
+        fullCreation &&
+        mode !== 'keyed-reserve-refusal' &&
+        mode !== 'keyed-reserve-lost'
+      ) {
+        expect(reservedId).toMatch(/^[0-9a-f]{8}-[0-9a-f-]{27}$/);
+      }
       const { checkpoints: restart, authority: afterRepair } =
         await runRestart();
       const { checkpoints: repeat, authority: afterRepeat } =
@@ -303,7 +318,7 @@ test.each(recoveryModes)(
         const prewrite = fault[0]?.snapshot.sidecar;
         expect(fault[0]?.snapshot.groups.groups[0]?.memberIds).toEqual([
           'existing',
-          'reserved-topic',
+          reservedId,
         ]);
         for (const point of [...fault, ...restart, ...repeat]) {
           expect(point.snapshot.registry).toBe(initial.registry);
@@ -333,7 +348,7 @@ test.each(recoveryModes)(
         );
         expect(recovered.groups.groups[0]?.memberIds).toEqual([
           'existing',
-          'reserved-topic',
+          reservedId,
         ]);
         expect(recovered.sidecar).toBe(prewrite);
         await shutdown();
@@ -499,7 +514,7 @@ test.each(recoveryModes)(
         expect(fault.map(({ checkpoint }) => checkpoint)).toEqual(['F', 'C']);
         expect(fault[0]?.snapshot.groups.groups[0]?.memberIds).toEqual([
           'existing',
-          'reserved-topic',
+          reservedId,
         ]);
         expect(fault[1]?.snapshot.sidecar).toBe(fault[0]?.snapshot.sidecar);
         expect(fault[1]?.calls).toEqual(fault[0]?.calls);
@@ -545,7 +560,7 @@ test.each(recoveryModes)(
       }
       expect(fault[0]?.snapshot.groups.groups[0]?.memberIds).toEqual([
         'existing',
-        'reserved-topic',
+        reservedId,
       ]);
       const atFault = fault[0]?.snapshot;
       const settled = fault[1]?.snapshot;
@@ -580,6 +595,7 @@ test.each(recoveryModes)(
         const initialRow = atFault.rows.worktrees.find(
           ({ id }) => id === 'reserved-topic',
         );
+        if (fullCreation) expect(initialRow?.uuid).toBe(reservedId);
         expect(initialRow?.creation).toMatchObject({
           state: 'pending',
           phase: 'reserved',
@@ -655,7 +671,7 @@ test.each(recoveryModes)(
         );
       } else expect(afterRepair.reservations).toEqual([]);
       expect(settled.metadata).toEqual(
-        fullCreation ? ['reserved-topic'] : initial.metadata,
+        fullCreation ? [reservedId] : initial.metadata,
       );
       if (fullCreation) {
         expect(fault[1]?.groupWrites).toBe(1);
@@ -873,9 +889,25 @@ test.each(disagreementModes)(
       expect(settled.queueObserved).toBe(entries && (second || cleanup));
       const members =
         second && !entries
-          ? ['existing', 'incoming']
+          ? [
+              'existing',
+              deriveWorktreeUuid(
+                'project',
+                'incoming',
+                '2026-11-13T00:00:00.000Z',
+              ),
+            ]
           : !second && !cleanup
-            ? ['existing', 'phantom']
+            ? [
+                'existing',
+                entries
+                  ? 'phantom'
+                  : deriveWorktreeUuid(
+                      'project',
+                      'phantom',
+                      '2026-11-14T00:00:00.000Z',
+                    ),
+              ]
             : ['existing'];
       expect(atFault.snapshot.groups.groups[0]?.memberIds).toEqual(members);
       expect(settled.snapshot.sidecar).toBe(
@@ -1050,7 +1082,19 @@ test.each(disagreementModes)(
                 },
               ],
         );
-        expect(repaired.projected).toEqual(repaired.snapshot.groups.groups);
+        expect(repaired.projected).toEqual(
+          entries
+            ? repaired.snapshot.groups.groups
+            : repaired.snapshot.groups.groups.map((group) => ({
+                ...group,
+                memberIds: group.memberIds.map((id) => {
+                  const seeded = rows.find((row) => row.id === id);
+                  return seeded
+                    ? deriveWorktreeUuid('project', id, seeded.createdAt)
+                    : id;
+                }),
+              })),
+        );
       }
       expect(repeat.points[0]?.snapshot).toEqual(repaired.snapshot);
       expect(repeat.points[1]?.snapshot).toEqual(repaired.snapshot);

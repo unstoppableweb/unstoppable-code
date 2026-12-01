@@ -1,5 +1,6 @@
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { inspectWorktreeCreationRecovery } from './worktree-create-recovery';
+import { resolveMemberCheckoutPath } from './member-checkout-path';
 import { isProjectInstructionFileReadable } from '@canopy/desktop-shared/node/lib/project-instruction-files';
 import { getEnhancedEnv } from '../pipelines/config-paths';
 import { access } from 'node:fs/promises';
@@ -24,11 +25,7 @@ import {
   resolveWorkspaceRepoHooks,
   type ResolvedHookMap,
 } from './hook-resolver';
-import {
-  getWorkspaceWorktreeRepoDir,
-  getWorkspaceWorktreeRootRepoDir,
-  getWorktreeDir,
-} from './paths';
+import { getWorkspaceWorktreeRootRepoDir, getWorktreeDir } from './paths';
 import { resolveProjectReferenceRepoPath } from './project-reference-repo';
 import { readWorkspaceConfig } from './workspace-persistence';
 import { resolveWorkspaceReferenceRepoPath } from './workspace-reference-repo';
@@ -328,10 +325,13 @@ async function inspectWorkspaceRepo(
   platform: NodeJS.Platform,
   completeness: { complete: boolean },
 ): Promise<WorkspaceReadinessIssue[]> {
+  // A member sharing a repository checks its owner's checkout.
   const repoPath = await resolveTargetPath(
     repo.repoPath,
     worktreeId
-      ? getWorkspaceWorktreeRepoDir(workspaceId, worktreeId, repo.id)
+      ? await resolveMemberCheckoutPath(workspaceId, worktreeId, repo.id, () =>
+          Promise.resolve(config.repos),
+        )
       : undefined,
   );
   if (!repoPath) {

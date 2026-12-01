@@ -29,6 +29,8 @@ import {
 } from './ToolDisplayInfo';
 import { AuthRecoveryCard } from './AuthRecoveryCard';
 import { readToolAuthRecoveryFailures } from './tool-auth-recovery';
+import { BotProposalToolCard } from './BotProposalToolCard';
+import { readBotProposalToolCall } from '@canopy/ui-shared/components/bots';
 
 function toUnknown(value: unknown): unknown {
   return value;
@@ -170,6 +172,15 @@ export const ToolCallBlock = memo(function ToolCallBlock({
         interruptedToolCallResult()
       : null;
   const authRecoveryFailures = readToolAuthRecoveryFailures(toolName, result);
+  const botProposalId = readBotProposalToolCall(
+    toolName,
+    input,
+    result,
+    brand.tools.namespace,
+  );
+  const botProposalCard = botProposalId ? (
+    <BotProposalToolCard proposalId={botProposalId} chatId={originChatTabId} />
+  ) : null;
 
   const displayInput = getToolRowInput(toolName, input);
 
@@ -185,61 +196,64 @@ export const ToolCallBlock = memo(function ToolCallBlock({
       : undefined);
   if (result && (result.fullOutputRef || outputIdentity)) {
     return (
-      <ToolCallCard
-        forceExpanded={forceExpanded}
-        dataTestId="chat-tool-call"
-        toolUseId={toolUseId}
-        toolFamily={family}
-        toolName={toolName}
-        icon={displayIcon}
-        appIcon={appIcon}
-        label={displayLabel}
-        status={status}
-        result={toolResult}
-        expandedSlot={
-          <>
-            <CodeBlock
-              variant="row"
-              size="xs"
-              wrap="all"
-              tone="secondary"
-              replay="block"
-              className="max-h-50"
-            >
-              {displayInput}
-            </CodeBlock>
-            {authRecoveryFailures.length > 0 && (
-              <AuthRecoveryCard
-                failures={authRecoveryFailures}
-                originChatTabId={originChatTabId}
-                sourceMessageId={result?.messageId ?? originMessageId}
-              />
-            )}
-            {toolResult && (
-              <ToolCallResultSection result={toolResult}>
-                {outputIdentity ? (
-                  <DeferredToolOutput
-                    identity={outputIdentity}
-                    preview={toolResult.content}
-                    isError={result.isError}
-                  />
-                ) : (
-                  <CodeBlock
-                    variant="row"
-                    size="xs"
-                    wrap="all"
-                    tone="secondary"
-                    replay="block"
-                    className="max-h-50"
-                  >
-                    {toolResult.content}
-                  </CodeBlock>
-                )}
-              </ToolCallResultSection>
-            )}
-          </>
-        }
-      />
+      <>
+        <ToolCallCard
+          forceExpanded={forceExpanded}
+          dataTestId="chat-tool-call"
+          toolUseId={toolUseId}
+          toolFamily={family}
+          toolName={toolName}
+          icon={displayIcon}
+          appIcon={appIcon}
+          label={displayLabel}
+          status={status}
+          result={toolResult}
+          expandedSlot={
+            <>
+              <CodeBlock
+                variant="row"
+                size="xs"
+                wrap="all"
+                tone="secondary"
+                replay="block"
+                className="max-h-50"
+              >
+                {displayInput}
+              </CodeBlock>
+              {authRecoveryFailures.length > 0 && (
+                <AuthRecoveryCard
+                  failures={authRecoveryFailures}
+                  originChatTabId={originChatTabId}
+                  sourceMessageId={result?.messageId ?? originMessageId}
+                />
+              )}
+              {toolResult && (
+                <ToolCallResultSection result={toolResult}>
+                  {outputIdentity ? (
+                    <DeferredToolOutput
+                      identity={outputIdentity}
+                      preview={toolResult.content}
+                      isError={result.isError}
+                    />
+                  ) : (
+                    <CodeBlock
+                      variant="row"
+                      size="xs"
+                      wrap="all"
+                      tone="secondary"
+                      replay="block"
+                      className="max-h-50"
+                    >
+                      {toolResult.content}
+                    </CodeBlock>
+                  )}
+                </ToolCallResultSection>
+              )}
+            </>
+          }
+        />
+        {botProposalCard}
+      </>
     );
   }
 
@@ -367,6 +381,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
           sourceMessageId={result?.messageId ?? originMessageId}
         />
       ) : null}
+      {botProposalCard}
     </>
   );
 });

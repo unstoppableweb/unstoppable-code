@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { SINGLE_REPO_USAGE_REPO_ID } from '@canopy/desktop-shared/types';
 import type { SharedPlanRepositoryRef } from '@canopy/protocol/plans';
 import { getCurrentBranch, getRemoteDefaultBranch } from './git';
@@ -107,7 +108,10 @@ async function resolveRepoEntries(
   projectId: string,
   worktreeId: string,
 ): Promise<RepoSnapshotEntry[]> {
-  const cwd = resolveWorktreeCwd(projectId, worktreeId);
+  const cwd = resolveWorktreeCwd(
+    projectId,
+    worktreeIdForSavedReference(projectId, worktreeId),
+  );
   const { items } = await readAllSidebarItems();
   const workspace = items.find((item) => item.id === projectId);
 

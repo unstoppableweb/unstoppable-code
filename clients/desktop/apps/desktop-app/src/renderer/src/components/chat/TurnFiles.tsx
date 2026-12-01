@@ -3,6 +3,7 @@ import type { ShowFilesWorkspaceTarget } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   restoreTurnFileFocus,
+  SHARE_ACTION_LABEL,
   TurnFileChipView,
 } from '@canopy/ui-shared/components';
 import {
@@ -16,6 +17,16 @@ import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { showFilesInRenderer } from '@/lib/show-files';
 import { onTurnFileViewerClosed } from '@/lib/turn-file-viewer';
+import { useWorkspaceFileShareSource } from '@/lib/shared-artifacts/workspace-file-share-source';
+import {
+  useNearViewport,
+  useSharedArtifactShareControl,
+  useSharedArtifactSourceShareState,
+} from '@canopy/ui-app/shared-artifacts';
+import {
+  requestShare,
+  useShareHostAvailable,
+} from '@/stores/shareRequestStore';
 import { detectChatStoreSurface } from '@/stores/chat/surface';
 import { useChatStore } from '@/stores/chatStore';
 
@@ -42,6 +53,8 @@ export interface TurnFileChipProps {
 }
 
 const OPEN_FAILED = 'Unable to open this file. Try again.';
+/** How far outside the viewport a chip starts reading its share state. */
+const SHARE_STATE_LOAD_MARGIN = '1200px';
 const UNNAMED_LOCATION = 'project folder';
 
 /**
@@ -80,6 +93,28 @@ export const TurnFileControl = memo(function TurnFileControl({
   const location = `${change === 'updated' ? 'Updated' : 'Saved'} in ${
     ownerProjectName ?? UNNAMED_LOCATION
   }`;
+  // The file's Share button, with who can open its artifact (CAN-8230,
+  // CAN-8222), only where this window can share. Read only near the viewport, like a
+  // visual card (CAN-8241); a chip that mounts again shows what it last knew.
+  const shareControl = useSharedArtifactShareControl(useShareHostAvailable());
+  const shareable =
+    shareControl.state === 'enabled' && !pending && !chatReadOnly;
+  const [chip, setChip] = useState<HTMLDivElement | null>(null);
+  // Nothing is observed where the chip can't show a share state.
+  const near = useNearViewport(
+    shareable ? chip : null,
+    SHARE_STATE_LOAD_MARGIN,
+  );
+  const shareSource = useWorkspaceFileShareSource(
+    ownerProjectId,
+    explicitTarget?.worktreeId ?? worktreeId,
+    absolutePath ?? null,
+    shareable,
+    near,
+  );
+  // A state is only ever read for a resolved source, so a chip with a state
+  // always has a source to share.
+  const shareState = useSharedArtifactSourceShareState(shareSource, near);
   const revealRequest =
     pending || !isLocalFileActionAvailable('showInFinder')
       ? undefined
@@ -225,6 +260,27 @@ export const TurnFileControl = memo(function TurnFileControl({
       opening={opening}
       status={status}
       location={location}
+      elementRef={setChip}
+      {...(shareState === undefined || shareSource === null
+        ? {}
+        : {
+            share: {
+              state: shareState,
+              ariaLabel: `${SHARE_ACTION_LABEL} ${filename}`,
+              onShare: (anchor: HTMLButtonElement | null): void => {
+                requestShare(
+                  { kind: 'artifact', source: shareSource, title: filename },
+                  {
+                    source: 'artifact_card',
+                    ...(anchor === null ? {} : { anchor }),
+                    ...(anchor !== null && anchor.ownerDocument !== document
+                      ? { ownerDocument: anchor.ownerDocument }
+                      : {}),
+                  },
+                );
+              },
+            },
+          })}
       onOpen={(): void => {
         void open();
       }}

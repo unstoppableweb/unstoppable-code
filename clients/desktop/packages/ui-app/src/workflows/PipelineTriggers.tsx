@@ -19,6 +19,7 @@ import {
   WORKFLOW_TRIGGER_LABELS,
   type WorkflowTriggerKind,
 } from './workflow-library-model';
+import type { WorkflowHistoryRowActor } from './workflow-history-model';
 
 /** A trigger a pipeline declares itself, in the Library's vocabulary. */
 export type PipelineStartKind = Extract<
@@ -77,6 +78,17 @@ export interface PipelineTriggerScheduleRow {
   readonly dirty?: boolean;
   /** A note under the row, such as whose restrictions its runs keep. */
   readonly notice?: ReactNode;
+  /**
+   * Who added the schedule (BOTS-17), from the workflow's History.
+   * `undefined` when no maker is known or the host has no History: the row
+   * shows no "Added by" line.
+   */
+  readonly addedBy?: Exclude<WorkflowHistoryRowActor, { kind: 'none' }>;
+  /**
+   * Its fires are skipped for the workflow's triggers (CAN-8150), on or
+   * off, so no trigger counts it as used.
+   */
+  readonly skipsTriggers?: boolean;
   /** Why the row's last switch or action was refused. */
   readonly error?: string;
 }
@@ -220,6 +232,41 @@ function RowButton({
   );
 }
 
+/**
+ * The quiet "Added by" line under a schedule (BOTS-17), worded as the
+ * Library's "Made by" line: "Added by you", "Added by Orchestrator", "Added
+ * by an agent in storefront". A deleted Bot keeps its name, as History
+ * shows it. A schedule that runs no local workflow shows it on its own page
+ * too (CAN-7409).
+ */
+export function ScheduleAddedByLine({
+  actor,
+}: {
+  readonly actor: NonNullable<PipelineTriggerScheduleRow['addedBy']>;
+}): JSX.Element {
+  let who: ReactNode;
+  if (actor.kind === 'you') who = 'you';
+  else if (actor.kind === 'bot')
+    who = actor.deleted ? `${actor.name} (deleted)` : actor.name;
+  else if (actor.projectName === undefined) who = 'an agent';
+  else
+    // A project's title is user-authored, so session replay masks it.
+    who = (
+      <>
+        an agent in{' '}
+        <span className={REPLAY_MASK_CLASS}>{actor.projectName}</span>
+      </>
+    );
+  return (
+    <span
+      className="truncate text-xs fg-tertiary"
+      data-testid="pipeline-trigger-schedule-added-by"
+    >
+      Added by {who}
+    </span>
+  );
+}
+
 function ScheduleRow({
   row,
   expanded,
@@ -274,6 +321,7 @@ function ScheduleRow({
           onChange={(next): void => schedules.onToggle(row, next)}
         />
       </div>
+      {row.addedBy ? <ScheduleAddedByLine actor={row.addedBy} /> : null}
       {/* The expanded body shows its own error; a collapsed row says why a
           switch or an action was refused here, where it was pressed. */}
       {row.error && !expanded ? (
@@ -366,7 +414,8 @@ export function PipelineTriggers({
   // CAN-5782: a workflow page's schedules belong to its Workflow row when it
   // declares one, else to Manual. The note counts every schedule, on this
   // computer and in the cloud; it doesn't claim the event a run starts as.
-  const scheduleCount = schedules?.rows.length ?? 0;
+  const scheduleCount =
+    schedules?.rows.filter((row) => row.skipsTriggers !== true).length ?? 0;
   const scheduleTrigger: PipelineStartKind = starts.includes('workflow')
     ? 'workflow'
     : 'manual';

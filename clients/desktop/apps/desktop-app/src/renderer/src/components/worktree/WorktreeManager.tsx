@@ -337,7 +337,9 @@ export function WorktreeManager(): JSX.Element {
     () =>
       projects
         .flatMap((p) =>
-          p.type === 'cowork' ? [] : p.worktrees.map((w) => `${p.id}/${w.id}`),
+          p.type === 'cowork'
+            ? []
+            : p.worktrees.map((w) => `${p.id}/${w.uuid}`),
         )
         .join('|'),
     [projects],
@@ -469,6 +471,12 @@ export function WorktreeManager(): JSX.Element {
   // The standalone-chat pseudo-project is not a worktree selection; the panel
   // grid (like ChatPanel before it) must treat it as "nothing selected".
   const worktreeChatSelection = getWorktreeChatSelection(selectedWorktree);
+  // A paired computer's task open in this window (CAN-8042). It reaches
+  // WorktreePart alone: every effect here reads the local selection.
+  const pairedChatSelection = useChatStore(
+    (state) => state.pairedChatSelection,
+  );
+  const shownChatSelection = worktreeChatSelection ?? pairedChatSelection;
   // Split PR workflow presentation: when the selected worktree is under
   // lockdown OR has an open renderer-side workflow session, the normal
   // WorktreePart surface is hidden and SplitWorkflowView takes over. Hidden via
@@ -750,7 +758,7 @@ export function WorktreeManager(): JSX.Element {
         (project) =>
           project.id === projectId &&
           project.type !== 'cowork' &&
-          project.worktrees.some((wt) => wt.id === worktreeId),
+          project.worktrees.some((wt) => wt.uuid === worktreeId),
       ),
     scrollInline: 'nearest',
   });
@@ -825,7 +833,8 @@ export function WorktreeManager(): JSX.Element {
   // single-repo/multi-repo workspaces, not zero sidebar entries overall.
   const hasAnyCodeWorkspaces = sortedProjects.some((p) => p.type !== 'cowork');
   const createTaskDisabled = !isLoading && !hasAnyCodeWorkspaces;
-  const showEmptyState = !isLoading && !hasAnyCodeWorkspaces;
+  const showEmptyState =
+    !isLoading && !hasAnyCodeWorkspaces && pairedChatSelection === null;
 
   /**
    * Single source of truth for the per-worktree UI status (idle / planning /
@@ -841,7 +850,7 @@ export function WorktreeManager(): JSX.Element {
       }
 
       for (const worktree of project.worktrees) {
-        const key = `${project.id}/${worktree.id}`;
+        const key = `${project.id}/${worktree.uuid}`;
         const isDone = worktree.status === 'done';
         const hasUnread =
           unreadWorktreeKeys.has(key) ||
@@ -1075,7 +1084,7 @@ export function WorktreeManager(): JSX.Element {
       .projects.flatMap((p) =>
         p.type === 'cowork'
           ? []
-          : p.worktrees.map((wt) => ({ projectId: p.id, worktreeId: wt.id })),
+          : p.worktrees.map((wt) => ({ projectId: p.id, worktreeId: wt.uuid })),
       );
     const currentKeys = new Set(
       allWorktrees.map(
@@ -1117,7 +1126,7 @@ export function WorktreeManager(): JSX.Element {
               project.type === 'cowork'
                 ? []
                 : project.worktrees.map(
-                    (worktree) => `${project.id}/${worktree.id}`,
+                    (worktree) => `${project.id}/${worktree.uuid}`,
                   ),
             ),
         );
@@ -1474,7 +1483,7 @@ export function WorktreeManager(): JSX.Element {
         .projects.find((p) => p.id === projectId);
       const worktree =
         project && project.type !== 'cowork'
-          ? project.worktrees.find((wt) => wt.id === worktreeId)
+          ? project.worktrees.find((wt) => wt.uuid === worktreeId)
           : undefined;
       const wasMerged =
         worktree?.status === 'done' && project?.type === 'multi-repo';
@@ -1495,7 +1504,11 @@ export function WorktreeManager(): JSX.Element {
           offerDiscardForRefusal(err, {
             projectId,
             worktreeId,
-            worktreeName: worktree?.label ?? worktree?.branchName ?? worktreeId,
+            worktreeName:
+              worktree?.label ??
+              worktree?.branchName ??
+              worktree?.displayName ??
+              worktreeId,
             retry: () =>
               void requestArchiveWorktreeRef.current(
                 projectId,
@@ -1538,7 +1551,7 @@ export function WorktreeManager(): JSX.Element {
       const project = projects.find((p) => p.id === projectId);
       const worktree =
         project && project.type !== 'cowork'
-          ? project.worktrees.find((wt) => wt.id === worktreeId)
+          ? project.worktrees.find((wt) => wt.uuid === worktreeId)
           : undefined;
       forceArchiveWorktree(projectId, worktreeId, options)
         .then(() => {
@@ -1554,7 +1567,10 @@ export function WorktreeManager(): JSX.Element {
               projectId,
               worktreeId,
               worktreeName:
-                worktree?.label ?? worktree?.branchName ?? worktreeId,
+                worktree?.label ??
+                worktree?.branchName ??
+                worktree?.displayName ??
+                worktreeId,
               retry: () => retryWithoutTeardown(projectId, worktreeId, options),
             })
           )
@@ -2289,7 +2305,7 @@ export function WorktreeManager(): JSX.Element {
                               const finishPendingFork =
                                 beginPendingWorktreeTabFork(
                                   projectId,
-                                  created.id,
+                                  created.uuid,
                                 );
                               void (async (): Promise<void> => {
                                 try {
@@ -2298,7 +2314,7 @@ export function WorktreeManager(): JSX.Element {
                                   await forkOpenWorktreeState({
                                     projectId,
                                     sourceWorktreeId: worktreeId,
-                                    destinationWorktreeId: created.id,
+                                    destinationWorktreeId: created.uuid,
                                   });
                                 } catch (error: unknown) {
                                   // The branch exists; it just opens
@@ -2312,7 +2328,7 @@ export function WorktreeManager(): JSX.Element {
                                   finishPendingFork();
                                   useChatStore
                                     .getState()
-                                    .selectWorktree(projectId, created.id);
+                                    .selectWorktree(projectId, created.uuid);
                                 }
                               })();
                             },
@@ -2353,8 +2369,8 @@ export function WorktreeManager(): JSX.Element {
               data-testid="worktree-central-panels"
             >
               <WorktreePart
-                projectId={worktreeChatSelection?.projectId ?? null}
-                worktreeId={worktreeChatSelection?.worktreeId ?? null}
+                projectId={shownChatSelection?.projectId ?? null}
+                worktreeId={shownChatSelection?.worktreeId ?? null}
                 viewMode={viewMode}
                 viewModeReady={viewModeReady}
                 visible={isWorktreeSurfaceVisible({
@@ -2367,6 +2383,10 @@ export function WorktreeManager(): JSX.Element {
                   sharedContainerViewerOpen,
                 })}
                 pageShown={activePage === 'main' || activePage === 'kanban'}
+                topBarShown={
+                  archivedWorktreeViewer === null &&
+                  archivedOverviewWorkspaceId === null
+                }
                 onOpenSettingsTab={handleOpenSettingsTab}
               />
             </div>

@@ -1,4 +1,6 @@
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   isLedgerTaskViewScope,
@@ -16,6 +18,10 @@ import {
 } from '@canopy/ui-app/ledger';
 import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
 import { getWorktreeBranchDisplayName } from '@/lib/worktreeDisplayName';
+import {
+  archivedWorktreeNameForId,
+  type ArchivedWorktreeNameSources,
+} from '@/lib/worktreeNameForId';
 
 /*
  * How the Feed names this device's work: a project and its worktree or task,
@@ -36,7 +42,15 @@ export interface LedgerFeedScopeSources {
    * run's, whatever the sidebar shows.
    */
   readonly organizations: readonly WorkspaceContextOrganization[];
+  /**
+   * Archive data already loaded in the renderer, which names a worktree that
+   * has been archived. Never loaded for the Feed.
+   */
+  readonly archivedWorktrees?: ArchivedWorktreeNameSources;
 }
+
+/** Branch names read raw in the Feed, as for live worktrees. */
+const rawBranchName = (branchName: string): string => branchName;
 
 function worktreeName(worktree: WorktreeData): string {
   const label = worktree.label?.trim() ?? '';
@@ -44,10 +58,23 @@ function worktreeName(worktree: WorktreeData): string {
     ? label
     : getWorktreeBranchDisplayName({
         rawBranch: worktree.branchName,
-        worktreeId: worktree.id,
+        worktreeName: worktreeNameOf(worktree),
         hasMultipleBranches: false,
-        getBranchDisplayName: (branchName) => branchName,
+        getBranchDisplayName: rawBranchName,
       });
+}
+
+/** An archived worktree's name from loaded archive data, or undefined. */
+function archivedWorktreeName(
+  scope: { readonly projectId: string; readonly worktreeId: string },
+  sources: LedgerFeedScopeSources,
+): string | undefined {
+  if (sources.archivedWorktrees === undefined) return undefined;
+  return archivedWorktreeNameForId(
+    { ...sources.archivedWorktrees, getBranchDisplayName: rawBranchName },
+    scope.projectId,
+    scope.worktreeId,
+  );
 }
 
 /**
@@ -83,12 +110,18 @@ export function describeLedgerScope(
       ? projectName
       : `${projectName} · ${entry.title}`;
   }
-  const worktree = project.worktrees.find(
-    (candidate) => candidate.id === scope.worktreeId,
+  const worktree = project.worktrees.find((candidate) =>
+    isSavedReferenceOfWorktreeRow(candidate, scope.worktreeId),
   );
-  return worktree === undefined
+  if (worktree !== undefined) {
+    return `${projectName} · ${worktreeName(worktree)}`;
+  }
+  // An archived worktree keeps its name; an unknown one shows only its
+  // project, never its ID.
+  const archivedName = archivedWorktreeName(scope, sources);
+  return archivedName === undefined
     ? projectName
-    : `${projectName} · ${worktreeName(worktree)}`;
+    : `${projectName} · ${archivedName}`;
 }
 
 /** The worktrees and tasks "Add entry" offers, in sidebar order. */
@@ -110,7 +143,7 @@ export function ledgerFeedAddableScopes(
     }
     for (const worktree of project.worktrees) {
       options.push({
-        scope: { projectId: project.id, worktreeId: worktree.id },
+        scope: { projectId: project.id, worktreeId: worktree.uuid },
         label: worktreeName(worktree),
         project: projectName,
       });

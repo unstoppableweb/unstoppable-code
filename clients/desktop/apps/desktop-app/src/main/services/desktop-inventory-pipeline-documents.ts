@@ -18,6 +18,7 @@ import {
   W5_DISCOVER_REQUEST,
   w5WorkspaceFileRequest,
 } from '../canopy-runtime/w5-read-cache-server';
+import { worktreePublishedIdOfRow } from '@canopy/core-runtime/node/w5/worktree-publication';
 import { readAllSidebarItemsSnapshot } from '../lib/sidebar-items';
 import { logMainProcessError } from '../lib/main-process-logging';
 import { fitPipelineListResult } from '../remote-projection/pipeline-list-budget';
@@ -103,19 +104,28 @@ async function readInventoryDocuments(): Promise<WorktreePipelineInventoryRead> 
         // The sidebar was read once above; the target is derived from that
         // item rather than resolved again per worktree.
         const { pipelines, truncated } = await listPipelinesStrict(
-          pipelineListTargetFor(item, worktree.id),
+          pipelineListTargetFor(item, worktree.uuid),
         );
         documents.push({
-          scopeKey: buildWorktreeInventoryScopeKey(item.id, worktree.id),
+          scopeKey: buildWorktreeInventoryScopeKey(
+            item.id,
+            worktreePublishedIdOfRow(worktree),
+          ),
           // A discovery bound that skipped files is reported exactly like
           // the byte-budget cut, and sized with it: the store must never
           // present a partial list as complete.
-          payload: fitPipelineListResult(pipelines, { truncated }),
+          payload: fitPipelineListResult(
+            pipelines.map((pipeline) => ({
+              ...pipeline,
+              worktreeLocalId: worktreePublishedIdOfRow(worktree),
+            })),
+            { truncated },
+          ),
         });
       } catch (error) {
         complete = false;
         logMainProcessError(
-          `Desktop inventory pipeline read failed (${item.id}/${worktree.id})`,
+          `Desktop inventory pipeline read failed (${item.id}/${worktree.uuid})`,
           error,
         );
       }

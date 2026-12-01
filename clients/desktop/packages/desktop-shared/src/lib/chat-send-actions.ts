@@ -266,7 +266,9 @@ export type AgentSendRefusalCode =
   /** The approvals changed while the send was checked; retry it. */
   | 'stale_ui_state'
   /** An inline watcher's background authorization refused it; nothing was sent. */
-  | 'policy_blocked';
+  | 'policy_blocked'
+  /** CAN-8174: the message's schedule would put a Bot past its schedule limit. */
+  | 'quota_exceeded';
 
 /**
  * Main-only: inline completion watchers reserved before a send dispatches,

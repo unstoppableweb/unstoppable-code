@@ -740,6 +740,7 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     modelGatewayValidateCredential: 'tunnel',
     modelGatewayCredentialChanged: 'tunnel',
     settingsLoadCanopyCloudAccount: 'tunnel',
+    canopyCloudAccountChanged: 'local',
     // Local invalidation cannot accompany an account read tunneled to another host.
     settingsCanopyCloudSessionStatusChanged: 'blocked',
     settingsGetCanopyCloudBaseUrl: 'tunnel',
@@ -823,6 +824,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // app updater/version of machine in use
     updateEvent: 'local',
     telemetrySyncGetStatus: 'tunnel',
+    // The sync being retried is the controlled computer's, like its status.
+    telemetrySyncSyncNow: 'tunnel',
     telemetrySyncRecordActivity: 'tunnel',
     telemetrySyncStatusEvent: 'tunnel',
     observabilityLoadSnapshot: 'tunnel',
@@ -1191,6 +1194,21 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // The organization layer a remote-controlled renderer's pickers show (CAN-6237).
     organizationCapabilitiesGetLayer: 'tunnel',
     organizationCapabilitiesLayerChanged: 'tunnel',
+    // CAN-8133: answering a Bot proposal acts as this computer's person, so
+    // only this computer's own windows reach it; main refuses bridges too.
+    botProposalGet: 'blocked',
+    botProposalAnswer: 'blocked',
+    // CAN-7400: the visible Bots, read as the controller's own principal
+    // with only the Bots read grant.
+    botsList: 'tunnel',
+    // CAN-8299: Archive, Unarchive and the running archive of a custom Bot,
+    // as the controller's own principal with only the Bots archive grant.
+    botsArchive: 'tunnel',
+    botsArchiveProgress: 'tunnel',
+    botsUnarchive: 'tunnel',
+    // CAN-8304: re-reads this computer's own Bot list after a registry commit;
+    // Remote Control reads `bots:list` on demand and has no Bots list client.
+    botsChanged: 'blocked',
     experimentsGetSnapshot: 'tunnel',
     experimentsSetChoice: 'tunnel',
     experimentsSnapshotChanged: 'tunnel',
@@ -1237,6 +1255,21 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     cloudProjectsSetupProgress: 'blocked',
     // A cloud session remint is the local person's action (CAN-4185).
     cloudChatsReconnect: 'blocked',
+    // Shared artifacts publish this computer's files and visuals under its
+    // own account (CAN-8018); a window showing another computer never does.
+    sharedArtifactsGet: 'blocked',
+    sharedArtifactsList: 'blocked',
+    sharedArtifactsCreate: 'blocked',
+    sharedArtifactsRevise: 'blocked',
+    sharedArtifactsFindBySource: 'blocked',
+    sharedArtifactsPageTitle: 'blocked',
+    sharedArtifactsAgentShareSettled: 'blocked',
+    sharedArtifactsFindSource: 'blocked',
+    sharedArtifactsReadPoster: 'blocked',
+    sharedArtifactsUpdateAudience: 'blocked',
+    sharedArtifactsSetPublic: 'blocked',
+    sharedArtifactsUnshare: 'blocked',
+    sharedArtifactsTakedown: 'blocked',
     cloudReachBackList: 'blocked',
     cloudReachBackActivity: 'blocked',
     cloudReachBackAllow: 'blocked',
@@ -1289,6 +1322,10 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     appAdvisorWindowCommand: 'tunnel',
     appAdvisorOpenAgentArtifact: 'tunnel',
     appAdvisorOpenApprovalsSettings: 'blocked',
+    // CAN-7371: a local Orchestrator window opens a draft in this
+    // computer's own main window, as Approvals does.
+    appAdvisorOpenWorkflowDraft: 'blocked',
+    appAdvisorWorkflowDraftOpen: 'local',
     appAdvisorOpenTurnFile: 'tunnel',
     appAdvisorTurnFileClosed: 'tunnel',
     appAdvisorWatchersList: 'tunnel',
@@ -1331,6 +1368,7 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     automationsCapabilityPackageCommit: 'tunnel',
     automationsCapabilityPackageReadiness: 'tunnel',
     automationsCapabilityPackageInstall: 'tunnel',
+    automationsInstallShared: 'tunnel',
     automationsSharedPipelinePinVerify: 'tunnel',
     automationsSharedPipelinePinResolve: 'tunnel',
     automationsSharedPipelineReviewApprove: 'tunnel',
@@ -1438,6 +1476,7 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     remoteControlComputerInvoke: 'local',
     remoteControlComputerSend: 'local',
     remoteControlComputerState: 'local',
+    remoteControlComputerUpdate: 'local',
     remoteControlComputerProjectFacts: 'local',
     remoteControlComputerEvent: 'local',
     // The pairing window is this computer's own opt-in surface.
@@ -1466,6 +1505,9 @@ export const PIPELINE_REMOTE_DISPOSITIONS: RemoteDispositions<
   CURATED_IMPORT: 'tunnel',
   DISCOVER_PROJECT: 'tunnel',
   GET: 'tunnel',
+  // CAN-7409: only the desktop Workflow page shows a workflow's History; no
+  // controller shows it yet, so it stays off the remote-control contract.
+  HISTORY: 'blocked',
   SAVE: 'tunnel',
   // CAN-5782: no controller shows the Approve for schedules button yet, so
   // the approval stays off the remote-control contract until one does.

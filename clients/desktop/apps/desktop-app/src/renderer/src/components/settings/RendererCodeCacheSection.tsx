@@ -1,4 +1,9 @@
 import { type JSX, useCallback, useEffect, useRef, useState } from 'react';
+import { toAppError } from '@canopy/protocol/app-errors';
+import {
+  reportClientAppError,
+  resolveClientAppError,
+} from '@canopy/desktop-instrumentation/client';
 import {
   ErrorBanner,
   Notice,
@@ -6,10 +11,9 @@ import {
   ToggleSwitch,
 } from '@canopy/ui-shared/components';
 import { brandText } from '@/lib/brand';
-import { SettingsGroup, SettingsRow, SettingsSection } from './SettingsLayout';
+import { SettingsRow } from './SettingsLayout';
 
 const SAVE_ERROR_MESSAGE = 'Could not save this setting. Try again.';
-const HEADING = 'Open windows faster';
 const LABEL = 'Keep app code ready';
 const TOGGLE_ID = 'settings-renderer-code-cache-toggle';
 const FELL_BACK_MESSAGE =
@@ -18,7 +22,7 @@ const SWITCH_BACK_FAILED_MESSAGE =
   "This is still on because saved window state couldn't be moved back. Turn it off to try again.";
 
 /**
- * Settings → Labs → "Open windows faster".
+ * Settings › Labs › Keep app code ready, a row in the Experiments box.
  *
  * The switch persists `PreferencesData.rendererCodeCacheSchemeEnabled`.
  * The change applies at the next launch: main then moves the app's saved
@@ -31,7 +35,7 @@ const SWITCH_BACK_FAILED_MESSAGE =
  * that instead. The save is optimistic and rolls back to the last persisted
  * value if it fails.
  */
-export function RendererCodeCacheSection(): JSX.Element {
+export function RendererCodeCacheRow(): JSX.Element {
   const [enabled, setEnabled] = useState(false);
   const [active, setActive] = useState(false);
   const [fellBack, setFellBack] = useState(false);
@@ -58,7 +62,8 @@ export function RendererCodeCacheSection(): JSX.Element {
         );
         setLoaded(true);
       })
-      .catch(() => {
+      .catch((error: unknown) => {
+        reportClientAppError(error);
         if (!cancelled) setLoaded(true);
       });
     return (): void => {
@@ -80,10 +85,11 @@ export function RendererCodeCacheSection(): JSX.Element {
         setEnabled(committed);
         enabledRef.current = committed;
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         setEnabled(previous);
         enabledRef.current = previous;
-        setSaveError(SAVE_ERROR_MESSAGE);
+        if (toAppError(resolveClientAppError(error)))
+          setSaveError(SAVE_ERROR_MESSAGE);
       })
       .finally(() => {
         setSaving(false);
@@ -96,7 +102,8 @@ export function RendererCodeCacheSection(): JSX.Element {
       .then((scheduled) => {
         if (!scheduled) setRestartUnavailable(true);
       })
-      .catch(() => {
+      .catch((error: unknown) => {
+        reportClientAppError(error);
         setRestartUnavailable(true);
       });
   }, []);
@@ -104,10 +111,21 @@ export function RendererCodeCacheSection(): JSX.Element {
   const restartNeeded = loaded && enabled !== active;
 
   return (
-    <SettingsSection
-      title={HEADING}
-      headingId="settings-renderer-code-cache-heading"
+    <SettingsRow
+      label={LABEL}
+      htmlFor={TOGGLE_ID}
+      description="Windows open sooner after the first launch."
       dataTestId="settings-renderer-code-cache"
+      control={
+        <ToggleSwitch
+          id={TOGGLE_ID}
+          checked={enabled}
+          disabled={!loaded || saving}
+          label={LABEL}
+          onChange={handleToggle}
+          dataTestId="renderer-code-cache-toggle"
+        />
+      }
     >
       {saveError && (
         <div data-testid="renderer-code-cache-error">
@@ -131,45 +149,27 @@ export function RendererCodeCacheSection(): JSX.Element {
           {SWITCH_BACK_FAILED_MESSAGE}
         </Notice>
       )}
-      <SettingsGroup>
-        <SettingsRow
-          label={LABEL}
-          htmlFor={TOGGLE_ID}
-          description={`Windows open sooner after the first launch. Takes effect after you restart ${brandText.appName}.`}
-          control={
-            <ToggleSwitch
-              id={TOGGLE_ID}
-              checked={enabled}
-              disabled={!loaded || saving}
-              label={LABEL}
-              onChange={handleToggle}
-              dataTestId="renderer-code-cache-toggle"
-            />
+      {restartNeeded && (
+        <Notice
+          intent="neutral"
+          data-testid="renderer-code-cache-restart"
+          actions={
+            restartUnavailable ? undefined : (
+              <NoticeButton
+                variant="primary"
+                onClick={handleRestart}
+                data-testid="renderer-code-cache-restart-button"
+              >
+                Restart
+              </NoticeButton>
+            )
           }
         >
-          {restartNeeded && (
-            <Notice
-              intent="neutral"
-              data-testid="renderer-code-cache-restart"
-              actions={
-                restartUnavailable ? undefined : (
-                  <NoticeButton
-                    variant="primary"
-                    onClick={handleRestart}
-                    data-testid="renderer-code-cache-restart-button"
-                  >
-                    Restart
-                  </NoticeButton>
-                )
-              }
-            >
-              {restartUnavailable
-                ? `Quit and reopen ${brandText.appName} to apply this change.`
-                : `Restart ${brandText.appName} to apply this change.`}
-            </Notice>
-          )}
-        </SettingsRow>
-      </SettingsGroup>
-    </SettingsSection>
+          {restartUnavailable
+            ? `Quit and reopen ${brandText.appName} to apply this change.`
+            : `Restart ${brandText.appName} to apply this change.`}
+        </Notice>
+      )}
+    </SettingsRow>
   );
 }

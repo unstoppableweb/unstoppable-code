@@ -61,6 +61,7 @@ import type {
   RepoSlug,
 } from '@canopy/desktop-shared/types';
 import { useProjectsStore } from '@/stores/projectsStore';
+import { useWorktreeNameForId } from '@/lib/worktreeNameForId';
 import {
   homeSendUsesSourceHead,
   useHomeComposerStore,
@@ -365,6 +366,12 @@ function BranchTargetPicker({
         isRemote: false,
       }
     : homeDraft.branchTarget;
+  const selectedWorktreeName = useWorktreeNameForId({
+    projects,
+    projectId: workspaceId ?? undefined,
+    worktreeId: branchTarget.kind === 'worktree' ? branchTarget.worktreeId : '',
+    liveName: (row) => row.branchName ?? row.displayName,
+  });
   const branchTargets = worktreeHost
     ? worktreeHost.branchTargets
     : homeDraft.branchTargets;
@@ -1122,9 +1129,9 @@ function BranchTargetPicker({
         },
         ...filteredWorktrees.map(
           (worktree): PickerNavOption => ({
-            key: `worktree:${worktree.id}`,
+            key: `worktree:${worktree.uuid}`,
             onSelect: (): void =>
-              commitTarget({ kind: 'worktree', worktreeId: worktree.id }),
+              commitTarget({ kind: 'worktree', worktreeId: worktree.uuid }),
           }),
         ),
       ];
@@ -1263,7 +1270,7 @@ function BranchTargetPicker({
     const selectedKey = targetKey(branchTarget);
     const keys =
       nextTab === 'new'
-        ? ['new-worktree', ...allWorktrees.map((wt) => `worktree:${wt.id}`)]
+        ? ['new-worktree', ...allWorktrees.map((wt) => `worktree:${wt.uuid}`)]
         : nextTab === 'branches'
           ? allOtherBranches.map(
               (b) => `branch:${b.isRemote ? 'remote' : 'local'}:${b.name}`,
@@ -1367,10 +1374,7 @@ function BranchTargetPicker({
     if (branchTarget.kind === 'worktree') {
       // Always resolve against the unfiltered list — the trigger label must
       // keep showing the selected worktree while the search narrows the list.
-      const worktree = allWorktrees.find(
-        (w) => w.id === branchTarget.worktreeId,
-      );
-      return worktree ? worktree.branchName : branchTarget.worktreeId;
+      return selectedWorktreeName;
     }
     if (branchTarget.kind === 'pr') {
       return `PR #${branchTarget.number}`;
@@ -1565,11 +1569,11 @@ function BranchTargetPicker({
                   {filteredWorktrees.map((worktree) => {
                     const isSelected =
                       branchTarget.kind === 'worktree' &&
-                      branchTarget.worktreeId === worktree.id;
-                    const key = `worktree:${worktree.id}`;
+                      branchTarget.worktreeId === worktree.uuid;
+                    const key = `worktree:${worktree.uuid}`;
                     return (
                       <PickerOption
-                        key={worktree.id}
+                        key={worktree.uuid}
                         role="option"
                         id={`home-branch-picker-option-${key}`}
                         aria-selected={isSelected}
@@ -1577,12 +1581,12 @@ function BranchTargetPicker({
                         onClick={() =>
                           commitTarget({
                             kind: 'worktree',
-                            worktreeId: worktree.id,
+                            worktreeId: worktree.uuid,
                           })
                         }
                         onMouseEnter={() => setActiveKey(key)}
                         data-option-key={key}
-                        data-testid={`home-branch-picker-worktree-${worktree.id}`}
+                        data-testid={`home-branch-picker-worktree-${worktree.uuid}`}
                         active={activeKey === key}
                         selected={isSelected}
                       >
@@ -1970,7 +1974,9 @@ function BranchTargetPicker({
               <BranchIcon size="sm" />
             )}
           </span>
-          <span className="min-w-0 flex-1 truncate fg-primary">
+          <span
+            className={`${POSTHOG_REPLAY_MASK_CLASS} min-w-0 flex-1 truncate fg-primary`}
+          >
             {triggerLabel}
           </span>
         </span>

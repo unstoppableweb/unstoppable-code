@@ -11,7 +11,9 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   RemoteTerminals,
+  type RemoteTerminalEventsFrame,
   type RemoteTerminalFrame,
+  type RemoteTerminalRecordAttribution,
   type RemoteTerminalTransport,
   type ResolvedTerminalShell,
   type TerminalAttachment,
@@ -22,10 +24,17 @@ import {
 import type {
   WorkerTerminalCreateParams,
   WorkerTerminalCreateResult,
+  WorkerTerminalEventsItem,
+  WorkerTerminalWriteParams,
 } from '@canopy/protocol/canopy-core';
 import type { WindowAccessors } from '../../ipc';
 import type { RoutedWorkerTerminal as RoutedWorkerTerminalClass } from '../routed-worker-terminal';
 import { registerTerminalHandlers } from '../../ipc/terminal';
+import {
+  forgetBotTerminalInput,
+  takeBotTerminalPromptOrigin,
+} from '../../bots/memory-session';
+import { daemonTerminalOutputDemand } from '../daemon-terminal-route';
 import { terminalPersistenceStore } from '../persistence';
 import { createMainWindowPushSource } from '../../remote-control/host/main-window-pushes';
 
@@ -170,6 +179,9 @@ jest.mock('../../lib/main-process-logging', () => ({
 jest.mock('../persistence', () => ({
   terminalPersistenceStore: {
     getPersistedTerminalEntry: (): null => null,
+    // No shell here was restored without its history (CAN-8024).
+    replayHeldTerminal: <T>(_terminalId: string, window: () => T): T =>
+      window(),
     registerLiveSession: (): void => undefined,
     appendTerminalOutput: (): void => undefined,
     markTerminalExited: (): void => undefined,
@@ -602,6 +614,9 @@ describe('terminal clients project one worker terminal (CAN-4148)', () => {
       get: (): TerminalSession => session,
       list: (): TerminalSession[] => [session],
       replay: (): TerminalAttachResponse => replay,
+      // CAN-8072: a window's attach reads a daemon terminal's replay on demand.
+      readReplay: (): Promise<TerminalAttachResponse> =>
+        Promise.resolve(replay),
       write: jest.fn(),
     };
     routed.useDaemonTerminals(remote as unknown as RemoteTerminals);
@@ -959,6 +974,469 @@ describe('terminal clients project one worker terminal (CAN-4148)', () => {
         'core.client.window.revoke',
       ]);
     });
+
+    describe("main reads a daemon terminal's bytes only on demand (CAN-8072)", () => {
+      /** Each terminal's attachment opens and closes, in order. */
+      let attachments: string[];
+      let writes: WorkerTerminalWriteParams[];
+      let eventsFrames: ((frame: RemoteTerminalEventsFrame) => void) | null;
+      /** `null`: the session does not serve worker.terminal.events. */
+      let servesEvents: boolean;
+      let stopDemand: () => void;
+      let created = 0;
+
+      const SCOPE = { workspaceId: 'project', worktreeId: 'task' };
+      function snapshot(
+        ...terminals: readonly { readonly id: string }[]
+      ): void {
+        eventsFrames?.({
+          kind: 'item',
+          item: {
+            type: 'snapshot',
+            terminals: terminals.map((terminal) => ({
+              terminalId: terminal.id,
+              scope: SCOPE,
+              kind: 'interactive',
+              running: false,
+              processName: null,
+              outputOffset: 0,
+              createdAt: 1,
+            })),
+            recentExits: [],
+            revision: 1,
+          },
+        });
+      }
+      function eventsItem(item: WorkerTerminalEventsItem): void {
+        eventsFrames?.({ kind: 'item', item });
+      }
+      async function settle(): Promise<void> {
+        for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      }
+      function exits(window: BrowserWindow): unknown[] {
+        const calls: readonly unknown[][] = jest.spyOn(
+          window.webContents,
+          'send',
+        ).mock.calls;
+        return calls
+          .filter(([channel]) => channel === IPC_CHANNELS.terminalExit)
+          .map((call) => call[1]);
+      }
+
+      beforeEach(() => {
+        // No Remote Control session listens unless a case subscribes one.
+        unsubscribe();
+        mockState.daemonHealthy = true;
+        mockState.manifest = new Set(WINDOW_OPERATIONS);
+        attachments = [];
+        writes = [];
+        eventsFrames = null;
+        servesEvents = true;
+        const transport: RemoteTerminalTransport = {
+          ...daemonTransport,
+          // Ids never repeat in this file, so no earlier case's ask applies.
+          create: async (params) => ({
+            ...(await daemonTransport.create(params)),
+            terminalId: `on-demand-${(created += 1)}`,
+          }),
+          write: (params) => {
+            writes.push(params);
+            return Promise.resolve({ acceptedBytes: 0, outputOffset: 0 });
+          },
+          // Still live on the worker, with 5 bytes of output to replay.
+          restore: (params) =>
+            Promise.resolve({
+              terminalId: params.terminalId,
+              state: 'running',
+              restored: true,
+              recreated: false,
+              outputOffset: 5,
+            }),
+          attach: (params, onFrame) => {
+            attachments.push(`open ${params.terminalId}@${params.fromOffset}`);
+            daemonFramesOf.set(params.terminalId, onFrame);
+            return Promise.resolve({
+              close: (): void => {
+                attachments.push(`close ${params.terminalId}`);
+              },
+            });
+          },
+          events: (_params, onFrame) => {
+            if (!servesEvents) return Promise.resolve(null);
+            eventsFrames = onFrame;
+            return Promise.resolve({ close: (): void => undefined });
+          },
+        };
+        const daemon = new RemoteTerminals({
+          transport,
+          persistence: {
+            getPersistedTerminalEntry: (): null => null,
+            registerLiveSession: (): void => undefined,
+            appendTerminalOutput: (): void => undefined,
+            markTerminalExited: (): void => undefined,
+          },
+          // The daemon keeps every record, so main persists no output.
+          recordAttribution: ({
+            projectId,
+            worktreeId,
+          }): Promise<RemoteTerminalRecordAttribution> =>
+            Promise.resolve({
+              client: {
+                projectId,
+                worktreeId,
+                legacyLayout: 'workspaces',
+                incarnation: null,
+              },
+              persistence: {
+                getPersistedTerminalEntry: (): null => null,
+                registerLiveSession: (): void => undefined,
+                appendTerminalOutput: (): void => undefined,
+                markTerminalExited: (): void => undefined,
+              },
+            }),
+          resources: {
+            register: (): { unregister: () => void } => ({
+              unregister: (): void => undefined,
+            }),
+          },
+          emit: (event): void => routed.emit(event),
+          log: (): void => undefined,
+          createIdempotencyKey: (): string => `key-${created}`,
+          wantsOutput: daemonTerminalOutputDemand.wantsOutput,
+        });
+        stopDemand = daemonTerminalOutputDemand.connect(daemon);
+        routed.useDaemonTerminals(daemon);
+      });
+      afterEach(() => {
+        stopDemand();
+      });
+
+      it('opens no attachment while no remote session listens, and keeps status, progress and exits', async () => {
+        const first = await daemonTerminal(false);
+        // Before the events stream's first snapshot, status is the attachment's.
+        expect(attachments).toEqual([`open ${first.id}@0`]);
+        snapshot(first);
+        expect(attachments).toEqual([
+          `open ${first.id}@0`,
+          `close ${first.id}`,
+        ]);
+        const second = await daemonTerminal(false);
+        eventsItem({
+          type: 'added',
+          terminalId: second.id,
+          scope: SCOPE,
+          kind: 'interactive',
+          createdAt: 2,
+        });
+        expect(attachments).toEqual([
+          `open ${first.id}@0`,
+          `close ${first.id}`,
+        ]);
+        eventsItem({
+          type: 'running',
+          terminalId: second.id,
+          running: true,
+          processName: 'vim',
+        });
+        eventsItem({ type: 'output', terminalId: second.id, outputOffset: 9 });
+        eventsItem({
+          type: 'exit',
+          terminalId: first.id,
+          scope: SCOPE,
+          exitCode: 0,
+          signal: null,
+          outputOffset: 4,
+          confirmed: true,
+        });
+        await settle();
+        expect(routed.list()).toEqual([
+          expect.objectContaining({
+            id: second.id,
+            running: true,
+            processName: 'vim',
+          }),
+        ]);
+        // The window that shows it hears progress without main reading a byte.
+        expect(progress(main)).toEqual([
+          {
+            projectId: 'project',
+            worktreeId: 'task',
+            terminalId: second.id,
+            seq: 9,
+          },
+        ]);
+        expect(outputs(main)).toEqual([]);
+        expect(exits(main)).toEqual([
+          expect.objectContaining({ terminalId: first.id, exitCode: 0 }),
+        ]);
+      });
+
+      it('a restored terminal returns once its replay lands, though the first snapshot arrives mid-replay', async () => {
+        const daemon = routed.daemonTerminals;
+        if (!daemon) throw new Error('No daemon terminals');
+        const terminalId = 'on-demand-restored';
+        let restored = false;
+        const restoring = daemon
+          .recreate({
+            terminalId,
+            createdAt: 1,
+            scrollback: '',
+            projectId: 'project',
+            worktreeId: 'task',
+            scope: SCOPE,
+            cwdRootId: 'project',
+            cwdRelativePath: '',
+            cwd: mockState.root,
+            shell: { shell: '/bin/sh', args: [], shellBasename: 'sh' },
+            environment: {},
+            cols: 80,
+            rows: 24,
+          })
+          .then((session) => {
+            restored = true;
+            return session;
+          });
+        await settle();
+        expect(attachments).toEqual([`open ${terminalId}@0`]);
+        snapshot({ id: terminalId });
+        daemonOutput(terminalId, 0, 'abc');
+        await settle();
+        expect(restored).toBe(false);
+        // No replay timer fires: the replay's own bytes end the wait.
+        daemonOutput(terminalId, 3, 'de');
+        await settle();
+        expect(restored).toBe(true);
+        await expect(restoring).resolves.toMatchObject({ id: terminalId });
+        // Adopted with nothing listening: main lets go of its bytes.
+        expect(attachments).toEqual([
+          `open ${terminalId}@0`,
+          `close ${terminalId}`,
+        ]);
+      });
+
+      it("a pane's attach reads the daemon's replay, main relays it until its grant lands, and a reading window streams it itself", async () => {
+        const shell = await daemonTerminal(false);
+        snapshot(shell);
+        eventsItem({ type: 'output', terminalId: shell.id, outputOffset: 5 });
+        attachments = [];
+        const attached = invokeFromPage(IPC_CHANNELS.terminalAttach, {
+          terminalId: shell.id,
+        });
+        await settle();
+        expect(attachments).toEqual([`open ${shell.id}@0`]);
+        daemonOutput(shell.id, 0, 'hello');
+        await expect(attached).resolves.toMatchObject({
+          session: { id: shell.id },
+          replay: Buffer.from('hello'),
+          seq: 5,
+        });
+        // Until the window reads it itself, main relays what follows.
+        daemonOutput(shell.id, 5, '!');
+        expect(outputs(main)).toEqual([
+          expect.objectContaining({
+            terminalId: shell.id,
+            data: Buffer.from('!'),
+            seq: 6,
+          }),
+        ]);
+        await invokeFromPage(IPC_CHANNELS.terminalWindowConnect, {
+          terminalId: shell.id,
+        });
+        await invokeFromPage(IPC_CHANNELS.terminalWindowRoute, {
+          terminalId: shell.id,
+        });
+        expect(attachments).toEqual([
+          `open ${shell.id}@0`,
+          `close ${shell.id}`,
+        ]);
+        // Main holds none of its bytes: the window reads the daemon's from 0.
+        await expect(
+          invokeFromPage(IPC_CHANNELS.terminalAttach, { terminalId: shell.id }),
+        ).resolves.toMatchObject({
+          session: { id: shell.id },
+          replay: new Uint8Array(),
+          seq: 0,
+        });
+        expect(attachments).toHaveLength(2);
+        // Handed back, main reads it again for the window's relay.
+        await invokeFromPage(IPC_CHANNELS.terminalWindowRelease, {
+          terminalId: shell.id,
+        });
+        const relayed = invokeFromPage(IPC_CHANNELS.terminalAttach, {
+          terminalId: shell.id,
+        });
+        await settle();
+        expect(attachments).toEqual([
+          `open ${shell.id}@0`,
+          `close ${shell.id}`,
+          `open ${shell.id}@0`,
+        ]);
+        daemonOutput(shell.id, 0, 'hello!?');
+        await expect(relayed).resolves.toMatchObject({
+          replay: Buffer.from('hello!?'),
+          seq: 7,
+        });
+        // Its last view unmounting hands it back: main stops reading it.
+        await invokeFromPage(IPC_CHANNELS.terminalWindowRelease, {
+          terminalId: shell.id,
+        });
+        expect(attachments.at(-1)).toBe(`close ${shell.id}`);
+      });
+
+      it('RC-A: a remote session reads every daemon terminal through main, and its writes reach the daemon', async () => {
+        const shell = await daemonTerminal(false);
+        snapshot(shell);
+        eventsItem({ type: 'output', terminalId: shell.id, outputOffset: 3 });
+        expect(attachments).toEqual([
+          `open ${shell.id}@0`,
+          `close ${shell.id}`,
+        ]);
+        const remote = createMainWindowPushSource(
+          () => main.webContents,
+        ).subscribe((channel, args) => {
+          remotePushes.push({ channel, args });
+        });
+        try {
+          await settle();
+          expect(attachments).toEqual([
+            `open ${shell.id}@0`,
+            `close ${shell.id}`,
+            `open ${shell.id}@0`,
+          ]);
+          // The daemon's replay is not output again; what follows is.
+          daemonOutput(shell.id, 0, 'abc');
+          daemonOutput(shell.id, 3, 'def');
+          expect(mirroredOutput()).toEqual([
+            expect.objectContaining({
+              terminalId: shell.id,
+              data: Buffer.from('def'),
+              seq: 6,
+            }),
+          ]);
+          await expect(
+            invoke(
+              IPC_CHANNELS.terminalAttach,
+              { terminalId: shell.id },
+              bridge,
+            ),
+          ).resolves.toMatchObject({ replay: Buffer.from('abcdef'), seq: 6 });
+          await invoke(
+            IPC_CHANNELS.terminalWrite,
+            { terminalId: shell.id, data: 'ls\n' },
+            bridge,
+          );
+          await settle();
+          expect(writes).toEqual([
+            expect.objectContaining({ terminalId: shell.id, input: 'ls\n' }),
+          ]);
+        } finally {
+          remote();
+        }
+        expect(attachments.at(-1)).toBe(`close ${shell.id}`);
+      });
+
+      it("Q-F: a local window's Claude terminal input goes through main to worker.terminal.write", async () => {
+        const claude = await daemonTerminal(true);
+        snapshot(claude);
+        await invokeFromPage(IPC_CHANNELS.terminalWindowConnect, {
+          terminalId: claude.id,
+        });
+        await expect(
+          invokeFromPage(IPC_CHANNELS.terminalWindowRoute, {
+            terminalId: claude.id,
+          }),
+        ).resolves.toMatchObject({ rights: ['attach', 'resize'] });
+        await invokeFromPage(IPC_CHANNELS.terminalWrite, {
+          terminalId: claude.id,
+          data: 'hi\r',
+        });
+        await settle();
+        expect(writes).toEqual([
+          expect.objectContaining({ terminalId: claude.id, input: 'hi\r' }),
+        ]);
+      });
+
+      it('a session without the events stream keeps every attachment and the relay', async () => {
+        servesEvents = false;
+        const shell = await daemonTerminal(false);
+        await settle();
+        expect(attachments).toEqual([`open ${shell.id}@0`]);
+        daemonOutput(shell.id, 0, 'old');
+        expect(outputs(main)).toEqual([
+          expect.objectContaining({ terminalId: shell.id, seq: 3 }),
+        ]);
+      });
+    });
+  });
+
+  it("terminal:write records whether a Bot chat terminal's input came from this computer's own window (CAN-7385)", async () => {
+    await invoke(
+      IPC_CHANNELS.terminalSpawn,
+      { ...REQUEST, projectId: APP_ADVISOR_PROJECT_ID },
+      advisor,
+    );
+    const id = engineId();
+    const session = engine.get(id);
+    if (!session) throw new Error('Scripted engine lost its terminal');
+    const chatId = 'bot-terminal-chat';
+    Object.assign(session, { chatId });
+    const writeFrom = async (
+      window: BrowserWindow,
+      senderFrame: 'main' | null,
+      data = 'hi',
+    ): Promise<void> => {
+      const handler = handlers.get(IPC_CHANNELS.terminalWrite);
+      if (!handler) throw new Error('Missing terminal:write handler');
+      const event: IpcMainInvokeEvent = {
+        sender: window.webContents,
+        senderFrame:
+          senderFrame === 'main' ? window.webContents.mainFrame : null,
+        frameId: 1,
+        processId: 1,
+        type: 'frame',
+        preventDefault: () => undefined,
+        defaultPrevented: false,
+      };
+      await handler(event, {
+        terminalId: id,
+        data,
+      });
+    };
+    // Whether the prompt the Bot terminal input since the last prompt
+    // became was the person's own; taking it starts a new prompt.
+    const promptWasLocal = (): boolean =>
+      takeBotTerminalPromptOrigin({
+        projectId: APP_ADVISOR_PROJECT_ID,
+        chatId,
+        carriesInputMarker: false,
+      });
+
+    await writeFrom(main, 'main');
+    await writeFrom(advisor, 'main', '\r');
+    expect(promptWasLocal()).toBe(true);
+
+    // The paired viewer's bridge: that prompt and the next one are not.
+    await writeFrom(main, 'main');
+    await writeFrom(bridge, 'main');
+    expect(promptWasLocal()).toBe(false);
+    await writeFrom(advisor, 'main');
+    expect(promptWasLocal()).toBe(false);
+    await writeFrom(advisor, 'main');
+    expect(promptWasLocal()).toBe(true);
+
+    // Another frame of an own window is not its main frame.
+    await writeFrom(main, null);
+    expect(promptWasLocal()).toBe(false);
+    await writeFrom(main, 'main');
+    expect(promptWasLocal()).toBe(false);
+
+    // The emulator answering a program's query is not input.
+    await writeFrom(main, 'main');
+    await writeFrom(bridge, 'main', '\x1b[I');
+    expect(promptWasLocal()).toBe(true);
+
+    expect(engine.write).toHaveBeenCalledTimes(10);
+    forgetBotTerminalInput({ projectId: APP_ADVISOR_PROJECT_ID, chatId });
   });
 
   it('terminal:save-worktree-state rejects malformed forgetTerminalIds before saving (CAN-6616)', async () => {

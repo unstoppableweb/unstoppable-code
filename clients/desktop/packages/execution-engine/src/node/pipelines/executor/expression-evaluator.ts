@@ -201,77 +201,84 @@ class Parser {
     return value;
   }
 
-  private parseOr(): unknown {
-    let left = this.parseAnd();
+  private parseOr(evaluate = true): unknown {
+    let left = this.parseAnd(evaluate);
     while (this.match('operator', '||')) {
-      const right = this.parseAnd();
-      left = Boolean(left) || Boolean(right);
+      const right = this.parseAnd(evaluate && !Boolean(left));
+      left = evaluate ? Boolean(left) || Boolean(right) : false;
     }
     return left;
   }
 
-  private parseAnd(): unknown {
-    let left = this.parseEquality();
+  private parseAnd(evaluate = true): unknown {
+    let left = this.parseEquality(evaluate);
     while (this.match('operator', '&&')) {
-      const right = this.parseEquality();
-      left = Boolean(left) && Boolean(right);
+      const right = this.parseEquality(evaluate && Boolean(left));
+      left = evaluate ? Boolean(left) && Boolean(right) : false;
     }
     return left;
   }
 
-  private parseEquality(): unknown {
-    let left = this.parseRelational();
+  private parseEquality(evaluate = true): unknown {
+    let left = this.parseRelational(evaluate);
     while (true) {
       if (this.match('operator', '==')) {
-        left = left === this.parseRelational();
+        const right = this.parseRelational(evaluate);
+        left = evaluate ? left === right : false;
         continue;
       }
       if (this.match('operator', '!=')) {
-        left = left !== this.parseRelational();
+        const right = this.parseRelational(evaluate);
+        left = evaluate ? left !== right : false;
         continue;
       }
       return left;
     }
   }
 
-  private parseRelational(): unknown {
-    let left = this.parseUnary();
+  private parseRelational(evaluate = true): unknown {
+    let left = this.parseUnary(evaluate);
     while (true) {
       if (this.match('operator', '<')) {
-        left = this.compare(left, this.parseUnary(), '<');
+        const right = this.parseUnary(evaluate);
+        left = evaluate ? this.compare(left, right, '<') : false;
         continue;
       }
       if (this.match('operator', '<=')) {
-        left = this.compare(left, this.parseUnary(), '<=');
+        const right = this.parseUnary(evaluate);
+        left = evaluate ? this.compare(left, right, '<=') : false;
         continue;
       }
       if (this.match('operator', '>')) {
-        left = this.compare(left, this.parseUnary(), '>');
+        const right = this.parseUnary(evaluate);
+        left = evaluate ? this.compare(left, right, '>') : false;
         continue;
       }
       if (this.match('operator', '>=')) {
-        left = this.compare(left, this.parseUnary(), '>=');
+        const right = this.parseUnary(evaluate);
+        left = evaluate ? this.compare(left, right, '>=') : false;
         continue;
       }
       return left;
     }
   }
 
-  private parseUnary(): unknown {
+  private parseUnary(evaluate = true): unknown {
     if (this.match('operator', '!')) {
-      return !Boolean(this.parseUnary());
+      const operand = this.parseUnary(evaluate);
+      return evaluate ? !Boolean(operand) : false;
     }
-    return this.parsePrimary();
+    return this.parsePrimary(evaluate);
   }
 
-  private parsePrimary(): unknown {
+  private parsePrimary(evaluate = true): unknown {
     const token = this.peek();
     if (!token) {
       throw new Error('Unexpected end of expression');
     }
 
     if (this.match('paren', '(')) {
-      const value = this.parseOr();
+      const value = this.parseOr(evaluate);
       this.expect('paren', ')');
       return value;
     }
@@ -297,13 +304,13 @@ class Parser {
     }
 
     if (token.type === 'identifier') {
-      return this.parseIdentifierExpression();
+      return this.parseIdentifierExpression(evaluate);
     }
 
     throw new Error(`Unexpected token "${token.value}"`);
   }
 
-  private parseIdentifierExpression(): unknown {
+  private parseIdentifierExpression(evaluate = true): unknown {
     const identifier = this.expect('identifier').value;
     let value: unknown;
 
@@ -311,27 +318,27 @@ class Parser {
       const args: unknown[] = [];
       if (!this.match('paren', ')')) {
         do {
-          args.push(this.parseOr());
+          args.push(this.parseOr(evaluate));
         } while (this.match('comma', ','));
         this.expect('paren', ')');
       }
-      value = this.invokeFunction(identifier, args);
+      value = evaluate ? this.invokeFunction(identifier, args) : undefined;
     } else {
       const rootContext = this.context as unknown as Record<string, unknown>;
-      value = rootContext[identifier];
+      value = evaluate ? rootContext[identifier] : undefined;
     }
 
     while (true) {
       if (this.match('dot', '.')) {
         const key = this.expect('identifier').value;
-        value = this.readProperty(value, key);
+        value = evaluate ? this.readProperty(value, key) : undefined;
         continue;
       }
 
       if (this.match('bracket', '[')) {
-        const key = this.parseOr();
+        const key = this.parseOr(evaluate);
         this.expect('bracket', ']');
-        value = this.readProperty(value, String(key));
+        value = evaluate ? this.readProperty(value, String(key)) : undefined;
         continue;
       }
 

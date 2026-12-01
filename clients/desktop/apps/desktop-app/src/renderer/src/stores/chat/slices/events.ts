@@ -1,3 +1,5 @@
+import { readBotSilentTurnStamp } from '@canopy/agent-transcript/lib/bot-silence';
+import { activeChatSelection } from '../active-chat-selection';
 import { isAgentDelegationTranscript } from '@canopy/protocol/delegation';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
@@ -23,6 +25,9 @@ import {
   scheduleIdleChatUnload,
 } from '../hydration';
 import { isTurnDiffEventData, turnDiffsMatch } from '../turn-diffs';
+import { pairedReadFence } from '../paired-computer/account-generation';
+import { mintFenceTokenFor } from '../paired-computer/dispatch-fence';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 import {
   chatRuntimeStatusToTabStatus,
   createSendingLease,
@@ -258,6 +263,13 @@ interface CanonicalVerification {
  */
 const externallyPersistedTabRecoveries = new Map<string, ChatEvent[]>();
 
+// A paired computer's queued events replay nothing once its access ends
+// (CAN-8042).
+registerPairedTeardown('chat event recoveries', (drops) => {
+  for (const key of externallyPersistedTabRecoveries.keys())
+    if (drops(key)) externallyPersistedTabRecoveries.delete(key);
+});
+
 function externalChatRecoveryKey(event: ChatEvent): string {
   return `${event.projectId}/${event.worktreeId}/${event.chatId}`;
 }
@@ -296,10 +308,19 @@ function recoverExternallyPersistedChatTab(event: ChatEvent): void {
       return;
     }
 
+    // A paired computer's read across a sign-out, another account's sign-in
+    // or an unpair installs and replays nothing (CAN-8042).
+    const fence = mintFenceTokenFor(event.projectId);
+    const readFence = pairedReadFence();
     const persisted = await chatBackendFor(event).chat.loadTabs({
       projectId: event.projectId,
       worktreeId: event.worktreeId,
     });
+    if (
+      fence !== undefined &&
+      (!fence.isCurrent() || pairedReadFence() !== readFence)
+    )
+      return;
     const persistedTab = persisted.tabs.find(
       (candidate) => candidate.id === event.chatId,
     );
@@ -601,6 +622,10 @@ export const createEventsSlice: StateCreator<
       (isTerminalResult &&
         !isCancellationResult &&
         !suppressDuplicateCodexResult);
+    // A Bot's silent turn (BOTS-05) completes without marking the chat
+    // unread or pinging: main stamps its root terminal event.
+    const isUnreadBoundary =
+      isCompletedPresentationBoundary && readBotSilentTurnStamp(data) === null;
     const memoryUsed = parseOrgMemoryUsedEvent(data);
     if (memoryUsed) {
       if (!get().worktreeChats[key]) {
@@ -1223,7 +1248,7 @@ export const createEventsSlice: StateCreator<
           tabs: [],
         };
 
-        const isResult = isCompletedPresentationBoundary;
+        const isResult = isUnreadBoundary;
 
         const applyMirrorEvent = (tab: ChatTab): ChatTab => {
           let nextTab = applyAppAdvisorMirrorNavEvent(tab, data);
@@ -1368,7 +1393,7 @@ export const createEventsSlice: StateCreator<
       const wc = state.worktreeChats[key];
       if (!wc) return state;
 
-      const isResult = isCompletedPresentationBoundary;
+      const isResult = isUnreadBoundary;
 
       const updatedTabs = wc.tabs.map((tab) => {
         if (tab.id !== chatId) return tab;
@@ -1428,7 +1453,7 @@ export const createEventsSlice: StateCreator<
         // Mark tab unread if a turn completed while user is viewing elsewhere
         if (isResult) {
           const eventProviderType = resolveResultNotificationProviderType(tab);
-          const visibleKey = getVisibleWorktreeKey(state.selectedWorktree);
+          const visibleKey = getVisibleWorktreeKey(activeChatSelection(state));
           // Bot targets use renderer-window focus as the unread predicate. A
           // visible-but-blurred Bot window still accrues unread until focused.
           const isBotTarget = isBotProjectId(event.projectId);
@@ -1540,7 +1565,7 @@ export const createEventsSlice: StateCreator<
       // Mark as unread if a turn completed while this worktree is not selected.
       // Bot targets use renderer-window focus instead of selected-worktree
       // visibility — the same predicate the per-tab branch above uses.
-      const visibleKey = getVisibleWorktreeKey(state.selectedWorktree);
+      const visibleKey = getVisibleWorktreeKey(activeChatSelection(state));
       const isBotTargetForKey = isBotProjectId(event.projectId);
       const planExploreActiveChatVisibleForKey =
         !isBotTargetForKey &&
@@ -2147,7 +2172,7 @@ export const createEventsSlice: StateCreator<
           project.id === event.projectId &&
           project.type !== 'cowork' &&
           project.worktrees.some(
-            (worktree) => worktree.id === event.worktreeId,
+            (worktree) => worktree.uuid === event.worktreeId,
           ),
       );
       if (!destinationExists) {

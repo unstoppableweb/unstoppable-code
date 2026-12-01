@@ -30,6 +30,8 @@ export type AgentWorkspaceResult = {
 export type AgentWorktreeListResult = {
   worktrees: {
     worktreeId: string;
+    uuid: string | null;
+    displayName: string | null;
     title: string;
     state: CanopyQueryResult<'core.worktree.list'>['items'][number]['state'];
     isCurrent: boolean;
@@ -137,6 +139,8 @@ export function worktreeListResult(
       )
       .map((worktree) => ({
         worktreeId: worktree.worktreeId,
+        uuid: worktree.uuid ?? null,
+        displayName: worktree.displayName ?? null,
         title: worktree.name,
         state: worktree.state,
         isCurrent: worktree.worktreeId === currentWorktreeId,

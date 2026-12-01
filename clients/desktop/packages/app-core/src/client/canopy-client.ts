@@ -9,6 +9,7 @@ import type {
   SecretRequestSettleParams,
   SecretRequestSettleResult,
 } from '@canopy/protocol/remote-control';
+import type { BotsClient } from './bots-client';
 import type { WorkflowsPanelClient } from './workflows-panel-client';
 import type { OrchestratorSettingsDraftClient } from './orchestrator-settings';
 import type {
@@ -119,6 +120,7 @@ import type { PortableCloneJob } from '@canopy/protocol/clone-jobs';
 import type {
   InstalledItemMutationResult,
   InstalledItemSnapshot,
+  ListInstalledItemStatusRequest,
   SetInstalledItemStatusRequest,
   UninstallInstalledItemRequest,
 } from '@canopy/protocol/installed-items';
@@ -169,7 +171,6 @@ import type {
   RemoteControlEntityEnvelope,
   RemoteControlChatCloudAttachmentRef,
   RemoteControlAppAdvisorSettings,
-  RemoteControlAppAdvisorSettingsGetPayload,
   RemoteControlAppAdvisorSettingsSavePayload,
   RemoteControlChatThinkingLevel,
   RemoteControlChatQueueEntryPayload,
@@ -480,8 +481,15 @@ export interface QueryMap
     args: RemoteControlWorkspaceScriptsGetPayload;
     result: Readonly<Record<string, string>> | null;
   };
+  /**
+   * The Orchestrator settings the desktop modal edits. `botId` names the
+   * Bot; missing or `app_advisor` is the Orchestrator. Adapters refuse any
+   * other Bot before the transport: no computer serves a custom Bot's
+   * settings over Remote Control yet, and an older one would answer the
+   * Orchestrator's (CAN-7400).
+   */
   'appAdvisor.settings.get': {
-    args: RemoteControlAppAdvisorSettingsGetPayload;
+    args: { readonly botId?: BotId };
     result: RemoteControlAppAdvisorSettings | null;
   };
   /**
@@ -567,10 +575,11 @@ export interface QueryMap
   /**
    * The host's installed-item status snapshot (CAN-7442): installed plugins,
    * skills, collections and MCP servers with their status and removal
-   * targets. Gated by `CanopyCapabilities.installedItemStatus`.
+   * targets. Browser controllers can request an explicit workspace context.
+   * Gated by `CanopyCapabilities.installedItemStatus`.
    */
   'installedItems.listStatus': {
-    args: Record<string, never>;
+    args: { readonly context?: ListInstalledItemStatusRequest['context'] };
     result: InstalledItemSnapshot;
   };
   /**
@@ -694,13 +703,15 @@ export type WorktreeCreateResult =
   | { readonly status: 'pending' };
 
 /**
- * Options for a sidebar worktree create. `worktreeId` is a client-claimed id,
- * sent only when the workspace publishes `worktreeIdClaimPrefix`; the host
- * honors it when free and otherwise names the worktree itself, so the
- * result's `worktreeId` is authoritative.
+ * Options for a sidebar worktree create, sent only when the workspace
+ * publishes `worktreeIdClaimPrefix`: `worktreeId` is a client-claimed UUID
+ * and `worktreeName` a claimed checkout name. The host honors each when free
+ * and otherwise picks its own, so the result's `worktreeId` is
+ * authoritative.
  */
 export interface WorktreeCreateOptions {
   readonly worktreeId?: string;
+  readonly worktreeName?: string;
 }
 
 /**
@@ -1040,8 +1051,16 @@ export interface CommandMap
     args: RemoteControlWorkspaceScriptsSavePayload;
     result: void;
   };
+  /**
+   * Save a partial Orchestrator settings patch. `botId` as on
+   * `appAdvisor.settings.get`: adapters refuse any other Bot before the
+   * transport, so a custom Bot's save never writes the Orchestrator's
+   * settings (CAN-7400).
+   */
   'appAdvisor.settings.save': {
-    args: RemoteControlAppAdvisorSettingsSavePayload;
+    args: RemoteControlAppAdvisorSettingsSavePayload & {
+      readonly botId?: BotId;
+    };
     result: string | undefined;
   };
   /**
@@ -1309,6 +1328,11 @@ export interface CanopyClient {
    * `capabilities.harnessSetup`.
    */
   readonly harnessSetup?: HarnessSetupClient;
+  /**
+   * The Bot registry for the shared Bots surfaces. Present only when the
+   * host reports `capabilities.bots`.
+   */
+  readonly bots?: BotsClient;
   /** Fixed capability set describing what this host can do. */
   readonly capabilities: CanopyCapabilities;
 

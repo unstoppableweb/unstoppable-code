@@ -25,7 +25,6 @@ import {
   MenuItem,
   MenuItemIcon,
   SidebarMoreRow,
-  SidebarToggleRow,
   StandaloneChatRow,
   WorkEntryRow,
   WorktreeActionMenuItems,
@@ -76,6 +75,7 @@ import {
   capSidebarItemGroupBlocks,
 } from './sidebar/sidebar-item-groups-model';
 import { workEntryRecencyMs } from './sidebar/sidebar-ordering';
+import { SidebarListMemoryContext } from './sidebar/useProjectListPagination';
 import {
   standaloneChatArchiveKey,
   useStandaloneChatArchive,
@@ -278,8 +278,6 @@ export interface StandaloneChatsSidebarSectionProps {
   readonly showActivityAge?: boolean;
   /** Where Chats-section rows show their status (`WorkEntryRow`). */
   readonly rowStatusPlacement?: 'trailing' | 'leading';
-  /** The list disclosure reads `More` / `Less`, with no count. */
-  readonly compactDisclosure?: boolean;
   /**
    * Activates this section's workspace from the header (badge/name), the
    * same affordance code workspace headers expose. Without it a chatless
@@ -517,7 +515,6 @@ export function StandaloneChatsSidebarSection({
   touchTargets = false,
   showActivityAge = false,
   rowStatusPlacement = 'trailing',
-  compactDisclosure = false,
   testIds,
   workspace,
   onOpenSettings,
@@ -569,7 +566,13 @@ export function StandaloneChatsSidebarSection({
   }, [stuck]);
   const [menuOpen, setMenuOpen] = useState(false);
   const headerRest = useSidebarHeaderRest(!expanded, menuOpen);
-  const [showAllChats, setShowAllChats] = useState(false);
+  // A host whose sidebar unmounts keeps this across the remount
+  // (`SidebarListMemoryContext`), so the list comes back as long as it was.
+  const listMemory = useContext(SidebarListMemoryContext);
+  const showAllMemoryKey = `chats:${workspace?.localId ?? ''}`;
+  const [showAllChats, setShowAllChats] = useState(
+    () => listMemory?.get(showAllMemoryKey) === 1,
+  );
   const stuckObserverRef = useRef<MutationObserver | null>(null);
   // A callback ref, not an effect: this section can mount before the header
   // exists and the header can be replaced without the section unmounting, and
@@ -1109,41 +1112,47 @@ export function StandaloneChatsSidebarSection({
             !renderRows &&
             (showAllChats ||
               hiddenChatCount > 0 ||
-              cappedBlocks.hidden.length > 0) &&
-            (compactDisclosure ? (
+              cappedBlocks.hidden.length > 0) && (
               // One more list row, 1px under the last like the rows' gap.
               <div className="mt-px">
                 <SidebarMoreRow
                   expanded={showAllChats}
-                  onToggle={(): void => setShowAllChats((shown) => !shown)}
-                  ariaLabel={
+                  // With the project's More row right below, a second
+                  // plain "More" would read as the same row twice; this
+                  // one names what it opens.
+                  {...(archivedNav
+                    ? {
+                        label: `Earlier ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`,
+                      }
+                    : {})}
+                  onToggle={(): void => {
+                    listMemory?.set(showAllMemoryKey, showAllChats ? 0 : 1);
+                    setShowAllChats(!showAllChats);
+                  }}
+                  // The name starts with the visible label (Label in
+                  // Name), so saying what the row shows reaches it.
+                  ariaLabel={`${
+                    archivedNav
+                      ? `Earlier ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`
+                      : showAllChats
+                        ? 'Less'
+                        : 'More'
+                  }, ${
                     showAllChats
-                      ? `Show fewer ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`
-                      : `Show all ${listedCount} ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`
-                  }
+                      ? `show fewer ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`
+                      : `show all ${listedCount} ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`
+                  }`}
+                  count={hiddenChatCount}
                   testId={testIds?.sectionShowAll}
+                  countTestId={
+                    testIds?.sectionShowAll
+                      ? `${testIds.sectionShowAll}-count`
+                      : undefined
+                  }
                   touchTarget={touchTargets}
                 />
               </div>
-            ) : (
-              <SidebarToggleRow
-                label={showAllChats ? 'Show fewer' : 'Show all'}
-                expanded={showAllChats}
-                onToggle={(): void => setShowAllChats((shown) => !shown)}
-                ariaLabel={
-                  showAllChats
-                    ? `Show fewer ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`
-                    : `Show all ${listedCount} ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`
-                }
-                count={listedCount}
-                testId={testIds?.sectionShowAll}
-                countTestId={
-                  testIds?.sectionShowAll
-                    ? `${testIds.sectionShowAll}-count`
-                    : undefined
-                }
-              />
-            ))}
+            )}
           {expanded && archivedNav}
         </SidebarList>
       )}

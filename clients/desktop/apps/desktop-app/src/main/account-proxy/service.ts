@@ -50,6 +50,7 @@ import {
 } from './local-launch-keys';
 import {
   readPreferencesFile,
+  readPreferencesFileDetailed,
   updatePreferencesFile,
 } from '../lib/preferences-store';
 import { logMainProcessInfo } from '../lib/main-process-logging';
@@ -393,8 +394,30 @@ interface Settings {
 /** The settings last read, for decisions that cannot wait on a file read. */
 let lastSettings: Settings | null = null;
 
-async function readSettings(): Promise<Settings> {
-  const preferences = await readPreferencesFile();
+async function readSettings(options?: {
+  allowRecovery?: boolean;
+}): Promise<Settings> {
+  let preferences;
+  if (options?.allowRecovery === false) {
+    const read = await readPreferencesFileDetailed();
+    if (read.authority === 'unreadable') {
+      return {
+        available: false,
+        optedIn: false,
+        flagServedOff:
+          !isAccountProxyFlagEnabled() && isAccountProxyFlagSettled(),
+        connection: null,
+        keepChatOnOneAccount: true,
+        routeClaude: true,
+        routeCodex: true,
+        startWithApp: true,
+        localRoutingStrategy: null,
+      };
+    }
+    preferences = read.preferences;
+  } else {
+    preferences = await readPreferencesFile();
+  }
   const optedIn = preferences.accountProxyEnabled === true;
   const flagEnabled = isAccountProxyFlagEnabled();
   const nextSettings: Settings = {
@@ -409,6 +432,7 @@ async function readSettings(): Promise<Settings> {
     startWithApp: preferences.accountProxyLocalStartWithApp !== false,
     localRoutingStrategy: preferences.accountProxyLocalRoutingStrategy ?? null,
   };
+  if (options?.allowRecovery === false) return nextSettings;
   const previous = lastSettings;
   const previousConnection = previous?.connection;
   const nextConnection = nextSettings.connection;
@@ -1341,14 +1365,58 @@ export interface AccountProxyRouteTarget {
 }
 
 /**
+ * Brings a stale route snapshot up to date before a read-only preflight
+ * chooses a billing lane (one-window creates, CAN-7907), so a healthy proxy
+ * isn't skipped for paid AI Credits. It shares the session-start refresh's
+ * once-a-minute limit and any refresh already running, reads settings without
+ * preference recovery, and never repairs keys. `refreshSnapshot` sends nothing
+ * while a key rejection applies, so a refused key is never sent again.
+ *
+ * Returns whether the proxy routes `harness` at all: false when it isn't set
+ * up, doesn't route this harness, or is stopped on this device.
+ */
+export async function refreshAccountProxyRouteForPreflight(
+  harness: AccountProxyHarness,
+): Promise<boolean> {
+  const settings = await readSettings({ allowRecovery: false });
+  const connection = settings.connection;
+  if (!settings.available || !connection) return false;
+  if (!(harness === 'claude' ? settings.routeClaude : settings.routeCodex))
+    return false;
+  if (!isLocalConnectionRunning(connection)) return false;
+  const now = Date.now();
+  const stale =
+    snapshot?.connectionId !== connection.id ||
+    snapshot.refreshedAt === null ||
+    now - snapshot.refreshedAt > ROUTE_SNAPSHOT_MAX_AGE_MS;
+  if (
+    stale &&
+    !routeRefresh &&
+    !refreshing &&
+    now - lastRouteRefreshAt > ROUTE_SNAPSHOT_MAX_AGE_MS
+  ) {
+    lastRouteRefreshAt = now;
+    refreshAttemptAt = now;
+    const pending: Promise<void> = refreshSnapshot(settings).finally(() => {
+      if (refreshing === pending) refreshing = null;
+    });
+    refreshing = pending;
+  }
+  await (routeRefresh ?? refreshing)?.catch(() => undefined);
+  return true;
+}
+
+/**
  * The proxy this device routes `harness` sessions through, or null when it
  * should not: the flag or opt-in is off, nothing is connected, the user
  * turned routing off for this harness, or the server rejects the key.
  */
 export async function getAccountProxyRouteTarget(
   harness: AccountProxyHarness,
+  options?: { allowRepair?: boolean },
 ): Promise<AccountProxyRouteTarget | null> {
-  const settings = await readSettings();
+  const allowRepair = options?.allowRepair !== false;
+  const settings = await readSettings({ allowRecovery: allowRepair });
   const connection = settings.connection;
   if (!settings.available || !connection) return null;
   if (!(harness === 'claude' ? settings.routeClaude : settings.routeCodex))
@@ -1356,40 +1424,51 @@ export async function getAccountProxyRouteTarget(
   // A stopped proxy on this device takes no sessions; they use their usual
   // billing, and nothing is sent to its released port.
   if (!isLocalConnectionRunning(connection)) return null;
+
   const now = Date.now();
   const stale =
     snapshot?.connectionId !== connection.id ||
     snapshot.refreshedAt === null ||
     now - snapshot.refreshedAt > ROUTE_SNAPSHOT_MAX_AGE_MS;
-  // A failed refresh keeps the old time, so without the second check every
-  // session start would wait on a server that is down. The promise is set
-  // before any await, so lookups that start together share one read.
-  if (
-    !routeRefresh &&
-    stale &&
-    now - lastRouteRefreshAt > ROUTE_SNAPSHOT_MAX_AGE_MS
-  ) {
-    lastRouteRefreshAt = now;
-    routeRefresh = getAccountProxyStatus({ refresh: true })
-      // Windows learn the accounts a session start read, so the model picker
-      // agrees with routing without opening Settings.
-      .then(() => publish())
-      .then(
-        () => undefined,
-        () => undefined,
-      )
-      .finally(() => {
-        routeRefresh = null;
-      });
+  if (!allowRepair) {
+    // Read-only lookups never contact the proxy: rely strictly on an
+    // existing fresh cached snapshot for this connection without errors or
+    // key rejections. A preflight that chooses a lane refreshes first, through
+    // `refreshAccountProxyRouteForPreflight`.
+    if (stale || snapshot?.error || keyRejected()) return null;
+  } else {
+    // A failed refresh keeps the old time, so without the second check every
+    // session start would wait on a server that is down. The promise is set
+    // before any await, so lookups that start together share one read.
+    if (
+      !routeRefresh &&
+      stale &&
+      now - lastRouteRefreshAt > ROUTE_SNAPSHOT_MAX_AGE_MS
+    ) {
+      lastRouteRefreshAt = now;
+      routeRefresh = getAccountProxyStatus({ refresh: true })
+        // Windows learn the accounts a session start read, so the model picker
+        // agrees with routing without opening Settings.
+        .then(() => publish())
+        .then(
+          () => undefined,
+          () => undefined,
+        )
+        .finally(() => {
+          routeRefresh = null;
+        });
+    }
+    // Another session's read, or a Settings refresh, is the list to use.
+    await (routeRefresh ?? refreshing)?.catch(() => undefined);
+    // A server that cannot be reached, or that rejects the key, gets no new
+    // sessions; they use their usual billing instead.
+    if (snapshot?.connectionId !== connection.id || snapshot.error) return null;
   }
-  // Another session's read, or a Settings refresh, is the list to use.
-  await (routeRefresh ?? refreshing)?.catch(() => undefined);
-  // A server that cannot be reached, or that rejects the key, gets no new
-  // sessions; they use their usual billing instead.
-  if (snapshot?.connectionId !== connection.id || snapshot.error) return null;
+
   const startedGeneration = generation;
   const credentials = await loadConnectionKeys(connection).catch(() => null);
   if (!credentials) return null;
+  if (!allowRepair && activeKeyRejection(credentials.keyRejection)) return null;
   // The proxy on this device can stop while the keys are read.
   if (!isLocalConnectionRunning(connection)) return null;
   let clientKey = credentials.clientKey;
@@ -1397,23 +1476,37 @@ export async function getAccountProxyRouteTarget(
     !clientKey ||
     suspectClientKeys.has(accountProxyClientKeyVersion(clientKey))
   ) {
-    // The proxy on this device takes the key its launch wrote into its
-    // config, so there is nothing to repair through its management API; a
-    // restart makes new keys.
-    if (clientKey !== null && typeof clientKey !== 'string') return null;
-    // Connections made before this device had its own key get one now, a
-    // key the proxy refused is checked and replaced, and an open server is
-    // checked again in case it started requiring keys.
-    const repaired = await repairClientKey(connection, clientKey);
-    if (repaired === undefined) return null;
-    clientKey = repaired;
+    if (!allowRepair) {
+      // Never contact the proxy or repair keys during read-only preflight.
+      // Admit a keyless (open) server only when its open check is still fresh.
+      if (
+        clientKey !== null ||
+        typeof credentials.managementKey !== 'string' ||
+        Date.now() - (openServerCheckedAt.get(connection.id) ?? 0) >=
+          CLIENT_KEY_RECHECK_MS
+      ) {
+        return null;
+      }
+    } else {
+      // The proxy on this device takes the key its launch wrote into its
+      // config, so there is nothing to repair through its management API; a
+      // restart makes new keys.
+      if (clientKey !== null && typeof clientKey !== 'string') return null;
+      // Connections made before this device had its own key get one now, a
+      // key the proxy refused is checked and replaced, and an open server is
+      // checked again in case it started requiring keys.
+      const repaired = await repairClientKey(connection, clientKey);
+      if (repaired === undefined) return null;
+      clientKey = repaired;
+    }
   }
   // The user reconnected or disconnected while the key was loaded.
   const current = snapshot;
   if (
     generation !== startedGeneration ||
     current?.connectionId !== connection.id ||
-    current.error
+    current.error ||
+    (!allowRepair && keyRejected())
   ) {
     return null;
   }

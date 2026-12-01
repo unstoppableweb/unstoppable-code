@@ -14,9 +14,10 @@ import { FormField } from '../shared/FormField';
 import { TextField } from '../shared/TextField';
 import { ToggleField } from '../shared/ToggleField';
 import { KeyValueEditor } from '../shared/KeyValueEditor';
-import { PipelineDetailPanelShell } from './PipelinePanelPrimitives';
+import { PipelineDetailPanelFrame } from './PipelinePanelPrimitives';
 import type { WorkflowJobStructure } from '@canopy/pipeline-interop/workflow-designer-job-edits';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { usePendingWorkflowField } from '@canopy/ui-app/workflows';
 
 interface JobDetailPanelProps {
   jobId: string;
@@ -30,6 +31,13 @@ interface JobDetailPanelProps {
    */
   onRemove?: (jobId: string) => void;
   onClose: () => void;
+  /**
+   * Draws its own header; off when a host frames it, as the Designer's
+   * details panel does (CAN-7836).
+   */
+  framed?: boolean;
+  /** Only the retries and iterations fields, for a step's Settings tab. */
+  section?: 'retries';
   readonly?: boolean;
   /**
    * Set in the Designer (CAN-4224 phase 08): what it holds back on the job's
@@ -71,8 +79,10 @@ export function JobDetailPanel({
   onRemove,
   onClose,
   readonly = false,
+  section,
   structure,
   conditionLockedReason,
+  framed = true,
 }: JobDetailPanelProps): JSX.Element {
   // A path's condition is its route guard, wherever the split is drawn.
   const conditionLock =
@@ -143,6 +153,12 @@ export function JobDetailPanel({
     if (localMaxIterations === synced.iterations)
       setLocalMaxIterations(fromJob.iterations);
   }
+
+  usePendingWorkflowField(
+    !readonly &&
+      (localMaxRetries !== fromJob.retries ||
+        localMaxIterations !== fromJob.iterations),
+  );
 
   const currentNeeds: string[] = normalizeNeeds(job.needs);
   const otherJobIds: string[] = allJobIds.filter(
@@ -222,6 +238,7 @@ export function JobDetailPanel({
 
     const num: number = Number(trimmed);
     if (!Number.isSafeInteger(num) || num < 0 || num > MAX_RETRIES_LIMIT) {
+      setLocalMaxRetries(syncedRef.current.retries);
       return;
     }
 
@@ -251,6 +268,7 @@ export function JobDetailPanel({
     }
 
     if (parsedValue === null) {
+      setLocalMaxIterations(syncedRef.current.iterations);
       return;
     }
 
@@ -275,8 +293,54 @@ export function JobDetailPanel({
     onChange(jobId, { continue_on_error: checked || undefined });
   }
 
+  const retriesFields = (
+    <>
+      {/* Max Retries */}
+      <FormField label="Max retries">
+        <TextField
+          type="number"
+          value={localMaxRetries}
+          // Applies on blur: a save from a shortcut applies it first.
+          data-commit-on-blur={
+            localMaxRetries !== fromJob.retries ? 'dirty' : ''
+          }
+          onChange={(e) => setLocalMaxRetries(e.target.value)}
+          onBlur={handleMaxRetriesBlur}
+          onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+          placeholder="No retries"
+          min={0}
+          disabled={readonly}
+        />
+      </FormField>
+
+      <FormField label="Max iterations">
+        <TextField
+          type="number"
+          value={localMaxIterations}
+          // Applies on blur: a save from a shortcut applies it first.
+          data-commit-on-blur={
+            localMaxIterations !== fromJob.iterations ? 'dirty' : ''
+          }
+          onChange={(e) => setLocalMaxIterations(e.target.value)}
+          onBlur={handleMaxIterationsBlur}
+          onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+          placeholder="Max total passes (0 skips job)"
+          min={0}
+          disabled={readonly}
+        />
+      </FormField>
+    </>
+  );
+  // Only the job's retries and iterations, which a step's Settings shows
+  // for the job that owns it (CAN-7836).
+  if (section === 'retries') return retriesFields;
+
   return (
-    <PipelineDetailPanelShell title="Job settings" onClose={onClose}>
+    <PipelineDetailPanelFrame
+      framed={framed}
+      title="Job settings"
+      onClose={onClose}
+    >
       {/* Job ID */}
       <FormField
         label="Job ID"
@@ -422,36 +486,7 @@ export function JobDetailPanel({
         />
       </FormField>
 
-      {/* Max Retries */}
-      <FormField label="Max retries">
-        <TextField
-          type="number"
-          value={localMaxRetries}
-          onChange={(e) => setLocalMaxRetries(e.target.value)}
-          onBlur={handleMaxRetriesBlur}
-          onKeyDown={(e) =>
-            e.key === 'Enter' && (e.target as HTMLInputElement).blur()
-          }
-          placeholder="No retries"
-          min={0}
-          disabled={readonly}
-        />
-      </FormField>
-
-      <FormField label="Max iterations">
-        <TextField
-          type="number"
-          value={localMaxIterations}
-          onChange={(e) => setLocalMaxIterations(e.target.value)}
-          onBlur={handleMaxIterationsBlur}
-          onKeyDown={(e) =>
-            e.key === 'Enter' && (e.target as HTMLInputElement).blur()
-          }
-          placeholder="Max total passes (0 skips job)"
-          min={0}
-          disabled={readonly}
-        />
-      </FormField>
+      {retriesFields}
 
       {/* Continue on Error */}
       <FormField label="Continue on error">
@@ -482,6 +517,6 @@ export function JobDetailPanel({
           ) : null}
         </div>
       </Surface>
-    </PipelineDetailPanelShell>
+    </PipelineDetailPanelFrame>
   );
 }

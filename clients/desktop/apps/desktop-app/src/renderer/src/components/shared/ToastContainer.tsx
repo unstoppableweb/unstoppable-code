@@ -9,6 +9,7 @@ import {
   navigateToToastWorktree,
 } from '@/lib/toastWorktreeNavigation';
 import { canNavigateToWorktreeFromSidebarItems } from '@/lib/worktreeNavigation';
+import { useWorktreeNameForId } from '@/lib/worktreeNameForId';
 import type {
   PinnedToast,
   Toast,
@@ -16,11 +17,13 @@ import type {
   ToastMeta,
 } from '@/stores/toastStore';
 import {
+  subscribeToastRevocations,
   toastLifetimeMs,
   toastStack,
   useToastStore,
 } from '@/stores/toastStore';
 import { useProjectsStore } from '@/stores/projectsStore';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import {
   ReportActionBoundary,
@@ -50,7 +53,7 @@ import { ExternalIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { TOAST_INTENT } from '@canopy/ui-shared/lib';
 import type { AppError } from '@canopy/protocol/app-errors';
 import type { JSX, MouseEvent, ReactNode } from 'react';
-import { useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { DesktopReportEligibility } from './DesktopReportThisAction';
 import { ProjectIcon } from './ProjectIcon';
 import { toastTrackpadSwipe } from './toastTrackpadSwipe';
@@ -169,9 +172,11 @@ function WithToastReportEligibility({
 function ModalMetaDetails({
   meta,
   onNavigate,
+  worktreeName,
 }: {
   meta: ToastMeta;
   onNavigate?: () => void;
+  worktreeName?: string;
 }): JSX.Element | null {
   const hasContent =
     meta.title || meta.category || meta.workspaceName || meta.worktreeId;
@@ -214,13 +219,11 @@ function ModalMetaDetails({
           <span className="fg-secondary/60">Worktree</span>{' '}
           {onNavigate ? (
             <Button variant="link" onClick={onNavigate}>
-              <span className={POSTHOG_REPLAY_MASK_CLASS}>
-                {meta.worktreeId}
-              </span>
+              <span className={POSTHOG_REPLAY_MASK_CLASS}>{worktreeName}</span>
             </Button>
           ) : (
             <span className={`${POSTHOG_REPLAY_MASK_CLASS} fg-primary/80`}>
-              {meta.worktreeId}
+              {worktreeName}
             </span>
           )}
         </span>
@@ -246,6 +249,18 @@ function ToastDetailModal({
   );
   const projectId = toast.meta?.projectId;
   const worktreeId = toast.meta?.worktreeId;
+  const project = projects.find((entry) => entry.id === projectId);
+  const resolvedWorktreeName = useWorktreeNameForId({
+    projects,
+    projectId,
+    worktreeId: worktreeId ?? '',
+  });
+  const worktreeName =
+    project?.type === 'cowork'
+      ? worktreeId
+      : worktreeId === undefined
+        ? undefined
+        : resolvedWorktreeName;
   const canNavigateToWorktree =
     projectId !== undefined &&
     worktreeId !== undefined &&
@@ -296,7 +311,11 @@ function ToastDetailModal({
       message={toast.message}
       leading={
         toast.meta && (
-          <ModalMetaDetails meta={toast.meta} onNavigate={handleNavigate} />
+          <ModalMetaDetails
+            meta={toast.meta}
+            onNavigate={handleNavigate}
+            worktreeName={worktreeName}
+          />
         )
       }
       trailing={
@@ -478,13 +497,17 @@ function StackToastCardBody({
   // or the Cowork entry's name. The toast's own title leads otherwise, then
   // its category. A title the headline displaces opens the message instead,
   // so it is never lost.
+  const worktree =
+    knownProject && knownProject.type !== 'cowork'
+      ? knownProject.worktrees.find((entry) => entry.uuid === worktreeId)
+      : undefined;
   const worktreeName =
     knownProject === undefined
       ? undefined
       : knownProject.type === 'cowork'
         ? coworkEntryLabel
-        : knownProject.worktrees.some((entry) => entry.id === worktreeId)
-          ? worktreeId
+        : worktree
+          ? worktreeNameOf(worktree)
           : undefined;
   // The live project names itself; some producers send no workspaceName.
   const projectName = knownProject?.name || meta?.workspaceName || undefined;
@@ -663,16 +686,34 @@ function StackToastCardBody({
  */
 function ToastStackHost({
   placement,
+  urgentOnly,
 }: {
   placement: InAppNotificationPlacement;
+  urgentOnly: boolean;
 }): JSX.Element {
-  const toasts = useSyncExternalStore(
+  const all = useSyncExternalStore(
     toastStack.subscribe,
     toastStack.getSnapshot,
+  );
+  const toasts = useMemo(
+    () =>
+      urgentOnly ? all.filter((toast) => toast.meta?.forceInApp === true) : all,
+    [all, urgentOnly],
   );
   const dismissToast = useToastStore((state) => state.dismissToast);
   const expireToast = useToastStore((state) => state.expireToast);
   const [expandedToast, setExpandedToast] = useState<Toast | null>(null);
+  // Its own copy of the toast: closed when a paired computer's teardown
+  // revokes it (CAN-8042).
+  useEffect(
+    () =>
+      subscribeToastRevocations((revoked) => {
+        setExpandedToast((current) =>
+          current !== null && revoked(current) ? null : current,
+        );
+      }),
+    [],
+  );
   // Here, not on the card: the form outlives a toast that is cleared, replaced
   // or dismissed while it is open.
   const [report, setReport] = useState<ToastFailureReport | null>(null);
@@ -755,6 +796,12 @@ function ToastStackHost({
 export interface ToastContainerProps {
   /** The corner the surrounding notification container is pinned to. */
   placement?: InAppNotificationPlacement;
+  /**
+   * Only the toasts that must be seen whatever the settings (`forceInApp`),
+   * such as another device taking control: while first-run onboarding
+   * covers the window, the rest wait.
+   */
+  urgentOnly?: boolean;
 }
 
 /**
@@ -762,6 +809,7 @@ export interface ToastContainerProps {
  */
 export function ToastContainer({
   placement = DEFAULT_IN_APP_NOTIFICATION_PLACEMENT,
+  urgentOnly = false,
 }: ToastContainerProps): JSX.Element {
-  return <ToastStackHost placement={placement} />;
+  return <ToastStackHost placement={placement} urgentOnly={urgentOnly} />;
 }

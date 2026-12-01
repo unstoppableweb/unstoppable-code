@@ -3,7 +3,95 @@ import type { WorkspaceType } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 
 const workspaceTypes = new Map<string, WorkspaceType>();
-const workspaceExternalPaths = new Map<string, string>();
+const workspaceRoots = new Map<string, string | null>();
+let storageRoot: string | undefined;
+let generation = 0;
+let sequence = 0;
+let publishedSequence = 0;
+let confirmedIndexSequence = 0;
+let completeIndex = false;
+
+export function resetWorkspaceRegistry(): void {
+  workspaceTypes.clear();
+  workspaceRoots.clear();
+  completeIndex = false;
+  generation++;
+}
+
+export function useWorkspaceRegistryRoot(root: string): void {
+  if (storageRoot !== undefined && storageRoot !== root)
+    resetWorkspaceRegistry();
+  storageRoot = root;
+}
+
+export function beginWorkspaceRegistryRead(root: string): {
+  generation: number;
+  sequence: number;
+} {
+  useWorkspaceRegistryRoot(root);
+  return { generation, sequence: ++sequence };
+}
+
+/** Publishes index membership and only the roots this read or commit decided. */
+export function publishWorkspaceRegistry(
+  read: ReturnType<typeof beginWorkspaceRegistryRead>,
+  types: Map<string, WorkspaceType>,
+  roots: ReadonlyMap<string, string | null>,
+  options: {
+    completeIndex: boolean;
+    indexOnly?: boolean;
+    committed?: boolean;
+    removedIds?: readonly string[];
+  },
+): boolean {
+  if (read.generation !== generation) return false;
+  const nextSequence = options.committed ? ++sequence : read.sequence;
+  if (nextSequence <= publishedSequence) return false;
+  if (options.indexOnly || nextSequence <= confirmedIndexSequence) {
+    const sameIndex =
+      completeIndex &&
+      options.completeIndex &&
+      types.size === workspaceTypes.size &&
+      [...types].every(([id, type]) => workspaceTypes.get(id) === type);
+    if (nextSequence <= confirmedIndexSequence && !sameIndex) return false;
+    if (options.indexOnly && sameIndex) {
+      confirmedIndexSequence = Math.max(confirmedIndexSequence, nextSequence);
+      return false;
+    }
+  }
+  if (options.indexOnly && options.completeIndex && !completeIndex) {
+    confirmedIndexSequence = nextSequence;
+  } else {
+    publishedSequence = nextSequence;
+  }
+  completeIndex = options.completeIndex;
+  if (options.completeIndex) registerWorkspaceTypes(types);
+  else {
+    for (const id of options.removedIds ?? []) {
+      workspaceTypes.delete(id);
+      workspaceRoots.delete(id);
+    }
+    for (const [id, type] of types) {
+      if (workspaceTypes.get(id) !== type) workspaceRoots.delete(id);
+      workspaceTypes.set(id, type);
+    }
+  }
+  for (const [id, root] of roots) {
+    if (types.has(id)) workspaceRoots.set(id, root);
+  }
+  return true;
+}
+
+export function hasCompleteWorkspaceRegistryIndex(): boolean {
+  return completeIndex;
+}
+
+/** A null root is managed; an undefined root has not been established. */
+export function getCoworkRootDecision(id: string): string | null | undefined {
+  return workspaceTypes.get(id) === 'cowork'
+    ? workspaceRoots.get(id)
+    : undefined;
+}
 
 export function getWorkspaceType(id: string): WorkspaceType | null {
   return workspaceTypes.get(id) ?? null;
@@ -40,6 +128,9 @@ export function isWorkEntryWorkspace(id: string): boolean {
 export function registerWorkspaceTypes(
   nextWorkspaceTypes: Map<string, WorkspaceType>,
 ): void {
+  for (const [id, type] of workspaceTypes) {
+    if (nextWorkspaceTypes.get(id) !== type) workspaceRoots.delete(id);
+  }
   workspaceTypes.clear();
   nextWorkspaceTypes.forEach((type, id) => {
     workspaceTypes.set(id, type);
@@ -47,26 +138,22 @@ export function registerWorkspaceTypes(
 }
 
 /**
- * Registers the general external-directory bridge (see
- * `WorkspaceConfigFile.externalPath`) for the current sidebar item set.
- * Rebuilt from the same sidebar-item read/write sites as
- * {@link registerWorkspaceTypes}, so it is cleared and repopulated on every
- * sidebar read/write rather than accumulating stale entries.
+ * Supplies fixture paths for tests without a persisted sidebar.
  */
 export function registerWorkspaceExternalPaths(
   nextExternalPaths: Map<string, string>,
 ): void {
-  workspaceExternalPaths.clear();
+  workspaceRoots.clear();
   nextExternalPaths.forEach((externalPath, id) => {
-    workspaceExternalPaths.set(id, externalPath);
+    workspaceRoots.set(id, externalPath);
   });
 }
 
 /**
  * Returns the registered external directory for a workspace id, or `null`
- * when the workspace has no attached external directory (i.e. it uses its
- * managed home).
+ * when no external directory is known. Cowork writers must separately
+ * require an authoritative root decision before using a managed home.
  */
 export function getWorkspaceExternalPath(id: string): string | null {
-  return workspaceExternalPaths.get(id) ?? null;
+  return workspaceRoots.get(id) ?? null;
 }

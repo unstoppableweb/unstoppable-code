@@ -24,9 +24,16 @@ import {
   type ChatTabsFile,
 } from '@canopy/desktop-shared/types';
 import type * as LegacyStorage from './fixtures/w5-legacy-storage';
+import type * as BotsGate from '../../bots/gate';
+import type * as BotRegistryStore from '../../bots/registry-store';
+import { botIdForProjectId } from '@canopy/protocol/chat-targets';
 import * as AtomicFile from '../atomic-file';
 import * as SidebarItemGroups from '../sidebar-item-groups';
-import { registerWorkspaceTypes } from '../workspace-registry';
+import {
+  beginWorkspaceRegistryRead,
+  publishWorkspaceRegistry,
+  registerWorkspaceTypes,
+} from '../workspace-registry';
 import {
   activateWorkEntryWorkspace,
   appendWorkEntryRows,
@@ -51,7 +58,7 @@ import {
   workEntryRegistryExists,
 } from '../cowork-work-entries';
 import { migrateAppManagedChatWorkspaces } from '../app-managed-workspaces';
-import { getWorktreePanelLayoutFilePath } from '../paths';
+import { getWorkspacesRootDir, getWorktreePanelLayoutFilePath } from '../paths';
 import { registerIpcHandler } from '../../ipc/register';
 import { registerStandaloneChatHandlers } from '../../ipc/standalone-chat';
 
@@ -72,6 +79,22 @@ jest.mock('electron', () => ({
   dialog: { showOpenDialog: jest.fn() },
 }));
 jest.mock('../../ipc/register', () => ({ registerIpcHandler: jest.fn() }));
+// Bot-project Work Entry writes are admission-gated (CAN-7722): each `bot`
+// workspace below belongs to an active custom Bot with the Bots gate on.
+const mockAdmittedBots: { botId: string; kind: 'custom'; deletedAt: null }[] =
+  [];
+jest.mock('../../bots/gate', () => ({
+  ...jest.requireActual<typeof BotsGate>('../../bots/gate'),
+  isBotsExperimentEnabled: (): boolean => true,
+}));
+jest.mock('../../bots/registry-store', () => ({
+  ...jest.requireActual<typeof BotRegistryStore>('../../bots/registry-store'),
+  getBotRegistryStore: (): unknown => ({
+    // The Bot storage guard (CAN-7448) loads the registry before it reads.
+    loadForRead: (): Promise<void> => Promise.resolve(),
+    snapshot: (): readonly object[] => mockAdmittedBots,
+  }),
+}));
 jest.mock('../../services/desktop-structure-signal', () => ({
   scheduleDesktopStructureChanged: (): void => undefined,
 }));
@@ -98,7 +121,12 @@ function workspace(kind: Kind): Workspace {
   serial += 1;
   if (kind === 'cowork') {
     const id = `cowork-${String(serial)}`;
-    registerWorkspaceTypes(new Map([[id, 'cowork']]));
+    publishWorkspaceRegistry(
+      beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+      new Map([[id, 'cowork']]),
+      new Map([[id, null]]),
+      { completeIndex: true },
+    );
     return { id, root: join(dataRoot, 'workspaces', id) };
   }
   registerWorkspaceTypes(new Map());
@@ -106,6 +134,9 @@ function workspace(kind: Kind): Workspace {
     kind === 'app-advisor'
       ? 'app-advisor'
       : `bot--01jqrstvwxyz${String(serial).padStart(14, '0')}`;
+  const botId = botIdForProjectId(id);
+  if (kind === 'bot' && botId)
+    mockAdmittedBots.push({ botId, kind: 'custom', deletedAt: null });
   return { id, root: join(dataRoot, 'app-workspaces', id) };
 }
 
@@ -247,6 +278,9 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
       lastTouchedAt: T0,
     };
     expect(await raw(ws)).toBe(bytes([alpha]));
+    // Named deviation (CAN-7722): a Bot root's create re-checks its Bot
+    // admission before the install; other roots pass none.
+    const botAdmissionCheck: unknown = expect.any(Function);
     expect(reconciler.calls).toEqual([
       {
         workspaceId: ws.id,
@@ -254,7 +288,7 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
         options: {
           sidebarItemGroupId: undefined,
           newItemId: 'alpha',
-          assertCanCommit: undefined,
+          assertCanCommit: kind === 'bot' ? botAdmissionCheck : undefined,
         },
       },
     ]);

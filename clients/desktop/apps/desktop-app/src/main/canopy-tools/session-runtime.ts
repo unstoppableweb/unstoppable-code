@@ -83,7 +83,7 @@ import {
 import { activeAgentCoreOperations } from './active-agent-core-operations';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { getChatStateService } from '../services/chat-state-service';
-import { markPersonOnlyChatQuestion } from '../chat-questions/respond';
+import { markPersonOnlyChatQuestion } from '../chat-questions/remote-answers';
 
 /** GetGitPreferences reads as its own principal, with only the config read grant (CAN-5992). */
 const AGENT_GIT_PREFERENCES_CALLER: CanopyCallerDescriptor = {
@@ -384,6 +384,8 @@ export async function requestAnswersFromRenderer(options: {
     } catch (error) {
       if (cancelled) throw new Error('ask_user_cancelled');
       rejectRequest(requestId, 'ask_user_persistence_failed');
+      // Never persisted, so never consumed: drop it here (CAN-8168).
+      clearAskUserRequestCancellation(requestId);
       throw error;
     }
     if (cancelled || options.signal?.aborted) {

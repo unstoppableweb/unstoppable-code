@@ -71,6 +71,8 @@ export function AppAdvisorQuickPromptModal({
   return (
     // The card records; `SlateEditor` blocks the prompt draft itself.
     <DialogModal
+      // Opened from the keyboard many times a day: no open or close motion.
+      motion="none"
       onClose={onClose}
       placement="top"
       maxWidth="xl"

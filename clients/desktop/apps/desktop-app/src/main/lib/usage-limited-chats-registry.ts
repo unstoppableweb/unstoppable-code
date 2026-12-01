@@ -1,6 +1,11 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import {
+  APP_ADVISOR_PROJECT_ID,
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  COWORK_HOME_WORKTREE_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
   type AgentProviderType,
   type ChatActiveSessions,
@@ -15,6 +20,41 @@ import { getAttentionTracker } from '../services/attention-tracker';
 import { getUsageLimitedChatsFilePath } from './paths';
 import { isRecord } from './type-guards';
 import { writeFileAtomically } from './atomic-file';
+import {
+  worktreeIdForSavedReference,
+  worktreeSavedReferences,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+
+const NON_WORKTREE_CHAT_PROJECT_IDS = new Set<string>([
+  APP_ADVISOR_PROJECT_ID,
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+  STANDALONE_CHAT_PROJECT_ID,
+]);
+
+function hasWorktreeChatIdentity(target: UsageLimitedChatTarget): boolean {
+  return (
+    !NON_WORKTREE_CHAT_PROJECT_IDS.has(target.projectId) &&
+    target.worktreeId !== COWORK_HOME_WORKTREE_ID
+  );
+}
+
+function currentWorktreeId(target: UsageLimitedChatTarget): string {
+  return !hasWorktreeChatIdentity(target)
+    ? target.worktreeId
+    : worktreeIdForSavedReference(target.projectId, target.worktreeId);
+}
+
+function targetReferences(
+  target: UsageLimitedChatTarget,
+): UsageLimitedChatTarget[] {
+  if (!hasWorktreeChatIdentity(target)) return [target];
+  const worktreeId = currentWorktreeId(target);
+  return worktreeSavedReferences(target.projectId, worktreeId).map(
+    (savedWorktreeId) => ({ ...target, worktreeId: savedWorktreeId }),
+  );
+}
 
 function sameTarget(
   a: UsageLimitedChatTarget,
@@ -22,7 +62,7 @@ function sameTarget(
 ): boolean {
   return (
     a.projectId === b.projectId &&
-    a.worktreeId === b.worktreeId &&
+    currentWorktreeId(a) === currentWorktreeId(b) &&
     a.chatId === b.chatId
   );
 }
@@ -60,6 +100,10 @@ function formatUsageLimitResetDetail(resetsAt: number): string | undefined {
 
 function targetKey(target: UsageLimitedChatTarget): string {
   return `${target.projectId}/${target.worktreeId}/${target.chatId}`;
+}
+
+function currentTargetKey(target: UsageLimitedChatTarget): string {
+  return `${target.projectId}/${currentWorktreeId(target)}/${target.chatId}`;
 }
 
 function displayWorkspaceId(entry: UsageLimitedChatEntry): string {
@@ -136,7 +180,7 @@ function normalizeEntry(value: unknown): UsageLimitedChatEntry | null {
   };
 }
 
-export async function readUsageLimitedChats(
+async function readStoredUsageLimitedChats(
   strict = false,
 ): Promise<UsageLimitedChatEntry[]> {
   try {
@@ -161,6 +205,17 @@ export async function readUsageLimitedChats(
   }
 }
 
+/** Return live IDs for callers while leaving the saved owner ID untouched. */
+export async function readUsageLimitedChats(
+  strict = false,
+): Promise<UsageLimitedChatEntry[]> {
+  const entries = await readStoredUsageLimitedChats(strict);
+  return entries.map((entry) => ({
+    ...entry,
+    worktreeId: currentWorktreeId(entry),
+  }));
+}
+
 // Serialize writes so concurrent detection/clear calls do not clobber the file.
 // Callers (recordUsageLimitedChat/clearUsageLimitedChat) are invoked
 // fire-and-forget (`void ...`) from session code, so the promise returned here
@@ -172,7 +227,7 @@ function enqueueWrite(
   strict = false,
 ): Promise<void> {
   const attempt = async (): Promise<void> => {
-    const current = await readUsageLimitedChats(strict);
+    const current = await readStoredUsageLimitedChats(strict);
     const next: UsageLimitedChatsFile = {
       version: 1,
       entries: mutate(current),
@@ -202,29 +257,35 @@ function enqueueWrite(
 export async function recordUsageLimitedChat(
   entry: UsageLimitedChatEntry,
 ): Promise<void> {
+  const currentEntry = {
+    ...entry,
+    worktreeId: currentWorktreeId(entry),
+  };
   await enqueueWrite((entries) => [
-    ...entries.filter((e) => !sameTarget(e, entry)),
-    entry,
+    ...entries.filter((e) => !sameTarget(e, currentEntry)),
+    currentEntry,
   ]);
   // A usage limit is the purest form of "you are the blocker": the agent cannot
   // make progress until a human switches accounts or waits out the reset.
   // `app_shutdown` is excluded — that is the app stopping, not the user being
   // asked for anything, and `recordInterruptedChats` is its own path anyway.
-  if (entry.resumeReason === 'app_shutdown') {
+  if (currentEntry.resumeReason === 'app_shutdown') {
     return;
   }
   const resetDetail =
-    entry.resetsAt !== undefined
-      ? formatUsageLimitResetDetail(entry.resetsAt)
+    currentEntry.resetsAt !== undefined
+      ? formatUsageLimitResetDetail(currentEntry.resetsAt)
       : undefined;
   getAttentionTracker().mark({
-    projectId: entry.projectId,
-    worktreeId: entry.worktreeId,
-    chatId: entry.chatId,
+    projectId: currentEntry.projectId,
+    worktreeId: currentEntry.worktreeId,
+    chatId: currentEntry.chatId,
     state: 'blocked',
     sourceId: 'usage-limit',
     reason:
-      entry.resumeReason === 'authentication' ? 'auth_required' : 'usage_limit',
+      currentEntry.resumeReason === 'authentication'
+        ? 'auth_required'
+        : 'usage_limit',
     ...(resetDetail !== undefined ? { detail: resetDetail } : {}),
   });
 }
@@ -282,8 +343,12 @@ function startedAfter(
 export async function recordInterruptedChats(
   entries: InterruptedChatRecord[],
 ): Promise<void> {
+  const currentEntries = entries.map((entry) => ({
+    ...entry,
+    worktreeId: currentWorktreeId(entry),
+  }));
   const uniqueEntries = Array.from(
-    new Map(entries.map((entry) => [targetKey(entry), entry])).values(),
+    new Map(currentEntries.map((entry) => [targetKey(entry), entry])).values(),
   );
   await enqueueWrite((current) => {
     const kept: UsageLimitedChatEntry[] = [];
@@ -355,30 +420,28 @@ export async function hasShutdownRecordForTurn(
 export async function suppressDismissedAccountProxyRecovery(
   attempts: ResumeQueueEntry[],
 ): Promise<void> {
-  const dismissed = new Set(
-    attempts
-      .filter(
-        (entry) =>
-          entry.accountProxyConnectionId &&
-          entry.target.kind === 'chat' &&
-          (entry.status === 'stopped' ||
-            entry.status === 'failed' ||
-            entry.status === 'skipped'),
-      )
-      .map((entry) =>
-        entry.target.kind === 'chat'
-          ? `${targetKey(entry.target)}:${entry.interruptionId}`
-          : '',
-      ),
-  );
+  const dismissed = new Set<string>();
+  for (const entry of attempts) {
+    if (
+      !entry.accountProxyConnectionId ||
+      entry.target.kind !== 'chat' ||
+      (entry.status !== 'stopped' &&
+        entry.status !== 'failed' &&
+        entry.status !== 'skipped')
+    )
+      continue;
+    for (const reference of targetReferences(entry.target))
+      dismissed.add(`${targetKey(reference)}:${entry.interruptionId}`);
+  }
   if (!dismissed.size) return;
   await enqueueWrite(
     (entries) =>
-      entries.map((entry) =>
-        dismissed.has(`${targetKey(entry)}:${entry.detectedAt}`)
+      entries.map((entry) => {
+        const keys = targetReferences(entry).map(targetKey);
+        return keys.some((key) => dismissed.has(`${key}:${entry.detectedAt}`))
           ? { ...entry, accountProxyAutoResumeSuppressed: true }
-          : entry,
-      ),
+          : entry;
+      }),
     true,
   );
 }
@@ -586,11 +649,15 @@ async function readCodexAuthenticationResumeClaims(): Promise<
 
 export async function claimCodexAuthenticationResume(
   key: string,
+  equivalentKeys: readonly string[] = [key],
 ): Promise<boolean> {
+  const equivalent = new Set(
+    [key, ...equivalentKeys].flatMap(authenticationResumeClaimReferences),
+  );
   let claimed = false;
   const writeClaim = async (): Promise<void> => {
     const current = await readCodexAuthenticationResumeClaims();
-    if (current.some((claim) => claim.key === key)) return;
+    if (current.some((claim) => equivalent.has(claim.key))) return;
     claimed = true;
     const claims = [...current, { key, claimedAt: Date.now() }].slice(
       -MAX_CODEX_AUTHENTICATION_RESUME_CLAIMS,
@@ -613,11 +680,16 @@ export async function claimCodexAuthenticationResume(
 }
 
 export async function clearCodexAuthenticationResumeClaim(
-  key: string,
+  key: string | readonly string[],
 ): Promise<void> {
+  const keys = new Set(
+    (typeof key === 'string' ? [key] : key).flatMap(
+      authenticationResumeClaimReferences,
+    ),
+  );
   const clearClaim = async (): Promise<void> => {
     const current = await readCodexAuthenticationResumeClaims();
-    const claims = current.filter((claim) => claim.key !== key);
+    const claims = current.filter((claim) => !keys.has(claim.key));
     if (claims.length === current.length) return;
     const filePath = authenticationResumeClaimsPath();
     await mkdir(dirname(filePath), { recursive: true });
@@ -635,6 +707,40 @@ export async function clearCodexAuthenticationResumeClaim(
   await pending;
 }
 
+function authenticationResumeClaimReferences(key: string): string[] {
+  const references = new Set([key]);
+  let value: unknown;
+  try {
+    value = JSON.parse(key);
+  } catch {
+    return Array.from(references);
+  }
+  if (!Array.isArray(value) || value.length !== 2)
+    return Array.from(references);
+  const attemptId: unknown = value[0];
+  const savedTarget: unknown = value[1];
+  if (!isRecord(savedTarget)) return Array.from(references);
+  const { projectId, worktreeId, chatId } = savedTarget;
+  if (
+    typeof attemptId !== 'string' ||
+    typeof projectId !== 'string' ||
+    typeof worktreeId !== 'string' ||
+    typeof chatId !== 'string' ||
+    !hasWorktreeChatIdentity({ projectId, worktreeId, chatId })
+  )
+    return Array.from(references);
+  const currentWorktreeId = worktreeIdForSavedReference(projectId, worktreeId);
+  for (const reference of worktreeSavedReferences(
+    projectId,
+    currentWorktreeId,
+  )) {
+    references.add(
+      JSON.stringify([attemptId, { ...savedTarget, worktreeId: reference }]),
+    );
+  }
+  return Array.from(references);
+}
+
 export function buildUsageLimitedChatGroups(
   entries: UsageLimitedChatEntry[],
   provider: AgentProviderType,
@@ -645,7 +751,7 @@ export function buildUsageLimitedChatGroups(
     (activeSessions.sessions ?? [])
       .filter((s) => s.turnActive)
       .map((s) =>
-        targetKey({
+        currentTargetKey({
           projectId: s.projectId,
           worktreeId: s.worktreeId,
           chatId: s.chatId,
@@ -656,7 +762,7 @@ export function buildUsageLimitedChatGroups(
   for (const entry of entries) {
     if (entry.provider !== provider) continue;
     if (!isRealWorkspaceTarget(entry)) continue;
-    if (activeTurnTargets.has(targetKey(entry))) continue;
+    if (activeTurnTargets.has(currentTargetKey(entry))) continue;
     const item: UsageLimitedChatItem = {
       projectId: entry.projectId,
       worktreeId: entry.worktreeId,

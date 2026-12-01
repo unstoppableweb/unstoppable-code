@@ -20,7 +20,7 @@ import {
 import { useSharedAutomationsWorkflowFormEnabled } from '@/hooks/useSharedAutomationsWorkflowFormEnabled';
 import { unwrapShareOperationResult } from '@/lib/sharing/share-operation-result';
 import { modelPresetErrorMessage } from '@/lib/modelPresetErrors';
-import { Disclosure, Notice } from '@canopy/ui-shared';
+import { Notice } from '@canopy/ui-shared';
 import {
   Stack,
   FormField,
@@ -42,6 +42,7 @@ import {
   AUTOMATION_RUN_CONDITION_SHARE_WARNING_MESSAGES,
   AUTOMATION_RUN_CONDITION_SHARE_WARNING_SHORT_LABELS,
   AUTOMATION_SHARE_NOTICE_MESSAGES,
+  automationShareContentKey,
   buildSharedAutomationDocument,
   detectRunConditionShareWarnings,
   type AutomationShareBlockReason,
@@ -113,6 +114,8 @@ import {
   readSharedResourceErrorStatus,
 } from '@/lib/sharedResourceErrors';
 import { canManagePublicLink } from '@/components/shared/share/canManagePublicLink';
+import { automationUnpublishedChanges } from '@/lib/sharing/unpublished-changes';
+import { sha256Hex } from '@/lib/sharing/content-hash';
 import {
   pipelineResolutionFromRaw,
   resolveAutomationPipelineScopes,
@@ -262,6 +265,25 @@ export function ShareAutomationModal({
     useState<SharedAutomationDetail | null>(null);
   const [remoteLink, setRemoteLink] = useState<ShareDialogLink | null>(null);
   const [remoteMissing, setRemoteMissing] = useState(false);
+  // Compared with the hash main kept when the share landed (CAN-8242). Both
+  // hash the automation as listed, before the share projection.
+  const [localContentHash, setLocalContentHash] = useState<string | null>(null);
+  const contentKey = useMemo(() => automationShareContentKey(listed), [listed]);
+  useEffect(() => {
+    let cancelled = false;
+    setLocalContentHash(null);
+    void sha256Hex(contentKey).then(
+      (hash) => {
+        if (!cancelled) setLocalContentHash(hash);
+      },
+      // Without a hash the fact stays unknown: no label, and Publish update
+      // stays offered, as before CAN-8242.
+      () => undefined,
+    );
+    return (): void => {
+      cancelled = true;
+    };
+  }, [contentKey]);
   const [descriptionLoading, setDescriptionLoading] = useState(
     activity.remote !== undefined,
   );
@@ -371,7 +393,8 @@ export function ShareAutomationModal({
     TargetContext[] | undefined
   >(activity.targetRequirement?.contexts);
   // Public shares carry no file assets, so the analysis must know when the
-  // author picks Public. Only that distinction re-runs it.
+  // automation is public. Only that distinction re-runs it; the panel checks
+  // a public analysis itself before sharing to anyone with the link.
   const [publicAudience, setPublicAudience] = useState(false);
   const handleDialogStateChange = useCallback(
     (state: ShareResourceDialogState): void => {
@@ -820,6 +843,7 @@ export function ShareAutomationModal({
         dismissedInvocations,
         dismissedReferences,
         pipelineSelections,
+        audience,
       }): Promise<PipelinePackageAnalysisSummary> => {
         const summary = await api.analyzeCapabilityPackage({
           rawContent: packageContentKey,
@@ -842,7 +866,9 @@ export function ShareAutomationModal({
           ...(pipelineDependencies.length > 0
             ? { pipelineDependencies: [...pipelineDependencies] }
             : {}),
-          ...(publicAudience ? { audience: 'public' as const } : {}),
+          ...(audience === 'public' || (audience !== 'scoped' && publicAudience)
+            ? { audience: 'public' as const }
+            : {}),
           ...(serverRejectsPipelineDependencies
             ? { packagePipelines: false }
             : {}),
@@ -1158,6 +1184,41 @@ export function ShareAutomationModal({
     pendingShared.current = null;
   }, [onShared]);
 
+  // What stops the automation from being shared, shown under General access
+  // (CAN-8228): access changes wait until it's fixed.
+  const shareBlockedReason = sharedPipelinePinError ? (
+    <span data-testid="share-automation-blockers">
+      {sharedPipelinePinError}
+    </span>
+  ) : descriptionError !== null ? (
+    descriptionError
+  ) : !buildResult.ok &&
+    !(
+      waitingOnData &&
+      buildResult.reasons.every((reason) =>
+        TARGET_RESOLUTION_REASONS.has(reason),
+      )
+    ) ? (
+    <div
+      className="flex flex-col gap-1"
+      data-testid="share-automation-blockers"
+    >
+      {buildResult.reasons.map((reason) => (
+        <p key={reason}>
+          {MODEL_PRESET_SHARE_BLOCK_MESSAGES[reason] ??
+            AUTOMATION_SHARE_BLOCK_MESSAGES[reason]}
+        </p>
+      ))}
+      {buildResult.detail && <p>{buildResult.detail}</p>}
+    </div>
+  ) : waitingOnData ? (
+    'Checking this automation…'
+  ) : undefined;
+  const workflowVersion =
+    sharedPipelineInstallPin?.pipelineContentHash.slice(0, 7) ??
+    bundledPipeline?.contentHash.slice(0, 7) ??
+    null;
+
   const extraOptions = useCallback(
     ({ packageReview }: ShareResourceExtraOptionsContext) => (
       <Stack gap="group">
@@ -1173,235 +1234,184 @@ export function ShareAutomationModal({
             />
           )}
         </FormField>
-        {sharedPipelinePinError && (
-          <Notice
-            errorSource="share-automation-blockers-shared-pipeline-pin"
-            intent="destructive"
-            data-testid="share-automation-blockers"
+        {workflowVersion !== null && (
+          <div
+            className="flex items-baseline gap-2 text-s"
+            data-testid="share-automation-workflow-version"
           >
-            {sharedPipelinePinError}
-          </Notice>
+            <span className="fg-secondary">Workflow version</span>
+            <span className="font-mono text-xs fg-primary">
+              {workflowVersion}
+            </span>
+          </div>
         )}
-        {!buildResult.ok &&
+        {pipelineTargetContexts !== undefined &&
+          pipelineTargetContexts.length > 1 && (
+            <div className="text-s">
+              <Fieldset
+                gap="tight"
+                legend={
+                  <span className="fg-secondary">{TARGET_NARROWING_LABEL}</span>
+                }
+                data-testid="share-automation-target-narrowing"
+              >
+                {TARGET_NARROWING_CHOICES.map(({ context, label, testId }) => {
+                  const selected =
+                    declaredTargetContexts ?? pipelineTargetContexts;
+                  const checked = selected.includes(context);
+                  return (
+                    <ShareCheckbox
+                      key={context}
+                      checked={checked}
+                      // At least one context must stay allowed.
+                      disabled={checked && selected.length === 1}
+                      onChange={(next) =>
+                        setDeclaredTargetContexts(
+                          pipelineTargetContexts.filter((candidate) =>
+                            candidate === context
+                              ? next
+                              : selected.includes(candidate),
+                          ),
+                        )
+                      }
+                      inputTestId={testId}
+                    >
+                      {label}
+                    </ShareCheckbox>
+                  );
+                })}
+              </Fieldset>
+            </div>
+          )}
+        {buildResult.ok &&
           !(
-            waitingOnData &&
-            buildResult.reasons.every((reason) =>
-              TARGET_RESOLUTION_REASONS.has(reason),
-            )
+            pipelineTargetContexts !== undefined &&
+            pipelineTargetContexts.length > 1
           ) && (
+            <AutomationTargetRequirementLine
+              automation={buildResult.document}
+              {...(pipelineTargetContexts !== undefined
+                ? { resolvedTargetContexts: pipelineTargetContexts }
+                : {})}
+            />
+          )}
+        {buildResult.ok &&
+          buildResult.notices.includes('pipeline_definition_bundled') && (
             <Notice
-              errorSource="share-automation-blockers-modal"
-              intent="destructive"
-              data-testid="share-automation-blockers"
+              intent="neutral"
+              data-testid="share-automation-included-notices"
             >
-              <p>This automation cannot be shared yet:</p>
+              <p>Included with this automation:</p>
               <ul className="list-disc pl-5">
-                {buildResult.reasons.map((reason) => (
-                  <li key={reason}>
-                    {MODEL_PRESET_SHARE_BLOCK_MESSAGES[reason] ??
-                      AUTOMATION_SHARE_BLOCK_MESSAGES[reason]}
-                  </li>
-                ))}
+                <li>
+                  {AUTOMATION_SHARE_NOTICE_MESSAGES.pipeline_definition_bundled}
+                </li>
               </ul>
-              {buildResult.detail && <p>{buildResult.detail}</p>}
             </Notice>
           )}
-        {(buildResult.ok ||
-          runConditionCommand ||
-          packageReview ||
-          (pipelineTargetContexts !== undefined &&
-            pipelineTargetContexts.length > 1)) && (
-          <Disclosure
-            dataTestId="share-automation-advanced"
-            label="More details"
-            hint={runConditionCollapsedHint}
-          >
-            {pipelineTargetContexts !== undefined &&
-              pipelineTargetContexts.length > 1 && (
-                <div className="text-s">
-                  <Fieldset
-                    gap="tight"
-                    legend={
-                      <span className="fg-secondary">
-                        {TARGET_NARROWING_LABEL}
-                      </span>
-                    }
-                    data-testid="share-automation-target-narrowing"
-                  >
-                    {TARGET_NARROWING_CHOICES.map(
-                      ({ context, label, testId }) => {
-                        const selected =
-                          declaredTargetContexts ?? pipelineTargetContexts;
-                        const checked = selected.includes(context);
-                        return (
-                          <ShareCheckbox
-                            key={context}
-                            checked={checked}
-                            // At least one context must stay allowed.
-                            disabled={checked && selected.length === 1}
-                            onChange={(next) =>
-                              setDeclaredTargetContexts(
-                                pipelineTargetContexts.filter((candidate) =>
-                                  candidate === context
-                                    ? next
-                                    : selected.includes(candidate),
-                                ),
-                              )
-                            }
-                            inputTestId={testId}
-                          >
-                            {label}
-                          </ShareCheckbox>
-                        );
-                      },
-                    )}
-                  </Fieldset>
-                </div>
-              )}
-            {buildResult.ok &&
-              !(
-                pipelineTargetContexts !== undefined &&
-                pipelineTargetContexts.length > 1
-              ) && (
-                <AutomationTargetRequirementLine
-                  automation={buildResult.document}
-                  {...(pipelineTargetContexts !== undefined
-                    ? { resolvedTargetContexts: pipelineTargetContexts }
-                    : {})}
-                />
-              )}
-            {buildResult.ok &&
-              buildResult.notices.includes('pipeline_definition_bundled') && (
-                <Notice
-                  intent="neutral"
-                  data-testid="share-automation-included-notices"
-                >
-                  <p>Included with this automation:</p>
-                  <ul className="list-disc pl-5">
-                    <li>
-                      {
-                        AUTOMATION_SHARE_NOTICE_MESSAGES.pipeline_definition_bundled
-                      }
+        {buildResult.ok &&
+          buildResult.notices.some(
+            (notice) => notice !== 'pipeline_definition_bundled',
+          ) && (
+            <Notice intent="attention" data-testid="share-automation-notices">
+              <p>Kept private when sharing:</p>
+              <ul className="list-disc pl-5">
+                {buildResult.notices
+                  .filter((notice) => notice !== 'pipeline_definition_bundled')
+                  .map((notice) => (
+                    <li key={notice}>
+                      {notice === 'local_agent_model_stripped'
+                        ? 'This model preset stays on this computer. Recipients use their default model.'
+                        : AUTOMATION_SHARE_NOTICE_MESSAGES[notice]}
                     </li>
-                  </ul>
-                </Notice>
-              )}
-            {buildResult.ok &&
-              buildResult.notices.some(
-                (notice) => notice !== 'pipeline_definition_bundled',
-              ) && (
-                <Notice
-                  intent="attention"
-                  data-testid="share-automation-notices"
-                >
-                  <p>Kept private when sharing:</p>
-                  <ul className="list-disc pl-5">
-                    {buildResult.notices
-                      .filter(
-                        (notice) => notice !== 'pipeline_definition_bundled',
-                      )
-                      .map((notice) => (
-                        <li key={notice}>
-                          {notice === 'local_agent_model_stripped'
-                            ? 'This model preset stays on this computer. Recipients use their default model.'
-                            : AUTOMATION_SHARE_NOTICE_MESSAGES[notice]}
-                        </li>
-                      ))}
-                  </ul>
-                </Notice>
-              )}
-            {buildResult.ok && (resolvedPlugins?.dropped.length ?? 0) > 0 && (
-              <Notice intent="attention">
-                <p>Local capabilities kept private:</p>
-                <ul
-                  className="list-disc pl-5"
-                  data-testid="share-automation-dropped-plugins"
-                >
-                  {resolvedPlugins?.dropped.map((label) => (
-                    <li key={label}>{label}</li>
                   ))}
-                </ul>
-              </Notice>
+              </ul>
+            </Notice>
+          )}
+        {buildResult.ok && (resolvedPlugins?.dropped.length ?? 0) > 0 && (
+          <Notice intent="attention">
+            <p>Local capabilities kept private:</p>
+            <ul
+              className="list-disc pl-5"
+              data-testid="share-automation-dropped-plugins"
+            >
+              {resolvedPlugins?.dropped.map((label) => (
+                <li key={label}>{label}</li>
+              ))}
+            </ul>
+          </Notice>
+        )}
+        {runConditionCommand && (
+          <Stack gap="inline" data-testid="share-automation-run-condition">
+            <ShareCheckbox
+              checked={includesRunCondition}
+              onChange={setIncludeRunCondition}
+              disabled={!serverAcceptsRunCondition || !runConditionShareable}
+              inputTestId="share-automation-include-run-condition"
+            >
+              Include run-condition command
+            </ShareCheckbox>
+            {cloudAccount !== null && !serverAcceptsRunCondition && (
+              <p
+                className="text-xs fg-secondary"
+                data-testid="share-automation-run-condition-unsupported"
+              >
+                The server can’t receive run-condition commands yet.
+              </p>
             )}
-            {runConditionCommand && (
-              <Stack gap="inline" data-testid="share-automation-run-condition">
-                <ShareCheckbox
-                  checked={includesRunCondition}
-                  onChange={setIncludeRunCondition}
-                  disabled={
-                    !serverAcceptsRunCondition || !runConditionShareable
-                  }
-                  inputTestId="share-automation-include-run-condition"
+            {serverAcceptsRunCondition && !runConditionShareable && (
+              <p
+                className="text-xs fg-secondary"
+                data-testid="share-automation-run-condition-hidden-characters"
+              >
+                This command has hidden characters, so it can't be shared.
+              </p>
+            )}
+            <CodeBlock
+              data-testid="share-automation-run-condition-command"
+              variant="panel"
+              className="max-h-32"
+            >
+              {runConditionCommand}
+            </CodeBlock>
+            {!includesRunCondition &&
+              serverAcceptsRunCondition &&
+              runConditionShareable &&
+              runConditionMaySecret && (
+                <p
+                  className="text-xs fg-secondary"
+                  data-testid="share-automation-run-condition-secret-off"
                 >
-                  Include run-condition command
-                </ShareCheckbox>
-                {cloudAccount !== null && !serverAcceptsRunCondition && (
-                  <p
-                    className="text-xs fg-secondary"
-                    data-testid="share-automation-run-condition-unsupported"
-                  >
-                    The server can’t receive run-condition commands yet.
+                  The command may contain a secret, so it's off by default.
+                </p>
+              )}
+            {includesRunCondition && runConditionWarnings.length > 0 && (
+              <Stack
+                gap="tight"
+                data-testid="share-automation-run-condition-warnings"
+              >
+                {runConditionWarnings.map((warning) => (
+                  <p key={warning} className="text-xs fg-secondary">
+                    {AUTOMATION_RUN_CONDITION_SHARE_WARNING_MESSAGES[warning]}
                   </p>
-                )}
-                {serverAcceptsRunCondition && !runConditionShareable && (
-                  <p
-                    className="text-xs fg-secondary"
-                    data-testid="share-automation-run-condition-hidden-characters"
-                  >
-                    This command has hidden characters, so it can't be shared.
-                  </p>
-                )}
-                <CodeBlock
-                  data-testid="share-automation-run-condition-command"
-                  variant="panel"
-                  className="max-h-32"
-                >
-                  {runConditionCommand}
-                </CodeBlock>
-                {!includesRunCondition &&
-                  serverAcceptsRunCondition &&
-                  runConditionShareable &&
-                  runConditionMaySecret && (
-                    <p
-                      className="text-xs fg-secondary"
-                      data-testid="share-automation-run-condition-secret-off"
-                    >
-                      The command may contain a secret, so it's off by default.
-                    </p>
-                  )}
-                {includesRunCondition && runConditionWarnings.length > 0 && (
-                  <Stack
-                    gap="tight"
-                    data-testid="share-automation-run-condition-warnings"
-                  >
-                    {runConditionWarnings.map((warning) => (
-                      <p key={warning} className="text-xs fg-secondary">
-                        {
-                          AUTOMATION_RUN_CONDITION_SHARE_WARNING_MESSAGES[
-                            warning
-                          ]
-                        }
-                      </p>
-                    ))}
-                  </Stack>
-                )}
+                ))}
               </Stack>
             )}
-            {packageReview}
-            {buildResult.ok && (
-              <div
-                className="flex flex-col gap-1"
-                data-testid="share-automation-preview"
-              >
-                <Heading level={3} variant="title">
-                  Shared document
-                </Heading>
-                <CodeBlock variant="panel" wrap="none" className="max-h-52">
-                  {JSON.stringify(buildResult.document, null, 2)}
-                </CodeBlock>
-              </div>
-            )}
-          </Disclosure>
+          </Stack>
+        )}
+        {packageReview}
+        {buildResult.ok && (
+          <div
+            className="flex flex-col gap-1"
+            data-testid="share-automation-preview"
+          >
+            <Heading level={3} variant="title">
+              Shared document
+            </Heading>
+            <CodeBlock variant="panel" wrap="none" className="max-h-52">
+              {JSON.stringify(buildResult.document, null, 2)}
+            </CodeBlock>
+          </div>
         )}
       </Stack>
     ),
@@ -1414,19 +1424,25 @@ export function ShareAutomationModal({
       includesRunCondition,
       pipelineTargetContexts,
       resolvedPlugins?.dropped,
-      runConditionCollapsedHint,
       runConditionCommand,
       runConditionMaySecret,
       runConditionShareable,
       runConditionWarnings,
       serverAcceptsRunCondition,
-      sharedPipelinePinError,
-      waitingOnData,
+      workflowVersion,
     ],
   );
 
   const existingShare = remoteDetail
-    ? deriveExistingShare({ ...remoteDetail, link: remoteLink })
+    ? deriveExistingShare({
+        ...remoteDetail,
+        link: remoteLink,
+        ...automationUnpublishedChanges(
+          localContentHash,
+          listed.remote,
+          remoteDetail.contentHash,
+        ),
+      })
     : activity.remote && activity.remote.shareScope !== 'private'
       ? { audience: activity.remote.shareScope }
       : undefined;
@@ -1476,18 +1492,26 @@ export function ShareAutomationModal({
         sharedPipelinePinError !== null ||
         !buildResult.ok
       }
+      {...(shareBlockedReason === undefined
+        ? {}
+        : { shareDisabledReason: shareBlockedReason })}
       capabilityPackage={{
         port: packagePort,
         placement: 'host',
+        audienceSensitive: true,
         ...(pipelineAdd ? { pipelineAdd } : {}),
       }}
       preflight={loadExistingShare}
       {...(existingShare ? { existingShare } : {})}
       keepsOrganizationOwnership
       extraOptions={extraOptions}
+      {...(runConditionCollapsedHint === null
+        ? {}
+        : { includesSummary: runConditionCollapsedHint })}
       share={share}
       retryPublicLink={retryPublicLink}
       {...(canManagePublicLink(remoteDetail) ? { revokePublicLink } : {})}
+      unshareId={remoteDetail?.canDelete ? remoteDetail.id : null}
       onClose={onClose}
       onOpenAccountSettings={onOpenAccountSettings}
       onCompleted={handleCompleted}

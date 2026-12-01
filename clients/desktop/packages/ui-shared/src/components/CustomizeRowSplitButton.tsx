@@ -27,7 +27,11 @@ import {
   MenuLabel,
 } from '../primitives/MenuItem';
 import { Menu } from '../primitives/Menu';
-import type { InstalledItemStatusGlyph } from './InstalledItemStatusPicker';
+import {
+  useInstalledItemStatusFeedback,
+  type InstalledItemStatusChoice,
+  type InstalledItemStatusGlyph,
+} from './InstalledItemStatusPicker';
 import {
   ITEM_STATE_LABEL_CLASS,
   ItemStateMark,
@@ -39,14 +43,13 @@ import { Tooltip } from '../primitives/Tooltip';
 
 /** One status a row's caret menu can switch, as the status picker offers it. */
 export interface CustomizeRowSplitStatus {
+  readonly targetKey?: string;
   readonly current: InstalledItemStatus;
   /** Names the listing when a row stands for several (a provider). */
   readonly heading?: string;
   readonly targetKind?: InstalledItemTarget['kind'];
-  /** Re-sends the current status, for a listing with a retryable notice. */
-  readonly retryCurrent?: boolean;
   readonly busy?: boolean;
-  readonly onChange: (status: InstalledItemStatus) => void;
+  readonly onChange: InstalledItemStatusChoice;
 }
 
 /** What a row's split control shows: one of the shared item states. */
@@ -153,6 +156,9 @@ export function CustomizeRowSplitButton({
   const reasonId = useId();
   const menuId = `${idPrefix}-menu`;
   const statuses = action.statuses ?? [];
+  const feedback = useInstalledItemStatusFeedback(
+    (key) => statuses.find((status) => status.targetKey === key)?.current,
+  );
   const actions = [
     ...(action.leadingItems ?? []),
     ...items.filter((item) => item.destructive !== true),
@@ -215,11 +221,11 @@ export function CustomizeRowSplitButton({
       )}
     </ControlButton>
   );
-  return (
+  const control = (
     <div
       ref={clusterRef}
       data-testid={testId ? `${testId}-split` : undefined}
-      className={`inline-flex h-7 w-36 shrink-0 items-stretch overflow-hidden rounded-md pointer-coarse:h-11 ${SECONDARY_SURFACE_SHELL_CLASS}`}
+      className={`inline-flex h-7 w-full items-stretch overflow-hidden rounded-md pointer-coarse:h-11 ${SECONDARY_SURFACE_SHELL_CLASS}`}
     >
       {action.reason ? (
         <Tooltip
@@ -285,8 +291,14 @@ export function CustomizeRowSplitButton({
                       }
                       onClick={(): void => {
                         close();
-                        if (!selected || status.retryCurrent)
-                          status.onChange(option);
+                        // Display is scope-effective; the same choice can
+                        // still save a different global intent.
+                        feedback.choose(
+                          status.targetKey ?? '',
+                          status.targetKind,
+                          option,
+                          status.onChange,
+                        );
                       }}
                     >
                       <MenuItemIcon>
@@ -328,6 +340,16 @@ export function CustomizeRowSplitButton({
               ))}
           </Menu>
         </>
+      )}
+    </div>
+  );
+  return (
+    <div className="flex w-36 shrink-0 flex-col items-stretch gap-1">
+      {control}
+      {feedback.message !== null && (
+        <span role="status" className="w-full text-pretty text-xs fg-secondary">
+          {feedback.message}
+        </span>
       )}
     </div>
   );

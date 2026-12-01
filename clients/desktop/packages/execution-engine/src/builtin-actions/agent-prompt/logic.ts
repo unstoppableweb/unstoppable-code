@@ -983,6 +983,11 @@ export function buildQueryOptions(input: QueryOptionInput): Options {
             }
           : {
               tools: [],
+              // Without ToolSearch, Claude inlines every schema of each MCP
+              // server it finds on its own (claude.ai connectors, user and
+              // plugin servers), though this preset allows none of them. Load
+              // only the servers this action passes, such as the Ledger.
+              strictMcpConfig: true,
               ...(ledgerAllowedTools.length > 0
                 ? { allowedTools: [...ledgerAllowedTools] }
                 : {}),

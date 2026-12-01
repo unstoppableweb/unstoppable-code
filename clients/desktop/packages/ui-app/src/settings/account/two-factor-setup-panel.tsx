@@ -3,21 +3,21 @@
 import { useState, type FormEvent, type JSX } from 'react';
 import { toDataURL } from 'qrcode';
 import {
+  DetailMoreMenu,
   Button,
   Disclosure,
   ErrorBanner,
   FormField,
-  TextInput,
   Heading,
+  SettingsMarkLabel,
+  SettingsRowsRow,
+  Surface,
+  TextInput,
 } from '@canopy/ui-shared/components';
-import {
-  SETTINGS_CARD_ROW_CLASS,
-  SettingsCard,
-} from '@canopy/ui-shared/components/settings/SettingsCard';
+import { RefreshIcon, Smartphone } from '@canopy/ui-shared/icons/AppIcons';
 import { isOkResponse } from '@canopy/protocol/settings/account';
 import { SettingsImage, useSettingsClient, useSettingsPrivacy } from '../host';
 import { withPrivacyClass } from './privacy-class';
-import { Surface } from '@canopy/ui-shared/components';
 
 const INVALID_CODE_ERROR = 'Invalid verification code.';
 const ENABLE_FAILED_ERROR = "Couldn't enable two-factor authentication.";
@@ -25,8 +25,11 @@ const DISABLE_FAILED_ERROR = "Couldn't disable two-factor authentication.";
 const REGENERATE_FAILED_ERROR = "Couldn't regenerate backup codes.";
 const COPY_FAILED_ERROR = "Couldn't copy backup codes.";
 
-/** A step of the flow: a full-width row under the status row that starts it. */
-const STEP_ROW_CLASS = `${SETTINGS_CARD_ROW_CLASS} flex-col items-stretch gap-3`;
+/**
+ * A step of a flow, under the row that starts it and aligned with the row's
+ * title (past its 20px mark and 12px gap).
+ */
+const STEP_CLASS = 'flex flex-col gap-3 pl-8';
 
 /**
  * One of the discrete steps the panel can be in. The `view` is local UI state,
@@ -252,234 +255,163 @@ export function TwoFactorSetupPanel({
     }
   };
 
-  // `h3` → `h2` (via `SettingsCard`) is correct now: this is a first-level
-  // sibling of the Sign-in methods and API keys cards, not a subsection. The
-  // inner subheadings moved `h4` → `h3` to match, so the panel does not skip a
-  // level (axe `heading-order`). The status row carries the idle actions; each
-  // step of a flow is a full-width row under it.
+  // One row of the Sign-in section. Its idle actions sit on the row; each
+  // step of a flow opens under it, so the page never leaves the row.
+  const idle = view === 'idle';
   return (
-    <SettingsCard title="Two-factor authentication">
-      <>
-        <div className={SETTINGS_CARD_ROW_CLASS}>
-          <div className="min-w-0">
-            <div className="text-s font-medium fg-primary">
-              Authenticator app
-            </div>
-            <p className="text-xs text-pretty fg-secondary">
-              {twoFactorEnabled
-                ? 'Two-factor authentication is enabled for this account.'
-                : 'Add an authenticator app to require a code when signing in.'}
-            </p>
-          </div>
-          {view === 'idle' &&
-            (twoFactorEnabled ? (
-              <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-                <Button
-                  size="compact"
-                  onClick={() => {
-                    resetTransient();
-                    setView('disableConfirm');
-                  }}
-                >
-                  Disable 2FA
-                </Button>
-                <Button size="compact" onClick={handleRegenerateClick}>
-                  Regenerate backup codes
-                </Button>
-              </div>
-            ) : (
-              <Button
-                size="compact"
-                onClick={handleEnableClick}
-                disabled={submitting}
-              >
-                {submitting ? 'Enabling…' : 'Enable 2FA'}
-              </Button>
-            ))}
-        </div>
-
-        {view === 'enablePassword' && (
-          <form
-            onSubmit={handleEnablePasswordSubmit}
-            className={STEP_ROW_CLASS}
+    <SettingsRowsRow
+      label={
+        <SettingsMarkLabel
+          mark={<Smartphone size="md" className="shrink-0" />}
+          title="Two-factor authentication"
+          subtitle={
+            twoFactorEnabled
+              ? 'On. Signing in asks for a code from your authenticator app.'
+              : 'Ask for a code from an authenticator app when you sign in.'
+          }
+        />
+      }
+      dataTestId="account-two-factor-row"
+      control={
+        !idle ? undefined : twoFactorEnabled ? (
+          // One button and the row's More menu (Daniil, 2026-11-26): the row
+          // names two-factor, so the button is just Disable, and everything
+          // else about it (new backup codes) is in the menu. Two text
+          // buttons side by side squeezed the row's own words.
+          <>
+            <Button
+              size="compact"
+              variant="ghost"
+              onClick={() => {
+                resetTransient();
+                setView('disableConfirm');
+              }}
+              data-testid="account-two-factor-disable"
+            >
+              Disable
+            </Button>
+            <DetailMoreMenu
+              name="Two-factor authentication"
+              variant="ghost"
+              placement="bottom-right"
+              triggerTestId="account-two-factor-more"
+              menuTestId="account-two-factor-menu"
+              items={[
+                {
+                  id: 'backup-codes',
+                  label: 'Regenerate backup codes',
+                  icon: <RefreshIcon size={16} aria-hidden />,
+                  testId: 'account-two-factor-backup-codes',
+                  onSelect: handleRegenerateClick,
+                },
+              ]}
+            />
+          </>
+        ) : (
+          <Button
+            size="compact"
+            variant="ghost"
+            onClick={handleEnableClick}
+            disabled={submitting}
+            data-testid="account-two-factor-enable"
           >
-            <FormField label="Password">
+            {submitting ? 'Enabling…' : 'Enable 2FA'}
+          </Button>
+        )
+      }
+    >
+      {view === 'enablePassword' && (
+        <form onSubmit={handleEnablePasswordSubmit} className={STEP_CLASS}>
+          <FormField label="Password">
+            {(control) => (
+              <TextInput
+                {...control}
+                density="settings"
+                type="password"
+                required
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                disabled={submitting}
+              />
+            )}
+          </FormField>
+          <div className="flex items-center gap-2">
+            <Button type="submit" size="compact" disabled={submitting}>
+              {submitting ? 'Enabling…' : 'Enable 2FA'}
+            </Button>
+            <Button size="compact" onClick={returnToIdle} disabled={submitting}>
+              Cancel
+            </Button>
+          </div>
+        </form>
+      )}
+
+      {view === 'verify' && qrDataUrl && (
+        <div className={STEP_CLASS}>
+          {/* The QR and its setup key encode the TOTP secret: the whole
+              block is hidden from session replay. */}
+          <div
+            className={withPrivacyClass('flex flex-col gap-2', blockClassName)}
+            data-testid="two-factor-qr-block"
+          >
+            <Heading level={3} variant="title">
+              Scan this QR code
+            </Heading>
+            <SettingsImage
+              src={qrDataUrl}
+              alt="Two-factor authentication QR code"
+              width={176}
+              height={176}
+              unoptimized
+              className="rounded-md border bg-white p-2"
+            />
+            {totpUri && (
+              <Disclosure label="Setup key" dataTestId="two-factor-setup-key">
+                <Surface
+                  variant="group"
+                  size="small"
+                  className="overflow-hidden"
+                >
+                  <code
+                    className={withPrivacyClass(
+                      'block overflow-x-auto px-3 py-2 font-mono text-xs fg-primary',
+                      blockClassName,
+                    )}
+                  >
+                    {totpUri}
+                  </code>
+                </Surface>
+              </Disclosure>
+            )}
+          </div>
+          <form
+            onSubmit={(e) => void handleVerifySubmit(e)}
+            className="flex flex-col gap-3"
+          >
+            <FormField label="Authentication code">
               {(control) => (
                 <TextInput
                   {...control}
                   density="settings"
-                  type="password"
+                  mono
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
                   required
-                  autoComplete="current-password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
                   disabled={submitting}
                 />
               )}
             </FormField>
-            <div className="flex items-center gap-2">
-              <Button type="submit" size="compact" disabled={submitting}>
-                {submitting ? 'Enabling…' : 'Enable 2FA'}
-              </Button>
-              <Button
-                size="compact"
-                onClick={returnToIdle}
-                disabled={submitting}
-              >
-                Cancel
-              </Button>
-            </div>
-          </form>
-        )}
-
-        {view === 'verify' && qrDataUrl && (
-          <div
-            className={`${SETTINGS_CARD_ROW_CLASS} flex-col items-stretch gap-4`}
-          >
-            {/* The QR and its setup key encode the TOTP secret: the whole
-                block is hidden from session replay. */}
-            <div
-              className={withPrivacyClass(
-                'flex flex-col gap-2',
-                blockClassName,
-              )}
-              data-testid="two-factor-qr-block"
-            >
-              <Heading level={3} variant="title">
-                Scan this QR code
-              </Heading>
-              <SettingsImage
-                src={qrDataUrl}
-                alt="Two-factor authentication QR code"
-                width={176}
-                height={176}
-                unoptimized
-                className="rounded-md border bg-white p-2"
-              />
-              {totpUri && (
-                <Disclosure label="Setup key" dataTestId="two-factor-setup-key">
-                  <Surface
-                    variant="group"
-                    size="small"
-                    className="overflow-hidden"
-                  >
-                    <code
-                      className={withPrivacyClass(
-                        'block overflow-x-auto px-3 py-2 font-mono text-xs fg-primary',
-                        blockClassName,
-                      )}
-                    >
-                      {totpUri}
-                    </code>
-                  </Surface>
-                </Disclosure>
-              )}
-            </div>
-            <form
-              onSubmit={(e) => void handleVerifySubmit(e)}
-              className="flex flex-col gap-3"
-            >
-              <FormField label="Authentication code">
-                {(control) => (
-                  <TextInput
-                    {...control}
-                    density="settings"
-                    mono
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    required
-                    value={code}
-                    onChange={(e) => setCode(e.target.value)}
-                    disabled={submitting}
-                  />
-                )}
-              </FormField>
-              <div className="flex items-center gap-2">
-                <Button
-                  type="submit"
-                  size="compact"
-                  disabled={submitting || code.trim().length === 0}
-                >
-                  {submitting ? 'Verifying…' : 'Verify and finish'}
-                </Button>
-                <Button
-                  size="compact"
-                  onClick={returnToIdle}
-                  disabled={submitting}
-                >
-                  Cancel
-                </Button>
-              </div>
-            </form>
-          </div>
-        )}
-
-        {view === 'backupCodes' && backupCodes && (
-          <div className={STEP_ROW_CLASS}>
-            <Heading level={3} variant="title">
-              Save your backup codes
-            </Heading>
-            <p className="text-s fg-secondary">
-              These codes are shown once. Store them somewhere safe.
-            </p>
-            <Surface variant="group" size="small" padding="compact">
-              <ul
-                className={withPrivacyClass(
-                  'grid grid-cols-2 gap-2',
-                  blockClassName,
-                )}
-              >
-                {backupCodes.map((backupCode) => (
-                  <li key={backupCode} className="font-mono text-s fg-primary">
-                    {backupCode}
-                  </li>
-                ))}
-              </ul>
-            </Surface>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                size="compact"
-                onClick={() => void handleCopyBackupCodes()}
-              >
-                {backupCodesCopied ? 'Copied' : 'Copy'}
-              </Button>
-              <Button size="compact" onClick={returnToIdle}>
-                Done
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {view === 'disableConfirm' && (
-          <form onSubmit={handleDisableConfirm} className={STEP_ROW_CLASS}>
-            <p className="text-s fg-primary">
-              Disable two-factor authentication?
-            </p>
-            {hasCredential && (
-              <FormField label="Password">
-                {(control) => (
-                  <TextInput
-                    {...control}
-                    density="settings"
-                    type="password"
-                    required
-                    autoComplete="current-password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    disabled={submitting}
-                  />
-                )}
-              </FormField>
-            )}
             <div className="flex items-center gap-2">
               <Button
                 type="submit"
                 size="compact"
-                variant="destructive"
-                disabled={submitting}
+                disabled={submitting || code.trim().length === 0}
               >
-                {submitting ? 'Disabling…' : 'Disable 2FA'}
+                {submitting ? 'Verifying…' : 'Verify and finish'}
               </Button>
               <Button
                 size="compact"
@@ -490,13 +422,48 @@ export function TwoFactorSetupPanel({
               </Button>
             </div>
           </form>
-        )}
+        </div>
+      )}
 
-        {view === 'regeneratePassword' && (
-          <form
-            onSubmit={handleRegeneratePasswordSubmit}
-            className={STEP_ROW_CLASS}
-          >
+      {view === 'backupCodes' && backupCodes && (
+        <div className={STEP_CLASS}>
+          <Heading level={3} variant="title">
+            Save your backup codes
+          </Heading>
+          <p className="text-s fg-secondary">
+            These codes are shown once. Store them somewhere safe.
+          </p>
+          <Surface variant="group" size="small" padding="compact">
+            <ul
+              className={withPrivacyClass(
+                'grid grid-cols-2 gap-2',
+                blockClassName,
+              )}
+            >
+              {backupCodes.map((backupCode) => (
+                <li key={backupCode} className="font-mono text-s fg-primary">
+                  {backupCode}
+                </li>
+              ))}
+            </ul>
+          </Surface>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="compact" onClick={() => void handleCopyBackupCodes()}>
+              {backupCodesCopied ? 'Copied' : 'Copy'}
+            </Button>
+            <Button size="compact" onClick={returnToIdle}>
+              Done
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {view === 'disableConfirm' && (
+        <form onSubmit={handleDisableConfirm} className={STEP_CLASS}>
+          <p className="text-s fg-primary">
+            Disable two-factor authentication?
+          </p>
+          {hasCredential && (
             <FormField label="Password">
               {(control) => (
                 <TextInput
@@ -511,29 +478,59 @@ export function TwoFactorSetupPanel({
                 />
               )}
             </FormField>
-            <div className="flex items-center gap-2">
-              <Button type="submit" size="compact" disabled={submitting}>
-                {submitting ? 'Generating…' : 'Regenerate backup codes'}
-              </Button>
-              <Button
-                size="compact"
-                onClick={returnToIdle}
-                disabled={submitting}
-              >
-                Cancel
-              </Button>
-            </div>
-          </form>
-        )}
+          )}
+          <div className="flex items-center gap-2">
+            <Button
+              type="submit"
+              size="compact"
+              variant="destructive"
+              disabled={submitting}
+            >
+              {submitting ? 'Disabling…' : 'Disable 2FA'}
+            </Button>
+            <Button size="compact" onClick={returnToIdle} disabled={submitting}>
+              Cancel
+            </Button>
+          </div>
+        </form>
+      )}
 
-        <div className="pb-3 empty:hidden">
+      {view === 'regeneratePassword' && (
+        <form onSubmit={handleRegeneratePasswordSubmit} className={STEP_CLASS}>
+          <FormField label="Password">
+            {(control) => (
+              <TextInput
+                {...control}
+                density="settings"
+                type="password"
+                required
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                disabled={submitting}
+              />
+            )}
+          </FormField>
+          <div className="flex items-center gap-2">
+            <Button type="submit" size="compact" disabled={submitting}>
+              {submitting ? 'Generating…' : 'Regenerate backup codes'}
+            </Button>
+            <Button size="compact" onClick={returnToIdle} disabled={submitting}>
+              Cancel
+            </Button>
+          </div>
+        </form>
+      )}
+
+      {error !== null ? (
+        <div className={STEP_CLASS}>
           <ErrorBanner
             errorSource="two-factor-setup-panel"
             className=""
             error={error}
           />
         </div>
-      </>
-    </SettingsCard>
+      ) : null}
+    </SettingsRowsRow>
   );
 }

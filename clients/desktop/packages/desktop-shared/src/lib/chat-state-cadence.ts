@@ -1,7 +1,9 @@
 // Which committed chat state changes are streamed content.
 //
 // Streamed content is a message upsert, a non-resetting transcript descriptor
-// update, a runtime patch that changes nothing but `lastActivityAt`, or a
+// update, a runtime patch that changes nothing but `lastActivityAt`, a tab
+// patch that carries only the chat's marker revision (which a committed reply
+// raises, CAN-7866; a late one only makes an older acknowledgement stale), or a
 // delegation card update at the card revision the consumer already holds for
 // that run. Every provider commit carries such a runtime patch. Within a run
 // the card revision moves whenever the card changes, so a card update at a
@@ -94,6 +96,12 @@ function isStreamedChatStateChange(
       );
     case 'message.upserted':
       return true;
+    case 'tab.metadata_patched':
+      return (
+        Object.keys(change.patch).length === 0 ||
+        (Object.keys(change.patch).length === 1 &&
+          Object.prototype.hasOwnProperty.call(change.patch, 'markerRevision'))
+      );
     case 'transcript.updated':
       return change.reset !== true;
     case 'runtime.patched':

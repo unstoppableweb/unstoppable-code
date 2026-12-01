@@ -28,8 +28,9 @@ const config = {
     '**/__scratch__/**/*.test.tsx',
   ],
   // Tests spawn `git` in temp repositories; drop inherited repository
-  // variables (set when run from a Git hook) and turn off the developer's
-  // commit signing before any worker forks.
+  // variables (set when run from a Git hook) and the app's model registry
+  // (set in the shells it starts), and turn off the developer's commit
+  // signing before any worker forks.
   globalSetup: '<rootDir>/scripts/lib/jest-git-env-isolation.mjs',
   globalTeardown: '<rootDir>/scripts/lib/jest-git-env-teardown.mjs',
   setupFiles: [
@@ -40,6 +41,7 @@ const config = {
     '<rootDir>/apps/desktop-app/src/__tests__/jestW5FileStoreSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestLinuxWriterInspectionSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestCodeGraphResourcesSetup.ts',
+    '<rootDir>/apps/desktop-app/src/__tests__/jestWorktreeRowSourceSetup.ts',
   ],
   setupFilesAfterEnv: [  ],
   moduleNameMapper: {

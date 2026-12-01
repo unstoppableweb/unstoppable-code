@@ -334,6 +334,11 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     grants: Object.freeze(['core.chat.write'] as const),
     revision: 'none',
   }),
+  'bots.get': Object.freeze({
+    kind: 'core',
+    access: 'read',
+    executor: 'project-bot',
+  }),
   'bots.get_last_agent_response': Object.freeze({
     kind: 'core',
     access: 'read',
@@ -358,6 +363,14 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     kind: 'core',
     access: 'read',
     executor: 'project-bot',
+  }),
+  // CAN-8128: records a proposal only; the person's accept writes the Bot.
+  'bots.propose': Object.freeze({
+    kind: 'core',
+    access: 'write',
+    executor: 'project-bot',
+    grants: Object.freeze(['core.config.write'] as const),
+    revision: 'none',
   }),
   'bots.read_history': Object.freeze({
     kind: 'core',
@@ -1339,6 +1352,11 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     revision: 'none',
   }),
   'pipeline.get': Object.freeze({ kind: 'legacy', access: 'read' }),
+  'pipeline.history': Object.freeze({
+    kind: 'core',
+    access: 'read',
+    executor: 'shared-engine',
+  }),
   'pipeline.list': Object.freeze({ kind: 'legacy', access: 'read' }),
   'pipeline.open_curated_preview': Object.freeze({ kind: 'presentation' }),
   'pipeline.open_editor': Object.freeze({ kind: 'presentation' }),
@@ -1657,13 +1675,6 @@ export const APP_ADVISOR_ACTION_DISPOSITIONS: Readonly<
     revision: 'domain',
   }),
   'settings.set_managed_delegation_mode': Object.freeze({
-    kind: 'core',
-    access: 'write',
-    executor: 'settings',
-    grants: Object.freeze(['core.config.write'] as const),
-    revision: 'domain',
-  }),
-  'settings.set_navigation_mode': Object.freeze({
     kind: 'core',
     access: 'write',
     executor: 'settings',

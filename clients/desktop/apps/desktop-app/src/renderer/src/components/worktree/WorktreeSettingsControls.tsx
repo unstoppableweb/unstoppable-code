@@ -19,7 +19,10 @@ import {
   PickerTrigger,
   PickerTriggerChevron,
 } from '@canopy/ui-shared';
-import type { WorkspaceSettingsDataResponse } from '@canopy/desktop-shared/types';
+import type {
+  WorktreeData,
+  WorkspaceSettingsDataResponse,
+} from '@canopy/desktop-shared/types';
 import { CopyButton, LoadingSpinner } from '../shared';
 import { ToggleField } from '../pipeline/shared/ToggleField';
 import type {
@@ -36,6 +39,7 @@ import {
   QuestionMarkIcon as AppCatalogQuestionMarkIcon,
   ChevronDownMediumIcon as AppCatalogChevronDownMediumIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { workspaceHealthIssueClassName } from './workspace-health-styles';
 
 export type SettingsScope = 'source' | 'local';
@@ -143,15 +147,12 @@ export type {
   SettingsTabBarProps,
 } from '@canopy/ui-shared/components';
 
-interface DriftWorktreeInfo {
-  id: string;
-  branchName: string;
-}
+type DriftWorktreeInfo = Pick<WorktreeData, 'displayName' | 'branchName'>;
 
 interface WorkspaceHealthIssuesBlockProps {
   /** Health response. Block renders nothing if absent or has no drift issues. */
   healthData: WorkspaceSettingsDataResponse | null;
-  /** Drift-targeted worktree (if any) — surfaces id/branch in the header. */
+  /** Drift-targeted worktree (if any) — surfaces its name and branch. */
   driftWorktree?: DriftWorktreeInfo | undefined;
 }
 
@@ -184,7 +185,7 @@ export function WorkspaceHealthIssuesBlock({
               <div className="text-xs fg-secondary">
                 Worktree{' '}
                 <span className="font-medium fg-primary">
-                  {driftWorktree.id}
+                  {worktreeNameOf(driftWorktree)}
                 </span>{' '}
                 · Branch{' '}
                 <span className="font-medium fg-primary">
@@ -221,10 +222,10 @@ export function WorkspaceHealthIssuesBlock({
   );
 }
 
-interface SourceWorktreeOption {
-  id: string;
-  branchName: string;
-}
+type SourceWorktreeOption = Pick<
+  WorktreeData,
+  'uuid' | 'displayName' | 'branchName'
+>;
 
 interface SourceWorktreePickerProps {
   /** Active selection — `undefined` represents the default branch. */
@@ -243,7 +244,7 @@ interface SourceWorktreePickerProps {
 /**
  * Footer worktree/default-branch dropdown + help tooltip used in both
  * settings modals. The button label collapses to either the selected
- * worktree's branch name (or id, as a fallback) or the literal `Default
+ * worktree's branch name (or display name, as a fallback) or the literal `Default
  * branch` when no worktree is selected, matching the original behavior.
  */
 export function SourceWorktreePicker({
@@ -261,7 +262,7 @@ export function SourceWorktreePicker({
   };
 
   const selected = selectedWorktreeId
-    ? worktrees.find((wt) => wt.id === selectedWorktreeId)
+    ? worktrees.find((wt) => wt.uuid === selectedWorktreeId)
     : undefined;
   return (
     <div className="flex items-center gap-2">
@@ -279,7 +280,9 @@ export function SourceWorktreePicker({
           <BranchIcon size="sm" className="shrink-0" />
           <span className="min-w-0 flex-1 truncate">
             {selectedWorktreeId
-              ? (selected?.branchName ?? selectedWorktreeId)
+              ? (selected?.branchName ??
+                selected?.displayName ??
+                selectedWorktreeId)
               : 'Default branch'}
           </span>
           <PickerTriggerChevron open={open} />
@@ -316,25 +319,27 @@ export function SourceWorktreePicker({
           </PickerOption>
           {worktrees.map((worktree) => (
             <PickerOption
-              key={worktree.id}
+              key={worktree.uuid}
               role="option"
-              aria-selected={selectedWorktreeId === worktree.id}
-              data-testid={`source-worktree-picker-option-${worktree.id}`}
+              aria-selected={selectedWorktreeId === worktree.uuid}
+              data-testid={`source-worktree-picker-option-${worktree.uuid}`}
               onClick={() => {
-                onChange(worktree.id);
+                onChange(worktree.uuid);
                 onOpenChange(false);
               }}
-              selected={selectedWorktreeId === worktree.id}
+              selected={selectedWorktreeId === worktree.uuid}
             >
               <PickerOptionLeading>
                 <BranchIcon size="md" />
               </PickerOptionLeading>
               <PickerOptionContent>
                 <PickerOptionLabel>{worktree.branchName}</PickerOptionLabel>
-                <PickerOptionDescription>{worktree.id}</PickerOptionDescription>
+                <PickerOptionDescription>
+                  {worktree.displayName}
+                </PickerOptionDescription>
               </PickerOptionContent>
               <PickerOptionCheck
-                selected={selectedWorktreeId === worktree.id}
+                selected={selectedWorktreeId === worktree.uuid}
               />
             </PickerOption>
           ))}
@@ -364,7 +369,7 @@ interface AddToWorktreeActionControlsProps {
   sourceInspectWorktreeId: string | undefined;
   worktrees: ReadonlyArray<SourceWorktreeOption>;
   feedback: AddToWorktreeFeedback;
-  buttonLabel: string;
+  buttonLabel: ReactNode;
   disabled: boolean;
   existingDropdownOpen: boolean;
   onExistingDropdownOpenChange: (next: boolean) => void;
@@ -442,15 +447,15 @@ export function AddToWorktreeActionControls({
         >
           {worktrees.map((wt) => (
             <PickerOption
-              key={wt.id}
+              key={wt.uuid}
               role="option"
               aria-selected={false}
-              data-testid={`add-to-existing-worktree-option-${wt.id}`}
+              data-testid={`add-to-existing-worktree-option-${wt.uuid}`}
               onClick={() => {
                 onExistingDropdownOpenChange(false);
                 onAddToWorktree({
                   mode: 'existing',
-                  worktreeId: wt.id,
+                  worktreeId: wt.uuid,
                 });
               }}
             >
@@ -459,7 +464,9 @@ export function AddToWorktreeActionControls({
               </PickerOptionLeading>
               <PickerOptionContent>
                 <PickerOptionLabel>{wt.branchName}</PickerOptionLabel>
-                <PickerOptionDescription>{wt.id}</PickerOptionDescription>
+                <PickerOptionDescription>
+                  {wt.displayName}
+                </PickerOptionDescription>
               </PickerOptionContent>
               <PickerOptionCheck selected={false} />
             </PickerOption>

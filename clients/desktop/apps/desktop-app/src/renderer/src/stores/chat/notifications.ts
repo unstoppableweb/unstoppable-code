@@ -1,6 +1,7 @@
 // Unread-chat toasts, OS notifications, and delayed Claude unread
 // notification scheduling. Owns the delayed-notification timer registry.
 import { CHAT_LABEL, ORCHESTRATOR_LABEL, chatTabLabel } from '@canopy/protocol';
+import { worktreeNameFromId } from '@canopy/protocol/worktree-branch-names';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   getUnreadChatFallbackMessage,
@@ -14,6 +15,14 @@ import {
   type WorktreeSelection,
 } from '@canopy/desktop-shared/types';
 import { canNavigateToWorktreeFromSidebarItems } from '@/lib/worktreeNavigation';
+import { worktreeNameForId } from '@/lib/worktreeNameForId';
+import {
+  isPairedComputerId,
+  parseAuthorityQualifiedId,
+} from '@canopy/protocol/authority-qualified-id';
+import { pairedSidebarStore } from '@/paired-computers/paired-computers-sidebar-store';
+import { canOpenPairedComputerTask } from '@/stores/oneWindowStore';
+import { pairedAccountGeneration } from './paired-computer/account-generation';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { getCurrentChatPanelVisible } from '@/lib/worktree-layout-prefs';
 import {
@@ -47,6 +56,7 @@ import {
 import { isChatAgentResponseEvent } from './unread-previews';
 import { isNewResponseTurnEventData } from './turn-events';
 import { tagStatusWrite } from './runtime-divergence';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 import {
   findPlanExploreTarget,
   isVisiblePlanExploreChat,
@@ -83,6 +93,8 @@ export interface UnreadChatToastOptions {
    * notification choice at the time the work happened, not when it fires.
    */
   occurredAt?: number;
+  /** See {@link WorktreeChatNavigationTarget.pairedAccountGeneration}. */
+  pairedAccountGeneration?: number;
 }
 
 /**
@@ -121,15 +133,40 @@ export function chatNotificationScope(
 function withOccurrenceTime(
   options: UnreadChatToastOptions,
 ): UnreadChatToastOptions {
-  return options.occurredAt === undefined
-    ? { ...options, occurredAt: Date.now() }
-    : options;
+  return raisedUnderCurrentAccount(
+    options.occurredAt === undefined
+      ? { ...options, occurredAt: Date.now() }
+      : options,
+  );
+}
+
+/**
+ * Records which account a paired computer's chat notification was raised
+ * under (CAN-8042), so a click after another account signed in opens nothing.
+ */
+function raisedUnderCurrentAccount<T extends WorktreeChatNavigationTarget>(
+  target: T,
+): T {
+  return isPairedComputerId(target.projectId) &&
+    target.pairedAccountGeneration === undefined
+    ? { ...target, pairedAccountGeneration: pairedAccountGeneration() }
+    : target;
 }
 
 const delayedClaudeUnreadChatNotificationTimers = new Map<
   string,
   ReturnType<typeof setTimeout>
 >();
+
+// A pending delivery would raise a paired chat's notice after its access
+// ended (CAN-8042). Keys read `kind:projectId/…`.
+registerPairedTeardown('delayed unread notifications', (drops) => {
+  for (const [key, timer] of delayedClaudeUnreadChatNotificationTimers)
+    if (drops(key.slice(key.indexOf(':') + 1))) {
+      clearTimeout(timer);
+      delayedClaudeUnreadChatNotificationTimers.delete(key);
+    }
+});
 
 export function getDelayedClaudeUnreadChatNotificationKey(
   kind: 'toast' | 'os',
@@ -267,9 +304,13 @@ export function clearUnreadOnResumedTurn(
 export function getVisibleWorktreeKey(
   selection: WorktreeSelection | null,
 ): string | null {
-  // The docked Orchestrator page covers whichever page is open; the chat
-  // under it stays mounted but is out of view.
-  if (!selection || isMainContentCoveredByAppAdvisorDock()) {
+  // The docked Orchestrator page and Settings cover whichever page is open;
+  // the chat under them stays mounted but is out of view.
+  if (
+    !selection ||
+    isMainContentCoveredByAppAdvisorDock() ||
+    useNavigationStore.getState().settingsOpen
+  ) {
     return null;
   }
 
@@ -356,17 +397,19 @@ export function getUnreadChatToastContext(
 
   if (options.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
     const target = findPlanExploreTarget(options.worktreeId);
+    const projects = useProjectsStore.getState().projects;
     const planProject = target
-      ? useProjectsStore
-          .getState()
-          .projects.find((entry) => entry.id === target.projectId)
+      ? projects.find((entry) => entry.id === target.projectId)
       : undefined;
-    const planWorktree =
-      planProject && planProject.type !== 'cowork'
-        ? planProject.worktrees.find((entry) => entry.id === target?.worktreeId)
-        : undefined;
     const worktreeName =
-      planWorktree?.branchName ?? target?.worktreeId ?? options.worktreeId;
+      target === null
+        ? worktreeNameFromId(options.worktreeId)
+        : worktreeNameForId({
+            projects,
+            projectId: target.projectId,
+            worktreeId: target.worktreeId,
+            liveName: (row) => row.branchName,
+          });
     const lead = includeWorktreeName
       ? `${worktreeName} · Plan chat`
       : 'Plan chat';
@@ -378,19 +421,19 @@ export function getUnreadChatToastContext(
 
   if (options.projectId === CODE_REVIEW_CHAT_PROJECT_ID) {
     const target = findCodeReviewTarget(options.worktreeId);
+    const projects = useProjectsStore.getState().projects;
     const reviewProject = target
-      ? useProjectsStore
-          .getState()
-          .projects.find((entry) => entry.id === target.projectId)
+      ? projects.find((entry) => entry.id === target.projectId)
       : undefined;
-    const reviewWorktree =
-      reviewProject && reviewProject.type !== 'cowork'
-        ? reviewProject.worktrees.find(
-            (entry) => entry.id === target?.worktreeId,
-          )
-        : undefined;
     const worktreeName =
-      reviewWorktree?.branchName ?? target?.worktreeId ?? options.worktreeId;
+      target === null
+        ? worktreeNameFromId(options.worktreeId)
+        : worktreeNameForId({
+            projects,
+            projectId: target.projectId,
+            worktreeId: target.worktreeId,
+            liveName: (row) => row.branchName,
+          });
     const lead = includeWorktreeName
       ? `${worktreeName} · Review chat`
       : 'Review chat';
@@ -431,14 +474,18 @@ export function getUnreadChatToastContext(
     return { project: coworkProject, worktreeName: entryName, message };
   }
 
-  const project = useProjectsStore
-    .getState()
-    .projects.find((entry) => entry.id === options.projectId);
-  const worktree =
-    project && project.type !== 'cowork'
-      ? project.worktrees.find((entry) => entry.id === options.worktreeId)
-      : undefined;
-  const worktreeName = worktree?.branchName ?? options.worktreeId;
+  const projects = useProjectsStore.getState().projects;
+  const project = projects.find((entry) => entry.id === options.projectId);
+  // A paired computer's task is never in this computer's projects store, and
+  // its qualified id names no branch, and names a computer.
+  const worktreeName = isPairedComputerId(options.worktreeId)
+    ? (pairedTaskBranch(options) ?? CHAT_LABEL)
+    : worktreeNameForId({
+        projects,
+        projectId: options.projectId,
+        worktreeId: options.worktreeId,
+        liveName: (row) => row.branchName,
+      });
   const chatLabel = getUnreadChatLabel(chatTitle);
   // Without the branch, the chat title leads (dropping the label's `: `).
   const lead = includeWorktreeName
@@ -458,6 +505,24 @@ export function getUnreadChatToastContext(
   return { project, worktreeName, message };
 }
 
+/** A paired task's branch, from its computer's last snapshot (CAN-8042). */
+function pairedTaskBranch(
+  target: Pick<UnreadChatToastOptions, 'projectId' | 'worktreeId'>,
+): string | undefined {
+  const project = parseAuthorityQualifiedId(target.projectId);
+  const task = parseAuthorityQualifiedId(target.worktreeId);
+  if (task?.authority.kind !== 'paired-computer' || project === null)
+    return undefined;
+  return pairedSidebarStore
+    .getState()
+    .computers.get(task.authority.deviceId)
+    ?.structure?.tasks.find(
+      (candidate) =>
+        candidate.localId === task.localId &&
+        candidate.workspaceLocalId === project.localId,
+    )?.branch;
+}
+
 /** Target for {@link navigateToWorktreeChat}. */
 export interface WorktreeChatNavigationTarget {
   projectId: string;
@@ -468,6 +533,11 @@ export interface WorktreeChatNavigationTarget {
    * instead of switching to a (nonexistent) live tab.
    */
   openArchivedTranscript?: boolean;
+  /**
+   * A paired computer's chat only: the paired account generation its
+   * notification was raised under. Navigation refuses it once that changed.
+   */
+  pairedAccountGeneration?: number;
 }
 
 /**
@@ -481,8 +551,12 @@ export async function navigateToWorktreeChat(
   target: WorktreeChatNavigationTarget,
   isCurrent: () => boolean = () => true,
 ): Promise<void> {
+  const accountGeneration =
+    target.pairedAccountGeneration ?? pairedAccountGeneration();
   if (
     !isCurrent() ||
+    (isPairedComputerId(target.projectId) &&
+      accountGeneration !== pairedAccountGeneration()) ||
     !canNavigateToWorktreeFromSidebarItems(
       useProjectsStore.getState().projects,
       target.projectId,
@@ -504,7 +578,15 @@ export async function navigateToWorktreeChat(
   await waitForWorktreeHydration(
     worktreeKey({ projectId: target.projectId, worktreeId: target.worktreeId }),
   );
-  if (!isCurrent()) return;
+  // The one-window switch may have gone off while the tabs loaded: then a
+  // paired computer's task opens nowhere.
+  if (
+    !isCurrent() ||
+    (isPairedComputerId(target.projectId) &&
+      (!canOpenPairedComputerTask(target.projectId) ||
+        pairedAccountGeneration() !== accountGeneration))
+  )
+    return;
   chatStoreApi().getState().selectWorktree(target.projectId, target.worktreeId);
   if (target.openArchivedTranscript) {
     // Auto-archived chat: it is no longer a live tab, so ask the tab bar to
@@ -722,8 +804,9 @@ export function getChatToastAttribution(target: WorktreeChatNavigationTarget): {
   meta: ToastMeta;
   onClick: () => void;
 } {
+  const raised = raisedUnderCurrentAccount(target);
   const onClick = (): void => {
-    void navigateToUnreadChat(target);
+    void navigateToUnreadChat(raised);
   };
   if (isBotProjectId(target.projectId)) {
     // No projectId: githubStore titles the OS notification "Orchestrator" only
@@ -816,6 +899,8 @@ function deliverChatActivityNotification(
 
   const isBotToast = isBotProjectId(options.projectId);
   const { message: body } = getUnreadChatToastContext(options);
+  // A banner clicked after another account signs in opens nothing.
+  const raised = raisedUnderCurrentAccount(options);
 
   maybeFireOsNotification({
     title: isBotToast ? ORCHESTRATOR_LABEL : CHAT_LABEL,
@@ -829,7 +914,7 @@ function deliverChatActivityNotification(
           chatId: options.chatId,
         }),
     onClick: (): void => {
-      void navigateToUnreadChat(options);
+      void navigateToUnreadChat(raised);
     },
     ...(isChatTurnCompletion(options) ? { agentCompletion: true } : {}),
   });

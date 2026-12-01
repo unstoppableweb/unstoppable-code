@@ -533,7 +533,7 @@ describe('source change instruction apply (workspace-source-change-apply)', () =
     bestEffortPruneWorktrees: unexpectedGitEffect,
   };
   const WORKSPACE_ID = 'multi';
-  const WORKTREE_ID = 'wt-one';
+  const WORKTREE_ID = '5b0d6c2e-7f3a-4e1b-9c8d-2a4f6e8b0c11';
 
   async function arrange(layout: string): Promise<string> {
     const sourceRepoPath = join(root, 'source');
@@ -549,7 +549,8 @@ describe('source change instruction apply (workspace-source-change-apply)', () =
       repos: [],
       worktrees: [
         {
-          id: WORKTREE_ID,
+          uuid: WORKTREE_ID,
+          displayName: 'wt-one',
           branchName: 'wt-one',
           createdAt: '2026-10-23T00:00:00.000Z',
         },
@@ -684,6 +685,7 @@ describe('workspace root restore and alias (workspace-source-control)', () => {
   // yet a Git checkout is shelved, recreated from the new source repository,
   // and repaired with restore on.
   describe('initialize from settings, then repair recorded worktree roots', () => {
+    const OLD_WORKTREE_ID = '8e2c4a6b-1d3f-4b5a-8c7e-9f0a1b2c3d44';
     it.each([
       ['claude-user', null, 'darwin'],
       ['agents-link', null, 'darwin'],
@@ -707,7 +709,8 @@ describe('workspace root restore and alias (workspace-source-control)', () => {
           worktrees: worktreeLayout
             ? [
                 {
-                  id: 'wt-old',
+                  uuid: OLD_WORKTREE_ID,
+                  displayName: 'wt-old',
                   branchName: 'wt-old',
                   createdAt: '2026-10-23T00:00:00.000Z',
                 },
@@ -718,7 +721,7 @@ describe('workspace root restore and alias (workspace-source-control)', () => {
         await makeDir(getWorkspaceDir('settings'), localLayout);
         const worktreeRoot = getWorkspaceWorktreeRootRepoDir(
           'settings',
-          'wt-old',
+          OLD_WORKTREE_ID,
         );
         if (worktreeLayout) await makeDir(worktreeRoot, worktreeLayout);
         mockWrites.length = 0;

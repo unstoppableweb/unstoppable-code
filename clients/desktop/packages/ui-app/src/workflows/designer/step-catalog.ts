@@ -494,7 +494,9 @@ export type WorkflowDesignerActionKind =
   | 'start-chat'
   | 'send-message'
   | 'run-workflow'
-  | 'resume-run';
+  | 'resume-run'
+  /** An automation's `ifCommand`, between its trigger and its action. */
+  | 'only-continue-if';
 
 export const WORKFLOW_DESIGNER_ACTIONS: Readonly<
   Record<
@@ -506,4 +508,5 @@ export const WORKFLOW_DESIGNER_ACTIONS: Readonly<
   'send-message': { label: 'Send message', icon: MessageIcon },
   'run-workflow': { label: 'Run workflow', icon: WorkflowIcon },
   'resume-run': { label: 'Resume run', icon: PlayCircleIcon },
+  'only-continue-if': { label: 'Only continue if', icon: FilterIcon },
 };

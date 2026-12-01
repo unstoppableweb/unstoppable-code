@@ -1,6 +1,7 @@
 'use client';
 
 import type { JSX } from 'react';
+import { worktreeNameFromId } from '@canopy/protocol/worktree-branch-names';
 import type { WorktreeDiscardDescription } from '@canopy/protocol/remote-control/shell/worktree-discard';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import {
@@ -69,7 +70,9 @@ export function ProjectDeletionDiscardDialog({
 }: ProjectDeletionDiscardDialogProps): JSX.Element {
   const copy = projectDeletionDiscardCopy({
     items: items.map((item) => ({
-      name: item.worktreeName ?? item.worktreeId,
+      name: item.worktreeName?.trim()
+        ? item.worktreeName
+        : worktreeNameFromId(item.worktreeId),
       description: item.description,
       progress: item.progress,
     })),

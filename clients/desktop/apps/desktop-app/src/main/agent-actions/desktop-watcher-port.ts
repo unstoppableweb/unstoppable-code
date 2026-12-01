@@ -42,6 +42,8 @@ import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { getAppAdvisorWatcherService } from '../app-advisor/watchers';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
+import type { ProjectDiscoveryCaller } from '../project-discovery';
+import { canonicalProjectTaskId } from '../project-discovery/task-reference';
 import { resolveGitHubRepositoryCandidates } from '../lib/github-repository-context';
 import type { LocalWatcherTarget } from '@canopy/desktop-shared/types/local-watchers';
 import type { WatchGitHubItemsInput } from '@canopy/desktop-shared/types/github-watchers';
@@ -527,6 +529,23 @@ async function setupWatchers(
   );
 }
 
+/**
+ * The discovery caller of the chat that receives the watchers. The core
+ * watcher route passes only the recipient, so its scope names the caller.
+ */
+function watcherRecipientCaller(
+  destination: AppAdvisorWatcherDestination,
+): ProjectDiscoveryCaller {
+  return isBotProjectId(destination.projectId)
+    ? { kind: 'app_advisor', chatId: destination.chatId }
+    : {
+        kind: 'project_agent',
+        projectId: destination.projectId,
+        worktreeId: destination.worktreeId,
+        chatId: destination.chatId,
+      };
+}
+
 /** SetupWatchers for one recipient, behind `core.initiatedWork.watcher.create` (CAN-5994). */
 export async function setupWatchersFor(
   input: SetupWatchersInput<HookTriggerName>,
@@ -534,10 +553,31 @@ export async function setupWatchersFor(
   call: { toolUseId?: string; signal?: AbortSignal },
 ): Promise<AgentActionToolResult> {
   const watchers: CanonicalChatWatcherSetupInput['watchers'] = [];
+  const caller = watcherRecipientCaller(destination);
   for (const [watcherIndex, watcher] of Array.from(input.watchers.entries())) {
     if (isCanonicalSetupWatcherEntry(watcher)) {
       // Canonical entries pass through; the service resolves and authorizes.
-      watchers.push(watcher);
+      // A code task named by its worktree name or UUID becomes its row ID.
+      if (watcher.trigger === 'project_task_chat_completion') {
+        const taskId = await canonicalProjectTaskId(
+          watcher.target.projectId,
+          watcher.target.taskId,
+          caller,
+        );
+        watchers.push({ ...watcher, target: { ...watcher.target, taskId } });
+      } else if (
+        watcher.trigger === 'project_new_chat_started' &&
+        watcher.target.taskId
+      ) {
+        const taskId = await canonicalProjectTaskId(
+          watcher.target.projectId,
+          watcher.target.taskId,
+          caller,
+        );
+        watchers.push({ ...watcher, target: { ...watcher.target, taskId } });
+      } else {
+        watchers.push(watcher);
+      }
       continue;
     }
     const target = watcher.target;
@@ -623,7 +663,14 @@ export async function setupWatchersFor(
       }
       const worktreeId =
         'worktreeId' in target && target.worktreeId
-          ? target.worktreeId
+          ? trigger === 'worktree_chat_completion' ||
+            trigger === 'worktree_new_chat_started'
+            ? await canonicalProjectTaskId(
+                target.projectId,
+                target.worktreeId,
+                caller,
+              )
+            : target.worktreeId
           : undefined;
       const chatId =
         'chatId' in target && target.chatId ? target.chatId : undefined;

@@ -20,6 +20,8 @@ import { CopyButton } from '../../primitives/CopyButton';
 import { Notice } from '../../primitives/Notice';
 import { Surface } from '../../primitives/Surface';
 import { MessageEditCard } from './MessageEditCard';
+import type { BotColor } from '@canopy/protocol/bot-glyph';
+import { BotTintLayer } from '../bots/BotIdentityDirectory';
 
 /**
  * Neutral explanation for an edit attempt the host rejected because the
@@ -209,12 +211,16 @@ export function MessageEditSurface({
   children,
   variant = 'message',
   tone = 'default',
+  botColor = null,
   ...props
-}: Omit<HTMLAttributes<HTMLDivElement>, 'className'> & {
+}: Omit<HTMLAttributes<HTMLDivElement>, 'className' | 'style'> & {
   readonly onEdit?: MessageEditHandler;
   /** Drafts use the shared neutral group; ordinary message bubbles retain their tone. */
   readonly variant?: 'message' | 'draft';
-  readonly tone?: 'default' | 'info';
+  /** `bot` tints a message bubble with `botColor`, the sending Bot's color. */
+  readonly tone?: 'default' | 'info' | 'bot';
+  /** The sending Bot's identity color, read only by the `bot` tone. */
+  readonly botColor?: BotColor | null;
 }): JSX.Element {
   const gesture = useDoubleClickToEdit(onEdit);
   if (variant === 'draft') {
@@ -230,12 +236,16 @@ export function MessageEditSurface({
       </Surface>
     );
   }
+  const botTint = tone === 'bot' ? botColor : null;
   return (
     <div
       {...props}
       {...gesture}
-      className={`relative ${tone === 'info' ? BUBBLE_INFO_SURFACE_CLASS : BUBBLE_SURFACE_CLASS} text-s fg-secondary`}
+      data-bot-tint={botTint ? '' : undefined}
+      className={`relative ${tone === 'info' ? BUBBLE_INFO_SURFACE_CLASS : BUBBLE_SURFACE_CLASS} text-s fg-secondary${botTint ? ' isolate' : ''}`}
     >
+      {/* A fixed first slot: the tint comes and goes without a remount. */}
+      {botTint ? <BotTintLayer color={botTint} /> : null}
       {children}
     </div>
   );

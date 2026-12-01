@@ -1,3 +1,4 @@
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import {
   deriveWorkflowTarget,
   workflowTargetsBot,
@@ -6,6 +7,11 @@ import {
 import { WORKFLOW_BOT_FILTER_UNCLASSIFIED_WARNING } from '@canopy/desktop-shared/lib/workflow-target';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import { portablePipelineTriggerTypes } from '@canopy/protocol/pipelines';
+import {
+  callerProvenanceChatReadDecider,
+  withReadableMakerChats,
+  withWorkflowMakers,
+} from '../pipelines/workflow-provenance-reads';
 import { browserHandoffs } from '../browser/browser-handoffs';
 import type {
   BrowserSavePdfRequest,
@@ -95,7 +101,10 @@ import {
   type PipelinePreferenceLocator,
   type PipelineTriggerType,
 } from '@canopy/execution-engine/types/pipeline';
-import type { PipelineExecutionScope } from '@canopy/protocol/pipelines';
+import type {
+  PipelineExecutionScope,
+  WorkflowCreatedByFilter,
+} from '@canopy/protocol/pipelines';
 import {
   DEFAULT_PIPELINE_SCOPES,
   executionContextSatisfies,
@@ -163,6 +172,7 @@ import {
   isAgentResourceAction,
   loadAgentPipelineById,
   withAgentPipelineTelemetry,
+  type AgentScheduleChangeAskContext,
 } from './resource-actions';
 import type { WorktreeScriptAction } from './worktree-script-actions';
 import type { ScopedSidebarItemGroupAction } from './sidebar-item-group-actions';
@@ -305,6 +315,7 @@ type ScopedAction =
   | {
       type: 'pipeline.list';
       targetBotId?: string;
+      createdBy?: WorkflowCreatedByFilter;
       query?: string;
       runModes?: PipelineTriggerType[];
       includeDisabled?: boolean;
@@ -682,6 +693,8 @@ export interface WorktreeActionRuntime {
    * Approvals an action raises go to this chat.
    */
   approvalChat?: { projectId: string; worktreeId: string; chatId: string };
+  /** CAN-7370: the calling turn's facts for a schedule change's card. */
+  scheduleChangeAsk?: AgentScheduleChangeAskContext;
   cwd: string;
   repoId?: string;
   /**
@@ -703,6 +716,14 @@ export interface WorktreeActionRuntime {
    * as the GitHub App is attributed to it, as the builtin publish step's is.
    */
   pipelineExecutionId?: string;
+  /**
+   * CAN-8019: set only on the runtime of a turn an automation's own send
+   * launched (or its run's agent step) while the automation holds an
+   * artifact binding, from host state. The `shared_artifact.republish` port
+   * reads it; a tool argument never can. Delegated children, subagents and a
+   * person's later turns never carry it.
+   */
+  automationRun?: { readonly automationId: string };
   pipelineInitiationSource?: 'automation' | 'portal';
   /** Who a tracked plan import is attributed to; App Advisor passes its own. */
   planInitiationSource?: 'app_advisor';
@@ -1594,8 +1615,8 @@ async function setHookPaused(
     // The operation answers a portable projection; the stored row lets
     // windows apply the change in place instead of reloading every project.
     if (changed)
-      worktree = (await readWorkspaceWorktrees(runtime.projectId)).find(
-        (row) => row.id === runtime.worktreeId,
+      worktree = (await readWorkspaceWorktrees(runtime.projectId)).find((row) =>
+        isSavedReferenceOfWorktreeRow(row, runtime.worktreeId),
       );
   } else {
     try {
@@ -1656,7 +1677,7 @@ async function getWorktreeSettings(
       readWorkspaceWorktrees(runtime.projectId),
     ]);
     const worktree = worktrees.find(
-      (candidate) => candidate.id === runtime.worktreeId,
+      (candidate) => candidate.uuid === runtime.worktreeId,
     );
     if (!worktree) {
       throw new RemoteControlServiceError(
@@ -1774,13 +1795,24 @@ async function listPipelines(
   ) {
     warnings.push(WORKFLOW_BOT_FILTER_UNCLASSIFIED_WARNING);
   }
-  const filtered = candidates
-    .filter(
-      (row) =>
-        action.targetBotId === undefined ||
-        workflowTargetsBot(row.target, action.targetBotId),
+  const filtered = (
+    await withReadableMakerChats(
+      withWorkflowMakers(
+        candidates.filter(
+          (row) =>
+            action.targetBotId === undefined ||
+            workflowTargetsBot(row.target, action.targetBotId),
+        ),
+        action.createdBy,
+        {
+          projectId: runtime.projectId,
+          worktreeId: runtime.worktreeId,
+          chatId: runtime.chatId,
+        },
+      ),
+      callerProvenanceChatReadDecider(runtime),
     )
-    .sort((left, right) => left.name.localeCompare(right.name));
+  ).sort((left, right) => left.name.localeCompare(right.name));
   const limit = clampLimit(
     action.limit,
     PIPELINE_LIST_DEFAULT_LIMIT,
@@ -1797,6 +1829,9 @@ async function listPipelines(
       ...(action.targetBotId === undefined
         ? {}
         : { targetBotId: action.targetBotId }),
+      ...(action.createdBy === undefined
+        ? {}
+        : { createdBy: action.createdBy }),
       runModes: action.runModes ?? [],
       includeDisabled: action.includeDisabled === true,
       limit,

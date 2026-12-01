@@ -1,22 +1,56 @@
 import type {
   ApprovalRequestEvent,
   ChatGetStateRequest,
+  ChatCommandResult,
   ChatInterestDeclaration,
+  ChatSendMessageRequest,
+  ChatSendMessageResult,
   RemoteControlState,
 } from '@canopy/desktop-shared/types';
 import { requestChatInterestRedeclare } from '@/lib/chat-interest/redeclare';
 import {
   getPairedComputersApi,
+  isOneWindowEnabled,
   subscribeOneWindowEnabled,
 } from '@/stores/oneWindowStore';
 import {
   pairedComputerAddress,
   useRemoteControlStore,
 } from '@/stores/remoteControlStore';
-import type { ChatBackend } from '../backend';
+import type {
+  ChatBackend,
+  ChatBackendCancelRequest,
+  ChatBackendCancelResult,
+} from '../backend';
 import { chatScopeKey } from '../revisioned-sync';
 import { clearFailedStaleChatCatchUpForScope } from '../stale-catch-up-reset';
+import {
+  advancePairedAccountGeneration,
+  advancePairedDeviceReadFence,
+  retirePairedActions,
+  advancePairedReadFence,
+  type PairedFenceToken,
+  isPairedAccountUnconfirmed,
+  pairedReadsSettled,
+  setPairedAccountUnconfirmed,
+  subscribePairedAccountConfirmed,
+  trackPairedRead,
+  waitForPairedAccountSettled,
+} from './account-generation';
+import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
+import {
+  readCanopyCloudAccountChangeReason,
+  subscribeMainProcessAccountChanges,
+} from '@/lib/canopyCloudAccountChange';
+import {
+  canopyCloudAccountIdentity,
+  isConclusiveAccountRead,
+} from '@canopy/desktop-shared/lib/canopy-cloud-account-read';
 import { tryChatStoreApi } from '../store-ref';
+import {
+  clearPairedComputers,
+  registerPairedTeardown,
+} from '@/lib/paired-teardown';
 import {
   bumpPairedComputerConnectionEpoch,
   clearPairedComputerConnectionState,
@@ -29,11 +63,16 @@ import {
 } from './model-catalog';
 import {
   createPairedComputerChatBackendCore,
+  type PairedChatModelChange,
+  type PairedChatModelSelectionMode,
   type PairedComputerChatBackendCore,
+  type PairedReadStateOutcome,
+  type PairedReadStateRequest,
 } from './paired-computer-chat-backend';
 
 let core: PairedComputerChatBackendCore | null = null;
 let lifecycleSubscribed = false;
+let failedScopePrunerSubscribed = false;
 
 function isRemoteControlRunning(state: RemoteControlState): boolean {
   return (
@@ -138,8 +177,18 @@ function handleDeviceReconnectedInStore(
   }
 }
 
+/** A rehydrate skipped while the account was unconfirmed, owed on confirmation. */
+let rehydrateDeferred = false;
+
 function rehydrateTrackedPairedScopes(): void {
   const api = tryChatStoreApi();
+  // Nothing paired is read while the signed-in account is unconfirmed; the
+  // confirmation runs it instead.
+  if (isPairedAccountUnconfirmed()) {
+    rehydrateDeferred = true;
+    return;
+  }
+  rehydrateDeferred = false;
   if (!api || !core) return;
   const state = api.getState();
   const scopesByDevice = new Map<string, ChatGetStateRequest[]>();
@@ -168,12 +217,260 @@ function rehydrateTrackedPairedScopes(): void {
   }
 }
 
+function withoutEntries<T>(
+  byId: Record<string, T>,
+  drops: (value: T) => boolean,
+): Record<string, T> {
+  return Object.fromEntries(
+    Object.entries(byId).filter(([, value]) => !drops(value)),
+  );
+}
+
+function withoutChats<T>(
+  byChat: Record<string, T>,
+  drops: (chatId: string) => boolean,
+): Record<string, T> {
+  return Object.fromEntries(
+    Object.entries(byChat).filter(([chatId]) => !drops(chatId)),
+  );
+}
+
+// The chat store's share of a paired computer's content: its scopes, sends
+// and pending requests, drafts, and per-chat notices, by computer rather than
+// by the scopes loaded now (an approval or question can arrive for a
+// declared scope before its first snapshot is in).
+registerPairedTeardown('chat store', (drops) => {
+  const api = tryChatStoreApi();
+  if (!api) return;
+  const state = api.getState();
+  const keys = new Set([
+    ...Object.keys(state.worktreeChats),
+    ...Object.keys(state.chatStateSync),
+  ]);
+  for (const key of keys) {
+    const slash = key.indexOf('/');
+    if (slash <= 0 || !drops(key)) continue;
+    const projectId = key.slice(0, slash);
+    const worktreeId = key.slice(slash + 1);
+    api.getState().releaseChatScopeRevisioned(projectId, worktreeId);
+    api.getState().dropWorktreeQueuedState(projectId, worktreeId);
+  }
+  api.setState((current) => ({
+    tabDrafts: withoutChats(current.tabDrafts, drops),
+    tabDraftRestoreFailures: withoutChats(
+      current.tabDraftRestoreFailures,
+      drops,
+    ),
+    pendingApprovals: withoutEntries(current.pendingApprovals, (pending) =>
+      drops(pending.projectId),
+    ),
+    pendingQuestions: withoutEntries(current.pendingQuestions, (pending) =>
+      drops(pending.projectId),
+    ),
+    pendingPlanExits: withoutEntries(current.pendingPlanExits, (pending) =>
+      drops(pending.projectId),
+    ),
+    runtimeByChatId: withoutChats(current.runtimeByChatId, drops),
+    chatStateNotices: withoutChats(current.chatStateNotices, drops),
+    unreadWorktreeKeys: new Set(
+      Array.from(current.unreadWorktreeKeys).filter((key) => !drops(key)),
+    ),
+    // An approval mode read under the earlier account never applies to a
+    // send under the next one.
+    approvalDefaultsCache: withoutChats(current.approvalDefaultsCache, drops),
+  }));
+});
+
+/**
+ * Closes the paired task open in this window (CAN-8042) and drops what this
+ * window holds of `dropFrom`'s computers: every paired computer's after a
+ * sign-out or another account's sign-in, an unpaired computer's after
+ * unpairing. None of it is the person's to read any more, so every store
+ * registered in the paired teardown forgets it, and nothing (Back included)
+ * can show it again.
+ */
+function closeOpenPairedChat(
+  dropFrom: 'none' | 'every-computer' | { readonly deviceId: string },
+): void {
+  const api = tryChatStoreApi();
+  if (!api) return;
+  if (dropFrom !== 'none') {
+    // An unpaired computer's reads already on their way install nothing,
+    // their failures included.
+    if (typeof dropFrom !== 'string')
+      advancePairedDeviceReadFence(dropFrom.deviceId);
+    if (dropFrom === 'every-computer') {
+      // History, links and reads from the old account open and install
+      // nothing (this advances the read fence too).
+      advancePairedAccountGeneration();
+      core?.closeAll();
+    }
+  }
+  // The view closes first, so nothing re-creates what the stores drop below.
+  const open = api.getState().pairedChatSelection;
+  if (
+    open !== null &&
+    (typeof dropFrom === 'string' ||
+      pairedComputerAddress(open.projectId)?.deviceId === dropFrom.deviceId)
+  )
+    api.setState({ pairedChatSelection: null });
+  if (dropFrom !== 'none')
+    clearPairedComputers(
+      dropFrom === 'every-computer'
+        ? dropFrom
+        : { deviceIds: new Set([dropFrom.deviceId]) },
+    );
+}
+
+/**
+ * Who this window last read as signed in: an identity key, `null` when
+ * signed out, `undefined` until a conclusive read.
+ */
+let knownAccountIdentity: string | null | undefined;
+let accountReads = 0;
+/** The latest account read hasn't answered yet. */
+let accountReadPending = false;
+/**
+ * An unexplained notice fenced reads: the open paired chat is read again
+ * once the same account is confirmed, by whichever check confirms it.
+ */
+let recoveryPending = false;
+
+/**
+ * Who is signed in now, or `undefined` when the read proves nothing: an
+ * inconclusive or failed read, which the callers treat as a change.
+ */
+function readAccountIdentity(): Promise<string | null | undefined> {
+  return Promise.resolve()
+    .then(() => window.api.loadCanopyCloudAccount())
+    .then((account) =>
+      isConclusiveAccountRead(account)
+        ? canopyCloudAccountIdentity(account)
+        : undefined,
+    )
+    .then(
+      (identity) => identity,
+      () => undefined,
+    );
+}
+
+/**
+ * The one rule for an account nobody has confirmed (CAN-8042), run after
+ * every account-state transition: while the account is unconfirmed and no
+ * read is left to confirm it, reads that started meanwhile install nothing
+ * and the paired view is closed. Paired opens stay refused until a later
+ * read confirms the account. Drafts stay; only a confirmed switch drops
+ * them.
+ */
+function enforceAccountInvariant(): void {
+  if (!isPairedAccountUnconfirmed() || accountReadPending) return;
+  advancePairedReadFence();
+  closeOpenPairedChat('none');
+}
+
+/** Records a conclusive read: another account drops everything first. */
+function adoptAccountIdentity(after: string | null): void {
+  const before = knownAccountIdentity;
+  knownAccountIdentity = after;
+  if (before !== undefined && after !== before) {
+    recoveryPending = false;
+    closeOpenPairedChat('every-computer');
+  }
+  setPairedAccountUnconfirmed(false);
+}
+
+/**
+ * After the same account is confirmed, the open chat's first read may have
+ * been fenced: once that chat's loads that started before the answer settle,
+ * it is read again, if it is still open and the account still confirmed. A
+ * later check that supersedes `read` carries the recovery instead.
+ */
+async function recoverOpenPairedChat(read: number): Promise<void> {
+  if (!recoveryPending) return;
+  const api = tryChatStoreApi();
+  const open = api?.getState().pairedChatSelection ?? null;
+  const key =
+    open === null ? null : chatScopeKey(open.projectId, open.worktreeId);
+  if (api === undefined || open === null || key === null) {
+    recoveryPending = false;
+    return;
+  }
+  // Only this chat's loads: another task's slow read doesn't hold it up.
+  await pairedReadsSettled(key);
+  if (read !== accountReads) return;
+  recoveryPending = false;
+  const now = api.getState().pairedChatSelection;
+  if (
+    isPairedAccountUnconfirmed() ||
+    now?.projectId !== open.projectId ||
+    now.worktreeId !== open.worktreeId ||
+    api.getState().worktreeChats[key] !== undefined
+  )
+    return;
+  trackPairedRead(key, api.getState().loadTabs());
+}
+
+/**
+ * Reads who is signed in after an account notice (CAN-8042) and compares
+ * it with the last account this window confirmed. Every conclusive read
+ * compares, whatever the notice said; with no account confirmed yet (at
+ * startup, or right after a confirmed switch dropped everything), the
+ * read is simply adopted.
+ *
+ * - Another account, or a sign-out: this window's paired chats and their
+ *   drafts are dropped before anything paired opens again.
+ * - The same account: nothing is dropped, and an open paired chat whose
+ *   read was fenced is read again.
+ * - No conclusive answer: `enforceAccountInvariant` decides, from state
+ *   alone, whatever notice started the read.
+ *
+ * A notice that doesn't say why (`unexplained`) may come from a switch
+ * or, far more often, from the same account. It leaves the account
+ * unconfirmed: no paired task opens and no paired read installs until a
+ * conclusive read, including one that starts while the account is read.
+ */
+function checkAccount(unexplained: boolean): void {
+  if (unexplained) {
+    advancePairedReadFence();
+    recoveryPending = true;
+  }
+  // With no account confirmed yet (at startup, or after a confirmed switch
+  // dropped everything) there is nothing to compare a later read with, so
+  // paired chats wait for this one.
+  if (unexplained || knownAccountIdentity === undefined)
+    setPairedAccountUnconfirmed(true);
+  const read = ++accountReads;
+  accountReadPending = true;
+  enforceAccountInvariant();
+  void readAccountIdentity().then((after) => {
+    // A superseded read changes nothing: the newer one answers instead.
+    const latest = read === accountReads;
+    if (latest) {
+      accountReadPending = false;
+      if (after !== undefined) adoptAccountIdentity(after);
+    }
+    enforceAccountInvariant();
+    if (latest && after !== undefined) void recoverOpenPairedChat(read);
+  });
+}
+
 function ensureLifecycleSubscriptions(): void {
   if (lifecycleSubscribed) return;
   lifecycleSubscribed = true;
+  // The same account confirmed: pushes held meanwhile replay in order.
+  subscribePairedAccountConfirmed(() => {
+    core?.releaseHeldUpdates();
+    // One Window came back on while the account was being checked.
+    if (rehydrateDeferred && isOneWindowEnabled())
+      rehydrateTrackedPairedScopes();
+  });
   subscribeOneWindowEnabled((enabled, previous) => {
     if (previous && !enabled) {
+      // A send pressed before this, still waiting, never goes out later.
+      retirePairedActions();
       core?.closeAll();
+      // Nothing serves its chat any more: the window shows no task.
+      closeOpenPairedChat('none');
       return;
     }
     if (!previous && enabled) {
@@ -190,10 +487,84 @@ function ensureLifecycleSubscriptions(): void {
     if ((nextRunning && !prevRunning) || relayConnected) {
       core?.reacquireRemoteControlOffDevices();
     }
+    const nextDevice = next.state.thisDevice?.deviceId;
+    const prevDevice = prev.state.thisDevice?.deviceId;
+    if (
+      (prev.state.signedIn && !next.state.signedIn) ||
+      (nextDevice !== undefined &&
+        prevDevice !== undefined &&
+        nextDevice !== prevDevice)
+    ) {
+      closeOpenPairedChat('every-computer');
+      return;
+    }
+    // Unpairing a computer closes its open task and drops its chats here.
+    for (const host of prev.state.hosts) {
+      if (!next.state.hosts.some((each) => each.deviceId === host.deviceId))
+        closeOpenPairedChat({ deviceId: host.deviceId });
+    }
+  });
+  // Another account can sign in with this computer's sign-in and device
+  // unchanged; the cloud account notice says so.
+  if (typeof window !== 'undefined') {
+    checkAccount(false);
+    window.addEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, (event) => {
+      const reason = readCanopyCloudAccountChangeReason(event);
+      if (reason === 'identity') {
+        // A confirmed switch drops everything now; the next conclusive read
+        // becomes the account this window compares against.
+        closeOpenPairedChat('every-computer');
+        knownAccountIdentity = undefined;
+        checkAccount(false);
+      } else if (reason === 'unknown') {
+        checkAccount(true);
+      } else if (reason === 'same-account-refresh') {
+        checkAccount(false);
+      }
+    });
+    // An App Advisor key save or the shared browser sign-in changes the
+    // account in main without a renderer notice (CAN-8160). Main pushes
+    // only a new sign-in session, which may be another account, so the open
+    // paired view closes before the read rather than after it; drafts and
+    // cached chats stay for the same account. The push doesn't say whose
+    // account it is, so it reads as unexplained.
+    subscribeMainProcessAccountChanges(() => {
+      closeOpenPairedChat('none');
+      checkAccount(true);
+    });
+  }
+}
+
+/**
+ * A paired scope whose first load failed is retried on reconnect until its
+ * view closes: closing drops its sync status from the store, in any phase, and
+ * the backend then forgets it (CAN-7949). The one exception is the failed
+ * first load itself, which drops a hydrating status just before the store
+ * marks the scope refresh_error.
+ */
+function ensureFailedScopePruner(): void {
+  if (failedScopePrunerSubscribed) return;
+  const api = tryChatStoreApi();
+  if (!api) return;
+  failedScopePrunerSubscribed = true;
+  api.subscribe((state, previous) => {
+    if (state.chatStateSync === previous.chatStateSync) return;
+    for (const [key, sync] of Object.entries(previous.chatStateSync)) {
+      if (sync.phase === 'hydrating' || key in state.chatStateSync) continue;
+      const slash = key.indexOf('/');
+      if (slash <= 0) continue;
+      const projectId = key.slice(0, slash);
+      if (pairedComputerAddress(projectId) === null) continue;
+      core?.forgetFailedOpenScope({
+        projectId,
+        worktreeId: key.slice(slash + 1),
+      });
+    }
   });
 }
 
 function getCore(): PairedComputerChatBackendCore {
+  ensureFailedScopePruner();
   if (core !== null) return core;
   ensureLifecycleSubscriptions();
   core = createPairedComputerChatBackendCore({
@@ -211,8 +582,84 @@ function getCore(): PairedComputerChatBackendCore {
     onPendingApprovalsSnapshot: reconcileDevicePendingApprovals,
     getRevisionedRuntime: ({ chatId }) =>
       tryChatStoreApi()?.getState().runtimeByChatId[chatId],
+    isAccountUnconfirmed: isPairedAccountUnconfirmed,
+    waitForAccountSettled: () =>
+      waitForPairedAccountSettled(PAIRED_ACCOUNT_SETTLE_TIMEOUT_MS),
+    isScopeLoading: (scope) =>
+      tryChatStoreApi()?.getState().chatStateSync[
+        chatScopeKey(scope.projectId, scope.worktreeId)
+      ]?.phase === 'hydrating',
   });
   return core;
+}
+
+/**
+ * How long a paired send waits for an unconfirmed account to settle before
+ * it is dropped (CAN-8042). An account read normally answers at once; a
+ * failed one leaves the account unconfirmed until a later notice.
+ */
+const PAIRED_ACCOUNT_SETTLE_TIMEOUT_MS = 10_000;
+
+export {
+  PairedAccountCheckTimeoutError,
+  PairedSendStoppedError,
+} from './paired-computer-chat-backend';
+
+/**
+ * Sends to a paired computer's chat (CAN-8042). `fence` is the token minted
+ * when the person pressed Send; without one nothing reaches the computer.
+ */
+export function dispatchPairedSend(
+  fence: PairedFenceToken,
+  req: ChatSendMessageRequest,
+): Promise<ChatSendMessageResult> {
+  return getCore().dispatch.sendMessage(fence, req);
+}
+
+/**
+ * Acknowledges a paired chat's read or attention marker (CAN-7866), under
+ * the fence of the view that saw it.
+ */
+export function dispatchPairedReadState(
+  fence: PairedFenceToken,
+  req: PairedReadStateRequest,
+): Promise<PairedReadStateOutcome> {
+  return getCore().dispatch.acknowledgeReadState(fence, req);
+}
+
+/** Stops a paired computer's turn, under the fence of the Stop press. */
+export function dispatchPairedStop(
+  fence: PairedFenceToken,
+  req: ChatBackendCancelRequest,
+): Promise<ChatBackendCancelResult> {
+  return getCore().dispatch.cancel(fence, req);
+}
+
+/**
+ * Changes a paired computer's chat model (CAN-8345), under the fence of the
+ * person's pick. Resolves whether the paired computer took it.
+ */
+export function changePairedComputerChatModel(
+  fence: PairedFenceToken,
+  req: PairedChatModelChange,
+): Promise<boolean> {
+  return getCore().dispatch.changeModel(fence, req);
+}
+
+/** Turns a paired computer's chat Auto on or off (CAN-8345). */
+export function setPairedComputerChatModelSelectionMode(
+  fence: PairedFenceToken,
+  req: PairedChatModelSelectionMode,
+): Promise<ChatCommandResult> {
+  return getCore().dispatch.setModelSelectionMode(fence, req);
+}
+
+/**
+ * Waits, while this window is confirming the signed-in account, until the
+ * check settles (CAN-8345); `false` if it doesn't within the bound.
+ */
+export function waitForPairedAccountConfirmation(): Promise<boolean> {
+  return waitForPairedAccountSettled(PAIRED_ACCOUNT_SETTLE_TIMEOUT_MS);
 }
 
 /** The singleton paired-computer chat backend for the main renderer window. */

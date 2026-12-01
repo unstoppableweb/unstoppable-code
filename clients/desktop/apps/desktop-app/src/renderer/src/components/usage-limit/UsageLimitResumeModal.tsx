@@ -1195,6 +1195,11 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
       <DialogModal
         onClose={closePrompt}
         maxWidth="lg"
+        // It can open over another surface without being asked for (after a
+        // sign-in, over onboarding), so it holds focus and starts on the card,
+        // and gives it back on close.
+        trapFocus
+        initialFocus="dialog"
         title={title}
         subtitle={subtitle}
       >
@@ -1221,6 +1226,11 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
       <DialogModal
         onClose={closePrompt}
         maxWidth="lg"
+        // It can open over another surface without being asked for (after a
+        // sign-in, over onboarding), so it holds focus and starts on the card,
+        // and gives it back on close.
+        trapFocus
+        initialFocus="dialog"
         title={title}
         subtitle={subtitle}
       >
@@ -1233,6 +1243,11 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
       <DialogModal
         onClose={closePrompt}
         maxWidth="lg"
+        // It can open over another surface without being asked for (after a
+        // sign-in, over onboarding), so it holds focus and starts on the card,
+        // and gives it back on close.
+        trapFocus
+        initialFocus="dialog"
         title={title}
         subtitle={subtitle}
       >
@@ -1932,6 +1947,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
       inset="flush"
       onClose={closePrompt}
       maxWidth="lg"
+      trapFocus
+      initialFocus="dialog"
       title={title}
       subtitle={subtitle}
     >

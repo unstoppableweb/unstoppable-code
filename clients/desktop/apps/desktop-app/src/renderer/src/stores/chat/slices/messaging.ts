@@ -14,6 +14,7 @@ import {
   resolveSendMessageTargetTab,
   updateCapturedChatTab,
 } from '../context';
+import { activeChatSelection } from '../active-chat-selection';
 import {
   type ChatMessage,
   type ChatTab,
@@ -38,6 +39,8 @@ import type {
   ChatActivePlanContext,
   ChatResumeStoppedTurnResult,
   ChatSendAuthRefusal,
+  ChatSendMessageRequest,
+  ChatSendMessageResult,
   PendingSystemInstruction,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
@@ -56,6 +59,7 @@ import {
   resolveTabProviderType,
   firstMessageTitlePatch,
   toQueuedDispatchOptions,
+  usesStampedChatDefault,
   WATCHER_TERMINAL_ONLY_MESSAGE,
 } from '../tab-utils';
 import {
@@ -83,6 +87,11 @@ import {
   isScopeRevisionedLive,
   waitForChatScopeLive,
 } from './revisioned';
+import {
+  CHAT_MESSAGE_SEND_FAILED_TITLE,
+  CHAT_REPOSITORY_FAILED_TITLE,
+  CHAT_VIEW_FAILED_TITLE,
+} from '../revisioned-copy';
 import { resolveClaudeForkResumePoint } from '@canopy/desktop-shared/lib/claude-fork-resume-point';
 import { getLockedHarness } from '@/lib/chatProviderLock';
 import {
@@ -171,6 +180,13 @@ import {
 import { selectionSaveSettled } from '../web-core/selection-saves';
 import { taskCreationSettled } from '../web-core/task-creations';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import {
+  PairedAccountCheckTimeoutError,
+  PairedSendStoppedError,
+  dispatchPairedSend,
+  dispatchPairedStop,
+} from '../paired-computer';
+import { mintFenceTokenFor } from '../paired-computer/dispatch-fence';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { CoreCoworkRequestError } from '@canopy/app-state/core-cowork';
 import {
@@ -574,6 +590,11 @@ function updateChatTab(
   };
 }
 
+/** The user's own terminal send: its text stays in the terminal and chat. */
+const TERMINAL_SEND_FAILURE_OPTIONS = {
+  failureNotice: { title: CHAT_MESSAGE_SEND_FAILED_TITLE, scope: 'chat' },
+} as const;
+
 export const createMessagingSlice: StateCreator<
   ChatState,
   [],
@@ -595,11 +616,32 @@ export const createMessagingSlice: StateCreator<
     }
     const sel = target
       ? { projectId: target.projectId, worktreeId: target.worktreeId }
-      : get().selectedWorktree;
+      : activeChatSelection(get());
     if (!sel) {
       options?.onPreDispatchRejected?.();
       return;
     }
+    // A paired computer's send goes out only under the fence token of the
+    // Send press that made it (CAN-8042). Without one (a send no person
+    // pressed for this chat) it is refused; once that fence has moved (an
+    // account switch, a sign-out, an unpair) it is dropped, and its text
+    // goes back to no composer.
+    const pairedFence = options?.pairedFence;
+    if (isPairedComputerId(sel.projectId)) {
+      if (pairedFence === undefined) {
+        options?.onPreDispatchRejected?.();
+        return;
+      }
+      if (!pairedFence.isCurrent()) return;
+    }
+    const pairedFenceMoved = (): boolean =>
+      pairedFence !== undefined && !pairedFence.isCurrent();
+    const sendToBackend = (
+      req: ChatSendMessageRequest,
+    ): Promise<ChatSendMessageResult> =>
+      pairedFence !== undefined
+        ? dispatchPairedSend(pairedFence, req)
+        : chatBackendFor(sel).chat.sendMessage(req);
     // A cloud send is bound to the account it is pressed under, here, before
     // anything waits (CAN-6828).
     if (
@@ -631,6 +673,33 @@ export const createMessagingSlice: StateCreator<
     let eagerTab = eagerScope?.tabs.find(
       (entry) => entry.id === (target?.chatId ?? eagerScope.activeTabId),
     );
+    if (
+      eagerScope &&
+      (!eagerTab ||
+        (eagerTab.kind !== 'file' &&
+          !eagerTab.readOnly &&
+          eagerTab.status === 'idle' &&
+          !chatTabHasConversationContent(eagerTab) &&
+          usesStampedChatDefault(eagerTab)))
+    ) {
+      const settled = await get().settleAntigravityDefault(sel.projectId);
+      if (settled === null) {
+        options?.onPreDispatchRejected?.();
+        return;
+      }
+      if (settled && eagerTab) {
+        const capturedTarget = { ...sel, chatId: eagerTab.id };
+        await get().syncActiveEmptyTabToDefaults(capturedTarget);
+        target = capturedTarget;
+        eagerTab = get().worktreeChats[eagerKey]?.tabs.find(
+          (entry) => entry.id === capturedTarget.chatId,
+        );
+        if (!eagerTab) {
+          options?.onPreDispatchRejected?.();
+          return;
+        }
+      }
+    }
     const replacement = options?.replaceFailedFirstSend;
     if (replacement && eagerTab?.provisionalFirstSend?.phase === 'failed') {
       const replacementChatId = eagerTab.id;
@@ -1697,11 +1766,13 @@ export const createMessagingSlice: StateCreator<
                       ? { watcherFired: options.watcherFired }
                       : {}),
                   },
+                  // A watcher delivery is redelivered from its queued copy, so
+                  // its refusal is background; the user's own send says so.
                   watcherDeliveryId
                     ? {
                         commandId: `watcher-${watcherDeliveryId}-terminal-prompt`,
                       }
-                    : undefined,
+                    : TERMINAL_SEND_FAILURE_OPTIONS,
                 );
                 if (disposition !== 'accepted') {
                   throw new Error(
@@ -1957,11 +2028,13 @@ export const createMessagingSlice: StateCreator<
                       ? { watcherFired: options.watcherFired }
                       : {}),
                   },
+                  // A watcher delivery is redelivered from its queued copy, so
+                  // its refusal is background; the user's own send says so.
                   watcherDeliveryId
                     ? {
                         commandId: `watcher-${watcherDeliveryId}-terminal-prompt`,
                       }
-                    : undefined,
+                    : TERMINAL_SEND_FAILURE_OPTIONS,
                 );
                 // A watcher delivery keeps its queued copy and fails, so the
                 // redelivery's idempotent PTY write finishes this commit from
@@ -2355,76 +2428,81 @@ export const createMessagingSlice: StateCreator<
         attachCloudSendPress(userMessageId, options.webCoreSendPress);
       if (options?.webCoreCommandId !== undefined)
         attachCloudSendCommand(userMessageId, options.webCoreCommandId);
-      const hostQueueDispatch = chatBackendFor(sel)
-        .chat.sendMessage({
-          ...(options?.assistantMode
-            ? { assistantMode: options.assistantMode }
-            : {}),
-          ...(options?.appAdvisorContext
-            ? { appAdvisorContext: options.appAdvisorContext }
-            : {}),
-          projectId: sel.projectId,
-          worktreeId: sel.worktreeId,
-          chatId,
-          userMessageId,
-          text,
-          ...(fileReferences?.length ? { fileReferences } : {}),
-          ...(attachmentPaths?.length ? { attachmentPaths } : {}),
-          ...(attachmentPromptContexts?.length
-            ? { attachmentPromptContexts }
-            : {}),
-          ...(inputMode ? { inputMode } : {}),
-          planMode: latestTabForSend.planMode,
-          approvalMode: approvalModeForSend,
-          ...(latestTabForSend.sessionApprovalRules?.length
-            ? { sessionApprovalRules: latestTabForSend.sessionApprovalRules }
-            : {}),
-          modelConfig: latestTabForSend.modelConfig,
-          thinkingLevel: latestTabForSend.thinkingLevel,
-          model: latestTabForSend.model,
-          sdkSessionId: latestTabForSend.sdkSessionId,
-          globalInstructionsSnapshot:
-            latestTabForSend.globalInstructionsSnapshot,
-          ...(pendingSystemInstructionsForSend.length
-            ? {
-                pendingSystemInstructions: pendingSystemInstructionsForSend,
-              }
-            : {}),
-          pluginSelections: latestTabForSend.pluginSelections,
-          deferredToolsAllowed: latestTabForSend.deferredToolsAllowed !== false,
-          providerType: streamingProviderType,
-          executionHarness: executionHarnessForMessage,
-          interfaceMode: latestTabForSend.interfaceMode,
-          codexProposalMode: latestTabForSend.proposalMode,
-          ...(latestTabForSend.selectedRepoId
-            ? { selectedRepoId: latestTabForSend.selectedRepoId }
-            : {}),
-          ...(options?.hiddenContext &&
-          options.hiddenContext.kind !== 'agent-sender-context'
-            ? { hiddenContext: options.hiddenContext }
-            : {}),
-          // Persisted with the host-queue entry, so the turn that eventually
-          // dispatches it still carries the plan captured with the message.
-          ...(options?.activePlan ? { activePlan: options.activePlan } : {}),
-          ...(options?.initiationSource
-            ? { initiationSource: options.initiationSource }
-            : {}),
-          ...(options?.automationName
-            ? { automationName: options.automationName }
-            : {}),
-          ...(options?.packageOverlay
-            ? { packageOverlay: options.packageOverlay }
-            : {}),
-          ...(tab.aiCreditsRouting?.active
-            ? { aiCreditsRouting: tab.aiCreditsRouting }
-            : {}),
-          ...(tab.subscriptionBillingOverride
-            ? { subscriptionBillingOverride: true }
-            : {}),
-          ...(tab.modelSelectionMode === 'auto'
-            ? { modelSelectionMode: 'auto' as const }
-            : {}),
-        })
+      if (pairedFenceMoved()) {
+        clearPendingQueuePresentation();
+        return;
+      }
+      const hostQueueDispatch = sendToBackend({
+        ...(options?.assistantMode
+          ? { assistantMode: options.assistantMode }
+          : {}),
+        ...(options?.appAdvisorContext
+          ? { appAdvisorContext: options.appAdvisorContext }
+          : {}),
+        projectId: sel.projectId,
+        worktreeId: sel.worktreeId,
+        chatId,
+        userMessageId,
+        text,
+        ...(fileReferences?.length ? { fileReferences } : {}),
+        ...(attachmentPaths?.length ? { attachmentPaths } : {}),
+        ...(attachmentPromptContexts?.length
+          ? { attachmentPromptContexts }
+          : {}),
+        ...(inputMode ? { inputMode } : {}),
+        planMode: latestTabForSend.planMode,
+        approvalMode: approvalModeForSend,
+        ...(latestTabForSend.sessionApprovalRules?.length
+          ? { sessionApprovalRules: latestTabForSend.sessionApprovalRules }
+          : {}),
+        modelConfig: latestTabForSend.modelConfig,
+        thinkingLevel: latestTabForSend.thinkingLevel,
+        model: latestTabForSend.model,
+        sdkSessionId: latestTabForSend.sdkSessionId,
+        globalInstructionsSnapshot: latestTabForSend.globalInstructionsSnapshot,
+        ...(pendingSystemInstructionsForSend.length
+          ? {
+              pendingSystemInstructions: pendingSystemInstructionsForSend,
+            }
+          : {}),
+        pluginSelections: latestTabForSend.pluginSelections,
+        deferredToolsAllowed: latestTabForSend.deferredToolsAllowed !== false,
+        providerType: streamingProviderType,
+        executionHarness: executionHarnessForMessage,
+        interfaceMode: latestTabForSend.interfaceMode,
+        codexProposalMode: latestTabForSend.proposalMode,
+        ...(latestTabForSend.selectedRepoId
+          ? { selectedRepoId: latestTabForSend.selectedRepoId }
+          : {}),
+        ...(options?.hiddenContext &&
+        options.hiddenContext.kind !== 'agent-sender-context'
+          ? { hiddenContext: options.hiddenContext }
+          : {}),
+        // Persisted with the host-queue entry, so the turn that eventually
+        // dispatches it still carries the plan captured with the message.
+        ...(options?.activePlan ? { activePlan: options.activePlan } : {}),
+        ...(options?.contextProjectId
+          ? { contextProjectId: options.contextProjectId }
+          : {}),
+        ...(options?.initiationSource
+          ? { initiationSource: options.initiationSource }
+          : {}),
+        ...(options?.automationName
+          ? { automationName: options.automationName }
+          : {}),
+        ...(options?.packageOverlay
+          ? { packageOverlay: options.packageOverlay }
+          : {}),
+        ...(tab.aiCreditsRouting?.active
+          ? { aiCreditsRouting: tab.aiCreditsRouting }
+          : {}),
+        ...(tab.subscriptionBillingOverride
+          ? { subscriptionBillingOverride: true }
+          : {}),
+        ...(tab.modelSelectionMode === 'auto'
+          ? { modelSelectionMode: 'auto' as const }
+          : {}),
+      })
         .then((sendResult) => {
           // CAN-1814 PR 7. The host refused this follow-up outright rather
           // than queueing it — its required dependency is known-broken. It
@@ -2539,6 +2617,24 @@ export const createMessagingSlice: StateCreator<
           options?.onQueuedWithoutDispatch?.('host');
         })
         .catch((error: unknown) => {
+          if (pairedFenceMoved()) {
+            clearPendingQueuePresentation();
+            return;
+          }
+          // A paired send whose account check didn't settle in time
+          // (CAN-8042): nothing was sent, its text is dropped, and the
+          // composer says why.
+          if (error instanceof PairedAccountCheckTimeoutError) {
+            clearPendingQueuePresentation();
+            restoreReservedSystemInstructions();
+            set((state) =>
+              updateChatTab(state, key, chatId, (entry) => ({
+                ...entry,
+                sendRefusal: error.message,
+              })),
+            );
+            return;
+          }
           const current = get().worktreeChats[key]?.tabs.find(
             (entry) => entry.id === chatId,
           );
@@ -2701,6 +2797,10 @@ export const createMessagingSlice: StateCreator<
       ? createSendingLease(userMsg.id, 'send', now)
       : undefined;
     if (!sendingLease) tagStatusWrite(chatId, 'send');
+    /** The title this send generated, and the one it replaced. */
+    let generatedTitle:
+      | { readonly title: string; readonly before: Partial<ChatTab> }
+      | undefined;
     set((state) => {
       const currentWc = state.worktreeChats[key];
       if (!currentWc) return state;
@@ -2717,6 +2817,14 @@ export const createMessagingSlice: StateCreator<
         const titlePatch = isFirstMessage
           ? firstMessageTitlePatch(tab, text)
           : null;
+        if (titlePatch)
+          generatedTitle = {
+            title: titlePatch.title,
+            before: {
+              title: tab.title,
+              automaticTitleState: tab.automaticTitleState,
+            },
+          };
 
         const nextTab: ChatTab = {
           ...tab,
@@ -2972,8 +3080,43 @@ export const createMessagingSlice: StateCreator<
         };
       });
     };
+    /**
+     * A paired send that never reached its computer (CAN-8042): its user and
+     * timer rows, the status it set and the title it made go, and so does a
+     * Stop marker no remote turn will clear, unless another send or turn in
+     * the chat is still going. Its draft is not handed back here.
+     */
+    const rollBackUnsentPairedSend = (refusal?: string): void => {
+      if (pairedFence === undefined) return;
+      set((state) =>
+        updateChatTab(state, key, chatId, (entry) => ({
+          ...entry,
+          ...(sendingLease ? {} : { status: tab.status, error: tab.error }),
+          ...(generatedTitle !== undefined &&
+          entry.title === generatedTitle.title
+            ? generatedTitle.before
+            : {}),
+          messages: entry.messages.filter(
+            (message) =>
+              message.id !== userMsg.id && message.id !== timerMsg.id,
+          ),
+          ...(refusal === undefined ? {} : { sendRefusal: refusal }),
+        })),
+      );
+      clearPendingUserPresentation(true);
+      set((state) =>
+        updateChatTab(state, key, chatId, (entry) =>
+          entry.pendingTurn === undefined &&
+          entry.sendingLease === undefined &&
+          entry.status !== 'streaming'
+            ? { ...entry, cancelRequestedByUser: undefined }
+            : entry,
+        ),
+      );
+    };
     const rejectCancelledSend = async (): Promise<void> => {
       clearRoutingMarker();
+      rollBackUnsentPairedSend();
       clearPendingUserPresentation(!hostDispatchStarted);
       await reconcileRejectedPlanExit();
       if (!cancelledSendNotified) {
@@ -3157,6 +3300,10 @@ export const createMessagingSlice: StateCreator<
         setAutoRoutingStartedAt(autoRoutingStartedAt);
       }
 
+      if (pairedFenceMoved()) {
+        rollBackUnsentPairedSend();
+        return;
+      }
       hostDispatchStarted = true;
       preparation.dispatched = true;
       if (options?.webCorePrincipalId !== undefined)
@@ -3165,7 +3312,7 @@ export const createMessagingSlice: StateCreator<
         attachCloudSendPress(userMsg.id, options.webCoreSendPress);
       if (options?.webCoreCommandId !== undefined)
         attachCloudSendCommand(userMsg.id, options.webCoreCommandId);
-      const sendResult = await chatBackendFor(sel).chat.sendMessage({
+      const sendResult = await sendToBackend({
         projectId: sel.projectId,
         worktreeId: sel.worktreeId,
         chatId,
@@ -3222,6 +3369,9 @@ export const createMessagingSlice: StateCreator<
           ? { hiddenContext: options.hiddenContext }
           : {}),
         ...(options?.activePlan ? { activePlan: options.activePlan } : {}),
+        ...(options?.contextProjectId
+          ? { contextProjectId: options.contextProjectId }
+          : {}),
         ...(currentTab?.pendingSystemInstructions?.length
           ? { pendingSystemInstructions: currentTab.pendingSystemInstructions }
           : {}),
@@ -3389,6 +3539,27 @@ export const createMessagingSlice: StateCreator<
       }
       options?.onDispatchAccepted?.();
     } catch (err) {
+      // Pressed under another account or pairing, or before One Window was
+      // turned off: nothing was sent, and its text goes back to no composer.
+      if (pairedFenceMoved()) {
+        rollBackUnsentPairedSend();
+        return;
+      }
+      // A paired send whose account check didn't settle in time
+      // (CAN-8042): nothing was sent, its text is dropped, and the composer
+      // says why. Stop pressed while it waited is the same, without the
+      // notice.
+      if (err instanceof PairedAccountCheckTimeoutError) {
+        hostDispatchStarted = false;
+        rollBackUnsentPairedSend(err.message);
+        await reconcileRejectedPlanExit();
+        return;
+      }
+      if (err instanceof PairedSendStoppedError) {
+        hostDispatchStarted = false;
+        await rejectCancelledSend();
+        return;
+      }
       if (
         preparation.cancelled &&
         (!adoptedFirstSend || !hostDispatchStarted)
@@ -3815,7 +3986,10 @@ export const createMessagingSlice: StateCreator<
             tabId,
             patch: { interfaceMode: persistedMode ?? null },
           },
-          { rollback: rollbackMode },
+          {
+            rollback: rollbackMode,
+            failureNotice: { title: CHAT_VIEW_FAILED_TITLE, scope: 'chat' },
+          },
         );
         return disposition;
       }
@@ -3939,6 +4113,9 @@ export const createMessagingSlice: StateCreator<
     const context = getWorktreeChatContext(get(), target);
     if (!context) return;
     const { selection: sel, chatId } = context;
+    // A paired computer's Stop goes out under the fence of this press: Stop
+    // handlers call here at once, and nothing below waits before dispatch.
+    const stopFence = mintFenceTokenFor(sel.projectId);
     const cloud = isWebCoreScope(sel.projectId);
     // A cloud Stop already sent is sent again only once it has waited a
     // while for its turn to end (CAN-6592).
@@ -4010,12 +4187,16 @@ export const createMessagingSlice: StateCreator<
 
     let cancelResult: ChatBackendCancelResult | undefined;
     try {
-      cancelResult = await chatBackendFor(sel).chat.cancel({
+      const stopRequest = {
         projectId: sel.projectId,
         worktreeId: sel.worktreeId,
         chatId,
         ...(cloud ? { attempt: stopAttempt } : {}),
-      });
+      };
+      cancelResult =
+        stopFence !== undefined
+          ? await dispatchPairedStop(stopFence, stopRequest)
+          : await chatBackendFor(sel).chat.cancel(stopRequest);
     } catch (error: unknown) {
       set((state) =>
         updateCapturedChatTab(state, context, (tab) => {
@@ -4243,6 +4424,13 @@ export const createMessagingSlice: StateCreator<
             id: msg.id,
             role: msg.role,
             ...(msg.hidden ? { hidden: true } : {}),
+            // Rows before the reset point keep a Bot's quiet note (BOTS-05).
+            ...(msg.silent === true
+              ? {
+                  silent: true,
+                  ...(msg.silentInput ? { silentInput: msg.silentInput } : {}),
+                }
+              : {}),
             blocks: msg.blocks,
             timestamp: msg.timestamp,
             ...(msg.parentToolUseId
@@ -4310,6 +4498,9 @@ export const createMessagingSlice: StateCreator<
           type: 'chat.patch_tab_settings',
           tabId: chatId,
           patch: { selectedRepoId: normalizedRepoId ?? null },
+        },
+        {
+          failureNotice: { title: CHAT_REPOSITORY_FAILED_TITLE, scope: 'chat' },
         },
       );
     }

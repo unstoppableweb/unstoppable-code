@@ -81,6 +81,8 @@ const classificationCodes: Record<AppErrorCode, true> = {
   'app.unexpected': true,
   'app.runtime_unreachable': true,
   'input.not_accepted': true,
+  'input.remote_provider_move_refused': true,
+  'input.remote_pipeline_editor_refused': true,
   'external.ai_credits_required': true,
   'external.ai_credits_budget_exhausted': true,
   'external.ai_credits_access_required': true,

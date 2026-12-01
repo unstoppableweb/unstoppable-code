@@ -1,4 +1,5 @@
 import { matchesRecordedRepositoryIdentity } from '@canopy/core-runtime/node/w5/recorded-directory-identity';
+import { isSavedWorktreeReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { isConfirmedPendingArchiveRecovery } from './archive-recovery-confirmation-scope';
 import { realpath, lstat } from 'node:fs/promises';
@@ -10,6 +11,7 @@ import {
   type ArchiveRecoveryReceipt,
 } from '@canopy/desktop-shared/node/archive-recovery-store';
 import { recordMetadataWork } from '@canopy/desktop-shared/node/work-counters';
+import type { SetAsideRecordFolder } from './w5-destructive-recovery';
 
 export function archiveRecoveryStore(): ArchiveRecoveryStore {
   return new ArchiveRecoveryStore(getCanopyDataDir());
@@ -102,12 +104,22 @@ export async function isArchiveRecoveryRefHeld(
   return false;
 }
 
+/** Workspace-wide or worktree-scoped; the fence filters by worktree. Never throws. */
+export type UnfinishedSetAsideReader = () => Promise<
+  readonly SetAsideRecordFolder[]
+>;
+
 export async function assertNoArchiveResolution(
   workspaceId: string,
   worktreeId?: string,
   parentOperation?: 'workspace-delete',
   readReceipts: () => Promise<ArchiveRecoveryReceipt[]> = () =>
     readArchiveRecoveryHolds(workspaceId),
+  readUnfinishedSetAside: UnfinishedSetAsideReader = async () =>
+    (await import('./w5-destructive-recovery')).readUnfinishedSetAsideRecords(
+      workspaceId,
+      worktreeId,
+    ),
 ): Promise<void> {
   const holds = await readReceipts();
   const pending = findBlockingArchiveResolution(
@@ -118,6 +130,15 @@ export async function assertNoArchiveResolution(
   if (pending)
     throw new ArchiveRecoveryRefusedError(
       `Archive resolution ${pending.operationId} at ${pending.stage} must be resumed before another removal.`,
+    );
+  // CAN-7284: project deletion and its children are not fenced; the hold leaks rather than blocks.
+  if (!worktreeId || parentOperation === 'workspace-delete') return;
+  const setAside = (await readUnfinishedSetAside()).find((folder) =>
+    isSavedWorktreeReference(workspaceId, worktreeId, folder.record.worktreeId),
+  );
+  if (setAside)
+    throw new ArchiveRecoveryRefusedError(
+      `Set aside of ${setAside.record.operationId} must be finished before another removal.`,
     );
 }
 

@@ -12,6 +12,13 @@ jest.mock('@canopy/core-runtime/storage', () =>
 // Fault injection models truncated reads and failed or unanswered writes.
 import type * as FsPromises from 'node:fs/promises';
 import type * as TsxWorkerThreads from '../ledger/__tests__/fixtures/tsx-worker-threads';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
+
+const ENTRY_WORKTREE_ID = deriveWorktreeUuid(
+  'a',
+  'entry',
+  '2026-11-01T00:00:00Z',
+);
 
 jest.mock('node:worker_threads', () =>
   jest
@@ -60,11 +67,20 @@ jest.mock('../observability', () => ({
 jest.mock('../services/desktop-structure-signal', () => ({
   scheduleDesktopStructureChanged: jest.fn(),
 }));
-jest.mock('../agents/session-manager', () => ({}));
+jest.mock('../agents/session-manager', () => {
+  const subscribe = (): (() => void) => (): void => undefined;
+  return {
+    getActiveChatIds: (): string[] => [],
+    subscribeChatSessionActivity: subscribe,
+    subscribeLiveBackgroundTasks: subscribe,
+    subscribeGlobalPluginDefaultsRevision: subscribe,
+    subscribeSteeringEligibility: subscribe,
+  };
+});
 jest.mock('../pipelines/execution-runtime', () => ({}));
 jest.mock('../ledger/lifecycle', () => ({}));
 
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -74,8 +90,16 @@ import {
 } from '@canopy/desktop-shared/types';
 import { listCoworkWorkspacesAsChatProjects } from '../lib/cowork-workspace-crud';
 import {
+  checkCoworkExternalFolder,
+  withWorkspaceDirectoryWrite,
+} from '../lib/cowork-folder-guard';
+import { sendStandaloneChatMessage } from '../services/standalone-chat-service';
+import {
   getArchivedContainerManifestPath,
   getWorktreeDiscoveryFilePath,
+  getWorkspaceConfigPath,
+  getWorkspaceHomeDir,
+  getWorkspaceWorkEntriesFilePath,
   getWorkspaceIndexFilePath,
   getWorkspaceWorktreesFilePath,
 } from '../lib/paths';
@@ -330,8 +354,17 @@ describe('workspace index integrity (real fs)', () => {
     } finally {
       release();
       mockStalledDiscovery = undefined;
+      // The v1 row reads back with its old ID as the display name and storage key.
       await expect(hydrated).resolves.toMatchObject({
-        worktrees: [{ ...worktree, discovery }],
+        worktrees: [
+          {
+            displayName: worktree.id,
+            storageKey: worktree.id,
+            branchName: worktree.branchName,
+            createdAt: worktree.createdAt,
+            discovery,
+          },
+        ],
       });
       await flushPreferencesWrites();
     }
@@ -536,6 +569,106 @@ describe('workspace index integrity (real fs)', () => {
     );
   });
 
+  it('omits an unreadable external Cowork project without admitting sends or rewriting its records', async () => {
+    const workspaceId = 'alpha';
+    const chatId = 'chat-1';
+    const createdAt = '2026-01-01T00:00:00.000Z';
+    const externalPath = path.join(dataDir, 'external');
+    mkdirSync(externalPath);
+    await writeAllSidebarItems([
+      { ...coworkItem(workspaceId, 0), externalPath },
+      ...projects.slice(1),
+    ]);
+    const workEntries = getWorkspaceWorkEntriesFilePath(workspaceId);
+    const chatRegistry = JSON.stringify({
+      version: 1,
+      entries: [
+        {
+          id: 'entry-1',
+          createdAt,
+          summary: {
+            version: 1,
+            title: 'Existing chat',
+            chatCount: 1,
+            sourceMtimeNs: 'missing',
+            chats: [
+              {
+                id: chatId,
+                title: 'Existing chat',
+                createdAt,
+                lastMessageAt: createdAt,
+              },
+            ],
+          },
+        },
+      ],
+    });
+    await writeFile(workEntries, chatRegistry);
+    const manifest = getWorkspaceConfigPath(workspaceId);
+    const damaged = Buffer.from('{"externalPath":');
+    await writeFile(manifest, damaged);
+    __resetSidebarItemsStateForTests();
+
+    const refusal = {
+      payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+    };
+    const home = getWorkspaceHomeDir(workspaceId);
+    const snapshot = await readAllSidebarItems();
+    expect(snapshot.items.map(({ id }) => id)).toEqual(['beta', 'gamma']);
+    expect(snapshot.warnings).toEqual([
+      expect.objectContaining({
+        code: 'workspace-load-failed',
+        workspaceId,
+        workspaceName: coworkItem(workspaceId, 0).name,
+      }),
+    ]);
+    await expect(checkCoworkExternalFolder(workspaceId)).rejects.toMatchObject(
+      refusal,
+    );
+    const send = { chatId, userMessageId: 'message-1', message: 'hello' };
+    await expect(
+      sendStandaloneChatMessage({ ...send, projectLocalId: workspaceId }),
+    ).rejects.toMatchObject(refusal);
+    await expect(sendStandaloneChatMessage(send)).rejects.toMatchObject(
+      refusal,
+    );
+    expect(existsSync(home)).toBe(false);
+    mkdirSync(home);
+    const write = jest.fn();
+    await expect(
+      withWorkspaceDirectoryWrite(path.join(home, 'nested'), write),
+    ).rejects.toMatchObject(refusal);
+    expect(write).not.toHaveBeenCalled();
+    expect(await readdir(home)).toEqual([]);
+    expect(await readdir(externalPath)).toEqual([]);
+
+    expect(
+      await setWorkspaceActivitySectionOrder('beta', ['plans', 'summary']),
+    ).toBe(true);
+    await expect(checkCoworkExternalFolder(workspaceId)).rejects.toMatchObject(
+      refusal,
+    );
+    expect(await readIndexIds()).toEqual(['alpha', 'beta', 'gamma']);
+    expect(await readFile(workEntries, 'utf8')).toBe(chatRegistry);
+    expect(await readFile(manifest)).toEqual(damaged);
+  });
+
+  it('does not provision over an indexed unreadable Chats default on repeated lists', async () => {
+    await listCoworkWorkspacesAsChatProjects();
+    const manifest = getWorkspaceConfigPath(DEFAULT_COWORK_WORKSPACE_ID);
+    const damaged = Buffer.from('{"version":');
+    await writeFile(manifest, damaged);
+    __resetSidebarItemsStateForTests();
+    const index = await readFile(getWorkspaceIndexFilePath());
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect(
+        (await listCoworkWorkspacesAsChatProjects()).map(({ id }) => id),
+      ).toEqual(['alpha', 'beta', 'gamma']);
+      expect(await readFile(manifest)).toEqual(damaged);
+      expect(await readFile(getWorkspaceIndexFilePath())).toEqual(index);
+    }
+  });
+
   it('keeps a backup of the previous index before each rewrite', async () => {
     await writeAllSidebarItems([...projects, coworkItem('delta', 3)]);
 
@@ -738,7 +871,8 @@ describe('workspace cleanup persistence integrity', () => {
 
   it('keeps a temporary project visible until its last worktree removal commits', async () => {
     const worktree = {
-      id: 'pending',
+      uuid: '44444444-4444-4444-8444-444444444444',
+      displayName: 'pending',
       branchName: 'pending',
       createdAt: '2026-01-01T00:00:00.000Z',
     };
@@ -782,9 +916,9 @@ describe('workspace cleanup persistence integrity', () => {
       ).resolves.toEqual([
         expect.objectContaining({ workspaceId: 'temporary' }),
       ]);
-      expect(isWorkspaceWorktreeRecentlyRemoved('temporary', worktree.id)).toBe(
-        false,
-      );
+      expect(
+        isWorkspaceWorktreeRecentlyRemoved('temporary', worktree.uuid),
+      ).toBe(false);
     } finally {
       release();
       await rejected;
@@ -794,7 +928,7 @@ describe('workspace cleanup persistence integrity', () => {
       readPersonalProjectPreviewRows(AbortSignal.timeout(2_500)),
     ).resolves.toEqual([expect.objectContaining({ workspaceId: 'temporary' })]);
     await expect(remove()).resolves.toHaveLength(1);
-    expect(isWorkspaceWorktreeRecentlyRemoved('temporary', worktree.id)).toBe(
+    expect(isWorkspaceWorktreeRecentlyRemoved('temporary', worktree.uuid)).toBe(
       true,
     );
     await expect(
@@ -874,7 +1008,7 @@ describe('workspace cleanup persistence integrity', () => {
         await host.revision({
           kind: 'worktree',
           workspaceId: 'a',
-          worktreeId: 'entry',
+          worktreeId: ENTRY_WORKTREE_ID,
         }),
       ).toBe(1);
       await expect(
@@ -910,7 +1044,7 @@ describe('workspace cleanup persistence integrity', () => {
         await host.revision({
           kind: 'worktree',
           workspaceId: 'a',
-          worktreeId: 'entry',
+          worktreeId: ENTRY_WORKTREE_ID,
         }),
       ).toBe(0);
     },
@@ -1089,7 +1223,7 @@ describe('workspace cleanup persistence integrity', () => {
         removeSplitCreatedWorkspace({
           source: 'temporary_split',
           workspaceId: 'a',
-          worktreeIds: ['entry'],
+          worktreeIds: [ENTRY_WORKTREE_ID],
           containsRollbackData: () => Promise.resolve(false),
         }),
       ).rejects.toBe(failure);

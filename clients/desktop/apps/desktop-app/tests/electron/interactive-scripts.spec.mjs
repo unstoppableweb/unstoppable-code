@@ -61,13 +61,25 @@ async function launchFixture(mode) {
 }
 
 async function persistedRun(window, workspace) {
-  return window.evaluate(async (projectId) => {
-    const runs = await window.api.loadWorktreeScriptRuns({
-      projectId,
-      worktreeId: 'demo-main',
-    });
-    return runs.find((run) => run.script.scriptName === 'runner-contract');
-  }, workspace.id);
+  return window.evaluate(
+    async ({ projectId, worktreeName }) => {
+      // The seeded row reads with a derived UUID, which is the worktree ID
+      // live runs are tracked by; its name only keys storage.
+      const { items } = await window.api.loadProjects();
+      const worktreeId = items
+        .find((item) => item.id === projectId)
+        ?.worktrees.find(
+          (worktree) => worktree.displayName === worktreeName,
+        )?.uuid;
+      if (typeof worktreeId !== 'string') return undefined;
+      const runs = await window.api.loadWorktreeScriptRuns({
+        projectId,
+        worktreeId,
+      });
+      return runs.find((run) => run.script.scriptName === 'runner-contract');
+    },
+    { projectId: workspace.id, worktreeName: WORKTREE_ID },
+  );
 }
 
 test('streams stdout and stderr before failure and preserves partial lines', async () => {

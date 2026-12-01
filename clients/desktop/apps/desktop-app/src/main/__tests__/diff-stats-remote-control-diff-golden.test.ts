@@ -17,6 +17,7 @@ import {
   SINGLE_WS,
   UNBORN_WS,
   WORKTREE,
+  diffGoldenWorktreeUuid,
   createDiffGoldenFixture,
   describeError,
   type DiffGoldenFixture,
@@ -112,35 +113,39 @@ async function ipc(channel: string, request: unknown): Promise<Outcome> {
 }
 
 const SCOPES = [
-  [SINGLE_WS, WORKTREE],
-  [MANY_WS, WORKTREE],
-  [UNBORN_WS, WORKTREE],
-  [CONFLICT_WS, WORKTREE],
-  [NO_ORIGIN_WS, WORKTREE],
-  [NO_ORIGIN_WS, GONE_BASE_WORKTREE],
-  [MULTI_WS, WORKTREE],
+  [SINGLE_WS, diffGoldenWorktreeUuid(SINGLE_WS), WORKTREE],
+  [MANY_WS, diffGoldenWorktreeUuid(MANY_WS), WORKTREE],
+  [UNBORN_WS, diffGoldenWorktreeUuid(UNBORN_WS), WORKTREE],
+  [CONFLICT_WS, diffGoldenWorktreeUuid(CONFLICT_WS), WORKTREE],
+  [NO_ORIGIN_WS, diffGoldenWorktreeUuid(NO_ORIGIN_WS), WORKTREE],
+  [
+    NO_ORIGIN_WS,
+    diffGoldenWorktreeUuid(NO_ORIGIN_WS, GONE_BASE_WORKTREE),
+    GONE_BASE_WORKTREE,
+  ],
+  [MULTI_WS, diffGoldenWorktreeUuid(MULTI_WS), WORKTREE],
 ] as const;
 
 describe('worktree:diff-stats', () => {
   it('counts the change since the merge base for each scope', async () => {
-    for (const [projectId, worktreeId] of SCOPES)
+    for (const [projectId, worktreeId, displayName] of SCOPES)
       expect(
         await ipc(IPC_CHANNELS.worktreeDiffStats, { projectId, worktreeId }),
-      ).toMatchSnapshot(`${projectId}/${worktreeId}`);
+      ).toMatchSnapshot(`${projectId}/${displayName}`);
   });
 
   posixIt('counts quoted and type-changed paths', async () => {
     expect(
       await ipc(IPC_CHANNELS.worktreeDiffStats, {
         projectId: POSIX_WS,
-        worktreeId: WORKTREE,
+        worktreeId: diffGoldenWorktreeUuid(POSIX_WS),
       }),
     ).toMatchSnapshot();
   });
 
   it('keeps identifier validation messages', async () => {
     for (const request of [
-      { projectId: 'Bad', worktreeId: WORKTREE },
+      { projectId: 'Bad', worktreeId: diffGoldenWorktreeUuid(SINGLE_WS) },
       { projectId: SINGLE_WS, worktreeId: '' },
     ])
       expect(
@@ -164,7 +169,11 @@ describe('worktree:diff-stats-batch', () => {
             worktreeId,
             mode: 'full',
           })),
-          { projectId: 'Bad', worktreeId: WORKTREE, mode: 'full' },
+          {
+            projectId: 'Bad',
+            worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+            mode: 'full',
+          },
         ],
         skipFetch: true,
         source: 'user-explicit',

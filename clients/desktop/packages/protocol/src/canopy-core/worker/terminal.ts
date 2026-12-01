@@ -75,6 +75,14 @@ const INITIAL_COMMAND = z.string().min(1).max(4000).nullable();
  */
 export const WORKER_TERMINAL_RECORD_SCHEMA_REVISION = 2;
 
+/**
+ * The minor schema revision of `record.apply` whose `session.upsert` may name
+ * an ID past the new-ID bound, as only imported legacy records hold
+ * (CAN-8025). A client sends `revision: 2` only when the runtime advertises
+ * it; a runtime that predates it rejects the field.
+ */
+export const WORKER_TERMINAL_RECORD_APPLY_SCHEMA_REVISION = 2;
+
 /** Revision metadata for a binding that integrates records, not an advertisement. */
 export const WORKER_TERMINAL_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
@@ -83,7 +91,13 @@ export const WORKER_TERMINAL_SCHEMA_REVISIONS: Readonly<
   'worker.terminal.restore': WORKER_TERMINAL_RECORD_SCHEMA_REVISION,
   'worker.terminal.kill': WORKER_TERMINAL_RECORD_SCHEMA_REVISION,
   'worker.terminal.release': WORKER_TERMINAL_RECORD_SCHEMA_REVISION,
+  'worker.terminal.record.apply': WORKER_TERMINAL_RECORD_APPLY_SCHEMA_REVISION,
 };
+
+/** Whether an ID fits the bound new terminal IDs and live operations take. */
+export function fitsWorkerTerminalId(terminalId: string): boolean {
+  return ID.safeParse(terminalId).success;
+}
 
 const REVISION = z.literal(WORKER_TERMINAL_RECORD_SCHEMA_REVISION).optional();
 
@@ -827,12 +841,7 @@ export type WorkerTerminalRecordBinding = z.output<
 const EXIT_CODE = z.number().int().nullable();
 const EXIT_SIGNAL = z.string().max(256).nullable();
 
-/** One change to a worktree's record, as an in-process producer reports it. */
-export const WorkerTerminalRecordOpSchema = z.discriminatedUnion('op', [
-  z.strictObject({
-    op: z.literal('session.upsert'),
-    session: WorkerTerminalRecordSessionSchema,
-  }),
+const EXISTING_TERMINAL_OPS = [
   z.strictObject({
     op: z.literal('output.append'),
     terminalId: STORED_TERMINAL_ID,
@@ -869,6 +878,30 @@ export const WorkerTerminalRecordOpSchema = z.discriminatedUnion('op', [
     bindings: z.array(WorkerTerminalRecordBindingSchema).max(4096),
     terminalCustomNames: NAMES,
   }),
+] as const;
+
+/** One change to a worktree's record, as an in-process producer reports it. */
+export const WorkerTerminalRecordOpSchema = z.discriminatedUnion('op', [
+  z.strictObject({
+    op: z.literal('session.upsert'),
+    session: WorkerTerminalRecordSessionSchema,
+  }),
+  ...EXISTING_TERMINAL_OPS,
+]);
+
+/**
+ * Revision 2 of `record.apply` (CAN-8025): `session.upsert` may also name an
+ * ID past the new-ID bound. The record applies such an upsert only to a
+ * terminal it already stores, so it never creates one.
+ */
+const WorkerTerminalRecordStoredIdOpSchema = z.discriminatedUnion('op', [
+  z.strictObject({
+    op: z.literal('session.upsert'),
+    session: WorkerTerminalRecordSessionSchema.extend({
+      id: z.string().min(1),
+    }),
+  }),
+  ...EXISTING_TERMINAL_OPS,
 ]);
 
 export type WorkerTerminalRecordOp = z.output<
@@ -1022,7 +1055,7 @@ export type WorkerTerminalRecordHistoryReadResult = z.output<
   typeof WorkerTerminalRecordHistoryReadResultSchema
 >;
 
-export const WorkerTerminalRecordApplyParamsSchema = z.strictObject({
+const RecordApplyFields = {
   client: WorkerTerminalRecordClientSchema,
   producer: z.strictObject({ id: ID, runId: ID }),
   /** Per producer run, increasing; at most once under the record's watermark. */
@@ -1031,10 +1064,24 @@ export const WorkerTerminalRecordApplyParamsSchema = z.strictObject({
   generation: z.number().int().min(1).optional(),
   /** The producer run ended under this reason: its terminals have exited. */
   sealed: z.strictObject({ reason: WorkerTerminalExitSignalSchema }).optional(),
-  ops: z
-    .array(WorkerTerminalRecordOpSchema)
-    .max(WORKER_TERMINAL_RECORD_MAX_OPS),
-});
+};
+
+/** Revision 1 exactly, or revision 2 with its stored-ID session upserts. */
+export const WorkerTerminalRecordApplyParamsSchema = z.union([
+  z.strictObject({
+    ...RecordApplyFields,
+    ops: z
+      .array(WorkerTerminalRecordOpSchema)
+      .max(WORKER_TERMINAL_RECORD_MAX_OPS),
+  }),
+  z.strictObject({
+    ...RecordApplyFields,
+    revision: z.literal(WORKER_TERMINAL_RECORD_APPLY_SCHEMA_REVISION),
+    ops: z
+      .array(WorkerTerminalRecordStoredIdOpSchema)
+      .max(WORKER_TERMINAL_RECORD_MAX_OPS),
+  }),
+]);
 
 export type WorkerTerminalRecordApplyParams = z.output<
   typeof WorkerTerminalRecordApplyParamsSchema

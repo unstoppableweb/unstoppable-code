@@ -33,8 +33,10 @@ import type {
   CanopyApi,
 } from '@canopy/desktop-shared/types';
 import {
+  ACCOUNT_PAGE_DATA_KINDS,
   settingsRouteToPath,
   type SettingsBootstrap,
+  type SettingsPageData,
 } from '@canopy/protocol/settings';
 import { AI_CREDIT_TOP_UP_FEE_PERCENT } from '@canopy/protocol/settings/top-up-fee-default';
 import {
@@ -103,6 +105,7 @@ import {
   SETTINGS_NAV_MODEL_STORAGE_PREFIX,
   type PersistedSettingsNavModel,
 } from './hosted-settings-model';
+import { useHostedSettingsFailureSession } from './hosted-settings-host-failure';
 import { withInvitationResponseAnnouncements } from './invitation-response-announcements';
 
 /**
@@ -490,6 +493,64 @@ function SettingsBootstrapMemory({
   return null;
 }
 
+/**
+ * Account page data loaded per account, keyed by route key. In memory only,
+ * for the next Settings open in this app run.
+ */
+type SettingsPageCache = Map<string, Map<string, SettingsPageData>>;
+
+/** How many pages are remembered per account; the oldest go first. */
+const REMEMBERED_PAGE_LIMIT = 40;
+
+const ACCOUNT_PAGE_KINDS: ReadonlySet<string> = new Set(
+  ACCOUNT_PAGE_DATA_KINDS,
+);
+
+/**
+ * Remembers the signed-in person's own account pages as the session's store
+ * loads them, so the next Settings open paints each from what it last showed
+ * while it reads again. A page the server stops serving (access lost, signed
+ * out) is forgotten. Organization pages are never remembered: a member's
+ * access or the feature may be gone since the last read, so they show only
+ * what this session's own read returned.
+ */
+function SettingsPageMemory({
+  cache,
+}: {
+  readonly cache: SettingsPageCache;
+}): null {
+  const store = useSettingsStoreApi();
+  useEffect(() => {
+    const accountId = store.getState().accountId;
+    if (accountId === null) return undefined;
+    return store.subscribe((state, previous) => {
+      if (state.pages === previous.pages) return;
+      const remembered =
+        cache.get(accountId) ?? new Map<string, SettingsPageData>();
+      for (const [key, entry] of Object.entries(state.pages)) {
+        if (entry === previous.pages[key]) continue;
+        if (entry.data === null) remembered.delete(key);
+        else if (
+          entry.status === 'ready' &&
+          ACCOUNT_PAGE_KINDS.has(entry.data.kind)
+        ) {
+          // Set again at the end, so the least recently loaded is first.
+          remembered.delete(key);
+          remembered.set(key, entry.data);
+        }
+      }
+      for (const key of Object.keys(previous.pages))
+        if (!(key in state.pages)) remembered.delete(key);
+      for (const key of remembered.keys()) {
+        if (remembered.size <= REMEMBERED_PAGE_LIMIT) break;
+        remembered.delete(key);
+      }
+      cache.set(accountId, remembered);
+    });
+  }, [store, cache]);
+  return null;
+}
+
 function createSettingsLogger(scope: string): SettingsLogger {
   // Shared settings code may describe people in `meta`; keep it out of the
   // app-events log and record only the scoped message.
@@ -815,7 +876,8 @@ export function DesktopHostedSettingsProvider({
   children,
 }: DesktopHostedSettingsProviderProps): JSX.Element {
   const { account: cloudAccount } = useCanopyCloudAccountState();
-  const account = hostedSettingsAccountFrom(cloudAccount);
+  const account: HostedSettingsAccount =
+    hostedSettingsAccountFrom(cloudAccount);
   const accountId = account.status === 'signed_in' ? account.accountId : null;
   const webOrigin = useConfiguredWebOrigin();
   const settingsApi = useMemo(resolveSettingsApi, []);
@@ -837,13 +899,28 @@ export function DesktopHostedSettingsProvider({
   // The bootstraps earlier sessions loaded, so a reopen first paints the
   // last-known rail; each new store still reads them again.
   const [bootstrapCache] = useState<SettingsBootstrapCache>(() => new Map());
+  // The account page data earlier sessions loaded, so a reopen paints each
+  // account page from what it last showed; a visit still reads it again.
+  const [pageCache] = useState<SettingsPageCache>(() => new Map());
   useEffect(() => {
     if (account.status !== 'signed_out') return;
     bootstrapCache.clear();
+    pageCache.clear();
     navModelStorage.forgetLastAccount();
-  }, [account.status, bootstrapCache, navModelStorage]);
+  }, [account.status, bootstrapCache, pageCache, navModelStorage]);
   const initialBootstraps =
     accountId === null ? undefined : bootstrapCache.get(accountId);
+  // Read when the session's store is created, so a session starts from the
+  // pages remembered by then.
+  const initialPages = useMemo(() => {
+    const remembered =
+      accountId === null ? undefined : pageCache.get(accountId);
+    return remembered === undefined
+      ? undefined
+      : Object.fromEntries(remembered);
+    // `storage` changes with the session, which is when the store is made.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageCache, accountId, storage]);
   // A deep link's organization is browsed from the store's creation.
   const initialRoute = useNavigationStore(
     (state) => state.settingsHostedLocation?.route ?? null,
@@ -878,6 +955,8 @@ export function DesktopHostedSettingsProvider({
   const organizationSlots = useDesktopOrganizationSettingsSlots();
   const canopyClient = useOptionalCanopyClient();
   useHostedSettingsOpenRequests(settingsApi);
+  // A failed host action belongs to the session it started in.
+  useHostedSettingsFailureSession(sessionKey);
   useResetHostedDestinationOnAccountChange(account);
   return (
     <DesktopSettingsHostContext.Provider value={context}>
@@ -886,12 +965,14 @@ export function DesktopHostedSettingsProvider({
         accountId={accountId}
         storage={storage}
         initialBootstraps={initialBootstraps}
+        initialPages={initialPages}
         initialRoute={initialRoute}
       >
         <SettingsBootstrapMemory
           cache={bootstrapCache}
           navModelStorage={navModelStorage}
         />
+        <SettingsPageMemory cache={pageCache} />
         <SettingsHostProvider host={host}>
           {/* Payment CTAs hand off through the client's `creditsHandoff`,
               for the account Settings shows. */}

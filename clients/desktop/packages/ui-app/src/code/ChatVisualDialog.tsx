@@ -1,13 +1,14 @@
 'use client';
 
 import { CodeBlock } from '@canopy/ui-shared/primitives/CodeBlock';
-import { useCallback, useId, useState, type JSX } from 'react';
+import { useCallback, useId, useMemo, useState, type JSX } from 'react';
 import { allowsAgentVisualRemoteAssets } from '@canopy/app-core';
 import { useCapabilities } from '@canopy/app-state';
 import {
   AgentVisualFrame,
   Button,
   DialogModal,
+  SHARE_ACTION_LABEL,
   SegmentedControl,
 } from '@canopy/ui-shared/components';
 import type { AgentVisualTheme } from '@canopy/ui-shared/lib';
@@ -18,6 +19,8 @@ import {
   type ChatVisualOwner,
 } from './chat-visual-host';
 import { saveChatVisualAsHtml } from './chat-visual-save';
+import { useSharedArtifactShareControl } from '../shared-artifacts/share-control';
+import { SharedArtifactShareButton } from '../shared-artifacts/SharedArtifactShareButton';
 import { Surface } from '@canopy/ui-shared/components';
 
 export interface ChatVisualDialogProps {
@@ -60,6 +63,20 @@ export function ChatVisualDialog({
       }),
     [document, theme, owner.reference.title, ownerDocument, remoteAssets],
   );
+  // Share as artifact (CAN-8018), in the same states as the inline frame's
+  // action. Sharing closes this dialog first, so the share dialog never
+  // stacks on a focus-trapped modal.
+  const shareControl = useSharedArtifactShareControl(host.share !== undefined);
+  const share = useCallback((): void => {
+    onClose();
+    host.share?.(owner);
+  }, [host, onClose, owner]);
+  // The one labeled Share button, top right, with the visual's audience on
+  // its glyph (CAN-8230).
+  const shareSource = useMemo(
+    () => host.shareSource?.(owner) ?? null,
+    [host, owner],
+  );
   return (
     // Portalled out of the transcript and the Chat visuals panel, so their
     // session replay blocks do not reach the title or the source below.
@@ -75,15 +92,26 @@ export function ChatVisualDialog({
       trapFocus
       ownerDocument={ownerDocument}
       topRightActions={
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          data-testid={CHAT_VISUAL_TEST_IDS.saveButton}
-          onClick={save}
-        >
-          Save as HTML
-        </Button>
+        <div className="flex items-center gap-2">
+          {shareControl.state === 'hidden' ? null : (
+            <SharedArtifactShareButton
+              source={shareSource}
+              control={shareControl}
+              ariaLabel={`${SHARE_ACTION_LABEL} ${owner.reference.title}`}
+              dataTestId={CHAT_VISUAL_TEST_IDS.shareButton}
+              onShare={share}
+            />
+          )}
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            data-testid={CHAT_VISUAL_TEST_IDS.saveButton}
+            onClick={save}
+          >
+            Save as HTML
+          </Button>
+        </div>
       }
     >
       <div className="flex h-full min-h-0 flex-col gap-3">

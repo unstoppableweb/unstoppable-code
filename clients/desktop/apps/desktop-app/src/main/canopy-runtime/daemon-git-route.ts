@@ -173,7 +173,8 @@ export interface DaemonGitRoute {
     repoPath: string,
     options: CanopyQueryOptions,
     request: DaemonGitRouteRequest,
-    direct: () => Promise<GitChangeSetSample | null>,
+    /** `signal` stops the in-process Git reads, for a fallback after the daemon was tried. */
+    direct: (signal?: AbortSignal) => Promise<GitChangeSetSample | null>,
   ): Promise<GitChangeSetSample | null>;
   /** The sender's current document owner, for `DaemonGitRouteRequest.owner`. */
   ownerFor(sender: DaemonGitRouteRequest['sender']): AbortSignal;

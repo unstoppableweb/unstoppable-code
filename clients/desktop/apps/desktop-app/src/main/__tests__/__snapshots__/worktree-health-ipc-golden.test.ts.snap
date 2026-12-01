@@ -11,18 +11,20 @@ exports[`worktree:health-check multi-repo worktrees carries the Git error of a s
   "worktree": {
     "branchName": "one-broken",
     "createdAt": "<time>",
-    "id": "one-broken",
     "includedRepoIds": [
       "alpha",
       "beta"
     ],
+    "uuid": "<uuid>",
+    "displayName": "one-broken",
+    "storageKey": "one-broken",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "one-broken",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -56,7 +58,7 @@ exports[`worktree:health-check multi-repo worktrees carries the Git error of a s
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "one-broken",
+          "worktreeId": "<uuid>",
           "repoId": "alpha",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -89,7 +91,7 @@ exports[`worktree:health-check multi-repo worktrees carries the Git error of a s
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "one-broken",
+          "worktreeId": "<uuid>",
           "repoId": "beta",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -181,14 +183,16 @@ exports[`worktree:health-check multi-repo worktrees checks every directory under
   "worktree": {
     "branchName": "untracked",
     "createdAt": "<time>",
-    "id": "untracked",
+    "uuid": "<uuid>",
+    "displayName": "untracked",
+    "storageKey": "untracked",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "untracked",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -222,7 +226,7 @@ exports[`worktree:health-check multi-repo worktrees checks every directory under
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "untracked",
+          "worktreeId": "<uuid>",
           "repoId": "alpha",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -255,7 +259,7 @@ exports[`worktree:health-check multi-repo worktrees checks every directory under
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "untracked",
+          "worktreeId": "<uuid>",
           "repoId": "beta",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -288,7 +292,7 @@ exports[`worktree:health-check multi-repo worktrees checks every directory under
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "untracked",
+          "worktreeId": "<uuid>",
           "repoId": "gamma",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -406,17 +410,19 @@ exports[`worktree:health-check multi-repo worktrees checks only included reposit
   "worktree": {
     "branchName": "tracked",
     "createdAt": "<time>",
-    "id": "tracked",
     "includedRepoIds": [
       "alpha"
     ],
+    "uuid": "<uuid>",
+    "displayName": "tracked",
+    "storageKey": "tracked",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "tracked",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -450,7 +456,7 @@ exports[`worktree:health-check multi-repo worktrees checks only included reposit
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "tracked",
+          "worktreeId": "<uuid>",
           "repoId": "alpha",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -506,7 +512,9 @@ exports[`worktree:health-check multi-repo worktrees clears a stored issue when t
   "worktree": {
     "branchName": "all-healthy",
     "createdAt": "<time>",
-    "id": "all-healthy",
+    "uuid": "<uuid>",
+    "displayName": "all-healthy",
+    "storageKey": "all-healthy",
     "replica": {
       "state": "never-recorded"
     }
@@ -531,17 +539,19 @@ exports[`worktree:health-check multi-repo worktrees names a present repository b
   "worktree": {
     "branchName": "unnamed-broken",
     "createdAt": "<time>",
-    "id": "unnamed-broken",
     "includedRepoIds": [
       "gamma"
     ],
+    "uuid": "<uuid>",
+    "displayName": "unnamed-broken",
+    "storageKey": "unnamed-broken",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "unnamed-broken",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -575,7 +585,7 @@ exports[`worktree:health-check multi-repo worktrees names a present repository b
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "unnamed-broken",
+          "worktreeId": "<uuid>",
           "repoId": "gamma",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -667,10 +677,12 @@ exports[`worktree:health-check multi-repo worktrees never validates the root of 
   "worktree": {
     "branchName": "git-root",
     "createdAt": "<time>",
-    "id": "git-root",
     "includedRepoIds": [
       "alpha"
     ],
+    "uuid": "<uuid>",
+    "displayName": "git-root",
+    "storageKey": "git-root",
     "replica": {
       "state": "never-recorded"
     },
@@ -729,10 +741,12 @@ exports[`worktree:health-check multi-repo worktrees never validates the root of 
   "worktree": {
     "branchName": "plain-root",
     "createdAt": "<time>",
-    "id": "plain-root",
     "includedRepoIds": [
       "alpha"
     ],
+    "uuid": "<uuid>",
+    "displayName": "plain-root",
+    "storageKey": "plain-root",
     "replica": {
       "state": "never-recorded"
     }
@@ -757,14 +771,16 @@ exports[`worktree:health-check multi-repo worktrees records a missing worktree r
   "worktree": {
     "branchName": "root-missing",
     "createdAt": "<time>",
-    "id": "root-missing",
+    "uuid": "<uuid>",
+    "displayName": "root-missing",
+    "storageKey": "root-missing",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "root-missing",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -798,7 +814,7 @@ exports[`worktree:health-check multi-repo worktrees records a missing worktree r
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "root-missing",
+          "worktreeId": "<uuid>",
           "repoId": "alpha",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -831,7 +847,7 @@ exports[`worktree:health-check multi-repo worktrees records a missing worktree r
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "root-missing",
+          "worktreeId": "<uuid>",
           "repoId": "beta",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -864,7 +880,7 @@ exports[`worktree:health-check multi-repo worktrees records a missing worktree r
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "root-missing",
+          "worktreeId": "<uuid>",
           "repoId": "gamma",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -938,14 +954,16 @@ exports[`worktree:health-check multi-repo worktrees reports a source-backed root
   "worktree": {
     "branchName": "root-broken",
     "createdAt": "<time>",
-    "id": "root-broken",
+    "uuid": "<uuid>",
+    "displayName": "root-broken",
+    "storageKey": "root-broken",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "root-broken",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -979,7 +997,7 @@ exports[`worktree:health-check multi-repo worktrees reports a source-backed root
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "root-broken",
+          "worktreeId": "<uuid>",
           "repoId": "alpha",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -1012,7 +1030,7 @@ exports[`worktree:health-check multi-repo worktrees reports a source-backed root
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "root-broken",
+          "worktreeId": "<uuid>",
           "repoId": "beta",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -1045,7 +1063,7 @@ exports[`worktree:health-check multi-repo worktrees reports a source-backed root
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "root-broken",
+          "worktreeId": "<uuid>",
           "repoId": "gamma",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -1137,7 +1155,9 @@ exports[`worktree:health-check multi-repo worktrees reports configured repositor
   "worktree": {
     "branchName": "odd",
     "createdAt": "<time>",
-    "id": "odd",
+    "uuid": "<uuid>",
+    "displayName": "odd",
+    "storageKey": "odd",
     "replica": {
       "state": "never-recorded"
     },
@@ -1226,17 +1246,19 @@ exports[`worktree:health-check multi-repo worktrees reports the first issue code
   "worktree": {
     "branchName": "two-broken",
     "createdAt": "<time>",
-    "id": "two-broken",
     "includedRepoIds": [
       "alpha"
     ],
+    "uuid": "<uuid>",
+    "displayName": "two-broken",
+    "storageKey": "two-broken",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "two-broken",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -1270,7 +1292,7 @@ exports[`worktree:health-check multi-repo worktrees reports the first issue code
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "two-broken",
+          "worktreeId": "<uuid>",
           "repoId": "alpha",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -1484,14 +1506,16 @@ exports[`worktree:health-check scopes checks a registry-backed chat scope as its
   "worktree": {
     "branchName": "healthy",
     "createdAt": "<time>",
-    "id": "healthy",
+    "uuid": "<uuid>",
+    "displayName": "healthy",
+    "storageKey": "healthy",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "single-ws",
-          "worktreeId": "healthy",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -1548,7 +1572,8 @@ exports[`worktree:health-check scopes checks a registry-backed chat scope as its
   "worktree": {
     "branchName": "missing",
     "createdAt": "<time>",
-    "id": "missing",
+    "uuid": "<uuid>",
+    "displayName": "missing",
     "healthIssue": {
       "status": "broken",
       "code": "missing-worktree-path",
@@ -1558,13 +1583,14 @@ exports[`worktree:health-check scopes checks a registry-backed chat scope as its
       "gitError": "<undefined>",
       "repoIssues": "<undefined>"
     },
+    "storageKey": "missing",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "single-ws",
-          "worktreeId": "missing",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -1630,7 +1656,8 @@ exports[`worktree:health-check scopes checks a registry-backed chat scope as its
   "worktree": {
     "branchName": "untracked",
     "createdAt": "<time>",
-    "id": "untracked",
+    "uuid": "<uuid>",
+    "displayName": "untracked",
     "healthIssue": {
       "status": "broken",
       "code": "missing-repository",
@@ -1663,13 +1690,14 @@ exports[`worktree:health-check scopes checks a registry-backed chat scope as its
         }
       ]
     },
+    "storageKey": "untracked",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "untracked",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -1703,7 +1731,7 @@ exports[`worktree:health-check scopes checks a registry-backed chat scope as its
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "untracked",
+          "worktreeId": "<uuid>",
           "repoId": "alpha",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -1736,7 +1764,7 @@ exports[`worktree:health-check scopes checks a registry-backed chat scope as its
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "untracked",
+          "worktreeId": "<uuid>",
           "repoId": "beta",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -1769,7 +1797,7 @@ exports[`worktree:health-check scopes checks a registry-backed chat scope as its
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "untracked",
+          "worktreeId": "<uuid>",
           "repoId": "gamma",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -1853,7 +1881,8 @@ exports[`worktree:health-check scopes checks a shared-container run directory a 
     "response": "{
   "healthy": true,
   "worktree": {
-    "id": "viewer--scope",
+    "uuid": "viewer--scope",
+    "displayName": "viewer--scope",
     "branchName": "viewer--scope",
     "createdAt": "<time>"
   }
@@ -1869,7 +1898,8 @@ exports[`worktree:health-check scopes checks cowork, standalone chat, App Adviso
     "response": "{
   "healthy": false,
   "worktree": {
-    "id": "home",
+    "uuid": "home",
+    "displayName": "home",
     "branchName": "home",
     "createdAt": "<time>",
     "healthIssue": {
@@ -1903,7 +1933,8 @@ exports[`worktree:health-check scopes checks cowork, standalone chat, App Adviso
     "response": "{
   "healthy": false,
   "worktree": {
-    "id": "home",
+    "uuid": "home",
+    "displayName": "home",
     "branchName": "home",
     "createdAt": "<time>",
     "healthIssue": {
@@ -1937,7 +1968,8 @@ exports[`worktree:health-check scopes checks cowork, standalone chat, App Adviso
     "response": "{
   "healthy": false,
   "worktree": {
-    "id": "feature-01",
+    "uuid": "feature-01",
+    "displayName": "feature-01",
     "branchName": "feature-01",
     "createdAt": "<time>",
     "healthIssue": {
@@ -1971,7 +2003,8 @@ exports[`worktree:health-check scopes checks cowork, standalone chat, App Adviso
     "response": "{
   "healthy": false,
   "worktree": {
-    "id": "cowork-ws",
+    "uuid": "cowork-ws",
+    "displayName": "cowork-ws",
     "branchName": "cowork-ws",
     "createdAt": "<time>",
     "healthIssue": {
@@ -2005,7 +2038,8 @@ exports[`worktree:health-check scopes checks identifiers longer than a canonical
     "response": "{
   "healthy": false,
   "worktree": {
-    "id": "feature-01",
+    "uuid": "feature-01",
+    "displayName": "feature-01",
     "branchName": "feature-01",
     "createdAt": "<time>",
     "healthIssue": {
@@ -2039,7 +2073,8 @@ exports[`worktree:health-check scopes checks identifiers longer than a canonical
     "response": "{
   "healthy": false,
   "worktree": {
-    "id": "<513 b>",
+    "uuid": "<513 b>",
+    "displayName": "<513 b>",
     "branchName": "<513 b>",
     "createdAt": "<time>",
     "healthIssue": {
@@ -2075,17 +2110,19 @@ exports[`worktree:health-check scopes judges a chat scope by the real workspace'
   "worktree": {
     "branchName": "tracked",
     "createdAt": "<time>",
-    "id": "tracked",
     "includedRepoIds": [
       "alpha"
     ],
+    "uuid": "<uuid>",
+    "displayName": "tracked",
+    "storageKey": "tracked",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "tracked",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -2119,7 +2156,7 @@ exports[`worktree:health-check scopes judges a chat scope by the real workspace'
         {
           "authorityId": "local-desktop",
           "workspaceId": "multi-ws",
-          "worktreeId": "tracked",
+          "worktreeId": "<uuid>",
           "repoId": "alpha",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -2195,7 +2232,8 @@ exports[`worktree:health-check single-repo worktrees answers with a best-effort 
     "response": "{
   "healthy": true,
   "worktree": {
-    "id": "unlisted",
+    "uuid": "unlisted",
+    "displayName": "unlisted",
     "branchName": "unlisted",
     "createdAt": "<time>"
   }
@@ -2216,14 +2254,16 @@ exports[`worktree:health-check single-repo worktrees classifies .git files by th
   "worktree": {
     "branchName": "file-gitdir",
     "createdAt": "<time>",
-    "id": "file-gitdir",
+    "uuid": "<uuid>",
+    "displayName": "file-gitdir",
+    "storageKey": "file-gitdir",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "single-ws",
-          "worktreeId": "file-gitdir",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -2298,14 +2338,16 @@ exports[`worktree:health-check single-repo worktrees classifies .git files by th
   "worktree": {
     "branchName": "missing-gitdir",
     "createdAt": "<time>",
-    "id": "missing-gitdir",
+    "uuid": "<uuid>",
+    "displayName": "missing-gitdir",
+    "storageKey": "missing-gitdir",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "single-ws",
-          "worktreeId": "missing-gitdir",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -2380,14 +2422,16 @@ exports[`worktree:health-check single-repo worktrees classifies .git files by th
   "worktree": {
     "branchName": "no-gitdir-line",
     "createdAt": "<time>",
-    "id": "no-gitdir-line",
+    "uuid": "<uuid>",
+    "displayName": "no-gitdir-line",
+    "storageKey": "no-gitdir-line",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "single-ws",
-          "worktreeId": "no-gitdir-line",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -2462,14 +2506,16 @@ exports[`worktree:health-check single-repo worktrees classifies .git files by th
   "worktree": {
     "branchName": "relative-gitdir",
     "createdAt": "<time>",
-    "id": "relative-gitdir",
+    "uuid": "<uuid>",
+    "displayName": "relative-gitdir",
+    "storageKey": "relative-gitdir",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "single-ws",
-          "worktreeId": "relative-gitdir",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -2544,7 +2590,9 @@ exports[`worktree:health-check single-repo worktrees clears a stored issue and t
   "worktree": {
     "branchName": "healthy",
     "createdAt": "<time>",
-    "id": "healthy",
+    "uuid": "<uuid>",
+    "displayName": "healthy",
+    "storageKey": "healthy",
     "replica": {
       "state": "never-recorded"
     }
@@ -2569,14 +2617,16 @@ exports[`worktree:health-check single-repo worktrees confirms a .git directory w
   "worktree": {
     "branchName": "bare",
     "createdAt": "<time>",
-    "id": "bare",
+    "uuid": "<uuid>",
+    "displayName": "bare",
+    "storageKey": "bare",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "single-ws",
-          "worktreeId": "bare",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -2649,14 +2699,16 @@ exports[`worktree:health-check single-repo worktrees confirms a .git directory w
   "worktree": {
     "branchName": "git-dir",
     "createdAt": "<time>",
-    "id": "git-dir",
+    "uuid": "<uuid>",
+    "displayName": "git-dir",
+    "storageKey": "git-dir",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "single-ws",
-          "worktreeId": "git-dir",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -2713,14 +2765,16 @@ exports[`worktree:health-check single-repo worktrees records a directory without
   "worktree": {
     "branchName": "no-git",
     "createdAt": "<time>",
-    "id": "no-git",
+    "uuid": "<uuid>",
+    "displayName": "no-git",
+    "storageKey": "no-git",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "single-ws",
-          "worktreeId": "no-git",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",
@@ -2795,14 +2849,16 @@ exports[`worktree:health-check single-repo worktrees records a missing worktree 
   "worktree": {
     "branchName": "missing",
     "createdAt": "<time>",
-    "id": "missing",
+    "uuid": "<uuid>",
+    "displayName": "missing",
+    "storageKey": "missing",
     "replica": {
       "state": "recorded",
       "repositories": [
         {
           "authorityId": "local-desktop",
           "workspaceId": "single-ws",
-          "worktreeId": "missing",
+          "worktreeId": "<uuid>",
           "repoId": "__workspace_root__",
           "targetId": {
             "primaryAuthorityId": "local-desktop",

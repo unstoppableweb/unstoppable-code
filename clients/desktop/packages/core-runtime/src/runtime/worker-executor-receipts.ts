@@ -158,7 +158,7 @@ const REFUSALS: Record<
 };
 
 /** Which dispatch tag bound refused a tag. */
-export type WorkerExecutorTagBound = 'peer' | 'principal' | 'worker';
+export type WorkerExecutorTagBound = 'peer' | 'principal' | 'pool' | 'worker';
 
 /**
  * A dispatch tag bound's message names its scope, because a worker binding
@@ -168,6 +168,7 @@ const TAG_BOUND_MESSAGES: Record<WorkerExecutorTagBound, string> = {
   peer: 'This caller may record no more dispatch tags on this worker until it restarts.',
   principal:
     "This caller's principal may record no more dispatch tags on this worker, from any of its sessions, until it restarts.",
+  pool: "This worker's pooled dispatch tags are used up until it restarts.",
   worker:
     'This worker accepts no more dispatch tags from any caller until it restarts.',
 };
@@ -273,6 +274,13 @@ export function createWorkerExecutorReceipts(
      * will bounds them, so one principal rotating peers can't take the run.
      */
     maxDispatchTagsForPrincipal?: (principal: string) => number | undefined;
+    /**
+     * Whether a tag principal draws on the pool: tags every pooled principal
+     * records or seals together, at most half the run-wide bound, so however
+     * many principals a host mints, the ones it leaves out of the pool keep
+     * the other half. Each pooled principal keeps its own bound inside it.
+     */
+    pooledDispatchTagPrincipal?: (principal: string) => boolean;
     maxReplayResults?: number;
     /** Flat digests of forgotten keys and tags; without it they are kept verbatim. */
     digest?: (text: string) => string;
@@ -332,9 +340,13 @@ export function createWorkerExecutorReceipts(
   let dispatchTags = 0;
   const peerDispatchTags = new Map<string, number>();
   const principalDispatchTags = new Map<string, number>();
-  const { maxDispatchTagsForPrincipal } = options;
+  const { maxDispatchTagsForPrincipal, pooledDispatchTagPrincipal } = options;
   const principalBound = (principal: string): number =>
     maxDispatchTagsForPrincipal?.(principal) ?? Number.POSITIVE_INFINITY;
+  const pooled = (principal: string): boolean =>
+    pooledDispatchTagPrincipal?.(principal) ?? false;
+  const maxPooledDispatchTags = Math.floor(maxReplayedKeys / 2);
+  let pooledDispatchTags = 0;
   /** Why a peer may record no more tags, or undefined when it may. */
   const tagBound = ({
     principal,
@@ -344,11 +356,14 @@ export function createWorkerExecutorReceipts(
       ? 'worker'
       : (principalDispatchTags.get(principal) ?? 0) >= principalBound(principal)
         ? 'principal'
-        : (peerDispatchTags.get(peer) ?? 0) >= maxDispatchTagsPerPeer
-          ? 'peer'
-          : undefined;
+        : pooled(principal) && pooledDispatchTags >= maxPooledDispatchTags
+          ? 'pool'
+          : (peerDispatchTags.get(peer) ?? 0) >= maxDispatchTagsPerPeer
+            ? 'peer'
+            : undefined;
   const countTag = ({ principal, peer }: DispatchTagScope): void => {
     dispatchTags += 1;
+    if (pooled(principal)) pooledDispatchTags += 1;
     peerDispatchTags.set(peer, (peerDispatchTags.get(peer) ?? 0) + 1);
     principalDispatchTags.set(
       principal,

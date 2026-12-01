@@ -52,6 +52,8 @@ export interface WorkspacePromptsIndexFile {
  */
 export interface WorkspaceItemOrigin {
   worktreeId: string;
+  /** The origin worktree's generated name; snapshots written earlier omit it. */
+  worktreeName?: string;
   branchName: string;
   worktreeExists: boolean;
 }

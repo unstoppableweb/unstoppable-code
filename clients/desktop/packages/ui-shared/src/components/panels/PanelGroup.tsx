@@ -130,6 +130,11 @@ export interface PanelGroupProps {
   renderTabTrailing?: (tab: PanelTabModel) => ReactNode;
   /** Forwarded to {@link PanelTabBar}; omitted means every tab is closable. */
   canCloseTab?: (tab: PanelTabModel) => boolean;
+  /**
+   * Whether a tab may be dragged. Omitted, every tab may be, as `draggable`
+   * allows. A Bot's Primary tab stays first (BOTS-09).
+   */
+  canDragTab?: (tab: PanelTabModel) => boolean;
   /** Optional add-tab affordance, forwarded to the tab bar. */
   addTab?: PanelTabBarAddTab;
   /** How the tab bar lays out its tabs, forwarded to it. */
@@ -335,6 +340,7 @@ function PanelGroupComponent({
   renderTabHoverCard,
   renderTabTrailing,
   canCloseTab,
+  canDragTab,
   addTab,
   tabStyle,
   tabStripAccessory,
@@ -689,6 +695,7 @@ function PanelGroupComponent({
             renderTabTrailing={renderTabTrailing}
             renderTabAttention={renderTabAttention}
             canCloseTab={canCloseTab}
+            canDragTab={canDragTab}
             addTab={addTab}
             tabStyle={tabStyle}
             onTabContextMenu={onTabContextMenu}

@@ -2293,6 +2293,7 @@ export async function setRemoteControlMcpConfigEnabled(
   serverId: string,
   configId: string,
   enabled: boolean,
+  validateCurrent?: () => Promise<void>,
 ): Promise<RemoteControlMcpSetConfigEnabledResult> {
   requireRemoteControlMcpServerId(serverId);
   requirePlainId(configId, 'MCP config id');
@@ -2313,7 +2314,12 @@ export async function setRemoteControlMcpConfigEnabled(
   if (!/^[a-f0-9-]+$/.test(serverId)) throw await missingServer();
   const { setInstalledMcpConfigEnabled } = await import('../ipc/mcp-servers');
   try {
-    await setInstalledMcpConfigEnabled(serverId, configId, enabled);
+    await setInstalledMcpConfigEnabled(
+      serverId,
+      configId,
+      enabled,
+      validateCurrent,
+    );
   } catch (error) {
     if (error instanceof McpConfigNotFoundError) {
       throw error.target === 'server'

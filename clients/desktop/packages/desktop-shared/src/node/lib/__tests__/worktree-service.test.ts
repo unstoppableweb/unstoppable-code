@@ -66,6 +66,19 @@ import {
   normalizePipeline,
   saveExecutionState,
 } from '@canopy/execution-engine/node/pipelines/executor';
+import { deriveWorktreeUuid } from '../../../../../core-runtime/src/node/w5/worktree-identity';
+
+const WORKTREE_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+// Jest's asymmetric matcher is typed as any; expose only its assertion value.
+const ANY_WORKTREE_UUID: unknown = expect.stringMatching(WORKTREE_UUID_PATTERN);
+const PEER_WORKTREE_UUID = '00000000-0000-4000-8000-000000000001';
+const CLI_ENTRIES_WORKTREE_UUID = '00000000-0000-4000-8000-000000000002';
+const NO_SOURCE_WORKTREE_UUID = '00000000-0000-4000-8000-000000000003';
+const GIT_ROOT_WORKTREE_UUID = '00000000-0000-4000-8000-000000000004';
+const SKIP_WORKTREE_UUID = '00000000-0000-4000-8000-000000000005';
+const MATCHING_PIPELINE_WORKTREE_UUID = '00000000-0000-4000-8000-000000000007';
+const OTHER_PIPELINE_WORKTREE_UUID = '00000000-0000-4000-8000-000000000008';
 
 function including(values: unknown[]): unknown {
   return expect.arrayContaining(values);
@@ -101,13 +114,14 @@ function observeDurableRecovery(): () => Awaited<
 function pendingOwner(
   dataDir: string,
   workspaceId: string,
-  worktreeId: string,
+  displayName: string,
 ): string {
   const value: unknown = readWorktrees(dataDir, workspaceId);
   if (!isRecord(value) || !Array.isArray(value.worktrees))
     throw new Error('Invalid worktree list');
+  // The pending row is found by its display name; its UUID is random.
   const row: unknown = value.worktrees.find(
-    (entry: unknown) => isRecord(entry) && entry.id === worktreeId,
+    (entry: unknown) => isRecord(entry) && entry.displayName === displayName,
   );
   if (
     !isRecord(row) ||
@@ -195,6 +209,37 @@ function readWorktrees(dataDir: string, workspaceId: string): unknown {
   return JSON.parse(fs.readFileSync(filePath, 'utf8'));
 }
 
+function writeVersion2Worktrees(
+  dataDir: string,
+  workspaceId: string,
+  worktrees: Array<Record<string, unknown>>,
+): void {
+  const filePath = path.join(
+    dataDir,
+    'workspaces',
+    workspaceId,
+    'worktrees.json',
+  );
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(
+    filePath,
+    JSON.stringify({ version: 2, worktrees }, null, 2),
+    'utf8',
+  );
+}
+
+function legacyWorktreeIdentity(
+  workspaceId: string,
+  displayName: string,
+  createdAt: string,
+): { uuid: string; displayName: string; storageKey: string } {
+  return {
+    uuid: deriveWorktreeUuid(workspaceId, displayName, createdAt),
+    displayName,
+    storageKey: displayName,
+  };
+}
+
 // These tests do real filesystem and git work. Under a loaded multi-worker
 // Jest run they have exceeded Jest's default 5 s, so leave headroom here.
 jest.setTimeout(60_000);
@@ -225,7 +270,9 @@ describe('desktop-shared node worktree service', () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('does not delete a competing creator checkout when Git refuses the candidate path', async () => {
+  // Design § Name allocation: an occupied placement is skipped, never deleted,
+  // adopted or repaired. Rollback after a late race is covered below.
+  it('skips a competing creator checkout and leaves it untouched', async () => {
     const repoPath = path.join(tempDir, 'repo');
     initRepo(repoPath);
     const dataDir = process.env.CANOPY_DATA_DIR ?? '';
@@ -249,12 +296,13 @@ describe('desktop-shared node worktree service', () => {
       path.join(winnerPath, 'winner.txt'),
       'owned by another invocation',
     );
-    await expect(
-      createSingleRepoWorktree({
-        workspaceId: 'single',
-        branchName: 'contended',
-      }),
-    ).rejects.toThrow();
+    const created = await createSingleRepoWorktree({
+      workspaceId: 'single',
+      branchName: 'contended',
+    });
+    expect(created.displayName).toBe('contended-2');
+    expect(created.branchName).toBe('contended');
+    expect(fs.readdirSync(winnerPath)).toEqual(['winner.txt']);
     expect(fs.readFileSync(path.join(winnerPath, 'winner.txt'), 'utf8')).toBe(
       'owned by another invocation',
     );
@@ -296,7 +344,15 @@ describe('desktop-shared node worktree service', () => {
       ),
     );
     const result = await cliReads.readWorktrees('single');
-    expect(result.map((row) => row.id).sort()).toEqual(['first', 'second']);
+    expect(result.map((row) => row.displayName).sort()).toEqual([
+      'first',
+      'second',
+    ]);
+    expect(result.map((row) => row.uuid)).toEqual([
+      ANY_WORKTREE_UUID,
+      ANY_WORKTREE_UUID,
+    ]);
+    expect(new Set(result.map((row) => row.uuid)).size).toBe(2);
   });
 
   it.each(['single', 'multi-source', 'multi-member'] as const)(
@@ -360,10 +416,11 @@ describe('desktop-shared node worktree service', () => {
       );
       expect(fs.existsSync(path.join(attemptedPath, 'README.md'))).toBe(true);
       expect(readWorktrees(dataDir, 'partial')).toMatchObject({
-        version: 1,
+        version: 2,
         worktrees: [
           {
-            id: 'candidate',
+            uuid: ANY_WORKTREE_UUID,
+            displayName: 'candidate',
             creation: { operationId: state.reservations[0]?.reservationId },
             setupPhase: 'git-pending',
           },
@@ -386,7 +443,8 @@ describe('desktop-shared node worktree service', () => {
     });
     const file = path.join(dataDir, 'workspaces/single/worktrees.json');
     const winner = {
-      id: 'candidate',
+      uuid: PEER_WORKTREE_UUID,
+      displayName: 'candidate',
       branchName: 'winner',
       createdAt: 'later',
       cliCreationToken: 'other-invocation',
@@ -394,7 +452,8 @@ describe('desktop-shared node worktree service', () => {
 
     const metadata = path.join(
       dataDir,
-      'workspaces/single/worktree-data/candidate',
+      'workspaces/single/worktree-data',
+      PEER_WORKTREE_UUID,
     );
     fs.mkdirSync(metadata, { recursive: true });
     fs.writeFileSync(path.join(metadata, 'winner.txt'), 'keep');
@@ -406,7 +465,7 @@ describe('desktop-shared node worktree service', () => {
       if (args[0] === 'worktree' && args[1] === 'add') {
         fs.writeFileSync(
           file,
-          JSON.stringify({ version: 1, worktrees: [winner] }),
+          JSON.stringify({ version: 2, worktrees: [winner] }),
         );
         throw primary;
       }
@@ -424,7 +483,7 @@ describe('desktop-shared node worktree service', () => {
       diagnostics: { workspaceId: 'single' },
     });
     expect(readWorktrees(dataDir, 'single')).toEqual({
-      version: 1,
+      version: 2,
       worktrees: [winner],
     });
     expect(fs.readFileSync(path.join(metadata, 'winner.txt'), 'utf8')).toBe(
@@ -457,7 +516,7 @@ describe('desktop-shared node worktree service', () => {
       );
       const create =
         mode === 'single' ? createSingleRepoWorktree : createMultiRepoWorktree;
-      await create({
+      const created = await create({
         workspaceId: 'archive',
         branchName: 'candidate',
         seedPanelLayoutMode: false,
@@ -508,7 +567,7 @@ describe('desktop-shared node worktree service', () => {
           ? archiveSingleRepoWorktree
           : archiveMultiRepoWorktree;
       await expect(
-        archive({ workspaceId: 'archive', worktreeId: 'candidate' }),
+        archive({ workspaceId: 'archive', worktreeId: created.uuid }),
       ).rejects.toBe(primary);
       expect(latchObservedBeforeRejection).toBe(true);
       expect(durable().reservations[0]).toMatchObject({
@@ -517,7 +576,11 @@ describe('desktop-shared node worktree service', () => {
       });
       expect(
         fs.existsSync(
-          path.join(dataDir, 'workspaces/archive/worktrees/candidate'),
+          path.join(
+            dataDir,
+            'workspaces/archive/worktrees',
+            created.displayName,
+          ),
         ),
       ).toBe(false);
       expect(fs.readFileSync(listPath, 'utf8')).toBe(before);
@@ -557,11 +620,13 @@ describe('desktop-shared node worktree service', () => {
             listPath,
             JSON.stringify({
               ...previous,
+              version: 2,
               futureDocumentField: 'keep',
               worktrees: [
                 ...previousRows,
                 {
-                  id: 'peer',
+                  uuid: PEER_WORKTREE_UUID,
+                  displayName: 'peer',
                   branchName: 'peer',
                   createdAt: '2026-01-01',
                   futureRowField: { keep: true },
@@ -582,7 +647,8 @@ describe('desktop-shared node worktree service', () => {
       else await creation;
       const expectedPeer: unknown = including([
         {
-          id: 'peer',
+          uuid: PEER_WORKTREE_UUID,
+          displayName: 'peer',
           branchName: 'peer',
           createdAt: '2026-01-01',
           futureRowField: { keep: true },
@@ -612,7 +678,7 @@ describe('desktop-shared node worktree service', () => {
       branchName: 'browser-retirement',
       baseBranch: currentBranch(repoPath),
     });
-    const owner = await resolveBrowserTaskOwner(dataDir, 'single', task.id);
+    const owner = await resolveBrowserTaskOwner(dataDir, 'single', task.uuid);
     if (!owner) throw new Error('Expected registered CLI task');
     const profiles = new BrowserProfileRepository(
       path.join(dataDir, 'browser-profiles'),
@@ -624,10 +690,10 @@ describe('desktop-shared node worktree service', () => {
     );
     await archiveSingleRepoWorktree({
       workspaceId: 'single',
-      worktreeId: task.id,
+      worktreeId: task.uuid,
     });
     expect(
-      await resolveBrowserTaskOwner(dataDir, 'single', task.id),
+      await resolveBrowserTaskOwner(dataDir, 'single', task.uuid),
     ).toBeNull();
     expect(await profiles.getTask(owner.scope)).toMatchObject({
       lifecycle: 'retired',
@@ -660,7 +726,7 @@ describe('desktop-shared node worktree service', () => {
         branchName: `browser-${method}`,
         baseBranch: currentBranch(repoPath),
       });
-      const owner = await resolveBrowserTaskOwner(dataDir, 'single', task.id);
+      const owner = await resolveBrowserTaskOwner(dataDir, 'single', task.uuid);
       if (!owner) throw new Error('Expected registered CLI task');
       await new BrowserProfileRepository(
         path.join(dataDir, 'browser-profiles'),
@@ -676,12 +742,12 @@ describe('desktop-shared node worktree service', () => {
 
       const response = await archiveSingleRepoWorktree({
         workspaceId: 'single',
-        worktreeId: task.id,
+        worktreeId: task.uuid,
       });
 
       expect(response.success).toBe(true);
       expect(
-        await resolveBrowserTaskOwner(dataDir, 'single', task.id),
+        await resolveBrowserTaskOwner(dataDir, 'single', task.uuid),
       ).toBeNull();
       expect(response.warnings).toEqual([
         expect.stringMatching(/browser data/i),
@@ -826,7 +892,13 @@ describe('desktop-shared node worktree service', () => {
       state.reservations[0]?.reservationId,
     );
     expect(readWorktrees(dataDir, 'single')).toMatchObject({
-      worktrees: [{ id: 'feature', setupPhase: 'git-pending' }],
+      worktrees: [
+        {
+          uuid: ANY_WORKTREE_UUID,
+          displayName: 'feature',
+          setupPhase: 'git-pending',
+        },
+      ],
     });
   });
 
@@ -921,7 +993,7 @@ describe('desktop-shared node worktree service', () => {
       'utf8',
     );
 
-    await createSingleRepoWorktree({
+    const created = await createSingleRepoWorktree({
       workspaceId: 'single',
       branchName: 'new-branch',
       baseBranch: currentBranch(repoPath),
@@ -931,11 +1003,18 @@ describe('desktop-shared node worktree service', () => {
     expect(readWorktrees(dataDir, 'single')).toMatchObject({
       worktrees: [
         {
-          id: 'new-branch',
+          uuid: ANY_WORKTREE_UUID,
+          displayName: 'new-branch',
           branchName: 'new-branch',
         },
         {
-          id: 'existing',
+          uuid: deriveWorktreeUuid(
+            'single',
+            'existing',
+            '2026-01-01T00:00:00.000Z',
+          ),
+          displayName: 'existing',
+          storageKey: 'existing',
           label: 'Existing label',
           restoredFromFilesOnlyArchiveId: 'files-only-archive',
         },
@@ -949,7 +1028,7 @@ describe('desktop-shared node worktree service', () => {
             'workspaces',
             'single',
             'worktree-data',
-            'new-branch',
+            created.uuid,
             'panel-layout-mode.json',
           ),
           'utf8',
@@ -975,7 +1054,6 @@ describe('desktop-shared node worktree service', () => {
       'workspaces',
       'seed-failure',
       'worktree-data',
-      'blocked-seed',
     );
     fs.mkdirSync(path.dirname(blockedModeDir), { recursive: true });
     fs.writeFileSync(blockedModeDir, 'not a directory', 'utf8');
@@ -984,20 +1062,29 @@ describe('desktop-shared node worktree service', () => {
       .mockImplementation(() => true);
 
     try {
-      await expect(
-        createSingleRepoWorktree({
-          workspaceId: 'seed-failure',
-          branchName: 'blocked-seed',
-          baseBranch: currentBranch(repoPath),
-        }),
-      ).resolves.toMatchObject({ id: 'blocked-seed' });
+      const created = await createSingleRepoWorktree({
+        workspaceId: 'seed-failure',
+        branchName: 'blocked-seed',
+        baseBranch: currentBranch(repoPath),
+      });
+      expect(created).toMatchObject({
+        uuid: ANY_WORKTREE_UUID,
+        displayName: 'blocked-seed',
+      });
       expect(warning).toHaveBeenCalledWith(
         expect.stringMatching(
-          /^Failed to seed worktree panel layout mode \(workspaceId=seed-failure, worktreeId=blocked-seed\): .+\n$/,
+          new RegExp(
+            `^Failed to seed worktree panel layout mode \\(workspaceId=seed-failure, worktreeId=${created.uuid}\\): .+\\n$`,
+          ),
         ),
       );
       expect(readWorktrees(dataDir, 'seed-failure')).toMatchObject({
-        worktrees: [{ id: 'blocked-seed' }],
+        worktrees: [
+          {
+            uuid: created.uuid,
+            displayName: 'blocked-seed',
+          },
+        ],
       });
     } finally {
       warning.mockRestore();
@@ -1021,7 +1108,7 @@ describe('desktop-shared node worktree service', () => {
       repos: [],
     });
 
-    await createSingleRepoWorktree({
+    const created = await createSingleRepoWorktree({
       workspaceId: APP_ADVISOR_PROJECT_ID,
       branchName: APP_ADVISOR_WORKTREE_ID,
       baseBranch: currentBranch(repoPath),
@@ -1034,7 +1121,7 @@ describe('desktop-shared node worktree service', () => {
           'workspaces',
           APP_ADVISOR_PROJECT_ID,
           'worktree-data',
-          APP_ADVISOR_WORKTREE_ID,
+          created.uuid,
           'panel-layout-mode.json',
         ),
       ),
@@ -1121,9 +1208,16 @@ describe('desktop-shared node worktree service', () => {
 
     expect(readWorktrees(dataDir, 'single')).toMatchObject({
       worktrees: [
-        { id: 'new-branch' },
         {
-          id: 'existing',
+          uuid: ANY_WORKTREE_UUID,
+          displayName: 'new-branch',
+        },
+        {
+          ...legacyWorktreeIdentity(
+            'single',
+            'existing',
+            '2026-01-01T00:00:00.000Z',
+          ),
           lastKnownPrStatus: {
             repos: [
               {
@@ -1236,9 +1330,16 @@ describe('desktop-shared node worktree service', () => {
     });
     expect(readWorktrees(dataDir, 'single')).toMatchObject({
       worktrees: [
-        { id: 'new-branch' },
         {
-          id: 'existing',
+          uuid: ANY_WORKTREE_UUID,
+          displayName: 'new-branch',
+        },
+        {
+          ...legacyWorktreeIdentity(
+            'single',
+            'existing',
+            '2026-01-01T00:00:00.000Z',
+          ),
           lastKnownPrStatus: {
             repos: [
               {
@@ -1305,9 +1406,16 @@ describe('desktop-shared node worktree service', () => {
     });
     expect(readWorktrees(dataDir, 'single')).toMatchObject({
       worktrees: [
-        { id: 'new-branch' },
         {
-          id: 'existing',
+          uuid: ANY_WORKTREE_UUID,
+          displayName: 'new-branch',
+        },
+        {
+          ...legacyWorktreeIdentity(
+            'single',
+            'existing',
+            '2026-01-01T00:00:00.000Z',
+          ),
           lastKnownPrStatus: {
             repos: [
               { status: { mergeQueue: withoutPhase } },
@@ -1420,9 +1528,16 @@ describe('desktop-shared node worktree service', () => {
     // state is dropped without discarding its otherwise valid row.
     expect(persisted).toMatchObject({
       worktrees: [
-        { id: 'new-branch' },
         {
-          id: 'existing',
+          uuid: ANY_WORKTREE_UUID,
+          displayName: 'new-branch',
+        },
+        {
+          ...legacyWorktreeIdentity(
+            'single',
+            'existing',
+            '2026-01-01T00:00:00.000Z',
+          ),
           lastKnownPrStatus: {
             repos: [
               {
@@ -1494,7 +1609,7 @@ describe('desktop-shared node worktree service', () => {
       'workspaces',
       'multi',
       'worktrees',
-      created.id,
+      created.displayName,
     );
     const childPath = path.join(rootPath, 'repos', 'child');
     expect(fs.existsSync(path.join(rootPath, '.git'))).toBe(true);
@@ -1510,7 +1625,13 @@ describe('desktop-shared node worktree service', () => {
       fs.readFileSync(path.join(rootPath, 'CLAUDE.md'), 'utf8'),
     );
     expect(readWorktrees(dataDir, 'multi')).toMatchObject({
-      worktrees: [{ id: created.id, branchName: 'feature' }],
+      worktrees: [
+        {
+          uuid: created.uuid,
+          displayName: created.displayName,
+          branchName: 'feature',
+        },
+      ],
     });
   });
 
@@ -1591,7 +1712,7 @@ describe('desktop-shared node worktree service', () => {
       'workspaces',
       'multi',
       'worktrees',
-      created.id,
+      created.displayName,
     );
     const childPath = path.join(rootPath, 'repos', 'child');
     expect(fs.existsSync(path.join(rootPath, '.git'))).toBe(true);
@@ -1623,7 +1744,13 @@ describe('desktop-shared node worktree service', () => {
       ).toBe(layout === 'reverse alias' && process.platform !== 'win32');
     }
     expect(readWorktrees(dataDir, 'multi')).toMatchObject({
-      worktrees: [{ id: created.id, branchName: 'feature' }],
+      worktrees: [
+        {
+          uuid: created.uuid,
+          displayName: created.displayName,
+          branchName: 'feature',
+        },
+      ],
     });
   });
 
@@ -1710,14 +1837,19 @@ describe('desktop-shared node worktree service', () => {
         'workspaces',
         'multi',
         'worktrees',
-        created.id,
+        created.displayName,
       );
       expect(fs.existsSync(path.join(root, '.git'))).toBe(true);
       expect(fs.existsSync(path.join(root, 'repos', 'child', '.git'))).toBe(
         true,
       );
       expect(readWorktrees(dataDir, 'multi')).toMatchObject({
-        worktrees: [{ id: created.id }],
+        worktrees: [
+          {
+            uuid: created.uuid,
+            displayName: created.displayName,
+          },
+        ],
       });
       if (tracked) {
         if (layout === 'directory')
@@ -1897,13 +2029,20 @@ describe('desktop-shared node worktree service', () => {
     expect(readWorktrees(dataDir, 'tracked-multi')).toMatchObject({
       worktrees: [
         {
-          id: created.id,
+          uuid: created.uuid,
+          displayName: created.displayName,
           trackedRepoBaseBranches: {
             [WORKSPACE_ROOT_REPO_ID]: baseBranch,
             child: baseBranch,
           },
         },
-        { id: 'existing' },
+        {
+          ...legacyWorktreeIdentity(
+            'tracked-multi',
+            'existing',
+            '2026-01-01T00:00:00.000Z',
+          ),
+        },
       ],
     });
     expect(
@@ -1914,7 +2053,7 @@ describe('desktop-shared node worktree service', () => {
             'workspaces',
             'tracked-multi',
             'worktree-data',
-            created.id,
+            created.uuid,
             'panel-layout-mode.json',
           ),
           'utf8',
@@ -1989,16 +2128,23 @@ describe('desktop-shared node worktree service', () => {
       'utf8',
     );
 
-    await createSingleRepoWorktree({
+    const created = await createSingleRepoWorktree({
       workspaceId: 'metadata',
       branchName: 'new-worktree',
     });
 
     expect(readWorktrees(dataDir, 'metadata')).toMatchObject({
       worktrees: [
-        { id: 'new-worktree' },
         {
-          id: 'existing',
+          uuid: created.uuid,
+          displayName: 'new-worktree',
+        },
+        {
+          ...legacyWorktreeIdentity(
+            'metadata',
+            'existing',
+            '2026-01-01T00:00:00.000Z',
+          ),
           pinned: true,
           lastTouchedAt: '2026-09-15T12:00:00.000Z',
           branchPromptSent: true,
@@ -2045,9 +2191,17 @@ describe('desktop-shared node worktree service', () => {
       repoPath,
       repos: [],
     });
+    writeVersion2Worktrees(dataDir, 'single', [
+      {
+        uuid: CLI_ENTRIES_WORKTREE_UUID,
+        displayName: 'any-worktree',
+        branchName: 'any-worktree',
+        createdAt: 'now',
+      },
+    ]);
 
     await expect(
-      listWorktreeCliRepoEntries('single', 'any-worktree'),
+      listWorktreeCliRepoEntries('single', CLI_ENTRIES_WORKTREE_UUID),
     ).resolves.toEqual([]);
   });
 
@@ -2065,6 +2219,14 @@ describe('desktop-shared node worktree service', () => {
       sourceRepoPath,
       repos: [{ id: 'child', name: 'Child', repoPath: childRepoPath }],
     });
+    writeVersion2Worktrees(dataDir, 'multi-entries', [
+      {
+        uuid: CLI_ENTRIES_WORKTREE_UUID,
+        displayName: 'wt-entries',
+        branchName: 'wt-entries',
+        createdAt: 'now',
+      },
+    ]);
     const childWorktreePath = path.join(
       dataDir,
       'workspaces',
@@ -2078,7 +2240,7 @@ describe('desktop-shared node worktree service', () => {
 
     const entries = await listWorktreeCliRepoEntries(
       'multi-entries',
-      'wt-entries',
+      CLI_ENTRIES_WORKTREE_UUID,
     );
 
     expect(entries).toEqual([
@@ -2112,6 +2274,14 @@ describe('desktop-shared node worktree service', () => {
       type: 'multi-repo',
       repos: [{ id: 'child', name: 'Child', repoPath: childRepoPath }],
     });
+    writeVersion2Worktrees(dataDir, 'multi-no-source', [
+      {
+        uuid: NO_SOURCE_WORKTREE_UUID,
+        displayName: 'wt-no-source',
+        branchName: 'wt-no-source',
+        createdAt: 'now',
+      },
+    ]);
     const childWorktreePath = path.join(
       dataDir,
       'workspaces',
@@ -2125,7 +2295,7 @@ describe('desktop-shared node worktree service', () => {
 
     const entries = await listWorktreeCliRepoEntries(
       'multi-no-source',
-      'wt-no-source',
+      NO_SOURCE_WORKTREE_UUID,
     );
 
     expect(entries).toEqual([
@@ -2146,6 +2316,14 @@ describe('desktop-shared node worktree service', () => {
       type: 'multi-repo',
       repos: [],
     });
+    writeVersion2Worktrees(dataDir, 'multi-git-root', [
+      {
+        uuid: GIT_ROOT_WORKTREE_UUID,
+        displayName: 'wt-git-root',
+        branchName: 'wt-git-root',
+        createdAt: 'now',
+      },
+    ]);
     const worktreeRootPath = path.join(
       dataDir,
       'workspaces',
@@ -2157,7 +2335,7 @@ describe('desktop-shared node worktree service', () => {
 
     const entries = await listWorktreeCliRepoEntries(
       'multi-git-root',
-      'wt-git-root',
+      GIT_ROOT_WORKTREE_UUID,
     );
 
     expect(entries).toEqual([
@@ -2188,6 +2366,14 @@ describe('desktop-shared node worktree service', () => {
         { id: 'missing', name: 'Missing', repoPath: missingRepoPath },
       ],
     });
+    writeVersion2Worktrees(dataDir, 'multi-skip', [
+      {
+        uuid: SKIP_WORKTREE_UUID,
+        displayName: 'wt-skip',
+        branchName: 'wt-skip',
+        createdAt: 'now',
+      },
+    ]);
     const presentWorktreePath = path.join(
       dataDir,
       'workspaces',
@@ -2200,7 +2386,10 @@ describe('desktop-shared node worktree service', () => {
     fs.mkdirSync(presentWorktreePath, { recursive: true });
     // Deliberately no on-disk dir for the "missing" repo's checkout.
 
-    const entries = await listWorktreeCliRepoEntries('multi-skip', 'wt-skip');
+    const entries = await listWorktreeCliRepoEntries(
+      'multi-skip',
+      SKIP_WORKTREE_UUID,
+    );
 
     expect(entries).toEqual([
       {
@@ -2246,7 +2435,7 @@ describe('desktop-shared node worktree service', () => {
       'matching',
     );
     matching.project_id = 'workspace-a';
-    matching.worktree_id = 'worktree-a';
+    matching.worktree_id = MATCHING_PIPELINE_WORKTREE_UUID;
     matching.status = 'success';
     const other = createInitialState(
       normalized,
@@ -2254,7 +2443,7 @@ describe('desktop-shared node worktree service', () => {
       'other',
     );
     other.project_id = 'workspace-b';
-    other.worktree_id = 'worktree-b';
+    other.worktree_id = OTHER_PIPELINE_WORKTREE_UUID;
     other.status = 'success';
     await saveExecutionState(other, executionsDir);
     await saveExecutionState(matching, executionsDir);
@@ -2262,7 +2451,7 @@ describe('desktop-shared node worktree service', () => {
     await expect(
       listWorktreePipelineExecutions({
         workspaceId: 'workspace-a',
-        worktreeId: 'worktree-a',
+        worktreeId: MATCHING_PIPELINE_WORKTREE_UUID,
         limit: 1,
       }),
     ).resolves.toEqual([
@@ -2329,7 +2518,8 @@ describe('desktop-shared node worktree service', () => {
     expect(readWorktrees(dataDir, 'ws')).toMatchObject({
       worktrees: [
         {
-          id: 'wt',
+          uuid: ANY_WORKTREE_UUID,
+          displayName: 'wt',
           creation: { operationId: state.reservations[0]?.reservationId },
         },
       ],
@@ -2349,8 +2539,16 @@ describe('desktop-shared node worktree service', () => {
       repos: [],
     });
     const worktreeDir = path.join(dataDir, 'workspaces/ws/worktrees/wt');
-    fs.mkdirSync(worktreeDir, { recursive: true });
-    fs.writeFileSync(path.join(worktreeDir, 'winner.txt'), 'winner');
+    // Allocation skips a checkout that is already there, so the occupant
+    // arrives after the reservation, just before Git adds the checkout.
+    const actualGit = cliReads.runGit;
+    jest.spyOn(cliReads, 'runGit').mockImplementation(async (args, cwd) => {
+      if (args[0] === 'worktree' && args[1] === 'add') {
+        fs.mkdirSync(worktreeDir, { recursive: true });
+        fs.writeFileSync(path.join(worktreeDir, 'winner.txt'), 'winner');
+      }
+      return actualGit(args, cwd);
+    });
     const fsPromises =
       jest.requireActual<typeof FsPromises>('node:fs/promises');
     const remove = jest.spyOn(fsPromises, 'rm');

@@ -9,6 +9,7 @@
 // reconnect delays run on demand. A change here is a behaviour change:
 // re-record deliberately with `pnpm test <this file> -u` and review the diff.
 import { execFileSync } from 'node:child_process';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import {
   mkdirSync,
   mkdtempSync,
@@ -86,6 +87,8 @@ const ORG_ID = 'org-golden';
 const API_KEY = 'csk_shared_plans_golden';
 const API = `/api/v1/${BRAND.web.apiNamespace}`;
 const FIXED_TIME = '2026-11-01T12:00:00.000Z';
+/** The seeded legacy row is read, and published, under this UUID. */
+const WORKTREE_UUID = deriveWorktreeUuid(WORKSPACE_ID, WORKTREE_ID, FIXED_TIME);
 const CREDENTIALED_REMOTE =
   'https://deploy-user:secret-token@git.example.test/acme/widgets.git?ref=x#frag';
 const realSetTimeout = setTimeout;
@@ -1156,6 +1159,7 @@ describe('shared plan collaboration (CAN-4166 golden)', () => {
       'startup sync',
     );
     await syncSettled(planA.id);
+    expect(inventory.map((entry) => entry.worktreeId)).toEqual([WORKTREE_UUID]);
     expect(
       stable({
         inventory: inventory.map((entry) => ({

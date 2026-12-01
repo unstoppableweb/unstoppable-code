@@ -238,19 +238,35 @@ function AiGatewaySetupDialogBody({
 }
 
 /**
+ * The shared Connect, models and Save flow, with the stored gateway read
+ * first so a save carries its revision and keeps its models: the body of the
+ * setup dialog, and of a gateway row that sets it up in place (first run).
+ */
+export function AiGatewaySetupPanel({
+  host,
+  testIdPrefix,
+  ...body
+}: Omit<AiGatewaySetupDialogProps, 'onClose'>): JSX.Element {
+  const content = (
+    <AiGatewaySetupDialogBody {...body} testIdPrefix={testIdPrefix} />
+  );
+  return host === undefined ? (
+    content
+  ) : (
+    <SettingsHostProvider host={host}>{content}</SettingsHostProvider>
+  );
+}
+
+/**
  * The shared Connect, models and Save flow in a dialog. Closing drops what
  * was typed and found. A key a successful Connect saved stays saved, but
  * closing never saves or turns on the gateway.
  */
 export function AiGatewaySetupDialog({
-  host,
   onClose,
   testIdPrefix,
-  ...body
+  ...panel
 }: AiGatewaySetupDialogProps): JSX.Element {
-  const content = (
-    <AiGatewaySetupDialogBody {...body} testIdPrefix={testIdPrefix} />
-  );
   return (
     <DialogModal
       title="AI gateway"
@@ -259,11 +275,7 @@ export function AiGatewaySetupDialog({
       dataTestId={`${testIdPrefix}-dialog`}
       onClose={onClose}
     >
-      {host === undefined ? (
-        content
-      ) : (
-        <SettingsHostProvider host={host}>{content}</SettingsHostProvider>
-      )}
+      <AiGatewaySetupPanel {...panel} testIdPrefix={testIdPrefix} />
     </DialogModal>
   );
 }

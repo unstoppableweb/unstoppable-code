@@ -3,6 +3,7 @@ import {
   isProjectOwnerAllowedAppAdvisorAccess,
   normalizeAppAdvisorProjectAgentAccess,
 } from '@canopy/desktop-shared/lib/app-advisor-project-agent-access';
+import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { logMainProcessWarn } from './main-process-logging';
 import {
   resolveProjectSavedOwner,
@@ -14,11 +15,16 @@ import { getWorkspaceContextService } from './workspace-context-service';
 /** Typed error code for every App Advisor access refusal. */
 export const ADVISOR_ACCESS_DISABLED = 'advisor_access_disabled' as const;
 
-export const ADVISOR_ACCESS_DISABLED_MESSAGE =
-  'Orchestrator access is turned off for agents in this project. The user controls this in Settings > Orchestrator.';
+// Names the row on the Permissions page (`AppAdvisorProjectAgentAccessControl`).
+export const ADVISOR_ACCESS_DISABLED_MESSAGE = `${ORCHESTRATOR_LABEL} access is turned off for agents in this project. The user controls this in Settings → Permissions → ${ORCHESTRATOR_LABEL} access.`;
 
 let currentAccess: AppAdvisorProjectAgentAccess =
   normalizeAppAdvisorProjectAgentAccess(undefined);
+let accessRevision = 0;
+
+export function getAppAdvisorProjectAgentAccessRevision(): number {
+  return accessRevision;
+}
 
 const accessChangeListeners = new Set<() => void>();
 
@@ -29,6 +35,7 @@ export function setAppAdvisorProjectAgentAccess(value: unknown): void {
   // invalidate watcher and delivery authority.
   if (JSON.stringify(next) === JSON.stringify(currentAccess)) return;
   currentAccess = next;
+  accessRevision += 1;
   accessChangeListeners.forEach((listener) => {
     try {
       listener();
@@ -119,5 +126,5 @@ export async function decideAppAdvisorAccessForCaller(
 }
 
 export function resetAppAdvisorProjectAgentAccessForTests(): void {
-  currentAccess = normalizeAppAdvisorProjectAgentAccess(undefined);
+  setAppAdvisorProjectAgentAccess(undefined);
 }

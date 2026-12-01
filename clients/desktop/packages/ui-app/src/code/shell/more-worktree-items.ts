@@ -48,6 +48,10 @@ export interface ArchivedMoreWorktreeItemInput {
   readonly branch?: string;
   readonly insertions?: number;
   readonly deletions?: number;
+  /** What it cost, already formatted. */
+  readonly costLabel?: string;
+  /** How much disk it uses, already formatted. */
+  readonly sizeLabel?: string;
   /** When it reached its state. */
   readonly date: string;
   readonly expiresAt?: number | string | null;
@@ -132,6 +136,8 @@ export function archivedMoreWorktreeItem(
     ...(input.branch === undefined ? {} : { branch: input.branch }),
     ...(input.insertions === undefined ? {} : { insertions: input.insertions }),
     ...(input.deletions === undefined ? {} : { deletions: input.deletions }),
+    ...(input.costLabel === undefined ? {} : { costLabel: input.costLabel }),
+    ...(input.sizeLabel === undefined ? {} : { sizeLabel: input.sizeLabel }),
     ...(restoreNote === undefined ? {} : { restoreNote }),
     ...(input.note === undefined ? {} : { note: input.note }),
   };

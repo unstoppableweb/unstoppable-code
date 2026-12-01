@@ -17,6 +17,9 @@ import { formatWorktreePrepareFailure } from '@canopy/ui-shared';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import { isRetiredTemporaryWorkspace } from '@canopy/desktop-shared/lib/workspace-visibility';
 import { offerLifecycleJournalQuarantine } from '@canopy/app-state';
+import { purgeTerminalWorktree } from '@canopy/app-state/terminal';
+import { worktreeNameFromId } from '@canopy/protocol/worktree-branch-names';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { create } from 'zustand';
 import { arrayMove } from '@dnd-kit/sortable';
 import {
@@ -103,6 +106,10 @@ import { useGitHubStore } from './githubStore';
 import { useHooksStore } from './hooksStore';
 import { usePipelineRunsStore } from './pipelineRunsStore';
 import {
+  resetWorktreeIncarnationRendererState,
+  trackWorktreeIncarnations,
+} from './worktreeIncarnations';
+import {
   applyProjectMetadataChanges,
   buildDiffStatsChangeSignature,
   buildDiffStatsState,
@@ -147,6 +154,7 @@ import {
   createWorkspaceRepoScriptDescriptor,
 } from '@/lib/scriptDescriptors';
 import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
+import { nonBlankName, worktreeNameForId } from '@/lib/worktreeNameForId';
 import { registerCoworkWorkspaceIds } from '@/lib/cowork-registry';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { resolveSidebarSortMode } from '@/lib/sidebar-ordering';
@@ -219,6 +227,7 @@ interface PendingWorkspaceRepair {
   workspaceId: string;
   workspaceName: string;
   id: string;
+  displayName: string;
   branchName: string;
   repairIssues: WorkspaceWorktreeRepairIssue[];
   existingBranch?: string;
@@ -1150,7 +1159,7 @@ function projectFirstProjectsLoadLists(
           remainingWorktreeInspections--;
           let id: unknown;
           try {
-            id = worktrees[worktreeIndex]?.id;
+            id = worktrees[worktreeIndex]?.uuid;
           } catch {
             invalidIdCount++;
             continue;
@@ -1388,12 +1397,12 @@ function isArchiveSuppressedWorktree(
     suppressedKeys.has(
       createArchiveSuppressedWorktreeKey(
         projectId,
-        worktree.id,
+        worktree.uuid,
         worktree.createdAt,
       ),
     ) ||
     suppressedKeys.has(
-      createArchiveSuppressedWorktreeKey(projectId, worktree.id),
+      createArchiveSuppressedWorktreeKey(projectId, worktree.uuid),
     )
   );
 }
@@ -1452,10 +1461,10 @@ function reorderVisibleWorktrees(
 ): WorktreeData[] {
   const visibleWorktrees = worktrees.filter((worktree) => !worktree.hidden);
   const oldIndex = visibleWorktrees.findIndex(
-    (worktree) => worktree.id === activeWorktreeId,
+    (worktree) => worktree.uuid === activeWorktreeId,
   );
   const newIndex = visibleWorktrees.findIndex(
-    (worktree) => worktree.id === overWorktreeId,
+    (worktree) => worktree.uuid === overWorktreeId,
   );
 
   if (oldIndex < 0 || newIndex < 0 || oldIndex === newIndex) {
@@ -1499,9 +1508,9 @@ function flattenCurrentWorktreeGrouping(
   const defaultBranchNames = new Set<string>();
 
   for (const worktree of project.worktrees) {
-    const key = createDiffStatsKey(project.id, worktree.id);
+    const key = createDiffStatsKey(project.id, worktree.uuid);
     baseBranchByWorktreeId.set(
-      worktree.id,
+      worktree.uuid,
       key in state.baseBranches
         ? state.baseBranches[key]
         : resolveTrackedBaseBranchFallback(project.type, worktree),
@@ -1646,7 +1655,7 @@ function carryWorktreeEffective(
     const before = previousById.get(item.id);
     if (!before || before.type === 'cowork' || !before.worktreeEffective)
       return item;
-    const listed = new Set(item.worktrees.map((worktree) => worktree.id));
+    const listed = new Set(item.worktrees.map((worktree) => worktree.uuid));
     const kept = Object.fromEntries(
       Object.entries(before.worktreeEffective).filter(([id]) => listed.has(id)),
     );
@@ -1709,7 +1718,7 @@ function updateWorktreeLastKnownPrStatus(
     return {
       ...item,
       worktrees: item.worktrees.map((worktree) =>
-        worktree.id === worktreeId
+        worktree.uuid === worktreeId
           ? { ...worktree, lastKnownPrStatus: status }
           : worktree,
       ),
@@ -1731,7 +1740,7 @@ function clearWorktreePrStateForBranchChange(
     return {
       ...item,
       worktrees: item.worktrees.map((worktree) => {
-        if (worktree.id !== worktreeId) {
+        if (worktree.uuid !== worktreeId) {
           return worktree;
         }
 
@@ -1770,7 +1779,7 @@ function applyDependentBaseBranchUpdatesToItems(
       ...item,
       worktrees: item.worktrees.map((worktree) => {
         const worktreeUpdates = updatesByWorktree.get(
-          createDiffStatsKey(item.id, worktree.id),
+          createDiffStatsKey(item.id, worktree.uuid),
         );
         if (!worktreeUpdates || worktreeUpdates.length === 0) {
           return worktree;
@@ -1952,7 +1961,7 @@ function mergePersistedPrStatuses(
     return {
       ...item,
       worktrees: item.worktrees.map((worktree) => {
-        const key = createDiffStatsKey(item.id, worktree.id);
+        const key = createDiffStatsKey(item.id, worktree.uuid);
         if (!Object.prototype.hasOwnProperty.call(prStatuses, key)) {
           return worktree;
         }
@@ -1993,7 +2002,7 @@ function updateWorktreeSeenPipelineExecutionIds(
     return {
       ...item,
       worktrees: item.worktrees.map((worktree) => {
-        if (worktree.id !== worktreeId) {
+        if (worktree.uuid !== worktreeId) {
           return worktree;
         }
 
@@ -2061,7 +2070,7 @@ function pruneStaleSeenPipelineExecutionIds(
         }
 
         const activeIds =
-          activeExecutionIdsByWorktree[`${item.id}/${worktree.id}`] ??
+          activeExecutionIdsByWorktree[`${item.id}/${worktree.uuid}`] ??
           new Set<string>();
         const nextIds = currentIds.filter((id) => activeIds.has(id));
         if (
@@ -2152,6 +2161,7 @@ function omitAppliedProjectWorktreeHooksForKey(
 
 type CreatedWorktreeRegistration = {
   id: string;
+  displayName: string;
   branchName: string;
   createdAt?: string;
   trackedBaseBranch?: string | null;
@@ -2172,11 +2182,16 @@ type CreatedWorktreeRegistration = {
 export interface CreateWorktreeOptions {
   sidebarItemGroupId?: string;
   /**
-   * A client-claimed worktree id. Main honors it when free and generator-shaped
-   * for its mode, and otherwise names the worktree; the created id is
-   * authoritative.
+   * A client-claimed worktree id (a UUID). Main keeps it when no worktree
+   * holds it; the created id is authoritative.
    */
   worktreeId?: string;
+  /**
+   * A client-claimed worktree name. Main honors it as the checkout's display
+   * name when free and generator-shaped for its mode, and otherwise names the
+   * worktree.
+   */
+  worktreeName?: string;
   baseWorktreeId?: string;
   baseBranch?: string;
   select?: boolean;
@@ -2226,7 +2241,7 @@ export async function finalizeCreatedWorktree(
   const existingWorktree =
     existingProject && existingProject.type !== 'cowork'
       ? existingProject.worktrees.find(
-          (candidate) => candidate.id === created.id,
+          (candidate) => candidate.uuid === created.id,
         )
       : undefined;
   const existingWorktreeEffective =
@@ -2235,7 +2250,8 @@ export async function finalizeCreatedWorktree(
       : undefined;
   const worktree: WorktreeData = {
     ...existingWorktree,
-    id: created.id,
+    uuid: created.id,
+    displayName: created.displayName,
     branchName:
       bufferedReadyEvent?.branchName ??
       existingWorktree?.branchName ??
@@ -2274,10 +2290,10 @@ export async function finalizeCreatedWorktree(
       getCreatedWorktreeEffective(created) ??
       existingWorktreeEffective;
     const nextWorktrees = project.worktrees.some(
-      (candidate) => candidate.id === worktree.id,
+      (candidate) => candidate.uuid === worktree.uuid,
     )
       ? project.worktrees.map((candidate) =>
-          candidate.id === worktree.id ? worktree : candidate,
+          candidate.uuid === worktree.uuid ? worktree : candidate,
         )
       : // Mirrors main: a new worktree leads the persisted manual order.
         [worktree, ...project.worktrees];
@@ -2289,7 +2305,7 @@ export async function finalizeCreatedWorktree(
         worktrees: nextWorktrees,
         worktreeEffective: {
           ...(project.worktreeEffective ?? {}),
-          [worktree.id]: worktreeEffective,
+          [worktree.uuid]: worktreeEffective,
         },
       };
     }
@@ -2310,14 +2326,14 @@ export async function finalizeCreatedWorktree(
     projects: updatedProjects,
     pendingScrollToWorktree: {
       projectId,
-      worktreeId: worktree.id,
+      worktreeId: worktree.uuid,
       reason: 'created',
     },
     ...(seededBaseBranch
       ? {
           baseBranches: {
             ...get().baseBranches,
-            [createDiffStatsKey(projectId, worktree.id)]: seededBaseBranch,
+            [createDiffStatsKey(projectId, worktree.uuid)]: seededBaseBranch,
           },
         }
       : {}),
@@ -2326,9 +2342,9 @@ export async function finalizeCreatedWorktree(
     if (options.eagerChat && !existingWorktree && !bufferedFailedEvent) {
       useChatStore
         .getState()
-        .selectWorktree(projectId, worktree.id, { newlyCreated: true });
+        .selectWorktree(projectId, worktree.uuid, { newlyCreated: true });
     } else {
-      useChatStore.getState().selectWorktree(projectId, worktree.id);
+      useChatStore.getState().selectWorktree(projectId, worktree.uuid);
     }
   }
   options.onRegistered?.(worktree);
@@ -2362,13 +2378,13 @@ export async function finalizeCreatedWorktree(
     // no chat hooks at all, so this is cheap when unused.
     void get().inspectHookChatPluginDependencies(
       projectId,
-      worktree.id,
+      worktree.uuid,
       worktree.branchName,
     );
     // Same for source-controlled `canopy.json.plugins` recommendations.
     // The inspector returns nothing actionable when no recommendations are
     // declared, so this is also cheap when unused.
-    void get().inspectRecommendedPlugins(projectId, worktree.id);
+    void get().inspectRecommendedPlugins(projectId, worktree.uuid);
   }
   const trailingFailedEvent = bufferedWorktreeGitFailedEvents.get(lifecycleKey);
   if (trailingFailedEvent) {
@@ -2380,7 +2396,7 @@ export async function finalizeCreatedWorktree(
     return (
       (finalProject && finalProject.type !== 'cowork'
         ? finalProject.worktrees.find(
-            (candidate) => candidate.id === worktree.id,
+            (candidate) => candidate.uuid === worktree.uuid,
           )
         : undefined) ?? null
     );
@@ -2427,7 +2443,7 @@ function hasWorktreeRow(
     (project) =>
       project.id === projectId &&
       project.type !== 'cowork' &&
-      project.worktrees.some((worktree) => worktree.id === worktreeId),
+      project.worktrees.some((worktree) => worktree.uuid === worktreeId),
   );
 }
 
@@ -2482,7 +2498,7 @@ function applyWorktreeGitReadyEvent(
       const updatedProject = {
         ...project,
         worktrees: project.worktrees.map((wt) =>
-          wt.id === worktreeId ? markWorktreeGitReady(wt, branchName) : wt,
+          wt.uuid === worktreeId ? markWorktreeGitReady(wt, branchName) : wt,
         ),
       };
 
@@ -2617,7 +2633,7 @@ function applyWorkspaceWorktreeUpdatedEvent(
 
     let projectApplied = false;
     const worktrees = project.worktrees.map((worktree) => {
-      if (worktree.id !== updatedWorktree.id) {
+      if (worktree.uuid !== updatedWorktree.uuid) {
         return worktree;
       }
       applied = true;
@@ -2723,7 +2739,7 @@ function applyWorktreeGitFailedEvent(
       return {
         ...project,
         worktrees: project.worktrees.map((worktree) =>
-          worktree.id === worktreeId
+          worktree.uuid === worktreeId
             ? markWorktreeGitFailed(worktree, event.healthIssue)
             : worktree,
         ),
@@ -2762,6 +2778,10 @@ function applyWorktreeNeedsRepairEvent(
     (candidate) => candidate.id === projectId,
   );
   const workspaceName = project ? getWorkspaceDisplayName(project) : projectId;
+  const worktree =
+    project && project.type !== 'cowork'
+      ? project.worktrees.find((candidate) => candidate.uuid === worktreeId)
+      : undefined;
 
   // The row is about to disappear; a selection pointing at it would strand
   // the Code page on a nonexistent worktree behind the repair modal.
@@ -2780,13 +2800,14 @@ function applyWorktreeNeedsRepairEvent(
       }
       return {
         ...candidate,
-        worktrees: candidate.worktrees.filter((wt) => wt.id !== worktreeId),
+        worktrees: candidate.worktrees.filter((wt) => wt.uuid !== worktreeId),
       };
     }),
     pendingWorkspaceRepair: {
       workspaceId: projectId,
       workspaceName,
       id: worktreeId,
+      displayName: worktree?.displayName ?? branchName,
       branchName,
       repairIssues,
       ...(event.existingBranch ? { existingBranch: event.existingBranch } : {}),
@@ -3394,8 +3415,9 @@ async function beginArchiveUiRemoval(
   );
   const createdAt =
     archivedProject && archivedProject.type !== 'cowork'
-      ? archivedProject.worktrees.find((worktree) => worktree.id === worktreeId)
-          ?.createdAt
+      ? archivedProject.worktrees.find(
+          (worktree) => worktree.uuid === worktreeId,
+        )?.createdAt
       : undefined;
   markArchiveSuppressedWorktree(projectId, worktreeId, createdAt);
 
@@ -3403,7 +3425,7 @@ async function beginArchiveUiRemoval(
   const updatedProjects = previousProjects.flatMap((p) => {
     if (p.id !== projectId || p.type === 'cowork') return p;
     const worktrees = flattenCurrentWorktreeGrouping(p, get()).filter(
-      (wt) => wt.id !== worktreeId,
+      (wt) => wt.uuid !== worktreeId,
     );
     // Deletion retention is always on: removing the last worktree of a
     // temporary multi-repo workspace leaves a retained container behind, so
@@ -3494,13 +3516,13 @@ async function beginArchiveUiRemoval(
     remainingWorktreeOrder:
       !updatedProject || updatedProject.type === 'cowork'
         ? []
-        : updatedProject.worktrees.map((worktree) => worktree.id),
+        : updatedProject.worktrees.map((worktree) => worktree.uuid),
     expectedRemainingWorktreeOrder:
       !archivedProject || archivedProject.type === 'cowork'
         ? []
         : archivedProject.worktrees
-            .filter((worktree) => worktree.id !== worktreeId)
-            .map((worktree) => worktree.id),
+            .filter((worktree) => worktree.uuid !== worktreeId)
+            .map((worktree) => worktree.uuid),
   };
 }
 
@@ -3520,7 +3542,7 @@ function projectsWithRestoredWorktree(
   const previous = snapshot.previousProjects[previousIndex];
   if (!previous || previous.type === 'cowork') return current;
   const restored = previous.worktrees.find(
-    (worktree) => worktree.id === worktreeId,
+    (worktree) => worktree.uuid === worktreeId,
   );
   if (!restored) return current;
   const currentProject = current.find((project) => project.id === projectId);
@@ -3532,7 +3554,7 @@ function projectsWithRestoredWorktree(
   }
   if (
     currentProject.type === 'cowork' ||
-    currentProject.worktrees.some((worktree) => worktree.id === worktreeId)
+    currentProject.worktrees.some((worktree) => worktree.uuid === worktreeId)
   ) {
     return current;
   }
@@ -3540,21 +3562,21 @@ function projectsWithRestoredWorktree(
   // nearest later one (an overlapping removal may have hidden the earlier
   // rows); failing both, last.
   const previousAt = previous.worktrees.findIndex(
-    (worktree) => worktree.id === worktreeId,
+    (worktree) => worktree.uuid === worktreeId,
   );
   const earlierIds = new Set(
-    previous.worktrees.slice(0, previousAt).map((worktree) => worktree.id),
+    previous.worktrees.slice(0, previousAt).map((worktree) => worktree.uuid),
   );
   const laterIds = new Set(
-    previous.worktrees.slice(previousAt + 1).map((worktree) => worktree.id),
+    previous.worktrees.slice(previousAt + 1).map((worktree) => worktree.uuid),
   );
   let insertAt = -1;
   currentProject.worktrees.forEach((worktree, index) => {
-    if (earlierIds.has(worktree.id)) insertAt = index + 1;
+    if (earlierIds.has(worktree.uuid)) insertAt = index + 1;
   });
   if (insertAt < 0) {
     const laterAt = currentProject.worktrees.findIndex((worktree) =>
-      laterIds.has(worktree.id),
+      laterIds.has(worktree.uuid),
     );
     insertAt = laterAt < 0 ? currentProject.worktrees.length : laterAt;
   }
@@ -3692,6 +3714,7 @@ function cleanupArchivedWorktreeRendererState(
   // Settings deletion also archives directly, without the row's panel cleanup.
   notifyWorktreeRemoved(makeWorktreePanelKey(projectId, worktreeId));
   deselectIfSelectedWorktree(projectId, worktreeId);
+  purgeTerminalWorktree(projectId, worktreeId);
   useChatStore.getState().cleanupWorktree(projectId, worktreeId);
   useChatStore.getState().dropWorktreeQueuedState(projectId, worktreeId);
   usePipelineRunsStore.getState().dropPendingForWorktree(projectId, worktreeId);
@@ -3719,7 +3742,7 @@ export function cleanupUnlistedWorktreeRendererState(
       (project) =>
         project.id === projectId &&
         (project.type === 'cowork' ||
-          project.worktrees.some((row) => row.id === worktreeId)),
+          project.worktrees.some((row) => row.uuid === worktreeId)),
     );
   if (
     hasOwner(state.projects) ||
@@ -3874,12 +3897,15 @@ function injectReservedSplitWorktrees(
     if (hits.length === 0) {
       return project;
     }
-    const existingIds = new Set(project.worktrees.map((wt) => wt.id));
+    const existingIds = new Set(project.worktrees.map((wt) => wt.uuid));
     const additions: WorktreeData[] = hits
       .filter((entry) => !existingIds.has(entry.destinationWorktreeId))
       .map((entry) => ({
-        id: entry.destinationWorktreeId,
-        branchName: sourceWorktree?.branchName ?? entry.destinationWorktreeId,
+        uuid: entry.destinationWorktreeId,
+        displayName: sourceWorktree
+          ? worktreeNameOf(sourceWorktree)
+          : entry.repoName,
+        branchName: sourceWorktree?.branchName ?? entry.repoName,
         createdAt: sourceWorktree?.createdAt ?? new Date().toISOString(),
         setupPhase: 'git-pending',
       }));
@@ -3967,7 +3993,7 @@ function handleSplitTemporaryWorkspaceComplete(
           project.id === selected.projectId &&
           project.type !== 'cowork' &&
           project.worktrees.some(
-            (worktree) => worktree.id === selected.worktreeId,
+            (worktree) => worktree.uuid === selected.worktreeId,
           ),
       );
       if (selectedStillExists) {
@@ -3978,7 +4004,7 @@ function handleSplitTemporaryWorkspaceComplete(
           project.id === event.workspaceId &&
           project.type !== 'cowork' &&
           project.worktrees.some(
-            (worktree) => worktree.id === event.worktreeId,
+            (worktree) => worktree.uuid === event.worktreeId,
           ),
       );
       if (restoredSource) {
@@ -4600,7 +4626,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         return true;
       }
       const worktree = project.worktrees.find(
-        (item) => item.id === candidate.worktreeId,
+        (item) => item.uuid === candidate.worktreeId,
       );
       return worktree?.setupPhase !== 'git-pending';
     });
@@ -4834,7 +4860,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       const worktree =
         enqueueProject && enqueueProject.type !== 'cowork'
           ? enqueueProject.worktrees.find(
-              (candidate) => candidate.id === worktreeId,
+              (candidate) => candidate.uuid === worktreeId,
             )
           : undefined;
       if (worktree && worktree.setupPhase !== 'git-pending') {
@@ -4999,14 +5025,12 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         return;
       }
 
-      const fallbackLabel = ((): string => {
-        const project = get().projects.find((p) => p.id === projectId);
-        const worktree =
-          project && project.type !== 'cowork'
-            ? project.worktrees.find((w) => w.id === worktreeId)
-            : undefined;
-        return worktree?.branchName ?? worktreeId;
-      })();
+      const fallbackLabel = worktreeNameForId({
+        projects: get().projects,
+        projectId,
+        worktreeId,
+        liveName: (row) => row.branchName,
+      });
 
       set({
         pendingHookChatPluginInstallPrompt: {
@@ -5505,7 +5529,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
                 const summary = await window.api
                   .readWorkspaceDriftSummary({
                     workspaceId: item.id,
-                    worktreeId: worktree.id,
+                    worktreeId: worktree.uuid,
                   })
                   .catch(
                     (): WorkspaceDriftSummary => ({
@@ -5515,7 +5539,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
                     }),
                   );
                 const entry: WorkspaceDriftEntry = {
-                  key: createWorkspaceDriftKey(item.id, worktree.id),
+                  key: createWorkspaceDriftKey(item.id, worktree.uuid),
                   summary,
                 };
                 return entry;
@@ -5802,7 +5826,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         );
 
         const targetWorktree = item.worktrees.find(
-          (wt) => wt.id === worktreeId,
+          (wt) => wt.uuid === worktreeId,
         );
         const isPendingGitSetup = targetWorktree?.setupPhase === 'git-pending';
 
@@ -5815,7 +5839,10 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
           containerId: worktreeId,
           kind: 'worktree',
           name:
-            targetWorktree?.label ?? targetWorktree?.branchName ?? worktreeId,
+            nonBlankName(targetWorktree?.label) ??
+            nonBlankName(targetWorktree?.branchName) ??
+            nonBlankName(targetWorktree?.displayName) ??
+            worktreeNameFromId(worktreeId),
           ...(targetWorktree?.branchName !== undefined
             ? { branchName: targetWorktree.branchName }
             : {}),
@@ -5940,7 +5967,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
               (project) =>
                 project.id === projectId &&
                 project.type !== 'cowork' &&
-                project.worktrees.some((row) => row.id === worktreeId),
+                project.worktrees.some((row) => row.uuid === worktreeId),
             )
           )
             refreshRestoredWorktreeActivity(projectId, worktreeId);
@@ -5965,7 +5992,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
               ? {
                   ...project,
                   worktrees: project.worktrees.filter(
-                    (worktree) => worktree.id !== worktreeId,
+                    (worktree) => worktree.uuid !== worktreeId,
                   ),
                 }
               : project,
@@ -6007,7 +6034,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         );
 
         const targetWorktree = item.worktrees.find(
-          (wt) => wt.id === worktreeId,
+          (wt) => wt.uuid === worktreeId,
         );
         const isPendingGitSetup = targetWorktree?.setupPhase === 'git-pending';
 
@@ -6061,7 +6088,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
               (project) =>
                 project.id === projectId &&
                 project.type !== 'cowork' &&
-                project.worktrees.some((row) => row.id === worktreeId),
+                project.worktrees.some((row) => row.uuid === worktreeId),
             )
           )
             refreshRestoredWorktreeActivity(projectId, worktreeId);
@@ -6246,7 +6273,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         return {
           ...project,
           worktrees: project.worktrees.map((wt) =>
-            wt.id === worktreeId ? response.worktree : wt,
+            wt.uuid === worktreeId ? response.worktree : wt,
           ),
         };
       });
@@ -6364,7 +6391,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
           return {
             ...project,
             worktrees: project.worktrees.map((wt) => {
-              if (wt.id !== worktreeId) return wt;
+              if (wt.uuid !== worktreeId) return wt;
               const retargetedWorktree = { ...wt };
               delete retargetedWorktree.branchGroupingParentWorktreeId;
               if (repoId) {
@@ -6509,7 +6536,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         return {
           ...project,
           worktrees: project.worktrees.map((worktree) => {
-            if (worktree.id !== worktreeId) {
+            if (worktree.uuid !== worktreeId) {
               return worktree;
             }
             const current = normalizePausedHookKeys(
@@ -6563,7 +6590,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         return {
           ...project,
           worktrees: project.worktrees.map((worktree) => {
-            if (worktree.id !== worktreeId) {
+            if (worktree.uuid !== worktreeId) {
               return worktree;
             }
             const current = worktree.hidden === true;
@@ -6600,7 +6627,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
             let rolledBack = false;
             const worktrees = project.worktrees.map((worktree) => {
               if (
-                worktree.id !== worktreeId ||
+                worktree.uuid !== worktreeId ||
                 (worktree.hidden === true) !== hidden
               ) {
                 return worktree;
@@ -6638,7 +6665,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         return {
           ...project,
           worktrees: project.worktrees.map((worktree) => {
-            if (worktree.id !== worktreeId) {
+            if (worktree.uuid !== worktreeId) {
               return worktree;
             }
             if ((worktree.label ?? undefined) === nextLabel) {
@@ -6689,7 +6716,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         return {
           ...project,
           worktrees: project.worktrees.map((worktree) => {
-            if (worktree.id !== worktreeId) {
+            if (worktree.uuid !== worktreeId) {
               return worktree;
             }
             if ((worktree.pinned === true) === pinned) {
@@ -6721,7 +6748,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
             let rolledBack = false;
             const worktrees = project.worktrees.map((worktree) => {
               if (
-                worktree.id !== worktreeId ||
+                worktree.uuid !== worktreeId ||
                 (worktree.pinned === true) !== pinned
               ) {
                 return worktree;
@@ -6869,7 +6896,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         return {
           ...project,
           worktrees: flattenedWorktrees.map((worktree) => {
-            if (worktree.id !== worktreeId) {
+            if (worktree.uuid !== worktreeId) {
               return worktree;
             }
             const current = worktree.branchGroupingOverride;
@@ -6902,7 +6929,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
           worktreeOrder:
             updatedProject?.type === 'single-repo' ||
             updatedProject?.type === 'multi-repo'
-              ? updatedProject.worktrees.map((worktree) => worktree.id)
+              ? updatedProject.worktrees.map((worktree) => worktree.uuid)
               : undefined,
         });
         // A background load may have read before this write and replaced the
@@ -6932,7 +6959,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
           return {
             ...project,
             worktrees: project.worktrees.map((wt) => {
-              if (wt.id !== worktreeId) {
+              if (wt.uuid !== worktreeId) {
                 return wt;
               }
 
@@ -7046,7 +7073,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
             return {
               ...project,
               worktrees: project.worktrees.map((wt) =>
-                wt.id === event.worktreeId ? { ...wt, discovery } : wt,
+                wt.uuid === event.worktreeId ? { ...wt, discovery } : wt,
               ),
             };
           });
@@ -7175,7 +7202,9 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
           'Split project is only available for temporary multi-repo projects',
         );
       }
-      const sourceWorktree = item.worktrees.find((wt) => wt.id === worktreeId);
+      const sourceWorktree = item.worktrees.find(
+        (wt) => wt.uuid === worktreeId,
+      );
 
       deselectIfSelectedWorktree(projectId, worktreeId);
       await stopRunningScripts(projectId, worktreeId);
@@ -7271,6 +7300,11 @@ useProjectsStore.subscribe((state, previousState) => {
       .filter((project) => project.type === 'cowork')
       .map((project) => project.id),
   );
+  // A worktree restored with its archived UUID returns under the same key:
+  // drop what the renderer cached for the archived incarnation.
+  for (const returned of trackWorktreeIncarnations(state.projects)) {
+    resetWorktreeIncarnationRendererState(returned);
+  }
   // Deleting a project through the discard path skips per-worktree cleanup, and
   // nothing can send from its chats again to clear their Ollama failures.
   const retainedIds = new Set(state.projects.map((project) => project.id));

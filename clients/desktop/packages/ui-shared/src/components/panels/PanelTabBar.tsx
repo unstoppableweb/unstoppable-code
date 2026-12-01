@@ -125,6 +125,11 @@ export interface PanelTabBarProps {
    */
   canCloseTab?: (tab: PanelTabModel) => boolean;
   /**
+   * Whether a tab may be dragged. Omitted, every tab may be, as `draggable`
+   * allows. A Bot's Primary tab stays first (BOTS-09).
+   */
+  canDragTab?: (tab: PanelTabModel) => boolean;
+  /**
    * Matches {@link PanelIntentCallbacks.onReorderTab}: a same-group tab-strip
    * drop reorders the tab to its final index. Omitted, same-group strip drops
    * do nothing.
@@ -532,6 +537,7 @@ function PanelTabBarComponent({
   onCloseTab,
   onTabIntent,
   canCloseTab,
+  canDragTab,
   onReorderTab,
   onMovePanel,
   canMovePanelHere,
@@ -1168,6 +1174,7 @@ function PanelTabBarComponent({
     const fullIndex = tabs.findIndex((t) => t.panelId === tab.panelId);
     const isActive = tab.panelId === activePanelId;
     const tabIsPinned = tab.pinned === true;
+    const tabDraggable = draggable && (canDragTab?.(tab) ?? true);
     const icon = renderTabIcon?.(tab);
     const title = getTabTitle?.(tab) ?? tab.title;
     const privateTitle = isTabTitlePrivate?.(tab) === true;
@@ -1244,7 +1251,7 @@ function PanelTabBarComponent({
             : undefined
         }
         tabIndex={tab.panelId === rovingPanelId ? 0 : -1}
-        draggable={draggable}
+        draggable={tabDraggable}
         ref={(element): void => {
           if (element) {
             tabElementsRef.current.set(tab.panelId, element);
@@ -1275,9 +1282,9 @@ function PanelTabBarComponent({
         // Hovering a tab comes before dragging it; a press with no hover
         // first (touch, pen) asks again.
         onPointerEnter={
-          draggable || onTabIntent
+          tabDraggable || onTabIntent
             ? (event): void => {
-                if (draggable) liveReorder.prepare?.(event);
+                if (tabDraggable) liveReorder.prepare?.(event);
                 onTabIntent?.(groupId, tab, 'start', 'pointer');
               }
             : undefined
@@ -1303,13 +1310,13 @@ function PanelTabBarComponent({
               }
             : undefined
         }
-        onPointerDown={draggable ? liveReorder.prepare : undefined}
+        onPointerDown={tabDraggable ? liveReorder.prepare : undefined}
         onDragStart={(event): void => {
-          if (!draggable) return;
+          if (!tabDraggable) return;
           handleTabDragStart(event, tab.panelId);
         }}
         onDragEnd={(): void => {
-          if (!draggable) return;
+          if (!tabDraggable) return;
           handleTabDragEnd();
         }}
       >

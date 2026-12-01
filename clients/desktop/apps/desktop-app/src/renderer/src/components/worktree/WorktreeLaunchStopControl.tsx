@@ -40,7 +40,8 @@ export function StopLaunchFaces({
 }
 
 interface WorktreeIdStopLaunchButtonProps {
-  readonly worktreeId: string;
+  /** The worktree's generated name, shown on the button. */
+  readonly worktreeName: string;
   readonly isLaunchStopping: boolean;
   readonly onStop: (event: MouseEvent<HTMLButtonElement>) => void;
   readonly testId: string;
@@ -56,7 +57,7 @@ interface WorktreeIdStopLaunchButtonProps {
  * still turns the control destructive, and its tooltip names the action.
  */
 export function WorktreeIdStopLaunchButton({
-  worktreeId,
+  worktreeName,
   isLaunchStopping,
   onStop,
   testId,
@@ -82,7 +83,7 @@ export function WorktreeIdStopLaunchButton({
             <span
               className={isLaunchStopping ? undefined : 'canopy-text-shimmer'}
             >
-              {worktreeId}
+              {worktreeName}
             </span>
           </span>
         </ControlButton>
@@ -94,6 +95,8 @@ export function WorktreeIdStopLaunchButton({
 interface WorktreeLaunchIdSlotProps {
   readonly projectId: string;
   readonly worktreeId: string;
+  /** The worktree's generated name, shown in the slot. */
+  readonly worktreeName: string;
   readonly testId: string;
 }
 
@@ -104,15 +107,16 @@ interface WorktreeLaunchIdSlotProps {
 export function WorktreeLaunchIdSlot({
   projectId,
   worktreeId,
+  worktreeName,
   testId,
 }: WorktreeLaunchIdSlotProps): JSX.Element {
   const { launchScriptKey, isLaunchStopping, stopLaunch } =
     useWorktreeLaunchStop(projectId, worktreeId);
   return launchScriptKey === null ? (
-    <span>{worktreeId}</span>
+    <span>{worktreeName}</span>
   ) : (
     <WorktreeIdStopLaunchButton
-      worktreeId={worktreeId}
+      worktreeName={worktreeName}
       isLaunchStopping={isLaunchStopping}
       onStop={stopLaunch}
       testId={testId}

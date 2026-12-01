@@ -114,9 +114,21 @@ export function renderAgentVisualThemeDefaults(recipes) {
     )}, Readonly<Record<'light' | 'dark', AgentVisualTheme['variables']>>>>>> = ${JSON.stringify(table, null, 2)};\n`;
 }
 
+/**
+ * A theme's selector for one color mode. Besides the document itself, a part
+ * of the page can show a mode of its own (the System color mode preview in
+ * Settings, Appearance, which draws light and dark side by side): it carries
+ * `data-color-scope="light"` or `"dark"`, plus the theme's `data-theme` for a
+ * named theme, and takes that mode's tokens whatever the document's mode.
+ */
 function selectorFor(themeId, dark = false) {
-  if (themeId === 'default') return dark ? ':root.dark' : ':root';
-  return dark ? `[data-theme='${themeId}'].dark` : `[data-theme='${themeId}']`;
+  if (themeId === 'default')
+    return dark
+      ? ":root.dark, [data-color-scope='dark']"
+      : ":root, [data-color-scope='light']";
+  return dark
+    ? `[data-theme='${themeId}'].dark, [data-theme='${themeId}'][data-color-scope='dark']`
+    : `[data-theme='${themeId}']`;
 }
 
 function sidebarForegroundDeclarations(dark) {

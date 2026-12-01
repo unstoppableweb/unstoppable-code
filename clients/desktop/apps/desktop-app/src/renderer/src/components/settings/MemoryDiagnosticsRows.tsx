@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type JSX } from 'react';
-import type { MemoryDiagnosticsStatus } from '@canopy/desktop-shared/types';
 import { Button, LoadingSpinner } from '@canopy/ui-shared/components';
 import { describeMemoryReport } from '@/components/resource-diagnostics/format';
 import { brandText } from '@/lib/brand';
@@ -26,8 +25,6 @@ export function MemoryReportRow({
   saving = false,
 }: MemoryReportRowProps): JSX.Element {
   const mountedRef = useRef(false);
-  const initialStatusPromiseRef =
-    useRef<Promise<MemoryDiagnosticsStatus> | null>(null);
   const lastReport = useMemoryReportStore((state) => state.lastReport);
   const setLastReport = useMemoryReportStore((state) => state.setLastReport);
   const reportBusy = useMemoryReportStore(
@@ -44,13 +41,11 @@ export function MemoryReportRow({
   useEffect(() => {
     mountedRef.current = true;
     let active = true;
-    let statusPromise = initialStatusPromiseRef.current;
-    if (statusPromise === null) {
-      statusPromise = window.api.memoryDiagnostics.getStatus();
-      initialStatusPromiseRef.current = statusPromise;
-    }
-
-    void statusPromise
+    // Read on every run. Settings keeps this page while another is shown and
+    // runs this again when it comes back: an answer kept from the first run
+    // would put an older report over one made since.
+    void window.api.memoryDiagnostics
+      .getStatus()
       .then((status) => {
         if (active) {
           setLastReport(status.lastReport);
@@ -76,8 +71,8 @@ export function MemoryReportRow({
   const createButtonDisabled =
     !enabled || saving || initialStatusLoading || reportBusy;
   const description = enabled
-    ? `Saves a snapshot of ${brandText.appName}'s memory use to help find memory problems`
-    : 'Turn on Memory diagnostics to create a report';
+    ? `Saves a snapshot of ${brandText.appName}'s memory use to help find memory problems.`
+    : 'Turn on Memory diagnostics to create a report.';
 
   return (
     <SettingsRow

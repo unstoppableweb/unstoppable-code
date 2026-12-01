@@ -22,7 +22,7 @@ export interface WorkerAgentProviderDispatcher {
 
 /**
  * `model-registry:get` (async) as a projection of `worker.agent.provider.list`
- * (CAN-4121 D13): dispatches the local scope without probing, with a per-call
+ * (CAN-4121 D13): dispatches the local scope with a per-call
  * `worker.agent.read` grant, and returns the registry snapshot the host built
  * inside the projection, unchanged.
  */
@@ -30,15 +30,22 @@ export async function getModelRegistryThroughWorker(
   dispatcher: WorkerAgentProviderDispatcher,
   caller: CanopyCallerDescriptor,
   probe = false,
+  recheck = false,
+  afterProbe?: () => Promise<void>,
+  onLateGoogleRejection?: (snapshot: ModelRegistrySnapshot) => void,
 ): Promise<ModelRegistrySnapshot> {
   let snapshot: ModelRegistrySnapshot | undefined;
   try {
-    ({ snapshot } = await runWithModelRegistryCapture(() =>
-      dispatcher.query(
-        'worker.agent.provider.list',
-        { scope: {}, probe },
-        { caller: { ...caller, grants: [WORKER_AGENT_GRANTS.read] } },
-      ),
+    ({ snapshot } = await runWithModelRegistryCapture(
+      () =>
+        dispatcher.query(
+          'worker.agent.provider.list',
+          { scope: {}, probe },
+          { caller: { ...caller, grants: [WORKER_AGENT_GRANTS.read] } },
+        ),
+      recheck,
+      afterProbe,
+      onLateGoogleRejection,
     ));
   } catch (error) {
     if (

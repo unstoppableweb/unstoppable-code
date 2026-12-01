@@ -20,6 +20,8 @@ import {
   VISUAL_PREVIEW_LIMITS,
   type VisualDiagnostic,
   type VisualCspViolation,
+  type VisualFirstScreenRequest,
+  type VisualFirstScreenResult,
   type VisualMeasureRequest,
   type VisualMeasureResult,
   type VisualPreviewImage,
@@ -298,6 +300,39 @@ function imageCandidate(
 }
 
 const IMAGE_OMITTED_BY_BUDGET = 'Image omitted by provider budget.';
+
+/**
+ * `image` as PNG at the first of `sizes` that fits `maxBytes`, scaled down
+ * to fit within that size with its aspect kept (CAN-8231). Null when none
+ * fits. Each attempt is one synchronous resize and encode of a small image.
+ */
+export function encodePngWithin(
+  image: NativeImage,
+  sizes: VisualFirstScreenRequest['sizes'],
+  maxBytes: number,
+): Uint8Array | null {
+  const source = image.getSize();
+  if (source.width < 1 || source.height < 1) return null;
+  for (const size of sizes) {
+    const scale = Math.min(
+      1,
+      size.width / source.width,
+      size.height / source.height,
+    );
+    const scaled =
+      scale >= 1
+        ? image
+        : image.resize({
+            width: Math.max(1, Math.floor(source.width * scale)),
+            height: Math.max(1, Math.floor(source.height * scale)),
+            quality: 'good',
+          });
+    const png = scaled.toPNG();
+    if (png.byteLength > 0 && png.byteLength <= maxBytes)
+      return new Uint8Array(png);
+  }
+  return null;
+}
 
 /** At most four synchronous encodes; omit rather than exceed a provider budget. */
 export function encodeForBudget(
@@ -683,6 +718,94 @@ class PreviewRenderer implements VisualPreviewService {
           captureMs,
           totalMs: Date.now() - run.started,
         },
+      };
+    } finally {
+      run.ended = true;
+      run.dispose();
+      instance?.unregister();
+      if (instance) destroyRunWindow(instance.window);
+      if (acquired) this.release();
+      this.runs.delete(run);
+    }
+  }
+
+  async firstScreen(
+    request: VisualFirstScreenRequest,
+  ): Promise<VisualFirstScreenResult> {
+    const run = createRun(request.deadlineMs, request.signal);
+    this.runs.add(run);
+    let acquired = false;
+    let instance: ReturnType<PreviewRenderer['createWindow']> | undefined;
+    try {
+      await this.acquire(run);
+      acquired = true;
+      const width = clamp(
+        request.viewport.width,
+        VISUAL_PREVIEW_LIMITS.minWidth,
+        VISUAL_PREVIEW_LIMITS.maxWidth,
+      );
+      const height = clamp(
+        request.viewport.height,
+        80,
+        VISUAL_PREVIEW_LIMITS.captureMaxHeight,
+      );
+      // The page lays out at the full viewport, but renders scaled down to
+      // the largest encoded size: the captured bitmap (four bytes a device
+      // pixel, twice per side on a Retina display) then holds only what the
+      // poster keeps, so each capture leaves main a quarter of the native
+      // memory to collect at a 1280 viewport and a 640 poster.
+      const largest = request.sizes.reduce(
+        (big, size) => (size.width > big.width ? size : big),
+        { width: 1, height: 1 },
+      );
+      const scale = Math.min(
+        1,
+        Math.max(largest.width / width, largest.height / height),
+      );
+      const shownWidth = Math.max(1, Math.round(width * scale));
+      const shownHeight = Math.max(1, Math.round(height * scale));
+      instance = this.createWindow(run, shownWidth, shownHeight);
+      const { window } = instance;
+      await loadDocument(
+        run,
+        window,
+        request.html,
+        width,
+        height,
+        request.appearance,
+      );
+      if (scale < 1)
+        await step(
+          run,
+          window.webContents.executeJavaScript(
+            `(() => { const frame = document.querySelector('iframe'); frame.style.transformOrigin = '0 0'; frame.style.transform = 'scale(${String(scale)})'; })();`,
+            false,
+          ),
+        );
+      await settle(run, window);
+      const captured = await step(
+        run,
+        window.webContents.capturePage({
+          x: 0,
+          y: 0,
+          width: shownWidth,
+          height: shownHeight,
+        }),
+      );
+      checkRun(run);
+      const png = encodePngWithin(captured, request.sizes, request.maxBytes);
+      return {
+        status: 'ok',
+        png,
+      };
+    } catch (error) {
+      return {
+        status: request.signal?.aborted
+          ? 'aborted'
+          : error instanceof RunStopped
+            ? error.status
+            : 'error',
+        png: null,
       };
     } finally {
       run.ended = true;

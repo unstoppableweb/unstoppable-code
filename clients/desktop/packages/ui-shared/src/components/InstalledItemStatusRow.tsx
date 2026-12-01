@@ -146,18 +146,18 @@ export function InstalledItemStatusControl({
   const target = item.target;
   return (
     <InstalledItemStatusPicker
+      key={installedItemTargetKey(target)}
       itemName={itemName}
       status={item.status}
       targetKind={target.kind}
-      retryCurrent={item.notices.some((notice) => notice.retryable)}
       busy={pendingKeys.has(installedItemTargetKey(target))}
       testId={testId}
       onChange={
         onSetStatus
-          ? (status): void => {
-              void onSetStatus(target, status).then((outcome) => {
-                if (!outcome.ok && outcome.message) onError?.(outcome.message);
-              });
+          ? async (status) => {
+              const outcome = await onSetStatus(target, status);
+              if (!outcome.ok && outcome.message) onError?.(outcome.message);
+              return outcome;
             }
           : undefined
       }
@@ -359,12 +359,6 @@ export interface InstalledItemRemovalScopeRow {
 
 export interface InstalledItemStatusRowProps {
   /**
-   * Lets the displayed status be chosen again, when the row speaks for more
-   * than its own item and another copy still needs it. Defaults to whether
-   * the item has a retryable notice.
-   */
-  readonly retryCurrent?: boolean;
-  /**
    * The installed copies one Uninstall removes together. With more than one,
    * the confirmation lists each with its harness and marketplace.
    */
@@ -393,7 +387,6 @@ export function InstalledItemStatusRow({
   onUninstalled,
   configurationLabel,
   removalScope,
-  retryCurrent,
   testId = 'installed-item-status-row',
 }: InstalledItemStatusRowProps): JSX.Element | null {
   const [error, setError] = useState<string | null>(null);
@@ -403,15 +396,15 @@ export function InstalledItemStatusRow({
   const uninstallRef = useRef<HTMLSpanElement>(null);
   if (!state) return null;
 
-  const change = (
+  const change = async (
     target: InstalledItemTarget,
     status: InstalledItemStatus,
-  ): void => {
-    if (!onSetStatus) return;
+  ): Promise<InstalledItemMutationOutcome> => {
+    if (!onSetStatus) return { ok: false, notices: [] };
     setError(null);
-    void onSetStatus(target, status).then((outcome) => {
-      if (!outcome.ok) setError(outcome.message ?? null);
-    });
+    const outcome = await onSetStatus(target, status);
+    if (!outcome.ok && outcome.message) setError(outcome.message);
+    return outcome;
   };
 
   let body: JSX.Element;
@@ -449,18 +442,17 @@ export function InstalledItemStatusRow({
     const itemStatus = state.item.status;
     body = (
       <InstalledItemStatusPicker
+        key={installedItemTargetKey(item.target)}
         itemName={itemName}
         status={itemStatus}
-        retryCurrent={
-          retryCurrent ?? item.notices.some((notice) => notice.retryable)
-        }
         busy={pendingKeys.has(installedItemTargetKey(item.target))}
         testId={`${testId}-picker`}
         menuPlacement="bottom-left"
         targetKind={item.target.kind}
         onChange={
           onSetStatus
-            ? (status): void => change(item.target, status)
+            ? (status): Promise<InstalledItemMutationOutcome> =>
+                change(item.target, status)
             : undefined
         }
       />
@@ -544,14 +536,12 @@ export function InstalledItemStatusRow({
                   itemName={`${itemName} (${name})`}
                   status={configuration.status}
                   targetKind={ref.kind}
-                  retryCurrent={configuration.notices.some(
-                    (notice) => notice.retryable,
-                  )}
                   busy={pendingKeys.has(key)}
                   testId={`${testId}-configuration-${ref.kind === 'mcp-config' ? ref.configId : key}`}
                   onChange={
                     onSetStatus
-                      ? (status): void => change(ref, status)
+                      ? (status): Promise<InstalledItemMutationOutcome> =>
+                          change(ref, status)
                       : undefined
                   }
                 />

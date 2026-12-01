@@ -261,6 +261,7 @@ import {
   type CreateSharedAutomationIpcRequest,
   type DeleteSharedAutomationIpcRequest,
   type InstallAutomationCapabilityPackageRequest,
+  type InstallSharedAutomationRequest,
   type ListSharedAutomationsIpcRequest,
   type ResolveAutomationSharedPipelinePinRequest,
   type ApproveAutomationSharedPipelineReviewRequest,
@@ -296,11 +297,11 @@ import {
   type FileAnnotationsUpdatedEvent,
   type ArchivedContainersChangedEvent,
   isWorkspaceContextChangeReason,
-  isWorkspaceContextState,
+  isWorkspaceContextSnapshot,
   type DesktopOrgProjectCatalogSnapshot,
   type OrgProjectOwnershipChangedEvent,
   type WorkspaceContextBroadcast,
-  type WorkspaceContextState,
+  type WorkspaceContextSnapshot,
   readAppAdvisorInitialLayout,
   type CursorSignInClient,
 } from '@canopy/desktop-shared/types';
@@ -468,6 +469,11 @@ function serializeAppAdvisorWindowUiState(
       state.groupEditorId === null ||
       isSidebarItemGroupId(state.groupEditorId)
     ) ||
+    !(
+      state.botId === undefined ||
+      state.botId === null ||
+      typeof state.botId === 'string'
+    ) ||
     typeof state.navCollapsed !== 'boolean' ||
     typeof state.settingsModalOpen !== 'boolean' ||
     typeof state.archivedOverviewOpen !== 'boolean' ||
@@ -498,6 +504,8 @@ function serializeAppAdvisorWindowUiState(
     ...(state.groupEditorId === undefined
       ? {}
       : { groupEditorId: state.groupEditorId }),
+    // The custom Bot the Bot renderer shows (BOTS-09); main checks its format.
+    ...(state.botId === undefined ? {} : { botId: state.botId }),
     settingsModalOpen: state.settingsModalOpen,
     archivedOverviewOpen: state.archivedOverviewOpen,
     archivedOverviewWorkspaceId: state.archivedOverviewWorkspaceId,
@@ -1074,7 +1082,7 @@ function isWorkspaceContextBroadcast(
   value: unknown,
 ): value is WorkspaceContextBroadcast {
   return (
-    isWorkspaceContextState(value) &&
+    isWorkspaceContextSnapshot(value) &&
     'reason' in value &&
     isWorkspaceContextChangeReason(value.reason)
   );
@@ -1087,9 +1095,9 @@ function isWorkspaceContextBroadcast(
 async function invokeWorkspaceContext(
   channel: string,
   ...args: unknown[]
-): Promise<WorkspaceContextState> {
+): Promise<WorkspaceContextSnapshot> {
   const result: unknown = await ipcRenderer.invoke(channel, ...args);
-  if (!isWorkspaceContextState(result)) {
+  if (!isWorkspaceContextSnapshot(result)) {
     throw new Error(`Malformed workspace context reply on ${channel}`);
   }
   return result;
@@ -1154,7 +1162,9 @@ function isStringArray(value: unknown): value is string[] {
 function isWorktreeData(value: unknown): value is WorktreeData {
   return (
     isRecord(value) &&
-    typeof value.id === 'string' &&
+    typeof value.uuid === 'string' &&
+    typeof value.displayName === 'string' &&
+    (value.storageKey === undefined || typeof value.storageKey === 'string') &&
     typeof value.branchName === 'string' &&
     typeof value.createdAt === 'string' &&
     (value.pausedHookKeys === undefined || isStringArray(value.pausedHookKeys))
@@ -3423,6 +3433,16 @@ const canopyApi: CanopyApi = {
   },
   loadCanopyCloudAccount: () =>
     ipcRenderer.invoke(IPC_CHANNELS.settingsLoadCanopyCloudAccount),
+  onCanopyCloudAccountChanged: (callback) => {
+    const handler = (): void => callback();
+    ipcRenderer.on(IPC_CHANNELS.canopyCloudAccountChanged, handler);
+    return () => {
+      ipcRenderer.removeListener(
+        IPC_CHANNELS.canopyCloudAccountChanged,
+        handler,
+      );
+    };
+  },
   getCanopyCloudBaseUrl: () =>
     ipcRenderer.invoke(IPC_CHANNELS.settingsGetCanopyCloudBaseUrl),
   ...createAuthenticatedCloudPageApi(ipcRenderer),
@@ -4647,6 +4667,7 @@ const canopyApi: CanopyApi = {
   },
   telemetrySync: {
     getStatus: () => ipcRenderer.invoke(IPC_CHANNELS.telemetrySyncGetStatus),
+    syncNow: () => ipcRenderer.invoke(IPC_CHANNELS.telemetrySyncSyncNow),
     // `send`, not `invoke`: presence is a fire-and-forget heartbeat with no
     // reply to wait on, and a throttled one-way message keeps it off the
     // renderer's promise path entirely.
@@ -4856,6 +4877,36 @@ const canopyApi: CanopyApi = {
   },
   backgroundService: createBackgroundServiceApi(ipcRenderer),
   w5Recovery: createW5RecoveryApi(ipcRenderer),
+  // Shared artifacts (CAN-8018): exactly main's channels. Main validates
+  // every input and answers `SharedArtifactIpcResult`.
+  sharedArtifacts: {
+    get: (artifactId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsGet, artifactId),
+    list: (params) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsList, params),
+    create: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsCreate, input),
+    revise: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsRevise, input),
+    findBySource: (source) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsFindBySource, source),
+    pageTitle: (source) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsPageTitle, source),
+    agentShareSettled: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsAgentShareSettled, input),
+    findSource: (artifactId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsFindSource, artifactId),
+    readPoster: (artifactId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsReadPoster, artifactId),
+    updateAudience: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsUpdateAudience, input),
+    setPublic: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsSetPublic, input),
+    unshare: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsUnshare, input),
+    takedown: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsTakedown, input),
+  },
   voice: {
     isSupported: () => ipcRenderer.invoke(IPC_CHANNELS.voiceIsSupported),
     recheckSupported: () => ipcRenderer.invoke(IPC_CHANNELS.voiceResetSupport),
@@ -5597,7 +5648,8 @@ const canopyApi: CanopyApi = {
   codexLogin: {
     start: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.codexLoginStart, request),
-    cancel: () => ipcRenderer.invoke(IPC_CHANNELS.codexLoginCancel),
+    cancel: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.codexLoginCancel, request),
     retryVerification: () =>
       ipcRenderer.invoke(IPC_CHANNELS.codexLoginRetryVerification),
     openBrowser: () => ipcRenderer.invoke(IPC_CHANNELS.codexLoginOpenBrowser),
@@ -5700,6 +5752,30 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.appAdvisorWindowOpen, request),
     openApprovalsSettings: () =>
       ipcRenderer.invoke(IPC_CHANNELS.appAdvisorOpenApprovalsSettings),
+    openWorkflowDraft: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.appAdvisorOpenWorkflowDraft, {
+        botId: request.botId,
+      }),
+    onWorkflowDraftOpen: (callback) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        value: unknown,
+      ): void => {
+        if (
+          typeof value === 'object' &&
+          value !== null &&
+          'botId' in value &&
+          typeof value.botId === 'string'
+        )
+          callback({ botId: value.botId });
+      };
+      ipcRenderer.on(IPC_CHANNELS.appAdvisorWorkflowDraftOpen, handler);
+      return () =>
+        ipcRenderer.removeListener(
+          IPC_CHANNELS.appAdvisorWorkflowDraftOpen,
+          handler,
+        );
+    },
     ensureWindow: (request?: AppAdvisorWindowOpenRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.appAdvisorWindowEnsure, request),
     closeWindow: (options?: AppAdvisorWindowCloseOptions) =>
@@ -6412,6 +6488,22 @@ const canopyApi: CanopyApi = {
       };
     },
   },
+  // CAN-8304: main tells this computer's windows the Bot registry changed.
+  bots: {
+    onChanged: (listener): (() => void) => {
+      const handler = (): void => listener();
+      ipcRenderer.on(IPC_CHANNELS.botsChanged, handler);
+      return (): void => {
+        ipcRenderer.removeListener(IPC_CHANNELS.botsChanged, handler);
+      };
+    },
+  },
+  // CAN-8133: main admits only this computer's own app windows.
+  botProposals: {
+    get: (request) => ipcRenderer.invoke(IPC_CHANNELS.botProposalGet, request),
+    answer: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botProposalAnswer, request),
+  },
   experiments: {
     getSnapshot: async (): Promise<LabsExperimentsSnapshot> =>
       labsExperimentsSnapshotSchema.parse(
@@ -6543,6 +6635,8 @@ const canopyApi: CanopyApi = {
         IPC_CHANNELS.automationsCapabilityPackageInstall,
         request,
       ),
+    installShared: (request: InstallSharedAutomationRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.automationsInstallShared, request),
     verifySharedPipelineInstallPin: (
       request: VerifyAutomationSharedPipelinePinRequest,
     ) =>

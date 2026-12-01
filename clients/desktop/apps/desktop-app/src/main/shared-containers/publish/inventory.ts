@@ -27,6 +27,7 @@ import {
 import { getCoworkWorkspaceRootDir } from '../../lib/paths';
 import { storedArtifactRefsOf } from '../../lib/chat-artifact-references';
 import { resolveAgentAttachmentsDir } from '../../lib/agent-attachments';
+import { guardBotEntry } from '../../bots/bot-entry-guard';
 import { readChatTabsFileForIndex } from '../../lib/chat-tabs-reader';
 import { resolveCoworkWorkspaceId } from '../../lib/cowork-migration-map';
 import {
@@ -413,6 +414,8 @@ export async function listCoworkReferencedAttachmentFiles(
   sourcePaths: readonly string[],
 ): Promise<CoworkReferencedAttachmentFile[]> {
   const configuredDirectory = resolveAgentAttachmentsDir(projectId, worktreeId);
+  // A custom Bot's attachments sit in its own home (CAN-7410).
+  await guardBotEntry(projectId, [configuredDirectory]);
   let directory: string;
   try {
     directory = await realpath(configuredDirectory);

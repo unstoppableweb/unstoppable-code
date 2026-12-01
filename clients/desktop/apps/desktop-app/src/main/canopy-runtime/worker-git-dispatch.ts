@@ -88,6 +88,7 @@ import {
   type WorkerGitWriteDispatcher,
 } from './worker-git-adapter';
 import type { DaemonGitRoute, DaemonGitRouteRequest } from './daemon-git-route';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 export interface GitReadRouteRequest extends DaemonGitRouteRequest {
   readonly route: DaemonGitRoute;
@@ -446,8 +447,13 @@ async function changeSetOf(
 ): Promise<GitChangeSetSample | null> {
   const params = { scope, repoId: target.repoId, base, head };
   const options = { caller: gitReadCaller(caller) };
-  const direct = async (): Promise<GitChangeSetSample | null> => {
-    const read = await queryChangeSetForLegacyIpc(dispatcher, params, options);
+  const direct = async (
+    signal?: AbortSignal,
+  ): Promise<GitChangeSetSample | null> => {
+    const read = await queryChangeSetForLegacyIpc(dispatcher, params, {
+      ...options,
+      ...(signal && { signal }),
+    });
     return read?.repoPath === target.repoPath ? read.sample : null;
   };
   // A routed read keeps the daemon's typed failure (CAN-4729). A borrowed
@@ -575,6 +581,17 @@ function branchChangeScope(
   return parsed.success ? parsed.data : null;
 }
 
+async function resolveDirectBranchCheckout(
+  request: Parameters<typeof resolveWorktreeRepoPath>[0],
+): Promise<string> {
+  const { projectId } = resolveRegisteredChatWorktree(
+    request.projectId,
+    request.worktreeId,
+  );
+  await guardBotEntry(projectId);
+  return resolveWorktreeRepoPath(request);
+}
+
 /**
  * `worktree:switch-branch` over `worker.git.checkout`. The read-only and
  * identifier checks run first, with the desktop messages; the caller is
@@ -595,7 +612,7 @@ export async function switchWorktreeBranch(
   const remote = exactCatalogue ? request.isRemote : undefined;
   if (scope === null) {
     await checkoutBranch(
-      resolveWorktreeRepoPath(request),
+      await resolveDirectBranchCheckout(request),
       request.branchName,
       remote,
     );
@@ -648,7 +665,7 @@ export async function createWorktreeBranch(
     const { branch, warning } =
       scope === null
         ? await createBranchAndCheckout(
-            resolveWorktreeRepoPath(request),
+            await resolveDirectBranchCheckout(request),
             newBranchName,
             remote ? `refs/remotes/origin/${baseBranch}` : baseBranch,
           )
@@ -704,7 +721,7 @@ export function worktreeBranchRenameGit(
       };
       const scope = branchChangeScope(request, [name]);
       if (scope === null) {
-        await renameBranch(resolveWorktreeRepoPath(request), name);
+        await renameBranch(await resolveDirectBranchCheckout(request), name);
         return;
       }
       try {

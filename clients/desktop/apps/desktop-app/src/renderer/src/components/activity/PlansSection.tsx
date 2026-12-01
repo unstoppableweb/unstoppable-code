@@ -29,10 +29,8 @@ import {
   SharePlanModal,
   type SharePlanShareRequest,
 } from '@/components/shared/SharePlanModal';
-import {
-  hasVisiblePlanShare,
-  shareButtonLabel,
-} from '@/components/shared/planShareLabel';
+import { usePlanShareButtonState } from '@/components/shared/plan-share-access';
+import { hasVisiblePlanShare } from '@/components/shared/planShareLabel';
 import { useShareAccess } from '@/hooks/useShareAccess';
 import { SHARE_PLAN_GATE_CONTEXT } from '@/lib/share-gate-context';
 import { useActivityStore } from '@/stores/activityStore';
@@ -110,6 +108,7 @@ function PlanCard({
     hasVisiblePlanShare(plan),
   );
   const body = stripPlanTitleLine(plan.content);
+  const shareState = usePlanShareButtonState(plan.share);
   const implementation = usePlanImplementationState(plan);
   const navigationExecution = usePipelineRunsStore((state) =>
     state.summaries.find(
@@ -254,8 +253,8 @@ function PlanCard({
             onImplement={onChatFollowUp}
             onPipeline={onPipelineFollowUp}
             onShare={shareEntryVisible ? onShare : undefined}
-            shareLabel={shareButtonLabel(plan, shareBusy)}
             shareBusy={shareBusy}
+            shareState={shareState}
           />
         </div>
       )}

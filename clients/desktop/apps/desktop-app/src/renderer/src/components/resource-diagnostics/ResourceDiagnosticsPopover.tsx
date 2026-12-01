@@ -367,12 +367,12 @@ function resolveWorktreeAttribution(
   const worktree =
     project && project.type !== 'cowork'
       ? project.worktrees.find(
-          (candidate) => candidate.id === target.worktreeId,
+          (candidate) => candidate.uuid === target.worktreeId,
         )
       : undefined;
   const workspaceLabel = project?.name ?? target.projectId;
   const worktreeLabel =
-    worktree?.branchName ?? worktree?.id ?? target.worktreeId;
+    worktree?.branchName ?? worktree?.displayName ?? target.worktreeId;
   return {
     ...target,
     label: `${workspaceLabel} / ${worktreeLabel}`,

@@ -68,6 +68,7 @@ const PORTABLE_TAB_FIELDS = [
   'planMode',
   'approvalMode',
   'thinkingLevel',
+  'thinkingLevelExplicit',
   'model',
   'modelSelectionMode',
   'modelExplicitlyChosen',

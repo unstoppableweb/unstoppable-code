@@ -8,6 +8,7 @@ import {
 } from '@canopy/core-runtime/node/vault';
 import {
   acquireW5RootPresence,
+  listW5RootPresencePeers,
   type W5RootPresence,
 } from '@canopy/core-platform/w5-root-presence';
 import {
@@ -39,6 +40,7 @@ import {
 } from '@canopy/core-platform';
 import {
   createSupervisedLocalWorker,
+  DESKTOP_DISPATCH_TAG_PRINCIPAL,
   type CanopyDispatcher,
   type CanopyRuntime,
   type PlatformOperatingSystem,
@@ -86,7 +88,12 @@ import {
   type DaemonPipelineDefinitionHostOptions,
 } from '@canopy/core-runtime/node/pipeline/daemon';
 import { createPipelineOwnerChannel } from '@canopy/core-runtime/node/pipeline';
-import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
+import {
+  STORAGE_OWNERSHIP,
+  type StorageOwnershipRow,
+} from '@canopy/core-runtime/storage';
+import { isDaemonPreferencesWriter } from '@canopy/core-runtime/node/preferences/daemon-writer-row';
+import type { PreferenceMigrationLedger } from '@canopy/core-runtime/node/preferences/domain';
 import { isAgentDaemonHostingRequired } from '@canopy/core-runtime/node/agent/hosting';
 import {
   createW5RecordPortModule,
@@ -94,8 +101,14 @@ import {
   W5_RECORD_PORT_OPERATIONS,
 } from '@canopy/core-runtime/node/w5/record-port';
 import type { W5CommitLogHostPort } from '@canopy/core-runtime/node/w5/commit-log-file-store';
+import { createWorktreeResidueModule } from '@canopy/core-runtime/node/worktree/residue';
+import {
+  CORE_WORKSPACE_READ_OPERATIONS,
+  createCoreWorkspaceReadModule,
+} from '@canopy/core-runtime/node/workspace/core-workspace-read-module';
 import { isW5DaemonHostingRequired } from '@canopy/core-runtime/node/w5/storage-binding';
 import { W5CommitLogError } from '@canopy/core-runtime/node/w5/commit-log/errors';
+import { installDaemonWorktreeRowSource } from './worktree-row-source';
 import {
   createW5HostedMetadataModule,
   W5_HOSTED_METADATA_OPERATIONS,
@@ -109,6 +122,7 @@ import {
   CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
   CORE_CLIENT_WINDOW_GRANTS,
   CORE_CLIENT_WINDOW_INSTRUCTION_DEFINITIONS,
+  CORE_CONFIG_EVENT_FAMILY,
   CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_QUERY_DEFINITIONS,
   CORE_WORKSPACE_METADATA_GRANTS,
@@ -176,6 +190,14 @@ import {
   createDaemonWakeLock,
   createKeepAwakePreferenceSource,
 } from './wake-lock';
+import {
+  createDaemonPreferenceDocument,
+  DAEMON_PREFERENCE_CALLER_GRANTS,
+  DAEMON_PREFERENCE_OWNER_GRANTS,
+  type DaemonPreferenceDocument,
+  type DaemonPreferenceLog,
+  type DaemonPreferencePeer,
+} from './preferences';
 import { sealClosure } from './seal-closure';
 import { createDaemonTrashServices } from './native-trash';
 import {
@@ -258,9 +280,10 @@ function connectionCaller(
   { connectionId, lease }: CanopyControlConnectionIdentity,
   authorityId: string,
   /**
-   * W5 qualification host only: W6g's record port, W5e's `core.events` and
-   * the `core.workspace.*` metadata commands' `core.workspace.write` (W7a-3).
-   * Any same-user peer gets them (tracked debt before W15).
+   * W5 host only: W6g's record port, W5e's `core.events`, the
+   * `core.workspace.*` metadata commands' `core.workspace.write` (W7a-3) and
+   * the workspace and worktree list and get reads (CAN-8350). Any same-user
+   * peer gets them (tracked debt before W15).
    */
   w5Grants: Readonly<CanopyCallerDescriptor['grants']>,
   /** Where this daemon serves terminals (CAN-5088). */
@@ -279,6 +302,8 @@ function connectionCaller(
   definitionGrants: Readonly<CanopyCallerDescriptor['grants']>,
   /** Trusted-connection Cloud grants; never inferred from interfaceKind. */
   cloudAccountGrants: Readonly<CanopyCallerDescriptor['grants']>,
+  /** Where the rows make this daemon the preferences writer (CAN-8106). */
+  preferenceGrants: Readonly<CanopyCallerDescriptor['grants']>,
 ): CanopyCallerDescriptor {
   return {
     principalId: 'local-user',
@@ -305,6 +330,7 @@ function connectionCaller(
       ...operationGrants,
       ...definitionGrants,
       ...cloudAccountGrants,
+      ...preferenceGrants,
       ...w5Grants,
     ],
   };
@@ -320,6 +346,8 @@ function ownerConnectionCaller(
   { connectionId, lease }: CanopyControlConnectionIdentity,
   authorityId: string,
   pipelineOwnerGrants: Readonly<CanopyCallerDescriptor['grants']>,
+  /** The preferences document's owner path, where the daemon serves it (CAN-8106). */
+  preferenceOwnerGrants: Readonly<CanopyCallerDescriptor['grants']>,
 ): CanopyCallerDescriptor {
   return {
     principalId: DAEMON_OWNER_PRINCIPAL_ID,
@@ -332,8 +360,18 @@ function ownerConnectionCaller(
       // CAN-4730 E2-G: only the proven owner publishes its split-lock fences.
       MUTATION_FENCE_GRANTS.publish,
       ...pipelineOwnerGrants,
+      ...preferenceOwnerGrants,
     ],
   };
+}
+
+/** The launching desktop's tag principal for a proven desktop peer that is not a window. */
+export function daemonDispatchTagPrincipal(
+  identity: CanopyControlConnectionIdentity,
+): string | undefined {
+  return identity.peer && !identity.window
+    ? DESKTOP_DISPATCH_TAG_PRINCIPAL
+    : undefined;
 }
 
 function w5Grants(
@@ -345,10 +383,12 @@ function w5Grants(
   return w5.events
     ? [
         ...W5_RECORD_PORT_GRANTS,
+        'core.workspace.read',
+        'core.worktree.read',
         'core.events.read',
         CORE_WORKSPACE_METADATA_GRANTS.write,
       ]
-    : W5_RECORD_PORT_GRANTS;
+    : [...W5_RECORD_PORT_GRANTS, 'core.worktree.read'];
 }
 
 /**
@@ -362,15 +402,20 @@ function w5Grants(
  * since no process ran post-commit work for them, so every subscriber, the
  * caller's own included, applies them. No repository selection projection is
  * composed, so a repository add is `capability_unavailable` until a selection
- * mint and redeem service exists.
+ * mint and redeem service exists. With events the daemon also serves the
+ * workspace and worktree list and get from its W5 read model (CAN-8350),
+ * which sees every view's decisions through the source's observer.
  */
 function daemonW5Modules(
   w5: DaemonW5Host,
+  dataRoot: string,
   git: GitRepositoryReader,
   os: PlatformOperatingSystem,
+  authorityId: string,
 ): RuntimeModule[] {
   const { events } = w5;
   return [
+    createWorktreeResidueModule({ dataRoot, platform: os, rows: w5.port }),
     createW5RecordPortModule(
       events
         ? {
@@ -397,6 +442,15 @@ function daemonW5Modules(
                   () => true,
                   () => false,
                 ),
+          }),
+          createCoreWorkspaceReadModule({
+            events,
+            authorityId,
+            log: (message, { reason }): void => {
+              process.stderr.write(
+                `${JSON.stringify({ level: 'warn', message, reason })}\n`,
+              );
+            },
           }),
         ]
       : []),
@@ -512,6 +566,22 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
    */
   readonly agentHost?: {
     readonly ownership: readonly StorageOwnershipRow[];
+  };
+  /**
+   * Trusted test composition only (CAN-8106): ownership rows that replace the
+   * compiled ones for the preferences row's gate and every write, and a
+   * ledger for the format migrations the daemon runs at load in place of the
+   * app's migration record (CAN-8140). Main never
+   * supplies them, so production keeps the compiled rows, which leave
+   * preferences with Electron main, and composes nothing. `peers` replaces
+   * the presence records the owner-flip activation defers on, and
+   * `activationRetryMs` the least time between its retries (CAN-8139).
+   */
+  readonly preferences?: {
+    readonly ownership: readonly StorageOwnershipRow[];
+    readonly migrationLedger?: PreferenceMigrationLedger;
+    readonly peers?: () => Promise<readonly DaemonPreferencePeer[]>;
+    readonly activationRetryMs?: number;
   };
   /**
    * Serve `worker.terminal.*` from a supervised terminal host (CAN-5088; on
@@ -655,6 +725,76 @@ function selectPipelineDefinitions(
   if (!isDaemonPipelineDefinitionOwner(seam.ownership)) return undefined;
   return seam;
 }
+
+/**
+ * What lets this daemon serve the preferences document (CAN-8106), or
+ * undefined: compiled ownership, never a runtime opt-in. The compiled rows
+ * keep preferences legacy, so production composes nothing and never reads
+ * the document; the keep-awake reader stays the read-only file projection.
+ * Split mode serves none.
+ */
+function selectPreferences(options: StartCanopyDaemonOptions):
+  | {
+      readonly ownership: readonly StorageOwnershipRow[];
+      readonly migrationLedger: PreferenceMigrationLedger | undefined;
+      readonly peers:
+        | (() => Promise<readonly DaemonPreferencePeer[]>)
+        | undefined;
+      readonly activationRetryMs: number | undefined;
+    }
+  | undefined {
+  if (options.splitWorker) return undefined;
+  const ownership = options.preferences?.ownership ?? STORAGE_OWNERSHIP;
+  if (!isDaemonPreferencesWriter(ownership)) return undefined;
+  return {
+    ownership,
+    migrationLedger: options.preferences?.migrationLedger,
+    peers: options.preferences?.peers,
+    activationRetryMs: options.preferences?.activationRetryMs,
+  };
+}
+
+/**
+ * The other live processes on the data root, from their presence records.
+ * Every peer counts as a build from before the flip until CAN-8141 records
+ * the fact that marks a flip build.
+ */
+function presencePreferencePeers(
+  dataRoot: string,
+  platform: Pick<PlatformServices, 'supervision'>,
+): () => Promise<readonly DaemonPreferencePeer[]> {
+  return async () =>
+    (
+      await listW5RootPresencePeers({
+        dataRoot,
+        inspect: (pid) => platform.supervision.inspectProcess({ pid }),
+      })
+    ).map((hostKind) => ({ hostKind, flipBuild: false }));
+}
+
+/** Error causes as text; everything else as given. */
+function logDetails(details: unknown): unknown {
+  return details instanceof Error ? String(details) : details;
+}
+
+/** The preference document's log: one JSON line per entry on stderr. */
+const DAEMON_PREFERENCE_LOG: DaemonPreferenceLog = {
+  error: (message, error): void => {
+    process.stderr.write(
+      `${JSON.stringify({ level: 'error', message, error: String(error) })}\n`,
+    );
+  },
+  warn: (message, details): void => {
+    process.stderr.write(
+      `${JSON.stringify({ level: 'warn', message, details: logDetails(details) })}\n`,
+    );
+  },
+  info: (message, details): void => {
+    process.stderr.write(
+      `${JSON.stringify({ level: 'info', message, details: logDetails(details) })}\n`,
+    );
+  },
+};
 
 /**
  * Whether the ownership rows hand this daemon the agent host: compiled
@@ -906,6 +1046,9 @@ async function startOwnedDaemon(
     if (canonicalDataRoot !== options.dataRoot)
       throw new LocalAuthorityIdentityError('invalid_root');
     checkStartup();
+    // Worktree key seams read this root's lists until this daemon stops.
+    const uninstallRowSource = installDaemonWorktreeRowSource(options.dataRoot);
+    undo.push(() => Promise.resolve(uninstallRowSource()));
     const resolveScope = await createFilesystemScopeResolver({
       canonicalDataRoot,
       authorityId,
@@ -1065,6 +1208,7 @@ async function startOwnedDaemon(
     });
     claimPort.current = claims;
 
+    const preferenceSelection = selectPreferences(options);
     // Q8(a): a W5 writer exists only under the startup claim, acquired or
     // adopted here, before the graph, and handed to publication as held.
     if (createW5Host) {
@@ -1094,6 +1238,10 @@ async function startOwnedDaemon(
         canonicalDataRoot,
         os: platform.os,
         daemonEpoch,
+        // CAN-8106: one core.events, so the preference commits share W5e's journal.
+        ...(preferenceSelection && {
+          eventFamilies: [CORE_CONFIG_EVENT_FAMILY],
+        }),
         // Every worker start, including a relaunch, needs live protection.
         // Rechecked after the claim check: publication may release it then.
         admission: async () => {
@@ -1130,6 +1278,8 @@ async function startOwnedDaemon(
     let operations: RuntimeModule | undefined;
     // CAN-5092 S1b: only where the trusted seam makes the daemon the writer.
     let pipelineDefinitions: RuntimeModule | undefined;
+    // CAN-8106: only where the rows make the daemon the preferences writer.
+    let preferenceDocument: DaemonPreferenceDocument | undefined;
     const identity = { runtimeId: randomUUID(), hostId: 'local', authorityId };
     const services = [
       ...(options.services ?? []),
@@ -1181,16 +1331,42 @@ async function startOwnedDaemon(
         ...(options.createGitHost && { createGitHost: options.createGitHost }),
       });
       directory = inputs;
+      if (preferenceSelection) {
+        daemonEpoch ??= `runtime:${randomUUID()}`;
+        preferenceDocument = createDaemonPreferenceDocument({
+          dataRoot: canonicalDataRoot,
+          daemonEpoch,
+          ...(w5?.events && { journal: w5.events.journal }),
+          platform: os,
+          syncDirectory: (folder) => flushDirectory(folder, { os }),
+          flushRequiresWriteHandle: os === 'win32',
+          ownership: preferenceSelection.ownership,
+          // Without a trusted test ledger, the app's migration record.
+          ...(preferenceSelection.migrationLedger && {
+            migrationLedger: preferenceSelection.migrationLedger,
+          }),
+          peers:
+            preferenceSelection.peers ??
+            presencePreferencePeers(canonicalDataRoot, platform),
+          ...(preferenceSelection.activationRetryMs !== undefined && {
+            activationRetryMs: preferenceSelection.activationRetryMs,
+          }),
+          log: DAEMON_PREFERENCE_LOG,
+        });
+      }
       // Terminal, graph and pipeline hosts and script processes hold
       // execution leases (CAN-5627, CAN-5690, CAN-5087, CAN-5086), which
       // clients read through `core.execution.status.*`.
       // Running workflows keep the computer awake while the desktop's
-      // keep-awake preference is on (CAN-5872).
+      // keep-awake preference is on (CAN-5872). Where the daemon owns the
+      // document it reads its own; otherwise main's files, read only.
       const wakeLock = options.pipelines
         ? createDaemonWakeLock({
             os,
             power: platform.power,
-            preference: createKeepAwakePreferenceSource({ canonicalDataRoot }),
+            preference:
+              preferenceDocument?.keepAwake ??
+              createKeepAwakePreferenceSource({ canonicalDataRoot }),
           })
         : undefined;
       const executionServices = (): ReturnType<
@@ -1410,7 +1586,13 @@ async function startOwnedDaemon(
         ...(w5 && {
           w5: {
             services: [w5.service],
-            modules: daemonW5Modules(w5, inputs.git, os),
+            modules: daemonW5Modules(
+              w5,
+              canonicalDataRoot,
+              inputs.git,
+              os,
+              authorityId,
+            ),
           },
           daemonEpoch,
         }),
@@ -1424,6 +1606,13 @@ async function startOwnedDaemon(
         ...(execution && { execution }),
         ...(operations && { operations }),
         ...(pipelineDefinitions && { pipelineDefinitions }),
+        ...(preferenceDocument && {
+          preferences: [
+            preferenceDocument.module,
+            ...preferenceDocument.events,
+          ],
+          daemonEpoch,
+        }),
       });
     }
     undo.push(() => runtime.shutdown('startup failed'));
@@ -1504,6 +1693,7 @@ async function startOwnedDaemon(
             identity,
             authorityId,
             pipelines ? WORKER_PIPELINE_OWNER_GRANTS : [],
+            preferenceDocument ? DAEMON_PREFERENCE_OWNER_GRANTS : [],
           );
         const caller = connectionCaller(
           identity,
@@ -1517,6 +1707,7 @@ async function startOwnedDaemon(
           operations ? CORE_OPERATION_CALLER_GRANTS : [],
           pipelineDefinitions ? CORE_PIPELINE_DEFINITION_CALLER_GRANTS : [],
           cloudAccountGrants,
+          preferenceDocument ? DAEMON_PREFERENCE_CALLER_GRANTS : [],
         );
         return identity.window
           ? windowConnectionCaller(caller, identity.window)
@@ -1525,6 +1716,7 @@ async function startOwnedDaemon(
       operationsFor: (identity) =>
         identity.window ? WINDOW_OPERATIONS : undefined,
       windowTickets: windowAdmission.tickets,
+      dispatchTagPrincipalFor: daemonDispatchTagPrincipal,
       ...(ownerProof && { ownerProof }),
       // Generation and read reports reach only clients that decode them
       // (CAN-5627, CAN-5691).
@@ -1534,15 +1726,17 @@ async function startOwnedDaemon(
       ),
       // The bundled worker sees one fixed trusted caller, so the interface
       // lease is enforced here, at the outer boundary, for every worker read.
-      // The W5 record port (W6g), the metadata commands and, where served,
-      // the operation records and the workflow definitions (CAN-5092) are
-      // bound to a lease too.
+      // The W5 record port (W6g), the metadata commands, the workspace and
+      // worktree reads (CAN-8350) and, where served, the operation records
+      // and the workflow definitions (CAN-5092) are bound to a lease too.
       leaseBoundOperations: runtime.operations
         .filter(
           ({ plane, name }) =>
             plane === 'worker' ||
+            name === 'core.worktree.residue.get' ||
             W5_RECORD_PORT_OPERATIONS.includes(name) ||
             W5_HOSTED_METADATA_OPERATIONS.includes(name) ||
+            CORE_WORKSPACE_READ_OPERATIONS.includes(name) ||
             CORE_OPERATION_OPERATIONS.includes(name) ||
             // CAN-4730 E2-G: each fence set belongs to its publishing lease.
             Object.prototype.hasOwnProperty.call(
@@ -1585,6 +1779,12 @@ async function startOwnedDaemon(
       windowAdmission.leaseEnded(lease.leaseId);
     });
     undo.push(() => Promise.resolve(offFenceOwners()));
+    // CAN-8139: a deferred preferences owner flip retries on a new connection.
+    const preferenceRetry = preferenceDocument;
+    const offPreferenceRetry = preferenceRetry
+      ? controlPlane.leases.onChange(() => preferenceRetry.retryActivation())
+      : undefined;
+    undo.push(() => Promise.resolve(offPreferenceRetry?.()));
     if (options.migration) {
       migration = await options.migration(controlPlane.obligations);
       undo.push(() => migration?.close() ?? Promise.resolve());
@@ -1599,6 +1799,7 @@ async function startOwnedDaemon(
       if (!(await w5Exited(w5)))
         throw new Error('The W5 commit log worker has not exited.');
       await closePublication();
+      uninstallRowSource();
       rootPresence?.close();
       return report;
     };

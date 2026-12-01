@@ -50,6 +50,8 @@ export class ScriptedDaemon {
   releaseResult: 'released' | 'not_owner' | 'ambiguous' = 'released';
   refusals = 0;
   raw: unknown = null;
+  /** `null` once a stopping daemon unlinked it; each `publish` writes a fresh one. */
+  token: string | null = 'secret';
   /** What the spawned child does; by default it publishes after 10 ms unless it already exited. */
   child = (pid: number): void =>
     void setTimeout(() => this.live.has(pid) && this.publish(pid), 10);
@@ -63,6 +65,7 @@ export class ScriptedDaemon {
   publish(pid: number, major = 1): void {
     this.live.set(pid, `start-${pid}`);
     this.raw = descriptorFor(pid, major);
+    this.token = 'secret';
   }
 
   exit(
@@ -105,7 +108,8 @@ export class ScriptedDaemon {
 
   readonly descriptor: CanopyRuntimeDescriptorSource = {
     read: () => this.step('read', 'read', () => this.raw),
-    readToken: (ref) => this.step('readToken', `token:${ref}`, () => 'secret'),
+    readToken: (ref) =>
+      this.step('readToken', `token:${ref}`, () => this.token),
   };
 
   readonly supervisor: CanopyDaemonSupervisor = {

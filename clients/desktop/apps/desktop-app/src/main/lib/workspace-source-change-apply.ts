@@ -4,6 +4,16 @@ import { applyProjectInstructionsChange } from '@canopy/core-runtime/node/worksp
 import { dirname, join } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { isProjectStartPage } from '@canopy/protocol/start-page';
+import { isWorktreeUuid } from '@canopy/protocol/uuid';
+import { newWorktreeId } from '@canopy/core-runtime/node/w5/worktree-identity';
+import {
+  memberCheckoutDirName,
+  memberCheckouts,
+} from '@canopy/core-runtime/node/workspace/member-checkouts';
+import {
+  captureNewWorktreeKeys,
+  runWithCapturedWorktreeKeys,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   isHookTriggerName,
   normalizeHookInputMap,
@@ -40,9 +50,10 @@ import {
   writeProjectInstructionFile,
 } from './instruction-files';
 import { readCanopyJson, writeCanopyJson } from './canopy-json';
-import { getRepoRootFromWorktree } from './git';
+import { getRepoRootFromWorktree, runWorktreeNameProbeGit } from './git';
 import {
   getWorktreeDataDir,
+  getWorkspaceWorktreeDir,
   getWorkspaceWorktreeRepoDir,
   getWorkspaceWorktreeRootRepoDir,
   getWorkspaceWorktreesRootDir,
@@ -97,6 +108,7 @@ import {
   settleAll,
   trackDetachedWork,
 } from '@canopy/desktop-shared/node/lib/detached-work';
+import { collectReservedWorktreeNames } from '@canopy/desktop-shared/node/lib/worktree-name-reservations';
 
 interface TargetWorkspaceContext {
   worktreeId: string;
@@ -120,6 +132,10 @@ interface PreparedRepoWorktree {
   repo: WorkspaceRepoData;
   repoId: string;
   manifestUrl: string;
+  /** The checkout's folder under `repos/`: its group owner's id. */
+  checkoutDirName: string;
+  /** Another member's checkout is already there: run setup only. */
+  checkoutExists: boolean;
 }
 
 function applyWorkspaceManifestStartPage(
@@ -684,6 +700,10 @@ async function prepareRepoAdds(params: {
 }): Promise<PreparedRepoWorktree[]> {
   const repos = ensureManifestRepos(params.manifest);
   const repoWorktreesToCreate: PreparedRepoWorktree[] = [];
+  // Configured members, then this request's additions in order.
+  const members: Array<{ id: string; repoPath: string }> = [
+    ...params.config.repos,
+  ];
 
   for (const repoAdd of params.request.repoAdds ?? []) {
     const repoUrl = repoAdd.remoteUrl.trim();
@@ -704,10 +724,14 @@ async function prepareRepoAdds(params: {
     }
     const { binding } = step;
 
+    if (!members.some((member) => member.id === repoAdd.repoId))
+      members.push({ id: repoAdd.repoId, repoPath: binding.repoPath });
+    // A member sharing a repository with an earlier one uses its checkout.
+    const checkoutDirName = memberCheckoutDirName(members, repoAdd.repoId);
     const repoWorktreePath = getWorkspaceWorktreeRepoDir(
       params.workspaceId,
       params.worktreeId,
-      repoAdd.repoId,
+      checkoutDirName,
     );
     const worktreeExists = await readFile(
       join(repoWorktreePath, '.git'),
@@ -715,7 +739,8 @@ async function prepareRepoAdds(params: {
     )
       .then((): boolean => true)
       .catch((): boolean => false);
-    if (worktreeExists) {
+    // A member joining another member's existing checkout still runs its setup.
+    if (worktreeExists && checkoutDirName === repoAdd.repoId) {
       continue;
     }
 
@@ -727,6 +752,8 @@ async function prepareRepoAdds(params: {
       },
       repoId: repoAdd.repoId,
       manifestUrl: repoUrl,
+      checkoutDirName,
+      checkoutExists: worktreeExists,
     });
   }
 
@@ -743,34 +770,47 @@ async function createPreparedRepoWorktrees(
     getWindow: () => BrowserWindow | null;
   },
 ): Promise<void> {
+  // Additions sharing a repository share one checkout, created once; their
+  // setups then run in turn there.
+  const byCheckout = new Map<string, PreparedRepoWorktree[]>();
+  for (const prepared of params.repos) {
+    const members = byCheckout.get(prepared.checkoutDirName);
+    if (members) members.push(prepared);
+    else byCheckout.set(prepared.checkoutDirName, [prepared]);
+  }
   await settleAll(
-    params.repos.map(async (prepared) => {
-      const repoWorktreePath = getWorkspaceWorktreeRepoDir(
-        params.workspaceId,
-        params.worktreeId,
-        prepared.repoId,
-      );
-      const branchName = await resolveWorkspaceWorktreeBranchName(
-        params.workspaceId,
-        params.worktreeId,
-        prepared.repoId,
-      );
-      await mkdir(dirname(repoWorktreePath), { recursive: true });
-      await git.createWorktree(
-        prepared.repo.repoPath,
-        repoWorktreePath,
-        branchName,
-      );
+    Array.from(byCheckout, async ([checkoutDirName, members]) => {
+      const [prepared] = members;
+      if (!prepared) return;
+      if (!prepared.checkoutExists) {
+        const repoWorktreePath = getWorkspaceWorktreeRepoDir(
+          params.workspaceId,
+          params.worktreeId,
+          checkoutDirName,
+        );
+        const branchName = await resolveWorkspaceWorktreeBranchName(
+          params.workspaceId,
+          params.worktreeId,
+          checkoutDirName,
+        );
+        await mkdir(dirname(repoWorktreePath), { recursive: true });
+        await git.createWorktree(
+          prepared.repo.repoPath,
+          repoWorktreePath,
+          branchName,
+        );
+      }
 
       if (!params.createdWorktree) {
-        detachedWorkCallback(() =>
-          startWorkspaceRepoSetupAndDiscovery({
-            workspaceId: params.workspaceId,
-            worktreeId: params.worktreeId,
-            repo: prepared.repo,
-            getWindow: params.getWindow,
-          }),
-        )();
+        detachedWorkCallback(async () => {
+          for (const member of members)
+            await startWorkspaceRepoSetupAndDiscovery({
+              workspaceId: params.workspaceId,
+              worktreeId: params.worktreeId,
+              repo: member.repo,
+              getWindow: params.getWindow,
+            });
+        })();
       }
     }),
   );
@@ -785,16 +825,17 @@ async function createWorkspaceRepoWorktrees(
     repos: WorkspaceRepoData[];
   },
 ): Promise<void> {
+  // One checkout per repository: Git refuses the branch in a second one.
   await settleAll(
-    params.repos.map(async (repo) => {
+    memberCheckouts(params.repos).map(async (group) => {
       const repoWorktreePath = getWorkspaceWorktreeRepoDir(
         params.workspaceId,
         params.worktreeId,
-        repo.id,
+        group.dirName,
       );
       await mkdir(dirname(repoWorktreePath), { recursive: true });
       await git.createWorktree(
-        repo.repoPath,
+        group.repoPath,
         repoWorktreePath,
         params.branchName,
       );
@@ -825,9 +866,25 @@ async function removeRepoWorktrees(
   params: {
     workspaceId: string;
     worktreeId: string;
+    /** Every configured member after the change; removed members stay as local. */
+    configuredRepos: readonly WorkspaceRepoData[];
+    /** The target manifest's members after the change. */
+    remainingRepoIds: readonly string[];
     repoIds: string[];
   },
 ): Promise<void> {
+  const removed = new Set(params.repoIds);
+  const remaining = new Set(
+    params.remainingRepoIds.filter((id) => !removed.has(id)),
+  );
+  // A member that stays keeps the checkout it shares with a removed owner;
+  // the last member to leave takes the shared checkout with it.
+  const retainedCheckouts = new Set(
+    memberCheckouts(params.configuredRepos)
+      .filter((group) => group.memberIds.some((id) => remaining.has(id)))
+      .map((group) => group.dirName),
+  );
+  const visited = new Set<string>();
   for (const repoId of params.repoIds) {
     await stopHooksForRepoTarget({
       projectId: params.workspaceId,
@@ -840,15 +897,22 @@ async function removeRepoWorktrees(
       repoStorageKey: getWorkspaceRepoStorageKey(repoId),
     }).catch(() => {});
 
-    const repoWorktreePath = getWorkspaceWorktreeRepoDir(
-      params.workspaceId,
-      params.worktreeId,
+    for (const dirName of [
       repoId,
-    );
-    const repoPath = await getRepoRootFromWorktree(repoWorktreePath).catch(
-      (): null => null,
-    );
-    await safeRemoveRepoWorktree(git, repoPath, repoWorktreePath);
+      memberCheckoutDirName(params.configuredRepos, repoId),
+    ]) {
+      if (visited.has(dirName) || retainedCheckouts.has(dirName)) continue;
+      visited.add(dirName);
+      const repoWorktreePath = getWorkspaceWorktreeRepoDir(
+        params.workspaceId,
+        params.worktreeId,
+        dirName,
+      );
+      const repoPath = await getRepoRootFromWorktree(repoWorktreePath).catch(
+        (): null => null,
+      );
+      await safeRemoveRepoWorktree(git, repoPath, repoWorktreePath);
+    }
   }
 }
 
@@ -907,16 +971,17 @@ async function rollbackCreatedWorktree(
     context.referenceRepoPath,
     getWorkspaceWorktreeRootRepoDir(workspaceId, context.worktreeId),
   ).catch((): Promise<void> => Promise.resolve());
-  await rm(
-    join(getWorkspaceWorktreesRootDir(workspaceId), context.worktreeId),
-    { recursive: true, force: true },
-  );
+  await rm(getWorkspaceWorktreeDir(workspaceId, context.worktreeId), {
+    recursive: true,
+    force: true,
+  });
 }
 
 async function ensureTargetWorkspaceWorktree(
   git: SourceChangeGit,
   request: WorkspaceApplySourceChangesRequest,
   referenceRepoPath: string,
+  config: WorkspaceConfigFile,
   transition?: SourceChangesTransition<WorkspaceApplySourceChangesResponse>,
 ): Promise<TargetWorkspaceContext> {
   if (request.target.mode === 'existing') {
@@ -926,7 +991,7 @@ async function ensureTargetWorkspaceWorktree(
       transition ? { persistRemovalCleanup: false } : undefined,
     );
     const worktree = worktrees.find(
-      (entry) => entry.id === existingTarget.worktreeId,
+      (entry) => entry.uuid === existingTarget.worktreeId,
     );
     if (!worktree) {
       throw new WorkspaceSourceChangesRefusedError(
@@ -936,7 +1001,7 @@ async function ensureTargetWorkspaceWorktree(
     }
 
     return {
-      worktreeId: worktree.id,
+      worktreeId: worktree.uuid,
       branchName: worktree.branchName,
       createdWorktree: false,
       referenceRepoPath,
@@ -947,58 +1012,84 @@ async function ensureTargetWorkspaceWorktree(
     request.workspaceId,
     transition ? { persistRemovalCleanup: false } : undefined,
   );
-  const existingIds = new Set<string>(request.target.existingWorktreeIds);
-  for (const worktree of worktrees) {
-    existingIds.add(worktree.id);
-  }
-  const worktreeId = generateUniqueAnimalName(existingIds);
-  const worktreeRootPath = getWorkspaceWorktreeRootRepoDir(
+  const existingNames = new Set<string>(
+    request.target.existingWorktreeIds.filter((id) => !isWorktreeUuid(id)),
+  );
+  const repositoryPaths = [
+    referenceRepoPath,
+    ...(config.type === 'multi-repo'
+      ? config.repos.map((repo) => repo.repoPath)
+      : []),
+  ];
+  const reservedNames = await collectReservedWorktreeNames(
+    request.workspaceId,
+    getWorkspaceWorktreesRootDir(request.workspaceId),
+    worktrees,
+    {
+      repositoryPaths,
+      reserveBranchNames: true,
+      runGit: runWorktreeNameProbeGit,
+    },
+  );
+  for (const name of reservedNames) existingNames.add(name);
+  const displayName = generateUniqueAnimalName(existingNames);
+  const worktreeId = newWorktreeId();
+  const capturedKeys = captureNewWorktreeKeys(
     request.workspaceId,
     worktreeId,
+    displayName,
+  );
+  const worktreeRootPath = runWithCapturedWorktreeKeys(capturedKeys, () =>
+    getWorkspaceWorktreeRootRepoDir(request.workspaceId, worktreeId),
   );
 
   transition?.beforeEffects?.();
-  await mkdir(dirname(worktreeRootPath), { recursive: true });
-  await ensureWorktreeMetadataDirectory(
-    getWorktreeDataDir(request.workspaceId, worktreeId),
-  );
-  const branchName = await git.createWorktree(
-    referenceRepoPath,
-    worktreeRootPath,
-    worktreeId,
-  );
-  const targetContext: TargetWorkspaceContext = {
-    worktreeId,
-    branchName,
-    createdWorktree: true,
-    referenceRepoPath,
-  };
-
-  const repairIssues = await validateWorkspaceRootWorktree(
-    request.workspaceId,
-    worktreeId,
-  );
-  const blockingIssues = repairIssues.filter((issue) => issue.blocking);
-  if (blockingIssues.length > 0) {
-    const repairedIssues = await repairWorkspaceRootWorktree(
-      request.workspaceId,
-      worktreeId,
-      true,
-    );
-    if (repairedIssues.some((issue) => issue.blocking)) {
-      await rollbackCreatedWorktree(
-        git,
-        request.workspaceId,
-        targetContext,
-        [],
+  const targetContext = await runWithCapturedWorktreeKeys(
+    capturedKeys,
+    async () => {
+      await mkdir(dirname(worktreeRootPath), { recursive: true });
+      await ensureWorktreeMetadataDirectory(
+        getWorktreeDataDir(request.workspaceId, worktreeId),
       );
-      throw new Error(repairedIssues.map((issue) => issue.message).join('\n'));
-    }
-  }
+      const branchName = await git.createWorktree(
+        referenceRepoPath,
+        worktreeRootPath,
+        displayName,
+      );
+      const context: TargetWorkspaceContext = {
+        worktreeId,
+        branchName,
+        createdWorktree: true,
+        referenceRepoPath,
+      };
+
+      const repairIssues = await validateWorkspaceRootWorktree(
+        request.workspaceId,
+        worktreeId,
+      );
+      const blockingIssues = repairIssues.filter((issue) => issue.blocking);
+      if (blockingIssues.length > 0) {
+        const repairedIssues = await repairWorkspaceRootWorktree(
+          request.workspaceId,
+          worktreeId,
+          true,
+        );
+        if (repairedIssues.some((issue) => issue.blocking)) {
+          await rollbackCreatedWorktree(git, request.workspaceId, context, []);
+          throw new Error(
+            repairedIssues.map((issue) => issue.message).join('\n'),
+          );
+        }
+      }
+
+      return context;
+    },
+  );
 
   const row: WorktreeData = {
-    id: worktreeId,
-    branchName,
+    uuid: worktreeId,
+    displayName,
+    branchName: targetContext.branchName,
     createdAt: new Date().toISOString(),
   };
   const stageTargetWorktree = (): Promise<WorktreeListUpdateOutcome> =>
@@ -1060,6 +1151,7 @@ async function applyAdmittedWorkspaceSourceChanges(
     git,
     request,
     referenceRepoPath,
+    config,
     transition,
   );
   transition?.beforeEffects?.();
@@ -1160,6 +1252,12 @@ async function applyAdmittedWorkspaceSourceChanges(
           await removeRepoWorktrees(git, {
             workspaceId: normalizedRequest.workspaceId,
             worktreeId: targetContext.worktreeId,
+            // Post-change members: a member this request adds keeps a
+            // checkout it shares with one it removes.
+            configuredRepos: syncedBindings.config.repos,
+            remainingRepoIds: (targetManifest.repos ?? []).map(
+              (repo) => repo.id,
+            ),
             repoIds: repoIdsToRemove,
           });
 

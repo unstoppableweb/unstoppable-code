@@ -241,8 +241,8 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
     );
   }, [projectId, refreshHistory, visible, worktreeId]);
 
-  // Refresh notices, not the shown xterm: recovered bytes use normal attach
-  // on its next mount, preserving cached output and selections meanwhile.
+  // Recovery refreshes notices and tells the pane, which repaints only what
+  // its attach replies declared partial (CAN-8024); other output stays.
   const historyRevision = bucket?.historyRevision ?? 0;
   // CAN-7051: a load that could not reach the terminal history's background
   // service, and history held in memory because it could not be saved. Hosts
@@ -832,6 +832,7 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
                   if (reason !== null && !ownsRecoveryUi) setError(reason);
                 }}
                 restarting={restarting}
+                historyRevision={historyRevision}
                 // Eligibility only — the pane claims the caret solely for a
                 // recorded user gesture, and releases it when this goes false.
                 focused={active}

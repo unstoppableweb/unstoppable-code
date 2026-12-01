@@ -14,6 +14,7 @@ import { classifyTurnStepOutcome } from '@canopy/protocol/remote-control/shell';
 import {
   getCanonicalAppAdvisorToolKey,
   isAppAdvisorLedgerToolKey,
+  isAppAdvisorMemoryToolKey,
   isAppAdvisorToolName,
 } from './app-advisor-tools';
 import {
@@ -58,9 +59,13 @@ function isAppAdvisorWatcherToolName(toolName: string): boolean {
 // App Advisor's names for the Agent Ledger tools. Every surface records into
 // the same Ledger, so these count with the other Ledger calls rather than in
 // the App Advisor chip, as the App Advisor watcher tools count as watchers.
+// A Bot chat's memory tools count with the other memory calls the same way.
 function isAppAdvisorLedgerToolName(toolName: string): boolean {
   const key = getCanonicalAppAdvisorToolKey(toolName);
-  return key !== null && isAppAdvisorLedgerToolKey(key);
+  return (
+    key !== null &&
+    (isAppAdvisorLedgerToolKey(key) || isAppAdvisorMemoryToolKey(key))
+  );
 }
 
 // Pipeline-editor tools roll up to a single `pipelineEditor` summary chip, but

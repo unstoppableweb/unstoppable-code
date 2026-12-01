@@ -22,6 +22,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import {
   IPC_CHANNELS,
   SINGLE_REPO_USAGE_REPO_ID,
@@ -133,13 +134,17 @@ function fixture(
   });
   return { source, base, tip };
 }
+/** The worktree ID readers assign to a seeded version 1 row named `name`. */
+function worktreeUuid(name: string): string {
+  return deriveWorktreeUuid(SINGLE, name, 'now');
+}
 async function merge(id: string): Promise<MergeLocalBranchesResponse> {
   const handler = mockHandlers.get(IPC_CHANNELS.githubMergeLocalBranches);
   if (!handler) throw new Error('merge handler missing');
   sent.length = 0;
   return (await handler(
     {},
-    { projectId: SINGLE, worktreeId: id },
+    { projectId: SINGLE, worktreeId: worktreeUuid(id) },
   )) as MergeLocalBranchesResponse;
 }
 const caller: CanopyCallerDescriptor = {
@@ -261,8 +266,12 @@ for (const temporary of [false, true]) {
         .split('\n')
         .filter((line) => line.startsWith('worktree ')),
     );
-    expect(requestRefresh).toHaveBeenCalledWith(SINGLE, id, true);
-    expect(enqueueFastRefresh).toHaveBeenCalledWith(SINGLE, id, false);
+    expect(requestRefresh).toHaveBeenCalledWith(SINGLE, worktreeUuid(id), true);
+    expect(enqueueFastRefresh).toHaveBeenCalledWith(
+      SINGLE,
+      worktreeUuid(id),
+      false,
+    );
   });
   it(`aborts conflict in ${temporary ? 'temporary' : 'existing'} base without changing either head or refreshing`, async () => {
     const id = temporary ? 'temp-conflict' : 'existing-conflict';
@@ -291,9 +300,9 @@ for (const temporary of [false, true]) {
         'Command failed: <git> ',
       ),
     ).toBe(`Command failed: <git> merge --no-edit ${id}\n`);
-    expect(isGitActionActive({ projectId: SINGLE, worktreeId: id })).toBe(
-      false,
-    );
+    expect(
+      isGitActionActive({ projectId: SINGLE, worktreeId: worktreeUuid(id) }),
+    ).toBe(false);
     expect(git(base, ['rev-parse', 'main'])).toBe(baseTip);
     expect(git(source, ['rev-parse', 'HEAD'])).toBe(tip);
     expect(git(base, ['status', '--porcelain'])).toBe('');
@@ -428,15 +437,16 @@ it('skips same or missing tracked base without events', async () => {
 it('keeps source Split exclusion and Git-action locking ahead of every merge', async () => {
   const { base } = fixture('locked');
   const tip = git(base, ['rev-parse', 'HEAD']);
-  await acquireSplitLock(SINGLE, 'locked');
+  const worktreeId = worktreeUuid('locked');
+  await acquireSplitLock(SINGLE, worktreeId);
   try {
     await expect(merge('locked')).rejects.toThrow(
       'This worktree is locked while a Split PR is in progress; running a Git action is unavailable until it finishes.',
     );
   } finally {
-    releaseSplitLock(SINGLE, 'locked');
+    releaseSplitLock(SINGLE, worktreeId);
   }
-  const request = { projectId: SINGLE, worktreeId: 'locked' };
+  const request = { projectId: SINGLE, worktreeId };
   const held = beginExclusiveGitAction(request);
   try {
     await expect(merge('locked')).rejects.toThrow();

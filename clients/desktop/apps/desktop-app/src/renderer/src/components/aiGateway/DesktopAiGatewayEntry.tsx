@@ -3,6 +3,7 @@ import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { AiGatewayEditorConfig } from '@canopy/ui-app/settings/ai-gateway/ai-gateway-adapter';
 import {
   AiGatewaySetupDialog,
+  AiGatewaySetupPanel,
   ConfiguredAiGatewayRow as SharedConfiguredAiGatewayRow,
   type AiGatewayEntry,
   type AiGatewaySetupDialogProps,
@@ -111,6 +112,14 @@ export function useGatewayKeyReady(
   const [keyReady, setKeyReady] = useState<boolean | null>(null);
   const organizationId = summary?.organizationId;
   const baseUrl = summary?.baseUrl;
+  // Read again when a key is saved or removed for this organization.
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    if (organizationId === undefined) return undefined;
+    return window.api.onModelGatewayCredentialChanged?.((changed) => {
+      if (changed === organizationId) setRevision((value) => value + 1);
+    });
+  }, [organizationId]);
   useEffect(() => {
     setKeyReady(null);
     if (organizationId === undefined || baseUrl === undefined) return;
@@ -134,7 +143,7 @@ export function useGatewayKeyReady(
     return (): void => {
       cancelled = true;
     };
-  }, [organizationId, baseUrl]);
+  }, [organizationId, baseUrl, revision]);
   return keyReady;
 }
 
@@ -163,6 +172,17 @@ export type DesktopAiGatewayDialogProps = Omit<
   AiGatewaySetupDialogProps,
   'host'
 >;
+
+/**
+ * The shared setup flow under the desktop's standalone settings host, as the
+ * body of the gateway's row in first run.
+ */
+export function DesktopAiGatewaySetupPanel(
+  props: Omit<DesktopAiGatewayDialogProps, 'onClose'>,
+): JSX.Element {
+  const host = useDesktopStandaloneSettingsHost(props.client);
+  return <AiGatewaySetupPanel {...props} host={host} />;
+}
 
 /** The shared setup dialog under the desktop's standalone settings host. */
 export function DesktopAiGatewayDialog(

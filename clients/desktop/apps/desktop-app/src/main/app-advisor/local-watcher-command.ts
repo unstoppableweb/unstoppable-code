@@ -3,6 +3,7 @@ import type { EventEmitter } from 'node:events';
 import { open, rename, writeFile, unlink, readFile } from 'node:fs/promises';
 import { PassThrough } from 'node:stream';
 import { basename, dirname } from 'node:path';
+import { watcherResultPath } from './local-watcher-paths';
 import { fsyncDirectory } from '../lib/fsync-directory';
 import { isErrnoException, isRecord } from '../lib/type-guards';
 import { findExecutableOnPath } from '@canopy/execution-engine/node/lib/path-lookup';
@@ -58,7 +59,7 @@ export async function readWatcherCommandResult(
 ): Promise<WatcherCommandResult | undefined> {
   let contents: string;
   try {
-    contents = await readFile(`${outputPath}.result.json`, 'utf8');
+    contents = await readFile(watcherResultPath(outputPath), 'utf8');
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') return undefined;
     throw error;

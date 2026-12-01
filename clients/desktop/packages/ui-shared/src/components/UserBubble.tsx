@@ -18,6 +18,8 @@ import { getWindow } from '../lib/window-registry';
 import { Tooltip } from '../primitives/Tooltip';
 import { useIsPhone } from '../primitives/useMediaQuery';
 import { RevertIcon as AppCatalogRevertIcon } from '../icons/AppIcons';
+import type { BotColor } from '@canopy/protocol/bot-glyph';
+import { BotTintLayer } from './bots/BotIdentityDirectory';
 
 /**
  * Descendants whose clicks must never trigger `onNavigate`: real controls
@@ -65,9 +67,13 @@ export interface UserBubbleProps {
    * `muted` is a flat muted fill with no shadow, for a chat on its own
    * raised surface. `transcript-row` wraps a full-width transcript event,
    * such as a watcher wake, and keeps Revert but not Copy: the row shows a
-   * summary, not the message text Copy would take.
+   * summary, not the message text Copy would take. `bot` tints the bubble
+   * with `botColor`, the color of the Bot that sent the message, through the
+   * shared Bot color helper; without a `botColor` it is the default pill.
    */
-  variant?: 'default' | 'info' | 'muted' | 'transcript-row';
+  variant?: 'default' | 'info' | 'muted' | 'transcript-row' | 'bot';
+  /** The sending Bot's identity color, read only by the `bot` variant. */
+  botColor?: BotColor | null;
   /** Optional media rendered inside the bubble, between the header and
    * the message content (e.g. the images sent with the message). */
   media?: ReactNode;
@@ -116,6 +122,7 @@ export function UserBubble({
   leading,
   header,
   variant = 'default',
+  botColor = null,
   media,
   footer,
   footerGap,
@@ -148,6 +155,8 @@ export function UserBubble({
   const navigateClass = onNavigate ? ' cursor-pointer' : '';
 
   const isPhone = useIsPhone();
+  // The `bot` variant is the default pill plus the sending Bot's tint layer.
+  const botTint = variant === 'bot' ? botColor : null;
 
   const handleContextMenu = contextMenu
     ? (event: MouseEvent<HTMLDivElement>): void => {
@@ -332,12 +341,16 @@ export function UserBubble({
               : variant === 'muted'
                 ? `${BUBBLE_MUTED_SURFACE_CLASS} text-s fg-primary`
                 : `${BUBBLE_SURFACE_CLASS} text-s fg-primary`) +
+          (botTint ? ' relative isolate' : '') +
           navigateClass +
           phoneBadgeClearanceClass
         }
         data-testid="remote-control-chat-message-content"
+        data-bot-tint={botTint ? '' : undefined}
         onClick={onNavigate ? handleNavigateClick : undefined}
       >
+        {/* A fixed first slot: the tint comes and goes without a remount. */}
+        {botTint ? <BotTintLayer color={botTint} /> : null}
         {header}
         {media}
         {children}

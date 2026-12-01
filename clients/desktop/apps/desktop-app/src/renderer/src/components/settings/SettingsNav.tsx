@@ -1,5 +1,12 @@
 import { ORCHESTRATOR_LABEL, REMOTE_CONTROL_LABEL } from '@canopy/protocol';
-import { type JSX, type ReactNode } from 'react';
+import {
+  Fragment,
+  useEffect,
+  useRef,
+  useState,
+  type JSX,
+  type ReactNode,
+} from 'react';
 import { useAccountProxyPageAvailable } from '@/stores/accountProxyStore';
 import {
   isOllamaSupportedOnPlatform,
@@ -15,16 +22,19 @@ import {
   Bell2Icon,
   BranchIcon,
   BrightnessAutoIcon,
+  CreditCard,
   ChatIcon,
   ClaudeIcon,
   CommandIcon,
   CodeBracketsIcon,
   CodexIcon,
-  DocumentIcon,
+  InfoIcon,
   ExperimentIcon,
   FileIcon,
+  Globe,
   GlobeIcon,
   GraphIcon,
+  Link,
   MacbookIcon,
   McpServerIcon,
   CognitionIcon,
@@ -34,19 +44,34 @@ import {
   PlanModeIcon,
   PluginsIcon,
   PrivacyIcon,
-  PersonIcon,
   ResourceMonitorIcon,
-  SettingsIcon,
   ShieldCheck,
   SkillIcon,
   SyncIcon,
   TerminalBorderedIcon,
+  User,
+  ProvidersIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { SIDEBAR_DEFAULT_WIDTH } from '@/stores/sidebarStore';
 import { SidebarNavRow } from '@/components/sidebar/SidebarNavRow';
 import { SidebarPageNav } from '@/components/sidebar/SidebarPageNav';
 import { SidebarPageNavGroup } from '@canopy/ui-app/sidebar';
-import { brandText } from '@/lib/brand';
+import {
+  searchSettings,
+  SettingsSearchResults,
+  type SettingsSearchTab,
+} from '@canopy/ui-app/sidebar';
+import type {
+  RailHostedIcon,
+  RailHostedPage,
+} from './hosted/rail-hosted-pages';
+import { SearchField } from '@canopy/ui-shared/components';
+import { useNavigationStore } from '@/stores/navigationStore';
+import { SETTINGS_SEARCH_ENTRIES, settingsSectionAlias } from './catalog';
+import { offeredSearchEntries } from './catalog/search-facts';
+import { useSettingsSearchFacts } from './catalog/use-search-facts';
+import { isShortcutEvent } from '@canopy/ui-app/find';
+import { formatShortcut } from '@/lib/keyboardShortcuts';
 import { localPlatform } from '@/lib/local-platform';
 
 export type SettingsSection = SharedSettingsSection;
@@ -63,13 +88,16 @@ interface SettingsNavProps {
   onResize?: (widthPx: number) => void;
   /**
    * Hosted account and organization settings are available (CAN-4386). The
-   * rail switches to the hosted layout and this places its local groups
-   * around the hosted ones: `appGroup` (General, Privacy, Remote access,
-   * Display, labeled with the product name) first, and `trailingGroups`
-   * (Agents through Advanced) after them. Absent, the
-   * legacy rail renders unchanged.
+   * host draws the scope picker and, for your own account, calls back with a
+   * way to draw each hosted page's row, so account pages sit in the same
+   * groups as the local tabs. Absent, the rail draws only local rows. It
+   * also gets the search field's query: an organization's rows are the
+   * host's, so the host searches them.
    */
-  renderHostedRail?: (slots: HostedRailSlots) => ReactNode;
+  renderHostedRail?: (
+    renderPersonalRail: PersonalRailRenderer,
+    search: HostedRailSearch,
+  ) => ReactNode;
   /**
    * Whether a local section is the destination. While a hosted page shows,
    * no local row is selected, so exactly one row is selected in the rail.
@@ -77,12 +105,25 @@ interface SettingsNavProps {
   localSelected?: boolean;
 }
 
-/** The local groups the hosted rail places around its own groups. */
-export interface HostedRailSlots {
-  readonly appGroup: ReactNode;
-  readonly trailingGroups: ReactNode;
+/**
+ * Draws one hosted page's rail row with this rail's label and icon, or
+ * nothing while the account's settings do not offer that page.
+ */
+export type HostedRailRowRenderer = (
+  page: RailHostedPage,
+  label: string,
+  icon: RailHostedIcon,
+) => ReactNode;
+
+/** Draws the rail's groups for your own account, given its hosted rows. */
+/** What the rail's search field holds, for the rows the host draws. */
+export interface HostedRailSearch {
+  readonly query: string;
 }
 
+export type PersonalRailRenderer = (
+  hostedRow: HostedRailRowRenderer,
+) => ReactNode;
 interface NavItem {
   key: SettingsSection;
   label: string;
@@ -97,14 +138,12 @@ interface NavGroup {
 
 const ALL_NAV_ITEMS: NavItem[] = [
   {
-    key: 'canopy',
-    label: 'General',
-    icon: <SettingsIcon size="sm" />,
-  },
-  {
     key: 'account',
-    label: 'Accounts',
-    icon: <PersonIcon size="sm" />,
+    label: 'Providers',
+    // Blocks, not the person the Account page uses. The robot read too
+    // small beside the other rows' icons: its body fills half of its box
+    // (Daniil, 2026-11-27).
+    icon: <ProvidersIcon size="sm" />,
   },
   {
     key: 'privacy',
@@ -120,7 +159,7 @@ const ALL_NAV_ITEMS: NavItem[] = [
   },
   {
     key: 'performance',
-    label: 'Performance',
+    label: 'Advanced',
     icon: <ResourceMonitorIcon size="sm" />,
   },
   {
@@ -142,7 +181,7 @@ const ALL_NAV_ITEMS: NavItem[] = [
   },
   {
     key: 'display',
-    label: 'Display',
+    label: 'Appearance',
     icon: <BrightnessAutoIcon size="sm" />,
   },
   {
@@ -157,7 +196,7 @@ const ALL_NAV_ITEMS: NavItem[] = [
   },
   {
     key: 'approvals',
-    label: 'Approvals',
+    label: 'Permissions',
     icon: <ShieldCheck size="sm" />,
   },
   {
@@ -167,7 +206,7 @@ const ALL_NAV_ITEMS: NavItem[] = [
   },
   {
     key: 'instructions',
-    label: 'Instructions',
+    label: 'Personalization',
     icon: <NoteIcon size="sm" />,
   },
   {
@@ -252,8 +291,8 @@ const ALL_NAV_ITEMS: NavItem[] = [
   },
   {
     key: 'legal',
-    label: 'Legal',
-    icon: <DocumentIcon size="sm" />,
+    label: 'About',
+    icon: <InfoIcon size="sm" />,
   },
 ];
 
@@ -262,7 +301,6 @@ const NAV_GROUPS: readonly NavGroup[] = [
     id: 'personal',
     label: 'Personal',
     keys: [
-      'canopy',
       'account',
       'account-proxy',
       'privacy',
@@ -314,7 +352,7 @@ const NAV_GROUPS: readonly NavGroup[] = [
 
 /**
  * The local groups when hosted account settings are available. The app
- * group, labeled with the product name, leads the rail; the hosted Account
+ * group, labeled "App" (Daniil, 2026-11-26), leads the rail; the hosted Account
  * and Organizations groups sit between it and Agents. Cloud account, GitHub and Linear moved to hosted Account
  * and Integrations, so `account` keeps only the LLM providers and joins
  * Agents as "Providers". `notifications` is omitted on purpose: hosted
@@ -322,8 +360,8 @@ const NAV_GROUPS: readonly NavGroup[] = [
  */
 const HOSTED_APP_NAV_GROUP: NavGroup = {
   id: 'personal',
-  label: brandText.appName,
-  keys: ['canopy', 'privacy', 'remote-access', 'display'],
+  label: 'App',
+  keys: ['display', 'privacy', 'remote-access'],
 };
 
 const HOSTED_TRAILING_NAV_GROUPS: readonly NavGroup[] = [
@@ -445,6 +483,240 @@ function getHostedOrderedNavItems(): NavItem[] {
   });
 }
 
+/**
+ * One row of the rail: a local tab (a `SettingsSection`) or a hosted account
+ * page. A hosted row shows only while the account offers its page; without
+ * hosted settings it falls back to the local tab that carries the same
+ * rows, when one exists.
+ */
+type RailEntry =
+  | {
+      readonly id: string;
+      readonly kind: 'local';
+      readonly section: SettingsSection;
+      readonly label?: string;
+    }
+  | {
+      readonly id: string;
+      readonly kind: 'hosted';
+      readonly page: RailHostedPage;
+      readonly label: string;
+      readonly icon: RailHostedIcon;
+      readonly fallback?: SettingsSection;
+    };
+
+interface RailGroup {
+  readonly id: string;
+  readonly label: string;
+  readonly entries: readonly RailEntry[];
+}
+
+/**
+ * The rail (Settings redesign, 2026-11-23): twenty-one tabs in five groups, each
+ * tab answering one question a person brings to Settings. Account pages and
+ * local tabs share groups. Sections left out of the rail stay addressable
+ * (deep links, App Advisor, the palette) and their rows live on the tab
+ * `SETTINGS_SECTION_RAIL_TAB` names.
+ */
+const RAIL_GROUPS: readonly RailGroup[] = [
+  {
+    id: 'account',
+    label: 'Account',
+    entries: [
+      {
+        id: 'account',
+        kind: 'hosted',
+        page: 'account',
+        label: 'Account',
+        icon: User,
+      },
+      {
+        id: 'public-profile',
+        kind: 'hosted',
+        page: 'profile',
+        label: 'Public profile',
+        icon: Globe,
+      },
+      {
+        id: 'billing',
+        kind: 'hosted',
+        page: 'billing',
+        label: 'Billing',
+        icon: CreditCard,
+      },
+    ],
+  },
+  {
+    id: 'personal',
+    label: 'App',
+    entries: [
+      {
+        id: 'appearance',
+        kind: 'local',
+        section: 'display',
+        label: 'Appearance',
+      },
+      {
+        id: 'notifications',
+        kind: 'hosted',
+        page: 'notifications',
+        label: 'Notifications',
+        icon: Bell2Icon,
+        fallback: 'notifications',
+      },
+      {
+        id: 'shortcuts',
+        kind: 'local',
+        section: 'shortcuts',
+        label: 'Shortcuts',
+      },
+      { id: 'privacy', kind: 'local', section: 'privacy' },
+      { id: 'remote', kind: 'local', section: 'remote-access' },
+    ],
+  },
+  {
+    id: 'agents',
+    label: 'Agents',
+    entries: [
+      {
+        id: 'providers',
+        kind: 'local',
+        section: 'account',
+        label: 'Providers',
+      },
+      { id: 'models', kind: 'local', section: 'chat' },
+      {
+        id: 'permissions',
+        kind: 'local',
+        section: 'approvals',
+        label: 'Permissions',
+      },
+      {
+        id: 'personalization',
+        kind: 'local',
+        section: 'instructions',
+        label: 'Personalization',
+      },
+    ],
+  },
+  {
+    id: 'integrations',
+    label: 'Tools',
+    entries: [
+      {
+        id: 'connections',
+        kind: 'hosted',
+        page: 'integrations',
+        label: 'Connections',
+        icon: Link,
+      },
+      { id: 'git', kind: 'local', section: 'git' },
+      { id: 'terminal', kind: 'local', section: 'terminal' },
+      { id: 'files', kind: 'local', section: 'files' },
+      { id: 'browser', kind: 'local', section: 'browser' },
+    ],
+  },
+  {
+    id: 'advanced',
+    label: 'Advanced',
+    entries: [
+      {
+        id: 'advanced',
+        kind: 'local',
+        section: 'performance',
+        label: 'Advanced',
+      },
+      { id: 'labs', kind: 'local', section: 'experiments' },
+      // The `legal` section is the About page: the version, updates and the
+      // legal notices. The key stays for deep links.
+      { id: 'about', kind: 'local', section: 'legal' },
+    ],
+  },
+];
+
+/**
+ * The rail tab that holds a section left out of the rail, so the tab stays
+ * selected while that section shows. A section alias answers first; this
+ * table agrees with the aliases and covers a section that has none.
+ */
+const SETTINGS_SECTION_RAIL_TAB: Partial<
+  Record<SettingsSection, SettingsSection>
+> = {
+  // General is gone: a request for it shows Appearance.
+  canopy: 'display',
+  dictation: 'shortcuts',
+  'account-proxy': 'account',
+  codex: 'account',
+  claude: 'account',
+  ollama: 'account',
+  harnesses: 'account',
+  'app-advisor': 'chat',
+  memory: 'instructions',
+  plugins: 'performance',
+  mcp: 'performance',
+  environment: 'terminal',
+  applications: 'files',
+  'plan-detection': 'files',
+  'code-graph': 'files',
+};
+
+/** The rail tab selected while `section` shows. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function settingsRailTab(section: SettingsSection): SettingsSection {
+  return (
+    settingsSectionAlias(section)?.tab ??
+    SETTINGS_SECTION_RAIL_TAB[section] ??
+    section
+  );
+}
+
+/** A rail tab as this window offers it: its row, and how to open it. */
+interface RailTab extends SettingsSearchTab {
+  readonly row: JSX.Element;
+  /** Opens the tab, bringing the control with this test id into view. */
+  readonly open: (scrollTo: string | undefined) => void;
+}
+
+/**
+ * The rail while a search is under way: the tabs this window offers and the
+ * settings on them whose rows it renders. An entry on a tab the rail leaves
+ * out is dropped with its tab; an entry on a tab that is here is offered
+ * only when its own row is (`SettingsSearchFacts`). Mounted for the search
+ * only: the facts read from main.
+ */
+function SettingsSearchRail({
+  tabs,
+  query,
+}: {
+  readonly tabs: readonly RailTab[];
+  readonly query: string;
+}): JSX.Element {
+  const facts = useSettingsSearchFacts();
+  const entries = offeredSearchEntries(SETTINGS_SEARCH_ENTRIES, facts);
+  const tabsById = new Map(tabs.map((tab) => [tab.id, tab] as const));
+  const entriesById = new Map(
+    entries.map((entry) => [entry.id, entry] as const),
+  );
+  return (
+    <SettingsSearchResults
+      tabs={tabs}
+      matches={searchSettings(tabs, entries, query)}
+      onOpenTab={(tab) => tabsById.get(tab.id)?.open(undefined)}
+      onOpenSetting={(entry) =>
+        tabsById.get(entry.tabId)?.open(entriesById.get(entry.id)?.scrollTo)
+      }
+      testIdPrefix="settings-"
+    />
+  );
+}
+
+/** One key cap, not two: a single-item list keeps `⌘K` together. */
+const SETTINGS_SEARCH_SHORTCUT = [formatShortcut('⌘K', 'Ctrl K')] as const;
+
+function isSettingsSearchShortcut(event: KeyboardEvent): boolean {
+  return isShortcutEvent(event, 'k');
+}
+
 export interface VisibleNavItemsOptions {
   /** Hosted account settings are available: use the hosted layout. */
   readonly hostedLayout?: boolean;
@@ -511,43 +783,124 @@ export function SettingsNav({
   const visibleNavItems = new Map(
     navItems.map((item) => [item.key, item] as const),
   );
-  const renderGroup = (group: NavGroup): JSX.Element | null => {
-    const groupItems = group.keys.flatMap((key) => {
-      const item = visibleNavItems.get(key);
-      return item ? [item] : [];
-    });
-    if (groupItems.length === 0) {
-      return null;
-    }
+  const selectedTab = settingsRailTab(activeSection);
+  const [query, setQuery] = useState('');
+  const searchRef = useRef<HTMLInputElement>(null);
+  const searching = query.trim() !== '';
+  // While Settings is open, ⌘K searches Settings rather than opening the
+  // command palette: the field shows the key, and Settings covers the app.
+  // Only while it is open: the rail stays mounted under a closed Settings,
+  // and there the key belongs to the command palette.
+  const settingsOpen = useNavigationStore((state) => state.settingsOpen);
+  // A search belongs to one visit: the rail outlives a closed Settings, and
+  // the next open (a deep link to a section too) starts on the rail, not on
+  // the last visit's results. Reset while rendering, not in an effect, so
+  // no frame shows the old query.
+  const [searchedWhileOpen, setSearchedWhileOpen] = useState(settingsOpen);
+  if (searchedWhileOpen !== settingsOpen) {
+    setSearchedWhileOpen(settingsOpen);
+    if (!settingsOpen) setQuery('');
+  }
+  useEffect(() => {
+    if (!settingsOpen) return undefined;
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (!isSettingsSearchShortcut(event)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      searchRef.current?.focus();
+      searchRef.current?.select();
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return (): void =>
+      window.removeEventListener('keydown', handleKeyDown, true);
+  }, [settingsOpen]);
 
-    return (
-      <SidebarPageNavGroup
-        key={group.label}
-        label={group.label}
-        testId={`settings-nav-group-${group.id}`}
-      >
-        {groupItems.map((item) => (
-          <SidebarNavRow
-            key={item.key}
-            onClick={() => onNavigate(item.key)}
-            data-testid={`settings-nav-${item.key}`}
-            className="text-left"
-            selected={localSelected && activeSection === item.key}
-            icon={item.icon}
-          >
-            {item.label}
-          </SidebarNavRow>
-        ))}
-      </SidebarPageNavGroup>
+  const resolveTabs = (
+    hostedRow: HostedRailRowRenderer | null,
+  ): readonly (readonly RailTab[])[] =>
+    RAIL_GROUPS.map((group) =>
+      group.entries.flatMap((entry): RailTab[] => {
+        if (entry.kind === 'hosted') {
+          const hosted =
+            hostedRow === null
+              ? null
+              : hostedRow(entry.page, entry.label, entry.icon);
+          if (hosted !== null && hosted !== undefined) {
+            const Icon = entry.icon;
+            return [
+              {
+                id: entry.id,
+                label: entry.label,
+                icon: <Icon size={16} />,
+                row: <Fragment key={`hosted-${entry.page}`}>{hosted}</Fragment>,
+                open: (scrollTo) =>
+                  useNavigationStore
+                    .getState()
+                    .openAccountOrganizationSettings(
+                      { scope: 'account', page: entry.page },
+                      { scrollTo },
+                    ),
+              },
+            ];
+          }
+          if (entry.fallback === undefined) return [];
+        }
+        const section = entry.kind === 'local' ? entry.section : entry.fallback;
+        const item =
+          section === undefined ? undefined : visibleNavItems.get(section);
+        if (item === undefined) return [];
+        const label = entry.label ?? item.label;
+        return [
+          {
+            id: entry.id,
+            label,
+            icon: item.icon,
+            row: (
+              <SidebarNavRow
+                key={item.key}
+                onClick={() => onNavigate(item.key)}
+                data-testid={`settings-nav-${item.key}`}
+                className="text-left"
+                selected={localSelected && selectedTab === item.key}
+                icon={item.icon}
+              >
+                {label}
+              </SidebarNavRow>
+            ),
+            open: (scrollTo) =>
+              scrollTo === undefined
+                ? onNavigate(item.key)
+                : useNavigationStore
+                    .getState()
+                    .openSettings(item.key, { scrollTo }),
+          },
+        ];
+      }),
     );
+
+  const renderRail = (hostedRow: HostedRailRowRenderer | null): ReactNode => {
+    const tabsByGroup = resolveTabs(hostedRow);
+    if (searching) {
+      return <SettingsSearchRail tabs={tabsByGroup.flat()} query={query} />;
+    }
+    return RAIL_GROUPS.map((group, index) => {
+      const tabs = tabsByGroup[index] ?? [];
+      if (tabs.length === 0) return null;
+      return (
+        <SidebarPageNavGroup
+          key={group.id}
+          label={group.label}
+          testId={`settings-nav-group-${group.id}`}
+        >
+          {tabs.map((tab) => tab.row)}
+        </SidebarPageNavGroup>
+      );
+    });
   };
   const groups =
     renderHostedRail === undefined
-      ? NAV_GROUPS.map(renderGroup)
-      : renderHostedRail({
-          appGroup: renderGroup(HOSTED_APP_NAV_GROUP),
-          trailingGroups: HOSTED_TRAILING_NAV_GROUPS.map(renderGroup),
-        });
+      ? renderRail(null)
+      : renderHostedRail((hostedRow) => renderRail(hostedRow), { query });
   return (
     <SidebarPageNav
       ariaLabel="Settings"
@@ -558,6 +911,19 @@ export function SettingsNav({
       onBack={onClose}
       width={width}
       onResize={onResize}
+      pinned={
+        <SearchField
+          ref={searchRef}
+          aria-label="Search settings"
+          placeholder="Search settings"
+          // The rail's own field: a row's height and text.
+          size="rail"
+          value={query}
+          onValueChange={setQuery}
+          shortcut={SETTINGS_SEARCH_SHORTCUT}
+          data-testid="settings-search"
+        />
+      }
     >
       <nav className="flex flex-col">{groups}</nav>
     </SidebarPageNav>

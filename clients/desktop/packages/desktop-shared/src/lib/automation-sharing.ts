@@ -53,6 +53,7 @@ import {
   type AutomationPipelineResolution,
 } from '@canopy/pipeline-interop/automation-target';
 import { parsePipelineText } from '@canopy/pipeline-interop/parse-pipeline';
+import { stableStringify } from './stable-hash';
 
 /**
  * Desktop-side snapshot builder for CAN-1581 automation sharing.
@@ -110,6 +111,7 @@ export const AUTOMATION_SHARE_NOTICES = [
   'approval_mode_stripped',
   'plan_mode_stripped',
   'shared_connection_writes_stripped',
+  'artifact_republish_stripped',
 ] as const;
 
 export type AutomationShareNotice = (typeof AUTOMATION_SHARE_NOTICES)[number];
@@ -285,6 +287,9 @@ export const AUTOMATION_SHARE_NOTICE_MESSAGES: Record<
     'Plan mode stays on this machine. Recipients get a copy that runs without planning first.',
   shared_connection_writes_stripped:
     'The write actions this automation may take on shared connections stay on this machine. Recipients choose their own, and until they do, scheduled runs can only read.',
+  // CAN-8019: a grant is bound to this automation and this account.
+  artifact_republish_stripped:
+    'The artifact this automation keeps updated stays with you. Recipients choose their own artifact.',
 };
 
 export interface ResolvedAutomationPlugins {
@@ -609,6 +614,58 @@ function buildSharedPipelineDependencies(
 }
 
 /**
+ * The parts of a local automation its shared copy is built from, as a stable
+ * string (CAN-8242). Main hashes it when a share lands and keeps the hash with
+ * the share link; the share panel hashes the automation it shows and says
+ * "Changes not published" when the two differ. The shared document itself
+ * can't be compared: it embeds the package committed at share time and the
+ * cloud canonicalizes it. Run state, timestamps, the share link and the action
+ * fields a share never carries (see {@link LOCAL_ONLY_ACTION_FIELDS}) stay
+ * out, so an edit to those doesn't read as unpublished.
+ */
+export function automationShareContentKey(
+  activity: Pick<
+    ScheduledActivity,
+    'name' | 'schedule' | 'action' | 'ifCommand' | 'targetRequirement'
+  >,
+): string {
+  const action: Record<string, unknown> = { ...activity.action };
+  for (const field of LOCAL_ONLY_ACTION_FIELDS) delete action[field];
+  return stableStringify({
+    name: activity.name.trim(),
+    schedule: activity.schedule,
+    action,
+    // The share dialog decides whether the run condition travels, so an edit
+    // to it may change the shared copy.
+    ifCommand: activity.ifCommand?.trim() ?? '',
+    targetRequirement: activity.targetRequirement ?? null,
+  });
+}
+
+/**
+ * Action fields {@link buildSharedAutomationDocument} never puts in the shared
+ * document: the approval mode and connection writes each person chooses for
+ * their own runs, and this machine's workspace, worktree, chat, sidebar and
+ * attachment bindings (its stripped-field notices name each one).
+ */
+const LOCAL_ONLY_ACTION_FIELDS = [
+  'approvalMode',
+  'sharedConnectionWrites',
+  'workspaceId',
+  'workspaceName',
+  'worktreeId',
+  'existingWorktreeId',
+  'workEntryId',
+  'chatProjectId',
+  'chatId',
+  'sidebarGroupName',
+  'attachmentPaths',
+  'attachmentPromptContexts',
+  'fileReferences',
+  'usageResumeInterruption',
+] as const;
+
+/**
  * Build the portable share snapshot for a local automation.
  *
  * Returns `{ ok: true, document, notices }` when every field either travels
@@ -914,6 +971,10 @@ export function buildSharedAutomationDocument(
   if (hasRunCondition && !includesRunCondition) {
     notices.push('run_condition_stripped');
   }
+  // CAN-8019: the republish grant never travels; the document is built
+  // field by field, so this only tells the sharer.
+  if (activity.artifactRepublish !== undefined)
+    notices.push('artifact_republish_stripped');
 
   const declaration =
     options.declaredTargetContexts !== undefined

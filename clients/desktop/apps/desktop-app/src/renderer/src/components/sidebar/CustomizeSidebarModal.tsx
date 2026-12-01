@@ -42,6 +42,8 @@ export interface CustomizeSidebarModalProps {
   workersVisible: boolean;
   /** `canopy-ledger-enabled`: the Feed shows only while it is on. */
   ledgerEnabled?: boolean;
+  /** Shared artifacts shows only while its page is available (CAN-8018). */
+  sharedArtifactsVisible?: boolean;
   /** Nav keys owned by Labs experiments that are off. */
   experimentHiddenKeys?: readonly string[];
 }
@@ -110,6 +112,7 @@ export function CustomizeSidebarModal({
   onClose,
   workersVisible,
   ledgerEnabled = false,
+  sharedArtifactsVisible = false,
   experimentHiddenKeys = NO_HIDDEN_KEYS,
 }: CustomizeSidebarModalProps): JSX.Element {
   const storedLayout = useSidebarStore((s) => s.sidebarNavLayout);
@@ -132,9 +135,16 @@ export function CustomizeSidebarModal({
       visibleEntries(editableEntries, {
         workersVisible,
         ledgerEnabled,
+        sharedArtifactsVisible,
         experimentHiddenKeys,
       }),
-    [editableEntries, workersVisible, ledgerEnabled, experimentHiddenKeys],
+    [
+      editableEntries,
+      workersVisible,
+      ledgerEnabled,
+      sharedArtifactsVisible,
+      experimentHiddenKeys,
+    ],
   );
 
   const [hiddenEntryBaseline, setHiddenEntryBaseline] = useState(storedLayout);

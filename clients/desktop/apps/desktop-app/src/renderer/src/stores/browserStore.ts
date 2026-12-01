@@ -47,7 +47,13 @@ import {
 } from '@canopy/desktop-shared/lib/browser-search-engines';
 import { isInAppBrowserAvailable } from '@/lib/remote-control/in-app-browser-availability';
 import { isWebCoreScope } from '@/lib/chat-authority';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { webCoreUnavailable } from '@/stores/chat/web-core/web-core-chat-backend';
+
+/** Scopes main keeps no browser sessions or state for. */
+function hasNoLocalBrowser(projectId: string): boolean {
+  return isWebCoreScope(projectId) || isPairedComputerId(projectId);
+}
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -837,8 +843,8 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
     let response: LoadWorktreeBrowserStateResponse;
     try {
       // main keeps browser state for local worktrees only; a web core scope
-      // has none to restore (CAN-6175 D1).
-      response = isWebCoreScope(projectId)
+      // has none to restore (CAN-6175 D1), nor a paired computer's (CAN-8042).
+      response = hasNoLocalBrowser(projectId)
         ? { status: 'missing', state: null }
         : await window.api.browser.loadWorktreeState({
             projectId,
@@ -1000,7 +1006,7 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
     worktreeId,
     options,
   ): Promise<BrowserSessionSnapshot> => {
-    if (isWebCoreScope(projectId)) throw webCoreUnavailable('The browser');
+    if (hasNoLocalBrowser(projectId)) throw webCoreUnavailable('The browser');
     const snapshot = await window.api.browser.create({
       projectId,
       worktreeId,
@@ -1017,7 +1023,7 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
     // No placeholder for a session that can never be created here: its tab
     // could not render, and its rollback would need the blocked destroy.
     // A web core scope has no main-side browser sessions either.
-    if (!isInAppBrowserAvailable() || isWebCoreScope(projectId)) {
+    if (!isInAppBrowserAvailable() || hasNoLocalBrowser(projectId)) {
       return null;
     }
     const key = worktreeKey(projectId, worktreeId);

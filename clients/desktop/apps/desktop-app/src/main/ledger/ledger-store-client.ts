@@ -6,6 +6,7 @@ import type {
   LedgerBindScopeInput,
   LedgerBindScopeResult,
   LedgerFindGlobalScopeInput,
+  LedgerFindContainerScopesInput,
   LedgerFindScopeInput,
   LedgerGetEntryInput,
   LedgerHandBackEntryInput,
@@ -67,6 +68,8 @@ export interface LedgerStoreRebindScopeInput {
   container: LedgerContainer;
   /** The restored container's own creation time (RFC 3339). */
   containerCreatedAt: string;
+  /** Ordered saved owner IDs for a code worktree; absent for other containers. */
+  worktreeSavedReferences?: readonly string[];
 }
 
 export interface LedgerStorePurgeScopeResult {
@@ -157,7 +160,9 @@ export interface LedgerStoreClient {
    */
   listScopes(): Promise<LedgerScopeRecord[]>;
   /** The scopes of every incarnation of one container, oldest first. */
-  findContainerScopes(container: LedgerContainer): Promise<LedgerScopeRecord[]>;
+  findContainerScopes(
+    input: LedgerFindContainerScopesInput,
+  ): Promise<LedgerScopeRecord[]>;
   /**
    * Moves a scope to `archived`, back to `active`, or to
    * `retirement_pending`. Repeating the current state changes nothing.

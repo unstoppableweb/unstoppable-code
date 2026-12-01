@@ -94,6 +94,11 @@ const PRECONDITION: CoreLifecycleRefusalShape = {
   retry: 'never',
 };
 
+const RETRYABLE_UNAVAILABLE_REFUSAL: CoreLifecycleRefusalShape = {
+  kind: 'unavailable',
+  retry: 'same-key',
+};
+
 const COMMIT_REFUSALS: Partial<
   Record<W5CommitRefusedError['reason'], CoreLifecycleRefusalShape>
 > = {
@@ -204,7 +209,12 @@ function classifyCommit(
 function classifyHost(error: Error): Classified | undefined {
   if (error instanceof CoreLifecycleRefusedError)
     return {
-      shape: error.shape,
+      // Finishing the retained restore needs the same request, not refreshed
+      // parameters; keep that transient retry policy with the Core projection.
+      shape:
+        error.reason === 'restore-finish-pending'
+          ? RETRYABLE_UNAVAILABLE_REFUSAL
+          : error.shape,
       message: error.message,
       details: { reason: error.reason },
     };

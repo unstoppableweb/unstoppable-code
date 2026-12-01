@@ -7,22 +7,13 @@ import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
-  DEFAULT_CLAUDE_MAX_TURNS,
   CLAUDE_MAX_TURNS_MIN,
   CLAUDE_MAX_TURNS_MAX,
 } from '@canopy/desktop-shared/constants/preferences';
-import {
-  type JSX,
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from 'react';
-import {
-  DEFAULT_CLAUDE_SESSION_IDLE_TIMEOUT_MINUTES,
-  type ChatInterfaceMode,
-  type PreferencesData,
+import { type JSX, useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  ChatInterfaceMode,
+  PreferencesData,
 } from '@canopy/desktop-shared/types';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { brandText } from '@/lib/brand';
@@ -35,64 +26,30 @@ import {
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { useClaudeTuiChatsEnabled } from '@/lib/claude-tui-chats';
-import { hasVisibleClaudeSettingsSections } from '@/lib/claude-settings-availability';
-import { Tooltip } from '@canopy/ui-shared';
 import {
   Button,
-  ChoiceList,
-  ChoiceField,
-  ErrorState,
-  ToggleSwitch,
   FieldError,
+  SettingsSelect,
+  ToggleSwitch,
+  type SettingsSelectOption,
 } from '@canopy/ui-shared/components';
+import { ClaudeModsKillSwitch } from '@canopy/ui-app/capability';
 import {
   SettingsGroup,
-  SettingsPage,
-  SettingsLoading,
   SettingsRow,
   SettingsSection,
-  SettingsSubRow,
   SettingsTextField,
 } from './SettingsLayout';
-import { IdleTimeoutMinutesRow } from './IdleTimeoutMinutesRow';
-import { ClaudeModsKillSwitch } from '@canopy/ui-app/capability';
 
-interface InterfaceModeOption {
-  value: ChatInterfaceMode;
-  label: string;
-  description: string;
-}
+const SAVE_FAILED = "Couldn't save Claude settings.";
+const TERMINAL_SIGN_IN_REQUIRED = 'Sign in to Claude to use Terminal or Auto.';
+const TURN_LIMIT_INVALID =
+  'Enter a whole number from 1 to 9,999, or leave it empty for no limit.';
 
 type InterfaceModePreferenceKey =
   | 'defaultChatInterfaceMode'
   | 'defaultStandaloneChatInterfaceMode'
   | 'defaultAppAdvisorInterfaceMode';
-
-function getInterfaceModeOptions(): InterfaceModeOption[] {
-  return [
-    {
-      value: 'canopy',
-      label: brandText.appName,
-      description: `Stream turns in the native ${brandText.appName} transcript.`,
-    },
-    {
-      value: 'claude-code',
-      label: 'Terminal',
-      description: 'Run chats in the managed Claude Code terminal.',
-    },
-    {
-      value: 'auto',
-      label: `Auto: ${brandText.appName} viewing, terminal execution`,
-      description: `Run each turn in the terminal, then return to the ${brandText.appName} transcript.`,
-    },
-  ];
-}
-
-const INTERFACE_MODE_OPTIONS = getInterfaceModeOptions();
-
-function isChatInterfaceMode(value: string): value is ChatInterfaceMode {
-  return value === 'canopy' || value === 'claude-code' || value === 'auto';
-}
 
 type WorkerExecutionMode = 'canopy' | 'terminal';
 
@@ -100,247 +57,159 @@ type WorkerModePreferenceKey =
   | 'canopyBackgroundProcessesMode'
   | 'pipelinesMode';
 
-interface WorkerModeOption {
-  value: WorkerExecutionMode;
-  label: string;
-  description: string;
-}
-
-function getWorkerModeOptions(): WorkerModeOption[] {
-  return [
-    {
-      value: 'canopy',
-      label: brandText.appName,
-      description: `Run in-process with the Claude SDK, inside ${brandText.appName}.`,
-    },
-    {
-      value: 'terminal',
-      label: 'Terminal',
-      description:
-        'Run as managed Claude Code sessions, shown on the Claude workers page.',
-    },
-  ];
-}
-
-const WORKER_MODE_OPTIONS = getWorkerModeOptions();
-
-function isWorkerExecutionMode(value: string): value is WorkerExecutionMode {
-  return value === 'canopy' || value === 'terminal';
-}
-
 const WORKER_CONCURRENCY_MIN = 1;
 const WORKER_CONCURRENCY_MAX = 16;
 
-interface ClaudeTabProps {
-  onOpenPerformanceSettings?: () => void;
+/** Where a new Claude chat runs: the app's transcript, the terminal, or both. */
+function interfaceModeOptions(
+  signedIn: boolean,
+): readonly SettingsSelectOption<ChatInterfaceMode>[] {
+  return [
+    { value: 'canopy', label: brandText.appName },
+    { value: 'claude-code', label: 'Terminal', disabled: !signedIn },
+    { value: 'auto', label: 'Auto', disabled: !signedIn },
+  ];
 }
 
-export function ClaudeTab({
-  onOpenPerformanceSettings,
-}: ClaudeTabProps): JSX.Element {
+/** Where background and workflow work runs. */
+function workerModeOptions(
+  signedIn: boolean,
+): readonly SettingsSelectOption<WorkerExecutionMode>[] {
+  return [
+    { value: 'canopy', label: brandText.appName },
+    { value: 'terminal', label: 'Terminal', disabled: !signedIn },
+  ];
+}
+
+/** What the choices mean, said once, over the rows that offer them. */
+const RUN_MODE_HELP = `${brandText.appName} runs it here, Terminal in Claude Code. Auto runs each turn in the terminal and shows it in ${brandText.appName}.`;
+
+/** The turn limit as the field shows it: empty means no limit. */
+function turnLimitText(value: number | null): string {
+  return value === null ? '' : String(value);
+}
+
+/**
+ * Settings, Providers, Claude's dialog: its own settings, each a plain row
+ * on the dialog. The account is on the Providers row that opens this, so it
+ * is not repeated. Where Claude's chats and background work run is a section
+ * of its own, shown only under its feature flags, with the choices explained
+ * once over its rows.
+ */
+export function ClaudeProviderCard(): JSX.Element {
   const [prefs, setPrefs] = useState<PreferencesData | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState(false);
   const [saveError, setSaveError] = useState<InlineFailure | null>(null);
-  const [turnLimitInput, setTurnLimitInput] = useState(
-    String(DEFAULT_CLAUDE_MAX_TURNS),
-  );
+  const [turnLimitInput, setTurnLimitInput] = useState('');
   const [turnLimitError, setTurnLimitError] = useState<string | null>(null);
   const [savingTurnLimit, setSavingTurnLimit] = useState(false);
   const turnLimitSaveQueue = useRef<Promise<void>>(Promise.resolve());
   const pendingTurnLimitSaves = useRef(0);
   useEffect(() => subscribePreferencesUpdated(setPrefs), []);
+  const savedTurnLimit = prefs?.claudeMaxTurns;
   useEffect((): void => {
-    setTurnLimitInput(
-      String(prefs?.claudeMaxTurns ?? DEFAULT_CLAUDE_MAX_TURNS),
-    );
-  }, [prefs?.claudeMaxTurns]);
+    if (savedTurnLimit === undefined) return;
+    setTurnLimitInput(turnLimitText(savedTurnLimit));
+    // The field shows the saved limit again: an error about a typed value
+    // (kept while a Settings page is hidden) is not about it.
+    setTurnLimitError(null);
+  }, [savedTurnLimit]);
 
   const loadModelDefaults = useChatStore((state) => state.loadModelDefaults);
   const claudeTuiWorkersEnabled = useFeatureFlagsStore((state) =>
     state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.key),
   );
   const claudeTuiChatsEnabled = useClaudeTuiChatsEnabled();
-  const claudeSettingsAvailable = hasVisibleClaudeSettingsSections({
-    platform: window.platform,
-    claudeTuiChatsEnabled,
-    claudeTuiWorkersEnabled,
-  });
   const claudeAuthStatus = useClaudeAuthStatus(0, {
-    forceRefreshOnMount: true,
+    forceRefreshOnMount: claudeTuiChatsEnabled || claudeTuiWorkersEnabled,
   });
   const claudeAuthenticated = claudeAuthStatus?.authenticated === true;
-  const terminalAuthRequiredMessage =
-    'Sign in to Claude from Account settings before using Terminal mode.';
 
   const loadPreferences = useCallback((): void => {
-    setLoadError(null);
+    setLoadError(false);
     setSaveError(null);
     void window.api
       .loadPreferences()
-      .then((p: PreferencesData) => {
-        setPrefs(p);
-        setLoadError(null);
+      .then((loaded: PreferencesData) => {
+        setPrefs(loaded);
       })
       .catch((error: unknown) => {
         reportClientAppError(error);
         setPrefs(null);
-        setLoadError("Couldn't load Claude settings.");
+        setLoadError(true);
       });
   }, []);
 
   useEffect(() => {
-    if (!claudeSettingsAvailable) return;
     loadPreferences();
-  }, [claudeSettingsAvailable, loadPreferences]);
+  }, [loadPreferences]);
 
-  const commitInterfaceMode = useCallback(
-    (key: InterfaceModePreferenceKey, next: ChatInterfaceMode): void => {
-      if (!prefs || prefs[key] === next) return;
-      if (next !== 'canopy' && !claudeAuthenticated) {
-        setSaveError({ error: terminalAuthRequiredMessage });
-        return;
-      }
+  /**
+   * One optimistic save: the new value shows at once, the normalized value
+   * replaces it, and a failure restores the previous value with its error.
+   */
+  const commit = useCallback(
+    (patch: Partial<PreferencesData>, afterSave?: () => void): void => {
+      if (!prefs) return;
       const previous = prefs;
-      setPrefs({ ...prefs, [key]: next });
+      setPrefs({ ...prefs, ...patch });
       setSaveError(null);
       void window.api
-        .savePreferences({ [key]: next })
+        .savePreferences(patch)
         .then((normalized: PreferencesData) => {
           setPrefs(normalized);
           emitPreferencesUpdated(normalized);
           useAppAdvisorStore.getState().applyPreferences(normalized);
-          void loadModelDefaults().catch((error: unknown) => {
-            reportClientAppError(error);
-          });
+          afterSave?.();
         })
         .catch((error: unknown) => {
           setPrefs(previous);
           const appError = toAppError(resolveClientAppError(error));
-          if (appError)
-            setSaveError(
-              inlineFailure(appError, 'Could not save Claude settings.'),
-            );
-        });
-    },
-    [
-      claudeAuthenticated,
-      loadModelDefaults,
-      prefs,
-      terminalAuthRequiredMessage,
-    ],
-  );
-
-  const commitWorkerMode = useCallback(
-    (key: WorkerModePreferenceKey, next: WorkerExecutionMode): void => {
-      if (!prefs || prefs[key] === next) return;
-      if (next === 'terminal' && !claudeAuthenticated) {
-        setSaveError({ error: terminalAuthRequiredMessage });
-        return;
-      }
-      const previous = prefs;
-      setPrefs({ ...prefs, [key]: next });
-      setSaveError(null);
-      void window.api
-        .savePreferences({ [key]: next })
-        .then((normalized: PreferencesData) => {
-          setPrefs(normalized);
-          emitPreferencesUpdated(normalized);
-          useAppAdvisorStore.getState().applyPreferences(normalized);
-        })
-        .catch((error: unknown) => {
-          setPrefs(previous);
-          const appError = toAppError(resolveClientAppError(error));
-          if (appError)
-            setSaveError(
-              inlineFailure(appError, 'Could not save Claude settings.'),
-            );
-        });
-    },
-    [claudeAuthenticated, prefs, terminalAuthRequiredMessage],
-  );
-
-  const commitBooleanPreference = useCallback(
-    (key: keyof Pick<PreferencesData, 'preventClaudeNativeCaffeinate'>) =>
-      (next: boolean): void => {
-        if (!prefs || prefs[key] === next) return;
-        const previous = prefs;
-        setPrefs({ ...prefs, [key]: next });
-        setSaveError(null);
-        void window.api
-          .savePreferences({ [key]: next })
-          .then((normalized: PreferencesData) => {
-            setPrefs(normalized);
-            emitPreferencesUpdated(normalized);
-            useAppAdvisorStore.getState().applyPreferences(normalized);
-          })
-          .catch((error: unknown) => {
-            setPrefs(previous);
-            const appError = toAppError(resolveClientAppError(error));
-            if (appError)
-              setSaveError(
-                inlineFailure(appError, 'Could not save Claude settings.'),
-              );
-          });
-      },
-    [prefs],
-  );
-
-  const commitWorkerConcurrency = useCallback(
-    (rawValue: number): void => {
-      if (!prefs || !Number.isFinite(rawValue)) return;
-      // Mirror the backend clamp (1–16) so the optimistic value never displays
-      // out of range before the normalized value comes back.
-      const next = Math.min(
-        WORKER_CONCURRENCY_MAX,
-        Math.max(WORKER_CONCURRENCY_MIN, Math.round(rawValue)),
-      );
-      if (prefs.workerConcurrencyLimit === next) return;
-      const previous = prefs;
-      setPrefs({ ...prefs, workerConcurrencyLimit: next });
-      setSaveError(null);
-      void window.api
-        .savePreferences({ workerConcurrencyLimit: next })
-        .then((normalized: PreferencesData) => {
-          setPrefs(normalized);
-          emitPreferencesUpdated(normalized);
-          useAppAdvisorStore.getState().applyPreferences(normalized);
-        })
-        .catch((error: unknown) => {
-          setPrefs(previous);
-          const appError = toAppError(resolveClientAppError(error));
-          if (appError)
-            setSaveError(
-              inlineFailure(appError, 'Could not save Claude settings.'),
-            );
+          if (appError) setSaveError(inlineFailure(appError, SAVE_FAILED));
         });
     },
     [prefs],
   );
 
-  const commitIdleTimeout = useCallback(
-    (next: number): void => {
-      if (!prefs || prefs.claudeSessionIdleTimeoutMinutes === next) return;
-      const previous = prefs;
-      setPrefs({ ...prefs, claudeSessionIdleTimeoutMinutes: next });
-      setSaveError(null);
-      void window.api
-        .savePreferences({ claudeSessionIdleTimeoutMinutes: next })
-        .then((normalized: PreferencesData) => {
-          setPrefs(normalized);
-          emitPreferencesUpdated(normalized);
-          useAppAdvisorStore.getState().applyPreferences(normalized);
-        })
-        .catch((error: unknown) => {
-          setPrefs(previous);
-          const appError = toAppError(resolveClientAppError(error));
-          if (appError)
-            setSaveError(
-              inlineFailure(appError, 'Could not save Claude settings.'),
-            );
-        });
-    },
-    [prefs],
-  );
+  const commitInterfaceMode = (
+    key: InterfaceModePreferenceKey,
+    next: ChatInterfaceMode,
+  ): void => {
+    if (!prefs || prefs[key] === next) return;
+    if (next !== 'canopy' && !claudeAuthenticated) {
+      setSaveError({ error: TERMINAL_SIGN_IN_REQUIRED });
+      return;
+    }
+    commit({ [key]: next }, () => {
+      void loadModelDefaults().catch((error: unknown) => {
+        reportClientAppError(error);
+      });
+    });
+  };
+
+  const commitWorkerMode = (
+    key: WorkerModePreferenceKey,
+    next: WorkerExecutionMode,
+  ): void => {
+    if (!prefs || prefs[key] === next) return;
+    if (next === 'terminal' && !claudeAuthenticated) {
+      setSaveError({ error: TERMINAL_SIGN_IN_REQUIRED });
+      return;
+    }
+    commit({ [key]: next });
+  };
+
+  const commitWorkerConcurrency = (rawValue: number): void => {
+    if (!prefs || !Number.isFinite(rawValue)) return;
+    // Mirror the backend clamp (1 to 16) so the optimistic value never
+    // displays out of range before the normalized value comes back.
+    const next = Math.min(
+      WORKER_CONCURRENCY_MAX,
+      Math.max(WORKER_CONCURRENCY_MIN, Math.round(rawValue)),
+    );
+    if (prefs.workerConcurrencyLimit === next) return;
+    commit({ workerConcurrencyLimit: next });
+  };
 
   const commitTurnLimit = useCallback(
     (next: number | null): void => {
@@ -351,8 +220,7 @@ export function ClaudeTab({
       pendingTurnLimitSaves.current += 1;
       setSavingTurnLimit(true);
       setSaveError(null);
-      // A switch click can follow the number field's blur save. Serialize
-      // both writes so the requested switch state is persisted last.
+      // Saves queue in order, so the last value typed is the one persisted.
       turnLimitSaveQueue.current = turnLimitSaveQueue.current
         .then(async (): Promise<void> => {
           const normalized = await window.api.savePreferences({
@@ -360,18 +228,13 @@ export function ClaudeTab({
           });
           setSaveError(null);
           setPrefs(normalized);
-          setTurnLimitInput(
-            String(normalized.claudeMaxTurns ?? DEFAULT_CLAUDE_MAX_TURNS),
-          );
+          setTurnLimitInput(turnLimitText(normalized.claudeMaxTurns));
           emitPreferencesUpdated(normalized);
           useAppAdvisorStore.getState().applyPreferences(normalized);
         })
         .catch((error: unknown): void => {
           const appError = toAppError(resolveClientAppError(error));
-          if (appError)
-            setSaveError(
-              inlineFailure(appError, 'Could not save Claude settings.'),
-            );
+          if (appError) setSaveError(inlineFailure(appError, SAVE_FAILED));
         })
         .finally((): void => {
           pendingTurnLimitSaves.current -= 1;
@@ -382,469 +245,299 @@ export function ClaudeTab({
   );
 
   const saveTurnLimitInput = (): void => {
-    const next = Number(turnLimitInput);
+    const trimmed = turnLimitInput.trim();
+    if (trimmed.length === 0) {
+      commitTurnLimit(null);
+      return;
+    }
+    const next = Number(trimmed);
     if (
-      turnLimitInput.trim().length === 0 ||
       !Number.isInteger(next) ||
       next < CLAUDE_MAX_TURNS_MIN ||
       next > CLAUDE_MAX_TURNS_MAX
     ) {
-      setTurnLimitError('Enter a whole number from 1 to 9,999.');
+      setTurnLimitError(TURN_LIMIT_INVALID);
       return;
     }
     commitTurnLimit(next);
   };
 
-  if (!claudeSettingsAvailable) {
-    return <></>;
-  }
-
-  if (loadError) {
-    return (
-      <SettingsPage title="Claude" dataTestId="settings-tab-claude">
-        <ErrorState
-          message={loadError}
-          onRetry={loadPreferences}
-          testId="settings-claude-load-error"
-        />
-      </SettingsPage>
-    );
-  }
-
-  if (!prefs) {
-    return (
-      <SettingsPage title="Claude">
-        <SettingsLoading />
-      </SettingsPage>
-    );
-  }
-
   return (
-    <SettingsPage title="Claude" dataTestId="settings-tab-claude">
-      <DesktopErrorBanner
-        errorSource="settings-claude-save-error"
-        className=""
-        error={saveError?.error}
-        {...(saveError?.details === undefined
-          ? {}
-          : { details: saveError.details })}
-        testId="settings-claude-save-error"
-      />
-
-      <SettingsSection
-        title="Chat turns"
-        description="A chat can take several turns to answer one message, including turns between tool calls. Changes apply to new Claude chat sessions."
-      >
-        <SettingsGroup>
-          <SettingsRow
-            label="Limit chat turns"
-            htmlFor="settings-claude-limit-turns"
-            description={
-              prefs.claudeMaxTurns === null
-                ? 'No limit. Claude can keep working until it finishes or you stop it.'
-                : 'Pause Claude at the limit and offer Resume to continue.'
-            }
-            control={
-              <ToggleSwitch
-                id="settings-claude-limit-turns"
-                checked={prefs.claudeMaxTurns !== null}
-                label="Limit chat turns"
-                onChange={(enabled): void =>
-                  commitTurnLimit(enabled ? DEFAULT_CLAUDE_MAX_TURNS : null)
-                }
-                dataTestId="settings-claude-limit-turns"
-              />
-            }
-          >
-            {prefs.claudeMaxTurns !== null && (
-              <SettingsSubRow
-                label="Maximum turns"
-                htmlFor="settings-claude-max-turns"
-                description="1–9,999. The default is 500."
-                control={
-                  <SettingsTextField
-                    id="settings-claude-max-turns"
-                    type="number"
-                    width="xs"
-                    min={CLAUDE_MAX_TURNS_MIN}
-                    max={CLAUDE_MAX_TURNS_MAX}
-                    step={1}
-                    value={turnLimitInput}
-                    disabled={savingTurnLimit}
-                    aria-invalid={turnLimitError !== null}
-                    aria-describedby={
-                      turnLimitError
-                        ? 'settings-claude-max-turns-error'
-                        : undefined
-                    }
-                    onChange={(event): void => {
-                      setTurnLimitInput(event.target.value);
-                      setTurnLimitError(null);
-                    }}
-                    onBlur={saveTurnLimitInput}
-                    onKeyDown={(event): void => {
-                      if (event.key === 'Enter') event.currentTarget.blur();
-                    }}
-                    data-testid="settings-claude-max-turns"
-                  />
-                }
-              >
-                {turnLimitError && (
-                  <FieldError
-                    id="settings-claude-max-turns-error"
-                    announce
-                    data-testid="settings-claude-max-turns-error"
-                  >
-                    {turnLimitError}
-                  </FieldError>
-                )}
-              </SettingsSubRow>
-            )}
-          </SettingsRow>
-        </SettingsGroup>
-      </SettingsSection>
-
-      <SettingsSection title="Idle chats">
-        <SettingsGroup>
-          <IdleTimeoutMinutesRow
-            id="settings-claude-idle-timeout-minutes"
-            description="Stop the Claude process of an idle chat after this long. Applies to Claude chats and to Ollama chats that run on Claude. Your next message resumes the chat. Chats that run on Codex use the Codex setting."
-            minutes={
-              Number.isFinite(prefs.claudeSessionIdleTimeoutMinutes)
-                ? prefs.claudeSessionIdleTimeoutMinutes
-                : DEFAULT_CLAUDE_SESSION_IDLE_TIMEOUT_MINUTES
-            }
-            onCommit={commitIdleTimeout}
-          />
-        </SettingsGroup>
-      </SettingsSection>
-
-      {window.platform === 'darwin' && (
-        <SettingsSection title="Sleep">
-          <SettingsGroup>
+    <>
+      <SettingsSection ariaLabel="Claude" dataTestId="settings-claude-rows">
+        <DesktopErrorBanner
+          errorSource="settings-claude-save-error"
+          className=""
+          error={saveError?.error}
+          {...(saveError?.details === undefined
+            ? {}
+            : { details: saveError.details })}
+          onDismiss={(): void => setSaveError(null)}
+          testId="settings-claude-save-error"
+        />
+        <SettingsGroup surface="plain">
+          {loadError ? (
+            <SettingsRow
+              label="Couldn't load Claude settings."
+              dataTestId="settings-claude-load-error"
+              control={
+                <Button
+                  size="compact"
+                  variant="secondary"
+                  onClick={loadPreferences}
+                >
+                  Try again
+                </Button>
+              }
+            />
+          ) : null}
+          {prefs ? (
+            <SettingsRow
+              label="Maximum turns"
+              htmlFor="settings-claude-max-turns"
+              dataTestId="settings-claude-max-turns-row"
+              description="Pause after this many turns and offer Resume. Empty means no limit."
+              control={
+                <SettingsTextField
+                  id="settings-claude-max-turns"
+                  type="number"
+                  width="compact"
+                  min={CLAUDE_MAX_TURNS_MIN}
+                  max={CLAUDE_MAX_TURNS_MAX}
+                  step={1}
+                  placeholder="No limit"
+                  value={turnLimitInput}
+                  disabled={savingTurnLimit}
+                  aria-invalid={turnLimitError !== null}
+                  aria-describedby={
+                    turnLimitError
+                      ? 'settings-claude-max-turns-error'
+                      : undefined
+                  }
+                  onChange={(event): void => {
+                    setTurnLimitInput(event.target.value);
+                    setTurnLimitError(null);
+                  }}
+                  onBlur={saveTurnLimitInput}
+                  onKeyDown={(event): void => {
+                    if (event.key === 'Enter') event.currentTarget.blur();
+                  }}
+                  data-testid="settings-claude-max-turns"
+                />
+              }
+            >
+              {turnLimitError && (
+                <FieldError
+                  id="settings-claude-max-turns-error"
+                  announce
+                  data-testid="settings-claude-max-turns-error"
+                >
+                  {turnLimitError}
+                </FieldError>
+              )}
+            </SettingsRow>
+          ) : null}
+          <ClaudeModsKillSwitch placement="row" />
+          {prefs && window.platform === 'darwin' ? (
             <SettingsRow
               dataTestId="settings-claude-native-caffeinate"
               label="Prevent Claude native caffeinate"
               htmlFor="settings-claude-prevent-native-caffeinate"
-              description="Stops managed Claude Code terminal and worker sessions from starting their own macOS sleep inhibitor. Improves performance."
+              description="Stops managed Claude Code terminal and worker sessions from starting their own macOS sleep inhibitor."
               control={
                 <ToggleSwitch
                   id="settings-claude-prevent-native-caffeinate"
                   checked={prefs.preventClaudeNativeCaffeinate}
                   label="Prevent Claude native caffeinate"
-                  onChange={commitBooleanPreference(
-                    'preventClaudeNativeCaffeinate',
-                  )}
+                  onChange={(next): void => {
+                    if (prefs.preventClaudeNativeCaffeinate !== next)
+                      commit({ preventClaudeNativeCaffeinate: next });
+                  }}
                   dataTestId="settings-claude-prevent-native-caffeinate"
                 />
               }
             />
-            <SettingsRow
-              label="Sleep prevention"
-              description={`To keep your Mac awake while agents run, use the ${brandText.appName} "Keep system awake" setting.`}
-              control={
-                <Button
-                  size="compact"
-                  variant="secondary"
-                  onClick={(): void => onOpenPerformanceSettings?.()}
-                  data-testid="settings-claude-open-performance"
-                >
-                  Performance settings
-                </Button>
-              }
-            />
-          </SettingsGroup>
-        </SettingsSection>
-      )}
-
-      {claudeTuiChatsEnabled && (
+          ) : null}
+        </SettingsGroup>
+      </SettingsSection>
+      {prefs && (claudeTuiChatsEnabled || claudeTuiWorkersEnabled) ? (
         <SettingsSection
-          title="Default chat mode"
-          description="Where new Claude-backed chats run."
+          title="Where Claude runs"
+          description={
+            claudeAuthenticated
+              ? RUN_MODE_HELP
+              : `${RUN_MODE_HELP} ${TERMINAL_SIGN_IN_REQUIRED}`
+          }
+          dataTestId="settings-claude-run-modes"
         >
-          <SettingsGroup>
-            <InterfaceModeRow
-              label="Worktree chats"
-              description="Includes chats switched from Codex before the first message and chat-based hooks on Claude models."
-              name="settings-claude-default-chat-mode"
-              testIdPrefix="settings-claude-default-chat-mode"
-              selected={prefs.defaultChatInterfaceMode}
-              terminalModesDisabled={!claudeAuthenticated}
-              terminalDisabledReason={terminalAuthRequiredMessage}
-              onChange={(next): void =>
-                commitInterfaceMode('defaultChatInterfaceMode', next)
-              }
-            />
-
-            <InterfaceModeRow
-              label="Standalone chats"
-              description="Includes standalone chats switched from Codex before the first message."
-              name="settings-claude-default-standalone-chat-mode"
-              testIdPrefix="settings-claude-default-standalone-chat-mode"
-              selected={prefs.defaultStandaloneChatInterfaceMode}
-              terminalModesDisabled={!claudeAuthenticated}
-              terminalDisabledReason={terminalAuthRequiredMessage}
-              onChange={(next): void =>
-                commitInterfaceMode('defaultStandaloneChatInterfaceMode', next)
-              }
-            />
-
-            <InterfaceModeRow
-              label={`${ORCHESTRATOR_LABEL} chats`}
-              name="settings-claude-default-app-advisor-chat-mode"
-              testIdPrefix="settings-claude-default-app-advisor-chat-mode"
-              selected={prefs.defaultAppAdvisorInterfaceMode}
-              terminalModesDisabled={!claudeAuthenticated}
-              terminalDisabledReason={terminalAuthRequiredMessage}
-              onChange={(next): void =>
-                commitInterfaceMode('defaultAppAdvisorInterfaceMode', next)
-              }
-            />
-          </SettingsGroup>
-        </SettingsSection>
-      )}
-
-      {claudeTuiWorkersEnabled && (
-        <SettingsSection
-          title="Claude workers"
-          description="Where background and workflow tasks run."
-          dataTestId="settings-claude-workers-section"
-        >
-          <SettingsGroup>
-            <WorkerModeRow
-              label={`${brandText.appName} background processes`}
-              description="Branch names, commit messages, PR text, and worktree, chat, and archive summaries."
-              name="settings-claude-background-processes-mode"
-              testIdPrefix="settings-claude-background-processes-mode"
-              selected={prefs.canopyBackgroundProcessesMode}
-              terminalModeDisabled={!claudeAuthenticated}
-              terminalDisabledReason={terminalAuthRequiredMessage}
-              onChange={(next): void =>
-                commitWorkerMode('canopyBackgroundProcessesMode', next)
-              }
-            />
-
-            <WorkerModeRow
-              label="Workflows"
-              description="Agent prompt steps in workflows."
-              name="settings-claude-pipelines-mode"
-              testIdPrefix="settings-claude-pipelines-mode"
-              selected={prefs.pipelinesMode}
-              terminalModeDisabled={!claudeAuthenticated}
-              terminalDisabledReason={terminalAuthRequiredMessage}
-              onChange={(next): void => commitWorkerMode('pipelinesMode', next)}
-            />
-
-            <SettingsRow
-              label="Max concurrent workers"
-              htmlFor="settings-claude-worker-concurrency-input"
-              description={
-                <>
-                  Terminal-mode workers that can run at once (
-                  {WORKER_CONCURRENCY_MIN}–{WORKER_CONCURRENCY_MAX}). Others
-                  wait for a free slot.
-                </>
-              }
-              control={
-                <SettingsTextField
-                  id="settings-claude-worker-concurrency-input"
-                  type="number"
-                  width="xs"
-                  min={WORKER_CONCURRENCY_MIN}
-                  max={WORKER_CONCURRENCY_MAX}
-                  step={1}
-                  defaultValue={prefs.workerConcurrencyLimit}
-                  key={`worker-concurrency-${prefs.workerConcurrencyLimit}`}
-                  onBlur={(e: React.FocusEvent<HTMLInputElement>): void => {
-                    const parsed = Number.parseInt(e.target.value, 10);
-                    if (Number.isFinite(parsed)) {
-                      commitWorkerConcurrency(parsed);
-                    }
-                  }}
-                  onKeyDown={(
-                    e: React.KeyboardEvent<HTMLInputElement>,
-                  ): void => {
-                    if (e.key === 'Enter') {
-                      e.currentTarget.blur();
-                    }
-                  }}
-                  data-testid="settings-claude-worker-concurrency"
+          <SettingsGroup surface="plain">
+            {claudeTuiChatsEnabled ? (
+              <>
+                <InterfaceModeRow
+                  label="Worktree chats"
+                  description="New worktree chats and chat hooks."
+                  testId="settings-claude-default-chat-mode"
+                  value={prefs.defaultChatInterfaceMode}
+                  signedIn={claudeAuthenticated}
+                  onChange={(next): void =>
+                    commitInterfaceMode('defaultChatInterfaceMode', next)
+                  }
                 />
-              }
-            />
+                <InterfaceModeRow
+                  label="Standalone chats"
+                  testId="settings-claude-default-standalone-chat-mode"
+                  value={prefs.defaultStandaloneChatInterfaceMode}
+                  signedIn={claudeAuthenticated}
+                  onChange={(next): void =>
+                    commitInterfaceMode(
+                      'defaultStandaloneChatInterfaceMode',
+                      next,
+                    )
+                  }
+                />
+                <InterfaceModeRow
+                  label={`${ORCHESTRATOR_LABEL} chats`}
+                  testId="settings-claude-default-app-advisor-chat-mode"
+                  value={prefs.defaultAppAdvisorInterfaceMode}
+                  signedIn={claudeAuthenticated}
+                  onChange={(next): void =>
+                    commitInterfaceMode('defaultAppAdvisorInterfaceMode', next)
+                  }
+                />
+              </>
+            ) : null}
+            {claudeTuiWorkersEnabled ? (
+              <>
+                <WorkerModeRow
+                  label="Background tasks"
+                  description="Branch names, commit messages, pull request text and summaries."
+                  testId="settings-claude-background-processes-mode"
+                  value={prefs.canopyBackgroundProcessesMode}
+                  signedIn={claudeAuthenticated}
+                  onChange={(next): void =>
+                    commitWorkerMode('canopyBackgroundProcessesMode', next)
+                  }
+                />
+                <WorkerModeRow
+                  label="Workflow steps"
+                  description="Agent prompt steps in workflows."
+                  testId="settings-claude-pipelines-mode"
+                  value={prefs.pipelinesMode}
+                  signedIn={claudeAuthenticated}
+                  onChange={(next): void =>
+                    commitWorkerMode('pipelinesMode', next)
+                  }
+                />
+                <SettingsRow
+                  label="Maximum concurrent workers"
+                  htmlFor="settings-claude-worker-concurrency-input"
+                  dataTestId="settings-claude-workers-section"
+                  description={`Terminal workers that run at once, ${String(WORKER_CONCURRENCY_MIN)} to ${String(WORKER_CONCURRENCY_MAX)}. Others wait for a free slot.`}
+                  control={
+                    <SettingsTextField
+                      id="settings-claude-worker-concurrency-input"
+                      type="number"
+                      width="compact"
+                      min={WORKER_CONCURRENCY_MIN}
+                      max={WORKER_CONCURRENCY_MAX}
+                      step={1}
+                      defaultValue={prefs.workerConcurrencyLimit}
+                      key={`worker-concurrency-${String(prefs.workerConcurrencyLimit)}`}
+                      onBlur={(event): void => {
+                        const parsed = Number.parseInt(event.target.value, 10);
+                        if (Number.isFinite(parsed))
+                          commitWorkerConcurrency(parsed);
+                      }}
+                      onKeyDown={(event): void => {
+                        if (event.key === 'Enter') event.currentTarget.blur();
+                      }}
+                      data-testid="settings-claude-worker-concurrency"
+                    />
+                  }
+                />
+              </>
+            ) : null}
           </SettingsGroup>
         </SettingsSection>
-      )}
-      <ClaudeModsKillSwitch />
-    </SettingsPage>
+      ) : null}
+    </>
   );
 }
 
 interface InterfaceModeRowProps {
-  label: string;
-  description?: string;
-  name: string;
-  testIdPrefix: string;
-  selected: ChatInterfaceMode;
-  terminalModesDisabled?: boolean;
-  terminalDisabledReason?: string;
-  onChange: (next: ChatInterfaceMode) => void;
+  readonly label: string;
+  /** What the row covers, when its label does not already say. */
+  readonly description?: string;
+  readonly testId: string;
+  readonly value: ChatInterfaceMode;
+  readonly signedIn: boolean;
+  readonly onChange: (next: ChatInterfaceMode) => void;
 }
 
-/** One chat surface's default mode: a row with its three choices under it. */
+/** One chat surface's default mode, as a row with a dropdown. */
 function InterfaceModeRow({
   label,
   description,
-  name,
-  testIdPrefix,
-  selected,
-  terminalModesDisabled = false,
-  terminalDisabledReason,
+  testId,
+  value,
+  signedIn,
   onChange,
 }: InterfaceModeRowProps): JSX.Element {
   return (
-    <SettingsRow label={label} description={description}>
-      <ModeRadioList label={label}>
-        {INTERFACE_MODE_OPTIONS.map((option) => {
-          const isDisabled = terminalModesDisabled && option.value !== 'canopy';
-          return (
-            <ModeRadioOption
-              key={option.value}
-              name={name}
-              value={option.value}
-              label={option.label}
-              description={option.description}
-              checked={selected === option.value}
-              disabled={isDisabled}
-              disabledReason={terminalDisabledReason}
-              dataTestId={`${testIdPrefix}-${option.value}`}
-              onSelect={(value): void => {
-                if (!isDisabled && isChatInterfaceMode(value)) {
-                  onChange(value);
-                }
-              }}
-            />
-          );
-        })}
-      </ModeRadioList>
-    </SettingsRow>
+    <SettingsRow
+      label={label}
+      description={description}
+      control={
+        <SettingsSelect
+          aria-label={label}
+          data-testid={testId}
+          value={value}
+          options={interfaceModeOptions(signedIn).map((option) => ({
+            ...option,
+            testId: `${testId}-${option.value}`,
+          }))}
+          onValueChange={onChange}
+        />
+      }
+    />
   );
 }
 
 interface WorkerModeRowProps {
-  label: string;
-  description: string;
-  name: string;
-  testIdPrefix: string;
-  selected: WorkerExecutionMode;
-  terminalModeDisabled?: boolean;
-  terminalDisabledReason?: string;
-  onChange: (next: WorkerExecutionMode) => void;
+  readonly label: string;
+  /** What the row covers, when its label does not already say. */
+  readonly description?: string;
+  readonly testId: string;
+  readonly value: WorkerExecutionMode;
+  readonly signedIn: boolean;
+  readonly onChange: (next: WorkerExecutionMode) => void;
 }
 
-/** One task family's execution mode: a row with its two choices under it. */
+/** Where one family of background work runs, as a row with a dropdown. */
 function WorkerModeRow({
   label,
   description,
-  name,
-  testIdPrefix,
-  selected,
-  terminalModeDisabled = false,
-  terminalDisabledReason,
+  testId,
+  value,
+  signedIn,
   onChange,
 }: WorkerModeRowProps): JSX.Element {
   return (
-    <SettingsRow label={label} description={description}>
-      <ModeRadioList label={label}>
-        {WORKER_MODE_OPTIONS.map((option) => {
-          const isDisabled =
-            terminalModeDisabled && option.value === 'terminal';
-          return (
-            <ModeRadioOption
-              key={option.value}
-              name={name}
-              value={option.value}
-              label={option.label}
-              description={option.description}
-              checked={selected === option.value}
-              disabled={isDisabled}
-              disabledReason={terminalDisabledReason}
-              dataTestId={`${testIdPrefix}-${option.value}`}
-              onSelect={(value): void => {
-                if (!isDisabled && isWorkerExecutionMode(value)) {
-                  onChange(value);
-                }
-              }}
-            />
-          );
-        })}
-      </ModeRadioList>
-    </SettingsRow>
-  );
-}
-
-/**
- * The radio list under a mode row. Same layout as `SettingsRadioGroup`, which
- * cannot say why an option is disabled; these options explain it in a tooltip.
- */
-function ModeRadioList({
-  label,
-  children,
-}: {
-  label: string;
-  children: ReactNode;
-}): JSX.Element {
-  return (
-    <ChoiceList kind="radio" aria-label={label}>
-      {children}
-    </ChoiceList>
-  );
-}
-
-interface ModeRadioOptionProps {
-  name: string;
-  value: string;
-  label: string;
-  description: string;
-  checked: boolean;
-  disabled: boolean;
-  disabledReason?: string;
-  dataTestId: string;
-  onSelect: (value: string) => void;
-}
-
-/** One shared radio with its label and explanation; a disabled choice says why. */
-function ModeRadioOption({
-  name,
-  value,
-  label,
-  description,
-  checked,
-  disabled,
-  disabledReason,
-  dataTestId,
-  onSelect,
-}: ModeRadioOptionProps): JSX.Element {
-  return (
-    <Tooltip label={disabledReason} disabled={!disabled} className="w-full">
-      <ChoiceField
-        layout="row"
-        kind="radio"
-        name={name}
-        value={value}
-        checked={checked}
-        disabled={disabled}
-        onChange={(): void => onSelect(value)}
-        data-testid={dataTestId}
-        label={
-          <>
-            <span className="block font-medium">{label}</span>
-            <span className="block text-xs text-pretty fg-secondary">
-              {description}
-            </span>
-          </>
-        }
-      />
-    </Tooltip>
+    <SettingsRow
+      label={label}
+      description={description}
+      control={
+        <SettingsSelect
+          aria-label={label}
+          data-testid={testId}
+          value={value}
+          options={workerModeOptions(signedIn).map((option) => ({
+            ...option,
+            testId: `${testId}-${option.value}`,
+          }))}
+          onValueChange={onChange}
+        />
+      }
+    />
   );
 }

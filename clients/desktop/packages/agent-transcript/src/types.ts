@@ -740,6 +740,19 @@ export interface PersistedChatMessage {
    * transcript shows it (CAN-6689).
    */
   cancelled?: true;
+  /**
+   * A Bot's reply that was exactly `[SILENCE]` (BOTS-05): stored as sent so
+   * the model sees its own silence later. It never marks the chat unread,
+   * notifies, or counts as the last reply. See `lib/bot-silence`.
+   */
+  silent?: true;
+  /** What started the silent turn; `person` shows a quiet "no reply" note. */
+  silentInput?: 'person' | 'background';
+  /**
+   * The project a person sent this message to a Bot about (BOTS-05, P2):
+   * hidden context for this message only, never stored on the chat.
+   */
+  contextProjectId?: string;
   id: string;
   role: 'user' | 'assistant' | 'system';
   blocks: PersistedChatBlock[];

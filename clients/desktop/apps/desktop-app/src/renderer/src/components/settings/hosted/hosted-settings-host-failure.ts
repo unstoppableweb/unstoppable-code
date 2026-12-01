@@ -13,10 +13,11 @@ import {
  * in), held as host state and shown by the shared page below its header
  * through `SettingsPageNoticeProvider`, instead of a toast.
  *
- * A failure belongs to the page and account it started on. It shows only
- * there, clears when the person moves to another page or account, and a
- * newer action replaces it. A response that arrives after the person moved
- * on, or after a newer action started, is dropped.
+ * A failure belongs to the page, account and Settings session it started in.
+ * It shows only there, clears when the person moves to another page or
+ * account or opens Settings again, and a newer action replaces it. A
+ * response that arrives after the person moved on, or after a newer action
+ * started, is dropped.
  */
 
 /** Where a host action started: the page, and the account it acted for. */
@@ -100,6 +101,20 @@ export function clearHostedSettingsFailure(attempt?: number): void {
   if (current === null) return;
   if (attempt !== undefined && current.attempt !== attempt) return;
   useHostedSettingsHostFailureStore.setState({ current: null });
+}
+
+/**
+ * Starts a Settings session without what the last one left: its failure, and
+ * the answer of an action it started that is still out. Settings keeps a
+ * hosted page mounted, hidden, while it is closed, so nothing on the page
+ * clears the failure in between, and the page would show it again when the
+ * next session opens there.
+ */
+export function useHostedSettingsFailureSession(sessionKey: number): void {
+  useEffect(() => {
+    latestAttempt += 1;
+    clearHostedSettingsFailure();
+  }, [sessionKey]);
 }
 
 function belongsTo(

@@ -424,6 +424,77 @@ describe('desktop interface leases (CAN-4131)', () => {
     expect(sent).toHaveLength(1);
   });
 
+  it("main's resolved artifact share target reaches the main lease, and a forged one is not delivered (CAN-8230)", async () => {
+    const { registry, sent, desktop } = harness();
+    register(
+      desktop,
+      caller({}, 'main', 1),
+      params(['ui.app_advisor.present']),
+    );
+    // Main resolves an agent's artifact target with the calling chat's own
+    // scope before presenting it; the window gets the resolved locator.
+    const resolved = {
+      type: 'sharing.open_dialog',
+      target: {
+        kind: 'artifact',
+        source: {
+          type: 'workspaceFile',
+          projectId: 'project-1',
+          worktreeId: 'worktree-1',
+          fileRootLocalId: 'repo',
+          relativePath: 'menu.html',
+        },
+        title: 'Masa Motor menu',
+        titleSuggested: true,
+        agentShareId: '3f2e1d0c-9b8a-4c7d-8e6f-5a4b3c2d1e0f',
+      },
+    };
+    const presented = registry.invoke({
+      toolName: 'ui.app_advisor.present',
+      input: {
+        action: resolved,
+        originWorktreeId: 'worktree-1',
+        originProjectId: 'project-1',
+        originChatTabId: 'chat-1',
+      },
+      scope,
+    });
+    expect(sent).toEqual([
+      {
+        target: 1,
+        request: {
+          kind: 'dispatch_action',
+          requestId: sent[0]?.request.requestId,
+          action: resolved,
+          originWorktreeId: 'worktree-1',
+          originProjectId: 'project-1',
+          originChatTabId: 'chat-1',
+          interfaceToolCall: true,
+        },
+      },
+    ]);
+    desktop.reply(1, { requestId: sent[0]?.request.requestId, ok: true });
+    expect((await presented).ok).toBe(true);
+
+    // A resolved target with a host path is not one main would build.
+    const forged = await registry.invoke({
+      toolName: 'ui.app_advisor.present',
+      input: {
+        action: {
+          ...resolved,
+          target: {
+            ...resolved.target,
+            source: { type: 'hostPath', path: '/etc/passwd' },
+          },
+        },
+        originWorktreeId: 'worktree-1',
+      },
+      scope,
+    });
+    expect(errorOf(forged)).toBe('capability_unavailable');
+    expect(sent).toHaveLength(1);
+  });
+
   it('a reply from another WebContents never settles the call', async () => {
     const { registry, sent, desktop } = harness();
     register(desktop, caller({}, 'main', 1), params(['ui.show_files']));

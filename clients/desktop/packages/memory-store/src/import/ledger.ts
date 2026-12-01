@@ -1,8 +1,14 @@
-import { readFile, rename } from 'node:fs/promises';
+import { rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isMemoryUlid } from '@canopy/protocol/memory-sync';
 import { isRecord } from '@canopy/execution-engine/node/lib/type-guards';
-import { writeMemoryFileAtomically } from '../memory-files';
+import {
+  assertMemoryAccessContained,
+  assertMemoryScopeLockHeld,
+  assertMemoryWriteAdmitted,
+  readMemoryFileBytes,
+  writeMemoryFileAtomically,
+} from '../memory-files';
 import type { MemoryImportSourceTool } from '@canopy/memory-consolidation/input-budget';
 
 const IMPORT_STATE_FILENAME = 'import-state.json';
@@ -42,15 +48,6 @@ export type ImportStateEntry = ImportStateStagedEntry | ImportStateSkipEntry;
 export interface ImportState {
   version: 1;
   sources: Record<string, ImportStateEntry>;
-}
-
-function isNodeError(error: unknown, code: string): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    error.code === code
-  );
 }
 
 function isTimestamp(value: unknown): value is string {
@@ -127,8 +124,14 @@ export function emptyImportState(): ImportState {
   return { version: 1, sources: {} };
 }
 
-async function quarantineInvalidImportState(filePath: string): Promise<void> {
-  await rename(filePath, `${filePath}.corrupt`).catch(() => undefined);
+async function quarantineInvalidImportState(scopeDir: string): Promise<void> {
+  const filePath = join(scopeDir, IMPORT_STATE_FILENAME);
+  const quarantinePath = `${filePath}.corrupt`;
+  await assertMemoryAccessContained(scopeDir, filePath);
+  await assertMemoryAccessContained(scopeDir, quarantinePath);
+  await assertMemoryScopeLockHeld();
+  await assertMemoryWriteAdmitted();
+  await rename(filePath, quarantinePath).catch(() => undefined);
   process.emitWarning(
     'Invalid local memory import ledger; quarantined corrupt state when possible',
     { code: 'LOCAL_MEMORY_IMPORT_LEDGER_QUARANTINED' },
@@ -149,13 +152,12 @@ export type ImportStateInspection =
 export async function inspectImportState(
   scopeDir: string,
 ): Promise<ImportStateInspection> {
-  let raw: string;
-  try {
-    raw = await readFile(join(scopeDir, IMPORT_STATE_FILENAME), 'utf8');
-  } catch (error) {
-    if (isNodeError(error, 'ENOENT')) return { kind: 'missing' };
-    throw error;
-  }
+  const bytes = await readMemoryFileBytes(
+    join(scopeDir, IMPORT_STATE_FILENAME),
+    scopeDir,
+  );
+  if (bytes === null) return { kind: 'missing' };
+  const raw = bytes.toString('utf8');
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -184,10 +186,18 @@ export async function readImportState(scopeDir: string): Promise<ImportState> {
   const inspection = await inspectImportState(scopeDir);
   if (inspection.kind === 'missing') return emptyImportState();
   if (inspection.kind === 'invalid') {
-    await quarantineInvalidImportState(join(scopeDir, IMPORT_STATE_FILENAME));
+    await quarantineInvalidImportState(scopeDir);
     return emptyImportState();
   }
   return inspection.state;
+}
+
+export async function recoverInvalidImportState(
+  scopeDir: string,
+): Promise<void> {
+  if ((await inspectImportState(scopeDir)).kind === 'invalid') {
+    await quarantineInvalidImportState(scopeDir);
+  }
 }
 
 export async function writeImportState(

@@ -12,6 +12,7 @@ import {
 } from '@canopy/ui-app';
 import type { SidebarItem } from '@canopy/desktop-shared/types';
 import { chatDisplayLabel, chatTabLabel } from '@canopy/protocol';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { isDefaultWorktreeBranchName } from '@canopy/desktop-shared/lib/default-worktree-branch';
 import { useInterruptedSessions } from '@/hooks/useInterruptedSessions';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
@@ -130,7 +131,7 @@ function openAttentionTarget(item: ContinueAttentionItem): void {
         project.type === 'cowork' ||
         !project.worktrees.some(
           (worktree) =>
-            worktree.id === target.worktreeId && worktree.hidden !== true,
+            worktree.uuid === target.worktreeId && worktree.hidden !== true,
         )
       ) {
         return;
@@ -172,7 +173,7 @@ function openAttentionTarget(item: ContinueAttentionItem): void {
 }
 
 type WorktreeNameOf = (worktree: {
-  id: string;
+  displayName: string;
   branchName: string;
   label?: string;
 }) => string;
@@ -199,7 +200,7 @@ function interruptedChatWorktree(
   )
     return null;
   const worktree = project.worktrees.find(
-    (candidate) => candidate.id === entry.target.worktreeId,
+    (candidate) => candidate.uuid === entry.target.worktreeId,
   );
   return worktree ? { project, worktree } : null;
 }
@@ -256,7 +257,7 @@ function interruptedSessionPresentation(
       ? {
           mergeTarget: {
             workspaceId: location.project.id,
-            worktreeId: location.worktree.id,
+            worktreeId: location.worktree.uuid,
           },
         }
       : {}),
@@ -318,13 +319,13 @@ function useDesktopContinueAttention(
       projects,
       isInContext,
       worktreeName: (worktree: {
-        id: string;
+        displayName: string;
         branchName: string;
         label?: string;
       }): string => {
         const branchName = getWorktreeBranchDisplayName({
           rawBranch: worktree.branchName,
-          worktreeId: worktree.id,
+          worktreeName: worktreeNameOf(worktree),
           hasMultipleBranches: false,
           getBranchDisplayName,
         });
@@ -435,7 +436,9 @@ export function HomeContinueSection({
     if (
       !workspace ||
       workspace.type === 'cowork' ||
-      !workspace.worktrees.some((worktree) => worktree.id === offer.worktreeId)
+      !workspace.worktrees.some(
+        (worktree) => worktree.uuid === offer.worktreeId,
+      )
     )
       return;
     // Startup may load only badges for an idle scope. Prefetch its canonical
@@ -470,7 +473,7 @@ export function HomeContinueSection({
       void branchMappingsVersion;
       const branchName = getWorktreeBranchDisplayName({
         rawBranch: worktree.branchName,
-        worktreeId: worktree.id,
+        worktreeName: worktreeNameOf(worktree),
         hasMultipleBranches: false,
         getBranchDisplayName,
       });
@@ -507,7 +510,7 @@ export function HomeContinueSection({
       return null;
     }
     const worktree = workspace.worktrees.find(
-      (candidate) => candidate.id === offer.worktreeId,
+      (candidate) => candidate.uuid === offer.worktreeId,
     );
     if (!worktree) {
       return null;
@@ -519,7 +522,7 @@ export function HomeContinueSection({
     void branchMappingsVersion;
     const branchName = getWorktreeBranchDisplayName({
       rawBranch: worktree.branchName,
-      worktreeId: worktree.id,
+      worktreeName: worktreeNameOf(worktree),
       hasMultipleBranches: false,
       getBranchDisplayName,
     });
@@ -527,7 +530,10 @@ export function HomeContinueSection({
       workspaceName: getWorkspaceDisplayName(workspace),
       targetName: branchName,
       worktreeLabel: worktree.label,
-      branchName: isDefaultWorktreeBranchName(worktree.branchName, worktree.id)
+      branchName: isDefaultWorktreeBranchName(
+        worktree.branchName,
+        worktreeNameOf(worktree),
+      )
         ? undefined
         : branchName,
       // Name the chat as its tab strip does: rename, then generated name.

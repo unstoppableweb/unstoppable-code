@@ -529,6 +529,11 @@ interface NavigationState {
   settingsHostedHistory: readonly HostedSettingsLocation[];
   commandPaletteOpen: boolean;
   commandPaletteInitialQuery: string;
+  /**
+   * The Bot project a Search history entry narrowed the palette to
+   * (CAN-7402), or `null` for the ordinary palette.
+   */
+  commandPaletteHistoryProjectId: string | null;
   appAdvisorQuickPromptOpen: boolean;
   fileSearchPaletteOpen: boolean;
   fileSearchPaletteInitialQuery: string;
@@ -744,6 +749,11 @@ interface NavigationState {
   /** Clears {@link NavigationState.settingsScrollTarget}. */
   consumeSettingsScrollTarget: () => void;
   /**
+   * Brings a control (by `data-testid`) into view in the open Settings
+   * overlay, such as the row that replaced a section that left the rail.
+   */
+  showSettingsScrollTarget: (target: string) => void;
+  /**
    * Publishes the section `SettingsOverlay` is actually displaying, or `null`
    * while Settings is closed. Called only by the overlay — see
    * {@link NavigationState.settingsActiveSection}.
@@ -768,7 +778,10 @@ interface NavigationState {
   /** Leaves hosted settings for the overlay's local section. */
   showLocalSettingsSection: () => void;
   closeSettings: () => void;
-  openCommandPalette: (initialQuery?: string) => void;
+  openCommandPalette: (
+    initialQuery?: string,
+    options?: { readonly historyProjectId?: string },
+  ) => void;
   closeCommandPalette: () => void;
   openAppAdvisorQuickPrompt: () => void;
   closeAppAdvisorQuickPrompt: () => void;
@@ -1168,6 +1181,7 @@ export const useNavigationStore = create<NavigationState>(
     settingsHostedHistory: [],
     commandPaletteOpen: false,
     commandPaletteInitialQuery: '',
+    commandPaletteHistoryProjectId: null,
     appAdvisorQuickPromptOpen: false,
     fileSearchPaletteOpen: false,
     fileSearchPaletteInitialQuery: '',
@@ -1352,6 +1366,9 @@ export const useNavigationStore = create<NavigationState>(
     consumeSettingsScrollTarget: (): void => {
       set({ settingsScrollTarget: undefined });
     },
+    showSettingsScrollTarget: (target): void => {
+      set({ settingsScrollTarget: target });
+    },
     setSettingsActiveSection: (section): void => {
       set({ settingsActiveSection: section });
     },
@@ -1434,7 +1451,7 @@ export const useNavigationStore = create<NavigationState>(
         settingsHostedHistory: [],
       });
     },
-    openCommandPalette: (initialQuery = ''): void => {
+    openCommandPalette: (initialQuery = '', options): void => {
       set({
         settingsOpen: false,
         settingsInitialSection: undefined,
@@ -1442,6 +1459,7 @@ export const useNavigationStore = create<NavigationState>(
         settingsHostedHistory: [],
         commandPaletteOpen: true,
         commandPaletteInitialQuery: initialQuery,
+        commandPaletteHistoryProjectId: options?.historyProjectId ?? null,
         appAdvisorQuickPromptOpen: false,
         fileSearchPaletteOpen: false,
         fileSearchPaletteInitialQuery: '',
@@ -1455,6 +1473,7 @@ export const useNavigationStore = create<NavigationState>(
       set({
         commandPaletteOpen: false,
         commandPaletteInitialQuery: '',
+        commandPaletteHistoryProjectId: null,
       });
     },
     openAppAdvisorQuickPrompt: (): void => {
@@ -1521,11 +1540,11 @@ export const useNavigationStore = create<NavigationState>(
       });
     },
     openRemoteControlDialog: (): void => {
+      // The dialog opens over whatever is on screen, Settings included: its
+      // Remote Control page is one of the places that opens it, and closing
+      // Settings sent the person back to the app to answer it. The palettes
+      // that can also open it are one-shot, so they close.
       set({
-        settingsOpen: false,
-        settingsInitialSection: undefined,
-        settingsHostedLocation: null,
-        settingsHostedHistory: [],
         commandPaletteOpen: false,
         commandPaletteInitialQuery: '',
         appAdvisorQuickPromptOpen: false,

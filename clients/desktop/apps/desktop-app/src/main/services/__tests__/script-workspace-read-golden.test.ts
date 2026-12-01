@@ -4,10 +4,11 @@ import { installRoutedW5GoldenStore } from '../../lib/__tests__/fixtures/w5-rout
 // Real W5 authority and framed record port. The target project it finds is
 // the one the full sidebar projection found, and the one inline repair that
 // moves is another workspace's: it waits for that workspace's own next read.
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { SidebarItem } from '@canopy/desktop-shared/types';
+import type { SidebarItem, WorktreeData } from '@canopy/desktop-shared/types';
 import { getWorkspaceConfigPath } from '../../lib/paths';
 import {
   __resetSidebarItemsStateForTests,
@@ -55,12 +56,19 @@ function repo(name: string): string {
   return path;
 }
 
-function worktree(id: string): {
-  id: string;
-  branchName: string;
-  createdAt: string;
-} {
-  return { id, branchName: id, createdAt: CREATED_AT };
+/** A fixed UUID per fixture name, so expectations can name the rows. */
+function uuidOf(name: string): string {
+  const hex = createHash('sha256').update(name).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+function worktree(name: string): WorktreeData {
+  return {
+    uuid: uuidOf(name),
+    displayName: name,
+    branchName: name,
+    createdAt: CREATED_AT,
+  };
 }
 
 function singleRepo(id: string, order: number): SidebarItem {
@@ -129,11 +137,11 @@ function withoutOrder(item: object | null): unknown {
   return item && { ...item, order: undefined };
 }
 
-async function storedWorktreeIds(workspaceId: string): Promise<string[]> {
+async function storedWorktreeNames(workspaceId: string): Promise<string[]> {
   const { worktrees } = await readWorkspaceWorktreesDetailed(workspaceId, {
     includeRecentlyRemoved: true,
   });
-  return worktrees.map(({ id }) => id);
+  return worktrees.map(({ displayName }) => displayName);
 }
 
 describe('script listing reads only the target project (CAN-6944)', () => {
@@ -163,25 +171,35 @@ describe('script listing reads only the target project (CAN-6944)', () => {
 
   it("leaves another workspace's repair to that workspace's own next read", async () => {
     await seed();
-    markWorkspaceWorktreeRecentlyRemoved('other', 'other-gone', CREATED_AT);
+    markWorkspaceWorktreeRecentlyRemoved(
+      'other',
+      uuidOf('other-gone'),
+      CREATED_AT,
+    );
 
     await readScriptWorkspaceItem('single');
-    expect(await storedWorktreeIds('other')).toEqual([
+    expect(await storedWorktreeNames('other')).toEqual([
       'other-wt',
       'other-gone',
     ]);
 
     await readWorkspaceWorktreesDetailed('other');
-    expect(await storedWorktreeIds('other')).toEqual(['other-wt']);
+    expect(await storedWorktreeNames('other')).toEqual(['other-wt']);
   });
 
   it("still repairs the target project's own worktree list inline", async () => {
     await seed();
-    markWorkspaceWorktreeRecentlyRemoved('single', 'single-gone', CREATED_AT);
+    markWorkspaceWorktreeRecentlyRemoved(
+      'single',
+      uuidOf('single-gone'),
+      CREATED_AT,
+    );
 
     const item = await readScriptWorkspaceItem('single');
-    expect(item?.worktrees.map(({ id }) => id)).toEqual(['single-wt']);
-    expect(await storedWorktreeIds('single')).toEqual(['single-wt']);
+    expect(item?.worktrees.map(({ displayName }) => displayName)).toEqual([
+      'single-wt',
+    ]);
+    expect(await storedWorktreeNames('single')).toEqual(['single-wt']);
   });
 
   it("lists the target project's scripts for script-actions:list", async () => {

@@ -372,12 +372,167 @@ describe('MCP OAuth credentials (CAN-4126)', () => {
       for (const canary of CANARIES) expect(text).not.toContain(canary);
   });
 
+  it('counts an admitted POST while OAuth is pending before the tool gate', async () => {
+    const serverId = await seedServer({ expired: true });
+    const id = await connections.register(
+      deviceRoute(serverId, { sessionId: 's', requireToolCallGate: true }),
+    );
+    const gate = jest.fn(() => Promise.resolve(true));
+    connections.setSessionToolCallGate('s', gate);
+    const refresh = new Promise<ServerResponse>((resolve) => {
+      tokenHandler = (_req, res): void => resolve(res);
+    });
+    const request = send(proxyUrl(id), TOOL_CALL);
+    const response = await refresh;
+    try {
+      expect(connections.hasPendingSessionPosts('s')).toBe(true);
+      expect(connections.hasPendingSessionPosts('other')).toBe(false);
+      expect(gate).not.toHaveBeenCalled();
+    } finally {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(
+        JSON.stringify({
+          access_token: ACCESS,
+          token_type: 'Bearer',
+          expires_in: 3600,
+        }),
+      );
+      await request;
+    }
+    expect(gate).toHaveBeenCalledTimes(1);
+    expect(connections.hasPendingSessionPosts('s')).toBe(false);
+  });
+
+  it.each(['OAuth', 'upstream'])(
+    'revokes a route with a POST waiting on %s before the next turn',
+    async (phase) => {
+      const waitingForOAuth = phase === 'OAuth';
+      const serverId = await seedServer({ expired: waitingForOAuth });
+      const route = deviceRoute(serverId, {
+        sessionId: 's',
+        requireToolCallGate: true,
+      });
+      const id = await connections.register(route);
+      connections.setSessionToolCallGate('s', () => Promise.resolve(true));
+      const hold = new Promise<ServerResponse>((resolve) => {
+        if (waitingForOAuth) tokenHandler = (_req, res): void => resolve(res);
+        else upstreamHandler = (_req, res): void => resolve(res);
+      });
+      const request = send(proxyUrl(id), TOOL_CALL);
+      const response = await hold;
+      try {
+        expect(connections.hasPendingSessionPosts('s')).toBe(true);
+        connections.disconnectSession('s');
+        await connections.register(route);
+        connections.setSessionToolCallGate('s', () => Promise.resolve(true));
+        expect(connections.hasPendingSessionPosts('s')).toBe(!waitingForOAuth);
+      } finally {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(
+          JSON.stringify({
+            access_token: ACCESS,
+            token_type: 'Bearer',
+            expires_in: 3600,
+          }),
+        );
+        await request;
+      }
+      expect(upstreamRequests).toHaveLength(waitingForOAuth ? 0 : 1);
+      expect(connections.hasPendingSessionPosts('s')).toBe(false);
+    },
+  );
+
+  it('keeps a dispatched POST pending across client disconnect until the upstream reply settles', async () => {
+    const serverId = await seedServer();
+    const route = deviceRoute(serverId, {
+      sessionId: 's',
+      requireToolCallGate: true,
+    });
+    const id = await connections.register(route);
+    connections.setSessionToolCallGate('s', () => Promise.resolve(true));
+    const serve = jest.spyOn(connections, 'serve');
+    const downstreamClosed = new Promise<void>((resolve) => {
+      front.once('request', (_req, res) => res.once('close', resolve));
+    });
+    const hold = new Promise<ServerResponse>((resolve) => {
+      upstreamHandler = (_req, res): void => resolve(res);
+    });
+    const request = send(proxyUrl(id), TOOL_CALL).catch(
+      (error: unknown) => error,
+    );
+    const reply = await hold;
+    try {
+      front.closeAllConnections();
+      await downstreamClosed;
+      await request;
+      connections.disconnectSession('s');
+      await connections.register(route);
+      connections.setSessionToolCallGate('s', () => Promise.resolve(true));
+      expect(connections.hasPendingSessionPosts('s')).toBe(true);
+      reply.writeHead(200);
+      reply.write('part');
+      expect(connections.hasPendingSessionPosts('s')).toBe(true);
+    } finally {
+      reply.end();
+      await serve.mock.results[0]?.value;
+      serve.mockRestore();
+    }
+    expect(connections.hasPendingSessionPosts('s')).toBe(false);
+  });
+
+  it.each(['deadline', 'upstream reset'])(
+    'records uncertainty after a detached POST ends by %s',
+    async (reason) => {
+      connections = new AgentMcpConnections({
+        proxyUrl,
+        listening: (): boolean => true,
+        credentials: broker,
+        detachedPostTimeoutMs: reason === 'deadline' ? 60 : 30_000,
+      });
+      const id = await connections.register(
+        deviceRoute(await seedServer(), {
+          sessionId: 's',
+          requireToolCallGate: true,
+        }),
+      );
+      connections.setSessionToolCallGate('s', () => Promise.resolve(true));
+      const hold = new Promise<ServerResponse>((resolve) => {
+        upstreamHandler = (_req, res): void => resolve(res);
+      });
+      const serve = jest.spyOn(connections, 'serve');
+      const client = send(proxyUrl(id), TOOL_CALL).catch(
+        (error: unknown) => error,
+      );
+      const reply = await hold;
+      try {
+        const closed = new Promise<void>((resolve) =>
+          reply.once('close', resolve),
+        );
+        front.closeAllConnections();
+        await client;
+        if (reason === 'upstream reset') reply.destroy();
+        await closed;
+        await serve.mock.results[0]?.value;
+        expect(connections.hasPendingSessionPosts('s')).toBe(false);
+        expect(connections.hasUnconfirmedSessionPost('s')).toBe(true);
+        connections.disconnectSession('s');
+        connections.setSessionToolCallGate('s', () => Promise.resolve(true));
+        expect(connections.hasUnconfirmedSessionPost('s')).toBe(false);
+      } finally {
+        reply.destroy();
+        serve.mockRestore();
+      }
+    },
+  );
+
   it('sign-out between authorization and forwarding never forwards the old token', async () => {
     const serverId = await seedServer();
     const id = await connections.register(
       deviceRoute(serverId, { sessionId: 's', requireToolCallGate: true }),
     );
-    connections.setSessionToolCallGate('s', async () => {
+    let mayHaveDispatched: (() => boolean) | undefined;
+    connections.setSessionToolCallGate('s', async (call) => {
+      mayHaveDispatched = call.mayHaveDispatched;
       await clearMcpOAuthToken(serverId, CONFIG_ID);
       return true;
     });
@@ -388,6 +543,7 @@ describe('MCP OAuth credentials (CAN-4126)', () => {
     expect(JSON.parse(response.body)).toMatchObject({
       error: { code: -32001, message: 'MCP server authorization required' },
     });
+    expect(mayHaveDispatched?.()).toBe(false);
     expect(upstreamRequests).toHaveLength(0);
   });
 
@@ -590,6 +746,42 @@ describe('MCP OAuth credentials (CAN-4126)', () => {
     } finally {
       unsubscribe();
     }
+  });
+
+  it('revalidates scoped removal inside the token owner queue before deleting credentials', async () => {
+    const save = (configId: string): Promise<void> =>
+      saveMcpOAuthToken({
+        serverId: 'a1',
+        configId,
+        accessToken: ACCESS,
+        tokenType: 'Bearer',
+        updatedAt: NOW,
+      });
+    await Promise.all([save('c1'), save('c2')]);
+    let release: () => void = () => undefined;
+    let held: () => void = () => undefined;
+    const waiting = new Promise<void>((resolve) => {
+      held = resolve;
+    });
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const first = clearMcpOAuthToken('a1', 'c1', async () => {
+      held();
+      await released;
+    });
+    await expect(
+      Promise.race([waiting.then(() => 'held'), first.then(() => 'bypassed')]),
+    ).resolves.toBe('held');
+    const second = clearMcpOAuthToken('a1', 'c2', () =>
+      Promise.reject(new Error('workspace authority changed')),
+    );
+    release();
+    await expect(first).resolves.toBeUndefined();
+    await expect(second).rejects.toThrow('workspace authority changed');
+    expect(await getMcpOAuthToken('a1', 'c1')).toBeNull();
+    expect(await getMcpOAuthToken('a1', 'c2')).not.toBeNull();
+    await clearMcpOAuthToken('a1', 'c2');
   });
 
   it('repair refuses inconsistent key/record identity before changing any token or notifying revocation', async () => {

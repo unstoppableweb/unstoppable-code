@@ -102,6 +102,54 @@ export function botIdForProjectId(projectId: string): BotId | null {
  */
 export function projectIdForBotId(botId: BotId): string {
   if (botId === APP_ADVISOR_BOT_ID) return APP_ADVISOR_PROJECT_ID;
+  return projectIdForCustomBotId(botId);
+}
+
+/**
+ * The internal project ID of a custom Bot. Throws for the default Bot and for
+ * a malformed ID, so a custom Bot's paths never resolve to the Orchestrator's.
+ */
+export function projectIdForCustomBotId(botId: BotId): string {
+  if (botId === APP_ADVISOR_BOT_ID)
+    throw new Error('The default Bot is not a custom Bot');
   if (!isBotId(botId)) throw new Error('Malformed Bot ID');
   return `${BOT_PROJECT_ID_PREFIX}${botId.slice(BOT_ID_PREFIX.length)}`;
+}
+
+/**
+ * The Bot-level chat scope of a non-default Bot: `(projectIdForBotId(botId),
+ * BOT_PRIMARY_SCOPE_ID)` holds its Primary chat. It is never a Work Entry and
+ * never a Task (owner decision D15): every Work Entry of the Bot shows the
+ * same Primary. Concrete Primary addresses use it as their `taskId`.
+ */
+export const BOT_PRIMARY_SCOPE_ID = COWORK_HOME_WORKTREE_ID;
+
+/**
+ * Host-resolved alias for a Bot's current Primary chat in `bots.*` addresses
+ * and watcher targets: `{ botId, taskId, chatId: 'primary' }`. The host
+ * resolves it on every call from the Bot record's `primaryChatId`, so a
+ * holder never keeps a stale chat ID across a Primary change.
+ */
+export const BOT_PRIMARY_CHAT_ALIAS = 'primary';
+
+/** Typed refusal code for an operation the Primary chat never allows. */
+export const PRIMARY_CHAT_PROTECTED_CODE = 'primary_chat_protected';
+
+/** The operations a Primary chat refuses at the backend (07-primary-chat.md). */
+export const PRIMARY_CHAT_PROTECTED_OPERATIONS = [
+  'delete',
+  'archive',
+  'fork',
+  'close',
+  'move',
+  'auto_archive',
+] as const;
+
+export type PrimaryChatProtectedOperation =
+  (typeof PRIMARY_CHAT_PROTECTED_OPERATIONS)[number];
+
+/** The typed reason a refused Primary chat operation carries. */
+export interface PrimaryChatRefusal {
+  readonly code: typeof PRIMARY_CHAT_PROTECTED_CODE;
+  readonly operation: PrimaryChatProtectedOperation;
 }

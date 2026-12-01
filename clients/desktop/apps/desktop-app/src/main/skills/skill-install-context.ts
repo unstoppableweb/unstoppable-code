@@ -1,3 +1,4 @@
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import type {
   InstallReceipt,
   ResourceContextInput,
@@ -21,7 +22,10 @@ import {
   skillContextSnapshot,
   skillResourceContextEnabled,
 } from './resource-lanes';
-import { getSharedSkill } from './canopy-server-client';
+import {
+  getSharedSkill,
+  getSharedSkillForContext,
+} from './canopy-server-client';
 import { classifyInstalledResourceOrigin } from '../lib/resource-install-context';
 import { hasPendingSkillReplacement } from './skill-replacement-state';
 
@@ -46,6 +50,7 @@ export async function assertStoredSkillContext(
   localId: string,
   projectId?: string,
   expired?: () => boolean,
+  context?: WorkspaceContext,
 ): Promise<void> {
   if (!skillResourceContextEnabled()) return;
   const account = await readCanopyCloudAccountWithStatus();
@@ -60,6 +65,7 @@ export async function assertStoredSkillContext(
         owner: { type: 'user', id: 'local', name: null },
       },
       projectId,
+      context,
     );
     return;
   }
@@ -70,13 +76,16 @@ export async function assertStoredSkillContext(
   if (expired?.())
     throw new Error("Couldn't check the skill in time. Try again.");
   // An install receipt is provenance, never a grant: reauthorize the remote id.
-  const detail = await getSharedSkill(binding.receipt.remoteId);
+  const detail = context
+    ? await getSharedSkillForContext(binding.receipt.remoteId, context)
+    : await getSharedSkill(binding.receipt.remoteId);
   await assertSkillContext(
     {
       owner: detail.owner,
       provenance: binding.receipt,
     },
     projectId,
+    context,
   );
 }
 
@@ -200,10 +209,12 @@ export async function recordSharedSkillInstall(
 /** Capture account and origin before removal; keep provenance after an intentional uninstall. */
 export async function prepareSkillUninstall(
   localId: string,
+  context?: WorkspaceContext,
 ): Promise<() => Promise<void>> {
   if (!skillResourceContextEnabled()) return async () => {};
-  const snapshot = await skillContextSnapshot();
-  await assertStoredSkillContext(localId);
+  const snapshot =
+    context === undefined ? await skillContextSnapshot() : undefined;
+  await assertStoredSkillContext(localId, undefined, undefined, context);
   const account = await readCanopyCloudAccountWithStatus();
   const accountId =
     account.status === 'ok' ? account.entry?.account?.id : undefined;
@@ -211,7 +222,8 @@ export async function prepareSkillUninstall(
   const binding = await store.findLocal('skills', localId);
   if (binding && (!accountId || binding.accountId !== accountId))
     throw new Error('Skill unavailable (access-removed)');
-  await assertSkillContextSnapshot(snapshot);
+  if (snapshot !== undefined) await assertSkillContextSnapshot(snapshot);
+  else await assertStoredSkillContext(localId, undefined, undefined, context);
   return async () => {
     if (!binding) return;
     // The receipt writer merges untouched aliases/removal markers. This does
@@ -376,8 +388,15 @@ const STORED_SKILL_FILTER_PASSES = 3;
 
 export async function filterStoredSkillContexts<
   T extends { sourceId: string; name: string },
->(rows: T[]): Promise<T[]> {
-  if (!skillResourceContextEnabled()) return rows;
+>(rows: T[], context?: WorkspaceContext | null): Promise<T[]> {
+  if (context === null || !skillResourceContextEnabled()) return rows;
+  if (context !== undefined) {
+    const epoch = getWorkspaceContextService().accountEpoch();
+    const allowed = await filterRowsInContext(rows, context);
+    if (epoch !== getWorkspaceContextService().accountEpoch())
+      throw new Error('Skill unavailable (account-changed)');
+    return rows.filter((_row, index) => allowed[index]);
+  }
   // A context change while the slow per-row filter runs only invalidates that
   // pass; retry so the result still matches exactly one snapshot.
   for (let pass = 1; ; pass++) {
@@ -392,11 +411,17 @@ export async function filterStoredSkillContexts<
 
 function filterRowsInContext<T extends { sourceId: string; name: string }>(
   rows: T[],
+  context?: WorkspaceContext,
 ): Promise<boolean[]> {
   return Promise.all(
     rows.map(async (row): Promise<boolean> => {
       try {
-        await assertStoredSkillContext(`${row.sourceId}/${row.name}`);
+        await assertStoredSkillContext(
+          `${row.sourceId}/${row.name}`,
+          undefined,
+          undefined,
+          context,
+        );
         return true;
       } catch {
         return false;

@@ -14,8 +14,9 @@
  *   `allowedHosts` in `local-only.json` in the app data directory. No UI
  *   writes it;
  * - in a self-host build, every origin a registered origin source reports:
- *   the configured server (a static source, allowed from guard install) and
- *   the relay origin the server handed out in its last accepted relay token.
+ *   the configured server (a static source, allowed from guard install), the
+ *   relay origin the server handed out in its last accepted relay token, and
+ *   the https model-gateway origins the signed-in account record names.
  *   An origin matches host and port; the URL layer also matches the scheme
  *   family (`https`/`wss` versus `http`/`ws`). A socket connect carries no
  *   scheme, so the Node layer matches host and port only.

@@ -1,8 +1,27 @@
-import type { JSX } from 'react';
-import { Heading } from '@canopy/ui-shared/components';
+import { useState, type JSX, type ReactNode } from 'react';
 import {
+  Badge,
+  Heading,
+  Surface,
+  TextInput,
+} from '@canopy/ui-shared/components';
+import {
+  CognitionIcon,
+  PipelineIcon,
+  PlayIcon,
+  TrashIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
+import {
+  AskAnAgentSetup,
   WorkflowDesigner,
+  WorkflowDetailsPanel,
+  WorkflowStepSettings,
   WorkflowTriggerPanel,
+  type AskAnAgentHarness,
+  type WorkflowStepConditionModel,
+  type WorkflowStepInputs,
+  type WorkflowStepInputValue,
+  type WorkflowDetailsTab,
   type WorkflowDesignerEditing,
   type WorkflowDesignerTriggerCard,
   type WorkflowDesignerNode,
@@ -320,6 +339,290 @@ function Specimen({
   );
 }
 
+/** One details panel at the Designer's 384 px, in a fixed-height frame. */
+function PanelSpecimen({
+  title,
+  children,
+}: {
+  readonly title: string;
+  readonly children: (
+    tab: WorkflowDetailsTab,
+    setTab: (tab: WorkflowDetailsTab) => void,
+  ) => ReactNode;
+}): JSX.Element {
+  const [tab, setTab] = useState<WorkflowDetailsTab>('setup');
+  return (
+    <section className="flex flex-col gap-2">
+      <Heading level={3} variant="label">
+        {title}
+      </Heading>
+      <div className="flex h-96 w-96">
+        <Surface variant="outline" className="min-w-0 flex-1 overflow-hidden">
+          {children(tab, setTab)}
+        </Surface>
+      </div>
+    </section>
+  );
+}
+
+const FIELDS = (count: number): JSX.Element => (
+  <>
+    {Array.from({ length: count }, (_, index) => (
+      <TextInput
+        key={index}
+        aria-label={`Field ${String(index + 1)}`}
+        defaultValue={`Value ${String(index + 1)}`}
+      />
+    ))}
+  </>
+);
+
+/** The details panel shell in each state (CAN-7836). */
+function DetailsPanelSpecimens(): JSX.Element {
+  return (
+    <div className="flex flex-wrap gap-6">
+      <PanelSpecimen title="Details panel: step with both tabs">
+        {(tab, setTab) => (
+          <WorkflowDetailsPanel
+            label="Step 3"
+            eyebrow="3. Ask an agent"
+            title="Summarize the week"
+            icon={<CognitionIcon size="sm" aria-hidden="true" />}
+            setup={FIELDS(3)}
+            settings={FIELDS(2)}
+            tab={tab}
+            onTabChange={setTab}
+            menuItems={[
+              {
+                id: 'remove',
+                label: 'Remove step',
+                testId: 'lab-details-panel-remove',
+                icon: <TrashIcon size="sm" aria-hidden="true" />,
+                destructive: true,
+                onSelect: noop,
+              },
+            ]}
+            onClose={noop}
+          />
+        )}
+      </PanelSpecimen>
+      <PanelSpecimen title="Details panel: one tab, long title, scrolling">
+        {(tab, setTab) => (
+          <WorkflowDetailsPanel
+            label="Job"
+            eyebrow="Job settings"
+            title="Compare the refined plan to the implementation and fill every gap it finds"
+            icon={<PipelineIcon size="sm" aria-hidden="true" />}
+            settings={FIELDS(9)}
+            tab={tab}
+            onTabChange={setTab}
+            onClose={noop}
+          />
+        )}
+      </PanelSpecimen>
+      <PanelSpecimen title="Details panel: always open, nothing to close">
+        {(tab, setTab) => (
+          <WorkflowDetailsPanel
+            label="Trigger"
+            eyebrow="Trigger"
+            title="Every weekday at 9:00 AM"
+            icon={<PlayIcon size="sm" aria-hidden="true" />}
+            setup={FIELDS(1)}
+            tab={tab}
+            onTabChange={setTab}
+          />
+        )}
+      </PanelSpecimen>
+    </div>
+  );
+}
+
+/** One Settings tab, as a step's panel shows it. */
+function SettingsSpecimen({
+  title,
+  condition,
+  error = null,
+  readonly = false,
+}: {
+  readonly title: string;
+  readonly condition: WorkflowStepConditionModel;
+  readonly error?: string | null;
+  readonly readonly?: boolean;
+}): JSX.Element {
+  return (
+    <section className="flex w-96 flex-col gap-2">
+      <Heading level={3} variant="label">
+        {title}
+      </Heading>
+      <WorkflowStepSettings
+        name="Summarize the week"
+        onNameChange={noop}
+        id="summarize"
+        onIdChange={() => null}
+        condition={condition}
+        onConditionChange={() => error}
+        timeout="5"
+        onTimeoutChange={noop}
+        continueOnError={false}
+        onContinueOnErrorChange={noop}
+        job={FIELDS(2)}
+        more={FIELDS(1)}
+        readonly={readonly}
+      />
+    </section>
+  );
+}
+
+/** The step Settings tab in each state (CAN-7836 phase 02). */
+function StepSettingsSpecimens(): JSX.Element {
+  return (
+    <div className="flex flex-wrap gap-6">
+      <SettingsSpecimen
+        title="Settings: no condition"
+        condition={{ entries: null, rest: { kind: 'none' }, restText: '' }}
+      />
+      <SettingsSpecimen
+        title="Settings: a rule"
+        condition={{
+          entries: null,
+          rest: {
+            kind: 'rule',
+            rule: {
+              value: 'inputs.providers',
+              operator: 'is',
+              literal: 'Claude only',
+            },
+          },
+          restText: "inputs.providers == 'Claude only'",
+        }}
+      />
+      <SettingsSpecimen
+        title="Settings: entries and a condition kept as text"
+        condition={{
+          entries: {
+            offered: ['approved-plan', 'new-task'],
+            selected: ['new-task'],
+          },
+          rest: {
+            kind: 'text',
+            text: "steps.check.outputs.count != '0' && steps.check.outputs.count != ''",
+          },
+          restText:
+            "steps.check.outputs.count != '0' && steps.check.outputs.count != ''",
+        }}
+      />
+      <SettingsSpecimen
+        title="Settings: read-only"
+        readonly
+        condition={{
+          entries: { offered: ['run', 'new-task'], selected: null },
+          rest: { kind: 'none' },
+          restText: '',
+        }}
+      />
+    </div>
+  );
+}
+
+/** One Ask an agent Setup, live over its own inputs. */
+function AskAnAgentSpecimen({
+  title,
+  initial,
+  harness = 'claude',
+  readonly = false,
+}: {
+  readonly title: string;
+  readonly initial: WorkflowStepInputs;
+  readonly harness?: AskAnAgentHarness;
+  readonly readonly?: boolean;
+}): JSX.Element {
+  const [inputs, setInputs] =
+    useState<Record<string, WorkflowStepInputValue>>(initial);
+  return (
+    <section className="flex w-96 flex-col gap-2">
+      <Heading level={3} variant="label">
+        {title}
+      </Heading>
+      <AskAnAgentSetup
+        inputs={inputs}
+        onInputsChange={setInputs}
+        harnessOf={() => harness}
+        renderModelPicker={({ model }) => (
+          // The lab has no model catalog: the host's picker stands here.
+          <Badge tone="neutral">{model ?? 'Default model'}</Badge>
+        )}
+        thinkingLevels={['off', 'low', 'medium', 'high', 'max']}
+        moreInputs={FIELDS(1)}
+        moreInputsCount={1}
+        action={FIELDS(2)}
+        readonly={readonly}
+      />
+    </section>
+  );
+}
+
+/** Ask an agent Setup in each state (CAN-7836 phase 03). */
+function AskAnAgentSetupSpecimens(): JSX.Element {
+  return (
+    <div className="flex flex-wrap gap-6">
+      <AskAnAgentSpecimen
+        title="Ask an agent: a prompt, read only"
+        initial={{
+          prompt: 'Summarize this week’s merged pull requests.',
+          permission_preset: 'read_only',
+          thinking_effort: 'high',
+        }}
+      />
+      <AskAnAgentSpecimen
+        title="Ask an agent: a Fields response"
+        initial={{
+          prompt: 'Did the plan change? Say which parts.',
+          model: 'claude-sonnet',
+          permission_preset: 'read_only',
+          structured_output_schema:
+            '{"type":"object","additionalProperties":false,"properties":{"madeUpdates":{"type":"boolean"},"summary":{"type":"string"}},"required":["madeUpdates"]}',
+          max_turns: 20,
+        }}
+      />
+      <AskAnAgentSpecimen
+        title="Ask an agent: a prompt file and a model from inputs"
+        harness="unknown"
+        initial={{
+          prompt_file: '${{ steps.prepare.outputs.prompt_file }}',
+          model: '${{ fromJson(inputs.providers).model }}',
+          permission_preset: 'plan',
+          system_prompt: 'Keep the plan short.',
+        }}
+      />
+      <AskAnAgentSpecimen
+        title="Ask an agent: No tools on a Codex model"
+        harness="codex"
+        initial={{
+          prompt: 'Answer from the prompt alone.',
+          model: 'gpt-codex',
+          permission_preset: 'none',
+        }}
+      />
+      <AskAnAgentSpecimen
+        title="Ask an agent: a schema kept as written"
+        initial={{
+          prompt: 'Review the diff.',
+          structured_output_schema: '${{ env.REVIEW_SCHEMA }}',
+          fast_mode: true,
+        }}
+      />
+      <AskAnAgentSpecimen
+        title="Ask an agent: read-only"
+        readonly
+        initial={{
+          prompt: 'Summarize the week.',
+          permission_preset: 'dangerous_all',
+        }}
+      />
+    </div>
+  );
+}
+
 /** The workflow designer's stack in each state (CAN-4224). */
 export function WorkflowDesignerSpecimen(): JSX.Element {
   return (
@@ -369,6 +672,9 @@ export function WorkflowDesignerSpecimen(): JSX.Element {
           stepEntries: new Map(),
         }}
       />
+      <DetailsPanelSpecimens />
+      <StepSettingsSpecimens />
+      <AskAnAgentSetupSpecimens />
       <section className="flex max-w-sm flex-col gap-2">
         <Heading level={3} variant="label">
           Trigger panel

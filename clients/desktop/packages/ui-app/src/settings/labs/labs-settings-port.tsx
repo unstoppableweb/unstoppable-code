@@ -21,6 +21,11 @@ export interface LabsSettingsPort {
   readonly onToggle: (experimentId: string, enabled: boolean) => void;
   /** The host's own section/group/row kit; the card kit when absent. */
   readonly layout?: LabsExperimentsSectionLayout;
+  /**
+   * The host's own rows after the listed experiments, in the Experiments
+   * box (desktop's device-level experiments). Absent on a host without any.
+   */
+  readonly trailingRows?: ReactNode;
 }
 
 const LabsSettingsPortContext = createContext<LabsSettingsPort | null>(null);

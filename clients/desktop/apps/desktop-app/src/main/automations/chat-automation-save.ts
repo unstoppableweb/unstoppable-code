@@ -9,6 +9,9 @@
  * today's save. A failed conversion leaves the native save in place, which
  * runs as it always did. Agent writes never come through here.
  */
+import type { WorkflowProvenanceAuthor } from '@canopy/protocol/pipelines';
+import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
+import { DESKTOP_SCHEDULE_AUTHOR } from './schedule-provenance';
 import { isDeepStrictEqual } from 'node:util';
 import { isInstalledSharedDefinition } from '@canopy/desktop-shared/lib/automation-install';
 import {
@@ -67,6 +70,27 @@ import {
 /** A person writing the automation clears any agent marker. */
 const PERSON = { agentAuthor: null } as const;
 
+/**
+ * Who is saving through the form, as the host derived it. CAN-7409:
+ * `provenance` is the history's author for this save. CAN-8019 (A11): only
+ * the renderer's editor handlers pass `personEditor`, the one caller allowed
+ * to set `artifactRepublish`; an install that reuses this save does not.
+ */
+export interface FormSaveCaller {
+  readonly provenance?: WorkflowProvenanceAuthor;
+  readonly personEditor?: true;
+}
+
+/** Keeps a save's grant failure on the response a later step returns. */
+function withArtifactRepublishFailure(
+  saved: AutomationMutationResponse,
+  final: AutomationMutationResponse,
+): AutomationMutationResponse {
+  return saved.ok && saved.artifactRepublishFailure && final.ok
+    ? { ...final, artifactRepublishFailure: saved.artifactRepublishFailure }
+    : final;
+}
+
 async function projected(
   response: AutomationMutationResponse,
   service: AutomationsService,
@@ -108,22 +132,32 @@ async function convertSaved(
 export async function createAutomationFromForm(
   request: AutomationCreateRequest,
   service: AutomationsService = getAutomationsService(),
+  caller: FormSaveCaller = {},
 ): Promise<AutomationMutationResponse> {
-  const created = await service.create(request, PERSON);
-  return projected(await convertSaved(created, service), service);
+  const created = await service.create(request, { ...PERSON, ...caller });
+  return withArtifactRepublishFailure(
+    created,
+    await projected(await convertSaved(created, service), service),
+  );
 }
 
 /** Who writes an update, and the guard and context it writes with. */
 interface UpdateWriter {
+  provenance?: WorkflowProvenanceAuthor;
   /** `undefined` keeps the record's author (CAN-5782). */
   agentAuthor: PipelineAgentAuthor | null | undefined;
+  /** CAN-8019: a person's editor, the only writer of `artifactRepublish`. */
+  personEditor?: true;
   authorize?: (activity: ScheduledActivity) => Promise<boolean>;
   callerContext?: WorkspaceContext;
+  /** CAN-8174: an agent's write, held to the per-Bot schedule limit. */
+  botScheduleLimit?: true;
 }
 
 /** An agent's write, which may also have to be allowed a native action. */
 interface AgentUpdateWriter extends UpdateWriter {
   agentAuthor: PipelineAgentAuthor;
+  botScheduleLimit: true;
   /**
    * Whether the agent may write `action` as a native action, checked before
    * converting back: its own access, which the converted action didn't need.
@@ -154,6 +188,11 @@ function writeUpdate(
   return service.update(request, writer.authorize, writer.callerContext, {
     ...trusted,
     agentAuthor: writer.agentAuthor,
+    provenance: writer.provenance,
+    ...(writer.personEditor ? { personEditor: writer.personEditor } : {}),
+    ...(writer.botScheduleLimit
+      ? { botScheduleLimit: writer.botScheduleLimit }
+      : {}),
   });
 }
 
@@ -272,6 +311,11 @@ async function regenerateOwned(
         saveOwnedChatPipeline(edited, {
           pipelineId,
           previous,
+          provenance:
+            writer.provenance ??
+            (writer.agentAuthor
+              ? workflowAuthorForAgentChat(writer.agentAuthor.chat)
+              : DESKTOP_SCHEDULE_AUTHOR),
           withholdGrant:
             writer.agentAuthor === undefined &&
             edited.agentAuthor !== undefined,
@@ -322,6 +366,7 @@ function appliesSharedUpdate(
 export async function updateAutomationFromForm(
   request: AutomationUpdateRequest,
   service: AutomationsService = getAutomationsService(),
+  caller: FormSaveCaller = {},
 ): Promise<AutomationMutationResponse> {
   const stored = (await service.list()).activities.find(
     (entry) => entry.id === request.id,
@@ -347,7 +392,10 @@ export async function updateAutomationFromForm(
       : undefined;
   // CAN-5782: a person's edit of a workflow schedule keeps its author.
   const scheduled = stored ? scheduledUserPipelineId(stored) : undefined;
-  const writer = scheduled !== undefined ? SCHEDULE_EDITOR : PERSON_WRITER;
+  const writer: UpdateWriter = {
+    ...(scheduled !== undefined ? SCHEDULE_EDITOR : PERSON_WRITER),
+    ...caller,
+  };
   const loaded =
     owned === undefined ? undefined : getStoredPipelineBySource('user', owned);
   const current = loaded?.success ? loaded.data : undefined;
@@ -391,7 +439,11 @@ export async function updateAutomationFromForm(
       writer,
       service,
     );
-    if (regenerated) return projected(regenerated, service);
+    if (regenerated)
+      return withArtifactRepublishFailure(
+        regenerated,
+        await projected(regenerated, service),
+      );
   }
   // A chat action that no longer converts, for an automation that owns its
   // pipeline, converts it back.
@@ -405,6 +457,8 @@ export async function updateAutomationFromForm(
     {
       ...back?.trusted,
       agentAuthor: writer.agentAuthor,
+      provenance: writer.provenance,
+      ...(writer.personEditor ? { personEditor: writer.personEditor } : {}),
       ...(release ? { releasesOwnedPipeline: release } : {}),
     },
   );
@@ -427,8 +481,14 @@ export async function updateAutomationFromForm(
   // any save that leaves one stored converts it, including one that only
   // switches it on and so clears the agent marker D11 kept it native for.
   if (ownedPipelineId(updated.activity) === undefined)
-    return projected(await convertSaved(updated, service), service);
-  return projected(updated, service);
+    return withArtifactRepublishFailure(
+      updated,
+      await projected(await convertSaved(updated, service), service),
+    );
+  return withArtifactRepublishFailure(
+    updated,
+    await projected(updated, service),
+  );
 }
 
 /** An agent's create or update, refused when its target can't be its. */

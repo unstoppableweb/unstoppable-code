@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isSavedWorktreeReference } from '../../w5/worktree-storage-keys';
 import {
   WORKER_TERMINAL_RECORD_HISTORY_MAX_BYTES,
   WORKER_TERMINAL_RECORD_TEXT_MAX_CHARS,
@@ -441,15 +442,16 @@ function normalizeTerminalEntry(
     return null;
   }
 
+  // A session saved before the UUID switch names its worktree by the old id.
   if (
     value.session.projectId !== projectId ||
-    value.session.worktreeId !== worktreeId
+    !isSavedWorktreeReference(projectId, worktreeId, value.session.worktreeId)
   ) {
     return null;
   }
 
   return {
-    session: value.session,
+    session: { ...value.session, projectId, worktreeId },
     scrollbackLines: normalizeScrollbackLines(value.scrollbackLines),
     exitCode: value.exitCode,
     signal: value.signal,
@@ -844,11 +846,22 @@ export function readLegacyTerminalState(
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   if (isWorkerFile(parsed)) {
     const state = composeRecords(parsed, undefined, projectId, worktreeId);
-    const terminals = parsed.terminals.filter(
-      (entry) =>
-        entry.session.projectId === projectId &&
-        entry.session.worktreeId === worktreeId,
-    );
+    // Sessions saved before the UUID switch name their worktree by the old
+    // id; the imported records carry the current one.
+    const terminals = parsed.terminals
+      .filter(
+        (entry) =>
+          entry.session.projectId === projectId &&
+          isSavedWorktreeReference(
+            projectId,
+            worktreeId,
+            entry.session.worktreeId,
+          ),
+      )
+      .map((entry) => ({
+        ...entry,
+        session: { ...entry.session, projectId, worktreeId },
+      }));
     const ids = new Set(terminals.map((entry) => entry.session.id));
     return {
       kind: 'v2',

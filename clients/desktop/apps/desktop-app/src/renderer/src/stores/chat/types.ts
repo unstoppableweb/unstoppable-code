@@ -1,4 +1,5 @@
 import type { CloudSendPress } from './web-core/send-order';
+import type { PairedFenceToken } from './paired-computer/account-generation';
 import type {
   AgentModelConfig,
   AgentProviderType,
@@ -243,6 +244,12 @@ export interface QueuedChatMessage {
 export type QueuedWithoutDispatchLocation = 'renderer' | 'host';
 
 export interface SendMessageDispatchOptions {
+  /**
+   * The fence token of the Send press, or a notice's resend click, that made
+   * this send (CAN-8042). Required for a paired computer's chat: a send to
+   * one without it is refused, and one whose fence moved is dropped.
+   */
+  pairedFence?: PairedFenceToken;
   /** Main-admitted plan delivery must dispatch with its exact identity, never queue locally. */
   terminalPlanImplementation?: true;
   /** Renderer-only intent: a composer submission deliberately replaces this unsent failure. */
@@ -260,6 +267,11 @@ export interface SendMessageDispatchOptions {
    * renderer-local queued copies so a later flush still carries it.
    */
   activePlan?: ChatSendMessageRequest['activePlan'];
+  /**
+   * The project a custom Bot's composer chip adds as hidden context to this
+   * message only (BOTS-09). Copied into queued copies so a flush keeps it.
+   */
+  contextProjectId?: string;
   appAdvisorContext?: ChatSendMessageRequest['appAdvisorContext'];
   initiationSource?: ChatSendMessageRequest['initiationSource'];
   automationName?: string;
@@ -507,6 +519,13 @@ export interface ChatTab extends Omit<
    * Renderer-only, never persisted; only a successful catch-up read clears it.
    */
   transcriptStale?: true;
+  /**
+   * A paired computer's chat (CAN-7866): the marker and transcript revisions
+   * (`marker:transcript`) this window last acknowledged to that computer,
+   * kept while the acknowledgement is out or once it was answered. A view
+   * sends again only when they differ. Renderer-only, never persisted.
+   */
+  pairedReadAcknowledged?: string;
   /** Renderer-only subagent root summary retained after eviction; never persisted. */
   evictedSubagentRoot?: {
     native: LoadedSubagentSummary;

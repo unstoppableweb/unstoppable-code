@@ -132,6 +132,15 @@ export const journalSchema = z.object({
   workspaceId: z.string(),
   worktreeId: z.string().optional(),
   createdAt: z.string().optional(),
+  /**
+   * The worktree's storage key and checkout name, captured from its row when
+   * the operation was admitted, so a resume after the row is gone uses the
+   * same paths. Absent in journals written while every key equaled the
+   * worktree ID, where the ID is the key.
+   */
+  capturedKeys: z
+    .object({ storageKey: z.string(), checkoutName: z.string() })
+    .optional(),
   directoryIdentity: z.string().nullable(),
   state: z.enum(['active', 'recovery-required', 'completed']),
   steps: z.array(

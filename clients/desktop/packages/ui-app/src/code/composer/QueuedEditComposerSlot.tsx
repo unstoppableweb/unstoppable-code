@@ -8,7 +8,10 @@ import {
   type ReactElement,
   type ReactNode,
 } from 'react';
-import { ComposerTrayHost } from '@canopy/ui-shared/components';
+import {
+  ComposerNoticeSuspend,
+  ComposerTrayHost,
+} from '@canopy/ui-shared/components';
 
 export interface QueuedEditComposerSlotProps {
   /**
@@ -113,7 +116,11 @@ export function QueuedEditComposerSlot({
         className={editing ? 'hidden' : 'contents'}
         data-queued-edit-hidden={editing ? 'true' : undefined}
       >
-        <ComposerTrayHost active={!editing}>{children}</ComposerTrayHost>
+        {/* The hidden composer leaves the chat's one-notice slot to the
+            editor, so its notices neither hold the slot nor drop. */}
+        <ComposerNoticeSuspend suspended={editing}>
+          <ComposerTrayHost active={!editing}>{children}</ComposerTrayHost>
+        </ComposerNoticeSuspend>
       </div>
     </>
   );

@@ -72,6 +72,11 @@ const BACKGROUND_SERVICE_STATUS_SHAPE = {
   handoff: z.enum(BACKGROUND_SERVICE_HANDOFF_FAILURES).optional(),
   /** Advisory only: does not change reachability, authority or save admission. */
   backupWarning: z.enum(BACKGROUND_SERVICE_BACKUP_WARNINGS).optional(),
+  /**
+   * Settings changes are kept until the service saves them (CAN-8237).
+   * Advisory like `backupWarning`; with `state` `ok`, no action is needed.
+   */
+  settingsHeld: z.literal(true).optional(),
   /** Increases with every change; a lower one is stale. */
   sequence: z.number().int().nonnegative(),
 };
@@ -88,13 +93,15 @@ export type BackgroundServiceStatus = z.infer<
  * Portal's reader: a newer computer may add fields, which are dropped, while
  * a malformed known field still drops the whole status. Reason, handoff and
  * backup warning codes are additive: an unknown string drops only its field.
- * An outage keeps its generic copy; an unknown advisory is not shown.
+ * An outage keeps its generic copy; an unknown advisory is not shown. Only a
+ * literal `true` keeps `settingsHeld`.
  */
 const RemoteBackgroundServiceStatusSchema = z.object({
   ...BACKGROUND_SERVICE_STATUS_SHAPE,
   reason: z.string().optional(),
   handoff: z.string().optional(),
   backupWarning: z.string().optional(),
+  settingsHeld: z.unknown().optional(),
 });
 const UnreachableReasonSchema = BACKGROUND_SERVICE_STATUS_SHAPE.reason;
 const HandoffFailureSchema = BACKGROUND_SERVICE_STATUS_SHAPE.handoff;
@@ -104,16 +111,19 @@ export const INITIAL_BACKGROUND_SERVICE_STATUS: BackgroundServiceStatus =
   Object.freeze({ state: 'ok', retry: 'idle', sequence: 0 });
 
 /**
- * Portal's copy of the paired computer's service notice (CAN-7061, CAN-7848):
- * a shown failure, or any status carrying the startup backup advisory, travels;
- * anything else is absent, so the notice clears. A `reconnecting` status with
- * the advisory travels so the notice stays mounted, and a dismissed advisory
- * stays dismissed, across a daemon restart, as on the computer itself.
+ * Portal's copy of the paired computer's service notice (CAN-7061, CAN-7848,
+ * CAN-8237): a shown failure, or any status carrying the startup backup
+ * advisory or held settings changes, travels; anything else is absent, so the
+ * notice clears. A `reconnecting` status with an advisory travels so the
+ * notice stays mounted, and a dismissed advisory stays dismissed, across a
+ * daemon restart, as on the computer itself.
  */
 export function projectRemoteBackgroundService(
   status: BackgroundServiceStatus,
 ): BackgroundServiceStatus | undefined {
-  return status.state === 'unavailable' || status.backupWarning !== undefined
+  return status.state === 'unavailable' ||
+    status.backupWarning !== undefined ||
+    status.settingsHeld === true
     ? status
     : undefined;
 }
@@ -122,7 +132,8 @@ export function projectRemoteBackgroundService(
  * Whether a computer's notices say why its rows are missing (CAN-7061): an
  * outage, or blocked changes. A `hidden` W5 recovery is its resting state,
  * which every overview carries. The startup backup advisory says the service
- * is reachable, so it never explains an empty computer.
+ * is reachable, so it never explains an empty computer, nor do held
+ * settings changes.
  */
 export function remoteNoticeExplainsMissingRows(notices: {
   readonly w5Recovery?: W5RecoveryStatus;
@@ -140,7 +151,8 @@ export function readRemoteBackgroundService(
 ): BackgroundServiceStatus | undefined {
   const parsed = RemoteBackgroundServiceStatusSchema.safeParse(value);
   if (!parsed.success) return undefined;
-  const { reason, handoff, backupWarning, ...status } = parsed.data;
+  const { reason, handoff, backupWarning, settingsHeld, ...status } =
+    parsed.data;
   const knownReason = UnreachableReasonSchema.safeParse(reason);
   const knownHandoff = HandoffFailureSchema.safeParse(handoff);
   const knownBackupWarning = BackupWarningSchema.safeParse(backupWarning);
@@ -154,5 +166,6 @@ export function readRemoteBackgroundService(
       knownBackupWarning.data !== undefined && {
         backupWarning: knownBackupWarning.data,
       }),
+    ...(settingsHeld === true && { settingsHeld }),
   });
 }

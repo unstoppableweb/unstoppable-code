@@ -1,12 +1,28 @@
-import { readFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import yaml from 'js-yaml';
 import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
 import {
   admittedStorageRowForPath,
+  admittedStorageRowForSyncWrite,
   isAdmittedStorageCandidate,
 } from '@canopy/execution-engine/node/lib/admitted-storage-paths';
-import { writeFileAtomicallySync } from '@canopy/execution-engine/node/lib/atomic-file';
+import {
+  writeFileAtomically,
+  writeFileAtomicallySync,
+} from '@canopy/execution-engine/node/lib/atomic-file';
+import {
+  registerCanopyDataRootResolver,
+  registerCanopySecureRootResolver,
+} from '@canopy/execution-engine/node/lib/canopy-data-root-registration';
 
 // Reads the planning census, so the desktop public export excludes this suite.
 const MANIFEST = resolve(
@@ -248,4 +264,123 @@ it('guards plugin catalog files and payload trees without claiming the compatibi
       null,
     ),
   ).toBeUndefined();
+});
+
+describe('Bot memory folders (CAN-7379)', () => {
+  const STORE = {
+    namespace: 'bot_memory',
+    writer: 'electron_main',
+    module: 'main/memory/local/store',
+  } as const;
+  let base = '';
+  let data = '';
+  const saved = {
+    data: process.env.CANOPY_DATA_DIR,
+    secure: process.env.CANOPY_SECURE_DATA_DIR,
+  };
+
+  beforeAll(() => {
+    base = realpathSync(mkdtempSync(join(tmpdir(), 'bot-memory-admission-')));
+    data = join(base, 'data');
+    mkdirSync(join(data, 'bots', 'id-1', 'memory'), { recursive: true });
+    // The async writer loads canopy-paths, which honours these overrides; the
+    // sync writer reads the root canopy-paths would register.
+    process.env.CANOPY_DATA_DIR = data;
+    process.env.CANOPY_SECURE_DATA_DIR = join(base, 'secure');
+    registerCanopyDataRootResolver(() => data);
+    registerCanopySecureRootResolver(() => join(base, 'secure'));
+  });
+  afterAll(() => {
+    if (saved.data === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = saved.data;
+    if (saved.secure === undefined) delete process.env.CANOPY_SECURE_DATA_DIR;
+    else process.env.CANOPY_SECURE_DATA_DIR = saved.secure;
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('classifies the folder and its subtree, and nothing beside it', () => {
+    for (const tail of [
+      'bots/id-1/memory',
+      'bots/id-1/memory/MEMORY.md',
+      'bots/id-1/memory/topics/x.md',
+      'Bots/ID-1/Memory/MEMORY.md',
+    ]) {
+      const target = join(ROOT, tail);
+      expect(isAdmittedStorageCandidate(target)).toBe(true);
+      expect(admittedStorageRowForPath(target, ROOT)).toBe('bot_memory');
+      expect(admittedStorageRowForPath(target, null)).toBe('bot_memory');
+    }
+    // Under the root, a file name another row claims elsewhere is Bot memory;
+    // without one, that row's shape keeps precedence.
+    const named = join(ROOT, 'bots/id-1/memory/preferences.json');
+    expect(admittedStorageRowForPath(named, ROOT)).toBe('bot_memory');
+    expect(admittedStorageRowForPath(named, null)).toBe('preferences');
+    for (const tail of [
+      'bots',
+      'bots/id-1',
+      'bots/id-1/memory.md',
+      'bots/id-1/unowned/memory/x',
+      'bots/memory/x',
+      'other/bots/id-1/memory/x',
+      'bots.json',
+    ])
+      expect(admittedStorageRowForPath(join(ROOT, tail), ROOT)).toBeUndefined();
+  });
+
+  it('refuses shared-writer writes without an admitted module, before writing', async () => {
+    const file = join(data, 'bots', 'id-1', 'memory', 'MEMORY.md');
+    expect(() => writeFileAtomicallySync(file, 'x')).toThrow(
+      /bot_memory.*unadmitted_writer/,
+    );
+    await expect(writeFileAtomically(file, 'x')).rejects.toThrow(
+      /bot_memory.*unadmitted_writer/,
+    );
+    const other = { ...STORE, module: 'main/memory/local/not-admitted' };
+    expect(() =>
+      writeFileAtomicallySync(file, 'x', { admittedWriter: other }),
+    ).toThrow(/unadmitted_writer/);
+    await expect(
+      writeFileAtomically(file, 'x', { admittedWriter: other }),
+    ).rejects.toThrow(/unadmitted_writer/);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it('admits a module on the row', async () => {
+    const file = join(data, 'bots', 'id-1', 'memory', 'MEMORY.md');
+    writeFileAtomicallySync(file, 'sync', { admittedWriter: STORE });
+    expect(readFileSync(file, 'utf8')).toBe('sync');
+    await writeFileAtomically(file, 'async', { admittedWriter: STORE });
+    expect(readFileSync(file, 'utf8')).toBe('async');
+  });
+
+  it('binds the synchronous writer to the registered data root', () => {
+    // A checkout may hold its own `bots/<name>/memory` folder.
+    const checkout = join(base, 'checkout', 'bots', 'x', 'memory');
+    mkdirSync(checkout, { recursive: true });
+    writeFileAtomicallySync(join(checkout, 'file'), 'user');
+    expect(readFileSync(join(checkout, 'file'), 'utf8')).toBe('user');
+    expect(admittedStorageRowForSyncWrite(join(checkout, 'file'))).toBe(
+      undefined,
+    );
+    expect(
+      admittedStorageRowForSyncWrite(
+        join(data, 'bots', 'id-1', 'memory', 'file'),
+      ),
+    ).toBe('bot_memory');
+    // Before canopy-paths registers a root, the folder stays unfenced.
+    jest.isolateModules(() => {
+      const fresh = jest.requireActual<{
+        admittedStorageRowForSyncWrite: typeof admittedStorageRowForSyncWrite;
+      }>('@canopy/execution-engine/node/lib/admitted-storage-paths');
+      expect(
+        fresh.admittedStorageRowForSyncWrite(
+          join(data, 'bots', 'id-1', 'memory', 'file'),
+        ),
+      ).toBeUndefined();
+    });
+    // A legacy shape keeps its shape-only refusal inside such a folder.
+    expect(() =>
+      writeFileAtomicallySync(join(checkout, 'mcp-servers', 'index.json'), ''),
+    ).toThrow(/mcp_servers_index.*unadmitted_writer/);
+  });
 });

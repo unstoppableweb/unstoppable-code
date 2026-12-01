@@ -7,7 +7,14 @@ import type {
   ChatTabsFile,
   PersistedChatMessage,
   PersistedChatTab,
+  PersistedPendingQuestion,
 } from '@canopy/desktop-shared/types';
+import {
+  capMarkerRaisesPerCommit,
+  raiseMarker,
+  raiseMarkerForTabWrite,
+  runtimeEndedNewTurn,
+} from './chat-markers';
 import {
   defineChatTabMetadataProperty,
   isSafeChatTabMetadataKey,
@@ -112,11 +119,45 @@ function updateTab(
   return next;
 }
 
+// The review state a plan-approving send's admission clears (CAN-7877).
+const PLAN_REVIEW_FIELDS = [
+  'planMode',
+  'pendingPlanExit',
+  'pendingPlanExitRequestId',
+  'trackedPlanReviewStatus',
+  'hasOutstandingProposal',
+] as const;
+
+/**
+ * Drops a plan-review admission marker once any later write changes the
+ * review or planning mode; only the write that sets the marker keeps it.
+ */
+function settlePlanReviewAdmission(
+  before: PersistedChatTab,
+  next: PersistedChatTab,
+  setsMarker: boolean,
+): PersistedChatTab {
+  if (setsMarker || next.planReviewAdmissionId === undefined) return next;
+  const changed = PLAN_REVIEW_FIELDS.some(
+    (field) => JSON.stringify(before[field]) !== JSON.stringify(next[field]),
+  );
+  if (!changed) return next;
+  const { planReviewAdmissionId: _cleared, ...rest } = next;
+  void _cleared;
+  return rest;
+}
+
 function applySettingsPatch(
   tab: PersistedChatTab,
   patch: ChatTabMetadataPatch,
 ): PersistedChatTab {
+  const hasRole = Object.prototype.hasOwnProperty.call(patch, 'role');
   if (tab.kind === 'file') {
+    if (hasRole) {
+      throw new ChatStateInvariantError(
+        'Primary role cannot be applied to a file tab',
+      );
+    }
     const unsupported = Object.keys(patch).find(
       (key) =>
         key !== 'pinned' &&
@@ -179,6 +220,15 @@ function applySettingsPatch(
     // `false` on Ultra fast), and unrelated patches preserve it.
     next.modelConfig = mergeAgentModelConfig(tab.modelConfig, modelConfig);
   }
+  if (hasRole) {
+    const role: unknown = Reflect.get(patch, 'role');
+    if (role === 'primary') next.role = 'primary';
+    else if (role === null) delete next.role;
+    else
+      throw new ChatStateInvariantError(
+        'Primary role patch must set or clear the role',
+      );
+  }
   return reconcilePlanImplementation(tab, next);
 }
 
@@ -222,6 +272,19 @@ function reconcilePlanImplementation(
   return next;
 }
 
+/** An answered or dismissed question that waits for an answer again. */
+function questionReopened(
+  previous: PersistedPendingQuestion | undefined,
+  next: PersistedPendingQuestion,
+): boolean {
+  return (
+    previous !== undefined &&
+    (previous.answeredAt !== undefined || previous.dismissedAt !== undefined) &&
+    next.answeredAt === undefined &&
+    next.dismissedAt === undefined
+  );
+}
+
 export function applyMutation(
   state: CanonicalChatState,
   mutation: ChatCoreMutation,
@@ -233,12 +296,31 @@ export function applyMutation(
         (tab) => tab.id === mutation.tab.id,
       );
       const tabs = state.tabsFile.tabs.slice();
-      const nextTab = reconcilePlanImplementation(
-        existingIndex < 0 ? mutation.tab : tabs[existingIndex],
-        { ...mutation.tab },
+      const previousTab = existingIndex < 0 ? undefined : tabs[existingIndex];
+      // A replacement keeps the existing tab's Primary role; the incoming tab
+      // can neither grant nor drop it.
+      const replacement = { ...mutation.tab };
+      if (previousTab) {
+        if (previousTab.role === 'primary') replacement.role = 'primary';
+        else delete replacement.role;
+      }
+      const reconciled = reconcilePlanImplementation(
+        previousTab ?? mutation.tab,
+        replacement,
       );
-      if (existingIndex < 0) tabs.push(nextTab);
-      else tabs[existingIndex] = nextTab;
+      // A replacement that carries an existing marker forward does not set it.
+      const nextTab = previousTab
+        ? settlePlanReviewAdmission(
+            previousTab,
+            reconciled,
+            reconciled.planReviewAdmissionId !== undefined &&
+              reconciled.planReviewAdmissionId !==
+                previousTab.planReviewAdmissionId,
+          )
+        : reconciled;
+      const stampedTab = raiseMarkerForTabWrite(previousTab, nextTab);
+      if (existingIndex < 0) tabs.push(stampedTab);
+      else tabs[existingIndex] = stampedTab;
       return {
         ...state,
         tabsFile: {
@@ -254,7 +336,15 @@ export function applyMutation(
         tabsFile: {
           ...state.tabsFile,
           tabs: updateTab(state.tabsFile.tabs, mutation.tabId, (tab) =>
-            applySettingsPatch(tab, mutation.patch),
+            raiseMarkerForTabWrite(
+              tab,
+              settlePlanReviewAdmission(
+                tab,
+                applySettingsPatch(tab, mutation.patch),
+                typeof mutation.patch.planReviewAdmissionId === 'string',
+              ),
+              { unreadSetAgain: mutation.patch.unread === true },
+            ),
           ),
         },
       };
@@ -400,11 +490,25 @@ export function applyMutation(
       const index = questions.findIndex(
         (question) => question.requestId === mutation.question.requestId,
       );
+      const previousQuestion = index < 0 ? undefined : questions[index];
       if (index < 0) questions.push(mutation.question);
       else questions[index] = mutation.question;
       return {
         ...state,
-        tabsFile: { ...state.tabsFile, pendingQuestions: questions },
+        tabsFile: {
+          ...state.tabsFile,
+          pendingQuestions: questions,
+          // A question that starts waiting, new or reopened, raises its
+          // chat's marker.
+          tabs:
+            index < 0 || questionReopened(previousQuestion, mutation.question)
+              ? updateTab(
+                  state.tabsFile.tabs,
+                  mutation.question.chatId,
+                  (tab) => raiseMarker(tab),
+                )
+              : state.tabsFile.tabs,
+        },
       };
     }
     case 'pending_question.removed':
@@ -433,6 +537,17 @@ export function applyMutation(
           : mutation.runtime;
       return {
         ...state,
+        // A turn's end raises its chat's marker, on every path that ends one.
+        ...(runtimeEndedNewTurn(previousRuntime, runtime)
+          ? {
+              tabsFile: {
+                ...state.tabsFile,
+                tabs: updateTab(state.tabsFile.tabs, mutation.chatId, (tab) =>
+                  raiseMarker(tab),
+                ),
+              },
+            }
+          : {}),
         runtimeByChatId: {
           ...state.runtimeByChatId,
           [mutation.chatId]: runtime,
@@ -450,10 +565,18 @@ export function applyMutation(
         (entry) => entry.tab.id === mutation.entry.tab.id,
       );
       const archived = [...state.archivesFile.archived];
+      const replacement = {
+        ...mutation.entry,
+        tab: { ...mutation.entry.tab },
+      };
       if (existingArchiveIndex >= 0) {
-        archived[existingArchiveIndex] = mutation.entry;
+        const existing = archived[existingArchiveIndex];
+        if (existing?.tab.role === 'primary') replacement.tab.role = 'primary';
+        else delete replacement.tab.role;
+        archived[existingArchiveIndex] = replacement;
       } else {
-        archived.unshift(mutation.entry);
+        delete replacement.tab.role;
+        archived.unshift(replacement);
       }
       return {
         ...state,
@@ -497,6 +620,11 @@ export function reduceChatState(
 ): CanonicalChatState {
   let next = current;
   for (const mutation of mutations) next = applyMutation(next, mutation);
+  const capped = capMarkerRaisesPerCommit(
+    current.tabsFile.tabs,
+    next.tabsFile.tabs,
+  );
+  if (capped) next = { ...next, tabsFile: { ...next.tabsFile, tabs: capped } };
   // The loaded/current aggregate has already passed full validation. Each
   // transcript-bearing mutation validates only the message collection it
   // introduces above; rescanning every unchanged transcript here would make a

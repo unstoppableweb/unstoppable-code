@@ -18,7 +18,10 @@ import {
   type OllamaPullProgress,
   type OllamaState,
   type PreferencesData,
+  type TaskModelChoices,
 } from '@canopy/desktop-shared/types';
+import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { isUuid } from '@canopy/protocol/uuid';
 import {
   destroySessionsByModel,
   destroySessionsByProvider,
@@ -26,7 +29,10 @@ import {
 import { isRecord } from '../lib/type-guards';
 import { getOllamaService } from '../ollama';
 import { readPreferencesFile } from './preferences';
-import { invalidateRendererRuntimePreferencesCache } from '../lib/preferences-store';
+import {
+  invalidateRendererRuntimePreferencesCache,
+  setOllamaDiscoveryProbe,
+} from '../lib/preferences-store';
 import { registerIpcHandler } from './register';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import {
@@ -53,15 +59,13 @@ function broadcast(
   }
 }
 
-const OLLAMA_FLAT_MODEL_PREFERENCE_USAGE_LABELS = [
-  ['summaryModel', 'Chat settings > Chat title model'],
-  ['handoffSummaryModel', 'Chat settings > Conversation handoff model'],
-  ['worktreeSummaryModel', 'Chat settings > Worktree activity summary model'],
-  ['branchNamingModel', 'Git settings > Branch naming model'],
-  ['prGenerationModel', 'Git settings > Pull request generation model'],
-  ['commitGenerationModel', 'Git settings > Commit message generation model'],
-  ['localMemoryModel', 'Memory settings > Local memory model'],
-] as const satisfies ReadonlyArray<readonly [keyof PreferencesData, string]>;
+/** Where Settings, Models shows each choice that can name an Ollama model. */
+const OLLAMA_TASK_MODEL_USAGE_LABELS = [
+  ['smallTasks', 'Settings → Models → Small tasks model'],
+  ['gitWriting', 'Settings → Models → Git writing'],
+  ['memory', 'Settings → Models → Memory'],
+  ['orchestrator', `Settings → Models → ${ORCHESTRATOR_LABEL}`],
+] as const satisfies ReadonlyArray<readonly [keyof TaskModelChoices, string]>;
 
 function extractModelName(req: unknown): string {
   if (typeof req === 'string') {
@@ -80,17 +84,17 @@ function getConfiguredPreferenceUsages(
   rawModelName: string,
 ): string[] {
   const modelId = toOllamaModelId(rawModelName);
-  const flatUsages = OLLAMA_FLAT_MODEL_PREFERENCE_USAGE_LABELS.flatMap(
-    ([key, label]) => (preferences[key] === modelId ? [label] : []),
+  // The default's Ollama model is kept for when new chats start on Ollama,
+  // so it counts whichever provider is the default now.
+  const defaultUsages =
+    preferences.defaultWorktreeModelByProvider.ollama?.model === modelId
+      ? ['Settings → Models → Default model']
+      : [];
+  const taskUsages = OLLAMA_TASK_MODEL_USAGE_LABELS.flatMap(
+    ([choice, label]) =>
+      preferences.taskModels[choice] === modelId ? [label] : [],
   );
-  const perProviderUsages: string[] = [];
-  if (preferences.defaultChatModelByProvider.ollama?.model === modelId) {
-    perProviderUsages.push('Chat settings > Standalone Chat model (Ollama)');
-  }
-  if (preferences.defaultWorktreeModelByProvider.ollama?.model === modelId) {
-    perProviderUsages.push('Chat settings > Worktree model (Ollama)');
-  }
-  return [...perProviderUsages, ...flatUsages];
+  return [...defaultUsages, ...taskUsages];
 }
 
 function broadcastOllamaStatus(
@@ -148,6 +152,25 @@ function resolveBrowsedOllamaExecutablePath(filePath: string): string {
   return filePath;
 }
 
+async function publishRegistryProbe(recheck: boolean): Promise<void> {
+  const { notifyModelCatalogChanged } =
+    await import('../remote-projection/agent-catalog-compatibility');
+  const {
+    isProviderSetupWatched,
+    publishProviderSetupProjections,
+    refreshProviderSetupFacts,
+  } = await import('../remote-projection/provider-setup-status');
+  // Only a controller's explicit Check again forces a new setup read.
+  if (!recheck || !isProviderSetupWatched()) {
+    broadcastSharedModelRegistryUpdated();
+    await notifyModelCatalogChanged();
+    return;
+  }
+  await notifyModelCatalogChanged();
+  if (!(await refreshProviderSetupFacts({ fresh: true })))
+    publishProviderSetupProjections();
+}
+
 export function registerModelRegistryHandlers(
   getWindow: (() => BrowserWindow | null) | undefined,
   runtime: {
@@ -155,6 +178,9 @@ export function registerModelRegistryHandlers(
     resolveCaller: DesktopIpcCallerResolver;
   },
 ): void {
+  setOllamaDiscoveryProbe(
+    () => getOllamaService().peekInstalledModels() !== undefined,
+  );
   if (getWindow) {
     setModelRegistryBroadcastHandler((snapshot: ModelRegistrySnapshot) => {
       invalidateRendererRuntimePreferencesCache();
@@ -169,41 +195,42 @@ export function registerModelRegistryHandlers(
 
   registerIpcHandler(
     IPC_CHANNELS.modelRegistryGet,
-    async (event, request?: { probe?: boolean; recheck?: boolean }) => {
+    async (
+      event,
+      request?: {
+        probe?: boolean;
+        recheck?: boolean;
+        antigravityConnectId?: string;
+      },
+    ) => {
       if (agentResourceContextEnabled()) await refreshAgentModelsFromStore();
       // worker.agent.provider.list; the synchronous bootstrap listener above
       // keeps the direct snapshot (CAN-4121 D13).
-      const snapshot = await getModelRegistryThroughWorker(
+      const recheck = request?.recheck === true;
+      const connectId = request?.antigravityConnectId;
+      return getModelRegistryThroughWorker(
         runtime.dispatcher,
         runtime.resolveCaller(event),
         request?.probe === true,
+        recheck,
+        () => publishRegistryProbe(recheck),
+        request?.probe === true &&
+          recheck &&
+          typeof connectId === 'string' &&
+          isUuid(connectId)
+          ? (snapshot): void => {
+              if (!event.sender.isDestroyed())
+                sendToWebContents(
+                  event.sender,
+                  IPC_CHANNELS.modelRegistryUpdated,
+                  {
+                    ...snapshot,
+                    antigravityConnectId: connectId,
+                  },
+                );
+            }
+          : undefined,
       );
-      if (request?.probe === true) {
-        const { notifyModelCatalogChanged } =
-          await import('../remote-projection/agent-catalog-compatibility');
-        const {
-          isProviderSetupWatched,
-          publishProviderSetupProjections,
-          refreshProviderSetupFacts,
-        } = await import('../remote-projection/provider-setup-status');
-        // Only Check again (`recheck`) forces a setup read and a push; other
-        // probes, such as the sign-in dialog's two-second poll, keep the
-        // one-minute refresh. Before a remote session attaches, nobody reads
-        // the setup facts.
-        if (request.recheck !== true || !isProviderSetupWatched()) {
-          broadcastSharedModelRegistryUpdated();
-          await notifyModelCatalogChanged();
-          return snapshot;
-        }
-        await notifyModelCatalogChanged();
-        // "Check again" answers with the host as it is now: read the setup
-        // facts again (after any read already running) before controllers
-        // re-project, then push even when no fact changed, since the probe
-        // may have changed a provider's sign-in availability.
-        if (!(await refreshProviderSetupFacts({ fresh: true })))
-          publishProviderSetupProjections();
-      }
-      return snapshot;
     },
   );
 

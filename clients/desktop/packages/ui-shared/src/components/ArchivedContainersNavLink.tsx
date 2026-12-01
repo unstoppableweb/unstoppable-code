@@ -95,26 +95,15 @@ export function SidebarOverviewNavLink({
   );
 }
 
-export interface ArchivedContainersNavLinkProps extends Omit<
-  SidebarOverviewNavLinkProps,
-  'label' | 'count'
-> {
-  /** Retained items, omitted when the host has no complete archive count. */
-  count?: number;
-}
-
-export function ArchivedContainersNavLink(
-  props: ArchivedContainersNavLinkProps,
-): JSX.Element | null {
-  return <SidebarOverviewNavLink label="Archived and deleted" {...props} />;
-}
-
 export interface MoreRowProps extends Omit<
   SidebarOverviewNavLinkProps,
   'label' | 'size'
 > {
-  /** Hidden, archived and deleted items in the project. */
-  count: number;
+  /**
+   * Hidden, archived and deleted items, omitted when the host has no
+   * complete count.
+   */
+  count?: number;
 }
 
 /**

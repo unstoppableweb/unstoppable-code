@@ -68,6 +68,8 @@ import {
   type WorkspaceManifestKey,
   type WorkspaceManifestRepositoryKey,
 } from '@canopy/core-runtime/node/w5/workspace-metadata/manifest-keys';
+import { readWorktreeRowIdentity } from '@canopy/core-runtime/node/w5/worktree-identity';
+import { readWorktreeList } from '@canopy/core-runtime/node/workspace/read-formats';
 import {
   w5RecordReadPaths,
   getWorkspacesRootDir,
@@ -143,7 +145,7 @@ export interface WorktreeRegistryWriteOptions {
   /** Refuse to initialize a list for an operation on an existing workspace. */
   requireExistingList?: boolean;
   /** Exact removed incarnations a composition rollback may restore. */
-  restoreWorktrees?: readonly Pick<WorktreeData, 'id' | 'createdAt'>[];
+  restoreWorktrees?: readonly Pick<WorktreeData, 'uuid' | 'createdAt'>[];
   /** Allows a locked read decision without replacing the list. */
   shouldWrite?: () => boolean;
   /** Runs under the list lock once the write is durable. */
@@ -208,6 +210,28 @@ const workspaceManifestRepository: WorkspaceManifestRepository = {
     ),
 };
 
+const workspaceOwnerRevisions = new Map<string, number>();
+
+export function getWorkspaceOwnerRevision(workspaceId: string): number {
+  return workspaceOwnerRevisions.get(workspaceId) ?? 0;
+}
+
+async function recordWorkspaceOwnerChange(
+  workspaceId: string,
+  previous: WorkspaceManifestRead,
+  owner: unknown,
+): Promise<void> {
+  const before =
+    previous.authority === 'ok' ? previous.document.owner : undefined;
+  if (isDeepStrictEqual(before, owner)) return;
+  await afterW5Apply(() => {
+    workspaceOwnerRevisions.set(
+      workspaceId,
+      getWorkspaceOwnerRevision(workspaceId) + 1,
+    );
+  });
+}
+
 /** The desktop's `workspace.json` repository (CAN-3800). */
 export function getWorkspaceManifestRepository(): WorkspaceManifestRepository {
   return workspaceManifestRepository;
@@ -216,7 +240,9 @@ export function getWorkspaceManifestRepository(): WorkspaceManifestRepository {
 /** Every worktree row field this version reads; any other field is kept. */
 const WORKTREE_ROW_FIELDS: Record<keyof WorktreeData, true> = {
   replica: true,
-  id: true,
+  uuid: true,
+  displayName: true,
+  storageKey: true,
   branchName: true,
   createdAt: true,
   restoredFromFilesOnlyArchiveId: true,
@@ -273,47 +299,16 @@ const worktreeListRepository = withWorktreeDiscovery(
 // being filtered, while delayed renderer saves cannot resurrect archived rows.
 const recentlyRemovedWorktrees = new Set<string>();
 
-function isReconciliationRecord(
-  value: unknown,
-): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 export function parseWorktreesFileReconciliationSnapshot(
   content: string,
+  workspaceId: string,
 ): WorktreeData[] | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(content);
-  } catch {
-    return null;
-  }
-  if (
-    !isReconciliationRecord(parsed) ||
-    parsed.version !== 1 ||
-    !Array.isArray(parsed.worktrees)
-  ) {
-    return null;
-  }
-  const rows: WorktreeData[] = [];
-  for (const row of parsed.worktrees) {
-    if (
-      !isReconciliationRecord(row) ||
-      typeof row.id !== 'string' ||
-      typeof row.branchName !== 'string' ||
-      typeof row.createdAt !== 'string'
-    ) {
-      return null;
-    }
-    // Reconciliation only consumes identity + creation time; construct the
-    // narrow shape explicitly instead of casting the raw parsed rows.
-    rows.push({
-      id: row.id,
-      branchName: row.branchName,
-      createdAt: row.createdAt,
-    });
-  }
-  return rows;
+  const read = readWorktreeList(
+    { state: 'present', raw: content },
+    workspaceId,
+  );
+  if (read.authority !== 'ok' || !read.complete) return null;
+  return read.worktrees;
 }
 
 function worktreeRemovalKey(
@@ -386,7 +381,7 @@ function filterRecentlyRemovedWorktrees(
   let changed = false;
   const filtered = worktrees.filter((worktree) => {
     const removed = recentlyRemovedWorktrees.has(
-      worktreeRemovalKey(workspaceId, worktree.id, worktree.createdAt),
+      worktreeRemovalKey(workspaceId, worktree.uuid, worktree.createdAt),
     );
     if (removed) {
       changed = true;
@@ -580,8 +575,16 @@ async function writeAdmittedWorktreesFile(
         'structural.workspace-persistence.worktrees',
       );
       publishWorktreeListWrite(
-        previous.authority === 'ok' ? previous.worktrees : [],
-        worktrees,
+        previous.authority === 'ok'
+          ? previous.worktrees.map((row) => ({
+              id: row.uuid,
+              setupPhase: row.setupPhase,
+            }))
+          : [],
+        worktrees.map((row) => ({
+          id: row.uuid,
+          setupPhase: row.setupPhase,
+        })),
       );
     }
   });
@@ -589,10 +592,27 @@ async function writeAdmittedWorktreesFile(
   // replicas. No second disk read or raw replica JSON reaches compatibility callers.
   const committed = parseWorktreeList(serialized, workspaceId);
   if (committed.authority !== 'ok') throw new WorktreeRegistryUnreadableError();
-  const replicas = new Map(
-    committed.worktrees.map((row) => [row.id, row.replica]),
+  const committedByIncarnation = new Map(
+    committed.worktrees.map((row) => [
+      worktreeRemovalKey(workspaceId, row.uuid, row.createdAt),
+      row,
+    ]),
   );
-  return worktrees.map((row) => ({ ...row, replica: replicas.get(row.id) }));
+  return worktrees.map((row) => {
+    const persisted = committedByIncarnation.get(
+      worktreeRemovalKey(workspaceId, row.uuid, row.createdAt),
+    );
+    // The write already committed; a row this version cannot read back keeps
+    // the caller's values rather than failing the completed write.
+    if (!persisted) return { ...row, replica: undefined };
+    const persistedRecord: Record<string, unknown> = Object.fromEntries(
+      Object.entries(persisted),
+    );
+    const identity = readWorktreeRowIdentity(workspaceId, 2, persistedRecord);
+    return identity === null
+      ? { ...row, replica: persisted.replica }
+      : { ...row, ...identity, replica: persisted.replica };
+  });
 }
 
 /** Rows without the `discovery` overlay, which the list never stores. */
@@ -1199,6 +1219,7 @@ export async function updateWorkspaceCloudBinding(
       document,
       manifest,
     );
+    await recordWorkspaceOwnerChange(workspaceId, manifest, document.owner);
     outcome.value = 'written';
   });
   if (outcome.value === 'written')
@@ -1514,6 +1535,7 @@ async function writeAdmittedWorkspaceConfig(
     // expose a truncated file: a reader would fall back to a default config
     // with no repositories, and a later save would persist it (CAN-3563).
     await workspaceManifestRepository.replace(workspaceId, payload, manifest);
+    await recordWorkspaceOwnerChange(workspaceId, manifest, payload.owner);
   } catch (error) {
     throw recordMcpRefRewriteFailure(error, 'manifestCommit');
   } finally {
@@ -1625,7 +1647,7 @@ function readRepairingWorktrees(
       authority,
       recentlyRemovedWorktreeIds: worktrees
         .filter((worktree) => !kept.has(worktree))
-        .map((worktree) => worktree.id),
+        .map((worktree) => worktree.uuid),
     };
   };
   return withWorktreeFileLock(
@@ -1681,7 +1703,7 @@ export async function getWorkspaceWorktreeCreatedAt(
   worktreeId: string,
 ): Promise<string | null> {
   const worktrees = await readWorkspaceWorktrees(workspaceId);
-  const worktree = worktrees.find((entry) => entry.id === worktreeId);
+  const worktree = worktrees.find((entry) => entry.uuid === worktreeId);
   return worktree?.createdAt ?? null;
 }
 
@@ -1705,7 +1727,11 @@ export async function writeWorkspaceWorktrees(
       currentWorktrees,
     );
     const seen = markSavedPipelineResultsSeen(
-      preserveMainOwnedWorktreeMetadata(reconciledWorktrees, currentWorktrees),
+      preserveMainOwnedWorktreeMetadata(
+        workspaceId,
+        reconciledWorktrees,
+        currentWorktrees,
+      ),
       currentWorktrees,
     );
     const badgeReconciledWorktrees = seen.worktrees;
@@ -1746,11 +1772,11 @@ function markSavedPipelineResultsSeen(
   currentWorktrees: WorktreeData[],
 ): { worktrees: WorktreeData[]; newlySeen: Array<[string, string[]]> } {
   const currentById = new Map(
-    currentWorktrees.map((worktree) => [worktree.id, worktree]),
+    currentWorktrees.map((worktree) => [worktree.uuid, worktree]),
   );
   const newlySeen: Array<[string, string[]]> = [];
   const worktrees = incomingWorktrees.map((incoming) => {
-    const current = currentById.get(incoming.id);
+    const current = currentById.get(incoming.uuid);
     const committed: WorktreeData = { ...incoming };
     if (current?.seenPipelineExecutionIds !== undefined) {
       committed.seenPipelineExecutionIds = current.seenPipelineExecutionIds;
@@ -1762,7 +1788,7 @@ function markSavedPipelineResultsSeen(
       diffWorktreePipelineResultsSeen(current, incoming),
     );
     if (outcome.newlySeen.length > 0) {
-      newlySeen.push([incoming.id, outcome.newlySeen]);
+      newlySeen.push([incoming.uuid, outcome.newlySeen]);
     }
     return outcome.worktree;
   });
@@ -1774,19 +1800,41 @@ function markSavedPipelineResultsSeen(
  * wholesale renderer save whose snapshot predates the observer write.
  */
 function preserveMainOwnedWorktreeMetadata(
+  workspaceId: string,
   incomingWorktrees: WorktreeData[],
   currentWorktrees: WorktreeData[],
 ): WorktreeData[] {
   const currentById = new Map(
-    currentWorktrees.map((worktree) => [worktree.id, worktree]),
+    currentWorktrees.map((worktree) => [worktree.uuid, worktree]),
+  );
+  const currentByIncarnation = new Map(
+    currentWorktrees.map((worktree) => [
+      worktreeRemovalKey(workspaceId, worktree.uuid, worktree.createdAt),
+      worktree,
+    ]),
   );
   return incomingWorktrees.map((incomingWorktree) => {
-    const current = currentById.get(incomingWorktree.id);
+    const current = currentById.get(incomingWorktree.uuid);
+    const currentIncarnation = currentByIncarnation.get(
+      worktreeRemovalKey(
+        workspaceId,
+        incomingWorktree.uuid,
+        incomingWorktree.createdAt,
+      ),
+    );
+    const incomingRecord: Record<string, unknown> = Object.fromEntries(
+      Object.entries(incomingWorktree),
+    );
+    if (currentIncarnation?.storageKey !== undefined)
+      incomingRecord.storageKey = currentIncarnation.storageKey;
+    const identity = readWorktreeRowIdentity(workspaceId, 2, incomingRecord);
+    if (identity === null) throw new TypeError('Malformed worktree identity');
     if (!current) {
-      return incomingWorktree;
+      return { ...incomingWorktree, ...identity };
     }
     return {
       ...incomingWorktree,
+      ...identity,
       replica: current.replica,
       creation: current.creation,
       // Only main's targeted Git setup write can promote a pending checkout.
@@ -1836,7 +1884,7 @@ function preserveMainOwnedWorktreeMetadata(
  * multi-minute run — a naive full-file overwrite silently drops the newer rows.
  *
  * Snapshot order is not an order mutation: keep the current registry's entire
- * live order, merging incoming fields by id, then append genuinely new rows.
+ * live order, merging incoming fields by UUID, then append genuinely new rows.
  * Removed rows have already been tombstone-filtered from both inputs. Explicit
  * reorder/grouping operations use `updateWorkspaceWorktrees` under this same
  * lock; archive restore uses `restoreWorkspaceWorktrees` instead.
@@ -1846,14 +1894,14 @@ function preserveCanonicalWorktreeOrder(
   currentWorktrees: WorktreeData[],
 ): WorktreeData[] {
   const incomingById = new Map(
-    incomingWorktrees.map((worktree) => [worktree.id, worktree]),
+    incomingWorktrees.map((worktree) => [worktree.uuid, worktree]),
   );
-  const currentIds = new Set(currentWorktrees.map((worktree) => worktree.id));
+  const currentIds = new Set(currentWorktrees.map((worktree) => worktree.uuid));
   return [
     ...currentWorktrees.map(
-      (current) => incomingById.get(current.id) ?? current,
+      (current) => incomingById.get(current.uuid) ?? current,
     ),
-    ...incomingWorktrees.filter((incoming) => !currentIds.has(incoming.id)),
+    ...incomingWorktrees.filter((incoming) => !currentIds.has(incoming.uuid)),
   ];
 }
 
@@ -1865,7 +1913,7 @@ export async function restoreWorkspaceWorktrees(
   await withWorktreeFileLock(filePath, async () => {
     for (const worktree of worktrees) {
       recentlyRemovedWorktrees.delete(
-        worktreeRemovalKey(workspaceId, worktree.id, worktree.createdAt),
+        worktreeRemovalKey(workspaceId, worktree.uuid, worktree.createdAt),
       );
     }
     await writeWorkspaceWorktreesFile(workspaceId, worktrees);
@@ -1877,11 +1925,11 @@ function preservePromotedWorktreePhases(
   currentWorktrees: WorktreeData[],
 ): WorktreeData[] {
   const currentById = new Map(
-    currentWorktrees.map((worktree) => [worktree.id, worktree]),
+    currentWorktrees.map((worktree) => [worktree.uuid, worktree]),
   );
 
   return incomingWorktrees.map((incomingWorktree) => {
-    const currentWorktree = currentById.get(incomingWorktree.id);
+    const currentWorktree = currentById.get(incomingWorktree.uuid);
     if (
       incomingWorktree.setupPhase !== 'git-pending' ||
       currentWorktree?.setupPhase !== 'git-ready'
@@ -1954,10 +2002,11 @@ export async function updateWorkspaceWorktrees(
           (row) =>
             restorable.some(
               (identity) =>
-                identity.id === row.id && identity.createdAt === row.createdAt,
+                identity.uuid === row.uuid &&
+                identity.createdAt === row.createdAt,
             ) ||
             !recentlyRemovedWorktrees.has(
-              worktreeRemovalKey(workspaceId, row.id, row.createdAt),
+              worktreeRemovalKey(workspaceId, row.uuid, row.createdAt),
             ),
         )
       : filterRecentlyRemovedWorktrees(workspaceId, updatedWorktrees);
@@ -1980,11 +2029,11 @@ export async function updateWorkspaceWorktrees(
       if (
         restorable.some(
           (identity) =>
-            identity.id === row.id && identity.createdAt === row.createdAt,
+            identity.uuid === row.uuid && identity.createdAt === row.createdAt,
         )
       )
         recentlyRemovedWorktrees.delete(
-          worktreeRemovalKey(workspaceId, row.id, row.createdAt),
+          worktreeRemovalKey(workspaceId, row.uuid, row.createdAt),
         );
     }
     return persisted;
@@ -2006,7 +2055,7 @@ export async function updateWorkspaceWorktree(
     }
 
     const nextWorktrees = worktrees.map((worktree) => {
-      if (worktree.id !== worktreeId) {
+      if (worktree.uuid !== worktreeId) {
         return worktree;
       }
 
@@ -2032,7 +2081,7 @@ export function reorderWorktreesById(
   }
 
   const worktreeById = new Map(
-    worktrees.map((worktree) => [worktree.id, worktree]),
+    worktrees.map((worktree) => [worktree.uuid, worktree]),
   );
   const ordered: WorktreeData[] = [];
   const addedIds = new Set<string>();
@@ -2045,7 +2094,7 @@ export function reorderWorktreesById(
     addedIds.add(worktreeId);
   }
   for (const worktree of worktrees) {
-    if (!addedIds.has(worktree.id)) {
+    if (!addedIds.has(worktree.uuid)) {
       ordered.push(worktree);
     }
   }
@@ -2092,7 +2141,7 @@ export async function removeWorkspaceWorktrees(
       return !remove;
     });
     const currentRemainingOrder = currentRemainingWorktrees.map(
-      (worktree) => worktree.id,
+      (worktree) => worktree.uuid,
     );
     const canApplyRequestedOrder =
       !expectedRemainingWorktreeOrder ||
@@ -2124,7 +2173,7 @@ export async function removeWorkspaceWorktrees(
           for (const worktree of removedWorktrees)
             markWorktreeRecentlyRemovedAt(
               workspaceId,
-              worktree.id,
+              worktree.uuid,
               worktree.createdAt,
             );
         },

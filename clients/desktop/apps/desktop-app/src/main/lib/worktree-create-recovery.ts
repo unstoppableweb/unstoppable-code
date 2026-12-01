@@ -36,6 +36,7 @@ import {
 import { resolveProjectReferenceRepoPath } from './project-reference-repo';
 import { resolveWorkspaceReferenceRepoPath } from './workspace-reference-repo';
 import { canonicalizePossiblyMissingPath } from './worktree-registration-removal';
+import { memberCheckoutSweep } from '@canopy/core-runtime/node/workspace/member-checkouts';
 
 function issue(
   recovery: NonNullable<WorkspaceReadinessIssue['recovery']>,
@@ -79,17 +80,17 @@ export async function inspectWorktreeCreationRecovery(
               {
                 repositoryPath:
                   config.sourceRepoPath ??
-                  getWorkspaceWorktreeRootRepoDir(workspaceId, row.id),
+                  getWorkspaceWorktreeRootRepoDir(workspaceId, row.uuid),
                 checkoutPath: getWorkspaceWorktreeRootRepoDir(
                   workspaceId,
-                  row.id,
+                  row.uuid,
                 ),
               },
             ]
         ).map((checkout) =>
           issue({
             workspaceId,
-            worktreeId: row.id,
+            worktreeId: row.uuid,
             operationId: row.creation?.operationId,
             phase: row.creation?.phase ?? 'reserved',
             branchName: row.branchName,
@@ -124,19 +125,17 @@ export async function inspectWorktreeCreationRecovery(
     await Promise.all(
       rows
         .flatMap((row) => [
-          getWorktreeDir(workspaceId, row.id),
-          getWorkspaceWorktreeRootRepoDir(workspaceId, row.id),
+          getWorktreeDir(workspaceId, row.uuid),
+          getWorkspaceWorktreeRootRepoDir(workspaceId, row.uuid),
           // Creation only checks out the selected child repositories; a missing
-          // scope means every configured repository, and [] is root-only.
-          ...config.repos
-            .filter(
-              (repo) =>
-                row.includedRepoIds === undefined ||
-                row.includedRepoIds.includes(repo.id),
-            )
-            .map((repo) =>
-              getWorkspaceWorktreeRepoDir(workspaceId, row.id, repo.id),
-            ),
+          // scope means every configured repository, and [] is root-only. A
+          // shared repository's checkout may sit at its owner's or a member's folder.
+          ...memberCheckoutSweep(
+            config.repos,
+            row.includedRepoIds ?? config.repos.map((repo) => repo.id),
+          ).map((repo) =>
+            getWorkspaceWorktreeRepoDir(workspaceId, row.uuid, repo.id),
+          ),
           ...(row.creation?.checkouts.map(
             (checkout) => checkout.checkoutPath,
           ) ?? []),

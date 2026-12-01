@@ -1,18 +1,18 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { Stats } from 'node:fs';
+import type { BigIntStats, Stats } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import {
-  copyFile,
   constants,
   link,
   lstat,
   mkdir,
   open,
-  readFile,
   readdir,
   readlink,
   realpath,
   rename,
+  stat,
   unlink,
   utimes,
   writeFile,
@@ -28,13 +28,35 @@ import {
 } from 'node:path';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import type { FolderCommitEntry } from '@canopy/core-platform';
 import { isPathInside } from '@canopy/execution-engine/node/lib/path-safety';
+import {
+  registeredBotMemoryFolderCommit,
+  type BotMemoryFolderCommit,
+} from './bot-memory-commit';
+import {
+  botIdForMemoryScopeDir,
+  botMemoryDirUnder,
+  isBotMemoryScopeDir,
+  registeredMemoryDataDir,
+} from './bot-memory-paths';
+export { isBotMemoryScopeDir } from './bot-memory-paths';
 
 // Owner-only permissions for memory data at rest. Node accepts `mode` on all
 // platforms; on Windows it is effectively a no-op, which is the intended
 // graceful degradation (no chmod calls that could throw there).
 export const MEMORY_DIR_MODE = 0o700;
 export const MEMORY_FILE_MODE = 0o600;
+
+function botMemoryScopeForPath(path: string): string | null {
+  const components = resolve(path).split(sep);
+  for (let index = 2; index < components.length; index += 1) {
+    if (components[index] !== 'memory') continue;
+    const candidateScope = resolve(components.slice(0, index + 1).join(sep));
+    if (botIdForMemoryScopeDir(candidateScope) !== null) return candidateScope;
+  }
+  return null;
+}
 
 export function isNodeError(error: unknown, code: string): boolean {
   return (
@@ -66,14 +88,28 @@ async function resolveLinkedMemoryScope(scopeDir: string): Promise<string> {
 
 export async function ensureOwnerOnlyDir(
   directory: string,
-  options?: { trustedScopeRoot: string },
+  options?: {
+    /** A user or project scope root that may itself be a trusted link. */
+    trustedScopeRoot?: string;
+    /** Runs before each mutation; throws to stop it. */
+    beforeMutation?: () => Promise<void>;
+  },
 ): Promise<void> {
+  const botScopeDir = botMemoryScopeForPath(directory);
+  const scopeDir = botScopeDir ?? directory;
+  const beforeMutation = options?.beforeMutation;
+  await assertMemoryAccessContained(scopeDir, directory);
+  if (beforeMutation) await beforeMutation();
+  await assertMemoryWriteAdmitted();
   // Windows has no POSIX modes.
   const hasPosixModes = hostOperatingSystem() !== 'win32';
+  // A Bot memory folder is never reached through a link, not even its root.
+  const trustedScopeRoot =
+    botScopeDir === null ? options?.trustedScopeRoot : undefined;
   const directoryToOpen =
     hasPosixModes &&
-    options &&
-    resolve(directory) === resolve(options.trustedScopeRoot)
+    trustedScopeRoot !== undefined &&
+    resolve(directory) === resolve(trustedScopeRoot)
       ? await resolveLinkedMemoryScope(directory)
       : directory;
   if (directoryToOpen === directory) {
@@ -83,6 +119,9 @@ export async function ensureOwnerOnlyDir(
 
   // mkdir's mode only applies on creation; tighten pre-existing directories
   // using the opened directory so a replacement path cannot redirect chmod.
+  await assertMemoryAccessContained(scopeDir, directory);
+  if (beforeMutation) await beforeMutation();
+  await assertMemoryWriteAdmitted();
   const handle = await open(
     directoryToOpen,
     constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
@@ -106,6 +145,138 @@ export class MemoryPathNotContainedError extends Error {
   }
 }
 
+/** A Bot memory commit while the host could not load its folder handles. */
+export class MemoryFolderCommitUnavailableError extends Error {
+  readonly code = 'ERR_MEMORY_FOLDER_COMMIT_UNAVAILABLE';
+
+  constructor(readonly path: string) {
+    super(`${path} cannot be changed: Bot memory commits are unavailable`);
+    this.name = 'MemoryFolderCommitUnavailableError';
+  }
+}
+
+/**
+ * Refuses any linked component from `<data>/bots` through `memory`, then
+ * checks the deepest existing component against the real data root. The data
+ * root itself may be linked; Bot-owned directories below it may not be.
+ */
+export async function assertBotMemoryScopePathContained(
+  scopeDir: string,
+): Promise<void> {
+  const botId = botIdForMemoryScopeDir(scopeDir);
+  const dataDir = registeredMemoryDataDir();
+  if (botId === null || dataDir === null) return;
+  const projectedScopeDir = resolve(botMemoryDirUnder(dataDir, botId));
+  if (resolve(scopeDir) !== projectedScopeDir) {
+    throw new MemoryPathNotContainedError(scopeDir);
+  }
+
+  const botsRoot = dirname(dirname(projectedScopeDir));
+  const dataRoot = dirname(botsRoot);
+  let realDataRoot: string;
+  try {
+    realDataRoot = await realpath(dataRoot);
+  } catch (error) {
+    if (isNodeError(error, 'ENOENT')) {
+      try {
+        await lstat(dataRoot);
+      } catch (lstatError) {
+        if (isNodeError(lstatError, 'ENOENT')) return;
+        throw new MemoryPathNotContainedError(dataRoot);
+      }
+    }
+    throw new MemoryPathNotContainedError(dataRoot);
+  }
+
+  const trustedBotsRoot = join(realDataRoot, 'bots');
+  const components = [botsRoot, join(botsRoot, botId), resolve(scopeDir)];
+  let deepest = dataRoot;
+  for (const component of components) {
+    let info: Stats;
+    try {
+      info = await lstat(component);
+    } catch (error) {
+      if (isNodeError(error, 'ENOENT')) break;
+      throw new MemoryPathNotContainedError(component);
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new MemoryPathNotContainedError(component);
+    }
+    deepest = component;
+  }
+  if (deepest === dataRoot) return;
+
+  let deepestReal: string;
+  try {
+    deepestReal = await realpath(deepest);
+  } catch {
+    throw new MemoryPathNotContainedError(deepest);
+  }
+  if (deepestReal !== join(trustedBotsRoot, relative(botsRoot, deepest))) {
+    throw new MemoryPathNotContainedError(deepest);
+  }
+}
+
+/** More links than any real path follows; past it a path is a loop. */
+const MAX_LINK_HOPS = 40;
+
+/**
+ * The real path of `path`, or of its deepest existing ancestor joined with
+ * the missing rest. `strict` (a Bot scope) refuses a link whose target is
+ * missing and any path that cannot be resolved. Otherwise a resolution
+ * failure keeps the meaning it had before the Bot scope: a link whose target
+ * is missing resolves to where that target would be, so the caller's own
+ * access finds no file, and a path that cannot be resolved (a link loop, a
+ * folder it may not search) is returned as it is, so the caller's own access
+ * fails as it always did.
+ */
+async function resolveExistingMemoryPath(
+  path: string,
+  strict: boolean,
+  hops = 0,
+): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch (error) {
+    if (!isNodeError(error, 'ENOENT') && !isNodeError(error, 'ENOTDIR')) {
+      if (strict) throw new MemoryPathNotContainedError(path);
+      return resolve(path);
+    }
+  }
+  let info: Stats | undefined;
+  try {
+    info = await lstat(path);
+  } catch (error) {
+    if (!isNodeError(error, 'ENOENT') && !isNodeError(error, 'ENOTDIR')) {
+      if (strict) throw new MemoryPathNotContainedError(path);
+      return resolve(path);
+    }
+  }
+  const parent = dirname(path);
+  if (info !== undefined) {
+    if (strict) throw new MemoryPathNotContainedError(path);
+    if (!info.isSymbolicLink() || hops >= MAX_LINK_HOPS) return resolve(path);
+    let target: string;
+    try {
+      target = await readlink(path);
+    } catch {
+      return resolve(path);
+    }
+    // Leave any ".." in a relative target for realpath, as the system does.
+    const parentReal = await resolveExistingMemoryPath(parent, false, hops + 1);
+    return resolveExistingMemoryPath(
+      isAbsolute(target) ? target : `${parentReal}${sep}${target}`,
+      false,
+      hops + 1,
+    );
+  }
+  if (parent === path) throw new MemoryPathNotContainedError(path);
+  return join(
+    await resolveExistingMemoryPath(parent, strict, hops),
+    basename(path),
+  );
+}
+
 /**
  * Rejects with {@link MemoryPathNotContainedError} unless `path` stays in
  * `scopeDir`: every existing component below the scope directory is a real
@@ -113,15 +284,49 @@ export class MemoryPathNotContainedError extends Error {
  * as links), and the deepest existing one resolves inside the scope
  * directory's real path, which also catches other reparse points. Missing
  * components pass, so a write may create them. The scope directory itself
- * is trusted as it is reached; a data root may be linked.
+ * is trusted as it is reached; a data root may be linked. A Bot scope also
+ * refuses any link from `<data>/bots` down to its folder, and no other
+ * scope's root or path may resolve into Bot storage.
  */
 export async function assertMemoryPathContained(
   scopeDir: string,
   path: string,
 ): Promise<void> {
-  const root = resolve(scopeDir);
-  const target = resolve(path);
-  if (!isPathInside(root, target)) throw new MemoryPathNotContainedError(path);
+  await checkedMemoryPath(scopeDir, path, true);
+}
+
+/**
+ * The containment of a Bot scope read or write, as in
+ * {@link assertMemoryPathContained}. A user or project scope keeps following
+ * the links below its folder as before; it refuses only a path outside the
+ * folder, or a root or path that resolves into Bot storage.
+ */
+export async function assertMemoryAccessContained(
+  scopeDir: string,
+  path: string,
+): Promise<void> {
+  await checkedMemoryPath(scopeDir, path, false);
+}
+
+/** Whether {@link assertMemoryAccessContained} admits `path`. */
+export async function isMemoryAccessContained(
+  scopeDir: string,
+  path: string,
+): Promise<boolean> {
+  try {
+    await assertMemoryAccessContained(scopeDir, path);
+    return true;
+  } catch (error) {
+    if (error instanceof MemoryPathNotContainedError) return false;
+    throw error;
+  }
+}
+
+/** The link rule of {@link assertMemoryPathContained} below a scope root. */
+async function assertNoLinkBelowScope(
+  root: string,
+  target: string,
+): Promise<void> {
   if (target === root) return;
   let deepest = root;
   for (const segment of relative(root, target).split(sep)) {
@@ -143,6 +348,116 @@ export async function assertMemoryPathContained(
   ]);
   if (deepestReal === rootReal || !isPathInside(rootReal, deepestReal)) {
     throw new MemoryPathNotContainedError(deepest);
+  }
+}
+
+async function checkedMemoryPath(
+  scopeDir: string,
+  path: string,
+  refuseLinksBelowScope: boolean,
+): Promise<string> {
+  const root = resolve(scopeDir);
+  const target = resolve(path);
+  if (root !== target && !isPathInside(root, target)) {
+    throw new MemoryPathNotContainedError(path);
+  }
+  const dataDir = registeredMemoryDataDir();
+  if (dataDir === null || !isBotMemoryScopeDir(scopeDir)) {
+    if (refuseLinksBelowScope) await assertNoLinkBelowScope(root, target);
+    // Outside a Bot scope a link whose target is missing, or a path that
+    // cannot be resolved, is the caller's missing or unreadable file, as
+    // before the Bot scope; only Bot storage is refused here.
+    const rootReal = await resolveExistingMemoryPath(root, false);
+    const targetReal =
+      root === target
+        ? rootReal
+        : await resolveExistingMemoryPath(target, false);
+    if (dataDir === null) return targetReal;
+    const botsRoot = join(
+      await resolveExistingMemoryPath(resolve(dataDir), false),
+      'bots',
+    );
+    if (rootReal === botsRoot || isPathInside(botsRoot, rootReal)) {
+      throw new MemoryPathNotContainedError(scopeDir);
+    }
+    if (targetReal === botsRoot || isPathInside(botsRoot, targetReal)) {
+      throw new MemoryPathNotContainedError(path);
+    }
+    return targetReal;
+  }
+
+  const dataRoot = resolve(dataDir);
+  const botsRoot = join(
+    await resolveExistingMemoryPath(dataRoot, true),
+    'bots',
+  );
+  await assertBotMemoryScopePathContained(scopeDir);
+  if (target !== root) {
+    let component = root;
+    for (const segment of relative(root, target).split(sep)) {
+      component = join(component, segment);
+      let info: Stats;
+      try {
+        info = await lstat(component);
+      } catch (error) {
+        if (isNodeError(error, 'ENOENT')) break;
+        throw new MemoryPathNotContainedError(component);
+      }
+      if (info.isSymbolicLink())
+        throw new MemoryPathNotContainedError(component);
+    }
+  }
+  const targetReal = await resolveExistingMemoryPath(target, true);
+  if (targetReal !== join(botsRoot, relative(join(dataRoot, 'bots'), target))) {
+    throw new MemoryPathNotContainedError(path);
+  }
+  return targetReal;
+}
+
+/**
+ * Opens a memory file for reading after its containment check, refusing a
+ * handle that is not the checked file. A Bot scope refuses anything but a
+ * regular file reached without a link. A user or project scope reads what
+ * it always read; when a write replaced the file between the check and the
+ * open, the handle is kept only if the path, checked again, now leads to it.
+ */
+export async function openContainedMemoryFile(
+  scopeDir: string,
+  path: string,
+): Promise<FileHandle> {
+  const bot = isBotMemoryScopeDir(scopeDir);
+  const identity = async (): Promise<BigIntStats> =>
+    stat(await checkedMemoryPath(scopeDir, path, false), { bigint: true });
+  const expected = await identity();
+  if (bot && !expected.isFile()) throw new MemoryPathNotContainedError(path);
+  let handle: FileHandle;
+  try {
+    handle = await open(
+      path,
+      constants.O_RDONLY |
+        constants.O_NONBLOCK |
+        (bot ? constants.O_NOFOLLOW : 0),
+    );
+  } catch (error) {
+    if (bot && isNodeError(error, 'ELOOP'))
+      throw new MemoryPathNotContainedError(path);
+    throw error;
+  }
+  try {
+    const opened = await handle.stat({ bigint: true });
+    const same = (checked: BigIntStats): boolean =>
+      opened.dev === checked.dev && opened.ino === checked.ino;
+    if (bot) {
+      if (!opened.isFile() || !same(expected)) {
+        throw new MemoryPathNotContainedError(path);
+      }
+    } else if (!same(expected) && !same(await identity())) {
+      throw new MemoryPathNotContainedError(path);
+    }
+    return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
   }
 }
 
@@ -185,6 +500,33 @@ interface ScopeLockHold {
 
 const heldScopeLocks = new AsyncLocalStorage<readonly ScopeLockHold[]>();
 
+export type MemoryWriteAdmission = () => boolean | Promise<boolean>;
+
+export class LocalMemoryWriteAdmissionError extends Error {
+  constructor() {
+    super('Local memory write is no longer admitted.');
+    this.name = 'LocalMemoryWriteAdmissionError';
+  }
+}
+
+const writeAdmission = new AsyncLocalStorage<
+  MemoryWriteAdmission | undefined
+>();
+
+export function runWithMemoryWriteAdmission<T>(
+  shouldContinue: MemoryWriteAdmission | undefined,
+  write: () => Promise<T>,
+): Promise<T> {
+  return writeAdmission.run(shouldContinue, write);
+}
+
+export async function assertMemoryWriteAdmitted(): Promise<void> {
+  const shouldContinue = writeAdmission.getStore();
+  if (shouldContinue !== undefined && !(await shouldContinue())) {
+    throw new LocalMemoryWriteAdmissionError();
+  }
+}
+
 /** Runs `critical` as a section holding `lock`, nested in any outer one. */
 export async function runHoldingMemoryScopeLock<T>(
   lock: HeldMemoryScopeLock,
@@ -221,7 +563,143 @@ export interface MemoryFileTimes {
 
 const WRITE_TEMP_PREFIX = '.memory-write-';
 const WRITE_TEMP_PATTERN = /^\.memory-write-[0-9a-f-]{36}\.tmp$/;
+const UNLOCKED_TEMP_PREFIX = '.memory-unlocked-';
 const RETIRE_TEMP_PATTERN = /^\.memory-retire-[0-9a-f-]{36}\.tmp$/;
+
+type MemoryCommitOperation = 'rename' | 'link' | 'unlink';
+
+function identityText(info: BigIntStats): string {
+  return `${BigInt.asUintN(64, info.dev)}:${BigInt.asUintN(64, info.ino)}`;
+}
+
+/**
+ * What a Bot memory commit checks of `path` right before it runs: its
+ * components below `base` (`<data>/bots`), its parent folder's identity and
+ * the regular file it names, or `absent` for a target that is free. A
+ * missing source rejects with ENOENT, as a rename of it would.
+ *
+ * An identity is a device and inode number. A file removed and recreated
+ * in the same checked folder can get the old inode number back (ext4 does
+ * this), so it reads as the same entry. That is the documented in-folder
+ * entry window: the commit still runs inside the checked folder and does not
+ * follow a link at the final name.
+ */
+async function folderCommitEntry(
+  base: string,
+  path: string,
+  source: boolean,
+): Promise<FolderCommitEntry> {
+  const below = relative(base, resolve(path));
+  const components = below.split(sep);
+  if (below === '' || isAbsolute(below) || components.includes('..')) {
+    throw new MemoryPathNotContainedError(path);
+  }
+  const folder = await lstat(dirname(resolve(path)), { bigint: true });
+  if (!folder.isDirectory()) throw new MemoryPathNotContainedError(path);
+  let entry = 'absent';
+  try {
+    const info = await lstat(path, { bigint: true });
+    if (!info.isFile()) throw new MemoryPathNotContainedError(path);
+    entry = identityText(info);
+  } catch (error) {
+    if (source || !isNodeError(error, 'ENOENT')) throw error;
+  }
+  return { components, folder: identityText(folder), entry };
+}
+
+/**
+ * Runs a Bot memory commit through checked folder handles (CAN-7392). The
+ * folders and entries are the ones read here, after the callers' own
+ * containment checks, and the addon refuses the commit unless it reaches
+ * those same folders from the real `<data>/bots` without following a link
+ * and finds those same entries there. A changed side is refused as not
+ * contained; an errno from the call keeps its code, as a Node call's would.
+ */
+async function commitThroughFolderHandles(
+  commit: BotMemoryFolderCommit,
+  operation: MemoryCommitOperation,
+  from: string,
+  to?: string,
+): Promise<void> {
+  if (commit === 'unavailable') {
+    throw new MemoryFolderCommitUnavailableError(from);
+  }
+  const dataDir = registeredMemoryDataDir();
+  if (dataDir === null) throw new MemoryPathNotContainedError(from);
+  const anchor = join(await realpath(resolve(dataDir)), 'bots');
+  const base = join(resolve(dataDir), 'bots');
+  const source = await folderCommitEntry(base, from, true);
+  const target =
+    to === undefined ? undefined : await folderCommitEntry(base, to, false);
+  try {
+    commit(operation, anchor, source, target);
+  } catch (error) {
+    if (isNodeError(error, 'ERR_MEMORY_FOLDER_CHANGED')) {
+      throw new MemoryPathNotContainedError(to ?? from);
+    }
+    throw error;
+  }
+}
+
+/** The handle commit for a Bot scope; null commits by path. */
+function botFolderCommit(scopeDir: string): BotMemoryFolderCommit | null {
+  return isBotMemoryScopeDir(scopeDir)
+    ? registeredBotMemoryFolderCommit()
+    : null;
+}
+
+/**
+ * Refuses a Bot memory write up front while its commit is unavailable, so
+ * it leaves no temp file it could not remove.
+ */
+function assertBotMemoryCommitAvailable(scopeDir: string, path: string): void {
+  if (botFolderCommit(scopeDir) === 'unavailable') {
+    throw new MemoryFolderCommitUnavailableError(path);
+  }
+}
+
+/** Renames a memory file, through folder handles in a Bot scope. */
+async function commitRename(
+  scopeDir: string,
+  from: string,
+  to: string,
+): Promise<void> {
+  const commit = botFolderCommit(scopeDir);
+  if (commit === null) await rename(from, to);
+  else await commitThroughFolderHandles(commit, 'rename', from, to);
+}
+
+/** Hard links a memory file, through folder handles in a Bot scope. */
+async function commitLink(
+  scopeDir: string,
+  from: string,
+  to: string,
+): Promise<void> {
+  const commit = botFolderCommit(scopeDir);
+  if (commit === null) await link(from, to);
+  else await commitThroughFolderHandles(commit, 'link', from, to);
+}
+
+/** Removes a memory file, through folder handles in a Bot scope. */
+async function commitUnlink(scopeDir: string, path: string): Promise<void> {
+  const commit = botFolderCommit(scopeDir);
+  if (commit === null) await unlink(path);
+  else await commitThroughFolderHandles(commit, 'unlink', path);
+}
+
+/**
+ * Renames a memory file whose names the caller checked are contained, under
+ * the scope lock, replacing an existing target as rename does. In a Bot
+ * scope it runs through checked folder handles (see
+ * {@link registeredBotMemoryFolderCommit}).
+ */
+export async function renameMemoryEntry(
+  scopeDir: string,
+  from: string,
+  to: string,
+): Promise<void> {
+  await commitRename(scopeDir, from, to);
+}
 
 /**
  * A sibling temp file for a write into `directory`: a dot entry every reader
@@ -231,6 +709,27 @@ const RETIRE_TEMP_PATTERN = /^\.memory-retire-[0-9a-f-]{36}\.tmp$/;
  */
 function memoryWriteTempPath(directory: string): string {
   return join(directory, `${WRITE_TEMP_PREFIX}${randomUUID()}.tmp`);
+}
+
+/**
+ * A sibling temp file for a writer that does not hold the scope lock. Its
+ * name is one {@link sweepAbandonedMemoryWrites} never matches, so a locked
+ * write that runs meanwhile cannot remove it before the rename.
+ */
+function unlockedMemoryWriteTempPath(directory: string): string {
+  return join(directory, `${UNLOCKED_TEMP_PREFIX}${randomUUID()}.tmp`);
+}
+
+async function removeMemoryWriteTemp(
+  scopeDir: string,
+  path: string,
+): Promise<void> {
+  try {
+    await assertMemoryAccessContained(scopeDir, path);
+    await commitUnlink(scopeDir, path);
+  } catch {
+    // A later sweep under the scope lock can remove an abandoned temp file.
+  }
 }
 
 /** The scope's folders a write may leave a temp file in, the scope first. */
@@ -275,7 +774,8 @@ export async function sweepAbandonedMemoryWrites(
       if (info === null || info.isDirectory()) continue;
       if (RETIRE_TEMP_PATTERN.test(name) && info.nlink < 2) continue;
       await assertMemoryScopeLockHeld();
-      await unlink(path).catch(() => undefined);
+      await assertMemoryWriteAdmitted();
+      await removeMemoryWriteTemp(scopeDir, path);
     }
   }
 }
@@ -284,7 +784,8 @@ export async function sweepAbandonedMemoryWrites(
  * Replaces a memory file in `scopeDir` owner-only through a sibling temp
  * file and rename, refusing a directory that is a link or under one (see
  * {@link assertMemoryPathContained}); a link at `filePath` itself is
- * replaced, never followed. With `times`, the replacement keeps them: they
+ * replaced, never followed, except in a Bot scope, which refuses it (see
+ * {@link assertMemoryAccessContained}). With `times`, the replacement keeps them: they
  * are set on the temp file before the rename, so the target never holds the
  * new bytes with a new modification time, even after a crash. The temp file
  * is a dot entry whose name does not grow with the target's, so a target
@@ -297,6 +798,28 @@ export async function writeMemoryFileAtomically(
   times?: MemoryFileTimes,
 ): Promise<void> {
   await replaceThroughTempFile(scopeDir, filePath, content, times);
+}
+
+/**
+ * {@link writeMemoryFileAtomically} for a writer that may run without the
+ * scope lock: the temp file carries a name the abandoned-write sweep of a
+ * locked writer leaves alone, so that sweep cannot remove it before the
+ * rename. The same containment checks apply. A temp file left by a crash is
+ * not swept.
+ */
+export async function writeMemoryFileAtomicallyUnlocked(
+  scopeDir: string,
+  filePath: string,
+  content: string | Buffer,
+): Promise<void> {
+  await replaceThroughTempFile(
+    scopeDir,
+    filePath,
+    content,
+    undefined,
+    undefined,
+    true,
+  );
 }
 
 /**
@@ -326,27 +849,41 @@ async function replaceThroughTempFile(
   content: string | Buffer,
   times?: MemoryFileTimes,
   unchanged?: () => Promise<boolean>,
+  unlocked = false,
 ): Promise<boolean> {
   const directory = dirname(filePath);
+  assertBotMemoryCommitAvailable(scopeDir, filePath);
+  await assertMemoryAccessContained(scopeDir, filePath);
   await ensureOwnerOnlyMemoryDir(scopeDir, directory);
-  const temporaryPath = memoryWriteTempPath(directory);
+  const temporaryPath = unlocked
+    ? unlockedMemoryWriteTempPath(directory)
+    : memoryWriteTempPath(directory);
   try {
+    await assertMemoryAccessContained(scopeDir, temporaryPath);
+    await assertMemoryWriteAdmitted();
     await writeFile(temporaryPath, content, {
       encoding: 'utf8',
       flag: 'wx',
       mode: MEMORY_FILE_MODE,
     });
-    if (times) await utimes(temporaryPath, times.atime, times.mtime);
+    if (times) {
+      await assertMemoryAccessContained(scopeDir, temporaryPath);
+      await assertMemoryWriteAdmitted();
+      await utimes(temporaryPath, times.atime, times.mtime);
+    }
     await assertMemoryPathContained(scopeDir, directory);
     await assertMemoryScopeLockHeld();
     if (unchanged !== undefined && !(await unchanged())) {
-      await unlink(temporaryPath).catch(() => undefined);
+      await removeMemoryWriteTemp(scopeDir, temporaryPath);
       return false;
     }
-    await rename(temporaryPath, filePath);
+    await assertMemoryAccessContained(scopeDir, temporaryPath);
+    await assertMemoryAccessContained(scopeDir, filePath);
+    await assertMemoryWriteAdmitted();
+    await commitRename(scopeDir, temporaryPath, filePath);
     return true;
   } catch (error) {
-    await unlink(temporaryPath).catch(() => undefined);
+    await removeMemoryWriteTemp(scopeDir, temporaryPath);
     throw error;
   }
 }
@@ -402,15 +939,19 @@ async function assertAbsent(path: string): Promise<void> {
  * short. Callers have checked containment and the scope lock.
  */
 async function publishWithoutReplacing(
+  scopeDir: string,
   temporary: string,
   destination: string,
   tryLink: boolean,
 ): Promise<void> {
   if (tryLink) {
     try {
-      await link(temporary, destination);
+      await assertMemoryAccessContained(scopeDir, temporary);
+      await assertMemoryAccessContained(scopeDir, destination);
+      await assertMemoryWriteAdmitted();
+      await commitLink(scopeDir, temporary, destination);
       // Published: a temp name left behind is swept as an abandoned write.
-      await unlink(temporary).catch(() => undefined);
+      await removeMemoryWriteTemp(scopeDir, temporary);
       return;
     } catch (error) {
       if (isNodeError(error, 'EEXIST')) {
@@ -420,7 +961,10 @@ async function publishWithoutReplacing(
     }
   }
   await assertAbsent(destination);
-  await rename(temporary, destination);
+  await assertMemoryAccessContained(scopeDir, temporary);
+  await assertMemoryAccessContained(scopeDir, destination);
+  await assertMemoryWriteAdmitted();
+  await commitRename(scopeDir, temporary, destination);
 }
 
 /**
@@ -435,9 +979,13 @@ export async function writeNewMemoryFile(
   content: string,
 ): Promise<void> {
   const directory = dirname(filePath);
+  assertBotMemoryCommitAvailable(scopeDir, filePath);
   await assertMemoryPathContained(scopeDir, directory);
+  await assertMemoryAccessContained(scopeDir, filePath);
   const temporaryPath = memoryWriteTempPath(directory);
   try {
+    await assertMemoryAccessContained(scopeDir, temporaryPath);
+    await assertMemoryWriteAdmitted();
     await writeFile(temporaryPath, content, {
       encoding: 'utf8',
       flag: 'wx',
@@ -445,9 +993,9 @@ export async function writeNewMemoryFile(
     });
     await assertMemoryPathContained(scopeDir, directory);
     await assertMemoryScopeLockHeld();
-    await publishWithoutReplacing(temporaryPath, filePath, true);
+    await publishWithoutReplacing(scopeDir, temporaryPath, filePath, true);
   } catch (error) {
-    await unlink(temporaryPath).catch(() => undefined);
+    await removeMemoryWriteTemp(scopeDir, temporaryPath);
     throw error;
   }
 }
@@ -465,15 +1013,22 @@ export async function writeMemoryFileDurably(
   options: { replace: boolean; times?: MemoryFileTimes },
 ): Promise<void> {
   const directory = dirname(filePath);
+  assertBotMemoryCommitAvailable(scopeDir, filePath);
+  await assertMemoryAccessContained(scopeDir, filePath);
   await ensureOwnerOnlyMemoryDir(scopeDir, directory);
   const temporaryPath = memoryWriteTempPath(directory);
   try {
+    await assertMemoryAccessContained(scopeDir, temporaryPath);
+    await assertMemoryWriteAdmitted();
     const handle = await open(temporaryPath, 'wx', MEMORY_FILE_MODE);
     try {
+      await assertMemoryWriteAdmitted();
       await handle.writeFile(content, 'utf8');
       if (options.times) {
+        await assertMemoryWriteAdmitted();
         await handle.utimes(options.times.atime, options.times.mtime);
       }
+      await assertMemoryWriteAdmitted();
       await handle.sync();
     } finally {
       await handle.close();
@@ -481,14 +1036,18 @@ export async function writeMemoryFileDurably(
     await assertMemoryPathContained(scopeDir, directory);
     await assertMemoryScopeLockHeld();
     if (options.replace) {
-      await rename(temporaryPath, filePath);
+      await assertMemoryAccessContained(scopeDir, temporaryPath);
+      await assertMemoryAccessContained(scopeDir, filePath);
+      await assertMemoryWriteAdmitted();
+      await commitRename(scopeDir, temporaryPath, filePath);
     } else {
-      await publishWithoutReplacing(temporaryPath, filePath, true);
+      await publishWithoutReplacing(scopeDir, temporaryPath, filePath, true);
     }
   } catch (error) {
-    await unlink(temporaryPath).catch(() => undefined);
+    await removeMemoryWriteTemp(scopeDir, temporaryPath);
     throw error;
   }
+  await assertMemoryAccessContained(scopeDir, directory);
   await flushDirectory(directory);
 }
 
@@ -555,6 +1114,7 @@ const RETIRE_TEMP_PREFIX = '.memory-retire-';
  * or sweep touches, with the bytes it holds.
  */
 async function retireName(
+  scopeDir: string,
   path: string,
   moved: (retired: string) => Promise<boolean>,
 ): Promise<'retired' | 'gone' | 'kept'> {
@@ -564,22 +1124,29 @@ async function retireName(
   );
   await assertMemoryScopeLockHeld();
   try {
-    await rename(path, retired);
+    await assertMemoryAccessContained(scopeDir, path);
+    await assertMemoryAccessContained(scopeDir, retired);
+    await assertMemoryWriteAdmitted();
+    await commitRename(scopeDir, path, retired);
   } catch (error) {
     if (isNodeError(error, 'ENOENT')) return 'gone';
     throw error;
   }
   if (await moved(retired)) {
-    await unlink(retired);
+    await assertMemoryAccessContained(scopeDir, retired);
+    await assertMemoryWriteAdmitted();
+    await commitUnlink(scopeDir, retired);
     return 'retired';
   }
   try {
-    await publishWithoutReplacing(retired, path, true);
+    await publishWithoutReplacing(scopeDir, retired, path, true);
   } catch (error) {
     if (!isNodeError(error, 'EEXIST')) throw error;
     // A later save took the name meanwhile and supersedes this one, as an
     // editor's own save replacing it would.
-    await unlink(retired);
+    await assertMemoryAccessContained(scopeDir, retired);
+    await assertMemoryWriteAdmitted();
+    await commitUnlink(scopeDir, retired);
   }
   return 'kept';
 }
@@ -587,9 +1154,15 @@ async function retireName(
 /** The bytes at `path`, or null when there is no file. */
 export async function readMemoryFileBytes(
   path: string,
+  scopeDir = botMemoryScopeForPath(path) ?? dirname(path),
 ): Promise<Buffer | null> {
   try {
-    return await readFile(path);
+    const handle = await openContainedMemoryFile(scopeDir, path);
+    try {
+      return await handle.readFile();
+    } finally {
+      await handle.close();
+    }
   } catch (error) {
     if (isNodeError(error, 'ENOENT') || isNodeError(error, 'ENOTDIR')) {
       return null;
@@ -617,8 +1190,9 @@ export interface MemoryFileContent {
 /** The file at `path` as {@link MemoryFileContent}; null without a file. */
 export async function readMemoryFile(
   path: string,
+  scopeDir?: string,
 ): Promise<MemoryFileContent | null> {
-  const bytes = await readMemoryFileBytes(path);
+  const bytes = await readMemoryFileBytes(path, scopeDir);
   if (bytes === null) return null;
   try {
     return { bytes, text: UTF8.decode(bytes) };
@@ -631,8 +1205,11 @@ export async function readMemoryFile(
  * Text a destructive memory write can faithfully snapshot and compare.
  * Refuse a lossy decode before repair or rollback can replace original bytes.
  */
-export async function readMemoryText(path: string): Promise<string | null> {
-  const content = await readMemoryFile(path);
+export async function readMemoryText(
+  path: string,
+  scopeDir?: string,
+): Promise<string | null> {
+  const content = await readMemoryFile(path, scopeDir);
   if (content !== null && content.text === null) {
     throw new Error('Memory file is not UTF-8 text');
   }
@@ -667,17 +1244,21 @@ type HoldsMovedFile = (path: string) => Promise<boolean>;
  * that very file, as a crash between linking and retiring leaves it.
  */
 async function linkMovedFile(
+  scopeDir: string,
   source: string,
   destination: string,
 ): Promise<HoldsMovedFile> {
   const staged = memoryWriteTempPath(dirname(destination));
-  await link(source, staged);
+  await assertMemoryAccessContained(scopeDir, source);
+  await assertMemoryAccessContained(scopeDir, staged);
+  await assertMemoryWriteAdmitted();
+  await commitLink(scopeDir, source, staged);
   try {
     const moved = await identityOf(staged);
     const holds: HoldsMovedFile = async (path) =>
       sameIdentity(await identityOf(path), moved);
     try {
-      await publishWithoutReplacing(staged, destination, true);
+      await publishWithoutReplacing(scopeDir, staged, destination, true);
     } catch (error) {
       if (!isNodeError(error, 'EEXIST') || !(await holds(destination))) {
         throw error;
@@ -685,7 +1266,7 @@ async function linkMovedFile(
     }
     return holds;
   } finally {
-    await unlink(staged).catch(() => undefined);
+    await removeMemoryWriteTemp(scopeDir, staged);
   }
 }
 
@@ -707,7 +1288,7 @@ async function copyMovedFile(
     times,
   );
   return async (path) =>
-    (await readMemoryFileBytes(path))?.equals(copied) === true;
+    (await readMemoryFileBytes(path, scopeDir))?.equals(copied) === true;
 }
 
 /**
@@ -742,24 +1323,29 @@ export async function moveWithoutReplacing(
   destination: string,
   options: { times?: MemoryFileTimes; expectedBytes?: Buffer } = {},
 ): Promise<void> {
+  assertBotMemoryCommitAvailable(scopeDir, source);
   await assertMemoryPathContained(scopeDir, source);
   await assertMemoryPathContained(scopeDir, dirname(destination));
+  await assertMemoryAccessContained(scopeDir, destination);
   const expected = options.expectedBytes ?? null;
   const holdsExpected = async (path: string): Promise<boolean> =>
     expected === null ||
-    (await readMemoryFileBytes(path))?.equals(expected) === true;
+    (await readMemoryFileBytes(path, scopeDir))?.equals(expected) === true;
   if (await isOneEntry(source, destination)) {
     if (!(await holdsExpected(source))) {
       throw new MemoryFileChangedError(source);
     }
     await assertMemoryScopeLockHeld();
-    await rename(source, destination);
+    await assertMemoryAccessContained(scopeDir, source);
+    await assertMemoryAccessContained(scopeDir, destination);
+    await assertMemoryWriteAdmitted();
+    await commitRename(scopeDir, source, destination);
     return;
   }
   await assertMemoryScopeLockHeld();
   let holds: HoldsMovedFile;
   try {
-    holds = await linkMovedFile(source, destination);
+    holds = await linkMovedFile(scopeDir, source, destination);
   } catch (error) {
     if (!hardLinksUnsupported(error)) throw error;
     holds = await copyMovedFile(scopeDir, source, destination, options.times);
@@ -769,14 +1355,14 @@ export async function moveWithoutReplacing(
   let destinationTaken = false;
   let retired: Awaited<ReturnType<typeof retireName>>;
   try {
-    retired = await retireName(source, async (path) => {
+    retired = await retireName(scopeDir, source, async (path) => {
       if (!(await holds(path)) || !(await holdsExpected(path))) return false;
       destinationTaken = !(await holds(destination));
       return !destinationTaken;
     });
   } catch (error) {
     // Leave exactly one copy: the source, where it was.
-    await retireName(destination, holds).catch(() => undefined);
+    await retireName(scopeDir, destination, holds).catch(() => undefined);
     throw error;
   }
   if (retired === 'retired') return;
@@ -787,7 +1373,7 @@ export async function moveWithoutReplacing(
     throw new MemoryFileChangedError(source);
   }
   if (destinationTaken) throw new MemoryFileExistsError(destination);
-  await retireName(destination, holds);
+  await retireName(scopeDir, destination, holds);
   throw new MemoryFileChangedError(source);
 }
 
@@ -802,15 +1388,23 @@ async function copyWithoutReplacing(
   const temporaryPath = memoryWriteTempPath(directory);
   try {
     const kept = times ?? (await lstat(source));
-    await copyFile(source, temporaryPath, constants.COPYFILE_EXCL);
+    const copied = await readMemoryFileBytes(source, scopeDir);
+    if (copied === null) throw new MemoryFileChangedError(source);
+    await assertMemoryAccessContained(scopeDir, temporaryPath);
+    await assertMemoryWriteAdmitted();
+    await writeFile(temporaryPath, copied, {
+      flag: 'wx',
+      mode: MEMORY_FILE_MODE,
+    });
+    await assertMemoryAccessContained(scopeDir, temporaryPath);
+    await assertMemoryWriteAdmitted();
     await utimes(temporaryPath, kept.atime, kept.mtime);
-    const copied = await readFile(temporaryPath);
     await assertMemoryPathContained(scopeDir, directory);
     await assertMemoryScopeLockHeld();
-    await publishWithoutReplacing(temporaryPath, destination, false);
+    await publishWithoutReplacing(scopeDir, temporaryPath, destination, false);
     return copied;
   } catch (error) {
-    await unlink(temporaryPath).catch(() => undefined);
+    await removeMemoryWriteTemp(scopeDir, temporaryPath);
     throw error;
   }
 }

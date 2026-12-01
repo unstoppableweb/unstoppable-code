@@ -253,6 +253,10 @@ import {
   createWorkerVisualAdapter,
   type WorkerVisualHost,
 } from './worker-visual-adapter';
+import {
+  createWorkerSharedArtifactAdapter,
+  type WorkerSharedArtifactSourceHost,
+} from './worker-shared-artifact-adapter';
 import { createDesktopMaterializationResolver } from './catalog-materialization-host';
 import { getDesktopExecutionSecrets } from '../execution-secrets/owner';
 import {
@@ -540,6 +544,8 @@ export interface CreateDesktopRuntimeOptions {
   visualStageHost?: CoreChatVisualStageHost;
   /** Render engine behind `worker.visual.render`; tests may inject one. */
   visualRenderHost?: WorkerVisualHost;
+  /** Shared artifact source reads behind `worker.sharedArtifact.source.*`; tests may inject them. */
+  sharedArtifactSourceHost?: WorkerSharedArtifactSourceHost;
   /** Worker host behind `worker.catalog.*` and the resolver behind materialization; tests may inject them. */
   workerCatalogHost?: WorkerCatalogHost;
   catalogMaterializationResolver?: CatalogMaterializationResolver;
@@ -1497,7 +1503,20 @@ export function createDesktopRuntime(
         return serviceModule.getDesktopCostService();
       }),
   );
-  const botsAdapter = createCoreBotsAdapter(options.botsHost);
+  const botsAdapter = createCoreBotsAdapter(options.botsHost, [
+    async (bot): Promise<void> => {
+      const { provisionBotPrimary } =
+        await import('../bots/primary-provisioning');
+      await provisionBotPrimary(bot.botId);
+    },
+    // Writes the default instructions with the name and role the Bot was
+    // created with (BOTS-05). Best effort: the Bot exists either way, and its
+    // first read or turn scaffolds the same home.
+    async (bot): Promise<void> => {
+      const { scaffoldNewBotHome } = await import('../bots/bot-home');
+      await scaffoldNewBotHome(bot.botId);
+    },
+  ]);
   const summaryAdapter = createCoreSummaryAdapter(
     options.summaryAdapterHost ?? DESKTOP_SUMMARY_ADAPTER_HOST,
     {
@@ -1572,6 +1591,9 @@ export function createDesktopRuntime(
   );
   const visualRenderAdapter = createWorkerVisualAdapter(
     options.visualRenderHost,
+  );
+  const sharedArtifactSourceAdapter = createWorkerSharedArtifactAdapter(
+    options.sharedArtifactSourceHost,
   );
   const observabilityReadModel = options.observabilityReadModel;
   const observabilityAdapter = createCoreObservabilityAdapter(
@@ -1811,6 +1833,7 @@ export function createDesktopRuntime(
     deferredToolsAdapter,
     visualStageAdapter,
     visualRenderAdapter,
+    sharedArtifactSourceAdapter,
     catalogAdapter,
     workspaceInstructionsAdapter,
     workspaceItemsAdapter,
@@ -2020,6 +2043,7 @@ export function createDesktopRuntime(
       ownedAdapter('core.agent.deferredTools', deferredToolsAdapter),
       ownedAdapter('core.chat.visual.stage', visualStageAdapter),
       ownedAdapter('worker.visual', visualRenderAdapter),
+      ownedAdapter('worker.sharedArtifact', sharedArtifactSourceAdapter),
       {
         name: 'worker.operation.receipts',
         operations: [

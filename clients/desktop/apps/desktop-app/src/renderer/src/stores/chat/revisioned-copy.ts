@@ -27,11 +27,39 @@ export const CHAT_STATE_CONFLICT_TITLE = 'Chat changed elsewhere';
 export const CHAT_STATE_CONFLICT_NOTICE = 'Your view has been refreshed.';
 
 /**
- * Shown when a non-conflict command failure rolled back one overlay. Same
- * title-then-message shape as the conflict notice.
+ * Message of every chat-change failure notice. Same title-then-message shape
+ * as the conflict notice; the title names what didn't happen.
+ */
+export const CHAT_STATE_COMMAND_FAILED_NOTICE = 'Try again.';
+
+/**
+ * Fallback title for a failure with no specific one: a snapshot's recovery
+ * error, or a record written before titles existed. A user-made change names
+ * itself with one of the titles below instead.
  */
 export const CHAT_STATE_COMMAND_FAILED_TITLE = 'Change not saved';
-export const CHAT_STATE_COMMAND_FAILED_NOTICE = 'Try again.';
+
+// Titles for the user-made chat changes a `failureNotice` names. Each says
+// what didn't happen, in sentence case, with no trailing period.
+export const CHAT_RENAME_FAILED_TITLE = 'Name not saved';
+export const CHAT_TAB_ORDER_FAILED_TITLE = 'Tab order not saved';
+export const CHAT_CLOSE_FAILED_TITLE = 'Chat not closed';
+export const CHAT_CREATE_FAILED_TITLE = 'Chat not created';
+export const CHAT_FORK_FAILED_TITLE = 'Chat not forked';
+export const CHAT_FILE_TAB_FAILED_TITLE = 'File tab not updated';
+export const CHAT_AUTO_ARCHIVE_FAILED_TITLE = 'Auto-archive not changed';
+export const CHAT_READ_STATE_FAILED_TITLE = 'Read state not saved';
+export const CHAT_MODEL_FAILED_TITLE = 'Model not changed';
+export const CHAT_VIEW_FAILED_TITLE = 'View not changed';
+export const CHAT_REPOSITORY_FAILED_TITLE = 'Repository not changed';
+export const CHAT_BILLING_FAILED_TITLE = 'Billing choice not saved';
+export const CHAT_SCHEDULE_FAILED_TITLE = 'Schedule not saved';
+export const CHAT_QUESTION_DISMISS_FAILED_TITLE = 'Question not dismissed';
+export const CHAT_STEER_FAILED_TITLE = 'Message not steered';
+export const CHAT_PLAN_SEND_FAILED_TITLE = 'Plan not sent';
+export const CHAT_MESSAGE_SEND_FAILED_TITLE = 'Message not sent';
+/** A tracked plan whose proposal couldn't be recorded. */
+export const CHAT_PLAN_SAVE_FAILED_TITLE = 'Plan not saved';
 
 /**
  * Shown when a cloud change's answer never came, so it may have landed: the

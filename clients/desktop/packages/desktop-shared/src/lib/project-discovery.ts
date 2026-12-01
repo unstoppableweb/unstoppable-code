@@ -162,7 +162,12 @@ type ProjectTaskRowMetadata = {
 
 export type ProjectTaskRow = ProjectTaskRowMetadata &
   (
-    | { kind: 'worktree'; details: WorktreeTaskDetails }
+    | {
+        kind: 'worktree';
+        uuid?: string;
+        displayName?: string;
+        details: WorktreeTaskDetails;
+      }
     | { kind: 'work_entry'; details: WorkEntryTaskDetails }
   );
 

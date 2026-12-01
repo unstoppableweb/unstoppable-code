@@ -34,18 +34,12 @@ import {
   type FirstRunProviderChooserProps,
 } from '@/components/onboarding/FirstRunProviderChooser';
 import { useDesktopBillingGate } from '@/hooks/useDesktopBillingReadiness';
-import {
-  getAntigravitySettingsSection,
-  isAntigravityPlatform,
-} from '@/lib/antigravity-settings';
+import { isAntigravityPlatform } from '@/lib/antigravity-settings';
 import {
   trackBillingSetupGateClick,
   trackBillingSetupGateView,
   type BillingSetupGateSurface,
 } from '@/lib/billingSetupGateTelemetry';
-import { getCopilotSettingsSection } from '@/lib/copilot-settings';
-import { getCursorSettingsSection } from '@/lib/cursor-settings';
-import { getOpenCodeSettingsSection } from '@/lib/opencode-settings';
 import {
   getRendererBillingLaneFactsVersion,
   subscribeRendererBillingLaneFacts,
@@ -70,7 +64,6 @@ interface MoreProvider {
   readonly name: string;
   readonly description: string;
   readonly icon: JSX.Element;
-  readonly section: () => 'account' | 'experiments';
 }
 
 const ICON_CLASS = 'h-4 w-4 shrink-0 fg-primary';
@@ -81,28 +74,24 @@ const MORE_PROVIDERS: readonly MoreProvider[] = [
     name: 'Cursor',
     description: 'Use the Cursor agent installed on this computer.',
     icon: <CursorLogo className={ICON_CLASS} aria-hidden />,
-    section: getCursorSettingsSection,
   },
   {
     id: 'copilot',
     name: 'Copilot',
     description: 'Use the GitHub Copilot agent installed on this computer.',
     icon: <GitHubIcon className={ICON_CLASS} aria-hidden />,
-    section: getCopilotSettingsSection,
   },
   {
     id: 'opencode',
     name: 'OpenCode',
     description: 'Use the OpenCode agent installed on this computer.',
     icon: <OpenCodeLogo className={ICON_CLASS} aria-hidden />,
-    section: getOpenCodeSettingsSection,
   },
   {
     id: 'antigravity',
     name: 'Antigravity',
     description: 'Use the Antigravity agent installed on this computer.',
     icon: <AntigravityLogo className={ICON_CLASS} aria-hidden />,
-    section: getAntigravitySettingsSection,
   },
 ];
 
@@ -209,7 +198,7 @@ export function useBillingGateChooserProps(
                         size="compact"
                         data-testid={`billing-setup-${provider.id}-set-up`}
                         onClick={() =>
-                          openProviderSettings(provider.section(), provider.id)
+                          openProviderSettings('account', provider.id)
                         }
                       >
                         {PROVIDER_CHOICE_ACTION_LABELS['set-up']}

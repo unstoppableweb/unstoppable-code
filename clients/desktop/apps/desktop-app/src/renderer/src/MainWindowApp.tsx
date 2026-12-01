@@ -1,4 +1,6 @@
 import type { JSX } from 'react';
+import { BotsSnapshotProvider } from '@canopy/app-state/bots';
+import { ClientBotIdentityDirectoryProvider } from '@canopy/ui-app/bot-identity';
 import { AgentSentSenderOpenerProvider } from '@canopy/ui-shared';
 import App from './App';
 import { DesktopResourceContextProvider } from './components/DesktopResourceContextProvider';
@@ -15,7 +17,13 @@ export function MainWindowApp(): JSX.Element {
   return (
     <DesktopResourceContextProvider>
       <AgentSentSenderOpenerProvider opener={mainWindowSenderOpener}>
-        <App />
+        <ClientBotIdentityDirectoryProvider>
+          {/* The window's one Bot registry read for the Bots section, the
+              pinned rows and the Bots list (BOTS-08). */}
+          <BotsSnapshotProvider>
+            <App />
+          </BotsSnapshotProvider>
+        </ClientBotIdentityDirectoryProvider>
       </AgentSentSenderOpenerProvider>
       <RemoteAccessConnectionNotice />
     </DesktopResourceContextProvider>

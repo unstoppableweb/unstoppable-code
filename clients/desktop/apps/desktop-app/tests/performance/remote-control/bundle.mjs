@@ -35,6 +35,9 @@ export const TRANSPORT_MODULES = Object.freeze({
   'relay-client': [
     'apps/desktop-app/src/main/remote-control/transport/relay-client.ts',
   ],
+  'one-window-channels': [
+    'packages/protocol/src/remote-control/one-window-channels.ts',
+  ],
 });
 
 export function resolveTransportModule(root, name) {

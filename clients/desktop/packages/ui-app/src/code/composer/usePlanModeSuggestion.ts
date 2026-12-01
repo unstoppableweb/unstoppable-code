@@ -147,15 +147,25 @@ export function usePlanModeSuggestion({
   // The shared suggestions slot (CAN-4343) is asked for only once this
   // composer's own arbiter granted the tip, and the local slot only while the
   // category is eligible, so neither gate waits on the other or reserves a
-  // slot for a hint that cannot show. Losing the shared slot pauses the hint
-  // without retiring the draft session. Without a claim API (cloud, older
-  // Portal) the hint behaves as before.
+  // slot for a hint that cannot show. Losing the shared slot retires the
+  // hint for the rest of this draft session (see below). Without a claim API
+  // (cloud, older Portal) the hint behaves as before.
   const sharedEligible = useSuggestionEligible(
     'plan-mode-hint',
     suggestionsClaimApi,
   );
+  // The composer's one-notice slot comes first (inside the local claim), the
+  // shared slot second. A hint the shared slot refuses lets go of the
+  // composer slot for the rest of this draft session, so it neither holds
+  // that slot with nothing on screen nor asks again in a loop.
+  const [composerSlotReleasedFor, setComposerSlotReleasedFor] = useState<
+    string | null
+  >(null);
   const { visible: localTipAllowed, isVisible: isLocalTipAllowed } =
-    useComposerTipClaim('plan-mode', wantsTip && sharedEligible);
+    useComposerTipClaim(
+      'plan-mode',
+      wantsTip && sharedEligible && composerSlotReleasedFor !== draftKey,
+    );
   const sharedClaim = useSuggestionClaim(
     'plan-mode-hint',
     wantsTip && sharedEligible && localTipAllowed,
@@ -164,6 +174,10 @@ export function usePlanModeSuggestion({
     suggestionsClaimApi,
   );
   const tipAllowed = localTipAllowed && sharedClaim.allowed;
+  const sharedRefused = localTipAllowed && sharedClaim.status === 'refused';
+  useEffect(() => {
+    if (sharedRefused) setComposerSlotReleasedFor(draftKey);
+  }, [sharedRefused, draftKey]);
   const isSharedTipAllowed = sharedClaim.isAllowed;
   const isTipAllowed = useCallback(
     (): boolean => isLocalTipAllowed() && isSharedTipAllowed(),

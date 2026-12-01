@@ -7,6 +7,8 @@ import { type PersistedChatTab } from '@canopy/desktop-shared/types';
 import type { StateCreator } from 'zustand';
 import type { ChatState, ChatArchiveSlice } from '../state';
 import { chatBackendFor } from '../backend';
+import { CHAT_AUTO_ARCHIVE_FAILED_TITLE } from '../revisioned-copy';
+import { HandoffModelUnavailableError } from '@/lib/handoff-model-repair';
 
 export const createArchiveSlice: StateCreator<
   ChatState,
@@ -101,7 +103,7 @@ export const createArchiveSlice: StateCreator<
       fullTranscript: true,
     });
     const conversationText = buildHandoffConversationText(archivedTab.messages);
-    const { summary } = await chatBackendFor({
+    const response = await chatBackendFor({
       projectId,
     }).chat.generateHandoffSummary({
       projectId,
@@ -110,7 +112,13 @@ export const createArchiveSlice: StateCreator<
       kind: 'archived-chat',
       chatId,
     });
-    const trimmedSummary = summary.trim();
+    if (response.modelUnavailable) {
+      throw new HandoffModelUnavailableError(
+        response.modelUnavailable,
+        'archived-chat',
+      );
+    }
+    const trimmedSummary = response.summary.trim();
 
     // Open a fresh empty tab in the target worktree; `appendNewTab` sets it
     // active, so the new id is read straight back off `activeTabId`.
@@ -195,6 +203,10 @@ ${trimmedSummary}
                 },
               };
             });
+          },
+          failureNotice: {
+            title: CHAT_AUTO_ARCHIVE_FAILED_TITLE,
+            scope: 'worktree',
           },
         },
       );

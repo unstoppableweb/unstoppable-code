@@ -1,3 +1,4 @@
+import type { WorkflowProvenanceAuthor } from '@canopy/protocol/pipelines';
 /**
  * Workflow schedules (CAN-5782): the automation records that run one user
  * pipeline, shown together on its Workflow page. Every user workflow has the
@@ -989,6 +990,7 @@ export async function copyWorkflowPageFacts(
 export async function copyWorkflowNameToSchedules(
   pipelineId: string,
   name: string,
+  provenance?: WorkflowProvenanceAuthor,
 ): Promise<void> {
   const trimmed = name.trim();
   if (trimmed === '') return;
@@ -1007,7 +1009,12 @@ export async function copyWorkflowNameToSchedules(
     // The pipeline is already saved: one schedule's failure, refused or
     // thrown, neither fails the save nor stops the others.
     try {
-      const renamed = await service.update({ id: schedule.id, name: trimmed });
+      const renamed = await service.update(
+        { id: schedule.id, name: trimmed },
+        undefined,
+        undefined,
+        { provenance: provenance ?? null },
+      );
       if (!renamed.ok)
         logMainProcessError('Failed to rename a workflow schedule', {
           operation: 'copy-workflow-name',

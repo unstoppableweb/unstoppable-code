@@ -18,6 +18,7 @@ import { dirname, join } from 'node:path';
 import type { IpcMainInvokeEvent } from 'electron';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { IPC_CHANNELS, type WorkspaceType } from '@canopy/desktop-shared/types';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { describeError } from './helpers/diff-golden-fixtures';
 
 const mockHandlers = new Map<
@@ -70,6 +71,20 @@ type ConfigWorkspace = keyof typeof WORKSPACES;
 const IDS = Object.keys(WORKSPACES).filter(
   (id): id is ConfigWorkspace => id in WORKSPACES,
 );
+const WORKTREE_CREATED_AT = '2026-10-31T00:00:00.000Z';
+const worktreeUuids = new Map(
+  IDS.map((workspaceId): [ConfigWorkspace, string] => [
+    workspaceId,
+    deriveWorktreeUuid(workspaceId, WORKTREE, WORKTREE_CREATED_AT),
+  ]),
+);
+
+function worktreeUuid(workspaceId: ConfigWorkspace): string {
+  const uuid = worktreeUuids.get(workspaceId);
+  if (uuid === undefined)
+    throw new Error(`No seeded worktree in ${workspaceId}`);
+  return uuid;
+}
 
 let dir: string;
 let originalDataDir: string | undefined;
@@ -165,7 +180,7 @@ function createWorkspace(
       {
         id: WORKTREE,
         branchName: WORKTREE,
-        createdAt: '2026-10-31T00:00:00.000Z',
+        createdAt: WORKTREE_CREATED_AT,
       },
     ],
   });
@@ -232,7 +247,7 @@ describe('worktree:diff-stats under repository configuration', () => {
       expect(
         await ipc(IPC_CHANNELS.worktreeDiffStats, {
           projectId,
-          worktreeId: WORKTREE,
+          worktreeId: worktreeUuid(projectId),
         }),
       ).toMatchSnapshot(projectId);
   });
@@ -243,7 +258,7 @@ describe('worktree:diff-stats under repository configuration', () => {
         worktrees: IDS.flatMap((projectId) =>
           (['diff_only', 'full'] as const).map((mode) => ({
             projectId,
-            worktreeId: WORKTREE,
+            worktreeId: worktreeUuid(projectId),
             mode,
           })),
         ),

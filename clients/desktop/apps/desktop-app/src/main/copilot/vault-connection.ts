@@ -340,7 +340,7 @@ export function createCopilotVaultConnection(options: {
       throw new CopilotVaultUnavailableError();
   }
   return {
-    copilotConnectionStatus: status,
+    copilotConnectionStatus: () => status(),
     openManagedCopilotRuntime: open,
     async connectCopilot(
       signal,

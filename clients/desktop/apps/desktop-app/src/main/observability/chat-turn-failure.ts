@@ -23,6 +23,7 @@ import {
 } from '@canopy/protocol/auth-recovery';
 import { isTerminalChatEventData } from '../lib/chat-turn-audit';
 import { readFailureSourceScope } from '../agents/failure-source-scope';
+import { isTurnEndState, TURN_END_STATE_KEY } from '../agents/turn-end-state';
 
 /**
  * Why a chat turn failed, as sent on `chat:turn_end` (CAN-4629). Values are a
@@ -62,6 +63,36 @@ export interface ChatTurnFailure {
   category: ChatTurnFailureCategory;
   detail?: ChatTurnFailureDetail;
 }
+
+/**
+ * The runtime state a failed chat turn ended in, as sent on `chat:turn_end`
+ * (CAN-8034). The category says why a turn failed; the code says how it
+ * ended. Read from event structure only, never from message text.
+ */
+export const CHAT_TURN_FAILURE_CODES = [
+  'provider_error_result',
+  'runner_error_result',
+  'child_exited',
+  'child_launch_failed',
+  'transport_closed',
+  'deadline',
+  'shared_restart',
+  'managed_session_failed',
+  'dispatch_failed',
+  'canopy_error',
+  'no_terminal_event',
+  'unknown',
+] as const;
+
+export type ChatTurnFailureCode = (typeof CHAT_TURN_FAILURE_CODES)[number];
+
+/** Providers whose runner turns its own error result into an `error` event. */
+const RUNNER_RESULT_PROVIDERS: ReadonlySet<AgentProviderType> = new Set([
+  'cursor',
+  'copilot',
+  'opencode',
+  'antigravity',
+]);
 
 const MODEL_POLICY_BLOCKED_ERROR_CODE = 'model_policy_blocked';
 const MAX_FAILURE_EVIDENCE = 8;
@@ -321,6 +352,73 @@ function classifyFailureEvidence(
   }
 }
 
+/** A failure the provider itself reported, not one the app synthesized. */
+function isProviderFailureEvent(data: Record<string, unknown>): boolean {
+  if (data.type === 'result') {
+    return data.is_error === true && data.subtype !== 'codex_error';
+  }
+  if (data.type === 'assistant') return typeof data.error === 'string';
+  const event = codexEvent(data);
+  return (
+    event !== undefined &&
+    (event.type === 'turn.failed' || event.type === 'error')
+  );
+}
+
+function codexTransportCode(
+  data: Record<string, unknown>,
+): ChatTurnFailureCode | null {
+  switch (data.codex_error_code) {
+    case 'app_server_request_timeout':
+      return 'deadline';
+    case 'app_server_shared_restart':
+      return 'shared_restart';
+    case 'thread_closing':
+      return 'transport_closed';
+    default:
+      return null;
+  }
+}
+
+/**
+ * The state a failed turn ended in. A stamp the runtime put on the terminal
+ * event decides first, then a failure before the provider ran, then the
+ * terminal event's own markers and shape, with earlier provider failures read
+ * only when the terminal is the app's own event.
+ */
+export function classifyChatTurnFailureCode(input: {
+  provider: AgentProviderType;
+  evidence?: readonly Record<string, unknown>[];
+  terminalEvent?: Record<string, unknown>;
+  setupFailure?: boolean;
+}): ChatTurnFailureCode {
+  const { terminalEvent } = input;
+  const stamp = terminalEvent?.[TURN_END_STATE_KEY];
+  if (isTurnEndState(stamp)) return stamp;
+  if (input.setupFailure === true) return 'dispatch_failed';
+  if (!terminalEvent) return 'no_terminal_event';
+  const transport = codexTransportCode(terminalEvent);
+  if (transport) return transport;
+  if (
+    isProviderFailureEvent(terminalEvent) ||
+    (input.evidence ?? []).some(
+      (data) => data !== terminalEvent && isProviderFailureEvent(data),
+    )
+  ) {
+    return 'provider_error_result';
+  }
+  if (terminalEvent.type === 'error') {
+    return RUNNER_RESULT_PROVIDERS.has(input.provider) &&
+      terminalEvent.error_code === undefined
+      ? 'runner_error_result'
+      : 'canopy_error';
+  }
+  if (terminalEvent.type === 'result' && terminalEvent.is_error === true) {
+    return 'canopy_error';
+  }
+  return 'unknown';
+}
+
 /**
  * A failure owned by a child tool use, or by a Codex thread other than the
  * root one, including any notice a session derived from such a failure (it
@@ -395,5 +493,18 @@ export class ChatTurnFailureEvidence {
           })
         : null,
     };
+  }
+
+  /** The state the root turn ended in, for a turn that failed. */
+  failureCode(input: {
+    provider: AgentProviderType;
+    setupFailure?: boolean;
+  }): ChatTurnFailureCode {
+    return classifyChatTurnFailureCode({
+      provider: input.provider,
+      evidence: this.root,
+      ...(this.terminalEvent ? { terminalEvent: this.terminalEvent } : {}),
+      ...(input.setupFailure === true ? { setupFailure: true } : {}),
+    });
   }
 }

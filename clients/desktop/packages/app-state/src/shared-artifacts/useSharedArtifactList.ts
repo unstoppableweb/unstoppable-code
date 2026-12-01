@@ -128,7 +128,9 @@ export function useSharedArtifactList(
         if (generation !== generationRef.current) return;
         setState((latest) => ({
           ...latest,
-          artifacts: [...latest.artifacts, ...result.artifacts],
+          // A page can repeat a row that moved between reads (CAN-8018):
+          // keep the first occurrence of each id.
+          artifacts: appendUniqueArtifacts(latest.artifacts, result.artifacts),
           nextCursor: result.nextCursor,
           loadingMore: false,
         }));
@@ -147,4 +149,17 @@ export function useSharedArtifactList(
   const retry = useCallback((): void => setAttempt((value) => value + 1), []);
 
   return { state, loadMore, retry };
+}
+
+function appendUniqueArtifacts(
+  current: readonly SharedArtifact[],
+  page: readonly SharedArtifact[],
+): readonly SharedArtifact[] {
+  const seen = new Set(current.map((artifact) => artifact.id));
+  const added = page.filter((artifact) => {
+    if (seen.has(artifact.id)) return false;
+    seen.add(artifact.id);
+    return true;
+  });
+  return added.length === 0 ? current : [...current, ...added];
 }

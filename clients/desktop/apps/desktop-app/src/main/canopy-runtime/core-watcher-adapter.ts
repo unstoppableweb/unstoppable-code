@@ -9,6 +9,7 @@ import type {
 import type { AppAdvisorWatcherDestination } from '@canopy/desktop-shared/types';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 import { withBackgroundRefusalAsToolError } from '../services/background-execution-refusal';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 type ToolReport = AgentActionToolResult & {
   failure?: { code: string; message: string };
@@ -62,11 +63,29 @@ const desktopWatcherDirectories: CoreWatcherDirectories = {
     ).managedDelegationWorkingDirectory(scope, delegationId),
 };
 
-/** The directory a command or GitHub watcher's session works in. */
+/**
+ * The directory a command or GitHub watcher's session works in. A custom
+ * Bot's directory must stay in its own folder (so never the Orchestrator
+ * home) before any caller uses it.
+ */
 export async function resolveWatcherDirectory(
   destination: AppAdvisorWatcherDestination,
   repoId: string | undefined,
   directories: CoreWatcherDirectories = desktopWatcherDirectories,
+): Promise<string> {
+  const directory = await resolveUnguardedWatcherDirectory(
+    destination,
+    repoId,
+    directories,
+  );
+  await guardBotEntry(destination.projectId, [directory]);
+  return directory;
+}
+
+async function resolveUnguardedWatcherDirectory(
+  destination: AppAdvisorWatcherDestination,
+  repoId: string | undefined,
+  directories: CoreWatcherDirectories,
 ): Promise<string> {
   if (destination.delegationId === undefined)
     return directories.chat(

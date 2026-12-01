@@ -134,6 +134,11 @@ describe('antigravityToolDisplay', () => {
         kind: 'read',
         input: { Path: 'README.md' },
       },
+      {
+        name: `Run mcp_${ROUTE}_read`,
+        kind: 'read',
+        input: { Path: 'README.md' },
+      },
     ])
       expect(antigravityToolDisplay(tool, noRoutes)).toEqual({
         name: tool.name,
@@ -146,6 +151,12 @@ describe('antigravityToolDisplay', () => {
     expect(
       antigravityToolDisplay(
         { name: `mcp_${ROUTE}_search_issues`, input },
+        routes,
+      ),
+    ).toEqual({ name: 'mcp__can6709-fixture__search_issues', input });
+    expect(
+      antigravityToolDisplay(
+        { name: `Run mcp_${ROUTE}_search_issues`, input },
         routes,
       ),
     ).toEqual({ name: 'mcp__can6709-fixture__search_issues', input });

@@ -562,7 +562,6 @@ export {
   type WorkspacesSidebarSelection,
   type WorkspaceSectionSlotContext,
   type CoworkWorkspaceSlotContext,
-  type ArchivedWorktreeEntry,
   type WorktreeRowSlotContext,
   type WorkspaceDndWrapperContext,
   type WorktreeDndWrapperContext,
@@ -580,6 +579,11 @@ export {
   PendingProjectRows,
   type SidebarPendingProject,
 } from './code/shell/PendingProjectRow';
+export {
+  UnavailableProjectRow,
+  UnavailableProjectRows,
+  type SidebarUnavailableProject,
+} from './code/shell/UnavailableProjectRow';
 export {
   pendingCloneRowsVisible,
   pendingProjectsFromCloneJobs,

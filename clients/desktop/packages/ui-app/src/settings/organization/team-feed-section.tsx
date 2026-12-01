@@ -189,8 +189,6 @@ export function TeamFeedSection({
   // longer overwrite the newer list/cursor or leave fetchingRef stuck.
   const requestIdRef = useRef(0);
   const didScrollToAnchor = useRef(false);
-  // Skips the filter-driven reload on first mount (the initial load handles it).
-  const filtersInitialized = useRef(false);
 
   const filters = useMemo<TeamFeedFilters>(
     () => ({
@@ -260,6 +258,7 @@ export function TeamFeedSection({
           }
           setItems([...permalink.newer, permalink.anchor, ...permalink.older]);
           setNextCursor(permalink.backwardCursor);
+          setError(null);
           return;
         } catch (err) {
           // A missing/expired anchor degrades to the newest page rather than
@@ -275,6 +274,10 @@ export function TeamFeedSection({
       }
       setItems(page.items);
       setNextCursor(page.nextCursor);
+      // As after any reload of the newest page: a failure kept from an
+      // earlier read ends, and the page includes whatever was buffered.
+      setError(null);
+      setBufferedCount(0);
     } catch (err) {
       if (requestId !== requestIdRef.current) {
         return;
@@ -412,15 +415,18 @@ export function TeamFeedSection({
     void loadInitial();
   }, [loadInitial]);
 
-  // Reload whenever filters change. Skipped on first mount so it doesn't race
-  // (or duplicate) the initial load above.
+  // Reload whenever filters change. Skipped while the initial load above is
+  // the read that counts: on first mount, and when a desktop Settings page,
+  // kept mounted and hidden, is shown again with no filter set (both effects
+  // run then, and this reload would put the newest page over a permalink's
+  // window). With a filter set it still runs, as the initial load sends none.
+  const reloadedFilters = useRef(filters);
   useEffect(() => {
-    if (!filtersInitialized.current) {
-      filtersInitialized.current = true;
-      return;
-    }
+    const changed = reloadedFilters.current !== filters;
+    reloadedFilters.current = filters;
+    if (!changed && !hasActiveFilters) return;
     void reloadFeed();
-  }, [reloadFeed]);
+  }, [filters, hasActiveFilters, reloadFeed]);
 
   const loadMore = useCallback(async (): Promise<void> => {
     if (fetchingRef.current || nextCursor === null) {

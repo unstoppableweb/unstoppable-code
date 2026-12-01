@@ -76,7 +76,10 @@ export type ToolFamilyResolver = (
 export const REMOTE_CONTROL_CHAT_TEXT_MAX_CHARS = 128_000;
 export const REMOTE_CONTROL_CHAT_PART_TEXT_MAX_CHARS = 4_000;
 export interface RemoteControlChatProjectionLimits {
-  extractAgentArtifacts?: (output: string) => readonly AgentArtifactReceiptV1[];
+  extractAgentArtifacts?: (
+    output: string,
+    toolName?: string,
+  ) => readonly AgentArtifactReceiptV1[];
   textMaxChars?: number;
   partTextMaxChars?: number;
   objectMaxDepth?: number;
@@ -512,17 +515,54 @@ export function persistedParts(
     );
     return id === undefined ? {} : { occurrence: { id, revision } };
   };
+  const resolveOriginToolName = (
+    block: Extract<
+      PersistedChatMessage['blocks'][number],
+      { type: 'tool_result' }
+    >,
+    pairedToolName?: string,
+  ): string | undefined => {
+    if (pairedToolName) return pairedToolName;
+    if (block.toolName.length > 0) return block.toolName;
+    for (let i = message.blocks.length - 1; i >= 0; i -= 1) {
+      const candidate = message.blocks[i];
+      if (
+        candidate?.type === 'tool_use' &&
+        candidate.toolUseId === block.toolUseId &&
+        candidate.toolName.length > 0
+      ) {
+        return candidate.toolName;
+      }
+    }
+    for (let i = previous.length - 1; i >= 0; i -= 1) {
+      const prior = previous[i];
+      for (let j = prior.blocks.length - 1; j >= 0; j -= 1) {
+        const candidate = prior.blocks[j];
+        if (
+          candidate?.type === 'tool_use' &&
+          candidate.toolUseId === block.toolUseId &&
+          candidate.toolName.length > 0
+        ) {
+          return candidate.toolName;
+        }
+      }
+    }
+    return undefined;
+  };
   let metadataBytes = 0;
   const receiptMetadata = (
     output: string,
     isError: boolean,
     metadata?: unknown,
+    toolName?: string,
   ): { agentArtifacts?: AgentArtifactReceiptV1[] } => {
     if (isError) return {};
     const retained = serializeAgentArtifactReceipts(metadata);
     const receipts = retained.length
       ? retained
-      : serializeAgentArtifactReceipts(limits.extractAgentArtifacts?.(output));
+      : serializeAgentArtifactReceipts(
+          limits.extractAgentArtifacts?.(output, toolName),
+        );
     if (!receipts.length) return {};
     const size = new TextEncoder().encode(JSON.stringify(receipts)).byteLength;
     if (metadataBytes + size > 512 * 1024) return {};
@@ -535,6 +575,7 @@ export function persistedParts(
       { type: 'tool_result' }
     >,
     blockOrdinal: number,
+    pairedToolName?: string,
   ): {
     output: string;
     isError: boolean;
@@ -547,7 +588,12 @@ export function persistedParts(
     ...(settledToolInterruption(message, block)
       ? { interruption: settledToolInterruption(message, block) }
       : {}),
-    ...receiptMetadata(block.output, block.isError, block.agentArtifacts),
+    ...receiptMetadata(
+      block.output,
+      block.isError,
+      block.agentArtifacts,
+      resolveOriginToolName(block, pairedToolName),
+    ),
     ...(limits.outputLocators !== false &&
     (block.fullOutputRef !== undefined ||
       block.output.length > partTextMaxChars)
@@ -658,7 +704,7 @@ export function persistedParts(
           resultIndex !== undefined ? message.blocks[resultIndex] : undefined;
         const paired =
           result?.type === 'tool_result' && resultIndex !== undefined
-            ? resultData(result, resultIndex)
+            ? resultData(result, resultIndex, block.toolName)
             : undefined;
         const display = block.display ?? block;
         // Older transcripts persisted object inputs despite the string type.

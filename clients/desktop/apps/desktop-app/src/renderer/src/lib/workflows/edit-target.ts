@@ -26,7 +26,13 @@ export type AutomationDraftSeed =
   | {
       readonly name: string;
       readonly trigger: 'cron' | 'one_time';
-    };
+    }
+  /**
+   * New workflow in a Bot workspace's side panel (BOTS-19): the built-in Bot
+   * opens on its own new-chat target; another Bot opens the plain draft, as
+   * the form has no Bot picker of its own yet.
+   */
+  | { readonly botId: string };
 
 /** Fields every edit target carries, whatever it edits. */
 export interface WorkflowEditTargetCommon {

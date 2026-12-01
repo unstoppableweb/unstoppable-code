@@ -58,7 +58,10 @@ import {
   type LoadedProjectionOffer,
 } from '../lib/worktree-branch-watcher';
 import { syncWorktreesFileWatchers } from '../lib/worktrees-file-watcher';
-import { reconcileExternalWorktreeSnapshot } from '../lib/worktree-registry-reconciliation';
+import {
+  reconcileExternalWorktreeSnapshot,
+  rememberWorktreeRows,
+} from '../lib/worktree-registry-reconciliation';
 import {
   startPolling,
   syncTrackedWorkspaces,
@@ -331,7 +334,7 @@ function projectFirstProjectsLoadItems(
         worktreeInspectedCount++;
         let id: unknown;
         try {
-          id = worktrees[worktreeIndex]?.id;
+          id = worktrees[worktreeIndex]?.uuid;
         } catch {
           invalidIdCount++;
           continue;
@@ -496,11 +499,16 @@ export function registerProjectHandlers(
   const reconcileExternalSnapshot = (
     workspaceId: string,
     worktrees: Parameters<typeof reconcileExternalWorktreeSnapshot>[1],
+    previousWorktrees?: Parameters<typeof reconcileExternalWorktreeSnapshot>[2],
   ): void => {
     // The async body handles cleanup errors, but a synchronous throw before
     // its first await would otherwise become an unhandled rejection.
     trackDetachedWork(() =>
-      reconcileExternalWorktreeSnapshot(workspaceId, worktrees).catch(() => {
+      reconcileExternalWorktreeSnapshot(
+        workspaceId,
+        worktrees,
+        previousWorktrees,
+      ).catch(() => {
         // Reconciliation is retried on the next watcher event; never crash main.
       }),
     );
@@ -602,6 +610,9 @@ export function registerProjectHandlers(
           !mainWindow.isDestroyed() &&
           mainWindow.webContents === event.sender &&
           projectsLoadGenerations.get(event.sender) === generation;
+        for (const item of refreshedItems)
+          if (item.type !== 'cowork')
+            rememberWorktreeRows(item.id, item.worktrees);
         syncWorktreesFileWatchers(
           refreshedItems,
           getWindow,
@@ -847,6 +858,9 @@ export function registerProjectHandlers(
         syncTrackedWorkspaces(result.items, preservedWorkspaceIds);
         syncCodeGraphBaseRepositories(result.items, preservedWorkspaceIds);
         publishWorktreeLifecycleChange('projects-saved');
+        for (const item of result.items)
+          if (item.type !== 'cowork')
+            rememberWorktreeRows(item.id, item.worktrees);
         syncWorktreesFileWatchers(
           result.items,
           getWindow,

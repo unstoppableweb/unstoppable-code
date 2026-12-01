@@ -1272,8 +1272,9 @@ const SERVED_SETTINGS: ReadonlySet<string> = new Set(SERVED_TAB_SETTINGS);
 /**
  * Tab settings a cloud chat carries another way, or that mean nothing for
  * one, so a patch keeps them in the window instead of refusing (CAN-6646):
- * the model and its provider go by `chat.set_model`; the thinking level and
- * fast mode are the window's choices that ride each send; the rest belong to
+ * the model and its provider go by `chat.set_model`; the window keeps the
+ * explicit effort marker alongside the thinking level, and sends the level
+ * and fast mode with each turn. The rest belong to
  * this computer's runtime (its model config, billing routing, Claude
  * terminal view, local session and instructions, checkout repo). Pinned in
  * the golden, so a new setting is placed on purpose, never dropped silently.
@@ -1283,6 +1284,7 @@ export const WINDOW_TAB_SETTINGS: readonly string[] = [
   'providerType',
   'modelExplicitlyChosen',
   'thinkingLevel',
+  'thinkingLevelExplicit',
   'codexFastModeEnabled',
   'modelConfig',
   'billingExplicitlyChosen',

@@ -490,11 +490,11 @@ async function projectPipelineRoots(item: SidebarItem): Promise<string[]> {
   }
   if (item.type !== 'cowork') {
     for (const worktree of item.worktrees) {
-      roots.push(resolveWorktreeCwd(item.id, worktree.id));
+      roots.push(resolveWorktreeCwd(item.id, worktree.uuid));
       if (item.type === 'multi-repo')
         roots.push(
           ...item.repos.map((repo) =>
-            resolveWorktreeCwd(item.id, worktree.id, repo.id),
+            resolveWorktreeCwd(item.id, worktree.uuid, repo.id),
           ),
         );
     }

@@ -58,8 +58,6 @@ export const APP_CONTROL_RECIPES = {
     'focus-ring flex w-full min-w-0 items-center gap-2.5 rounded-row px-2 py-2 text-left hover:bg-subtle aria-expanded:bg-subtle pointer-coarse:min-h-11',
   'sidebar-account-picker':
     'focus-ring flex h-full min-w-0 flex-1 items-center gap-2 rounded-row text-left',
-  'sidebar-archived-entry':
-    'focus-ring flex min-h-8 min-w-0 flex-1 items-center gap-1.5 rounded-row py-1 pl-8 pr-1.5 text-left group-hover:pr-8 group-focus-within:pr-8',
   'sidebar-context-picker-row':
     'focus-ring flex h-8 w-full min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap rounded-row px-2 text-left text-s font-normal fg-primary hover:bg-subtle disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:min-h-11',
   'sidebar-context-picker-top':

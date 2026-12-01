@@ -19,20 +19,32 @@ import { useNavigationStore } from '@/stores/navigationStore';
 const CHAT_UNAVAILABLE = 'That chat is no longer available.';
 
 function request(scope: LocalMemoryScope): LocalMemoryScopeRequest {
-  return scope.scope === 'user'
-    ? { scope: 'user' }
-    : { scope: 'workspace', workspaceId: scope.workspaceId };
+  switch (scope.scope) {
+    case 'user':
+      return { scope: 'user' };
+    case 'workspace':
+      return { scope: 'workspace', workspaceId: scope.workspaceId };
+    case 'bot':
+      // Main checks the Bot and the sender before it resolves any folder.
+      return { scope: 'bot', botId: scope.botId };
+  }
 }
 
 function sameScope(
   left: LocalMemoryScopeRequest,
   right: LocalMemoryScopeRequest,
 ): boolean {
-  return (
-    left.scope === right.scope &&
-    (left.scope === 'user' ||
-      (right.scope === 'workspace' && left.workspaceId === right.workspaceId))
-  );
+  if (left.scope !== right.scope) return false;
+  switch (left.scope) {
+    case 'user':
+      return true;
+    case 'workspace':
+      return (
+        right.scope === 'workspace' && left.workspaceId === right.workspaceId
+      );
+    case 'bot':
+      return right.scope === 'bot' && left.botId === right.botId;
+  }
 }
 
 const CHAT_SOURCES = new Set(['live', 'worktree-archive', 'cowork-archive']);

@@ -31,7 +31,10 @@ import {
   getUncommittedDiff,
 } from './git';
 import { readChatTabsFile } from './chat-tabs-reader';
-import { resolveWorktreeCwd } from './resolve-worktree';
+import {
+  resolveWorktreeCwd,
+  resolveWorktreeSummaryFilePath,
+} from './resolve-worktree';
 import {
   isCoworkWorkspace,
   isMultiRepoWorkspace,
@@ -45,6 +48,7 @@ import {
   type WorktreeSummaryWriteResult,
 } from './worktree-summary-persistence';
 import { getWorkspaceWorktreeRepoDir } from './paths';
+import { isUnavailableLocalModel } from './model-availability';
 import { isModelBlockedByStoredPolicy } from './model-policy-state';
 import { resolveHelperWorkOwner } from '../ollama/helper-invocation';
 import { isHelperNoBillingSourceError } from '../agents/helper-no-billing-source';
@@ -74,6 +78,10 @@ import {
   applyGeneratedDisplayLabel,
   readWorktreeDisplayLabelContext,
 } from './worktree-display-label';
+import {
+  guardBotEntryPaths,
+  isCustomBotProject,
+} from '../bots/bot-entry-guard';
 
 const NO_WINDOW = (): BrowserWindow | null => null;
 
@@ -193,7 +201,19 @@ export async function generateDesktopWorktreeSummary(
     if (!preferences.worktreeSummaryEnabled) {
       return { result: 'skipped' };
     }
+    // A local (Ollama) summary model that cannot run right now is kept as
+    // chosen, never swapped for a hosted one. Skip before any audit entry, so
+    // repeated runs add none; the stored summary stays as it was and the next
+    // run after the model is back generates it.
+    if (isUnavailableLocalModel(preferences.worktreeSummaryModel)) {
+      return { result: 'skipped' };
+    }
 
+    if (isCustomBotProject(projectId)) {
+      await guardBotEntryPaths(projectId, [
+        resolveWorktreeSummaryFilePath(projectId, worktreeId),
+      ]);
+    }
     const chatTabs = await readChatTabsFile(projectId, worktreeId);
     const currentTurnCount = countUserTurns(chatTabs);
     if (currentTurnCount === 0) {

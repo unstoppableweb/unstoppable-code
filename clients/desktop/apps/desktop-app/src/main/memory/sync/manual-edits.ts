@@ -16,6 +16,7 @@ import {
   isMemoryMarkdownFileName,
   isNodeError,
   readMemoryFile,
+  assertMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
 import { readMemorySyncState, sha256Hex } from './replica-files';
 
@@ -104,10 +105,11 @@ export function fitMemoryCommit(
 
 async function liveDocumentPaths(scopeDir: string): Promise<string[]> {
   const paths =
-    (await readMemoryFile(join(scopeDir, MEMORY_INDEX_PATH))) === null
+    (await readMemoryFile(join(scopeDir, MEMORY_INDEX_PATH), scopeDir)) === null
       ? []
       : [MEMORY_INDEX_PATH];
   try {
+    await assertMemoryAccessContained(scopeDir, join(scopeDir, 'topics'));
     for (const entry of await readdir(join(scopeDir, 'topics'), {
       withFileTypes: true,
     })) {
@@ -128,7 +130,7 @@ async function readNormalized(
   scopeDir: string,
   path: string,
 ): Promise<{ text: string | null } | null> {
-  const file = await readMemoryFile(join(scopeDir, path));
+  const file = await readMemoryFile(join(scopeDir, path), scopeDir);
   if (file === null) return null;
   return {
     text: file.text === null ? null : normalizeMemoryDocumentContent(file.text),

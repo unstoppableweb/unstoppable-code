@@ -3,26 +3,42 @@
 // `core.workspace.*` and `core.worktree.*` list/get as Electron main's adapter
 // does over its own reads of the same fixture root and the same capture:
 // items, refusals, provenance filters, publishable revisions and continuation.
+// CAN-8350 (CAN-7153 PR 2): the daemon's query module, through a dispatcher
+// over its W5 read model, answers every page and refusal alike, cold (a fresh
+// capture) and warm (the read model's served capture).
 // It lives here because it compares against the desktop adapter, which
 // core-runtime cannot import. Divergences only Electron main can decide are
 // declared in the last block, each with a test where the fixture root can
 // produce it.
 import { createHash } from 'node:crypto';
+import {
+  canopyInvalidHandlerResultError,
+  canopyUnexpectedError,
+  createRuntimeProfileGraph,
+} from '@canopy/core-runtime';
+import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
+import { createW5CommitEventSource } from '@canopy/core-runtime/node/w5/commit-events';
+import type { W5DaemonReadWork } from '@canopy/core-runtime/node/w5/daemon-read-model';
+import { createCoreWorkspaceReadModule } from '@canopy/core-runtime/node/workspace/core-workspace-read-module';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  CORE_QUERY_DEFINITIONS,
   CORE_WORKSPACE_ACTIVITY_SECTION_IDS,
   type CanopyCallerDescriptor,
   type CanopyQueryParams,
 } from '@canopy/protocol/canopy-core';
 import { DEFAULT_ACTIVITY_SECTION_ORDER } from '@canopy/desktop-shared/constants/activity';
-import type {
-  W5CaptureFile,
-  W5CaptureResult,
-  W5FileImage,
+import {
+  isW5CaptureWorkspaceId,
+  type W5CaptureFile,
+  type W5CaptureRequest,
+  type W5CaptureResult,
+  type W5FileImage,
 } from '@canopy/core-runtime/node/w5/commit-log/capture-contract';
 import { classifyW5RevisionEligibility } from '@canopy/core-runtime/node/w5/commit-log/eligibility';
 import { readNodeW5File } from '@canopy/core-runtime/node/w5/file-store';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { createW5RecordImageReaders } from '@canopy/core-runtime/node/w5/record-image-repositories';
 import { createCoreReadSnapshotStore } from '@canopy/core-runtime/node/workspace/core-workspace-read-snapshots';
 import { setLoginShellProbe } from '@canopy/execution-engine/node/pipelines/config-paths';
@@ -76,6 +92,7 @@ import {
   type CoreWorkspaceReadFilter as DesktopReadFilter,
 } from '../core-workspace-read-provenance';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../desktop-runtime-identity';
+import type { W5ReadViewOutcome } from '../../lib/w5-read-view';
 
 jest.setTimeout(60_000);
 
@@ -328,7 +345,14 @@ async function allPages(
   return pages.map(withoutCursor);
 }
 
-function desktopServices(capture: W5CaptureResult): CoreWorkspaceReadServices {
+function desktopServices(
+  capture: W5CaptureResult,
+  view: W5ReadViewOutcome = {
+    status: 'captured',
+    capture,
+    uncapturedReads: [],
+  },
+): CoreWorkspaceReadServices {
   return {
     readAllSidebarItems: () =>
       readAllSidebarItems({ persistRemovalCleanup: false }),
@@ -345,21 +369,21 @@ function desktopServices(capture: W5CaptureResult): CoreWorkspaceReadServices {
     readEffectiveWorkspaceConfig,
     readAllSidebarItemsSnapshot: () =>
       readAllSidebarItemsSnapshot({ persistRemovalCleanup: false }),
-    readView: (_request, work) =>
-      work({ status: 'captured', capture, uncapturedReads: [] }),
+    readView: (_request, work) => work(view),
   };
 }
 
 async function desktopAnswer(
   capture: W5CaptureResult,
   query: Query,
+  view?: W5ReadViewOutcome,
 ): Promise<Answer> {
   let detail: CoreWorkspaceReadDetail | undefined;
   const record = (_result: unknown, read?: CoreWorkspaceReadDetail): void => {
     detail ??= read;
   };
   const adapter = createCoreWorkspaceAdapter(
-    desktopServices(capture),
+    desktopServices(capture, view),
     {
       captureSidebar: record,
       captureConfig: record,
@@ -543,19 +567,269 @@ async function sharedAnswer(
   }
 }
 
+/** What a wire answer carries: its pages, or its refusal. */
+function wireAnswer(answer: Answer): unknown {
+  return answer.ok ? { ok: true, pages: answer.pages } : answer;
+}
+
+/**
+ * A handler's answer as a dispatcher sends it: each page through the result
+ * schema, or the invalid-result refusal, as both hosts' dispatchers do.
+ */
+function dispatched(query: Query, answer: Answer): unknown {
+  if (!answer.ok) return answer;
+  const { result } = CORE_QUERY_DEFINITIONS[query.operation];
+  const pages: unknown[] = [];
+  for (const page of answer.pages) {
+    // A placeholder token where the page continued, as the wire carries one.
+    const parsed = result.safeParse(
+      page && typeof page === 'object' && 'nextCursor' in page
+        ? { ...page, nextCursor: page.nextCursor ? 'A'.repeat(32) : null }
+        : page,
+    );
+    if (!parsed.success)
+      return { ok: false, error: canopyInvalidHandlerResultError().payload };
+    pages.push(withoutCursor(parsed.data));
+  }
+  return { ok: true, pages };
+}
+
+const refused = (): Promise<never> =>
+  Promise.reject(new Error('The fixture host only captures'));
+
+/**
+ * The fixture's capture of `request` alone, as a host returns it: the
+ * index, the request's files, then those discovery follows, each absent
+ * where the fixture root has no file.
+ */
+function captureFor(
+  fixture: W5CaptureResult,
+  request: W5CaptureRequest,
+): W5CaptureResult {
+  const wanted = new Map<string, W5CaptureFile>();
+  const add = (file: W5CaptureFile): void => {
+    if (!wanted.has(fileKey(file))) wanted.set(fileKey(file), file);
+  };
+  if (request.discoverWorkspaces) add({ kind: 'index' });
+  request.files.forEach(add);
+  let discovery: W5CaptureResult['discovery'] = 'not-requested';
+  if (request.discoverWorkspaces) {
+    const index = fixture.files.find((file) => file.kind === 'index');
+    let ids: unknown;
+    try {
+      ids =
+        index?.state === 'present'
+          ? Reflect.get(
+              JSON.parse(Buffer.from(index.base64, 'base64').toString('utf8')),
+              'workspaces',
+            )
+          : undefined;
+    } catch {
+      ids = null;
+    }
+    if (index?.state !== 'present') discovery = 'unavailable';
+    else if (!Array.isArray(ids)) discovery = 'invalid-index';
+    else {
+      discovery = 'complete';
+      for (const entry of ids) {
+        const id: unknown =
+          entry && typeof entry === 'object' ? Reflect.get(entry, 'id') : null;
+        if (typeof id !== 'string' || !isW5CaptureWorkspaceId(id)) {
+          discovery = 'invalid-index';
+          continue;
+        }
+        add({ kind: 'manifest', workspaceId: id });
+        add({ kind: 'worktrees', workspaceId: id });
+      }
+    }
+  }
+  const files = Array.from(wanted.values());
+  const keys = new Set(files.map(fileKey));
+  return {
+    files: files.map(
+      (file) =>
+        fixture.files.find((image) => fileKey(image) === fileKey(file)) ?? {
+          ...file,
+          state: 'absent',
+        },
+    ),
+    discovery,
+    log: {
+      ...fixture.log,
+      files: fixture.log.files.filter((row) => keys.has(fileKey(row.file))),
+      chains: files.map(
+        (file) =>
+          fixture.log.chains.find(
+            (chain) => fileKey(chain.file) === fileKey(file),
+          ) ?? { file, decisions: 0, startsAbsent: false, discontinuities: 0 },
+      ),
+    },
+  };
+}
+
+/**
+ * The daemon's query module over a host whose every capture is `capture`,
+ * through a dispatcher, as the daemon composes it.
+ */
+async function startDaemonReads(
+  capture: W5CaptureResult,
+  refuse?: () => Error,
+): Promise<{
+  answer(query: Query, as?: CanopyCallerDescriptor): Promise<Answer>;
+  /** Repeats `query` until the read model serves it from its cache. */
+  warm(query: Query): Promise<boolean>;
+  work: W5DaemonReadWork[];
+  close(): Promise<void>;
+}> {
+  const work: W5DaemonReadWork[] = [];
+  const events = createW5CommitEventSource({
+    host: {
+      root: getWorkspacesRootDir(),
+      capture: (request) =>
+        refuse
+          ? Promise.reject(refuse())
+          : Promise.resolve(structuredClone(captureFor(capture, request))),
+      recoveryReport: refused,
+      commit: refused,
+      lookupReceipt: refused,
+      reserve: refused,
+      updateReservationDiagnostics: refused,
+      releaseReservation: refused,
+      markReservationRecoveryRequired: refused,
+      revision: refused,
+    },
+    epoch: 'runtime:can-8350',
+  });
+  const runtime = createRuntimeProfileGraph({
+    profile: 'core',
+    identity: {
+      runtimeId: 'can-8350',
+      hostId: 'local',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    },
+    modules: [
+      createCoreWorkspaceReadModule({
+        events,
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+        onWork: (kind) => work.push(kind),
+      }),
+    ],
+    phaseDeadlineMs: 5_000,
+  });
+  await runtime.start();
+  const dispatch = (
+    query: Query,
+    cursor?: string,
+    as: CanopyCallerDescriptor = caller,
+  ): Promise<unknown> => {
+    switch (query.operation) {
+      case 'core.workspace.list':
+        return runtime.dispatcher.query(
+          query.operation,
+          { ...query.params, cursor: cursor ?? query.params.cursor },
+          { caller: as },
+        );
+      case 'core.worktree.list':
+        return runtime.dispatcher.query(
+          query.operation,
+          { ...query.params, cursor: cursor ?? query.params.cursor },
+          { caller: as },
+        );
+      case 'core.workspace.get':
+        return runtime.dispatcher.query(query.operation, query.params, {
+          caller: as,
+        });
+      case 'core.worktree.get':
+        return runtime.dispatcher.query(query.operation, query.params, {
+          caller: as,
+        });
+    }
+  };
+  const answer = async (
+    query: Query,
+    as?: CanopyCallerDescriptor,
+  ): Promise<Answer> => {
+    try {
+      const pages = await allPages(
+        await dispatch(query, undefined, as),
+        (cursor) => dispatch(query, cursor, as),
+      );
+      return {
+        ok: true,
+        pages,
+        filters: [],
+        resources: [],
+        revisions: new Map(),
+      };
+    } catch (error) {
+      return { ok: false, error: payloadOf(error) };
+    }
+  };
+  return {
+    answer,
+    work,
+    async warm(query) {
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        const before = work.length;
+        await answer(query);
+        if (work.slice(before).includes('served')) return true;
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      return false;
+    },
+    close: () => runtime.shutdown('test').then(() => undefined),
+  };
+}
+
 async function expectSameAnswers(
   capture: W5CaptureResult,
   queries: readonly Query[],
 ): Promise<Answer[]> {
   const answers: Answer[] = [];
-  for (const query of queries) {
-    const desktop = await desktopAnswer(capture, query);
-    const shared = await sharedAnswer(capture, query);
-    expect({ query, answer: shared }).toEqual({ query, answer: desktop });
-    answers.push(shared);
+  const cold = await startDaemonReads(capture);
+  const warm = await startDaemonReads(capture);
+  // An index discovery cannot follow is never served; its reads stay fresh.
+  await warm.warm({ operation: 'core.workspace.list', params: {} });
+  try {
+    for (const query of queries) {
+      const desktop = await desktopAnswer(capture, query);
+      const shared = await sharedAnswer(capture, query);
+      expect({ query, answer: shared }).toEqual({ query, answer: desktop });
+      // Each cold query is the read model's first: it captures fresh.
+      const fresh = await startDaemonReads(capture);
+      const daemonCold = await fresh.answer(query);
+      // Refused before any read, or read from one fresh capture.
+      expect(
+        fresh.work.filter(
+          (kind) => kind === 'fresh-capture' || kind === 'served',
+        ),
+      ).toEqual(fresh.work.length ? ['fresh-capture'] : []);
+      await fresh.close();
+      const expected = dispatched(query, shared);
+      expect({ query, cold: wireAnswer(daemonCold) }).toEqual({
+        query,
+        cold: expected,
+      });
+      expect({ query, again: wireAnswer(await cold.answer(query)) }).toEqual({
+        query,
+        again: expected,
+      });
+      expect({ query, warm: wireAnswer(await warm.answer(query)) }).toEqual({
+        query,
+        warm: expected,
+      });
+      answers.push(shared);
+    }
+    warmServed = warm.work.filter((kind) => kind === 'served').length;
+  } finally {
+    await cold.close();
+    await warm.close();
   }
   return answers;
 }
+
+/** How many queries the last warm read model served from its cache. */
+let warmServed = 0;
 
 /** Every query the fixture's ids reach, scoped and unscoped. */
 function queriesFor(spec: {
@@ -595,7 +869,10 @@ function queriesFor(spec: {
       params: { scope: { organizationId: ORG } },
     },
     ...[
-      ...worktrees,
+      ...worktrees.map((worktree) => ({
+        ...worktree,
+        worktreeId: legacyUuid(worktree.workspaceId, worktree.worktreeId),
+      })),
       { workspaceId: workspaceIds[0] ?? 'x', worktreeId: 'missing' },
     ].flatMap(({ workspaceId, worktreeId }): Query[] => [
       { operation: 'core.worktree.get', params: { worktreeId } },
@@ -615,13 +892,20 @@ function queriesFor(spec: {
   ];
 }
 
+const ROW_CREATED_AT = '2026-09-01T00:00:00Z';
+
+/** The UUID every reader derives for the legacy (version 1) row `name`. */
+function legacyUuid(workspaceId: string, name: string): string {
+  return deriveWorktreeUuid(workspaceId, name, ROW_CREATED_AT);
+}
+
 const row = (
   id: string,
   extra: Record<string, unknown> = {},
 ): Record<string, unknown> & { createdAt: string } => ({
   id,
   branchName: `branch-${id}`,
-  createdAt: '2026-09-01T00:00:00Z',
+  createdAt: ROW_CREATED_AT,
   ...extra,
 });
 
@@ -814,6 +1098,24 @@ describe('the shared projection answers as the desktop adapter (CAN-7239)', () =
         ],
       }),
     );
+    // The warm read model served most of them from its cache.
+    expect(warmServed).toBeGreaterThan(answers.length / 2);
+    const [brokenList, brokenGet] = await expectSameAnswers(capture, [
+      {
+        operation: 'core.workspace.list',
+        params: { scope: { workspaceId: 'cowork-broken' } },
+      },
+      {
+        operation: 'core.workspace.get',
+        params: { workspaceId: 'cowork-broken' },
+      },
+    ]);
+    if (!brokenList.ok || !brokenGet.ok)
+      throw new Error('Unreadable Cowork projections must answer both reads');
+    expect(brokenList.pages).toMatchObject([{ items: [] }]);
+    expect(brokenList.filters).toContain('unprojected');
+    expect(brokenGet.resources).toHaveLength(1);
+    expect(brokenGet.resources[0]?.filters).toContain('fallback');
     // The fixture reaches the rules it is for, not only refusals.
     const filters = new Set(
       answers.flatMap((answer) => (answer.ok ? answer.filters : [])),
@@ -1075,10 +1377,13 @@ describe('the shared projection answers as the desktop adapter (CAN-7239)', () =
           operation: 'core.worktree.list',
           params: { scope: { organizationId: ORG }, pageSize: 50 },
         },
-        { operation: 'core.worktree.get', params: { worktreeId: 'wt-1' } },
         {
           operation: 'core.worktree.get',
-          params: { worktreeId: `wt-${rows}` },
+          params: { worktreeId: legacyUuid('ws-1', 'wt-1') },
+        },
+        {
+          operation: 'core.worktree.get',
+          params: { worktreeId: legacyUuid('ws-1', `wt-${rows}`) },
         },
         { operation: 'core.workspace.get', params: { workspaceId: 'ws-2' } },
         { operation: 'core.workspace.get', params: { workspaceId: 'ws-7' } },
@@ -1145,6 +1450,112 @@ describe('the shared projection answers as the desktop adapter (CAN-7239)', () =
   });
 });
 
+describe("the daemon's read model fails and falls back as desktop (CAN-8350)", () => {
+  const fixture = (): W5CaptureResult =>
+    writeRoot({
+      index: [entry('a', 'multi-repo', 0)],
+      manifests: { a: { version: 1, type: 'multi-repo', owner: owner(ORG) } },
+      worktrees: { a: [row('wt-1'), row('wt-2')] },
+    });
+  const queries = (): Query[] =>
+    queriesFor({
+      workspaceIds: ['a'],
+      worktrees: [{ workspaceId: 'a', worktreeId: 'wt-1' }],
+    });
+
+  test.each(['capture-failed', 'root-unavailable', 'root-changed'] as const)(
+    'a %s capture fails the query with its own error',
+    async (reason) => {
+      const capture = fixture();
+      const failure = (): Error =>
+        reason === 'capture-failed'
+          ? new Error('The W5 worker failed.')
+          : new W5CommitRefusedError('invalid-state', 'refused', {
+              capture: reason,
+            });
+      const daemon = await startDaemonReads(capture, failure);
+      try {
+        for (const query of queries()) {
+          const desktop = await desktopAnswer(capture, query, {
+            status: 'uncaptured',
+            reason,
+            error: failure(),
+          });
+          if (desktop.ok)
+            throw new Error('A failed capture must fail the query');
+          // Both dispatchers answer an untyped failure as `internal`; its
+          // diagnostic keeps the class and frames, never the message or a path.
+          const expected = canopyUnexpectedError(
+            desktop.error,
+            CORE_QUERY_DEFINITIONS[query.operation].error,
+          ).payload;
+          const answer = await daemon.answer(query);
+          const withoutFrames = (value: unknown): unknown =>
+            JSON.parse(JSON.stringify(value), (key, field: unknown) =>
+              key === 'frames' ? [] : field,
+            );
+          expect({ query, answer: withoutFrames(answer) }).toEqual({
+            query,
+            answer: withoutFrames({ ok: false, error: expected }),
+          });
+        }
+      } finally {
+        await daemon.close();
+      }
+    },
+  );
+
+  test('a caller without the read grants is denied before any read', async () => {
+    const daemon = await startDaemonReads(fixture());
+    try {
+      for (const query of queries())
+        expect({
+          query,
+          answer: await daemon.answer(query, { ...caller, grants: [] }),
+        }).toMatchObject({
+          query,
+          answer: { ok: false, error: { kind: 'permission_denied' } },
+        });
+      expect(daemon.work).toEqual([]);
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  test.each(['unsupported-platform', 'confinement-unavailable'] as const)(
+    'an %s capture reads live, as desktop does',
+    async (reason) => {
+      const capture = fixture();
+      const daemon = await startDaemonReads(
+        capture,
+        () =>
+          new W5CommitRefusedError('invalid-state', 'refused', {
+            capture: reason,
+          }),
+      );
+      try {
+        for (const query of queries()) {
+          const desktop = await desktopAnswer(capture, query, {
+            status: 'uncaptured',
+            reason,
+          });
+          expect({
+            query,
+            answer: wireAnswer(await daemon.answer(query)),
+          }).toEqual({
+            query,
+            answer: dispatched(query, desktop),
+          });
+        }
+        expect(daemon.work).toContain('live');
+        expect(daemon.work).not.toContain('served');
+      } finally {
+        await daemon.close();
+      }
+    },
+  );
+});
+
 // --- Declared divergences ------------------------------------------------------
 
 /*
@@ -1157,8 +1568,8 @@ describe('the shared projection answers as the desktop adapter (CAN-7239)', () =
  *   desktop leaves out of a listing (`unprojected`);
  * - worktree row fields of the wrong JSON type, which the desktop projects
  *   raw for its dispatcher to refuse, and the W5 read leaves unset;
- * - manifests the desktop config normalizers reject (`unprojected`, or
- *   `fallback` for Cowork), and a failed Cowork work-entry read. These need
+ * - manifests the desktop config normalizers reject (`unprojected` in lists,
+ *   `fallback` on direct reads), and a failed Cowork work-entry read. These need
  *   host failures the fixture root cannot produce (the work-entry read
  *   already falls back to no entries), so they have no test here.
  * The tests below pin the first four, so a change to either side is seen.
@@ -1193,7 +1604,7 @@ describe('declared desktop-only divergences', () => {
     });
     markWorkspaceWorktreeRecentlyRemoved(
       'tombstoned',
-      'wt-gone',
+      legacyUuid('tombstoned', 'wt-gone'),
       row('wt-gone').createdAt,
     );
     const { desktop, shared } = await both(capture, {
@@ -1205,7 +1616,9 @@ describe('declared desktop-only divergences', () => {
     expect(pageItems(desktop)).toHaveLength(1);
     expect(pageItems(shared)).toEqual([
       ...pageItems(desktop),
-      expect.objectContaining({ worktreeId: 'wt-gone' }),
+      expect.objectContaining({
+        worktreeId: legacyUuid('tombstoned', 'wt-gone'),
+      }),
     ]);
   });
 
@@ -1337,7 +1750,7 @@ describe('declared desktop-only divergences', () => {
     });
     const { desktop, shared } = await both(capture, {
       operation: 'core.worktree.get',
-      params: { worktreeId: 'wt-1' },
+      params: { worktreeId: legacyUuid('typed', 'wt-1') },
     });
     expect(desktop.ok && desktop.pages[0]).toMatchObject({
       name: 7,

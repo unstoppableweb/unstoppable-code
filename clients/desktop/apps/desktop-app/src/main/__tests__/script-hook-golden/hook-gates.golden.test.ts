@@ -214,9 +214,9 @@ function config(
 function worktreesWithPaused(
   pausedHookKeys: string[],
 ): Awaited<ReturnType<typeof readWorkspaceWorktrees>> {
-  return [{ id: 'w-1', pausedHookKeys }] as unknown as Awaited<
-    ReturnType<typeof readWorkspaceWorktrees>
-  >;
+  return [
+    { uuid: 'w-1', displayName: 'w-1', pausedHookKeys },
+  ] as unknown as Awaited<ReturnType<typeof readWorkspaceWorktrees>>;
 }
 
 async function settle(): Promise<void> {
@@ -393,7 +393,11 @@ describe('CAN-5062 golden: automatic hook paused gate', () => {
   it('skips the hook when the stored paused hooks are not a list of keys', async () => {
     mockedReadWorkspaceConfig.mockResolvedValue(config({ [TRIGGER]: ACTIONS }));
     mockedReadWorkspaceWorktrees.mockResolvedValue([
-      { id: 'w-1', pausedHookKeys: 'project:worktree:precommit:failure' },
+      {
+        uuid: 'w-1',
+        displayName: 'w-1',
+        pausedHookKeys: 'project:worktree:precommit:failure',
+      },
     ] as unknown as Awaited<ReturnType<typeof readWorkspaceWorktrees>>);
     mockedRunHook.mockImplementationOnce(actualRunHook);
 

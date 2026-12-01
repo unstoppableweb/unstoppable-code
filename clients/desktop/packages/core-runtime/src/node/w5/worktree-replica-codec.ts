@@ -119,20 +119,22 @@ function repository(
   value: unknown,
   workspaceId: string,
   worktreeId: string,
+  savedReferences: readonly string[],
 ): WorktreeRepositoryReplica {
   if (!isJsonObject(value) || !isJsonObject(value.targetId))
     throw new Error('Invalid replica');
   const authorityId = id(value.authorityId);
   if (
     value.workspaceId !== workspaceId ||
-    value.worktreeId !== worktreeId ||
+    typeof value.worktreeId !== 'string' ||
+    !savedReferences.includes(value.worktreeId) ||
     value.targetId.primaryAuthorityId !== authorityId
   )
     throw new Error('Mismatched replica identity');
   return {
     authorityId,
     workspaceId: id(value.workspaceId),
-    worktreeId: id(value.worktreeId),
+    worktreeId: id(worktreeId),
     repoId:
       value.repoId === WORKSPACE_ROOT_REPO_ID
         ? WORKSPACE_ROOT_REPO_ID
@@ -156,11 +158,17 @@ function repository(
   };
 }
 
-/** Rebuild known fields only: raw extensions must never reach the typed projection. */
+/**
+ * Rebuild known fields only: raw extensions must never reach the typed
+ * projection. A replica recorded before UUID IDs names its worktree by the
+ * worktree's ID of that time, which is now its storage key, so each entry may
+ * name any of `savedReferences`; the projection carries the current ID.
+ */
 export function parseWorktreeReplica(
   value: unknown,
   workspaceId: string,
   worktreeId: string,
+  savedReferences: readonly string[] = [worktreeId],
 ): WorktreeReplicaState {
   if (value === undefined) return { state: 'never-recorded' };
   try {
@@ -172,7 +180,7 @@ export function parseWorktreeReplica(
     )
       throw new Error('Invalid replica set');
     const repositories = value.repositories.map((entry: unknown) =>
-      repository(entry, workspaceId, worktreeId),
+      repository(entry, workspaceId, worktreeId, savedReferences),
     );
     if (
       new Set(repositories.map((entry) => entry.repoId)).size !==

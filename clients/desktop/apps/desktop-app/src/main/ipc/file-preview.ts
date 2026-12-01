@@ -75,6 +75,7 @@ import {
 } from '../shared-containers/read/viewer-root';
 import { getSharedContainerReader } from '../shared-containers/read/reader';
 import { resolveRemoteControlFileLink } from '../services/files-service';
+import { guardBotEntry, guardStoredBotPath } from '../bots/bot-entry-guard';
 
 type FileContentKind = FilePreviewResponse['kind'];
 
@@ -1047,12 +1048,14 @@ export function registerFilePreviewHandlers(
             request.workspaceTarget,
           );
         }
-        let absolutePath = request.absolutePath;
+        // BOTS-49: an unscoped read of a custom Bot's folder needs an active
+        // Bot and never reaches through a link.
+        let absolutePath = await guardStoredBotPath(request.absolutePath);
         let fileHandle: FileHandle | undefined;
         let fileStat: Stats;
         try {
           if (request.allowedRoot === 'codex-generated-images') {
-            const opened = await openCodexGeneratedImage(request.absolutePath);
+            const opened = await openCodexGeneratedImage(absolutePath);
             absolutePath = opened.absolutePath;
             fileHandle = opened.fileHandle;
             fileStat = opened.fileStat;
@@ -1123,6 +1126,8 @@ export function registerFilePreviewHandlers(
           validateId(request.worktreeId, 'worktreeId');
           assertWritableScope(request.projectId);
           validateAbsolutePath(request.absolutePath, 'absolutePath');
+          // BOTS-49: a custom Bot's file is written only inside its folder.
+          await guardBotEntry(request.projectId, [request.absolutePath]);
 
           if (request.createOnly === true || request.encoding === 'base64') {
             const bytes = decodeImageSave(request);

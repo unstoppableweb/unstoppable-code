@@ -1,0 +1,375 @@
+import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import type { DesktopSettingsSearchEntry } from './types';
+
+/**
+ * Search entries for the providers, models, permissions, personalization
+ * tabs. `scrollTo` names the row's control (or the row, for a card or a
+ * list) on the tab. Rows that show only in some states (a provider not
+ * released yet, flagged Claude modes, Learn from chats, the proxy before
+ * Labs turns it on) open the tab at its top when their control is not there.
+ */
+export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
+  // Providers
+  {
+    id: 'agents-provider-claude',
+    label: 'Claude',
+    tabId: 'providers',
+    keywords: 'anthropic sign in account change account',
+    scrollTo: 'settings-provider-claude',
+  },
+  {
+    id: 'claude-max-turns',
+    label: 'Maximum turns',
+    tabId: 'providers',
+    keywords: 'claude turn limit limit chat turns resume',
+    scrollTo: 'settings-claude-max-turns',
+  },
+  {
+    id: 'claude-mods',
+    label: 'Turn off every Mod',
+    tabId: 'providers',
+    keywords: 'claude mods plugins kill switch',
+    scrollTo: 'claude-mods-kill-switch',
+    shown: (facts) => facts.claudeMods,
+  },
+  {
+    id: 'claude-native-caffeinate',
+    label: 'Prevent Claude native caffeinate',
+    tabId: 'providers',
+    keywords: 'claude sleep macos caffeinate performance',
+    scrollTo: 'settings-claude-prevent-native-caffeinate',
+    shown: (facts) => facts.macOS,
+  },
+  {
+    id: 'claude-chat-mode',
+    label: 'Chat mode',
+    tabId: 'providers',
+    keywords: 'claude terminal auto claude code worktree standalone chats',
+    scrollTo: 'settings-claude-default-chat-mode',
+    shown: (facts) => facts.claudeTuiChats,
+  },
+  {
+    id: 'claude-workers',
+    label: 'Claude workers',
+    tabId: 'providers',
+    keywords:
+      'claude terminal background tasks workflow steps maximum concurrent workers',
+    scrollTo: 'settings-claude-background-processes-mode',
+    shown: (facts) => facts.claudeTuiWorkers,
+  },
+  {
+    id: 'agents-provider-codex',
+    label: 'Codex',
+    tabId: 'providers',
+    keywords: 'openai chatgpt sign in account change account',
+    scrollTo: 'settings-provider-codex',
+  },
+  {
+    id: 'codex-speed',
+    label: 'Default speed',
+    tabId: 'providers',
+    keywords: 'codex fast mode ultra fast',
+    scrollTo: 'settings-codex-fast-mode-default',
+  },
+  {
+    id: 'codex-context',
+    label: 'Default context window',
+    tabId: 'providers',
+    keywords: 'codex 272k maximum context cost',
+    scrollTo: 'settings-codex-context-window-default',
+  },
+  {
+    id: 'codex-subagents',
+    label: 'Subagents',
+    tabId: 'providers',
+    keywords: 'codex multi-agent delegate',
+    scrollTo: 'settings-codex-subagents',
+  },
+  {
+    id: 'codex-max-subagents',
+    label: 'Maximum concurrent subagents',
+    tabId: 'providers',
+    keywords: 'codex multi-agent limit',
+    scrollTo: 'settings-codex-max-concurrent-subagents',
+  },
+  {
+    id: 'agents-provider-ollama',
+    label: 'Ollama',
+    tabId: 'providers',
+    keywords: 'local models server install download test connection',
+    scrollTo: 'settings-provider-ollama',
+    shown: (facts) => facts.providers.ollama,
+  },
+  {
+    id: 'ollama-mode',
+    label: 'Ollama mode',
+    tabId: 'providers',
+    keywords: 'ollama managed manual server',
+    scrollTo: 'ollama-setup',
+    shown: (facts) => facts.providers.ollama,
+  },
+  {
+    id: 'ollama-port',
+    label: 'Ollama port',
+    tabId: 'providers',
+    keywords: 'ollama server port 127.0.0.1',
+    scrollTo: 'ollama-port-input',
+    shown: (facts) => facts.providers.ollama,
+  },
+  {
+    id: 'ollama-models',
+    label: 'Ollama models',
+    tabId: 'providers',
+    keywords: 'ollama pull model installed models delete',
+    scrollTo: 'ollama-model-list',
+    shown: (facts) => facts.providers.ollama,
+  },
+  {
+    id: 'agents-provider-cursor',
+    label: 'Cursor',
+    tabId: 'providers',
+    keywords: 'grok unify sign in connect change account labs',
+    scrollTo: 'cursor-connection',
+    shown: (facts) => facts.providers.cursor,
+  },
+  {
+    id: 'agents-provider-copilot',
+    label: 'GitHub Copilot',
+    tabId: 'providers',
+    keywords: 'connect sign in labs',
+    scrollTo: 'copilot-connection',
+    shown: (facts) => facts.providers.copilot,
+  },
+  {
+    id: 'agents-provider-opencode',
+    label: 'OpenCode',
+    tabId: 'providers',
+    keywords: 'connect sign in labs',
+    scrollTo: 'opencode-connection',
+    shown: (facts) => facts.providers.opencode,
+  },
+  {
+    id: 'agents-provider-antigravity',
+    label: 'Antigravity',
+    tabId: 'providers',
+    keywords: 'google gemini subscription sign in labs',
+    scrollTo: 'google-subscription-connection',
+    shown: (facts) => facts.providers.antigravity,
+  },
+  {
+    id: 'agents-provider-gateway',
+    label: 'AI gateway',
+    tabId: 'providers',
+    keywords: 'api key token organization models',
+    scrollTo: 'settings-providers',
+  },
+  {
+    id: 'agents-provider-account-proxy',
+    label: 'Multi-account proxy',
+    tabId: 'providers',
+    keywords: 'cliproxyapi accounts routing subscriptions use turn on off',
+    scrollTo: 'settings-account-proxy-section',
+    shown: (facts) => facts.providers.accountProxy,
+  },
+  // Models
+  {
+    id: 'agents-default-model',
+    label: 'Default model',
+    tabId: 'models',
+    keywords: 'Default provider default code model default chat model',
+    scrollTo: 'settings-models-default-model-select',
+  },
+  {
+    id: 'agents-default-thinking',
+    label: 'Thinking',
+    tabId: 'models',
+    keywords: 'Default effort reasoning level',
+    scrollTo: 'settings-models-default-thinking-select',
+    shown: (facts) => facts.defaultThinking,
+  },
+  {
+    id: 'models-credits',
+    label: 'Model on credits',
+    tabId: 'models',
+    keywords: 'Default ai credits lane gateway automatic',
+    scrollTo: 'settings-models-credits-model-select',
+    shown: (facts) => facts.creditsModel,
+  },
+  {
+    id: 'models-small-tasks',
+    label: 'Small tasks model',
+    tabId: 'models',
+    keywords:
+      'Default chat title model conversation handoff cron generation if command plan parsing worktree summary',
+    scrollTo: 'settings-models-small-tasks-select',
+  },
+  {
+    id: 'models-code-review',
+    label: 'Code review',
+    tabId: 'models',
+    keywords: 'Per-task models code review model automatic same as default',
+    scrollTo: 'settings-models-code-review-select',
+  },
+  {
+    id: 'models-git-writing',
+    label: 'Git writing',
+    tabId: 'models',
+    keywords:
+      'Per-task models branch naming commit message pull request generation split pr model automatic same as default',
+    scrollTo: 'settings-models-git-writing-select',
+  },
+  {
+    id: 'models-memory',
+    label: 'Memory',
+    tabId: 'models',
+    keywords:
+      'Per-task models memory model local memory automatic same as default',
+    scrollTo: 'settings-models-memory-select',
+  },
+  {
+    id: 'models-orchestrator',
+    label: ORCHESTRATOR_LABEL,
+    tabId: 'models',
+    keywords:
+      'Per-task models orchestrator default model app advisor automatic same as default',
+    scrollTo: 'settings-models-orchestrator-select',
+  },
+  {
+    id: 'models-workflow-monitor',
+    label: 'Workflow monitor',
+    tabId: 'models',
+    keywords: 'Per-task models workflow monitor model pipeline advisor',
+    scrollTo: 'settings-models-workflow-monitor-select',
+  },
+  // Permissions
+  {
+    id: 'permissions-default-mode',
+    label: 'Default permission mode',
+    tabId: 'permissions',
+    keywords:
+      'approvals ask accept edits full access worktree chats cowork chats orchestrator',
+    scrollTo: 'approval-default-mode',
+  },
+  {
+    id: 'agents-orchestrator-access',
+    label: `${ORCHESTRATOR_LABEL} access`,
+    tabId: 'permissions',
+    keywords: `Allow project agents to use ${ORCHESTRATOR_LABEL} chats and create automations owners`,
+    scrollTo: 'app-advisor-project-agent-access-mode',
+  },
+  {
+    id: 'agents-approval-rules',
+    label: 'Rules',
+    tabId: 'permissions',
+    keywords: 'add rule allow deny tool command file host approvals',
+    scrollTo: 'approval-rules-table',
+  },
+  {
+    id: 'permissions-project-rules',
+    label: 'Project rules',
+    tabId: 'permissions',
+    keywords: 'add rule allow deny project approvals',
+    scrollTo: 'approval-project-rules-table',
+  },
+  // Personalization
+  {
+    id: 'agents-instructions-chats',
+    label: 'Chats',
+    tabId: 'personalization',
+    keywords: 'Instructions system prompt overall custom',
+    scrollTo: 'global-instructions-chats-overall',
+  },
+  {
+    id: 'agents-instructions-chats-scoped',
+    label: 'Instructions for some chats',
+    tabId: 'personalization',
+    keywords: 'Instructions scoped harness model project type',
+    scrollTo: 'global-instructions-chats-add',
+  },
+  {
+    id: 'agents-instructions-workflows',
+    label: 'Workflows',
+    tabId: 'personalization',
+    keywords: 'Instructions system prompt overall pipelines',
+    scrollTo: 'global-instructions-pipelines-overall',
+  },
+  {
+    id: 'agents-instructions-workflows-scoped',
+    label: 'Instructions for some workflows',
+    tabId: 'personalization',
+    keywords: 'Instructions scoped pipelines',
+    scrollTo: 'global-instructions-pipelines-add',
+  },
+  {
+    id: 'agents-memory-local',
+    label: 'Use local memory',
+    tabId: 'personalization',
+    keywords: 'Memory remember facts knowledge',
+    scrollTo: 'local-memory-enabled-toggle',
+  },
+  {
+    id: 'agents-memory-learn-from-chats',
+    label: 'Learn from chats',
+    tabId: 'personalization',
+    keywords: 'Memory learning idle transcripts',
+    // Shown while local memory is on: land on that switch.
+    scrollTo: 'local-memory-enabled-toggle',
+    shown: (facts) => facts.learnFromChats,
+  },
+  {
+    id: 'agents-memory-sync',
+    label: 'Sync across computers',
+    tabId: 'personalization',
+    keywords: 'Memory cloud devices',
+    scrollTo: 'memory-sync-enabled-toggle',
+    shown: (facts) => facts.memorySync,
+  },
+  {
+    id: 'agents-memory-sync-every-project',
+    label: 'Memories for every project',
+    tabId: 'personalization',
+    keywords: 'Memory sync user scope',
+    // Shown while sync is on: land on that switch.
+    scrollTo: 'memory-sync-enabled-toggle',
+    shown: (facts) => facts.memorySync,
+  },
+  {
+    id: 'agents-memory-sync-consolidate',
+    label: 'Consolidate in the cloud',
+    tabId: 'personalization',
+    keywords: 'Memory sync server consolidation',
+    // Shown while sync is on: land on that switch.
+    scrollTo: 'memory-sync-enabled-toggle',
+    shown: (facts) => facts.memorySync,
+  },
+  {
+    id: 'agents-memory-org',
+    label: 'Use organization memory',
+    tabId: 'personalization',
+    keywords: 'Memory team shared knowledge',
+    scrollTo: 'org-memory-enabled-toggle',
+  },
+  {
+    id: 'personalization-memories',
+    label: 'Your memories',
+    tabId: 'personalization',
+    keywords:
+      'Memory memory folder delete from the cloud restore merge sync status',
+    scrollTo: 'settings-personalization-memories',
+  },
+  {
+    id: 'personalization-suggestions',
+    label: 'Show suggestions',
+    tabId: 'personalization',
+    keywords:
+      'Suggestions suggest skills for repeated requests automation open suggestions',
+    scrollTo: 'settings-suggestions-toggle',
+  },
+  {
+    id: 'agents-next-prompt',
+    label: 'Next prompt suggestions',
+    tabId: 'personalization',
+    keywords: 'Suggestions autocomplete composer tab ghost text',
+    scrollTo: 'settings-prompt-suggestions-enabled',
+  },
+];

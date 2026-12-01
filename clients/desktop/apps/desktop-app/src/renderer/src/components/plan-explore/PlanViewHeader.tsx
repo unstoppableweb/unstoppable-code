@@ -1,4 +1,11 @@
-import { useCallback, useRef, useState, type JSX, type ReactNode } from 'react';
+import {
+  useCallback,
+  useRef,
+  useState,
+  type JSX,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import {
   ActionMenuRowStyle,
   Button,
@@ -22,7 +29,7 @@ import type {
 } from '@/components/plan-explore/usePlanFollowUpActions';
 import { PlanActionControls } from '@/components/shared/PlanActionControls';
 import { SharePlanModal } from '@/components/shared/SharePlanModal';
-import { shareButtonLabel } from '@/components/shared/planShareLabel';
+import { usePlanShareButtonState } from '@/components/shared/plan-share-access';
 import { getPlanSourceLabel } from '@/lib/providerLabels';
 import {
   planExecuteAvailability,
@@ -172,6 +179,8 @@ interface PlanFollowUpDialogsProps {
   plan: TrackedPlanData;
   actions: PlanFollowUpActions;
   ownerDocument: Document | undefined;
+  /** The Share button the panel anchors to. */
+  shareAnchorRef?: RefObject<HTMLButtonElement | null>;
 }
 
 /** The pipeline, share, and cloud sign-in dialogs behind the header actions. */
@@ -179,6 +188,7 @@ function PlanFollowUpDialogs({
   plan,
   actions,
   ownerDocument,
+  shareAnchorRef,
 }: PlanFollowUpDialogsProps): JSX.Element {
   return (
     <>
@@ -201,6 +211,9 @@ function PlanFollowUpDialogs({
           onClose={actions.closeShareModal}
           onShare={actions.submitShare}
           onUnshare={actions.submitUnshare}
+          {...(shareAnchorRef === undefined
+            ? {}
+            : { anchorRef: shareAnchorRef })}
         />
       )}
       {actions.shareGateModal}
@@ -231,6 +244,8 @@ export function PlanViewHeader({
   // Dialogs open in the document hosting this header, so a header inside a
   // popped-out panel window opens them in that window.
   const [ownerDocument, setOwnerDocument] = useState<Document | undefined>();
+  const shareState = usePlanShareButtonState(plan.share);
+  const shareButtonRef = useRef<HTMLButtonElement>(null);
   const rowRef = useCallback((node: HTMLElement | null): void => {
     if (node) {
       setOwnerDocument(node.ownerDocument);
@@ -354,9 +369,15 @@ export function PlanViewHeader({
                 onImplement={actions.implement}
                 onPipeline={actions.openPipelineModal}
                 onShare={
-                  actions.shareEnabled ? actions.requestShare : undefined
+                  actions.shareEnabled
+                    ? actions.shareModalOpen
+                      ? actions.closeShareModal
+                      : actions.requestShare
+                    : undefined
                 }
-                shareLabel={shareButtonLabel(plan, actions.sharing)}
+                shareState={shareState}
+                shareButtonRef={shareButtonRef}
+                shareExpanded={actions.shareModalOpen}
                 shareBusy={actions.sharing}
                 shareDisabled={viewedRevision !== null}
                 shareTitle={
@@ -376,6 +397,7 @@ export function PlanViewHeader({
           plan={plan}
           actions={actions}
           ownerDocument={ownerDocument}
+          shareAnchorRef={shareButtonRef}
         />
       )}
     </>

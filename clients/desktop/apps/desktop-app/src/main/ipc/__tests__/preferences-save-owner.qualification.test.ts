@@ -98,7 +98,7 @@ import {
 } from '../preferences';
 
 beforeEach(() => {
-  mockStore.preferences = { ...DEFAULT_PREFERENCES, navigationMode: 'code' };
+  mockStore.preferences = { ...DEFAULT_PREFERENCES, worktreeViewMode: 'list' };
   mockStore.commits = [];
   mockStore.unconfirmed = false;
   mockReleaseFlavor.value = 'stable';
@@ -110,15 +110,15 @@ describe("the window's preferences save as a shared owner (CAN-6004)", () => {
   it('preferences:save is savePreferencesPatch: the same patch commits and the same preferences come back', async () => {
     const handler = mockHandlers.get(IPC_CHANNELS.preferencesSave);
     if (!handler) throw new Error('preferences:save is not registered');
-    const fromWindow = await handler({}, { navigationMode: 'work' });
-    expect(mockStore.commits).toEqual([{ navigationMode: 'work' }]);
-    expect(fromWindow).toMatchObject({ navigationMode: 'work' });
-    const fromMain = await savePreferencesPatch({ navigationMode: 'code' });
+    const fromWindow = await handler({}, { worktreeViewMode: 'kanban' });
+    expect(mockStore.commits).toEqual([{ worktreeViewMode: 'kanban' }]);
+    expect(fromWindow).toMatchObject({ worktreeViewMode: 'kanban' });
+    const fromMain = await savePreferencesPatch({ worktreeViewMode: 'list' });
     expect(mockStore.commits).toEqual([
-      { navigationMode: 'work' },
-      { navigationMode: 'code' },
+      { worktreeViewMode: 'kanban' },
+      { worktreeViewMode: 'list' },
     ]);
-    expect(fromMain).toMatchObject({ navigationMode: 'code' });
+    expect(fromMain).toMatchObject({ worktreeViewMode: 'list' });
   });
 
   it.each([undefined, null])(
@@ -145,11 +145,11 @@ describe("the window's preferences save as a shared owner (CAN-6004)", () => {
       await handler(
         {},
         {
-          navigationMode: 'work',
+          worktreeViewMode: 'kanban',
           copilotVaultSelection: replacement,
         },
       );
-      expect(mockStore.commits).toEqual([{ navigationMode: 'work' }]);
+      expect(mockStore.commits).toEqual([{ worktreeViewMode: 'kanban' }]);
       expect(mockStore.preferences.copilotVaultSelection).toEqual(receipt);
     },
   );
@@ -243,14 +243,18 @@ describe("the window's preferences save as a shared owner (CAN-6004)", () => {
   it('a precondition runs inside the commit with the stored preferences, and its refusal writes nothing', async () => {
     const seen: string[] = [];
     await expect(
-      savePreferencesPatch({ navigationMode: 'work' }, undefined, (latest) => {
-        seen.push(latest.navigationMode);
-        throw new Error('The settings changed.');
-      }),
+      savePreferencesPatch(
+        { worktreeViewMode: 'kanban' },
+        undefined,
+        (latest) => {
+          seen.push(latest.worktreeViewMode);
+          throw new Error('The settings changed.');
+        },
+      ),
     ).rejects.toThrow('The settings changed.');
-    expect(seen).toEqual(['code']);
+    expect(seen).toEqual(['list']);
     expect(mockStore.commits).toEqual([]);
-    expect(mockStore.preferences.navigationMode).toBe('code');
+    expect(mockStore.preferences.worktreeViewMode).toBe('list');
   });
 });
 

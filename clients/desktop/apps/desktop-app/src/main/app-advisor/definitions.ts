@@ -25,7 +25,10 @@ import {
   projectsListTasksActionSchema,
   projectsListTaskChatsActionSchema,
 } from '@canopy/desktop-shared/lib/project-discovery';
-import { botActionSchema } from '@canopy/desktop-shared/lib/bot-discovery';
+import {
+  botActionSchema,
+  botsProposeActionSchema,
+} from '@canopy/desktop-shared/lib/bot-discovery';
 import { CHAT_PLUGIN_LIST_MAX_LIMIT } from '@canopy/desktop-shared/lib/app-advisor-chat-reads';
 import {
   projectsCreateTaskActionSchema,
@@ -50,7 +53,9 @@ import {
 } from '@canopy/agent-actions/families/slack-thread/actions';
 import {
   appAdvisorPipelineRunActionSchema,
+  pipelineHistoryActionSchema,
   type AppAdvisorPipelineRunAction,
+  type PipelineHistoryAction,
   installedItemActionSchema,
   installedItemDispatchJsonSchema,
   INSTALLED_ITEM_ACTION_TYPES,
@@ -115,7 +120,6 @@ import {
   isCuratedCatalogKey,
   PROFILE_ROLES,
 } from '@canopy/protocol/plugin-catalog';
-import { NAVIGATION_MODES } from '@canopy/desktop-shared/lib/navigation-mode';
 import {
   CLAUDE_MAX_TURNS_MIN,
   CLAUDE_MAX_TURNS_MAX,
@@ -128,6 +132,7 @@ import {
   WORKFLOW_EDIT_SECTIONS,
 } from '@canopy/desktop-shared/types';
 import { isBotId, isBotProjectId } from '@canopy/protocol/chat-targets';
+import { WORKFLOW_CREATED_BY_FILTERS } from '@canopy/protocol/pipelines';
 import type {
   AppAdvisorAction,
   AutomationCreateRequest,
@@ -687,6 +692,7 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
   projectsListTasksActionSchema,
   projectsListTaskChatsActionSchema,
   ...botActionSchema.options,
+  botsProposeActionSchema,
   projectsSendMessageActionSchema,
   projectsCreateTaskActionSchema,
   projectsCreateTaskChatActionSchema,
@@ -1120,10 +1126,6 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
     type: z.literal('settings.set_profile_role'),
     role: z.enum(PROFILE_ROLES),
     roleDetail: z.string().optional(),
-  }),
-  z.object({
-    type: z.literal('settings.set_navigation_mode'),
-    mode: z.enum(NAVIGATION_MODES),
   }),
   z.object({ type: z.literal('settings.open_memory_folder') }),
   // The project whose memory joins the user's; never the selected one.
@@ -2430,6 +2432,7 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('pipeline.list'),
     targetBotId: z.string().min(1).refine(isBotId).optional(),
+    createdBy: z.enum(WORKFLOW_CREATED_BY_FILTERS).optional(),
     projectId: z.string().optional(),
     worktreeId: z.string().optional(),
     query: z.string().optional(),
@@ -2723,6 +2726,7 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('automation.list'),
     targetBotId: z.string().min(1).refine(isBotId).optional(),
+    createdBy: z.enum(WORKFLOW_CREATED_BY_FILTERS).optional(),
     includeRuns: z.boolean().optional(),
   }),
   z.object({ type: z.literal('automation.get'), id: z.string() }),
@@ -2881,6 +2885,7 @@ const appAdvisorDispatchPayloadSchema: z.ZodType<
   | SettingsAction
   | AiGatewayAction
   | AppAdvisorPipelineRunAction
+  | PipelineHistoryAction
   // CAN-7749: main-only Orchestrator reads; never part of the renderer's
   // AppAdvisorAction, so they can't reach a window.
   | SlackThreadAction
@@ -2895,6 +2900,7 @@ const appAdvisorDispatchPayloadSchema: z.ZodType<
   settingsActionSchema,
   aiGatewayActionSchema,
   appAdvisorPipelineRunActionSchema,
+  pipelineHistoryActionSchema,
   slackThreadActionSchema,
 ]);
 

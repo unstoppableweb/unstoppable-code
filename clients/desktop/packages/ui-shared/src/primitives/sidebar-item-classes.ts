@@ -95,18 +95,33 @@ export const SIDEBAR_NAV_ITEM_CLASSNAME = SIDEBAR_LIST_ITEM_CLASSNAME;
 export const SIDEBAR_NAV_ICON_CLASSNAME = `${SIDEBAR_LIST_ICON_CLASSNAME} fg-secondary`;
 
 /**
+ * A nav row's leading glyph: the selected row's takes the label's primary
+ * ink, every other row's the secondary one (Daniil, 2026-11-25). Every row
+ * that can be selected uses this, never {@link SIDEBAR_NAV_ICON_CLASSNAME}.
+ */
+export function sidebarNavIconClassName(selected: boolean): string {
+  return `${SIDEBAR_LIST_ICON_CLASSNAME} ${selected ? 'fg-primary' : 'fg-secondary'}`;
+}
+
+/**
  * One nav row's full class list.
  *
  * `touchTarget` raises the row to the 44px coarse-pointer minimum rather than
  * replacing the height, so a touch layout keeps the same rounding, padding and
  * type as the pointer one.
  */
+/**
+ * An unselected nav row: the same secondary ink as the chat and worktree rows
+ * under it, so only the selected row reads as primary (Daniil, 2026-11-25).
+ */
+export const SIDEBAR_NAV_ITEM_IDLE_CLASSNAME = 'fg-secondary hover:bg-subtle';
+
 export function sidebarNavItemClassName(
   selected: boolean,
   touchTarget = false,
 ): string {
   return `${SIDEBAR_NAV_ITEM_CLASSNAME} ${
-    selected ? SIDEBAR_ITEM_SELECTED_CLASSNAME : SIDEBAR_ITEM_IDLE_CLASSNAME
+    selected ? SIDEBAR_ITEM_SELECTED_CLASSNAME : SIDEBAR_NAV_ITEM_IDLE_CLASSNAME
   }${touchTarget ? ' min-h-11' : ''}`;
 }
 

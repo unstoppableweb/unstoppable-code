@@ -5,6 +5,7 @@
  * org-to-Personal conversion is rejected. Receipts are not access grants and
  * must stay out of telemetry, catalog sync, and default diagnostics.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -43,12 +44,30 @@ function mergedUninstalledIds(
 // One writer per file across account-bound handles; account switches cannot
 // redirect a queued write, and a rejected write does not poison later writes.
 const writes = new Map<string, Promise<void>>();
+// The file whose queued write is running its caller's terminal validator.
+// That validator may read receipts (a collection update rereads its own
+// collection), so those reads see the committed file instead of waiting for
+// the write that waits on them. A write from inside it fails for the same reason.
+const validating = new AsyncLocalStorage<string>();
+
+function pendingWrite(file: string): Promise<void> | undefined {
+  return validating.getStore() === file ? undefined : writes.get(file);
+}
+
+function nestedWriteError(file: string): Error | undefined {
+  return validating.getStore() === file
+    ? new Error('A resource install receipt validator cannot write receipts')
+    : undefined;
+}
 
 export function createResourceInstallReceiptsStore(
   accountId: string,
   dataDir = getDataDir(),
 ): {
-  record(receipt: InstallReceipt): Promise<void>;
+  record(
+    receipt: InstallReceipt,
+    validateCurrent?: () => Promise<void>,
+  ): Promise<void>;
   rollbackInstall(
     receipt: InstallReceipt,
     previous: InstallReceipt | undefined,
@@ -72,7 +91,7 @@ export function createResourceInstallReceiptsStore(
     throw new Error('An account is required for install receipts');
   const file = join(dataDir, 'resource-install-receipts.json');
   async function listForAccount(strict = false): Promise<InstallReceipt[]> {
-    await writes.get(file);
+    await pendingWrite(file);
     const state = await readReceipts(file, strict);
     if (
       strict &&
@@ -87,9 +106,11 @@ export function createResourceInstallReceiptsStore(
       : [];
   }
   return {
-    record(receipt): Promise<void> {
+    record(receipt, validateCurrent): Promise<void> {
       if (!isInstallReceipt(receipt))
         return Promise.reject(new Error('Invalid resource install receipt'));
+      const nested = nestedWriteError(file);
+      if (nested) return Promise.reject(nested);
       let normalized = normalizeReceipt(receipt);
       const run = (writes.get(file) ?? Promise.resolve()).then(
         async (): Promise<void> => {
@@ -201,6 +222,7 @@ export function createResourceInstallReceiptsStore(
             version: 1,
             byAccount: Object.fromEntries(accounts),
           };
+          if (validateCurrent) await validating.run(file, validateCurrent);
           await mkdir(dataDir, { recursive: true });
           await writeStoreFileDurably(
             file,
@@ -222,6 +244,8 @@ export function createResourceInstallReceiptsStore(
     rollbackInstall(receipt, previous): Promise<void> {
       // Only an aborted install may undo its newly created aliases. Preserve
       // older origins and any aliases added by another operation meanwhile.
+      const nested = nestedWriteError(file);
+      if (nested) return Promise.reject(nested);
       const run = (writes.get(file) ?? Promise.resolve()).then(
         async (): Promise<void> => {
           // Strict like every other mutation: a malformed account entry must
@@ -346,11 +370,11 @@ export function createResourceInstallReceiptsStore(
       family,
       localId,
     ): Promise<{ accountId: string; receipt: InstallReceipt } | undefined> {
-      await writes.get(file);
+      await pendingWrite(file);
       return findLocalInstallReceipt(file, family, localId);
     },
     async listOrganizationContentOwners(family, hash): Promise<string[]> {
-      await writes.get(file);
+      await pendingWrite(file);
       const state = await readReceipts(file);
       assertNoUnreadableProvenance(state, family, (row) => row.hash === hash);
       return Array.from(

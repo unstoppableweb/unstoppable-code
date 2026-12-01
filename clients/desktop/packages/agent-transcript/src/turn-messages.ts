@@ -176,6 +176,10 @@ export interface TurnMessage {
   /** Display-only attribution for a user message accepted from another agent. */
   agentSent?: AgentSentInfo;
   userMessageSource?: PersistedUserMessageSource;
+  /** Mirrors `DisplayMessage.silent`: a Bot's `[SILENCE]` reply (BOTS-05). */
+  silent?: true;
+  /** Mirrors `DisplayMessage.silentInput`: what started the silent turn. */
+  silentInput?: 'person' | 'background';
 }
 
 export interface TurnGroup {

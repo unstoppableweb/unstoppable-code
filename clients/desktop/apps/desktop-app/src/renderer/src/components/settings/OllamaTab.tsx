@@ -32,14 +32,13 @@ import {
   NoticeButton,
   NoticeList,
   NoticeListItem,
-  Badge,
-  type BadgeTone,
   FieldError,
+  SettingsListItemRow,
+  SettingsSelect,
   Surface,
 } from '@canopy/ui-shared/components';
 import { formatByteSize, formatDateTime } from '@canopy/ui-shared/lib';
 import { brandText } from '@/lib/brand';
-import { OllamaIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { ProgressBar } from '@canopy/ui-shared/components';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
@@ -48,9 +47,6 @@ import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import {
   SettingsGroup,
-  SettingsPage,
-  SettingsLoading,
-  SettingsRadioGroup,
   SettingsRow,
   SettingsSection,
   SettingsTextField,
@@ -88,6 +84,7 @@ function parsePort(value: string): number | null {
 
 type OllamaServerStatus = OllamaState['status'];
 
+/** The server's state as the card's top line says it. */
 function statusLabel(status: OllamaServerStatus): string {
   switch (status) {
     case 'stopped':
@@ -97,24 +94,9 @@ function statusLabel(status: OllamaServerStatus): string {
     case 'running-managed':
       return 'Running';
     case 'running-external':
-      return 'External';
+      return 'Your server is running';
     case 'error':
-      return 'Error';
-  }
-}
-
-function statusBadgeTone(status: OllamaServerStatus): BadgeTone {
-  switch (status) {
-    case 'stopped':
-      return 'neutral';
-    case 'starting':
-      return 'warning';
-    case 'running-managed':
-      return 'success';
-    case 'running-external':
-      return 'info';
-    case 'error':
-      return 'danger';
+      return 'Not responding';
   }
 }
 
@@ -144,7 +126,7 @@ interface PullState {
   error?: string;
 }
 
-interface OllamaModelCardProps {
+interface OllamaModelRowProps {
   model: OllamaModelEntry;
   deleting: boolean;
   /** Disable the delete action when model management is gated on connectivity. */
@@ -193,45 +175,30 @@ function ModelMetadataPre({
 }
 
 /**
- * One installed model as a row of the Installed models group: its name and
- * id with the Delete action on the trailing side, the unsupported-capability
- * notice when it applies, and every other fact behind a details disclosure.
+ * One installed model in the Ollama card's list: its name over its id, the
+ * remove button, the unsupported-capability notice when it applies, and
+ * every other fact behind a details disclosure.
  */
-export function OllamaModelCard({
+function OllamaModelRow({
   model,
   deleting,
   disabled = false,
   onDelete,
-}: OllamaModelCardProps): JSX.Element {
+}: OllamaModelRowProps): JSX.Element {
   const supported = isSupportedOllamaModelEntry(model);
   const missingCapabilities = getMissingCapabilities(model);
   const capabilities = model.show?.capabilities ?? [];
   const displayName = getModelDisplayName(model.id);
 
   return (
-    <SettingsRow
-      label={
-        <span className="flex min-w-0 items-center gap-2.5">
-          <OllamaIcon size="sm" className="shrink-0 fg-secondary" aria-hidden />
-          <span className="truncate">{displayName}</span>
-        </span>
-      }
-      description={
-        <span className="block truncate pl-6">{model.rawModelId}</span>
-      }
-      control={
-        <Button
-          size="compact"
-          variant="secondary"
-          className="shrink-0"
-          onClick={() => onDelete(model.rawModelId)}
-          disabled={deleting || disabled}
-          aria-label={deleting ? undefined : `Delete ${displayName}`}
-          data-testid="ollama-model-delete"
-        >
-          {deleting ? 'Deleting…' : 'Delete'}
-        </Button>
-      }
+    <SettingsListItemRow
+      label={<span className="block truncate">{displayName}</span>}
+      description={<span className="block truncate">{model.rawModelId}</span>}
+      removeLabel={`Delete ${displayName}`}
+      removeDisabled={deleting || disabled}
+      removeTestId="ollama-model-delete"
+      onRemove={() => onDelete(model.rawModelId)}
+      dataTestId={`ollama-model-${model.rawModelId}`}
     >
       {!supported && (
         <Notice
@@ -351,14 +318,20 @@ export function OllamaModelCard({
           )}
         </div>
       </Disclosure>
-    </SettingsRow>
+    </SettingsListItemRow>
   );
 }
 
-export function OllamaTab(): JSX.Element {
+/**
+ * Settings, Providers, the Ollama card: the server's state and the action
+ * that fits it on top, then the mode, the port and the installed models,
+ * each a row of its own. Setup rows show only while setup needs them.
+ */
+export function OllamaProviderCard(): JSX.Element {
   const [ollamaState, setOllamaState] = useState<OllamaState | null>(null);
   const [portInput, setPortInput] = useState('');
   const [pullInput, setPullInput] = useState('');
+  const [pullOpen, setPullOpen] = useState(false);
   const [pullStates, setPullStates] = useState<Record<string, PullState>>({});
   const [error, setError] = useState<InlineFailure | null>(null);
   const [portError, setPortError] = useState<string | null>(null);
@@ -406,19 +379,50 @@ export function OllamaTab(): JSX.Element {
   const unsubStatusRef = useRef<(() => void) | null>(null);
   const unsubPullRef = useRef<(() => void) | null>(null);
   const unsubInstallRef = useRef<(() => void) | null>(null);
+  // What this card started and still waits on. A Settings page kept hidden
+  // hears no broadcast, so only these are known to still run when it shows.
+  const ownInstall = useRef(false);
+  const ownPulls = useRef(new Set<string>());
+  // The notice of a load that failed, so a later load can end just it.
+  const loadFailure = useRef<InlineFailure | null>(null);
 
   // Load initial state
   useEffect(() => {
+    // The end of an install or a pull another surface started may have gone
+    // unheard while this card's page was hidden.
+    if (!ownInstall.current) {
+      setInstalling(false);
+      setInstallProgress((shown) =>
+        shown?.phase === 'success' || shown?.phase === 'failure' ? shown : null,
+      );
+    }
+    setPullStates((pulls) => {
+      const kept = Object.entries(pulls).filter(
+        ([model, pull]) => pull.done || ownPulls.current.has(model),
+      );
+      return kept.length === Object.keys(pulls).length
+        ? pulls
+        : Object.fromEntries(kept);
+    });
     void window.api
       .getOllamaState()
       .then((state) => {
         setOllamaState(state);
         setPortInput(String(state.port));
+        const ended = loadFailure.current;
+        loadFailure.current = null;
+        if (ended) setError((shown) => (shown === ended ? null : shown));
       })
       .catch((err: unknown) => {
         const appError = toAppError(resolveClientAppError(err));
-        if (appError)
-          setError(inlineFailure(appError, "Couldn't load Ollama settings."));
+        if (appError) {
+          const failure = inlineFailure(
+            appError,
+            "Couldn't load Ollama settings.",
+          );
+          loadFailure.current = failure;
+          setError(failure);
+        }
         setOllamaState({
           port: DEFAULT_OLLAMA_SERVER_PORT,
           status: 'error',
@@ -580,6 +584,7 @@ export function OllamaTab(): JSX.Element {
     }
     setError(null);
     setInstallError(null);
+    ownInstall.current = true;
     setInstalling(true);
     setInstallProgress({
       phase: 'starting',
@@ -601,6 +606,7 @@ export function OllamaTab(): JSX.Element {
       setInstallError(inlineFailure(appError, INSTALL_FAILED_MESSAGE));
       setInstallProgress({ phase: 'failure', message: INSTALL_FAILED_MESSAGE });
     } finally {
+      ownInstall.current = false;
       setInstalling(false);
     }
   }, [ollamaState?.installation.platform]);
@@ -682,8 +688,17 @@ export function OllamaTab(): JSX.Element {
       },
     }));
     setPullInput('');
+    ownPulls.current.add(modelName);
     try {
       await window.api.pullOllamaModel({ model: modelName });
+      // The call answers once the pull has ended. Its last broadcast says so
+      // too, but a Settings page kept hidden does not hear it.
+      setPullStates((prev) => {
+        const pull: PullState | undefined = prev[modelName];
+        return pull === undefined || pull.done
+          ? prev
+          : { ...prev, [modelName]: { ...pull, done: true } };
+      });
     } catch (err) {
       const appError = toAppError(resolveClientAppError(err));
       // The model's own row shows the failure; a cancelled pull just ends.
@@ -701,6 +716,8 @@ export function OllamaTab(): JSX.Element {
           ...(reason === undefined ? {} : { error: reason }),
         },
       }));
+    } finally {
+      ownPulls.current.delete(modelName);
     }
   }, [pullInput]);
 
@@ -732,9 +749,15 @@ export function OllamaTab(): JSX.Element {
 
   if (!ollamaState) {
     return (
-      <SettingsPage title="Ollama" dataTestId="ollama-loading">
-        <SettingsLoading variant="spinner" />
-      </SettingsPage>
+      <SettingsSection ariaLabel="Ollama" dataTestId="settings-ollama-rows">
+        <SettingsGroup surface="plain">
+          <SettingsRow
+            dataTestId="ollama-loading"
+            label="Server"
+            description="Checking Ollama…"
+          />
+        </SettingsGroup>
+      </SettingsSection>
     );
   }
 
@@ -865,249 +888,307 @@ export function OllamaTab(): JSX.Element {
     </>
   );
 
+  // The card's top line: the server's state in words, and the one action
+  // that fits it. The app has no start action: managed mode starts Ollama
+  // when a local model is needed, and a manual server is yours to run.
+  let stateLine: string;
+  if (mode === 'managed' && managedView === 'installing') {
+    stateLine = 'Installing Ollama…';
+  } else if (mode === 'managed' && managedView === 'not-found') {
+    stateLine = 'Not installed.';
+  } else if (mode === 'managed' && managedView === 'failure') {
+    stateLine = "Couldn't install.";
+  } else if (incompatibleServerVersion) {
+    stateLine = 'Needs a newer version.';
+  } else {
+    stateLine = `${statusLabel(ollamaState.status)}.`;
+  }
+  const versionLine =
+    mode === 'managed' && managedView === 'ready' && installation.version
+      ? ` Ollama ${installation.version}.`
+      : '';
+  let headerAction: JSX.Element | null = null;
+  if (mode === 'managed' && managedView === 'not-found') {
+    headerAction = (
+      <Button
+        size="compact"
+        variant="secondary"
+        onClick={
+          isLinux
+            ? handleDownload
+            : (): void => {
+                void handleInstall();
+              }
+        }
+        data-testid={isLinux ? 'ollama-linux-instructions' : 'ollama-install'}
+      >
+        {isLinux ? 'Installation instructions' : 'Install'}
+      </Button>
+    );
+  } else if (incompatibleServerVersion) {
+    headerAction = (
+      <Button
+        size="compact"
+        variant="primary"
+        onClick={handleDownload}
+        data-testid="ollama-download"
+      >
+        Download Ollama
+      </Button>
+    );
+  } else if (
+    !(
+      mode === 'managed' &&
+      (managedView === 'installing' || managedView === 'failure')
+    )
+  ) {
+    headerAction = (
+      <Button
+        size="compact"
+        variant="secondary"
+        onClick={() => {
+          void handleTestConnection();
+        }}
+        disabled={testing || setupControlsDisabled}
+        data-testid="ollama-test-connection"
+      >
+        {testing ? 'Testing…' : 'Test connection'}
+      </Button>
+    );
+  }
+
+  // The port saves when the field loses focus, as every Settings field does.
+  const savePortInput = (): void => {
+    const port = parsePort(portInput);
+    if (port === null) {
+      setPortError(INVALID_PORT_MESSAGE);
+      return;
+    }
+    setPortError(null);
+    if (port !== ollamaState.port) void handleSave();
+  };
+
   return (
-    <SettingsPage title="Ollama" dataTestId="settings-tab-ollama">
-      <SettingsSection title="Setup" headingId="ollama-setup-heading">
+    <SettingsSection ariaLabel="Ollama" dataTestId="settings-ollama-rows">
+      <DesktopErrorBanner
+        errorSource="ollama-page-error"
+        className=""
+        error={pageError?.error}
+        {...(pageError?.details === undefined
+          ? {}
+          : { details: pageError.details })}
+        // The server's own status text can quote paths and output.
+        blockMessageFromReplay={error === null}
+        testId="ollama-page-error"
+      />
+
+      {incompatibleServerVersion && (
+        <Notice
+          intent="attention"
+          title="Ollama server not supported"
+          data-testid="ollama-incompatible"
+          actions={
+            mode === 'managed' ? (
+              <NoticeButton
+                variant="secondary"
+                onClick={() => {
+                  void handleRedetect();
+                }}
+                disabled={busyAction === 'redetect'}
+                data-testid="ollama-redetect"
+              >
+                Detect again
+              </NoticeButton>
+            ) : undefined
+          }
+        >
+          Update Ollama {observedServerVersion} to
+          {` ${MINIMUM_OLLAMA_SERVER_VERSION}`} or newer to use local models.
+        </Notice>
+      )}
+
+      {mode === 'managed' && managedView === 'failure' && (
         <DesktopErrorBanner
-          errorSource="ollama-page-error"
+          errorSource="ollama-install-failure"
           className=""
-          error={pageError?.error}
-          {...(pageError?.details === undefined
+          error={installFailure.error}
+          {...(installFailure.details === undefined
             ? {}
-            : { details: pageError.details })}
-          // The server's own status text can quote paths and output.
-          blockMessageFromReplay={error === null}
-          testId="ollama-page-error"
-        />
-
-        {mode === 'managed' && managedView === 'incompatible' && (
-          <Notice
-            intent="attention"
-            title="Ollama server not supported"
-            data-testid="ollama-incompatible"
-            actions={
-              <>
-                <NoticeButton
-                  variant="secondary"
-                  onClick={() => {
-                    void handleRedetect();
-                  }}
-                  disabled={busyAction === 'redetect'}
-                  data-testid="ollama-redetect"
-                >
-                  Detect again
-                </NoticeButton>
-                <NoticeButton
-                  variant="primary"
-                  onClick={handleDownload}
-                  data-testid="ollama-download"
-                >
-                  Download Ollama
-                </NoticeButton>
-              </>
-            }
-          >
-            Update Ollama {observedServerVersion} to
-            {` ${MINIMUM_OLLAMA_SERVER_VERSION}`} or newer to use local models.
-          </Notice>
-        )}
-
-        {mode === 'managed' && managedView === 'failure' && (
-          <DesktopErrorBanner
-            errorSource="ollama-install-failure"
-            className=""
-            error={installFailure.error}
-            {...(installFailure.details === undefined
-              ? {}
-              : { details: installFailure.details })}
-            {...(isLinux
-              ? {}
-              : {
-                  onRetry: (): void => {
-                    void handleInstall();
-                  },
-                })}
-            testId="ollama-install-failure"
-            secondaryAction={
-              <>
-                <NoticeButton
-                  variant="secondary"
-                  onClick={() => {
-                    void handleBrowse();
-                  }}
-                  disabled={busyAction === 'browse'}
-                  data-testid="ollama-browse"
-                >
-                  Browse…
-                </NoticeButton>
-                <NoticeButton
-                  variant="secondary"
-                  onClick={() => {
-                    void handleRedetect();
-                  }}
-                  disabled={busyAction === 'redetect'}
-                  data-testid="ollama-redetect"
-                >
-                  Detect again
-                </NoticeButton>
-              </>
-            }
-            primaryAction={
-              isLinux ? (
-                <NoticeButton
-                  variant="primary"
-                  onClick={handleDownload}
-                  data-testid="ollama-linux-instructions"
-                >
-                  Linux installation instructions
-                </NoticeButton>
-              ) : undefined
-            }
-          />
-        )}
-
-        {mode === 'manual' && incompatibleServerVersion && (
-          <Notice
-            intent="attention"
-            title="Ollama server not supported"
-            data-testid="ollama-incompatible"
-            actions={
+            : { details: installFailure.details })}
+          {...(isLinux
+            ? {}
+            : {
+                onRetry: (): void => {
+                  void handleInstall();
+                },
+              })}
+          testId="ollama-install-failure"
+          secondaryAction={
+            <>
+              <NoticeButton
+                variant="secondary"
+                onClick={() => {
+                  void handleBrowse();
+                }}
+                disabled={busyAction === 'browse'}
+                data-testid="ollama-browse"
+              >
+                Browse…
+              </NoticeButton>
+              <NoticeButton
+                variant="secondary"
+                onClick={() => {
+                  void handleRedetect();
+                }}
+                disabled={busyAction === 'redetect'}
+                data-testid="ollama-redetect"
+              >
+                Detect again
+              </NoticeButton>
+            </>
+          }
+          primaryAction={
+            isLinux ? (
               <NoticeButton
                 variant="primary"
                 onClick={handleDownload}
-                data-testid="ollama-download"
+                data-testid="ollama-linux-instructions"
               >
-                Download Ollama
+                Linux installation instructions
               </NoticeButton>
-            }
-          >
-            Update Ollama {observedServerVersion} to
-            {` ${MINIMUM_OLLAMA_SERVER_VERSION}`} or newer to use local models.
-          </Notice>
-        )}
+            ) : undefined
+          }
+        />
+      )}
 
-        <SettingsGroup>
-          <SettingsRow label="Mode">
-            <SettingsRadioGroup
-              name="ollama-mode"
-              label="Ollama mode"
+      <SettingsGroup surface="plain">
+        {/* The dialog is named Ollama, so the row names what its state is
+            about and says it in words. */}
+        <SettingsRow
+          dataTestId="ollama-provider-row"
+          label="Server"
+          description={
+            <span data-testid="ollama-status">
+              {stateLine}
+              {versionLine}
+            </span>
+          }
+          control={headerAction}
+        >
+          {mode === 'managed' && managedView === 'installing' && (
+            <Stack
+              gap="inline"
+              data-testid="ollama-install-progress"
+              aria-live="polite"
+            >
+              <ProgressBar
+                value={installProgressPercentage}
+                indeterminate={!installProgressDeterminate}
+                label={installProgress?.message ?? 'Installing Ollama…'}
+              />
+            </Stack>
+          )}
+          <div aria-live="polite" className="contents">
+            {testResult &&
+              (testResult.ok ? (
+                <p
+                  data-testid="ollama-connection-result"
+                  role="status"
+                  className="text-xs fg-success"
+                >
+                  Connected to Ollama
+                  {testResult.version ? ` ${testResult.version}` : ''} on port{' '}
+                  {testResult.port}.
+                </p>
+              ) : (
+                <FieldError
+                  id="ollama-connection-result"
+                  data-testid="ollama-connection-result"
+                >
+                  Couldn&apos;t connect to Ollama on port {testResult.port}.
+                  Make sure the Ollama app or <code>ollama serve</code> is
+                  running on that port.
+                </FieldError>
+              ))}
+          </div>
+        </SettingsRow>
+
+        <SettingsRow
+          label="Mode"
+          dataTestId="ollama-mode-row"
+          description={`${brandText.appName} starts Ollama when needed, or you run it yourself.`}
+          control={
+            <SettingsSelect
+              aria-label="Ollama mode"
+              data-testid="ollama-setup"
+              width="fit"
               value={mode}
-              disabled={setupControlsDisabled}
-              dataTestId="ollama-setup"
-              onChange={(next) => {
-                void handleModeChange(next);
-              }}
+              disabled={setupControlsDisabled || busyAction === 'mode'}
               options={[
                 {
                   value: 'managed',
                   label: `Managed by ${brandText.appName}`,
-                  description: `${brandText.appName} starts Ollama when a local model is needed and stops only the server process it started.`,
-                  dataTestId: 'ollama-mode-managed',
+                  testId: 'ollama-mode-managed',
                 },
                 {
                   value: 'manual',
                   label: 'Manual server',
-                  description: `Run Ollama yourself. ${brandText.appName} connects to your local server and never starts or stops it.`,
-                  dataTestId: 'ollama-mode-manual',
+                  testId: 'ollama-mode-manual',
                 },
               ]}
+              onValueChange={(next) => {
+                if (next === 'managed' || next === 'manual')
+                  void handleModeChange(next);
+              }}
             />
-          </SettingsRow>
+          }
+        />
 
-          {/* Managed-mode installation states */}
-          {mode === 'managed' && managedView === 'installing' && (
-            <SettingsRow
-              label="Installing Ollama"
-              dataTestId="ollama-managed-setup"
-            >
-              <Stack
-                gap="inline"
-                data-testid="ollama-install-progress"
-                aria-live="polite"
-              >
-                <ProgressBar
-                  value={installProgressPercentage}
-                  indeterminate={!installProgressDeterminate}
-                  label={installProgress?.message ?? 'Installing Ollama…'}
-                />
-              </Stack>
-            </SettingsRow>
-          )}
+        {/* Managed mode: where the Ollama app comes from. */}
+        {mode === 'managed' && managedView === 'not-found' && (
+          <SettingsRow
+            label="Existing installation"
+            dataTestId="ollama-managed-setup"
+            description={
+              isLinux
+                ? 'Install Ollama with the official Linux instructions, then refresh detection or select its executable.'
+                : 'Install it above, or detect Ollama again or select its executable.'
+            }
+            control={installationActions}
+          />
+        )}
 
-          {mode === 'managed' && managedView === 'not-found' && (
-            <SettingsRow
-              label="Ollama isn't installed"
-              description={
-                isLinux
-                  ? 'Install Ollama using the official Linux instructions, then refresh detection.'
-                  : 'Install it automatically, or use an existing installation.'
-              }
-              dataTestId="ollama-managed-setup"
-              control={
-                <Button
-                  size="compact"
-                  variant="primary"
-                  onClick={
-                    isLinux
-                      ? handleDownload
-                      : () => {
-                          void handleInstall();
-                        }
-                  }
-                  data-testid={
-                    isLinux ? 'ollama-linux-instructions' : 'ollama-install'
-                  }
+        {mode === 'managed' && managedView === 'ready' && (
+          <SettingsRow
+            label={
+              <span data-testid="ollama-version">
+                Ollama app {installation.version}
+              </span>
+            }
+            description={
+              installation.path ? (
+                <code
+                  className="block select-all truncate font-mono"
+                  title={installation.path}
+                  data-testid="ollama-executable-path"
                 >
-                  {isLinux
-                    ? 'Linux installation instructions'
-                    : 'Install Ollama'}
-                </Button>
-              }
-            />
-          )}
+                  {installation.path}
+                </code>
+              ) : undefined
+            }
+            dataTestId="ollama-managed-setup"
+            control={installationActions}
+          />
+        )}
 
-          {mode === 'managed' && managedView === 'not-found' && (
-            <SettingsRow
-              label="Existing installation"
-              description={
-                isLinux
-                  ? 'Refresh detection or select the Ollama executable.'
-                  : 'Detect Ollama again or select its executable.'
-              }
-              control={installationActions}
-            />
-          )}
-
-          {mode === 'managed' && managedView === 'ready' && (
-            <SettingsRow
-              label={
-                <span data-testid="ollama-version">
-                  Ollama {installation.version}
-                </span>
-              }
-              description={
-                installation.path ? (
-                  <code
-                    className="block select-all truncate font-mono"
-                    title={installation.path}
-                    data-testid="ollama-executable-path"
-                  >
-                    {installation.path}
-                  </code>
-                ) : undefined
-              }
-              dataTestId="ollama-managed-setup"
-              control={installationActions}
-            />
-          )}
-
-          {/* Manual-mode instructions */}
-          {mode === 'manual' && (
-            <SettingsRow
-              label="Start the server"
-              description="Install Ollama from ollama.com, then launch the Ollama app or run this command."
-              dataTestId="ollama-manual-instructions"
-              control={
+        {/* Manual mode: how to start the server yourself. */}
+        {mode === 'manual' && (
+          <SettingsRow
+            label="Start the server"
+            description="Install Ollama from ollama.com, then launch the Ollama app or run this command."
+            dataTestId="ollama-manual-instructions"
+            control={
+              incompatibleServerVersion ? undefined : (
                 <Button
                   size="compact"
                   variant="secondary"
@@ -1116,166 +1197,95 @@ export function OllamaTab(): JSX.Element {
                 >
                   Download Ollama
                 </Button>
-              }
-            >
-              <Surface variant="inset">
-                <CodeBlock
-                  variant="command"
-                  size="xs"
-                  wrap="none"
-                  tone="primary"
-                  replay="block"
-                  overflow="horizontal"
-                  data-testid="ollama-manual-command"
-                >
-                  {manualCommand}
-                </CodeBlock>
-              </Surface>
-              <p className="text-xs text-pretty fg-secondary">
-                Ollama normally uses port{' '}
-                <code className="font-mono fg-primary">11434</code>. On another
-                port, start the server with a matching{' '}
-                <code className="font-mono fg-primary">OLLAMA_HOST</code>. Keep
-                it running while you use local models.
-              </p>
-            </SettingsRow>
-          )}
-
-          <SettingsRow
-            label="Status"
-            description={
-              ollamaState.refreshedAt
-                ? `Last refreshed: ${new Date(ollamaState.refreshedAt).toLocaleTimeString()}`
-                : undefined
-            }
-            control={
-              <Badge
-                tone={statusBadgeTone(ollamaState.status)}
-                data-testid="ollama-status"
-              >
-                {statusLabel(ollamaState.status)}
-              </Badge>
-            }
-          />
-        </SettingsGroup>
-      </SettingsSection>
-
-      {/* Server port + Save / Test connection */}
-      <SettingsSection title="Server" headingId="ollama-server-port-heading">
-        <SettingsGroup>
-          <SettingsRow
-            label="Port"
-            htmlFor="ollama-port-input"
-            description={
-              <>
-                {brandText.appName} connects only to{' '}
-                <code className="font-mono fg-primary">
-                  http://{OLLAMA_LOOPBACK_HOST}:{effectivePort}
-                </code>
-                . Test connection checks it without saving.
-              </>
-            }
-            control={
-              <>
-                <SettingsTextField
-                  id="ollama-port-input"
-                  type="number"
-                  width="xs"
-                  min={1}
-                  max={65535}
-                  value={portInput}
-                  onChange={(e) => {
-                    setPortInput(e.target.value);
-                    setPortError(null);
-                    setTestResult(null);
-                  }}
-                  data-testid="ollama-port-input"
-                  aria-invalid={portError ? true : undefined}
-                  aria-describedby={portError ? 'ollama-port-error' : undefined}
-                />
-                <Button
-                  size="compact"
-                  variant="secondary"
-                  onClick={() => {
-                    void handleSave();
-                  }}
-                  disabled={busyAction === 'save' || setupControlsDisabled}
-                  data-testid="ollama-save"
-                >
-                  {busyAction === 'save' ? 'Saving…' : 'Save'}
-                </Button>
-                <Button
-                  size="compact"
-                  variant="secondary"
-                  onClick={() => {
-                    void handleTestConnection();
-                  }}
-                  disabled={testing || setupControlsDisabled}
-                  data-testid="ollama-test-connection"
-                >
-                  {testing ? 'Testing…' : 'Test connection'}
-                </Button>
-              </>
+              )
             }
           >
-            {portError && (
-              <FieldError
-                id="ollama-port-error"
-                announce
-                data-testid="ollama-port-error"
+            <Surface variant="inset">
+              <CodeBlock
+                variant="command"
+                size="xs"
+                wrap="none"
+                tone="primary"
+                replay="block"
+                overflow="horizontal"
+                data-testid="ollama-manual-command"
               >
-                {portError}
-              </FieldError>
-            )}
-            <div aria-live="polite" className="contents">
-              {testResult &&
-                (testResult.ok ? (
-                  <p
-                    data-testid="ollama-connection-result"
-                    role="status"
-                    className="text-xs fg-success"
-                  >
-                    Connected to Ollama
-                    {testResult.version ? ` ${testResult.version}` : ''} on port{' '}
-                    {testResult.port}.
-                  </p>
-                ) : (
-                  <FieldError
-                    id="ollama-connection-result"
-                    data-testid="ollama-connection-result"
-                  >
-                    Couldn&apos;t connect to Ollama on port {testResult.port}.
-                    Make sure the Ollama app or <code>ollama serve</code> is
-                    running on that port.
-                  </FieldError>
-                ))}
-            </div>
+                {manualCommand}
+              </CodeBlock>
+            </Surface>
+            <p className="text-xs text-pretty fg-secondary">
+              Ollama normally uses port{' '}
+              <code className="font-mono fg-primary">11434</code>. On another
+              port, start the server with a matching{' '}
+              <code className="font-mono fg-primary">OLLAMA_HOST</code>. Keep it
+              running while you use local models.
+            </p>
           </SettingsRow>
-        </SettingsGroup>
-      </SettingsSection>
-
-      <SettingsSection title="Models">
-        {deleteWarning && (
-          <Notice
-            intent="attention"
-            title={<>Can&apos;t delete {deleteWarning.model} yet.</>}
-          >
-            Remove it from these settings first:
-            <NoticeList>
-              {deleteWarning.blockedByPreferences.map((location) => (
-                <NoticeListItem key={location}>{location}</NoticeListItem>
-              ))}
-            </NoticeList>
-          </Notice>
         )}
-        <SettingsGroup dataTestId="ollama-model-list">
-          <SettingsRow
-            label="Installed models"
-            description={installedModelsHint}
-            control={
+
+        <SettingsRow
+          label="Port"
+          htmlFor="ollama-port-input"
+          dataTestId="ollama-port-row"
+          description={
+            <>
+              {brandText.appName} connects only to{' '}
+              <code className="font-mono fg-primary">
+                {OLLAMA_LOOPBACK_HOST}
+              </code>{' '}
+              on this port.
+            </>
+          }
+          control={
+            <SettingsTextField
+              id="ollama-port-input"
+              type="number"
+              width="compact"
+              min={1}
+              max={65535}
+              value={portInput}
+              disabled={busyAction === 'save' || setupControlsDisabled}
+              onChange={(e) => {
+                setPortInput(e.target.value);
+                setPortError(null);
+                setTestResult(null);
+              }}
+              onBlur={savePortInput}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') e.currentTarget.blur();
+              }}
+              data-testid="ollama-port-input"
+              aria-invalid={portError ? true : undefined}
+              aria-describedby={portError ? 'ollama-port-error' : undefined}
+            />
+          }
+        >
+          {portError && (
+            <FieldError
+              id="ollama-port-error"
+              announce
+              data-testid="ollama-port-error"
+            >
+              {portError}
+            </FieldError>
+          )}
+        </SettingsRow>
+
+        <SettingsRow
+          label="Models"
+          dataTestId="ollama-model-list"
+          description={
+            installedModelCount === 0 ? (
+              <span data-testid="ollama-model-empty">{emptyStateMessage}</span>
+            ) : (
+              installedModelsHint
+            )
+          }
+          control={
+            <>
               <Button
                 size="compact"
-                variant="secondary"
+                variant="ghost"
                 onClick={() => {
                   void handleRefresh();
                 }}
@@ -1284,38 +1294,63 @@ export function OllamaTab(): JSX.Element {
               >
                 {refreshing ? 'Refreshing…' : 'Refresh'}
               </Button>
-            }
-          />
-          {ollamaState.models.length === 0 ? (
-            <p
-              className="flex min-h-10 items-center text-s fg-secondary"
-              data-testid="ollama-model-empty"
-            >
-              {emptyStateMessage}
-            </p>
-          ) : (
-            ollamaState.models.map((model) => (
-              <OllamaModelCard
-                key={model.id}
-                model={model}
-                deleting={deletingModel === model.rawModelId}
+              <Button
+                size="compact"
+                variant="secondary"
+                aria-expanded={pullOpen}
+                onClick={() => setPullOpen((open) => !open)}
                 disabled={modelActionsDisabled}
-                onDelete={(modelName) => {
-                  void handleDelete(modelName);
-                }}
-              />
-            ))
+                data-testid="ollama-pull-open"
+              >
+                Pull model
+              </Button>
+            </>
+          }
+        >
+          {deleteWarning && (
+            <Notice
+              intent="attention"
+              title={<>Can&apos;t delete {deleteWarning.model} yet.</>}
+            >
+              Remove it from these settings first:
+              <NoticeList>
+                {deleteWarning.blockedByPreferences.map((location) => (
+                  <NoticeListItem key={location}>{location}</NoticeListItem>
+                ))}
+              </NoticeList>
+            </Notice>
           )}
-        </SettingsGroup>
-      </SettingsSection>
-
-      <SettingsSection title="Pull model">
-        <SettingsGroup>
-          <SettingsRow
-            label="Model name"
-            htmlFor="ollama-pull-input"
-            description={
-              <>
+          {pullOpen && !modelActionsDisabled && (
+            <div className="flex flex-col gap-2" data-testid="ollama-pull-form">
+              <div className="flex flex-wrap items-center gap-2">
+                <SettingsTextField
+                  id="ollama-pull-input"
+                  type="text"
+                  width="wide"
+                  aria-label="Model name"
+                  value={pullInput}
+                  onChange={(e) => setPullInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      void handlePull();
+                    }
+                  }}
+                  placeholder="model:id"
+                  data-testid="ollama-pull-input"
+                />
+                <Button
+                  size="compact"
+                  variant="primary"
+                  onClick={() => {
+                    void handlePull();
+                  }}
+                  disabled={!pullInput.trim()}
+                  data-testid="ollama-pull-submit"
+                >
+                  Pull
+                </Button>
+              </div>
+              <p className="text-xs text-pretty fg-secondary">
                 Find a model in the{' '}
                 <Button
                   data-testid="ollama-model-list-link"
@@ -1330,71 +1365,49 @@ export function OllamaTab(): JSX.Element {
                   Ollama model list
                 </Button>
                 , then enter its exact name.
-              </>
-            }
-            control={
-              <>
-                <SettingsTextField
-                  id="ollama-pull-input"
-                  type="text"
-                  width="md"
-                  value={pullInput}
-                  onChange={(e) => setPullInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !modelActionsDisabled) {
-                      void handlePull();
-                    }
-                  }}
-                  placeholder="model:id"
-                  disabled={modelActionsDisabled}
-                  data-testid="ollama-pull-input"
+              </p>
+            </div>
+          )}
+          {activePulls.map((pull) => (
+            <Stack key={pull.model} gap="inline">
+              <div className="flex items-center justify-between gap-3 text-xs">
+                <span className="truncate font-medium fg-primary">
+                  {pull.model}
+                </span>
+                <span className="shrink-0 fg-secondary">{pull.status}</span>
+              </div>
+              {pull.total != null && pull.total > 0 && (
+                <ProgressBar
+                  value={((pull.completed ?? 0) / pull.total) * 100}
+                  label={`Pulling ${pull.model}`}
+                  hideLabel
                 />
-                <Button
-                  size="compact"
-                  variant="secondary"
-                  onClick={() => {
-                    void handlePull();
-                  }}
-                  disabled={!pullInput.trim() || modelActionsDisabled}
-                  data-testid="ollama-pull-submit"
-                >
-                  Pull
-                </Button>
-              </>
-            }
-          >
-            {/* Pull progress */}
-            {activePulls.map((pull) => (
-              <Stack key={pull.model} gap="inline">
-                <div className="flex items-center justify-between gap-3 text-xs">
-                  <span className="truncate font-medium fg-primary">
-                    {pull.model}
-                  </span>
-                  <span className="shrink-0 fg-secondary">{pull.status}</span>
-                </div>
-                {pull.total != null && pull.total > 0 && (
-                  <ProgressBar
-                    value={((pull.completed ?? 0) / pull.total) * 100}
-                    label={`Pulling ${pull.model}`}
-                    hideLabel
-                  />
-                )}
-              </Stack>
-            ))}
+              )}
+            </Stack>
+          ))}
+          {failedPulls.map((pull) => (
+            <DesktopErrorBanner
+              errorSource="ollama-tab"
+              key={pull.model}
+              className=""
+              error={`Couldn't pull ${pull.model}.`}
+              {...(pull.error ? { details: pull.error } : {})}
+            />
+          ))}
+        </SettingsRow>
 
-            {/* Completed pulls with errors */}
-            {failedPulls.map((pull) => (
-              <DesktopErrorBanner
-                errorSource="ollama-tab"
-                key={pull.model}
-                className=""
-                error={`Couldn't pull ${pull.model}.`}
-                {...(pull.error ? { details: pull.error } : {})}
-              />
-            ))}
-          </SettingsRow>
-        </SettingsGroup>
-      </SettingsSection>
-    </SettingsPage>
+        {ollamaState.models.map((model) => (
+          <OllamaModelRow
+            key={model.id}
+            model={model}
+            deleting={deletingModel === model.rawModelId}
+            disabled={modelActionsDisabled}
+            onDelete={(modelName) => {
+              void handleDelete(modelName);
+            }}
+          />
+        ))}
+      </SettingsGroup>
+    </SettingsSection>
   );
 }

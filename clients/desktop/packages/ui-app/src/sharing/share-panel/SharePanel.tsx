@@ -1,0 +1,1041 @@
+'use client';
+
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type JSX,
+  type ReactNode,
+  type RefObject,
+} from 'react';
+import {
+  ActionMenuItems,
+  ActionMenuRowStyle,
+  Button,
+  ConfirmDialog,
+  CopiedLabelSwap,
+  CopyStatusRegion,
+  DialogModal,
+  Divider,
+  Heading,
+  InlineTextInput,
+  LoadingSpinner,
+  Menu,
+  MenuItem,
+  MenuItemIcon,
+  Notice,
+  Popover,
+  Sheet,
+  ShareStateGlyph,
+  type ActionMenuItem,
+} from '@canopy/ui-shared/components';
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  CloseIcon,
+  CopyIcon,
+  PersonIcon,
+  SettingsIcon,
+  StopIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
+import { useIsPhone } from '@canopy/ui-shared/components';
+import {
+  REPLAY_BLOCK_CLASS,
+  REPLAY_MASK_CLASS,
+} from '@canopy/ui-shared/lib/replay-privacy';
+import type { ShareNotify } from '../ShareDialogFrame';
+import {
+  sameShareAccess,
+  shareAccessButtonState,
+  shareAccessDescription,
+  shareAccessKey,
+  shareAccessLabel,
+  shareAccessStatusLine,
+  SHARE_PANEL_COPY,
+  widensShareAccess,
+  type ShareAccess,
+  type ShareAccessChoice,
+  type ShareAccessDescriber,
+  type ShareAccessOption,
+} from './share-access';
+import type {
+  ShareAccessGate,
+  ShareAccessOptionsState,
+} from './useShareAccessOptions';
+
+/**
+ * How long Copy link reads Copied after a copy (CAN-8222). The status line
+ * keeps showing the access the whole time.
+ */
+const LINK_COPIED_MS = 2_000;
+
+/** How long after a copy the hidden status region is refilled. */
+const COPY_ANNOUNCE_DELAY_MS = 100;
+
+/** A resource action in the ⚙ menu, above Stop sharing. */
+export interface SharePanelMenuItem {
+  readonly key: string;
+  readonly label: string;
+  readonly icon: ReactNode;
+  readonly onSelect: () => void;
+  readonly disabled?: boolean;
+  readonly testId?: string;
+}
+
+/** Stop sharing, in the ⚙ menu, behind its confirmation. */
+export interface SharePanelStopSharing {
+  /** What stops and what stays, e.g. "Your file stays as it is." */
+  readonly body: string;
+  readonly onStop: () => Promise<void>;
+  /** Success toast; the panel closes. */
+  readonly toast?: string;
+}
+
+/** What an account gate says, and the step that clears it. */
+export interface SharePanelGateCopy {
+  readonly message: string;
+  readonly action?: { readonly label: string; readonly onClick: () => void };
+}
+
+export interface SharePanelProps {
+  /** Lower-case noun ("artifact", "plan", "session"). */
+  readonly resourceNoun: string;
+  /** Test-id prefix; the panel is `${prefix}-panel`. */
+  readonly testIdPrefix: string;
+  readonly title: string;
+  /** Lets the person rename the resource before it is first shared. */
+  readonly onTitleChange?: (title: string) => void;
+  /**
+   * The Share button the panel opens from. With it the panel is a popover
+   * on that button; without it (opened from a menu) it is a small dialog.
+   * Narrow windows always get a sheet.
+   */
+  readonly anchorRef?: RefObject<HTMLElement | null>;
+  readonly ownerDocument?: Document;
+  readonly access: ShareAccess;
+  /** The resource's link, or null while it has none to give. */
+  readonly link: string | null;
+  /** The owner row in People with access. */
+  readonly owner?: { readonly name: string | null; readonly isYou: boolean };
+  /** General access rows; ignored in read-only mode. */
+  readonly options?: ShareAccessOptionsState;
+  /** Copy for an account that can't share at all. */
+  readonly gateCopy?: Partial<Record<ShareAccessGate, SharePanelGateCopy>>;
+  /** The audience is fixed once shared; the reason shows under it. */
+  readonly locked?: { readonly reason: string };
+  /**
+   * For people who can't change access: who has access and Copy link only.
+   * The shared artifact viewer header uses it too (CAN-8229).
+   */
+  readonly readOnly?: boolean;
+  /** Replaces General access when the resource itself can't be shared. */
+  readonly blocked?: ReactNode;
+  /**
+   * General access stays visible but can't change until the resource's
+   * contents are valid; the reason (and its fix) shows right under it.
+   */
+  readonly accessDisabled?: { readonly reason: ReactNode };
+  /**
+   * The resource's own line under each audience, e.g. where people find it
+   * (CAN-8228). With it the line also shows once shared.
+   */
+  readonly describeAccess?: ShareAccessDescriber;
+  /** What the resource carries with it, under General access. */
+  readonly includes?: ReactNode;
+  /** Dialog width when the panel opens from a menu; `lg` fits a package. */
+  readonly maxWidth?: 'md' | 'lg';
+  /** Resource notes above People with access. */
+  readonly notes?: ReactNode;
+  /** A notice above the footer, e.g. a failed sync and its retry. */
+  readonly notice?: ReactNode;
+  /**
+   * Applies an access at once and resolves the link it gives. A rejection
+   * keeps the current access and shows the error. Public asks first.
+   */
+  readonly onChangeAccess?: (
+    next: ShareAccessChoice,
+  ) => Promise<{ readonly link: string | null }>;
+  readonly stopSharing?: SharePanelStopSharing;
+  readonly menuItems?: readonly SharePanelMenuItem[];
+  readonly copyText: (text: string) => Promise<boolean>;
+  /** Opens the link outside the app; without it there is no Open. */
+  readonly openLink?: (url: string) => void;
+  readonly notify?: ShareNotify;
+  readonly resolveErrorMessage?: (error: unknown) => string;
+  readonly onClose: () => void;
+}
+
+function defaultErrorMessage(error: unknown): string {
+  return error instanceof Error && error.message.length > 0
+    ? error.message
+    : SHARE_PANEL_COPY.changeFailed;
+}
+
+function PersonRow({
+  icon,
+  name,
+  trailing,
+  testId,
+  person = false,
+}: {
+  readonly icon: ReactNode;
+  readonly name: string;
+  readonly trailing?: string;
+  readonly testId: string;
+  /** A person's name: blocked from session replay, not just masked. */
+  readonly person?: boolean;
+}): JSX.Element {
+  return (
+    <li className="flex min-h-8 items-center gap-3" data-testid={testId}>
+      <span
+        aria-hidden
+        className="flex size-7 shrink-0 items-center justify-center fg-secondary"
+      >
+        {icon}
+      </span>
+      <span
+        className={`${person ? REPLAY_BLOCK_CLASS : REPLAY_MASK_CLASS} min-w-0 flex-1 truncate text-s fg-primary`}
+      >
+        {name}
+      </span>
+      {trailing !== undefined && (
+        <span className="shrink-0 text-xs fg-tertiary">{trailing}</span>
+      )}
+    </li>
+  );
+}
+
+/**
+ * The access with its member count from the loaded General access rows, when
+ * the resource's own record doesn't carry one.
+ */
+function withMemberCount(
+  access: ShareAccess,
+  options: ShareAccessOptionsState | undefined,
+): ShareAccess {
+  if (
+    (access.kind !== 'team' && access.kind !== 'organization') ||
+    access.target.memberCount !== undefined ||
+    options?.status !== 'ready'
+  )
+    return access;
+  const key = shareAccessKey(access);
+  const loaded = options.options.find(
+    (option) => shareAccessKey(option.access) === key,
+  )?.access;
+  if (
+    loaded === undefined ||
+    (loaded.kind !== 'team' && loaded.kind !== 'organization') ||
+    loaded.target.memberCount === undefined
+  )
+    return access;
+  return {
+    ...access,
+    target: { ...access.target, memberCount: loaded.target.memberCount },
+  };
+}
+
+function audienceTrailing(access: ShareAccess): string | undefined {
+  if (access.kind !== 'team' && access.kind !== 'organization')
+    return undefined;
+  if (access.target.memberCount !== undefined)
+    return SHARE_PANEL_COPY.members(access.target.memberCount);
+  return access.kind === 'team'
+    ? SHARE_PANEL_COPY.teamRole
+    : SHARE_PANEL_COPY.organizationRole;
+}
+
+function PeopleWithAccess({
+  access,
+  owner,
+  testIdPrefix: p,
+}: {
+  readonly access: ShareAccess;
+  readonly owner: SharePanelProps['owner'];
+  readonly testIdPrefix: string;
+}): JSX.Element {
+  const ownerName =
+    owner === undefined
+      ? null
+      : owner.name === null
+        ? owner.isYou
+          ? SHARE_PANEL_COPY.youAlone
+          : null
+        : owner.isYou
+          ? SHARE_PANEL_COPY.you(owner.name)
+          : owner.name;
+  const state = shareAccessButtonState(access);
+  return (
+    <section className="flex flex-col gap-1" aria-labelledby={`${p}-people`}>
+      <Heading level={3} variant="label" id={`${p}-people`}>
+        {SHARE_PANEL_COPY.peopleWithAccess}
+      </Heading>
+      <ul className="flex flex-col gap-1">
+        {ownerName !== null && (
+          <PersonRow
+            icon={<PersonIcon size="sm" aria-hidden />}
+            name={ownerName}
+            trailing={SHARE_PANEL_COPY.owner}
+            testId={`${p}-owner`}
+            person
+          />
+        )}
+        {access.kind !== 'none' && (
+          <PersonRow
+            icon={<ShareStateGlyph icon={state.icon} />}
+            name={shareAccessLabel(access)}
+            {...(audienceTrailing(access) === undefined
+              ? {}
+              : { trailing: audienceTrailing(access) })}
+            testId={`${p}-audience`}
+          />
+        )}
+      </ul>
+    </section>
+  );
+}
+
+function OptionRow({
+  option,
+  selected,
+  testIdPrefix: p,
+  onPick,
+}: {
+  readonly option: ShareAccessOption;
+  readonly selected: boolean;
+  readonly testIdPrefix: string;
+  readonly onPick: (access: ShareAccessChoice) => void;
+}): JSX.Element {
+  const unavailable = option.unavailableReason !== undefined;
+  return (
+    <MenuItem
+      role="menuitemradio"
+      aria-checked={selected}
+      multiline
+      disabled={unavailable}
+      data-testid={`${p}-option-${shareAccessKey(option.access)}`}
+      data-unavailable={unavailable ? 'true' : undefined}
+      onClick={(): void => onPick(option.access)}
+    >
+      <MenuItemIcon>
+        <ShareStateGlyph icon={shareAccessButtonState(option.access).icon} />
+      </MenuItemIcon>
+      <span className="min-w-0 flex-1">
+        <span className={`${REPLAY_MASK_CLASS} block font-medium`}>
+          {option.label}
+        </span>
+        <span className="block text-xs text-pretty fg-tertiary">
+          {option.unavailableReason ?? option.description}
+        </span>
+      </span>
+      <MenuItemIcon>
+        {selected && <CheckIcon size="sm" aria-hidden />}
+      </MenuItemIcon>
+    </MenuItem>
+  );
+}
+
+function GeneralAccess({
+  access,
+  options,
+  locked,
+  readOnly,
+  applying,
+  gateCopy,
+  disabled,
+  describe,
+  testIdPrefix: p,
+  onPick,
+}: {
+  readonly access: ShareAccess;
+  readonly options: ShareAccessOptionsState | undefined;
+  readonly locked: SharePanelProps['locked'];
+  readonly readOnly: boolean;
+  readonly applying: boolean;
+  readonly gateCopy: SharePanelProps['gateCopy'];
+  readonly disabled: SharePanelProps['accessDisabled'];
+  readonly describe: ShareAccessDescriber | undefined;
+  readonly testIdPrefix: string;
+  readonly onPick: (access: ShareAccessChoice) => void;
+}): JSX.Element {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const headingId = useId();
+  const state = shareAccessButtonState(access);
+  const interactive =
+    !readOnly &&
+    locked === undefined &&
+    disabled === undefined &&
+    options?.status === 'ready';
+  // Not shared, the line says how to get a link; once shared the footer
+  // says who can open it, so only a resource's own line stays.
+  const description =
+    access.kind === 'none'
+      ? shareAccessDescription(access)
+      : describe === undefined
+        ? null
+        : describe(access);
+
+  const glyph = (
+    <span
+      aria-hidden
+      className="flex size-7 shrink-0 items-center justify-center fg-secondary"
+    >
+      {applying ? (
+        <LoadingSpinner sizePx={14} decorative />
+      ) : (
+        <ShareStateGlyph icon={state.icon} />
+      )}
+    </span>
+  );
+
+  const body = ((): ReactNode => {
+    if (!readOnly && locked === undefined) {
+      if (options === undefined || options.status === 'loading')
+        return (
+          <p className="text-xs fg-tertiary" data-testid={`${p}-loading`}>
+            {SHARE_PANEL_COPY.loading}
+          </p>
+        );
+      if (options.status === 'failed')
+        return (
+          <Notice
+            intent="destructive"
+            errorSource="share-panel-options"
+            data-testid={`${p}-options-failed`}
+            actions={
+              <Button
+                type="button"
+                variant="secondary"
+                size="compact"
+                onClick={options.retry}
+              >
+                {SHARE_PANEL_COPY.tryAgain}
+              </Button>
+            }
+          >
+            {SHARE_PANEL_COPY.loadFailed}
+          </Notice>
+        );
+      if (options.status === 'gate') {
+        const copy = gateCopy?.[options.gate];
+        return (
+          <div className="flex flex-col items-start gap-2">
+            <p
+              className="text-s text-pretty fg-secondary"
+              data-testid={`${p}-gate`}
+            >
+              {copy?.message}
+            </p>
+            {copy?.action !== undefined && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="compact"
+                onClick={copy.action.onClick}
+                data-testid={`${p}-gate-action`}
+              >
+                {copy.action.label}
+              </Button>
+            )}
+          </div>
+        );
+      }
+    }
+    return null;
+  })();
+  if (body !== null)
+    return (
+      <section className="flex flex-col gap-2" aria-labelledby={headingId}>
+        <Heading level={3} variant="label" id={headingId}>
+          {SHARE_PANEL_COPY.generalAccess}
+        </Heading>
+        {body}
+      </section>
+    );
+
+  return (
+    <section className="flex flex-col gap-2" aria-labelledby={headingId}>
+      <Heading level={3} variant="label" id={headingId}>
+        {SHARE_PANEL_COPY.generalAccess}
+      </Heading>
+      <div className="flex items-start gap-3">
+        {glyph}
+        <div className="flex min-w-0 flex-1 flex-col items-start">
+          {interactive ? (
+            <Button
+              ref={triggerRef}
+              type="button"
+              variant="ghost"
+              size="compact"
+              touchArea="contained"
+              aria-haspopup="menu"
+              aria-expanded={open}
+              aria-busy={applying || undefined}
+              aria-disabled={applying || undefined}
+              {...(description === null
+                ? {}
+                : { 'aria-describedby': `${headingId}-description` })}
+              data-testid={`${p}-general-access`}
+              data-access={shareAccessKey(access)}
+              onClick={(): void => {
+                if (!applying) setOpen((value) => !value);
+              }}
+            >
+              <span className={REPLAY_MASK_CLASS}>
+                {shareAccessLabel(access)}
+              </span>
+              <ChevronDownIcon size="sm" aria-hidden className="fg-tertiary" />
+            </Button>
+          ) : (
+            <p
+              className={`${REPLAY_MASK_CLASS} text-s font-medium fg-primary`}
+              data-testid={`${p}-general-access`}
+              data-access={shareAccessKey(access)}
+              data-disabled={disabled === undefined ? undefined : 'true'}
+            >
+              {shareAccessLabel(access)}
+            </p>
+          )}
+          {description !== null && (
+            <p
+              id={`${headingId}-description`}
+              className="text-xs text-pretty fg-tertiary"
+              data-testid={`${p}-general-access-description`}
+            >
+              {description}
+            </p>
+          )}
+          {locked !== undefined && (
+            <p
+              className="text-xs text-pretty fg-tertiary"
+              data-testid={`${p}-locked`}
+            >
+              {locked.reason}
+            </p>
+          )}
+        </div>
+      </div>
+      {disabled !== undefined && !readOnly && (
+        // Aligned with the access label, under the glyph's column.
+        <div
+          className="pl-10 text-xs text-pretty fg-secondary"
+          data-testid={`${p}-access-disabled`}
+        >
+          {disabled.reason}
+        </div>
+      )}
+      {interactive && options.status === 'ready' && (
+        <Menu
+          open={open}
+          onOpenChange={setOpen}
+          anchorRef={triggerRef}
+          placement="bottom-left"
+          interaction="menu"
+          aria-label={SHARE_PANEL_COPY.generalAccess}
+          data-testid={`${p}-general-access-menu`}
+          className="w-80"
+        >
+          {options.options.map((option) => (
+            <OptionRow
+              key={shareAccessKey(option.access)}
+              option={option}
+              selected={sameShareAccess(option.access, access)}
+              testIdPrefix={p}
+              onPick={(next): void => {
+                setOpen(false);
+                onPick(next);
+              }}
+            />
+          ))}
+        </Menu>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Share panel v2 (CAN-8226): one panel for every resource that shares
+ * through the common share modal. It shows the resource's current access as
+ * a state, not a form: picking an audience in General access applies it at
+ * once, with no Share button and no disabled dead end. A resource that was
+ * never shared reads Not shared and has no link until an audience is
+ * picked. Widening access copies the link and says so; going public asks
+ * first. Stop sharing lives in the ⚙ menu behind its confirmation.
+ *
+ * The panel owns layout, the confirmations and the copy, never transport:
+ * each resource passes its current access, link and `onChangeAccess`. It
+ * never branches on the host; a capability a host lacks arrives as a
+ * missing port or a greyed-out option with its reason.
+ */
+export function SharePanel({
+  resourceNoun,
+  testIdPrefix: p,
+  title,
+  onTitleChange,
+  anchorRef,
+  ownerDocument,
+  access,
+  link,
+  owner,
+  options,
+  gateCopy,
+  locked,
+  readOnly = false,
+  blocked,
+  accessDisabled,
+  describeAccess,
+  includes,
+  maxWidth = 'md',
+  notes,
+  notice,
+  onChangeAccess,
+  stopSharing,
+  menuItems = [],
+  copyText,
+  openLink,
+  notify,
+  resolveErrorMessage = defaultErrorMessage,
+  onClose,
+}: SharePanelProps): JSX.Element {
+  const narrow = useIsPhone();
+  const titleId = useId();
+  const gearRef = useRef<HTMLButtonElement>(null);
+  const [gearOpen, setGearOpen] = useState(false);
+  const [applying, setApplying] = useState<ShareAccessChoice | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [confirmingPublic, setConfirmingPublic] = useState(false);
+  const [publicError, setPublicError] = useState<string | null>(null);
+  const [confirmingStop, setConfirmingStop] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  // Counts successful copies, so a second copy inside the window restarts it
+  // and is announced again.
+  const [copyCount, setCopyCount] = useState(0);
+  const [announced, setAnnounced] = useState(false);
+  // Set in the effect, not only at creation: StrictMode mounts, cleans up
+  // and mounts again, and the second mount must read as mounted.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return (): void => {
+      mounted.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!copied) return undefined;
+    const timer = setTimeout(() => setCopied(false), LINK_COPIED_MS);
+    return (): void => clearTimeout(timer);
+  }, [copied, copyCount]);
+  // The region is emptied and refilled in separate updates, so a repeat copy
+  // is a new announcement rather than unchanged text.
+  useEffect(() => {
+    setAnnounced(false);
+    if (!copied) return undefined;
+    const timer = setTimeout(() => setAnnounced(true), COPY_ANNOUNCE_DELAY_MS);
+    return (): void => clearTimeout(timer);
+  }, [copied, copyCount]);
+
+  const busy = applying !== null || stopping;
+  const shared = access.kind !== 'none';
+  const shownLink = shared ? link : null;
+
+  const copyLink = useCallback(
+    async (url: string): Promise<void> => {
+      const ok = await copyText(url).catch(() => false);
+      // Copied shows only after the write succeeds.
+      if (!ok || !mounted.current) return;
+      setCopied(true);
+      setCopyCount((count) => count + 1);
+    },
+    [copyText],
+  );
+
+  const apply = useCallback(
+    async (next: ShareAccessChoice): Promise<boolean> => {
+      if (onChangeAccess === undefined) return false;
+      const before = access;
+      setApplying(next);
+      setError(null);
+      try {
+        const result = await onChangeAccess(next);
+        // A browser may refuse a clipboard write this long after the click;
+        // then Copied doesn't show and Copy link stays available.
+        if (
+          widensShareAccess(before, next) &&
+          result.link !== null &&
+          mounted.current
+        )
+          await copyLink(result.link);
+        return true;
+      } catch (failure) {
+        if (!mounted.current) return false;
+        const message = resolveErrorMessage(failure);
+        if (next.kind === 'public') setPublicError(message);
+        else setError(message);
+        return false;
+      } finally {
+        if (mounted.current) setApplying(null);
+      }
+    },
+    [access, copyLink, onChangeAccess, resolveErrorMessage],
+  );
+
+  const pick = (next: ShareAccessChoice): void => {
+    if (busy || sameShareAccess(next, access)) return;
+    if (next.kind === 'public') {
+      setPublicError(null);
+      setConfirmingPublic(true);
+      return;
+    }
+    void apply(next);
+  };
+
+  const gearItems: ActionMenuItem[] = [
+    ...menuItems.map(
+      (item): ActionMenuItem => ({
+        key: item.key,
+        label: item.label,
+        icon: item.icon,
+        ...(item.disabled === undefined ? {} : { disabled: item.disabled }),
+        ...(item.testId === undefined ? {} : { testId: item.testId }),
+        onSelect: item.onSelect,
+      }),
+    ),
+    ...(stopSharing !== undefined && !readOnly
+      ? [
+          {
+            key: 'stop-sharing',
+            label: SHARE_PANEL_COPY.stopSharing,
+            icon: <StopIcon />,
+            tone: 'destructive' as const,
+            separatorBefore: menuItems.length > 0,
+            testId: `${p}-stop-sharing`,
+            onSelect: (): void => {
+              setStopError(null);
+              setConfirmingStop(true);
+            },
+          },
+        ]
+      : []),
+  ];
+
+  const header = (
+    <div className="flex items-center gap-2">
+      <div className="min-w-0 flex-1">
+        {onTitleChange !== undefined && !readOnly ? (
+          <InlineTextInput
+            id={titleId}
+            value={title}
+            onCommit={(next): void => {
+              const trimmed = next.trim();
+              if (trimmed !== '') onTitleChange(trimmed);
+            }}
+            aria-label={SHARE_PANEL_COPY.title}
+            className="w-full"
+            data-testid={`${p}-title-input`}
+          />
+        ) : (
+          <Heading
+            level={2}
+            variant="section"
+            truncate
+            id={titleId}
+            data-testid={`${p}-title`}
+          >
+            <span className={REPLAY_MASK_CLASS}>{title}</span>
+          </Heading>
+        )}
+      </div>
+      {gearItems.length > 0 && (
+        <Button
+          ref={gearRef}
+          type="button"
+          variant="ghost"
+          size="compact"
+          iconOnly
+          aria-label={SHARE_PANEL_COPY.settings}
+          aria-haspopup="menu"
+          aria-expanded={gearOpen}
+          disabled={busy}
+          data-testid={`${p}-settings`}
+          onClick={(): void => setGearOpen((value) => !value)}
+        >
+          <SettingsIcon size="sm" aria-hidden />
+        </Button>
+      )}
+      {(narrow || anchorRef === undefined) && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="compact"
+          iconOnly
+          aria-label={SHARE_PANEL_COPY.close}
+          disabled={busy}
+          data-testid={`${p}-close`}
+          onClick={onClose}
+        >
+          <CloseIcon size="sm" aria-hidden />
+        </Button>
+      )}
+      {gearItems.length > 0 && (
+        <Menu
+          open={gearOpen}
+          onOpenChange={setGearOpen}
+          anchorRef={gearRef}
+          placement="bottom-right"
+          interaction="menu"
+          aria-label={SHARE_PANEL_COPY.settings}
+          data-testid={`${p}-settings-menu`}
+        >
+          <ActionMenuRowStyle>
+            <ActionMenuItems
+              items={gearItems}
+              onSelect={(item): void => {
+                setGearOpen(false);
+                item.onSelect?.();
+              }}
+            />
+          </ActionMenuRowStyle>
+        </Menu>
+      )}
+    </div>
+  );
+
+  // Not shared, General access already says how to get a link. A copy
+  // never replaces it: Copy link itself reads Copied (CAN-8222).
+  const statusLine = shared
+    ? shareAccessStatusLine(access)
+    : readOnly
+      ? SHARE_PANEL_COPY.notShared
+      : '';
+
+  const footer = (
+    <div className="flex flex-col gap-3" data-testid={`${p}-footer`}>
+      <Divider />
+      <div className="relative flex items-center gap-2">
+        <p
+          role="status"
+          className="min-w-0 flex-1 text-xs text-pretty fg-secondary"
+          data-testid={`${p}-status`}
+        >
+          {statusLine}
+        </p>
+        <CopyStatusRegion
+          announcement={
+            copied && announced ? SHARE_PANEL_COPY.linkCopiedAnnouncement : ''
+          }
+          dataTestId={`${p}-copy-status`}
+        />
+        {shownLink !== null && openLink !== undefined && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="compact"
+            data-testid={`${p}-open`}
+            onClick={(): void => openLink(shownLink)}
+          >
+            {SHARE_PANEL_COPY.open}
+          </Button>
+        )}
+        <Button
+          type="button"
+          variant="secondary"
+          size="compact"
+          disabled={shownLink === null}
+          data-testid={`${p}-copy-link`}
+          data-copied={copied ? 'true' : undefined}
+          onClick={(): void => {
+            if (shownLink !== null) void copyLink(shownLink);
+          }}
+        >
+          {/* The glyph slot is always filled, so the button never resizes. */}
+          {copied ? (
+            <CheckIcon size="sm" aria-hidden />
+          ) : (
+            <CopyIcon size="sm" aria-hidden />
+          )}
+          <CopiedLabelSwap
+            label={SHARE_PANEL_COPY.copyLink}
+            copiedLabel={SHARE_PANEL_COPY.copied}
+            copied={copied}
+          />
+        </Button>
+      </div>
+    </div>
+  );
+
+  const content = (
+    <div
+      className="flex w-full flex-col gap-4"
+      data-testid={`${p}-panel`}
+      data-access={shareAccessKey(access)}
+      data-read-only={readOnly ? 'true' : undefined}
+    >
+      {header}
+      {notes}
+      <PeopleWithAccess
+        access={withMemberCount(access, options)}
+        owner={owner}
+        testIdPrefix={p}
+      />
+      {blocked ?? (
+        <GeneralAccess
+          access={applying ?? access}
+          options={options}
+          locked={locked}
+          readOnly={readOnly}
+          applying={applying !== null}
+          gateCopy={gateCopy}
+          disabled={accessDisabled}
+          describe={describeAccess}
+          testIdPrefix={p}
+          onPick={pick}
+        />
+      )}
+      {includes}
+      {readOnly && (
+        <p className="text-xs text-pretty fg-tertiary">
+          {SHARE_PANEL_COPY.readOnlyHint(resourceNoun)}
+        </p>
+      )}
+      {error !== null && (
+        <Notice
+          intent="destructive"
+          errorSource="share-panel"
+          data-testid={`${p}-error`}
+        >
+          {error}
+        </Notice>
+      )}
+      {notice}
+      {footer}
+      {confirmingPublic && (
+        <ConfirmDialog
+          title={SHARE_PANEL_COPY.publicConfirmTitle}
+          message={SHARE_PANEL_COPY.publicConfirmBody(resourceNoun)}
+          confirmLabel={SHARE_PANEL_COPY.publicConfirmAction}
+          busyLabel={SHARE_PANEL_COPY.publicConfirmBusy}
+          busy={applying?.kind === 'public'}
+          errorMessage={publicError}
+          errorSource="share-panel-public"
+          focusCancel
+          onConfirm={(): void => {
+            void apply({ kind: 'public' }).then((ok) => {
+              if (ok && mounted.current) setConfirmingPublic(false);
+            });
+          }}
+          onCancel={(): void => {
+            if (applying !== null) return;
+            setConfirmingPublic(false);
+          }}
+          dataTestId={`${p}-public-confirm`}
+          confirmTestId={`${p}-public-confirm-action`}
+          {...(ownerDocument === undefined ? {} : { ownerDocument })}
+        />
+      )}
+      {confirmingStop && stopSharing !== undefined && (
+        <ConfirmDialog
+          title={SHARE_PANEL_COPY.stopSharingTitle(title)}
+          message={stopSharing.body}
+          confirmLabel={SHARE_PANEL_COPY.stopSharing}
+          busyLabel={SHARE_PANEL_COPY.stopSharingBusy}
+          busy={stopping}
+          destructive
+          errorMessage={stopError}
+          errorSource="share-panel-stop"
+          onConfirm={(): void => {
+            if (stopping) return;
+            setStopping(true);
+            setStopError(null);
+            stopSharing
+              .onStop()
+              .then(() => {
+                // The share is gone even if the host already unmounted the
+                // panel, so the toast and close still happen.
+                if (mounted.current) setConfirmingStop(false);
+                notify?.({
+                  tone: 'success',
+                  message:
+                    stopSharing.toast ?? SHARE_PANEL_COPY.stopSharingToast,
+                });
+                onClose();
+              })
+              .catch((failure: unknown) => {
+                if (mounted.current) setStopError(resolveErrorMessage(failure));
+              })
+              .finally(() => {
+                if (mounted.current) setStopping(false);
+              });
+          }}
+          onCancel={(): void => {
+            if (stopping) return;
+            setConfirmingStop(false);
+          }}
+          dataTestId={`${p}-stop-confirm`}
+          confirmTestId={`${p}-stop-confirm-action`}
+          {...(ownerDocument === undefined ? {} : { ownerDocument })}
+        />
+      )}
+    </div>
+  );
+
+  const confirming = confirmingPublic || confirmingStop;
+  const dismiss = (): void => {
+    if (busy || confirming) return;
+    onClose();
+  };
+
+  if (narrow)
+    return (
+      <Sheet
+        side="right"
+        open
+        onClose={dismiss}
+        ariaLabel={title}
+        closeOnBackdrop={!busy && !confirming}
+        dataTestId={`${p}-sheet`}
+      >
+        <div className="flex h-full flex-col overflow-y-auto p-4">
+          {content}
+        </div>
+      </Sheet>
+    );
+
+  if (anchorRef !== undefined)
+    return (
+      <Popover
+        open
+        onOpenChange={(open): void => {
+          if (!open) dismiss();
+        }}
+        anchorRef={anchorRef}
+        placement="bottom-right"
+        width="content"
+        aria-labelledby={titleId}
+        closeOnOutsidePress={!busy && !confirming}
+        data-testid={`${p}-popover`}
+        {...(ownerDocument === undefined ? {} : { ownerDocument })}
+      >
+        <div className="w-96 max-w-full">{content}</div>
+      </Popover>
+    );
+
+  return (
+    <DialogModal
+      header="content"
+      titleId={titleId}
+      onClose={dismiss}
+      maxWidth={maxWidth}
+      closeOnBackdrop={!busy && !confirming}
+      dataTestId={`${p}-dialog`}
+      trapFocus
+      {...(ownerDocument === undefined ? {} : { ownerDocument })}
+    >
+      <div className="px-5 py-4">{content}</div>
+    </DialogModal>
+  );
+}

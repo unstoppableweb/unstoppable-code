@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useState, type JSX } from 'react';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
 import { SkillSuggestionBanner } from '@canopy/ui-app';
+import {
+  ComposerNoticeClaimed,
+  useComposerNoticeRankedSlot,
+} from '@canopy/ui-shared/components';
 import { useSuggestionClaim } from '@canopy/ui-app/suggestions';
 import type {
   PendingSkillSuggestion,
@@ -138,12 +142,33 @@ export function SkillSuggestionBannerHost({
     const shown = visible && isComposerVisible();
     if (shown !== composerShown) setComposerShown(shown);
   });
+  // The chat's one-notice slot first, the shared suggestion slot second: an
+  // offer waiting behind another composer notice claims nothing and isn't
+  // reported shown. One the shared slot refuses lets go of the composer slot
+  // until the next suggestion, so it never holds that slot empty.
+  const [composerSlotReleasedFor, setComposerSlotReleasedFor] = useState<
+    string | null
+  >(null);
+  const composerSlot = useComposerNoticeRankedSlot(
+    visible &&
+      composerShown &&
+      pending !== null &&
+      composerSlotReleasedFor !== pending.id,
+    { label: 'skill-suggestion-banner' },
+  );
+  const slotShown = composerSlot === 'shown';
   const claim = useSuggestionClaim(
     'skill-suggestion',
-    visible && composerShown,
+    visible && composerShown && slotShown,
     pending?.id,
   );
-  const onScreen = visible && composerShown && claim.allowed;
+  const sharedRefused = slotShown && claim.status === 'refused';
+  const pendingId = pending?.id ?? null;
+  useEffect(() => {
+    if (sharedRefused && pendingId !== null)
+      setComposerSlotReleasedFor(pendingId);
+  }, [sharedRefused, pendingId]);
+  const onScreen = visible && composerShown && slotShown && claim.allowed;
   const confirmShown = claim.confirmShown;
 
   // `report` sends each resolution once.
@@ -157,23 +182,26 @@ export function SkillSuggestionBannerHost({
 
   const { suggestion } = pending;
   return (
-    <SkillSuggestionBanner
-      count={suggestion.occurrenceCount}
-      kind={suggestion.kind}
-      chainSkills={suggestion.chainSkills}
-      busy={create.pendingId !== null}
-      onCreate={() => {
-        create.start(suggestion, () => report(pending, 'accepted'));
-      }}
-      onDismiss={() => report(pending, 'dismissed')}
-      {...(claim.gated
-        ? {
-            onDismissForever: () => {
-              claim.dismiss();
-              report(pending, 'dismissed');
-            },
-          }
-        : {})}
-    />
+    // Its own claim above holds its place, so the notice doesn't register.
+    <ComposerNoticeClaimed>
+      <SkillSuggestionBanner
+        count={suggestion.occurrenceCount}
+        kind={suggestion.kind}
+        chainSkills={suggestion.chainSkills}
+        busy={create.pendingId !== null}
+        onCreate={() => {
+          create.start(suggestion, () => report(pending, 'accepted'));
+        }}
+        onDismiss={() => report(pending, 'dismissed')}
+        {...(claim.gated
+          ? {
+              onDismissForever: () => {
+                claim.dismiss();
+                report(pending, 'dismissed');
+              },
+            }
+          : {})}
+      />
+    </ComposerNoticeClaimed>
   );
 }

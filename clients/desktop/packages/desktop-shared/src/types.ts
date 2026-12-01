@@ -1,6 +1,8 @@
+import type { WorkflowProvenanceLog } from '@canopy/protocol/pipelines';
 import type { WorkflowTarget } from '@canopy/pipeline-interop/workflow-target';
 import type { AppError } from '@canopy/protocol/app-errors';
 import type { CloneJobSnapshot } from '@canopy/protocol/clone-jobs';
+import type { BotId, PrimaryChatRefusal } from '@canopy/protocol/chat-targets';
 import type { ClaudeConnectorAvailability } from '@canopy/protocol/remote-control/shell';
 import type { ProjectDeletionPendingRecovery } from '@canopy/protocol/remote-control/shell/project-deletion-discard';
 import type { AntigravityModelEntry } from '@canopy/execution-engine/lib/antigravity-models';
@@ -292,7 +294,9 @@ import type {
 } from '@canopy/protocol/script-actions';
 import type { ProjectReadAction } from './lib/project-reads';
 import type { ProjectDiscoveryAction } from './lib/project-discovery';
-import type { BotAction } from './lib/bot-discovery';
+import type { BotAction, BotsProposeAction } from './lib/bot-discovery';
+import type { InstallSharedAutomationBindings } from './lib/automation-install';
+import type { BotProposalsApi, BotsEventsApi } from './lib/bot-proposals';
 import type {
   AgentSendAcceptanceFacts,
   ChatCreationAction,
@@ -429,6 +433,25 @@ export type {
   AntigravityRuntimeStatus,
 } from './types/antigravity-runtime';
 import type { ShareTarget } from './lib/skill-share-nudge';
+import type {
+  SharingArtifactAgentTarget,
+  SharingArtifactResolvedTarget,
+} from './lib/sharing-action-schema';
+import type {
+  CanopyErrorKind,
+  SHARED_ARTIFACT_ERROR_CODES,
+  SharedArtifact,
+  SharedArtifactAudienceInput,
+  SharedArtifactGetResult,
+  SharedArtifactListParams,
+  SharedArtifactListResult,
+  SharedArtifactTakedownParams,
+} from '@canopy/protocol/canopy-core';
+import type {
+  SharedArtifactPosterMediaType,
+  SharedArtifactSiteRefusalReason,
+  SharedArtifactSource,
+} from '@canopy/protocol/shared-artifacts';
 export type {
   ShareTarget,
   ShareRequestSource,
@@ -711,6 +734,7 @@ import type {
   SharedAutomationDetail,
   SharedAutomationPublicShareInfo,
   SharedAutomationDocument,
+  SharedAutomationInstallSource,
   SharedAutomationTargetRequirement,
 } from '@canopy/protocol/automations';
 import type { CuratedAutomationDetail } from '@canopy/protocol/automation-catalog';
@@ -728,7 +752,6 @@ import type {
   ModelHarnessAssignmentSnapshot,
 } from '@canopy/execution-engine/types/model-harnesses';
 import type { WorkspaceLayoutMode } from './types/panel-layout';
-import type { NavigationMode } from './types/navigation-mode';
 import type { FileDiffImagePreview } from './types/activity-panel';
 import type {
   ChatContextUsageBreakdown,
@@ -1219,6 +1242,7 @@ export type {
   CanopyOrganizationSummary,
   CanopyTeamSummary,
 } from '@canopy/protocol/pipelines';
+import { isWorkspaceContextState as isProtocolWorkspaceContextState } from '@canopy/protocol/workspace-context';
 export type {
   WorkspaceContext,
   WorkspaceContextOrganization,
@@ -1238,6 +1262,7 @@ import type {
   AppAdvisorProjectAgentAccessMode,
   CodeGraphPreferenceMode,
   ModelDefaultsByProvider,
+  ModelPreferenceFallback,
   NotificationCategoryMap,
   OS_NOTIFICATION_MACOS_SOUNDS,
   OS_NOTIFICATION_WINDOWS_SOUNDS,
@@ -1273,6 +1298,8 @@ export {
   DEFAULT_PR_GENERATION_MODEL,
   DEFAULT_SUMMARY_FALLBACK_MODEL,
   DEFAULT_SUMMARY_MODEL,
+  SAME_AS_DEFAULT_TASK_MODEL,
+  createDefaultTaskModelChoices,
 } from '@canopy/protocol/preferences';
 export {
   AI_CREDITS_ROUTING_MODES,
@@ -1313,6 +1340,9 @@ export type {
   LastActiveContext,
   LegacyPlanModeChecklistInput,
   ModelDefaultsByProvider,
+  ModelFallbackRow,
+  ModelFallbackStatus,
+  ModelPreferenceFallback,
   NativeAccountProvider,
   NativeProviderAccountRecord,
   NotificationCategoryMap,
@@ -1331,6 +1361,7 @@ export type {
   ScrollbarBehavior,
   SidebarAppearance,
   SidebarSortMode,
+  TaskModelChoices,
   TelemetrySharingPreferences,
   TelemetrySharingVisibility,
   ThemeName,
@@ -1377,7 +1408,24 @@ export function isWorkspaceContextChangeReason(
  * epoch) from a fallback it should explain (`departed`) or a silent membership
  * refresh (`organizations`).
  */
-export interface WorkspaceContextBroadcast extends WorkspaceContextState {
+export interface WorkspaceContextSnapshot extends WorkspaceContextState {
+  /** Main-owned account generation; older desktop hosts omit it. */
+  accountEpoch?: number;
+}
+
+export function isWorkspaceContextSnapshot(
+  value: unknown,
+): value is WorkspaceContextSnapshot {
+  return (
+    isProtocolWorkspaceContextState(value) &&
+    (!('accountEpoch' in value) ||
+      (typeof value.accountEpoch === 'number' &&
+        Number.isInteger(value.accountEpoch) &&
+        value.accountEpoch >= 0))
+  );
+}
+
+export interface WorkspaceContextBroadcast extends WorkspaceContextSnapshot {
   reason: WorkspaceContextChangeReason;
 }
 
@@ -1404,8 +1452,8 @@ export interface ReferencePreviewApi {
 
 /** Preload surface for the Personal/organization context (CAN-2952). */
 export interface WorkspaceContextApi {
-  get(): Promise<WorkspaceContextState>;
-  set(request: SetWorkspaceContextRequest): Promise<WorkspaceContextState>;
+  get(): Promise<WorkspaceContextSnapshot>;
+  set(request: SetWorkspaceContextRequest): Promise<WorkspaceContextSnapshot>;
   onChanged(callback: (state: WorkspaceContextBroadcast) => void): () => void;
 }
 
@@ -2505,6 +2553,10 @@ export const DEFAULT_CHAT_PROJECT_NAME = 'Default';
 
 /** LEGACY cowork worktreeId slot; see `@canopy/protocol/chat-targets`. */
 export { COWORK_HOME_WORKTREE_ID } from '@canopy/protocol/chat-targets';
+export type {
+  PrimaryChatProtectedOperation,
+  PrimaryChatRefusal,
+} from '@canopy/protocol/chat-targets';
 
 /**
  * Cowork workspace id that is always guaranteed to exist — the successor to
@@ -3639,9 +3691,15 @@ export interface TelemetrySyncStatus {
   sharingActive: boolean;
   /** ISO timestamp of the last successful upload, or null if never synced. */
   lastSyncedAt: string | null;
-  /** ISO timestamp of the last upload error, or null. */
+  /**
+   * ISO timestamp of the last upload error, kept until an upload succeeds. Set
+   * while `lastError` is null when the upload that failed was discarded.
+   */
   lastErrorAt: string | null;
-  /** Last upload error reason, or null when the last flush succeeded. */
+  /**
+   * `upload-failed` while a failed upload is still queued, so a retry has
+   * something to send; null otherwise.
+   */
   lastError: 'upload-failed' | null;
   /**
    * Set while sync should be running but is not (CAN-3512), so the renderer
@@ -3663,6 +3721,13 @@ export type TelemetrySyncPausedReason = 'queue-stalled';
 
 export interface TelemetrySyncApi {
   getStatus(): Promise<TelemetrySyncStatus>;
+  /**
+   * Upload everything that is waiting, now, instead of at the next scheduled
+   * retry. The person's "Try again" after a failed sync. Resolves with the
+   * status once the attempt has finished; a failed upload is reported in that
+   * status (`lastError`), not as a rejection.
+   */
+  syncNow(): Promise<TelemetrySyncStatus>;
   onStatusEvent(cb: (status: TelemetrySyncStatus) => void): () => void;
   /**
    * Report coarse human presence in a worktree (CAN-3195).
@@ -4056,6 +4121,13 @@ export interface WorktreeCompatibilitySymlink {
 export interface AdhocMultiRepoTransitionSource {
   sourceWorkspaceId: string;
   sourceWorktreeId: string;
+  /** Main captures these before removal; tab migration runs in a later IPC. */
+  sourceKeys?: {
+    workspaceId: string;
+    worktreeId: string;
+    storageKey: string;
+    checkoutName: string;
+  };
   sourceRepoIds: string[];
   repoMappings?: AdhocMultiRepoRepoMapping[];
   selectedRepoIdRewrites?: Record<string, string>;
@@ -4084,7 +4156,19 @@ export interface WorktreeData {
   creation?: WorktreeCreationIdentity;
   /** Authority-owned local replicas; absent input is a legacy never-recorded row. */
   replica?: WorktreeReplicaState;
-  id: string;
+  /** The worktree's ID: a lowercase UUID that never moves to another worktree. */
+  uuid: string;
+  /**
+   * The name shown to users and the checkout directory's name. Freed when the
+   * worktree is archived or deleted, so another worktree may reuse it.
+   */
+  displayName: string;
+  /**
+   * Where a worktree created before UUID IDs keeps its storage: its old name.
+   * Absent for newer worktrees, whose storage is keyed by `uuid`. See
+   * docs/planning/2026-10-25-worktree-uuid-identity/design.md.
+   */
+  storageKey?: string;
   branchName: string;
   createdAt: string;
   /** Files-only restore provenance: the checkout has no portable Git pointer. */
@@ -4371,7 +4455,7 @@ export interface ProjectsFile {
 }
 
 export interface WorktreesFile {
-  version: 1;
+  version: 2;
   worktrees: WorktreeData[];
 }
 
@@ -4658,7 +4742,11 @@ export interface WorktreeCliRecord {
   workspaceId: string;
   workspaceName: string;
   workspaceType: WorkspaceType;
+  /** The worktree's ID, its UUID; kept for scripts that read `id`. */
   id: string;
+  uuid: string;
+  displayName: string;
+  storageKey?: string;
   branchName: string;
   createdAt: string;
   path: string;
@@ -4935,6 +5023,7 @@ export type WorkspaceApplySourceChangesTarget =
     }
   | {
       mode: 'new';
+      /** Generated worktree names to reserve (names, despite the field name). */
       existingWorktreeIds: string[];
     };
 
@@ -5123,13 +5212,21 @@ export interface RemoveRepoFromWorkspaceRequest {
 
 export interface CreateWorkspaceWorktreeRequest extends SidebarItemGroupCreationOptions {
   workspaceId: string;
+  /** Generated worktree names to reserve (names, despite the field name). */
   existingWorktreeIds: string[];
   /**
-   * A client-claimed worktree id, honored when free and generator-shaped for
-   * this host's mode; otherwise the host names the worktree. The response id
-   * is authoritative. A malformed id is rejected.
+   * A client-claimed worktree id: a UUID no worktree holds becomes the new
+   * worktree's id, so a pending row keeps it. A generator-shaped name is
+   * taken as `worktreeName`. Otherwise the host picks; the response id is
+   * authoritative. A malformed id is rejected.
    */
   worktreeId?: string;
+  /**
+   * A client-claimed checkout name, the new worktree's `displayName`,
+   * honored when free and generator-shaped for this host's mode; otherwise
+   * the host names the worktree. A malformed name is rejected.
+   */
+  worktreeName?: string;
   /** Use this worktree as the base. Mutually exclusive with baseBranch and existingBranch. */
   baseWorktreeId?: string;
   /**
@@ -5168,9 +5265,11 @@ export interface WorkspaceWorktreeRepairIssue {
   blocking: boolean;
 }
 
+/** `id` is the new worktree's ID (its UUID); `displayName` is its name. */
 export type CreateWorkspaceWorktreeResponse =
   | {
       id: string;
+      displayName: string;
       branchName: string;
       /**
        * Canonical WorktreeData.createdAt persisted during Phase A. Deferred
@@ -5203,6 +5302,7 @@ export type CreateWorkspaceWorktreeResponse =
    */
   | {
       id: string;
+      displayName: string;
       branchName: string;
       /** Reservation identity retained for internal needs-repair cleanup. */
       createdAt?: string;
@@ -5452,6 +5552,7 @@ export interface AdhocExistingWorktreeCombineRequest {
 export type AdhocJoinedWorktreeMigration = {
   workspaceId: string;
   worktreeId: string;
+  sourceKeys?: AdhocMultiRepoTransitionSource['sourceKeys'];
 } & Pick<
   AdhocMultiRepoCombineResponse,
   | 'repoMappings'
@@ -7005,6 +7106,10 @@ export type AgentSenderProvenance = {
 );
 
 export interface SetApprovalDefaultPreferenceRequest {
+  /**
+   * The surface the request came from. Kept for the tunneled channel's shape;
+   * the mode is written to every surface (one default permission mode).
+   */
   surface: keyof ApprovalDefaults;
   mode: ApprovalMode;
 }
@@ -7043,6 +7148,8 @@ export interface PreferencesLoadErrorDetails {
 
 export interface PreferencesProjectionOptions {
   view?: 'runtime' | 'persisted';
+  /** Settle discovery before resolving the first turn on this desktop. */
+  awaitAntigravityDefault?: 'chat' | 'worktree';
 }
 
 export interface PreferencesLoadResult extends PreferencesData {
@@ -7061,6 +7168,11 @@ export interface PreferencesLoadResult extends PreferencesData {
    * applied (a save whose commit didn't complete, a latched recovery).
    */
   __oneWindowEnabled?: boolean;
+  /**
+   * The saved model choices main replaces in the runtime view (CAN-8110),
+   * from the same projection. Absent from a host that does not list them.
+   */
+  __modelFallbacks?: readonly ModelPreferenceFallback[];
   __managedDelegationRevocationIncomplete?: boolean;
   /** This launch loads its windows over the renderer scheme. */
   __rendererCodeCacheSchemeActive?: boolean;
@@ -7533,8 +7645,10 @@ export type FileReferenceResolveResponse = {
   canonical?: FileReferenceCanonicalLink;
 } | null;
 
+/** `id` is the new worktree's ID (its UUID); `displayName` is its name. */
 export interface CreateWorktreeResponse {
   id: string;
+  displayName: string;
   branchName: string;
   /**
    * Canonical WorktreeData.createdAt persisted during Phase A. Deferred Phase B
@@ -7591,11 +7705,18 @@ export interface CreateWorktreeRequest extends SidebarItemGroupCreationOptions {
   repoPath: string;
   existingWorktreeIds: string[];
   /**
-   * A client-claimed worktree id, honored when free and generator-shaped for
-   * this host's mode; otherwise the host names the worktree. The response id
-   * is authoritative. A malformed id is rejected.
+   * A client-claimed worktree id: a UUID no worktree holds becomes the new
+   * worktree's id, so a pending row keeps it. A generator-shaped name is
+   * taken as `worktreeName`. Otherwise the host picks; the response id is
+   * authoritative. A malformed id is rejected.
    */
   worktreeId?: string;
+  /**
+   * A client-claimed checkout name, the new worktree's `displayName`,
+   * honored when free and generator-shaped for this host's mode; otherwise
+   * the host names the worktree. A malformed name is rejected.
+   */
+  worktreeName?: string;
   /** Use this worktree as the base. Mutually exclusive with baseBranch and existingBranch. */
   baseWorktreeId?: string;
   /**
@@ -8583,10 +8704,11 @@ export interface ChatSendMessageRequest {
     delegationNoticeBatchId?: string;
   }[];
   /**
-   * True when this user message is the first user-authored turn after a chat
-   * tab became newly tracked (including forked tabs). Backend watcher delivery
-   * uses this as an explicit renderer-owned signal because forked tabs may
-   * already contain transcript history and/or sdkSessionId state.
+   * True when this send may start a newly tracked chat (including forked
+   * tabs, which may already hold history). The send's acceptance claims the
+   * tab's one-time chat-start marker only while it is unclaimed and this is
+   * the chat's first visible input, then fires the chat-start watcher, so
+   * exactly one committed send starts the chat.
    */
   startsNewTrackedChat?: boolean;
   /**
@@ -8653,6 +8775,14 @@ export interface ChatSendMessageRequest {
         kind: 'file-comment-instructions';
         text: string;
       };
+  /**
+   * The project a person sent this message to a Bot about (BOTS-05, P2), such
+   * as the project row the Bot was opened from. Hidden context for this
+   * message only: the Bot's identity block names it, it wins over the Bot's
+   * pins for "this project", and it is stored on the message, never on the
+   * chat. Grants no access. Only Bot chats read it.
+   */
+  contextProjectId?: string;
   /**
    * One-shot provider-only instructions persisted on the originating chat tab
    * and appended to the next turn's system/developer prompt.
@@ -8731,8 +8861,12 @@ export interface ChatSendAuthRefusal {
  * message is saved is a turn error instead, never this field.
  */
 export interface ChatSendRefusal {
-  /** An enforced organization gateway excludes the model's route. */
-  code: 'model_gateway_refused';
+  /**
+   * `model_gateway_refused`: an enforced organization gateway excludes the
+   * model's route. `remote_provider_move_refused`: another device's send
+   * would move a started chat to another provider (CAN-8169).
+   */
+  code: 'model_gateway_refused' | 'remote_provider_move_refused';
   /** Host-authored sentence for the composer notice. */
   message: string;
 }
@@ -9258,9 +9392,18 @@ export interface ExternalProjectDetectedPlugin {
   providers: ExternalProjectProvider[];
 }
 
+/**
+ * Folder-picker roots accepted per scan; each one costs a realpath and a git
+ * probe. Main drops any beyond it, so a picker stops offering more at it.
+ */
+export const EXTERNAL_PROJECT_MAX_CUSTOM_ROOTS = 50;
+
 export interface ExternalProjectDiscoverRequest {
   providers?: ExternalProjectProvider[];
-  /** Folders the user chose explicitly through the folder picker. */
+  /**
+   * Folders the user chose explicitly through the folder picker; at most
+   * `EXTERNAL_PROJECT_MAX_CUSTOM_ROOTS` are scanned.
+   */
   customRoots?: string[];
 }
 
@@ -9272,6 +9415,14 @@ export interface ExternalProjectDiscoverResponse {
   diagnostics: ExternalProjectDiscoveryDiagnostic[];
   providersDetected: Record<ExternalProjectProvider, boolean>;
   detectedPlugins: ExternalProjectDetectedPlugin[];
+  /**
+   * For each folder in the request's `customRoots`, as sent, the candidate
+   * it resolved to: the one whose root or linked worktree holds the folder's
+   * real path most closely, so a folder picked through a symlink or inside a
+   * repository still names its project. A folder no candidate holds is left
+   * out. Absent from older hosts.
+   */
+  customRootCandidateIds?: Record<string, string>;
 }
 
 export interface ExternalProjectImportSelection {
@@ -9381,6 +9532,17 @@ export interface CanopyUserPromptAcceptedEventData {
   canopy_turn_user_message_id: string;
   canopy_consumed_pending_system_instruction_ids?: string[];
 }
+
+/**
+ * Host-only acceptance fields, never sent to a renderer: the staged
+ * `canopy_user_prompt` of a guarded send, written in the acceptance
+ * transaction when its row is missing, and the claim of the one-time
+ * chat-start marker by the send that commits.
+ */
+export const CANOPY_ACCEPTED_STAGED_PROMPT_FIELD =
+  'canopy_staged_user_prompt' as const;
+export const CANOPY_ACCEPTED_CLAIMS_CHAT_START_FIELD =
+  'canopy_claims_chat_start' as const;
 
 /**
  * Synthetic event carrying a structured authentication failure to the renderer
@@ -9493,6 +9655,12 @@ export interface GenerateHandoffSummaryRequest {
   conversationText: string;
   kind?: HandoffSummaryKind;
   chatId?: string;
+  /**
+   * Summarize with the built-in default model for this call only, after the
+   * chosen model couldn't run. Main resolves the model, so a caller can't
+   * name one, and the saved preference is unchanged.
+   */
+  useDefaultModel?: true;
 }
 
 export type HandoffSummaryKind =
@@ -9500,9 +9668,29 @@ export type HandoffSummaryKind =
   | 'stale-session'
   | 'archived-chat';
 
-export interface GenerateHandoffSummaryResponse {
-  summary: string;
+/**
+ * Why the handoff model can't run now. `local-unavailable`: a model on this
+ * computer that isn't listed or reachable (Ollama may just be stopped).
+ * `unavailable`: not in this computer's model list right now. `unsupported`:
+ * its provider can't write handoff summaries.
+ */
+export type HandoffModelUnavailableReason =
+  | 'local-unavailable'
+  | 'unavailable'
+  | 'unsupported';
+
+export interface HandoffSummaryModelUnavailable {
+  /** The model that couldn't run (the saved choice, or the default). */
+  model: ChatModel;
+  reason: HandoffModelUnavailableReason;
+  /** Offered for this summary only; absent when it is `model` or can't run. */
+  defaultModel?: ChatModel;
 }
+
+/** A handoff model that can't run is a result, so callers offer a repair. */
+export type GenerateHandoffSummaryResponse =
+  | { summary: string; modelUnavailable?: never }
+  | { summary?: never; modelUnavailable: HandoffSummaryModelUnavailable };
 
 /**
  * Archive a chat tab that has sent at least one message. Main resolves the
@@ -10034,6 +10222,15 @@ export interface PersistedChatTab {
    * pill on hover. Persisted so pinning survives navigation and restart.
    */
   pinned?: boolean;
+  /**
+   * `'primary'` marks a Bot's Primary chat (BOTS-04). The Bot record's
+   * `primaryChatId` is the authority; this is its mirror on the tab, so the
+   * chat state service can refuse delete, archive, fork, close, move and
+   * auto-archive without a registry read. Only the main-owned
+   * `ChatStateService.ensurePrimaryTab` and `clearPrimaryRole` set or clear
+   * it: no seed, patch, fork, copy or restore carries it.
+   */
+  role?: 'primary';
   planMode?: boolean;
   approvalMode?: ApprovalMode;
   /** Chat-lifetime approval rules ("session" scope). Copied into forks/branches as an independent seed. */
@@ -10066,6 +10263,8 @@ export interface PersistedChatTab {
    * so their mere presence no longer implies a deliberate choice.
    */
   billingExplicitlyChosen?: boolean;
+  /** User-selected effort on an empty draft that still follows its model default. */
+  thinkingLevelExplicit?: boolean;
   /**
    * The model this tab was seeded with. A pristine tab still holding its own
    * seed is safe to re-stamp; one that no longer matches was changed by
@@ -10093,10 +10292,25 @@ export interface PersistedChatTab {
    * unread write clears it.
    */
   unreadMarkedManually?: boolean;
+  /**
+   * Counts raises of the chat's unread and attention markers (CAN-7866): a
+   * new unread mark, attention shown again, a plan review, a turn's end and
+   * a waiting question. Only main's `raiseMarker` writes it. A read or
+   * attention acknowledgement from another computer's window names the one
+   * it saw, and clears nothing if the chat has been raised since. Absent
+   * until the first raise.
+   */
+  markerRevision?: number;
   /** Persisted so the approval bar survives app restart. */
   pendingPlanExit?: Record<string, unknown>;
   /** Correlates a plan-resolution command with the proposal it reviewed. */
   pendingPlanExitRequestId?: string;
+  /**
+   * The plan-approving send whose admission cleared this chat's review. Any
+   * later change to the review or planning mode clears it, so a refused send
+   * restores the review only over the state its own admission left (CAN-7877).
+   */
+  planReviewAdmissionId?: string;
   /** Accepted implementation turn; outcome and end time are main-owned. */
   trackedPlanImplementation?: TrackedPlanImplementation | null;
   trackedPlanId?: string;
@@ -10537,6 +10751,12 @@ export interface PersistedHostQueuedMessage {
   dispatching?: true;
   /** Accepted but not yet queued or dispatched. Recovered at the end of the queue after a restart; removed when the message is queued, its row commits or the send is rejected. */
   admitting?: true;
+  /**
+   * On an admitting row from a remote controller: the admitting command. Its
+   * pairing check is not durable, so a row recovered after a restart is
+   * rejected under this command rather than sent unchecked (CAN-7877).
+   */
+  remoteCommandId?: string;
   /** Trusted host-owned billing constraint; never accepted from a send DTO. */
   requiredAccountProxyConnectionId?: string;
   /** Queued entry revision (CAN-4112): absent means 1; each committed edit adds 1. */
@@ -10588,6 +10808,7 @@ export interface ChatTabSettingsPatch {
   modelSelectionMode?: 'auto' | null;
   modelExplicitlyChosen?: boolean;
   billingExplicitlyChosen?: boolean;
+  thinkingLevelExplicit?: boolean;
   // Approval mode changes only through `chat.set_approval_mode`.
   /** Durable Claude resume id or Codex thread id; null clears continuity. */
   sdkSessionId?: string | null;
@@ -10648,6 +10869,7 @@ export const CHAT_TAB_SETTINGS_PATCH_KEYS = [
   'modelSelectionMode',
   'modelExplicitlyChosen',
   'billingExplicitlyChosen',
+  'thinkingLevelExplicit',
   'approvalMode',
   'sdkSessionId',
   'globalInstructionsSnapshot',
@@ -10689,7 +10911,8 @@ export const CHAT_TAB_SETTINGS_PATCH_KEYS = [
 export type ChatTabMetadataPatch = {
   [K in Exclude<
     keyof PersistedChatTab,
-    'id' | 'messages' | 'createdAt' | 'kind' | 'filePath'
+    // `role` changes only through the trusted Primary methods (BOTS-04).
+    'id' | 'messages' | 'createdAt' | 'kind' | 'filePath' | 'role'
   >]?: PersistedChatTab[K] | null;
 } & { filePath?: string };
 
@@ -10778,6 +11001,20 @@ export interface PersistedCommandReceipt {
    * own sender provenance; this records only who steered it.
    */
   agentSteeringActor?: ChatAgentSentInfo['sender'];
+  /**
+   * Host-only: set on a rejection whose rollback committed nothing (a
+   * transient failure before handoff). It is not final: replaying the
+   * command runs it again, as attempt `retryAttempt`, with its own mutation
+   * ids. A final rejection never carries it.
+   */
+  retryAttempt?: number;
+  /**
+   * Host-only sha256 fingerprint of a one-window `chat.create_tab` request's
+   * controller-supplied fields (excluding host-generated defaults such as
+   * `activatedAt`), so a reused command ID with different parameters still
+   * conflicts across process restarts (CAN-7907).
+   */
+  createRequestFingerprint?: string;
 }
 
 export interface RemoteControlChatSendIdentity {
@@ -10868,8 +11105,11 @@ export interface ChatSendTurnOverride {
 
 /**
  * Main-only: the facts an automation's own send kept on its native path
- * (banner, usage source, tab lineage, package overlay, activation). Grants no
- * authority. Accepted only with an automation-only pipeline sender.
+ * (banner, usage source, tab lineage, package overlay, activation). Two
+ * fields bear authority: `sharedConnectionWrites` (CAN-6252) and
+ * `artifactRepublishAutomationId` (CAN-8019); the rest grants none. Accepted
+ * only with an automation-only pipeline sender; renderer IPC, Remote Control
+ * and public tool schemas refuse the whole block.
  * `inputMode` is not here: it is already on the command.
  */
 export interface ChatSendAutomationDispatch {
@@ -10886,6 +11126,13 @@ export interface ChatSendAutomationDispatch {
    * (CAN-6252), tool names by connection id; absent allows none.
    */
   sharedConnectionWrites?: Record<string, string[]>;
+  /**
+   * CAN-8019: the automation whose standing republish grant this turn holds,
+   * set by the automation's own send (or its converted send step) only while
+   * it has an artifact binding. Host state, never a tool argument; the turn
+   * holds it until it ends, and no later turn, child or subagent does.
+   */
+  artifactRepublishAutomationId?: string;
   /**
    * What started the send and what an attached client should do with the
    * chat once it is accepted (CAN-4174), set by the send and creation
@@ -11046,12 +11293,26 @@ export type ChatCommand =
       tabId: string;
       approvalMode: ApprovalMode;
     }
-  | { type: 'chat.mark_read'; chatId: string }
+  | {
+      type: 'chat.mark_read';
+      chatId: string;
+      /**
+       * The chat's marker revision the acknowledgement saw
+       * (`markerRevision`, CAN-7866). Required from another computer's
+       * window; this computer's own windows omit it.
+       */
+      attentionVersion?: number;
+      /** The chat's committed transcript revision it saw (CAN-7866). */
+      transcriptRevision?: number;
+    }
   | { type: 'chat.mark_unread'; chatId: string; manual?: true }
   | {
       type: 'chat.dismiss_attention';
       chatId: string;
+      /** The chat's marker revision the acknowledgement saw (CAN-7866). */
       attentionVersion?: number;
+      /** The chat's committed transcript revision it saw (CAN-7866). */
+      transcriptRevision?: number;
     }
   | ChatSendMessageCommand
   | ChatCommitTerminalInitialPromptCommand
@@ -11200,6 +11461,8 @@ export interface ChatCommandResult {
   revision: number;
   outcome: ChatCommandOutcome;
   reason?: string;
+  /** Set with `outcome: 'rejected'` when a Primary chat refused the command. */
+  refusal?: PrimaryChatRefusal;
   entityId?: string;
   messageId?: string;
   /** The `archivedAt` of the archive entries an archiving command wrote. */
@@ -11504,9 +11767,58 @@ export type ChatCommandRequest = ChatCommandEnvelope<ChatCommand>;
 export type ChatGetStateResponse = ChatStateSnapshot;
 export type ChatCommandResponse = ChatCommandResult;
 
+export type PreparedChatCreateTabResult =
+  | {
+      outcome: 'ready';
+      command: Extract<ChatCommand, { type: 'chat.create_tab' }>;
+      /** Host-only post-commit work, run only when the create applies. */
+      onCommitted?: () => void;
+    }
+  | {
+      outcome: 'rejected';
+      reason: string;
+    };
+
 export interface ChatCommandExecutionOptions {
   canCommitCreate?: () => boolean;
+  /**
+   * Optional async guard re-run at the durable publication boundary for
+   * `chat.create_tab` (for example verifying a remote one-window target is
+   * still registered on the host). Returns a rejection reason to abort, or
+   * null/undefined to allow commit.
+   */
+  verifyCanCommitCreate?: () => Promise<string | null | undefined>;
   canCommitSend?: () => boolean;
+  /**
+   * Host-only: a remote controller's pairing for a settings patch or model
+   * change, checked again as the write publishes, so one that waited for
+   * admission while the pairing went changes nothing (CAN-7868).
+   */
+  canCommitSettings?: () => boolean;
+  /**
+   * Host-only: the provider a remote caller's model change was decided on.
+   * The change is refused if the saved chat moved to another provider
+   * while it waited, so a confirmation never applies to a state it didn't
+   * see, and a move to another provider waits for a running turn
+   * (CAN-7868).
+   */
+  expectedProviderType?: AgentProviderType;
+  /**
+   * Host-only: a remote caller's model change that wasn't confirmed as a
+   * provider switch. The write refuses it if the saved chat has started and
+   * the change moves it to another provider, whatever the caller saw before
+   * its wait for admission (CAN-7868).
+   */
+  requireProviderSwitchConfirmation?: true;
+  /**
+   * Host-only: resolves a new chat tab's host defaults for a fresh command ID
+   * after receipt lookup, so retries replay the saved receipt without
+   * re-seeding and refused creates write nothing before commit (CAN-7907).
+   */
+  prepareCreateTab?: (
+    scope: { projectId: string; worktreeId: string },
+    command: Extract<ChatCommand, { type: 'chat.create_tab' }>,
+  ) => Promise<PreparedChatCreateTabResult>;
   portalSend?: RemoteControlChatSendIdentity;
   /**
    * Host-only: reports the queue's acceptance decision for a trusted agent
@@ -11518,6 +11830,13 @@ export interface ChatCommandExecutionOptions {
    * tab becomes active only when the scope has none.
    */
   preserveActiveTab?: true;
+  /**
+   * Host-only: a remote controller's bridge or a hosted controller sent this
+   * command (CAN-7865). Its answer or dismissal of a secret or person-only
+   * question is refused, and so is its Auto for a started chat Auto would
+   * move to another provider (CAN-7868).
+   */
+  remoteController?: true;
 }
 
 export interface ChatStateLoadError {
@@ -11845,6 +12164,11 @@ export interface ArchivedContainerSummaryBase {
   executionCount: number;
   executionRestorePending?: boolean;
   branchName?: string;
+  /**
+   * The archived worktree's generated name, from its original row. Absent for
+   * non-worktree containers; readers fall back to `id`.
+   */
+  worktreeName?: string;
   workspaceType?: 'single-repo' | 'multi-repo';
   diskUsage?: ArchivedContainerDiskUsage;
   /**
@@ -14613,6 +14937,12 @@ export interface ModelChangeRequest {
   model: ChatModel;
   lockedProvider?: AgentProviderType;
   lockedHarness?: ModelHarness;
+  /**
+   * A remote caller's confirmed move of a started chat to another provider
+   * (CAN-7868). A remote caller's `lockedHarness` is ignored: without this,
+   * the host keeps a started chat on its saved harness.
+   */
+  providerSwitchConfirmed?: true;
   notice?: ChatModelChangeNotice;
 }
 
@@ -14751,6 +15081,8 @@ export interface CoworkWorkEntryChatSummary {
 export interface CoworkWorkEntriesFile {
   version: 1;
   entries: CoworkWorkEntryData[];
+  /** Durable first Task evidence for a custom Bot, even after row removal. */
+  firstTaskCommitted?: true;
 }
 
 /**
@@ -14973,6 +15305,12 @@ export type AppAdvisorClaudeMdSaveResponse = string;
 export interface AppAdvisorWindowUiState {
   /** Metadata only; null when the local group editor is closed. */
   groupEditorId?: string | null;
+  /**
+   * The custom Bot the Bot renderer shows (BOTS-09), so the main window's
+   * sidebar row and top bar follow it. `null` or absent while it shows the
+   * default Bot.
+   */
+  botId?: string | null;
   activeWorkEntryId: string | null;
   activeChatId: string | null;
   navCollapsed: boolean;
@@ -15662,6 +16000,12 @@ export interface ChatSearchQueryRequest extends ChatSearchScopeHint {
   query: string;
   /** Default ~20. */
   limit?: number;
+  /**
+   * Only this project's documents, before ranking (a Bot's history search,
+   * CAN-7402). The project is the one the person searched from; agent
+   * searches ignore it and keep their own trusted project filter.
+   */
+  projectId?: string;
 }
 
 /**
@@ -16669,6 +17013,12 @@ export const AI_GATEWAY_CATALOG_STATUSES: readonly AiGatewayCatalogStatus[] = [
 
 export interface ModelRegistrySnapshot {
   antigravity?: AntigravityModelEntry[];
+  /** What the native session reported, independent of model discovery. */
+  antigravitySignIn?: 'connected' | 'required' | 'unknown';
+  /** Whether the latest model discovery completed, even if its catalog was empty. */
+  antigravityDiscovery?: 'ready' | 'inconclusive';
+  /** Present only on the late rejection delivered to the originating Connect action. */
+  antigravityConnectId?: string;
   /** Account catalogs are omitted before discovery; [] publishes an empty/revoked catalog. */
   cursor?: CursorModelEntry[];
   copilot?: CopilotModelEntry[];
@@ -17196,7 +17546,57 @@ export interface AutomationRunResult {
  *  - `failureCount` is the count of consecutive failures since the last
  *    successful run. Reset to zero on success.
  */
+/**
+ * A local automation's standing grant to republish one shared artifact
+ * (CAN-8019, docs/shared-artifacts.md#scheduled-republish-can-8019). Written
+ * only by main: a request never carries it, a share never copies it, and a
+ * duplicate or install never inherits it, since a grant is bound to one
+ * automation id. It holds ids and a title, never content; the grant id is not
+ * a bearer secret (only its granter can use it).
+ */
+export interface AutomationArtifactRepublishBinding {
+  version: 1;
+  /** The cloud account that holds the grant (D8). */
+  accountId: string;
+  artifactId: string;
+  grantId: string;
+  /** For the editor only; main refreshes it at grant creation and on each run. */
+  artifactTitle: string;
+  /** Set when the server last refused this grant; the editor shows it. */
+  refusedAt?: string;
+  /**
+   * CAN-8220: for a workflow automation, the `nativeGrantContentHash` digest
+   * of the workflow's stored content when the person bound it. A run holds
+   * the grant only for this content or the content the person last saved.
+   */
+  workflowContentHash?: string;
+}
+
+/**
+ * The editor's request for {@link ScheduledActivity.artifactRepublish}: the
+ * chosen artifact only. `null` turns it off; omitted preserves it. Accepted
+ * only from a person's editor (A11): agents, Orchestrator tools, the CLI,
+ * Remote Control and installs are refused.
+ */
+export interface AutomationArtifactRepublishRequest {
+  artifactId: string;
+}
+
+/**
+ * Why a save's grant call failed (CAN-8019): a protocol error kind and an
+ * optional `core.sharedArtifact.*` code. The automation itself was saved.
+ */
+export interface AutomationArtifactRepublishFailure {
+  kind: string;
+  code?: string;
+}
+
 export interface ScheduledActivity {
+  /**
+   * CAN-8019: the standing republish grant, written only by main. Absent
+   * means the automation updates no artifact.
+   */
+  artifactRepublish?: AutomationArtifactRepublishBinding;
   /** Declared restrictions; effective contexts are resolved for each write/run. */
   targetRequirement?: SharedAutomationTargetRequirement;
   /** Explicit local clearing takes precedence over a legacy remote declaration. */
@@ -17284,6 +17684,8 @@ export interface ScheduledActivity {
    * trusted caller and never accepted from a request body. Never shared.
    */
   agentAuthor?: PipelineAgentAuthor;
+  /** Main-only attribution for changes to this schedule. */
+  workflowProvenance?: WorkflowProvenanceLog;
   /**
    * Main-only sender facts for a `projects.schedule_message` activity. Set
    * only by that trusted action; generic create/update and IPC never accept
@@ -17314,14 +17716,34 @@ export interface ScheduledActivity {
   /**
    * Renderer projection only, never stored (CAN-5782): this record is a
    * schedule of a workflow page. `owner` is the record that holds the owner
-   * marker; `agentOrigin` means its runs are agent-originated (the record
-   * or the pipeline has an agent author).
+   * marker. `agentOrigin` means its runs act for an agent, as a run of it
+   * would now (CAN-8149): false once a person's later save of the pipeline
+   * took them over. `agentOriginScope` says what the agent wrote:
+   * `'workflow'` when an agent wrote the pipeline last, `'schedule'` when
+   * only the record's agent author holds the runs. A host older than
+   * CAN-8149 omits it; read it through `workflowScheduleAgentNotice`.
    */
   workflowSchedule?: {
     pipelineId: string;
     owner: boolean;
     agentOrigin: boolean;
+    agentOriginScope?: 'workflow' | 'schedule';
+    /**
+     * CAN-8150: why a fire of it on this computer would be skipped, by the
+     * rule fires apply (`scheduleTriggerStop`): its workflow lacks the
+     * Manual trigger its agent author needs, or has neither trigger.
+     * Absent while it can run. Read it through `workflowScheduleStop`.
+     */
+    triggerStop?: 'manual_missing' | 'no_trigger';
   };
+  /**
+   * Renderer projection only, never stored (CAN-7409): who added a schedule
+   * that runs no local user workflow (no `workflowSchedule`), for its "Added
+   * by" line. Main reads it from the record's own history on the windows'
+   * list; absent when the app itself added it or no maker is known. A
+   * workflow's schedules read their Workflow page's History instead.
+   */
+  addedBy?: ScheduledActivityAddedBy;
   /**
    * Local pipelines this automation's prompt uses, chosen by the author and
    * carried into the capability package when the automation is shared.
@@ -17329,6 +17751,17 @@ export interface ScheduledActivity {
    */
   dependencies?: AutomationDependencies;
 }
+
+/**
+ * Who added a schedule, as its "Added by" line names them (CAN-7409): the
+ * person, a Bot, or an agent and the project its chat is in. The Workflow
+ * Assistant and a web MCP client read as an agent. Nothing else of the
+ * record's history reaches the window.
+ */
+export type ScheduledActivityAddedBy =
+  | { kind: 'person' }
+  | { kind: 'bot'; botId: string }
+  | { kind: 'agent'; projectId?: string };
 
 /**
  * A local pipeline an automation depends on. For `project`, `pipelineId` is
@@ -17464,6 +17897,13 @@ export interface AutomationRemoteMetadata {
   remoteId: string;
   /** Server-computed content hash at the last successful share/update. */
   contentHash: string;
+  /**
+   * SHA-256 of `automationShareContentKey` for the automation as main read
+   * it when that share started (CAN-8242). The share panel compares it with
+   * the automation it shows to say "Changes not published". Absent on links
+   * written before it existed.
+   */
+  localContentHash?: string;
   shareScope: 'private' | 'team' | 'organization';
   sharedAt: string;
 }
@@ -17608,6 +18048,8 @@ export interface AutomationCreateRequest {
   installedFrom?: AutomationInstalledFromMetadata;
   /** Local pipelines the prompt uses. See {@link ScheduledActivity.dependencies}. */
   dependencies?: AutomationDependencies;
+  /** CAN-8019: keep an artifact updated. Editor only; see the type. */
+  artifactRepublish?: AutomationArtifactRepublishRequest | null;
   /**
    * Owner to bind the automation to (`personal` / `org:<uuid>`). Validated
    * against the account; absent binds the selected context. Only trusted host
@@ -17648,6 +18090,12 @@ export interface AutomationUpdateRequest {
    * and `undefined` preserves the existing value.
    */
   dependencies?: AutomationDependencies | null;
+  /**
+   * CAN-8019: an artifact chooses (or, sent again while refused, retries)
+   * the grant, `null` turns it off and revokes it, `undefined` preserves it.
+   * Editor only; see {@link AutomationArtifactRepublishRequest}.
+   */
+  artifactRepublish?: AutomationArtifactRepublishRequest | null;
 }
 
 /** Request shape for `automations.delete`. */
@@ -17709,6 +18157,11 @@ export type AutomationMutationResponse =
       run?: ScheduledActivityRun;
       /** Create only: false when an existing activity satisfied the request. */
       created?: boolean;
+      /**
+       * CAN-8019: the automation saved, but its republish grant call failed;
+       * the form shows this without closing.
+       */
+      artifactRepublishFailure?: AutomationArtifactRepublishFailure;
     }
   | { ok: false; error: string; coworkFolderMissing?: CoworkFolderMissing };
 
@@ -17930,6 +18383,46 @@ export type InstallAutomationCapabilityPackageRequest =
   | InstallAutomationPipelinesRequest
   | PreviewAutomationPipelinesRequest;
 
+/**
+ * CAN-8147: installs a shared automation, or applies its update to an
+ * installed copy, in one main-owned step: the bundled workflow, the
+ * schedule, its capability package and, for a fresh copy, turning it on.
+ * Main reads the installed copy, saves the bundled workflow and builds the
+ * schedule from the share and the person's choices; a failure puts every
+ * part, and its history, back as it was.
+ */
+export interface InstallSharedAutomationRequest {
+  /** The share as the dialog reviewed it. */
+  share: SharedAutomationInstallSource;
+  /**
+   * The person's choices. Main sets the bundled workflow's local id itself
+   * and ignores one sent here.
+   */
+  bindings: InstallSharedAutomationBindings;
+  /** When the person confirmed the install. */
+  installedAt: string;
+  /** Where the share came from. */
+  source: 'shared' | 'public' | 'curated';
+  /** The installed copy whose update this applies; absent for a new copy. */
+  existingAutomationId?: string;
+  /** Leaves a new copy off instead of turning it on. */
+  leaveDisabled?: boolean;
+}
+
+export type InstallSharedAutomationResponse =
+  | { ok: true; automationId: string; outcome: 'installed' | 'updated' }
+  | {
+      ok: false;
+      error: string;
+      /** A fresh copy was refused when it was turned on; `error` says why. */
+      enableRefused?: true;
+      /** What the failed install's rollback could not put back. */
+      rollbackFailures?: Array<{
+        part: 'workflow' | 'schedule';
+        message: string;
+      }>;
+    };
+
 export interface VerifyAutomationSharedPipelinePinRequest {
   remoteId: string;
   installPin: PipelineShareInstallPin;
@@ -18054,6 +18547,10 @@ export interface AutomationsApi {
   installCapabilityPackage(
     request: InstallAutomationCapabilityPackageForAutomationRequest,
   ): Promise<void>;
+  /** CAN-8147: the install dialog's one install or update step. */
+  installShared(
+    request: InstallSharedAutomationRequest,
+  ): Promise<InstallSharedAutomationResponse>;
   verifySharedPipelineInstallPin(
     request: VerifyAutomationSharedPipelinePinRequest,
   ): Promise<PipelineShareInstallPin>;
@@ -18620,6 +19117,101 @@ export interface ManagedDelegationApi {
   ) => Promise<ManagedDelegationTranscriptResult>;
 }
 
+/**
+ * A shared artifact IPC answer (CAN-8018): the value, or the protocol error
+ * kind and `core.sharedArtifact.*` code the renderer rebuilds into a
+ * `SharedArtifactsClientError`. Never server text.
+ *
+ * A site folder refusal (CAN-8079) adds the local `detail` (a
+ * `SHARED_ARTIFACT_SITE_REFUSAL_REASONS` constant) beside
+ * `core.sharedArtifact.unsupportedContent`, and `page`, the site-relative
+ * path of the page that failed when one did. Neither reaches the server; the
+ * renderer validates both on receipt and drops what it doesn't recognize.
+ */
+export type SharedArtifactIpcResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | {
+      readonly ok: false;
+      readonly kind: CanopyErrorKind;
+      readonly code?: (typeof SHARED_ARTIFACT_ERROR_CODES)[keyof typeof SHARED_ARTIFACT_ERROR_CODES];
+      readonly detail?: SharedArtifactSiteRefusalReason;
+      readonly page?: string;
+    };
+
+/**
+ * Shared artifacts over IPC (CAN-8018). Main owns the hosted calls, the
+ * source reads, preparation, upload and the source index; the renderer sends
+ * locators and idempotency keys, never bytes or host paths. Only the app's
+ * main window may call it. There is no report or content read: desktop
+ * mounts no viewer. Only a poster's bytes come back (CAN-8231).
+ */
+export interface SharedArtifactsApi {
+  get(
+    artifactId: string,
+  ): Promise<SharedArtifactIpcResult<SharedArtifactGetResult>>;
+  list(
+    params: SharedArtifactListParams,
+  ): Promise<SharedArtifactIpcResult<SharedArtifactListResult>>;
+  create(input: {
+    readonly source: SharedArtifactSource;
+    readonly title: string;
+    readonly audience: SharedArtifactAudienceInput;
+    readonly idempotencyKey: string;
+  }): Promise<SharedArtifactIpcResult<SharedArtifact>>;
+  revise(input: {
+    readonly artifactId: string;
+    readonly source: SharedArtifactSource;
+    readonly idempotencyKey: string;
+  }): Promise<SharedArtifactIpcResult<SharedArtifact>>;
+  findBySource(
+    source: SharedArtifactSource,
+  ): Promise<SharedArtifactIpcResult<SharedArtifact | null>>;
+  /** The `<title>` of the page `source` shares, or null (CAN-8219). */
+  pageTitle(
+    source: SharedArtifactSource,
+  ): Promise<SharedArtifactIpcResult<string | null>>;
+  /**
+   * The person finished an agent's share (CAN-8230): main posts its outcome
+   * and link to the asking chat. Resolves whether a message was posted.
+   */
+  agentShareSettled(input: {
+    readonly agentShareId: string;
+  }): Promise<SharedArtifactIpcResult<boolean>>;
+  /** The source an artifact was last published from here, or null (CAN-8227). */
+  findSource(
+    artifactId: string,
+  ): Promise<SharedArtifactIpcResult<SharedArtifactSource | null>>;
+  /**
+   * The latest revision's poster for a gallery tile (CAN-8231), read by main
+   * with the account's key under the content's authorization.
+   */
+  readPoster(artifactId: string): Promise<
+    SharedArtifactIpcResult<{
+      readonly mediaType: SharedArtifactPosterMediaType;
+      readonly bytes: Uint8Array;
+    }>
+  >;
+  updateAudience(input: {
+    readonly artifactId: string;
+    readonly audience: SharedArtifactAudienceInput;
+    readonly idempotencyKey: string;
+  }): Promise<SharedArtifactIpcResult<SharedArtifact>>;
+  setPublic(input: {
+    readonly artifactId: string;
+    readonly public: boolean;
+    readonly idempotencyKey: string;
+  }): Promise<SharedArtifactIpcResult<SharedArtifact>>;
+  unshare(input: {
+    readonly artifactId: string;
+    readonly idempotencyKey: string;
+  }): Promise<SharedArtifactIpcResult<{ readonly unshared: boolean }>>;
+  takedown(input: {
+    readonly artifactId: string;
+    readonly action: SharedArtifactTakedownParams['action'];
+    readonly idempotencyKey: string;
+  }): Promise<SharedArtifactIpcResult<SharedArtifact>>;
+}
+
 export interface CanopyApi {
   /**
    * True in a local-only build (docs/local-only-build.md). A static constant
@@ -18734,12 +19326,13 @@ export interface CanopyApi {
     args: ClaudeModSurfaceCommandArgs,
   ) => Promise<void>;
   /**
-   * Persists ONE approval surface default, merged inside the preferences write
+   * Persists the one default permission mode new chats on every surface start
+   * in (Settings, Permissions, 2026-11-23): `mode` becomes every surface's
+   * default, whatever `surface` names. Merged inside the preferences write
    * queue. Settings must use this rather than `savePreferences` with a whole
-   * `approvalDefaults` object: that path writes a snapshot taken at mount, so
-   * it clobbers a concurrent in-chat write-back and — when `loadPreferences()`
-   * failed and the snapshot came from a synthetic fallback — silently escalates
-   * the surfaces the user never touched (CAN-3055).
+   * `approvalDefaults` object: that path writes a snapshot taken at mount,
+   * which, when `loadPreferences()` failed and the snapshot came from a
+   * synthetic fallback, silently escalates the default (CAN-3055).
    */
   setApprovalDefaultPreference: (
     request: SetApprovalDefaultPreferenceRequest,
@@ -19285,6 +19878,10 @@ export interface CanopyApi {
   harnessAssignments: HarnessAssignmentsApi;
   getModelRegistry: (request?: {
     probe?: boolean;
+    /** A person explicitly retried. Share work in flight, skip completed probe results. */
+    recheck?: boolean;
+    /** Receive a late authentication rejection for this specific Connect action. */
+    antigravityConnectId?: string;
   }) => Promise<ModelRegistrySnapshot>;
   onModelRegistryUpdated: (
     cb: (snapshot: ModelRegistrySnapshot) => void,
@@ -19634,6 +20231,11 @@ export interface CanopyApi {
    */
   loadCanopyCloudAccount: () => Promise<CanopyCloudAccountPublicState>;
   /**
+   * Follows account changes made in the main process, such as an App Advisor
+   * key save or the shared browser sign-in (CAN-8160). Returns an unsubscribe.
+   */
+  onCanopyCloudAccountChanged: (callback: () => void) => () => void;
+  /**
    * Resolve the Canopy Cloud / web base URL this build talks to (the endpoint
    * data syncs to): a localhost origin for local dev, the staging origin for
    * internal/staging builds, and the production web origin for releases. Used
@@ -19937,6 +20539,12 @@ export interface CanopyApi {
   /** Local background service health (CAN-5541). See {@link BackgroundServiceApi}. */
   backgroundService: BackgroundServiceApi;
   w5Recovery: W5RecoveryApi;
+  /**
+   * Shared artifacts (CAN-8018): main reads, prepares and publishes; the
+   * renderer sends locators. Absent from Remote Control. See
+   * {@link SharedArtifactsApi}.
+   */
+  sharedArtifacts: SharedArtifactsApi;
   /** Codex speed capability projection. See {@link CodexSpeedApi}. */
   codexSpeed: CodexSpeedApi;
   terminal: TerminalApi;
@@ -20060,6 +20668,10 @@ export interface CanopyApi {
   pipelineEditor: PipelineEditorApi;
   featureFlags: FeatureFlagsApi;
   experiments: LabsExperimentsApi;
+  /** The Bot proposal card's route (CAN-8133); this computer's windows only. */
+  botProposals: BotProposalsApi;
+  /** Bot registry change events (CAN-8304); this computer's windows only. */
+  bots: BotsEventsApi;
   /** A workspace's organization skills and plugins (CAN-6237). */
   organizationCapabilities: OrganizationCapabilitiesApi;
   /**
@@ -20484,6 +21096,16 @@ export type NavigationPage =
   | 'environments'
   | 'workers'
   | 'kanban'
+  /**
+   * Shared artifacts the person created or can open (CAN-8018); reachable
+   * only while `canopy-shared-artifacts` is on.
+   */
+  | 'shared-artifacts'
+  /**
+   * The Bots list (BOTS-08); reachable only while the `bots` Labs
+   * experiment is on.
+   */
+  | 'bots'
   /** The global Ledger Feed; reachable only while the Ledger is on. */
   | 'feed'
   /**
@@ -20530,6 +21152,8 @@ export const NAVIGATION_PAGE_MAP: { readonly [Page in NavigationPage]: Page } =
     environments: 'environments',
     workers: 'workers',
     kanban: 'kanban',
+    'shared-artifacts': 'shared-artifacts',
+    bots: 'bots',
     feed: 'feed',
     'header-states': 'header-states',
     'worktree-states': 'worktree-states',
@@ -20971,14 +21595,6 @@ export interface AppAdvisorUiStateSnapshot {
     profileRole?: {
       loaded: boolean;
       role: string | null;
-    };
-    /**
-     * Code vs Work navigation mode reported while the General settings tab
-     * is mounted (CAN-1817).
-     */
-    navigationMode?: {
-      loaded: boolean;
-      mode: string | null;
     };
     personalCatalog?: {
       loaded: boolean;
@@ -22498,6 +23114,7 @@ export type AppAdvisorAction =
   | ProjectDiscoveryAction
   | ProjectReadAction
   | BotAction
+  | BotsProposeAction
   | ChatSendAction
   | ProjectMessageControlAction
   | ChatCreationAction
@@ -22536,7 +23153,16 @@ export type AppAdvisorAction =
     }
   | {
       type: 'sharing.open_dialog';
-      target: ShareTarget | { kind: 'skill'; name: string; sourceId?: string };
+      /**
+       * An agent sends an artifact target as `SharingArtifactAgentTarget`;
+       * main resolves it with the calling chat's scope and presents the
+       * window a `SharingArtifactResolvedTarget` (CAN-8018).
+       */
+      target:
+        | ShareTarget
+        | { kind: 'skill'; name: string; sourceId?: string }
+        | SharingArtifactAgentTarget
+        | SharingArtifactResolvedTarget;
     }
   | {
       type: 'navigation.go_to_page';
@@ -22756,14 +23382,6 @@ export type AppAdvisorAction =
       roleDetail?: string;
     }
   | { type: 'settings.open_memory_folder' }
-  | {
-      /**
-       * Code vs Work navigation mode (CAN-1817): the same preference as the
-       * Mode section on the General settings tab.
-       */
-      type: 'settings.set_navigation_mode';
-      mode: NavigationMode;
-    }
   | { type: 'skills.open_manager' }
   /** Open repeat-task skill suggestions, without example requests (CAN-385). */
   | { type: 'skill_suggestions.list' }
@@ -23893,6 +24511,7 @@ export type AppAdvisorAction =
   | {
       type: 'pipeline.list';
       targetBotId?: string;
+      createdBy?: 'me' | 'person' | 'any_agent';
       projectId?: string;
       worktreeId?: string;
       query?: string;
@@ -24120,7 +24739,12 @@ export type AppAdvisorAction =
       runId?: string;
     }
   | { type: 'automation.open_shared_pipeline_review'; id: string }
-  | { type: 'automation.list'; includeRuns?: boolean; targetBotId?: string }
+  | {
+      type: 'automation.list';
+      includeRuns?: boolean;
+      targetBotId?: string;
+      createdBy?: 'me' | 'person' | 'any_agent';
+    }
   | { type: 'automation.get'; id: string }
   | {
       type: 'automation.create';
@@ -24399,6 +25023,11 @@ export type AppAdvisorRendererToolRequest =
        * clients can answer/dismiss by `chatId` + `requestId`.
        */
       chatId?: string;
+      /**
+       * Project of the asking chat when it is a custom Bot's (BOTS-09), so
+       * the Bot renderer shows that Bot to ask it.
+       */
+      originProjectId?: string;
     }
   | {
       kind: 'show_files';
@@ -24825,7 +25454,29 @@ export function clampAppAdvisorFloatingSize(
   };
 }
 
+/** A saved project named as a Bot message's context (BOTS-09, P2). */
+export interface AppAdvisorBotContextProject {
+  projectId: string;
+  name: string;
+}
+
 export interface AppAdvisorWindowOpenRequest {
+  /**
+   * The Bot to show (BOTS-09: one renderer hosts every Bot). A custom Bot
+   * opens on its Primary chat; main refuses it while the Bot is unknown,
+   * archived or deleted or the Bots Labs experiment is off, and refuses it
+   * beside any field below that names the default Bot's chats or entries.
+   * Absent keeps the Bot the window shows, unless such a field names the
+   * default Bot.
+   */
+  botId?: string;
+  /**
+   * The project row a custom Bot was opened from (BOTS-09, P2). Requires a
+   * custom `botId`. The Bot's composer shows it as a removable project chip
+   * that adds the project as hidden context to the next message only. Main
+   * drops it when it does not name a saved project.
+   */
+  contextProjectId?: string;
   chatId?: string;
   /** Reveal this managed delegate beside its live parent chat. Requires chatId. */
   delegationId?: string;
@@ -25703,6 +26354,13 @@ export type AppAdvisorWindowCommand =
       delegationId?: string;
     }
   | { type: 'select_entry'; entryId: string }
+  /** Show this Bot in the one Bot renderer (BOTS-09); main admitted it. */
+  | {
+      type: 'select_bot';
+      botId: BotId;
+      /** The project chip for the Bot's composer, resolved by main. */
+      contextProject?: AppAdvisorBotContextProject;
+    }
   | {
       type: 'open_archived_container';
       containerId: string;
@@ -25840,6 +26498,11 @@ export type ChatWindowCommand = {
   watcherFired?: ChatWatcherFiredInfo;
 };
 
+/** A new workflow draft targeted at one Bot (CAN-7371). */
+export interface AppAdvisorWorkflowDraftRequest {
+  botId: string;
+}
+
 /**
  * Preload bridge surface for the renderer. Mirrors the IPC channels
  * declared under `IPC_CHANNELS.appAdvisor*`.
@@ -25847,6 +26510,16 @@ export type ChatWindowCommand = {
 export interface AppAdvisorApi {
   /** Open this computer's Settings → Approvals in the main window. */
   openApprovalsSettings(): Promise<void>;
+
+  /**
+   * Open a new workflow draft for this Bot in the main window, from the
+   * Orchestrator window's Workflows panel (CAN-7371).
+   */
+  openWorkflowDraft(request: AppAdvisorWorkflowDraftRequest): Promise<void>;
+  /** Main window only: a draft the Orchestrator window asked to open. */
+  onWorkflowDraftOpen(
+    callback: (request: AppAdvisorWorkflowDraftRequest) => void,
+  ): () => void;
 
   /** Retrieve the current UI state envelope. */
   getState(): Promise<AppAdvisorUiStateEnvelope>;
@@ -26526,9 +27199,18 @@ export interface CodexLoginStartRequest {
   confirmPause: boolean;
   method: 'chatgpt' | 'chatgptDeviceCode';
 }
+/**
+ * `leaving`: the window is leaving the attempt (first-run onboarding's agents
+ * step closing), not cancelling it. An attempt already checking its account,
+ * or holding a failed check, is left as it is, so the check isn't abandoned;
+ * anything earlier is cancelled as usual.
+ */
+export interface CodexLoginCancelRequest {
+  leaving?: boolean;
+}
 export interface CodexLoginApi {
   start(request: CodexLoginStartRequest): Promise<CodexLoginState>;
-  cancel(): Promise<CodexLoginState>;
+  cancel(request?: CodexLoginCancelRequest): Promise<CodexLoginState>;
   retryVerification(): Promise<CodexLoginState>;
   openBrowser(): Promise<void>;
   onState(callback: (state: CodexLoginState) => void): () => void;
@@ -27194,6 +27876,7 @@ export const IPC_CHANNELS = {
   modelGatewayDeviceUseSet: 'model-gateway-device-use:set',
   modelGatewayDeviceUseChanged: 'model-gateway-device-use:changed',
   settingsLoadCanopyCloudAccount: 'settings:load-canopy-cloud-account',
+  canopyCloudAccountChanged: 'canopy-cloud:account-changed',
   settingsCanopyCloudSessionStatusChanged:
     'settings:canopy-cloud-session-status-changed',
   settingsGetCanopyCloudBaseUrl: 'settings:get-canopy-cloud-base-url',
@@ -27258,6 +27941,7 @@ export const IPC_CHANNELS = {
   updateGetState: 'update:get-state',
   updateEvent: 'update:event',
   telemetrySyncGetStatus: 'telemetry-sync:get-status',
+  telemetrySyncSyncNow: 'telemetry-sync:sync-now',
   telemetrySyncRecordActivity: 'telemetry-sync:record-activity',
   telemetrySyncStatusEvent: 'telemetry-sync:status-event',
   observabilityLoadSnapshot: 'observability:load-snapshot',
@@ -27572,6 +28256,17 @@ export const IPC_CHANNELS = {
   organizationCapabilitiesGetLayer: 'organization-capabilities:get-layer',
   organizationCapabilitiesLayerChanged:
     'organization-capabilities:layer-changed',
+  // CAN-8133: the Bot proposal card. This computer's own app windows only.
+  botProposalGet: 'bots:proposal-get',
+  botProposalAnswer: 'bots:proposal-answer',
+  // CAN-7400: the Bot registry read; Remote Control browsers use it.
+  botsList: REMOTE_IPC_CHANNELS.botsList,
+  // CAN-8299: Archive and Unarchive a custom Bot over Remote Control.
+  botsArchive: REMOTE_IPC_CHANNELS.botsArchive,
+  botsArchiveProgress: REMOTE_IPC_CHANNELS.botsArchiveProgress,
+  botsUnarchive: REMOTE_IPC_CHANNELS.botsUnarchive,
+  // CAN-8304: main -> renderer, the Bot registry committed a change.
+  botsChanged: 'bots:changed',
   experimentsGetSnapshot: 'experiments:get-snapshot',
   experimentsSetChoice: 'experiments:set-choice',
   experimentsSnapshotChanged: 'experiments:snapshot-changed',
@@ -27664,6 +28359,19 @@ export const IPC_CHANNELS = {
   cloudProjectsStartSetup: 'cloud-projects:start-setup',
   cloudProjectsSetupProgress: 'cloud-projects:setup-progress',
   cloudChatsReconnect: 'cloud-chats:reconnect',
+  sharedArtifactsGet: 'shared-artifacts:get',
+  sharedArtifactsList: 'shared-artifacts:list',
+  sharedArtifactsCreate: 'shared-artifacts:create',
+  sharedArtifactsRevise: 'shared-artifacts:revise',
+  sharedArtifactsFindBySource: 'shared-artifacts:find-by-source',
+  sharedArtifactsPageTitle: 'shared-artifacts:page-title',
+  sharedArtifactsAgentShareSettled: 'shared-artifacts:agent-share-settled',
+  sharedArtifactsFindSource: 'shared-artifacts:find-source',
+  sharedArtifactsReadPoster: 'shared-artifacts:read-poster',
+  sharedArtifactsUpdateAudience: 'shared-artifacts:update-audience',
+  sharedArtifactsSetPublic: 'shared-artifacts:set-public',
+  sharedArtifactsUnshare: 'shared-artifacts:unshare',
+  sharedArtifactsTakedown: 'shared-artifacts:takedown',
   cloudReachBackList: 'cloud-reach-back:list',
   cloudReachBackActivity: 'cloud-reach-back:activity',
   cloudReachBackAllow: 'cloud-reach-back:allow',
@@ -27750,6 +28458,8 @@ export const IPC_CHANNELS = {
   appAdvisorWindowCommand: 'app-advisor:window-command',
   appAdvisorOpenAgentArtifact: 'app-advisor:open-agent-artifact',
   appAdvisorOpenApprovalsSettings: 'app-advisor:open-approvals-settings',
+  appAdvisorOpenWorkflowDraft: 'app-advisor:open-workflow-draft',
+  appAdvisorWorkflowDraftOpen: 'app-advisor:workflow-draft-open',
   appAdvisorOpenTurnFile: 'app-advisor:open-turn-file',
   appAdvisorTurnFileClosed: 'app-advisor:turn-file-closed',
   // App Advisor watcher channels.
@@ -27842,6 +28552,7 @@ export const IPC_CHANNELS = {
   automationsCapabilityPackageReadiness:
     'automations:capability-package:readiness',
   automationsCapabilityPackageInstall: 'automations:capability-package:install',
+  automationsInstallShared: 'automations:install-shared',
   automationsSharedPipelinePinVerify: 'automations:shared-pipeline-pin:verify',
   automationsSharedPipelinePinResolve:
     'automations:shared-pipeline-pin:resolve',
@@ -27939,6 +28650,9 @@ export const IPC_CHANNELS = {
   remoteControlComputerInvoke: 'remote-control:computer-invoke',
   remoteControlComputerSend: 'remote-control:computer-send',
   remoteControlComputerState: 'remote-control:computer-state',
+  // Runs an update step on a held computer that needs an update before the
+  // two can connect (CAN-7770); same windows only.
+  remoteControlComputerUpdate: 'remote-control:computer-update',
   // This computer's own project facts for matching them with paired copies
   // (CAN-7766); a local read, never sent to another computer.
   remoteControlComputerProjectFacts: 'remote-control:computer-project-facts',

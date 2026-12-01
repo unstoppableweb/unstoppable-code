@@ -186,11 +186,11 @@ export { extractProposedPlan } from '@canopy/execution-engine/codex-plan-mode';
 const NO_TOOLS_STEERING =
   'This run has no tools available. Answer from the prompt alone.';
 const READ_ONLY_STEERING =
-  'This run supports native Read, Grep, Glob, List, and ReadLints. Writes, deletes, shell commands, and network tools are denied. Do not work around a denied operation.';
+  'This run supports native Read, Grep, Glob, and List. Writes, deletes, shell commands, and network tools are denied. Do not work around a denied operation.';
 const PLAN_STEERING =
-  'This run supports native Read, Grep, Glob, List, ReadLints, Fetch, WebFetch, and WebSearch. Writes, deletes, and shell commands are denied. Do not work around a denied operation.';
+  'This run supports native Read, Grep, Glob, List, Fetch, WebFetch, and WebSearch. Writes, deletes, and shell commands are denied. Do not work around a denied operation.';
 const FULL_STEERING =
-  'This run supports native Read, Grep, Glob, List, ReadLints, Write, Delete, Shell, Fetch, WebFetch, and WebSearch. Do not work around a denied operation.';
+  'This run supports native Read, Grep, Glob, List, Write, Delete, Shell, Fetch, WebFetch, and WebSearch. Use the configured lint command for diagnostics. Do not work around a denied operation.';
 
 export function createHeadlessCursorHost(options: {
   preset: PermissionPreset;

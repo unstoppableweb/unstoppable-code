@@ -433,6 +433,21 @@ function openOutcome(
   });
 }
 
+/** An open's outcome and, when refused, the reason the host logged. */
+async function outcomeWithReason(
+  p: Preview,
+  host: string,
+  port: number,
+): Promise<{ outcome: string; reason?: number | string }> {
+  const logged = p.logs.length;
+  const outcome = await openOutcome(p, host, port);
+  const reason = p.logs
+    .slice(logged)
+    .find((entry) => entry.message === 'Remote web preview stream refused')
+    ?.fields.reason;
+  return reason === undefined ? { outcome } : { outcome, reason };
+}
+
 async function until(check: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 500; attempt += 1) {
     if (check()) return;
@@ -848,7 +863,9 @@ describe('web preview through a host session', () => {
     let stopPids = (): void => undefined;
     try {
       const p = await open({ limits: { opensPerSecond: 1000 } });
-      expect(await openOutcome(p, '127.0.0.1', proxy.port)).toBe('ok');
+      expect(await outcomeWithReason(p, '127.0.0.1', proxy.port)).toEqual({
+        outcome: 'ok',
+      });
       await writeFile(
         join(dir, 'orphan-1.json'),
         JSON.stringify({ pid: proxy.pid, port: proxy.port }),
@@ -859,22 +876,35 @@ describe('web preview through a host session', () => {
       );
       // The confirmed proxy's recorded port alone refuses it: the check that
       // holds where no owner lookup exists.
-      expect(await openOutcome(p, '127.0.0.1', proxy.port)).toBe('policy');
+      expect(await outcomeWithReason(p, '127.0.0.1', proxy.port)).toEqual({
+        outcome: 'policy',
+        reason: 'canopy-listener',
+      });
       // A reused pid is not the proxy: neither its port nor its process.
       stopPids = registerCanopyProcesses(recordedLocalAccountProxyPids);
-      expect(await openOutcome(p, '127.0.0.1', reused.port)).toBe('ok');
+      expect(await outcomeWithReason(p, '127.0.0.1', reused.port)).toEqual({
+        outcome: 'ok',
+      });
       if (proxy.v6Port !== null)
         // The proxy's process is Canopy's on every port it holds.
-        expect(await openOutcome(p, '[::1]', proxy.v6Port)).toBe('policy');
+        expect(await outcomeWithReason(p, '[::1]', proxy.v6Port)).toEqual({
+          outcome: 'policy',
+          reason: 'canopy-listener',
+        });
 
       // Where a command line can't be read, only the recorded port is
       // refused, never every listener of whatever holds the pid.
       setLocalAccountProxyDepsForTests({
         commandLine: (): Promise<null> => Promise.resolve(null),
       });
-      expect(await openOutcome(p, '127.0.0.1', reused.port)).toBe('policy');
+      expect(await outcomeWithReason(p, '127.0.0.1', reused.port)).toEqual({
+        outcome: 'policy',
+        reason: 'canopy-listener',
+      });
       if (reused.v6Port !== null)
-        expect(await openOutcome(p, '[::1]', reused.v6Port)).toBe('ok');
+        expect(await outcomeWithReason(p, '[::1]', reused.v6Port)).toEqual({
+          outcome: 'ok',
+        });
     } finally {
       resetLocalAccountProxyForTests();
       stopPids();

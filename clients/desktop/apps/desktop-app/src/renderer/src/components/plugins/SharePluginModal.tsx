@@ -25,6 +25,7 @@ import {
   resolveSharedPluginUrl,
 } from '@/lib/share-links';
 import { DesktopShareResourceDialog } from '@/components/shared/share/DesktopShareResourceDialog';
+import { pluginUnpublishedChanges } from '@/lib/sharing/unpublished-changes';
 import type { CapabilityPackageSharePort } from '@canopy/ui-app/sharing';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { SHARED_PLUGINS_CHANGED_EVENT } from '@/hooks/useSharedMarketplaceShares';
@@ -442,7 +443,11 @@ export function SharePluginModal({
   );
 
   const existingShare = remoteDetail
-    ? deriveExistingShare({ ...remoteDetail, link: remoteLink })
+    ? deriveExistingShare({
+        ...remoteDetail,
+        link: remoteLink,
+        ...pluginUnpublishedChanges({ name, description }, remoteDetail),
+      })
     : undefined;
 
   return (
@@ -464,6 +469,9 @@ export function SharePluginModal({
       share={share}
       retryPublicLink={retryPublicLink}
       {...(remoteDetail?.publicShare ? { revokePublicLink } : {})}
+      unshareId={
+        remoteDetail?.canDelete === true ? remoteDetail.externalId : null
+      }
       onClose={onClose}
       {...(onShared ? { onCompleted: handleCompleted } : {})}
       {...(ownerDocument ? { ownerDocument } : {})}

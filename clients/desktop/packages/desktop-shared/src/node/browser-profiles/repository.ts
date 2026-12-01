@@ -32,6 +32,10 @@ import {
   readProfileJson,
   withProfileWriter,
 } from './storage';
+import {
+  sameBrowserTaskOwner,
+  savedBrowserTaskScopes,
+} from './scope-references';
 
 const RESULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const PARTITION = /^persist:canopy-browser-[a-zA-Z0-9_%.-]+$/;
@@ -423,19 +427,31 @@ export class BrowserProfileRepository {
   private async readTask(
     scope: BrowserTaskScope,
     catalog: Catalog,
-  ): Promise<BrowserTaskSlot | null> {
-    const value = await readProfileJson(this.taskPath(scopeKey(scope)));
-    if (value === undefined) {
-      // A missing indexed sidecar is corruption, not a new original owner.
-      if (catalog.taskKeys.includes(scopeKey(scope))) invalidMetadata();
-      return null;
+  ): Promise<{ slot: BrowserTaskSlot; key: string } | null> {
+    const matches: { slot: BrowserTaskSlot; key: string }[] = [];
+    for (const candidate of savedBrowserTaskScopes(scope)) {
+      const key = scopeKey(candidate);
+      const value = await readProfileJson(this.taskPath(key));
+      if (value === undefined) {
+        // A missing indexed sidecar is corruption, not a new original owner.
+        if (catalog.taskKeys.includes(key)) invalidMetadata();
+        continue;
+      }
+      const slot = validateSlot(value);
+      if (
+        browserTaskScopeTuple(slot.scope) !== browserTaskScopeTuple(candidate)
+      )
+        invalidMetadata();
+      matches.push({
+        slot:
+          slot.legacyOwnershipResolved !== undefined
+            ? slot
+            : this.resolveLegacyOwnership(slot, catalog),
+        key,
+      });
     }
-    const slot = validateSlot(value);
-    if (browserTaskScopeTuple(slot.scope) !== browserTaskScopeTuple(scope))
-      invalidMetadata();
-    return slot.legacyOwnershipResolved !== undefined
-      ? slot
-      : this.resolveLegacyOwnership(slot, catalog);
+    if (matches.length > 1) invalidMetadata();
+    return matches[0] ?? null;
   }
   private resolveLegacyOwnership(
     slot: BrowserTaskSlot,
@@ -451,8 +467,7 @@ export class BrowserProfileRepository {
       Object.values(catalog.retirements).some(
         (entry) =>
           entry.state === 'committed' &&
-          browserTaskScopeTuple(entry.scope) ===
-            browserTaskScopeTuple(slot.scope),
+          sameBrowserTaskOwner(entry.scope, slot.scope),
       );
     return slot;
   }
@@ -532,7 +547,10 @@ export class BrowserProfileRepository {
     scope: BrowserTaskScope | undefined,
     change: (
       catalog: Catalog,
-      task: { slot: BrowserTaskSlot | null },
+      task: {
+        slot: BrowserTaskSlot | null;
+        scope: BrowserTaskScope | undefined;
+      },
     ) => T | Promise<T>,
     validateReplay?: (catalog: Catalog) => Promise<void>,
   ): Promise<T> {
@@ -577,17 +595,27 @@ export class BrowserProfileRepository {
         return structuredClone(previous.result) as T;
       }
       const expectedRevision = catalog.revision;
-      const task = { slot: scope ? await this.readTask(scope, catalog) : null };
+      const found = scope ? await this.readTask(scope, catalog) : null;
+      const task = {
+        slot: found?.slot ?? null,
+        scope: found?.slot.scope ?? scope,
+        key: found?.key ?? (scope ? scopeKey(scope) : undefined),
+      };
       const result = await change(catalog, task);
       catalog.revision += 1;
-      if (scope && task.slot && !catalog.taskKeys.includes(scopeKey(scope)))
-        catalog.taskKeys.push(scopeKey(scope));
+      if (
+        task.scope &&
+        task.slot &&
+        task.key &&
+        !catalog.taskKeys.includes(task.key)
+      )
+        catalog.taskKeys.push(task.key);
       const transaction: Transaction = {
         schemaVersion: 1,
         expectedRevision,
         catalog,
-        ...(scope && task.slot
-          ? { task: { key: scopeKey(scope), slot: task.slot } }
+        ...(task.scope && task.slot && task.key
+          ? { task: { key: task.key, slot: task.slot } }
           : {}),
         operationId: id,
         outcome: {
@@ -629,7 +657,8 @@ export class BrowserProfileRepository {
   ): Promise<T> {
     return this.read(async (catalog) => {
       const record = activeProfile(catalog, binding.profileId).record;
-      const slot = await this.readTask(binding.scope, catalog);
+      const task = await this.readTask(binding.scope, catalog);
+      const slot = task?.slot ?? null;
       if (
         !slot ||
         slot.lifecycle !== 'active' ||
@@ -647,8 +676,7 @@ export class BrowserProfileRepository {
       if (
         record.owner.kind === 'task' &&
         (record.owner.taskIncarnationId !== slot.incarnationId ||
-          browserTaskScopeTuple(record.owner.taskScope) !==
-            browserTaskScopeTuple(binding.scope))
+          !sameBrowserTaskOwner(record.owner.taskScope, binding.scope))
       )
         throw new BrowserProfileError(
           'scope_unresolved',
@@ -700,7 +728,8 @@ export class BrowserProfileRepository {
       );
     let task: BrowserTaskSlot | null = null;
     if (record.owner.kind === 'task') {
-      task = await this.readTask(record.owner.taskScope, catalog);
+      task =
+        (await this.readTask(record.owner.taskScope, catalog))?.slot ?? null;
       if (
         !task ||
         task.lifecycle !== 'active' ||
@@ -712,7 +741,8 @@ export class BrowserProfileRepository {
         );
     }
     if (request.actor) {
-      const actorTask = await this.readTask(request.actor.scope, catalog);
+      const actorTask =
+        (await this.readTask(request.actor.scope, catalog))?.slot ?? null;
       if (
         !actorTask ||
         actorTask.lifecycle !== 'active' ||
@@ -725,8 +755,7 @@ export class BrowserProfileRepository {
       if (
         record.owner.kind === 'task' &&
         (record.owner.taskIncarnationId !== request.actor.incarnationId ||
-          browserTaskScopeTuple(record.owner.taskScope) !==
-            browserTaskScopeTuple(request.actor.scope))
+          !sameBrowserTaskOwner(record.owner.taskScope, request.actor.scope))
       )
         throw new BrowserProfileError(
           'scope_unresolved',
@@ -849,16 +878,20 @@ export class BrowserProfileRepository {
     if (!revision(offset))
       throw new BrowserProfileError('invalid_request', 'Invalid profile page.');
     return this.read((catalog) => {
+      const savedScopes =
+        scope &&
+        new Set(savedBrowserTaskScopes(scope).map(browserTaskScopeTuple));
       const records = Object.values(catalog.profiles)
         .map((value) => value.record)
         .filter(
           (record) =>
             record.lifecycle === 'active' &&
-            (!scope ||
+            (!savedScopes ||
               record.owner.kind === 'user' ||
               (record.owner.kind === 'task' &&
-                browserTaskScopeTuple(record.owner.taskScope) ===
-                  browserTaskScopeTuple(scope))),
+                savedScopes.has(
+                  browserTaskScopeTuple(record.owner.taskScope),
+                ))),
         );
       return structuredClone({
         profiles: records.slice(offset, offset + 100),
@@ -884,7 +917,9 @@ export class BrowserProfileRepository {
     });
   }
   async getTask(scope: BrowserTaskScope): Promise<BrowserTaskSlot | null> {
-    return this.read((catalog) => this.readTask(scope, catalog));
+    return this.read(
+      async (catalog) => (await this.readTask(scope, catalog))?.slot ?? null,
+    );
   }
   async listTaskSlots(): Promise<BrowserTaskSlot[]> {
     return this.read(async (catalog) => {
@@ -1034,7 +1069,11 @@ export class BrowserProfileRepository {
           (task.slot.lifecycle === 'retired' &&
             task.slot.ownerCreatedAt !== ownerCreatedAt)
         )
-          task.slot = this.newSlot(scope, ownerCreatedAt, task.slot !== null);
+          task.slot = this.newSlot(
+            task.scope ?? scope,
+            ownerCreatedAt,
+            task.slot !== null,
+          );
         if (task.slot.lifecycle !== 'active')
           throw new BrowserProfileError(
             'scope_retired',
@@ -1066,7 +1105,7 @@ export class BrowserProfileRepository {
           kind: 'task',
           owner: {
             kind: 'task',
-            taskScope: scope,
+            taskScope: task.scope ?? scope,
             taskIncarnationId: task.slot.incarnationId,
           },
           displayName: 'Task',
@@ -1126,7 +1165,11 @@ export class BrowserProfileRepository {
           (task.slot.lifecycle === 'retired' &&
             task.slot.ownerCreatedAt !== ownerCreatedAt)
         )
-          task.slot = this.newSlot(scope, ownerCreatedAt, task.slot !== null);
+          task.slot = this.newSlot(
+            task.scope ?? scope,
+            ownerCreatedAt,
+            task.slot !== null,
+          );
         if (task.slot.lifecycle !== 'active')
           throw new BrowserProfileError(
             'scope_retired',
@@ -1366,7 +1409,7 @@ export class BrowserProfileRepository {
       ['prepareRetirement', scope, ownerCreatedAt, legacyPartition],
       scope,
       (catalog, task) => {
-        task.slot ??= this.newSlot(scope, ownerCreatedAt);
+        task.slot ??= this.newSlot(task.scope ?? scope, ownerCreatedAt);
         if (
           task.slot.ownerCreatedAt !== ownerCreatedAt ||
           task.slot.lifecycle !== 'active'
@@ -1380,7 +1423,7 @@ export class BrowserProfileRepository {
         task.slot.metadataRevision += 1;
         const retirement: BrowserProfileRetirement = {
           operationId,
-          scope,
+          scope: task.scope ?? scope,
           ownerCreatedAt,
           incarnationId: task.slot.incarnationId,
           initiatorPid: process.pid,

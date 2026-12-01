@@ -25,6 +25,7 @@ import {
 import path from 'node:path';
 import { expect } from '@playwright/test';
 import { seedDemoWorkspaces } from '../electron/demoWorkspaces.mjs';
+import { seededWorktreeId } from './seeded-worktree-ids.mjs';
 
 export const CODE_REVIEW_REGISTRY_SCENARIO = 'code-review-registry-cleanup';
 export const CODE_REVIEW_REGISTRY_TRACE_SCENARIO =
@@ -232,22 +233,50 @@ export function prepareCodeReviewRegistry(userDataDir, config) {
       `perf/${id}`,
       checkout,
     ]);
+    const createdAt = new Date(
+      FIXED_CREATED_AT_MS + index * 1_000,
+    ).toISOString();
     worktrees.worktrees.push({
       ...keep,
       id,
       branchName: `perf/${id}`,
-      createdAt: new Date(FIXED_CREATED_AT_MS + index * 1_000).toISOString(),
+      createdAt,
     });
   });
   writeFileSync(worktreesPath, JSON.stringify(worktrees, null, 2));
+  const worktreeStorageKeysById = Object.fromEntries(
+    worktrees.worktrees.map((worktree) => [
+      seededWorktreeId(workspace.id, worktree.id, worktree.createdAt),
+      worktree.id,
+    ]),
+  );
+  const keepWorktreeId = seededWorktreeId(
+    workspace.id,
+    keep.id,
+    keep.createdAt,
+  );
+  const deleteWorktreeIds = deleteIds.map((id) =>
+    seededWorktreeId(
+      workspace.id,
+      id,
+      worktrees.worktrees.find((worktree) => worktree.id === id).createdAt,
+    ),
+  );
+  const missingWorktreeIds = missingIds.map((id) =>
+    seededWorktreeId(
+      workspace.id,
+      id,
+      worktrees.worktrees.find((worktree) => worktree.id === id).createdAt,
+    ),
+  );
   // Every checkout exists at launch. Boot recovery archives a row whose
   // checkout is already gone, so the missing route deletes its checkout only
   // once the app is up (`removeMissingCheckout`).
 
   const registry = buildCodeReviewRegistryFixture({
     workspaceId: workspace.id,
-    keepWorktreeId: keep.id,
-    removedWorktreeIds: [...deleteIds, ...missingIds],
+    keepWorktreeId,
+    removedWorktreeIds: [...deleteWorktreeIds, ...missingWorktreeIds],
     matchingRows: config.codeReviewRegistryMatchingRows,
     unrelatedRows: config.codeReviewRegistryUnrelatedRows,
   });
@@ -274,9 +303,10 @@ export function prepareCodeReviewRegistry(userDataDir, config) {
     workspaceRoot,
     worktreesPath,
     worktreesDir,
-    keepWorktreeId: keep.id,
-    deleteIds,
-    missingIds,
+    keepWorktreeId,
+    deleteIds: deleteWorktreeIds,
+    missingIds: missingWorktreeIds,
+    worktreeStorageKeysById,
     registryDir,
     registryPath,
     seededRegistryText,
@@ -287,9 +317,10 @@ export function prepareCodeReviewRegistry(userDataDir, config) {
 function missingCheckoutPath(fixture, id) {
   if (!fixture.missingIds.includes(id))
     throw new Error(`${id} is not a missing-checkout worktree`);
+  const storageKey = fixture.worktreeStorageKeysById[id] ?? id;
   const checkout = assertInsideRoot(
     fixture.userDataDir,
-    path.join(fixture.worktreesDir, id),
+    path.join(fixture.worktreesDir, storageKey),
     'Missing checkout',
   );
   if (path.dirname(checkout) !== realpathSync(fixture.worktreesDir))
@@ -1151,12 +1182,16 @@ async function deleteFromSidebar(page, worktreeId, timerLabel) {
   return { confirmDialogShown };
 }
 
-function readWorktreeIds(worktreesPath) {
-  return JSON.parse(readFileSync(worktreesPath, 'utf8')).worktrees.map(
-    (worktree) => worktree.id,
+/** The listed rows' IDs: a version 2 row's uuid, a version 1 row's derived one. */
+function readWorktreeIds(fixture) {
+  return JSON.parse(readFileSync(fixture.worktreesPath, 'utf8')).worktrees.map(
+    (worktree) =>
+      worktree.uuid ??
+      seededWorktreeId(fixture.workspace.id, worktree.id, worktree.createdAt),
   );
 }
 
+/** An archive's container is named by the worktree's ID when archived. */
 function containerManifestPath(fixture, worktreeId) {
   return path.join(
     fixture.workspaceRoot,
@@ -1467,7 +1502,7 @@ async function measureMissingDelete(run, id, iteration) {
   await expect(
     row.getByLabel('Worktree issue - click for details'),
   ).toHaveCount(0);
-  if (!readWorktreeIds(fixture.worktreesPath).includes(id))
+  if (!readWorktreeIds(fixture).includes(id))
     throw new Error(`${id}'s worktree record was gone before its checkout`);
   if (existsSync(containerManifestPath(fixture, id)))
     throw new Error(`${id} was archived before its checkout was removed`);
@@ -1522,7 +1557,7 @@ async function measureMissingDelete(run, id, iteration) {
   const removedKeys = fixture.registry.matchingKeys[id];
   run.expected = withoutKeys(run.expected, removedKeys);
   assertRegistryNow(run, `After deleting missing ${id}`);
-  if (readWorktreeIds(fixture.worktreesPath).includes(id))
+  if (readWorktreeIds(fixture).includes(id))
     throw new Error(`Deleting missing ${id} left its worktree record`);
   if (existsSync(containerManifestPath(fixture, id)))
     throw new Error(`Deleting missing ${id} retained a container`);

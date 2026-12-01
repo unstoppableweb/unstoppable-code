@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   relocationTransition,
   type RelocationTransition,
-} from '@canopy/core-runtime/node/relocation';
+} from '@canopy/core-runtime/node/relocation/transition';
 import { isFullyQualified } from './paths';
 
 /** Closed reason an `invalid_root` refusal came from the filesystem, not the root's shape. */

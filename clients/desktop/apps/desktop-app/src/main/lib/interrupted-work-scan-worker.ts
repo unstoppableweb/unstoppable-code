@@ -4,6 +4,10 @@ import { createReadStream, type Dirent } from 'node:fs';
 import { createInterface } from 'node:readline';
 import type { ParentPort } from 'electron';
 import {
+  installWorktreeRowSource,
+  worktreeIdForStorageKey,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
   chatStorageScopeIds,
   readChatStorageDiscoveryIndex,
 } from './chat-storage-discovery';
@@ -122,7 +126,11 @@ export async function scanInterruptedWork(
           );
         }
         if (candidate)
-          result.chatScopes.push({ projectId: workspace.name, worktreeId });
+          result.chatScopes.push({
+            projectId: workspace.name,
+            // The scanned name is the storage key; emit the worktree ID.
+            worktreeId: worktreeIdForStorageKey(workspace.name, worktreeId),
+          });
       }
       for (const [folder, suffix] of [
         ['chats', '.json'],
@@ -219,7 +227,10 @@ export async function scanInterruptedWork(
               interruptedStatuses.has(status),
             )
           )
-            result.chatScopes.push({ projectId: workspace.name, worktreeId });
+            result.chatScopes.push({
+              projectId: workspace.name,
+              worktreeId: worktreeIdForStorageKey(workspace.name, worktreeId),
+            });
         } catch (error) {
           result.errors.push(
             `Chat recovery ${workspace.name}/${worktreeId}: ${String(error)}`,
@@ -259,10 +270,24 @@ export async function scanInterruptedWork(
   }
   return result;
 }
+
+/** Points this utility process's key seams at the lists under `workspacesRoot`. */
+export function installScanWorktreeRowSource(
+  workspacesRoot: string,
+): () => void {
+  return installWorktreeRowSource({
+    worktreeListPath: (workspaceId) =>
+      join(workspacesRoot, workspaceId, 'worktrees.json'),
+  });
+}
 const parentPort: ParentPort | undefined = process.parentPort;
 parentPort?.once(
   'message',
   (event: { data: { roots: string[]; executionsDir: string } }) => {
+    // The parent sends the workspaces root first; app workspaces have no lists.
+    const [workspacesRoot] = event.data.roots;
+    if (workspacesRoot !== undefined)
+      installScanWorktreeRowSource(workspacesRoot);
     void scanInterruptedWork(event.data.roots, event.data.executionsDir).then(
       (result) => parentPort.postMessage({ result }),
       (error: unknown) => parentPort.postMessage({ error: String(error) }),

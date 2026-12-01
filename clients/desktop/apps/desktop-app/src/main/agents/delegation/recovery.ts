@@ -2,6 +2,7 @@ import { hasLiveDelegations } from './activity';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
+import { isSavedWorktreeReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { applyDelegationTranscriptEvent } from '@canopy/agent-transcript';
 import {
   DELEGATION_TRANSCRIPT_CHAT_LOG,
@@ -127,7 +128,11 @@ export function delegationRecoveryMutations(
   for (const record of records) {
     if (
       record.parent.projectId !== scope.projectId ||
-      record.parent.worktreeId !== scope.worktreeId
+      !isSavedWorktreeReference(
+        scope.projectId,
+        scope.worktreeId,
+        record.parent.worktreeId,
+      )
     )
       continue;
     try {

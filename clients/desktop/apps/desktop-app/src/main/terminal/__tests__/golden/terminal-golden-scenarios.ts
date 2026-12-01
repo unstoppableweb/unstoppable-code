@@ -520,25 +520,27 @@ export const TERMINAL_GOLDEN_SCENARIOS: GoldenScenario[] = [
           relativeCwd: PACKAGE_DIR,
         }),
       };
-      ctx.call('service.spawnManagedTerminal', internal, () =>
+      await ctx.callAsync('service.spawnManagedTerminal', internal, async () =>
         ctx.service.spawnManagedTerminal(internal),
       );
       const absolute = {
         ...target({ managedCommand: claudeCommand(ctx.host) }),
         cwd: ctx.outside,
       };
-      ctx.call('service.spawnManagedTerminal', absolute, () =>
+      await ctx.callAsync('service.spawnManagedTerminal', absolute, async () =>
         ctx.service.spawnManagedTerminal(absolute),
       );
       const conflict = { ...absolute, relativeCwd: PACKAGE_DIR };
-      ctx.call(
+      await ctx.callAsync(
         'service.spawnManagedTerminal (both directories)',
         conflict,
-        () => ctx.service.spawnManagedTerminal(conflict),
+        async () => ctx.service.spawnManagedTerminal(conflict),
       );
       const missing = target();
-      ctx.call('service.spawnManagedTerminal (no command)', missing, () =>
-        ctx.service.spawnManagedTerminal(missing),
+      await ctx.callAsync(
+        'service.spawnManagedTerminal (no command)',
+        missing,
+        async () => ctx.service.spawnManagedTerminal(missing),
       );
       ctx.step('script runner: an interactive script in a directory');
       const script: ManagedTerminalCommand = {

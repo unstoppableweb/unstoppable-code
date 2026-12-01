@@ -98,8 +98,45 @@ const PIPELINE_RUN_NOTES: readonly string[] = [
 const CLOUD_RUN_FOLLOW_UP_NOTE =
   'A cloud run belongs to the chat\'s owner and returns location "cloud". Read, cancel and resume it with pipeline.execution_get, pipeline.execution_cancel and pipeline.execution_resume on its executionId; pipeline.execution_list with runOn "cloud" lists the owner\'s cloud runs. A cloud run can\'t be retried yet: start it again with pipeline.run.';
 
+/**
+ * `pipeline.history`: the same row for every host that offers it, since it
+ * takes only the workflow's ID.
+ */
+const PIPELINE_HISTORY_CATALOG_ENTRY: AgentActionCatalogEntry = {
+  type: 'pipeline.history',
+  category: 'pipeline',
+  summary:
+    'Read who made and changed a workflow and its schedules, oldest first.',
+  fields: [
+    {
+      name: 'pipelineId',
+      type: 'string',
+      required: true,
+      description: 'Workflow id, from pipeline.list.',
+    },
+  ],
+  example: { type: 'pipeline.history', pipelineId: 'weekly-digest' },
+  keywords: [
+    'pipeline',
+    'workflow',
+    'history',
+    'made by',
+    'created by',
+    'changed by',
+    'who',
+    'provenance',
+    'schedule',
+  ],
+  notes: [
+    'Reads the history this computer keeps for its own workflows. A workflow saved before history was kept, or a bundled, curated, shared or project workflow, has an empty history and madeBy null.',
+    'Each actor is a person, a Bot, an agent chat, the Workflow Assistant, a web MCP client or the system. Chats show their current title, or "a deleted chat" once they are gone.',
+    'A workflow you cannot read answers not_found, the same as one that does not exist. Nothing here changes the history.',
+  ],
+};
+
 export function pipelinesActionCatalog(): readonly AgentActionCatalogEntry[] {
   return [
+    PIPELINE_HISTORY_CATALOG_ENTRY,
     {
       type: 'pipeline.run',
       category: 'pipeline',
@@ -211,6 +248,7 @@ export function pipelinesActionCatalogFor(
  */
 export function appAdvisorPipelinesActionCatalog(): readonly AgentActionCatalogEntry[] {
   return [
+    PIPELINE_HISTORY_CATALOG_ENTRY,
     {
       type: 'pipeline.run',
       category: 'pipeline',
@@ -278,6 +316,13 @@ export const pipelinesDispatchJsonSchema: AgentActionFamilyJsonSchema = {
     {
       if: {
         properties: { type: { const: 'pipeline.run' } },
+        required: ['type'],
+      },
+      then: { required: ['pipelineId'] },
+    },
+    {
+      if: {
+        properties: { type: { const: 'pipeline.history' } },
         required: ['type'],
       },
       then: { required: ['pipelineId'] },

@@ -458,7 +458,7 @@ export interface WorktreeListPreconditions {
    * A committed write clears the tombstone of each one it persists, and no
    * other.
    */
-  restoreWorktrees?: readonly WorktreeIncarnation[];
+  restoreWorktrees?: readonly Pick<WorktreeData, 'uuid' | 'createdAt'>[];
 }
 
 /** X2: what a list removal requires, and when it tombstones removed rows. */
@@ -477,6 +477,7 @@ export type CompositionSourceFields = Pick<
 export interface CompositionJoinRecordDecision {
   kind: 'composition.join.record';
   worktreeId: string;
+  displayName: string;
   sourceWorktree: WorktreeData;
   consumedWorktrees?: readonly WorktreeData[];
   repoIdRewrites: Record<string, string>;
@@ -1140,7 +1141,8 @@ export interface SharedContainerForkHideDecision {
 // W6d2 (CAN-4930): split destination records and created-project cleanup.
 export type SplitDestinationRow = Pick<
   WorktreeData,
-  | 'id'
+  | 'uuid'
+  | 'displayName'
   | 'createdAt'
   | 'branchName'
   | 'label'

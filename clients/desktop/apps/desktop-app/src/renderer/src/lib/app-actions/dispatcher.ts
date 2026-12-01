@@ -8,7 +8,7 @@ import {
   WORKFLOW_BOT_FILTER_UNCLASSIFIED_WARNING,
 } from '@canopy/desktop-shared/lib/workflow-target';
 import { portablePipelineTriggerTypes } from '@canopy/protocol/pipelines';
-import { isBotId } from '@canopy/protocol/chat-targets';
+import { APP_ADVISOR_BOT_ID, isBotId } from '@canopy/protocol/chat-targets';
 import {
   inlineFailureReason,
   inlineFailureText,
@@ -27,8 +27,8 @@ import {
 } from '@canopy/desktop-shared/lib/sidebar-item-group-actions';
 import { z } from 'zod/v4';
 import { sidebarGroupStackUnits } from '@canopy/desktop-shared/lib/worktree-grouping';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import type { SidebarItemGroupScope } from '@canopy/protocol/sidebar';
-import { getCursorSettingsSection } from '@/lib/cursor-settings';
 import { extractCreateFromReferences } from '@canopy/desktop-shared/lib/create-from-reference';
 import {
   materializeHomeLinkPlan,
@@ -43,7 +43,10 @@ import {
   homeLinkScopeKey,
 } from '@/components/home/homeLinkTargetHost';
 import { createOptionsForBranchTarget } from '@/stores/homeComposerStore';
-import { sharingOpenDialogSchema } from '@canopy/desktop-shared/lib/sharing-action-schema';
+import {
+  sharingArtifactResolvedTargetSchema,
+  sharingOpenDialogPresentationSchema,
+} from '@canopy/desktop-shared/lib/sharing-action-schema';
 import {
   isChatCreationActionType,
   parseChatCreationAction,
@@ -313,7 +316,6 @@ import {
   setPipelineDisabled,
 } from '@/lib/pipelineEnablement';
 import {
-  isNavigationMode,
   COWORK_HOME_WORKTREE_ID,
   APP_ADVISOR_PROJECT_ID,
   PIPELINE_EDITOR_PROJECT_ID,
@@ -354,6 +356,7 @@ import {
 import { APP_ADVISOR_REVISION_AGNOSTIC_ACTION_TYPES } from '@canopy/desktop-shared/lib/app-advisor-actions';
 import { runLedgerOpenAction } from '@/lib/ledger/ledger-advisor-actions';
 import { openChatTurnDestination } from '@/components/automations/resolveAutomationRunDestination';
+import { requestOpenPipelineSave } from '@/components/pipeline/pipeline-save-command';
 import {
   buildAutomationArtifactReceipt,
   buildPipelineArtifactReceipt,
@@ -481,6 +484,7 @@ import { AgentPortError } from '@canopy/agent-actions/port/environment-port';
 import { cloudExecutionAnswer, withCloudRuns } from './cloud-run-actions';
 import { isWebCoreScope, webCoreScopeId } from '@/lib/chat-authority';
 import { forkCloudChat } from '@/stores/chat/web-core/cloud-forks';
+import { chatStateNoticeShowsInChat } from '@/stores/chat/chat-state-notices';
 
 /**
  * A worktree failure as an agent reads it: the reason behind our sentence,
@@ -586,6 +590,12 @@ const NAVIGATION_PAGES = new Set([
   // The global Ledger Feed (phase 14). Reachable only while
   // `canopy-ledger-enabled` is on; see the gate where the action runs.
   'feed',
+  // Shared artifacts (CAN-8018). Reachable only while
+  // `canopy-shared-artifacts` is on; see the page gate.
+  'shared-artifacts',
+  // The Bots list (BOTS-08). Reachable only while the Bots Labs experiment
+  // is on; see the page gate.
+  'bots',
   // Dev-only Header States reference page. The sidebar entry routes through
   // `navigation.go_to_page` like every other destination, and the dispatcher
   // validates against this set before delegating to `navigationStore.navigate`
@@ -1966,8 +1976,6 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
       return normalizeUuid(action.organizationId)
         ? valid()
         : invalid('organizationId');
-    case 'settings.set_navigation_mode':
-      return isNavigationMode(action.mode) ? valid() : invalid('mode');
     case 'settings.set_profile_role': {
       if (!isProfileRoleId(action.role)) return invalid('role');
       if (
@@ -2093,7 +2101,9 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
     case 'skills.list_shared':
       return valid();
     case 'sharing.open_dialog':
-      return sharingOpenDialogSchema.safeParse(action).success
+      // The window receives main's presentation: an agent's artifact target
+      // arrives resolved (CAN-8018), and an unresolved one is refused.
+      return sharingOpenDialogPresentationSchema.safeParse(action).success
         ? valid()
         : invalid('target');
     case 'skills.share_custom':
@@ -4272,7 +4282,7 @@ async function buildWorktreeGitActionsContext(
     };
   }
   const worktree = workspace.worktrees.find(
-    (candidate) => candidate.id === worktreeId,
+    (candidate) => candidate.uuid === worktreeId,
   );
   if (!worktree) {
     return {
@@ -7724,10 +7734,10 @@ async function executionScopeOptions(): Promise<AppAdvisorJson> {
             workspace.type === 'cowork'
               ? []
               : workspace.worktrees.map((worktree) => ({
-                  id: worktree.id,
+                  id: worktree.uuid,
                   branchName: worktree.branchName,
-                  ...(memberships.get(worktree.id)
-                    ? { groupId: memberships.get(worktree.id) ?? null }
+                  ...(memberships.get(worktree.uuid)
+                    ? { groupId: memberships.get(worktree.uuid) ?? null }
                     : {}),
                 })),
         };
@@ -8263,6 +8273,41 @@ async function openShareDialogResult(
         code: 'surface_unavailable',
         message:
           'Sharing is not available in this window. Ask from a chat in the main app window.',
+      },
+    };
+  }
+  // The artifact target (CAN-8018): main resolved the agent's visual or
+  // file with the calling chat's scope and presents the window a locator.
+  // An unresolved agent target never opens anything. The dialog only opens;
+  // nothing is published until the user confirms in it.
+  if (action.target.kind === 'artifact') {
+    const resolved = sharingArtifactResolvedTargetSchema.safeParse(
+      action.target,
+    );
+    if (!resolved.success)
+      return {
+        ok: false,
+        error: {
+          code: 'invalid_target',
+          message:
+            "Couldn't open sharing for this item. Share a visual this chat showed or a file in this workspace.",
+        },
+      };
+    const requestId = requestShare(resolved.data, { source: 'agent' });
+    if (requestId === null)
+      return {
+        ok: false,
+        error: {
+          code: 'surface_unavailable',
+          message:
+            'Sharing is not available in this window. Ask from a chat in the main app window.',
+        },
+      };
+    return {
+      ok: true,
+      result: {
+        message:
+          'Share dialog requested. The user chooses who can see the artifact and confirms in the app; nothing is published until they do. If they share or stop sharing, the outcome and any link are posted to this chat.',
       },
     };
   }
@@ -10269,7 +10314,7 @@ async function routeAction(
           error: { code: 'execution_failed', message: 'Cursor is disabled.' },
         };
       }
-      useNavigationStore.getState().openSettings(getCursorSettingsSection());
+      useNavigationStore.getState().openSettings('account');
       const accepted = await dispatchCursorSettingsAction(action);
       return accepted
         ? { ok: true, result: { started: true } }
@@ -10410,7 +10455,6 @@ async function routeAction(
     case 'settings.set_local_memory_model':
     case 'settings.set_managed_delegation_max_depth':
     case 'settings.set_managed_delegation_mode':
-    case 'settings.set_navigation_mode':
     case 'settings.set_profile_role':
     case 'settings.set_skill_suggestions_enabled':
       // CAN-6004: the App Advisor runtime runs settings actions in main
@@ -11144,7 +11188,7 @@ async function routeAction(
               await window.api.workEntries.list({ projectId: workspace.id })
             ).entries.some((entry) => entry.id === action.worktreeId)
           : workspace.worktrees.some(
-              (worktree) => worktree.id === action.worktreeId,
+              (worktree) => worktree.uuid === action.worktreeId,
             );
       if (!known) {
         return {
@@ -11247,7 +11291,7 @@ async function routeAction(
         return { ok: false, error: sourceWorkspace.error };
       }
       const sourceWorktree = sourceWorkspace.worktrees.find(
-        (candidate) => candidate.id === action.sourceWorktreeId,
+        (candidate) => candidate.uuid === action.sourceWorktreeId,
       );
       if (!sourceWorktree) {
         return {
@@ -11484,7 +11528,7 @@ async function routeAction(
         return { ok: false, error: workspace.error };
       }
       const worktree = workspace.worktrees.find(
-        (candidate) => candidate.id === action.worktreeId,
+        (candidate) => candidate.uuid === action.worktreeId,
       );
       if (!worktree) {
         return {
@@ -11555,7 +11599,7 @@ async function routeAction(
       const refreshedWorktree =
         (refreshedWorkspace.type !== 'cowork'
           ? refreshedWorkspace.worktrees.find(
-              (candidate) => candidate.id === action.worktreeId,
+              (candidate) => candidate.uuid === action.worktreeId,
             )
           : undefined) ?? worktree;
       return {
@@ -12019,7 +12063,7 @@ async function routeAction(
         return { ok: false, error: workspace.error };
       }
       const worktree = workspace.worktrees.find(
-        (candidate) => candidate.id === action.worktreeId,
+        (candidate) => candidate.uuid === action.worktreeId,
       );
       if (!worktree) {
         return {
@@ -12147,7 +12191,7 @@ async function routeAction(
         };
       }
       const worktree = workspace.worktrees.find(
-        (candidate) => candidate.id === action.worktreeId,
+        (candidate) => candidate.uuid === action.worktreeId,
       );
       if (!worktree) {
         return {
@@ -12230,7 +12274,7 @@ async function routeAction(
         return { ok: false, error: sourceWorkspace.error };
       }
       const sourceWorktree = sourceWorkspace.worktrees.find(
-        (candidate) => candidate.id === action.sourceWorktreeId,
+        (candidate) => candidate.uuid === action.sourceWorktreeId,
       );
       if (!sourceWorktree) {
         return {
@@ -12620,8 +12664,8 @@ async function routeAction(
         ? { mode: 'existing', worktreeId: action.worktreeId }
         : {
             mode: 'new',
-            existingWorktreeIds: workspace.worktrees.map(
-              (worktree) => worktree.id,
+            existingWorktreeIds: workspace.worktrees.map((worktree) =>
+              worktreeNameOf(worktree),
             ),
           };
       if (target.mode === 'existing') {
@@ -12969,7 +13013,15 @@ async function routeAction(
     case 'worktree-chat.dismiss_state_notice': {
       const key = worktreeKey(action.projectId, action.worktreeId);
       const chatStore = useChatStore.getState();
-      if (!chatStore.chatStateNotices?.[key]) {
+      // The same chat filter as the notice: a failure scoped to a chat other
+      // than the one on screen was never shown here, so it isn't dismissed.
+      const activeChatId =
+        chatStore.worktreeChats[key]?.activeTabId ?? undefined;
+      const stateNotice = chatStore.chatStateNotices?.[key];
+      if (
+        !stateNotice ||
+        !chatStateNoticeShowsInChat(stateNotice, activeChatId)
+      ) {
         return {
           ok: false,
           error: {
@@ -12978,7 +13030,11 @@ async function routeAction(
           },
         };
       }
-      chatStore.dismissChatStateNotice(action.projectId, action.worktreeId);
+      chatStore.dismissChatStateNotice(
+        action.projectId,
+        action.worktreeId,
+        activeChatId,
+      );
       return { ok: true };
     }
     case 'worktree-chat.open_archives': {
@@ -13867,8 +13923,8 @@ async function routeAction(
     case 'pipeline.create':
       return createLocalPipelineResult(action);
     case 'pipeline.save':
-      window.dispatchEvent(new Event('canopy:pipeline-save-active'));
-      return { ok: true };
+      // CAN-8148: answers with what the open editor's save did.
+      return requestOpenPipelineSave();
     case 'pipeline.update':
       return updateLocalPipelineResult(action);
     case 'pipeline.delete': {
@@ -14799,7 +14855,9 @@ async function routeAction(
       // User-visible open: creates the BrowserWindow if missing, then
       // shows/focuses/raises it. Idempotent in main — calling on an
       // already-visible window focuses + raises rather than toggling off.
+      // It opens the Orchestrator, whichever Bot the window shows (BOTS-09).
       const state = await window.api.appAdvisor.openWindow({
+        botId: APP_ADVISOR_BOT_ID,
         focus: true,
         focusComposer: true,
       });
@@ -15024,7 +15082,7 @@ async function routeAction(
         }
         if (
           !workspace.worktrees.some(
-            (candidate) => candidate.id === action.worktreeId,
+            (candidate) => candidate.uuid === action.worktreeId,
           )
         ) {
           return {
@@ -15291,6 +15349,7 @@ async function routeAction(
         },
       };
     case 'bots.list':
+    case 'bots.get':
     case 'bots.list_tasks':
     case 'bots.list_task_chats':
     case 'bots.get_last_user_message':
@@ -15299,6 +15358,7 @@ async function routeAction(
     case 'bots.create_task':
     case 'bots.create_task_chat':
     case 'bots.send_message':
+    case 'bots.propose':
       // Bot discovery and history reads are resolved by the main-process bot
       // service; they never reach the renderer dispatcher.
       return {

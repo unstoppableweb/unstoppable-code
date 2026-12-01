@@ -506,7 +506,7 @@ export function useWorktreeChatTabSurfaceState(
     const worktree =
       project && project.type !== 'cowork'
         ? project.worktrees.find(
-            (entry) => entry.id === resolvedWorktree.worktreeId,
+            (entry) => entry.uuid === resolvedWorktree.worktreeId,
           )
         : undefined;
     return {

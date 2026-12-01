@@ -913,7 +913,7 @@ export function WorktreeBranchInfoDialog({
   // `${projectId}/${worktreeId}`, so the panel reflects a build already running
   // (started elsewhere) and refreshes when it finishes.
   const isBuildingCodeGraph = useCodeGraphBuildStore(
-    (state) => state.building[`${projectId}/${worktree.id}`] === true,
+    (state) => state.building[`${projectId}/${worktree.uuid}`] === true,
   );
   // If the flag flips off while the Code Graph tab is active, fall back to
   // Details so a hidden tab's panel never lingers.
@@ -933,18 +933,18 @@ export function WorktreeBranchInfoDialog({
         advisorContext={{
           scope: 'worktree',
           workspaceId: projectId,
-          worktreeId: worktree.id,
+          worktreeId: worktree.uuid,
         }}
         load={(): ReturnType<typeof window.api.codeGraphGetWorktreeSummary> =>
           window.api.codeGraphGetWorktreeSummary({
             workspaceId: projectId,
-            worktreeId: worktree.id,
+            worktreeId: worktree.uuid,
           })
         }
         build={(): ReturnType<typeof window.api.codeGraphBuildWorktree> =>
           window.api.codeGraphBuildWorktree({
             workspaceId: projectId,
-            worktreeId: worktree.id,
+            worktreeId: worktree.uuid,
           })
         }
         onOpenSettings={openCodeGraphSettings}
@@ -1033,7 +1033,7 @@ export function WorktreeBranchInfoDialog({
       try {
         const dir = await window.api.getWorktreePath({
           projectId,
-          worktreeId: worktree.id,
+          worktreeId: worktree.uuid,
         });
         if (!cancelled) {
           setWorktreeDirectory(dir.replace(/\/+$/, ''));
@@ -1049,7 +1049,7 @@ export function WorktreeBranchInfoDialog({
     return (): void => {
       cancelled = true;
     };
-  }, [open, projectId, worktree.id]);
+  }, [open, projectId, worktree.uuid]);
 
   // Load project pipelines when switching to the pipelines tab.
   useEffect(() => {
@@ -1061,7 +1061,7 @@ export function WorktreeBranchInfoDialog({
       try {
         const cwd = await window.api.getWorktreePath({
           projectId,
-          worktreeId: worktree.id,
+          worktreeId: worktree.uuid,
         });
         const result = await window.pipelines.discoverProject(cwd);
         if (!cancelled && result.success && result.data) {
@@ -1078,7 +1078,7 @@ export function WorktreeBranchInfoDialog({
     return (): void => {
       cancelled = true;
     };
-  }, [open, branchInfoTab, projectId, worktree.id]);
+  }, [open, branchInfoTab, projectId, worktree.uuid]);
 
   // Consume external "open with rename" requests from the store. The parent
   // sets `pendingRename` and invokes `onPendingRenameConsumed` once we've
@@ -1113,7 +1113,7 @@ export function WorktreeBranchInfoDialog({
     try {
       const response = await useProjectsStore
         .getState()
-        .retryWorktreeHealthCheck(projectId, worktree.id);
+        .retryWorktreeHealthCheck(projectId, worktree.uuid);
       if (healthRetryAttemptRef.current !== attemptId) {
         return;
       }
@@ -1132,12 +1132,12 @@ export function WorktreeBranchInfoDialog({
         setHealthRetrying(false);
       }
     }
-  }, [projectId, worktree.id]);
+  }, [projectId, worktree.uuid]);
 
   const handleBranchSwitched = useCallback(async (): Promise<void> => {
-    await refreshWorktreeActivity(projectId, worktree.id);
+    await refreshWorktreeActivity(projectId, worktree.uuid);
     setBranchPickerOpen(null);
-  }, [projectId, worktree.id]);
+  }, [projectId, worktree.uuid]);
 
   const handleCopyBranch = useCallback(
     (
@@ -1176,13 +1176,13 @@ export function WorktreeBranchInfoDialog({
       try {
         await window.api.renameBranch({
           projectId,
-          worktreeId: worktree.id,
+          worktreeId: worktree.uuid,
           newBranchName: trimmed,
           repoId,
         });
         useProjectsStore
           .getState()
-          .updateBranchName(projectId, worktree.id, trimmed, repoId);
+          .updateBranchName(projectId, worktree.uuid, trimmed, repoId);
         cancelRename();
         void useProjectsStore.getState().refreshDiffStats();
       } catch (err: unknown) {
@@ -1194,7 +1194,7 @@ export function WorktreeBranchInfoDialog({
         setRenameLoading(false);
       }
     },
-    [renameValue, projectId, worktree.id, renameConfirmRemote, cancelRename],
+    [renameValue, projectId, worktree.uuid, renameConfirmRemote, cancelRename],
   );
 
   const handleRenameAll = useCallback(
@@ -1222,13 +1222,13 @@ export function WorktreeBranchInfoDialog({
           try {
             await window.api.renameBranch({
               projectId,
-              worktreeId: worktree.id,
+              worktreeId: worktree.uuid,
               newBranchName: trimmed,
               repoId: rb.repoId,
             });
             useProjectsStore
               .getState()
-              .updateBranchName(projectId, worktree.id, trimmed, rb.repoId);
+              .updateBranchName(projectId, worktree.uuid, trimmed, rb.repoId);
           } catch (err: unknown) {
             errors.push(
               `${rb.repoName}: ${
@@ -1251,7 +1251,7 @@ export function WorktreeBranchInfoDialog({
     [
       renameValue,
       projectId,
-      worktree.id,
+      worktree.uuid,
       repoBranches,
       renameConfirmRemote,
       cancelRename,
@@ -1267,7 +1267,7 @@ export function WorktreeBranchInfoDialog({
         try {
           pipelineCwd = await window.api.getWorktreePath({
             projectId,
-            worktreeId: worktree.id,
+            worktreeId: worktree.uuid,
           });
         } catch {
           // Fall through — editor can still attempt to open without cwd
@@ -1281,7 +1281,7 @@ export function WorktreeBranchInfoDialog({
         });
       })();
     },
-    [projectId, worktree.id, onClose],
+    [projectId, worktree.uuid, onClose],
   );
 
   const displayBaseBranch = useMemo(
@@ -1352,7 +1352,7 @@ export function WorktreeBranchInfoDialog({
   const handleAddRepo = async (repoId: string): Promise<void> => {
     setAddingRepoId(repoId);
     try {
-      await onAddRepoToWorktree?.(worktree.id, repoId);
+      await onAddRepoToWorktree?.(worktree.uuid, repoId);
     } catch {
       // Error handled upstream
     } finally {
@@ -1363,7 +1363,7 @@ export function WorktreeBranchInfoDialog({
   const handleRemoveRepo = async (repoId: string): Promise<void> => {
     setRemovingRepoId(repoId);
     try {
-      await onRemoveRepoFromWorktree?.(worktree.id, repoId);
+      await onRemoveRepoFromWorktree?.(worktree.uuid, repoId);
     } catch {
       // Error handled upstream
     } finally {
@@ -1378,7 +1378,7 @@ export function WorktreeBranchInfoDialog({
       placeholder={labelFallback ?? worktree.branchName}
       startInEdit={labelEditRequested}
       onEditConsumed={() => setLabelEditRequested(false)}
-      onSubmit={(label) => setWorktreeLabel(projectId, worktree.id, label)}
+      onSubmit={(label) => setWorktreeLabel(projectId, worktree.uuid, label)}
     />
   );
   const branchSetupNotice = branchMutationsDisabled ? (
@@ -1393,7 +1393,7 @@ export function WorktreeBranchInfoDialog({
   ) : null;
 
   if (!isMultiRepo) {
-    const titleId = `branch-info-${worktree.id}`;
+    const titleId = `branch-info-${worktree.uuid}`;
     return (
       <BranchInfoModalFrame
         titleId={titleId}
@@ -1508,7 +1508,7 @@ export function WorktreeBranchInfoDialog({
                     <div>
                       <BaseBranchDropdown
                         projectId={projectId}
-                        worktreeId={worktree.id}
+                        worktreeId={worktree.uuid}
                         currentValue={displayBaseBranch}
                         disabled={branchMutationsDisabled}
                         onChange={(branchName, presence) => {
@@ -1517,14 +1517,14 @@ export function WorktreeBranchInfoDialog({
                               .getState()
                               .setTrackedBaseBranch(
                                 projectId,
-                                worktree.id,
+                                worktree.uuid,
                                 branchName,
                                 undefined,
                                 presence,
                               );
                             await useGitHubStore
                               .getState()
-                              .requestFastRefresh(projectId, worktree.id);
+                              .requestFastRefresh(projectId, worktree.uuid);
                           })();
                         }}
                       />
@@ -1535,7 +1535,7 @@ export function WorktreeBranchInfoDialog({
                   <div>
                     <BranchPicker
                       projectId={projectId}
-                      worktreeId={worktree.id}
+                      worktreeId={worktree.uuid}
                       baseBranch={displayBaseBranch}
                       onBranchSwitched={() => void handleBranchSwitched()}
                       onClose={() => setBranchPickerOpen(null)}
@@ -1551,7 +1551,7 @@ export function WorktreeBranchInfoDialog({
   }
 
   // Multi-repo modal
-  const titleId = `repo-branches-${worktree.id}`;
+  const titleId = `repo-branches-${worktree.uuid}`;
   const renameAllAction =
     renamingBranch !== 'all' ? (
       <Tooltip label="Rename all branches">
@@ -1738,7 +1738,7 @@ export function WorktreeBranchInfoDialog({
                         copiedBranch={copiedBranch}
                         branchMutationsDisabled={branchMutationsDisabled}
                         projectId={projectId}
-                        worktreeId={worktree.id}
+                        worktreeId={worktree.uuid}
                         renameInputRef={renameInputRef}
                         renameValue={renameValue}
                         renameError={renameError}
@@ -1777,14 +1777,14 @@ export function WorktreeBranchInfoDialog({
                               .getState()
                               .setTrackedBaseBranch(
                                 projectId,
-                                worktree.id,
+                                worktree.uuid,
                                 branchName,
                                 rb.repoId,
                                 presence,
                               );
                             await useGitHubStore
                               .getState()
-                              .requestFastRefresh(projectId, worktree.id);
+                              .requestFastRefresh(projectId, worktree.uuid);
                           })();
                         }}
                         onClosePicker={() => setBranchPickerOpen(null)}

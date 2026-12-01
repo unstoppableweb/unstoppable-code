@@ -1,3 +1,4 @@
+import type { BotId } from '@canopy/protocol/chat-targets';
 import type { MemoryConsolidationMetrics } from '@canopy/protocol/local-memory';
 export interface MemorySource {
   provider: string;
@@ -7,7 +8,7 @@ export interface MemorySource {
 
 export interface SearchHit {
   fileKey: string;
-  scope: 'user' | 'workspace';
+  scope: LocalMemoryScopeRequest['scope'];
   snippet: string;
   heading?: string;
   /** Rebuild source retained after consolidation; ranked after live memory. */
@@ -16,9 +17,16 @@ export interface SearchHit {
   savedAt?: string;
 }
 
+/**
+ * A memory scope: the user's own, a project's, or one Bot's
+ * (docs/planning/2026-11-12-user-defined-bots/12-bot-memory.md). A Bot scope
+ * is chosen only from the calling chat's own Bot identity, never from a
+ * model-supplied argument.
+ */
 export type LocalMemoryScopeRequest =
   | { scope: 'user' }
-  | { scope: 'workspace'; workspaceId: string };
+  | { scope: 'workspace'; workspaceId: string }
+  | { scope: 'bot'; botId: BotId };
 
 export interface LocalMemoryFileSummary {
   fileKey: string;

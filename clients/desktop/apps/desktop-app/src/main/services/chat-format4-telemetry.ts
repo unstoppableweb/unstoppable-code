@@ -105,8 +105,12 @@ export type ChatFormat4Outcome = (
       readonly event: 'sweep_scope_backed_off';
       readonly reason: ChatFormat4Reason;
     }
-  /** Unrecoverable legacy snapshots were set aside and the scope promoted. */
-  | { readonly event: 'sweep_scope_quarantined' }
+  /**
+   * Unrecoverable legacy snapshots were set aside and the scope promoted;
+   * `lostRecords` journal records referred to chats only they held, and
+   * migration skipped them (CAN-8009).
+   */
+  | { readonly event: 'sweep_scope_quarantined'; readonly lostRecords: number }
   | {
       readonly event: 'prehandoff_completed' | 'prehandoff_bound_exceeded';
       readonly durationMs: number;
@@ -125,6 +129,8 @@ export type ChatFormat4Labels = {
   readonly format4_duration_bucket: ChatFormat4DurationBucket;
   readonly format4_remaining_bucket: ChatFormat4RemainingBucket;
   readonly format4_pause_reason: (typeof CHAT_FORMAT4_PAUSE_REASONS)[number];
+  /** `sweep_scope_quarantined` only: journal records skipped (CAN-8009). */
+  readonly format4_lost_records_bucket: ChatFormat4RemainingBucket;
   readonly format4_trigger: ChatFormat4Trigger;
 };
 
@@ -166,6 +172,7 @@ export function chatFormat4RemainingBucket(
 const SWEEP_NONE = {
   format4_remaining_bucket: 'none',
   format4_pause_reason: 'none',
+  format4_lost_records_bucket: 'none',
 } as const;
 
 function attemptLabel(attempt: number): number {
@@ -190,7 +197,7 @@ export function chatFormat4TriggerLabel(
 }
 
 /**
- * The labels one outcome sends: exactly the seven declared keys, each a
+ * The labels one outcome sends: exactly the eight declared keys, each a
  * fixed code or a bounded number, whatever the caller passed.
  */
 export function chatFormat4Labels(
@@ -247,6 +254,7 @@ function outcomeLabels(
         format4_duration_bucket: 'none',
         format4_remaining_bucket: chatFormat4RemainingBucket(outcome.remaining),
         format4_pause_reason: 'none',
+        format4_lost_records_bucket: 'none',
       };
     case 'sweep_paused':
       return {
@@ -256,6 +264,7 @@ function outcomeLabels(
         format4_duration_bucket: 'none',
         format4_remaining_bucket: 'none',
         format4_pause_reason: pauseLabel(outcome.reason),
+        format4_lost_records_bucket: 'none',
       };
     case 'sweep_scope_backed_off':
       return {
@@ -265,16 +274,28 @@ function outcomeLabels(
         format4_duration_bucket: 'none',
         format4_remaining_bucket: 'none',
         format4_pause_reason: 'none',
+        format4_lost_records_bucket: 'none',
       };
-    case 'sweep_scope_quarantined':
+    case 'sweep_scope_quarantined': {
+      // Records for chats only the set-aside files held were skipped; a
+      // count the caller didn't pass as a whole number is sent as `none`.
+      const lost = Number.isInteger(outcome.lostRecords)
+        ? Math.max(0, outcome.lostRecords)
+        : undefined;
       return {
         format4_event: outcome.event,
-        format4_reason: 'unrecoverable',
+        format4_reason:
+          lost !== undefined && lost > 0
+            ? 'unrecoverable_journal'
+            : 'unrecoverable',
         format4_attempt: 0,
         format4_duration_bucket: 'none',
         format4_remaining_bucket: 'none',
         format4_pause_reason: 'none',
+        format4_lost_records_bucket:
+          lost === undefined ? 'none' : chatFormat4RemainingBucket(lost),
       };
+    }
     case 'prehandoff_completed':
     case 'prehandoff_bound_exceeded':
       return {
@@ -287,6 +308,7 @@ function outcomeLabels(
             ? 'none'
             : chatFormat4RemainingBucket(outcome.remaining),
         format4_pause_reason: 'none',
+        format4_lost_records_bucket: 'none',
       };
   }
 }

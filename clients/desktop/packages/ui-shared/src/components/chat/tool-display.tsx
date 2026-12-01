@@ -567,6 +567,29 @@ function asLedgerCapability(
     : null;
 }
 
+const APP_ADVISOR_MEMORY_CAPABILITIES: ReadonlySet<AppInjectedCapability> =
+  new Set<AppInjectedCapability>([
+    'save_memory',
+    'search_memory',
+    'read_memory',
+  ]);
+
+/**
+ * The shared capability an Orchestrator tool name shows as: the Ledger tools,
+ * and a Bot chat's memory tools (BOTS-25 phase 02c), display as they do
+ * everywhere else.
+ */
+function asAppAdvisorSharedCapability(
+  capability: AppInjectedCapability | undefined,
+): AppInjectedCapability | null {
+  return (
+    asLedgerCapability(capability) ??
+    (capability !== undefined && APP_ADVISOR_MEMORY_CAPABILITIES.has(capability)
+      ? capability
+      : null)
+  );
+}
+
 /**
  * A Cursor title for a Ledger tool on the host's own MCP server. The default
  * namespace's titles are exact aliases; a branded namespace folds only when it
@@ -611,7 +634,7 @@ function getBrandedAppCapability(
       }
       return capability;
     }
-    const ledgerCapability = asLedgerCapability(
+    const ledgerCapability = asAppAdvisorSharedCapability(
       APP_MCP_DISPLAY_TO_CAPABILITY.get(displayName),
     );
     if (ledgerCapability) {
@@ -634,7 +657,7 @@ function getBrandedAppCapability(
       }
       return APP_CODEX_SUFFIX_TO_CAPABILITY.get(suffix) ?? null;
     }
-    const ledgerCapability = asLedgerCapability(
+    const ledgerCapability = asAppAdvisorSharedCapability(
       APP_CODEX_SUFFIX_TO_CAPABILITY.get(suffix),
     );
     if (ledgerCapability) {
@@ -1257,6 +1280,22 @@ export function isCodeGraphToolName(
     APP_ACTION_TOOL_NAME_TO_CAPABILITY.get(toolName) ??
     getBrandedAppCapability(toolName, scope);
   return capability != null && CODE_GRAPH_CAPABILITIES.has(capability);
+}
+
+/**
+ * The app's DispatchAction tool, from the Orchestrator or a project agent, in
+ * any provider's naming (CAN-8133: the Bot proposal card reads its action).
+ */
+export function isDispatchActionToolName(
+  toolName: string | null | undefined,
+  scope?: ToolDisplayScope,
+): boolean {
+  if (typeof toolName !== 'string') return false;
+  return (
+    getAppAdvisorCapability(toolName) === 'dispatch_action' ||
+    (APP_ACTION_TOOL_NAME_TO_CAPABILITY.get(toolName) ??
+      getBrandedAppCapability(toolName, scope)) === 'dispatch_action'
+  );
 }
 
 export function isAppAdvisorToolName(

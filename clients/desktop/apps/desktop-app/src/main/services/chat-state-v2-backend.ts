@@ -1,3 +1,4 @@
+import { isArtifactDispatchTool } from '@canopy/desktop-shared/lib/agent-artifact-projection';
 import {
   isInputLedger,
   shareInputLedgerText,
@@ -194,6 +195,10 @@ import type {
   ChatStateTransactionContext,
 } from './chat-state-contracts';
 import { reduceChatState, type CanonicalChatState } from './chat-state-reducer';
+import {
+  isVisibleOutputRow,
+  raiseMarkersForCommittedOutput,
+} from './chat-markers';
 import {
   ChatStorageTransactions,
   withTranscriptDescriptor,
@@ -444,6 +449,8 @@ export interface V2Commit {
    * means callers must treat the commit conservatively.
    */
   appendOnlyChatIds?: readonly string[];
+  /** Chats whose marker revision this commit raised. */
+  markerRaisedChatIds?: readonly string[];
   promotedVisuals?: PromotedVisual[];
 }
 /** A commit admitted for group commit ({@link ChatStateV2Backend.admit}). */
@@ -498,6 +505,12 @@ export interface TranscriptConsumeOptions {
   readonly excludeCommittedActiveEchoes?: boolean;
   /** A missing chat or a file tab yields no rows instead of failing. */
   readonly skipNonChatTabs?: boolean;
+  /**
+   * Hydrate externalized dispatch receipts on rows yielded with
+   * `fullOutputs: false`, so attribution consumers see recovered receipts
+   * without expanding unrelated large outputs.
+   */
+  readonly hydrateAgentArtifacts?: boolean;
 }
 
 interface Delta {
@@ -1048,6 +1061,14 @@ async function journalMtimeNs(path: string): Promise<string | undefined> {
 }
 
 export interface ChatStateV2BackendOptions {
+  /** An absent worktree scope has a read-only empty projection, not a store. */
+  readOnlyEmpty?: boolean;
+  /** Throws when the import would remove a protected Primary; supplied by the repository. */
+  assertImportKeepsPrimary?: (
+    entries: readonly ChatIndexEntry[],
+    incomingIds: ReadonlySet<string>,
+    merge: boolean,
+  ) => void;
   /** Format 4 writes and promotion; promotion is further gated by `format4Promotion`. */
   enableFormat4?: boolean;
   /**
@@ -1903,6 +1924,25 @@ export class ChatStateV2Backend {
    * its files plus its journaled active rows.
    */
   private async loadIndexes(): Promise<ChatStorageIndexes> {
+    if (this.options.readOnlyEmpty)
+      return {
+        live: {
+          version: 2,
+          revision: 0,
+          tabs: [],
+          activeTabId: '',
+          runtimeByChatId: {},
+        },
+        archive: { version: 2, revision: 0, archived: [] },
+        recovery: {
+          version: 2,
+          receipts: [],
+          mutationIds: [],
+          removedTabIds: [],
+          removedArchiveEntryIds: [],
+          removedMessageIds: [],
+        },
+      };
     if (this.options.deltaJournal && (await this.store.journalFile())) {
       const journal = this.journal?.isOpen()
         ? this.journal
@@ -3824,6 +3864,8 @@ export class ChatStateV2Backend {
    * under the scope lease before they read the files.
    */
   public async flush(): Promise<void> {
+    // Nothing is pending in an empty view; eviction and drain may still flush it.
+    if (this.options.readOnlyEmpty) return;
     await this.serial(async () => {
       this.indexes = await this.loadIndexes();
       if (this.journal && this.journal.pendingRecordCount > 0)
@@ -3907,6 +3949,11 @@ export class ChatStateV2Backend {
           ...metadata.tabsFile.tabs,
           ...metadata.archivesFile.archived.map((entry) => entry.tab),
         ].map((tab) => tab.id),
+      );
+      this.options.assertImportKeepsPrimary?.(
+        allEntries(current),
+        incomingIds,
+        options.merge === true,
       );
       if (
         options.merge &&
@@ -4000,6 +4047,7 @@ export class ChatStateV2Backend {
         const entry = capturedEntries.get(tab.id);
         if (!entry) throw new Error('Restore metadata targets an unknown chat');
         const copy = { ...tab };
+        delete copy.role;
         Reflect.deleteProperty(copy, 'messages');
         Reflect.deleteProperty(copy, 'transcriptLoaded');
         Reflect.deleteProperty(copy, 'transcriptWindow');
@@ -5388,6 +5436,26 @@ export class ChatStateV2Backend {
     });
   }
 
+  /** The stored visual of a block of this chat (CAN-8018); see the log's lookup. */
+  public async visualReference(
+    chatId: string,
+    match:
+      | { readonly messageId: string; readonly toolUseId: string }
+      | { readonly visualId: string },
+  ): Promise<
+    | {
+        messageId: string;
+        toolUseId: string;
+        reference: PersistedVisualReference;
+      }
+    | undefined
+  > {
+    return this.serial(async () => {
+      await this.requireChat(chatId);
+      return this.storage.transcripts.findVisualReference(chatId, match);
+    });
+  }
+
   public async visual(
     chatId: string,
     messageId: string,
@@ -5642,11 +5710,30 @@ export class ChatStateV2Backend {
           }
         }
       };
+      const recognizedToolUseIds = options.hydrateAgentArtifacts
+        ? new Set<string>()
+        : undefined;
       return consume(
         (async function* (): AsyncGenerator<PersistedChatMessage> {
           for await (const storedMessage of rows()) {
             if (!fullOutputs) {
-              yield storedMessage;
+              if (!recognizedToolUseIds) {
+                yield storedMessage;
+                continue;
+              }
+              for (const block of storedMessage.blocks) {
+                if (
+                  block.type === 'tool_use' &&
+                  isArtifactDispatchTool(block.toolName)
+                ) {
+                  recognizedToolUseIds.add(block.toolUseId);
+                }
+              }
+              yield await transcript.hydrateAgentArtifacts(
+                chatId,
+                storedMessage,
+                recognizedToolUseIds,
+              );
               continue;
             }
             const message = storedMessage.blocksRef
@@ -5864,6 +5951,8 @@ export class ChatStateV2Backend {
     group: boolean,
     visualAdmission?: ProviderVisualAdmission,
   ): Promise<V2Admission> {
+    if (this.options.readOnlyEmpty)
+      throw new Error('Chat scope is being deleted');
     return this.serial(async () => {
       let current = (this.indexes ??= await this.loadIndexes());
       const baseRevision = current.live.revision;
@@ -6108,7 +6197,9 @@ export class ChatStateV2Backend {
       let commandResult: V2Commit['record']['commandResult'];
       let promotedVisuals: PromotedVisual[] = [];
       const preparedAppendOnlyChats = new Set<string>();
+      const committedOutputChats = new Set<string>();
       let appendOnlyChatIds: string[] = [];
+      let markerRaisedChatIds: string[] = [];
       try {
         for (const mutation of mutations) {
           if (mutation.type === 'message.upserted') {
@@ -6431,6 +6522,20 @@ export class ChatStateV2Backend {
           viewTabs,
           options.rewriteReason,
           preparedAppendOnlyChats,
+          committedOutputChats,
+        );
+        // New visible output raises its chat's marker once per commit.
+        const raisedLive = raiseMarkersForCommittedOutput(
+          indexes.live.tabs,
+          oldEntries,
+          committedOutputChats,
+        );
+        if (raisedLive) indexes.live = { ...indexes.live, tabs: raisedLive };
+        markerRaisedChatIds = indexes.live.tabs.flatMap((tab) =>
+          (tab.markerRevision ?? 0) >
+          (oldEntries.get(tab.id)?.markerRevision ?? 0)
+            ? [tab.id]
+            : [],
         );
         for (const write of writes)
           if (write.kind === 'delete') visualOwners.removeChat(write.chatId);
@@ -6716,6 +6821,7 @@ export class ChatStateV2Backend {
           },
           ...(promotedVisuals.length > 0 ? { promotedVisuals } : {}),
           ...(appendOnlyChatIds.length > 0 ? { appendOnlyChatIds } : {}),
+          markerRaisedChatIds,
         },
         ...(durable ? { durable } : {}),
       };
@@ -6827,6 +6933,7 @@ export class ChatStateV2Backend {
     viewTabs?: ReadonlyMap<string, PersistedChatTab>,
     rewriteReason?: ChatMutationOptions['rewriteReason'],
     appendOnlyChats?: Set<string>,
+    committedOutputChats?: Set<string>,
   ): Promise<ChatTranscriptWrite[]> {
     const artifacts = this.storage.transcripts.artifacts;
     /** A committed row's stored form: format 4 offloads its final fields. */
@@ -6927,6 +7034,19 @@ export class ChatStateV2Backend {
         const activeTailCount = isActive
           ? replacementRows.length - committedPrefixCount
           : 0;
+        // A replacement can commit rows for the first time too, such as a
+        // card startup recovery restores; new visible output among them
+        // raises the chat's marker (CAN-7866). Rewriting committed rows
+        // raises nothing.
+        if (
+          replacementRows
+            .slice(0, replacementRows.length - activeTailCount)
+            .some(
+              (row) =>
+                !previouslyCommitted.has(row.id) && isVisibleOutputRow(row),
+            )
+        )
+          committedOutputChats?.add(id);
         if (
           change.reportReplacement &&
           old &&
@@ -7097,6 +7217,17 @@ export class ChatStateV2Backend {
           : firstMutable
         : tail.length;
       const activeTailCount = isActive ? tail.length - committedPrefixCount : 0;
+      // Rows this commit commits for the first time: the committed prefix of
+      // the rows not yet committed, and rows inserted into committed
+      // history. A visible assistant row among them raises the chat's
+      // marker (CAN-7866), whichever write path brought it.
+      if (
+        tail.slice(0, committedPrefixCount).some(isVisibleOutputRow) ||
+        Array.from(committedInsertions.values()).some((rows) =>
+          rows.some(isVisibleOutputRow),
+        )
+      )
+        committedOutputChats?.add(id);
       // The committed prefix is final; the active suffix stays open.
       if (fields !== 'legacy')
         for (let index = 0; index < committedPrefixCount; index++) {

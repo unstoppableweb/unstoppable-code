@@ -1,0 +1,90 @@
+diff --git a/dist/lightbox/use-view-transition-morph.cjs b/dist/lightbox/use-view-transition-morph.cjs
+index b3ae21bee79b9e7fcca9fa52853be3cfd93a2721..6dd03460f51090814fcab2ece9bd446c53775f01 100644
+--- a/dist/lightbox/use-view-transition-morph.cjs
++++ b/dist/lightbox/use-view-transition-morph.cjs
+@@ -445,6 +445,13 @@ function createViewTransitionMorph(getConfig) {
+       if (canMorph) {
+         clearMorphName(triggerTarget);
+       }
++      // Canopy patch: a close or a newer open that lands after the
++      // transition has started leaves this reveal undone, so it never locks
++      // the page's scroll after a close. It returns without touching the
++      // shared prepare state, which a newer open may own.
++      if (getConfig().closeGenRef.current !== gen) {
++        return;
++      }
+       (0, import_react_dom.flushSync)(commitReveal);
+       const itemEl = activeItemElementRef.current;
+       if (canMorph) {
+diff --git a/dist/lightbox/use-view-transition-morph.js b/dist/lightbox/use-view-transition-morph.js
+index 91a6b017a782ac631dcfb6b39ed53f8b58ffa94c..b470b5af6551b741cb9bb2a4e2b9dc039b2b224f 100644
+--- a/dist/lightbox/use-view-transition-morph.js
++++ b/dist/lightbox/use-view-transition-morph.js
+@@ -424,6 +424,13 @@ function createViewTransitionMorph(getConfig) {
+       if (canMorph) {
+         clearMorphName(triggerTarget);
+       }
++      // Canopy patch: a close or a newer open that lands after the
++      // transition has started leaves this reveal undone, so it never locks
++      // the page's scroll after a close. It returns without touching the
++      // shared prepare state, which a newer open may own.
++      if (getConfig().closeGenRef.current !== gen) {
++        return;
++      }
+       flushSync(commitReveal);
+       const itemEl = activeItemElementRef.current;
+       if (canMorph) {
+diff --git a/dist/lightbox/use-zoom-gestures.cjs b/dist/lightbox/use-zoom-gestures.cjs
+index 609899c32ddce5d1382164e1444ec1db9408de38..751a36d041962771ff7180eaa7fdafc7a4edfed9 100644
+--- a/dist/lightbox/use-zoom-gestures.cjs
++++ b/dist/lightbox/use-zoom-gestures.cjs
+@@ -571,15 +571,18 @@ function useZoomGestures(containerRef, wrapperRef, config, actions, disabled, co
+       if (!activePointers.current.some((p) => p.pointerId === event.pointerId)) return;
+       handlePointerUp(event);
+     };
+-    document.addEventListener("pointerup", onPointerUpCapture, true);
+-    document.addEventListener("pointercancel", onPointerUpCapture, true);
++    // Canopy patch: the element's own document, so a lightbox rendered into
++    // another window (a pulled-out panel) still hears a release outside it.
++    const listenDocument = el.ownerDocument;
++    listenDocument.addEventListener("pointerup", onPointerUpCapture, true);
++    listenDocument.addEventListener("pointercancel", onPointerUpCapture, true);
+     return () => {
+       el.removeEventListener("pointerdown", handlePointerDown);
+       el.removeEventListener("pointermove", handlePointerMove);
+       el.removeEventListener("pointerup", handlePointerUp);
+       el.removeEventListener("pointercancel", handlePointerUp);
+-      document.removeEventListener("pointerup", onPointerUpCapture, true);
+-      document.removeEventListener("pointercancel", onPointerUpCapture, true);
++      listenDocument.removeEventListener("pointerup", onPointerUpCapture, true);
++      listenDocument.removeEventListener("pointercancel", onPointerUpCapture, true);
+     };
+   }, [disabled, containerRef, handlePointerDown, handlePointerMove, handlePointerUp]);
+   const needsNonPassiveWheel = hasSafariGesturesRef.current ? currentZoom > 1 || config.scrollToZoom : true;
+diff --git a/dist/lightbox/use-zoom-gestures.js b/dist/lightbox/use-zoom-gestures.js
+index ba30f19f97d8a92a04e8aeb1b75534e7c8d6b2bd..fdf3a1482a32789513b771e330502fbf6630b8fe 100644
+--- a/dist/lightbox/use-zoom-gestures.js
++++ b/dist/lightbox/use-zoom-gestures.js
+@@ -547,15 +547,18 @@ function useZoomGestures(containerRef, wrapperRef, config, actions, disabled, co
+       if (!activePointers.current.some((p) => p.pointerId === event.pointerId)) return;
+       handlePointerUp(event);
+     };
+-    document.addEventListener("pointerup", onPointerUpCapture, true);
+-    document.addEventListener("pointercancel", onPointerUpCapture, true);
++    // Canopy patch: the element's own document, so a lightbox rendered into
++    // another window (a pulled-out panel) still hears a release outside it.
++    const listenDocument = el.ownerDocument;
++    listenDocument.addEventListener("pointerup", onPointerUpCapture, true);
++    listenDocument.addEventListener("pointercancel", onPointerUpCapture, true);
+     return () => {
+       el.removeEventListener("pointerdown", handlePointerDown);
+       el.removeEventListener("pointermove", handlePointerMove);
+       el.removeEventListener("pointerup", handlePointerUp);
+       el.removeEventListener("pointercancel", handlePointerUp);
+-      document.removeEventListener("pointerup", onPointerUpCapture, true);
+-      document.removeEventListener("pointercancel", onPointerUpCapture, true);
++      listenDocument.removeEventListener("pointerup", onPointerUpCapture, true);
++      listenDocument.removeEventListener("pointercancel", onPointerUpCapture, true);
+     };
+   }, [disabled, containerRef, handlePointerDown, handlePointerMove, handlePointerUp]);
+   const needsNonPassiveWheel = hasSafariGesturesRef.current ? currentZoom > 1 || config.scrollToZoom : true;

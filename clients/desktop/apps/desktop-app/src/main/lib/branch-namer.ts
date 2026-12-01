@@ -93,6 +93,7 @@ interface BranchNamingResult {
 interface GenerateAndRenameBranchOptions {
   projectId: string;
   worktreeId: string;
+  worktreeName: string;
   cwd: string;
   userMessage: string;
   branchResult: BranchMatchResult & { matches: true };
@@ -626,7 +627,7 @@ function getTargetRepoPaths(
 
 async function getReusableSharedBranchName(
   cwd: string,
-  worktreeId: string,
+  worktreeName: string,
   branchResult: BranchMatchResult & { matches: true },
 ): Promise<string | null> {
   if (!branchResult.matchingRepos || branchResult.matchingRepos.length === 0) {
@@ -648,7 +649,7 @@ async function getReusableSharedBranchName(
     );
     if (
       branchName.length === 0 ||
-      isDefaultWorktreeBranchName(branchName, worktreeId)
+      isDefaultWorktreeBranchName(branchName, worktreeName)
     ) {
       continue;
     }
@@ -925,7 +926,7 @@ async function renameWithRetry(
       // Verify the target repos no longer carry the worktree-id branch name.
       const postCheck = await doesBranchMatchWorktreeId(
         options.projectId,
-        options.worktreeId,
+        options.worktreeName,
         options.cwd,
       );
       if (
@@ -963,7 +964,7 @@ async function prepareBranchNaming(
   const branchPrefix = await buildBranchPrefix();
   const reusableSharedBranchName = await getReusableSharedBranchName(
     options.cwd,
-    options.worktreeId,
+    options.worktreeName,
     options.branchResult,
   );
 

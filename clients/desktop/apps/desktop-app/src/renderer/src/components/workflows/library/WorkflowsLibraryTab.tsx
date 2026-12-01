@@ -72,8 +72,29 @@ import type {
 import { revealedPipelineRowKey } from './revealedPipelineRowKey';
 import { useOtherWorktreeProjectPipelineCount } from './useOtherWorktreeProjectPipelines';
 
-/** Below this width Next run folds under the trigger. */
+/** Below this Library container width Next run folds under the trigger. */
 const COMPACT_WIDTH_PX = 880;
+
+/**
+ * From this Library container width the Runs in column shows (CAN-8107): the
+ * 880px fold plus the column's 11rem (176px), so the Workflow column keeps
+ * the width it had at the fold. The fold itself stays at 880px.
+ */
+const RUNS_IN_WIDTH_PX = 1056;
+
+/**
+ * The table layout for one Library container width. The fold and the Runs in
+ * column read the same measurement, so they never disagree.
+ */
+export function libraryLayoutForWidth(width: number): {
+  readonly compact: boolean;
+  readonly runsIn: boolean;
+} {
+  return {
+    compact: width < COMPACT_WIDTH_PX,
+    runsIn: width >= RUNS_IN_WIDTH_PX,
+  };
+}
 
 export interface WorkflowsLibraryTabProps {
   readonly data: WorkflowLibraryData;
@@ -215,13 +236,20 @@ export function WorkflowsLibraryTab({
   }, []);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [compact, setCompact] = useState(false);
+  const [layout, setLayout] = useState({ compact: false, runsIn: false });
+  const { compact, runsIn } = layout;
   useEffect(() => {
     const element = containerRef.current;
     if (!element || typeof ResizeObserver === 'undefined') return undefined;
     const observer = new ResizeObserver((entries) => {
       const width = entries[0]?.contentRect.width;
-      if (width !== undefined) setCompact(width < COMPACT_WIDTH_PX);
+      if (width === undefined) return;
+      const next = libraryLayoutForWidth(width);
+      setLayout((current) =>
+        current.compact === next.compact && current.runsIn === next.runsIn
+          ? current
+          : next,
+      );
     });
     observer.observe(element);
     return (): void => observer.disconnect();
@@ -724,6 +752,8 @@ export function WorkflowsLibraryTab({
         triggers={triggers}
         projects={projectOptions}
         sharedCountUnknown={data.sharedLoadFailed}
+        // Main reads who made each user workflow (CAN-7409).
+        madeByFilter
         total={rows.length}
         matched={sorted.length}
       />
@@ -740,7 +770,7 @@ export function WorkflowsLibraryTab({
         />
       ) : firstLoad ? (
         <DelayedLoadingPlaceholder slowNote="Still loading workflows…">
-          <WorkflowsLibraryTableSkeleton compact={compact} />
+          <WorkflowsLibraryTableSkeleton compact={compact} runsIn={runsIn} />
         </DelayedLoadingPlaceholder>
       ) : page.rows.length === 0 ? (
         <WorkflowsLibraryEmptyState
@@ -757,6 +787,7 @@ export function WorkflowsLibraryTab({
           busyKeys={rowBusyKeys}
           highlightKey={revealedKey}
           compact={compact}
+          runsIn={runsIn}
         />
       )}
       {firstLoad ? null : (

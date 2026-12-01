@@ -10,8 +10,31 @@
  * which step a read resolves to, or whether it resolves at all, is refused.
  * The designer never rewrites an expression to make an edit fit.
  */
-import type { Job, Pipeline, Step } from './document';
+import { normalizeNeeds, type Job, type Pipeline, type Step } from './document';
 import { assignStepIds } from './normalize-pipeline';
+import {
+  conditionGuard,
+  conditionNeverRuns,
+  conditionShape,
+  isSettingsConditionLocked,
+  literalWithKeys,
+  parsesAsCondition,
+  readStepCondition,
+  stepCanStopOnEntry,
+  templateContextUse,
+  templateExpressions,
+} from './workflow-designer-conditions';
+import {
+  WORKFLOW_MANUAL_ENTRIES,
+  firstUncoveredPayloadRead,
+  gatedAncestorCanStopOnEntry,
+  entryInputsDiffer,
+  projectWorkflowTrigger,
+  workflowJobReach,
+  type WorkflowManualEntry,
+} from './workflow-designer-trigger';
+
+export { literalWithKeys } from './workflow-designer-conditions';
 import {
   projectWorkflowStack,
   workflowStackEditableKeys,
@@ -57,7 +80,57 @@ export type WorkflowDesignerRefusal =
   /** A split keeps at least two paths; Remove split removes them all. */
   | { readonly kind: 'too-few-paths' }
   /** The edit would make the workflow larger than the designer shows. */
-  | { readonly kind: 'too-large' };
+  | { readonly kind: 'too-large' }
+  /** A new condition reads a step that runs at or after the step. */
+  | { readonly kind: 'reads-later'; readonly id: string }
+  /** A new condition reads a step the job doesn't have. */
+  | { readonly kind: 'reads-missing'; readonly id: string }
+  /** A new condition reads a job the step's job doesn't wait for. */
+  | { readonly kind: 'reads-other-job'; readonly jobId: string }
+  /** A new condition reads steps or jobs by a computed name. */
+  | { readonly kind: 'computed-read' }
+  /** A new entry filter names an entry the workflow doesn't start from. */
+  | { readonly kind: 'entry-off'; readonly entry: WorkflowManualEntry }
+  /**
+   * Widening the step's entries would run it from `entry`, which doesn't
+   * supply the event data the step reads from `reads`.
+   */
+  | {
+      readonly kind: 'entry-data';
+      readonly entry: WorkflowManualEntry;
+      readonly reads: WorkflowManualEntry;
+    }
+  /**
+   * Another workflow can start this one, and a child run carries its
+   * parent's event, so an entry filter can't tell the two apart.
+   */
+  | { readonly kind: 'entry-from-workflow' }
+  /** The new condition isn't one the executor can parse. */
+  | { readonly kind: 'unparsed' }
+  /**
+   * The condition, before or after, or its job's, reads the run context in
+   * a way Settings doesn't write, so it isn't checked here: it's edited in
+   * YAML.
+   */
+  | { readonly kind: 'context' }
+  /**
+   * Another workflow can start this one, and its runs may not carry the
+   * event data from `reads` the step reads.
+   */
+  | {
+      readonly kind: 'entry-data-workflow';
+      readonly reads: WorkflowManualEntry;
+    }
+  /**
+   * The new entry filter shares no entry with the step's job's own filter,
+   * so the step would never run.
+   */
+  | {
+      readonly kind: 'entry-job';
+      readonly jobId: string;
+      readonly name?: string;
+      readonly entries: readonly WorkflowManualEntry[];
+    };
 
 export type WorkflowDesignerEditResult =
   | {
@@ -69,6 +142,8 @@ export type WorkflowDesignerEditResult =
   | { readonly ok: false; readonly refusal: WorkflowDesignerRefusal };
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const NUMBER_AT = /\d+(?:\.\d+)?/y;
+const IDENTIFIER_AT = /[A-Za-z_][A-Za-z0-9_]*/y;
 
 // ---------------------------------------------------------------------------
 // What a job's expressions read of `steps`
@@ -77,7 +152,8 @@ const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 type Token =
   | { readonly type: 'identifier'; readonly value: string }
   | { readonly type: 'string'; readonly value: string }
-  | { readonly type: 'dot' | 'open-bracket' | 'close-bracket' | 'other' };
+  | { readonly type: 'other'; readonly value: string }
+  | { readonly type: 'dot' | 'open-bracket' | 'close-bracket' };
 
 /**
  * `expression` as the executor's tokenizer reads it, or null where that
@@ -95,12 +171,12 @@ function tokenize(expression: string): Token[] | null {
     }
     const pair = expression.slice(index, index + 2);
     if (['&&', '||', '==', '!=', '<=', '>='].includes(pair)) {
-      tokens.push({ type: 'other' });
+      tokens.push({ type: 'other', value: pair });
       index += 2;
       continue;
     }
     if ('!<>(),'.includes(char)) {
-      tokens.push({ type: 'other' });
+      tokens.push({ type: 'other', value: char });
       index += 1;
       continue;
     }
@@ -131,13 +207,15 @@ function tokenize(expression: string): Token[] | null {
       index += 1;
       continue;
     }
-    const number = /^\d+(?:\.\d+)?/.exec(expression.slice(index));
+    NUMBER_AT.lastIndex = index;
+    const number = NUMBER_AT.exec(expression);
     if (number) {
-      tokens.push({ type: 'other' });
+      tokens.push({ type: 'other', value: number[0] });
       index += number[0].length;
       continue;
     }
-    const identifier = /^[A-Za-z_][A-Za-z0-9_]*/.exec(expression.slice(index));
+    IDENTIFIER_AT.lastIndex = index;
+    const identifier = IDENTIFIER_AT.exec(expression);
     if (identifier) {
       tokens.push({ type: 'identifier', value: identifier[0] });
       index += identifier[0].length;
@@ -210,44 +288,38 @@ function addExpressionReads(expression: string, reads: StepReads): void {
 }
 
 /**
- * An embedded `${{ }}` as the executor interpolates it: on one line, so a
- * multiline one in literal text such as a heredoc stays text.
+ * Adds what a templated value reads: the text inside each `${{ }}`, found
+ * as the executor finds it (on one line, so a multiline one in literal text
+ * such as a heredoc stays text) in one pass.
  */
-const TEMPLATE = /\$\{\{\s*(.*?)\s*\}\}/g;
+const MAX_TEMPLATE_SCAN_NODES = 10_000;
 
-/** Adds what a templated value reads: the text inside each `${{ }}`. */
 function addTemplateReads(value: unknown, reads: StepReads): void {
-  if (typeof value === 'string') {
-    for (const match of value.matchAll(TEMPLATE))
-      addExpressionReads(match[1] ?? '', reads);
-    return;
+  const stack: unknown[] = [value];
+  let visited = 0;
+  while (stack.length > 0) {
+    const item = stack.pop();
+    visited += 1;
+    if (visited > MAX_TEMPLATE_SCAN_NODES) {
+      reads.computed = true;
+      return;
+    }
+    if (typeof item === 'string') {
+      for (const expression of templateExpressions(item))
+        addExpressionReads(expression, reads);
+      continue;
+    }
+    if (Array.isArray(item)) {
+      for (let index = item.length - 1; index >= 0; index -= 1)
+        stack.push(item[index]);
+      continue;
+    }
+    if (typeof item === 'object' && item !== null) {
+      const values = Object.values(item);
+      for (let index = values.length - 1; index >= 0; index -= 1)
+        stack.push(values[index]);
+    }
   }
-  if (Array.isArray(value)) {
-    for (const item of value) addTemplateReads(item, reads);
-    return;
-  }
-  if (typeof value === 'object' && value !== null)
-    for (const item of Object.values(value)) addTemplateReads(item, reads);
-}
-
-/**
- * The `with` keys the executor keeps unevaluated: a send step's text and
- * references when it sets `literal_text: true`.
- */
-export function literalWithKeys(step: {
-  readonly uses?: unknown;
-  readonly with?: unknown;
-}): ReadonlySet<string> {
-  const inputs: unknown = step.with;
-  const literal: unknown =
-    typeof inputs === 'object' && inputs !== null && 'literal_text' in inputs
-      ? inputs.literal_text
-      : undefined;
-  return step.uses === 'builtin/send-agent-message' &&
-    (literal === true ||
-      (typeof literal === 'string' && literal.trim().toLowerCase() === 'true'))
-    ? new Set(['text', 'text_references'])
-    : new Set();
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
@@ -626,5 +698,500 @@ export function setWorkflowStepId(
   if (id === undefined) delete renamed.id;
   else renamed.id = id;
   steps[index] = renamed;
+  return withSteps(pipeline, jobId, steps, positions(steps.length), index);
+}
+
+// ---------------------------------------------------------------------------
+// A step's condition (CAN-7836 phase 02)
+// ---------------------------------------------------------------------------
+
+/** The text inside a condition, without a whole-value `${{ }}`. */
+function conditionBody(condition: string): string {
+  const trimmed = condition.trim();
+  return trimmed.startsWith('${{') &&
+    trimmed.endsWith('}}') &&
+    trimmed.length >= 5
+    ? trimmed.slice(3, -2)
+    : condition;
+}
+
+const HASH_BASE_1 = 1315423911;
+const HASH_BASE_2 = 2654435761;
+const MAX_COMPUTED_SCAN_TOKENS = 100_000;
+const MAX_COMPUTED_COMPARE_BUDGET = 100_000;
+
+interface TokenHashes {
+  readonly prefix1: Uint32Array;
+  readonly prefix2: Uint32Array;
+  readonly pow1: Uint32Array;
+  readonly pow2: Uint32Array;
+}
+
+interface ComputedRefScan {
+  readonly tokens: readonly Token[];
+  readonly whole: boolean;
+  readonly props: ReadonlySet<string>;
+  readonly brackets: readonly {
+    readonly start: number;
+    readonly end: number;
+  }[];
+}
+
+function hashToken(token: Token, seed: number): number {
+  let hash = seed >>> 0;
+  const mix = (code: number): void => {
+    hash ^= code;
+    hash = Math.imul(hash, 16777619) >>> 0;
+  };
+  const tag =
+    token.type === 'identifier'
+      ? 1
+      : token.type === 'string'
+        ? 2
+        : token.type === 'other'
+          ? 3
+          : token.type === 'dot'
+            ? 4
+            : token.type === 'open-bracket'
+              ? 5
+              : 6;
+  mix(tag);
+  if ('value' in token) {
+    mix(token.value.length);
+    for (let i = 0; i < token.value.length; i += 1)
+      mix(token.value.charCodeAt(i));
+  }
+  return hash;
+}
+
+function buildTokenHashes(tokens: readonly Token[]): TokenHashes {
+  const n = tokens.length;
+  const prefix1 = new Uint32Array(n + 1);
+  const prefix2 = new Uint32Array(n + 1);
+  const pow1 = new Uint32Array(n + 1);
+  const pow2 = new Uint32Array(n + 1);
+  pow1[0] = 1;
+  pow2[0] = 1;
+  for (let i = 0; i < n; i += 1) {
+    const token = tokens[i];
+    const h1 = token ? hashToken(token, 2166136261) : 0;
+    const h2 = token ? hashToken(token, 374761393) : 0;
+    prefix1[i + 1] = (Math.imul(prefix1[i] ?? 0, HASH_BASE_1) + h1) >>> 0;
+    prefix2[i + 1] = (Math.imul(prefix2[i] ?? 0, HASH_BASE_2) + h2) >>> 0;
+    pow1[i + 1] = Math.imul(pow1[i] ?? 1, HASH_BASE_1) >>> 0;
+    pow2[i + 1] = Math.imul(pow2[i] ?? 1, HASH_BASE_2) >>> 0;
+  }
+  return { prefix1, prefix2, pow1, pow2 };
+}
+
+function spanHashKey(hashes: TokenHashes, start: number, end: number): string {
+  const len = end - start;
+  const h1 =
+    ((hashes.prefix1[end] ?? 0) -
+      Math.imul(hashes.prefix1[start] ?? 0, hashes.pow1[len] ?? 1)) >>>
+    0;
+  const h2 =
+    ((hashes.prefix2[end] ?? 0) -
+      Math.imul(hashes.prefix2[start] ?? 0, hashes.pow2[len] ?? 1)) >>>
+    0;
+  return `${String(len)}:${String(h1)}:${String(h2)}`;
+}
+
+function tokenEqual(a: Token | undefined, b: Token | undefined): boolean {
+  if (a === undefined || b === undefined || a.type !== b.type) return false;
+  if ('value' in a && 'value' in b) return a.value === b.value;
+  return true;
+}
+
+/**
+ * Linear-time scan of computed references to `root` (`steps` or `needs`)
+ * in `expression`, excluding static `.id` and `['id']` lookups. Bracket spans
+ * are recorded by token index so nested selectors never allocate quadratic
+ * strings. Returns `'unparsed'` when `expression` mentions `root` but cannot
+ * be tokenized, exceeds the token scan bound, or has an unclosed bracket.
+ */
+function scanComputedRefs(
+  expression: string,
+  root: 'steps' | 'needs',
+): ComputedRefScan | 'unparsed' {
+  const tokens = tokenize(expression);
+  if (tokens === null) {
+    const pattern =
+      root === 'steps'
+        ? /(?<![A-Za-z0-9_])steps(?![A-Za-z0-9_])/
+        : /(?<![A-Za-z0-9_])needs(?![A-Za-z0-9_])/;
+    return pattern.test(expression)
+      ? 'unparsed'
+      : { tokens: [], whole: false, props: new Set(), brackets: [] };
+  }
+  if (tokens.length > MAX_COMPUTED_SCAN_TOKENS) return 'unparsed';
+  const matchingBracket = new Int32Array(tokens.length).fill(-1);
+  const bracketStack: number[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token?.type === 'open-bracket') bracketStack.push(i);
+    else if (token?.type === 'close-bracket') {
+      const open = bracketStack.pop();
+      if (open !== undefined) matchingBracket[open] = i;
+    }
+  }
+  let whole = false;
+  const props = new Set<string>();
+  const brackets: { readonly start: number; readonly end: number }[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token?.type !== 'identifier' || token.value !== root) continue;
+    if (tokens[index - 1]?.type === 'dot') continue;
+    const directNext = tokens[index + 1];
+    const directName = tokens[index + 2];
+    if (directNext?.type === 'dot' && directName?.type === 'identifier')
+      continue;
+    if (
+      directNext?.type === 'open-bracket' &&
+      directName?.type === 'string' &&
+      tokens[index + 3]?.type === 'close-bracket'
+    )
+      continue;
+    // Unwrap redundant parentheses around `steps`/`needs` so `(steps).foo` or
+    // `(steps)['foo']` keep distinct targets rather than colliding as `whole`.
+    let start = index;
+    let end = index;
+    for (;;) {
+      const prev = tokens[start - 1];
+      const after = tokens[end + 1];
+      if (
+        prev?.type === 'other' &&
+        prev.value === '(' &&
+        after?.type === 'other' &&
+        after.value === ')'
+      ) {
+        start -= 1;
+        end += 1;
+        continue;
+      }
+      break;
+    }
+    const next = tokens[end + 1];
+    if (next?.type === 'dot') {
+      const target = tokens[end + 2];
+      if (target?.type === 'identifier') {
+        props.add(target.value);
+        continue;
+      }
+    }
+    if (next?.type === 'open-bracket') {
+      const close = matchingBracket[end + 1] ?? -1;
+      if (close < 0) return 'unparsed';
+      brackets.push({ start: end + 2, end: close });
+      continue;
+    }
+    whole = true;
+  }
+  return { tokens, whole, props, brackets };
+}
+
+function addsComputedRef(
+  before: string,
+  after: string,
+  root: 'steps' | 'needs',
+): boolean {
+  const afterScan = scanComputedRefs(after, root);
+  if (afterScan === 'unparsed') return true;
+  if (
+    !afterScan.whole &&
+    afterScan.props.size === 0 &&
+    afterScan.brackets.length === 0
+  )
+    return false;
+  const beforeScan = scanComputedRefs(before, root);
+  if (beforeScan === 'unparsed') return true;
+  if (afterScan.whole && !beforeScan.whole) return true;
+  for (const prop of afterScan.props)
+    if (!beforeScan.props.has(prop)) return true;
+  if (afterScan.brackets.length === 0) return false;
+  if (beforeScan.brackets.length === 0) return true;
+  const beforeHashes = buildTokenHashes(beforeScan.tokens);
+  const beforeByHash = new Map<string, number[]>();
+  for (const span of beforeScan.brackets) {
+    const key = spanHashKey(beforeHashes, span.start, span.end);
+    const list = beforeByHash.get(key);
+    if (list) list.push(span.start);
+    else beforeByHash.set(key, [span.start]);
+  }
+  const afterHashes = buildTokenHashes(afterScan.tokens);
+  let compareBudget = MAX_COMPUTED_COMPARE_BUDGET;
+  for (const span of afterScan.brackets) {
+    const key = spanHashKey(afterHashes, span.start, span.end);
+    const candidates = beforeByHash.get(key);
+    if (!candidates) return true;
+    const len = span.end - span.start;
+    let matched = false;
+    for (const bStart of candidates) {
+      if (compareBudget < len) return true;
+      compareBudget -= len;
+      let equal = true;
+      for (let offset = 0; offset < len; offset += 1) {
+        if (
+          !tokenEqual(
+            beforeScan.tokens[bStart + offset],
+            afterScan.tokens[span.start + offset],
+          )
+        ) {
+          equal = false;
+          break;
+        }
+      }
+      if (equal) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return true;
+  }
+  return false;
+}
+
+/** Named jobs that a condition reads statically from `needs`. */
+function needsReads(expression: string): ReadonlySet<string> {
+  const jobs = new Set<string>();
+  const tokens = tokenize(expression);
+  if (tokens === null) return jobs;
+  tokens.forEach((token, index) => {
+    if (token.type !== 'identifier' || token.value !== 'needs') return;
+    if (tokens[index - 1]?.type === 'dot') return;
+    const next = tokens[index + 1];
+    const name = tokens[index + 2];
+    if (next?.type === 'dot' && name?.type === 'identifier') {
+      jobs.add(name.value);
+      return;
+    }
+    if (
+      next?.type === 'open-bracket' &&
+      name?.type === 'string' &&
+      tokens[index + 3]?.type === 'close-bracket'
+    )
+      jobs.add(name.value);
+  });
+  return jobs;
+}
+
+function sameEntries(
+  a: readonly WorkflowManualEntry[] | null,
+  b: readonly WorkflowManualEntry[] | null,
+): boolean {
+  if (a === null || b === null) return a === b;
+  return a.length === b.length && a.every((entry) => b.includes(entry));
+}
+
+/**
+ * Sets, or with `undefined` clears, the condition of the step at `index`.
+ * Applied only when every reference it adds resolves at the step (a step
+ * that runs before it in its job, a job it waits for), when its entry
+ * filter names entries the workflow starts from and never widens the step to
+ * an entry whose event data it can't read, and when every other read in the
+ * job still resolves the same way. Otherwise refused with `pipeline`
+ * unchanged.
+ */
+export function setWorkflowStepCondition(
+  pipeline: Pipeline,
+  jobId: string,
+  index: number,
+  condition: string | undefined,
+  { expressionRoots }: { readonly expressionRoots: readonly string[] },
+): WorkflowDesignerEditResult {
+  const steps = stepsOf(pipeline, jobId);
+  const step = Number.isInteger(index) ? steps?.[index] : undefined;
+  const job = pipeline.jobs[jobId];
+  if (steps === null || step === undefined || job === undefined)
+    return { ok: false, refusal: { kind: 'not-editable' } };
+  const was: unknown = step.if;
+  const before = readStepCondition(was);
+  if (
+    (condition ?? '') === before &&
+    (condition !== undefined || was === undefined)
+  )
+    return { ok: true, pipeline, stepIndex: index };
+  const after = condition ?? '';
+  if (condition !== undefined && !parsesAsCondition(after))
+    return { ok: false, refusal: { kind: 'unparsed' } };
+
+  // References the new condition adds must resolve where the step runs.
+  const oldReads: StepReads = {
+    ids: new Set(),
+    computed: false,
+    outcomes: false,
+  };
+  const newReads: StepReads = {
+    ids: new Set(),
+    computed: false,
+    outcomes: false,
+  };
+  const beforeBody = conditionBody(before);
+  const afterBody = conditionBody(after);
+  addExpressionReads(beforeBody, oldReads);
+  addExpressionReads(afterBody, newReads);
+  const ids = assignedIds(job, jobId);
+  if (ids === null) return { ok: false, refusal: { kind: 'not-editable' } };
+  for (const id of newReads.ids) {
+    if (oldReads.ids.has(id)) continue;
+    const at = ids.indexOf(id);
+    if (at < 0) return { ok: false, refusal: { kind: 'reads-missing', id } };
+    if (at >= index) return { ok: false, refusal: { kind: 'reads-later', id } };
+  }
+  if (
+    addsComputedRef(beforeBody, afterBody, 'steps') ||
+    addsComputedRef(beforeBody, afterBody, 'needs')
+  )
+    return { ok: false, refusal: { kind: 'computed-read' } };
+  const oldNeeds = needsReads(beforeBody);
+  const newNeeds = needsReads(afterBody);
+  const needs = normalizeNeeds(job.needs);
+  for (const needed of newNeeds)
+    if (!oldNeeds.has(needed) && !needs.includes(needed))
+      return { ok: false, refusal: { kind: 'reads-other-job', jobId: needed } };
+
+  const edited: Step = { ...step };
+  if (condition === undefined) delete edited.if;
+  else edited.if = condition;
+
+  // The entries it runs from. Settings checks only the forms it writes: an
+  // entry filter and a rest that reads nothing of the run context. A
+  // condition that reads the run context any other way, before or after,
+  // isn't decided here; it's refused, and edited in YAML (CAN-7836).
+  const roots = expressionRoots;
+  if (
+    isSettingsConditionLocked(was, roots) ||
+    isSettingsConditionLocked(condition, roots)
+  )
+    return { ok: false, refusal: { kind: 'context' } };
+  const oldShape = conditionShape(was, roots);
+  const newShape = conditionShape(condition, roots);
+  const oldEntries = oldShape.kind === 'filter' ? oldShape.entries : null;
+  const newEntries = newShape.kind === 'filter' ? newShape.entries : null;
+  // Any gating condition besides an entry filter may keep a step from running,
+  // so removing or changing it must not assume prior reach on missing data.
+  const oldGuard = conditionGuard(was, roots);
+  const newGuard = conditionGuard(condition, roots);
+  const guardChanged = oldGuard !== null && oldGuard !== newGuard;
+  const trigger =
+    newEntries !== null || !sameEntries(oldEntries, newEntries) || guardChanged
+      ? projectWorkflowTrigger(pipeline, expressionRoots)
+      : null;
+  if (newEntries !== null && trigger?.fromWorkflow)
+    return { ok: false, refusal: { kind: 'entry-from-workflow' } };
+  if (
+    trigger !== null &&
+    (!sameEntries(oldEntries, newEntries) || guardChanged)
+  ) {
+    const on = trigger.entries;
+    if (newEntries !== null) {
+      // An entry it already ran from stays, even one turned off since...
+      for (const entry of newEntries)
+        if (!on.includes(entry) && !oldEntries?.includes(entry))
+          return { ok: false, refusal: { kind: 'entry-off', entry } };
+      // ...but at least one must still be on, or the step never runs.
+      const off = newEntries.find((entry) => !on.includes(entry));
+      if (off !== undefined && !newEntries.some((entry) => on.includes(entry)))
+        return { ok: false, refusal: { kind: 'entry-off', entry: off } };
+    }
+    // A step runs only where its job does too. A job condition that reads
+    // the run context some other way can't be checked against.
+    // `needs` is followed too: a job with no `if:` runs only where every job
+    // it needs succeeded (CAN-7836).
+    const jobShape = conditionShape(job.if, roots);
+    const reach = workflowJobReach(pipeline, roots);
+    if (jobShape.kind === 'context' || reach.unknown.has(jobId))
+      return { ok: false, refusal: { kind: 'context' } };
+    const jobSure = (
+      job.max_iterations === 0
+        ? []
+        : (reach.sure.get(jobId) ?? WORKFLOW_MANUAL_ENTRIES)
+    ).filter((entry) => on.includes(entry));
+    const jobFrom =
+      job.max_iterations === 0
+        ? []
+        : (reach.maybe.get(jobId) ?? on).filter((entry) => on.includes(entry));
+    if (
+      newEntries !== null &&
+      !newEntries.some((entry) => jobSure.includes(entry))
+    ) {
+      const name: unknown = job.name;
+      return {
+        ok: false,
+        refusal: {
+          kind: 'entry-job',
+          jobId,
+          ...(typeof name === 'string' ? { name } : {}),
+          entries: jobSure,
+        },
+      };
+    }
+    // Every entry the step can now run from, where it couldn't before, must
+    // supply the event data its templates read. Data it reads some other
+    // way may need any entry's, so it can't run from a new one.
+    const data = templateContextUse(edited, roots, job.env);
+    const wasFrom = guardChanged
+      ? []
+      : (oldEntries ?? on).filter((entry) => jobFrom.includes(entry));
+    const newNever = conditionNeverRuns(condition, roots);
+    const nowFrom = (newNever ? [] : (newEntries ?? on)).filter(
+      (entry) => jobFrom.includes(entry) && on.includes(entry),
+    );
+    const addedEntries = nowFrom.filter((entry) => !wasFrom.includes(entry));
+    if (
+      addedEntries.length > 0 &&
+      (data.unknown || data.eventName || data.data.size > 0)
+    ) {
+      // A run carries only its own entry's event data. Where the step already
+      // runs unconditionally from an entry without some data, it already meets
+      // that data missing, and another such entry changes nothing it reads.
+      const prevBlocks = (entry: WorkflowManualEntry): boolean => {
+        for (let prevIndex = 0; prevIndex < index; prevIndex += 1)
+          if (stepCanStopOnEntry(steps[prevIndex], entry, roots)) return true;
+        return false;
+      };
+      const wasRuns =
+        oldGuard !== null || reach.guarded.has(jobId) || data.data.size === 0
+          ? []
+          : (oldEntries ?? on).filter(
+              (entry) =>
+                jobSure.includes(entry) &&
+                on.includes(entry) &&
+                !prevBlocks(entry),
+            );
+      for (const entry of addedEntries) {
+        if (data.unknown || data.eventName)
+          return { ok: false, refusal: { kind: 'context' } };
+        const reads = firstUncoveredPayloadRead(
+          data.data,
+          entry,
+          wasRuns,
+          (other) =>
+            prevBlocks(entry) ||
+            entryInputsDiffer(pipeline, other, entry) ||
+            gatedAncestorCanStopOnEntry(pipeline, jobId, other, entry, roots),
+        );
+        if (reads !== undefined)
+          return {
+            ok: false,
+            refusal: { kind: 'entry-data', entry, reads },
+          };
+      }
+    }
+    // A run another workflow started carries whatever its parent had, so a
+    // step that reads event data can't lose a filter or guard there.
+    const [reads] = data.data;
+    if (
+      trigger.fromWorkflow &&
+      !newNever &&
+      (oldEntries !== null || guardChanged)
+    ) {
+      if (data.unknown) return { ok: false, refusal: { kind: 'context' } };
+      if (reads !== undefined)
+        return { ok: false, refusal: { kind: 'entry-data-workflow', reads } };
+    }
+  }
+
+  steps[index] = edited;
   return withSteps(pipeline, jobId, steps, positions(steps.length), index);
 }

@@ -48,6 +48,7 @@ import {
   readSharedResourceErrorStatus,
 } from '@/lib/sharedResourceErrors';
 import { canManagePublicLink } from '@/components/shared/share/canManagePublicLink';
+import { unpublishedWhenDifferent } from '@/lib/sharing/unpublished-changes';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import {
   pipelineShareRepairEligibility,
@@ -99,6 +100,18 @@ export function SharePipelineModal({
   );
   const [remoteLink, setRemoteLink] = useState<ShareDialogLink | null>(null);
   const pendingShared = useRef<{ detail: SharedPipelineDetail } | null>(null);
+  // The hash of the bytes the last analysis read, which a share sends as is;
+  // the cloud's contentHash hashes the same bytes (CAN-8242).
+  const [analyzedContentHash, setAnalyzedContentHash] = useState<string | null>(
+    null,
+  );
+  // Only the latest analysis may set the hash (CAN-8252).
+  const analysisRead = useRef(0);
+  // Another pipeline's hash never describes this one.
+  useEffect(() => {
+    analysisRead.current += 1;
+    setAnalyzedContentHash(null);
+  }, [localPipelineInfo.id]);
   const contextEnabled = useFeatureFlagsStore((state) =>
     state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
   );
@@ -188,6 +201,10 @@ export function SharePipelineModal({
         dismissedInvocations,
         dismissedReferences,
       }): Promise<PipelinePackageAnalysisSummary> => {
+        // Unknown until this analysis succeeds, so a failed or superseded one
+        // never leaves an older hash in the comparison.
+        const read = ++analysisRead.current;
+        setAnalyzedContentHash(null);
         const result = await window.pipelines.analyzePackage({
           rawPipeline,
           pipelineId: localPipelineInfo.id,
@@ -206,6 +223,9 @@ export function SharePipelineModal({
           throw result.error
             ? new CapabilityPackageAnalysisError(result.error)
             : new Error('Could not analyze dependencies.');
+        }
+        if (read === analysisRead.current) {
+          setAnalyzedContentHash(result.data.pipelineContentHash);
         }
         return result.data;
       },
@@ -455,7 +475,14 @@ export function SharePipelineModal({
   );
 
   const existingShare = remoteDetail
-    ? deriveExistingShare({ ...remoteDetail, link: remoteLink })
+    ? deriveExistingShare({
+        ...remoteDetail,
+        link: remoteLink,
+        ...unpublishedWhenDifferent(
+          analyzedContentHash,
+          remoteDetail.contentHash,
+        ),
+      })
     : localPipelineInfo.remote &&
         localPipelineInfo.remote.shareScope !== 'private'
       ? { audience: localPipelineInfo.remote.shareScope }
@@ -494,6 +521,7 @@ export function SharePipelineModal({
       landing="marketplace"
       notes={notes}
       shareDisabled={projectSourceUnavailable}
+      shareDisabledReason="Reopen this workflow from its project to share it."
       capabilityPackage={{
         port: packagePort,
         ...(repair ? { repair } : {}),
@@ -504,6 +532,10 @@ export function SharePipelineModal({
       share={share}
       retryPublicLink={retryPublicLink}
       {...(canManagePublicLink(remoteDetail) ? { revokePublicLink } : {})}
+      unshareId={remoteDetail?.canDelete === true ? remoteDetail.id : null}
+      {...(onPublicLinkRemoved
+        ? { onStoppedSharing: onPublicLinkRemoved }
+        : {})}
       onClose={onClose}
       onOpenAccountSettings={onOpenAccountSettings}
       onCompleted={handleCompleted}

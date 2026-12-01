@@ -10,9 +10,9 @@
  * `usage-limited-chats:resume` handler (IPC_CHANNELS.resumeUsageLimitedChats),
  * and the resume queue through dispatchResumeQueueEntry.
  */
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type {
   ChatTabsFile,
   PersistedChatMessage,
@@ -26,6 +26,7 @@ import type { AgentSession } from '../agents/types';
 import type * as SessionManagerModule from '../agents/session-manager';
 import type * as ResumeModule from '../ipc/usage-limited-chats';
 import type * as RegistryModule from '../lib/usage-limited-chats-registry';
+import type * as PathsModule from '../lib/paths';
 import type * as QueueModule from '../services/resume-queue-service';
 import type * as QueueStorageModule from '../services/resume-queue-storage';
 import type { ChatStateServiceOptions } from '../services/chat-state-service';
@@ -33,6 +34,7 @@ import type { ChatStateServiceOptions } from '../services/chat-state-service';
 interface SentResume {
   userMessageId: string;
   text: string;
+  worktreeId?: string;
 }
 
 const mockChat: { tab: PersistedChatTab | undefined; sent: SentResume[] } = {
@@ -92,6 +94,7 @@ jest.mock('../services/chat-service', () =>
   mockPartially('../services/chat-service', {
     buildExistingTabDispatchOptions: (): Promise<object> => Promise.resolve({}),
     sendWorktreeChatMessage: (request: {
+      worktreeId: string;
       chatId: string;
       text: string;
       userMessageId: string;
@@ -102,6 +105,7 @@ jest.mock('../services/chat-service', () =>
       mockChat.sent.push({
         userMessageId: request.userMessageId,
         text: request.text,
+        worktreeId: request.worktreeId,
       });
       const anchor = request.autoResume?.resumesUserMessageId;
       mockChat.tab = {
@@ -194,21 +198,30 @@ interface App {
   registry: typeof RegistryModule;
   queue: typeof QueueModule;
   queueStorage: typeof QueueStorageModule;
+  paths: typeof PathsModule;
 }
 
 /** One app process with its own session, queue and registry module state. */
 async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
   let outcome: { value: T } | undefined;
   await jest.isolateModulesAsync(async () => {
-    outcome = {
-      value: await run({
-        sessions: await import('../agents/session-manager'),
-        resume: await import('../ipc/usage-limited-chats'),
-        registry: await import('../lib/usage-limited-chats-registry'),
-        queue: await import('../services/resume-queue-service'),
-        queueStorage: await import('../services/resume-queue-storage'),
-      }),
-    };
+    const paths = await import('../lib/paths');
+    // Fresh modules have no row source; main installs one at startup.
+    const uninstallRowSource = paths.installDesktopWorktreeRowSource();
+    try {
+      outcome = {
+        value: await run({
+          sessions: await import('../agents/session-manager'),
+          resume: await import('../ipc/usage-limited-chats'),
+          registry: await import('../lib/usage-limited-chats-registry'),
+          queue: await import('../services/resume-queue-service'),
+          queueStorage: await import('../services/resume-queue-storage'),
+          paths,
+        }),
+      };
+    } finally {
+      uninstallRowSource();
+    }
   });
   if (!outcome) throw new Error('The app process returned no result.');
   return outcome.value;
@@ -899,5 +912,88 @@ it('CAN-7225 a stored shutdown entry and a later turn never send twice, whatever
     'with-turn 1': 0,
     'with-turn 5': 0,
     'with-turn 10': 1,
+  });
+});
+
+const LEGACY_UUID = '5b0d7c1e-3a2f-5e4d-9c8b-7a6f5e4d3c2b';
+
+/** The row of a worktree created before UUID IDs: its storage keeps its old name. */
+async function seedLegacyWorktreeRow(paths: typeof PathsModule): Promise<void> {
+  const path = paths.getWorkspaceWorktreesFilePath(scope.projectId);
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(
+    path,
+    JSON.stringify({
+      version: 2,
+      worktrees: [
+        {
+          uuid: LEGACY_UUID,
+          displayName: 'renamed',
+          storageKey: scope.worktreeId,
+          branchName: 'renamed',
+          createdAt: new Date(0).toISOString(),
+        },
+      ],
+    }),
+  );
+}
+
+it('CAN-7153 a shutdown entry saved under the old name of a worktree gives way to a later quit keyed by its UUID as one entry, and Resume by its UUID sends once, a repeat is quiet, and the entry clears', async () => {
+  const stored = shutdownEntry('app_shutdown', 10);
+  await inProcess(async ({ paths, registry }) => {
+    await seedLegacyWorktreeRow(paths);
+    await registry.recordInterruptedChats([stored]);
+  });
+
+  const recorded = await inProcess(async ({ sessions, registry }) => {
+    const key = sessions.buildSessionKey(
+      scope.projectId,
+      LEGACY_UUID,
+      'chat-1',
+    );
+    const session: Partial<AgentSession> = {
+      isDisposed: (): boolean => false,
+      destroy: (): Promise<void> => Promise.resolve(),
+      setApprovalMode: (): Promise<void> => Promise.resolve(),
+    };
+    sessions.registerSession(
+      key,
+      session as AgentSession,
+      new AbortController(),
+      'claude',
+    );
+    sessions.markTurnActive(key, 'user-1');
+    await sessions.destroyAllSessions({ recordInterrupted: true });
+    return registry.readUsageLimitedChats(true);
+  });
+  // One entry for the chat: the turn started after the stored entry, so the
+  // quit's record replaces it, as it does under a single ID.
+  expect(recorded).toEqual([
+    {
+      ...shutdownEntry('app_shutdown', recorded[0]?.detectedAt ?? 0, 'user-1'),
+      worktreeId: LEGACY_UUID,
+    },
+  ]);
+  expect(recorded[0]?.detectedAt).toBeGreaterThan(stored.detectedAt);
+
+  await inProcess(async ({ resume, registry }) => {
+    const current = { ...target, worktreeId: LEGACY_UUID };
+    mockFailNextClear = true;
+    expect(
+      await resume.handleResumeUsageLimitedChats(
+        { targets: [current] },
+        () => null,
+      ),
+    ).toEqual({ resumedCount: 1, failedTargets: [] });
+    expect(
+      await resume.handleResumeUsageLimitedChats(
+        { targets: [current] },
+        () => null,
+      ),
+    ).toEqual({ resumedCount: 1, failedTargets: [] });
+    expect(mockChat.sent).toEqual([
+      expect.objectContaining({ worktreeId: LEGACY_UUID }),
+    ]);
+    expect(await registry.readUsageLimitedChats(true)).toEqual([]);
   });
 });

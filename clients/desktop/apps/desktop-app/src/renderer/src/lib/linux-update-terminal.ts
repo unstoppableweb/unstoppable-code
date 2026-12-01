@@ -1,6 +1,7 @@
 import { subscribeTerminalInput } from '@canopy/ui-app/terminal-core';
 import { linuxUpdateCopy } from '@canopy/desktop-shared/lib/linux-update-copy';
 import { toAppError, type AppErrorCode } from '@canopy/protocol/app-errors';
+import { onTerminalOutputProgress } from '@/client/terminal-output-progress';
 import { brand } from '@/lib/brand';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { useChatStore } from '@/stores/chatStore';
@@ -76,7 +77,7 @@ export function clearLinuxUpdateTerminalError(): void {
 
 function showTerminalFailure(failure: UpdateTerminalFailure): void {
   terminalFailure = failure;
-  useNavigationStore.getState().openSettings('canopy', {
+  useNavigationStore.getState().openSettings('legal', {
     scrollTo: 'settings-linux-update-guidance',
   });
   for (const listener of failureListeners) listener();
@@ -190,11 +191,9 @@ export async function openLinuxUpdateTerminal(
         });
         // A daemon terminal this window reads itself reports only progress
         // (CAN-8070), always for bytes.
-        const stopProgress = window.api.terminal.onOutputProgress(
-          (event): void => {
-            if (event.terminalId === id) sawOutput();
-          },
-        );
+        const stopProgress = onTerminalOutputProgress((event): void => {
+          if (event.terminalId === id) sawOutput();
+        });
         unsubscribe = (): void => {
           stopOutput();
           stopProgress();
@@ -219,7 +218,7 @@ export async function openLinuxUpdateTerminal(
     if (!opened || !terminalId) {
       // Panel creation already reports its failure through the existing
       // terminal-opening convention. Return to the copyable guidance too.
-      useNavigationStore.getState().openSettings('canopy', {
+      useNavigationStore.getState().openSettings('legal', {
         scrollTo: 'settings-linux-update-guidance',
       });
       return { opened: false };

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { getGitHubRefreshLedgerFilePath } from './paths';
+import { worktreeSavedReferences } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 
 const LEDGER_VERSION = 1;
 const MAX_LEDGER_ENTRIES = 2_000;
@@ -161,8 +162,15 @@ async function updateEntry(
     .catch(() => undefined)
     .then(async () => {
       const ledger = await loadLedger();
-      const key = ledgerKey(projectId, worktreeId);
-      const stored = ledger.entries[key];
+      const candidateKeys = worktreeSavedReferences(projectId, worktreeId).map(
+        (savedWorktreeId) => ledgerKey(projectId, savedWorktreeId),
+      );
+      const existingKey = candidateKeys.find(
+        (candidateKey) => ledger.entries[candidateKey] !== undefined,
+      );
+      // Keep a found composite key in its saved form.
+      const key = existingKey ?? ledgerKey(projectId, worktreeId);
+      const stored = existingKey ? ledger.entries[existingKey] : undefined;
       const current =
         stored &&
         (!createdAt || !stored.createdAt || stored.createdAt === createdAt)
@@ -186,7 +194,13 @@ export async function readGitHubRefreshLedgerEntry(
 ): Promise<GitHubRefreshLedgerEntry | null> {
   await writeChain;
   const ledger = await loadLedger();
-  const entry = ledger.entries[ledgerKey(projectId, worktreeId)];
+  const candidateKeys = worktreeSavedReferences(projectId, worktreeId).map(
+    (savedWorktreeId) => ledgerKey(projectId, savedWorktreeId),
+  );
+  const entryKey = candidateKeys.find(
+    (candidateKey) => ledger.entries[candidateKey] !== undefined,
+  );
+  const entry = entryKey ? ledger.entries[entryKey] : undefined;
   if (
     !entry ||
     (createdAt && entry.createdAt && entry.createdAt !== createdAt)

@@ -29,6 +29,7 @@ import type {
   ClaudeTerminalScheduledPromptEvent,
   FileReference,
   FileTabViewMode,
+  HandoffSummaryModelUnavailable,
   HookChatTabStartedEvent,
   HookChatQueueRemovedEvent,
   McpAskUserEvent,
@@ -96,7 +97,64 @@ export interface ChatStateNotice {
    */
   kind: 'conflict' | 'command_failed' | 'unavailable' | 'unconfirmed';
   message: string;
+  /** `command_failed` only: what didn't happen, such as "Name not saved". */
+  title?: string;
+  /**
+   * `command_failed` only: the one chat the failure belongs to. Absent, the
+   * notice shows under every chat of the worktree.
+   */
+  chatId?: string;
 }
+
+/** Names a user-made chat change whose refusal or failure gets a notice. */
+export interface ChatCommandFailureNotice {
+  /** What didn't happen, from `revisioned-copy.ts`. */
+  title: string;
+  /**
+   * `chat`: show it under the one chat the command targets (worktree-wide
+   * when the command targets none or several). `worktree`: under every chat
+   * of the worktree, as for tab-strip changes.
+   */
+  scope: 'chat' | 'worktree';
+}
+
+/**
+ * How a refused or failed chat command is reported. With neither field set
+ * the command is a background change: a rejection or transport failure is
+ * logged and raises no notice.
+ */
+export type ChatCommandFailureReporting =
+  | {
+      /** The user made this change: a refusal or failure says so, by name. */
+      failureNotice: ChatCommandFailureNotice;
+      callerReportsFailure?: never;
+    }
+  | {
+      failureNotice?: never;
+      /**
+       * The caller shows its own failure, as the question card does, so a
+       * rejected or failed command raises no notice of any kind but a
+       * conflict.
+       */
+      callerReportsFailure?: boolean;
+    };
+
+/** Options for `dispatchChatCommand`. */
+export type ChatCommandDispatchOptions = {
+  rollback?: () => void;
+  reconcile?: (result: ChatCommandResult) => void;
+  expectedRevision?: number;
+  /** Stable id for replay-safe commands such as watcher deliveries. */
+  commandId?: string;
+  onResult?: (result: ChatCommandResult) => void;
+  /** Treat an idempotent command's not-found result as success. */
+  acceptNotFound?: boolean;
+  /**
+   * A background sync rather than the user's change: one the backend
+   * does not serve rolls back with no notice (CAN-6646).
+   */
+  quietIfUnavailable?: boolean;
+} & ChatCommandFailureReporting;
 
 /**
  * Read-only revisioned projection of main-owned chat state (frontend plan).
@@ -137,8 +195,16 @@ export interface ChatRevisionedSlice {
   refreshChatScopeRevisioned: (projectId: string, worktreeId: string) => void;
   /** Stop tracking a scope (idle unload / worktree removal). */
   releaseChatScopeRevisioned: (projectId: string, worktreeId: string) => void;
-  /** Dismiss the transient conflict/command-failure notice for a scope. */
-  dismissChatStateNotice: (projectId: string, worktreeId: string) => void;
+  /**
+   * Dismiss the transient conflict/command-failure notice for a scope. With
+   * `chatId`, a failure scoped to another chat stays: that chat never showed
+   * it here.
+   */
+  dismissChatStateNotice: (
+    projectId: string,
+    worktreeId: string,
+    chatId?: string,
+  ) => void;
   /**
    * Submit one typed command with optional optimistic-overlay and revision
    * sequencing hooks. `rollback` undoes exactly this command's optimistic
@@ -147,26 +213,7 @@ export interface ChatRevisionedSlice {
   dispatchChatCommand: (
     scope: { projectId: string; worktreeId: string },
     command: ChatCommand,
-    options?: {
-      rollback?: () => void;
-      reconcile?: (result: ChatCommandResult) => void;
-      expectedRevision?: number;
-      /** Stable id for replay-safe commands such as watcher deliveries. */
-      commandId?: string;
-      onResult?: (result: ChatCommandResult) => void;
-      /** Treat an idempotent command's not-found result as success. */
-      acceptNotFound?: boolean;
-      /**
-       * The caller shows its own failure, as the question card does, so a
-       * rejected or failed command raises no chat-wide notice.
-       */
-      callerReportsFailure?: boolean;
-      /**
-       * A background sync rather than the user's change: one the backend
-       * does not serve rolls back with no notice (CAN-6646).
-       */
-      quietIfUnavailable?: boolean;
-    },
+    options?: ChatCommandDispatchOptions,
   ) => Promise<ChatCommandDisposition>;
 }
 
@@ -191,6 +238,12 @@ export interface ModelRegistryOwnerScope {
 export interface ChatModelsSlice {
   /** Unconfirmed picker intent, keyed by project/worktree/chat, never persisted. */
   pendingModelChanges: Record<string, { requestId: string; model: ChatModel }>;
+  /**
+   * A paired computer's Auto patch on its way, keyed like
+   * `pendingModelChanges` (CAN-8345): the picker shows it pending until the
+   * paired computer answers. Never persisted.
+   */
+  pendingModelSelectionModes: Record<string, { requestId: string }>;
   /** Cached per-provider + overall model/thinking defaults from preferences. */
   modelDefaults: {
     chatProvider: AgentProviderType;
@@ -242,6 +295,7 @@ export interface ChatModelsSlice {
   loadModelDefaults: () => Promise<void>;
   applyModelDefaults: (preferences: PreferencesData) => void;
   ensureModelDefaultsLoaded: () => Promise<ChatState['modelDefaults']>;
+  settleAntigravityDefault: (projectId: string) => Promise<boolean | null>;
   setModel: (
     model: ChatModel,
     target?: { projectId: string; worktreeId: string; chatId: string },
@@ -402,11 +456,23 @@ export type BranchTabResult =
  * main already recorded it (a rejected IPC call), so the dialog records only the
  * rest. Both carry the user-facing reason so the confirm dialog can stay open
  * and show it instead of dismissing on a failure the user never saw.
+ * `handoff-model-unavailable`: the summary model can't run, so the dialog
+ * offers its repair; nothing was created.
  */
 export type ContinueTabOnProviderResult =
   | { status: 'created'; chatId: string }
   | { status: 'refused'; message: string }
-  | { status: 'failed'; message: string; recorded: boolean };
+  | { status: 'failed'; message: string; recorded: boolean }
+  | {
+      status: 'handoff-model-unavailable';
+      unavailable: HandoffSummaryModelUnavailable;
+    };
+
+/** Options for one handoff summary run. */
+export interface HandoffSummaryRunOptions {
+  /** Summarize with the built-in default this once (the user chose it). */
+  readonly useDefaultModel?: boolean;
+}
 
 export interface ChatTabsSlice {
   selectedWorktree: WorktreeSelection | null;
@@ -418,6 +484,15 @@ export interface ChatTabsSlice {
    * because `selectedWorktree` was already overwritten before navigation.
    */
   selectedWorktreeBeforeStandaloneChat: WorktreeSelection | null;
+  /**
+   * A paired computer's task open in this window (CAN-8042), by its
+   * qualified ids, or null. It is never `selectedWorktree`: that one is only
+   * ever this computer's task, and everything that reads it may hand its
+   * ids to this computer's stores, files and IPC. Null whenever
+   * `selectedWorktree` is set; chat code reads both through
+   * `activeChatSelection`.
+   */
+  pairedChatSelection: WorktreeSelection | null;
   worktreeChats: Record<string, WorktreeChatState>;
   /**
    * Chat tabs whose close is waiting on an asynchronous archive/cancel write.
@@ -460,6 +535,12 @@ export interface ChatTabsSlice {
     },
   ) => void;
   deselectWorktree: () => void;
+  /**
+   * Opens a paired computer's task in this window (CAN-8042), in place of
+   * the selected task. Does nothing unless both ids are qualified for the
+   * same paired computer and the one-window switch is on.
+   */
+  openPairedChat: (projectId: string, worktreeId: string) => void;
   loadTabs: () => Promise<void>;
   loadTabsForTarget: (
     projectId: string,
@@ -549,6 +630,7 @@ export interface ChatTabsSlice {
     target?: ChatActionTarget,
     billingFramework?: ChatBillingFramework,
     isStillWanted?: () => boolean,
+    handoffOptions?: HandoffSummaryRunOptions,
   ) => Promise<ContinueTabOnProviderResult>;
   /**
    * Like `forkTab`, but also creates a brand-new worktree branched from the
@@ -1251,7 +1333,10 @@ export interface ChatApprovalsSlice {
 
 export interface ChatStaleSessionSlice {
   handleStaleSessionStartNew: () => Promise<void>;
-  handleStaleSessionHandOff: () => Promise<void>;
+  /** Rejects with `HandoffModelUnavailableError` when the model can't run. */
+  handleStaleSessionHandOff: (
+    options?: HandoffSummaryRunOptions,
+  ) => Promise<void>;
   dismissStaleSession: () => void;
 }
 
@@ -1298,7 +1383,9 @@ export interface ChatDiscoverySlice {
     selections: ChatTabPluginSelections,
     options?: { repoId?: string },
   ) => Promise<void>;
-  syncActiveEmptyTabToDefaults: () => Promise<void>;
+  syncActiveEmptyTabToDefaults: (
+    target?: ChatActionTarget & { chatId: string },
+  ) => Promise<void>;
   setPluginSelections: (
     selections: ChatTabPluginSelections,
     target?: { projectId: string; worktreeId: string; chatId: string },
@@ -1416,6 +1503,15 @@ export interface ChatAttentionSlice {
   ) => void;
   acknowledgeSelectedWorktreeAttention: () => void;
   /**
+   * Acknowledges the paired chat in view on its computer (CAN-7866): the one
+   * path a paired acknowledgement takes, from a view or a tab selection.
+   */
+  acknowledgeShownPairedChat: (target?: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly chatId: string;
+  }) => void;
+  /**
    * Dismiss a chat card from the overview's unread panel. Clears the tab's
    * unread flag, stamps `attentionDismissedAt`, and prunes the worktree from
    * `unreadWorktreeKeys` if no other tabs still need attention. Pending plan
@@ -1440,7 +1536,12 @@ export interface ChatAttentionSlice {
   markTargetRead: (
     projectId: string,
     worktreeId: string,
-    options?: { allTabs?: boolean; tabId?: string },
+    options?: {
+      allTabs?: boolean;
+      tabId?: string;
+      /** The user's own "Mark as read": a refusal says so. */
+      manual?: boolean;
+    },
   ) => void;
   /**
    * The chat tab menu's "Mark as unread" / "Mark as read". Marking unread is

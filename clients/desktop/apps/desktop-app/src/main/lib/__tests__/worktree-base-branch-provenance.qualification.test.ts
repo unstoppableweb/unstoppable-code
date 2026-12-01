@@ -55,7 +55,13 @@ const ITEM = {
   type: 'single-repo',
   name: 'Project',
   repoPath: '/repo',
-  worktrees: [{ id: SCOPE.worktreeId, branchName: 'feature' }],
+  worktrees: [
+    {
+      uuid: SCOPE.worktreeId,
+      displayName: SCOPE.worktreeId,
+      branchName: 'feature',
+    },
+  ],
 } as unknown as SidebarItem;
 const OPEN_PR = {
   repos: [
@@ -173,7 +179,8 @@ function ports(): {
       writeTrackedBaseBranch: (request) => {
         writes.push(request);
         return Promise.resolve({
-          id: request.worktreeId,
+          uuid: request.worktreeId,
+          displayName: request.worktreeId,
           trackedBaseBranch: request.baseBranch,
         } as WorktreeData);
       },

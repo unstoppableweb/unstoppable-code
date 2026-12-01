@@ -161,9 +161,8 @@ export const CORE_INTEGRATION_SHARED_CONNECTION_INSTRUCTION_DEFINITIONS =
 // Organization owners and admins list, connect, reconnect, disconnect and
 // remove the connections the organization holds. Connecting always starts a
 // fresh sign-in as the organization; a person's own sign-in is never
-// converted. A server with a bot identity is shared only as its bot
-// (`sharedConnectionIdentityKind`), so until its bot sign-in is available it
-// cannot be connected here. Removing a connection takes it out of the
+// converted. Slack is available through personal connections only.
+// Removing a connection takes it out of the
 // organization's defaults and every project. Served by the web core only.
 // ---------------------------------------------------------------------------
 

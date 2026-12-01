@@ -34,6 +34,7 @@ export async function readCanonicalWatcherStore(
 export async function writeCanonicalWatcherStore(
   filePath: string,
   rows: readonly unknown[],
+  beforePublish?: () => void,
 ): Promise<void> {
   assertAdmittedWriter(
     'app_advisor_watchers_canonical',
@@ -63,6 +64,7 @@ export async function writeCanonicalWatcherStore(
     } finally {
       await handle.close();
     }
+    beforePublish?.();
     await rename(tempPath, filePath);
     renamed = true;
     await fsyncDirectory(directory);

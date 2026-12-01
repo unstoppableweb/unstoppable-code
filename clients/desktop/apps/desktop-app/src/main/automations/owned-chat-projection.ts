@@ -13,8 +13,16 @@
  *
  * CAN-6183: a cloud schedule's stub shows the values of its server record,
  * so desktop and web show one schedule.
+ *
+ * CAN-8150: a workflow schedule also says when its fires on this computer
+ * are skipped because of its workflow's triggers (`triggerStop`).
  */
 import { ownedPipelineToChatAction } from '@canopy/desktop-shared/lib/chat-automation-conversion';
+import {
+  scheduleTriggerStop,
+  type ScheduleTriggerStop,
+} from '@canopy/desktop-shared/lib/schedule-run-event';
+import { getTriggerTypes } from '@canopy/execution-engine/types/pipeline';
 import type {
   AutomationsListResponse,
   ScheduledActivity,
@@ -30,6 +38,7 @@ import { cachedCloudRecord, projectCloudScheduleStub } from './cloud-schedules';
 import {
   isAgentGrantedPipeline,
   isSharedByOtherSchedules,
+  scheduleRunAgentAuthor,
   scheduledUserPipelineId,
   userPipelineMetadata,
 } from './workflow-schedules';
@@ -47,6 +56,7 @@ interface ProjectionBase {
     readonly scheduled: string | undefined;
     readonly metadata: PipelineLocalMetadata | undefined;
     readonly pipelineId: string | undefined;
+    readonly triggerStop: ScheduleTriggerStop | undefined;
     /** Undefined when the owned pipeline can't be read. */
     readonly owned?: {
       readonly chatAction: ReturnType<typeof ownedPipelineToChatAction>;
@@ -64,7 +74,11 @@ function projectionBase(record: ScheduledActivity): ProjectionBase {
   const metadata =
     scheduled === undefined ? undefined : userPipelineMetadata(scheduled);
   const pipelineId = ownedPipelineId(activity);
-  const pipeline = { action, scheduled, metadata, pipelineId };
+  const triggerStop =
+    scheduled === undefined
+      ? undefined
+      : scheduledTriggerStop(activity, scheduled);
+  const pipeline = { action, scheduled, metadata, pipelineId, triggerStop };
   if (pipelineId === undefined) return { activity, pipeline };
   const stored = getStoredPipelineBySource('user', pipelineId);
   if (!stored.success || !stored.data) return { activity, pipeline };
@@ -82,12 +96,49 @@ function projectionBase(record: ScheduledActivity): ProjectionBase {
   };
 }
 
+/**
+ * Why a fire of `activity` on this computer is skipped for its workflow's
+ * triggers (CAN-8150), by the rule the fire applies: an agent's schedule
+ * needs Manual, and no schedule runs a workflow with neither trigger. Its
+ * stored switch is left as the person set it. A cloud schedule is fired by
+ * the cloud runner, so it is left out.
+ */
+function scheduledTriggerStop(
+  activity: ScheduledActivity,
+  pipelineId: string,
+): ScheduleTriggerStop | undefined {
+  if (activity.executionLocation === 'cloud') return undefined;
+  const stored = getStoredPipelineBySource('user', pipelineId);
+  if (!stored.success || !stored.data) return undefined;
+  return scheduleTriggerStop(
+    getTriggerTypes(stored.data.content.on),
+    activity.agentAuthor !== undefined,
+  );
+}
+
+/**
+ * Whose restrictions a run of `activity` keeps now (CAN-8149), as the run
+ * resolves them: the pipeline's agent author, else the schedule's unless a
+ * person's later save of the pipeline took its runs over.
+ */
+function scheduleAgentOrigin(
+  activity: ScheduledActivity,
+  metadata: PipelineLocalMetadata,
+): { agentOrigin: boolean; agentOriginScope?: 'workflow' | 'schedule' } {
+  if (metadata.agentAuthor !== undefined)
+    return { agentOrigin: true, agentOriginScope: 'workflow' };
+  return scheduleRunAgentAuthor(activity) === undefined
+    ? { agentOrigin: false }
+    : { agentOrigin: true, agentOriginScope: 'schedule' };
+}
+
 function finishProjection(
   { activity, pipeline }: ProjectionBase,
   activities: readonly ScheduledActivity[] | undefined,
 ): ScheduledActivity {
   if (pipeline === undefined) return activity;
-  const { action, scheduled, metadata, pipelineId, owned } = pipeline;
+  const { action, scheduled, metadata, pipelineId, owned, triggerStop } =
+    pipeline;
   const schedule =
     activities !== undefined &&
     scheduled !== undefined &&
@@ -96,9 +147,8 @@ function finishProjection(
           workflowSchedule: {
             pipelineId: scheduled,
             owner: pipelineId !== undefined,
-            agentOrigin:
-              activity.agentAuthor !== undefined ||
-              metadata.agentAuthor !== undefined,
+            ...scheduleAgentOrigin(activity, metadata),
+            ...(triggerStop !== undefined ? { triggerStop } : {}),
           },
         }
       : {};

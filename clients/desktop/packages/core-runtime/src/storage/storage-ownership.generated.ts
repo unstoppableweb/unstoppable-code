@@ -51,6 +51,35 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "bot_memory",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "electron_main"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "main/memory/local/backfill",
+      "main/memory/local/consolidation-scheduler",
+      "main/memory/local/consolidation-state",
+      "main/memory/local/consolidation-task",
+      "main/memory/local/consolidation-usage-cleanup",
+      "main/memory/local/edit-coordination",
+      "main/memory/local/explorer",
+      "packages/memory-store/src/import/ledger.ts",
+      "main/memory/local/manual-consolidation-trigger",
+      "packages/memory-store/src/memory-files.ts",
+      "main/memory/local/memory-store",
+      "main/memory/local/rebuild",
+      "main/memory/local/scope-lock",
+      "main/memory/local/scope-manifest",
+      "main/memory/local/snapshots",
+      "main/memory/local/store",
+      "main/memory/local/structured-helper",
+      "main/memory/local/usage"
+    ]
+  },
+  {
     "id": "client_preferences",
     "transitionOwner": "interface-local",
     "currentWriters": [
@@ -517,6 +546,24 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "required_before_flip",
     "workPackage": "W5",
     "backupShape": "namespace_backup"
+  },
+  {
+    "id": "workspace_notes",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "electron_main"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "workspace_prompts",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "electron_main"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
   },
   {
     "id": "worktree_code_graph",

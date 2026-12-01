@@ -20,6 +20,7 @@ import {
   type SettingsSubscriptionScope,
   type SettingsSubscriptionState,
 } from '@canopy/protocol/settings';
+import { STORAGE_TRANSFER_PATH } from '@canopy/protocol/settings/storage-paths';
 import type { SettingsBridgeSession } from './settings-session';
 
 /**
@@ -360,7 +361,13 @@ export async function executeSettingsOperation(
   return validatedResult(name, json);
 }
 
-/** Signed upload targets must be https storage, never the backend origin. */
+/**
+ * Signed upload targets are https storage on another origin, or the
+ * server's own storage relay route (a self-hosted server on `local` or `s3`
+ * storage, CAN-7960). No other path on the backend origin is accepted. The
+ * relay is gated by its signed `token` only; `putToStorage` sends it no
+ * account credentials.
+ */
 function storageTarget(uploadUrl: string, backendOrigin: string): URL {
   let url: URL;
   try {
@@ -368,13 +375,13 @@ function storageTarget(uploadUrl: string, backendOrigin: string): URL {
   } catch {
     throw settingsError('invalid_response');
   }
-  if (
-    url.protocol !== 'https:' ||
-    url.origin === backendOrigin ||
-    url.username !== '' ||
-    url.password !== ''
-  )
+  if (url.username !== '' || url.password !== '')
     throw settingsError('invalid_response');
+  const ownRelay =
+    url.origin === backendOrigin && url.pathname === STORAGE_TRANSFER_PATH;
+  const foreignHttps =
+    url.protocol === 'https:' && url.origin !== backendOrigin;
+  if (!ownRelay && !foreignHttps) throw settingsError('invalid_response');
   return url;
 }
 
@@ -399,8 +406,9 @@ async function putToStorage(
     headers['Content-Type'] = contentType;
   const timeout = timeoutSignal(signal, UPLOAD_TIMEOUT_MS);
   try {
-    // Plain Node fetch: no cookie jar and no account credentials. The bytes
-    // go only to the signed storage target.
+    // Plain Node fetch: no cookie jar and no account credentials, even when
+    // the target is the server's own storage relay. The bytes go only to the
+    // signed storage target.
     const response = await fetch(target, {
       method: 'PUT',
       headers,

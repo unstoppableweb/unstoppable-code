@@ -93,8 +93,7 @@ function takesStatus(member: InstalledBatchMember): boolean {
  * only say it might be installed, and a batch member needs a snapshot entry
  * to send a status or an uninstall target, so it is left out, as is any other
  * kind of item. A copy with no status of its own, or a pending cleanup, stays
- * in: an uninstall retry must reach it (`batchStatusTargets` and
- * `batchRetryCurrent` skip it).
+ * in: an uninstall retry must reach it (`batchStatusTargets` skips it).
  *
  * Membership follows `addedWithItem` by design: the acceptance rule for this
  * feature is that one Status and Uninstall cover every installed
@@ -155,37 +154,14 @@ export function installedBatch(
   });
 }
 
-/** The first failed outcome, else the last success: a batch is one result. */
+/** The first failed outcome, else the primary target's result. */
 export function batchOutcome(
   outcomes: readonly InstalledItemMutationOutcome[],
 ): InstalledItemMutationOutcome {
   return (
     outcomes.find((outcome) => !outcome.ok) ??
-    outcomes[outcomes.length - 1] ?? { ok: true, notices: [] }
+    outcomes[0] ?? { ok: true, notices: [] }
   );
-}
-
-/**
- * Whether choosing the displayed status again should send it anyway: some
- * copy has a retryable notice, or a status other than the primary's (a
- * partly applied change). Undefined leaves the row's own decision.
- */
-export function batchRetryCurrent(
-  batch: readonly InstalledBatchMember[],
-): true | undefined {
-  // A copy a status change does not reach is not a status to compare.
-  const members = batch.filter(
-    (member, index) => index === 0 || takesStatus(member),
-  );
-  if (members.length < 2) return undefined;
-  const shown = members[0]?.state.item.status;
-  return members.some(
-    ({ state }) =>
-      state.item.status !== shown ||
-      state.item.notices.some((notice) => notice.retryable),
-  )
-    ? true
-    : undefined;
 }
 
 /**

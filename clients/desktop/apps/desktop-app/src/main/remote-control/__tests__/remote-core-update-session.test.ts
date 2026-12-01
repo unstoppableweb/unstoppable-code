@@ -10,7 +10,10 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import type { DeviceKind } from '@canopy/protocol/device-relay';
 import { createCanopyDispatcher } from '@canopy/core-runtime';
-import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import {
+  IPC_CHANNELS,
+  type RemoteHostUpdateStatus,
+} from '@canopy/desktop-shared/types';
 import {
   createCoreUpdateHandlers,
   type CoreUpdateHost,
@@ -34,6 +37,11 @@ import type { PreloadIpcRenderer } from '../../../preload/ipc-router';
 import { getSecretStoragePolicy } from '../../lib/secure-storage-policy';
 import type { RemoteControlWindows } from '../client/remote-windows';
 import { RemoteHostConnection } from '../client/host-connection';
+import { createOneWindowSessionPolicy } from '../client/one-window-session-policy';
+import {
+  PairedComputerConnections,
+  type PairedComputerEvent,
+} from '../client/paired-computer-connections';
 import type { HostBridge } from '../host/bridge-window';
 import { RemoteHostSession } from '../host/host-session';
 import { RemoteUploadStore } from '../host/uploads';
@@ -801,6 +809,18 @@ const NEW_CONTROLLER = {
 
 interface ControllerFixture {
   connection: RemoteHostConnection;
+  /**
+   * Holds the host through the main window's windowless connections with the
+   * one-window policy (CAN-7770), on the same host and connect as
+   * `connection`, recording every event they report.
+   */
+  holdWindowless: () => {
+    connections: PairedComputerConnections;
+    deviceId: string;
+    events: PairedComputerEvent[];
+    /** The update phase each state event carried, as a listener reads it. */
+    phases: (RemoteHostUpdateStatus['phase'] | null)[];
+  };
   setSnapshot: (next: Partial<DesktopUpdateSnapshot>) => void;
   setAllowed: (allowed: boolean) => void;
   /** Turns the switch off without the host's stream reporting it yet. */
@@ -820,6 +840,8 @@ interface ControllerFixture {
    * `comeBack` is called.
    */
   restartHost: (version: typeof HOST_VERSION) => { comeBack: () => void };
+  /** The version the host's next hello reports, without a restart. */
+  setHostVersion: (version: typeof HOST_VERSION) => void;
   close: () => Promise<void>;
 }
 
@@ -833,6 +855,8 @@ async function controllerFixture(
     hostPlatform?: 'darwin' | 'win32';
     serveCore?: boolean;
     minIntervalMs?: number;
+    /** The host's version until it restarts; the current protocol if absent. */
+    hostVersion?: typeof HOST_VERSION;
   } = {},
 ): Promise<ControllerFixture> {
   let snapshot: DesktopUpdateSnapshot = {
@@ -922,7 +946,7 @@ async function controllerFixture(
   const laptop = createTestDevice(hub, 'Laptop');
   const studio = createTestDevice(hub, 'Studio');
   await flushRelay();
-  let hostVersion = HOST_VERSION;
+  let hostVersion = options.hostVersion ?? HOST_VERSION;
   let offline = false;
   const sessions: RemoteHostSession[] = [];
   const core =
@@ -939,40 +963,47 @@ async function controllerFixture(
     onClosed: () => () => undefined,
     destroy: () => undefined,
   };
-  const connection = new RemoteHostConnection({
-    version: options.controller ?? NEW_CONTROLLER,
-    release: { flavor: 'stable', displayVersion: '1.4.0' },
-    connect: async (): Promise<SecureSession> => {
-      if (offline) throw new Error('Studio is offline.');
-      const { initiator, responder } = await openControlSession(laptop, studio);
-      sessions.push(
-        new RemoteHostSession({
-          session: responder,
-          kind: 'desktop',
-          attributedDeviceId: responder.peerDeviceId,
-          // A compatible session starts its bridge at once.
-          createBridge: (): Promise<HostBridge> => Promise.resolve(bridge),
-          mainWindowPushes: {
-            subscribe: (): (() => void) => (): void => undefined,
-          },
-          uploads: new RemoteUploadStore(
-            join(tmpdir(), 'remote-updates-uploads'),
-          ),
-          readFile: (): Promise<never> =>
-            Promise.reject(new Error('no reads in this test')),
-          disposition: (): 'tunnel' => 'tunnel',
-          isAuthorized: (): boolean => true,
-          version: hostVersion,
-          hello: (): { name: string; platform: 'darwin' | 'win32' } => ({
-            name: 'Studio',
-            platform: options.hostPlatform ?? 'darwin',
-          }),
-          onClose: (): void => undefined,
-          ...(core ? { core } : {}),
+  const connect = async (): Promise<SecureSession> => {
+    if (offline) throw new Error('Studio is offline.');
+    const { initiator, responder } = await openControlSession(laptop, studio);
+    sessions.push(
+      new RemoteHostSession({
+        session: responder,
+        kind: 'desktop',
+        attributedDeviceId: responder.peerDeviceId,
+        // A compatible session starts its bridge at once.
+        createBridge: (): Promise<HostBridge> => Promise.resolve(bridge),
+        mainWindowPushes: {
+          subscribe: (): (() => void) => (): void => undefined,
+        },
+        uploads: new RemoteUploadStore(
+          join(tmpdir(), 'remote-updates-uploads'),
+        ),
+        readFile: (): Promise<never> =>
+          Promise.reject(new Error('no reads in this test')),
+        disposition: (): 'tunnel' => 'tunnel',
+        isAuthorized: (): boolean => true,
+        version: hostVersion,
+        hello: (): { name: string; platform: 'darwin' | 'win32' } => ({
+          name: 'Studio',
+          platform: options.hostPlatform ?? 'darwin',
         }),
-      );
-      return initiator;
-    },
+        onClose: (): void => undefined,
+        ...(core ? { core } : {}),
+      }),
+    );
+    return initiator;
+  };
+  const controllerVersion = options.controller ?? NEW_CONTROLLER;
+  const controllerRelease = {
+    flavor: 'stable' as const,
+    displayVersion: '1.4.0',
+  };
+  const windowless: PairedComputerConnections[] = [];
+  const connection = new RemoteHostConnection({
+    version: controllerVersion,
+    release: controllerRelease,
+    connect,
     onPush: (): void => undefined,
     onDialogOpen: (): Promise<never> => Promise.reject(new Error('unused')),
     onAppAdvisorWindow: (): Promise<never> =>
@@ -986,6 +1017,32 @@ async function controllerFixture(
   });
   return {
     connection,
+    holdWindowless: () => {
+      const connections = new PairedComputerConnections({
+        policy: createOneWindowSessionPolicy(controllerVersion),
+        version: controllerVersion,
+        release: controllerRelease,
+        connect,
+        minRetryDelayMs: 1,
+        maxRetryDelayMs: 5,
+      });
+      windowless.push(connections);
+      const events: PairedComputerEvent[] = [];
+      const phases: (RemoteHostUpdateStatus['phase'] | null)[] = [];
+      const deviceId = studio.identity.deviceId;
+      connections.addListener((event) => {
+        events.push(event);
+        if (event.type !== 'state') return;
+        const current = connections.connectionState(event.deviceId);
+        phases.push(
+          current?.status === 'needs-update'
+            ? (current.update?.phase ?? null)
+            : null,
+        );
+      });
+      connections.hold({ deviceId, publicKey: studio.identity.publicKey });
+      return { connections, deviceId, events, phases };
+    },
     setSnapshot,
     setAllowed: (allowed) => {
       allow.value = allowed;
@@ -1005,6 +1062,9 @@ async function controllerFixture(
           offline = false;
         },
       };
+    },
+    setHostVersion: (version) => {
+      hostVersion = version;
     },
     restartHost: (version) => {
       offline = true;
@@ -1027,6 +1087,7 @@ async function controllerFixture(
     },
     close: async () => {
       connection.release();
+      for (const connections of windowless) connections.closeAll();
       for (const session of sessions) session.rpc.close('closed');
       for (const run of runs) await run.shutdown();
     },
@@ -1101,6 +1162,144 @@ describe('updating an older host from the controller (slice 3)', () => {
     expect(connection.ended).toBe(false);
     // The window that could not load reloads now.
     expect(fixture.reconnects.count).toBe(1);
+  });
+
+  it('updates a computer the main window holds below the one-window floor, and connects once it is back (CAN-7770)', async () => {
+    fixture = await controllerFixture({
+      hostVersion: {
+        protocolVersion: DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION - 1,
+        appVersion: '1.3.0',
+      },
+    });
+    const { installs } = fixture;
+    const { connections, deviceId, events, phases } = fixture.holdWindowless();
+    const state = (): ReturnType<typeof connections.connectionState> =>
+      connections.connectionState(deviceId);
+    const update = (): RemoteHostUpdateStatus | null => {
+      const current = state();
+      return current?.status === 'needs-update' ? current.update : null;
+    };
+    await waitUntil(() => update()?.phase === 'ready', 'ready');
+    expect(update()).toMatchObject({
+      target: 'host',
+      hostVersion: '1.3.0',
+      localVersion: '1.4.0',
+    });
+    // Nothing but its update goes to it.
+    await expect(
+      connections.invoke(deviceId, 'chat:get-state', []),
+    ).rejects.toThrow();
+
+    phases.length = 0;
+    await connections.updateComputer(deviceId, 'update');
+    await waitUntil(() => update()?.phase === 'waiting', 'waiting');
+    expect(installs).toEqual(['check', 'download', 'when_idle']);
+
+    const updated = fixture.restartHost(NEW_CONTROLLER);
+    await waitUntil(() => update()?.phase === 'restarting', 'restarting');
+    updated.comeBack();
+    await waitUntil(() => state()?.status === 'connected', 'connected');
+    // Each step reached the window's listener as a state change, in order,
+    // then the connected state (no update) once it was back.
+    const steps = new Set(['checking', 'downloading', 'waiting', 'restarting']);
+    const seen = phases
+      .filter((phase) => phase === null || steps.has(phase))
+      .filter((phase, index, all) => index === 0 || all[index - 1] !== phase);
+    expect(seen).toEqual([
+      'checking',
+      'downloading',
+      'waiting',
+      'restarting',
+      null,
+    ]);
+    // The sidebar reads the computer's tasks again.
+    expect(events).toContainEqual({ type: 'reconnected', deviceId });
+  });
+
+  it('sends no update step for a window that let go of the computer, though the connection stays (CAN-7770)', async () => {
+    fixture = await controllerFixture({
+      hostVersion: {
+        protocolVersion: DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION - 1,
+        appVersion: '1.3.0',
+      },
+    });
+    const { installs } = fixture;
+    const { connections, deviceId } = fixture.holdWindowless();
+    const update = (): RemoteHostUpdateStatus | null => {
+      const current = connections.connectionState(deviceId);
+      return current?.status === 'needs-update' ? current.update : null;
+    };
+    await waitUntil(() => update()?.phase === 'ready', 'ready');
+    // The window lets go after the check is sent: the download that would
+    // follow isn't, and the step leaves no failure behind for other windows.
+    let held = true;
+    await connections.updateComputer(deviceId, 'update', () => {
+      const now = held;
+      held = false;
+      return now;
+    });
+    await waitUntil(
+      () => installs.length === 1 && update()?.phase === 'ready',
+      'the step stopped',
+    );
+    expect(installs).toEqual(['check']);
+    expect(update()?.detail).toBeNull();
+    // Nothing is sent once it no longer holds the computer.
+    await expect(
+      connections.updateComputer(deviceId, 'restart-now', () => false),
+    ).rejects.toThrow();
+    expect(installs).toEqual(['check']);
+  });
+
+  it('gives the main window a Windows computer below the floor to update there, and reads it again on Reconnect (CAN-7770)', async () => {
+    fixture = await controllerFixture({
+      hostPlatform: 'win32',
+      hostVersion: {
+        protocolVersion: DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION - 1,
+        appVersion: '1.3.0',
+      },
+    });
+    const { connections, deviceId } = fixture.holdWindowless();
+    const update = (): RemoteHostUpdateStatus | null => {
+      const current = connections.connectionState(deviceId);
+      return current?.status === 'needs-update' ? current.update : null;
+    };
+    await waitUntil(() => update() !== null, 'needs an update');
+    expect(update()).toMatchObject({
+      target: 'host',
+      phase: 'unavailable',
+      reason: 'windows-host',
+    });
+    // No update runs on it from here.
+    await expect(
+      connections.updateComputer(deviceId, 'update'),
+    ).rejects.toThrow("The other computer isn't waiting for an update.");
+    expect(fixture.installs).toEqual([]);
+
+    // Reconnect asks it again, on a new session, and it says the same from
+    // its new hello. Until it answers, its last status stays, so the
+    // window's notice does too.
+    fixture.setHostVersion({
+      protocolVersion: DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION - 1,
+      appVersion: '1.3.1',
+    });
+    await connections.updateComputer(deviceId, 'reconnect');
+    expect(update()).toMatchObject({
+      reason: 'windows-host',
+      hostVersion: '1.3.0',
+    });
+    await waitUntil(() => update()?.hostVersion === '1.3.1', 'its new hello');
+    expect(update()).toMatchObject({
+      phase: 'unavailable',
+      reason: 'windows-host',
+    });
+    expect(fixture.installs).toEqual([]);
+
+    // A computer nothing holds is refused.
+    connections.closeAll();
+    await expect(
+      connections.updateComputer(deviceId, 'update'),
+    ).rejects.toThrow('This computer is not connected to that computer.');
   });
 
   it('keeps a waiting restart through a dropped connection', async () => {

@@ -118,10 +118,10 @@ export function UpdatePrompt(): JSX.Element {
     try {
       const result = await openLinuxUpdateTerminal(isCurrent);
       if (result.reason === 'no-local-worktree' && isCurrent())
-        openSettings('canopy', { scrollTo: 'settings-linux-update-guidance' });
+        openSettings('legal', { scrollTo: 'settings-linux-update-guidance' });
     } catch (error: unknown) {
       if (!isCurrent()) return;
-      openSettings('canopy', { scrollTo: 'settings-linux-update-guidance' });
+      openSettings('legal', { scrollTo: 'settings-linux-update-guidance' });
       const classified = toAppError(error);
       setActionError({
         message: extractIpcErrorMessage(error),
@@ -204,7 +204,7 @@ export function UpdatePrompt(): JSX.Element {
             </>
           ),
           onClick: (): void => {
-            openSettings('canopy', {
+            openSettings('legal', {
               scrollTo: 'settings-linux-update-guidance',
             });
           },

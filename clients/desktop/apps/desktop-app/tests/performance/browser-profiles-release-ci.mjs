@@ -138,11 +138,49 @@ const REVIEWED_FRAME_TRACE_DIAGNOSTIC_OVERLAYS = Object.freeze({
       '1cb298b806a9e7159942cc06d0ccfd8eebb555e74599c08617703b5f6a14944b',
   },
 });
+// Current diagnostic overlays keep the frozen historical contracts above.
+// Both measured stages install these exact reviewed helper bytes.
+const REVIEWED_CURRENT_DIAGNOSTIC_OVERLAYS = Object.freeze({
+  'apps/desktop-app/tests/performance/diagnostics.mjs': Object.freeze({
+    original:
+      '401515b0ac2ffa36f8ceb8979044f987c79f12d9e517e600b107421f984a9120',
+    installed:
+      'cb3890f46baee9cf34e560f9576f20a2c9befa92b6178df5ef859b14c91ce890',
+  }),
+  'apps/desktop-app/tests/performance/hotspots.mjs': Object.freeze({
+    original:
+      '69ca90c612620e7b54a5e85b58d82bedcdfff312240e147963c8d0ec967a3a13',
+    installed:
+      'a82191beace1d0dc46e9f049dc7407941ce725faec772fc6b952480bb46f33f4',
+  }),
+  'apps/desktop-app/tests/performance/browser-profiles-release-run.mjs':
+    Object.freeze({
+      original:
+        '1f8f99a193256929cc4d70e8731e193a6482bff9e2334889449ae3f9af37a5f8',
+      installed:
+        'd4551eb525be962f60e8ca92b3f65251f04211f559b98400daccc465357e9d94',
+    }),
+});
 export function assertReviewedReleaseOverlay(
   file,
   previousSha256,
   installedSha256,
 ) {
+  const current = REVIEWED_CURRENT_DIAGNOSTIC_OVERLAYS[file];
+  if (current) {
+    if (previousSha256 !== installedSha256)
+      assert.equal(
+        previousSha256,
+        current.original,
+        `Original current release helper bytes changed: ${file}`,
+      );
+    assert.equal(
+      installedSha256,
+      current.installed,
+      `Installed current release helper bytes changed: ${file}`,
+    );
+    return;
+  }
   if (previousSha256 === installedSha256) return;
   assert(
     Object.hasOwn(REVIEWED_RELEASE_OVERLAYS, file),

@@ -588,12 +588,7 @@ async function startEngine(accountId: string): Promise<void> {
       // module's graph, and main has already loaded it by the time a run ends.
       void import('../local/consolidation-scheduler')
         .then((scheduler) =>
-          scheduler.retryLocalMemoryConsolidation(
-            local.scope === 'workspace'
-              ? { workspaceId: local.workspaceId }
-              : {},
-            delayMs,
-          ),
+          scheduler.retryLocalMemoryConsolidation(local, delayMs),
         )
         .catch((error: unknown) => {
           logMainProcessWarn('Memory consolidation could not be rearmed', {

@@ -25,6 +25,10 @@ import type {
   W5CaptureResult,
 } from '@canopy/core-runtime/node/w5/commit-log/capture-contract';
 import { fingerprintW5File } from '@canopy/core-runtime/node/w5/commit-log/fingerprint';
+import {
+  requireW5TestConfinementAddon,
+  W5_TEST_CONFINEMENT_ADDON,
+} from './fixtures/w5-test-confinement-addon';
 
 // CAN-5589: the W5 commit log host sent one call at a time, so every read
 // waited behind the commit in front of it. A commit fsyncs its files and can
@@ -88,6 +92,8 @@ describe('W5 commit log reads run beside writes (CAN-5589)', () => {
       root,
       dbPath: join(dir, 'w5', 'commit-log.sqlite'),
       workerEntry: WORKER,
+      // win32 captures read through it, as a real daemon worker's do.
+      confinementAddon: W5_TEST_CONFINEMENT_ADDON,
       ...options,
     });
   }
@@ -119,6 +125,8 @@ describe('W5 commit log reads run beside writes (CAN-5589)', () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     return done;
   };
+
+  beforeAll(requireW5TestConfinementAddon);
 
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), 'w5-parallel-reads-'));

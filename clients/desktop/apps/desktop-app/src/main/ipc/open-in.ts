@@ -27,6 +27,7 @@ import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { validateId } from '../lib/validation';
 import { listWorkspaceWorktreeRepoEntries } from '../lib/worktree-repo-entries';
 import { registerIpcHandler } from './register';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 function launchVisibleApp(
   command: string,
@@ -129,6 +130,7 @@ export function registerOpenInHandlers(): void {
       validateId(request.worktreeId, 'worktreeId');
       assertWritableScope(request.projectId);
 
+      await guardBotEntry(request.projectId);
       const cwd = resolveWorktreeCwd(request.projectId, request.worktreeId);
 
       // The renderer relies on the exact wording of this message to drive its

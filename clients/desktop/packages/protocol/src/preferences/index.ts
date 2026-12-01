@@ -6,6 +6,7 @@ export * from './constants';
 export * from './field-guards';
 export * from './legal-consent';
 export * from './model-facts';
+export * from './model-fallbacks';
 export * from './promotional-notifications';
 export * from './string-array';
 export * from './terminal-preset-images';

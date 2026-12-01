@@ -1,5 +1,11 @@
 import { isRootUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
-import { extractCanonicalAgentArtifacts } from '../lib/agent-artifacts';
+import type { AgentArtifactReceiptV1 } from '../types/agent-artifacts';
+import {
+  extractCanonicalAgentArtifacts,
+  parseActionSuccessResult,
+  serializeAgentArtifactReceipts,
+} from '../lib/agent-artifacts';
+import { isArtifactDispatchTool } from '../lib/agent-artifact-projection';
 /**
  * Desktop-shared portal chat projection.
  *
@@ -50,6 +56,18 @@ export {
   truncateToolInput,
 } from '@canopy/agent-transcript';
 
+function extractDesktopAgentArtifacts(
+  output: string,
+  toolName?: string,
+): AgentArtifactReceiptV1[] {
+  if (typeof toolName === 'string' && toolName.length > 0) {
+    if (!isArtifactDispatchTool(toolName)) return [];
+    const result = parseActionSuccessResult(output);
+    return result ? serializeAgentArtifactReceipts(result.agentArtifacts) : [];
+  }
+  return extractCanonicalAgentArtifacts(output);
+}
+
 /** Project a persisted message's blocks into portal parts, tool-family stamped. */
 export function persistedParts(
   message: PersistedChatMessage,
@@ -57,7 +75,7 @@ export function persistedParts(
   return persistedPartsCore(message, getRemoteControlChatToolFamily, {
     includeAccountProxySwitches: true,
     includeClaudeModsSkipped: true,
-    extractAgentArtifacts: extractCanonicalAgentArtifacts,
+    extractAgentArtifacts: extractDesktopAgentArtifacts,
   });
 }
 
@@ -74,7 +92,11 @@ export function persistedMessageToRemoteControlMessage(
   return persistedMessageToRemoteControlWireMessage(
     input,
     getRemoteControlChatToolFamily,
-    limits,
+    {
+      ...limits,
+      extractAgentArtifacts:
+        limits?.extractAgentArtifacts ?? extractDesktopAgentArtifacts,
+    },
   );
 }
 

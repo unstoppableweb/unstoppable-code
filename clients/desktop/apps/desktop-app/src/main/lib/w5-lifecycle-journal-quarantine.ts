@@ -4,6 +4,7 @@ import {
   link,
   lstat,
   mkdir,
+  open,
   readdir,
   readFile,
   rename,
@@ -17,6 +18,7 @@ import {
   LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN,
   journalSchema,
   LifecycleJournalQuarantineRequestSchema,
+  type DestructiveRecoveryRecord,
   type LifecycleJournalEntryMatch,
   type LifecycleJournalInspection,
   type LifecycleJournalQuarantineResult,
@@ -41,6 +43,9 @@ import {
   withExclusiveLifecycleJournalAccess,
   withSharedLifecycleJournalAccess,
   setAsideLifecycleJournalPrefix,
+  setAsideRecordFolderName,
+  SET_ASIDE_RECORD_FILE,
+  type SetAsideRecord,
 } from './w5-destructive-recovery';
 import { createSerialQueue } from './w5-file-store';
 
@@ -145,10 +150,10 @@ async function listedSlots(): Promise<Map<string, LifecycleJournalEntryMatch>> {
       persistRemovalCleanup: false,
     }).catch(() => []);
     for (const worktree of worktrees)
-      slots.set(lifecycleJournalSlotName(workspace.id, worktree.id), {
+      slots.set(lifecycleJournalSlotName(workspace.id, worktree.uuid), {
         kind: 'worktree',
         workspaceId: workspace.id,
-        worktreeId: worktree.id,
+        worktreeId: worktree.uuid,
         projectName: workspace.name,
         worktreeName: worktree.label ?? worktree.branchName,
       });
@@ -380,38 +385,17 @@ export async function setAsideReadableLifecycleJournalFile(
   contents: Buffer,
   progress: LifecycleJournalMoveProgress,
 ): Promise<string> {
-  if (!LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN.test(name))
-    throw new LifecycleJournalQuarantineRefusedError('changed', CHANGED);
-  const directory = getW5DestructiveLifecycleDir();
-  const source = join(directory, name);
-  const stat = await lstat(source).catch((error: unknown) => {
-    if (hasCode(error, 'ENOENT')) return null;
-    throw error;
-  });
-  if (!stat)
-    throw new LifecycleJournalQuarantineRefusedError(
-      'missing',
-      'This record is no longer there, so nothing was moved.',
-    );
-  const identity = await lifecycleJournalEntryStatIdentity(source);
-  // The identity is re-read right before and after the rename below.
-  if (
-    !stat.isFile() ||
-    stat.nlink !== 1 ||
-    identity === null ||
-    !(await readFile(source)).equals(contents)
-  )
-    throw new LifecycleJournalQuarantineRefusedError('changed', CHANGED);
-  const record = journalSchema.parse(JSON.parse(contents.toString('utf8')));
+  const source = await readableSetAsideSource(name, contents);
+  const { record } = source;
   if (record.operation !== 'worktree-archive' || !record.worktreeId)
     throw new LifecycleJournalQuarantineRefusedError('changed', CHANGED);
   const quarantine = await ensureQuarantineDirectory();
   const destinationName = await renameEntry(
     {
       name,
-      identity,
-      source,
-      directory,
+      identity: source.identity,
+      source: source.path,
+      directory: source.directory,
       quarantine,
       progress,
       contents,
@@ -420,17 +404,166 @@ export async function setAsideReadableLifecycleJournalFile(
         record.worktreeId,
       ),
     },
-    stat,
+    source.stat,
   );
   await syncDirectory(quarantine);
-  await syncDirectory(directory);
+  await syncDirectory(source.directory);
   logMainProcessWarn('W5 readable lifecycle journal entry set aside', {
     name,
-    identity,
-    journalDirectory: directory,
+    identity: source.identity,
+    journalDirectory: source.directory,
     destination: join(quarantine, destinationName),
   });
   return destinationName;
+}
+
+/** The journal file still holds exactly `contents`, as one link. */
+async function readableSetAsideSource(
+  name: string,
+  contents: Buffer,
+): Promise<{
+  directory: string;
+  path: string;
+  stat: Stats;
+  identity: string;
+  record: DestructiveRecoveryRecord;
+}> {
+  if (!LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN.test(name))
+    throw new LifecycleJournalQuarantineRefusedError('changed', CHANGED);
+  const directory = getW5DestructiveLifecycleDir();
+  const path = join(directory, name);
+  const stat = await lstat(path).catch((error: unknown) => {
+    if (hasCode(error, 'ENOENT')) return null;
+    throw error;
+  });
+  if (!stat)
+    throw new LifecycleJournalQuarantineRefusedError(
+      'missing',
+      'This record is no longer there, so nothing was moved.',
+    );
+  const identity = await lifecycleJournalEntryStatIdentity(path);
+  // The identity is re-read right before and after the rename.
+  if (
+    !stat.isFile() ||
+    stat.nlink !== 1 ||
+    identity === null ||
+    !(await readFile(path)).equals(contents)
+  )
+    throw new LifecycleJournalQuarantineRefusedError('changed', CHANGED);
+  const record = journalSchema.parse(JSON.parse(contents.toString('utf8')));
+  return { directory, path, stat, identity, record };
+}
+
+async function flushFile(path: string): Promise<void> {
+  const handle = await open(path, 'r+');
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * CAN-7284: renames in a scoped record folder that already holds `record`,
+ * from a staging folder only this attempt uses, so the folder never exists
+ * without its record. Sets `progress.renamed` once the folder exists. Returns
+ * the folder name. Residual: on POSIX the rename replaces an empty folder of
+ * the same random name.
+ */
+export async function createSetAsideRecordFolder(
+  record: SetAsideRecord,
+  progress: LifecycleJournalMoveProgress,
+): Promise<string> {
+  const quarantine = await ensureQuarantineDirectory();
+  const staging = join(
+    quarantine,
+    `.set-aside-staging-${record.operationId}-${randomUUID()}`,
+  );
+  await mkdir(staging, { mode: 0o700 });
+  const file = join(staging, SET_ASIDE_RECORD_FILE);
+  let renamed = false;
+  try {
+    await writeFile(file, `${JSON.stringify(record, null, 2)}\n`, {
+      flag: 'wx',
+      mode: 0o600,
+    });
+    await flushFile(file);
+    await syncDirectory(staging);
+    const folderName = setAsideRecordFolderName(record);
+    await rename(staging, join(quarantine, folderName));
+    renamed = true;
+    progress.renamed = true;
+    await syncDirectory(quarantine);
+    return folderName;
+  } finally {
+    if (!renamed) await removeOwnStagingFolder(staging, file);
+  }
+}
+
+/** Never `rm -r`: anything this attempt didn't write keeps the folder. */
+async function removeOwnStagingFolder(
+  staging: string,
+  file: string,
+): Promise<void> {
+  try {
+    await unlink(file).catch((error: unknown) => {
+      if (!hasCode(error, 'ENOENT')) throw error;
+    });
+    await rmdir(staging);
+  } catch (error) {
+    logMainProcessWarn('W5 set-aside staging folder left in quarantine', {
+      staging,
+      error,
+    });
+  }
+}
+
+/**
+ * CAN-7284: moves one readable archive or delete copy, bytes unchanged, into
+ * its record folder under its original name. Never retries under another
+ * name; a crash leaves at most an empty placeholder of that name, which the
+ * next attempt removes. The caller holds exclusive journal access. Returns
+ * the quarantine-relative `<folder>/<name>`.
+ */
+export async function moveReadableLifecycleJournalFileIntoRecord(
+  folderName: string,
+  name: string,
+  contents: Buffer,
+  progress: LifecycleJournalMoveProgress,
+): Promise<string> {
+  const source = await readableSetAsideSource(name, contents);
+  if (
+    (source.record.operation !== 'worktree-archive' &&
+      source.record.operation !== 'worktree-delete') ||
+    !source.record.worktreeId
+  )
+    throw new LifecycleJournalQuarantineRefusedError('changed', CHANGED);
+  const folder = join(getW5QuarantinedLifecycleDir(), folderName);
+  const stat = await lstat(folder);
+  if (!stat.isDirectory() || stat.isSymbolicLink())
+    throw new Error('The set-aside record folder cannot be verified.');
+  await renameEntry(
+    {
+      name,
+      identity: source.identity,
+      source: source.path,
+      directory: source.directory,
+      quarantine: folder,
+      progress,
+      contents,
+      recordFolder: folderName,
+    },
+    source.stat,
+  );
+  await syncDirectory(folder);
+  await syncDirectory(source.directory);
+  logMainProcessWarn('W5 readable lifecycle journal entry set aside', {
+    name,
+    identity: source.identity,
+    journalDirectory: source.directory,
+    destination: join(folder, name),
+  });
+  return `${folderName}/${name}`;
 }
 
 interface EntryMove {
@@ -443,6 +576,15 @@ interface EntryMove {
   /** Only readable Set aside binds bytes; CAN-5335 keeps its unreadable-entry checks. */
   contents?: Buffer;
   destinationPrefix?: string;
+  /** CAN-7284: `quarantine` is this record folder; the exact name is claimed once. */
+  recordFolder?: string;
+}
+
+/** As the result reports it: relative to the quarantine folder. */
+function reportedName(move: EntryMove, destinationName: string): string {
+  return move.recordFolder === undefined
+    ? destinationName
+    : `${move.recordFolder}/${destinationName}`;
 }
 
 async function matchesReviewedBytes(
@@ -474,6 +616,10 @@ async function claimDestination(
   move: EntryMove,
   claim: (destination: string) => Promise<void>,
 ): Promise<string> {
+  if (move.recordFolder !== undefined) {
+    await claim(join(move.quarantine, move.name));
+    return move.name;
+  }
   for (let attempt = 1; ; attempt += 1) {
     const destinationName = `${move.destinationPrefix ?? ''}${quarantinedName(move.name)}`;
     try {
@@ -685,7 +831,7 @@ async function renameEntry(move: EntryMove, stat: Stats): Promise<string> {
         !hasCode(error, 'EEXIST') &&
         !(await dropPlaceholder(destination, null))
       )
-        throw reservationUnconfirmed(destination);
+        throw reservationUnconfirmed(reportedName(move, basename(destination)));
       throw error;
     }
   });
@@ -702,7 +848,7 @@ async function renameEntry(move: EntryMove, stat: Stats): Promise<string> {
     await rename(source, destination);
   } catch (error) {
     if (placeholder && !(await dropPlaceholder(destination, claimed)))
-      throw reservationUnconfirmed(destination);
+      throw reservationUnconfirmed(reportedName(move, destinationName));
     // Moving a directory to another folder rewrites its `..` entry, which
     // needs write permission on it. Retrying can't help; changing it would.
     if (
@@ -723,7 +869,10 @@ async function renameEntry(move: EntryMove, stat: Stats): Promise<string> {
     throw error;
   }
   progress.renamed = true;
-  progress.moved = { originalName: name, quarantinedName: destinationName };
+  progress.moved = {
+    originalName: name,
+    quarantinedName: reportedName(move, destinationName),
+  };
   if (!(await matchesReviewedEntry(destination, move))) {
     // Replaced inside the window: put back what was moved if its slot is
     // free. Residual: an external writer filling the slot after this check is
@@ -776,12 +925,12 @@ async function matchesReviewedEntry(
 }
 
 function reservationUnconfirmed(
-  destination: string,
+  reservationName: string,
 ): LifecycleJournalQuarantineRefusedError {
   return new LifecycleJournalQuarantineRefusedError(
     'unconfirmed',
     'The move could not be confirmed. A quarantine reservation may remain and keep saved recovery material protected. Ask support before changing it.',
-    basename(destination),
+    reservationName,
   );
 }
 

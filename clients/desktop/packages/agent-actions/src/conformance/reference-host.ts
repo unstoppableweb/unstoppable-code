@@ -121,6 +121,7 @@ interface ReferenceWorktree {
   workspaceId: string;
   name: string;
   branch: string;
+  uuid?: string;
 }
 
 interface ReferenceWatcher extends AgentChatWatcherRecord {
@@ -275,6 +276,8 @@ export function createReferenceHost(
     worktreeId: worktree.worktreeId,
     workspaceId: worktree.workspaceId,
     name: worktree.name,
+    ...(worktree.uuid ? { uuid: worktree.uuid } : {}),
+    displayName: worktree.worktreeId,
     state: 'ready',
     baseBranch: null,
     branch: worktree.branch,

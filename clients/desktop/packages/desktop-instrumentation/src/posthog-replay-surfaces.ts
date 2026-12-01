@@ -100,6 +100,10 @@ export const NAVIGATION_PAGE_REPLAY_PRIVACY = Object.freeze({
   environments: 'reviewed',
   workers: 'reviewed',
   kanban: 'reviewed',
+  // Artifact titles and owner names are blocked on the list's own root.
+  'shared-artifacts': 'reviewed',
+  // Bot names and descriptions carry the mask class; the rest is fixed copy.
+  bots: 'reviewed',
   feed: 'reviewed',
   'header-states': 'reviewed',
   'worktree-states': 'reviewed',

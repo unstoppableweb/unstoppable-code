@@ -19,13 +19,28 @@ export function registerGoldenIpcHandler(
   goldenIpcHandlers.set(channel, handler);
 }
 
+/** The sender id of this computer's own window in `invokeIpc`. */
+const LOCAL_WINDOW_SENDER = 1;
+
 export function invokeIpc(
+  channel: string,
+  ...args: unknown[]
+): Promise<unknown> {
+  return invokeIpcFromSender(LOCAL_WINDOW_SENDER, channel, ...args);
+}
+
+/**
+ * `invokeIpc` from another sender, such as a Remote Control bridge window a
+ * test maps to a controller.
+ */
+export function invokeIpcFromSender(
+  senderId: number,
   channel: string,
   ...args: unknown[]
 ): Promise<unknown> {
   const handler = goldenIpcHandlers.get(channel);
   if (!handler) throw new Error(`No IPC handler registered for ${channel}`);
-  return Promise.resolve(handler({ sender: { id: 1 } }, ...args));
+  return Promise.resolve(handler({ sender: { id: senderId } }, ...args));
 }
 
 let toolUseSequence = 0;
@@ -47,11 +62,12 @@ export function goldenWorktreeActionRuntime(
 
 /**
  * Run one `DispatchAction` call through the desktop agent action surface and
- * return the parsed tool result.
+ * return the parsed tool result. `signal` is the turn's Stop.
  */
 export async function dispatchAgentAction(
   action: Record<string, unknown>,
   worktreeRuntime: WorktreeActionRuntime,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   const { executeDesktopAgentActionTool } =
     await import('../../agent-actions/desktop-surface');
@@ -64,7 +80,10 @@ export async function dispatchAgentAction(
     'dispatch_action',
     { action },
     runtime,
-    { toolUseId: `golden-tool-${(toolUseSequence += 1)}` },
+    {
+      toolUseId: `golden-tool-${(toolUseSequence += 1)}`,
+      ...(signal ? { signal } : {}),
+    },
   );
   try {
     const parsed: unknown = JSON.parse(result.text);

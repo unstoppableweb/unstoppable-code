@@ -7,9 +7,9 @@
  * A crash image freezes one process at a named step and relaunches with fresh
  * modules over the same root. Storage mechanics stay with R0-F5 (CAN-7176).
  */
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type {
   AgentProviderAuthStatus,
   ChatTabsFile,
@@ -26,6 +26,7 @@ import type * as PathsModule from '../paths';
 interface SentResume {
   userMessageId: string;
   text: string;
+  worktreeId?: string;
 }
 
 const mockChat: { tab: PersistedChatTab | undefined; sent: SentResume[] } = {
@@ -140,6 +141,7 @@ jest.mock('../../services/chat-service', () =>
   mockPartially('../../services/chat-service', {
     buildExistingTabDispatchOptions: (): Promise<object> => Promise.resolve({}),
     sendWorktreeChatMessage: (request: {
+      worktreeId: string;
       chatId: string;
       text: string;
       userMessageId: string;
@@ -150,6 +152,7 @@ jest.mock('../../services/chat-service', () =>
       mockChat.sent.push({
         userMessageId: request.userMessageId,
         text: request.text,
+        worktreeId: request.worktreeId,
       });
       mockChat.tab = {
         ...tab,
@@ -240,14 +243,21 @@ interface App {
 async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
   let outcome: { value: T } | undefined;
   await jest.isolateModulesAsync(async () => {
-    outcome = {
-      value: await run({
-        registry: await import('../usage-limited-chats-registry'),
-        login: await import('../../auth/codex-login'),
-        resume: await import('../../ipc/usage-limited-chats'),
-        paths: await import('../paths'),
-      }),
-    };
+    const paths = await import('../paths');
+    // Fresh modules have no row source; main installs one at startup.
+    const uninstallRowSource = paths.installDesktopWorktreeRowSource();
+    try {
+      outcome = {
+        value: await run({
+          registry: await import('../usage-limited-chats-registry'),
+          login: await import('../../auth/codex-login'),
+          resume: await import('../../ipc/usage-limited-chats'),
+          paths,
+        }),
+      };
+    } finally {
+      uninstallRowSource();
+    }
   });
   if (!outcome) throw new Error('The app process returned no result.');
   return outcome.value;
@@ -296,10 +306,11 @@ function signInPause(detectedAt = 1_000): UsageLimitedChatEntry {
 
 function signInResume(
   app: App,
+  worktreeId = target.worktreeId,
 ): ReturnType<typeof ResumeModule.handleResumeUsageLimitedSessions> {
   return app.resume.handleResumeUsageLimitedSessions(
     {
-      targets: [{ kind: 'chat', ...target }],
+      targets: [{ kind: 'chat', ...target, worktreeId }],
       authenticationAttemptId: attemptId,
     },
     () => null,
@@ -494,6 +505,85 @@ describe('CAN-4707 U6 recovery between the claim, the send and the cleanup', () 
       const response = await signInResume(app);
       expect(response).toMatchObject({ resumedCount: 0, failedTargets: [] });
       expect(mockChat.sent).toHaveLength(1);
+      expect(await app.registry.readUsageLimitedChats(true)).toEqual([]);
+    });
+
+    frozen.release();
+    await stopped.pending.catch(() => undefined);
+    expect(mockChat.sent).toHaveLength(1);
+  });
+});
+
+describe('CAN-7153 worktree UUID identity', () => {
+  const LEGACY_UUID = '5b0d7c1e-3a2f-5e4d-9c8b-7a6f5e4d3c2b';
+
+  /** The row a worktree created before UUID IDs gets: storage keeps its old name. */
+  async function seedLegacyWorktreeRow(app: App): Promise<void> {
+    const path = app.paths.getWorkspaceWorktreesFilePath(scope.projectId);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(
+      path,
+      JSON.stringify({
+        version: 2,
+        worktrees: [
+          {
+            uuid: LEGACY_UUID,
+            displayName: 'renamed',
+            storageKey: scope.worktreeId,
+            branchName: 'renamed',
+            createdAt: new Date(0).toISOString(),
+          },
+        ],
+      }),
+    );
+  }
+
+  it('CAN-7153 U6: an app that stopped after the send and before its cleanup while the worktree was keyed by its old name reconciles a sign-in Resume by its UUID on relaunch without sending again and clears the interruption', async () => {
+    const frozen = freeze(mockCleanup);
+    const stopped = await inProcess(async (app) => {
+      await app.registry.recordInterruptedChats([signInPause()]);
+      await app.registry.recordCodexAuthenticationGrant(attemptId, ALICE);
+      const pending = signInResume(app);
+      await frozen.reached;
+      return { pending };
+    });
+    expect(mockChat.sent).toEqual([
+      expect.objectContaining({ worktreeId: scope.worktreeId }),
+    ]);
+    delete mockCleanup.hold;
+
+    await inProcess(async (app) => {
+      await seedLegacyWorktreeRow(app);
+      const response = await signInResume(app, LEGACY_UUID);
+      expect(response).toMatchObject({ resumedCount: 0, failedTargets: [] });
+      expect(mockChat.sent).toHaveLength(1);
+      expect(await app.registry.readUsageLimitedChats(true)).toEqual([]);
+    });
+
+    frozen.release();
+    await stopped.pending.catch(() => undefined);
+    expect(mockChat.sent).toHaveLength(1);
+  });
+
+  it('CAN-7153 U6: an app that stopped after its durable claim and before the send while the worktree was keyed by its old name resumes once by its UUID on relaunch, and the stopped process never sends', async () => {
+    const frozen = freeze(mockAccount, 1);
+    const stopped = await inProcess(async (app) => {
+      await app.registry.recordInterruptedChats([signInPause()]);
+      await app.registry.recordCodexAuthenticationGrant(attemptId, ALICE);
+      const pending = signInResume(app);
+      await frozen.reached;
+      return { pending };
+    });
+    expect(mockChat.sent).toEqual([]);
+    delete mockAccount.hold;
+
+    await inProcess(async (app) => {
+      await seedLegacyWorktreeRow(app);
+      const response = await signInResume(app, LEGACY_UUID);
+      expect(response).toMatchObject({ resumedCount: 1, failedTargets: [] });
+      expect(mockChat.sent).toEqual([
+        expect.objectContaining({ worktreeId: LEGACY_UUID }),
+      ]);
       expect(await app.registry.readUsageLimitedChats(true)).toEqual([]);
     });
 

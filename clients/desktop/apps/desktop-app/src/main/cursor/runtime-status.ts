@@ -2,15 +2,28 @@ import { assertCursorHarnessEnabled } from './feature-flag';
 import type { CursorConnectionStatus } from '@canopy/desktop-shared/types';
 import { cursorRuntimeInstalled } from '@canopy/desktop-shared/node/cursor/runtime-status';
 import { getCursorRuntimeArtifact } from '@canopy/desktop-shared/node/cursor/runtime-metadata';
-import { readPreferencesFile } from '../lib/preferences-store';
+import {
+  readPreferencesFile,
+  readPreferencesFileDetailed,
+} from '../lib/preferences-store';
 
 /** Cheap availability check: no installer, authentication process, hashing, or downloads. */
-export async function cursorConnectionStatus(): Promise<CursorConnectionStatus> {
+export async function cursorConnectionStatus(options?: {
+  allowPreferenceRecovery?: boolean;
+}): Promise<CursorConnectionStatus> {
   assertCursorHarnessEnabled();
   const artifact = getCursorRuntimeArtifact();
   const state = await cursorRuntimeInstalled();
   const supported = Boolean(artifact) && state.supported;
-  const enabled = Boolean((await readPreferencesFile()).cursorEnabled);
+  let enabled: boolean;
+  if (options?.allowPreferenceRecovery === false) {
+    const read = await readPreferencesFileDetailed();
+    enabled =
+      read.authority !== 'unreadable' &&
+      Boolean(read.preferences.cursorEnabled);
+  } else {
+    enabled = Boolean((await readPreferencesFile()).cursorEnabled);
+  }
   const installed = supported && state.installed;
   return {
     supported,

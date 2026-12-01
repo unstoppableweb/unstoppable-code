@@ -1,3 +1,4 @@
+import { REMOTE_IPC_CHANNELS } from '@canopy/protocol/remote-control/channels';
 import { createHash, createHmac, timingSafeEqual, verify } from 'node:crypto';
 import {
   parseExternalAgentSender,
@@ -116,18 +117,19 @@ export function controllerMayInvoke(
 }
 
 /**
- * The harness setup invokes (gap 1 of CAN-6718), whose browser argument
+ * The invokes whose browser argument
  * refusals answer `remote_arguments_refused`.
  */
-const HARNESS_SETUP_INVOKES: ReadonlySet<string> = new Set(
-  REMOTE_MEMBER_CHANNELS.harnessSetup.invoke,
-);
+const ARGUMENT_CHECKED_INVOKES: ReadonlySet<string> = new Set([
+  ...REMOTE_MEMBER_CHANNELS.harnessSetup.invoke,
+  REMOTE_IPC_CHANNELS.installedItemsListStatus,
+]);
 
 /**
  * {@link controllerMayInvoke} with the reason for a refusal: `channel` when
  * the profile has no such channel (or one of the cross-profile policies
- * above refuses it), `arguments` when a browser's arguments fail a harness
- * setup channel's browser policy (`browserInvocationAllowed`). The host
+ * above refuses it), `arguments` when a browser's arguments fail a checked
+ * channel's browser policy (`browserInvocationAllowed`). The host
  * answers `arguments` with `remote_arguments_refused`, so a browser tells a
  * value it should not have sent from an older computer (CAN-6718 review W1).
  * Every other refusal, including a browser policy on any other channel and
@@ -142,6 +144,9 @@ export function controllerInvokeDecision(
   hostedProfile: HostedInvocationProfile = {},
 ): 'allow' | 'channel' | 'arguments' {
   if (!controllerMayUseChannel(kind, channel, disposition)) return 'channel';
+  // CAN-8019 (A11): a standing republish grant is set up only in the
+  // desktop's own editor, never by a controller.
+  if (setsArtifactRepublish(channel, args)) return 'arguments';
   // Require a workspace scope and refuse allowedRoot overrides into the
   // desktop's generated-image reader, using the existing hosted policy.
   if (
@@ -156,12 +161,28 @@ export function controllerInvokeDecision(
     return 'channel';
   if (kind === 'browser') {
     if (browserInvocationAllowed(channel, args)) return 'allow';
-    return HARNESS_SETUP_INVOKES.has(channel) ? 'arguments' : 'channel';
+    return ARGUMENT_CHECKED_INVOKES.has(channel) ? 'arguments' : 'channel';
   }
   return kind !== 'hosted' ||
     hostedInvocationAllowed(channel, args, hostedProfile)
     ? 'allow'
     : 'channel';
+}
+
+/** Whether a tunneled automation write carries `artifactRepublish`. */
+function setsArtifactRepublish(
+  channel: string,
+  args: readonly unknown[],
+): boolean {
+  if (channel !== 'automations:create' && channel !== 'automations:update')
+    return false;
+  const [request] = args;
+  return (
+    typeof request === 'object' &&
+    request !== null &&
+    'artifactRepublish' in request &&
+    request.artifactRepublish !== undefined
+  );
 }
 
 const CLAUDE_MOD_SURFACE_COMMAND_CHANNEL = 'claude-mods:surface-command';

@@ -35,6 +35,7 @@ import { isW5CaptureWorkspaceId } from '@canopy/core-runtime/node/w5/commit-log/
 import {
   readWorkspaceIndex,
   readWorktreeList,
+  worktreeListVersion,
   type WorkspaceFileRead,
 } from '@canopy/core-runtime/node/workspace/read-formats';
 import { CoreWorkspaceRecordsWorktreeIdSchema } from '@canopy/protocol/canopy-core';
@@ -110,7 +111,7 @@ interface BackupFile {
   readonly namespace: Namespace;
   readonly byteLength: number;
   readonly sha256: string | null;
-  readonly schemaVersion: number | 'none';
+  readonly schemaVersion: 1 | 2 | 'none';
   readonly revisions: Readonly<Record<string, number>>;
 }
 export interface W5BackupRecord {
@@ -219,6 +220,17 @@ function namespaceFor(path: string): Namespace {
   throw new W5BackupRefusedError('corrupt-backup', path);
 }
 
+function sourceSchemaVersion(
+  path: string,
+  document: Record<string, unknown>,
+): 1 | 2 {
+  if (namespaceFor(path) !== 'worktree_list') return 1;
+  const version = worktreeListVersion(document);
+  if (version === null)
+    throw new W5BackupRefusedError('schema-downgrade', path);
+  return version;
+}
+
 /** Refuse symlinks, directories and non-files; ENOENT is explicit absence. */
 export async function readW5FileBytes(
   root: string,
@@ -260,14 +272,21 @@ function readW5Document(bytes: Buffer, path: string): Record<string, unknown> {
   }
   if (!isRecord(value))
     throw new W5BackupRefusedError('source-unreadable', path);
+  const namespace = namespaceFor(path);
+  // A worktree list is version 1 or 2 (worktree UUID identity); every other
+  // document is version 1.
+  if (namespace === 'worktree_list') {
+    if (worktreeListVersion(value) === null)
+      throw new W5BackupRefusedError('schema-downgrade', path);
+    if (!Array.isArray(value.worktrees))
+      throw new W5BackupRefusedError('source-unreadable', path);
+    return value;
+  }
   if (value.version !== 1)
     throw new W5BackupRefusedError('schema-downgrade', path);
-  const namespace = namespaceFor(path);
   if (
-    (namespace === 'workspace_index' &&
-      (!Array.isArray(value.workspaces) ||
-        !value.workspaces.every(isRecord))) ||
-    (namespace === 'worktree_list' && !Array.isArray(value.worktrees))
+    namespace === 'workspace_index' &&
+    (!Array.isArray(value.workspaces) || !value.workspaces.every(isRecord))
   )
     throw new W5BackupRefusedError('source-unreadable', path);
   return value;
@@ -298,9 +317,21 @@ export function validateW5Document(
     throw new W5BackupRefusedError('source-unreadable', path);
   const value = readW5Document(bytes, path);
   const namespace = namespaceFor(path);
-  if (namespace !== 'workspace_manifest') {
-    const rows =
-      namespace === 'workspace_index' ? value.workspaces : value.worktrees;
+  if (namespace === 'worktree_list') {
+    // Every row readable, version 1 or 2, through the list's own reader.
+    const workspaceId = path.split('/')[0];
+    if (workspaceId === undefined)
+      throw new W5BackupRefusedError('source-unreadable', path);
+    const read = readWorktreeList(
+      { state: 'present', raw: bytes.toString('utf8') },
+      workspaceId,
+    );
+    if (read.authority !== 'ok' || !read.complete)
+      throw new W5BackupRefusedError('source-unreadable', path);
+    return value;
+  }
+  if (namespace === 'workspace_index') {
+    const rows = value.workspaces;
     if (!Array.isArray(rows))
       throw new W5BackupRefusedError('source-unreadable', path);
     const ids = new Set<string>();
@@ -322,12 +353,6 @@ export function validateW5Document(
           (row.type !== 'single-repo' &&
             row.type !== 'multi-repo' &&
             row.type !== 'cowork'))
-      )
-        throw new W5BackupRefusedError('source-unreadable', path);
-      if (
-        namespace === 'worktree_list' &&
-        (typeof row.branchName !== 'string' ||
-          typeof row.createdAt !== 'string')
       )
         throw new W5BackupRefusedError('source-unreadable', path);
     }
@@ -353,22 +378,65 @@ function requireCompleteW5List(live: Buffer, path: string): void {
     if (read.authority !== 'ok' || !ids.every(isW5CaptureWorkspaceId))
       throw new W5BackupRefusedError('source-unreadable', path);
   } else {
-    const read = readWorktreeList(input);
-    if (read.authority === 'ok') ids = read.worktrees.map((row) => row.id);
+    const workspaceId = path.split('/')[0];
+    if (workspaceId === undefined)
+      throw new W5BackupRefusedError('source-unreadable', path);
+    const read = readWorktreeList(input, workspaceId);
+    if (read.authority === 'ok') ids = read.worktrees.map((row) => row.uuid);
     if (read.authority !== 'ok' || !read.complete || !ids.every(isWorktreeId))
       throw new W5BackupRefusedError('source-unreadable', path);
   }
   if (new Set(ids).size !== ids.length)
     throw new W5BackupRefusedError('source-unreadable', path);
 }
+
+/**
+ * The text a restore commits: a version 1 worktree list is normalized to
+ * version 2, the only version a writer writes; every other image as the
+ * reader decodes it.
+ */
+function restoreDocumentContents(file: BackupFile, bytes: Buffer): string {
+  const document = readW5Document(bytes, file.path);
+  if (
+    namespaceFor(file.path) !== 'worktree_list' ||
+    worktreeListVersion(document) !== 1
+  )
+    return bytes.toString('utf8');
+  const workspaceId = file.path.split('/')[0];
+  if (workspaceId === undefined)
+    throw new W5BackupRefusedError('source-unreadable', file.path);
+  const read = readWorktreeList(
+    { state: 'present', raw: bytes.toString('utf8') },
+    workspaceId,
+  );
+  if (read.authority !== 'ok' || !read.complete)
+    throw new W5BackupRefusedError('source-unreadable', file.path);
+  return JSON.stringify({
+    ...document,
+    version: 2,
+    worktrees: read.worktrees,
+  });
+}
+
+/** How a backup keys a worktree row's revision. */
+type RowRevisionKey = (row: { uuid: string; storageKey?: string }) => string;
+const rowRevisionKey: RowRevisionKey = (row) => row.uuid;
+/** A backup recorded before UUID IDs keyed each row by its old ID. */
+const legacyRowRevisionKey: RowRevisionKey = (row) =>
+  row.storageKey ?? row.uuid;
+
 function fileRevisions(
   path: string,
   position: Position,
   parsed: Record<string, unknown> | null,
+  raw: string | null,
+  rowKey: RowRevisionKey,
 ): Record<string, number> {
   const result: Record<string, number> = {};
   const namespace = namespaceFor(path);
   const workspaceId = path.split('/')[0];
+  if (workspaceId === undefined)
+    throw new W5BackupRefusedError('source-unreadable', path);
   if (namespace === 'workspace_index') {
     result.workspaces = position.revisions.workspaces ?? 0;
     for (const [key, revision] of Object.entries(position.revisions))
@@ -387,17 +455,25 @@ function fileRevisions(
       position.revisions[`worktrees:${workspaceId}`] ?? 0;
     for (const [key, revision] of Object.entries(position.revisions))
       if (key.startsWith(`worktree:${workspaceId}/`)) result[key] = revision;
-    const rows = parsed?.worktrees;
-    if (Array.isArray(rows))
-      for (const row of rows)
-        if (isRecord(row) && isWorktreeId(row.id))
-          result[`worktree:${workspaceId}/${row.id}`] =
-            position.revisions[`worktree:${workspaceId}/${row.id}`] ?? 0;
+    if (namespace === 'worktree_list' && parsed !== null && raw !== null) {
+      // Rows the reader skips stay in the copied bytes, unkeyed.
+      const read = readWorktreeList({ state: 'present', raw }, workspaceId);
+      if (read.authority !== 'ok')
+        throw new W5BackupRefusedError('source-unreadable', path);
+      for (const row of read.worktrees)
+        if (isWorktreeId(rowKey(row)))
+          result[`worktree:${workspaceId}/${rowKey(row)}`] =
+            position.revisions[`worktree:${workspaceId}/${rowKey(row)}`] ?? 0;
+    }
   }
   return result;
 }
 
-async function scan(root: string, position: Position): Promise<Image[]> {
+async function scan(
+  root: string,
+  position: Position,
+  rowKey: RowRevisionKey = rowRevisionKey,
+): Promise<Image[]> {
   const index = await readW5FileBytes(root, 'index.json');
   if (index === null)
     throw new W5BackupRefusedError('missing-source', 'index.json');
@@ -474,8 +550,20 @@ async function scan(root: string, position: Position): Promise<Image[]> {
         namespace: namespaceFor(path),
         byteLength: bytes?.length ?? 0,
         sha256: bytes === null ? null : digest(bytes),
-        schemaVersion: bytes === null ? 'none' : 1,
-        revisions: fileRevisions(path, position, value),
+        // The rolling index backup may hold bytes no reader parses.
+        schemaVersion:
+          bytes === null
+            ? 'none'
+            : value === null
+              ? 1
+              : sourceSchemaVersion(path, value),
+        revisions: fileRevisions(
+          path,
+          position,
+          value,
+          bytes?.toString('utf8') ?? null,
+          rowKey,
+        ),
       },
     });
   }
@@ -688,7 +776,14 @@ async function checkImages(
       (bytes === null ? null : digest(bytes)) !== file.sha256
     )
       throw new W5BackupRefusedError('corrupt-backup', file.path);
-    if (bytes !== null) readW5Image(bytes, file.path);
+    if (bytes !== null) {
+      const document = readW5Image(bytes, file.path);
+      if (
+        document !== null &&
+        file.schemaVersion !== sourceSchemaVersion(file.path, document)
+      )
+        throw new W5BackupRefusedError('corrupt-backup', file.path);
+    }
     images.push({ file, bytes });
   }
   return images;
@@ -715,7 +810,9 @@ function isBackupFile(value: unknown): value is BackupFile {
     (value.sha256 === null ||
       (typeof value.sha256 === 'string' &&
         /^[a-f0-9]{64}$/.test(value.sha256))) &&
-    (value.schemaVersion === 1 || value.schemaVersion === 'none') &&
+    (value.schemaVersion === 1 ||
+      value.schemaVersion === 2 ||
+      value.schemaVersion === 'none') &&
     isRevisionMap(value.revisions)
   );
 }
@@ -775,7 +872,7 @@ export async function verifyW5Backup(
       namespaceFor(file.path) !== file.namespace ||
       (file.sha256 === null
         ? file.byteLength !== 0 || file.schemaVersion !== 'none'
-        : file.schemaVersion !== 1)
+        : file.schemaVersion !== 1 && file.schemaVersion !== 2)
     )
       throw new W5BackupRefusedError('corrupt-backup', file.path);
     paths.add(file.path);
@@ -802,12 +899,16 @@ export async function verifyW5Backup(
   }
   const images = await checkImages(directory, files);
   // Re-discover the copy to prove completeness, including recorded absences.
-  const discovered = await scan(join(directory, 'files'), position);
-  if (
-    !isDeepStrictEqual(
-      discovered.map((image) => image.file),
+  const inventoryMatches = async (rowKey: RowRevisionKey): Promise<boolean> =>
+    isDeepStrictEqual(
+      (await scan(join(directory, 'files'), position, rowKey)).map(
+        (image) => image.file,
+      ),
       files,
-    )
+    );
+  if (
+    !(await inventoryMatches(rowRevisionKey)) &&
+    !(await inventoryMatches(legacyRowRevisionKey))
   )
     throw new W5BackupRefusedError('incomplete-backup', 'file inventory');
   await trialRestore(directory, images);
@@ -948,8 +1049,9 @@ export async function restoreW5Backup(
       files.push({
         path: join(root, file.path),
         // Commit contents are text: non-UTF-8 bytes restore as the reader
-        // decodes them, not byte-identically.
-        contents: bytes === null ? null : bytes.toString('utf8'),
+        // decodes them, not byte-identically. A version 1 worktree list
+        // restores as version 2.
+        contents: bytes === null ? null : restoreDocumentContents(file, bytes),
         // The commit log fingerprints the text it reads, as the reader decodes it.
         previousFingerprint:
           live === null ? null : digest(live.toString('utf8')),

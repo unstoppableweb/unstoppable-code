@@ -11,11 +11,14 @@ import {
  * - Work Entry workspaces: the brand-managed attachments subdir under the
  *   shared workspace folder (`.{brand}/attachments`) — the same place chat
  *   uploads land (`worktree-chat-turn.ts`) and the Attachments card lists.
- *   Bots use an app-managed home; Cowork uses its resolved root.
+ *   Bots use their app-managed home (a custom Bot its own, CAN-7410; the
+ *   default Bot the Orchestrator home); Cowork uses its resolved root.
  *
  * Used by the workspace-items IPC adapter, browser screenshot/recording
  * saves, and any future agent-facing attachment writes, so saved artifacts
- * always land where the UI actually looks.
+ * always land where the UI actually looks. A path only: every entry that
+ * reads, writes or copies out of a custom Bot's folder runs `guardBotEntry`
+ * on it first.
  */
 import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -24,10 +27,11 @@ import {
   getCoworkManagedSubdirCandidates,
 } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 import {
-  getAppAdvisorHomeDir,
+  getBotHomeDirForProjectId,
   getCoworkWorkspaceRootDir,
   getWorktreeAttachmentsDir,
 } from './paths';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import {
   STANDALONE_CHAT_PROJECT_ID,
@@ -41,7 +45,10 @@ export function resolveAgentAttachmentsDir(
   worktreeId: string,
 ): string {
   if (isBotProjectId(projectId)) {
-    return getCoworkManagedSubdir(getAppAdvisorHomeDir(), 'attachments');
+    return getCoworkManagedSubdir(
+      getBotHomeDirForProjectId(projectId),
+      'attachments',
+    );
   }
   if (isCoworkWorkspace(projectId)) {
     return getCoworkManagedSubdir(
@@ -71,7 +78,7 @@ export function resolveAgentAttachmentsDirCandidates(
 ): string[] {
   if (isBotProjectId(projectId))
     return getCoworkManagedSubdirCandidates(
-      getAppAdvisorHomeDir(),
+      getBotHomeDirForProjectId(projectId),
       'attachments',
     );
   if (isCoworkWorkspace(projectId))
@@ -131,6 +138,9 @@ export async function prepareAgentAttachmentsDir(
       projectId === STANDALONE_CHAT_PROJECT_ID ? worktreeId : projectId,
     );
   const dir = resolveAgentAttachmentsDir(projectId, worktreeId);
+  // A custom Bot's folder sits in its own home (CAN-7410): its entry guard
+  // runs before the folder is created.
+  await guardBotEntry(projectId, [dir]);
   await ensureWorkspaceWriteDirectory(dir, mode);
   return dir;
 }

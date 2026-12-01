@@ -1,4 +1,5 @@
 import type { CoreMcpRemovalHost } from '@canopy/core-runtime/node/catalog';
+import { currentMcpRemovalAdmission } from './mcp-removal-admission';
 
 /** Lazy imports keep catalog startup independent of MCP inventory and OAuth state. */
 export function createDesktopMcpRemovalHost(): CoreMcpRemovalHost {
@@ -14,7 +15,11 @@ export function createDesktopMcpRemovalHost(): CoreMcpRemovalHost {
     },
     force: async (request, caller) => {
       const { forceDeviceMcpRemoval } = await import('../ipc/mcp-servers');
-      return forceDeviceMcpRemoval(request, caller);
+      return forceDeviceMcpRemoval(
+        request,
+        caller,
+        currentMcpRemovalAdmission(),
+      );
     },
   };
 }

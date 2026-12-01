@@ -10,6 +10,7 @@ import {
   STORAGE_OWNERSHIP,
 } from '@canopy/core-runtime/storage';
 import type { CoworkWorkEntryData } from '@canopy/desktop-shared/types';
+import { guardBotStorageFile } from '../bots/bot-entry-guard';
 import { renameWithRetry } from './atomic-file';
 import { parseWorkEntriesFile } from './cowork-work-entries-file';
 import { isPathInside } from './path-safety';
@@ -95,16 +96,26 @@ export const workEntryRepository = createWorkEntryRepository({
         throw error;
       }
     },
+    // A custom Bot's registry sits in its folder (CAN-7448): every write
+    // runs the Bot storage guard first, so none goes through a link or
+    // lands for a Bot that is gone or hidden by Labs.
     async mkdirParent(path) {
+      await guardBotStorageFile(path);
       await mkdir(dirname(path), { recursive: true });
     },
     tempPath: (path) =>
       join(dirname(path), workEntryRegistryTempName(randomUUID())),
-    writeFile: (path, data) => writeFile(path, data, 'utf8'),
+    async writeFile(path, data) {
+      await guardBotStorageFile(path);
+      await writeFile(path, data, 'utf8');
+    },
     // Late-bound: tests intercept the install by spying on atomic-file.
     rename: (source, target, options) =>
       renameWithRetry(source, target, options),
-    unlink: (path) => unlink(path),
+    async unlink(path) {
+      await guardBotStorageFile(path);
+      await unlink(path);
+    },
   },
   codec: {
     parse: parseWorkEntriesFile,

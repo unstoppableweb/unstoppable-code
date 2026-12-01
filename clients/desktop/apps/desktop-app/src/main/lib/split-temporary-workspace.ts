@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
+import { newWorktreeId } from '@canopy/core-runtime/node/w5/worktree-identity';
 import type { W5CommitOptions } from './w5-commit-scope';
 import type { W5KeyedAttempt } from './w5-keyed-operation';
 import {
@@ -58,10 +60,11 @@ import {
 import type { ExecutionSummary } from '@canopy/execution-engine/node/pipelines/executor/types';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import {
-  allocateAdhocDestinationWorktreeId,
+  allocateAdhocDestinationWorktreeName,
   assertNoActiveWorktreeWork,
   findWorkspace,
   reverseMovedCheckouts,
+  worktreeLedgerReference,
 } from './adhoc-combine-core';
 import { getCurrentBranch, getGitCommonDir, moveWorktree } from './git';
 import {
@@ -149,7 +152,9 @@ async function loadSplitSourceContext(
       'Split project is only available for temporary multi-repo projects',
     );
   }
-  const worktree = workspace.worktrees.find((entry) => entry.id === worktreeId);
+  const worktree = workspace.worktrees.find(
+    (entry) => entry.uuid === worktreeId,
+  );
   if (!worktree) {
     throw new Error(`Worktree ${worktreeId} not found`);
   }
@@ -516,6 +521,7 @@ interface PlannedSplitRepo {
   removalMode: SplitTemporaryWorkspaceRemovalMode;
   destination?: SingleRepoSidebarItem;
   destinationWorktreeId?: string;
+  destinationWorktreeName?: string;
   /** Source checkout path, captured once during planning. */
   sourcePath: string;
 }
@@ -574,8 +580,12 @@ function buildSplitRecoveryReservations(
         createdAt: sourceWorktree.createdAt,
       }),
       fallbackWorktree: {
-        id: plan.destinationWorktreeId,
-        branchName: sourceWorktree.branchName ?? plan.destinationWorktreeId,
+        uuid: plan.destinationWorktreeId,
+        displayName: plan.destinationWorktreeName ?? plan.destinationWorktreeId,
+        branchName:
+          sourceWorktree.branchName ??
+          plan.destinationWorktreeName ??
+          plan.destinationWorktreeId,
         createdAt: sourceWorktree.createdAt,
         ...(sourceWorktree.label ? { label: sourceWorktree.label } : {}),
         ...(sourceWorktree.trackedRepoBaseBranches?.[plan.repo.id]
@@ -687,7 +697,8 @@ async function markSplitRecoveryReservations(
         source: 'temporary_split',
         ...reserved,
         fallbackWorktree: reserved.fallbackWorktree ?? {
-          id: reserved.worktreeId,
+          uuid: reserved.worktreeId,
+          displayName: reserved.worktreeId,
           branchName: reserved.worktreeId,
           createdAt: reserved.createdAt,
         },
@@ -745,12 +756,14 @@ const inFlightSplits = new Set<string>();
 const activeSplitLifecycles = new Set<Promise<void>>();
 const destinationAllocationLocks = new Map<string, Promise<void>>();
 const claimedDestinationWorktreeIds = new Map<string, Set<string>>();
+const claimedDestinationWorktreeNames = new Map<string, Set<string>>();
 const SPLIT_BACKGROUND_DRAIN_TIMEOUT_MS = 10_000;
 let splitShutdownStarted = false;
 
 interface DestinationWorktreeClaim {
   workspaceId: string;
   worktreeId: string;
+  worktreeName: string;
 }
 
 async function withDestinationAllocationLock<T>(
@@ -785,6 +798,16 @@ function getDestinationWorktreeClaims(workspaceId: string): Set<string> {
   return created;
 }
 
+function getDestinationWorktreeNameClaims(workspaceId: string): Set<string> {
+  const existing = claimedDestinationWorktreeNames.get(workspaceId);
+  if (existing) {
+    return existing;
+  }
+  const created = new Set<string>();
+  claimedDestinationWorktreeNames.set(workspaceId, created);
+  return created;
+}
+
 function releaseDestinationWorktreeClaims(
   claims: DestinationWorktreeClaim[],
 ): void {
@@ -793,9 +816,16 @@ function releaseDestinationWorktreeClaims(
       claim.workspaceId,
     );
     workspaceClaims?.delete(claim.worktreeId);
+    const workspaceNameClaims = claimedDestinationWorktreeNames.get(
+      claim.workspaceId,
+    );
+    workspaceNameClaims?.delete(claim.worktreeName);
     releaseSplitDestinationWorktreeClaim(claim.workspaceId, claim.worktreeId);
     if (workspaceClaims?.size === 0) {
       claimedDestinationWorktreeIds.delete(claim.workspaceId);
+    }
+    if (workspaceNameClaims?.size === 0) {
+      claimedDestinationWorktreeNames.delete(claim.workspaceId);
     }
   }
 }
@@ -939,15 +969,17 @@ async function buildSplitWorktreeRecord(
   sourceWorktree: WorktreeData,
   repo: WorkspaceRepoData,
   worktreeId: string,
+  displayName: string,
   checkoutPath: string,
 ): Promise<WorktreeData> {
   const branchName =
     (await getCurrentBranch(checkoutPath).catch(() => null)) ??
     sourceWorktree.branchName ??
-    worktreeId;
+    displayName;
   const trackedBaseBranch = sourceWorktree.trackedRepoBaseBranches?.[repo.id];
   return {
-    id: worktreeId,
+    uuid: worktreeId,
+    displayName,
     branchName,
     createdAt: sourceWorktree.createdAt,
     ...(sourceWorktree.label ? { label: sourceWorktree.label } : {}),
@@ -977,10 +1009,13 @@ function ledgerSplitMove(
   if (kept.length !== 1) return null;
   const [destination] = kept;
   return {
-    from: worktreeLedgerIncarnation(workspaceId, source),
+    from: worktreeLedgerIncarnation(
+      workspaceId,
+      worktreeLedgerReference(source),
+    ),
     // Every destination row keeps the source's creation time.
     to: worktreeLedgerIncarnation(destination.projectId, {
-      id: destination.worktreeId,
+      uuid: destination.worktreeId,
       createdAt: source.createdAt,
     }),
   };
@@ -1298,25 +1333,33 @@ async function splitTemporaryWorkspaceWorktreeAdmitted(
             const claimedIds = getDestinationWorktreeClaims(
               destinationWorkspace.id,
             );
-            const destinationWorktreeId =
-              await allocateAdhocDestinationWorktreeId(
-                destinationWorkspace.id,
-                request.worktreeId,
-                claimedIds,
-              );
+            const claimedNames = getDestinationWorktreeNameClaims(
+              destinationWorkspace.id,
+            );
+            const destinationName = await allocateAdhocDestinationWorktreeName(
+              destinationWorkspace.id,
+              worktreeNameOf(worktree),
+              claimedNames,
+            );
+            // Source teardown happens later, so the destination needs a new UUID.
+            const destinationWorktreeId = newWorktreeId();
             acquireSplitDestinationWorktreeClaim(
               destinationWorkspace.id,
               destinationWorktreeId,
             );
             claimedIds.add(destinationWorktreeId);
+            claimedNames.add(destinationName);
             destinationClaims.push({
               workspaceId: destinationWorkspace.id,
               worktreeId: destinationWorktreeId,
+              worktreeName: destinationName,
             });
             plan.destinationWorktreeId = destinationWorktreeId;
+            plan.destinationWorktreeName = destinationName;
             const reservation: WorktreeData = {
-              id: destinationWorktreeId,
-              branchName: worktree.branchName ?? destinationWorktreeId,
+              uuid: destinationWorktreeId,
+              displayName: destinationName,
+              branchName: worktree.branchName ?? destinationName,
               createdAt: worktree.createdAt,
               setupPhase: 'git-pending',
               splitRecoveryRequired: true,
@@ -1771,6 +1814,7 @@ async function runSplitBackgroundPhase(args: {
       const branchName =
         (await getCurrentBranch(destinationPath).catch(() => null)) ??
         worktree.branchName ??
+        plan.destinationWorktreeName ??
         plan.destinationWorktreeId;
       const readyWorktreeId = plan.destinationWorktreeId;
       readyEvents.push({
@@ -2182,6 +2226,7 @@ async function archiveRemovedRepo(params: {
       fatalError: `Archive destination for repo "${plan.repo.name}" is unavailable.`,
     };
   }
+  const destinationName = plan.destinationWorktreeName ?? destinationWorktreeId;
 
   let movedIn = false;
   const rollbackTargetItems = async (): Promise<void> => {
@@ -2207,6 +2252,7 @@ async function archiveRemovedRepo(params: {
       worktree,
       plan.repo,
       destinationWorktreeId,
+      destinationName,
       destinationPath,
     );
     await recordSplitArchiveDestination({
@@ -2247,6 +2293,7 @@ async function archiveRemovedRepo(params: {
           worktree,
           plan.repo,
           destinationWorktreeId,
+          destinationName,
           destinationPath,
         );
         await recordSplitArchiveDestination({

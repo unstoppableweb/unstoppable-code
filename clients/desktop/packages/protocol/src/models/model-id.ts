@@ -15,3 +15,28 @@ export function isSyntacticallyValidModelId(value: unknown): value is string {
     })
   );
 }
+
+const ANTIGRAVITY_PREFIX = 'antigravity:';
+
+export function toAntigravityModelId(raw: string): string {
+  const id = `${ANTIGRAVITY_PREFIX}${encodeURIComponent(raw)}`;
+  if (!isSyntacticallyValidModelId(raw) || !isSyntacticallyValidModelId(id))
+    throw new Error('Invalid Google model identifier.');
+  return id;
+}
+
+export function getRawAntigravityModelId(id: string): string | undefined {
+  if (!id.startsWith(ANTIGRAVITY_PREFIX)) return undefined;
+  try {
+    const raw = decodeURIComponent(id.slice(ANTIGRAVITY_PREFIX.length));
+    return toAntigravityModelId(raw) === id ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function isAntigravityModel(value: unknown): value is string {
+  return (
+    typeof value === 'string' && getRawAntigravityModelId(value) !== undefined
+  );
+}

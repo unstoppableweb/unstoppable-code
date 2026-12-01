@@ -130,6 +130,10 @@ import { ChatMarkdownLink } from './ChatMarkdownLink';
 import { openOrchestratorResponseLink } from './chat-message-link-actions';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import { detectChatStoreSurface } from '@/stores/chat/surface';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import { botHistorySearchProjectId } from '@/lib/bots/bot-history';
+import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
+import { useNavigationStore } from '@/stores/navigationStore';
 import {
   gitHubReferenceFromHref,
   gitHubReferenceLabel,
@@ -882,6 +886,42 @@ function builtinGhChatBannerCopy(
       };
   }
 }
+
+/**
+ * The compaction marker. In a Bot's chat while Bots is on it also offers
+ * "Search history": that Bot's history in the command palette (CAN-7402).
+ * The App Advisor window has no palette, so it is offered in the main
+ * window only.
+ */
+const CompactionBlockView = memo(function CompactionBlockView({
+  block,
+}: {
+  block: Extract<DisplayBlock, { type: 'compaction_info' }>;
+}): JSX.Element {
+  const source = useContext(DelegationTranscriptSourceContext);
+  const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  const historyProjectId =
+    source === null || detectChatStoreSurface() !== 'main'
+      ? null
+      : botHistorySearchProjectId(source.projectId, botsEnabled);
+  const searchHistory = useCallback((): void => {
+    if (historyProjectId === null) return;
+    useNavigationStore.getState().openCommandPalette('', { historyProjectId });
+  }, [historyProjectId]);
+  // Compaction banner copy is keyed off both provider and interface mode
+  // so native Codex events do not inherit the Claude-specific fallback;
+  // the rule is shared with the portal transcript. The block is
+  // append-only — earlier transcript content is never rewritten by the
+  // renderer.
+  return (
+    <CompactionInfoBlock
+      headline={compactionHeadline(block.provider, block.interfaceMode)}
+      timestamp={block.timestamp}
+      summary={block.summary}
+      {...(historyProjectId === null ? {} : { onSearchHistory: searchHistory })}
+    />
+  );
+});
 
 /**
  * The skipped-Mod notice for this chat: its context names the chat and the
@@ -1879,21 +1919,8 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
     case 'claude_mods_skipped':
       return <ClaudeModsSkippedBlockView block={block} />;
 
-    case 'compaction_info': {
-      // Compaction banner copy is keyed off both provider and interface mode
-      // so native Codex events do not inherit the Claude-specific fallback;
-      // the rule is shared with the portal transcript. The block is
-      // append-only — earlier transcript content is never rewritten by the
-      // renderer.
-      const headline = compactionHeadline(block.provider, block.interfaceMode);
-      return (
-        <CompactionInfoBlock
-          headline={headline}
-          timestamp={block.timestamp}
-          summary={block.summary}
-        />
-      );
-    }
+    case 'compaction_info':
+      return <CompactionBlockView block={block} />;
 
     case 'pending_setup_info':
       // Older persisted transcripts still contain this supported legacy

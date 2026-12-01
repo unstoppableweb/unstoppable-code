@@ -32,8 +32,29 @@ import {
   SHARED_ARTIFACT_SHARE_SCOPES,
   isSharedArtifactMediaTypeForKind,
   sharedArtifactContentPath,
+  sharedArtifactPosterPath,
   sharedArtifactSharePath,
   sharedArtifactUploadPath,
+  MAX_SHARED_ARTIFACT_POSTER_BYTES,
+  MAX_SHARED_ARTIFACT_POSTER_DIMENSION,
+  SHARED_ARTIFACT_POSTER_MEDIA_TYPES,
+  MAX_SHARED_ARTIFACT_SITE_HREF_LENGTH,
+  MAX_SHARED_ARTIFACT_SITE_PAGES,
+  MAX_SHARED_ARTIFACT_SITE_PAGE_PATH_LENGTH,
+  MAX_SHARED_ARTIFACT_SITE_PAGE_PATH_SEGMENTS,
+  SHARED_ARTIFACT_SITE_BUNDLE_VERSION,
+  SHARED_ARTIFACT_SITE_ENTRY_PATH,
+  SHARED_ARTIFACT_SITE_MEDIA_TYPE,
+  SHARED_ARTIFACT_SITE_REFUSAL_REASONS,
+  findSharedArtifactSitePage,
+  isSharedArtifactSiteRefusalReason,
+  normalizeSharedArtifactSitePagePath,
+  parseSharedArtifactSiteBundle,
+  resolveSharedArtifactSiteLink,
+  resolveSharedArtifactSiteNavigation,
+  serializeSharedArtifactSiteBundle,
+  sharedArtifactSitePagePath,
+  type SharedArtifactSiteBundle,
 } from '../../shared-artifacts';
 
 const queries = CORE_SHARED_ARTIFACT_QUERIES;
@@ -131,6 +152,11 @@ const REQUESTS: Record<OperationName, Record<string, unknown>> = {
   'core.sharedArtifact.get': { artifactId: ARTIFACT },
   'core.sharedArtifact.list': { view: 'mine' },
   'core.sharedArtifact.stage': stageRequest,
+  'core.sharedArtifact.stagePoster': {
+    uploadId: UPLOAD,
+    poster: { mediaType: 'image/png', byteLength: 2048, sha256: HASH },
+    ...meta,
+  },
   'core.sharedArtifact.commit': commitRequest,
   'core.sharedArtifact.republish': {
     artifactId: ARTIFACT,
@@ -186,10 +212,16 @@ const DECLARED_CODES: Record<OperationName, readonly string[]> = {
     C.takenDown,
     C.storageUnavailable,
   ],
+  'core.sharedArtifact.stagePoster': [
+    C.publicationDisabled,
+    C.uploadNotReady,
+    C.storageUnavailable,
+  ],
   'core.sharedArtifact.commit': [
     C.tooLarge,
     C.quotaExceeded,
     C.publicationDisabled,
+    C.publicSharingDisabled,
     C.uploadNotReady,
     C.unsupportedContent,
     C.takenDown,
@@ -207,7 +239,6 @@ const DECLARED_CODES: Record<OperationName, readonly string[]> = {
   ],
   'core.sharedArtifact.updateAudience': [
     C.quotaExceeded,
-    C.publicSharingDisabled,
     C.takenDown,
     C.storageUnavailable,
   ],
@@ -237,7 +268,7 @@ const params = (name: OperationName, value: unknown): boolean =>
   all[name].params.safeParse(value).success;
 
 describe('core.sharedArtifact contract (CAN-8015)', () => {
-  it('defines twelve operations with their kinds, idempotency and grants', () => {
+  it('defines thirteen operations with their kinds, idempotency and grants', () => {
     expect(Object.keys(queries).sort()).toEqual([
       'core.sharedArtifact.get',
       'core.sharedArtifact.list',
@@ -251,6 +282,7 @@ describe('core.sharedArtifact contract (CAN-8015)', () => {
         'core.sharedArtifact.republish',
         'core.sharedArtifact.setPublic',
         'core.sharedArtifact.stage',
+        'core.sharedArtifact.stagePoster',
         'core.sharedArtifact.takedown',
         'core.sharedArtifact.unshare',
         'core.sharedArtifact.updateAudience',
@@ -334,6 +366,7 @@ describe('core.sharedArtifact contract (CAN-8015)', () => {
         'image/svg+xml',
       ],
       pdf: ['application/pdf'],
+      site: ['application/vnd.canopy.site+json'],
     });
     expect([...SHARED_ARTIFACT_KINDS]).toEqual(
       SharedArtifactKindSchema.options,
@@ -343,6 +376,7 @@ describe('core.sharedArtifact contract (CAN-8015)', () => {
       'markdown',
       'image',
       'pdf',
+      'site',
     ]);
     expect([...SHARED_ARTIFACT_REPORT_REASONS]).toEqual(
       SharedArtifactReportReasonSchema.options,
@@ -386,6 +420,15 @@ describe('core.sharedArtifact contract (CAN-8015)', () => {
       expect(isSharedArtifactMediaTypeForKind(kind, 'image/svg+xml')).toBe(
         false,
       );
+    // A site takes only the bundle type, and the bundle type only a site.
+    for (const kind of SHARED_ARTIFACT_KINDS)
+      expect(
+        isSharedArtifactMediaTypeForKind(kind, SHARED_ARTIFACT_SITE_MEDIA_TYPE),
+      ).toBe(kind === 'site');
+    expect(isSharedArtifactMediaTypeForKind('site', 'text/html')).toBe(false);
+    expect(isSharedArtifactMediaTypeForKind('site', 'application/json')).toBe(
+      false,
+    );
   });
 
   it('stages any positive byte length so the server answers tooLarge', () => {
@@ -454,6 +497,104 @@ describe('core.sharedArtifact contract (CAN-8015)', () => {
       expect(
         stage.result.safeParse({ upload: { ...upload, uploadPath } }).success,
       ).toBe(false);
+  });
+
+  it('describes a poster and a page count without a storage key or URL (CAN-8231)', () => {
+    const stage = instructions['core.sharedArtifact.stage'];
+    expect(SHARED_ARTIFACT_POSTER_MEDIA_TYPES).toEqual([
+      'image/png',
+      'image/webp',
+    ]);
+    expect(MAX_SHARED_ARTIFACT_POSTER_BYTES).toBe(512 * 1024);
+    expect(MAX_SHARED_ARTIFACT_POSTER_DIMENSION).toBe(1280);
+    const poster = {
+      mediaType: 'image/png',
+      byteLength: 2048,
+      sha256: 'b'.repeat(64),
+    };
+    expect(
+      SharedArtifactRevisionSchema.safeParse({
+        ...revision,
+        poster,
+        pageCount: 3,
+      }).success,
+    ).toBe(true);
+    for (const bad of [
+      { ...poster, mediaType: 'image/svg+xml' },
+      { ...poster, mediaType: 'image/jpeg' },
+      { ...poster, byteLength: MAX_SHARED_ARTIFACT_POSTER_BYTES + 1 },
+      { ...poster, byteLength: 0 },
+      ...SECRETS.map((secret) => ({ ...poster, [secret]: 'x' })),
+    ])
+      expect(
+        SharedArtifactRevisionSchema.safeParse({ ...revision, poster: bad })
+          .success,
+      ).toBe(false);
+    for (const pageCount of [0, MAX_SHARED_ARTIFACT_SITE_PAGES + 1, 1.5])
+      expect(
+        SharedArtifactRevisionSchema.safeParse({ ...revision, pageCount })
+          .success,
+      ).toBe(false);
+    // Posters are staged only after their content (CAN-8247): `stage`
+    // refuses a declared poster and never answers a poster upload.
+    expect(
+      params('core.sharedArtifact.stage', {
+        target: { type: 'new' },
+        kind: 'html',
+        mediaType: 'text/html',
+        byteLength: 10,
+        sha256: 'a'.repeat(64),
+        poster,
+        _meta: { idempotencyKey: 'k' },
+      }),
+    ).toBe(false);
+    expect(
+      stage.result.safeParse({ upload, posterUpload: upload }).success,
+    ).toBe(false);
+    // A poster staged after its content (CAN-8238): the content upload's id
+    // and a declared poster, answered with an upload on the upload route.
+    const stagePoster = instructions['core.sharedArtifact.stagePoster'];
+    expect(
+      params('core.sharedArtifact.stagePoster', {
+        uploadId: UPLOAD,
+        poster,
+        _meta: { idempotencyKey: 'k' },
+      }),
+    ).toBe(true);
+    for (const bad of [
+      { uploadId: UPLOAD, _meta: { idempotencyKey: 'k' } },
+      { uploadId: 'not-a-uuid', poster, _meta: { idempotencyKey: 'k' } },
+      { uploadId: UPLOAD, poster },
+      {
+        uploadId: UPLOAD,
+        poster: { ...poster, mediaType: 'image/jpeg' },
+        _meta: { idempotencyKey: 'k' },
+      },
+      {
+        uploadId: UPLOAD,
+        poster: { ...poster, byteLength: MAX_SHARED_ARTIFACT_POSTER_BYTES + 1 },
+        _meta: { idempotencyKey: 'k' },
+      },
+    ])
+      expect(params('core.sharedArtifact.stagePoster', bad)).toBe(false);
+    expect(stagePoster.result.safeParse({ posterUpload: upload }).success).toBe(
+      true,
+    );
+    expect(stagePoster.result.safeParse({}).success).toBe(false);
+    expect(
+      stagePoster.result.safeParse({
+        posterUpload: {
+          ...upload,
+          uploadPath: `/api/v1/shared-artifacts/${ARTIFACT}/poster`,
+        },
+      }).success,
+    ).toBe(false);
+    expect(sharedArtifactPosterPath(ARTIFACT)).toBe(
+      `/api/v1/shared-artifacts/${ARTIFACT}/poster`,
+    );
+    expect(sharedArtifactPosterPath('a/b')).toBe(
+      '/api/v1/shared-artifacts/a%2Fb/poster',
+    );
   });
 
   it('keeps analytics, revisions and grants optional', () => {
@@ -534,6 +675,16 @@ describe('core.sharedArtifact contract (CAN-8015)', () => {
       false,
     );
     expect(commit({ type: 'create', title: 'Launch notes' })).toBe(false);
+    // CAN-8225: a create may start with its public link on.
+    const create = {
+      type: 'create',
+      title: 'Launch notes',
+      audience: { scope: 'organization', organizationId: ORG },
+    };
+    expect(commit({ ...create, public: true })).toBe(true);
+    expect(commit({ ...create, public: false })).toBe(true);
+    expect(commit({ ...create, public: 'yes' })).toBe(false);
+    expect(commit({ type: 'revise', public: true })).toBe(false);
     const takedown = (action: unknown): boolean =>
       params('core.sharedArtifact.takedown', {
         artifactId: ARTIFACT,
@@ -707,5 +858,296 @@ describe('core.sharedArtifact contract (CAN-8015)', () => {
         unshared: false,
       }).success,
     ).toBe(true);
+  });
+});
+
+describe('site bundles (CAN-8079)', () => {
+  const page = (path: string, html = path): { path: string; html: string } => ({
+    path,
+    html,
+  });
+  const bundleOf = (paths: readonly string[]): SharedArtifactSiteBundle => {
+    const parsed = parseSharedArtifactSiteBundle(
+      serializeSharedArtifactSiteBundle(paths.map((path) => page(path))),
+    );
+    if (!parsed.ok) throw new Error(parsed.reason);
+    return parsed.bundle;
+  };
+  const document = (value: unknown): string => JSON.stringify(value);
+
+  it('pins the site kind constants and the local refusal details', () => {
+    expect(SHARED_ARTIFACT_SITE_MEDIA_TYPE).toBe(
+      'application/vnd.canopy.site+json',
+    );
+    expect(SHARED_ARTIFACT_SITE_BUNDLE_VERSION).toBe(1);
+    expect(SHARED_ARTIFACT_SITE_ENTRY_PATH).toBe('index.html');
+    expect(MAX_SHARED_ARTIFACT_SITE_PAGES).toBe(50);
+    expect(MAX_SHARED_ARTIFACT_SITE_PAGE_PATH_LENGTH).toBe(512);
+    expect(MAX_SHARED_ARTIFACT_SITE_PAGE_PATH_SEGMENTS).toBe(16);
+    expect(MAX_SHARED_ARTIFACT_SITE_HREF_LENGTH).toBe(2048);
+    expect([...SHARED_ARTIFACT_SITE_REFUSAL_REASONS]).toEqual([
+      'entryMissing',
+      'folderTooLarge',
+      'tooManyPages',
+      'invalidPagePath',
+      'invalidPageEncoding',
+      'moduleImport',
+      'referenceOutsideFolder',
+      'referenceNotFound',
+      'assetLimitExceeded',
+      'unsupportedReference',
+    ]);
+    expect(isSharedArtifactSiteRefusalReason('moduleImport')).toBe(true);
+    expect(isSharedArtifactSiteRefusalReason('tooLarge')).toBe(false);
+    expect(isSharedArtifactSiteRefusalReason(undefined)).toBe(false);
+  });
+
+  it('serializes deterministically, whatever the input order', () => {
+    const pages = [page('b.html'), page('index.html'), page('B/a.html')];
+    const text = serializeSharedArtifactSiteBundle(pages);
+    expect(serializeSharedArtifactSiteBundle([...pages].reverse())).toBe(text);
+    // Code-unit order: upper case sorts before lower case.
+    expect(text).toBe(
+      '{"version":1,"entry":"index.html","pages":[{"path":"B/a.html","html":"B/a.html"},{"path":"b.html","html":"b.html"},{"path":"index.html","html":"index.html"}]}',
+    );
+    expect(parseSharedArtifactSiteBundle(text)).toMatchObject({ ok: true });
+  });
+
+  it('refuses every malformed bundle without throwing', () => {
+    const valid = {
+      version: 1,
+      entry: 'index.html',
+      pages: [page('index.html')],
+    };
+    const cases: [string, string][] = [
+      ['not json', 'malformed'],
+      ['[]', 'malformed'],
+      ['null', 'malformed'],
+      [document({ ...valid, extra: true }), 'unknownKey'],
+      [document({ version: 1, entry: 'index.html' }), 'unknownKey'],
+      [
+        '{"version":1,"entry":"index.html","pages":[{"path":"index.html","html":"x"}],"__proto__":{"x":1}}',
+        'unknownKey',
+      ],
+      [
+        '{"version":1,"entry":"index.html","pages":[{"path":"index.html","html":"x","__proto__":{}}]}',
+        'unknownKey',
+      ],
+      [document({ ...valid, version: 2 }), 'unsupportedVersion'],
+      [document({ ...valid, version: '1' }), 'unsupportedVersion'],
+      [document({ ...valid, entry: 'home.html' }), 'invalidEntry'],
+      [document({ ...valid, pages: {} }), 'malformed'],
+      [document({ ...valid, pages: [] }), 'pageCount'],
+      [
+        document({
+          ...valid,
+          pages: [
+            page('index.html'),
+            ...Array.from({ length: 50 }, (_, index) =>
+              page(`p${String(index)}.html`),
+            ),
+          ],
+        }),
+        'pageCount',
+      ],
+      [
+        document({ ...valid, pages: [{ path: 'index.html', html: 1 }] }),
+        'invalidPage',
+      ],
+      [document({ ...valid, pages: ['index.html'] }), 'invalidPage'],
+      [
+        document({ ...valid, pages: [page('index.html'), page('../a.html')] }),
+        'invalidPagePath',
+      ],
+      [
+        document({
+          ...valid,
+          pages: [page('index.html'), page('café.html')],
+        }),
+        'invalidPagePath',
+      ],
+      [
+        document({
+          ...valid,
+          pages: [page('index.html'), page('A.html'), page('a.html')],
+        }),
+        'duplicatePagePath',
+      ],
+      [
+        document({ ...valid, pages: [page('index.html'), page('index.html')] }),
+        'duplicatePagePath',
+      ],
+      [document({ ...valid, pages: [page('a.html')] }), 'entryMissing'],
+    ];
+    for (const [text, reason] of cases)
+      expect(parseSharedArtifactSiteBundle(text)).toEqual({
+        ok: false,
+        reason,
+      });
+    const fifty = Array.from({ length: 49 }, (_, index) =>
+      page(`p${String(index)}.html`),
+    );
+    expect(
+      parseSharedArtifactSiteBundle(
+        serializeSharedArtifactSiteBundle([page('index.html'), ...fifty]),
+      ),
+    ).toMatchObject({ ok: true });
+  });
+
+  it('normalizes page paths: NFC, .html only, no traversal, bounded', () => {
+    const normalize = normalizeSharedArtifactSitePagePath;
+    expect(normalize('docs/a b.html')).toBe('docs/a b.html');
+    expect(normalize('café.html')).toBe('café.html');
+    for (const invalid of [
+      '',
+      '/a.html',
+      'a/../b.html',
+      './a.html',
+      'a//b.html',
+      'a\\b.html',
+      'a\u0000.html',
+      'a\u007f.html',
+      'a.HTML',
+      'a.htm',
+      '.html',
+      'docs/',
+      1,
+      null,
+    ])
+      expect(normalize(invalid)).toBeNull();
+    const deepest = `${'a/'.repeat(15)}a.html`;
+    expect(normalize(deepest)).toBe(deepest);
+    expect(normalize(`a/${deepest}`)).toBeNull();
+    const longest = `${'a'.repeat(507)}.html`;
+    expect(normalize(longest)).toBe(longest);
+    expect(normalize(`a${longest}`)).toBeNull();
+  });
+
+  it('resolves links against the current page with URL semantics', () => {
+    const resolve = resolveSharedArtifactSiteLink;
+    expect(resolve('docs/a.html', 'b.html')).toEqual({
+      path: 'docs/b.html',
+      fragment: null,
+    });
+    expect(resolve('docs/a.html', '../index.html#top')).toEqual({
+      path: 'index.html',
+      fragment: 'top',
+    });
+    // `..` past the root clamps at the root; root-absolute is site-relative.
+    expect(resolve('docs/a.html', '../../../b.html')).toEqual({
+      path: 'b.html',
+      fragment: null,
+    });
+    expect(resolve('docs/a.html', '/b.html')).toEqual({
+      path: 'b.html',
+      fragment: null,
+    });
+    // A directory link is its index page; a query is dropped.
+    expect(resolve('index.html', 'docs/')).toEqual({
+      path: 'docs/index.html',
+      fragment: null,
+    });
+    expect(resolve('docs/a.html', '?q=1')).toEqual({
+      path: 'docs/a.html',
+      fragment: null,
+    });
+    expect(resolve('docs/a.html', '#part%20two')).toEqual({
+      path: 'docs/a.html',
+      fragment: 'part two',
+    });
+    expect(resolve('index.html', 'a%20b.html')).toEqual({
+      path: 'a b.html',
+      fragment: null,
+    });
+    expect(resolve('index.html', '%2e%2e/a.html')).toEqual({
+      path: 'a.html',
+      fragment: null,
+    });
+    for (const ignored of [
+      'a%2Fb.html',
+      'a%zz.html',
+      '//elsewhere.example/a.html',
+      'https://elsewhere.example/a.html',
+      'mailto:a@example.com',
+      'javascript:void(0)',
+      'data:text/html,x',
+      'a.pdf',
+      'style.css',
+      `${'a'.repeat(MAX_SHARED_ARTIFACT_SITE_HREF_LENGTH)}.html`,
+    ])
+      expect(resolve('index.html', ignored)).toBeNull();
+  });
+
+  it('finds pages exactly, then case-insensitively', () => {
+    const bundle = bundleOf(['index.html', 'About.html', 'café.html']);
+    expect(findSharedArtifactSitePage(bundle, 'About.html')?.path).toBe(
+      'About.html',
+    );
+    expect(findSharedArtifactSitePage(bundle, 'about.html')?.path).toBe(
+      'About.html',
+    );
+    expect(findSharedArtifactSitePage(bundle, 'café.html')?.path).toBe(
+      'café.html',
+    );
+    expect(findSharedArtifactSitePage(bundle, 'missing.html')).toBeNull();
+  });
+
+  it('decides every navigation outcome', () => {
+    const bundle = bundleOf(['index.html', 'About.html', 'docs/index.html']);
+    const navigate = (current: string, href: string): unknown =>
+      resolveSharedArtifactSiteNavigation(bundle, current, href);
+    expect(navigate('index.html', 'about.html#team')).toEqual({
+      kind: 'page',
+      path: 'About.html',
+      fragment: 'team',
+    });
+    expect(navigate('index.html', 'docs/')).toEqual({
+      kind: 'page',
+      path: 'docs/index.html',
+      fragment: null,
+    });
+    expect(navigate('About.html', 'About.html#x')).toEqual({
+      kind: 'samePage',
+      fragment: 'x',
+    });
+    expect(navigate('index.html', './')).toEqual({
+      kind: 'samePage',
+      fragment: null,
+    });
+    expect(navigate('index.html', 'gone.html')).toEqual({
+      kind: 'missing',
+      path: 'gone.html',
+    });
+    // From a missing page, links still resolve against its path.
+    expect(navigate('docs/gone.html', '../index.html')).toEqual({
+      kind: 'page',
+      path: 'index.html',
+      fragment: null,
+    });
+    expect(navigate('index.html', 'https://example.com/')).toEqual({
+      kind: 'ignored',
+    });
+    expect(navigate('index.html', 'report.pdf')).toEqual({ kind: 'ignored' });
+  });
+
+  it('builds page addresses that round-trip through link resolution', () => {
+    expect(sharedArtifactSitePagePath(ARTIFACT, 'index.html')).toBe(
+      sharedArtifactSharePath(ARTIFACT),
+    );
+    expect(sharedArtifactSitePagePath(ARTIFACT, 'docs/index.html')).toBe(
+      `/share/artifacts/${ARTIFACT}/docs/index.html`,
+    );
+    const awkward = 'a b/c#d?e%fé.html';
+    const address = sharedArtifactSitePagePath(ARTIFACT, awkward);
+    expect(address).toBe(
+      `/share/artifacts/${ARTIFACT}/a%20b/c%23d%3Fe%25f%C3%A9.html`,
+    );
+    const pagePath = address.slice(`/share/artifacts/${ARTIFACT}/`.length);
+    expect(resolveSharedArtifactSiteLink('index.html', `/${pagePath}`)).toEqual(
+      {
+        path: awkward,
+        fragment: null,
+      },
+    );
   });
 });

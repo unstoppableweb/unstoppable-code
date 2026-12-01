@@ -26,10 +26,9 @@ const openSettingsPath = (path: string): void => {
 /**
  * The sidebar's top-of-rail Personal/organization switcher (CAN-4053): the
  * shared `SidebarContextRow` with the organization actions, as on the web
- * (`WebSidebarContextSwitcher`). Rendered only while the org-projects flag is
- * on and the account is signed in, not a guest, including an account with no
- * organizations (it then shows Personal); otherwise the top of the sidebar is
- * unchanged.
+ * (`WebSidebarContextSwitcher`). Rendered whenever the org-projects flag is
+ * on: signed out, as a guest, or with no organizations it shows Personal,
+ * whose actions need a signed-in account.
  */
 export function DesktopSidebarContextSwitcher({
   availability,

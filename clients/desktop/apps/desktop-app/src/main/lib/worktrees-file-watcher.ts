@@ -35,6 +35,8 @@ import { markDesktopW5ReadCacheDirty } from '../canopy-runtime/w5-read-cache-ser
 type ExternalSnapshotHandler = (
   workspaceId: string,
   worktrees: readonly WorktreeData[],
+  /** The rows of the last read, so cleanup keeps a removed row's keys. */
+  previousWorktrees: readonly WorktreeData[],
 ) => void;
 
 interface WorktreesFileWatcherEntry {
@@ -85,13 +87,30 @@ function enqueue(
   return entry.queue;
 }
 
-function announce(workspaceId: string, content: string | null): void {
+function readRows(
+  workspaceId: string,
+  content: string | null | undefined,
+): readonly WorktreeData[] {
+  return content
+    ? (parseWorktreesFileReconciliationSnapshot(content, workspaceId) ?? [])
+    : [];
+}
+
+function announce(
+  workspaceId: string,
+  content: string | null,
+  previousWorktrees: readonly WorktreeData[],
+): void {
   // Even malformed or missing files invalidate before reconciliation or
   // the renderer reload can read the old cached rows.
   markDesktopW5ReadCacheDirty([{ kind: 'worktrees', workspaceId }]);
   if (content !== null) {
-    const worktrees = parseWorktreesFileReconciliationSnapshot(content);
-    if (worktrees !== null) externalSnapshotHandler?.(workspaceId, worktrees);
+    const worktrees = parseWorktreesFileReconciliationSnapshot(
+      content,
+      workspaceId,
+    );
+    if (worktrees !== null)
+      externalSnapshotHandler?.(workspaceId, worktrees, previousWorktrees);
   }
   publishWorktreeLifecycleChange('worktree-list-membership');
   const event: WorktreesFileChangedEvent = { workspaceId };
@@ -107,8 +126,9 @@ function enqueueCheck(
     if (!running(entry)) return;
     const content = await readWorktreesFileContent(workspaceId);
     if (!running(entry) || content === entry.lastContent) return;
+    const previousWorktrees = readRows(workspaceId, entry.lastContent);
     entry.lastContent = content;
-    announce(workspaceId, content);
+    announce(workspaceId, content, previousWorktrees);
   });
 }
 
@@ -213,7 +233,12 @@ function startWatcher(
       delivered !== undefined
         ? !worktreesContentHoldsRows(workspaceId, content, delivered)
         : retired?.lastContent !== undefined && content !== retired.lastContent;
-    if (unannounced) announce(workspaceId, content);
+    if (unannounced)
+      announce(
+        workspaceId,
+        content,
+        delivered ?? readRows(workspaceId, retired?.lastContent),
+      );
   });
 }
 

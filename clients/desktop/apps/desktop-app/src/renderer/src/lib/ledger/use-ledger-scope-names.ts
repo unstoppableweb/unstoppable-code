@@ -6,6 +6,7 @@ import {
   describeLedgerScope,
   type LedgerFeedScopeSources,
 } from '@/lib/ledger/ledger-feed-scopes';
+import { useArchivedWorktreeNameSources } from '@/lib/worktreeNameForId';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
@@ -31,6 +32,8 @@ export function useLedgerScopeNames(): LedgerScopeNaming {
         sidebarEntriesByProject: state.sidebarEntriesByProject,
       })),
     );
+  // Names archived worktrees from summaries already loaded; never loads them.
+  const archivedWorktrees = useArchivedWorktreeNameSources();
   const sources = useMemo(
     (): LedgerFeedScopeSources => ({
       projects,
@@ -39,6 +42,7 @@ export function useLedgerScopeNames(): LedgerScopeNaming {
         [activeChatProjectId]: workEntries,
       },
       organizations,
+      archivedWorktrees,
     }),
     [
       projects,
@@ -46,6 +50,7 @@ export function useLedgerScopeNames(): LedgerScopeNaming {
       activeChatProjectId,
       workEntries,
       organizations,
+      archivedWorktrees,
     ],
   );
   const describeScope = useCallback(

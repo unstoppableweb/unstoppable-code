@@ -7,7 +7,10 @@ import {
   useState,
 } from 'react';
 import { unwrapShareOperationResult } from '@/lib/sharing/share-operation-result';
-import { agentSharePath } from '@canopy/protocol/agents';
+import {
+  agentSharePath,
+  serializeSharedAgentForHash,
+} from '@canopy/protocol/agents';
 import type { PipelinePackageRef } from '@canopy/protocol/pipelines';
 import type {
   AgentModelDefinition,
@@ -40,6 +43,8 @@ import {
   readSharedResourceErrorStatus,
 } from '@/lib/sharedResourceErrors';
 import { canManagePublicLink } from '@/components/shared/share/canManagePublicLink';
+import { unpublishedWhenDifferent } from '@/lib/sharing/unpublished-changes';
+import { sha256Hex } from '@/lib/sharing/content-hash';
 
 const AGENTS_CRUD_CAPABILITY = 'agents-crud-v1';
 const SHARE_SCOPES: readonly ShareResourceScope[] = [
@@ -153,16 +158,48 @@ export function ShareAgentModal({
     };
   }, [agent.id, catalogLoading]);
 
+  const document = useMemo(
+    (): SharedAgentDocument => ({
+      version: 1,
+      id: agent.id,
+      name: agent.name,
+      baseModel: agent.baseModel,
+      instructions: agent.instructions,
+      plugins: shareablePlugins.plugins,
+    }),
+    [
+      agent.baseModel,
+      agent.id,
+      agent.instructions,
+      agent.name,
+      shareablePlugins.plugins,
+    ],
+  );
+  // The cloud's hash of the document a share would send (CAN-8242). Only
+  // known once the plugin catalog has loaded, since it decides the plugins.
+  const [localContentHash, setLocalContentHash] = useState<string | null>(null);
+  // A string, so a re-derived but equal document doesn't hash again.
+  const hashInput = useMemo(
+    () => serializeSharedAgentForHash(document),
+    [document],
+  );
+  useEffect(() => {
+    setLocalContentHash(null);
+    if (catalogLoading) return undefined;
+    let cancelled = false;
+    void sha256Hex(hashInput).then(
+      (hash) => {
+        if (!cancelled) setLocalContentHash(hash);
+      },
+      () => undefined,
+    );
+    return (): void => {
+      cancelled = true;
+    };
+  }, [catalogLoading, hashInput]);
+
   const share = useCallback(
     async (input: ShareResourceShareInput): Promise<ShareResourceOutcome> => {
-      const document: SharedAgentDocument = {
-        version: 1,
-        id: agent.id,
-        name: agent.name,
-        baseModel: agent.baseModel,
-        instructions: agent.instructions,
-        plugins: shareablePlugins.plugins,
-      };
       const selection = input.packageSelection;
       let capabilityPackage: PipelinePackageRef | undefined;
       let committedPackageUploadId: string | undefined;
@@ -287,7 +324,13 @@ export function ShareAgentModal({
         ...(publicLinkFailed ? { publicLinkFailed: true } : {}),
       };
     },
-    [agent, remoteDetail, shareablePlugins.plugins],
+    [
+      agent.remoteAccountId,
+      agent.remoteContentHash,
+      agent.remoteId,
+      document,
+      remoteDetail,
+    ],
   );
 
   const retryPublicLink = useCallback(
@@ -354,7 +397,11 @@ export function ShareAgentModal({
   );
 
   const existingShare = remoteDetail
-    ? deriveExistingShare({ ...remoteDetail, link: remoteLink })
+    ? deriveExistingShare({
+        ...remoteDetail,
+        link: remoteLink,
+        ...unpublishedWhenDifferent(localContentHash, remoteDetail.contentHash),
+      })
     : undefined;
 
   return (
@@ -374,6 +421,10 @@ export function ShareAgentModal({
       retryPublicLink={retryPublicLink}
       {...(canManagePublicLink(remoteDetail)
         ? { revokePublicLink: revokePublicShare }
+        : {})}
+      unshareId={remoteDetail?.canDelete ? remoteDetail.id : null}
+      {...(onPublicLinkRemoved
+        ? { onStoppedSharing: onPublicLinkRemoved }
         : {})}
       onClose={onClose}
       onOpenAccountSettings={onOpenAccountSettings}

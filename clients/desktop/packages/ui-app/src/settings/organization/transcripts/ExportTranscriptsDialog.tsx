@@ -81,8 +81,10 @@ function filterParams(
 function tooLargeCopy(estimate: OrgTranscriptExportEstimateResult): string {
   if (estimate.sessionCount > estimate.sessionLimit)
     return `This matches ${formatCount(estimate.sessionCount)} sessions. Exports hold up to ${formatCount(estimate.sessionLimit)}, so narrow the date range.`;
-  // Under the session cap but over the size cap.
-  return `This matches about ${formatTranscriptBytes(estimate.approximateBytes)}. Exports hold up to 1 GB, so narrow the date range.`;
+  // Under the session cap but over how much transcript one export can read.
+  // That amount isn't a size people see anywhere, and the download estimate
+  // is far below the download cap here, so the copy names no size.
+  return 'This is more than one export can process. Narrow the date range.';
 }
 
 function newIdempotencyKey(): string {
@@ -200,6 +202,7 @@ export function ExportTranscriptsDialog({
       footer={
         <div className="flex justify-end">
           <Button
+            size="compact"
             variant="primary"
             loading={starting}
             loadingLabel="Starting export…"
@@ -228,10 +231,10 @@ export function ExportTranscriptsDialog({
           <Fact label="Matches" dataTestId="transcripts-export-matches">
             {ready === null ? (
               <InlineMeasuredSkeleton>
-                {`${sessionCountLabel(24)}, about ${formatTranscriptBytes(524288)}`}
+                {`${sessionCountLabel(24)}, about ${formatTranscriptBytes(524288)} to download`}
               </InlineMeasuredSkeleton>
             ) : (
-              `${sessionCountLabel(ready.sessionCount)}, about ${formatTranscriptBytes(ready.approximateBytes)}`
+              `${sessionCountLabel(ready.sessionCount)}, about ${formatTranscriptBytes(ready.approximateBytes)} to download`
             )}
           </Fact>
         </FactList>

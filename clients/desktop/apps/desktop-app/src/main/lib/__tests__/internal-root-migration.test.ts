@@ -106,6 +106,7 @@ import {
   hostPlatformServices,
 } from '@canopy/core-platform';
 import { DatabaseSync } from 'node:sqlite';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { LedgerRepository } from '@canopy/desktop-shared/node/ledger';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import canopy from '../../../../../../brands/canopy/brand.json';
@@ -4337,7 +4338,20 @@ jobs:
           'utf8',
         ),
       ),
-    ).toEqual(JSON.parse(list));
+      // Relocation writes the destination list as version 2; the row keeps
+      // its name as display name and storage key.
+    ).toEqual({
+      version: 2,
+      worktrees: [
+        {
+          uuid: deriveWorktreeUuid('fixture', 'gone', 'today'),
+          displayName: 'gone',
+          storageKey: 'gone',
+          branchName: 'gone',
+          createdAt: 'today',
+        },
+      ],
+    });
   });
 
   test('unproven repository refusal names workspace, field and relative path', async () => {
@@ -10852,27 +10866,15 @@ jobs:
         })),
       );
       const report = await reportInternalRootCleanup(identity, false, host);
-      expect(report.entries.map((entry) => entry.path).sort()).toEqual(
-        sidecars.map((folder) => join(identity.source, folder, 'gone')).sort(),
-      );
-      expect(
-        report.entries.every(
-          (entry) =>
-            entry.category === 'orphaned-worktree-data' &&
-            entry.disposition === 'review before deleting',
-        ),
-      ).toBe(true);
-      expect(report.reclaimableBytes).toBe(
-        sidecars.reduce(
-          (sum, folder) => sum + Buffer.byteLength(`${folder}/gone`),
-          0,
+      // Duplicate worktree IDs make the whole list unreadable on this branch,
+      // so the workspace is skipped and every sidecar, `gone` included, is kept.
+      expect(report.entries).toEqual([]);
+      expect(report.reclaimableBytes).toBe(0);
+      expect(report.warnings.join('\n')).toContain(
+        JSON.stringify(
+          join(identity.source, 'workspaces/fixture/worktrees.json'),
         ),
       );
-      expect(report.warnings.join('\n')).toContain('worktrees.json');
-      for (const folder of sidecars)
-        expect(report.warnings.join('\n')).toContain(
-          JSON.stringify(join(identity.source, folder, retainedId)),
-        );
       for (const item of before) {
         const path = join(identity.source, item.path);
         expect(await readFile(path, 'utf8')).toBe(payloads.get(item.path));
@@ -11624,14 +11626,31 @@ jobs:
           operation: item.record.operation,
         });
       }
-      for (const dataRoot of [identity.source, identity.destination]) {
-        expect(
-          await readFile(
-            join(dataRoot, 'workspaces', 'fixture', filename),
-            'utf8',
-          ),
-        ).toBe(current);
-      }
+      expect(
+        await readFile(
+          join(identity.source, 'workspaces', 'fixture', filename),
+          'utf8',
+        ),
+      ).toBe(current);
+      const copied = await readFile(
+        join(identity.destination, 'workspaces', 'fixture', filename),
+        'utf8',
+      );
+      // Relocation writes the destination list as version 2.
+      if (filename === 'worktrees.json')
+        expect(JSON.parse(copied)).toEqual({
+          version: 2,
+          worktrees: [
+            {
+              uuid: deriveWorktreeUuid('fixture', 'cli-added', 'today'),
+              displayName: 'cli-added',
+              storageKey: 'cli-added',
+              branchName: 'cli-added',
+              createdAt: 'today',
+            },
+          ],
+        });
+      else expect(copied).toBe(current);
       expect(
         (await diagnoseW5State(identity.source, 'w5-owned')).files.filter(
           (issue) => !isToleratedInternalRootW5Issue(issue),
@@ -11642,21 +11661,23 @@ jobs:
           readOnly: true,
         });
         try {
+          // The destination log also records relocation's own list write, so
+          // find the adoption by the adopted file's path.
           expect(
             db
               .prepare(
-                'SELECT new_fingerprint FROM w5_commit_files ORDER BY commit_id DESC LIMIT 1',
+                'SELECT new_fingerprint FROM w5_commit_files WHERE path = ? ORDER BY commit_id DESC LIMIT 1',
               )
-              .get(),
+              .get(path),
           ).toMatchObject({
             new_fingerprint: fingerprintW5File(current),
           });
           expect(
             db
               .prepare(
-                'SELECT state, operation FROM w5_commits ORDER BY commit_id DESC LIMIT 1',
+                'SELECT c.state, c.operation FROM w5_commits c JOIN w5_commit_files f ON f.commit_id = c.commit_id WHERE f.path = ? ORDER BY c.commit_id DESC LIMIT 1',
               )
-              .get(),
+              .get(path),
           ).toMatchObject({
             state: 'applied',
             operation: 'internal-root-migration.adopt-legacy-metadata',
@@ -12022,10 +12043,20 @@ jobs:
       const copiedList: unknown = JSON.parse(
         await readFile(join(destinationWorkspace, 'worktrees.json'), 'utf8'),
       );
+      const keepCreatedAt = item.record.createdAt;
+      if (keepCreatedAt === undefined)
+        throw new Error('Fixture journal has no creation time');
+      // Relocation writes the destination list as version 2.
       expect(copiedList).toEqual({
-        version: 1,
+        version: 2,
         worktrees: [
-          { id: 'keep', branchName: 'keep', createdAt: item.record.createdAt },
+          {
+            uuid: deriveWorktreeUuid('fixture', 'keep', keepCreatedAt),
+            displayName: 'keep',
+            storageKey: 'keep',
+            branchName: 'keep',
+            createdAt: item.record.createdAt,
+          },
         ],
       });
       expect(

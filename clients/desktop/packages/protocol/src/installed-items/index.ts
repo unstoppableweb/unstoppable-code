@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { UnifiedEntryRef } from '../unified-entry';
+import { isWorkspaceContext } from '../workspace-context';
 
 export { normalizeInstalledAt, parseInstalledAt } from './installed-at';
 
@@ -284,17 +285,47 @@ export type InstalledItemSnapshotEntry = z.infer<
   typeof InstalledItemSnapshotEntrySchema
 >;
 export type InstalledItemSnapshot = z.infer<typeof InstalledItemSnapshotSchema>;
+export const InstalledItemStatusContextSchema = z
+  .discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('personal') }),
+    z.strictObject({
+      kind: z.literal('organization'),
+      organizationId: z.string(),
+    }),
+  ])
+  .refine(isWorkspaceContext);
+export const ListInstalledItemStatusRequestSchema = z.strictObject({
+  context: InstalledItemStatusContextSchema,
+  expectedWorkspaceRevision: z.number().int().nonnegative().optional(),
+  expectedAccountEpoch: z.number().int().nonnegative().optional(),
+});
+export type ListInstalledItemStatusRequest = z.infer<
+  typeof ListInstalledItemStatusRequestSchema
+>;
+export const ListInstalledItemStatusArgsSchema = z.union([
+  z.tuple([]),
+  z.tuple([ListInstalledItemStatusRequestSchema]),
+]);
+
 export const SetInstalledItemStatusRequestSchema = z
   .object({
     target: InstalledItemTargetSchema,
     status: InstalledItemStatusSchema,
+    context: InstalledItemStatusContextSchema.optional(),
+    expectedWorkspaceRevision: z.number().int().nonnegative().optional(),
+    expectedAccountEpoch: z.number().int().nonnegative().optional(),
   })
   .strict();
 export type SetInstalledItemStatusRequest = z.infer<
   typeof SetInstalledItemStatusRequestSchema
 >;
 export const UninstallInstalledItemRequestSchema = z
-  .object({ target: InstalledItemUninstallTargetSchema })
+  .object({
+    target: InstalledItemUninstallTargetSchema,
+    context: InstalledItemStatusContextSchema.optional(),
+    expectedWorkspaceRevision: z.number().int().nonnegative().optional(),
+    expectedAccountEpoch: z.number().int().nonnegative().optional(),
+  })
   .strict();
 export type UninstallInstalledItemRequest = z.infer<
   typeof UninstallInstalledItemRequestSchema

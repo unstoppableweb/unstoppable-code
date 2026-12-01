@@ -1,0 +1,288 @@
+'use client';
+
+import { memo, useCallback, type JSX, type ReactNode } from 'react';
+import type { BotsSnapshot, BotsWriteFailureReason } from '@canopy/app-core';
+import {
+  deriveBotsHidden,
+  deriveBotsSection,
+  type BotsSidebarActions,
+} from '@canopy/app-state/bots';
+import type { BotRecord } from '@canopy/protocol/canopy-core/core';
+import {
+  ActionMenuItems,
+  BotGlyph,
+  Notice,
+  RailIconButton,
+  RailSectionHeader,
+  WorkEntryRow,
+  type WorkEntryRowCompactAction,
+  type WorkEntryRowMenuContext,
+} from '@canopy/ui-shared/components';
+import { BulletListIcon, EyeOffIcon } from '@canopy/ui-shared/icons/AppIcons';
+import {
+  BotsSectionMenu,
+  botRowMenuItems,
+  botsWriteFailureCopy,
+  type BotsMenuProject,
+} from './bot-sidebar-menus';
+import { BOTS_COPY } from './bots-copy';
+
+const NO_PROJECTS: readonly BotsMenuProject[] = [];
+
+/** A section row's second hover action: it hides the row, never archives. */
+const HIDE_FROM_SIDEBAR_ACTION: WorkEntryRowCompactAction = {
+  label: BOTS_COPY.hideFromSidebar,
+  icon: EyeOffIcon,
+  testIdSuffix: '-hide-button',
+};
+
+/** A Bot row's live state, as on a Work Entry row. */
+export interface BotRowStatus {
+  readonly working?: boolean;
+  readonly hasUnread?: boolean;
+  readonly hasPendingQuestion?: boolean;
+}
+
+/**
+ * Where a Bot was opened from: a pinned row passes its project, so the
+ * composer can offer it as context (02-product-and-ux.md › Bot workspace).
+ */
+export interface BotOpenOrigin {
+  readonly pinnedProjectId: string;
+}
+
+export interface BotsSidebarSectionProps {
+  /** The window's Bot registry snapshot (`useSharedBotsSnapshot`). */
+  readonly snapshot: BotsSnapshot;
+  readonly collapsed: boolean;
+  readonly onCollapsedChange: (collapsed: boolean) => void;
+  /** The Bot whose row is the current destination. */
+  readonly selectedBotId: string | null;
+  readonly onOpenBot: (botId: string) => void;
+  /** The header's list icon; omitted, the icon is absent. */
+  readonly onOpenBotsList?: () => void;
+  /** Live status for a Bot row (working, unread, question). */
+  readonly statusFor?: (botId: string) => BotRowStatus | undefined;
+  /**
+   * Rows the host lists under one Bot's row while the section is expanded,
+   * such as the default Bot's chats.
+   */
+  readonly renderBotChildren?: (botId: string) => ReactNode;
+  /**
+   * The person's placement writes (BOTS-08). Omitted or not writable, every
+   * row and the header render read-only, without menus.
+   */
+  readonly actions?: BotsSidebarActions;
+  /** Projects a Bot can be pinned to, for Pin to project. */
+  readonly projects?: readonly BotsMenuProject[];
+  /** The last placement write's failure, until dismissed. */
+  readonly writeFailure?: BotsWriteFailureReason | null;
+  readonly onDismissWriteFailure?: () => void;
+  readonly touch?: boolean;
+}
+
+export interface BotSidebarRowProps {
+  readonly bot: BotRecord;
+  readonly selected: boolean;
+  readonly status: BotRowStatus | undefined;
+  readonly onOpenBot: (botId: string, origin?: BotOpenOrigin) => void;
+  readonly testIdPrefix: string;
+  readonly touch: boolean;
+  readonly actions?: BotsSidebarActions;
+  readonly projects?: readonly BotsMenuProject[];
+  /** Set on a row pinned under this project (its menu unpins it there). */
+  readonly pinnedProjectId?: string;
+}
+
+/**
+ * One Bot row: the shared Work Entry row with the Bot's glyph in its leading
+ * slot. It is not the sticky selected-item pin's row, so the active chat
+ * keeps its pin.
+ */
+export const BotSidebarRow = memo(function BotSidebarRow({
+  bot,
+  selected,
+  status,
+  onOpenBot,
+  testIdPrefix,
+  touch,
+  actions,
+  projects = NO_PROJECTS,
+  pinnedProjectId,
+}: BotSidebarRowProps): JSX.Element {
+  const open = useCallback(
+    (): void =>
+      pinnedProjectId === undefined
+        ? onOpenBot(bot.botId)
+        : onOpenBot(bot.botId, { pinnedProjectId }),
+    [bot, onOpenBot, pinnedProjectId],
+  );
+  const writable = actions?.writable === true;
+  const pending = actions?.pendingBotIds.has(bot.botId) === true;
+  // A section row's hover shows Pin to top and Hide from sidebar (hides the
+  // row only; the Bot keeps running; Archive is in its menu); a pinned
+  // copy under a project keeps only its menu.
+  const sectionRow = writable && pinnedProjectId === undefined;
+  const renderMenuItems =
+    writable && actions !== undefined
+      ? (menu: WorkEntryRowMenuContext): ReactNode => (
+          <ActionMenuItems
+            items={botRowMenuItems({
+              bot,
+              actions,
+              projects,
+              pinnedProjectId,
+              testIdFor: menu.testIdFor,
+            })}
+            onSelect={(item): void => {
+              menu.close();
+              item.onSelect?.();
+            }}
+          />
+        )
+      : undefined;
+  return (
+    <WorkEntryRow
+      title={bot.name}
+      testId={`${testIdPrefix}${bot.botId}`}
+      entryId={bot.botId}
+      stickySelection={false}
+      leadingGlyph={<BotGlyph value={bot.glyph} size="xs" />}
+      selected={selected}
+      working={status?.working === true}
+      hasUnread={!selected && status?.hasUnread === true}
+      hasPendingQuestion={status?.hasPendingQuestion === true}
+      pinnedToTop={bot.pinnedToTop}
+      hoverActions="compact"
+      onOpen={open}
+      touchTarget={touch}
+      {...(sectionRow && actions !== undefined
+        ? {
+            onTogglePin: (next: boolean): void =>
+              actions.setPinnedToTop(bot, next),
+            onArchive: (): void => actions.hideFromSidebar(bot),
+            archiveAction: HIDE_FROM_SIDEBAR_ACTION,
+            ...(pending
+              ? { archiveDisabledReason: BOTS_COPY.writePending }
+              : {}),
+          }
+        : {})}
+      {...(renderMenuItems === undefined
+        ? {}
+        : { renderMenuItems, menuLabel: BOTS_COPY.rowMenuLabel })}
+    />
+  );
+});
+
+/**
+ * The Bots section above Projects (BOTS-08, decision D1): the shared rail
+ * section header and one shared Work Entry row per listed Bot, in the order
+ * `deriveBotsSection` gives (decision N8). Renders nothing while the
+ * snapshot is unavailable, so a host without Bots shows today's sidebar.
+ */
+export function BotsSidebarSection({
+  snapshot,
+  collapsed,
+  onCollapsedChange,
+  selectedBotId,
+  onOpenBot,
+  onOpenBotsList,
+  statusFor,
+  renderBotChildren,
+  actions,
+  projects = NO_PROJECTS,
+  writeFailure = null,
+  onDismissWriteFailure,
+  touch = false,
+}: BotsSidebarSectionProps): JSX.Element | null {
+  const model = deriveBotsSection(snapshot);
+  const writable = actions?.writable === true;
+  const toggle = useCallback(
+    (): void => onCollapsedChange(!collapsed),
+    [collapsed, onCollapsedChange],
+  );
+  if (model === null) return null;
+  return (
+    <div
+      className="flex min-w-0 flex-col gap-px"
+      data-testid="sidebar-bots-section"
+    >
+      <RailSectionHeader
+        kind="projects"
+        label={BOTS_COPY.sectionLabel}
+        expanded={!collapsed}
+        touchTargets={touch}
+        data-testid="sidebar-bots-header"
+        toggleProps={{
+          'aria-label': collapsed
+            ? BOTS_COPY.expandSection
+            : BOTS_COPY.collapseSection,
+          'data-testid': 'sidebar-bots-toggle',
+          onClick: toggle,
+        }}
+        actions={
+          onOpenBotsList || writable ? (
+            <span className="-mr-0.5 ml-auto flex shrink-0 items-center">
+              {writable && actions !== undefined && (
+                <BotsSectionMenu
+                  hidden={deriveBotsHidden(snapshot)}
+                  actions={actions}
+                  touch={touch}
+                />
+              )}
+              {onOpenBotsList && (
+                <RailIconButton
+                  icon={BulletListIcon}
+                  aria-label={BOTS_COPY.openList}
+                  title={BOTS_COPY.openList}
+                  data-testid="sidebar-bots-list"
+                  tone="section"
+                  hoverSurface
+                  revealOnItemHover={!touch}
+                  coarsePointerTarget
+                  onClick={onOpenBotsList}
+                />
+              )}
+            </span>
+          ) : undefined
+        }
+      />
+      {writeFailure !== null && (
+        <Notice
+          intent="attention"
+          announcement="assertive"
+          title={BOTS_COPY.writeFailedTitle}
+          data-testid="sidebar-bots-write-failure"
+          {...(onDismissWriteFailure
+            ? {
+                onDismiss: onDismissWriteFailure,
+                dismissLabel: BOTS_COPY.dismissWriteFailure,
+                dismissTestId: 'sidebar-bots-write-failure-dismiss',
+              }
+            : {})}
+        >
+          {botsWriteFailureCopy(writeFailure)}
+        </Notice>
+      )}
+      {!collapsed && (
+        <div className="flex flex-col gap-px" data-testid="sidebar-bots-rows">
+          {model.rows.map((bot) => (
+            <div key={bot.botId} className="flex flex-col gap-px">
+              <BotSidebarRow
+                bot={bot}
+                selected={selectedBotId === bot.botId}
+                status={statusFor?.(bot.botId)}
+                onOpenBot={onOpenBot}
+                testIdPrefix="sidebar-bot-"
+                touch={touch}
+                actions={actions}
+                projects={projects}
+              />
+              {renderBotChildren?.(bot.botId)}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

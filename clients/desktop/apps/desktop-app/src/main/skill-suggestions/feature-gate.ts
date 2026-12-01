@@ -5,8 +5,12 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 
 /**
  * The single gate every repeat-task skill suggestion entry point checks
- * (CAN-385). The LaunchDarkly flag is the master switch; the
- * `skillSuggestionsEnabled` preference only opts out on top of it.
+ * (CAN-385). The LaunchDarkly flag is the kill switch. The person's
+ * preference is the `skillSuggestionsEnabled` opt-out
+ * (`isSkillSuggestionsOptedIn`); only that opt-out purges. The "Show
+ * suggestions" switch in Settings never writes it: the switch off and a
+ * dismissed kind pause (`setSkillSuggestionsSourceAllowed`), which stops
+ * recording, surfacing and scans and keeps the history.
  *
  * - {@link isSkillSuggestionsEnabled}: recording, surfacing and IPC.
  * - {@link isSkillSuggestionScanEnabled}: additionally off in E2E builds, for

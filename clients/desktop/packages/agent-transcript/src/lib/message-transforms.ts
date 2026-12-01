@@ -687,6 +687,12 @@ function mergeToolResultsFresh(
           ? { userMessageSource: msg.userMessageSource }
           : {}),
         ...(msg.cancelled === true ? { cancelled: true } : {}),
+        ...(msg.silent === true
+          ? {
+              silent: true,
+              ...(msg.silentInput ? { silentInput: msg.silentInput } : {}),
+            }
+          : {}),
       });
     }
   }

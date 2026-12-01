@@ -21,6 +21,7 @@ import {
 /** Read/decide/replace under one list lock; Git never holds it. */
 function repositoryFor(
   store: W5RecordImageStore,
+  workspaceId: string,
 ): WorktreeListRepository<WorktreeData> {
   return createW5RecordImageRepositories({
     root: getWorkspacesRootDir,
@@ -34,7 +35,11 @@ function repositoryFor(
       'trackedBaseBranch',
       'trackedRepoBaseBranches',
     ]),
-    readRow: (row) => ({ ...row, ...normalizeWorktree(row) }),
+    readRow: (row) => {
+      const worktree = normalizeWorktree(row, workspaceId);
+      if (!worktree) throw new WorktreeRegistryUnreadableError();
+      return { ...row, ...worktree };
+    },
   });
 }
 
@@ -46,7 +51,12 @@ export async function readCliWorktreeList(
     root: getWorkspacesRootDir,
     store,
   })
-    .worktrees<WorktreeData>((row) => ({ ...row, ...normalizeWorktree(row) }))
+    .worktrees<WorktreeData>((row) => {
+      // A row without a readable identity makes the list unreadable.
+      const worktree = normalizeWorktree(row, workspaceId);
+      if (!worktree) throw new WorktreeRegistryUnreadableError();
+      return { ...row, ...worktree };
+    })
     .read(workspaceId);
   if (
     read.authority === 'unreadable' ||
@@ -64,7 +74,7 @@ export function updateCliWorktreeList<T>(
   decide: (rows: WorktreeData[]) => { rows: WorktreeData[]; value: T },
 ): Promise<T> {
   return updateCliWorktreeListRepository(
-    repositoryFor(store),
+    repositoryFor(store, workspaceId),
     workspaceId,
     decide,
   );

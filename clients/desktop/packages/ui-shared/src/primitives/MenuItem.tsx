@@ -166,6 +166,16 @@ const SURFACE_PADDING_CLASS_NAMES: Record<MenuSurfacePadding, string> = {
 };
 
 /**
+ * The surface's hairline edge (CAN-8222). An outer ring, not an inset one:
+ * an inset ring paints under the surface's children, so a band that bleeds
+ * to the edge (a picker's search header, a popover footer, `padding="none"`
+ * content) would cover it. A ring is its own box-shadow layer, so it adds to
+ * `shadow-xl` instead of replacing it.
+ */
+const SURFACE_EDGE_CLASS_NAME =
+  'ring-[length:var(--border-hairline)] ring-line-secondary';
+
+/**
  * Canonical dropdown surface shared by desktop and web.
  *
  * The 12px outer radius, 4px inset, and 8px item radius form concentric
@@ -191,7 +201,7 @@ export const MenuSurface = forwardRef<HTMLDivElement, MenuSurfaceProps>(
         // as a container it draws no outline, which would otherwise be the
         // browser's default ring in the system accent colour. Its rows and
         // controls keep their own focus rings.
-        className={`${shell === 'bare' ? '' : 'rounded-lg bg-quaternary shadow-xl '}outline-none ${SURFACE_PADDING_CLASS_NAMES[padding]}${SURFACE_SHELL_CLASS_NAMES[shell]} ${className}`}
+        className={`${shell === 'bare' ? '' : `rounded-lg bg-quaternary shadow-xl ${SURFACE_EDGE_CLASS_NAME} `}outline-none ${SURFACE_PADDING_CLASS_NAMES[padding]}${SURFACE_SHELL_CLASS_NAMES[shell]} ${className}`}
         {...props}
       />
     );

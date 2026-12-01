@@ -289,6 +289,20 @@ const refusedAs = (
     retry: { kind: 'never' },
   });
 
+const objectMissing = new CanopyOperationError({
+  kind: 'failed_precondition',
+  code: 'worker.git.diff.objectMissing',
+  message: 'A read needs an object this repository does not have.',
+  retry: { kind: 'never' },
+});
+
+/** Revision 3's 48 MiB answer cap, as the daemon refuses it. */
+const overAnswerCap = new CanopyOperationError({
+  kind: 'resource_exhausted',
+  message: 'The comparison is too large for one result.',
+  retry: { kind: 'after_refresh', resource: 'repository' },
+});
+
 /** Telemetry is recorded after the current task. */
 const settle = (): Promise<void> =>
   new Promise((resolve) => setImmediate(resolve));
@@ -808,6 +822,35 @@ describe('daemon changed files under the background-service rule (CAN-4729)', ()
     expect(h.record.mock.calls).toEqual([['read_timed_out'], ['served']]);
   });
 
+  // Names JSON escapes heavily can pass revision 3's 48 MiB answer cap, which
+  // main's own reads do not have.
+  it("lists in process once for an answer over the daemon's cap, keeping its other exhaustions typed", async () => {
+    const h = harness();
+    h.attach(thisBuild);
+    h.query.mockRejectedValueOnce(overAnswerCap);
+    await expect(h.changeSet()).resolves.toBe(inProcessSample);
+    h.query.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'resource_exhausted',
+        message: 'Too many requests.',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(h.changeSet()).rejects.toMatchObject({
+      payload: { kind: 'resource_exhausted' },
+    });
+    h.query.mockResolvedValueOnce(diffAnswer);
+    await expect(h.changeSet()).resolves.not.toBe(inProcessSample);
+    expect(h.query).toHaveBeenCalledTimes(3);
+    expect(h.changeSetDirect).toHaveBeenCalledTimes(1);
+    expect(h.noteFallback).not.toHaveBeenCalled();
+    expect(h.record.mock.calls).toEqual([
+      ['too_large'],
+      ['refused'],
+      ['served'],
+    ]);
+  });
+
   it("keeps an older build's other refusals typed", async () => {
     const h = harness();
     h.attach(olderBuild);
@@ -923,38 +966,37 @@ describe('daemon changed files under the background-service rule (CAN-4729)', ()
 
   // After a refusal the in-process read is bounded by navigation, not the
   // deadline, as the unrouted read is.
-  it('cancels the in-process read after a refusal when the document navigates', async () => {
-    const h = harness();
-    h.attach(thisBuild);
-    h.query.mockRejectedValueOnce(
-      new CanopyOperationError({
-        kind: 'failed_precondition',
-        code: 'worker.git.diff.objectMissing',
-        message: 'A read needs an object this repository does not have.',
-        retry: { kind: 'never' },
-      }),
-    );
-    let release: () => void = () => undefined;
-    let reading: () => void = () => undefined;
-    const started = new Promise<void>((resolve) => {
-      reading = resolve;
-    });
-    h.changeSetDirect.mockImplementationOnce(() => {
-      reading();
-      return new Promise((resolve) => {
-        release = (): void => resolve(inProcessSample);
+  it.each([
+    ['object_missing', objectMissing],
+    ['too_large', overAnswerCap],
+  ])(
+    'cancels the in-process read after a %s refusal when the document navigates',
+    async (reason, refusal) => {
+      const h = harness();
+      h.attach(thisBuild);
+      h.query.mockRejectedValueOnce(refusal);
+      let release: () => void = () => undefined;
+      let reading: () => void = () => undefined;
+      const started = new Promise<void>((resolve) => {
+        reading = resolve;
       });
-    });
-    const sender = new FakeSender(1);
-    const pending = h.changeSet(diffParams, dir, sender);
-    await started;
-    sender.emit('did-navigate');
-    await expect(pending).rejects.toMatchObject({
-      payload: { kind: 'cancelled' },
-    });
-    release();
-    expect(h.record.mock.calls).toEqual([['object_missing']]);
-  });
+      h.changeSetDirect.mockImplementationOnce(() => {
+        reading();
+        return new Promise((resolve) => {
+          release = (): void => resolve(inProcessSample);
+        });
+      });
+      const sender = new FakeSender(1);
+      const pending = h.changeSet(diffParams, dir, sender);
+      await started;
+      sender.emit('did-navigate');
+      await expect(pending).rejects.toMatchObject({
+        payload: { kind: 'cancelled' },
+      });
+      release();
+      expect(h.record.mock.calls).toEqual([[reason]]);
+    },
+  );
 
   it('leaves Windows on the in-process read', async () => {
     const h = harness({ platform: 'win32' });

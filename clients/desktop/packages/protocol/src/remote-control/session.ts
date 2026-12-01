@@ -124,7 +124,16 @@ export const REMOTE_EVENTS = {
  * Version 1 is every release before this check. After a bump, run
  * `pnpm run remote-control:contract:write`; see docs/remote-control-protocol.md.
  */
-export const REMOTE_PROTOCOL_VERSION = 28;
+export const REMOTE_PROTOCOL_VERSION = 29;
+
+/**
+ * The first protocol a desktop controller reads `refusedSend` at: a send the
+ * host refused before saving anything, whose draft it hands back. It merged
+ * on 2026-11-13 while the protocol was 20, and 21 followed it, so every
+ * desktop at 21 or later reads it. Mobile and browser controllers don't, so
+ * a refusal reaches them as a failed call instead (CAN-8169).
+ */
+export const DESKTOP_SEND_REFUSAL_MIN_PROTOCOL_VERSION = 21;
 
 /**
  * The oldest host protocol the web's browser and hosted controllers accept,
@@ -135,6 +144,9 @@ export const REMOTE_PROTOCOL_VERSION = 28;
  * of every desktop one release behind.
  *
  * What pins it, so a bump's author can tell whether the floor must move:
+ * - 29 (worktree UUID identity): worktree rows carry `uuid` and `displayName`
+ *   instead of `id`, and worktree IDs are UUIDs. The web reads and sends that
+ *   shape; an older host would answer with name-keyed rows it then misreads.
  * - 19 (CAN-6187): `pipelines:execute`, a browser channel, takes `targetId`.
  *   An older host ignores it and would run a cloud run on that computer.
  * - 17: controller profiles. Host features (`controllerProfiles`,
@@ -146,7 +158,7 @@ export const REMOTE_PROTOCOL_VERSION = 28;
  * `REMOTE_PROTOCOL_VERSION` (docs/remote-control-protocol.md, "The web
  * controller floor").
  */
-export const WEB_CONTROLLER_MIN_PROTOCOL_VERSION = 19;
+export const WEB_CONTROLLER_MIN_PROTOCOL_VERSION = 29;
 
 /**
  * The `session.hello.controller.mode` of a desktop controller in one-window
@@ -166,6 +178,9 @@ export const DESKTOP_ONE_WINDOW_MODE = 'one-window';
  * one.
  *
  * What pins it, so a bump's author can tell whether the floor must move:
+ * - 29 (CAN-8003): worktree IDs become UUIDs. A computer on 28 or below
+ *   sends worktree names, and keeps them across a reconnect; a freed name can
+ *   name another worktree's checkout folder here.
  * - 26 (CAN-7758): one-window mode itself. A host on 25 or below has no
  *   one-window profile and refuses a desktop controller on another protocol.
  *
@@ -174,9 +189,11 @@ export const DESKTOP_ONE_WINDOW_MODE = 'one-window';
  * refusal already covers it; add the reason above. Never raise it just
  * because `REMOTE_PROTOCOL_VERSION` went up. It never exceeds
  * `REMOTE_PROTOCOL_VERSION` (docs/remote-control-protocol.md, "One-window
- * desktop controllers").
+ * desktop controllers"). `check:remote-control-controller-shapes` accepts an
+ * incompatible change to the list only with the floor raised and a reason
+ * line for the new floor (CAN-7763).
  */
-export const DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION = 26;
+export const DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION = 29;
 
 /** What a computer runs, as the other computer of a session sees it. */
 export const RemoteVersionSchema = z.object({
@@ -492,6 +509,23 @@ export const HelloResultSchema = z.object({
       /** The host honors typed steer intent in sends (chat_send_steer_intent_v1). */
       chatSendSteerIntent: z.boolean().optional(),
       /**
+       * The host serves Bot targets to this controller (CAN-7400): the
+       * `bots:list` registry read and Orchestrator operations addressed to a
+       * Bot's project. A property of the build, not of the Bots experiment:
+       * whether Bots are on now comes from the registry read. Absent means
+       * the host serves only the default Bot.
+       */
+      bots: z.boolean().optional(),
+      /**
+       * The host serves Archive and Unarchive of a custom Bot to this
+       * controller (CAN-8299): `bots:archive`, `bots:unarchive` and
+       * `bots:archive-progress`. An archive stops all of the Bot's activity
+       * first and archives it only when all of it stopped. A property of the
+       * build, sent only with `bots`. Absent means the controller sends no
+       * archive request.
+       */
+      botsArchive: z.boolean().optional(),
+      /**
        * The host carries web preview tunnel streams for this controller.
        * Absent means unsupported.
        */
@@ -755,8 +789,8 @@ export function argumentsRefusedMessage(channel: string): string {
 }
 
 /**
- * A host refusing a browser's harness setup call (gap 1 of CAN-6718) on a
- * channel it does serve, because the arguments fail the channel's browser
+ * A host refusing a browser's harness setup or installed-item status call
+ * on a served channel because the arguments fail the channel's browser
  * policy (`browserInvocationAllowed`). A missing channel stays
  * {@link RemoteChannelUnavailableError}, so only that one reads as an older
  * computer. Other channels' argument policies still answer

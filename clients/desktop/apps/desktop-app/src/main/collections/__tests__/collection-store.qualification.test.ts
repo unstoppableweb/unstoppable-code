@@ -21,10 +21,19 @@ import type {
   CollectionIndexFile,
 } from '@canopy/desktop-shared/types/collections';
 import type * as AtomicFile from '../../lib/atomic-file';
+import type * as ResourceInstallContext from '../../lib/resource-install-context';
 import { getDataDir } from '../../lib/paths';
 import type * as StoreModule from '../collection-store';
 
-const mockContext = { enabled: false, state: 'context-1' };
+const mockContext = {
+  enabled: false,
+  state: 'context-1',
+  explicitFailure: null as Error | null,
+  explicitFailAt: undefined as number | undefined,
+  explicitCalls: [] as Array<unknown>,
+  accountFailure: null as Error | null,
+};
+const mockAmbientContextCalls: unknown[] = [];
 jest.mock('../../lib/resource-context', () => ({
   resourceContextEnabled: (): boolean => mockContext.enabled,
   resourceContextSnapshot: (): Promise<string> =>
@@ -33,25 +42,154 @@ jest.mock('../../lib/resource-context', () => ({
     snapshot === mockContext.state
       ? Promise.resolve()
       : Promise.reject(new Error('context-mismatch')),
+  resourceAccountSnapshot: (): Promise<number> =>
+    mockContext.accountFailure
+      ? Promise.reject(mockContext.accountFailure)
+      : Promise.resolve(1),
+  assertResourceAccountSnapshot: (): Promise<void> => Promise.resolve(),
+  assertResourceContextForContext: (
+    _resource: unknown,
+    context: unknown,
+  ): Promise<void> => {
+    mockContext.explicitCalls.push(context);
+    return mockContext.explicitFailure ||
+      mockContext.explicitFailAt === mockContext.explicitCalls.length
+      ? Promise.reject(
+          mockContext.explicitFailure ?? new Error('explicit access revoked'),
+        )
+      : Promise.resolve();
+  },
+  assertResourceContext: (resource: unknown): Promise<void> => {
+    mockAmbientContextCalls.push(resource);
+    return Promise.resolve();
+  },
 }));
 
-const mockAuthorization = { localManagement: true };
+const mockAuthorization = {
+  installed: 'local' as 'local' | 'installed',
+  installedFailure: null as Error | null,
+  useRealInstalledAssertion: false,
+  installedBinding: undefined as
+    | {
+        accountId: string;
+        receipt: {
+          family: string;
+          remoteId: string;
+          shareScope: 'private' | 'organization';
+          ownerContext:
+            | { kind: 'personal' }
+            | { kind: 'organization'; organizationId: string };
+          hash: string;
+          authorizedAt: string;
+          localResourceIds: string[];
+        };
+      }
+    | undefined,
+  localManagement: 'local' as 'local' | 'installed',
+  localManagementFailure: null as Error | null,
+  localManagementFailAt: undefined as number | undefined,
+  localManagementCalls: [] as Array<unknown>,
+  personalOrigin: 'local' as 'local' | 'personal' | 'excluded',
+  personalOriginFailure: null as Error | null,
+  useRealRecord: false,
+  recordedInstalls: [] as unknown[],
+};
+jest.mock('../../lib/canopy-cloud-account-store', () => ({
+  subscribeCanopyCloudAccountChanges: jest.fn(),
+  readCanopyCloudAccountWithStatus: (): Promise<object> =>
+    Promise.resolve({
+      status: 'ok',
+      entry: {
+        account: { id: 'account' },
+        personalOrganizationId: 'personal-org',
+      },
+    }),
+}));
+jest.mock('../../lib/resource-install-receipts', () => ({
+  createResourceInstallReceiptsStore: (): object => ({
+    findLocal: (): unknown =>
+      Promise.resolve(mockAuthorization.installedBinding),
+    record: async (
+      receipt: unknown,
+      validateCurrent?: () => Promise<void>,
+    ): Promise<void> => {
+      await validateCurrent?.();
+      mockAuthorization.recordedInstalls.push(receipt);
+    },
+  }),
+}));
 jest.mock('../../lib/resource-install-context', () => ({
-  assertInstalledResourceContext: (): Promise<void> => Promise.resolve(),
-  assertLocalCollectionManagementContext: (): Promise<void> =>
-    mockAuthorization.localManagement
-      ? Promise.resolve()
-      : Promise.reject(new Error('resource-context-denied')),
-  recordResourceInstall: (): Promise<void> => Promise.resolve(),
+  classifyInstalledResourceBinding: (): Promise<'local' | 'installed'> =>
+    Promise.resolve(mockAuthorization.installed),
+  assertInstalledResourceContext: (...args: unknown[]): Promise<unknown> => {
+    if (mockAuthorization.installedFailure)
+      return Promise.reject(mockAuthorization.installedFailure);
+    return mockAuthorization.useRealInstalledAssertion
+      ? (Reflect.apply(
+          jest.requireActual<typeof ResourceInstallContext>(
+            '../../lib/resource-install-context',
+          ).assertInstalledResourceContext,
+          undefined,
+          args,
+        ) as Promise<unknown>)
+      : Promise.resolve(mockAuthorization.installed);
+  },
+  assertLocalCollectionManagementContext: (
+    _id: string,
+    context?: unknown,
+  ): Promise<'local' | 'installed'> => {
+    mockAuthorization.localManagementCalls.push(context);
+    return mockAuthorization.localManagementFailure ||
+      mockAuthorization.localManagementFailAt ===
+        mockAuthorization.localManagementCalls.length
+      ? Promise.reject(
+          mockAuthorization.localManagementFailure ??
+            new Error('management authorization revoked'),
+        )
+      : Promise.resolve(mockAuthorization.localManagement);
+  },
+  recordResourceInstall: (...args: unknown[]): Promise<void> =>
+    mockAuthorization.useRealRecord
+      ? (Reflect.apply(
+          jest.requireActual<typeof ResourceInstallContext>(
+            '../../lib/resource-install-context',
+          ).recordResourceInstall,
+          undefined,
+          args,
+        ) as Promise<void>)
+      : Promise.resolve(),
   classifyInstalledResourceOrigin: (): Promise<string> =>
-    Promise.resolve('local'),
+    mockAuthorization.personalOriginFailure
+      ? Promise.reject(mockAuthorization.personalOriginFailure)
+      : Promise.resolve(mockAuthorization.personalOrigin),
 }));
 jest.mock('../../canopy-cloud/shared-item-subscriptions', () => ({
   recordSharedItemInstall: jest.fn(),
   recordSharedItemUninstall: jest.fn(),
 }));
+const mockSharedCollection = jest.fn();
+let mockSharedCollectionAmbientFailure: Error | null = null;
+const mockSharedCollectionContexts: unknown[] = [];
 jest.mock('../canopy-server-client', () => ({
-  getSharedCollection: jest.fn(),
+  getSharedCollection: (...args: unknown[]): unknown =>
+    mockSharedCollectionAmbientFailure
+      ? Promise.reject(mockSharedCollectionAmbientFailure)
+      : mockSharedCollection(...args),
+  getSharedCollectionForContext: (
+    collectionId: string,
+    context: unknown,
+  ): Promise<unknown> => {
+    mockSharedCollectionContexts.push(context);
+    mockContext.explicitCalls.push(context);
+    if (
+      mockContext.explicitFailure ||
+      mockContext.explicitFailAt === mockContext.explicitCalls.length
+    )
+      return Promise.reject(
+        mockContext.explicitFailure ?? new Error('explicit access revoked'),
+      );
+    return Promise.resolve(mockSharedCollection(collectionId));
+  },
 }));
 
 const mockSignals: string[] = [];
@@ -227,7 +365,26 @@ beforeEach(() => {
   rmSync(bundlesDir(), { recursive: true, force: true });
   mockContext.enabled = false;
   mockContext.state = 'context-1';
-  mockAuthorization.localManagement = true;
+  mockContext.explicitFailure = null;
+  mockContext.explicitFailAt = undefined;
+  mockContext.explicitCalls = [];
+  mockContext.accountFailure = null;
+  mockAuthorization.installed = 'local';
+  mockAuthorization.installedFailure = null;
+  mockAuthorization.useRealInstalledAssertion = false;
+  mockAuthorization.installedBinding = undefined;
+  mockAuthorization.localManagement = 'local';
+  mockAuthorization.localManagementFailure = null;
+  mockAuthorization.localManagementFailAt = undefined;
+  mockAuthorization.localManagementCalls = [];
+  mockAuthorization.personalOrigin = 'local';
+  mockAuthorization.personalOriginFailure = null;
+  mockAuthorization.useRealRecord = false;
+  mockAuthorization.recordedInstalls = [];
+  mockAmbientContextCalls.length = 0;
+  mockSharedCollection.mockReset();
+  mockSharedCollectionAmbientFailure = null;
+  mockSharedCollectionContexts.length = 0;
   mockFaults.failWrite = undefined;
   mockFaults.failAfterWrite = undefined;
   mockFaults.hold = undefined;
@@ -417,6 +574,14 @@ describe('restart after an interrupted config/index mutation', () => {
     rmSync(configPath(ID_B), { recursive: true });
     seedConfig(ID_B, 'Beta');
     expect(await names(store)).toEqual(['Alpha', 'Beta']);
+  });
+
+  test('Personal inventory fails instead of replacing a transiently unreadable collection', async () => {
+    mkdirSync(configPath(ID_A), { recursive: true });
+    seedIndex(completeIndex([indexRow(ID_A, 'Alpha')]));
+    const store = await loadStore();
+
+    await expect(store.readPersonalCollectionIndex()).rejects.toThrow();
   });
 
   test('a rebuild that cannot read a config fails list reads until it finishes', async () => {
@@ -687,7 +852,9 @@ describe('mutation admission, rollback and invalidation', () => {
     seedConfig(ID_A, 'Alpha');
     seedIndex(completeIndex([indexRow(ID_A, 'Alpha')]));
     mockContext.enabled = true;
-    mockAuthorization.localManagement = false;
+    mockAuthorization.localManagementFailure = new Error(
+      'resource-context-denied',
+    );
     const store = await loadStore();
 
     await expect(store.deleteCollectionConfig(ID_A)).rejects.toThrow(
@@ -748,5 +915,315 @@ describe('mutation admission, rollback and invalidation', () => {
     ).resolves.toBe(1);
     const cleared = await store.readLocalCollectionSnapshot(saved.id);
     expect(cleared?.collection.remote).toBeUndefined();
+  });
+});
+
+describe('scoped status collection authorization', () => {
+  const organization = {
+    kind: 'organization' as const,
+    organizationId: '11111111-1111-4111-8111-111111111111',
+  };
+
+  beforeEach(() => {
+    mockContext.enabled = true;
+    seedConfig(ID_A, 'Shared');
+    const config = JSON.parse(readFileSync(configPath(ID_A), 'utf8')) as {
+      collection: CollectionConfig;
+    };
+    config.collection.sharedSource = {
+      remoteId: 'remote-shared',
+      fetchedAt: STAMP,
+    };
+    writeFileSync(configPath(ID_A), JSON.stringify({ version: 2, ...config }));
+    seedIndex(completeIndex([indexRow(ID_A, 'Shared')]));
+    mockSharedCollection.mockResolvedValue({
+      id: 'remote-shared',
+      contentHash: 'hash',
+      owner: { type: 'user', id: 'account', name: null },
+      shareScope: 'private',
+    });
+  });
+
+  test('live member authorization is separate from receipted local management (CAN-7860)', async () => {
+    const store = await loadStore();
+
+    mockAuthorization.installed = 'local';
+    mockSharedCollection.mockResolvedValue({
+      id: 'remote-shared',
+      contentHash: 'hash',
+      owner: {
+        type: 'organization',
+        id: '22222222-2222-4222-8222-222222222222',
+        name: null,
+      },
+      shareScope: 'organization',
+    });
+    mockContext.explicitFailure = new Error('context-mismatch');
+    await expect(
+      store.readCollectionConfigForContext(ID_A, organization),
+    ).rejects.toThrow('context-mismatch');
+
+    mockContext.explicitFailure = null;
+    await expect(
+      store.readCollectionConfigForContext(ID_A, organization),
+    ).resolves.toMatchObject({ collection: { id: ID_A } });
+
+    mockAuthorization.installed = 'installed';
+    mockAuthorization.installedFailure = new Error('access-removed');
+    await expect(
+      store.readCollectionConfigForContext(ID_A, { kind: 'personal' }),
+    ).rejects.toThrow('access-removed');
+
+    mockAuthorization.localManagement = 'installed';
+    await expect(
+      store.readCollectionIndexForContext(organization),
+    ).resolves.toMatchObject({ collections: [{ id: ID_A }] });
+  });
+
+  test('an explicit collection detail read does not authorize through the Desktop sidebar first', async () => {
+    const store = await loadStore();
+    mockSharedCollectionAmbientFailure = new Error('sidebar access denied');
+
+    await expect(
+      store.readCollectionConfigForContext(ID_A, organization),
+    ).resolves.toMatchObject({ collection: { id: ID_A } });
+    expect(mockSharedCollectionContexts).toEqual([organization]);
+    expect(mockAmbientContextCalls).toEqual([]);
+  });
+
+  test('a receipt-bound explicit detail read gives the real policy a context-aware fetcher', async () => {
+    const store = await loadStore();
+    const config = JSON.parse(readFileSync(configPath(ID_A), 'utf8')) as {
+      collection: CollectionConfig;
+    };
+    delete config.collection.sharedSource;
+    writeFileSync(configPath(ID_A), JSON.stringify({ version: 2, ...config }));
+    mockAuthorization.useRealInstalledAssertion = true;
+    mockAuthorization.installedBinding = {
+      accountId: 'account',
+      receipt: {
+        family: 'collections',
+        remoteId: 'remote-receipt',
+        shareScope: 'organization',
+        ownerContext: organization,
+        hash: 'hash',
+        authorizedAt: STAMP,
+        localResourceIds: [ID_A],
+      },
+    };
+    mockSharedCollection.mockResolvedValue({
+      id: 'remote-receipt',
+      contentHash: 'hash',
+      owner: {
+        type: 'organization',
+        id: organization.organizationId,
+        name: null,
+      },
+      shareScope: 'organization',
+    });
+    mockSharedCollectionAmbientFailure = new Error('sidebar access denied');
+
+    await expect(
+      store.readCollectionConfigForContext(ID_A, organization),
+    ).resolves.toMatchObject({ collection: { id: ID_A } });
+    expect(mockSharedCollectionContexts).toEqual([organization]);
+    expect(mockAmbientContextCalls).toEqual([]);
+  });
+
+  test('Personal interactive inventory uses management authorization while sync keeps its stricter lane (CAN-7860)', async () => {
+    const store = await loadStore();
+
+    mockAuthorization.personalOrigin = 'excluded';
+    await expect(
+      store.readCollectionIndexForContext({ kind: 'personal' }),
+    ).resolves.toMatchObject({ collections: [{ id: ID_A }] });
+    await expect(store.readPersonalCollectionIndex()).resolves.toMatchObject({
+      collections: [],
+    });
+
+    mockContext.explicitFailure = new Error('access-removed');
+    await expect(
+      store.readCollectionIndexForContext({ kind: 'personal' }),
+    ).resolves.toMatchObject({ collections: [] });
+
+    mockContext.explicitFailure = null;
+    mockContext.accountFailure = new Error('account unavailable');
+    await expect(
+      store.readCollectionIndexForContext({ kind: 'personal' }),
+    ).rejects.toThrow('account unavailable');
+  });
+
+  test('explicit scoped deletion reauthorizes inside the collection mutation lock (CAN-7860)', async () => {
+    const store = await loadStore();
+    const personal = { kind: 'personal' as const };
+    await expect(
+      store.deleteCollectionConfigForContext(ID_A, personal),
+    ).resolves.toBeUndefined();
+    expect(mockContext.explicitCalls).toEqual([personal, personal]);
+    expect(existsSync(configPath(ID_A))).toBe(false);
+  });
+
+  test('a revoked admitted request cannot delete a collection after entering the mutation lock', async () => {
+    const store = await loadStore();
+    const personal = { kind: 'personal' as const };
+    const validateCurrent = jest.fn(() =>
+      Promise.reject(new Error('workspace authority changed')),
+    );
+
+    await expect(
+      Reflect.apply(store.deleteCollectionConfigForContext, undefined, [
+        ID_A,
+        personal,
+        validateCurrent,
+      ]),
+    ).rejects.toThrow('workspace authority changed');
+    expect(validateCurrent).toHaveBeenCalledTimes(1);
+    expect(existsSync(configPath(ID_A))).toBe(true);
+    expect(storedIndexRows()).toContainEqual(
+      expect.objectContaining({ id: ID_A }),
+    );
+  });
+
+  test('an unscoped delete revalidates after waiting for the collection mutation lock', async () => {
+    const store = await loadStore();
+    let release = (): void => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reached = (): void => undefined;
+    const atIndexWrite = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    mockFaults.hold = (path): Promise<void> | undefined => {
+      if (path !== indexPath()) return undefined;
+      reached();
+      return gate;
+    };
+    const blocker = store.saveCollectionConfig({ name: 'Blocker' });
+    await Promise.race([atIndexWrite, blocker]);
+
+    let current = true;
+    const validateCurrent = jest.fn(() =>
+      current
+        ? Promise.resolve()
+        : Promise.reject(new Error('workspace authority changed')),
+    );
+    const deleting = store.deleteCollectionConfig(
+      ID_A,
+      undefined,
+      validateCurrent,
+    );
+    current = false;
+    release();
+    await blocker;
+
+    await expect(deleting).rejects.toThrow('workspace authority changed');
+    expect(validateCurrent).toHaveBeenCalledTimes(1);
+    expect(existsSync(configPath(ID_A))).toBe(true);
+    expect(storedIndexRows()).toContainEqual(
+      expect.objectContaining({ id: ID_A }),
+    );
+  });
+
+  test('explicit scoped save authorizes the admitted scope instead of the sidebar (CAN-7860)', async () => {
+    const store = await loadStore();
+    const file = await store.readCollectionConfigForContext(ID_A, organization);
+    if (!file) throw new Error('Missing collection fixture');
+    mockContext.explicitCalls.length = 0;
+    mockAuthorization.useRealRecord = true;
+    mockSharedCollection.mockResolvedValue({
+      id: 'remote-shared',
+      contentHash: 'hash',
+      owner: {
+        type: 'organization',
+        id: organization.organizationId,
+        name: null,
+      },
+      shareScope: 'organization',
+    });
+
+    await expect(
+      store.saveCollectionConfigForContext(
+        { ...file.collection, description: 'Pruned' },
+        organization,
+        undefined,
+        { expectedRevision: file.collection.revision },
+      ),
+    ).resolves.toMatchObject({ id: ID_A, description: 'Pruned' });
+    expect(mockContext.explicitCalls).toEqual([
+      organization,
+      organization,
+      organization,
+      organization,
+      organization,
+    ]);
+    expect(mockAmbientContextCalls).toEqual([]);
+    expect(mockAuthorization.recordedInstalls).toContainEqual(
+      expect.objectContaining({
+        family: 'collections',
+        localResourceIds: [ID_A],
+        ownerContext: organization,
+      }),
+    );
+  });
+
+  test('a stale explicit save cannot publish collection provenance from inside the receipt queue', async () => {
+    const store = await loadStore();
+    const file = await store.readCollectionConfigForContext(ID_A, organization);
+    if (!file) throw new Error('Missing collection fixture');
+    const before = readFileSync(configPath(ID_A), 'utf8');
+    mockAuthorization.useRealRecord = true;
+    const validateCurrent = jest.fn(() =>
+      Promise.reject(new Error('workspace authority changed')),
+    );
+
+    await expect(
+      store.saveCollectionConfigForContext(
+        { ...file.collection, description: 'Not saved' },
+        organization,
+        undefined,
+        {
+          expectedRevision: file.collection.revision,
+          assertCurrent: validateCurrent,
+        },
+      ),
+    ).rejects.toThrow('workspace authority changed');
+
+    expect(validateCurrent).toHaveBeenCalledTimes(1);
+    expect(mockAuthorization.recordedInstalls).toEqual([]);
+    expect(readFileSync(configPath(ID_A), 'utf8')).toBe(before);
+  });
+
+  test('revocation at the explicit scoped save boundary preserves the collection (CAN-7860)', async () => {
+    const store = await loadStore();
+    const before = readFileSync(configPath(ID_A), 'utf8');
+    const file = await store.readCollectionConfigForContext(ID_A, organization);
+    if (!file) throw new Error('Missing collection fixture');
+    mockContext.explicitCalls.length = 0;
+    mockContext.explicitFailAt = 2;
+
+    await expect(
+      store.saveCollectionConfigForContext(
+        { ...file.collection, description: 'Not saved' },
+        organization,
+        undefined,
+        { expectedRevision: file.collection.revision },
+      ),
+    ).rejects.toThrow('explicit access revoked');
+    expect(readFileSync(configPath(ID_A), 'utf8')).toBe(before);
+  });
+
+  test('revocation at the scoped collection write boundary preserves the stored collection (CAN-7860)', async () => {
+    const store = await loadStore();
+    const personal = { kind: 'personal' as const };
+    mockContext.explicitFailAt = 2;
+
+    await expect(
+      store.deleteCollectionConfigForContext(ID_A, personal),
+    ).rejects.toThrow('explicit access revoked');
+    expect(existsSync(configPath(ID_A))).toBe(true);
+    expect(storedIndexRows()).toContainEqual(
+      expect.objectContaining({ id: ID_A }),
+    );
   });
 });

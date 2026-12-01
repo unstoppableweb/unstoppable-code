@@ -1,3 +1,4 @@
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { types } from 'node:util';
@@ -319,24 +320,49 @@ async function deleteTrackedPlanWithExploreChat(
   return deleted;
 }
 
+/**
+ * A plan saved before UUID worktree IDs names its worktree by the old id;
+ * callers get the worktree's current ID. The saved record is not rewritten.
+ */
+function withCurrentTrackedPlanOwner(plan: TrackedPlanData): TrackedPlanData {
+  return {
+    ...plan,
+    worktreeId: worktreeIdForSavedReference(plan.projectId, plan.worktreeId),
+  };
+}
+
+function withCurrentOwnerOrNull(
+  plan: TrackedPlanData | null,
+): TrackedPlanData | null {
+  return plan ? withCurrentTrackedPlanOwner(plan) : null;
+}
+
 export const desktopPlanOperations: DesktopPlanOperations = {
   async list(request) {
     validateScope(request);
     if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
-      return { plans: await listViewerPlans(request) };
+      return {
+        plans: (await listViewerPlans(request)).map(
+          withCurrentTrackedPlanOwner,
+        ),
+      };
     if (isCoworkWorkspace(request.projectId)) return { plans: [] };
     assertPlanScope(request);
-    return listTrackedPlansWithSkipped(request.projectId, request.worktreeId);
+    const listed = await listTrackedPlansWithSkipped(
+      request.projectId,
+      request.worktreeId,
+    );
+    return { ...listed, plans: listed.plans.map(withCurrentTrackedPlanOwner) };
   },
 
   async get(request) {
     validateScope(request);
     validateId(request.planId, 'planId');
     if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
-      return (
+      return withCurrentOwnerOrNull(
         (await listViewerPlans(request)).find(
           (plan) => plan.id === request.planId,
-        ) ?? null
+        ) ?? null,
       );
     assertPlanScope(request);
     const plan = await getTrackedPlan(
@@ -344,7 +370,7 @@ export const desktopPlanOperations: DesktopPlanOperations = {
       request.worktreeId,
       request.planId,
     );
-    return plan;
+    return withCurrentOwnerOrNull(plan);
   },
 
   async create(request) {
@@ -352,7 +378,7 @@ export const desktopPlanOperations: DesktopPlanOperations = {
     assertWritable(request.projectId);
     assertPlanScope(request);
     const plan = await createTrackedPlan(request);
-    return plan;
+    return withCurrentTrackedPlanOwner(plan);
   },
 
   async update(request) {
@@ -361,7 +387,7 @@ export const desktopPlanOperations: DesktopPlanOperations = {
     validateId(request.planId, 'planId');
     assertPlanScope(request);
     const plan = await updateTrackedPlan(request);
-    return plan;
+    return withCurrentOwnerOrNull(plan);
   },
 
   async delete(request) {
@@ -381,7 +407,9 @@ export const desktopPlanOperations: DesktopPlanOperations = {
     // Deferred: plan-import reaches this module through plans-service.
     const { importTrackedPlanFromPath } = await import('../lib/plan-import');
     try {
-      return (await importTrackedPlanFromPath(request)).plan;
+      return withCurrentTrackedPlanOwner(
+        (await importTrackedPlanFromPath(request)).plan,
+      );
     } catch (cause) {
       throw importPathError(cause);
     }
@@ -431,10 +459,12 @@ export const desktopPlanOperations: DesktopPlanOperations = {
     assertWritable(request.projectId);
     validateId(request.planId, 'planId');
     assertPlanScope(request);
-    return getTrackedPlan(
-      request.projectId,
-      request.worktreeId,
-      request.planId,
+    return withCurrentOwnerOrNull(
+      await getTrackedPlan(
+        request.projectId,
+        request.worktreeId,
+        request.planId,
+      ),
     );
   },
 };

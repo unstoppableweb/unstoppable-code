@@ -112,7 +112,7 @@ export async function applyWorktreeListUpdate(
               decision,
               isWorkspaceWorktreeRecentlyRemoved(
                 workspaceId,
-                decision.worktree.id,
+                decision.worktree.uuid,
                 decision.worktree.createdAt,
               ),
             ),
@@ -233,7 +233,7 @@ export async function applyWorktreeListRemoval(
   const rows = await removeWorkspaceWorktrees(
     workspaceId,
     (row) => {
-      order.push(row.id);
+      order.push(row.uuid);
       switch (decision.kind) {
         case 'split.destination.remove':
           return removesSplitDestination(row, decision);

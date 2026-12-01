@@ -250,6 +250,31 @@ describe('core chat command router', () => {
     expect(command).not.toHaveBeenCalled();
   });
 
+  it("refuses the web core's fork revision 2 before any effect (CAN-6924)", async () => {
+    const { port, command } = makePort();
+    const adapter = createCoreChatCommandAdapter(() => port);
+    await expect(
+      adapter.instructions['core.chat.fork']({
+        projectId: 'project',
+        worktreeId: 'worktree',
+        commandId: 'fork',
+        revision: 2,
+        action: {
+          type: 'chat.fork_tab',
+          sourceTabId: 'tab',
+          targetTabId: 'tab-2',
+        },
+        _meta: { idempotencyKey: 'fork' },
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'capability_unavailable',
+        details: { unsupported: ['revision'], reason: 'unserved' },
+      },
+    });
+    expect(command).not.toHaveBeenCalled();
+  });
+
   it.each([
     [
       'action.cloneMode',

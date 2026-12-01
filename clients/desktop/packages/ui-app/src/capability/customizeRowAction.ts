@@ -7,6 +7,7 @@ import {
   INSTALLED_ITEM_STATUS_COPY,
   installedItemTargetKey,
   type InstalledEntryStatusState,
+  type InstalledItemMutationOutcome,
 } from '@canopy/ui-shared/lib/installed-item-status';
 import type {
   InstalledItemStatus,
@@ -177,12 +178,13 @@ function statusChoice(
   if (state.kind !== 'ready' || state.item.status === null || !onSetStatus)
     return undefined;
   const target = state.item.target;
-  function change(
+  async function change(
     next: InstalledItemStatus,
     setStatus: InstalledItemSetStatus,
-  ): void {
-    void setStatus(target, next).then((outcome) => {
-      if (input.onStatusOutcome) {
+  ): Promise<InstalledItemMutationOutcome> {
+    const outcome = await setStatus(target, next);
+    if (input.onStatusOutcome) {
+      if (outcome.ok || outcome.message !== undefined)
         input.onStatusOutcome(
           outcome.ok
             ? { ok: true }
@@ -194,22 +196,21 @@ function statusChoice(
                   status.listing.installedEntryId ?? status.listing.id,
                 next,
                 message: outcome.message ?? 'The status did not change.',
-                retry: (currentSetStatus): void =>
-                  change(next, currentSetStatus ?? setStatus),
+                retry: (currentSetStatus): void => {
+                  void change(next, currentSetStatus ?? setStatus);
+                },
               },
         );
-        return;
-      }
-      if (!outcome.ok && outcome.message) input.onError?.(outcome.message);
-    });
+    } else if (!outcome.ok && outcome.message) input.onError?.(outcome.message);
+    return outcome;
   }
   return {
     current: state.item.status,
+    targetKey: installedItemTargetKey(target),
     ...(heading !== undefined ? { heading } : {}),
     targetKind: target.kind,
-    retryCurrent: state.item.notices.some((notice) => notice.retryable),
     busy: input.pendingKeys.has(installedItemTargetKey(target)),
-    onChange: (next): void => change(next, onSetStatus),
+    onChange: (next) => change(next, onSetStatus),
   };
 }
 

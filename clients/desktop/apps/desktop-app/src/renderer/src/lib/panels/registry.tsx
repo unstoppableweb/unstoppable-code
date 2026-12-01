@@ -174,6 +174,7 @@ import {
   SUBAGENTS_PANEL_TITLE,
 } from './subagent-panel-identity';
 import { NewTabPanel } from '@/components/panels/NewTabPanel';
+import { pairedTaskHidesPanelKind } from './paired-computer-support';
 
 /**
  * Registry entry for one desktop panel kind: the shared engine contract
@@ -1387,7 +1388,7 @@ const AutomationsPanel = lazy(() =>
 
 /**
  * 'automations' — the workspace Workflows panel: workflows and watchers
- * (Schedule / Library / Runs), scoped by `instance.variant`
+ * (Runs / Schedule / Library tabs), scoped by `instance.variant`
  * (`full` | `upcoming` | `overview` | `completed`). {@link AutomationsPanel}
  * owns section rendering, the worktree-scope toggle, and the add/detail
  * modals. An unknown/missing variant (stale persisted layout) falls back to
@@ -1975,6 +1976,9 @@ export function listAddablePanels(
   // terminal is likewise a transactional create-then-bind operation.
   for (const kind of PANEL_KINDS) {
     const definition = DESKTOP_PANEL_DEFINITIONS[kind];
+    // A task on another computer offers none of the kinds it hides
+    // (CAN-7769), in every picker that lists these entries.
+    if (pairedTaskHidesPanelKind(worktreeKey, kind)) continue;
     if (
       kind === 'change-diagram' &&
       panelSurfaceForWorktreeKey(worktreeKey) === 'cowork'

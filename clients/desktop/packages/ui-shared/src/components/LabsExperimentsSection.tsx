@@ -54,6 +54,12 @@ export interface LabsExperimentsSectionProps {
   readonly errorDetails?: string;
   readonly onToggle: (experimentId: string, enabled: boolean) => void;
   readonly layout: LabsExperimentsSectionLayout;
+  /**
+   * The host's own experiment rows, drawn in its layout kit after the listed
+   * experiments in the Experiments box: experiments that are not plain
+   * on/off choices of the account, such as a device preference.
+   */
+  readonly trailingRows?: ReactNode;
 }
 
 function toggleIdFor(id: string): string {
@@ -71,8 +77,9 @@ function toggleTestIdFor(id: string): string {
 /**
  * Settings → Labs: one switch per listed Labs experiment, in two
  * sections. "Try new features early" holds Early access and the experiments
- * it gates; "Experiments" holds the page experiments. A section renders only when
- * it has rows, and the save error shows above the first one.
+ * it gates; "Experiments" holds the page experiments and then the host's own
+ * rows. A section renders only when it has rows, and the save error shows
+ * above the first one.
  */
 export function LabsExperimentsSection({
   rows,
@@ -80,8 +87,13 @@ export function LabsExperimentsSection({
   errorDetails,
   onToggle,
   layout,
+  trailingRows,
 }: LabsExperimentsSectionProps): JSX.Element | null {
-  if (rows.length === 0) return null;
+  const hasTrailingRows =
+    trailingRows !== undefined &&
+    trailingRows !== null &&
+    trailingRows !== false;
+  if (rows.length === 0 && !hasTrailingRows) return null;
   const earlyAccessRows = rows.filter((row) => row.group !== 'pages');
   const pageRows = rows.filter((row) => row.group === 'pages');
   return (
@@ -105,10 +117,9 @@ export function LabsExperimentsSection({
           />
         </layout.Section>
       )}
-      {pageRows.length > 0 && (
+      {(pageRows.length > 0 || hasTrailingRows) && (
         <layout.Section
           title="Experiments"
-          description="Turn on the ones you want to try."
           headingId="settings-labs-pages-heading"
           dataTestId="settings-labs-pages"
         >
@@ -124,6 +135,7 @@ export function LabsExperimentsSection({
             rows={pageRows}
             onToggle={onToggle}
             layout={layout}
+            trailingRows={trailingRows}
           />
         </layout.Section>
       )}
@@ -135,9 +147,10 @@ function LabsExperimentRows({
   rows,
   onToggle,
   layout: { Group, Row },
+  trailingRows,
 }: Pick<
   LabsExperimentsSectionProps,
-  'rows' | 'onToggle' | 'layout'
+  'rows' | 'onToggle' | 'layout' | 'trailingRows'
 >): JSX.Element {
   return (
     <Group>
@@ -185,6 +198,7 @@ function LabsExperimentRows({
           />
         );
       })}
+      {trailingRows}
     </Group>
   );
 }

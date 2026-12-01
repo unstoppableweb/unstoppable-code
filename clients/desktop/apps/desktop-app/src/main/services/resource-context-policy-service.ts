@@ -1,4 +1,7 @@
-import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
+import {
+  parseWorkspaceContext,
+  type WorkspaceContext,
+} from '@canopy/protocol/workspace-context';
 import {
   decideResourceContext,
   normalizeResourceContextSubjectName,
@@ -12,10 +15,16 @@ import { getObservabilityService } from '../observability';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { getFeatureFlagService } from '../feature-flags';
 
+export interface ResourceContextDecideOptions {
+  recordDenial?: boolean;
+  /** Main-only scope for a read that the host has already admitted. */
+  readScope?: WorkspaceContext;
+}
+
 export interface ResourceContextPolicyService {
   decide(
     input: ResourceContextInput,
-    options?: { recordDenial?: boolean },
+    options?: ResourceContextDecideOptions,
   ): Promise<ResourceContextDecision>;
 }
 
@@ -26,7 +35,7 @@ export interface ResourceContextPolicyService {
  */
 async function decide(
   input: ResourceContextInput,
-  { recordDenial = true }: { recordDenial?: boolean } = {},
+  { recordDenial = true, readScope }: ResourceContextDecideOptions = {},
 ): Promise<ResourceContextDecision> {
   // CAN-2960: with the rollout flag off the policy plane is inert. Every
   // landed caller is gated separately; this keeps a stray call from reading
@@ -50,7 +59,7 @@ async function decide(
         : typeof input.invocation.executionContext === 'string'
           ? parseWorkspaceContext(input.invocation.executionContext)
           : null
-      : contextService.getState().context;
+      : (readScope ?? contextService.getState().context);
   // An unavailable capability read must not silently opt into legacy mode.
   const strict =
     account.status !== 'ok' ||
@@ -58,7 +67,7 @@ async function decide(
     account.entry.capabilities.includes('resource-context-v1');
   const owner = classifyResourceOwner(input.resource.owner, { strict });
   const organizationIds = [
-    ...(input.invocation.mode === 'background' &&
+    ...((input.invocation.mode === 'background' || readScope !== undefined) &&
     context?.kind === 'organization'
       ? [context.organizationId]
       : []),

@@ -6,6 +6,7 @@ import {
   type WorkspaceContext,
   type WorkspaceContextBroadcast,
   type WorkspaceContextChangeReason,
+  type WorkspaceContextSnapshot,
   type WorkspaceContextState,
 } from '@canopy/desktop-shared/types';
 import { reportRendererConsoleError } from '../lib/renderer-error-logging';
@@ -29,6 +30,8 @@ interface WorkspaceContextStoreState {
    * is dropped instead of overwriting the newer broadcast.
    */
   accountEpoch: number;
+  /** Main-issued generation used by authority-bearing scoped requests. */
+  mainAccountEpoch: number | null;
   /**
    * Last worktree selection per serialized context (`personal`, `org:<id>`),
    * so switching back restores where the user was (CAN-2954). Renderer-only
@@ -43,6 +46,8 @@ interface WorkspaceContextStoreState {
   ) => void;
   /** Bumped by every applied broadcast, including membership-only updates. */
   appliedGeneration: number;
+  /** Local requests still waiting for main to apply or reject the switch. */
+  pendingSwitches: number;
   hydrate: () => Promise<void>;
   applyBroadcast: (broadcast: WorkspaceContextBroadcast) => void;
   setContext: (context: WorkspaceContext) => Promise<WorkspaceContextState>;
@@ -88,6 +93,7 @@ export const useWorkspaceContextStore = create<WorkspaceContextStoreState>(
     hydrated: false,
     lastChangeReason: null,
     accountEpoch: 0,
+    mainAccountEpoch: null,
     lastSelectionByContext: {},
     rememberSelection: (contextKey, selection): void => {
       set((current) => ({
@@ -98,6 +104,7 @@ export const useWorkspaceContextStore = create<WorkspaceContextStoreState>(
       }));
     },
     appliedGeneration: 0,
+    pendingSwitches: 0,
     hydrate: (): Promise<void> => {
       const epoch = get().accountEpoch;
       const outstanding = hydrationInFlight.get(epoch);
@@ -105,18 +112,26 @@ export const useWorkspaceContextStore = create<WorkspaceContextStoreState>(
       const generation = get().appliedGeneration;
       const attempt = (async (): Promise<void> => {
         try {
-          const state = await window.api.workspaceContext.get();
+          const snapshot = await window.api.workspaceContext.get();
           // A broadcast that arrived while the reply was in flight is newer
           // than the reply; never let the late reply roll it back.
           if (
             get().accountEpoch !== epoch ||
             get().appliedGeneration !== generation ||
-            state.revision < get().state.revision
+            snapshot.revision < get().state.revision
           ) {
             set({ hydrated: true });
             return;
           }
-          set({ state, hydrated: true });
+          const { accountEpoch, ...state } = snapshot;
+          set({
+            state,
+            hydrated: true,
+            mainAccountEpoch:
+              accountEpoch === undefined
+                ? get().mainAccountEpoch
+                : accountEpoch,
+          });
         } catch (error) {
           reportRendererConsoleError('Failed to hydrate workspace context', {
             error,
@@ -131,7 +146,15 @@ export const useWorkspaceContextStore = create<WorkspaceContextStoreState>(
       return attempt;
     },
     applyBroadcast: (broadcast): void => {
-      const current = get().state;
+      const currentStore = get();
+      const current = currentStore.state;
+      if (
+        broadcast.accountEpoch !== undefined &&
+        currentStore.mainAccountEpoch !== null &&
+        broadcast.accountEpoch < currentStore.mainAccountEpoch
+      ) {
+        return;
+      }
       // Broadcasts carry a monotonic revision per account; an account change
       // legitimately resets it, so only same-account regressions are dropped.
       if (
@@ -140,7 +163,7 @@ export const useWorkspaceContextStore = create<WorkspaceContextStoreState>(
       ) {
         return;
       }
-      const { reason, ...state } = broadcast;
+      const { accountEpoch: mainAccountEpoch, reason, ...state } = broadcast;
       set((current) => ({
         state,
         hydrated: true,
@@ -150,6 +173,10 @@ export const useWorkspaceContextStore = create<WorkspaceContextStoreState>(
           reason === 'account-change'
             ? current.accountEpoch + 1
             : current.accountEpoch,
+        mainAccountEpoch:
+          mainAccountEpoch === undefined
+            ? current.mainAccountEpoch
+            : mainAccountEpoch,
       }));
     },
     setContext: async (context): Promise<WorkspaceContextState> => {
@@ -159,34 +186,48 @@ export const useWorkspaceContextStore = create<WorkspaceContextStoreState>(
       };
       const epoch = get().accountEpoch;
       const generation = get().appliedGeneration;
-      const state = await window.api.workspaceContext.set(request);
-      if (get().accountEpoch !== epoch) {
-        throw new WorkspaceContextSwitchError(
-          'account-changed',
-          'The account changed while switching the workspace context.',
-        );
-      }
-      const current = get();
-      if (
-        current.appliedGeneration !== generation ||
-        state.revision < current.state.revision
-      ) {
-        // A broadcast landed while the reply was in flight. Main broadcasts a
-        // switch to every window before answering the requester, so when the
-        // newer state already carries the requested context this switch
-        // succeeded: keep the newer broadcast (never roll it back to the
-        // reply) and resolve. Only a broadcast that moved the context
-        // elsewhere makes this switch stale.
-        if (sameWorkspaceContext(current.state.context, context)) {
-          return current.state;
+      set((current) => ({ pendingSwitches: current.pendingSwitches + 1 }));
+      try {
+        const snapshot: WorkspaceContextSnapshot =
+          await window.api.workspaceContext.set(request);
+        if (get().accountEpoch !== epoch) {
+          throw new WorkspaceContextSwitchError(
+            'account-changed',
+            'The account changed while switching the workspace context.',
+          );
         }
-        throw new WorkspaceContextSwitchError(
-          'stale-revision',
-          'The workspace context changed while the switch was in flight.',
-        );
+        const current = get();
+        if (
+          current.appliedGeneration !== generation ||
+          snapshot.revision < current.state.revision
+        ) {
+          // A broadcast landed while the reply was in flight. Main broadcasts a
+          // switch to every window before answering the requester, so when the
+          // newer state already carries the requested context this switch
+          // succeeded: keep the newer broadcast (never roll it back to the
+          // reply) and resolve. Only a broadcast that moved the context
+          // elsewhere makes this switch stale.
+          if (sameWorkspaceContext(current.state.context, context)) {
+            return current.state;
+          }
+          throw new WorkspaceContextSwitchError(
+            'stale-revision',
+            'The workspace context changed while the switch was in flight.',
+          );
+        }
+        const { accountEpoch: mainAccountEpoch, ...state } = snapshot;
+        set({
+          state,
+          hydrated: true,
+          mainAccountEpoch:
+            mainAccountEpoch === undefined
+              ? get().mainAccountEpoch
+              : mainAccountEpoch,
+        });
+        return state;
+      } finally {
+        set((current) => ({ pendingSwitches: current.pendingSwitches - 1 }));
       }
-      set({ state, hydrated: true });
-      return state;
     },
   }),
 );

@@ -5,6 +5,10 @@ export {
   DEFAULT_PREFERENCES,
 } from './defaults';
 export {
+  readSeededDefaultBotSelection,
+  seedDefaultBotModelPreferences,
+} from './default-bot-model';
+export {
   normalizeLastActiveContext,
   isBrowserDrawerTabId,
   isBranchNamePrefixMode,
@@ -98,6 +102,7 @@ export {
   inspectPreferencesPayload,
   DESKTOP_PREFERENCES_CODEC,
 } from './desktop-preferences-codec';
+export { DOMAIN_PREFERENCES_RECORD_CODEC } from './record-codec';
 export {
   installPreferencesNormalizationEnvironment,
   preferencesNormalizationEnvironment,
@@ -106,6 +111,7 @@ export {
   normalizeOrgSharingNoticesSeen,
   normalizeDomainPreferences,
 } from './normalize-preferences';
+export { modelPreferenceFallbacks } from './model-fallbacks';
 export {
   normalizeTerminalSettingsRevision,
   nextTerminalSettingsRevision,

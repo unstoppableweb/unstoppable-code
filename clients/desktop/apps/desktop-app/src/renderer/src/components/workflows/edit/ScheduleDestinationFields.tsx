@@ -187,7 +187,7 @@ export function ScheduleDestinationFields({
               id={control.id}
               value={state.baseWorktreeId}
               options={project.worktrees.map((worktree) => ({
-                id: worktree.id,
+                id: worktree.uuid,
                 label: getAutomationWorktreeLabel(worktree),
                 maskInReplay: true,
               }))}

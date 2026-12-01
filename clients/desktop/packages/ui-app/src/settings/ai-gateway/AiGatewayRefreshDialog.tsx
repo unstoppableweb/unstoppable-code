@@ -161,16 +161,19 @@ export function AiGatewayRefreshDialog({
         }).copy,
       });
     } finally {
-      discoveringRef.current = false;
+      if (attempt === attemptRef.current) discoveringRef.current = false;
     }
   };
 
   // Opening Refresh is the request on a host with a stored key. Closing
-  // drops any answer still on its way.
+  // drops any answer still on its way. So does hiding: a desktop Settings
+  // page keeps the dialog mounted while hidden and runs this again when it is
+  // shown, and the dropped request must not hold back the one made then.
   useEffect(() => {
     if (keepsKeys) void discover('');
     return (): void => {
       attemptRef.current += 1;
+      discoveringRef.current = false;
     };
     // Runs once per dialog.
     // eslint-disable-next-line react-hooks/exhaustive-deps

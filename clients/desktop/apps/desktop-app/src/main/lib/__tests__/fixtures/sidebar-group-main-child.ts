@@ -53,6 +53,7 @@ import { W5RevisionConflictError } from '../../w5-commit-log-file-store';
 import { createWorktreeFromSelection } from '../../worktree-creation';
 import * as AtomicFile from '../../atomic-file';
 import * as Git from '../../git';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { parseWorktreeList } from '../../worktree-list-repository';
 
 function isInitialReservation(contents: string | null): boolean {
@@ -62,7 +63,7 @@ function isInitialReservation(contents: string | null): boolean {
     parsed.authority === 'ok' &&
     parsed.worktrees.some(
       (row) =>
-        row.id === 'reserved-topic' &&
+        row.displayName === 'reserved-topic' &&
         row.setupPhase === 'git-pending' &&
         row.creation?.phase === 'reserved' &&
         row.creation.state === 'pending',
@@ -405,7 +406,7 @@ ownedTest(
           groupChildBranchesWithBase: false,
         },
       );
-      expect(projection?.[0]?.memberIds).toEqual(['existing']);
+      expect(projection?.[0]?.memberIds).toEqual([worktrees[0]?.uuid]);
       expect({
         routed: calls.capture,
         degraded: degradedCalls.capture,
@@ -426,7 +427,13 @@ ownedTest(
             kind: 'worktree.create.reserve',
             sidebarItemGroupId: 'grp-review',
             worktree: {
-              id: 'reserved-topic',
+              uuid: deriveWorktreeUuid(
+                'project',
+                'reserved-topic',
+                '2026-11-14T00:00:00.000Z',
+              ),
+              displayName: 'reserved-topic',
+              storageKey: 'reserved-topic',
               branchName: 'topic',
               createdAt: '2026-11-14T00:00:00.000Z',
               setupPhase: 'git-pending',
@@ -461,7 +468,7 @@ ownedTest(
               {
                 requireAuthoritativeRead: true,
                 sidebarItemGroupId: decision.sidebarItemGroupId,
-                newItemId: decision.worktree.id,
+                newItemId: decision.worktree.uuid,
               },
             );
           } else if (composedMode(mode)) {

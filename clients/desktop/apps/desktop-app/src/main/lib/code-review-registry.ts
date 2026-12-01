@@ -1,6 +1,7 @@
 import { mkdir, readFile } from 'node:fs/promises';
 import { readFileSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { randomUUID } from 'node:crypto';
 import { parseCodeReviewScopeKey } from '@canopy/desktop-shared/types';
 import { getCodeReviewRegistryFilePath } from './paths';
@@ -298,6 +299,11 @@ function ownTarget(
     : null;
 }
 
+function withCurrentWorktreeId(ref: CodeReviewTargetRef): CodeReviewTargetRef {
+  const worktreeId = worktreeIdForSavedReference(ref.projectId, ref.worktreeId);
+  return worktreeId === ref.worktreeId ? ref : { ...ref, worktreeId };
+}
+
 function activeTarget(
   file: CodeReviewRegistryFile,
   scopeKey: string,
@@ -312,10 +318,11 @@ export async function getCodeReviewTarget(
   scopeKey: string,
 ): Promise<CodeReviewTargetRef | null> {
   try {
-    return activeTarget(
+    const target = activeTarget(
       await readRegistry(getCodeReviewRegistryFilePath()),
       scopeKey,
     );
+    return target ? withCurrentWorktreeId(target) : null;
   } catch {
     // Lookup compatibility is permissive; mutation and cleanup reads are not.
     return null;
@@ -354,7 +361,8 @@ export function getCodeReviewTargetSync(
     }
   }
 
-  return activeTarget(cachedRegistry.file, scopeKey);
+  const target = activeTarget(cachedRegistry.file, scopeKey);
+  return target ? withCurrentWorktreeId(target) : null;
 }
 
 /** Keep service admission closed after a failed cleanup, including restart. */
@@ -366,7 +374,11 @@ export function isCodeReviewTargetRetiringSync(scopeKey: string): boolean {
   );
 }
 
-/** Unknown ownership must reject cleanup, not masquerade as an empty sweep. */
+/**
+ * Unknown ownership must reject cleanup, not masquerade as an empty sweep.
+ * Entries are returned unprojected: retirement compares an entry with the
+ * stored one, so callers resolve a saved worktree reference themselves.
+ */
 export async function listCodeReviewTargets(
   filePath = getCodeReviewRegistryFilePath(),
 ): Promise<Record<string, CodeReviewTargetEntry>> {

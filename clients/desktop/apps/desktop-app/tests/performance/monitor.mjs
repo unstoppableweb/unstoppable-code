@@ -539,7 +539,11 @@ async function installRendererCollector(
           }
           requestAnimationFrame(() => {
             if (!state.stopped) {
-              state.keyToPaintConfirmationMs.push(performance.now() - keyAt);
+              const paintAt = performance.now();
+              state.keyToPaintConfirmationMs.push(paintAt - keyAt);
+              // A scenario that sets this array gets each measured key's
+              // keydown and paint confirmation on the renderer clock.
+              state.measuredKeyWindows?.push({ keyAt, paintAt });
             }
           });
         });

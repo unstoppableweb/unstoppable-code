@@ -16,22 +16,17 @@ import type {
   PipelineRunArtifactReceiptV1,
 } from '../types/agent-artifacts';
 import type { PersistedChatMessage } from '../types';
+import { BRAND } from '@canopy/brand/current';
 import {
   buildPipelineRunArtifactReceipt,
   buildSkillArtifactReceipt,
+  buildTrustedArtifactDispatchToolNames,
   collapseAgentArtifactsByItem,
+  KNOWN_APP_TOOL_NAMESPACES,
+  parseActionSuccessResult,
   serializeAgentArtifactReceipts,
   mergeAgentArtifactsByPrecedence,
 } from './agent-artifacts';
-import {
-  CANOPY_INJECTED_TOOL_REGISTRY,
-  getCanonicalCanopyToolKey,
-} from '@canopy/execution-engine/lib/canopy-injected-tools';
-import {
-  APP_ADVISOR_TOOL_REGISTRY,
-  getCanonicalAppAdvisorToolKey,
-} from './app-advisor-tools';
-import { getCanonicalPipelineEditorToolKey } from './pipeline-editor-tools';
 
 export interface AgentArtifactProjection {
   byTurn: Record<string, AgentArtifactReceiptV1[]>;
@@ -75,34 +70,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-const ARTIFACT_DISPATCH_TOOL_NAMES = new Set([
-  CANOPY_INJECTED_TOOL_REGISTRY.dispatch_action.displayName,
-  CANOPY_INJECTED_TOOL_REGISTRY.dispatch_action.claudeToolName,
-  CANOPY_INJECTED_TOOL_REGISTRY.dispatch_action.codexToolName,
-  ...CANOPY_INJECTED_TOOL_REGISTRY.dispatch_action.legacyToolNames,
-  APP_ADVISOR_TOOL_REGISTRY.dispatch_action.displayName,
-  APP_ADVISOR_TOOL_REGISTRY.dispatch_action.claudeToolName,
-  APP_ADVISOR_TOOL_REGISTRY.dispatch_action.codexToolName,
-]);
+const ARTIFACT_DISPATCH_TOOL_NAMES = buildTrustedArtifactDispatchToolNames(
+  Array.from(new Set([BRAND.tools.namespace, ...KNOWN_APP_TOOL_NAMESPACES])),
+);
 
 /**
- * True for the action-dispatch tool names whose successful results may carry
- * artifact receipts. Hosts use it to decide which externalized tool outputs
- * are worth resolving before projection.
+ * True for exact raw tool names owned by the app action-dispatch, capability,
+ * and workflow-editor servers. Display-only tool aliases are never trusted.
  */
 export function isArtifactDispatchTool(toolName: string): boolean {
-  const pipelineEditorKey = getCanonicalPipelineEditorToolKey(toolName);
-  return (
-    ARTIFACT_DISPATCH_TOOL_NAMES.has(toolName) ||
-    getCanonicalAppAdvisorToolKey(toolName) === 'dispatch_action' ||
-    getCanonicalAppAdvisorToolKey(toolName) === 'show_capabilities' ||
-    getCanonicalCanopyToolKey(toolName) === 'show_capabilities' ||
-    // The workflow assistant's automation tools return the same action
-    // response, receipts included, as DispatchAction's automation.* actions.
-    pipelineEditorKey === 'automation_get' ||
-    pipelineEditorKey === 'automation_create' ||
-    pipelineEditorKey === 'automation_update'
-  );
+  return ARTIFACT_DISPATCH_TOOL_NAMES.has(toolName);
 }
 
 function textField(
@@ -294,22 +271,20 @@ function receiptsFromResult(
   output: string,
   input: string,
 ): AgentArtifactReceiptV1[] {
-  const parsed = parseJson(output);
-  if (!isRecord(parsed) || parsed.ok !== true || !isRecord(parsed.result)) {
+  const result = parseActionSuccessResult(output);
+  if (!result) {
     return [];
   }
-  const canonical = serializeAgentArtifactReceipts(
-    parsed.result.agentArtifacts,
-  );
+  const canonical = serializeAgentArtifactReceipts(result.agentArtifacts);
   if (canonical.length > 0) return canonical;
 
   // Narrow compatibility for early receipt-producing builds which returned a
   // singular receipt before the additive array contract was finalized. This
   // deliberately does not infer snapshots from response prose or arbitrary ids.
   const singular = serializeAgentArtifactReceipts([
-    parsed.result.agentArtifact ?? parsed.result.artifactReceipt,
+    result.agentArtifact ?? result.artifactReceipt,
   ]);
-  return singular.length > 0 ? singular : legacyReceipts(parsed.result, input);
+  return singular.length > 0 ? singular : legacyReceipts(result, input);
 }
 
 interface ToolOwner {
@@ -401,7 +376,8 @@ function artifactInputsMatch(
       if (
         blockA.toolUseId !== blockB.toolUseId ||
         blockA.toolName !== blockB.toolName ||
-        blockA.input !== blockB.input
+        blockA.input !== blockB.input ||
+        blockA.display?.input !== blockB.display?.input
       ) {
         return false;
       }
@@ -469,7 +445,7 @@ function computeSegment(
         ownersAdded.set(block.toolUseId, {
           turnId,
           recognized: isArtifactDispatchTool(block.toolName),
-          input: block.input,
+          input: block.display?.input ?? block.input,
         });
         continue;
       }

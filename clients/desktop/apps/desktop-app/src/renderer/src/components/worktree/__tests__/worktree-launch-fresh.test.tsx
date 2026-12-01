@@ -30,8 +30,18 @@ const PROJECT: SingleRepoSidebarItem = {
   collapsed: false,
   order: 0,
   worktrees: [
-    { id: 'changed', branchName: 'changed', createdAt: '2026-11-16T00:00:00Z' },
-    { id: 'removed', branchName: 'removed', createdAt: '2026-11-16T00:00:01Z' },
+    {
+      uuid: 'changed',
+      displayName: 'changed',
+      branchName: 'changed',
+      createdAt: '2026-11-16T00:00:00Z',
+    },
+    {
+      uuid: 'removed',
+      displayName: 'removed',
+      branchName: 'removed',
+      createdAt: '2026-11-16T00:00:01Z',
+    },
   ],
   effectiveScripts: { launch: 'pnpm dev' },
 };
@@ -319,7 +329,7 @@ it("keeps a worktree whose teardown script can't be read", async () => {
       .projects.find((project) => project.id === 'project');
     expect(
       kept && kept.type !== 'cowork'
-        ? kept.worktrees.map((worktree) => worktree.id)
+        ? kept.worktrees.map((worktree) => worktree.uuid)
         : [],
     ).toContain('changed');
   } finally {

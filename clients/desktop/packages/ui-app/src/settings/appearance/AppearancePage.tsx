@@ -7,17 +7,15 @@ import {
   type ChatDetail,
 } from '@canopy/protocol/chat-detail';
 import {
-  CHAT_DETAIL_COPY,
   CHAT_DETAIL_LABEL,
+  CHAT_DETAIL_COPY,
   ChatDetailControl,
   DelayedLoadingPlaceholder,
   ErrorBanner,
+  SettingsRowsGroup,
+  SettingsRowsRow,
   Skeleton,
 } from '@canopy/ui-shared/components';
-import {
-  SETTINGS_CARD_ROW_CLASS,
-  SettingsCard,
-} from '@canopy/ui-shared/components/settings/SettingsCard';
 import { useSettingsClient } from '../host';
 import { useSettingsErrorCopy } from '../errors';
 import type { SettingsFailure } from '../errors';
@@ -32,7 +30,10 @@ function parseChatDetail(value: unknown): ChatDetail {
 
 const noop = (): void => undefined;
 
-/** The "Chats" card: the chat detail row and its picker. */
+/**
+ * The chat detail row: its label and the level picker, in the same row
+ * and box desktop's Settings → Appearance draws.
+ */
 function ChatsCard({
   value,
   onChange,
@@ -43,8 +44,13 @@ function ChatsCard({
   readonly error: SettingsFailure | null;
 }): JSX.Element {
   return (
-    <SettingsCard title="Chats" testId="account-appearance-chats">
-      <div className="flex flex-col gap-3">
+    <SettingsRowsGroup dataTestId="account-appearance-chats">
+      <SettingsRowsRow
+        label={CHAT_DETAIL_LABEL}
+        description={CHAT_DETAIL_COPY[value].description}
+        dataTestId="settings-chat-detail-row"
+        control={<ChatDetailControl value={value} onChange={onChange} />}
+      >
         {error !== null && (
           <ErrorBanner
             errorSource="chats-card"
@@ -53,26 +59,14 @@ function ChatsCard({
             details={error?.details}
           />
         )}
-        <div
-          className={SETTINGS_CARD_ROW_CLASS}
-          data-testid="settings-chat-detail-row"
-        >
-          <div className="min-w-0">
-            <p className="text-s font-medium fg-primary">{CHAT_DETAIL_LABEL}</p>
-            <p className="text-s fg-secondary">
-              {CHAT_DETAIL_COPY[value].description}
-            </p>
-          </div>
-          <ChatDetailControl value={value} onChange={onChange} />
-        </div>
-      </div>
-    </SettingsCard>
+      </SettingsRowsRow>
+    </SettingsRowsGroup>
   );
 }
 
 /**
  * `/account/appearance`: how chats look, saved on the account. Today it
- * holds "Chat detail", the same picker desktop shows under Display →
+ * holds "Chat detail", the same picture tiles desktop shows under Settings →
  * Appearance. The level shows its requested value while the save runs and
  * goes back if the save fails. Chats read it when they load.
  */
@@ -145,8 +139,9 @@ export function AppearancePage(): JSX.Element {
               errorCopy.actionFailure(caught, { action: 'save your choice' }),
             );
         } finally {
-          if (mounted.current && generation === saveGeneration.current)
-            setRequested(null);
+          // Cleared whether or not the page is on screen: a kept page hidden
+          // during the save keeps this state and would stay busy when shown again.
+          if (generation === saveGeneration.current) setRequested(null);
         }
       };
       saveQueue.current = saveQueue.current.then(save);

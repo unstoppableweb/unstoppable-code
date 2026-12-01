@@ -1,6 +1,9 @@
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
 import { isAgentSecretRequestsEnabled } from '../agent-secrets/feature-gate';
-import { unattendedPluginOptions } from './turn-account-resolution';
+import {
+  artifactRepublishRuntimeFields,
+  unattendedPluginOptions,
+} from './turn-account-resolution';
 import { TranscriptForkContext } from './transcript-fork-context';
 import { captureHomeCapabilities } from './delegation/capture-home-capabilities';
 import { APP_ADVISOR_TOOL_REGISTRY } from '@canopy/desktop-shared/lib/app-advisor-tools';
@@ -964,10 +967,13 @@ export class CopilotProvider implements AgentProvider {
         };
         const token = randomBytes(32).toString('base64url');
         await proxy.registerCanopyWorktreeSessionRoute({
+          turnSignal: abort.signal,
           sessionKey: key,
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
+          // CAN-8019: the automation turn's republish context.
+          ...artifactRepublishRuntimeFields(opts),
           interfaceTools: opts.interfaceTools ?? [],
           assistantMode: opts.assistantMode,
           ...(serverMode === 'app-advisor'

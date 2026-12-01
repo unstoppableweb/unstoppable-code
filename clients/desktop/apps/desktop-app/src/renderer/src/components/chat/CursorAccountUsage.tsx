@@ -1,4 +1,3 @@
-import { getCursorSettingsSection } from '@/lib/cursor-settings';
 import { useEffect, useState, type JSX } from 'react';
 import { useShallow } from 'zustand/shallow';
 import { UsageIndicatorAccountSummary } from '@canopy/ui-shared/components';
@@ -87,7 +86,7 @@ export function CursorAccountUsage(): JSX.Element | null {
             },
           }
         : {})}
-      onManage={() => openSettings(getCursorSettingsSection())}
+      onManage={() => openSettings('account')}
     />
   );
 }

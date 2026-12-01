@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { BRAND } from '@canopy/brand/current';
-import { pullRequestReviewDispatchJsonSchema } from '@canopy/agent-actions';
+import {
+  pullRequestReviewDispatchJsonSchema,
+  sharedArtifactDispatchJsonSchema,
+} from '@canopy/agent-actions';
 import { CANOPY_INJECTED_TOOL_REGISTRY } from '@canopy/execution-engine/lib/canopy-injected-tools';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
 import type {
@@ -11,8 +14,11 @@ import { windowAgentInterfacePort } from '../agents/agent-interface-port';
 import type { WorktreeActionRuntime } from './worktree-actions';
 
 /*
- * The agent actions a pipeline agent step may use (CAN-7742): posting a code
- * review as the GitHub App, and nothing else. Every host that serves a
+ * The agent actions a pipeline agent step may use: posting a code review as
+ * the GitHub App (CAN-7742), and republishing the shared artifact its
+ * automation keeps updated (CAN-8019), and nothing else. The republish port
+ * finds the automation from this execution's own stored record, never from
+ * the step, so a run no automation with a binding started is refused. Every host that serves a
  * pipeline agent (the terminal worker's route, the Ledger route of a Claude
  * action subprocess, a Codex step's dynamic tools and the daemon's owner
  * request) builds its runtime and tool definitions here, so the restriction
@@ -23,6 +29,7 @@ import type { WorktreeActionRuntime } from './worktree-actions';
 /** The only action types a pipeline agent step may search for or dispatch. */
 export const PIPELINE_AGENT_ACTION_TYPES = [
   'pull_request.review.publish',
+  'shared_artifact.republish',
 ] as const;
 
 /** The two agent action tools a pipeline agent step may list. */
@@ -84,7 +91,7 @@ export function pipelineAgentActionRuntime(
   };
 }
 
-const SEARCH_ACTIONS_DESCRIPTION = `Find the ${BRAND.displayName} actions this workflow step may run. Only posting a code review to a GitHub pull request as the GitHub App (pull_request.review.publish) is available here.`;
+const SEARCH_ACTIONS_DESCRIPTION = `Find the ${BRAND.displayName} actions this workflow step may run. Only two are available here: posting a code review to a GitHub pull request as the GitHub App (pull_request.review.publish), and publishing new content to the shared artifact this workflow's automation keeps updated (shared_artifact.republish), which works only in a run of an automation set up to keep an artifact updated.`;
 
 /**
  * The Codex host bounds each dynamic tool call's arguments at 32 KiB
@@ -97,7 +104,7 @@ const CODEX_ARGUMENT_LIMIT_NOTE =
 function dispatchActionDescription(
   provider: PipelineAgentActionProvider,
 ): string {
-  return `Post a code review to a GitHub pull request as the GitHub App, for this workflow step's project. Only pull_request.review.publish is available here; every other action is refused. Call ${CANOPY_INJECTED_TOOL_REGISTRY.search_actions.displayName} first for the payload's rules. A failed result whose reason is outcome_unknown may already have posted: never post the same review again another way.${provider === 'codex' ? CODEX_ARGUMENT_LIMIT_NOTE : ''}`;
+  return `Post a code review to a GitHub pull request as the GitHub App, for this workflow step's project, or publish new content to the shared artifact this workflow's automation keeps updated. Only pull_request.review.publish and shared_artifact.republish are available here; every other action is refused. Call ${CANOPY_INJECTED_TOOL_REGISTRY.search_actions.displayName} first for the payload's rules. A failed review whose reason is outcome_unknown may already have posted: never post the same review again another way.${provider === 'codex' ? CODEX_ARGUMENT_LIMIT_NOTE : ''}`;
 }
 
 const SEARCH_ACTIONS_SCHEMA: JsonValue = {
@@ -113,28 +120,42 @@ const SEARCH_ACTIONS_SCHEMA: JsonValue = {
   additionalProperties: false,
 };
 
+/** The review payload: every field `pull_request.review.publish` requires. */
+const REVIEW_ACTION_SCHEMA: JsonValue = {
+  type: 'object',
+  required: [
+    'type',
+    'pullRequest',
+    'body',
+    'reviewedHead',
+    'reviewedUncommitted',
+    'verdict',
+    'score',
+    'complete',
+  ],
+  properties: {
+    type: { type: 'string', const: 'pull_request.review.publish' },
+    ...pullRequestReviewDispatchJsonSchema.properties,
+  },
+  additionalProperties: false,
+};
+
+/** The republish payload: a source, and optionally the run's artifact id. */
+const REPUBLISH_ACTION_SCHEMA: JsonValue = {
+  type: 'object',
+  required: ['type', 'source'],
+  properties: {
+    type: { type: 'string', const: 'shared_artifact.republish' },
+    ...sharedArtifactDispatchJsonSchema.properties,
+  },
+  additionalProperties: false,
+};
+
 const DISPATCH_ACTION_SCHEMA: JsonValue = {
   type: 'object',
   required: ['action'],
   properties: {
-    action: {
-      type: 'object',
-      required: [
-        'type',
-        'pullRequest',
-        'body',
-        'reviewedHead',
-        'reviewedUncommitted',
-        'verdict',
-        'score',
-        'complete',
-      ],
-      properties: {
-        type: { type: 'string', enum: [...PIPELINE_AGENT_ACTION_TYPES] },
-        ...pullRequestReviewDispatchJsonSchema.properties,
-      },
-      additionalProperties: false,
-    },
+    action: { anyOf: [REVIEW_ACTION_SCHEMA, REPUBLISH_ACTION_SCHEMA] },
   },
   additionalProperties: false,
 };

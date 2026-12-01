@@ -1,3 +1,4 @@
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { join } from 'node:path';
 import {
   beginDirectoryDeletion,
@@ -176,7 +177,13 @@ export async function removeCodeReviewChatsForWorktree(
     for (const [scopeKey, owner] of Object.entries(
       await listCodeReviewTargets(registryPath),
     )) {
-      if (owner.projectId !== projectId || owner.worktreeId !== worktreeId)
+      // An entry saved before the UUID switch names its worktree by the old id.
+      if (
+        owner.projectId !== projectId ||
+        (owner.worktreeId !== worktreeId &&
+          worktreeIdForSavedReference(owner.projectId, owner.worktreeId) !==
+            worktreeId)
+      )
         continue;
       // CAN-6848 PR 4: leak rather than delete chats another target may own.
       // Not a warning: archive purge would reject it. A committed retirement

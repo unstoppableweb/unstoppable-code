@@ -1,5 +1,11 @@
 import { z } from 'zod';
 import {
+  BOT_PLACEMENT_MAX_PINS,
+  BotDescriptionSchema,
+  BotGlyphSchema,
+  BotNameSchema,
+} from '@canopy/protocol/canopy-core';
+import {
   projectsGetLastAgentResponseActionSchema,
   projectsGetLastUserMessageActionSchema,
   projectsListActionSchema,
@@ -16,6 +22,7 @@ import {
 /** The discovery and read subset of {@link BOT_ACTION_TYPES}. */
 export const BOT_READ_TYPES = [
   'bots.list',
+  'bots.get',
   'bots.list_tasks',
   'bots.list_task_chats',
   'bots.get_last_user_message',
@@ -28,8 +35,14 @@ export const BOT_WRITE_TYPES = [
   'bots.create_task',
   'bots.create_task_chat',
 ] as const;
+/**
+ * Proposals: a Bot change the person accepts or declines later. Proposing
+ * changes no Bot.
+ */
+export const BOT_PROPOSE_TYPES = ['bots.propose'] as const;
 export const BOT_ACTION_TYPES = [
   'bots.list',
+  'bots.get',
   'bots.list_tasks',
   'bots.list_task_chats',
   'bots.get_last_user_message',
@@ -38,6 +51,7 @@ export const BOT_ACTION_TYPES = [
   'bots.send_message',
   'bots.create_task',
   'bots.create_task_chat',
+  'bots.propose',
 ] as const;
 
 export type BotActionType = (typeof BOT_ACTION_TYPES)[number];
@@ -72,6 +86,11 @@ export const botsListActionSchema = z.strictObject({
   order: z.enum(['asc', 'desc']).default('asc'),
 });
 
+export const botsGetActionSchema = z.strictObject({
+  type: z.literal('bots.get'),
+  botId: botIdSchema,
+});
+
 // Bot tasks are App Advisor Work Entries: no code branch filter.
 export const botsListTasksActionSchema = projectsListTasksActionSchema
   .omit({ type: true, projectId: true, branchName: true })
@@ -101,9 +120,76 @@ export const botsReadHistoryActionSchema = projectsReadHistoryActionSchema
   .omit({ type: true, projectId: true })
   .extend({ type: z.literal('bots.read_history'), botId: botIdSchema });
 
+const proposalProjectIdsSchema = z
+  .array(projectsListTaskChatsActionSchema.shape.projectId)
+  .max(BOT_PLACEMENT_MAX_PINS)
+  .refine(uniqueValues, 'Project IDs must be unique');
+
+/**
+ * A proposed new Bot: only the fields a person sets in New Bot today. No
+ * approval mode, delegation, schedules or other security-bearing settings.
+ */
+export const botProposalDraftSchema = z.strictObject({
+  name: BotNameSchema,
+  description: BotDescriptionSchema.nullable().optional(),
+  glyph: BotGlyphSchema.optional(),
+  pins: proposalProjectIdsSchema.optional(),
+  showInSidebar: z.boolean().optional(),
+  pinnedToTop: z.boolean().optional(),
+});
+
+/** Pins a proposal adds or removes; pins it does not name stay as they are. */
+const botProposalPinChangeSchema = z
+  .strictObject({
+    add: proposalProjectIdsSchema.optional(),
+    remove: proposalProjectIdsSchema.optional(),
+  })
+  .refine(
+    (change) => (change.add?.length ?? 0) + (change.remove?.length ?? 0) > 0,
+    'A pin change adds or removes at least one project.',
+  )
+  .refine(
+    (change) =>
+      !(change.add ?? []).some((projectId) =>
+        (change.remove ?? []).includes(projectId),
+      ),
+    'A project is either added or removed, not both.',
+  );
+
+/** A proposed change to an existing Bot: at least one field. */
+export const botProposalPatchSchema = z
+  .strictObject({
+    name: BotNameSchema.optional(),
+    description: BotDescriptionSchema.nullable().optional(),
+    glyph: BotGlyphSchema.optional(),
+    pins: botProposalPinChangeSchema.optional(),
+    showInSidebar: z.boolean().optional(),
+    pinnedToTop: z.boolean().optional(),
+  })
+  .refine(
+    (patch) => Object.values(patch).some((value) => value !== undefined),
+    'A Bot patch names at least one field.',
+  );
+
+export const botsProposeActionSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    type: z.literal('bots.propose'),
+    kind: z.literal('create'),
+    draft: botProposalDraftSchema,
+  }),
+  z.strictObject({
+    type: z.literal('bots.propose'),
+    kind: z.literal('update'),
+    botId: botIdSchema,
+    expectedRevision: z.number().int().nonnegative(),
+    patch: botProposalPatchSchema,
+  }),
+]);
+
 /** The discovery and read actions: the bot service's own vocabulary. */
 export const botReadActionSchema = z.discriminatedUnion('type', [
   botsListActionSchema,
+  botsGetActionSchema,
   botsListTasksActionSchema,
   botsListTaskChatsActionSchema,
   botsGetLastUserMessageActionSchema,
@@ -118,9 +204,11 @@ export const botWriteActionSchema = z.discriminatedUnion('type', [
 export const botActionSchema = z.discriminatedUnion('type', [
   ...botReadActionSchema.options,
   ...botWriteActionSchema.options,
+  botsProposeActionSchema,
 ]);
 
 export type BotsListAction = z.output<typeof botsListActionSchema>;
+export type BotsGetAction = z.output<typeof botsGetActionSchema>;
 export type BotsListTasksAction = z.output<typeof botsListTasksActionSchema>;
 export type BotsListTaskChatsAction = z.output<
   typeof botsListTaskChatsActionSchema
@@ -134,6 +222,9 @@ export type BotsGetLastAgentResponseAction = z.output<
 export type BotsReadHistoryAction = z.output<
   typeof botsReadHistoryActionSchema
 >;
+export type BotProposalDraft = z.output<typeof botProposalDraftSchema>;
+export type BotProposalPatch = z.output<typeof botProposalPatchSchema>;
+export type BotsProposeAction = z.output<typeof botsProposeActionSchema>;
 export type BotReadAction = z.output<typeof botReadActionSchema>;
 export type BotWriteAction = z.output<typeof botWriteActionSchema>;
 export type BotAction = z.output<typeof botActionSchema>;

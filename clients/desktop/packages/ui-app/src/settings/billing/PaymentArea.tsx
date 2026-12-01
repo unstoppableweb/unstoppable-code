@@ -233,16 +233,16 @@ export function PaymentArea({
     setOutcome(null);
     setReportedUnavailable(false);
   }
+  // Only a different wallet: this also runs again when a desktop Settings
+  // page, kept mounted and hidden, is shown. A handoff started before the
+  // hide still ends its pending state, and Try again still has its action.
+  const generationKeyRef = useRef(key);
   useEffect(() => {
+    if (generationKeyRef.current === key) return;
+    generationKeyRef.current = key;
     generationRef.current += 1;
     lastRef.current = null;
   }, [key]);
-  useEffect(
-    () => (): void => {
-      generationRef.current += 1;
-    },
-    [],
-  );
 
   const unavailable =
     mode.kind === 'handoff' && (mode.available !== true || reportedUnavailable);
@@ -364,6 +364,11 @@ export interface PaymentAreaCtaProps {
   readonly inline?: ReactNode;
   /** Payment-method CTAs read "Manage payment method" when a card exists. */
   readonly hasCard?: boolean;
+  /**
+   * A shorter label where the row already names the action ("Manage" on the
+   * Automatic top-up row). Defaults to the action's own label.
+   */
+  readonly label?: string;
   readonly testId: string;
 }
 
@@ -376,6 +381,7 @@ export function PaymentAreaCta({
   action,
   inline,
   hasCard,
+  label,
   testId,
 }: PaymentAreaCtaProps): JSX.Element | null {
   const area = usePaymentArea();
@@ -390,7 +396,9 @@ export function PaymentAreaCta({
       onClick={() => area.start(action, paymentAreaHandoffIntent(action))}
       data-testid={testId}
     >
-      {busy ? 'Opening…' : paymentAreaActionLabel(action, { hasCard })}
+      {busy
+        ? 'Opening…'
+        : (label ?? paymentAreaActionLabel(action, { hasCard }))}
     </Button>
   );
 }
@@ -404,11 +412,21 @@ export function PaymentAreaCta({
  */
 export function PaymentAreaNotice({
   testId,
+  failuresOnly = false,
 }: {
   readonly testId: string;
+  /**
+   * Show only a failed handoff, for a page whose rows already open the web
+   * where they have to (the personal Billing page): no "Manage payments on
+   * the web" and no "Continue in your browser". Returning to the app still
+   * refreshes the page.
+   */
+  readonly failuresOnly?: boolean;
 }): JSX.Element | null {
   const area = usePaymentArea();
   if (area.mode.kind === 'inline' || !area.canManage) return null;
+  if (failuresOnly && (area.unavailable || area.outcome?.kind !== 'failed'))
+    return null;
 
   let message: string;
   let action: JSX.Element;

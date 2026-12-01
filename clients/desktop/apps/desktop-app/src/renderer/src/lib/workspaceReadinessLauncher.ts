@@ -6,7 +6,11 @@ import type {
 import { reconcileWorkspaceReadinessLaunches } from '@/hooks/useWorkspaceReadinessLaunchReconciliation';
 import { brand } from '@/lib/brand';
 import { workspaceReadinessIssueKey } from '@/lib/workspaceReadinessIssueKey';
-import { workspaceReadinessLaunchKey } from '@/lib/workspaceReadinessLaunches';
+import {
+  createWorkspaceReadinessLaunchResolver,
+  readinessLaunchRoute,
+  workspaceReadinessLaunchKey,
+} from '@/lib/workspaceReadinessLaunches';
 import { useChatStore } from '@/stores/chatStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useProjectsStore } from '@/stores/projectsStore';
@@ -102,11 +106,6 @@ export async function launchWorkspaceReadinessFix(
   if (fixPrompt === null) return { ok: false, message: issue.message };
 
   const issueKey = workspaceReadinessIssueKey(issue);
-  const key = workspaceReadinessLaunchKey(
-    workspaceId,
-    baseWorktreeId,
-    issueKey,
-  );
   const initialWorkspace = useProjectsStore
     .getState()
     .projects.find((project) => project.id === workspaceId);
@@ -120,20 +119,40 @@ export async function launchWorkspaceReadinessFix(
   // Only authoritative evidence retires a record; an incomplete inventory
   // keeps it, and the launch reopens that destination.
   reconcileWorkspaceReadinessLaunches();
-  const retained = useWorkspaceReadinessLaunchStore.getState().records[key];
-  if (retained) {
-    if (options?.navigateToChat !== false) {
-      await navigateToWorkspaceReadinessChat(
-        workspaceId,
-        retained.worktreeId,
-        retained.chatId,
-      );
-    }
+  const workspace = useProjectsStore
+    .getState()
+    .projects.find((project) => project.id === workspaceId);
+  if (!workspace || workspace.type === 'cowork') {
     return {
-      ok: true,
-      worktreeId: retained.worktreeId,
-      chatId: retained.chatId,
+      ok: false,
+      message: 'Repository readiness is only available for Code projects.',
     };
+  }
+  const resolver = createWorkspaceReadinessLaunchResolver([workspace]);
+  const currentBaseWorktreeId =
+    baseWorktreeId === undefined
+      ? undefined
+      : (resolver.findWorktree(workspaceId, baseWorktreeId)?.uuid ??
+        baseWorktreeId);
+  const key = workspaceReadinessLaunchKey(
+    workspaceId,
+    currentBaseWorktreeId,
+    issueKey,
+  );
+  const retained = resolver.findForTarget(
+    useWorkspaceReadinessLaunchStore.getState().records,
+    workspaceId,
+    currentBaseWorktreeId,
+    issueKey,
+  );
+  if (retained) {
+    // A record this inventory does not list reopens its saved destination.
+    const { worktreeId } = readinessLaunchRoute(retained);
+    const { chatId } = retained.saved.record;
+    if (options?.navigateToChat !== false) {
+      await navigateToWorkspaceReadinessChat(workspaceId, worktreeId, chatId);
+    }
+    return { ok: true, worktreeId, chatId };
   }
 
   if (activeLaunches.has(key)) {
@@ -143,12 +162,12 @@ export async function launchWorkspaceReadinessFix(
   try {
     const projectsStore = useProjectsStore.getState();
     if (
-      baseWorktreeId !== undefined &&
-      initialWorkspace.type === 'multi-repo'
+      currentBaseWorktreeId !== undefined &&
+      workspace.type === 'multi-repo'
     ) {
       const health = await projectsStore.retryWorktreeHealthCheck(
         workspaceId,
-        baseWorktreeId,
+        currentBaseWorktreeId,
       );
       const missingRepos =
         health.issue?.repoIssues?.filter(
@@ -167,12 +186,12 @@ export async function launchWorkspaceReadinessFix(
       }
     }
     const created =
-      baseWorktreeId === undefined
+      currentBaseWorktreeId === undefined
         ? await projectsStore.createWorktree(workspaceId, {
             suppressStartPage: true,
           })
         : await projectsStore.createWorktree(workspaceId, {
-            baseWorktreeId,
+            baseWorktreeId: currentBaseWorktreeId,
             suppressStartPage: true,
           });
     if (!created) {
@@ -182,10 +201,10 @@ export async function launchWorkspaceReadinessFix(
       };
     }
 
-    const workspace = useProjectsStore
+    const createdWorkspace = useProjectsStore
       .getState()
       .projects.find((project) => project.id === workspaceId);
-    if (!workspace || workspace.type === 'cowork') {
+    if (!createdWorkspace || createdWorkspace.type === 'cowork') {
       return {
         ok: false,
         message: 'The Code project is no longer available.',
@@ -228,7 +247,9 @@ export async function launchWorkspaceReadinessFix(
       workspaceId,
       issueKey,
       issueCode: issue.code,
-      ...(baseWorktreeId === undefined ? {} : { baseWorktreeId }),
+      ...(currentBaseWorktreeId === undefined
+        ? {}
+        : { baseWorktreeId: currentBaseWorktreeId }),
       worktreeId: created.id,
       chatId,
       launchedAt: new Date().toISOString(),

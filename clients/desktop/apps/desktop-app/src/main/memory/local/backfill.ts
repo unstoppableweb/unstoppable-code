@@ -1,5 +1,5 @@
 import type { Stats } from 'node:fs';
-import { lstat, readFile, readdir, unlink } from 'node:fs/promises';
+import { lstat, readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   isMemoryNoteFileKey,
@@ -12,13 +12,17 @@ import {
 import {
   assertMemoryPathContained,
   assertMemoryScopeLockHeld,
+  assertMemoryWriteAdmitted,
   isMemoryMarkdownFileName,
   isMemoryPathContained,
   isNodeError,
   MemoryPathNotContainedError,
   moveWithoutReplacing,
+  readMemoryFileBytes,
+  readMemoryText,
   writeMemoryFileAtomically,
   type MemoryFileTimes,
+  assertMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
 import {
   memoryNoteCreatedMs,
@@ -60,7 +64,11 @@ export interface MemoryScopeBackfillResult {
   importsIdentified: number;
 }
 
-async function listNoteFiles(directory: string): Promise<string[]> {
+async function listNoteFiles(
+  scopeDir: string,
+  directory: string,
+): Promise<string[]> {
+  await assertMemoryAccessContained(scopeDir, directory);
   try {
     const entries = await readdir(directory, { withFileTypes: true });
     return entries
@@ -89,10 +97,13 @@ type TakenName =
  * modified one is kept.
  */
 async function classifyTakenName(
+  scopeDir: string,
   source: string,
   target: string,
   noteId: string,
 ): Promise<TakenName> {
+  await assertMemoryAccessContained(scopeDir, source);
+  await assertMemoryAccessContained(scopeDir, target);
   const [sourceInfo, targetInfo] = await Promise.all([
     lstat(source, { bigint: true }),
     lstat(target, { bigint: true }),
@@ -102,9 +113,10 @@ async function classifyTakenName(
     return 'source-moved';
   }
   const [sourceBytes, targetBytes] = await Promise.all([
-    readFile(source),
-    readFile(target),
+    readMemoryFileBytes(source, scopeDir),
+    readMemoryFileBytes(target, scopeDir),
   ]);
+  if (sourceBytes === null || targetBytes === null) return 'another-note';
   if (targetBytes.equals(sourceBytes)) return 'source-moved';
   if (
     targetBytes.length < sourceBytes.length &&
@@ -147,18 +159,16 @@ async function renameNote(
     } catch (error) {
       if (!isNodeError(error, 'EEXIST')) throw error;
     }
-    const taken = await classifyTakenName(source, target, noteId);
+    const taken = await classifyTakenName(scopeDir, source, target, noteId);
     if (taken === 'another-note') continue;
     if (taken === 'replace-with-source') {
-      await writeMemoryFileAtomically(
-        scopeDir,
-        target,
-        await readFile(source),
-        times,
-      );
+      const bytes = await readMemoryFileBytes(source, scopeDir);
+      if (bytes === null) return;
+      await writeMemoryFileAtomically(scopeDir, target, bytes, times);
     }
     await assertMemoryPathContained(scopeDir, source);
     await assertMemoryScopeLockHeld();
+    await assertMemoryWriteAdmitted();
     await unlink(source);
     return;
   }
@@ -179,11 +189,14 @@ const UNCHANGED: NoteOutcome = { identified: false, renamed: false };
 
 /** The note's text, or null when it is not a file or not UTF-8 throughout. */
 async function readNote(
+  scopeDir: string,
   path: string,
 ): Promise<{ content: string; info: Stats } | null> {
+  await assertMemoryAccessContained(scopeDir, path);
   const info = await lstat(path);
   if (!info.isFile()) return null;
-  const bytes = await readFile(path);
+  const bytes = await readMemoryFileBytes(path, scopeDir);
+  if (bytes === null) return null;
   const content = bytes.toString('utf8');
   // Rewriting text that did not decode would replace the bytes it lost.
   return Buffer.from(content, 'utf8').equals(bytes) ? { content, info } : null;
@@ -197,7 +210,7 @@ async function backfillNote(
 ): Promise<NoteOutcome> {
   const path = join(directory, name);
   await assertMemoryPathContained(scopeDir, directory);
-  const note = await readNote(path);
+  const note = await readNote(scopeDir, path);
   if (note === null) return UNCHANGED;
   const { content, info } = note;
   const times = { atime: info.atime, mtime: info.mtime };
@@ -256,7 +269,7 @@ async function backfillFolder(
   renames: boolean,
   result: MemoryScopeBackfillResult,
 ): Promise<void> {
-  const names = await listNoteFiles(directory);
+  const names = await listNoteFiles(scopeDir, directory);
   const ordered = [
     ...names.filter((name) => needsRename(name, renames)),
     ...names.filter((name) => !needsRename(name, renames)),
@@ -367,10 +380,11 @@ export async function findDuplicateMemoryNoteIds(
   for (const folder of NOTE_FOLDERS) {
     const directory = join(scopeDir, folder.path);
     if (!(await isMemoryPathContained(scopeDir, directory))) continue;
-    for (const name of await listNoteFiles(directory)) {
-      const content = await readFile(join(directory, name), 'utf8').catch(
-        () => '',
-      );
+    for (const name of await listNoteFiles(scopeDir, directory)) {
+      const content =
+        (await readMemoryText(join(directory, name), scopeDir).catch(
+          () => null,
+        )) ?? '';
       const id = memoryNoteId(content);
       if (id !== null) own(id, `${folder.key}/${name}`);
     }

@@ -1,4 +1,4 @@
-import { type JSX, useEffect, useMemo } from 'react';
+import { type JSX, type ReactNode, useEffect, useMemo } from 'react';
 import type {
   LabsExperimentRowView,
   LabsExperimentsSectionLayout,
@@ -11,7 +11,6 @@ import {
 import { EARLY_ACCESS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { LABS_EXPERIMENTS } from '@canopy/desktop-shared/lib/labs-experiments';
-import { isPageFeatureFlagGateOpen } from '@/lib/navigation/page-availability';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import {
   ensureLabsExperimentsSubscription,
@@ -19,6 +18,7 @@ import {
   useLabsExperimentsStore,
 } from '@/stores/labsExperimentsStore';
 import { SettingsGroup, SettingsRow, SettingsSection } from '../SettingsLayout';
+import { listedLabsExperiments } from './labs-experiment-listing';
 
 const LAYOUT: LabsExperimentsSectionLayout = {
   Section: SettingsSection,
@@ -30,6 +30,15 @@ function handleToggle(experimentId: string, enabled: boolean): void {
   void setLabsExperimentChoice(experimentId, enabled);
 }
 
+interface DesktopLabsSettingsSectionProps {
+  /**
+   * Desktop's own experiment rows, after the listed ones in the Experiments
+   * box: the sidebar style and activity card (Labs choices with their own
+   * rows), the account proxy and faster window opening (device preferences).
+   */
+  readonly trailingRows?: ReactNode;
+}
+
 /**
  * Desktop's host for the shared Labs section, backed by main's Labs snapshot. Main decides which
  * experiments are listed and on; the switch shows a pending save's requested
@@ -38,9 +47,12 @@ function handleToggle(experimentId: string, enabled: boolean): void {
  *
  * Experiments that do not require Early access are independent and go
  * in the Experiments section. One whose page a feature flag still refuses is left
- * out: switching it on would show nothing.
+ * out: switching it on would show nothing. The sidebar style and the activity
+ * card have their own rows among `trailingRows`, so the list skips them.
  */
-export function DesktopLabsSettingsSection(): JSX.Element {
+export function DesktopLabsSettingsSection({
+  trailingRows,
+}: DesktopLabsSettingsSectionProps): JSX.Element {
   const snapshot = useLabsExperimentsStore((state) => state.snapshot);
   const pending = useLabsExperimentsStore((state) => state.pending);
   const errors = useLabsExperimentsStore((state) => state.errors);
@@ -62,7 +74,10 @@ export function DesktopLabsSettingsSection(): JSX.Element {
           entry.id !== 'sidebar' &&
           entry.id !== 'activity-card' &&
           entry.pages.length === 0 &&
-          flag?.launchDarklyDisabledDefaultValue !== 'hidden'
+          // Before main's snapshot arrives the mode is unknown, so leave out
+          // a row the configured-but-unavailable default hides (Bots); it
+          // must not flash in a build with LaunchDarkly.
+          flag?.launchDarklyEnabledUnavailableValue !== 'hidden'
         );
       }).map((entry) => ({
         id: entry.id,
@@ -73,14 +88,7 @@ export function DesktopLabsSettingsSection(): JSX.Element {
         group: 'pages',
       }));
     }
-    const listed = snapshot.experiments.filter(
-      (entry) =>
-        entry.id !== EARLY_ACCESS_EXPERIMENT_ID &&
-        entry.id !== 'sidebar' &&
-        entry.id !== 'activity-card' &&
-        entry.listed &&
-        entry.pages.every(isPageFeatureFlagGateOpen),
-    );
+    const listed = listedLabsExperiments(snapshot);
     return [
       ...listed.filter((entry) => entry.id === EARLY_ACCESS_EXPERIMENT_ID),
       ...listed.filter((entry) => entry.id !== EARLY_ACCESS_EXPERIMENT_ID),
@@ -121,8 +129,9 @@ export function DesktopLabsSettingsSection(): JSX.Element {
       error,
       onToggle: handleToggle,
       layout: LAYOUT,
+      trailingRows,
     }),
-    [rows, error],
+    [rows, error, trailingRows],
   );
 
   return (

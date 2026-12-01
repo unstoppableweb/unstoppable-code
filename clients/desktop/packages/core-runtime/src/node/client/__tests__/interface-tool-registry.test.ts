@@ -1,5 +1,7 @@
 import {
   interfaceToolDescriptor,
+  PIPELINE_EDITOR_TOOL_INPUT_MAX_BYTES,
+  PIPELINE_EDITOR_TOOL_REPLY_MAX_BYTES,
   type CoreClientToolDescriptor,
   type CoreClientToolsRegisterResult,
   type InterfaceSurface,
@@ -312,6 +314,51 @@ describe('InterfaceToolRegistry (CAN-4131)', () => {
     });
     expect(errorKind(tooLarge)).toBe('invalid_argument');
     expect(a.delivered).toHaveLength(1);
+  });
+
+  it('tools with higher catalog limits deliver and settle payloads within their own bounds', async () => {
+    const { registry } = harness();
+    const a = open(registry, 'lease-a');
+    register(registry, 'lease-a', ['ui.pipeline_editor.set_yaml']);
+    const yaml = 'x'.repeat(500_000);
+    const pending = registry.invoke({
+      toolName: 'ui.pipeline_editor.set_yaml',
+      input: { yaml },
+      scope,
+    });
+    expect(a.delivered).toHaveLength(1);
+    const largeReply = {
+      requestId: 'call-1',
+      ok: true,
+      pipelineYaml: 'y'.repeat(1_500_000),
+    };
+    expect(registry.reply('lease-a', 'call-1', largeReply)).toBe('settled');
+    await expect(pending).resolves.toMatchObject({
+      ok: true,
+      reply: largeReply,
+    });
+
+    const tooLargeInput = await registry.invoke({
+      toolName: 'ui.pipeline_editor.set_yaml',
+      input: { yaml: 'x'.repeat(PIPELINE_EDITOR_TOOL_INPUT_MAX_BYTES + 1) },
+      scope,
+    });
+    expect(errorKind(tooLargeInput)).toBe('invalid_argument');
+    expect(a.delivered).toHaveLength(1);
+
+    const pendingReply = registry.invoke({
+      toolName: 'ui.pipeline_editor.set_yaml',
+      input: { yaml: 'name: ok\n' },
+      scope,
+    });
+    expect(
+      registry.reply('lease-a', 'call-2', {
+        requestId: 'call-2',
+        ok: true,
+        pipelineYaml: 'z'.repeat(PIPELINE_EDITOR_TOOL_REPLY_MAX_BYTES + 1),
+      }),
+    ).toBe('invalid');
+    expect(errorKind(await pendingReply)).toBe('internal');
   });
 
   it('the deadline fails the call and cancels it at the interface', async () => {

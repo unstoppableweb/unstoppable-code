@@ -1,4 +1,5 @@
 import * as path from 'node:path';
+import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 
 /**
@@ -21,7 +22,7 @@ export function getWorktreeCodeGraphDir(
     'workspaces',
     workspaceId,
     'worktree-data',
-    worktreeId,
+    worktreeStorageKey(workspaceId, worktreeId),
     'code-graph',
   );
 }

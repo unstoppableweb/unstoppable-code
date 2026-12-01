@@ -1,4 +1,5 @@
 import { installRoutedW5GoldenStore } from '../../lib/__tests__/fixtures/w5-routed-golden-store';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import {
   mkdirSync,
   mkdtempSync,
@@ -19,6 +20,11 @@ import {
 
 /** A remote-control bridge's sender; every other sender is a local window. */
 const REMOTE_SENDER = { id: 4242 };
+const SAME_AT = '2026-11-16T00:00:00.000Z';
+const CHANGED_AT = '2026-11-16T00:00:01.000Z';
+/** The IDs the seeded legacy rows are read with; results are keyed by them. */
+const SAME = deriveWorktreeUuid('single', 'same', SAME_AT);
+const CHANGED = deriveWorktreeUuid('single', 'changed', CHANGED_AT);
 const LOCAL_SENDER = { id: 1 };
 
 const mockHandlers = new Map<
@@ -123,12 +129,8 @@ beforeAll(async () => {
   json(join(data, 'workspaces/single/worktrees.json'), {
     version: 1,
     worktrees: [
-      { id: 'same', branchName: 'same', createdAt: '2026-11-16T00:00:00.000Z' },
-      {
-        id: 'changed',
-        branchName: 'changed',
-        createdAt: '2026-11-16T00:00:01.000Z',
-      },
+      { id: 'same', branchName: 'same', createdAt: SAME_AT },
+      { id: 'changed', branchName: 'changed', createdAt: CHANGED_AT },
     ],
   });
   json(join(checkout('same'), 'canopy.json'), launch('pnpm dev'));
@@ -180,14 +182,13 @@ it('keeps per-worktree scripts out of a local load', async () => {
 it("gives a paired remote session each worktree's own scripts, in today's shape", async () => {
   const item = single(await ipc(IPC_CHANNELS.projectsLoad, REMOTE_SENDER));
   if (item.type === 'cowork') throw new Error('expected a code project');
-  expect(Object.keys(item.worktreeEffective ?? {}).sort()).toEqual([
-    'changed',
-    'same',
-  ]);
-  expect(launchOf(item.worktreeEffective, 'changed')).toEqual(
+  expect(Object.keys(item.worktreeEffective ?? {}).sort()).toEqual(
+    [CHANGED, SAME].sort(),
+  );
+  expect(launchOf(item.worktreeEffective, CHANGED)).toEqual(
     'pnpm start:branch',
   );
-  expect(launchOf(item.worktreeEffective, 'same')).toEqual('pnpm dev');
+  expect(launchOf(item.worktreeEffective, SAME)).toEqual('pnpm dev');
   expect(snapshotWorkCounters().metadata['projectsLoad.remote']).toBe(1);
 });
 
@@ -196,9 +197,9 @@ it("reads one worktree's own scripts on demand and follows edits", async () => {
     launchOf(
       (await ipc(IPC_CHANNELS.worktreeEffectiveGet, LOCAL_SENDER, {
         projectId: 'single',
-        worktreeIds: ['changed'],
+        worktreeIds: [CHANGED],
       })) as Record<string, WorktreeEffectiveOverrides>,
-      'changed',
+      CHANGED,
     );
   expect(await read()).toEqual('pnpm start:branch');
   json(join(checkout('changed'), 'canopy.json'), launch('pnpm start:edited'));
@@ -213,7 +214,7 @@ it("refuses, rather than answering empty, when the worktree list can't be read",
     await expect(
       ipc(IPC_CHANNELS.worktreeEffectiveGet, LOCAL_SENDER, {
         projectId: 'single',
-        worktreeIds: ['changed'],
+        worktreeIds: [CHANGED],
       }),
     ).rejects.toThrow();
   } finally {
@@ -229,7 +230,7 @@ it("refuses, rather than answering empty, when a worktree's canopy.json can't be
     await expect(
       ipc(IPC_CHANNELS.worktreeEffectiveGet, LOCAL_SENDER, {
         projectId: 'single',
-        worktreeIds: ['changed'],
+        worktreeIds: [CHANGED],
       }),
     ).rejects.toThrow('Workspace storage is temporarily unavailable');
   } finally {

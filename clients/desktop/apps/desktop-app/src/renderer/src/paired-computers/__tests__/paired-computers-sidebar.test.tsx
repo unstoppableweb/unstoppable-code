@@ -1,17 +1,20 @@
 /** @jest-environment jsdom */
 import '../../cloud-chats/__tests__/jsdom-globals';
-import { act, createElement, useState, type JSX } from 'react';
+import { act, createElement, useContext, useState, type JSX } from 'react';
+import { createPortal } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import type { CanopyCapabilities, SessionViewModel } from '@canopy/app-core';
 import { createProjectGrouper } from '@canopy/desktop-shared/lib/project-groups';
 import { maskReplayAttribute } from '@canopy/desktop-instrumentation/client/posthog-replay-masking';
 import { sanitizePostHogEvent } from '@canopy/desktop-instrumentation/posthog-privacy';
 import { WorkspaceSectionHeader } from '@canopy/ui-shared/components';
+import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import type {
   PairedComputerHoldResult,
   PairedComputerState,
   PairedComputerUpdate,
   PairedComputersApi,
+  RemoteHostUpdateStatus,
   SingleRepoSidebarItem,
 } from '@canopy/desktop-shared/types';
 import {
@@ -23,8 +26,14 @@ import {
 import {
   partitionWorkspaces,
   partitionWorktrees,
+  worktreeRowKey,
 } from '@canopy/ui-app/code/shell/workspace-sections-model';
 import { isWorktreeSelectable } from '@canopy/ui-app/code/shell/sidebar/sidebar-row-selection';
+import { WorktreeSortableStateContext } from '@canopy/ui-app/code/shell/sidebar';
+import type { CodeSidebarItemGroupCommands } from '@canopy/ui-app/code/shell/sidebar/CodeSidebarItemGroups';
+import { StandaloneChatsSidebarSection } from '@canopy/ui-app/code/shell/StandaloneChatsSidebarSection';
+import { AppAdvisorNav } from '@/components/app-advisor/AppAdvisorNav';
+import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { DESKTOP_SHARED_SIDEBAR_STORAGE_KEY } from '@/components/sidebar/desktop-shared-sidebar-flag';
 import {
   applyPairedSnapshot,
@@ -37,6 +46,10 @@ import {
 import {
   appendPairedSidebarRows,
   createPairedSidebarRowsBuilder,
+  NO_PAIRED_SIDEBAR_ROWS,
+  pairedChatScopeForRow,
+  pairedRowForChatScope,
+  pairedRowWorkspaceKey,
   selectDeferredEmptyWorkspaceIds,
 } from '../paired-sidebar-rows';
 import { pairedSidebarRowCapabilities } from '../paired-sidebar-capabilities';
@@ -156,6 +169,8 @@ interface FakeApi {
   readonly hold: jest.Mock;
   readonly send: jest.Mock;
   readonly localProjectFacts: jest.Mock;
+  /** `pairedComputers.update`: an update step on a computer (CAN-7770). */
+  readonly runUpdate: jest.Mock;
   state(deviceId: string, state: PairedComputerState): void;
   update(deviceId: string, update: PairedComputerUpdate): void;
   /** Answers held calls in the order they were made. */
@@ -193,6 +208,7 @@ function fakeApi(
         : new Promise((resolve) => pendingHolds.set(deviceId, resolve)),
   );
   const localProjectFacts = jest.fn(() => Promise.resolve({}));
+  const runUpdate = jest.fn((): Promise<void> => Promise.resolve());
   const send = jest.fn();
   const listen = <T,>(
     map: Map<string, Set<(value: T) => void>>,
@@ -213,6 +229,7 @@ function fakeApi(
     onUpdate: (deviceId, listener) => listen(updates, deviceId, listener),
     onStateChanged: (deviceId, listener) => listen(states, deviceId, listener),
     localProjectFacts,
+    update: runUpdate,
   };
   return {
     api,
@@ -221,6 +238,7 @@ function fakeApi(
     hold,
     send,
     localProjectFacts,
+    runUpdate,
     pendingHolds,
     state: (deviceId, state) => {
       for (const listener of states.get(deviceId) ?? []) listener(state);
@@ -229,6 +247,16 @@ function fakeApi(
       for (const listener of updates.get(deviceId) ?? []) listener(update);
     },
   };
+}
+
+/** A control's accessible name from `aria-labelledby`, as assistive tech reads it. */
+function accessibleName(element: Element | null): string | null {
+  const ids = element?.getAttribute('aria-labelledby');
+  if (!ids) return element?.getAttribute('aria-label') ?? null;
+  return ids
+    .split(' ')
+    .map((id) => element?.ownerDocument.getElementById(id)?.textContent ?? '')
+    .join(' ');
 }
 
 function snapshotReads(fake: FakeApi): number {
@@ -514,7 +542,7 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
     ).toBe(tasks);
   });
 
-  it("marks a connecting or outdated computer's rows unavailable and says why, with one row per computer before any task arrives", async () => {
+  it("marks a connecting computer's rows unavailable and says why, with one status row per computer that is connecting with no tasks yet or needs an update", async () => {
     const fake = fakeApi(() => Promise.resolve(macSnapshot()), {
       autoHold: false,
     });
@@ -547,7 +575,8 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
       await settle();
     });
     expect(container.textContent).toContain('Linux workstation');
-    expect(container.textContent).toContain('Needs an update');
+    // It has no update operations, so it updates on itself (CAN-7770).
+    expect(container.textContent).toContain('Update it there');
     // The MacBook Pro's tasks arrived, so it has no status row now.
     expect(container.textContent).not.toContain('MacBook Pro');
 
@@ -822,51 +851,131 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
       selectWorkspace: jest.fn(),
       selectWorktree: jest.fn(),
       openPairedComputer: jest.fn(),
+      openPairedChat: null,
+    };
+    // Listed under this computer's copy of the project; on the paired
+    // computer the task lives in its own project, `shop`.
+    const pairedRows = {
+      workspaces: [],
+      worktrees: [
+        {
+          localId: `computer-${MAC}:fix-upload`,
+          workspaceLocalId: 'storefront',
+          branch: 'fix-upload',
+        },
+      ],
+      projects: new Map(),
+      rowRemoteWorkspaceIds: new Map([
+        [
+          pairedRowWorkspaceKey('storefront', `computer-${MAC}:fix-upload`),
+          'shop',
+        ],
+      ]),
+      itemGroups: new Map(),
     };
     const snapshot = {
-      ...appendPairedSidebarRows(LOCAL_SNAPSHOT, {
-        workspaces: [],
-        worktrees: [
-          {
-            localId: `computer-${MAC}:fix-upload`,
-            workspaceLocalId: 'storefront',
-            branch: 'fix-upload',
-          },
-        ],
-        projects: new Map(),
-        rowRemoteWorkspaceIds: new Map(),
-      }),
+      ...appendPairedSidebarRows(LOCAL_SNAPSHOT, pairedRows),
       standaloneChats: [],
     } as unknown as SessionViewModel;
+    const pairedSelection = {
+      kind: 'worktree',
+      workspaceLocalId: 'storefront',
+      worktreeLocalId: `computer-${MAC}:fix-upload`,
+    } as const;
+    // With the one-window switch off it opens that computer's own window
+    // and selects nothing here.
     routeDesktopSidebarSelection(
-      {
-        kind: 'worktree',
-        workspaceLocalId: 'storefront',
-        worktreeLocalId: `computer-${MAC}:fix-upload`,
-      },
+      pairedSelection,
       snapshot,
       actions,
+      pairedRows,
     );
-    // It opens that computer's own window and selects nothing here.
     expect(actions.openPairedComputer).toHaveBeenCalledWith(MAC);
     expect(actions.selectWorktree).not.toHaveBeenCalled();
     expect(actions.navigate).not.toHaveBeenCalled();
     expect(actions.openStandaloneChat).not.toHaveBeenCalled();
-    // A local row still selects as before.
+    // With it on (CAN-8042) it opens in this window, addressed by the task's
+    // own project on that computer, never this computer's `storefront`.
+    const openPairedChat = jest.fn(() => true);
+    const oneWindowActions = { ...actions, openPairedChat };
     routeDesktopSidebarSelection(
-      {
-        kind: 'worktree',
-        workspaceLocalId: 'storefront',
-        worktreeLocalId: 'csv-export',
-      },
+      pairedSelection,
       snapshot,
-      actions,
+      oneWindowActions,
+      pairedRows,
     );
+    expect(openPairedChat).toHaveBeenCalledWith({
+      projectId: `computer-${MAC}:shop`,
+      worktreeId: `computer-${MAC}:fix-upload`,
+    });
+    expect(actions.navigate).toHaveBeenCalledWith('main');
+    expect(actions.openPairedComputer).toHaveBeenCalledTimes(1);
+    expect(actions.selectWorktree).not.toHaveBeenCalled();
+    // The row the open chat came from is its selection.
+    expect(
+      pairedRowForChatScope(pairedRows, {
+        projectId: `computer-${MAC}:shop`,
+        worktreeId: `computer-${MAC}:fix-upload`,
+      }),
+    ).toMatchObject({
+      workspaceLocalId: 'storefront',
+      localId: `computer-${MAC}:fix-upload`,
+    });
+    // A row the paired rows did not emit has no project to address.
+    expect(
+      pairedChatScopeForRow(
+        pairedRows,
+        'billing',
+        `computer-${MAC}:fix-upload`,
+      ),
+    ).toBeNull();
+    // A local row still selects as before, whichever way the switch is.
+    for (const each of [actions, oneWindowActions]) {
+      routeDesktopSidebarSelection(
+        {
+          kind: 'worktree',
+          workspaceLocalId: 'storefront',
+          worktreeLocalId: 'csv-export',
+        },
+        snapshot,
+        each,
+        pairedRows,
+      );
+    }
+    expect(actions.selectWorktree).toHaveBeenCalledTimes(2);
     expect(actions.selectWorktree).toHaveBeenCalledWith(
       'storefront',
       'csv-export',
     );
+    expect(openPairedChat).toHaveBeenCalledTimes(1);
     expect(actions.openPairedComputer).toHaveBeenCalledTimes(1);
+    // A refused open (the account is being checked) leaves the page as it
+    // was.
+    const refusedActions = {
+      ...actions,
+      navigate: jest.fn(),
+      openPairedChat: jest.fn(() => false),
+    };
+    const leaveOrchestrator = jest.fn();
+    routeDesktopSidebarSelection(
+      pairedSelection,
+      snapshot,
+      refusedActions,
+      pairedRows,
+      leaveOrchestrator,
+    );
+    expect(refusedActions.openPairedChat).toHaveBeenCalledTimes(1);
+    expect(refusedActions.navigate).not.toHaveBeenCalled();
+    // ...the docked Orchestrator included, which an accepted open leaves.
+    expect(leaveOrchestrator).not.toHaveBeenCalled();
+    routeDesktopSidebarSelection(
+      pairedSelection,
+      snapshot,
+      oneWindowActions,
+      pairedRows,
+      leaveOrchestrator,
+    );
+    expect(leaveOrchestrator).toHaveBeenCalledTimes(1);
   });
 
   it('keeps local tasks ahead of paired tasks under last-updated sorting', () => {
@@ -1510,7 +1619,8 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
   });
 
   describe("a long list of a paired computer's tasks (CAN-8060)", () => {
-    const ROW_HEIGHT = 32;
+    // A worktree row's height, which the list also estimates rows at.
+    const ROW_HEIGHT = 50;
     const VIEWPORT_HEIGHT = 400;
     // A test may give its rows another height.
     let rowHeight = ROW_HEIGHT;
@@ -1575,14 +1685,27 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
       heights.mockRestore();
       Reflect.deleteProperty(HTMLElement.prototype, 'scrollTo');
     });
+    type MountProps = Partial<
+      Pick<
+        Parameters<typeof WorkspacesSidebarSections>[0],
+        | 'selected'
+        | 'pendingRevealTarget'
+        | 'renderWorktreeStatus'
+        | 'renderWorktreeDragHandle'
+        | 'itemGroupCommandsFor'
+        | 'branchGroupingEnabled'
+        | 'getBranchGrouping'
+        | 'capabilities'
+        | 'worktreeMultiSelect'
+      >
+    >;
     const mount = (
       count: number,
-      props: Partial<
-        Pick<
-          Parameters<typeof WorkspacesSidebarSections>[0],
-          'selected' | 'pendingRevealTarget' | 'renderWorktreeStatus'
-        >
-      > = {},
+      props: MountProps = {},
+      stateFor: (
+        rowCount: number,
+        omit?: number,
+      ) => Pick<SessionViewModel, 'workspaces' | 'worktrees'> = longState,
     ): {
       container: HTMLDivElement;
       rerender: (nextCount: number, omit?: number) => void;
@@ -1596,16 +1719,21 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
       const render = (rowCount: number, omit?: number): void => {
         root.render(
           <WorkspacesSidebarSections
-            state={longState(rowCount, omit)}
-            capabilities={DESKTOP}
+            state={stateFor(rowCount, omit)}
+            capabilities={props.capabilities ?? DESKTOP}
             capabilitiesFor={(localId): CanopyCapabilities =>
               localId.startsWith('computer-')
                 ? pairedSidebarRowCapabilities(DESKTOP)
-                : DESKTOP
+                : (props.capabilities ?? DESKTOP)
             }
             selected={props.selected ?? null}
             pendingRevealTarget={props.pendingRevealTarget ?? null}
             renderWorktreeStatus={props.renderWorktreeStatus}
+            renderWorktreeDragHandle={props.renderWorktreeDragHandle}
+            itemGroupCommandsFor={props.itemGroupCommandsFor}
+            branchGroupingEnabled={props.branchGroupingEnabled}
+            getBranchGrouping={props.getBranchGrouping}
+            worktreeMultiSelect={props.worktreeMultiSelect}
             onSelectWorktree={jest.fn()}
             onCreateWorktree={(): Promise<undefined> =>
               Promise.resolve(undefined)
@@ -1662,13 +1790,13 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
       });
     };
 
-    it('renders every row of a list of up to 30, as before', () => {
+    it('renders every row of a list of up to 30, each with its place in the list', () => {
       const { container, unmount } = mount(30);
       try {
         expect(renderedRows(container)).toHaveLength(30);
         expect(
-          frameOf(container, pairedId(0))?.hasAttribute('aria-setsize'),
-        ).toBe(false);
+          frameOf(container, pairedId(0))?.getAttribute('aria-setsize'),
+        ).toBe('30');
       } finally {
         unmount();
       }
@@ -1725,7 +1853,9 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
       }
     });
 
-    it('keeps focus on the same row when the list grows past 30 rows and shrinks back', async () => {
+    it('keeps focus on the same row, never remounted, when the list grows past 30 rows and shrinks back', async () => {
+      // Rows tall enough that 31 of them reach past the window.
+      rowHeight = 60;
       const { container, rerender, unmount } = mount(30);
       try {
         const focusedId = (): string | null =>
@@ -1742,64 +1872,123 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
         expect(focusedId()).toBe(pairedId(5));
 
         rerender(31);
+        // Windowing started: a row far below the viewport went.
+        expect(renderedRows(container)).not.toContain(pairedId(26));
         await act(() => Promise.resolve());
         expect(
-          frameOf(container, pairedId(5))?.hasAttribute('aria-setsize'),
-        ).toBe(true);
+          frameOf(container, pairedId(5))?.getAttribute('aria-setsize'),
+        ).toBe('31');
         expect(focusedId()).toBe(pairedId(5));
+        expect(document.activeElement).toBe(frame);
 
         rerender(30);
         await act(() => Promise.resolve());
         expect(
-          frameOf(container, pairedId(5))?.hasAttribute('aria-setsize'),
-        ).toBe(false);
+          frameOf(container, pairedId(5))?.getAttribute('aria-setsize'),
+        ).toBe('30');
         expect(focusedId()).toBe(pairedId(5));
+        expect(document.activeElement).toBe(frame);
       } finally {
         unmount();
       }
     });
 
-    it('keeps the sidebar where it is scrolled when a list grows past 30 rows', () => {
-      const { container, rerender, unmount } = mount(30);
+    it("windows a paired computer's grouped rows by block, as this computer's are, keeping its pin first, a collapsed group shut and a long group whole (CAN-8093)", () => {
+      const groupId = (name: string): string => `computer-${MAC}:${name}`;
+      const state: Pick<SessionViewModel, 'workspaces' | 'worktrees'> = {
+        workspaces: [
+          {
+            localId: 'storefront',
+            name: 'storefront',
+            type: 'single-repo',
+            order: 0,
+            itemGroups: [
+              {
+                id: groupId('grp-shut'),
+                name: 'Shut',
+                color: 'categorical-3',
+                collapsed: true,
+                memberIds: Array.from({ length: 5 }, (_, index) =>
+                  pairedId(index),
+                ),
+              },
+              {
+                id: groupId('grp-long'),
+                name: 'Long',
+                color: 'categorical-2',
+                collapsed: false,
+                // Past the 30-row threshold on its own.
+                memberIds: Array.from({ length: 40 }, (_, index) =>
+                  pairedId(index + 5),
+                ),
+              },
+            ],
+          },
+        ],
+        worktrees: Array.from({ length: 200 }, (_, index) => ({
+          localId: pairedId(index),
+          workspaceLocalId: 'storefront',
+          branch: `remote-${index}`,
+          label: `Remote ${index + 1}`,
+          order: 1_000_000_000 + index,
+          ...(index === 199 ? { pinned: true } : {}),
+        })),
+      };
+      const container = document.createElement('div');
+      container.dataset['testScroller'] = 'true';
+      container.style.overflowY = 'auto';
+      document.body.appendChild(container);
+      const root = createRoot(container);
       try {
-        container.scrollTop = 600;
-        rerender(31);
-        expect(
-          frameOf(container, pairedId(0))?.hasAttribute('aria-setsize'),
-        ).toBe(true);
-        expect(container.scrollTop).toBe(600);
-      } finally {
-        unmount();
-      }
-    });
-
-    it('gives focus back to the control inside a row, not just the row, when the list grows past 30 rows', async () => {
-      const { container, rerender, unmount } = mount(30, {
-        // A control inside each row, as a status badge with a popover is.
-        renderWorktreeStatus: (): JSX.Element => (
-          <button type="button">Status</button>
-        ),
-      });
-      try {
-        const controlIn = (frame: Element | null): HTMLElement | null =>
-          frame?.querySelector<HTMLElement>(
-            'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])',
-          ) ?? null;
-        const control = controlIn(frameOf(container, pairedId(5)));
-        if (control === null) throw new Error('no control in the sixth row');
         act(() => {
-          control.focus();
+          root.render(
+            <WorkspacesSidebarSections
+              state={state}
+              capabilities={DESKTOP}
+              capabilitiesFor={(localId): CanopyCapabilities =>
+                localId.startsWith('computer-')
+                  ? pairedSidebarRowCapabilities(DESKTOP)
+                  : DESKTOP
+              }
+              selected={null}
+              onSelectWorktree={jest.fn()}
+              onCreateWorktree={(): Promise<undefined> =>
+                Promise.resolve(undefined)
+              }
+            />,
+          );
         });
-        expect(document.activeElement).toBe(control);
-
-        rerender(31);
-        await act(() => Promise.resolve());
-        const frame = frameOf(container, pairedId(5));
-        expect(frame?.hasAttribute('aria-setsize')).toBe(true);
-        expect(document.activeElement).not.toBe(frame);
-        expect(document.activeElement).toBe(controlIn(frame));
+        const rendered = renderedRows(container);
+        // Only the blocks near the viewport render (CAN-8077).
+        expect(rendered.length).toBeGreaterThan(40);
+        expect(rendered.length).toBeLessThan(200);
+        // A block far below the viewport does not.
+        expect(rendered).not.toContain(pairedId(150));
+        // That computer's pin leads its rows.
+        expect(rendered[0]).toBe(pairedId(199));
+        // The collapsed group stays shut; the long group renders whole.
+        expect(
+          container.querySelector(
+            `[data-testid="sidebar-item-group-${groupId('grp-shut')}"]`,
+          ),
+        ).not.toBeNull();
+        expect(rendered).not.toContain(pairedId(0));
+        for (let index = 5; index < 45; index += 1)
+          expect(rendered).toContain(pairedId(index));
+        // Opening the shut group here renders its rows.
+        act(() => {
+          container
+            .querySelector<HTMLElement>(
+              `[data-testid="sidebar-item-group-${groupId('grp-shut')}"] [data-testid="sidebar-item-group-toggle"]`,
+            )
+            ?.click();
+        });
+        expect(renderedRows(container)).toContain(pairedId(0));
       } finally {
-        unmount();
+        act(() => {
+          root.unmount();
+        });
+        container.remove();
       }
     });
 
@@ -1822,99 +2011,7 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
       }
     });
 
-    it('never renders a list shorter than the one it replaces when it grows past 30 rows', () => {
-      rowHeight = 50;
-      const plainHeight = 30 * rowHeight + 29;
-      // The browser's resize reports: the plain list's measured height.
-      const original = window.ResizeObserver;
-      window.ResizeObserver = class {
-        constructor(private readonly callback: ResizeObserverCallback) {}
-        observe(target: Element): void {
-          const height =
-            target.getAttribute('role') === 'list' ? plainHeight : rowHeight;
-          this.callback(
-            [
-              {
-                target,
-                contentRect: new DOMRect(0, 0, 300, height),
-                borderBoxSize: [],
-                contentBoxSize: [],
-                devicePixelContentBoxSize: [],
-              },
-            ],
-            this,
-          );
-        }
-        unobserve(): void {}
-        disconnect(): void {}
-      };
-      const { container, rerender, unmount } = mount(30);
-      try {
-        const seen: number[] = [];
-        const styles = new MutationObserver(() => undefined);
-        styles.observe(container, {
-          subtree: true,
-          attributes: true,
-          attributeFilter: ['style'],
-          attributeOldValue: true,
-        });
-        rerender(31);
-        for (const record of styles.takeRecords()) {
-          const height = /height: (\d+)px/.exec(record.oldValue ?? '')?.[1];
-          if (
-            record.target instanceof HTMLElement &&
-            record.target.getAttribute('role') === 'list' &&
-            height !== undefined
-          )
-            seen.push(Number(height));
-        }
-        styles.disconnect();
-        const list = frameOf(container, pairedId(0))?.closest('[role="list"]');
-        if (!(list instanceof HTMLElement)) throw new Error('no paired list');
-        seen.push(Number.parseFloat(list.style.height));
-        expect(Math.min(...seen)).toBeGreaterThanOrEqual(plainHeight);
-      } finally {
-        unmount();
-        window.ResizeObserver = original;
-      }
-    });
-
-    it('does not give focus to a row that leaves and comes back once focus has moved on, even when the list later crosses 30 rows', async () => {
-      const { container, rerender, unmount } = mount(120);
-      const outside = document.createElement('button');
-      document.body.appendChild(outside);
-      try {
-        const frame = frameOf(container, pairedId(5));
-        if (!(frame instanceof HTMLElement))
-          throw new Error('no sixth paired row');
-        act(() => {
-          frame.focus();
-        });
-        rerender(120, 5);
-        act(() => {
-          outside.focus();
-        });
-        act(() => {
-          outside.blur();
-        });
-        rerender(120);
-        expect(frameOf(container, pairedId(5))).not.toBeNull();
-        expect(document.activeElement).toBe(document.body);
-
-        // Nor at a later threshold crossing, with focus on nothing.
-        rerender(30);
-        await act(() => Promise.resolve());
-        expect(document.activeElement).toBe(document.body);
-        rerender(31);
-        await act(() => Promise.resolve());
-        expect(document.activeElement).toBe(document.body);
-      } finally {
-        unmount();
-        outside.remove();
-      }
-    });
-
-    it('keeps the selected row rendered wherever the list is scrolled, and reveals a row waiting to be revealed', () => {
+    it('keeps the selected row rendered wherever the list is scrolled, and reveals a row waiting to be revealed', async () => {
       const { container, unmount } = mount(120, {
         selected: {
           kind: 'worktree',
@@ -1927,18 +2024,2635 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
         },
       });
       try {
-        const rows = renderedRows(container);
-        expect(rows).toContain(pairedId(80));
-        expect(rows).toContain(pairedId(95));
-        expect(rows).not.toContain(pairedId(60));
+        expect(renderedRows(container)).toContain(pairedId(95));
         const revealed = container.querySelector(
           `[data-worktree-id="${pairedId(95)}"]`,
         );
         expect(scrollIntoView).toHaveBeenCalled();
         expect(scrollIntoView.mock.contexts).toContain(revealed);
+        // While the row is revealed every row renders; once it holds still
+        // the list windows again, keeping the selected row.
+        for (let frame = 0; frame < 6; frame += 1)
+          await act(
+            () =>
+              new Promise<void>((resolve) => {
+                requestAnimationFrame(() => {
+                  resolve();
+                });
+              }),
+          );
+        const rows = renderedRows(container);
+        expect(rows).toContain(pairedId(80));
+        expect(rows).not.toContain(pairedId(60));
       } finally {
         unmount();
       }
+    });
+
+    it("keeps a grouped paired list's selected row rendered and reveals a row waiting to be revealed, as this computer's grouped list does (CAN-8093)", async () => {
+      // That computer's tasks in groups of ten.
+      const groupedState = (
+        count: number,
+      ): Pick<SessionViewModel, 'workspaces' | 'worktrees'> => {
+        const state = longState(count);
+        return {
+          ...state,
+          workspaces: state.workspaces.map((workspace) => ({
+            ...workspace,
+            itemGroups: Array.from(
+              { length: Math.ceil(count / 10) },
+              (_, group) => ({
+                id: `computer-${MAC}:grp-${group}`,
+                name: `Group ${group + 1}`,
+                color: 'categorical-2',
+                collapsed: false,
+                memberIds: Array.from({ length: 10 }, (_, member) =>
+                  pairedId(group * 10 + member),
+                ).filter((_, member) => group * 10 + member < count),
+              }),
+            ),
+          })),
+        };
+      };
+      // A group's block is as tall as its rows.
+      const heightOf = (element: HTMLElement): number => {
+        if (element.dataset['testScroller']) return VIEWPORT_HEIGHT;
+        if (element.dataset['index'] === undefined) return 0;
+        const rows = element.querySelectorAll(
+          `[data-worktree-id^="computer-${MAC}:"]`,
+        ).length;
+        return rowHeight * Math.max(1, rows);
+      };
+      rects.mockImplementation(function (this: Element): DOMRect {
+        return this instanceof HTMLElement
+          ? new DOMRect(0, 0, 300, heightOf(this))
+          : new DOMRect(0, 0, 0, 0);
+      });
+      heights.mockImplementation(function (this: HTMLElement): number {
+        return heightOf(this);
+      });
+      let reveal: MountProps['pendingRevealTarget'] = {
+        workspaceLocalId: 'storefront',
+        worktreeLocalId: pairedId(95),
+      };
+      const { container, rerender, unmount } = mount(
+        120,
+        {
+          selected: {
+            kind: 'worktree',
+            workspaceLocalId: 'storefront',
+            worktreeLocalId: pairedId(80),
+          },
+          get pendingRevealTarget(): MountProps['pendingRevealTarget'] {
+            return reveal;
+          },
+        },
+        groupedState,
+      );
+      try {
+        // Every row renders while the row is revealed, and it is scrolled to.
+        expect(renderedRows(container)).toHaveLength(120);
+        const revealed = container.querySelector(
+          `[data-worktree-id="${pairedId(95)}"]`,
+        );
+        expect(scrollIntoView).toHaveBeenCalled();
+        expect(scrollIntoView.mock.contexts).toContain(revealed);
+        // The host clears the request once the row mounts, as desktop does;
+        // once the row holds still the list windows again, keeping the
+        // selected row's block.
+        reveal = null;
+        rerender(120);
+        for (let frame = 0; frame < 6; frame += 1)
+          await act(
+            () =>
+              new Promise<void>((resolve) => {
+                requestAnimationFrame(() => {
+                  resolve();
+                });
+              }),
+          );
+        const rows = renderedRows(container);
+        expect(rows).toContain(pairedId(80));
+        expect(rows).not.toContain(pairedId(60));
+      } finally {
+        unmount();
+      }
+    });
+
+    describe("a long list of this computer's own tasks, through item groups (CAN-8077)", () => {
+      const localId = (index: number): string =>
+        `local-${String(index).padStart(3, '0')}`;
+      const localState =
+        (
+          options: {
+            readonly groupSize?: number;
+            readonly groupStart?: number;
+            readonly groupCollapsed?: boolean;
+          } = {},
+        ) =>
+        (
+          count: number,
+          omit?: number,
+        ): Pick<SessionViewModel, 'workspaces' | 'worktrees'> => ({
+          workspaces: [
+            {
+              localId: 'storefront',
+              name: 'storefront',
+              type: 'single-repo',
+              order: 0,
+              itemGroups: [
+                {
+                  id: 'g-1',
+                  name: 'Sprint',
+                  color: 'categorical-1',
+                  collapsed: options.groupCollapsed ?? false,
+                  memberIds: Array.from(
+                    { length: options.groupSize ?? 1 },
+                    (_, index) => localId((options.groupStart ?? 0) + index),
+                  ),
+                },
+              ],
+            },
+          ],
+          worktrees: Array.from({ length: count }, (_, index) => ({
+            localId: localId(index),
+            workspaceLocalId: 'storefront',
+            branch: `local-${index}`,
+            label: `Local ${index + 1}`,
+            order: index,
+          })).filter((_, index) => index !== omit),
+        });
+      const localRows = (root: ParentNode): string[] =>
+        [...root.querySelectorAll('[data-worktree-id^="local-"]')].map(
+          (row) => row.getAttribute('data-worktree-id') ?? '',
+        );
+      const commands = (): CodeSidebarItemGroupCommands => ({
+        create: jest.fn(),
+        update: jest.fn(),
+        ungroup: jest.fn(),
+        moveItem: jest.fn(),
+        moveGroup: jest.fn(),
+      });
+
+      it('windows a read-only list of 40 blocks, with drag off, as it windows one that drags', () => {
+        // No commands: the list cannot drag, as a paired computer's groups.
+        const { container, unmount } = mount(40, {}, localState());
+        try {
+          expect(
+            container.querySelector(
+              '[data-testid="sidebar-item-group-drop-zone"]',
+            ),
+          ).toBeNull();
+          const rows = localRows(container);
+          expect(rows.length).toBeLessThan(40);
+          expect(rows).toContain(localId(1));
+          expect(rows).toContain(localId(39));
+          expect(
+            frameOf(container, localId(39))?.getAttribute('aria-setsize'),
+          ).toBe('40');
+        } finally {
+          unmount();
+        }
+      });
+
+      it('renders every row of a list of up to 30 blocks, and only the blocks near the viewport of a longer one', () => {
+        // 29 ungrouped rows, each a block, and the group.
+        const short = mount(30, {}, localState());
+        try {
+          expect(localRows(short.container)).toHaveLength(30);
+          expect(
+            frameOf(short.container, localId(5))?.getAttribute('aria-setsize'),
+          ).toBe('30');
+        } finally {
+          short.unmount();
+        }
+        const long = mount(120, {}, localState());
+        try {
+          const rows = localRows(long.container);
+          expect(rows.length).toBeLessThan(60);
+          expect(rows).toContain(localId(1));
+          expect(rows).toContain(localId(119));
+          expect(rows).not.toContain(localId(60));
+          // Each row's place counts every row, the group's as well.
+          expect(
+            frameOf(long.container, localId(1))?.getAttribute('aria-setsize'),
+          ).toBe('120');
+          expect(
+            frameOf(long.container, localId(1))?.getAttribute('aria-posinset'),
+          ).toBe('2');
+        } finally {
+          long.unmount();
+        }
+      });
+
+      it('renders every row of an expanded 40-row group, and a collapsed group shows only its selected row', () => {
+        const open = mount(100, {}, localState({ groupSize: 40 }));
+        try {
+          const group = open.container.querySelector<HTMLElement>(
+            '[data-sidebar-group-block="g-1"]',
+          );
+          if (group === null) throw new Error('no group');
+          // Never fewer rows than the group holds, wherever it is scrolled.
+          expect(localRows(group)).toEqual(
+            Array.from({ length: 40 }, (_, index) => localId(index)),
+          );
+          // The blocks after it are windowed.
+          expect(localRows(open.container).length).toBeLessThan(100);
+          expect(
+            group.querySelector('[data-sidebar-item-group-header]'),
+          ).not.toBeNull();
+          expect(
+            frameOf(group, localId(39))?.getAttribute('aria-posinset'),
+          ).toBe('40');
+          expect(
+            frameOf(group, localId(39))?.getAttribute('aria-setsize'),
+          ).toBe('100');
+        } finally {
+          open.unmount();
+        }
+        const collapsed = mount(
+          80,
+          {
+            selected: {
+              kind: 'worktree',
+              workspaceLocalId: 'storefront',
+              worktreeLocalId: localId(20),
+            },
+          },
+          localState({ groupSize: 50, groupCollapsed: true }),
+        );
+        try {
+          const group = collapsed.container.querySelector(
+            '[data-sidebar-group-block="g-1"]',
+          );
+          if (group === null) throw new Error('no group');
+          expect(localRows(group)).toEqual([localId(20)]);
+        } finally {
+          collapsed.unmount();
+        }
+      });
+
+      it('windows a list of 20 expanded groups of 10 rows by its rows, not its blocks', () => {
+        const stateFor = (
+          count: number,
+        ): Pick<SessionViewModel, 'workspaces' | 'worktrees'> => ({
+          workspaces: [
+            {
+              localId: 'storefront',
+              name: 'storefront',
+              type: 'single-repo',
+              order: 0,
+              itemGroups: Array.from({ length: count / 10 }, (_, group) => ({
+                id: `g-${String(group)}`,
+                name: `Group ${String(group + 1)}`,
+                color: 'categorical-1',
+                collapsed: false,
+                memberIds: Array.from({ length: 10 }, (_, index) =>
+                  localId(group * 10 + index),
+                ),
+              })),
+            },
+          ],
+          worktrees: Array.from({ length: count }, (_, index) => ({
+            localId: localId(index),
+            workspaceLocalId: 'storefront',
+            branch: `local-${index}`,
+            label: `Local ${index + 1}`,
+            order: index,
+          })),
+        });
+        // A group's block is as tall as its rows.
+        const heightOf = (element: HTMLElement): number => {
+          if (element.dataset['testScroller']) return 400;
+          if (element.dataset['index'] === undefined) return 0;
+          const rows = element.querySelectorAll(
+            '[data-worktree-id^="local-"]',
+          ).length;
+          return rowHeight * Math.max(1, rows);
+        };
+        rects.mockImplementation(function (this: Element): DOMRect {
+          return this instanceof HTMLElement
+            ? new DOMRect(0, 0, 300, heightOf(this))
+            : new DOMRect(0, 0, 0, 0);
+        });
+        heights.mockImplementation(function (this: HTMLElement): number {
+          return heightOf(this);
+        });
+        // 20 blocks, 200 rows.
+        const { container, unmount } = mount(200, {}, stateFor);
+        try {
+          expect(localRows(container).length).toBeLessThan(200);
+          expect(
+            container.querySelector('[data-sidebar-group-block="g-10"]'),
+          ).toBeNull();
+          expect(
+            frameOf(container, localId(0))?.getAttribute('aria-setsize'),
+          ).toBe('200');
+        } finally {
+          unmount();
+        }
+      });
+
+      it('keeps the block after a tall group mounted while the viewport is inside the group', () => {
+        // A group's block is as tall as its header and rows: 41 rows here.
+        const heightOf = (element: HTMLElement): number => {
+          if (element.dataset['testScroller']) return 400;
+          if (element.dataset['index'] === undefined) return 0;
+          const rows = element.querySelectorAll(
+            '[data-worktree-id^="local-"]',
+          ).length;
+          const header =
+            element.querySelector('[data-sidebar-item-group-header]') === null
+              ? 0
+              : 1;
+          return rowHeight * (Math.max(1, rows) + header);
+        };
+        rects.mockImplementation(function (this: Element): DOMRect {
+          return this instanceof HTMLElement
+            ? new DOMRect(0, 0, 300, heightOf(this))
+            : new DOMRect(0, 0, 0, 0);
+        });
+        heights.mockImplementation(function (this: HTMLElement): number {
+          return heightOf(this);
+        });
+        // A 40-row group first, then 40 rows on their own.
+        const { container, unmount } = mount(
+          80,
+          {},
+          localState({ groupSize: 40 }),
+        );
+        try {
+          // The viewport is inside the group; the next block, past the
+          // overscan's reach, is next in line and stays mounted.
+          expect(localRows(container)).toContain(localId(40));
+          expect(localRows(container)).not.toContain(localId(60));
+        } finally {
+          unmount();
+        }
+      });
+
+      it('keeps the row at the top of the viewport in place when a shorter row above it is measured', async () => {
+        // Every row is one row's height but row 60, half that, above the
+        // viewport once it is scrolled; the rows above it are never
+        // measured.
+        const short = localId(60);
+        const heightOf = (element: HTMLElement): number => {
+          if (element.dataset['testScroller']) return VIEWPORT_HEIGHT;
+          if (element.dataset['index'] === undefined) return 0;
+          return element.querySelector(`[data-worktree-id="${short}"]`) === null
+            ? rowHeight
+            : rowHeight / 2;
+        };
+        // What the scroller holds moves up as it scrolls.
+        const scrolled = (): number =>
+          document.querySelector<HTMLElement>('[data-test-scroller]')
+            ?.scrollTop ?? 0;
+        rects.mockImplementation(function (this: Element): DOMRect {
+          if (!(this instanceof HTMLElement)) return new DOMRect(0, 0, 0, 0);
+          return this.dataset['testScroller']
+            ? new DOMRect(0, 0, 300, VIEWPORT_HEIGHT)
+            : new DOMRect(0, -scrolled(), 300, heightOf(this));
+        });
+        heights.mockImplementation(function (this: HTMLElement): number {
+          return heightOf(this);
+        });
+        // A browser reports each observed row's size a frame later, which
+        // is how a row mounted while scrolling is measured.
+        const original = window.ResizeObserver;
+        window.ResizeObserver = class {
+          readonly #callback: ResizeObserverCallback;
+          constructor(callback: ResizeObserverCallback) {
+            this.#callback = callback;
+          }
+          observe(target: Element): void {
+            requestAnimationFrame(() => {
+              if (!(target instanceof HTMLElement) || !target.isConnected)
+                return;
+              const size = { blockSize: heightOf(target), inlineSize: 300 };
+              const entry: ResizeObserverEntry = {
+                target,
+                contentRect: new DOMRect(0, 0, 300, size.blockSize),
+                borderBoxSize: [size],
+                contentBoxSize: [size],
+                devicePixelContentBoxSize: [size],
+              };
+              this.#callback([entry], this);
+            });
+          }
+          unobserve(): void {}
+          disconnect(): void {}
+        };
+        const { container, unmount } = mount(120, {}, localState());
+        // As a browser does, a scroll by script is followed by its event.
+        Object.defineProperty(container, 'scrollTo', {
+          configurable: true,
+          value(options?: ScrollToOptions): void {
+            if (options?.top !== undefined) container.scrollTop = options.top;
+            setTimeout(() => {
+              container.dispatchEvent(new Event('scroll'));
+            }, 0);
+          },
+        });
+        const topOf = (id: string): number =>
+          Number.parseFloat(
+            container
+              .querySelector(`[data-worktree-id="${id}"]`)
+              ?.closest<HTMLElement>('[data-index]')?.style.top ?? 'NaN',
+          );
+        const scrollTo = async (top: number): Promise<void> => {
+          await act(async () => {
+            container.scrollTop = top;
+            container.dispatchEvent(new Event('scroll'));
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          });
+        };
+        const frames = async (count: number): Promise<void> => {
+          for (let frame = 0; frame < count; frame += 1)
+            await act(
+              () =>
+                new Promise<void>((resolve) => {
+                  requestAnimationFrame(() => {
+                    resolve();
+                  });
+                }),
+            );
+        };
+        const rowSixtyOneOnTop = (): void => {
+          expect(localRows(container)).toContain(localId(61));
+          expect(topOf(localId(61))).toBeLessThan(61 * (ROW_HEIGHT + 1));
+          expect(container.scrollTop).toBeGreaterThanOrEqual(
+            topOf(localId(61)),
+          );
+          expect(container.scrollTop).toBeLessThan(
+            topOf(localId(61)) + ROW_HEIGHT,
+          );
+        };
+        try {
+          // The rows below row 61 are measured first, but not row 60, so
+          // nothing the viewport could move to needs measuring, which would
+          // render it anyway.
+          await scrollTo(75 * (ROW_HEIGHT + 1));
+          await scrollTo(95 * (ROW_HEIGHT + 1));
+          expect(localRows(container)).not.toContain(short);
+          // Five pixels into row 61, where the estimate places it.
+          act(() => {
+            container.scrollTop = 61 * (ROW_HEIGHT + 1) + 5;
+            container.dispatchEvent(new Event('scroll'));
+          });
+          // Row 60 is measured a frame later, and row 61 moves up with it.
+          // The viewport goes with it, and the rows there are mounted at
+          // once, long before the virtualizer's 150 ms idle reset would
+          // mount them.
+          await frames(4);
+          rowSixtyOneOnTop();
+          // And so they stay once the scroll is idle.
+          await scrollTo(container.scrollTop);
+          rowSixtyOneOnTop();
+        } finally {
+          // jsdom has no ResizeObserver: delete the stub rather than leave an
+          // undefined property that `'ResizeObserver' in window` still finds.
+          if (original === undefined)
+            Reflect.deleteProperty(window, 'ResizeObserver');
+          else window.ResizeObserver = original;
+          unmount();
+        }
+      });
+
+      it('keeps a row mounted while focus sits in its portaled menu, though the row itself never had focus', () => {
+        // The selected row keeps itself rendered, then the selection moves.
+        let selected = localId(50);
+        const { container, rerender, unmount } = mount(
+          120,
+          {
+            get selected(): MountProps['selected'] {
+              return {
+                kind: 'worktree',
+                workspaceLocalId: 'storefront',
+                worktreeLocalId: selected,
+              };
+            },
+            // Its menu, opened by a right-click, portals out of the list.
+            renderWorktreeStatus: (context): JSX.Element | null =>
+              context.worktree.localId === localId(50)
+                ? createPortal(
+                    <div role="menu">
+                      <button type="button" role="menuitem">
+                        Rename
+                      </button>
+                    </div>,
+                    document.body,
+                  )
+                : null,
+          },
+          localState(),
+        );
+        try {
+          const item = document.querySelector<HTMLElement>('[role="menuitem"]');
+          if (item === null) throw new Error('no menu');
+          // Straight into the menu: the row never had focus.
+          act(() => {
+            item.focus();
+          });
+          selected = localId(10);
+          rerender(120);
+          expect(localRows(container)).toContain(localId(50));
+          expect(item.isConnected).toBe(true);
+          expect(document.activeElement).toBe(item);
+        } finally {
+          unmount();
+        }
+      });
+
+      it('renders every row while a row is revealed, then windows the list again, keeping their heights and focus', async () => {
+        // Rows taller than the estimate: from it, the list places the row
+        // being revealed short of where it is.
+        rowHeight = 70;
+        let targetTop = 1000;
+        // The row sits targetTop down the scroller's content, and a reveal
+        // scrolls just far enough to show it, as a browser's does.
+        const scrollerEl = (): HTMLElement | null =>
+          document.querySelector<HTMLElement>('[data-test-scroller]');
+        const scrolled = (): number => scrollerEl()?.scrollTop ?? 0;
+        scrollIntoView.mockImplementation(() => {
+          const scroller = scrollerEl();
+          if (scroller !== null)
+            scroller.scrollTop = Math.max(
+              0,
+              targetTop - VIEWPORT_HEIGHT + rowHeight,
+            );
+        });
+        rects.mockImplementation(function (this: Element): DOMRect {
+          if (this instanceof HTMLElement && this.dataset['testScroller'])
+            return new DOMRect(0, 0, 300, VIEWPORT_HEIGHT);
+          if (
+            this instanceof HTMLElement &&
+            (this.matches(`[data-worktree-id="${localId(110)}"]`) ||
+              this.querySelector(`[data-worktree-id="${localId(110)}"]`) !==
+                null)
+          )
+            return new DOMRect(0, targetTop - scrolled(), 300, rowHeight);
+          return this instanceof HTMLElement &&
+            this.dataset['index'] !== undefined
+            ? new DOMRect(0, 0, 300, rowHeight)
+            : new DOMRect(0, 0, 0, 0);
+        });
+        let reveal: MountProps['pendingRevealTarget'] = null;
+        const { container, rerender, unmount } = mount(
+          120,
+          {
+            get pendingRevealTarget(): MountProps['pendingRevealTarget'] {
+              return reveal;
+            },
+            renderWorktreeStatus: (): JSX.Element => (
+              <button type="button">Status</button>
+            ),
+          },
+          localState(),
+        );
+        const frames = async (count: number): Promise<void> => {
+          for (let frame = 0; frame < count; frame += 1)
+            await act(
+              () =>
+                new Promise<void>((resolve) => {
+                  requestAnimationFrame(() => {
+                    resolve();
+                  });
+                }),
+            );
+        };
+        const listHeight = (): number =>
+          Number.parseFloat(
+            container.querySelector<HTMLElement>(
+              '[data-testid="sidebar-code-item-groups"] > [role="presentation"]',
+            )?.style.height ?? 'NaN',
+          );
+        try {
+          const control = frameOf(container, localId(2))?.querySelector(
+            'button',
+          );
+          if (!(control instanceof HTMLElement))
+            throw new Error('no control in the row');
+          act(() => {
+            control.focus();
+          });
+          expect(localRows(container)).not.toContain(localId(60));
+          reveal = {
+            workspaceLocalId: 'storefront',
+            worktreeLocalId: localId(110),
+          };
+          rerender(120);
+          // Every row renders, as a plain list's does, and is measured; the
+          // row is scrolled to at once.
+          expect(localRows(container)).toHaveLength(120);
+          expect(scrollIntoView).toHaveBeenCalledTimes(1);
+          expect(scrollIntoView.mock.calls[0]?.[0]).toEqual({
+            behavior: 'instant',
+            block: 'nearest',
+          });
+          // The host clears the request once the row mounts, as desktop does.
+          reveal = null;
+          rerender(120);
+          // The rows measured around it move it: it is scrolled to again.
+          targetTop = 1300;
+          await frames(1);
+          expect(scrollIntoView).toHaveBeenCalledTimes(2);
+          // A frame later nothing has moved yet, but sizes are observed after
+          // a frame's animation callbacks, so more rows can still be measured
+          // and move it: it is scrolled to again then too.
+          await frames(1);
+          expect(localRows(container)).toHaveLength(120);
+          targetTop = 1600;
+          await frames(1);
+          expect(scrollIntoView).toHaveBeenCalledTimes(3);
+          // Held still three frames, the list windows again. Nothing remounted,
+          // so focus stays, and the heights measured stay: the list is as
+          // tall as its 70 px rows, not as tall as the estimate makes it.
+          await frames(5);
+          expect(scrollIntoView).toHaveBeenCalledTimes(3);
+          expect(localRows(container)).not.toContain(localId(60));
+          expect(document.activeElement).toBe(control);
+          expect(listHeight()).toBeGreaterThanOrEqual(120 * 70);
+        } finally {
+          scrollIntoView.mockReset();
+          unmount();
+        }
+      });
+
+      it('ends a reveal once another target takes its place, though that row is not rendered yet', async () => {
+        let targetTop = 1000;
+        // The row sits targetTop down the scroller's content, and a reveal
+        // scrolls just far enough to show it, as a browser's does.
+        const scrollerEl = (): HTMLElement | null =>
+          document.querySelector<HTMLElement>('[data-test-scroller]');
+        const scrolled = (): number => scrollerEl()?.scrollTop ?? 0;
+        scrollIntoView.mockImplementation(() => {
+          const scroller = scrollerEl();
+          if (scroller !== null)
+            scroller.scrollTop = Math.max(
+              0,
+              targetTop - VIEWPORT_HEIGHT + rowHeight,
+            );
+        });
+        rects.mockImplementation(function (this: Element): DOMRect {
+          if (this instanceof HTMLElement && this.dataset['testScroller'])
+            return new DOMRect(0, 0, 300, VIEWPORT_HEIGHT);
+          if (
+            this instanceof HTMLElement &&
+            (this.matches(`[data-worktree-id="${localId(110)}"]`) ||
+              this.querySelector(`[data-worktree-id="${localId(110)}"]`) !==
+                null)
+          )
+            return new DOMRect(0, targetTop - scrolled(), 300, rowHeight);
+          return this instanceof HTMLElement &&
+            this.dataset['index'] !== undefined
+            ? new DOMRect(0, 0, 300, rowHeight)
+            : new DOMRect(0, 0, 0, 0);
+        });
+        let reveal: MountProps['pendingRevealTarget'] = {
+          workspaceLocalId: 'storefront',
+          worktreeLocalId: localId(110),
+        };
+        const { rerender, unmount } = mount(
+          120,
+          {
+            get pendingRevealTarget(): MountProps['pendingRevealTarget'] {
+              return reveal;
+            },
+          },
+          localState(),
+        );
+        const frames = async (count: number): Promise<void> => {
+          for (let frame = 0; frame < count; frame += 1)
+            await act(
+              () =>
+                new Promise<void>((resolve) => {
+                  requestAnimationFrame(() => {
+                    resolve();
+                  });
+                }),
+            );
+        };
+        try {
+          expect(scrollIntoView).toHaveBeenCalledTimes(1);
+          // The host clears the request once the row mounts, as desktop does.
+          reveal = null;
+          rerender(120);
+          await frames(1);
+          // The user goes to a task whose row isn't rendered yet; the old
+          // row then moves. Nothing scrolls back to it.
+          reveal = {
+            workspaceLocalId: 'storefront',
+            worktreeLocalId: 'local-not-yet',
+          };
+          rerender(120);
+          targetTop = 1300;
+          await frames(4);
+          expect(scrollIntoView).toHaveBeenCalledTimes(1);
+        } finally {
+          scrollIntoView.mockReset();
+          unmount();
+        }
+      });
+
+      it('scrolls to a revealed row again when a correction leaves it out of view, before the list windows again', async () => {
+        const targetTop = 1000;
+        const scrollerEl = (): HTMLElement | null =>
+          document.querySelector<HTMLElement>('[data-test-scroller]');
+        const scrolled = (): number => scrollerEl()?.scrollTop ?? 0;
+        rects.mockImplementation(function (this: Element): DOMRect {
+          if (this instanceof HTMLElement && this.dataset['testScroller'])
+            return new DOMRect(0, 0, 300, VIEWPORT_HEIGHT);
+          if (
+            this instanceof HTMLElement &&
+            (this.matches(`[data-worktree-id="${localId(110)}"]`) ||
+              this.querySelector(`[data-worktree-id="${localId(110)}"]`) !==
+                null)
+          )
+            return new DOMRect(0, targetTop - scrolled(), 300, rowHeight);
+          return this instanceof HTMLElement &&
+            this.dataset['index'] !== undefined
+            ? new DOMRect(0, 0, 300, rowHeight)
+            : new DOMRect(0, 0, 0, 0);
+        });
+        // A reveal scrolls just far enough to show the row.
+        const shown = targetTop - VIEWPORT_HEIGHT + rowHeight;
+        scrollIntoView.mockImplementation(() => {
+          const scroller = scrollerEl();
+          if (scroller !== null) scroller.scrollTop = shown;
+        });
+        const { container, unmount } = mount(
+          120,
+          {
+            pendingRevealTarget: {
+              workspaceLocalId: 'storefront',
+              worktreeLocalId: localId(110),
+            },
+          },
+          localState(),
+        );
+        const frames = async (count: number): Promise<void> => {
+          for (let frame = 0; frame < count; frame += 1)
+            await act(
+              () =>
+                new Promise<void>((resolve) => {
+                  requestAnimationFrame(() => {
+                    resolve();
+                  });
+                }),
+            );
+        };
+        try {
+          expect(scrollIntoView).toHaveBeenCalledTimes(1);
+          expect(container.scrollTop).toBe(shown);
+          // A block above is measured taller and the virtualizer moves the
+          // sidebar by its growth: the row's place in the list is the same,
+          // but it is out of view. It is scrolled to again.
+          act(() => {
+            container.scrollTop = shown + 950;
+          });
+          await frames(1);
+          expect(scrollIntoView).toHaveBeenCalledTimes(2);
+          expect(container.scrollTop).toBe(shown);
+          // In view and still, the list windows again with the row shown.
+          await frames(5);
+          expect(scrollIntoView).toHaveBeenCalledTimes(2);
+          expect(container.scrollTop).toBe(shown);
+          expect(localRows(container)).not.toContain(localId(60));
+        } finally {
+          scrollIntoView.mockReset();
+          unmount();
+        }
+      });
+
+      it('keeps a reveal settling whose row mounts in the commit that ends an older one', async () => {
+        // Two projects of 120 tasks, each through item groups, so each list
+        // windows. While a task in the first is revealed its list renders
+        // every row; the second's stays windowed.
+        const otherId = (index: number): string =>
+          `other-${String(index).padStart(3, '0')}`;
+        const stateFor = (
+          count: number,
+        ): Pick<SessionViewModel, 'workspaces' | 'worktrees'> => ({
+          workspaces: [
+            {
+              localId: 'storefront',
+              name: 'storefront',
+              type: 'single-repo',
+              order: 0,
+              itemGroups: [
+                {
+                  id: 'g-1',
+                  name: 'Sprint',
+                  color: 'categorical-1',
+                  collapsed: false,
+                  memberIds: [localId(0)],
+                },
+              ],
+            },
+            {
+              localId: 'workshop',
+              name: 'workshop',
+              type: 'single-repo',
+              order: 1,
+              itemGroups: [
+                {
+                  id: 'g-2',
+                  name: 'Backlog',
+                  color: 'categorical-2',
+                  collapsed: false,
+                  memberIds: [otherId(0)],
+                },
+              ],
+            },
+          ],
+          worktrees: [
+            ...Array.from({ length: count }, (_, index) => ({
+              localId: localId(index),
+              workspaceLocalId: 'storefront',
+              branch: `local-${index}`,
+              label: `Local ${index + 1}`,
+              order: index,
+            })),
+            ...Array.from({ length: count }, (_, index) => ({
+              localId: otherId(index),
+              workspaceLocalId: 'workshop',
+              branch: `other-${index}`,
+              label: `Other ${index + 1}`,
+              order: index,
+            })),
+          ],
+        });
+        const tops = new Map<string, number>([
+          [localId(110), 1000],
+          [otherId(80), 9000],
+        ]);
+        const scrollerEl = (): HTMLElement | null =>
+          document.querySelector<HTMLElement>('[data-test-scroller]');
+        const scrolled = (): number => scrollerEl()?.scrollTop ?? 0;
+        const topOf = (element: Element): number | undefined => {
+          for (const [id, top] of tops)
+            if (
+              element.matches(`[data-worktree-id="${id}"]`) ||
+              element.querySelector(`[data-worktree-id="${id}"]`) !== null
+            )
+              return top;
+          return undefined;
+        };
+        rects.mockImplementation(function (this: Element): DOMRect {
+          if (this instanceof HTMLElement && this.dataset['testScroller'])
+            return new DOMRect(0, 0, 300, VIEWPORT_HEIGHT);
+          const top = topOf(this);
+          if (top !== undefined)
+            return new DOMRect(0, top - scrolled(), 300, rowHeight);
+          return this instanceof HTMLElement &&
+            this.dataset['index'] !== undefined
+            ? new DOMRect(0, 0, 300, rowHeight)
+            : new DOMRect(0, 0, 0, 0);
+        });
+        // A reveal scrolls just far enough to show its row.
+        scrollIntoView.mockImplementation(function (this: Element) {
+          const top = topOf(this);
+          const scroller = scrollerEl();
+          if (top !== undefined && scroller !== null)
+            scroller.scrollTop = Math.max(0, top - VIEWPORT_HEIGHT + rowHeight);
+        });
+        let reveal: MountProps['pendingRevealTarget'] = {
+          workspaceLocalId: 'storefront',
+          worktreeLocalId: localId(110),
+        };
+        const { container, rerender, unmount } = mount(
+          120,
+          {
+            get pendingRevealTarget(): MountProps['pendingRevealTarget'] {
+              return reveal;
+            },
+          },
+          stateFor,
+        );
+        const frames = async (count: number): Promise<void> => {
+          for (let frame = 0; frame < count; frame += 1)
+            await act(
+              () =>
+                new Promise<void>((resolve) => {
+                  requestAnimationFrame(() => {
+                    resolve();
+                  });
+                }),
+            );
+        };
+        const otherRow = (): Element | null =>
+          container.querySelector(`[data-worktree-id="${otherId(80)}"]`);
+        try {
+          expect(scrollIntoView).toHaveBeenCalledTimes(1);
+          // The host clears the request once the row mounts, as desktop does.
+          reveal = null;
+          rerender(120);
+          await frames(1);
+          expect(otherRow()).toBeNull();
+          // While the first settles, the user goes to a task off the other
+          // project's window: its row mounts, and its reveal starts, in the
+          // same commit that ends the first.
+          reveal = {
+            workspaceLocalId: 'workshop',
+            worktreeLocalId: otherId(80),
+          };
+          rerender(120);
+          expect(scrollIntoView).toHaveBeenCalledTimes(2);
+          reveal = null;
+          rerender(120);
+          await frames(1);
+          // The rows above it are measured and move it: it is still settling,
+          // so it is scrolled to again.
+          tops.set(otherId(80), 9300);
+          await frames(1);
+          expect(scrollIntoView).toHaveBeenCalledTimes(3);
+          expect(scrollIntoView.mock.contexts[2]).toBe(otherRow());
+        } finally {
+          scrollIntoView.mockReset();
+          unmount();
+        }
+      });
+
+      it('keeps a grouped list as tall as a fresh one when a row joins before its groups', () => {
+        // A group's block is its header and its rows, one row's height each.
+        const heightOf = (element: HTMLElement): number => {
+          if (element.dataset['testScroller']) return 400;
+          if (element.dataset['index'] === undefined) return 0;
+          const rows = element.querySelectorAll(
+            '[data-worktree-id^="local-"]',
+          ).length;
+          const header =
+            element.querySelector('[data-sidebar-item-group-header]') === null
+              ? 0
+              : 1;
+          return rowHeight * (Math.max(1, rows) + header);
+        };
+        rects.mockImplementation(function (this: Element): DOMRect {
+          return this instanceof HTMLElement
+            ? new DOMRect(0, 0, 300, heightOf(this))
+            : new DOMRect(0, 0, 0, 0);
+        });
+        heights.mockImplementation(function (this: HTMLElement): number {
+          return heightOf(this);
+        });
+        // Groups of 10 first; a row ordered before them joins later, so
+        // every block moves one index down.
+        let early = false;
+        const stateFor = (
+          count: number,
+        ): Pick<SessionViewModel, 'workspaces' | 'worktrees'> => ({
+          workspaces: [
+            {
+              localId: 'storefront',
+              name: 'storefront',
+              type: 'single-repo',
+              order: 0,
+              itemGroups: Array.from({ length: 6 }, (_, group) => ({
+                id: `g-${String(group)}`,
+                name: `Group ${String(group + 1)}`,
+                color: 'categorical-1',
+                collapsed: false,
+                memberIds: Array.from({ length: 10 }, (_, index) =>
+                  localId(group * 10 + index),
+                ),
+              })),
+            },
+          ],
+          worktrees: [
+            ...(early
+              ? [
+                  {
+                    localId: 'local-early',
+                    workspaceLocalId: 'storefront',
+                    branch: 'local-early',
+                    label: 'Early',
+                    order: -1,
+                  },
+                ]
+              : []),
+            ...Array.from({ length: count }, (_, index) => ({
+              localId: localId(index),
+              workspaceLocalId: 'storefront',
+              branch: `local-${index}`,
+              label: `Local ${index + 1}`,
+              order: index,
+            })),
+          ],
+        });
+        const listHeight = (root: HTMLElement): number =>
+          Number.parseFloat(
+            root.querySelector<HTMLElement>(
+              '[data-testid="sidebar-code-item-groups"] > [role="presentation"]',
+            )?.style.height ?? 'NaN',
+          );
+        const live = mount(70, {}, stateFor);
+        try {
+          early = true;
+          live.rerender(70);
+          const fresh = mount(70, {}, stateFor);
+          try {
+            const height = listHeight(live.container);
+            expect(Number.isFinite(height) && height > 0).toBe(true);
+            expect(height).toBe(listHeight(fresh.container));
+          } finally {
+            fresh.unmount();
+          }
+        } finally {
+          live.unmount();
+        }
+      });
+
+      it('keeps a branch stack whole and its selected child rendered off the window', () => {
+        const caps: CanopyCapabilities = {
+          ...DESKTOP,
+          worktreeBranchGrouping: true,
+        };
+        const { container, unmount } = mount(
+          120,
+          {
+            capabilities: caps,
+            selected: {
+              kind: 'worktree',
+              workspaceLocalId: 'storefront',
+              worktreeLocalId: localId(82),
+            },
+            branchGroupingEnabled: true,
+            getBranchGrouping: (): {
+              readonly groupingEnabled: boolean;
+              readonly defaultBranches: ReadonlySet<string>;
+              readonly baseBranchByWorktreeId: ReadonlyMap<string, string>;
+            } => ({
+              groupingEnabled: true,
+              defaultBranches: new Set(['main']),
+              baseBranchByWorktreeId: new Map([
+                [localId(81), 'local-80'],
+                [localId(82), 'local-80'],
+              ]),
+            }),
+          },
+          localState(),
+        );
+        try {
+          const rows = localRows(container);
+          expect(rows).not.toContain(localId(60));
+          const stack = container.querySelector(
+            `[data-testid="worktree-branch-group-children"][data-parent-worktree-id="${localId(80)}"]`,
+          );
+          expect(stack).not.toBeNull();
+          expect(rows).toContain(localId(80));
+          expect(stack && localRows(stack)).toEqual([localId(81), localId(82)]);
+        } finally {
+          unmount();
+        }
+      });
+
+      it('keeps the window while a row is being moved, with the moving row rendered', () => {
+        const { container, unmount } = mount(
+          120,
+          {
+            itemGroupCommandsFor: commands,
+            renderWorktreeDragHandle: (context): JSX.Element => (
+              <span
+                aria-roledescription="sortable"
+                tabIndex={0}
+                data-test-handle={context.worktree.localId}
+              />
+            ),
+          },
+          localState(),
+        );
+        try {
+          const handle = container.querySelector<HTMLElement>(
+            `[data-test-handle="${localId(3)}"]`,
+          );
+          if (handle === null) throw new Error('no drag handle');
+          act(() => {
+            handle.dispatchEvent(
+              new KeyboardEvent('keydown', { key: ' ', bubbles: true }),
+            );
+          });
+          // Rendering every row would mount them all at once as the drag
+          // starts, the longest frame of the move.
+          expect(localRows(container).length).toBeLessThan(60);
+          expect(localRows(container)).toContain(localId(3));
+          act(() => {
+            handle.dispatchEvent(
+              new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+            );
+          });
+          expect(localRows(container).length).toBeLessThan(60);
+        } finally {
+          unmount();
+        }
+      });
+
+      // A handle that starts pointer drags, as a host's does.
+      function PointerHandle({ id }: { id: string }): JSX.Element {
+        const sortable = useContext(WorktreeSortableStateContext);
+        return (
+          <span
+            {...sortable?.attributes}
+            {...sortable?.listeners}
+            aria-roledescription="sortable"
+            tabIndex={0}
+            data-test-handle={id}
+          />
+        );
+      }
+
+      it('keeps the window during a pointer drag over 201 rows, with the dragged row rendered', () => {
+        const { container, unmount } = mount(
+          201,
+          {
+            itemGroupCommandsFor: commands,
+            renderWorktreeDragHandle: (context): JSX.Element => (
+              <PointerHandle id={context.worktree.localId} />
+            ),
+          },
+          localState(),
+        );
+        const pointer = (
+          type: string,
+          target: EventTarget,
+          clientY: number,
+        ): void => {
+          const event = new MouseEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            clientX: 10,
+            clientY,
+          });
+          Object.defineProperty(event, 'isPrimary', { value: true });
+          act(() => {
+            target.dispatchEvent(event);
+          });
+        };
+        try {
+          expect(localRows(container).length).toBeLessThan(60);
+          const handle = container.querySelector<HTMLElement>(
+            `[data-test-handle="${localId(2)}"]`,
+          );
+          if (handle === null) throw new Error('no drag handle');
+          pointer('pointerdown', handle, 10);
+          pointer('pointermove', document, 40);
+          expect(container.querySelector('[data-dragging]')).not.toBeNull();
+          // Rendering every row for a drag stalls the window for a second or
+          // more as the pointer moves: drags keep the window (CAN-8136).
+          expect(localRows(container).length).toBeLessThan(60);
+          expect(localRows(container)).toContain(localId(2));
+          pointer('pointerup', document, 40);
+          expect(container.querySelector('[data-dragging]')).toBeNull();
+          expect(localRows(container).length).toBeLessThan(60);
+        } finally {
+          // Release the pointer whatever happened, so no drag outlives this.
+          pointer('pointerup', document, 40);
+          unmount();
+        }
+      });
+
+      it("moves a row by keyboard across a group's edge to a slot among the group's rows", () => {
+        const moveItem = jest.fn<
+          void,
+          Parameters<CodeSidebarItemGroupCommands['moveItem']>
+        >();
+        const { container, unmount } = mount(
+          60,
+          {
+            itemGroupCommandsFor: () => ({ ...commands(), moveItem }),
+            renderWorktreeDragHandle: (context): JSX.Element => (
+              <span
+                aria-roledescription="sortable"
+                tabIndex={0}
+                data-test-handle={context.worktree.localId}
+              />
+            ),
+          },
+          localState({ groupSize: 40 }),
+        );
+        try {
+          // The slots 25 steps up from the last row: the group's rows from
+          // its 24th to its 39th.
+          const slots = Array.from({ length: 16 }, (_, index) =>
+            localId(23 + index),
+          );
+          const press = (key: string): void => {
+            const handle = container.querySelector<HTMLElement>(
+              `[data-test-handle="${localId(59)}"]`,
+            );
+            if (handle === null) throw new Error('no drag handle');
+            act(() => {
+              handle.dispatchEvent(
+                new KeyboardEvent('keydown', { key, bubbles: true }),
+              );
+            });
+          };
+          press(' ');
+          for (let step = 0; step < 25; step += 1) press('ArrowUp');
+          expect(
+            container.querySelector(
+              '[data-testid="sidebar-item-group-drop-indicator"]',
+            ),
+          ).not.toBeNull();
+          press(' ');
+          expect(moveItem).toHaveBeenCalledTimes(1);
+          expect(moveItem.mock.calls[0]?.[0]).toBe(localId(59));
+          const drop = moveItem.mock.calls[0]?.[1];
+          expect(drop?.groupId).toBe('g-1');
+          expect(slots).toContain(drop?.before ?? drop?.after);
+        } finally {
+          unmount();
+        }
+      });
+
+      it("drops a keyboard move's line once a pointer drag takes over", () => {
+        const { container, unmount } = mount(
+          120,
+          {
+            itemGroupCommandsFor: commands,
+            renderWorktreeDragHandle: (context): JSX.Element => (
+              <PointerHandle id={context.worktree.localId} />
+            ),
+          },
+          localState(),
+        );
+        const handle = (id: string): HTMLElement => {
+          const found = container.querySelector<HTMLElement>(
+            `[data-test-handle="${id}"]`,
+          );
+          if (found === null) throw new Error(`no drag handle for ${id}`);
+          return found;
+        };
+        const press = (key: string): void => {
+          act(() => {
+            handle(localId(5)).dispatchEvent(
+              new KeyboardEvent('keydown', { key, bubbles: true }),
+            );
+          });
+        };
+        const pointer = (
+          type: string,
+          target: EventTarget,
+          clientY: number,
+        ): void => {
+          const event = new MouseEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            clientX: 10,
+            clientY,
+          });
+          Object.defineProperty(event, 'isPrimary', { value: true });
+          act(() => {
+            target.dispatchEvent(event);
+          });
+        };
+        const keyboardLine = (): Element | null =>
+          [
+            ...container.querySelectorAll(
+              '[data-testid="sidebar-item-group-drop-indicator"]',
+            ),
+          ].find(
+            (line) =>
+              line
+                .closest('[data-sidebar-group-drag-source]')
+                ?.getAttribute('data-sidebar-group-drag-source') ===
+              `item:${localId(8)}`,
+          ) ?? null;
+        try {
+          // A keyboard move three slots down shows its line after row 8.
+          press(' ');
+          press('ArrowDown');
+          press('ArrowDown');
+          press('ArrowDown');
+          expect(keyboardLine()).not.toBeNull();
+          // A pointer drag of another row takes over: the keyboard move's
+          // line goes, so nothing shows a slot the pointer won't drop at.
+          pointer('pointerdown', handle(localId(2)), 10);
+          pointer('pointermove', document, 40);
+          expect(
+            container
+              .querySelector('[data-dragging]')
+              ?.getAttribute('data-sidebar-group-drag-source'),
+          ).toBe(`item:${localId(2)}`);
+          expect(keyboardLine()).toBeNull();
+        } finally {
+          // Release the pointer whatever happened, so no drag outlives this.
+          pointer('pointerup', document, 40);
+          unmount();
+        }
+      });
+
+      it('shows a keyboard move of 50 slots on the right row at each step, then drops there', () => {
+        const moveItem = jest.fn<
+          void,
+          Parameters<CodeSidebarItemGroupCommands['moveItem']>
+        >();
+        const { container, unmount } = mount(
+          120,
+          {
+            itemGroupCommandsFor: () => ({ ...commands(), moveItem }),
+            renderWorktreeDragHandle: (context): JSX.Element => (
+              <span
+                aria-roledescription="sortable"
+                tabIndex={0}
+                data-test-handle={context.worktree.localId}
+              />
+            ),
+          },
+          localState(),
+        );
+        const press = (key: string): void => {
+          const handle = container.querySelector<HTMLElement>(
+            `[data-test-handle="${localId(5)}"]`,
+          );
+          if (handle === null) throw new Error('no drag handle');
+          act(() => {
+            handle.dispatchEvent(
+              new KeyboardEvent('keydown', { key, bubbles: true }),
+            );
+          });
+        };
+        // The row whose drop line shows, and which side of it.
+        const indicated = (): string | null => {
+          const lines = container.querySelectorAll(
+            '[data-testid="sidebar-item-group-drop-indicator"]',
+          );
+          if (lines.length !== 1) return `${lines.length} lines`;
+          const zone = lines[0]?.closest('[data-drop-zone]');
+          const row = zone?.closest('[data-sidebar-group-drag-source]');
+          const half = /"half":"(before|after)"/.exec(
+            zone?.getAttribute('data-drop-zone') ?? '',
+          )?.[1];
+          return `${row?.getAttribute('data-sidebar-group-drag-source') ?? 'block'} ${half ?? ''}`;
+        };
+        try {
+          press(' ');
+          const steps: (string | null)[] = [];
+          for (let step = 0; step < 50; step += 1) {
+            press('ArrowDown');
+            steps.push(indicated());
+          }
+          // One slot further each step, past rows that start off the window.
+          expect(steps).toEqual(
+            Array.from(
+              { length: 50 },
+              (_, step) => `item:${localId(6 + step)} after`,
+            ),
+          );
+          expect(localRows(container).length).toBeLessThan(60);
+          press(' ');
+          expect(moveItem.mock.calls).toEqual([
+            [
+              localId(5),
+              { groupId: null, after: localId(55), membershipOnly: false },
+            ],
+          ]);
+        } finally {
+          unmount();
+        }
+      });
+
+      it('shows one drop line at every step of a keyboard move into and out of a group that starts off the window', async () => {
+        const { container, unmount } = mount(
+          120,
+          {
+            itemGroupCommandsFor: commands,
+            // Keeps the moving row rendered where the move starts.
+            selected: {
+              kind: 'worktree',
+              workspaceLocalId: 'storefront',
+              worktreeLocalId: localId(50),
+            },
+            renderWorktreeDragHandle: (context): JSX.Element => (
+              <span
+                aria-roledescription="sortable"
+                tabIndex={0}
+                data-test-handle={context.worktree.localId}
+              />
+            ),
+          },
+          localState({ groupSize: 5, groupStart: 60 }),
+        );
+        const press = async (key: string): Promise<void> => {
+          const handle = container.querySelector<HTMLElement>(
+            `[data-test-handle="${localId(50)}"]`,
+          );
+          if (handle === null) throw new Error('no drag handle');
+          act(() => {
+            handle.dispatchEvent(
+              new KeyboardEvent('keydown', { key, bubbles: true }),
+            );
+          });
+          // A group's rows mount through their own list, a frame or so later.
+          for (let frame = 0; frame < 2; frame += 1)
+            await act(
+              () =>
+                new Promise<void>((resolve) => {
+                  requestAnimationFrame(() => {
+                    resolve();
+                  });
+                }),
+            );
+        };
+        try {
+          expect(
+            container.querySelector('[data-sidebar-group-block="g-1"]'),
+          ).toBeNull();
+          await press(' ');
+          const lines: number[] = [];
+          for (let step = 0; step < 20; step += 1) {
+            await press('ArrowDown');
+            lines.push(
+              container.querySelectorAll(
+                '[data-testid="sidebar-item-group-drop-indicator"]',
+              ).length,
+            );
+          }
+          expect(lines).toEqual(Array.from({ length: 20 }, () => 1));
+        } finally {
+          unmount();
+        }
+      }, 20_000);
+
+      it('keeps a group editor open when the list crosses 30 rows under it', async () => {
+        // Rows tall enough that 31 of them reach past the window.
+        rowHeight = 60;
+        const original = window.ResizeObserver;
+        window.ResizeObserver = class {
+          observe(): void {}
+          unobserve(): void {}
+          disconnect(): void {}
+        };
+        const { container, rerender, unmount } = mount(
+          30,
+          { itemGroupCommandsFor: commands },
+          localState({ groupSize: 5 }),
+        );
+        const editor = (): Element | null =>
+          document.querySelector('[data-testid="sidebar-item-group-editor"]');
+        try {
+          const trigger = container.querySelector<HTMLElement>(
+            '[data-sidebar-group-block="g-1"] [data-testid="sidebar-item-group-menu-trigger"]',
+          );
+          if (!trigger) throw new Error('no group menu');
+          act(() => {
+            trigger.click();
+          });
+          const edit = [
+            ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+          ].find((item) => item.textContent?.includes('Edit group'));
+          if (!edit) throw new Error('no edit item');
+          act(() => {
+            edit.click();
+          });
+          await act(() => Promise.resolve());
+          const opened = editor();
+          expect(opened).not.toBeNull();
+
+          rerender(31);
+          // Windowing started: a block far below the viewport went.
+          expect(localRows(container)).not.toContain(localId(26));
+          await act(() => Promise.resolve());
+          expect(editor()).toBe(opened);
+          rerender(30);
+          await act(() => Promise.resolve());
+          expect(editor()).toBe(opened);
+        } finally {
+          unmount();
+          // jsdom has no ResizeObserver: delete the stub rather than leave an
+          // undefined property that `'ResizeObserver' in window` still finds.
+          if (original === undefined)
+            Reflect.deleteProperty(window, 'ResizeObserver');
+          else window.ResizeObserver = original;
+        }
+      });
+
+      it('shows one drop indicator at every step of a keyboard move past a collapsed group that starts off the window', async () => {
+        const { container, unmount } = mount(
+          120,
+          {
+            itemGroupCommandsFor: commands,
+            selected: {
+              kind: 'worktree',
+              workspaceLocalId: 'storefront',
+              worktreeLocalId: localId(50),
+            },
+            renderWorktreeDragHandle: (context): JSX.Element => (
+              <span
+                aria-roledescription="sortable"
+                tabIndex={0}
+                data-test-handle={context.worktree.localId}
+              />
+            ),
+          },
+          localState({ groupSize: 5, groupStart: 60, groupCollapsed: true }),
+        );
+        const press = async (key: string): Promise<void> => {
+          const handle = container.querySelector<HTMLElement>(
+            `[data-test-handle="${localId(50)}"]`,
+          );
+          if (handle === null) throw new Error('no drag handle');
+          act(() => {
+            handle.dispatchEvent(
+              new KeyboardEvent('keydown', { key, bubbles: true }),
+            );
+          });
+          for (let frame = 0; frame < 2; frame += 1)
+            await act(
+              () =>
+                new Promise<void>((resolve) => {
+                  requestAnimationFrame(() => {
+                    resolve();
+                  });
+                }),
+            );
+        };
+        try {
+          expect(
+            container.querySelector('[data-sidebar-group-block="g-1"]'),
+          ).toBeNull();
+          await press(' ');
+          const lines: number[] = [];
+          for (let step = 0; step < 15; step += 1) {
+            await press('ArrowDown');
+            // A slot beside a row shows a line; joining the collapsed group
+            // highlights the group instead.
+            lines.push(
+              container.querySelectorAll(
+                '[data-testid="sidebar-item-group-drop-indicator"], [data-sidebar-group-block][data-drop-target]',
+              ).length,
+            );
+          }
+          expect(lines).toEqual(Array.from({ length: 15 }, () => 1));
+        } finally {
+          unmount();
+        }
+      }, 20_000);
+
+      it("keeps a row's own dialog, which portals out of the list, mounted while the list crosses 30 rows", () => {
+        // Rows tall enough that 31 of them reach past the window.
+        rowHeight = 60;
+        // A row's dialog (Set label) keeps its draft in its own state.
+        function PortalDialog(): JSX.Element {
+          const [mount] = useState(() => Math.random().toString(36));
+          return createPortal(
+            <div role="dialog" data-test-dialog={mount}>
+              <button type="button">Save</button>
+            </div>,
+            document.body,
+          );
+        }
+        const { container, rerender, unmount } = mount(
+          30,
+          {
+            renderWorktreeStatus: (context): JSX.Element | null =>
+              context.worktree.localId === localId(5) ? <PortalDialog /> : null,
+          },
+          localState({ groupSize: 5 }),
+        );
+        const dialog = (): string | null =>
+          document
+            .querySelector('[data-test-dialog]')
+            ?.getAttribute('data-test-dialog') ?? null;
+        try {
+          const save = document.querySelector<HTMLElement>(
+            '[data-test-dialog] button',
+          );
+          if (save === null) throw new Error('no dialog');
+          act(() => {
+            save.focus();
+          });
+          const opened = dialog();
+          expect(opened).not.toBeNull();
+          rerender(31);
+          // Windowing started: a block far below the viewport went.
+          expect(localRows(container)).not.toContain(localId(26));
+          expect(dialog()).toBe(opened);
+        } finally {
+          unmount();
+        }
+      });
+
+      it('gives a row in select mode, a checkbox, no place in the list', () => {
+        const hadCss = 'CSS' in globalThis;
+        if (!hadCss)
+          Object.defineProperty(globalThis, 'CSS', {
+            configurable: true,
+            value: {
+              escape: (value: string) => value.replace(/["\\]/g, '\\$&'),
+            },
+          });
+        const { container, unmount } = mount(
+          40,
+          {
+            worktreeMultiSelect: {
+              selectMode: true,
+              onRowsChange: jest.fn(),
+              escapeClears: true,
+              isRemoving: () => false,
+              rowMenuFor: () => undefined,
+              menuItemsFor: () => ({ items: [], replacesMenu: false }),
+              selection: {
+                keys: new Set(),
+                kind: undefined,
+                active: true,
+                count: 0,
+                isSelected: () => false,
+                toggle: jest.fn(),
+                selectRange: jest.fn(),
+                anchor: jest.fn(),
+                extend: jest.fn(() => undefined),
+                selectAllInList: jest.fn(),
+                clear: jest.fn(),
+                replace: jest.fn(),
+              },
+              selectModeFor: () => true,
+              isSelectable: () => true,
+            },
+          },
+          localState(),
+        );
+        try {
+          const frame = frameOf(container, localId(1));
+          expect(frame?.getAttribute('role')).toBe('checkbox');
+          expect(frame?.hasAttribute('aria-setsize')).toBe(false);
+          expect(frame?.hasAttribute('aria-posinset')).toBe(false);
+        } finally {
+          unmount();
+          if (!hadCss) Reflect.deleteProperty(globalThis, 'CSS');
+        }
+      });
+
+      it('gives focus to a Shift+Down target off the window once it renders', () => {
+        // jsdom has no CSS.escape; the selection helpers use it.
+        const hadCss = 'CSS' in globalThis;
+        if (!hadCss)
+          Object.defineProperty(globalThis, 'CSS', {
+            configurable: true,
+            value: {
+              escape: (value: string) => value.replace(/["\\]/g, '\\$&'),
+            },
+          });
+        // The range's far end sits off the window, as after a Shift-click.
+        const far = worktreeRowKey('storefront', localId(90));
+        const { container, unmount } = mount(
+          120,
+          {
+            worktreeMultiSelect: {
+              selectMode: false,
+              onRowsChange: jest.fn(),
+              escapeClears: true,
+              isRemoving: () => false,
+              rowMenuFor: () => undefined,
+              menuItemsFor: () => ({ items: [], replacesMenu: false }),
+              selection: {
+                keys: new Set(),
+                kind: undefined,
+                active: false,
+                count: 0,
+                isSelected: () => false,
+                toggle: jest.fn(),
+                selectRange: jest.fn(),
+                anchor: jest.fn(),
+                extend: jest.fn(() => far),
+                selectAllInList: jest.fn(),
+                clear: jest.fn(),
+                replace: jest.fn(),
+              },
+              selectModeFor: () => false,
+              isSelectable: () => true,
+            },
+          },
+          localState(),
+        );
+        try {
+          expect(localRows(container)).not.toContain(localId(90));
+          const first = frameOf(container, localId(1));
+          if (!(first instanceof HTMLElement)) throw new Error('no first row');
+          act(() => {
+            first.focus();
+          });
+          act(() => {
+            first.dispatchEvent(
+              new KeyboardEvent('keydown', {
+                key: 'ArrowDown',
+                shiftKey: true,
+                bubbles: true,
+              }),
+            );
+          });
+          expect(
+            document.activeElement
+              ?.closest('[data-sidebar-row-frame]')
+              ?.querySelector('[data-worktree-id]')
+              ?.getAttribute('data-worktree-id'),
+          ).toBe(localId(90));
+        } finally {
+          unmount();
+          if (!hadCss) Reflect.deleteProperty(globalThis, 'CSS');
+        }
+      });
+
+      it('gives focus to a Shift+Down target off the window when the press starts on the pinned copy of a row', () => {
+        // jsdom has no CSS.escape; the selection helpers use it.
+        const hadCss = 'CSS' in globalThis;
+        if (!hadCss)
+          Object.defineProperty(globalThis, 'CSS', {
+            configurable: true,
+            value: {
+              escape: (value: string) => value.replace(/["\\]/g, '\\$&'),
+            },
+          });
+        // The app sidebar's pin bands, where the selected row's pinned copies
+        // render, outside the workspace's section.
+        const sidebar = document.createElement('div');
+        sidebar.setAttribute('data-testid', 'app-sidebar');
+        for (const edge of ['top', 'bottom']) {
+          const band = document.createElement('div');
+          band.setAttribute(`data-sidebar-selected-pin-${edge}`, '');
+          for (const part of ['header', 'row']) {
+            const host = document.createElement('div');
+            host.setAttribute('data-sidebar-selected-pin-part', part);
+            band.appendChild(host);
+          }
+          sidebar.appendChild(band);
+        }
+        document.body.appendChild(sidebar);
+        const far = worktreeRowKey('storefront', localId(90));
+        let selected: MountProps['selected'] = null;
+        const { container, rerender, unmount } = mount(
+          120,
+          {
+            get selected(): MountProps['selected'] {
+              return selected;
+            },
+            worktreeMultiSelect: {
+              selectMode: false,
+              onRowsChange: jest.fn(),
+              escapeClears: true,
+              isRemoving: () => false,
+              rowMenuFor: () => undefined,
+              menuItemsFor: () => ({ items: [], replacesMenu: false }),
+              selection: {
+                keys: new Set(),
+                kind: undefined,
+                active: false,
+                count: 0,
+                isSelected: () => false,
+                toggle: jest.fn(),
+                selectRange: jest.fn(),
+                anchor: jest.fn(),
+                extend: jest.fn(() => far),
+                selectAllInList: jest.fn(),
+                clear: jest.fn(),
+                replace: jest.fn(),
+              },
+              selectModeFor: () => false,
+              isSelectable: () => true,
+            },
+          },
+          localState(),
+        );
+        try {
+          sidebar.appendChild(container);
+          selected = {
+            kind: 'worktree',
+            workspaceLocalId: 'storefront',
+            worktreeLocalId: localId(60),
+          };
+          rerender(120);
+          expect(localRows(container)).not.toContain(localId(90));
+          const pinned = sidebar.querySelector<HTMLElement>(
+            '[data-sidebar-selected-pin-top] [data-sidebar-row-frame]',
+          );
+          if (!(pinned instanceof HTMLElement))
+            throw new Error('no pinned copy of the selected row');
+          expect(pinned.closest('[data-sidebar-workspace-id]')).toBeNull();
+          act(() => {
+            pinned.focus();
+          });
+          act(() => {
+            pinned.dispatchEvent(
+              new KeyboardEvent('keydown', {
+                key: 'ArrowDown',
+                shiftKey: true,
+                bubbles: true,
+              }),
+            );
+          });
+          expect(
+            document.activeElement
+              ?.closest('[data-sidebar-row-frame]')
+              ?.querySelector('[data-worktree-id]')
+              ?.getAttribute('data-worktree-id'),
+          ).toBe(localId(90));
+        } finally {
+          unmount();
+          sidebar.remove();
+          if (!hadCss) Reflect.deleteProperty(globalThis, 'CSS');
+        }
+      });
+
+      it('gives focus to a Shift+Down target inside a group that starts off the window', async () => {
+        // jsdom has no CSS.escape; the selection helpers use it.
+        const hadCss = 'CSS' in globalThis;
+        if (!hadCss)
+          Object.defineProperty(globalThis, 'CSS', {
+            configurable: true,
+            value: {
+              escape: (value: string) => value.replace(/["\\]/g, '\\$&'),
+            },
+          });
+        // The range's far end sits off the window, as after a Shift-click.
+        const far = worktreeRowKey('storefront', localId(85));
+        const { container, unmount } = mount(
+          120,
+          {
+            worktreeMultiSelect: {
+              selectMode: false,
+              onRowsChange: jest.fn(),
+              escapeClears: true,
+              isRemoving: () => false,
+              rowMenuFor: () => undefined,
+              menuItemsFor: () => ({ items: [], replacesMenu: false }),
+              selection: {
+                keys: new Set(),
+                kind: undefined,
+                active: false,
+                count: 0,
+                isSelected: () => false,
+                toggle: jest.fn(),
+                selectRange: jest.fn(),
+                anchor: jest.fn(),
+                extend: jest.fn(() => far),
+                selectAllInList: jest.fn(),
+                clear: jest.fn(),
+                replace: jest.fn(),
+              },
+              selectModeFor: () => false,
+              isSelectable: () => true,
+            },
+          },
+          localState({ groupSize: 10, groupStart: 80 }),
+        );
+        try {
+          expect(
+            container.querySelector('[data-sidebar-group-block="g-1"]'),
+          ).toBeNull();
+          const first = frameOf(container, localId(1));
+          if (!(first instanceof HTMLElement)) throw new Error('no first row');
+          act(() => {
+            first.focus();
+          });
+          act(() => {
+            first.dispatchEvent(
+              new KeyboardEvent('keydown', {
+                key: 'ArrowDown',
+                shiftKey: true,
+                bubbles: true,
+              }),
+            );
+          });
+          // The group mounts with the target row.
+          for (let frame = 0; frame < 3; frame += 1)
+            await act(
+              () =>
+                new Promise<void>((resolve) => {
+                  requestAnimationFrame(() => {
+                    resolve();
+                  });
+                }),
+            );
+          expect(
+            document.activeElement
+              ?.closest('[data-sidebar-row-frame]')
+              ?.querySelector('[data-worktree-id]')
+              ?.getAttribute('data-worktree-id'),
+          ).toBe(localId(85));
+        } finally {
+          unmount();
+          if (!hadCss) Reflect.deleteProperty(globalThis, 'CSS');
+        }
+      });
+
+      it('keeps a moving row rendered once nothing else keeps it, and lets it go after the move', () => {
+        let selected = localId(90);
+        const { container, rerender, unmount } = mount(
+          120,
+          {
+            itemGroupCommandsFor: commands,
+            get selected(): MountProps['selected'] {
+              return {
+                kind: 'worktree',
+                workspaceLocalId: 'storefront',
+                worktreeLocalId: selected,
+              };
+            },
+            renderWorktreeDragHandle: (context): JSX.Element => (
+              <span
+                aria-roledescription="sortable"
+                tabIndex={0}
+                data-test-handle={context.worktree.localId}
+              />
+            ),
+          },
+          localState(),
+        );
+        const press = (key: string): void => {
+          const handle = container.querySelector<HTMLElement>(
+            `[data-test-handle="${localId(90)}"]`,
+          );
+          if (handle === null) throw new Error('no drag handle');
+          act(() => {
+            handle.dispatchEvent(
+              new KeyboardEvent('keydown', { key, bubbles: true }),
+            );
+          });
+        };
+        try {
+          press(' ');
+          expect(
+            container.querySelector('[role="status"]')?.textContent,
+          ).toMatch(/^Moving/);
+          // The selection moves away; only the move keeps the row now.
+          selected = localId(1);
+          rerender(120);
+          expect(localRows(container)).toContain(localId(90));
+          press('Escape');
+          rerender(120);
+          expect(container.querySelector('[role="status"]')?.textContent).toBe(
+            '',
+          );
+          expect(localRows(container)).not.toContain(localId(90));
+        } finally {
+          unmount();
+        }
+      });
+
+      it('renders every row of a Chats list of more than 30, which only the worktree sidebar windows', () => {
+        const chats = Array.from({ length: 40 }, (_, index) => ({
+          localId: `chat-${String(index).padStart(3, '0')}`,
+          projectLocalId: 'chats',
+          title: `Chat ${index + 1}`,
+        }));
+        const container = document.createElement('div');
+        container.dataset['testScroller'] = 'true';
+        container.style.overflowY = 'auto';
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        const render = (count: number): void => {
+          act(() => {
+            root.render(
+              <StandaloneChatsSidebarSection
+                snapshot={{
+                  workspaces: [],
+                  standaloneChats: chats.slice(0, count),
+                }}
+                workspace={{
+                  localId: 'chats',
+                  name: 'Chats',
+                  type: 'cowork',
+                  itemGroups: [
+                    {
+                      id: 'g-1',
+                      name: 'Sprint',
+                      color: 'categorical-1',
+                      collapsed: false,
+                      memberIds: ['chat-000', 'chat-001'],
+                    },
+                  ],
+                }}
+                headerPresentation="section"
+                selectedStandaloneChatId={null}
+                onSelectChat={jest.fn()}
+              />,
+            );
+          });
+        };
+        try {
+          // Its rows keep per-row state, so it renders all of them.
+          render(40);
+          expect(
+            container.querySelectorAll('[data-standalone-chat-id]'),
+          ).toHaveLength(40);
+        } finally {
+          act(() => {
+            root.unmount();
+          });
+          container.remove();
+        }
+      });
+
+      it('renders every App Advisor entry of a list of more than 30, the open one current', () => {
+        const entries = Array.from({ length: 40 }, (_, index) => ({
+          id: `entry-${String(index).padStart(3, '0')}`,
+          title: `Entry ${index + 1}`,
+          createdAt: new Date(2026, 0, 1, 0, index).toISOString(),
+          chatCount: 1,
+        }));
+        const store = useStandaloneChatStore.getState();
+        act(() => {
+          useStandaloneChatStore.setState({
+            workEntries: entries,
+            activeWorkEntryId: 'entry-035',
+          });
+        });
+        const api: unknown = Reflect.get(window, 'api');
+        Reflect.set(window, 'api', {
+          workEntryAutoDelete: {
+            onChanged: (): (() => void) => (): void => {},
+            list: (): Promise<{ ok: true; data: [] }> =>
+              Promise.resolve({ ok: true, data: [] }),
+          },
+        });
+        const container = document.createElement('div');
+        container.dataset['testScroller'] = 'true';
+        container.style.overflowY = 'auto';
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        act(() => {
+          root.render(<AppAdvisorNav collapsed={false} />);
+        });
+        try {
+          expect(
+            container.querySelectorAll('[data-standalone-chat-id]'),
+          ).toHaveLength(40);
+          const active = container.querySelector(
+            '[data-standalone-chat-id="entry-035"]',
+          );
+          expect(active?.getAttribute('aria-current')).toBe('page');
+        } finally {
+          act(() => {
+            root.unmount();
+          });
+          container.remove();
+          Reflect.set(window, 'api', api);
+          act(() => {
+            useStandaloneChatStore.setState({
+              workEntries: store.workEntries,
+              activeWorkEntryId: store.activeWorkEntryId,
+            });
+          });
+        }
+      });
+
+      it('keeps the selected row rendered off the window, placed by its top offset for the selected-row pin', () => {
+        const { container, unmount } = mount(
+          120,
+          {
+            selected: {
+              kind: 'worktree',
+              workspaceLocalId: 'storefront',
+              worktreeLocalId: localId(90),
+            },
+          },
+          localState(),
+        );
+        try {
+          expect(localRows(container)).toContain(localId(90));
+          expect(localRows(container)).not.toContain(localId(60));
+          const place = frameOf(container, localId(90))?.closest<HTMLElement>(
+            '[data-index]',
+          );
+          expect(place?.style.transform).toBe('');
+          expect(place?.style.top).toMatch(/^\d+px$/);
+        } finally {
+          unmount();
+        }
+      });
+
+      it('Tab walks from the first row of a long block past the window, one row after another', () => {
+        const { container, unmount } = mount(120, {}, localState());
+        try {
+          expect(localRows(container)).not.toContain(localId(40));
+          const first = frameOf(container, localId(1));
+          if (!(first instanceof HTMLElement)) throw new Error('no first row');
+          act(() => {
+            first.focus();
+          });
+          const visited = [Number(first.getAttribute('aria-posinset'))];
+          for (
+            let press = 0;
+            press < 400 && visited.at(-1) !== 41;
+            press += 1
+          ) {
+            pressTab(container);
+            const position = Number(
+              document.activeElement
+                ?.closest('[data-sidebar-row-frame]')
+                ?.getAttribute('aria-posinset'),
+            );
+            if (Number.isInteger(position) && position !== visited.at(-1))
+              visited.push(position);
+          }
+          expect(visited).toEqual(
+            Array.from({ length: 40 }, (_, index) => index + 2),
+          );
+        } finally {
+          unmount();
+        }
+      });
+
+      it('reveals a row waiting to be revealed off the window', () => {
+        const { container, unmount } = mount(
+          120,
+          {
+            pendingRevealTarget: {
+              workspaceLocalId: 'storefront',
+              worktreeLocalId: localId(95),
+            },
+          },
+          localState(),
+        );
+        try {
+          expect(localRows(container)).toContain(localId(95));
+          expect(scrollIntoView.mock.contexts).toContain(
+            container.querySelector(`[data-worktree-id="${localId(95)}"]`),
+          );
+        } finally {
+          unmount();
+        }
+      });
+
+      it('keeps focus on a control in a grouped row, never remounted, when the list grows past 30 rows and shrinks back', async () => {
+        // Rows tall enough that 31 of them reach past the window.
+        rowHeight = 60;
+        const { container, rerender, unmount } = mount(
+          30,
+          {
+            renderWorktreeStatus: (): JSX.Element => (
+              <button type="button">Status</button>
+            ),
+          },
+          localState({ groupSize: 12 }),
+        );
+        // A group's rows render through their own list, a frame or so later.
+        const frames = async (): Promise<void> => {
+          for (let frame = 0; frame < 4; frame += 1)
+            await act(
+              () =>
+                new Promise<void>((resolve) => {
+                  requestAnimationFrame(() => {
+                    resolve();
+                  });
+                }),
+            );
+        };
+        const focusedId = (): string | null =>
+          document.activeElement instanceof HTMLButtonElement
+            ? (document.activeElement
+                .closest('[data-sidebar-row-frame]')
+                ?.querySelector('[data-worktree-id]')
+                ?.getAttribute('data-worktree-id') ?? null)
+            : null;
+        try {
+          const control = frameOf(container, localId(8))?.querySelector(
+            'button',
+          );
+          if (!(control instanceof HTMLElement))
+            throw new Error('no control in the grouped row');
+          act(() => {
+            control.focus();
+          });
+          expect(focusedId()).toBe(localId(8));
+
+          rerender(31);
+          // Windowing started: a block far below the viewport went.
+          expect(localRows(container)).not.toContain(localId(26));
+          await frames();
+          expect(
+            frameOf(container, localId(8))?.getAttribute('aria-setsize'),
+          ).toBe('31');
+          expect(focusedId()).toBe(localId(8));
+          expect(document.activeElement).toBe(control);
+
+          rerender(30);
+          await frames();
+          expect(
+            frameOf(container, localId(8))?.getAttribute('aria-setsize'),
+          ).toBe('30');
+          expect(focusedId()).toBe(localId(8));
+          expect(document.activeElement).toBe(control);
+        } finally {
+          unmount();
+        }
+      });
+
+      it('lets a group go off the window once the editor a row opened for it has closed', async () => {
+        // The editor's scroll area observes its size; jsdom has no observer.
+        const original = window.ResizeObserver;
+        window.ResizeObserver = class {
+          observe(): void {}
+          unobserve(): void {}
+          disconnect(): void {}
+        };
+        // The selected row keeps its group rendered, then moves away.
+        let selected = localId(61);
+        const { container, rerender, unmount } = mount(
+          120,
+          {
+            itemGroupCommandsFor: commands,
+            get selected(): MountProps['selected'] {
+              return {
+                kind: 'worktree',
+                workspaceLocalId: 'storefront',
+                worktreeLocalId: selected,
+              };
+            },
+            // A grouped row's group menu, as a host's actions menu offers it.
+            renderWorktreeStatus: (context): JSX.Element | null => {
+              if (context.worktree.localId !== localId(61)) return null;
+              type Item = NonNullable<
+                typeof context.itemGroupMenuItems
+              >[number];
+              const find = (items: readonly Item[]): Item | undefined =>
+                items.find((item) => item.label === 'Edit group…') ??
+                items
+                  .flatMap((item) =>
+                    item.kind === 'submenu' ? [find(item.submenu)] : [],
+                  )
+                  .find((item) => item !== undefined);
+              const edit = find(context.itemGroupMenuItems ?? []);
+              return (
+                <button
+                  type="button"
+                  data-test-edit-group=""
+                  onClick={(): void => edit?.onSelect?.()}
+                />
+              );
+            },
+          },
+          localState({ groupSize: 5, groupStart: 60 }),
+        );
+        const group = (): HTMLElement | null =>
+          container.querySelector<HTMLElement>(
+            '[data-sidebar-group-block="g-1"]',
+          );
+        const editor = (): HTMLElement | null =>
+          document.querySelector<HTMLElement>(
+            '[data-testid="sidebar-item-group-editor"]',
+          );
+        const elsewhere = document.createElement('button');
+        document.body.appendChild(elsewhere);
+        try {
+          const edit = container.querySelector<HTMLElement>(
+            '[data-test-edit-group]',
+          );
+          if (!edit) throw new Error('no group menu');
+          act(() => {
+            edit.click();
+          });
+          await act(() => Promise.resolve());
+          const open = editor();
+          if (open === null) throw new Error('no editor');
+          act(() => {
+            open.dispatchEvent(
+              new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+            );
+          });
+          await act(() => Promise.resolve());
+          expect(editor()).toBeNull();
+          // Focus moves on, and so does the selection.
+          act(() => {
+            elsewhere.focus();
+          });
+          selected = localId(10);
+          rerender(120);
+          await act(() => Promise.resolve());
+          expect(group()).toBeNull();
+        } finally {
+          unmount();
+          elsewhere.remove();
+          // jsdom has no ResizeObserver: delete the stub rather than leave an
+          // undefined property that `'ResizeObserver' in window` still finds.
+          if (original === undefined)
+            Reflect.deleteProperty(window, 'ResizeObserver');
+          else window.ResizeObserver = original;
+        }
+      });
+
+      describe('group editors whose saves are pending', () => {
+        // Two groups: A off the window (rows 60 to 64), B at the top.
+        const twoGroups = (
+          count: number,
+        ): Pick<SessionViewModel, 'workspaces' | 'worktrees'> => ({
+          workspaces: [
+            {
+              localId: 'storefront',
+              name: 'storefront',
+              type: 'single-repo',
+              order: 0,
+              itemGroups: [
+                {
+                  id: 'g-a',
+                  name: 'Alpha',
+                  color: 'categorical-1',
+                  collapsed: false,
+                  memberIds: Array.from({ length: 5 }, (_, index) =>
+                    localId(60 + index),
+                  ),
+                },
+                {
+                  id: 'g-b',
+                  name: 'Beta',
+                  color: 'categorical-2',
+                  collapsed: false,
+                  memberIds: Array.from({ length: 5 }, (_, index) =>
+                    localId(2 + index),
+                  ),
+                },
+              ],
+            },
+          ],
+          worktrees: Array.from({ length: count }, (_, index) => ({
+            localId: localId(index),
+            workspaceLocalId: 'storefront',
+            branch: `local-${index}`,
+            label: `Local ${index + 1}`,
+            order: index,
+          })),
+        });
+        // Each save waits until the test settles it.
+        const settles = new Map<string, (saved: false | undefined) => void>();
+        const saving = (): CodeSidebarItemGroupCommands => ({
+          ...commands(),
+          update: jest.fn(
+            (groupId: string) =>
+              new Promise<false | undefined>((resolve) => {
+                settles.set(groupId, resolve);
+              }),
+          ),
+        });
+        const setUp = (): {
+          container: HTMLElement;
+          moveSelectionAway: () => Promise<void>;
+          openEditor: (groupId: string) => Promise<HTMLElement>;
+          draftAndSave: (
+            editor: HTMLElement,
+            name: string,
+            groupId: string,
+          ) => void;
+          failSave: (groupId: string) => Promise<void>;
+          failedDrafts: () => string[];
+          unmount: () => void;
+        } => {
+          let selected = localId(61);
+          const groupCommands = saving();
+          const { container, rerender, unmount } = mount(
+            120,
+            {
+              itemGroupCommandsFor: () => groupCommands,
+              get selected(): MountProps['selected'] {
+                return {
+                  kind: 'worktree',
+                  workspaceLocalId: 'storefront',
+                  worktreeLocalId: selected,
+                };
+              },
+            },
+            twoGroups,
+          );
+          const editors = (): HTMLElement[] => [
+            ...document.querySelectorAll<HTMLElement>(
+              '[data-testid="sidebar-item-group-editor"]',
+            ),
+          ];
+          return {
+            container,
+            moveSelectionAway: async (): Promise<void> => {
+              selected = localId(10);
+              rerender(120);
+              await act(() => Promise.resolve());
+            },
+            openEditor: async (groupId: string): Promise<HTMLElement> => {
+              const before = editors();
+              const trigger = container.querySelector<HTMLElement>(
+                `[data-sidebar-group-block="${groupId}"] [data-testid="sidebar-item-group-menu-trigger"]`,
+              );
+              if (!trigger) throw new Error(`no menu for ${groupId}`);
+              act(() => {
+                trigger.click();
+              });
+              const edit = [
+                ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+              ].find((item) => item.textContent?.includes('Edit group'));
+              if (!edit) throw new Error('no edit item');
+              act(() => {
+                edit.click();
+              });
+              await act(() => Promise.resolve());
+              const opened = editors().find(
+                (editor) => !before.includes(editor),
+              );
+              if (!opened) throw new Error(`no editor for ${groupId}`);
+              return opened;
+            },
+            draftAndSave: (
+              editor: HTMLElement,
+              name: string,
+              groupId: string,
+            ): void => {
+              const field = editor.querySelector('input');
+              if (!(field instanceof HTMLInputElement))
+                throw new Error('no name field in the editor');
+              act(() => {
+                Object.getOwnPropertyDescriptor(
+                  HTMLInputElement.prototype,
+                  'value',
+                )?.set?.call(field, name);
+                field.dispatchEvent(new Event('input', { bubbles: true }));
+              });
+              const save = [...editor.querySelectorAll('button')].find(
+                (button) => button.textContent?.includes('Save changes'),
+              );
+              if (!save) throw new Error('no save button');
+              act(() => {
+                save.click();
+              });
+              // The save started, and the editor shows it is saving.
+              expect(settles.has(groupId)).toBe(true);
+              expect(
+                editor.querySelector('form')?.getAttribute('aria-busy'),
+              ).toBe('true');
+            },
+            failSave: async (groupId: string): Promise<void> => {
+              const settle = settles.get(groupId);
+              if (settle === undefined)
+                throw new Error(`no save started for ${groupId}`);
+              await act(async () => {
+                settle(false);
+                await Promise.resolve();
+              });
+            },
+            // The drafts whose editors say the save failed and offer a retry.
+            failedDrafts: (): string[] =>
+              editors()
+                .filter(
+                  (editor) =>
+                    editor.textContent?.includes(
+                      'Group changes couldn’t be saved. Try again.',
+                    ) === true &&
+                    editor.querySelector('form')?.getAttribute('aria-busy') !==
+                      'true' &&
+                    [...editor.querySelectorAll('button')].some((button) =>
+                      button.textContent?.includes('Save changes'),
+                    ),
+                )
+                .map((editor) => editor.querySelector('input')?.value ?? ''),
+            unmount,
+          };
+        };
+        let original: typeof window.ResizeObserver;
+        beforeEach(() => {
+          settles.clear();
+          // The editor's scroll area observes its size; jsdom has no observer.
+          original = window.ResizeObserver;
+          window.ResizeObserver = class {
+            observe(): void {}
+            unobserve(): void {}
+            disconnect(): void {}
+          };
+        });
+        afterEach(() => {
+          // jsdom has no ResizeObserver: delete the stub rather than leave an
+          // undefined property that `'ResizeObserver' in window` still finds.
+          if (original === undefined)
+            Reflect.deleteProperty(window, 'ResizeObserver');
+          else window.ResizeObserver = original;
+        });
+
+        it("keeps a group whose save is pending rendered once another group's editor opens, so a failed save keeps its draft", async () => {
+          const view = setUp();
+          try {
+            view.draftAndSave(
+              await view.openEditor('g-a'),
+              'Alpha draft',
+              'g-a',
+            );
+            await view.openEditor('g-b');
+            // Nothing else keeps A now: the selection left it.
+            await view.moveSelectionAway();
+            expect(localRows(view.container)).not.toContain(localId(40));
+            expect(
+              view.container.querySelector('[data-sidebar-group-block="g-a"]'),
+            ).not.toBeNull();
+            await view.failSave('g-a');
+            expect(view.failedDrafts()).toContain('Alpha draft');
+          } finally {
+            view.unmount();
+          }
+        });
+
+        it('keeps both drafts when two groups fail to save after the first leaves the window', async () => {
+          const view = setUp();
+          try {
+            view.draftAndSave(
+              await view.openEditor('g-a'),
+              'Alpha draft',
+              'g-a',
+            );
+            view.draftAndSave(
+              await view.openEditor('g-b'),
+              'Beta draft',
+              'g-b',
+            );
+            await view.moveSelectionAway();
+            expect(localRows(view.container)).not.toContain(localId(40));
+            await view.failSave('g-a');
+            await view.failSave('g-b');
+            expect(view.failedDrafts()).toEqual(
+              expect.arrayContaining(['Alpha draft', 'Beta draft']),
+            );
+          } finally {
+            view.unmount();
+          }
+        });
+      });
+
+      it('keeps a group whose editor is open rendered once nothing else keeps it, so its draft stays', async () => {
+        // The editor's scroll area observes its size; jsdom has no observer.
+        const original = window.ResizeObserver;
+        window.ResizeObserver = class {
+          observe(): void {}
+          unobserve(): void {}
+          disconnect(): void {}
+        };
+        // The selected row keeps its group rendered, then moves away.
+        let selected = localId(61);
+        const { container, rerender, unmount } = mount(
+          120,
+          {
+            itemGroupCommandsFor: commands,
+            get selected(): MountProps['selected'] {
+              return {
+                kind: 'worktree',
+                workspaceLocalId: 'storefront',
+                worktreeLocalId: selected,
+              };
+            },
+          },
+          localState({ groupSize: 5, groupStart: 60 }),
+        );
+        const outside = document.createElement('button');
+        document.body.appendChild(outside);
+        const group = (): HTMLElement | null =>
+          container.querySelector<HTMLElement>(
+            '[data-sidebar-group-block="g-1"]',
+          );
+        const editor = (): Element | null =>
+          document.querySelector('[data-testid="sidebar-item-group-editor"]');
+        try {
+          const trigger = group()?.querySelector<HTMLElement>(
+            '[data-testid="sidebar-item-group-menu-trigger"]',
+          );
+          if (!trigger) throw new Error('no group menu');
+          act(() => {
+            trigger.click();
+          });
+          const edit = [
+            ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+          ].find((item) => item.textContent?.includes('Edit group'));
+          if (!edit) throw new Error('no edit item');
+          act(() => {
+            edit.click();
+          });
+          await act(() => Promise.resolve());
+          expect(editor()).not.toBeNull();
+          // A draft name, then focus leaves the editor: only the editor being
+          // open can keep its group rendered now.
+          const name = editor()?.querySelector('input');
+          if (!(name instanceof HTMLInputElement))
+            throw new Error('no name field in the editor');
+          act(() => {
+            Object.getOwnPropertyDescriptor(
+              HTMLInputElement.prototype,
+              'value',
+            )?.set?.call(name, 'Draft name');
+            name.dispatchEvent(new Event('input', { bubbles: true }));
+          });
+          act(() => {
+            outside.focus();
+          });
+          expect(document.activeElement).toBe(outside);
+
+          selected = localId(10);
+          rerender(120);
+          await act(() => Promise.resolve());
+          expect(localRows(container)).not.toContain(localId(40));
+          expect(group()).not.toBeNull();
+          expect(editor()).not.toBeNull();
+          expect(editor()?.querySelector('input')?.value).toBe('Draft name');
+        } finally {
+          outside.remove();
+          unmount();
+          // jsdom has no ResizeObserver: delete the stub rather than leave an
+          // undefined property that `'ResizeObserver' in window` still finds.
+          if (original === undefined)
+            Reflect.deleteProperty(window, 'ResizeObserver');
+          else window.ResizeObserver = original;
+        }
+      });
     });
   });
 
@@ -2220,8 +4934,314 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
       expect(container.textContent).toContain('MacBook Pro');
       expect(container.textContent).toContain('Connecting…');
       expect(container.textContent).toContain('Linux Box');
-      expect(container.textContent).toContain('Needs an update');
+      expect(container.textContent).toContain('Update it there');
     } finally {
+      act(() => {
+        root.unmount();
+      });
+      container.remove();
+    }
+  });
+
+  it('lists an outdated computer only as its status row, whose action updates it there, shows the progress and lists its tasks again once it is back (CAN-7770)', async () => {
+    const hostUpdate = (
+      over: Partial<RemoteHostUpdateStatus> = {},
+    ): RemoteHostUpdateStatus => ({
+      target: 'host',
+      hostVersion: '1.10.0',
+      localVersion: '1.24.0',
+      hostFlavor: 'stable',
+      localFlavor: 'stable',
+      phase: 'ready',
+      reason: null,
+      progress: null,
+      detail: null,
+      waitingForChats: false,
+      requestedBy: null,
+      canCancel: false,
+      ...over,
+    });
+    const needsUpdate = (
+      update: RemoteHostUpdateStatus | null,
+    ): PairedComputerState => ({
+      status: 'needs-update',
+      reason:
+        update?.target === 'this-computer'
+          ? 'this-computer-older'
+          : 'computer-too-old',
+      computerVersion: { protocolVersion: 25, appVersion: '1.10.0' },
+      computerAppVersion: '1.10.0',
+      thisComputerVersion: { protocolVersion: 26, appVersion: '1.24.0' },
+      update,
+    });
+    const fake = fakeApi();
+    const noop = (): void => undefined;
+    const localUpdater = {
+      getAppVersion: jest.fn(() => Promise.resolve('1.24.0')),
+      getDependencyVersions: jest.fn(() => Promise.resolve(null)),
+      getState: jest.fn(() => Promise.resolve({ phase: 'idle' })),
+      onUpdateEvent: jest.fn((): (() => void) => noop),
+      checkForUpdates: jest.fn(() => Promise.resolve()),
+      downloadUpdate: jest.fn(() => Promise.resolve()),
+      installUpdate: jest.fn(() => Promise.resolve()),
+    };
+    const prevApi = window.api;
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    const row = (): HTMLElement | null =>
+      container.querySelector('[data-testid="sidebar-paired-computer-status"]');
+    const action = (): HTMLButtonElement | null =>
+      container.querySelector('[data-testid="sidebar-paired-computer-update"]');
+    const notice = (): Element | null =>
+      document.querySelector(
+        '[data-testid="sidebar-paired-computer-update-notice"]',
+      );
+    const press = async (target: Element | null): Promise<void> => {
+      await act(async () => {
+        target?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await settle();
+      });
+    };
+    const setState = async (state: PairedComputerState): Promise<void> => {
+      await act(async () => {
+        fake.state(MAC, state);
+        await settle();
+      });
+    };
+    try {
+      const { refreshOneWindowSwitch } =
+        await import('@/stores/oneWindowStore');
+      window.api = {
+        ...prevApi,
+        loadPreferences: jest
+          .fn()
+          .mockResolvedValue({ __oneWindowEnabled: true }),
+        onPreferencesSynced: jest.fn((): (() => void) => noop),
+        onPreferencesChanged: jest.fn((): (() => void) => noop),
+        pairedComputers: fake.api,
+        update: localUpdater as unknown as typeof prevApi.update,
+      };
+      await refreshOneWindowSwitch();
+      follower = new PairedComputersSidebarFollower(fake.api, jest.fn());
+      follower.follow([{ deviceId: MAC, name: 'MacBook Pro' }]);
+      await settle();
+      expect(
+        pairedSidebarStore.getState().structures.get(MAC)?.structure?.tasks,
+      ).not.toHaveLength(0);
+      act(() => {
+        root.render(createElement(PairedComputerStatusRows));
+      });
+      expect(row()).toBeNull();
+
+      // Below the floor: its tasks aren't listed, only its row with Update.
+      await setState(needsUpdate(hostUpdate()));
+      expect(
+        pairedSidebarStore.getState().structures.get(MAC)?.structure,
+      ).toBeNull();
+      expect(row()?.textContent).toContain('MacBook Pro');
+      expect(row()?.textContent).toContain('Needs an update');
+      expect(accessibleName(action())).toBe('Update MacBook Pro');
+      // The computer's name is in no recorded attribute, and masked where it
+      // shows, for session replay.
+      expect(action()?.getAttribute('aria-label')).toBe('Update');
+      expect(
+        Array.from(
+          container.querySelectorAll('.ph-mask'),
+          (node) => node.textContent,
+        ),
+      ).toContain('MacBook Pro');
+      const masked = (): (string | null)[] =>
+        Array.from(
+          notice()?.querySelectorAll('.ph-mask') ?? [],
+          (node) => node.textContent,
+        );
+      // One press starts the update there and opens its notice; a failure
+      // shows in it, the name still masked.
+      fake.runUpdate.mockRejectedValueOnce(new Error(''));
+      await press(action());
+      expect(fake.runUpdate).toHaveBeenCalledWith(MAC, 'update');
+      // The notice opens as a dialog named for its computer.
+      expect(accessibleName(document.querySelector('[role="dialog"]'))).toBe(
+        'Update MacBook Pro',
+      );
+      expect(notice()?.textContent).toContain('MacBook Pro needs an update');
+      expect(notice()?.textContent).toContain(
+        "Couldn't reach MacBook Pro. Try again.",
+      );
+      // Title, body and the error: every mention masked. A button's text
+      // reaches click analytics, so the Update button doesn't name it.
+      expect(masked()).toEqual(Array(3).fill('MacBook Pro'));
+      const start = document.querySelector<HTMLButtonElement>(
+        '[data-testid="remote-host-update-start"]',
+      );
+      expect(start?.textContent).toBe('Update');
+
+      // Its progress shows on the row. The notice drops its Update button
+      // while it downloads; focus on it stays in the notice.
+      start?.focus();
+      expect(document.activeElement).toBe(start);
+      await setState(
+        needsUpdate(hostUpdate({ phase: 'downloading', progress: 0.42 })),
+      );
+      expect(row()?.textContent).toContain('Downloading… 42%');
+      expect(document.activeElement).not.toBe(document.body);
+      expect(
+        document
+          .querySelector('[role="dialog"]')
+          ?.contains(document.activeElement),
+      ).toBe(true);
+      expect(accessibleName(action())).toBe('Update details for MacBook Pro');
+      // Another computer asked for its restart: that one's name is masked too.
+      await setState(
+        needsUpdate(
+          hostUpdate({
+            phase: 'waiting',
+            waitingForChats: true,
+            requestedBy: 'Studio',
+          }),
+        ),
+      );
+      expect(row()?.textContent).toContain('Waiting for chats');
+      expect(notice()?.textContent).toContain('Studio asked MacBook Pro');
+      expect(masked()).toEqual(
+        expect.arrayContaining(['Studio', 'MacBook Pro']),
+      );
+      await setState(needsUpdate(hostUpdate({ phase: 'restarting' })));
+      expect(row()?.textContent).toContain('Restarting…');
+      // It drops off the relay to restart: it stays followed, and its row
+      // says where it is, until it comes back.
+      await act(async () => {
+        follower?.follow([]);
+        await settle();
+      });
+      expect(fake.release).not.toHaveBeenCalled();
+      await setState(needsUpdate(hostUpdate({ phase: 'not-back' })));
+      expect(row()?.textContent).toContain("Hasn't come back");
+      await act(async () => {
+        follower?.follow([{ deviceId: MAC, name: 'MacBook Pro' }]);
+        await settle();
+      });
+      expect(fake.hold).toHaveBeenCalledTimes(1);
+
+      // Back on a compatible version: its tasks list again and the row goes.
+      await act(async () => {
+        fake.state(MAC, CONNECTED);
+        fake.update(MAC, { type: 'reconnected' });
+        await settle();
+      });
+      expect(row()).toBeNull();
+      expect(
+        pairedSidebarStore.getState().structures.get(MAC)?.structure?.tasks,
+      ).not.toHaveLength(0);
+
+      // One without update operations says to update it there; Reconnect
+      // reads it again once it has been.
+      fake.runUpdate.mockClear();
+      await setState(needsUpdate(null));
+      expect(row()?.textContent).toContain('Update it there');
+      await press(action());
+      expect(notice()?.textContent).toContain(
+        'on that computer to see its tasks here',
+      );
+      await press(
+        document.querySelector('[data-testid="remote-host-update-reconnect"]'),
+      );
+      expect(fake.runUpdate).toHaveBeenCalledWith(MAC, 'reconnect');
+      await press(action());
+
+      // After a failed step, the row's Update tries again in one press.
+      fake.runUpdate.mockClear();
+      await setState(needsUpdate(hostUpdate({ phase: 'failed' })));
+      expect(row()?.textContent).toContain("Couldn't update");
+      await press(action());
+      expect(fake.runUpdate).toHaveBeenCalledWith(MAC, 'update');
+      await press(action());
+
+      // A Windows computer, or one that doesn't allow updates from other
+      // computers, says to update it there; nothing runs from here.
+      fake.runUpdate.mockClear();
+      for (const reason of ['windows-host', 'remote-updates-off'] as const) {
+        await setState(
+          needsUpdate(hostUpdate({ phase: 'unavailable', reason })),
+        );
+        expect(row()?.textContent).toContain('Update it there');
+        expect(accessibleName(action())).toBe('Update details for MacBook Pro');
+        await press(action());
+        expect(notice()?.textContent).toContain(
+          reason === 'windows-host'
+            ? "Updating a Windows computer from another computer isn't available yet."
+            : "MacBook Pro doesn't allow updates from other computers.",
+        );
+        await press(action());
+      }
+      expect(fake.runUpdate).not.toHaveBeenCalledWith(MAC, 'update');
+      // It answers again on a build without update operations: no update
+      // left to show, so the row says to update it there.
+      await setState(needsUpdate(null));
+      expect(row()?.textContent).toContain('Update it there');
+      await press(action());
+      expect(notice()?.textContent).toContain(
+        'on that computer to see its tasks here',
+      );
+      await press(action());
+
+      // This computer is the older one: Update runs this computer's update.
+      await setState(
+        needsUpdate(hostUpdate({ target: 'this-computer', phase: 'ready' })),
+      );
+      expect(row()?.textContent).toContain('Update this computer');
+      // Its action, and the notice it opens, say it's this computer that
+      // updates, to control the other one.
+      expect(accessibleName(action())).toBe(
+        'Update this computer to control MacBook Pro',
+      );
+      expect(action()?.getAttribute('aria-label')).toBe('Update this computer');
+      // One press starts this computer's update and opens its notice.
+      await press(action());
+      expect(accessibleName(document.querySelector('[role="dialog"]'))).toBe(
+        'Update this computer to control MacBook Pro',
+      );
+      expect(notice()?.textContent).toContain(
+        'Update this computer to control MacBook Pro',
+      );
+      expect(localUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+      // A release already available (one picked for this computer) downloads
+      // without another check, even before the notice's own copy loads.
+      await press(action());
+      localUpdater.getState.mockResolvedValue({ phase: 'available' });
+      await press(action());
+      expect(localUpdater.downloadUpdate).toHaveBeenCalledTimes(1);
+      expect(localUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+      // One already downloading, or downloaded, is kept: no check drops it.
+      for (const phase of ['downloading', 'downloaded']) {
+        await press(action());
+        localUpdater.getState.mockResolvedValue({ phase });
+        await press(action());
+        expect(localUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+        expect(localUpdater.downloadUpdate).toHaveBeenCalledTimes(1);
+      }
+      expect(fake.runUpdate).not.toHaveBeenCalledWith(MAC, 'update');
+      // Escape closes the notice and puts focus back on the row's action.
+      await act(async () => {
+        document.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+        );
+        await settle();
+      });
+      expect(notice()).toBeNull();
+      expect(document.activeElement).toBe(action());
+
+      // A connection lost without a restart isn't an update going through
+      // one: once it drops off the relay, it's released like any other.
+      await setState(needsUpdate(hostUpdate({ phase: 'reconnecting' })));
+      await act(async () => {
+        follower?.follow([]);
+        await settle();
+      });
+      expect(fake.release).toHaveBeenCalledWith(`hold-${MAC}`);
+    } finally {
+      window.api = prevApi;
       act(() => {
         root.unmount();
       });
@@ -3308,7 +6328,7 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
     }
   });
 
-  it('does not show a duplicate Connecting status row when a reconnecting peer task is revealed under expanded Hidden projects', async () => {
+  it('does not show a duplicate Connecting status row when a reconnecting peer task is revealed by showing Hidden projects', async () => {
     const fake = fakeApi();
     follower = new PairedComputersSidebarFollower(fake.api, jest.fn());
     follower.follow([{ deviceId: MAC, name: 'MacBook Pro' }]);
@@ -3352,26 +6372,32 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
         matchesWorkspaceContext: () => true,
       });
       return (
-        <>
-          <WorkspacesSidebarSections
-            state={{ workspaces, worktrees: pairedWorktrees }}
-            capabilities={DESKTOP}
-            capabilitiesFor={(): CanopyCapabilities =>
-              pairedSidebarRowCapabilities(DESKTOP)
-            }
-            useWorktreeRowOverrides={usePairedWorktreeRowOverrides}
-            testIds={{
-              hiddenWorkspacesToggle: 'hidden-workspaces-toggle',
-            }}
-            selected={null}
-            onSelectWorktree={(): void => undefined}
-            onCreateWorktree={(): Promise<undefined> =>
-              Promise.resolve(undefined)
-            }
-            onRenderedWorktreeKeysChange={setRenderedKeys}
-          />
-          <PairedComputerStatusRows visibleDeviceIds={visible} />
-        </>
+        // The production surface, so the Show choice goes through the
+        // Projects menu it owns.
+        <SidebarSurface
+          variant="drawer"
+          chrome="navigation-only"
+          contentState="ready"
+          capabilities={DESKTOP}
+          capabilitiesFor={(): CanopyCapabilities =>
+            pairedSidebarRowCapabilities(DESKTOP)
+          }
+          useWorktreeRowOverrides={usePairedWorktreeRowOverrides}
+          snapshot={{
+            workspaces,
+            worktrees: pairedWorktrees,
+            standaloneChats: [],
+          }}
+          selection={null}
+          onSelect={(): void => undefined}
+          onCreateWorktree={(): Promise<undefined> =>
+            Promise.resolve(undefined)
+          }
+          onRenderedWorktreeKeysChange={setRenderedKeys}
+          additionalRows={
+            <PairedComputerStatusRows visibleDeviceIds={visible} />
+          }
+        />
       );
     }
 
@@ -3382,7 +6408,7 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
       act(() => {
         root.render(<HiddenProjectsHarness />);
       });
-      // Collapsed Hidden projects: task row hidden, fallback Connecting row visible.
+      // Showing All projects: task row hidden, fallback Connecting row visible.
       expect(
         container.querySelector(`[data-worktree-id="${pairedWorktreeId}"]`),
       ).toBeNull();
@@ -3392,14 +6418,25 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
         )?.textContent,
       ).toContain('Connecting…');
 
-      // Expanding Hidden projects renders the task row and removes the duplicate fallback row.
-      const toggle = container.querySelector<HTMLButtonElement>(
-        '[data-testid="hidden-workspaces-toggle"]',
-      );
-      expect(toggle).not.toBeNull();
-      act(() => {
-        toggle?.click();
-      });
+      // Projects -> Show -> Hidden, through the production Projects menu.
+      const showView = (view: 'all' | 'hidden'): void => {
+        const menu = document.querySelector<HTMLElement>(
+          '[data-testid="remote-control-workspaces-menu"]',
+        );
+        expect(menu).not.toBeNull();
+        act(() => {
+          menu?.click();
+        });
+        const choice = document.querySelector<HTMLElement>(
+          `[data-testid="sidebar-projects-view-${view}"]`,
+        );
+        expect(choice).not.toBeNull();
+        act(() => {
+          choice?.click();
+        });
+      };
+      // Showing Hidden projects renders the task row and removes the duplicate fallback row.
+      showView('hidden');
       expect(
         container.querySelector(`[data-worktree-id="${pairedWorktreeId}"]`),
       ).not.toBeNull();
@@ -3409,10 +6446,8 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
         ),
       ).toBeNull();
 
-      // Collapsing Hidden projects restores the fallback Connecting row.
-      act(() => {
-        toggle?.click();
-      });
+      // Showing All projects again restores the fallback Connecting row.
+      showView('all');
       expect(
         container.querySelector(`[data-worktree-id="${pairedWorktreeId}"]`),
       ).toBeNull();
@@ -3678,6 +6713,777 @@ describe("paired computers' tasks in the main window's sidebar (CAN-7766)", () =
         writable: true,
         value: previousPipelines,
       });
+    }
+  });
+});
+
+describe("a paired computer's sidebar groups and pins in the main window (CAN-8093)", () => {
+  /** The MacBook's snapshot with its groups and a pinned task. */
+  function organizedSnapshot(): Record<string, unknown> {
+    const base = macSnapshot();
+    const workspaces = (base.workspaces as Record<string, unknown>[]).map(
+      (workspace) =>
+        workspace.localId === 'shop'
+          ? {
+              ...workspace,
+              itemGroups: [
+                {
+                  id: 'grp-release',
+                  name: 'Release',
+                  color: 'categorical-2',
+                  collapsed: false,
+                  // One task it lists, one it doesn't, and many ids a
+                  // misbehaving computer could send that name no task.
+                  memberIds: [
+                    'fix-upload',
+                    'gone-task',
+                    ...Array.from(
+                      { length: 5000 },
+                      (_, index) => `ghost-${index}`,
+                    ),
+                  ],
+                },
+              ],
+            }
+          : workspace.localId === 'docs-remote'
+            ? {
+                ...workspace,
+                itemGroups: [
+                  {
+                    id: 'grp-docs',
+                    name: 'Docs work',
+                    color: 'categorical-4',
+                    collapsed: true,
+                    memberIds: ['search'],
+                  },
+                ],
+              }
+            : workspace,
+    );
+    return {
+      ...base,
+      workspaces,
+      worktrees: [
+        ...(base.worktrees as Record<string, unknown>[]),
+        {
+          localId: 'hotfix',
+          workspaceLocalId: 'shop',
+          branch: 'hotfix',
+          order: 1,
+          pinned: true,
+        },
+        // Stacked under a grouped task there by branch. The snapshot's stack
+        // parent isn't the stack that computer shows, so it lists after the
+        // group here rather than hidden in it.
+        {
+          localId: 'upload-retry',
+          workspaceLocalId: 'shop',
+          branch: 'upload-retry',
+          order: 2,
+          branchGroupingParentWorktreeId: 'fix-upload',
+        },
+      ],
+    };
+  }
+
+  it("lists that computer's groups and pins as it has them, qualified to it, after this computer's own groups", async () => {
+    const fake = fakeApi(() => Promise.resolve(organizedSnapshot()));
+    follower = new PairedComputersSidebarFollower(fake.api, jest.fn());
+    follower.follow([{ deviceId: MAC, name: 'MacBook Pro' }]);
+    await settle();
+
+    const build = createPairedSidebarRowsBuilder(createProjectGrouper());
+    const rows = rowsFor(build);
+    const localGroup = {
+      id: 'grp-local',
+      name: 'Mine',
+      color: 'categorical-1' as const,
+      collapsed: false,
+      memberIds: ['csv-export'],
+    };
+    const merged = appendPairedSidebarRows(
+      {
+        ...LOCAL_SNAPSHOT,
+        workspaces: LOCAL_SNAPSHOT.workspaces.map((workspace) =>
+          workspace.localId === 'storefront'
+            ? { ...workspace, itemGroups: [localGroup] }
+            : workspace,
+        ),
+      },
+      rows,
+    );
+
+    // A project here keeps its own groups first; the computer's group
+    // follows with the same name, color and collapse, its ids qualified, and
+    // only the members that are tasks its snapshot lists for that project.
+    const storefront = merged.workspaces.find(
+      (workspace) => workspace.localId === 'storefront',
+    );
+    expect(storefront?.itemGroups).toEqual([
+      localGroup,
+      {
+        id: `computer-${MAC}:grp-release`,
+        name: 'Release',
+        color: 'categorical-2',
+        collapsed: false,
+        memberIds: [`computer-${MAC}:fix-upload`],
+      },
+    ]);
+    // The row never joins this computer's branch stacks either.
+    expect(
+      merged.worktrees.find(
+        (worktree) => worktree.localId === `computer-${MAC}:upload-retry`,
+      ),
+    ).not.toHaveProperty('branchGroupingParentWorktreeId');
+    // A project only there carries that computer's groups itself.
+    expect(
+      merged.workspaces.find(
+        (workspace) => workspace.localId === `computer-${MAC}:docs-remote`,
+      )?.itemGroups,
+    ).toEqual([
+      {
+        id: `computer-${MAC}:grp-docs`,
+        name: 'Docs work',
+        color: 'categorical-4',
+        collapsed: true,
+        memberIds: [`computer-${MAC}:search`],
+      },
+    ]);
+    // The pin is that computer's, and leads that computer's rows only.
+    const pinned = merged.worktrees.find(
+      (worktree) => worktree.localId === `computer-${MAC}:hotfix`,
+    );
+    expect(pinned).toMatchObject({ pinned: true });
+    expect(
+      partitionWorktrees(merged.worktrees, 'storefront').visible.map(
+        (worktree) => worktree.localId,
+      ),
+    ).toEqual([
+      'csv-export',
+      `computer-${MAC}:hotfix`,
+      `computer-${MAC}:fix-upload`,
+      `computer-${MAC}:upload-retry`,
+    ]);
+
+    // An unchanged snapshot keeps the rows; a changed group rebuilds them.
+    await act(async () => {
+      fake.update(MAC, {
+        type: 'push',
+        channel: 'desktop:session-snapshot-stale',
+        args: [],
+      });
+      await settle();
+    });
+    expect(rowsFor(build)).toBe(rows);
+    // An unrelated change (a pin) rebuilds the rows but keeps each group
+    // that reads the same, so a collapse kept in this window survives.
+    fake.invoke.mockImplementation((_deviceId: string, channel: string) => {
+      if (channel === 'approval:pending-requests') return Promise.resolve([]);
+      const next = organizedSnapshot();
+      return Promise.resolve({
+        ...next,
+        worktrees: (next.worktrees as Record<string, unknown>[]).map(
+          (worktree) =>
+            worktree.localId === 'search'
+              ? { ...worktree, pinned: true }
+              : worktree,
+        ),
+      });
+    });
+    await act(async () => {
+      fake.update(MAC, {
+        type: 'push',
+        channel: 'desktop:session-snapshot-stale',
+        args: [],
+      });
+      await settle();
+    });
+    const repinned = rowsFor(build);
+    expect(repinned).not.toBe(rows);
+    expect(repinned.itemGroups.get('storefront')?.[0]).toBe(
+      rows.itemGroups.get('storefront')?.[0],
+    );
+    fake.invoke.mockImplementation((_deviceId: string, channel: string) => {
+      if (channel === 'approval:pending-requests') return Promise.resolve([]);
+      const next = organizedSnapshot();
+      const workspaces = (next.workspaces as Record<string, unknown>[]).map(
+        (workspace) =>
+          workspace.localId === 'shop'
+            ? {
+                ...workspace,
+                itemGroups: [
+                  {
+                    id: 'grp-release',
+                    name: 'Shipped',
+                    color: 'categorical-2',
+                    collapsed: true,
+                    memberIds: ['fix-upload'],
+                  },
+                ],
+              }
+            : workspace,
+      );
+      return Promise.resolve({ ...next, workspaces });
+    });
+    await act(async () => {
+      fake.update(MAC, {
+        type: 'push',
+        channel: 'desktop:session-snapshot-stale',
+        args: [],
+      });
+      await settle();
+    });
+    const renamed = rowsFor(build);
+    expect(renamed).not.toBe(repinned);
+    expect(renamed.itemGroups.get('storefront')).toEqual([
+      {
+        id: `computer-${MAC}:grp-release`,
+        name: 'Shipped',
+        color: 'categorical-2',
+        collapsed: true,
+        memberIds: [`computer-${MAC}:fix-upload`],
+      },
+    ]);
+
+    // While it reconnects, its groups and pins stay as last seen.
+    await act(async () => {
+      fake.state(MAC, { status: 'connecting' });
+      await settle();
+    });
+    expect(rowsFor(build).itemGroups.get('storefront')).toEqual(
+      renamed.itemGroups.get('storefront'),
+    );
+    expect(
+      rowsFor(build).worktrees.find(
+        (worktree) => worktree.localId === `computer-${MAC}:hotfix`,
+      ),
+    ).toMatchObject({ pinned: true });
+  });
+
+  it('lists a group that computer keeps while empty for a project here with none of its tasks', () => {
+    const keptOnly = {
+      ...NO_PAIRED_SIDEBAR_ROWS,
+      itemGroups: new Map([
+        [
+          'storefront',
+          [
+            {
+              id: `computer-${MAC}:grp-later`,
+              name: 'Later',
+              color: 'categorical-5' as const,
+              collapsed: false,
+              keepWhenEmpty: true,
+              memberIds: [],
+            },
+          ],
+        ],
+      ]),
+    };
+    const merged = appendPairedSidebarRows(LOCAL_SNAPSHOT, keptOnly);
+    expect(
+      merged.workspaces.find((workspace) => workspace.localId === 'storefront')
+        ?.itemGroups,
+    ).toEqual(keptOnly.itemGroups.get('storefront'));
+  });
+
+  it("never pins a paired group's header, so no pin host names that computer, while this computer's own groups still pin theirs", () => {
+    const onlyThere = `computer-${MAC}:docs-remote`;
+    const pairedTask = `computer-${MAC}:search`;
+    // The desktop rail's pinned-copy hosts, as AppSidebar reserves them.
+    const sidebar = document.createElement('div');
+    sidebar.dataset['testid'] = 'app-sidebar';
+    const hosts = (edge: 'top' | 'bottom'): string =>
+      `<div data-sidebar-selected-pin-${edge}>` +
+      '<div data-sidebar-selected-pin-part="header"></div>' +
+      '<div data-sidebar-selected-pin-part="group-header"></div>' +
+      '<div data-sidebar-selected-pin-part="row"></div></div>';
+    sidebar.innerHTML = hosts('top') + hosts('bottom');
+    const container = document.createElement('div');
+    sidebar.appendChild(container);
+    document.body.appendChild(sidebar);
+    const root: Root = createRoot(container);
+    const state: Pick<SessionViewModel, 'workspaces' | 'worktrees'> = {
+      workspaces: [
+        {
+          localId: 'storefront',
+          name: 'storefront',
+          type: 'single-repo',
+          order: 0,
+          itemGroups: [
+            {
+              id: 'grp-local',
+              name: 'Mine',
+              color: 'categorical-1',
+              collapsed: false,
+              memberIds: ['csv-export'],
+            },
+          ],
+        },
+        {
+          localId: onlyThere,
+          name: 'docs on MacBook Pro',
+          type: 'single-repo',
+          order: 1,
+          itemGroups: [
+            {
+              id: `computer-${MAC}:grp-docs`,
+              name: 'Docs work',
+              color: 'categorical-4',
+              collapsed: false,
+              memberIds: [pairedTask],
+            },
+          ],
+        },
+      ],
+      worktrees: [
+        {
+          localId: 'csv-export',
+          workspaceLocalId: 'storefront',
+          branch: 'csv-export',
+          order: 0,
+        },
+        {
+          localId: pairedTask,
+          workspaceLocalId: onlyThere,
+          branch: 'search',
+          order: 1_000_000_000,
+        },
+      ],
+    };
+    const select = (
+      workspaceLocalId: string,
+      worktreeLocalId: string,
+    ): void => {
+      act(() => {
+        root.render(
+          <WorkspacesSidebarSections
+            state={state}
+            capabilities={DESKTOP}
+            capabilitiesFor={(localId): CanopyCapabilities =>
+              localId.startsWith('computer-')
+                ? pairedSidebarRowCapabilities(DESKTOP)
+                : DESKTOP
+            }
+            selected={{ kind: 'worktree', workspaceLocalId, worktreeLocalId }}
+            onSelectWorktree={(): void => undefined}
+            onCreateWorktree={(): Promise<undefined> =>
+              Promise.resolve(undefined)
+            }
+          />,
+        );
+      });
+    };
+    const groupHeaderCopy = (edge: 'top' | 'bottom'): Element | null =>
+      sidebar.querySelector(
+        `[data-sidebar-selected-pin-${edge}] [data-sidebar-selected-pin-part="group-header"] [data-testid="sidebar-item-group-header-frame-pin-${edge}"]`,
+      );
+    try {
+      // This computer's own group pins its header with the selected row.
+      select('storefront', 'csv-export');
+      for (const edge of ['top', 'bottom'] as const)
+        expect(groupHeaderCopy(edge)?.textContent).toContain('Mine');
+      // A paired computer's group never does, so nothing in the pin hosts
+      // carries that computer's group, and no attribute replay records
+      // there names that computer.
+      select(onlyThere, pairedTask);
+      for (const edge of ['top', 'bottom'] as const) {
+        expect(groupHeaderCopy(edge)).toBeNull();
+        expect(
+          sidebar.querySelector(
+            `[data-sidebar-selected-pin-${edge}] [data-sidebar-selected-pin-part="group-header"]`,
+          )?.textContent,
+        ).toBe('');
+      }
+      for (const pin of Array.from(
+        sidebar.querySelectorAll(
+          '[data-sidebar-selected-pin-top], [data-sidebar-selected-pin-bottom]',
+        ),
+      ))
+        for (const el of [pin, ...Array.from(pin.querySelectorAll('*'))])
+          for (const attr of Array.from(el.attributes))
+            expect(
+              maskReplayAttribute(attr.name, attr.value, el),
+            ).not.toContain(MAC);
+    } finally {
+      act(() => {
+        root.unmount();
+      });
+      sidebar.remove();
+    }
+  });
+
+  it("keeps a paired group's name out of click events, collapses a hidden-label group by keyboard, and reserves no status room while idle", () => {
+    const onlyThere = `computer-${MAC}:docs-remote`;
+    const named = `computer-${MAC}:grp-plans`;
+    const hidden = `computer-${MAC}:grp-unnamed`;
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    try {
+      act(() => {
+        root.render(
+          <WorkspacesSidebarSections
+            state={{
+              workspaces: [
+                {
+                  localId: onlyThere,
+                  name: 'docs on MacBook Pro',
+                  type: 'single-repo',
+                  order: 0,
+                  itemGroups: [
+                    {
+                      id: named,
+                      name: 'Private plans',
+                      color: 'categorical-2',
+                      collapsed: true,
+                      memberIds: [`computer-${MAC}:search`],
+                    },
+                    {
+                      id: hidden,
+                      name: 'Group 2',
+                      color: 'categorical-3',
+                      collapsed: true,
+                      labelHidden: true,
+                      memberIds: [
+                        `computer-${MAC}:index`,
+                        `computer-${MAC}:crawl`,
+                      ],
+                    },
+                  ],
+                },
+              ],
+              worktrees: ['search', 'index', 'crawl'].map((id, index) => ({
+                localId: `computer-${MAC}:${id}`,
+                workspaceLocalId: onlyThere,
+                branch: id,
+                order: 1_000_000_000 + index,
+              })),
+            }}
+            capabilities={DESKTOP}
+            capabilitiesFor={(): CanopyCapabilities =>
+              pairedSidebarRowCapabilities(DESKTOP)
+            }
+            // As desktop: live status through the row overrides, idle here.
+            useWorktreeRowOverrides={(): undefined => undefined}
+            selected={null}
+            onSelectWorktree={(): void => undefined}
+            onCreateWorktree={(): Promise<undefined> =>
+              Promise.resolve(undefined)
+            }
+          />,
+        );
+      });
+      const group = (id: string): HTMLElement | null =>
+        container.querySelector(`[data-testid="sidebar-item-group-${id}"]`);
+      // A click on the disclosure: PostHog's innermost-first $elements chain
+      // from the rendered DOM, with the button's own text, as autocapture
+      // records it.
+      const toggle = group(named)?.querySelector<HTMLElement>(
+        '[data-testid="sidebar-item-group-toggle"]',
+      );
+      if (!toggle) throw new Error('no toggle');
+      const elements: Record<string, unknown>[] = [];
+      for (
+        let node: Element | null = toggle;
+        node && node !== document.body;
+        node = node.parentElement
+      ) {
+        const entry: Record<string, unknown> = {
+          tag_name: node.tagName.toLowerCase(),
+        };
+        for (const attr of Array.from(node.attributes))
+          entry[`attr__${attr.name}`] = attr.value;
+        if (node === toggle) entry.$el_text = node.textContent ?? '';
+        elements.push(entry);
+      }
+      expect(toggle.textContent).toContain('Private plans');
+      const clicked = sanitizePostHogEvent({
+        event: '$autocapture',
+        properties: {
+          $event_type: 'click',
+          $el_text: toggle.textContent ?? '',
+          $elements: elements,
+        },
+      });
+      expect(JSON.stringify(clicked)).not.toContain('Private plans');
+      // Idle, the collapsed group's status takes no room: its box is empty
+      // and hides itself.
+      const statusBox = group(named)?.querySelector('.h-6.w-6');
+      expect(statusBox?.childElementCount).toBe(0);
+      expect(statusBox?.classList.contains('empty:hidden')).toBe(true);
+      // Expanding a hidden-label group from the keyboard removes its header;
+      // its rail takes focus and collapses it again.
+      const hiddenToggle = group(hidden)?.querySelector<HTMLElement>(
+        '[data-testid="sidebar-item-group-toggle"]',
+      );
+      if (!hiddenToggle) throw new Error('no hidden-label toggle');
+      act(() => {
+        hiddenToggle.focus();
+        hiddenToggle.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, detail: 0 }),
+        );
+      });
+      expect(
+        group(hidden)?.querySelector(
+          '[data-testid="sidebar-item-group-toggle"]',
+        ),
+      ).toBeNull();
+      const rail = group(hidden)?.querySelector<HTMLElement>(
+        '[data-testid="sidebar-item-group-rail"]',
+      );
+      expect(rail?.tabIndex).toBe(0);
+      expect(document.activeElement).toBe(rail);
+      act(() => {
+        rail?.click();
+      });
+      expect(
+        group(hidden)?.querySelector(
+          '[data-testid="sidebar-item-group-toggle"]',
+        ),
+      ).not.toBeNull();
+    } finally {
+      act(() => {
+        root.unmount();
+      });
+      container.remove();
+    }
+  });
+
+  it("draws that computer's groups read-only after this computer's, never as a local group, menu or drop target", () => {
+    const pairedGroupId = `computer-${MAC}:grp-release`;
+    const pairedTask = `computer-${MAC}:fix-upload`;
+    const pairedPinned = `computer-${MAC}:hotfix`;
+    const pairedLoose = `computer-${MAC}:loose`;
+    const onlyThere = `computer-${MAC}:docs-remote`;
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    const pairedCaps = pairedSidebarRowCapabilities(DESKTOP);
+    try {
+      act(() => {
+        root.render(
+          <WorkspacesSidebarSections
+            state={{
+              workspaces: [
+                {
+                  localId: 'storefront',
+                  name: 'storefront',
+                  type: 'single-repo',
+                  order: 0,
+                  itemGroups: [
+                    {
+                      id: 'grp-local',
+                      name: 'Mine',
+                      color: 'categorical-1',
+                      collapsed: false,
+                      memberIds: ['csv-export'],
+                    },
+                    {
+                      id: pairedGroupId,
+                      name: 'Release',
+                      color: 'categorical-2',
+                      collapsed: false,
+                      memberIds: [pairedTask],
+                    },
+                  ],
+                },
+                {
+                  localId: onlyThere,
+                  name: 'docs on MacBook Pro',
+                  type: 'single-repo',
+                  order: 1,
+                  itemGroups: [
+                    {
+                      id: `computer-${MAC}:grp-docs`,
+                      name: 'Docs work',
+                      color: 'categorical-4',
+                      collapsed: false,
+                      memberIds: [`computer-${MAC}:search`],
+                    },
+                    // Kept by that computer while empty: it lists here too.
+                    {
+                      id: `computer-${MAC}:grp-later`,
+                      name: 'Later',
+                      color: 'categorical-5',
+                      collapsed: false,
+                      keepWhenEmpty: true,
+                      memberIds: [],
+                    },
+                  ],
+                },
+              ],
+              worktrees: [
+                {
+                  localId: 'csv-export',
+                  workspaceLocalId: 'storefront',
+                  branch: 'csv-export',
+                  order: 0,
+                },
+                {
+                  localId: pairedTask,
+                  workspaceLocalId: 'storefront',
+                  branch: 'fix-upload',
+                  label: 'Fix flaky upload test',
+                  order: 1_000_000_000,
+                },
+                {
+                  localId: pairedLoose,
+                  workspaceLocalId: 'storefront',
+                  branch: 'loose',
+                  order: 1_000_000_001,
+                },
+                {
+                  localId: pairedPinned,
+                  workspaceLocalId: 'storefront',
+                  branch: 'hotfix',
+                  order: 1_000_000_002,
+                  pinned: true,
+                },
+                {
+                  localId: `computer-${MAC}:search`,
+                  workspaceLocalId: onlyThere,
+                  branch: 'search',
+                  order: 1_000_000_000,
+                },
+              ],
+            }}
+            capabilities={DESKTOP}
+            capabilitiesFor={(localId): CanopyCapabilities =>
+              localId.startsWith('computer-') ? pairedCaps : DESKTOP
+            }
+            // That computer's task runs: its live status rides on the row
+            // overrides, never on the list's rows.
+            useWorktreeRowOverrides={(
+              context,
+            ): WorktreeRowOverrides | undefined =>
+              context.worktree.localId === pairedTask
+                ? { isStreaming: true }
+                : context.worktree.localId === `computer-${MAC}:search`
+                  ? { pipelineStatus: 'running' }
+                  : undefined
+            }
+            selected={null}
+            onSelectWorktree={(): void => undefined}
+            onCreateWorktree={(): Promise<undefined> =>
+              Promise.resolve(undefined)
+            }
+          />,
+        );
+      });
+
+      const lists = Array.from(
+        container.querySelectorAll('[data-testid="sidebar-code-item-groups"]'),
+      );
+      // storefront: this computer's list, then the MacBook's; the project
+      // only there: the MacBook's.
+      expect(lists).toHaveLength(3);
+      const [localList, pairedList, onlyThereList] = lists;
+      // This computer's list holds its own group and rows only.
+      expect(
+        localList?.querySelector(
+          '[data-testid="sidebar-item-group-grp-local"]',
+        ),
+      ).not.toBeNull();
+      expect(
+        localList?.querySelector(
+          `[data-sidebar-group-block="${pairedGroupId}"]`,
+        ),
+      ).toBeNull();
+      expect(
+        localList?.querySelector('[data-worktree-id^="computer-"]'),
+      ).toBeNull();
+      // The MacBook's group, as it has it, read-only: no menu, no create.
+      const group = pairedList?.querySelector(
+        `[data-testid="sidebar-item-group-${pairedGroupId}"]`,
+      );
+      expect(group?.textContent).toContain('Release');
+      expect(
+        group?.querySelector(`[data-worktree-id="${pairedTask}"]`),
+      ).not.toBeNull();
+      expect(
+        pairedList?.querySelector(
+          '[data-testid="sidebar-item-group-menu-trigger"], [data-testid="sidebar-item-group-create"], [data-testid="sidebar-item-group-drop-zone"]',
+        ),
+      ).toBeNull();
+      expect(
+        Boolean(
+          localList &&
+          pairedList &&
+          localList.compareDocumentPosition(pairedList) &
+            Node.DOCUMENT_POSITION_FOLLOWING,
+        ),
+      ).toBe(true);
+      // Its pinned task leads its rows, ahead of its group.
+      const pairedIds = Array.from(
+        pairedList?.querySelectorAll('[data-worktree-id]') ?? [],
+      ).map((element) => element.getAttribute('data-worktree-id'));
+      expect(pairedIds[0]).toBe(pairedPinned);
+      expect(pairedIds).toEqual(
+        expect.arrayContaining([pairedTask, pairedLoose]),
+      );
+      expect(
+        onlyThereList?.querySelector(
+          `[data-testid="sidebar-item-group-computer-${MAC}:grp-docs"]`,
+        )?.textContent,
+      ).toContain('Docs work');
+      expect(
+        onlyThereList?.querySelector(
+          `[data-testid="sidebar-item-group-computer-${MAC}:grp-later"]`,
+        )?.textContent,
+      ).toContain('Later');
+      // A group's name is the person's own: replay masks it.
+      expect(
+        group
+          ?.querySelector('[data-testid="sidebar-item-group-toggle"] [title]')
+          ?.closest(`.${REPLAY_MASK_CLASS}`),
+      ).not.toBeNull();
+
+      // Collapsing that computer's group does so in this window only.
+      const toggle = group?.querySelector<HTMLElement>(
+        '[data-testid="sidebar-item-group-toggle"]',
+      );
+      expect(toggle).not.toBeNull();
+      act(() => {
+        toggle?.click();
+      });
+      expect(
+        pairedList?.querySelector(`[data-worktree-id="${pairedTask}"]`),
+      ).toBeNull();
+      expect(
+        pairedList?.querySelector(`[data-worktree-id="${pairedPinned}"]`),
+      ).not.toBeNull();
+      // Collapsed, it still says its task is running there.
+      expect(
+        group?.querySelector('[aria-label="Active work in group"]'),
+      ).not.toBeNull();
+      // A workflow running there counts as work too.
+      const docsGroup = onlyThereList?.querySelector(
+        `[data-testid="sidebar-item-group-computer-${MAC}:grp-docs"]`,
+      );
+      act(() => {
+        docsGroup
+          ?.querySelector<HTMLElement>(
+            '[data-testid="sidebar-item-group-toggle"]',
+          )
+          ?.click();
+      });
+      expect(
+        docsGroup?.querySelector('[aria-label="Active work in group"]'),
+      ).not.toBeNull();
+
+      // Nothing replay records names that computer or its ids.
+      for (const el of Array.from(container.querySelectorAll('*'))) {
+        for (const attr of Array.from(el.attributes)) {
+          expect(maskReplayAttribute(attr.name, attr.value, el)).not.toContain(
+            MAC,
+          );
+        }
+      }
+    } finally {
+      act(() => {
+        root.unmount();
+      });
+      container.remove();
     }
   });
 });

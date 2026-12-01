@@ -75,7 +75,10 @@ export {
 export * from './sidebar-surfaces';
 export * from './sidebar-ordering';
 export * from './standalone-work-entries';
-export { useProjectListPagination } from './useProjectListPagination';
+export {
+  SidebarListMemoryContext,
+  useProjectListPagination,
+} from './useProjectListPagination';
 export { scheduleStickyCollapseScrollAdjust } from './sticky-collapse-scroll';
 export * from './sticky-selected-item';
 export * from './sticky-workspace-slot';
@@ -102,3 +105,4 @@ export {
   SidebarAutoDeleteProvider,
   SidebarAutoDeleteNotice,
 } from '../SidebarAutoDelete';
+export * from './SettingsSearchResults';

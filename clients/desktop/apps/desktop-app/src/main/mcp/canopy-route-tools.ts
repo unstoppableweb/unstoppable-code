@@ -5,6 +5,12 @@ import {
   RUN_WITH_SECRETS_JSON_SCHEMA,
   WRITE_SECRETS_FILE_DESCRIPTION,
   WRITE_SECRETS_FILE_JSON_SCHEMA,
+  READ_BOT_CHAT_MEMORY_DESCRIPTION,
+  READ_BOT_CHAT_MEMORY_JSON_SCHEMA,
+  SAVE_BOT_CHAT_MEMORY_DESCRIPTION,
+  SAVE_BOT_CHAT_MEMORY_JSON_SCHEMA,
+  SEARCH_BOT_CHAT_MEMORY_DESCRIPTION,
+  SEARCH_MEMORY_JSON_SCHEMA,
 } from '@canopy/agent-actions';
 import {
   isAgentSecretRequestsEnabled,
@@ -35,6 +41,7 @@ import {
   APP_ADVISOR_TOOL_ENTRIES,
   getCanonicalAppAdvisorToolKey,
   isAppAdvisorLedgerToolKey,
+  isAppAdvisorMemoryToolKey,
   type AppAdvisorToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import {
@@ -595,6 +602,19 @@ export const APP_ADVISOR_TERMINAL_TOOL_DEFINITIONS: Readonly<
     description: APP_ADVISOR_UPDATE_LEDGER_ENTRY_DESCRIPTION,
     inputSchema: updateLedgerEntryJsonSchema,
   },
+  // Listed only on a Bot chat route whose session started with them.
+  save_memory: {
+    description: SAVE_BOT_CHAT_MEMORY_DESCRIPTION,
+    inputSchema: SAVE_BOT_CHAT_MEMORY_JSON_SCHEMA,
+  },
+  search_memory: {
+    description: SEARCH_BOT_CHAT_MEMORY_DESCRIPTION,
+    inputSchema: SEARCH_MEMORY_JSON_SCHEMA,
+  },
+  read_memory: {
+    description: READ_BOT_CHAT_MEMORY_DESCRIPTION,
+    inputSchema: READ_BOT_CHAT_MEMORY_JSON_SCHEMA,
+  },
 };
 
 export const APP_ADVISOR_TERMINAL_MCP_TOOLS = APP_ADVISOR_TOOL_ENTRIES.map(
@@ -822,6 +842,15 @@ export function getCanopyRouteTools(
               key !== null &&
               isAppAdvisorLedgerToolKey(key) &&
               route.ledgerTools === undefined
+            ) {
+              return false;
+            }
+            // The memory tools only for a Bot chat session that started
+            // with them (BOTS-25 phase 02c).
+            if (
+              key !== null &&
+              isAppAdvisorMemoryToolKey(key) &&
+              route.appAdvisorMemoryTools === undefined
             ) {
               return false;
             }

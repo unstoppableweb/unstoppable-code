@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { PersistedVisualReference } from '@canopy/agent-transcript/types';
+import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
 
 export type ChatVisualOwner = {
   messageId: string;
@@ -38,6 +39,19 @@ export type ChatVisualHost = {
    * Absent, visuals are framed inline.
    */
   frameUrl?: string;
+  /**
+   * Share the visual as an artifact (CAN-8018). The host turns the owner and
+   * its chat scope into a source locator and opens its share dialog. Absent
+   * where the host has no dialog host; the Share control's capability gate
+   * decides whether it shows at all. `anchor` is the Share button, for a
+   * panel anchored to it.
+   */
+  share?(owner: ChatVisualOwner, anchor?: HTMLElement | null): void;
+  /**
+   * The source `share` publishes the visual from (CAN-8230), so its Share
+   * button and card can show who can open it. Present with `share`.
+   */
+  shareSource?(owner: ChatVisualOwner): SharedArtifactSource;
 };
 
 const ChatVisualHostContext = createContext<ChatVisualHost | null>(null);
@@ -67,6 +81,8 @@ export const CHAT_VISUAL_TEST_IDS = Object.freeze({
   panelItem: 'chat-visuals-panel-item',
   sourceView: 'chat-visual-source-view',
   saveButton: 'chat-visual-save-button',
+  shareButton: 'chat-visual-share-button',
+  shareState: 'chat-visual-share-state',
   unavailableState: 'chat-visual-unavailable-state',
   errorState: 'chat-visual-error-state',
   retryButton: 'chat-visual-retry-button',

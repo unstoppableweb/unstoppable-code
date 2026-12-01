@@ -54,8 +54,11 @@ import type { ChatStateV2Repository } from './chat-state-v2-repository';
 
 /** What the repository did with one sweep admission. */
 export type ChatFormat4SweepAttempt =
-  /** `quarantined` when unreadable legacy snapshots were set aside first. */
-  | { readonly outcome: 'promoted'; readonly quarantined?: true }
+  /**
+   * The repository reports a scope whose unreadable legacy snapshots were set
+   * aside, at its first legacy cleanup after format 4 (CAN-8009).
+   */
+  | { readonly outcome: 'promoted' }
   | { readonly outcome: 'already_format4' }
   /** Loaded, loading, draining or leased by someone else: nothing was read. */
   | { readonly outcome: 'held' }
@@ -921,8 +924,6 @@ export class ChatFormat4Sweep {
         case 'already_format4':
           promoted += attempt.outcome === 'promoted' ? 1 : 0;
           left -= 1;
-          if (attempt.outcome === 'promoted' && attempt.quarantined)
-            this.report({ event: 'sweep_scope_quarantined' });
           await this.recordSuccess(candidate.key);
           break;
         case 'held': {
@@ -1087,7 +1088,8 @@ export function repositoryChatFormat4SweepTarget(
           reason: 'unrecoverable',
           unrecoverable: attempt.unrecoverable,
         };
-      // Setting the files aside wouldn't help: the journal still needs them.
+      // Setting the files aside wouldn't help: the journal can't be replayed
+      // without them.
       return legacy.verdict?.kind === 'journal'
         ? { outcome: 'failed', reason: 'unrecoverable_journal' }
         : { outcome: 'failed', reason: rootFailureReason(attempt.cause) };

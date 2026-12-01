@@ -1,4 +1,7 @@
-import type { CanopyClientStreamHandle } from '@canopy/core-client';
+import type {
+  CanopyClientStreamHandle,
+  CanopyEffectiveManifest,
+} from '@canopy/core-client';
 import {
   CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION,
   type CoreMutationFenceActivityItem,
@@ -60,6 +63,8 @@ type PublishBody =
 
 /** The slice of the owner client the publisher uses. */
 export interface FenceOwnerClient {
+  /** The connection's advertised revisions, fixed for its life. */
+  readonly manifest: Pick<CanopyEffectiveManifest, 'schemaRevisions'>;
   instruction(
     name: typeof PUBLISH,
     params: CoreMutationFencePublishParams,
@@ -175,6 +180,24 @@ function isBusyRefusal(error: unknown): boolean {
     isRecord(error.payload) &&
     error.payload.code === 'core.mutationFence.busy'
   );
+}
+
+/**
+ * Whether the client's daemon advertises publish revision 2 (protocol rule
+ * 5), so its acks can name writes this app hasn't counted. One that doesn't
+ * gets revision 1 publishes, whose acks never do.
+ */
+function checksWrites(client: FenceOwnerClient): boolean {
+  return (
+    (client.manifest.schemaRevisions?.get(PUBLISH) ?? 1) >=
+    CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION
+  );
+}
+
+/** An owner ack, and whether it was a revision 2 one that names writes. */
+interface FenceAck {
+  readonly result: CoreMutationFencePublishResult;
+  readonly checksWrites: boolean;
 }
 
 function withTimeout<T>(run: Promise<T>, ms: number): Promise<T> {
@@ -293,16 +316,24 @@ export function createSplitLockFencePublisher(
   const send = (
     client: FenceOwnerClient,
     body: PublishBody,
-  ): Promise<CoreMutationFencePublishResult> => {
-    const run = queue.then(() => {
+  ): Promise<FenceAck> => {
+    const run = queue.then(async (): Promise<FenceAck> => {
       epoch += 1;
-      // Always revision 2 to the daemon this app spawned, which ships with
-      // it; one that predates it rejects the param, so writes stay refused.
-      return client.instruction(PUBLISH, {
-        ...body,
-        epoch,
-        revision: CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION,
-      });
+      // Revision 2 only when advertised (protocol rule 5). Unadvertised, a
+      // daemon that predates it fences as it did before revision 2, and one
+      // that serves it unadvertised admits no write for a revision 1 set.
+      const revised = checksWrites(client);
+      const result = await client.instruction(
+        PUBLISH,
+        revised
+          ? {
+              ...body,
+              epoch,
+              revision: CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION,
+            }
+          : { ...body, epoch },
+      );
+      return { result, checksWrites: revised };
     });
     queue = run.catch(() => undefined);
     // A refused change leaves the daemon waiting for a whole set: send one
@@ -379,9 +410,9 @@ export function createSplitLockFencePublisher(
   /** The daemon's ack, or undefined when this app is not its owner. */
   const fence = (
     fenced: CoreMutationFenceTarget,
-  ): Promise<CoreMutationFencePublishResult | undefined> =>
+  ): Promise<FenceAck | undefined> =>
     withTimeout(
-      (async (): Promise<CoreMutationFencePublishResult | undefined> => {
+      (async (): Promise<FenceAck | undefined> => {
         const session = await ownerSession();
         if (!session) return undefined;
         return await send(session.client, {
@@ -415,10 +446,16 @@ export function createSplitLockFencePublisher(
       if (entry) entry.count += 1;
       else holds.set(holdKey(fenced), { target: fenced, count: 1 });
       const acked = await fence(fenced);
-      if (hold !== 'autoDelete') return;
+      if (hold !== 'autoDelete' || !acked) return;
+      // A revision 1 ack can't name a write this app hasn't counted, so
+      // Auto Delete waits for a daemon that advertises revision 2.
+      if (!acked.checksWrites)
+        throw new Error(
+          "The daemon can't report writes to this worktree, so it was not deleted.",
+        );
       // A write the daemon admitted whose report has not arrived yet: count
       // it now and skip this Auto Delete, so nothing is deleted past it.
-      for (const write of acked?.writes ?? []) {
+      for (const write of acked.result.writes ?? []) {
         if (
           write.workspaceId !== held.workspaceId ||
           write.worktreeId !== held.worktreeId ||

@@ -64,12 +64,14 @@ import {
   pairTestBrowserController,
   settle,
 } from './hostedController.mjs';
+import { seededWorktreeIdentity } from '../seededWorktreeIdentity.mjs';
 
 test.describe.configure({ mode: 'serial' });
 
 const PROJECT_NAME = 'TypeScript pnpm Vite';
 const WORKSPACE_ID = 'demo-ts-pnpm-vite';
-const WORKTREE_ID = 'demo-main';
+/** The demo worktree's name; seeded files are stored under it. */
+const WORKTREE_NAME = 'demo-main';
 /** The desktop's refusal for a channel outside the controller's profile. */
 const HOST_PROFILE_REFUSAL =
   /is not available while controlling another computer/;
@@ -106,7 +108,7 @@ function seedHookRun(userDataDir) {
     'workspaces',
     WORKSPACE_ID,
     'worktree-data',
-    WORKTREE_ID,
+    WORKTREE_NAME,
     'hook-invocations',
     SEEDED_HOOK_RUN.runId,
   );
@@ -422,6 +424,24 @@ async function forgetController(deviceId) {
   );
 }
 
+/** The demo worktree's UUID, the ID callers name it by. */
+function demoWorktreeId() {
+  return seededWorktreeIdentity(
+    desktop.userDataDir,
+    WORKSPACE_ID,
+    WORKTREE_NAME,
+  ).id;
+}
+
+/** Where the demo worktree's chats are stored: its name, as seeded. */
+function demoStorageKey() {
+  return seededWorktreeIdentity(
+    desktop.userDataDir,
+    WORKSPACE_ID,
+    WORKTREE_NAME,
+  ).storageKey;
+}
+
 function demoWorkspaceRoot() {
   return path.join(desktop.userDataDir, 'workspaces', WORKSPACE_ID);
 }
@@ -429,9 +449,10 @@ function demoWorkspaceRoot() {
 /** Everything stored in the demo worktree's chats on the desktop. */
 function worktreeChatText() {
   const root = demoWorkspaceRoot();
+  const storageKey = demoStorageKey();
   return JSON.stringify(
-    readChatStorageTabs(root, WORKTREE_ID).tabs.map(
-      (tab) => readChatStorageMessages(root, WORKTREE_ID, tab.id) ?? [],
+    readChatStorageTabs(root, storageKey).tabs.map(
+      (tab) => readChatStorageMessages(root, storageKey, tab.id) ?? [],
     ),
   );
 }
@@ -462,10 +483,13 @@ function composer(page) {
     .first();
 }
 
-/** Opens the desktop's demo worktree from the sidebar, ready to chat. */
+/**
+ * Opens the desktop's demo worktree from the sidebar, ready to chat. The row
+ * is found by name; its `data-worktree-id` is the worktree's UUID.
+ */
 async function openWorktree(page) {
   await page
-    .locator(`[data-worktree-id="${WORKTREE_ID}"]`)
+    .locator(`[data-worktree-name="${WORKTREE_NAME}"]`)
     .first()
     .click({ timeout: 60_000 });
   await expect(composer(page)).toBeVisible({ timeout: 60_000 });
@@ -506,13 +530,15 @@ async function sendChat(page, text, reply) {
   await expect.poll(() => worktreeChatText(), POLL).toContain(reply);
 }
 
-const SCRIPT_CONTEXT = { projectId: WORKSPACE_ID, worktreeId: WORKTREE_ID };
+function scriptContext() {
+  return { projectId: WORKSPACE_ID, worktreeId: demoWorktreeId() };
+}
 
 /** The demo worktree's script actions as the desktop itself lists them. */
 function desktopScriptActions() {
   return desktop.window.evaluate(
     (request) => window.api.scriptActions.list(request),
-    SCRIPT_CONTEXT,
+    scriptContext(),
   );
 }
 
@@ -561,6 +587,9 @@ test.beforeAll(async ({ remoteControlServerManager }) => {
   );
   await warmRemoteControlRoutes([
     { path: '/api/v1/device-relay/token', method: 'POST' },
+    // Sign-out lands on /login, which no other test here opens. Its cold
+    // compile would otherwise run inside that test's 60 s navigation wait.
+    { path: '/login', method: 'GET' },
   ]);
 
   userA = await seedRemoteControlWebUser({ name: 'Direct web owner' });
@@ -574,12 +603,12 @@ test.beforeAll(async ({ remoteControlServerManager }) => {
       seedTrackedPlans({
         userDataDir,
         workspaceId: WORKSPACE_ID,
-        worktreeId: WORKTREE_ID,
+        worktreeId: WORKTREE_NAME,
         plans: [
           buildTrackedPlan({
             id: SEEDED_PLAN.id,
             projectId: WORKSPACE_ID,
-            worktreeId: WORKTREE_ID,
+            worktreeId: WORKTREE_NAME,
             title: SEEDED_PLAN.title,
             content: `# ${SEEDED_PLAN.title}\n\nSeeded for direct web.`,
           }),
@@ -925,13 +954,13 @@ test('existing desktop chats: a chat started on the desktop lists in its worktre
       });
       return created.entityId ?? tabId;
     },
-    { projectId: WORKSPACE_ID, worktreeId: WORKTREE_ID },
+    { projectId: WORKSPACE_ID, worktreeId: demoWorktreeId() },
   );
   await desktop.window.evaluate(
     (request) => window.api.chat.sendMessage(request),
     {
       projectId: WORKSPACE_ID,
-      worktreeId: WORKTREE_ID,
+      worktreeId: demoWorktreeId(),
       chatId,
       userMessageId: randomBytes(8).toString('hex'),
       text: seeded.prompt,
@@ -1028,7 +1057,7 @@ test('panels: a pipeline run, a tracked plan and a hook run the desktop finished
     {
       id: SEEDED_PIPELINE.id,
       projectId: WORKSPACE_ID,
-      worktreeId: WORKTREE_ID,
+      worktreeId: demoWorktreeId(),
     },
   );
   expect(started?.success, JSON.stringify(started)).toBe(true);
@@ -1102,7 +1131,7 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
 
     // Script review is in the browser list (CAN-6038); terminals stay out.
     const scripts = await settle(
-      transport.invoke('script-actions:list', SCRIPT_CONTEXT),
+      transport.invoke('script-actions:list', scriptContext()),
     );
     expect(scripts.ok, scripts.message).toBe(true);
 
@@ -1114,7 +1143,7 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
     expect(typeof mods.value?.enabled).toBe('boolean');
     const modChat = {
       projectId: WORKSPACE_ID,
-      worktreeId: WORKTREE_ID,
+      worktreeId: demoWorktreeId(),
       chatId: 'direct-web-mods',
     };
     const resend = await settle(
@@ -1143,7 +1172,7 @@ test('the desktop refuses a paired browser session’s forbidden invokes and nev
       ['terminal:spawn', [{ id: 'direct-web-forbidden', cwd: '/' }]],
       [
         'chat:set-interest',
-        [{ projectId: WORKSPACE_ID, worktreeId: WORKTREE_ID }],
+        [{ projectId: WORKSPACE_ID, worktreeId: demoWorktreeId() }],
       ],
       ['preferences:load', []],
     ]) {
@@ -1883,7 +1912,7 @@ test('script review: a direct browser reviews detected scripts, and the desktop 
     );
     await desktop.window.evaluate(
       (request) => window.api.scriptActions.rescan(request),
-      SCRIPT_CONTEXT,
+      scriptContext(),
     );
     await expect
       .poll(
@@ -1934,7 +1963,7 @@ test('script review: a direct browser reviews detected scripts, and the desktop 
           decision: 'approve',
         });
       },
-      { request: SCRIPT_CONTEXT, name: fromDesktop },
+      { request: scriptContext(), name: fromDesktop },
     );
     await expect(approvedRow(fromDesktop)).toBeVisible({ timeout: 30_000 });
     expect(primary.remoteControlRequests).toEqual([]);
@@ -2025,7 +2054,7 @@ test('New Task base branches: the browser lists the computer’s branches, start
           ? {
               id: item.id,
               type: item.type,
-              worktreeIds: (item.worktrees ?? []).map((each) => each.id),
+              worktreeIds: (item.worktrees ?? []).map((each) => each.uuid),
             }
           : null;
       }, name);

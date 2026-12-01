@@ -14,9 +14,11 @@ import {
   formatMoreWorktreeDate,
   formatRestoreNote,
   untitledTaskLabel,
+  useHiddenMoreWorktreeItems,
 } from '@canopy/ui-app';
 import { webCoreLocalId } from '@/lib/chat-authority';
 import { openArchivedOverviewSurface } from '@/lib/archivedContainerNavigation';
+import { MorePageFrame } from '@/components/archive/MorePageFrame';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
 import { cloudCoworkStore } from './cloud-cowork-store';
 import {
@@ -31,7 +33,8 @@ export const CLOUD_TASK_RESTORE_FAILED =
   "Couldn't restore the task. Try again.";
 
 /**
- * A cloud project's More page on desktop (CAN-6511): its archived and deleted
+ * A cloud project's More page on desktop (CAN-6511): its hidden tasks (from
+ * the shared sidebar, which keeps their actions) and its archived and deleted
  * tasks on the shared More page, each restored in place through the web
  * core. The web core keeps them; desktop offers Restore only, as the relay
  * carries no other archive change.
@@ -79,13 +82,23 @@ export function CloudArchivedTasksPage({
     layer: 'page',
   });
 
+  const hiddenItems = useHiddenMoreWorktreeItems(projectId, {
+    ...(onClose === undefined ? {} : { onBeforeOpen: onClose }),
+    testIdPrefix: TEST_ID,
+  });
+
   const items = useMemo((): readonly MoreWorktreeItem[] | null => {
     // Loading for the first time; a reload keeps showing the last list, and a
-    // failed load shows none beside its notice.
-    if (entry === undefined) return null;
-    if (entry.status === 'loading' && entry.tasks.length === 0) return null;
-    return entry.tasks.map((task): MoreWorktreeItem => {
-      const busy = entry.restoring.includes(task.archiveId);
+    // failed load shows none beside its notice. Hidden tasks never wait.
+    if (
+      hiddenItems.length === 0 &&
+      (entry === undefined ||
+        (entry.status === 'loading' && entry.tasks.length === 0))
+    ) {
+      return null;
+    }
+    const retained = (entry?.tasks ?? []).map((task): MoreWorktreeItem => {
+      const busy = entry?.restoring.includes(task.archiveId) === true;
       const restoreNote =
         task.state === 'deleted'
           ? formatRestoreNote(task.expiresAt)
@@ -111,7 +124,8 @@ export function CloudArchivedTasksPage({
         testId: `${TEST_ID}-item-${task.archiveId}`,
       };
     });
-  }, [entry, onClose, projectId, restore]);
+    return [...hiddenItems, ...retained];
+  }, [entry, hiddenItems, onClose, projectId, restore]);
 
   const notices =
     entry?.status === 'failed' ? (
@@ -138,30 +152,32 @@ export function CloudArchivedTasksPage({
     ) : undefined;
 
   return (
-    <MoreWorktreesPage
-      projectName={projectName ?? 'project'}
-      unitLabelPlural="tasks"
-      items={items}
-      initialTab="all"
-      emptyMessage="No archived or deleted tasks."
-      {...(notices === undefined ? {} : { notices })}
-      {...(onClose === undefined
-        ? {}
-        : {
-            actions: (
-              <HeaderActionButton
-                tone="neutral"
-                data-testid={`${TEST_ID}-back`}
-                onClick={onClose}
-                title="Back to the project"
-              >
-                <BackIcon size="sm" aria-hidden="true" />
-                Back
-              </HeaderActionButton>
-            ),
-          })}
-      testIdPrefix={TEST_ID}
-    />
+    <MorePageFrame>
+      <MoreWorktreesPage
+        projectName={projectName ?? 'project'}
+        unitLabelPlural="tasks"
+        items={items}
+        initialTab="all"
+        emptyMessage="No hidden, archived or deleted tasks."
+        {...(notices === undefined ? {} : { notices })}
+        {...(onClose === undefined
+          ? {}
+          : {
+              actions: (
+                <HeaderActionButton
+                  tone="neutral"
+                  data-testid={`${TEST_ID}-back`}
+                  onClick={onClose}
+                  title="Back to the project"
+                >
+                  <BackIcon size="sm" aria-hidden="true" />
+                  Back
+                </HeaderActionButton>
+              ),
+            })}
+        testIdPrefix={TEST_ID}
+      />
+    </MorePageFrame>
   );
 }
 
@@ -171,8 +187,11 @@ export function CloudArchivedTasksPage({
  */
 export function CloudArchivedNavLink({
   projectId,
+  hiddenCount = 0,
 }: {
   readonly projectId: string;
+  /** Hidden tasks, which wait on the same More page. */
+  readonly hiddenCount?: number;
 }): JSX.Element | null {
   const count = useCloudArchivedTasksStore((s) =>
     cloudArchivedTaskCount(s, projectId),
@@ -193,7 +212,7 @@ export function CloudArchivedNavLink({
   }, [generation, load, online, projectId]);
   return (
     <MoreRow
-      count={count}
+      count={count + hiddenCount}
       selected={selected}
       onOpen={() => openArchivedOverviewSurface(projectId)}
       testId={`sidebar-project-${projectId}-archived-link`}

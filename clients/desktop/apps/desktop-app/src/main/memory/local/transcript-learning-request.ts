@@ -10,6 +10,7 @@ import {
 export async function requestChatLearning(
   scope: LocalMemoryScopeRequest,
 ): Promise<void> {
+  if (scope.scope === 'bot') return;
   if (!(await chatLearningEnabled())) return;
   const runtime = getActiveDesktopRuntimeIfAccepting();
   if (!runtime) return;

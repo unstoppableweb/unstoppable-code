@@ -20,7 +20,7 @@ export function PdfArtifact({
   const buffer = useMemo(() => new Uint8Array(bytes).buffer, [bytes]);
   return (
     <div
-      className="flex h-[calc(100dvh-12rem)] min-h-80 w-full flex-col"
+      className="flex min-h-0 w-full flex-1 flex-col"
       data-testid="shared-artifact-pdf"
     >
       <FindablePdfPreview

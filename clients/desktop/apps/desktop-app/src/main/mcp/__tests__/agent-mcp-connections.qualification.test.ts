@@ -316,7 +316,8 @@ describe('agent MCP connections (CAN-4125)', () => {
         isError: true,
       },
     });
-    expect(gate).toHaveBeenCalledWith({
+    expect(gate.mock.calls[0]?.[0].mayHaveDispatched?.()).toBe(false);
+    expect(gate.mock.calls[0]?.[0]).toMatchObject({
       proxyUrl: proxyUrl(id),
       tool: 'search',
       args: { q: 'x' },

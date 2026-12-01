@@ -12,6 +12,7 @@ import {
   MODEL_GATEWAY_CREDENTIAL_CHANGED_EVENT,
   subscribeToConnectionChange,
 } from '@/lib/integrationConnectionEvents';
+import { modelGatewayCredentialTarget } from '@/lib/model-gateway-credential-target';
 
 type KeyState =
   | { status: 'loading' }
@@ -166,13 +167,11 @@ export function ModelGatewayKeyBanner({
           variant="primary"
           data-testid="chat-input-model-gateway-key-banner-action"
           onClick={(): void =>
-            // Your own gateway's row leads Providers.
-            openSettings(
-              'account',
-              personalGateway
-                ? { scrollTo: 'settings-model-gateway-credential' }
-                : undefined,
-            )
+            // The key row of the gateway this banner is about, yours or an
+            // organization's.
+            openSettings('account', {
+              scrollTo: modelGatewayCredentialTarget(gateway.organizationId),
+            })
           }
         >
           Add gateway key

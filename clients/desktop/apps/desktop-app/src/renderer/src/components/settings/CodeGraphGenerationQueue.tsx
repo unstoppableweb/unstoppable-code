@@ -243,7 +243,7 @@ export function CodeGraphGenerationQueue(): JSX.Element {
 
   return (
     <SettingsSection
-      title="Generation queue"
+      title="Code Graph queue"
       description="Running generations are pinned. Reorder queued builds to change the order they run in."
       dataTestId="code-graph-generation-queue"
     >

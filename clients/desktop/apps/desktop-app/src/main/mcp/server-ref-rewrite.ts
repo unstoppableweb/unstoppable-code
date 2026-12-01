@@ -28,6 +28,7 @@ import {
   rewriteMcpTombstones,
   type McpServerRefMatcher as RefMatcher,
 } from './server-ref-matching';
+import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   inMcpRefRewritePhase,
   recordMcpRefRewriteFailure,
@@ -208,7 +209,10 @@ async function rewriteWorkspaceChats(
     try {
       rewritten += await inMcpRefRewritePhase('chatRewrite', () =>
         rewriteScopeChats(
-          { projectId: workspaceId, worktreeId: scopeId },
+          {
+            projectId: workspaceId,
+            worktreeId: worktreeIdForStorageKey(workspaceId, scopeId),
+          },
           from,
           to,
           tabIds,

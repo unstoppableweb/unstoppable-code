@@ -525,6 +525,14 @@ export function PullRequestSection({
       state.projects.find((item) => item.id === projectId)?.type ===
       'single-repo',
   );
+  const worktreeName =
+    useProjectsStore((state) => {
+      const project = state.projects.find((item) => item.id === projectId);
+      return project && project.type !== 'cowork'
+        ? project.worktrees.find((item) => item.uuid === worktreeId)
+            ?.displayName
+        : undefined;
+    }) ?? 'Worktree';
   const diffStats = useProjectsStore(
     (state) => state.diffStats[createDiffStatsKey(projectId, worktreeId)],
   );
@@ -973,7 +981,7 @@ export function PullRequestSection({
         )}
         {showFailureModal && splitExecuteFailure !== undefined && (
           <SplitFailureModal
-            worktreeId={worktreeId}
+            worktreeName={worktreeName}
             failure={splitExecuteFailure}
             canRecover={failureCanRecover}
             onLeave={() => setFailureModalDismissed(true)}
@@ -985,7 +993,7 @@ export function PullRequestSection({
         )}
         {showInterruptedModal && splitResult !== undefined && (
           <SplitInterruptedModal
-            worktreeId={worktreeId}
+            worktreeName={worktreeName}
             childTotal={splitResult.children.length}
             onResume={handleInterruptedResume}
             onDiscard={handleDiscardSplit}

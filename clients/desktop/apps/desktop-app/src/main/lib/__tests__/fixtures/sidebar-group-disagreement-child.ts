@@ -1,3 +1,4 @@
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 // Source-composed owner replacement; the parent owns authority and fault barriers.
 import { connectCanopyClient } from '@canopy/core-client/node';
 import {
@@ -236,7 +237,13 @@ ownedTest(
           if (second) {
             await sidebarItemGroupsService.moveItem({
               scope: { workspaceLocalId: 'project' },
-              itemId: 'incoming',
+              itemId: entries
+                ? 'incoming'
+                : deriveWorktreeUuid(
+                    'project',
+                    'incoming',
+                    '2026-11-13T00:00:00.000Z',
+                  ),
               groupId: 'grp-review',
             });
           } else if (entries) {
@@ -263,11 +270,17 @@ ownedTest(
               'project',
               (rows) =>
                 cleanup
-                  ? rows.filter((row) => row.id !== 'existing')
+                  ? rows.filter((row) => row.displayName !== 'existing')
                   : [
                       ...rows,
                       {
-                        id: 'phantom',
+                        uuid: deriveWorktreeUuid(
+                          'project',
+                          'phantom',
+                          '2026-11-14T00:00:00.000Z',
+                        ),
+                        displayName: 'phantom',
+                        storageKey: 'phantom',
                         branchName: 'phantom',
                         createdAt: '2026-11-14T00:00:00.000Z',
                         setupPhase: 'git-ready',
@@ -275,7 +288,11 @@ ownedTest(
                     ],
               rollback
                 ? {
-                    newItemId: 'phantom',
+                    newItemId: deriveWorktreeUuid(
+                      'project',
+                      'phantom',
+                      '2026-11-14T00:00:00.000Z',
+                    ),
                     sidebarItemGroupId: 'grp-review',
                     requireAuthoritativeRead: true,
                   }

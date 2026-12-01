@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import type { IpcMainInvokeEvent } from 'electron';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 
 // Jest runs tests in a separate realm, so built-in fs errors fail the
 // production `instanceof Error` checks. Rethrow them as same-realm errors with
@@ -119,6 +120,17 @@ const BIG_WS = 'big-ws';
 const NO_REPO_WS = 'no-repo-ws';
 const WORKTREE = 'feature-01';
 const OTHER_WORKTREE = 'feature-02';
+const WORKTREE_CREATED_AT = '2026-10-23T00:00:00.000Z';
+const WORKTREE_UUID = deriveWorktreeUuid(
+  RULES_WS,
+  WORKTREE,
+  WORKTREE_CREATED_AT,
+);
+const OTHER_WORKTREE_UUID = deriveWorktreeUuid(
+  MULTI_WS,
+  OTHER_WORKTREE,
+  WORKTREE_CREATED_AT,
+);
 
 let dir: string;
 let dataDir: string;
@@ -240,7 +252,7 @@ beforeAll(() => {
       {
         id: WORKTREE,
         branchName: WORKTREE,
-        createdAt: '2026-10-23T00:00:00.000Z',
+        createdAt: WORKTREE_CREATED_AT,
       },
     ],
   });
@@ -256,7 +268,7 @@ beforeAll(() => {
       {
         id: OTHER_WORKTREE,
         branchName: OTHER_WORKTREE,
-        createdAt: '2026-10-23T00:00:00.000Z',
+        createdAt: WORKTREE_CREATED_AT,
       },
     ],
   });
@@ -499,7 +511,7 @@ describe('CAN-4905 repo-rules IPC golden', () => {
     const rescan = await scan({ workspaceId: RULES_WS });
     const composed = await composeWorktreeRepoRules(
       RULES_WS,
-      WORKTREE,
+      WORKTREE_UUID,
       checkout,
     );
     const disabledApply = await apply({
@@ -508,7 +520,7 @@ describe('CAN-4905 repo-rules IPC golden', () => {
     });
     const composedAfterDisable = await composeWorktreeRepoRules(
       RULES_WS,
-      WORKTREE,
+      WORKTREE_UUID,
       checkout,
     );
     expect({
@@ -601,7 +613,7 @@ describe('CAN-4905 repo-rules IPC golden', () => {
   it('scans a selected checkout and a multi-repository workspace', async () => {
     const worktree = await scan({
       workspaceId: RULES_WS,
-      worktreeId: WORKTREE,
+      worktreeId: WORKTREE_UUID,
     });
     const multi = await scan({ workspaceId: MULTI_WS });
     expect({
@@ -618,11 +630,15 @@ describe('CAN-4905 repo-rules IPC golden', () => {
       unknownWorkspaceStatus: await status({ workspaceId: 'ghost-ws' }),
       unknownWorktree: await scan({
         workspaceId: RULES_WS,
-        worktreeId: 'feature-99',
+        worktreeId: deriveWorktreeUuid(
+          RULES_WS,
+          'feature-99',
+          WORKTREE_CREATED_AT,
+        ),
       }),
       otherWorkspaceWorktree: await scan({
         workspaceId: RULES_WS,
-        worktreeId: OTHER_WORKTREE,
+        worktreeId: OTHER_WORKTREE_UUID,
       }),
       overScanLimit: await scan({ workspaceId: WIDE_WS }),
       overScanLimitStatus: await status({ workspaceId: WIDE_WS }),
@@ -777,7 +793,7 @@ describe('CAN-4905 repo-rules IPC golden', () => {
       scanMissing: await scan(undefined),
       statusExtra: await status({
         workspaceId: RULES_WS,
-        worktreeId: WORKTREE,
+        worktreeId: WORKTREE_UUID,
       }),
       previewBadScan: await preview({
         workspaceId: RULES_WS,
@@ -816,7 +832,7 @@ describe('CAN-6352 Git config includes in session reads', () => {
 
   function composeWith(config: string): Promise<string> {
     writeFileSync(globalConfig, config);
-    return composeWorktreeRepoRules(RULES_WS, WORKTREE, checkout);
+    return composeWorktreeRepoRules(RULES_WS, WORKTREE_UUID, checkout);
   }
 
   // Jest's process.env is the test's own; child processes need it passed.
@@ -974,7 +990,7 @@ describe('CAN-6368 blocked session reads', () => {
     const statusWhileBlocked = await status({ workspaceId: RULES_WS });
     const composed = await composeWorktreeRepoRules(
       RULES_WS,
-      WORKTREE,
+      WORKTREE_UUID,
       checkout,
     );
     writeFileSync(globalConfig, '');

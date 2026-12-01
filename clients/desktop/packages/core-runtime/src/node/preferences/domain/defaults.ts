@@ -47,6 +47,7 @@ import {
   DEFAULT_PROMOTIONAL_NOTIFICATIONS,
   DEFAULT_GLOBAL_FOCUS_SHORTCUT_ENABLED,
   UI_SCALE_DEFAULT,
+  createDefaultTaskModelChoices,
   type PreferencesData,
 } from '@canopy/protocol/preferences';
 import {
@@ -83,6 +84,9 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
   defaultChatModelByProvider: createDefaultModelDefaultsByProvider(),
   defaultWorktreeProvider: 'claude',
   defaultWorktreeModelByProvider: createDefaultModelDefaultsByProvider(),
+  // Settings, Models (2026-11-23): every row on Automatic (each job's
+  // built-in model and thinking).
+  taskModels: createDefaultTaskModelChoices(),
   approvalDefaults: createDefaultApprovalDefaults(),
   claudeModAdmissions: [],
   claudeModsDisabled: false,

@@ -58,7 +58,7 @@ export function usePipelineTaskList(projectId: string | undefined): {
       tasks: {
         status: 'ready',
         options: project.worktrees.map((worktree) => ({
-          id: worktree.id,
+          id: worktree.uuid,
           label: getAutomationWorktreeLabel(worktree),
         })),
       },

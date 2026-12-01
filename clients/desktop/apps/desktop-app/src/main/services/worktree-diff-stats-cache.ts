@@ -382,7 +382,7 @@ export async function refreshAllWorktreeDiffStats(): Promise<void> {
   for (const item of sidebar.items) {
     if (item.type !== 'single-repo' && item.type !== 'multi-repo') continue;
     for (const worktree of item.worktrees) {
-      worktrees.push({ workspaceId: item.id, worktreeId: worktree.id });
+      worktrees.push({ workspaceId: item.id, worktreeId: worktree.uuid });
     }
   }
   await mapWithConcurrency(
@@ -409,14 +409,14 @@ export async function refreshMissingWorktreeDiffStats(): Promise<void> {
   for (const item of sidebar.items) {
     if (item.type !== 'single-repo' && item.type !== 'multi-repo') continue;
     for (const worktree of item.worktrees) {
-      const cacheKey = key(item.id, worktree.id);
+      const cacheKey = key(item.id, worktree.uuid);
       const attemptedAt = lastRefreshAttemptAt.get(cacheKey);
       if (
         !entries.has(cacheKey) &&
         (attemptedAt === undefined ||
           now - attemptedAt >= SWEEP_MIN_INTERVAL_MS)
       ) {
-        missing.push({ workspaceId: item.id, worktreeId: worktree.id });
+        missing.push({ workspaceId: item.id, worktreeId: worktree.uuid });
       }
     }
   }
@@ -448,7 +448,7 @@ export async function refreshWorkspaceWorktreeDiffStats(
       registerWarmSweep(
         item.worktrees.map((worktree) => ({
           workspaceId,
-          worktreeId: worktree.id,
+          worktreeId: worktree.uuid,
         })),
       ),
       REFRESH_CONCURRENCY,

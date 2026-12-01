@@ -183,3 +183,139 @@ export function renderLocalMemoryRecall(
     includedNoteTexts,
   };
 }
+
+const BOT_INDEX_HEADER = 'Your own memory:\n';
+const BOT_RECENT_NOTES_HEADER = 'Your recent saved notes:\n';
+
+/** A Bot chat's recall input: the Bot's own memory, then the person's. */
+export interface BotMemoryRecallInput {
+  botIndex: BoundaryClip;
+  botNotes: string[];
+  userIndex: BoundaryClip;
+  userNotes: string[];
+}
+
+/** The rendered Bot-first block and the parts of each source that made it in. */
+export interface RenderedBotMemoryRecall {
+  block: string;
+  botIndex: string;
+  userIndex: string;
+  includedBotNoteTexts: string[];
+  includedUserNoteTexts: string[];
+}
+
+/** Exact excerpts of each note that a clipped join of `notes` kept. */
+function includedExcerpts(notes: string[], clipped: string): string[] {
+  const included: string[] = [];
+  let offset = 0;
+  for (const note of notes) {
+    if (offset >= clipped.length) break;
+    included.push(
+      clipped.slice(offset, Math.min(clipped.length, offset + note.length)),
+    );
+    offset += note.length + SECTION_SEPARATOR.length;
+  }
+  return included;
+}
+
+/**
+ * The `<local_memory>` block of a Bot's own chat (BOTS-25 phase 02c): the
+ * Bot's memory first, then the person's user memory, within the same 16 KiB.
+ * The Bot's sections take at most two thirds of the block when user memory
+ * is present, and all of it when user memory is empty.
+ */
+export function renderBotMemoryRecall(
+  input: BotMemoryRecallInput,
+): RenderedBotMemoryRecall | undefined {
+  const budget = LOCAL_MEMORY_RECALL_BUDGET;
+  const botIndex = normalizeContent(input.botIndex.text);
+  const userIndex = normalizeContent(input.userIndex.text);
+  const botNotes = input.botNotes
+    .map(normalizeContent)
+    .filter((note) => note.length > 0);
+  const userNotes = input.userNotes
+    .map(normalizeContent)
+    .filter((note) => note.length > 0);
+  const readTruncated = input.botIndex.truncated || input.userIndex.truncated;
+  const userPresent = Boolean(userIndex) || userNotes.length > 0;
+  if (!botIndex && botNotes.length === 0 && !userPresent && !readTruncated)
+    return undefined;
+
+  const prefix = `<local_memory>\n${ADVISORY_HEADER}\n`;
+  const suffix = '\n</local_memory>';
+  const marker = `${SECTION_SEPARATOR}${LOCAL_MEMORY_MORE_MARKER}`;
+  const sectionHeaders = [
+    botIndex ? BOT_INDEX_HEADER : '',
+    botNotes.length > 0 ? BOT_RECENT_NOTES_HEADER : '',
+    userIndex ? USER_INDEX_HEADER : '',
+    userNotes.length > 0 ? RECENT_NOTES_HEADER : '',
+  ].filter((header) => header.length > 0);
+  const structuralBytes =
+    sectionHeaders.reduce((total, header) => total + byteLength(header), 0) +
+    Math.max(0, sectionHeaders.length - 1) * byteLength(SECTION_SEPARATOR);
+  let availableBytes =
+    budget.blockBytes -
+    byteLength(prefix) -
+    byteLength(suffix) -
+    byteLength(marker) -
+    structuralBytes;
+  let truncated = readTruncated;
+  const clip = (text: string, maxBytes: number): string => {
+    const clipped = clipAtBoundaries(text, { maxBytes: Math.max(0, maxBytes) });
+    truncated ||= clipped.truncated;
+    availableBytes -= byteLength(clipped.text);
+    return clipped.text;
+  };
+  const sections: string[] = [];
+
+  // The Bot's own sections, capped so user memory keeps a third.
+  let botBytes = userPresent
+    ? Math.floor((availableBytes * 2) / 3)
+    : availableBytes;
+  let injectedBotIndex = '';
+  let includedBotNoteTexts: string[] = [];
+  if (botIndex) {
+    injectedBotIndex = clip(
+      botIndex,
+      botNotes.length > 0
+        ? Math.min(budget.workspaceIndexBaseBytes, botBytes)
+        : botBytes,
+    );
+    botBytes -= byteLength(injectedBotIndex);
+    if (injectedBotIndex)
+      sections.push(`${BOT_INDEX_HEADER}${injectedBotIndex}`);
+  }
+  if (botNotes.length > 0) {
+    const clipped = clip(botNotes.join(SECTION_SEPARATOR), botBytes);
+    includedBotNoteTexts = includedExcerpts(botNotes, clipped);
+    if (clipped) sections.push(`${BOT_RECENT_NOTES_HEADER}${clipped}`);
+  }
+
+  // The person's user memory takes what is left.
+  let injectedUserIndex = '';
+  let includedUserNoteTexts: string[] = [];
+  if (userIndex) {
+    injectedUserIndex = clip(
+      userIndex,
+      userNotes.length > 0
+        ? Math.min(budget.userIndexBytes, availableBytes)
+        : availableBytes,
+    );
+    if (injectedUserIndex)
+      sections.push(`${USER_INDEX_HEADER}${injectedUserIndex}`);
+  }
+  if (userNotes.length > 0) {
+    const clipped = clip(userNotes.join(SECTION_SEPARATOR), availableBytes);
+    includedUserNoteTexts = includedExcerpts(userNotes, clipped);
+    if (clipped) sections.push(`${RECENT_NOTES_HEADER}${clipped}`);
+  }
+
+  const moreMarker = sections.length > 0 ? marker : LOCAL_MEMORY_MORE_MARKER;
+  return {
+    block: `${prefix}${sections.join(SECTION_SEPARATOR)}${truncated ? moreMarker : ''}${suffix}`,
+    botIndex: injectedBotIndex,
+    userIndex: injectedUserIndex,
+    includedBotNoteTexts,
+    includedUserNoteTexts,
+  };
+}

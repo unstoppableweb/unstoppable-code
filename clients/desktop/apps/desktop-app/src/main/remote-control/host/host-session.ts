@@ -16,6 +16,12 @@ import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import { ChatEventInterestFilter } from '../../ipc/chat-event-interest';
 import { shouldDropObservabilityEvent } from '../../ipc/observability-event-interest';
 import { getObservabilityService } from '../../observability';
+import {
+  learnControllerBotMemoryPush,
+  projectControllerBotMemoryPush,
+  projectControllerBotMemoryResult,
+  type ControllerBotMemoryReads,
+} from './controller-bot-memory';
 import type { RemoteSurface } from '@canopy/desktop-shared/remote-control/surfaces';
 import { describeLegacyControllerRefusal } from '../protocol-version';
 import {
@@ -25,6 +31,7 @@ import {
   CoreSubscribeParamsSchema,
   CoreUnsubscribeParamsSchema,
   DialogOpenResultSchema,
+  DESKTOP_SEND_REFUSAL_MIN_PROTOCOL_VERSION,
   HelloParamsSchema,
   FileReadParamsSchema,
   InvokeParamsSchema,
@@ -326,6 +333,8 @@ export class RemoteHostSession {
   private exactWorktreeBaseBranch = false;
   /** The controller parses `reason` in a secret-request.settle result. */
   private secretSettleReason = false;
+  /** The controller reads `refusedSend` in a send's result (CAN-8169). */
+  private sendRefusal = false;
   /** The controller sent a valid hello, whatever its protocol. */
   private greeted = false;
   /** Each open core stream's close, by key, including ones still opening. */
@@ -371,6 +380,11 @@ export class RemoteHostSession {
    */
   get isOneWindow(): boolean {
     return this.oneWindow;
+  }
+
+  /** Whether the controller reads `refusedSend` in a send's result. */
+  get readsSendRefusal(): boolean {
+    return this.sendRefusal;
   }
 
   /**
@@ -584,11 +598,14 @@ export class RemoteHostSession {
       () => this.pushSummary.duplicateDropped(),
     );
     this.forwarder = forwarder;
-    this.unsubscribers.push(
-      this.options.mainWindowPushes.subscribe((channel, args) =>
-        forwarder.offer(channel, args),
-      ),
-    );
+    // A first-party session hears none of them (`forwardPush`), so it must
+    // not keep main reading every daemon terminal's bytes (CAN-8072).
+    if (this.options.hostedProfile?.firstPartyClient === undefined)
+      this.unsubscribers.push(
+        this.options.mainWindowPushes.subscribe((channel, args) =>
+          forwarder.offer(channel, args),
+        ),
+      );
     return forwarder;
   }
 
@@ -614,6 +631,9 @@ export class RemoteHostSession {
     }
     const bridge = this.startedBridges.get(surface ?? 'main');
     const interest = bridge?.getChatInterest();
+    // Learned before the interest filter, so a Bot chat's later result is
+    // decided by its call even when this controller skipped the call.
+    learnControllerBotMemoryPush(channel, args);
     if (
       channel === IPC_CHANNELS.chatEvent &&
       bridge &&
@@ -645,6 +665,8 @@ export class RemoteHostSession {
         projectedArgs = [notice];
       }
     }
+    // Bot memory stays on this computer (CAN-8201).
+    projectedArgs = projectControllerBotMemoryPush(channel, projectedArgs);
     const urlArgs = projectControllerPush(channel, projectedArgs);
     // A browser's sign-in text may be held back or split (its scrubber).
     const signInPushes =
@@ -860,18 +882,25 @@ export class RemoteHostSession {
                 installRefreshToken !== undefined
               ? [...args, installRefreshToken]
               : args.slice(0, 3);
+        const delivered = await this.invokeWithStoredUrls(
+          bridge,
+          surface ?? 'main',
+          channel,
+          bridgeArgs,
+        ).catch((error: unknown) => {
+          throw this.options.kind === 'browser'
+            ? browserInvokeRejection(channel, error)
+            : error;
+        });
+        // Bot memory stays on this computer (CAN-8201).
         const urlResult = projectControllerResult(
           channel,
-          await this.invokeWithStoredUrls(
-            bridge,
-            surface ?? 'main',
+          await projectControllerBotMemoryResult(
             channel,
-            bridgeArgs,
-          ).catch((error: unknown) => {
-            throw this.options.kind === 'browser'
-              ? browserInvokeRejection(channel, error)
-              : error;
-          }),
+            args,
+            delivered,
+            hostBotMemoryReads(bridge),
+          ),
         );
         const result =
           this.options.kind === 'browser'
@@ -1173,9 +1202,29 @@ export class RemoteHostSession {
         parsed.data.exactWorktreeBaseBranch === true;
     }
     this.secretSettleReason = parsed.data.secretRequestSettleReason === true;
+    this.sendRefusal =
+      this.options.kind === 'desktop' &&
+      parsed.data.version.protocolVersion >=
+        DESKTOP_SEND_REFUSAL_MIN_PROTOCOL_VERSION;
     this.compatible = true;
     if (this.exactWorktreeBaseBranch && hello.features)
       hello.features.exactWorktreeBaseBranch = true;
+    // This build serves Bot targets to desktop and browser controllers
+    // (CAN-7400): the registry read, and Orchestrator operations addressed to
+    // a Bot's project, which the same host-side Bot admission as a local
+    // window refuses for an unknown Bot, Bots off, or a scope that is not
+    // the Bot's own. Hosted sessions share `HOST_FEATURES` and never get it,
+    // nor does a one-window session, whose reviewed list has no `bots:list`.
+    // It also serves Archive and Unarchive of a custom Bot (CAN-8299), which
+    // stop all of the Bot's activity first, under the same controller kinds.
+    if (
+      (this.options.kind === 'desktop' || this.options.kind === 'browser') &&
+      !this.oneWindow &&
+      hello.features
+    ) {
+      hello.features.bots = true;
+      hello.features.botsArchive = true;
+    }
     this.webPreviewNegotiated = this.offersWebPreview(parsed.data);
     if (this.webPreviewNegotiated && hello.features) {
       hello.features.webPreview = {
@@ -1450,4 +1499,20 @@ function browserInvokeRejection(channel: string, error: unknown): unknown {
   const message = browserHarnessErrorMessage(channel, error.message);
   if (message !== error.message) error.message = message;
   return error;
+}
+
+/** This computer's own reads behind a controller's Bot memory decisions. */
+function hostBotMemoryReads(bridge: HostBridge): ControllerBotMemoryReads {
+  return {
+    transcriptPage: (request) =>
+      bridge.invoke(IPC_CHANNELS.chatGetTranscriptPage, [request]),
+    auditTranscriptOrigin: (request) =>
+      getObservabilityService().auditTranscriptBotMemoryOrigin(request),
+    searchResults: async (results, query) => {
+      // Loaded on first use: the search index is not part of every session.
+      const { getChatSearchService } =
+        await import('../../chat-search/service');
+      return getChatSearchService().withoutBotMemoryMatches(results, query);
+    },
+  };
 }

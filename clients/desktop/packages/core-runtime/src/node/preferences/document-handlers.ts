@@ -34,9 +34,10 @@ import { readLegacyClientLocal } from './legacy-client-local';
 
 /*
  * The preferences document operations on the daemon's module (CAN-7956).
- * Not registered: the definitions stay outside the composed registries until
- * the CAN-5722 flip. The open write runs the shared save rules (K) on the
- * caller's raw patch, then the codec; the owner write runs only the codec.
+ * The daemon composes them only where the rows make it the preferences
+ * writer (CAN-8106), which the compiled rows never do. The open write runs
+ * the shared save rules (K) on the caller's raw patch, then the codec; the
+ * owner write runs only the codec.
  * Both check `expectedRevision` and merge `usageData` per key inside the
  * serialized commit. A write whose merge leaves the revision unchanged
  * writes nothing, so a keyed retry after a restart, which `KeyedOutcomes`

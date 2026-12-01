@@ -15,10 +15,26 @@ interface CachedAuthStatus {
 const AUTH_STATUS_CACHE_TTL_MS = 60_000;
 
 let cache: CachedAuthStatus | null = null;
+/**
+ * The last confirmed status, whatever its age. A surface that only shows the
+ * account (`keepLastKnownOnMount`) starts from it while a forced re-check
+ * runs, so reopening it does not flash "Checking". A sign-in change clears
+ * it with the cache.
+ */
+let lastKnown: AgentProviderAuthStatus | null = null;
 let pending: Promise<AgentProviderAuthStatus> | null = null;
 let requestVersion = 0;
 let cacheEpoch = 0;
 const subscribers = new Set<() => void>();
+/**
+ * Every mounted reader, told each confirmed status as it lands. One surface
+ * can ask for a fresh check (Settings, Providers' Claude row does on mount)
+ * while another on the same page still shows the status it read earlier;
+ * this keeps them on the same answer without a second check.
+ */
+const confirmedStatusListeners = new Set<
+  (status: AgentProviderAuthStatus) => void
+>();
 
 function readFreshCachedStatus(): AgentProviderAuthStatus | null {
   if (!cache) {
@@ -33,6 +49,7 @@ function readFreshCachedStatus(): AgentProviderAuthStatus | null {
 export function invalidateClaudeAuthStatusCache(): void {
   requestVersion += 1;
   cache = null;
+  lastKnown = null;
   pending = null;
   cacheEpoch += 1;
   subscribers.forEach((subscriber) => subscriber());
@@ -40,10 +57,25 @@ export function invalidateClaudeAuthStatusCache(): void {
 
 export function useClaudeAuthStatus(
   refreshKey: number = 0,
-  options: { forceRefreshOnMount?: boolean } = {},
+  options: {
+    forceRefreshOnMount?: boolean;
+    /**
+     * With `forceRefreshOnMount`: show the last confirmed status while the
+     * re-check runs, instead of none. For a surface that displays the
+     * account; a surface that gates on the status leaves this off.
+     */
+    keepLastKnownOnMount?: boolean;
+    /** Off: no status read is started (a fresh cached one still shows). */
+    enabled?: boolean;
+  } = {},
 ): AgentProviderAuthStatus | null {
+  const enabled = options.enabled !== false;
   const [status, setStatus] = useState<AgentProviderAuthStatus | null>(() =>
-    options.forceRefreshOnMount === true ? null : readFreshCachedStatus(),
+    options.forceRefreshOnMount === true
+      ? options.keepLastKnownOnMount === true
+        ? lastKnown
+        : null
+      : readFreshCachedStatus(),
   );
   const [observedCacheEpoch, setObservedCacheEpoch] = useState(cacheEpoch);
   const lastRefreshKeyRef = useRef(refreshKey);
@@ -55,12 +87,18 @@ export function useClaudeAuthStatus(
       setObservedCacheEpoch(cacheEpoch);
     };
     subscribers.add(subscriber);
+    confirmedStatusListeners.add(setStatus);
     return (): void => {
       subscribers.delete(subscriber);
+      confirmedStatusListeners.delete(setStatus);
+      // A reader that is kept and shown again (a Settings page) asks for its
+      // fresh check again, as it did each time it was mounted.
+      mountedRef.current = false;
     };
   }, []);
 
   useEffect(() => {
+    if (!enabled) return undefined;
     let cancelled = false;
     const forceRefreshOnMount =
       !mountedRef.current && options.forceRefreshOnMount === true;
@@ -71,13 +109,21 @@ export function useClaudeAuthStatus(
     lastRefreshKeyRef.current = refreshKey;
     lastCacheEpochRef.current = observedCacheEpoch;
     mountedRef.current = true;
+    // Read before the forced re-check below, which only this mount asked for.
+    const keptStatus =
+      forceRefreshOnMount &&
+      !refreshKeyChanged &&
+      !cacheInvalidated &&
+      options.keepLastKnownOnMount === true
+        ? lastKnown
+        : null;
     if (refreshKeyChanged || forceRefreshOnMount) {
       requestVersion += 1;
       cache = null;
       pending = null;
     }
     if (bypassCache) {
-      setStatus(null);
+      setStatus(keptStatus);
     }
     const freshCachedStatus = readFreshCachedStatus();
     if (freshCachedStatus && !bypassCache) {
@@ -100,6 +146,8 @@ export function useClaudeAuthStatus(
             s.probeFailed !== true
           ) {
             cache = { status: s, cachedAtMs: Date.now() };
+            lastKnown = s;
+            confirmedStatusListeners.forEach((listener) => listener(s));
           }
           // Observed per request, so consumers sharing it count once. A rejected
           // invoke lands in the catch below and is never an observation.
@@ -136,7 +184,13 @@ export function useClaudeAuthStatus(
     return (): void => {
       cancelled = true;
     };
-  }, [observedCacheEpoch, options.forceRefreshOnMount, refreshKey]);
+  }, [
+    enabled,
+    observedCacheEpoch,
+    options.forceRefreshOnMount,
+    options.keepLastKnownOnMount,
+    refreshKey,
+  ]);
 
   return status;
 }

@@ -40,8 +40,6 @@ export interface SettingsNavRow {
   readonly disabled: boolean;
   /** Billing needs the viewer's action. */
   readonly attention: boolean;
-  /** A "New" tag after the label. */
-  readonly tag?: 'new';
 }
 
 export interface SettingsNavGroup<Id extends string = SettingsNavGroupId> {
@@ -101,7 +99,6 @@ function organizationTabRow(
     href: item.href(organization.id),
     disabled: organization.disabledTabs.includes(tab),
     attention: false,
-    ...(item.tag === undefined ? {} : { tag: item.tag }),
   };
 }
 

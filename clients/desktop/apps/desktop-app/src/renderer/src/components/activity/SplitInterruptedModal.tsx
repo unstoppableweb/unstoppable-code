@@ -4,7 +4,7 @@ import { DialogModal } from '@/components/shared/DialogModal';
 import { Button, Surface } from '@canopy/ui-shared/components';
 
 export interface SplitInterruptedModalProps {
-  worktreeId: string;
+  worktreeName: string;
   /** Number of children the interrupted map was carving, for context. */
   childTotal: number;
   onResume: () => void;
@@ -29,7 +29,7 @@ export interface SplitInterruptedModalProps {
  *  - Dismiss closes the modal; the PR panel's existing affordances remain.
  */
 export function SplitInterruptedModal({
-  worktreeId,
+  worktreeName,
   childTotal,
   onResume,
   onDiscard,
@@ -40,7 +40,7 @@ export function SplitInterruptedModal({
       inset="flush"
       onClose={onDismiss}
       title="Split PR interrupted"
-      subtitle={`Worktree ${worktreeId}`}
+      subtitle={`Worktree ${worktreeName}`}
       maxWidth="lg"
       dataTestId="split-interrupted-modal"
     >

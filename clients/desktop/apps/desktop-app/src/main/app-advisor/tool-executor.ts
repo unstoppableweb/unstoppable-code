@@ -60,6 +60,11 @@ import {
   watchGitHubItemsSchema,
 } from './definitions';
 import type { AppAdvisorToolRuntime } from './runtime';
+import {
+  canonicalWorktreeFields,
+  type WorktreeFieldPair,
+} from '../project-discovery/task-reference';
+import { scriptPreferencesActionSchema } from '@canopy/agent-actions/families/settings/script-preferences';
 import { routeAppAdvisorAction } from './action-router';
 import { appAdvisorActionDisposition } from '@canopy/desktop-shared/lib/app-advisor-action-dispositions';
 import { projectSetupWatchersResultForProvider } from '@canopy/desktop-shared/lib/app-advisor-watchers';
@@ -67,6 +72,8 @@ import { getFeatureFlagService } from '../feature-flags';
 import { isSlackConversationsChat } from '../remote-control/host/hosted-orchestrator-desktop';
 import { slackThreadActionCatalog } from '@canopy/agent-actions/families/slack-thread/catalog';
 import { readWatcherOutputPreview } from './local-watcher-output';
+import { isBotsExperimentEnabled } from '../bots/gate';
+import { runBotChatMemoryTool } from '../bots/memory-tools';
 
 export const APP_ADVISOR_START_FORKED_AGENT_DESCRIPTION =
   'Start an independent Orchestrator chat in this same Work Entry from the current mid-turn context and settings. The source continues running; the child receives followUpInstruction privately and a visible Continue message. This does not create a branch or provide child inspection or automatic result delivery.';
@@ -195,6 +202,58 @@ export function appAdvisorPipelineRunDispatch(
       appAdvisorPipelineTarget: { projectId, worktreeId },
     },
   };
+}
+
+/** Worktree-valued watcher target fields and the project field naming them. */
+const WATCHER_TARGET_WORKTREE_FIELDS: readonly WorktreeFieldPair[] = [
+  ['worktreeId', 'projectId'],
+  ['taskId', 'projectId'],
+];
+
+/**
+ * A watcher entry whose target names a code-project worktree by its name or
+ * UUID, with the row ID in its place. Bot and Work Entry targets come back
+ * unchanged.
+ */
+async function withCanonicalWatcherTarget<E extends { target: object }>(
+  entry: E,
+  runtime: AppAdvisorToolRuntime,
+): Promise<E> {
+  const target = await canonicalWorktreeFields(
+    entry.target,
+    WATCHER_TARGET_WORKTREE_FIELDS,
+    { kind: 'app_advisor', chatId: runtime.watcherDestination.chatId },
+  );
+  return target === entry.target ? entry : { ...entry, target };
+}
+
+/**
+ * A dispatched action whose worktree fields name a code-project worktree by
+ * its name or UUID, with the row ID in their place: `pipeline.run` names its
+ * task with `worktreeId`/`projectId`, script preferences with
+ * `inWorktreeId`/`workspaceId`. Other actions come back unchanged.
+ */
+async function withCanonicalDispatchWorktrees<A extends { type: string }>(
+  action: A,
+  runtime: AppAdvisorToolRuntime,
+): Promise<A> {
+  const caller = {
+    kind: 'app_advisor' as const,
+    chatId: runtime.watcherDestination.chatId,
+  };
+  if (action.type === 'pipeline.run')
+    return canonicalWorktreeFields(
+      action,
+      [['worktreeId', 'projectId']],
+      caller,
+    );
+  if (scriptPreferencesActionSchema.safeParse(action).success)
+    return canonicalWorktreeFields(
+      action,
+      [['inWorktreeId', 'workspaceId']],
+      caller,
+    );
+  return action;
 }
 
 function jsonText(value: unknown): string {
@@ -437,6 +496,12 @@ export interface AppAdvisorToolContext extends CanopyInjectedToolContext {
   ledgerRuntime?: LedgerToolsRuntime;
   /** Interface tools the calling session or route bound when it was created (CAN-4131). */
   interfaceTools?: readonly InterfaceToolName[];
+  /**
+   * Present only for a Bot chat session that started with SaveMemory,
+   * SearchMemory and ReadMemory (BOTS-25 phase 02c). Without it a memory
+   * call answers that this chat has no memory tools.
+   */
+  memoryTools?: { provider: string };
 }
 
 function isSlackThreadActionType(type: string): boolean {
@@ -716,6 +781,11 @@ async function runAppAdvisorTool(
         ).catch(() => false));
       const actions = matched
         .filter((action) => slackTab || !isSlackThreadActionType(action.type))
+        // CAN-8128: proposing a Bot is offered only while Bots are on.
+        .filter(
+          (action) =>
+            action.type !== 'bots.propose' || isBotsExperimentEnabled(),
+        )
         .filter((action) => {
           const disposition = appAdvisorActionDisposition(action.type);
           if (disposition?.kind === 'core' && disposition.requiresInterface)
@@ -753,7 +823,13 @@ async function runAppAdvisorTool(
           ),
         );
       }
-      return routeAppAdvisorAction(parsed.data.action, runtime, {
+      // A task named by its worktree name or UUID becomes its row ID
+      // before the action is routed and its pair is validated.
+      const action = await withCanonicalDispatchWorktrees(
+        parsed.data.action,
+        runtime,
+      );
+      return routeAppAdvisorAction(action, runtime, {
         toolUseId: getDispatchRequestId(context),
         ...(parsed.data.expectedUiRevision !== undefined
           ? { expectedUiRevision: parsed.data.expectedUiRevision }
@@ -821,9 +897,17 @@ async function runAppAdvisorTool(
         }
         // Keep the validated order and canonical objects; only the legacy
         // entries were normalized. C validates and applies this batch once.
-        const response = await runtime.setupCanonicalChatWatchers(parsed.data, {
-          toolUseId: context?.toolUseId,
-        });
+        const response = await runtime.setupCanonicalChatWatchers(
+          {
+            ...parsed.data,
+            watchers: await Promise.all(
+              parsed.data.watchers.map((entry) =>
+                withCanonicalWatcherTarget(entry, runtime),
+              ),
+            ),
+          },
+          { toolUseId: context?.toolUseId },
+        );
         return {
           text: jsonText(projectSetupWatchersResultForProvider(response)),
           isError: response.ok !== true,
@@ -831,9 +915,17 @@ async function runAppAdvisorTool(
       }
       const legacy = legacySetupWatchersSchema.safeParse(parsed.data);
       if (!legacy.success) return invalidSetupWatchersArguments();
-      const response = await runtime.setupWatchers(legacy.data, {
-        toolUseId: context?.toolUseId,
-      });
+      const response = await runtime.setupWatchers(
+        {
+          ...legacy.data,
+          watchers: await Promise.all(
+            legacy.data.watchers.map((entry) =>
+              withCanonicalWatcherTarget(entry, runtime),
+            ),
+          ),
+        },
+        { toolUseId: context?.toolUseId },
+      );
       return {
         text: jsonText(projectSetupWatchersResultForProvider(response)),
         isError: response.ok !== true,
@@ -898,6 +990,27 @@ async function runAppAdvisorTool(
           ...(context?.signal ? { signal: context.signal } : {}),
         },
       );
+    case 'save_memory':
+    case 'search_memory':
+    case 'read_memory': {
+      // Only the calling session's start-time binding opens these; the chat
+      // comes from the runtime, never from the tool arguments.
+      if (!context?.memoryTools)
+        return {
+          text: 'Memory tools are not available in this chat.',
+          isError: true,
+        };
+      const destination = runtime.watcherDestination;
+      return runBotChatMemoryTool(canonicalKey, rawArgs, {
+        projectId: destination.projectId,
+        worktreeId: destination.worktreeId,
+        chatId: destination.chatId,
+        provider: context.memoryTools.provider,
+        ...(context.invocationId !== undefined
+          ? { invocationId: context.invocationId }
+          : {}),
+      });
+    }
     default: {
       const exhaustive: never = canonicalKey;
       return {

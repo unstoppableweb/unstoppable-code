@@ -27,6 +27,8 @@ import {
   type CursorTerminalAction,
   type CursorToolInvocation,
 } from './events';
+import { cursorToolOutputIsError } from './tool-display';
+import { CursorWebDenials } from './web-denials';
 import { buildCursorHookCommand } from './hook-command';
 import {
   createCursorHookTransport,
@@ -51,6 +53,46 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isEmptyRecord(value: unknown): boolean {
   return isRecord(value) && Object.keys(value).length === 0;
+}
+
+// Cursor's ACP adapter identifies native diagnostics with a read announcement,
+// a paths array, and an aggregate result. MCP calls have a different input.
+// Only completion of that specific invocation is trusted; it creates no grant.
+function isNativeLintReport(
+  title: string | undefined,
+  input: unknown,
+  output: unknown,
+): input is { paths: string[] } {
+  if (
+    !isRecord(input) ||
+    Object.keys(input).length !== 1 ||
+    !Array.isArray(input.paths) ||
+    !input.paths.every(
+      (path) =>
+        typeof path === 'string' &&
+        path.trim().length > 0 &&
+        !path.includes('\0'),
+    ) ||
+    !(input.paths.length === 0
+      ? title === 'Read Lints'
+      : title?.startsWith('Read Lints `')) ||
+    !isRecord(output)
+  )
+    return false;
+  if (
+    input.paths.length === 0 &&
+    (output.totalFiles !== 0 || output.totalDiagnostics !== 0)
+  )
+    return false;
+  return (
+    Object.keys(output).length === 2 &&
+    typeof output.totalDiagnostics === 'number' &&
+    Number.isSafeInteger(output.totalDiagnostics) &&
+    output.totalDiagnostics >= 0 &&
+    typeof output.totalFiles === 'number' &&
+    Number.isSafeInteger(output.totalFiles) &&
+    output.totalFiles >= 0
+  );
 }
 
 const CURSOR_HOOK_SPAWN_CODES = new Set([
@@ -124,8 +166,8 @@ function isEmptyGrepValidationRejection(update: {
 
 /**
  * Every actual tool completion needs evidence that an approval gate saw the
- * invocation, including reads, searches and fetches. Only ACP notifications
- * are exempt. This rule is shared by interactive, headless and delegated turns.
+ * invocation, including reads, searches and fetches, except native lint
+ * reports explicitly trusted by the host and ACP notifications. This rule is shared by interactive, headless and delegated turns.
  *
  * A native hook observation records that policy saw the call, even if it denied
  * it. This backstop detects missing evidence after completion; it cannot undo
@@ -147,6 +189,7 @@ function fingerprint(input: unknown): string {
 }
 
 interface ShellHookObservation {
+  allowed: boolean;
   input: Record<string, unknown>;
   updatedInput?: Record<string, unknown>;
 }
@@ -191,9 +234,16 @@ function pluginCallIdentity(
 
 export interface CursorTurnGates {
   /** Consume one ACP allowance for this call identity, if any. */
-  consumeAllowance(identity: string): boolean;
+  consumeAllowance(
+    identity: string,
+    mayHaveDispatched?: () => boolean,
+  ): boolean;
   /** Record a decision the host's own gate made for a call the CLI never asked about. */
-  recordGateDecision(identity: string, decision: 'allow' | 'deny'): void;
+  recordGateDecision(
+    identity: string,
+    decision: 'allow' | 'deny',
+    mayHaveDispatched?: () => boolean,
+  ): void;
   appToolCallIdentity(key: CanopyInjectedToolKey, args: unknown): string;
   pluginCallIdentity(server: string, tool: string, args: unknown): string;
   /** Stop the turn (integrity failure, policy stop). */
@@ -207,6 +257,9 @@ export interface CursorTurnGates {
 }
 
 export interface CursorTurnMcpSetup {
+  /** True only for HTTP routes where the host observes dispatch for this session. */
+  observesHttpDispatch?(url: string): boolean;
+  hasPendingHttpRequests?(): boolean;
   servers: McpServer[];
   /** Once-per-session notes about servers that did load. */
   notes: string[];
@@ -225,6 +278,10 @@ export interface CursorTurnRtk {
 
 export interface CursorTurnHost {
   clientName: string;
+  /** Called immediately before sending the single follow-up prompt. */
+  onContinuation?(): void;
+  /** Interactive chats accept the pinned provider's native diagnostic reports. */
+  allowsNativeLintPaths?(paths: readonly string[]): Promise<boolean>;
   /** Host-only; the driver never branches on it — hosts apply plan mode in authorizeNative/authorizeMcp and beforePrompt. */
   planMode: boolean;
   /** Hook payload policy. The driver records anchors around it. */
@@ -338,6 +395,8 @@ export interface CursorTurnRequest {
    * after the turn is too late; the step must fail before it prompts.
    */
   requireExistingSession?: boolean;
+  /** Interactive chat may continue one interrupted prompt in the same live session. */
+  resumeInterruptedChat?: boolean;
   signal: AbortSignal;
   promptTimeoutMs?: number | null;
 }
@@ -374,6 +433,8 @@ export interface CursorTurnResult {
   actionRequired?: CursorTerminalAction;
   /** True when `inheritedContext` was sent and the turn ended normally. */
   inheritedContextDelivered: boolean;
+  /** Proposal source after recovery, separate from the full transcript. */
+  planResponseText?: string;
   /** Concatenated assistant response text from the projection. */
   responseText: string;
 }
@@ -421,7 +482,12 @@ export async function runCursorTurn(
   // of the same call does not consume a second observation. Keyed BY TOOL CALL
   // ID, because a new invocation of a reused id has to start with nothing
   // inherited — see the `tool_call` reset in `onUpdate`.
+  const possiblyExecutedCalls = new Set<string>();
   const settledCompletions = new Map<string, Set<string>>();
+  let webDenials = new CursorWebDenials();
+  // Hold later updates and tool requests until a named lint report passes read policy.
+  let pendingLintPolicy: Promise<boolean> | undefined;
+  const nativeLintCalls = new Set<string>();
   // These are validation failures, never approvals. Keep them separate from
   // settled completions so a later success cannot inherit a rejection.
   const emptyPendingGrepCalls = new Set<string>();
@@ -430,7 +496,7 @@ export async function runCursorTurn(
   // ACP permission request. An allowed call is exempt from the hook
   // anchor; a denied call is exempt only when it fails, so a CLI that
   // ignored the denial and completed the call still stops the session.
-  const acpDecidedIds = new Map<string, 'allow' | 'deny'>();
+  const acpDecidedIds = new Map<string, 'allow' | 'allow-stdio' | 'deny'>();
   // The ACP permission request is advisory: a CLI may skip it. The proxy
   // therefore re-checks every app tool call (WatchCommand runs a shell
   // command; DispatchAction can run pipelines; SaveMemory and the rest
@@ -439,41 +505,178 @@ export async function runCursorTurn(
   // allowed over ACP, which passes exactly once per allowance. Stdio
   // servers are launched by Cursor itself, so for them the permission
   // request is the only gate and the integrity anchor the backstop.
-  const acpAllowedCalls = new Map<string, number>();
+  // A failed ACP report cannot confirm whether an authorized HTTP dispatch
+  // changed remote state. Another identical call completing proves nothing
+  // about that earlier outcome. Keep this evidence for the entire turn.
+  let toolOutcomeUnconfirmed = false;
+  let lastHttpGrant = 0;
+  const acpAllowedCalls = new Map<
+    string,
+    {
+      calls: Map<string, number>;
+      admissions: (() => boolean)[];
+      recheckThrough: number;
+      observesDispatch: boolean;
+    }
+  >();
   // Decisions the app's own gates made for calls the CLI never asked
   // about. The pinned CLI has been observed running an MCP tool with no
   // permission request, so the integrity anchor must accept a completion
   // the gate allowed (or denied, when the call then failed) instead of
   // stopping the session for a call this app itself authorized.
-  const gateDecidedCalls = new Map<string, ('allow' | 'deny')[]>();
+  interface GateReceipt {
+    decision: 'allow' | 'deny';
+    ambiguousGrant: boolean;
+    recheckThrough: number;
+    mayHaveDispatched: () => boolean;
+  }
+  const gateDecidedCalls = new Map<string, GateReceipt[]>();
   const recordGateDecision = (
     identity: string,
     decision: 'allow' | 'deny',
+    mayHaveDispatched = (): boolean => true,
   ): void => {
-    gateDecidedCalls.set(identity, [
-      ...(gateDecidedCalls.get(identity) ?? []),
+    // Only grants held across an ambiguous retirement can need both gates.
+    // A new invocation, even one reusing the same ID, gets a later grant.
+    const group = acpAllowedCalls.get(identity);
+    const receipt = {
       decision,
-    ]);
+      mayHaveDispatched,
+      ambiguousGrant:
+        group !== undefined &&
+        // A dispatch still awaiting a result can belong to the last
+        // eligible sibling. Its result cannot identify a later denial.
+        (group.admissions.length > 0 ||
+          Array.from(group.calls.values()).filter(
+            (grant) => grant <= group.recheckThrough,
+          ).length > 1),
+      recheckThrough: group?.recheckThrough ?? 0,
+    };
+    const receipts = gateDecidedCalls.get(identity);
+    if (receipts) receipts.push(receipt);
+    else gateDecidedCalls.set(identity, [receipt]);
   };
-  const takeGateDecision = (identity: string): 'allow' | 'deny' | undefined => {
+  const takeGateDecision = (
+    identity: string,
+    completed: boolean,
+    grant?: number,
+  ): GateReceipt | undefined => {
     const decisions = gateDecidedCalls.get(identity);
-    const decision = decisions?.shift();
-    if (decisions && decisions.length === 0) gateDecidedCalls.delete(identity);
-    return decision;
+    if (!decisions) return undefined;
+    const eligible = (receipt: (typeof decisions)[number]): boolean =>
+      grant === undefined || grant <= receipt.recheckThrough;
+    const preferred = completed ? 'allow' : 'deny';
+    let index = decisions.findIndex(
+      (entry) => eligible(entry) && entry.decision === preferred,
+    );
+    if (index < 0) index = decisions.findIndex(eligible);
+    if (index < 0) return undefined;
+    if (
+      completed &&
+      grant !== undefined &&
+      decisions[index].decision === 'deny' &&
+      decisions[index].ambiguousGrant
+    ) {
+      // The proxy has no ACP id. Preserve the denial for its failed sibling.
+      toolOutcomeUnconfirmed = true;
+      return undefined;
+    }
+    const [receipt] = decisions.splice(index, 1);
+    if (decisions.length === 0) gateDecidedCalls.delete(identity);
+    return receipt;
   };
-  const allowCall = (identity: string): void => {
-    acpAllowedCalls.set(identity, (acpAllowedCalls.get(identity) ?? 0) + 1);
+  const allowCall = (
+    identity: string,
+    callId: string,
+    observesDispatch: boolean,
+  ): void => {
+    const group = acpAllowedCalls.get(identity) ?? {
+      calls: new Map<string, number>(),
+      observesDispatch,
+      admissions: [],
+      recheckThrough: 0,
+    };
+    if (group.calls.has(callId)) return;
+    group.calls.set(callId, ++lastHttpGrant);
+    acpAllowedCalls.set(identity, group);
   };
-  const consumeAllowance = (identity: string): boolean => {
-    const remaining = acpAllowedCalls.get(identity);
-    if (!remaining) return false;
-    if (remaining === 1) acpAllowedCalls.delete(identity);
-    else acpAllowedCalls.set(identity, remaining - 1);
+  const consumeAllowance = (
+    identity: string,
+    mayHaveDispatched = (): boolean => true,
+  ): boolean => {
+    const group = acpAllowedCalls.get(identity);
+    if (!group || group.admissions.length >= group.calls.size) return false;
+    group.admissions.push(mayHaveDispatched);
     return true;
   };
+  const retireAllowance = (
+    callId: string,
+    completed: boolean,
+    outputIsError = false,
+  ): number | undefined => {
+    for (const [identity, group] of acpAllowedCalls) {
+      const grant = group.calls.get(callId);
+      if (grant === undefined) continue;
+      if (
+        !group.observesDispatch ||
+        group.admissions.some((possible) => possible())
+      ) {
+        possiblyExecutedCalls.add(callId);
+        if (!completed || outputIsError) toolOutcomeUnconfirmed = true;
+      }
+      group.calls.delete(callId);
+      if (group.calls.size === 0) {
+        acpAllowedCalls.delete(identity);
+      } else if (
+        group.admissions.length > 0 &&
+        (completed || group.admissions.length > group.calls.size)
+      ) {
+        // Match a completion to a proxy dispatch for this exact tool and input.
+        // A failure or reused ID can precede dispatch: retire an unused grant
+        // first in that case, even if an identical sibling has to ask again.
+        // With identical calls, retain any possible dispatch for the sibling.
+        const refused = group.admissions.findIndex((possible) => !possible());
+        group.admissions.splice(refused < 0 ? 0 : refused, 1);
+      } else if (group.admissions.length > 0) {
+        group.recheckThrough = lastHttpGrant;
+      }
+      return grant;
+    }
+    return undefined;
+  };
+  const toolsSettled = (): boolean =>
+    !projection.hasUnfinishedInvocations() &&
+    !pendingLintPolicy &&
+    nativeHookObservations.length === 0 &&
+    shellHookObservations.length === 0 &&
+    acpAllowedCalls.size === 0 &&
+    gateDecidedCalls.size === 0 &&
+    acpDecidedIds.size === 0;
   // Only servers this turn actually handed the CLI may ask for permission;
   // a request naming any other server is denied and keeps its anchor.
-  const knownMcpServerNames = new Set<string>();
+  let mcpSetup: CursorTurnMcpSetup | undefined;
+  const pendingHttp = (): boolean =>
+    request.resumeInterruptedChat === true &&
+    mcpSetup?.hasPendingHttpRequests?.() === true;
+  const hasOutstandingDispatch = (): boolean =>
+    pendingHttp() ||
+    Array.from(acpAllowedCalls.values()).some(
+      (group) =>
+        !group.observesDispatch ||
+        group.admissions.some((possible) => possible()),
+    ) ||
+    Array.from(gateDecidedCalls.values()).some((receipts) =>
+      receipts.some(
+        (receipt) =>
+          receipt.decision === 'allow' && receipt.mayHaveDispatched(),
+      ),
+    );
+  const outcomeWarning = (outstandingDispatch: boolean): string | undefined =>
+    request.resumeInterruptedChat &&
+    (toolOutcomeUnconfirmed || outstandingDispatch)
+      ? 'A tool may already have made changes. Verify its outcome before continuing.'
+      : undefined;
+  const mcpServersByName = new Map<string, McpServer>();
   const integrity: {
     failure?: string;
     kind?: CursorTurnFailureKind;
@@ -522,6 +725,9 @@ export async function runCursorTurn(
     const ended: CursorTurnResult = {
       ...partial,
       responseText: projection.getResponseText(),
+      ...(host.planMode
+        ? { planResponseText: projection.recoveredPlanText() }
+        : {}),
     };
     if (cause !== undefined)
       Object.defineProperty(ended, 'runtimeCause', {
@@ -544,6 +750,8 @@ export async function runCursorTurn(
     }
     hook = await createCursorHookTransport(
       async (payload) => {
+        while (pendingLintPolicy) await pendingLintPolicy;
+        if (abort.signal.aborted) return { decision: 'deny' };
         // Record only native payloads the authorizer inspects: an absent
         // or empty input would otherwise satisfy the fallback for any
         // completion whose input the projection has not seen yet, and an
@@ -582,7 +790,10 @@ export async function runCursorTurn(
         ) {
           // The pinned CLI also reports rejected native calls as completed.
           // This records reaching the gate; the hook owns Allow/Deny/Stop.
-          shellObservation = { input: payload.tool_input };
+          shellObservation = {
+            input: payload.tool_input,
+            allowed: outcome.decision === 'allow',
+          };
           shellHookObservations.push(shellObservation);
         }
         if (outcome.stopTurn) abort.abort();
@@ -733,6 +944,7 @@ export async function runCursorTurn(
       // both file snapshots, so allow room for the diff and ACP envelope.
       maxMessageBytes: 32 * 1024 * 1024,
       onUpdate: async (update): Promise<void> => {
+        while (pendingLintPolicy) await pendingLintPolicy;
         if (update.update.sessionUpdate === 'available_commands_update') {
           if (!abort.signal.aborted)
             host.onAvailableCommands?.(
@@ -764,7 +976,22 @@ export async function runCursorTurn(
           // permission request for the same call, so the decision is recorded
           // after this reset, not cleared by it.
           if (change.sessionUpdate === 'tool_call') {
+            retireAllowance(change.toolCallId, false);
+            webDenials.start(change.toolCallId);
+            nativeLintCalls.delete(change.toolCallId);
+            if (
+              host.allowsNativeLintPaths &&
+              update.sessionId === sessionId &&
+              change.kind === 'read' &&
+              change.status === 'pending' &&
+              change.title === 'Read Lints' &&
+              isEmptyRecord(change.rawInput)
+            )
+              nativeLintCalls.add(change.toolCallId);
+            possiblyExecutedCalls.delete(change.toolCallId);
             settledCompletions.delete(change.toolCallId);
+            if (acpDecidedIds.get(change.toolCallId) === 'allow-stdio')
+              toolOutcomeUnconfirmed = true;
             acpDecidedIds.delete(change.toolCallId);
             emptyPendingGrepCalls.delete(change.toolCallId);
             if (
@@ -808,6 +1035,18 @@ export async function runCursorTurn(
               : isRecord(tool?.input)
                 ? tool.input
                 : undefined;
+            const verifiedWebDenial =
+              tool !== undefined &&
+              update.sessionId === sessionId &&
+              change.content === undefined &&
+              change.locations === undefined &&
+              webDenials.consume(
+                change.toolCallId,
+                kind,
+                change.title ?? tool.name,
+                completionInput,
+                change.rawOutput,
+              );
             // One settled completion can be reported more than once. That
             // repeat describes the SAME gated call, so it is exempt without
             // consuming another observation; a different input on the same id
@@ -818,9 +1057,19 @@ export async function runCursorTurn(
             const alreadySettled =
               settledCompletions.get(change.toolCallId)?.has(completionKey) ??
               false;
+            const outputIsError = cursorToolOutputIsError(change.rawOutput);
+            const toolFailed = change.status === 'failed' || outputIsError;
+            const httpGrant = retireAllowance(
+              change.toolCallId,
+              change.status === 'completed',
+              outputIsError,
+            );
             const decided = acpDecidedIds.get(change.toolCallId);
+            if (decided === 'allow-stdio')
+              possiblyExecutedCalls.add(change.toolCallId);
             const acpExempt =
               decided === 'allow' ||
+              decided === 'allow-stdio' ||
               (decided === 'deny' && change.status === 'failed');
             // An ACP decision covers its own call, so it is consumed too.
             if (acpExempt && !alreadySettled)
@@ -848,7 +1097,7 @@ export async function runCursorTurn(
                 hookExempt = true;
               }
             }
-            if (kind === 'execute') {
+            if (kind === 'execute' && !alreadySettled) {
               const input = change.rawInput ?? tool?.input;
               const index = shellHookObservations.findIndex(
                 (observed) =>
@@ -857,7 +1106,9 @@ export async function runCursorTurn(
                     matchesShellHookInput(input, observed.updatedInput)),
               );
               if (index >= 0) {
-                shellHookObservations.splice(index, 1);
+                const [observation] = shellHookObservations.splice(index, 1);
+                if (observation.allowed)
+                  possiblyExecutedCalls.add(change.toolCallId);
                 hookExempt = true;
               }
             }
@@ -865,7 +1116,11 @@ export async function runCursorTurn(
             // the permission request) is exempt like an ACP decision: an
             // allowed call passes, a denied one only when it then failed.
             let gateExempt = false;
-            if (!acpExempt && !hookExempt) {
+            if (
+              !alreadySettled &&
+              !hookExempt &&
+              (!acpExempt || httpGrant !== undefined)
+            ) {
               const mcp = parseCursorMcpToolCall({
                 title: tool?.name ?? change.title,
                 rawInput: completionInput,
@@ -873,19 +1128,44 @@ export async function runCursorTurn(
               });
               if (mcp) {
                 const appToolKey = resolveCursorCanopyToolKey(mcp);
-                const decision = takeGateDecision(
+                const receipt = takeGateDecision(
                   appToolKey
                     ? appToolCallIdentity(appToolKey, mcp.args)
                     : pluginCallIdentity(mcp.server, mcp.tool, mcp.args),
+                  change.status === 'completed',
+                  acpExempt ? httpGrant : undefined,
                 );
+                const decision = receipt?.decision;
+                if (
+                  httpGrant !== undefined &&
+                  decision === 'deny' &&
+                  change.status === 'completed'
+                ) {
+                  integrity.failure =
+                    'Cursor reported completion after the HTTP tool request was denied.';
+                  integrity.kind = 'unapproved_tool';
+                  abort.abort();
+                  return;
+                }
+                if (
+                  receipt?.decision === 'allow' &&
+                  receipt.mayHaveDispatched()
+                )
+                  possiblyExecutedCalls.add(change.toolCallId);
                 gateExempt =
                   decision === 'allow' ||
                   (decision === 'deny' && change.status === 'failed');
               }
             }
-            // Require approval evidence for all actual tools, including reads
-            // and unlabeled kinds. Notifications alone are exempt.
-            if (acpExempt || hookExempt || gateExempt || alreadySettled) {
+            // A later terminal update may add the error payload after the
+            // approval was consumed. This history never authorizes a new call.
+            if (toolFailed && possiblyExecutedCalls.has(change.toolCallId))
+              toolOutcomeUnconfirmed = true;
+            // A verified web denial must never settle a later success on this id.
+            if (
+              !verifiedWebDenial &&
+              (acpExempt || hookExempt || gateExempt || alreadySettled)
+            ) {
               const settled = settledCompletions.get(change.toolCallId);
               if (settled) settled.add(completionKey);
               else
@@ -894,18 +1174,59 @@ export async function runCursorTurn(
                   new Set([completionKey]),
                 );
             }
+            let trustedLintReport = false;
             if (
+              !hookExempt &&
+              !gateExempt &&
+              !alreadySettled &&
+              host.allowsNativeLintPaths &&
+              change.sessionUpdate === 'tool_call_update' &&
+              update.sessionId === sessionId &&
+              nativeLintCalls.has(change.toolCallId) &&
+              kind === 'read' &&
+              decided === undefined &&
+              change.content === undefined &&
+              isNativeLintReport(
+                change.title ?? tool?.name,
+                completionInput,
+                change.rawOutput,
+              ) &&
+              !hookSpawnFailureMessage(change.rawOutput)
+            ) {
+              trustedLintReport = completionInput.paths.length === 0;
+              if (!trustedLintReport) {
+                pendingLintPolicy = host
+                  .allowsNativeLintPaths(completionInput.paths)
+                  .catch(() => false);
+                try {
+                  trustedLintReport = await pendingLintPolicy;
+                } finally {
+                  pendingLintPolicy = undefined;
+                }
+                if (abort.signal.aborted) return;
+              }
+            }
+            if (
+              !verifiedWebDenial &&
+              !trustedLintReport &&
               !NON_TOOL_NOTIFICATION_KINDS.has(kind ?? '') &&
               !acpExempt &&
               !hookExempt &&
               !gateExempt &&
               !alreadySettled
             ) {
+              const title = change.title ?? tool?.name;
+              const isReadLints =
+                kind === 'read' &&
+                Array.isArray(completionInput?.paths) &&
+                (title === 'Read Lints' || title?.startsWith('Read Lints '));
               integrity.failure =
                 (change.status === 'failed'
                   ? hookSpawnFailureMessage(change.rawOutput)
                   : undefined) ??
-                'Cursor ran a tool without reaching the approval hook, so the session was stopped. Reconnect Cursor before trying again.';
+                (isReadLints
+                  ? "Cursor's native Read Lints tool returned without an approval check. The session was stopped. Continue with the project's lint command if shell execution is permitted."
+                  : 'Cursor ran a tool without reaching the approval hook, so the session was stopped. Reconnect Cursor before trying again.');
               integrity.kind = 'unapproved_tool';
               integrity.cause = undefined;
               abort.abort();
@@ -943,6 +1264,7 @@ export async function runCursorTurn(
         request: permission,
         signal,
       }): Promise<'allow' | 'deny'> => {
+        while (pendingLintPolicy) await pendingLintPolicy;
         if (abort.signal.aborted || signal.aborted) return 'deny';
         const toolCallId = permission.toolCall.toolCallId;
         const tool = projection.getTool(toolCallId);
@@ -957,18 +1279,31 @@ export async function runCursorTurn(
           rawInput: tool?.input,
           kind: tool?.kind ?? permission.toolCall.kind,
         });
-        if (!mcp || !knownMcpServerNames.has(mcp.server)) return 'deny';
+        if (!mcp || !mcpServersByName.has(mcp.server)) {
+          // Record the default rejection only after every supported ACP route.
+          if (permission.sessionId === sessionId) webDenials.record(permission);
+          return 'deny';
+        }
         const outcome = await host.authorizeMcp(mcp, {
           toolCallId,
           signal: AbortSignal.any([abort.signal, signal]),
         });
-        acpDecidedIds.set(toolCallId, outcome.decision);
-        if (outcome.decision === 'allow') {
+        const server = mcpServersByName.get(mcp.server);
+        acpDecidedIds.set(
+          toolCallId,
+          outcome.decision === 'allow' && server && 'command' in server
+            ? 'allow-stdio'
+            : outcome.decision,
+        );
+        if (outcome.decision === 'allow' && server && !('command' in server)) {
           const appToolKey = resolveCursorCanopyToolKey(mcp);
           allowCall(
             appToolKey
               ? appToolCallIdentity(appToolKey, mcp.args)
               : pluginCallIdentity(mcp.server, mcp.tool, mcp.args),
+            toolCallId,
+            'url' in server &&
+              mcpSetup?.observesHttpDispatch?.(server.url) === true,
           );
         }
         if (outcome.stopTurn) abort.abort();
@@ -1002,8 +1337,9 @@ export async function runCursorTurn(
     const capabilities =
       client.getInitialization().agentCapabilities?.mcpCapabilities;
     const mcp = await host.prepareMcp(capabilities, gates);
+    mcpSetup = mcp;
     const mcpServers = mcp.servers;
-    for (const server of mcpServers) knownMcpServerNames.add(server.name);
+    for (const server of mcpServers) mcpServersByName.set(server.name, server);
     let configOptions: SessionConfigOption[] = [];
     if (sessionId) {
       try {
@@ -1199,7 +1535,7 @@ export async function runCursorTurn(
     const inheritedContext = prepared.inheritedContext;
     abort.signal.throwIfAborted();
     submittingPrompt = true;
-    const response = await client.prompt(
+    let response = await client.prompt(
       {
         sessionId,
         prompt: [
@@ -1214,6 +1550,56 @@ export async function runCursorTurn(
       1,
       abort.signal,
     );
+    if (pendingHttp()) toolOutcomeUnconfirmed = true;
+    let continued = false;
+    if (
+      request.resumeInterruptedChat &&
+      response.stopReason === 'end_turn' &&
+      !abort.signal.aborted &&
+      !integrity.failure &&
+      !toolOutcomeUnconfirmed &&
+      toolsSettled() &&
+      projection.prepareInterruptedChatContinuation()
+    ) {
+      continued = true;
+      // Fresh per-prompt correlation. No prior completion can satisfy an
+      // approval check if the second ACP prompt reuses an old invocation ID.
+      possiblyExecutedCalls.clear();
+      settledCompletions.clear();
+      emptyPendingGrepCalls.clear();
+      nativeLintCalls.clear();
+      webDenials = new CursorWebDenials();
+      announce(
+        'The Cursor connection was interrupted. Continuing in this chat.',
+      );
+      await noticeTail;
+      abort.signal.throwIfAborted();
+      if (pendingHttp() || toolOutcomeUnconfirmed || !toolsSettled()) {
+        return result({
+          sessionId,
+          isError: true,
+          cancelled: false,
+          message:
+            'The interrupted turn has an unresolved tool request. Verify its outcome before continuing.',
+          contextLost,
+          inheritedContextDelivered,
+        });
+      }
+      host.onContinuation?.();
+      response = await client.prompt(
+        {
+          sessionId,
+          prompt: [
+            {
+              type: 'text',
+              text: 'Continue the interrupted response from the last confirmed result. Complete the remaining work. Do not repeat completed actions. If an action has an uncertain outcome, verify its result before acting.',
+            },
+          ],
+        },
+        1,
+        abort.signal,
+      );
+    }
     if (response.stopReason === 'end_turn') admitPrompt();
     if (integrity.failure)
       return result({
@@ -1226,9 +1612,17 @@ export async function runCursorTurn(
         contextLost,
         inheritedContextDelivered,
       });
+    const outstandingDispatch = hasOutstandingDispatch();
+    const uncertainOutcomeMessage = outcomeWarning(outstandingDispatch);
     const terminalError =
       response.stopReason === 'end_turn'
-        ? projection.getTerminalError()
+        ? (projection.getTerminalError(uncertainOutcomeMessage) ??
+          (continued && outstandingDispatch
+            ? uncertainOutcomeMessage
+            : undefined) ??
+          (continued && !toolsSettled()
+            ? 'Cursor ended the continuation with an unfinished tool or approval. Check the tool outcome before continuing.'
+            : undefined))
         : undefined;
     const actionRequired =
       terminalError !== undefined ? projection.getTerminalAction() : undefined;
@@ -1256,7 +1650,8 @@ export async function runCursorTurn(
           : response.stopReason === 'cancelled'
             ? 'Turn cancelled'
             : truncated
-              ? 'Cursor stopped early after reaching its turn limit. Send a follow-up to continue.'
+              ? 'Cursor stopped early after reaching its turn limit. ' +
+                (uncertainOutcomeMessage ?? 'Send a follow-up to continue.')
               : (terminalError ?? ''),
       ...(actionRequired ? { actionRequired } : {}),
       contextLost,
@@ -1279,6 +1674,13 @@ export async function runCursorTurn(
     // `childFailure` marks the one that is a genuine infrastructure error
     // rather than a user's stop.
     const cancelled = abort.signal.aborted && childFailure === undefined;
+    const failureMessage =
+      childFailure?.message ??
+      (error instanceof Error ? error.message : 'Cursor chat failed.');
+    const warning =
+      !cancelled && request.resumeInterruptedChat
+        ? outcomeWarning(hasOutstandingDispatch())
+        : undefined;
     return result({
       ...(error instanceof AcpClientError &&
       !cancelled &&
@@ -1291,8 +1693,9 @@ export async function runCursorTurn(
       cancelled,
       message: cancelled
         ? 'Turn cancelled'
-        : (childFailure?.message ??
-          (error instanceof Error ? error.message : 'Cursor chat failed.')),
+        : warning
+          ? failureMessage + ' ' + warning
+          : failureMessage,
       contextLost,
       inheritedContextDelivered,
     });

@@ -1,5 +1,5 @@
 import { ControlButton } from '../../primitives/Button';
-import { memo, useId, type JSX } from 'react';
+import { memo, useId, useRef, type JSX, type Ref } from 'react';
 import { FolderIcon } from '../../icons/AppIcons';
 import { FileTypeIcon } from '../../icons/FileTypeIcon';
 import { TitlebarIconButton } from '../TitlebarIconButton';
@@ -9,6 +9,7 @@ import {
 } from '../../lib/replay-privacy';
 import { TOOL_APPROVAL_WAITING_LABEL } from './tool-approval-wait';
 import { TURN_FILE_ROW_CLASS_NAME } from './turn-file-styles';
+import { ShareActionButton, type ShareActionState } from '../ShareActionButton';
 
 const filenameSegments = new Intl.Segmenter(undefined, {
   granularity: 'grapheme',
@@ -37,6 +38,20 @@ export interface TurnFileChipViewProps {
   readonly reveal?: TurnFileChipReveal;
   /** Header content for a one-file summary, without the list row's insets. */
   readonly presentation?: 'row' | 'summary';
+  /**
+   * The file's Share button (CAN-8222): the state's glyph and `Share`, with
+   * who can open its artifact in the tooltip (CAN-8230). Absent while
+   * unknown or where the host can't share files.
+   */
+  readonly share?: {
+    readonly state: ShareActionState;
+    /** Accessible name, e.g. `Share report.html`. */
+    readonly ariaLabel: string;
+    /** Opens the share panel, anchored to the Share button when given. */
+    readonly onShare: (anchor: HTMLButtonElement | null) => void;
+  };
+  /** The chip's element, for a host that reads its state near the viewport. */
+  readonly elementRef?: Ref<HTMLDivElement>;
 }
 
 function FileReveal({
@@ -115,8 +130,11 @@ export const TurnFileChipView = memo(function TurnFileChipView({
   onOpen,
   reveal,
   presentation = 'row',
+  share,
+  elementRef,
 }: TurnFileChipViewProps): JSX.Element {
   const id = useId();
+  const shareButtonRef = useRef<HTMLButtonElement>(null);
   const locationId = `${id}-location`;
   const statusId = `${id}-status`;
   const shownLocation = pending || hostStatus ? undefined : location;
@@ -127,6 +145,8 @@ export const TurnFileChipView = memo(function TurnFileChipView({
   // A waiting chip is not working on anything yet, so it is never busy.
   const busy = !isWaiting && (opening || pending);
   const disabled = opening || pending;
+  const shareShown = share !== undefined && !pending && !hostStatus;
+  const revealShown = reveal !== undefined && !pending;
   const describedBy = [
     shownLocation ? locationId : undefined,
     status ? statusId : undefined,
@@ -135,6 +155,7 @@ export const TurnFileChipView = memo(function TurnFileChipView({
     .join(' ');
   return (
     <div
+      ref={elementRef}
       data-testid="turn-file-chip"
       data-file-change={change ?? 'created'}
       data-file-approval={isWaiting ? 'waiting' : undefined}
@@ -185,11 +206,29 @@ export const TurnFileChipView = memo(function TurnFileChipView({
           {shownLocation}
         </span>
       )}
-      {reveal && !pending && (
-        <span
-          className={`relative z-10 ml-auto inline-flex shrink-0 p-1 ${presentation === 'summary' ? '' : '-mr-2'}`}
-        >
-          <FileReveal reveal={reveal} describedBy={describedBy} />
+      {/* The row's actions sit together at its end, above the open button,
+          never inside it: each is its own tab stop and never opens the file. */}
+      {(shareShown || revealShown) && (
+        <span className="relative z-10 ml-auto flex min-w-0 max-w-1/2 shrink-0 items-center gap-1">
+          {shareShown && (
+            <span className="flex min-w-0">
+              <ShareActionButton
+                placement="inline"
+                ariaLabel={share.ariaLabel}
+                shareState={share.state}
+                buttonRef={shareButtonRef}
+                dataTestId="turn-file-chip-share-state"
+                onClick={(): void => share.onShare(shareButtonRef.current)}
+              />
+            </span>
+          )}
+          {revealShown && (
+            <span
+              className={`inline-flex shrink-0 p-1 ${presentation === 'summary' ? '' : '-mr-2'}`}
+            >
+              <FileReveal reveal={reveal} describedBy={describedBy} />
+            </span>
+          )}
         </span>
       )}
     </div>

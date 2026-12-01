@@ -15,6 +15,7 @@ import {
 } from './resolve-worktree';
 import { validateId, validateOptionalRepoId } from './validation';
 import { getWorkspaceType } from './workspace-registry';
+import { guardBotEntry, guardBotEntryPaths } from '../bots/bot-entry-guard';
 
 /** Sentinel stored by the detection scanner meaning "the worktree root". */
 const WORKTREE_SENTINEL = '__worktree__';
@@ -109,6 +110,12 @@ export async function importTrackedPlanFromPath(request: {
       'Only Markdown (.md) and plain text (.txt) plan documents can be imported.',
     );
   }
+  // A dialog-picked absolute file may be anywhere outside every Bot folder;
+  // a path resolved against a custom Bot's directory must stay in its own
+  // folder (so never the Orchestrator home).
+  if (request.allowAbsolutePath && isAbsolute(request.filePath))
+    await guardBotEntryPaths(request.projectId, [resolvedFilePath]);
+  else await guardBotEntry(request.projectId, [resolvedFilePath]);
   let sourceFilePath = basename(resolvedFilePath);
   let sourceRepoId: string | undefined;
   if (!request.allowAbsolutePath) {

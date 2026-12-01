@@ -7,6 +7,7 @@ import { isDeviceId } from '@canopy/protocol/device-relay';
 import type {
   PairedComputerHoldResult,
   PairedComputerState,
+  PairedComputerUpdateAction,
   PairedComputerWindowEvent,
 } from '@canopy/desktop-shared/types';
 import type {
@@ -61,6 +62,11 @@ export interface PairedComputerWindowService {
   ): void;
   onComputerEvent(listener: PairedComputerListener): () => void;
   computerState(deviceId: string): PairedComputerState;
+  updateComputer(
+    deviceId: string,
+    action: PairedComputerUpdateAction,
+    allowed?: () => boolean,
+  ): Promise<void>;
 }
 
 export interface PairedComputerWindowApiOptions<
@@ -239,6 +245,31 @@ export class PairedComputerWindowApi<
     return this.options.service.computerState(parseDeviceId(deviceId));
   }
 
+  /**
+   * Runs an update step on a computer this window holds that needs an update
+   * before the two can connect (CAN-7770).
+   */
+  update(
+    sender: Sender,
+    deviceId: unknown,
+    action: PairedComputerUpdateAction,
+  ): Promise<void> {
+    this.assertOwnWindow(sender);
+    const id = parseDeviceId(deviceId);
+    const authorizing = this.liveHolds(sender, id);
+    if (authorizing.length === 0)
+      throw classifyError(
+        new Error('This window is not connected to that computer.'),
+        'external.state_changed',
+      );
+    // The holds that allowed the step are checked again before each write
+    // it sends, as for a call: a window that lets go stops it, even if
+    // another window holds the computer by then.
+    return this.options.service.updateComputer(id, action, () =>
+      this.stillHeld(sender, authorizing),
+    );
+  }
+
   dispose(): void {
     this.stopListening();
     for (const entry of Array.from(this.holds.values())) entry.hold.release();
@@ -289,11 +320,7 @@ export class PairedComputerWindowApi<
       deviceId: id,
       channel,
       args: callArgs,
-      stillHeld: (): boolean =>
-        !sender.isDestroyed() &&
-        authorizing.some(
-          (entry) => entry.hold.held && this.holds.get(entry.holdId) === entry,
-        ),
+      stillHeld: (): boolean => this.stillHeld(sender, authorizing),
     };
   }
 
@@ -305,6 +332,19 @@ export class PairedComputerWindowApi<
         ),
         'input.not_accepted',
       );
+  }
+
+  /** Whether any of the holds that allowed a call still keeps it. */
+  private stillHeld(
+    sender: Sender,
+    authorizing: readonly WindowHold<Sender>[],
+  ): boolean {
+    return (
+      !sender.isDestroyed() &&
+      authorizing.some(
+        (entry) => entry.hold.held && this.holds.get(entry.holdId) === entry,
+      )
+    );
   }
 
   /** The window's holds on the computer that still keep it. */

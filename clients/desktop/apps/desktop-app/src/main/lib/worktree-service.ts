@@ -1,3 +1,5 @@
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
+import { archivedContainerIdOfWorktree } from './archived-container-of-worktree';
 import {
   autoArchiveBranchesMatch,
   readAutoArchiveBranches,
@@ -22,6 +24,27 @@ import {
   decodeWorktreeBaseBranch,
   isExplicitWorktreeBaseBranch,
 } from '@canopy/protocol/remote-control/shell';
+import {
+  collectReservedWorktreeNames,
+  type WorktreeNameGitProbe,
+} from '@canopy/desktop-shared/node/lib/worktree-name-reservations';
+import { isWorktreeUuid } from '@canopy/protocol/uuid';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
+import { newWorktreeId } from '@canopy/core-runtime/node/w5/worktree-identity';
+import {
+  captureNewWorktreeKeys,
+  captureWorktreeKeys,
+  runWithCapturedWorktreeKeys,
+  type CapturedWorktreeKeys,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
+  includedMemberCheckouts,
+  memberCheckoutDirName,
+  memberCheckouts,
+  memberCheckoutSweep,
+} from '@canopy/core-runtime/node/workspace/member-checkouts';
+import { withW5RepositoryLocks } from './w5-repository-locks';
+import { isRestoredWorktreeStorageClean } from './restored-worktree-storage';
 import {
   consumeW5Metadata,
   prepareW5Metadata,
@@ -50,7 +73,6 @@ import {
   destructiveArchiveOutcomeSchema,
   canResumeFailedChildArchive,
   canResumeInterruptedArchive,
-  listUnfinishedDestructiveWorktreeIds,
   type DestructivePhase,
 } from './w5-destructive-recovery';
 import { currentW5CommitScope } from './w5-commit-scope';
@@ -80,13 +102,13 @@ import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { listUnmanagedWorktreeRepositories } from './unmanaged-worktree-repository';
 import { canonicalizePossiblyMissingPath } from './worktree-registration-removal';
-import { lstat, mkdir, readdir, rm } from 'node:fs/promises';
+import { lstat, mkdir, rm } from 'node:fs/promises';
 import {
   claimWorktreeMetadataDirectory,
   removeEmptyWorktreeMetadataDirectory,
   type WorktreeMetadataIdentity,
 } from './worktree-metadata-reservation';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { BrowserWindow } from 'electron';
 import { reportGitSetupFailure } from './git-failure-reporting';
@@ -180,16 +202,16 @@ import {
   validateBranchName,
   WORKTREE_GIT_TIMEOUT_MS,
   withWorktreeRemovalLock,
+  runWorktreeNameProbeGit,
 } from './git';
 import {
   getWorktreeDataDir,
-  getWorktreeDataRootDir,
   getWorktreeDir,
   getWorkspaceWorktreeDir,
   getWorkspaceWorktreeRepoDir,
+  getWorkspaceWorktreeReposDir,
   getWorkspaceWorktreeRootRepoDir,
   getWorkspaceWorktreesRootDir,
-  getArchivedContainersRootDir,
   getArchivedContainerExecutionsDir,
 } from './paths';
 import { validateAbsolutePath, validateId } from './validation';
@@ -289,10 +311,7 @@ import {
   markWorktreeSetupCancellation,
   type WorktreeSetupCancellationRef,
 } from './worktree-setup-cancellation';
-import {
-  cleanupCompatibilitySymlinks,
-  listCompatibilitySymlinkReservedWorktreeIds,
-} from './adhoc-multi-repo-workspaces';
+import { cleanupCompatibilitySymlinks } from './adhoc-multi-repo-workspaces';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { getChatQueueService } from '../services/chat-queue-service';
 import { getChatStateService } from '../services/chat-state-service';
@@ -380,14 +399,24 @@ export interface CreateWorktreeServiceOptions extends WorktreeSelectionFields {
   sidebarItemGroupId?: string;
   workspaceId: string;
   existingWorktreeIds?: string[];
+  /** Trusted archive restore offer; carried only while unused in this workspace. */
+  restoreWorktreeUuid?: string;
   /**
-   * A client-claimed worktree id, honored when free. A claim without the
-   * generator's shape for this host's mode, or one already taken or rejected
-   * by the candidate check, falls back to a generated id; the response
-   * carries the id actually used. Callers validate it with `validateId`
-   * first: a malformed claim is an input error, not a fallback.
+   * A client-claimed worktree id (CAN-6957). A UUID no listed row holds,
+   * with clean owned storage, becomes the worktree id, so a claiming
+   * client's pending row keeps its id; any other UUID falls back to a new
+   * one. A name-shaped claim is a name claim, as `claimedWorktreeName`.
+   * Callers validate it with `validateId` first: a malformed claim is an
+   * input error, not a fallback.
    */
   claimedWorktreeId?: string;
+  /**
+   * A client-claimed worktree name, honored as the checkout folder's display
+   * name when free. A claim without the generator's shape for this host's
+   * mode, or one already taken or rejected by the candidate check, falls
+   * back to a generated name. Validated like `claimedWorktreeId`.
+   */
+  claimedWorktreeName?: string;
   /**
    * How a default branch (no requested branch) is named. `worktree-id` names
    * it after the generated worktree id, as pipeline-created worktrees always
@@ -466,15 +495,60 @@ export interface CreateWorktreeServiceOptions extends WorktreeSelectionFields {
   onNeedsRepair?: (event: WorktreeNeedsRepairEvent) => void;
 }
 
-/** The default branch name of a generated worktree id for this request. */
+/** Select a restore identity without confusing a legacy row's missing field with absence. */
+export function selectUnusedRestoredWorktreeUuid(
+  workspaceId: string,
+  offeredUuid: unknown,
+  worktrees: readonly WorktreeData[],
+): string | undefined {
+  if (!isWorktreeUuid(offeredUuid)) return undefined;
+  return worktrees.some((worktree) => worktree.uuid === offeredUuid)
+    ? undefined
+    : offeredUuid;
+}
+
+/** Reserve a restored row's storage UUID and display name before its files are installed. */
+export async function reserveRestoredWorktreeMetadataDir(
+  workspaceId: string,
+  offeredUuid: unknown,
+): Promise<{ id: string; displayName: string; metadataDir: string }> {
+  return withW5RepositoryLocks(
+    w5CompositionLocks({ lists: [workspaceId] }),
+    async () => {
+      const current = await readWorkspaceWorktrees(workspaceId, {
+        persistRemovalCleanup: false,
+      });
+      // Restore may be files-only, so do not probe a repository whose Git
+      // source may be unavailable. The locked list read is authoritative.
+      const candidateNames = await collectReservedWorktreeNames(
+        workspaceId,
+        getWorkspaceWorktreesRootDir(workspaceId),
+        current,
+      );
+      const preferredUuid = selectUnusedRestoredWorktreeUuid(
+        workspaceId,
+        offeredUuid,
+        current,
+      );
+      return reserveWorktreeMetadataDir(
+        workspaceId,
+        candidateNames,
+        preferredUuid,
+        true,
+      );
+    },
+  );
+}
+
+/** The default branch name of the generated worktree name for this request. */
 function defaultWorktreeBranchName(
   options: Pick<CreateWorktreeServiceOptions, 'defaultBranchNaming'>,
-  worktreeId: string,
+  worktreeName: string,
   timestamp: number,
 ): string {
   return options.defaultBranchNaming === 'worktree-id'
-    ? worktreeId
-    : makeDefaultWorktreeBranchName(worktreeId, timestamp);
+    ? worktreeName
+    : makeDefaultWorktreeBranchName(worktreeName, timestamp);
 }
 
 async function seedCreatedWorktreePanelLayoutMode(
@@ -509,6 +583,7 @@ async function seedCreatedWorktreePanelLayoutMode(
 
 interface ReservedWorktree {
   id: string;
+  displayName: string;
   metadataDir: string;
   metadataIdentity?: WorktreeMetadataIdentity;
 }
@@ -908,7 +983,9 @@ async function resolveWorktreeStatsInputIdentity(
   worktreeId: string,
 ): Promise<string> {
   const workspace = await getStatsWorkspaceById(workspaceId);
-  const worktree = workspace.worktrees.find((entry) => entry.id === worktreeId);
+  const worktree = workspace.worktrees.find(
+    (entry) => entry.uuid === worktreeId,
+  );
   return JSON.stringify({
     workspaceType: workspace.type,
     workspaceRepoPath:
@@ -919,7 +996,7 @@ async function resolveWorktreeStatsInputIdentity(
             .map((repo) => [repo.id, repo.repoPath] as const)
             .sort(([left], [right]) => left.localeCompare(right))
         : [],
-    worktreeId: worktree?.id,
+    worktreeId: worktree?.uuid,
     createdAt: worktree?.createdAt,
     setupPhase: worktree?.setupPhase,
     trackedBaseBranch: worktree?.trackedBaseBranch,
@@ -1837,7 +1914,7 @@ async function findPersistedWorktree(
   const worktrees = await readWorkspaceWorktrees(workspaceId, {
     persistRemovalCleanup: false,
   });
-  return worktrees.find((worktree) => worktree.id === worktreeId) ?? null;
+  return worktrees.find((worktree) => worktree.uuid === worktreeId) ?? null;
 }
 
 class ReservedWorktreeStorageError extends Error {
@@ -1888,7 +1965,7 @@ async function readReservedWorktree(
     );
   }
   return (
-    list.worktrees.find((worktree) => worktree.id === ref.worktreeId) ?? null
+    list.worktrees.find((worktree) => worktree.uuid === ref.worktreeId) ?? null
   );
 }
 
@@ -1937,19 +2014,36 @@ async function removeReservedWorktreeRecordIfCurrent(
 
 async function reserveWorktreeMetadataDir(
   workspaceId: string,
-  candidateIds: Set<string>,
-  claimedId?: string,
+  candidateNames: Set<string>,
+  preferredUuid?: string,
+  restoring = false,
+  claimedName?: string,
   onReserved?: () => void,
   captureIdentity = false,
 ): Promise<ReservedWorktree> {
+  let reservedUuid = preferredUuid;
   for (let attempt = 0; attempt < MAX_RESERVATION_ATTEMPTS; attempt += 1) {
-    // The claim is tried on the first attempt only; on EEXIST it joins the
-    // candidate set and the generator names the worktree instead.
-    const id =
-      attempt === 0 && claimedId !== undefined && !candidateIds.has(claimedId)
-        ? claimedId
-        : generateUniqueAnimalName(candidateIds);
-    const metadataDir = getWorktreeDataDir(workspaceId, id);
+    // A client's name claim names the checkout folder on the first attempt
+    // only; once it is taken the generator names the worktree instead.
+    const displayName =
+      attempt === 0 &&
+      claimedName !== undefined &&
+      !candidateNames.has(claimedName)
+        ? claimedName
+        : generateUniqueAnimalName(candidateNames);
+    const id = reservedUuid ?? newWorktreeId();
+    const preferred = reservedUuid !== undefined;
+    reservedUuid = undefined;
+    // A restored or claimed identity never adopts leftover owned storage.
+    if (
+      (restoring || preferred) &&
+      !(await isRestoredWorktreeStorageClean(workspaceId, id))
+    )
+      continue;
+    const metadataDir = runWithCapturedWorktreeKeys(
+      captureNewWorktreeKeys(workspaceId, id, displayName),
+      () => getWorktreeDataDir(workspaceId, id),
+    );
     await mkdir(dirname(metadataDir), { recursive: true });
     try {
       const metadataIdentity = await claimWorktreeMetadataDirectory(
@@ -1957,10 +2051,11 @@ async function reserveWorktreeMetadataDir(
         onReserved,
         captureIdentity,
       );
-      return { id, metadataDir, metadataIdentity };
+      return { id, displayName, metadataDir, metadataIdentity };
     } catch (error) {
       if (isNodeErrorCode(error, 'EEXIST')) {
-        candidateIds.add(id);
+        // A writer can still win the metadata mkdir after the clean probe.
+        candidateNames.add(displayName);
         continue;
       }
       throw error instanceof Error ? error : new Error(String(error));
@@ -2016,44 +2111,62 @@ async function isRegisteredCreationCheckoutPath(
 async function reserveAndPersistWorktree(
   workspaceId: string,
   existingWorktreeIds: string[] | undefined,
-  buildWorktree: (id: string) => WorktreeData,
-  isCandidateUsable?: (id: string) => Promise<boolean>,
+  buildWorktree: (worktreeId: string, displayName: string) => WorktreeData,
+  isCandidateUsable?: (displayName: string) => Promise<boolean>,
   sidebarItemGroupId?: string,
   expectedRevision?: number,
   keyed?: CreateWorktreeServiceOptions['w5KeyedCreation'],
   boundaryCommit?: W5CommitOptions,
   boundaryAttempt?: W5KeyedAttempt,
+  restoreWorktreeUuid?: string,
+  gitProbe?: WorktreeNameGitProbe,
   claimedWorktreeId?: string,
+  claimedWorktreeName?: string,
 ): Promise<PersistedReservation> {
-  const persistedWorktrees = existingWorktreeIds
-    ? []
-    : await readWorkspaceWorktrees(
-        workspaceId,
-        keyed ||
-          boundaryCommit?.expectedRevisions ||
-          boundaryCommit?.beforeDecision
-          ? { persistRemovalCleanup: false }
-          : undefined,
-      );
-  const candidateIds = new Set(
-    existingWorktreeIds ?? persistedWorktrees.map((worktree) => worktree.id),
+  // A keyed create reads without tombstone cleanup, so a refused create
+  // writes nothing before its key is released (CAN-7251).
+  const persistedWorktrees = await readWorkspaceWorktrees(
+    workspaceId,
+    keyed || boundaryCommit?.expectedRevisions || boundaryCommit?.beforeDecision
+      ? { persistRemovalCleanup: false }
+      : undefined,
   );
-  for (const id of Array.from(
-    await collectReservedWorktreeIds(
-      workspaceId,
-      keyed ? { persistRemovalCleanup: false } : undefined,
-    ),
-  )) {
-    candidateIds.add(id);
+  const candidateNames = new Set(
+    persistedWorktrees.map((worktree) => worktreeNameOf(worktree)),
+  );
+  for (const id of existingWorktreeIds ?? []) {
+    if (!isWorktreeUuid(id)) candidateNames.add(id);
   }
-  // The claim becomes a directory name, so only a generator-shaped id for
-  // this host's mode is tried. Anything else, or a claim that is taken,
-  // falls back to a generated id. It never skips `isCandidateUsable`.
-  const claim =
-    claimedWorktreeId !== undefined &&
-    isClaimableWorktreeId(claimedWorktreeId) &&
-    !candidateIds.has(claimedWorktreeId)
+  for (const name of await collectReservedWorktreeNames(
+    workspaceId,
+    getWorkspaceWorktreesRootDir(workspaceId),
+    persistedWorktrees,
+    isWorktreeUuid(restoreWorktreeUuid) ? undefined : gitProbe,
+  ))
+    candidateNames.add(name);
+  // Claims (CAN-6957): a UUID claim becomes the worktree id when no row
+  // holds it and its owned storage is clean, so a client's pending row keeps
+  // its id; a name claim becomes the checkout folder's name, which is the
+  // display name, when it is generator-shaped for this host's mode and free.
+  // A name-shaped `claimedWorktreeId` is a name claim. Anything else falls
+  // back to a generated id or name. A restore keeps its own identity and
+  // naming, and a name claim never skips `isCandidateUsable`.
+  const restoring = isWorktreeUuid(restoreWorktreeUuid);
+  const claimedUuid =
+    !restoring &&
+    isWorktreeUuid(claimedWorktreeId) &&
+    !persistedWorktrees.some((worktree) => worktree.uuid === claimedWorktreeId)
       ? claimedWorktreeId
+      : undefined;
+  const nameClaim =
+    claimedWorktreeName ??
+    (isWorktreeUuid(claimedWorktreeId) ? undefined : claimedWorktreeId);
+  const claim =
+    nameClaim !== undefined &&
+    !restoring &&
+    isClaimableWorktreeId(nameClaim) &&
+    !candidateNames.has(nameClaim)
+      ? nameClaim
       : undefined;
 
   let candidatesCleaned = true;
@@ -2061,17 +2174,51 @@ async function reserveAndPersistWorktree(
     boundaryAttempt?.beforeEffects();
     let reservation: ReservedWorktree;
     let acquired = false;
+    const onReserved = (): void => {
+      acquired = true;
+      keyed?.attempt.beforeEffects();
+    };
     try {
-      reservation = await reserveWorktreeMetadataDir(
-        workspaceId,
-        candidateIds,
-        attempt === 0 ? claim : undefined,
-        (): void => {
-          acquired = true;
-          keyed?.attempt.beforeEffects();
-        },
-        keyed !== undefined,
-      );
+      reservation = isWorktreeUuid(restoreWorktreeUuid)
+        ? await withW5RepositoryLocks(
+            w5CompositionLocks({ lists: [workspaceId] }),
+            async () => {
+              const current = await readWorkspaceWorktrees(workspaceId, {
+                persistRemovalCleanup: false,
+              });
+              const currentNames = await collectReservedWorktreeNames(
+                workspaceId,
+                getWorkspaceWorktreesRootDir(workspaceId),
+                current,
+              );
+              for (const name of currentNames) candidateNames.add(name);
+              const preferredUuid = selectUnusedRestoredWorktreeUuid(
+                workspaceId,
+                restoreWorktreeUuid,
+                current,
+              );
+              return reserveWorktreeMetadataDir(
+                workspaceId,
+                candidateNames,
+                preferredUuid,
+                true,
+                undefined,
+                onReserved,
+                keyed !== undefined,
+              );
+            },
+          )
+        : await reserveWorktreeMetadataDir(
+            workspaceId,
+            candidateNames,
+            // Kept across attempts: a rejected name frees its reservation,
+            // and a taken UUID falls back inside the reservation.
+            claimedUuid,
+            false,
+            attempt === 0 ? claim : undefined,
+            onReserved,
+            keyed !== undefined,
+          );
     } catch (error) {
       if (keyed && !acquired && candidatesCleaned)
         throw keyed.attempt.confirmEffectsAbsent(normalizeError(error));
@@ -2101,44 +2248,64 @@ async function reserveAndPersistWorktree(
       if (isCandidateUsable) {
         let usable = false;
         try {
-          usable = await isCandidateUsable(reservation.id);
+          usable = await isCandidateUsable(reservation.displayName);
         } catch (error) {
           if (!keyed) await removeEmptyReservation();
           throw error;
         }
         if (!usable) {
           await discardCandidate();
-          candidateIds.add(reservation.id);
+          candidateNames.add(reservation.displayName);
           continue;
         }
       }
 
-      const worktree = buildWorktree(reservation.id);
-      if (worktree.creation) {
-        for (const checkout of worktree.creation.checkouts) {
-          // A metadata reservation proves nothing about an existing checkout.
-          const exists = await lstat(checkout.checkoutPath).then(
-            () => true,
-            (error: unknown) => {
-              if (isNodeErrorCode(error, 'ENOENT')) return false;
-              throw error;
-            },
+      const capturedKeys = captureNewWorktreeKeys(
+        workspaceId,
+        reservation.id,
+        reservation.displayName,
+      );
+      let worktree: WorktreeData | undefined;
+      try {
+        worktree = await runWithCapturedWorktreeKeys(capturedKeys, async () => {
+          const createdWorktree = buildWorktree(
+            reservation.id,
+            reservation.displayName,
           );
-          if (
-            exists ||
-            (await isRegisteredCreationCheckoutPath(
-              checkout.repositoryPath,
-              checkout.checkoutPath,
-            ))
-          ) {
-            if (!keyed) await removeEmptyReservation();
-            refuseWorktreeCreation(
-              'checkout-reserved',
-              `Checkout path "${checkout.checkoutPath}" is already in use`,
-            );
+          if (createdWorktree.creation) {
+            for (const checkout of createdWorktree.creation.checkouts) {
+              // A metadata reservation proves nothing about an existing
+              // checkout. An occupied checkout is a placement check: the
+              // next name is tried, and nothing there is touched.
+              const exists = await lstat(checkout.checkoutPath).then(
+                () => true,
+                (error: unknown) => {
+                  if (isNodeErrorCode(error, 'ENOENT')) return false;
+                  throw error;
+                },
+              );
+              if (
+                exists ||
+                (await isRegisteredCreationCheckoutPath(
+                  checkout.repositoryPath,
+                  checkout.checkoutPath,
+                ))
+              )
+                return undefined;
+            }
           }
-        }
+          return createdWorktree;
+        });
+      } catch (error) {
+        if (!keyed) await removeEmptyReservation();
+        throw error;
       }
+      if (!worktree) {
+        await discardCandidate();
+        candidateNames.add(reservation.displayName);
+        continue;
+      }
+      const reservedWorktree = worktree;
       let collision = false;
 
       try {
@@ -2149,7 +2316,11 @@ async function reserveAndPersistWorktree(
           async () => {
             collision = await stageWorktreeCreationReservation(
               workspaceId,
-              { kind: 'worktree.create.reserve', worktree, sidebarItemGroupId },
+              {
+                kind: 'worktree.create.reserve',
+                worktree: reservedWorktree,
+                sidebarItemGroupId,
+              },
               expectedRevision,
               () => {
                 publicationStarted = true;
@@ -2169,7 +2340,7 @@ async function reserveAndPersistWorktree(
           // this reservation's.
           unregistered =
             (current.authority === 'ok' || current.authority === 'absent') &&
-            !current.worktrees.some((entry) => entry.id === reservation.id);
+            !current.worktrees.some((entry) => entry.uuid === reservation.id);
         } catch {
           // Unknown registry state must retain potentially registered metadata.
         }
@@ -2182,12 +2353,12 @@ async function reserveAndPersistWorktree(
         return {
           id: reservation.id,
           metadataDir: reservation.metadataDir,
-          worktree,
+          worktree: reservedWorktree,
         };
       }
 
       await discardCandidate();
-      candidateIds.add(reservation.id);
+      candidateNames.add(reservation.displayName);
     } catch (error) {
       // Only keyed creates add cleanup for thrown pre-publication probes;
       // unkeyed candidate-probe, refusal and collision cleanup stays local.
@@ -2213,44 +2384,6 @@ async function reserveAndPersistWorktree(
   throw candidatesCleaned && keyed
     ? keyed.attempt.confirmEffectsAbsent(exhausted)
     : exhausted;
-}
-
-async function collectReservedWorktreeIds(
-  workspaceId: string,
-  options?: { persistRemovalCleanup?: false },
-): Promise<Set<string>> {
-  const ids = await listCompatibilitySymlinkReservedWorktreeIds(
-    workspaceId,
-    options,
-  );
-  for (const root of [
-    getWorkspaceWorktreesRootDir(workspaceId),
-    getWorktreeDataRootDir(workspaceId),
-    getArchivedContainersRootDir(workspaceId),
-  ]) {
-    try {
-      const entries = await readdir(root, { withFileTypes: true });
-      for (const entry of entries) {
-        ids.add(entry.name);
-        // CAN-5334 Q7: a checkout quarantine, or a target an interrupted
-        // discard moved aside, still belongs to its worktree.
-        const owned =
-          /^\.(.+)\.(?:archive-quarantine|discard-aside-[a-z-]+)$/.exec(
-            entry.name,
-          );
-        if (owned) ids.add(owned[1]);
-      }
-    } catch {
-      // Directory may not exist yet.
-    }
-  }
-  // CAN-5334 Q7: an unfinished journal would block a new worktree with its id
-  // and could then never resume.
-  for (const id of Array.from(
-    await listUnfinishedDestructiveWorktreeIds(workspaceId),
-  ))
-    ids.add(id);
-  return ids;
 }
 
 async function readArchivePreferences(): Promise<
@@ -2441,8 +2574,16 @@ async function cleanupCancelledMultiRepoSetup(options: {
   workspaceId: string;
   worktreeId: string;
   referenceRepoPath: string | undefined;
+  /**
+   * Captured at create: a cancelling archive may already have removed the
+   * row that names these folders.
+   */
+  worktreeDir: string;
+  reposDir: string;
   rootWorktreePath: string;
   metadataDir: string;
+  /** Every configured member, so a shared repository resolves its owner's folder. */
+  configuredRepos: WorkspaceRepoData[];
   repos: WorkspaceRepoData[];
   createdRepoBranches: Map<string, string>;
   rootBranchName: string | null;
@@ -2452,12 +2593,11 @@ async function cleanupCancelledMultiRepoSetup(options: {
   }
 
   await settleEach(
-    options.repos.map(async (repo) => {
-      const repoWorktreePath = getWorkspaceWorktreeRepoDir(
-        options.workspaceId,
-        options.worktreeId,
-        repo.id,
-      );
+    memberCheckoutSweep(
+      options.configuredRepos,
+      options.repos.map((repo) => repo.id),
+    ).map(async (repo) => {
+      const repoWorktreePath = join(options.reposDir, repo.id);
       await safeRemoveWorktree(repo.repoPath, repoWorktreePath, {
         workspaceId: options.workspaceId,
         worktreeId: options.worktreeId,
@@ -2477,19 +2617,27 @@ async function cleanupCancelledMultiRepoSetup(options: {
     ).catch(() => {});
   }
 
-  await removePhysicalWorktreeDirectory(
-    getWorkspaceWorktreeDir(options.workspaceId, options.worktreeId),
-  ).catch(() => {});
+  await removePhysicalWorktreeDirectory(options.worktreeDir).catch(() => {});
 
   const prefs = await readArchivePreferences().catch(() => null);
   if (prefs?.deleteBranchOnArchive === true) {
+    // Members sharing a repository share its branch: delete it once.
+    const branches = new Map<
+      string,
+      { repoPath: string; branchName: string }
+    >();
+    for (const repo of options.repos) {
+      const branchName = options.createdRepoBranches.get(repo.id);
+      if (branchName)
+        branches.set(JSON.stringify([resolve(repo.repoPath), branchName]), {
+          repoPath: repo.repoPath,
+          branchName,
+        });
+    }
     await settleEach(
-      options.repos.map(async (repo) => {
-        const branchName = options.createdRepoBranches.get(repo.id);
-        if (branchName) {
-          await deleteBranch(repo.repoPath, branchName);
-        }
-      }),
+      Array.from(branches.values(), ({ repoPath, branchName }) =>
+        deleteBranch(repoPath, branchName),
+      ),
     );
     if (options.referenceRepoPath && options.rootBranchName) {
       await deleteBranch(
@@ -2969,11 +3117,13 @@ async function resolveSingleRepoWorktreeEffective(
   };
 }
 
+/** `configuredRepos` maps a member sharing a repository to its owner's folder. */
 async function resolveWorkspaceWorktreeEffective(
   workspaceId: string,
   worktreeId: string,
   workspaceRootPath: string,
   repos: WorkspaceRepoData[],
+  configuredRepos: readonly WorkspaceRepoData[],
 ): Promise<WorktreeEffectiveOverrides> {
   const [resolvedScripts, resolvedHooks] = await settleAll([
     resolveWorkspaceRootScripts(workspaceId, { workspaceRootPath }).catch(
@@ -2991,7 +3141,7 @@ async function resolveWorkspaceWorktreeEffective(
       const repoPath = getWorkspaceWorktreeRepoDir(
         workspaceId,
         worktreeId,
-        repo.id,
+        memberCheckoutDirName(configuredRepos, repo.id),
       );
       const paths = { workspaceRootPath, repoPath };
       const [repoScripts, repoHooks] = await settleAll([
@@ -3321,7 +3471,7 @@ async function removeWorktreeRecord(
 ): Promise<boolean> {
   const removedWorktrees = await removeWorkspaceWorktrees(
     workspaceId,
-    (worktree) => worktree.id === worktreeId,
+    (worktree) => worktree.uuid === worktreeId,
   );
   return removedWorktrees.length > 0;
 }
@@ -3454,13 +3604,18 @@ async function createAdmittedSingleRepoWorktree(
   const reservation = await reserveAndPersistWorktree(
     options.workspaceId,
     options.existingWorktreeIds,
-    (id) => {
+    (worktreeId, displayName) => {
       const createdAt = new Date().toISOString();
       const worktree: WorktreeData = {
-        id,
+        uuid: worktreeId,
+        displayName,
         branchName:
           requestedBranch ??
-          defaultWorktreeBranchName(options, id, defaultBranchTimestamp),
+          defaultWorktreeBranchName(
+            options,
+            displayName,
+            defaultBranchTimestamp,
+          ),
         createdAt,
         setupPhase: 'git-pending',
         creation: {
@@ -3470,7 +3625,7 @@ async function createAdmittedSingleRepoWorktree(
           checkouts: [
             {
               repositoryPath: referenceRepoPath,
-              checkoutPath: getWorktreeDir(options.workspaceId, id),
+              checkoutPath: getWorktreeDir(options.workspaceId, worktreeId),
             },
           ],
         },
@@ -3482,17 +3637,29 @@ async function createAdmittedSingleRepoWorktree(
     },
     requestedBranch
       ? undefined
-      : (id): Promise<boolean> =>
+      : (displayName): Promise<boolean> =>
           isBranchNameAvailableInAllRepos(
             [referenceRepoPath],
-            defaultWorktreeBranchName(options, id, defaultBranchTimestamp),
+            defaultWorktreeBranchName(
+              options,
+              displayName,
+              defaultBranchTimestamp,
+            ),
           ),
     options.sidebarItemGroupId,
     options.expectedRevision,
     options.w5KeyedCreation,
     options.w5BoundaryCommit,
     options.w5BoundaryAttempt,
+    options.restoreWorktreeUuid,
+    {
+      repositoryPaths: [referenceRepoPath],
+      reserveBranchNames:
+        !requestedBranch && options.defaultBranchNaming === 'worktree-id',
+      runGit: runWorktreeNameProbeGit,
+    },
     options.claimedWorktreeId,
+    options.claimedWorktreeName,
   );
 
   // Deferred desktop creation exposes the git-pending reservation to the
@@ -3513,7 +3680,8 @@ async function createAdmittedSingleRepoWorktree(
   ): Promise<CreateWorktreeResponse> => {
     if (options.startPostCreateSetup !== true) {
       return {
-        id: reservation.id,
+        id: reservation.worktree.uuid,
+        displayName: reservation.worktree.displayName,
         branchName,
         createdAt: reservation.worktree.createdAt,
         trackedBaseBranch: baseResolution?.trackedBranch,
@@ -3541,7 +3709,8 @@ async function createAdmittedSingleRepoWorktree(
     ]);
 
     return {
-      id: reservation.id,
+      id: reservation.worktree.uuid,
+      displayName: reservation.worktree.displayName,
       branchName,
       createdAt: reservation.worktree.createdAt,
       trackedBaseBranch: baseResolution?.trackedBranch,
@@ -3946,6 +4115,7 @@ async function createAdmittedSingleRepoWorktree(
 async function readBaseWorktreeBranchMap(
   workspaceId: string,
   worktreeId: string,
+  worktreeName: string,
   attempt?: W5KeyedAttempt,
 ): Promise<Record<string, string>> {
   const worktreePath = getWorkspaceWorktreeDir(workspaceId, worktreeId);
@@ -3959,7 +4129,7 @@ async function readBaseWorktreeBranchMap(
       repoId: entry.repoId,
       branchName: requireUsableBranchName(
         await getCurrentBranch(entry.repoPath),
-        `project repo "${entry.repoName}" in worktree "${worktreeId}"`,
+        `project repo "${entry.repoName}" in worktree "${worktreeName}"`,
         attempt,
       ),
     })),
@@ -4027,6 +4197,110 @@ async function resolveMappedMultiRepoBaseBranches(
   return Object.fromEntries(entries);
 }
 
+/** A checkout a multi-repo create makes: one per repository its included members use. */
+interface IncludedCheckoutGroup {
+  /** The owner's id across every configured member: the folder under `repos/`. */
+  dirName: string;
+  /** The owner's repository path text, which records and CLI delete compare. */
+  repoPath: string;
+  /** The group's included members in config order; never empty. */
+  members: [WorkspaceRepoData, ...WorkspaceRepoData[]];
+}
+
+function includedCheckoutGroups(
+  configuredRepos: readonly WorkspaceRepoData[],
+  includedRepos: readonly WorkspaceRepoData[],
+): IncludedCheckoutGroup[] {
+  const byId = new Map(includedRepos.map((repo) => [repo.id, repo]));
+  return includedMemberCheckouts(configuredRepos, byId.keys()).flatMap(
+    (group) => {
+      const [first, ...rest] = group.memberIds.flatMap((id) => {
+        const repo = byId.get(id);
+        return repo ? [repo] : [];
+      });
+      return first
+        ? [
+            {
+              dirName: group.dirName,
+              repoPath: group.repoPath,
+              members: [first, ...rest],
+            },
+          ]
+        : [];
+    },
+  );
+}
+
+/** The first value a group's owner folder, then its included members, carries. */
+function groupValue<T>(
+  group: IncludedCheckoutGroup,
+  valueOf: (repoId: string) => T | undefined,
+): T | undefined {
+  for (const id of [group.dirName, ...group.members.map((repo) => repo.id)]) {
+    const value = valueOf(id);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+/**
+ * Keys each group's mapped base under its first included member, which
+ * `repoPaths` resolves. A shared checkout has one start point, so the first
+ * mapped member in config order wins and a differing base is logged.
+ * Ungrouped keys pass through, so unknown repositories are still refused.
+ */
+function groupMappedBaseBranches(
+  groups: readonly IncludedCheckoutGroup[],
+  baseBranchesByRepo: Record<string, string>,
+): Record<string, string> {
+  const grouped = new Set(
+    groups.flatMap((group) => group.members.map((repo) => repo.id)),
+  );
+  const result = Object.fromEntries(
+    Object.entries(baseBranchesByRepo).filter(([id]) => !grouped.has(id)),
+  );
+  for (const group of groups) {
+    const mapped = group.members.flatMap((repo) => {
+      const baseBranch = ownValue(baseBranchesByRepo, repo.id);
+      return baseBranch === undefined ? [] : [{ repoId: repo.id, baseBranch }];
+    });
+    const [winner, ...others] = mapped;
+    if (!winner) continue;
+    result[group.members[0].id] = winner.baseBranch;
+    const ignored = others.filter(
+      (entry) => entry.baseBranch !== winner.baseBranch,
+    );
+    if (ignored.length > 0) {
+      logMainProcessWarn(
+        'Members sharing a repository requested different base branches; using the first.',
+        { repoId: winner.repoId, baseBranch: winner.baseBranch, ignored },
+      );
+    }
+  }
+  return result;
+}
+
+function ownValue<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key)
+    ? record[key]
+    : undefined;
+}
+
+/** Copies each group's value to every included member of the group. */
+function fanOutToGroupMembers<T>(
+  byRepoId: Record<string, T>,
+  groups: readonly IncludedCheckoutGroup[],
+): Record<string, T> {
+  const result = { ...byRepoId };
+  for (const group of groups) {
+    const value = groupValue(group, (id) => ownValue(byRepoId, id));
+    if (value === undefined) continue;
+    for (const repo of group.members) result[repo.id] = value;
+  }
+  return result;
+}
+
+/** `repos` is every configured member, so a shared repository resolves its owner's folder. */
 export async function rollbackWorkspaceWorktree(
   workspaceId: string,
   worktreeId: string,
@@ -4036,22 +4310,17 @@ export async function rollbackWorkspaceWorktree(
   sourceRepoPath?: string,
 ): Promise<void> {
   try {
-    for (const repoId of repoIds) {
-      const repo = repos.find((item) => item.id === repoId);
-      if (!repo) {
-        continue;
-      }
-
+    for (const repo of memberCheckoutSweep(repos, repoIds)) {
       const repoWorktreePath = getWorkspaceWorktreeRepoDir(
         workspaceId,
         worktreeId,
-        repoId,
+        repo.id,
       );
 
       await safeRemoveWorktree(repo.repoPath, repoWorktreePath, {
         workspaceId,
         worktreeId,
-        repoId,
+        repoId: repo.id,
       }).catch(() => {});
     }
 
@@ -4105,6 +4374,13 @@ async function createAdmittedMultiRepoWorktree(
       `Project ${options.workspaceId} is not a multi-repo project`,
     );
   }
+  let baseWorktreeName = options.baseWorktreeId ?? '';
+  if (options.baseWorktreeId) {
+    const baseWorktree = workspace.worktrees.find(
+      (worktree) => worktree.uuid === options.baseWorktreeId,
+    );
+    if (baseWorktree) baseWorktreeName = worktreeNameOf(baseWorktree);
+  }
   if (workspace.repos.length === 0 && options.includedRepoIds === undefined) {
     refuseWorktreeCreation(
       'unsupported-workspace',
@@ -4132,17 +4408,19 @@ async function createAdmittedMultiRepoWorktree(
   const includedRepos = requestedRepoIds
     ? workspace.repos.filter((repo) => requestedRepoIds.has(repo.id))
     : workspace.repos;
+  const checkoutGroups = includedCheckoutGroups(workspace.repos, includedRepos);
 
   const referenceRepoPath = workspace.sourceRepoPath
     ? await resolveWorkspaceReferenceRepoPath(workspace.sourceRepoPath)
     : undefined;
+  // One entry per checkout: members sharing a repository resolve and probe it once.
   const repoPaths = [
     ...(referenceRepoPath
       ? [{ repoId: WORKSPACE_ROOT_REPO_ID, repoPath: referenceRepoPath }]
       : []),
-    ...includedRepos.map((repo) => ({
-      repoId: repo.id,
-      repoPath: repo.repoPath,
+    ...checkoutGroups.map((group) => ({
+      repoId: group.members[0].id,
+      repoPath: group.repoPath,
     })),
   ];
   const { explicitBranch, existingBranch, suggestedBranch } =
@@ -4198,17 +4476,24 @@ async function createAdmittedMultiRepoWorktree(
   } else if (mappedBaseBranches) {
     baseResolutions = await resolveMappedMultiRepoBaseBranches(
       repoPaths,
-      mappedBaseBranches,
+      groupMappedBaseBranches(checkoutGroups, mappedBaseBranches),
       options.allowBaseBranchNetwork !== false,
       preparationAttempt,
       options.baseBranchIsQualified === true,
     );
   }
+  if (baseResolutions) {
+    baseResolutions = fanOutToGroupMembers(baseResolutions, checkoutGroups);
+  }
   const trackedRepoBaseBranches = options.baseWorktreeId
-    ? await readBaseWorktreeBranchMap(
-        options.workspaceId,
-        options.baseWorktreeId,
-        attempt,
+    ? fanOutToGroupMembers(
+        await readBaseWorktreeBranchMap(
+          options.workspaceId,
+          options.baseWorktreeId,
+          baseWorktreeName,
+          attempt,
+        ),
+        checkoutGroups,
       )
     : baseResolutions
       ? Object.fromEntries(
@@ -4223,13 +4508,18 @@ async function createAdmittedMultiRepoWorktree(
   const reservation = await reserveAndPersistWorktree(
     options.workspaceId,
     options.existingWorktreeIds,
-    (id) => {
+    (worktreeId, displayName) => {
       const createdAt = new Date().toISOString();
       const worktree: WorktreeData = {
-        id,
+        uuid: worktreeId,
+        displayName,
         branchName:
           requestedBranch ??
-          defaultWorktreeBranchName(options, id, defaultBranchTimestamp),
+          defaultWorktreeBranchName(
+            options,
+            displayName,
+            defaultBranchTimestamp,
+          ),
         createdAt,
         setupPhase: 'git-pending',
         creation: {
@@ -4243,17 +4533,17 @@ async function createAdmittedMultiRepoWorktree(
                     repositoryPath: referenceRepoPath,
                     checkoutPath: getWorkspaceWorktreeRootRepoDir(
                       options.workspaceId,
-                      id,
+                      worktreeId,
                     ),
                   },
                 ]
               : []),
-            ...includedRepos.map((repo) => ({
-              repositoryPath: repo.repoPath,
+            ...checkoutGroups.map((group) => ({
+              repositoryPath: group.repoPath,
               checkoutPath: getWorkspaceWorktreeRepoDir(
                 options.workspaceId,
-                id,
-                repo.id,
+                worktreeId,
+                group.dirName,
               ),
             })),
           ],
@@ -4269,17 +4559,29 @@ async function createAdmittedMultiRepoWorktree(
     },
     requestedBranch
       ? undefined
-      : (id): Promise<boolean> =>
+      : (displayName): Promise<boolean> =>
           isBranchNameAvailableInAllRepos(
             repoPaths.map((entry) => entry.repoPath),
-            defaultWorktreeBranchName(options, id, defaultBranchTimestamp),
+            defaultWorktreeBranchName(
+              options,
+              displayName,
+              defaultBranchTimestamp,
+            ),
           ),
     options.sidebarItemGroupId,
     options.expectedRevision,
     options.w5KeyedCreation,
     options.w5BoundaryCommit,
     options.w5BoundaryAttempt,
+    options.restoreWorktreeUuid,
+    {
+      repositoryPaths: repoPaths.map((entry) => entry.repoPath),
+      reserveBranchNames:
+        !requestedBranch && options.defaultBranchNaming === 'worktree-id',
+      runGit: runWorktreeNameProbeGit,
+    },
     options.claimedWorktreeId,
+    options.claimedWorktreeName,
   );
 
   // Keep creation-time layout policy ahead of the deferred reservation
@@ -4287,6 +4589,10 @@ async function createAdmittedMultiRepoWorktree(
   await seedCreatedWorktreePanelLayoutMode(options, reservation.id);
 
   const worktreeDir = getWorkspaceWorktreeDir(
+    options.workspaceId,
+    reservation.id,
+  );
+  const reposDir = getWorkspaceWorktreeReposDir(
     options.workspaceId,
     reservation.id,
   );
@@ -4383,7 +4689,7 @@ async function createAdmittedMultiRepoWorktree(
               : undefined);
           if (options.baseWorktreeId && !rootStartPoint) {
             throw new Error(
-              `Base worktree "${options.baseWorktreeId}" is missing the project root repository`,
+              `Base worktree "${baseWorktreeName}" is missing the project root repository`,
             );
           }
           if (rootStartPoint) {
@@ -4513,8 +4819,11 @@ async function createAdmittedMultiRepoWorktree(
         workspaceId: options.workspaceId,
         worktreeId: reservation.id,
         referenceRepoPath,
+        worktreeDir,
+        reposDir,
         rootWorktreePath,
         metadataDir: reservation.metadataDir,
+        configuredRepos: workspace.repos,
         repos: includedRepos,
         createdRepoBranches,
         rootBranchName,
@@ -4575,13 +4884,14 @@ async function createAdmittedMultiRepoWorktree(
       }
 
       await recordCreationPhase(setupRef, 'git-setup');
+      // One `git worktree add` per repository: Git refuses the branch in a
+      // second worktree of the same repository.
       const results = await settleEach(
-        includedRepos.map(async (repo) => {
-          const repoWorktreePath = getWorkspaceWorktreeRepoDir(
-            options.workspaceId,
-            reservation.id,
-            repo.id,
-          );
+        checkoutGroups.map(async (group) => {
+          const repo = group.members[0];
+          // The captured folder, which cancelled-setup cleanup removes: a
+          // cancelling archive may already have removed the row naming it.
+          const repoWorktreePath = join(reposDir, group.dirName);
           await mkdir(dirname(repoWorktreePath), { recursive: true });
           const childSuggestedBranchExists = suggestedBranch
             ? await resolveSuggestedBranchExists(
@@ -4604,8 +4914,10 @@ async function createAdmittedMultiRepoWorktree(
               doesRemoteBranchExist(repo.repoPath, existingBranch),
             ]);
             if (existingBranchRepoPaths) {
-              const expectedToExist = existingBranchRepoPaths.has(
-                repo.repoPath,
+              // The archive may name the repository in any member's path text.
+              const expectedToExist = [...existingBranchRepoPaths].some(
+                (archivedPath) =>
+                  resolve(archivedPath) === resolve(group.repoPath),
               );
               if (expectedToExist !== (localExists || remoteExists)) {
                 throw new Error(
@@ -4623,7 +4935,8 @@ async function createAdmittedMultiRepoWorktree(
                 branchToReuse,
                 worktreeGitOptions,
               );
-            createdRepoBranches.set(repo.id, createdBranchName);
+            for (const member of group.members)
+              createdRepoBranches.set(member.id, createdBranchName);
           } else {
             const startPoint =
               baseResolutions?.[repo.id]?.startPoint ??
@@ -4632,12 +4945,13 @@ async function createAdmittedMultiRepoWorktree(
                 : undefined);
             if (options.baseWorktreeId && !startPoint) {
               throw new Error(
-                `Base worktree "${options.baseWorktreeId}" is missing repo "${repo.name}"`,
+                `Base worktree "${baseWorktreeName}" is missing repo "${repo.name}"`,
               );
             }
-            const defaultStartPoint = options.defaultStartPointsByRepo?.get(
-              repo.id,
-            );
+            const defaultStartPoints = options.defaultStartPointsByRepo;
+            const defaultStartPoint = defaultStartPoints
+              ? groupValue(group, (id) => defaultStartPoints.get(id))
+              : undefined;
             const createdBranchName = startPoint
               ? await createWorktreeFromStartPointWithPriority(
                   repo.repoPath,
@@ -4661,7 +4975,8 @@ async function createAdmittedMultiRepoWorktree(
                     branchName,
                     worktreeGitOptions,
                   );
-            createdRepoBranches.set(repo.id, createdBranchName);
+            for (const member of group.members)
+              createdRepoBranches.set(member.id, createdBranchName);
             if (createdBranchName !== branchName) {
               throw new Error(
                 `Repo "${repo.name}" created branch "${createdBranchName}" instead of "${branchName}"`,
@@ -4775,6 +5090,7 @@ async function createAdmittedMultiRepoWorktree(
               reservation.id,
               worktreeDir,
               includedRepos,
+              workspace.repos,
             )
           : undefined;
 
@@ -4941,7 +5257,8 @@ async function createAdmittedMultiRepoWorktree(
       }
     });
     return {
-      id: reservation.id,
+      id: reservation.worktree.uuid,
+      displayName: reservation.worktree.displayName,
       branchName,
       createdAt: reservation.worktree.createdAt,
       trackedRepoBaseBranches,
@@ -4972,7 +5289,8 @@ async function createAdmittedMultiRepoWorktree(
       const repairExistingBranch =
         existingBranch ?? (shouldReuseSuggestedBranch ? suggestedBranch : null);
       const response: CreateWorkspaceWorktreeResponse = {
-        id: reservation.id,
+        id: reservation.worktree.uuid,
+        displayName: reservation.worktree.displayName,
         branchName: rootSetup.branchName,
         createdAt: reservation.worktree.createdAt,
         ...(repairExistingBranch
@@ -5003,7 +5321,8 @@ async function createAdmittedMultiRepoWorktree(
     await runPhaseB({ includeRootSetup: false }),
   );
   return {
-    id: reservation.id,
+    id: reservation.worktree.uuid,
+    displayName: reservation.worktree.displayName,
     branchName: createdBranchName,
     createdAt: reservation.worktree.createdAt,
     trackedRepoBaseBranches,
@@ -5073,6 +5392,8 @@ async function assertAutoArchiveBranchesBeforeQuarantine(
 async function prepareWorktreeArchiveContainer(options: {
   workspaceId: string;
   worktreeId: string;
+  /** See {@link archivedContainerIdOfWorktree}; defaults to the worktree ID. */
+  containerId?: string;
   workspaceType: 'single-repo' | 'multi-repo';
   worktreePath: string;
   persistedWorktree: WorktreeData | null;
@@ -5085,10 +5406,11 @@ async function prepareWorktreeArchiveContainer(options: {
   restoreScope?: 'workspace-root-only';
   lockAfterArchive?: boolean;
 }): Promise<PreparedWorktreeArchiveContainer | undefined> {
+  const containerId = options.containerId ?? options.worktreeId;
   if (!options.retainAsArchivedContainer) {
     const discarded = await discardIncompleteArchivedGitCapture(
       options.workspaceId,
-      options.worktreeId,
+      containerId,
       { allowMissingWorktree: true },
     );
     if (!discarded) {
@@ -5106,7 +5428,7 @@ async function prepareWorktreeArchiveContainer(options: {
   // Retention may lapse before a failed archive's redo (CAN-5011).
   const committedManifest = await readArchivedContainerManifestIncludingExpired(
     options.workspaceId,
-    options.worktreeId,
+    containerId,
   ).catch((error: unknown) => {
     if (isErrnoException(error) && error.code === 'ENOENT') return null;
     throw error;
@@ -5137,20 +5459,22 @@ async function prepareWorktreeArchiveContainer(options: {
         'retained-payload-capture',
         beginArchivedContainerCapture,
         options.workspaceId,
-        options.worktreeId,
+        containerId,
         {
           captureWorkspaceRootFiles: true,
           managedRepoIds: options.managedRepoIds,
           expectedCreatedAt: options.persistedWorktree.createdAt,
+          sourceWorktreeId: options.worktreeId,
         },
       )
     : await destructiveCall(
         'retained-payload-capture',
         beginArchivedContainerCapture,
         options.workspaceId,
-        options.worktreeId,
+        containerId,
         {
           expectedCreatedAt: options.persistedWorktree.createdAt,
+          sourceWorktreeId: options.worktreeId,
         },
       );
   try {
@@ -5164,10 +5488,7 @@ async function prepareWorktreeArchiveContainer(options: {
     // Preserve launch's established sidecar-only reconciliation without turning
     // its expected read-only Git refusal into an uncertain captured effect.
     const staged = hasDestructiveLifecycle()
-      ? await readArchivedGitStagedDescriptor(
-          options.workspaceId,
-          options.worktreeId,
-        )
+      ? await readArchivedGitStagedDescriptor(options.workspaceId, containerId)
       : null;
     let restoredWithoutGit =
       hasDestructiveLifecycle() &&
@@ -5184,7 +5505,7 @@ async function prepareWorktreeArchiveContainer(options: {
       persisted.restoredFromFilesOnlyArchiveId !== undefined &&
       (await readArchivedGitStagedDescriptor(
         options.workspaceId,
-        options.worktreeId,
+        containerId,
       )) === null &&
       (await isFilesOnlyRestoreGitless(
         options.worktreePath,
@@ -5214,7 +5535,7 @@ async function prepareWorktreeArchiveContainer(options: {
             captureArchivedContainerGitState,
             {
               workspaceId: options.workspaceId,
-              containerId: options.worktreeId,
+              containerId,
               workspaceType: options.workspaceType,
               worktreePath: options.worktreePath,
               persistedWorktree: options.persistedWorktree,
@@ -5278,7 +5599,7 @@ async function prepareWorktreeArchiveContainer(options: {
         const recovery =
           (await readArchivedContainerRecovery(
             options.workspaceId,
-            options.worktreeId,
+            containerId,
             options.persistedWorktree,
           )) ??
           (await destructiveCall(
@@ -5286,7 +5607,7 @@ async function prepareWorktreeArchiveContainer(options: {
             prepareArchivedContainerRecovery,
             {
               projectId: options.workspaceId,
-              worktreeId: options.worktreeId,
+              worktreeId: containerId,
               worktree: persisted,
             },
           ));
@@ -5311,7 +5632,7 @@ async function prepareWorktreeArchiveContainer(options: {
       captureArchivedContainerProviderState,
       {
         projectId: options.workspaceId,
-        containerId: options.worktreeId,
+        containerId,
         tabs: [
           ...capture.chats.tabs,
           ...capture.chatArchives.archived.map((entry) => entry.tab),
@@ -5323,15 +5644,16 @@ async function prepareWorktreeArchiveContainer(options: {
     const timing = createArchivedContainerTiming(retentionDays);
     const branchName = isDefaultWorktreeBranchName(
       persisted.branchName,
-      persisted.id,
+      worktreeNameOf(persisted),
     )
       ? undefined
       : persisted.branchName;
     const manifestBase = {
-      id: options.worktreeId,
+      id: containerId,
       kind: 'worktree' as const,
       projectId: options.workspaceId,
-      name: persisted.label ?? persisted.branchName ?? persisted.id,
+      name:
+        persisted.label ?? persisted.branchName ?? worktreeNameOf(persisted),
       ...(persisted.label?.trim() ? { label: persisted.label.trim() } : {}),
       createdAt: persisted.createdAt,
       ...timing,
@@ -5378,7 +5700,8 @@ async function prepareWorktreeArchiveContainer(options: {
 
 async function resolveArchiveRetentionDecision(options: {
   workspaceId: string;
-  worktreeId: string;
+  /** The container its archive stages under. */
+  containerId: string;
   worktreePath: string;
   retainAsArchivedContainer?: boolean;
   deleteWithoutRetentionIfMissing?: boolean;
@@ -5399,7 +5722,7 @@ async function resolveArchiveRetentionDecision(options: {
     if (isErrnoException(error) && error.code === 'ENOENT') {
       const staged = await readArchivedGitStagedDescriptor(
         options.workspaceId,
-        options.worktreeId,
+        options.containerId,
       );
       if (staged?.status === 'ready' && staged.teardown) {
         // A verified or pending archive quarantine owns the missing checkout.
@@ -5423,8 +5746,9 @@ function createSetupCancellationRef(
     persistedWorktree &&
     persistedWorktree.createdAt !== expectedCreatedAt
   ) {
+    const worktreeName = worktreeNameOf(persistedWorktree);
     throw new Error(
-      `Worktree ${worktreeId} changed after archive was requested`,
+      `Worktree ${worktreeName} changed after archive was requested`,
     );
   }
 
@@ -5577,10 +5901,13 @@ async function finalizeArchiveCleanup(options: {
   w5Commit?: W5CommitOptions;
   workspaceId: string;
   worktreeId: string;
+  /** See {@link archivedContainerIdOfWorktree}; defaults to the worktree ID. */
+  containerId?: string;
   mode: 'persisted-only' | 'live-service';
   liveServices?: WorktreeArchiveLiveServices;
   setupRef: WorktreeSetupCancellationRef | null;
   persistedWorktree: WorktreeData | null;
+  captured?: CapturedWorktreeKeys;
   remainingWorktreeOrder?: readonly string[];
   expectedRemainingWorktreeOrder?: readonly string[];
   cleanupResult: PromiseSettledResult<
@@ -5596,6 +5923,12 @@ async function finalizeArchiveCleanup(options: {
   removedTemporaryWorkspaceId?: string;
   removedTemporaryWorkspaceName?: string;
 }> {
+  const captured =
+    options.captured ??
+    (options.persistedWorktree
+      ? captureWorktreeKeys(options.workspaceId, options.persistedWorktree)
+      : undefined);
+  const containerId = options.containerId ?? options.worktreeId;
   let worktreeRecordRemoved = false;
   setArchivePhase('commit-cleanup');
   try {
@@ -5633,7 +5966,7 @@ async function finalizeArchiveCleanup(options: {
       if (!options.archiveAlreadyCommitted) {
         const executionCount = await countArchivedContainerExecutions(
           options.workspaceId,
-          options.worktreeId,
+          containerId,
         );
         await assertArchivedContainerSourceGeneration(
           options.workspaceId,
@@ -5676,7 +6009,7 @@ async function finalizeArchiveCleanup(options: {
           'git-capture-completion',
           completeArchivedContainerGitCapture,
           options.workspaceId,
-          options.worktreeId,
+          containerId,
         );
       }
     }
@@ -5694,6 +6027,7 @@ async function finalizeArchiveCleanup(options: {
             ? 'container-archived'
             : 'delete',
           deferLocalWatcherCancellationCommit: true,
+          ...(captured ? { captured } : {}),
         },
       )),
     );
@@ -5738,10 +6072,7 @@ async function finalizeArchiveCleanup(options: {
       // Every payload (chats, executions, attachments, workspace-root files)
       // and the Git snapshot are in place; measure the footprint off the
       // removal path so the caller never waits on a directory walk.
-      scheduleArchivedContainerDiskUsage(
-        options.workspaceId,
-        options.worktreeId,
-      );
+      scheduleArchivedContainerDiskUsage(options.workspaceId, containerId);
     }
 
     let setupRecordRemoved = true;
@@ -5916,8 +6247,11 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
   /** Canonical row-removal decision only; never holds locks across teardown. */
   w5Commit?: W5CommitOptions;
   persistedWorktree?: WorktreeData | null;
+  captured?: CapturedWorktreeKeys;
   workspaceId: string;
   worktreeId: string;
+  /** See {@link archivedContainerIdOfWorktree}; defaults to the worktree ID. */
+  containerId?: string;
   expectedCreatedAt?: string;
   allowMissingRow?: boolean;
   expectedLastTouchedAt?: string;
@@ -5945,11 +6279,13 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
 }): Promise<ArchiveWorktreeResponse> {
   validateId(options.workspaceId, 'workspaceId');
   validateId(options.worktreeId, 'worktreeId');
+  const containerId = options.containerId ?? options.worktreeId;
   const mode = options.observabilityMode ?? 'persisted-only';
   const persistedWorktree =
     options.persistedWorktree !== undefined
       ? options.persistedWorktree
       : await findPersistedWorktree(options.workspaceId, options.worktreeId);
+  const captured = options.captured;
   assertAutoArchiveEligibilityUnchanged(persistedWorktree, options);
   const currentAutoArchivePolicy =
     await options.revalidateAutoArchivePolicy?.();
@@ -6016,7 +6352,7 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
     worktreePath = getWorktreeDir(options.workspaceId, options.worktreeId);
     const retentionDecision = await resolveArchiveRetentionDecision({
       workspaceId: options.workspaceId,
-      worktreeId: options.worktreeId,
+      containerId,
       worktreePath,
       retainAsArchivedContainer: options.retainAsArchivedContainer,
       deleteWithoutRetentionIfMissing: options.deleteWithoutRetentionIfMissing,
@@ -6029,6 +6365,7 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
     archiveContainer = await prepareWorktreeArchiveContainer({
       workspaceId: options.workspaceId,
       worktreeId: options.worktreeId,
+      containerId,
       workspaceType: 'single-repo',
       worktreePath,
       persistedWorktree,
@@ -6115,7 +6452,7 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
           prepareArchivedContainerTeardown,
           {
             workspaceId: options.workspaceId,
-            containerId: options.worktreeId,
+            containerId,
             workspaceType: 'single-repo',
             gitState: archiveContainer.manifest.gitState,
             expectedCreatedAt: archiveContainer.manifest.createdAt,
@@ -6148,7 +6485,7 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
             removeArchivedWorktreeWithWorker,
             {
               projectId: options.workspaceId,
-              containerId: options.worktreeId,
+              containerId,
               expectedCreatedAt: archiveContainer.manifest.createdAt,
               repoId: target.repoId,
               referenceRepoPath: target.referenceRepoPath,
@@ -6163,7 +6500,7 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
             removeArchivedDirectoryWithWorker,
             {
               projectId: options.workspaceId,
-              containerId: options.worktreeId,
+              containerId,
               expectedCreatedAt: archiveContainer.manifest.createdAt,
               path: teardown.quarantinePath,
             },
@@ -6194,7 +6531,7 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
           deleteArchivedBranchesWithWorker,
           {
             projectId: options.workspaceId,
-            containerId: options.worktreeId,
+            containerId,
             expectedCreatedAt: archiveContainer.manifest.createdAt,
             branches: pendingBranchDeletions,
             mode: teardown.branchDeletionMode ?? 'force',
@@ -6413,48 +6750,53 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
   throwRejectedTeardown(setupRef, teardownResult);
   // Do not delete pipeline artifacts or persisted diff refs until the checkout
   // teardown has succeeded (or completed with a tolerated residue warning).
-  const [cleanupResult, turnDiffCleanupResult] = await settleEach([
-    destructiveCall(
-      'pipeline-cleanup',
-      cleanupWorktreePipelines,
-      options.workspaceId,
-      options.worktreeId,
-      runtime,
-      {
-        ...(archiveContainer
-          ? {
-              relocateArtifactsTo: getArchivedContainerExecutionsDir(
-                options.workspaceId,
-                options.worktreeId,
-              ),
-              archiveCaptureExecutor: (executionId, input): Promise<void> =>
-                copyArchivedPipelinePayloadWithWorker({
-                  projectId: options.workspaceId,
-                  containerId: options.worktreeId,
-                  expectedCreatedAt: archiveContainer.manifest.createdAt,
-                  executionId,
-                  input,
-                }),
-            }
-          : {}),
-      },
-    ),
-    destructiveCleanup('turn-diff-cleanup', () =>
-      cleanupPersistedTurnDiffTreeRefs(
-        repoPath,
-        options.workspaceId,
-        options.worktreeId,
-      ),
-    ),
-  ]);
+  const [cleanupResult, turnDiffCleanupResult] =
+    await runWithCapturedWorktreeKeys(captured, () =>
+      settleEach([
+        destructiveCall(
+          'pipeline-cleanup',
+          cleanupWorktreePipelines,
+          options.workspaceId,
+          options.worktreeId,
+          runtime,
+          {
+            ...(archiveContainer
+              ? {
+                  relocateArtifactsTo: getArchivedContainerExecutionsDir(
+                    options.workspaceId,
+                    containerId,
+                  ),
+                  archiveCaptureExecutor: (executionId, input): Promise<void> =>
+                    copyArchivedPipelinePayloadWithWorker({
+                      projectId: options.workspaceId,
+                      containerId,
+                      expectedCreatedAt: archiveContainer.manifest.createdAt,
+                      executionId,
+                      input,
+                    }),
+                }
+              : {}),
+          },
+        ),
+        destructiveCleanup('turn-diff-cleanup', () =>
+          cleanupPersistedTurnDiffTreeRefs(
+            repoPath,
+            options.workspaceId,
+            options.worktreeId,
+          ),
+        ),
+      ]),
+    );
   const cleanup = await finalizeArchiveCleanup({
     w5Commit: options.w5Commit,
     workspaceId: options.workspaceId,
     worktreeId: options.worktreeId,
+    containerId,
     mode,
     liveServices: options.liveServices,
     setupRef,
     persistedWorktree,
+    captured,
     remainingWorktreeOrder: options.remainingWorktreeOrder,
     expectedRemainingWorktreeOrder: options.expectedRemainingWorktreeOrder,
     cleanupResult,
@@ -6515,7 +6857,7 @@ async function repairArchiveTurnDiffRefs(
   } else {
     const journal = await readArchivedContainerRecoveryJournal(
       workspaceId,
-      worktreeId,
+      manifest.id,
     ).catch(() => {
       throw archiveTurnDiffRefusal('turn-diff-evidence-unavailable');
     });
@@ -6576,6 +6918,30 @@ async function repairArchiveBrowserRetirement(
   });
 }
 
+/**
+ * The container an archive of this listed row stages under: a resumed
+ * archive's own, which a build before UUID IDs began under the row's old
+ * name, else {@link archivedContainerIdOfWorktree}'s.
+ */
+async function archiveContainerIdForRow(
+  workspaceId: string,
+  worktreeId: string,
+  target: WorktreeData | null,
+  captured: CapturedWorktreeKeys | undefined,
+): Promise<string> {
+  const journal = await readDestructiveRecovery(workspaceId, worktreeId);
+  const resumed =
+    journal &&
+    journal.state !== 'completed' &&
+    journal.createdAt !== undefined &&
+    journal.createdAt === target?.createdAt
+      ? journal
+      : null;
+  return runWithCapturedWorktreeKeys(captured, () =>
+    archivedContainerIdOfWorktree(workspaceId, worktreeId, resumed),
+  );
+}
+
 /** Called only under the existing worktree deletion and archive locks. */
 export async function finishInterruptedArchiveCleanup(
   options: {
@@ -6607,7 +6973,11 @@ export async function finishInterruptedArchiveCleanup(
   let manifestCheck = 'manifest-absent';
   const manifest = await readArchivedContainerManifestIncludingExpired(
     options.workspaceId,
-    options.worktreeId,
+    await archivedContainerIdOfWorktree(
+      options.workspaceId,
+      options.worktreeId,
+      record,
+    ),
   ).catch((error: unknown) => {
     manifestCheck =
       isErrnoException(error) && error.code === 'ENOENT'
@@ -6631,7 +7001,13 @@ export async function finishInterruptedArchiveCleanup(
       );
       return null;
     }
-    return list.worktrees.find((row) => row.id === options.worktreeId) ?? null;
+    // A journal written before the UUID switch names a legacy row by its old
+    // ID, which the row keeps as its storage key.
+    return (
+      list.worktrees.find((row) =>
+        isSavedReferenceOfWorktreeRow(row, options.worktreeId),
+      ) ?? null
+    );
   };
   const target = await readTarget();
   const failedCheck = (
@@ -6685,11 +7061,31 @@ export async function finishInterruptedArchiveCleanup(
       options.worktreeId,
       'completed-repair-row-listed',
     );
+  // The row may already be gone: fall back to the manifest's copy of it.
+  const rowKeys = captureWorktreeKeys(
+    options.workspaceId,
+    target ??
+      manifest.originalWorktree ?? {
+        uuid: options.worktreeId,
+        displayName: options.worktreeId,
+      },
+  );
+  // Recovery of a journal written before the switch keeps its ID, which is the
+  // legacy row's storage key, so the cleanup's identity check matches it.
+  const captured =
+    rowKeys.worktreeId !== options.worktreeId &&
+    rowKeys.storageKey === options.worktreeId
+      ? { ...rowKeys, worktreeId: options.worktreeId }
+      : rowKeys;
   return withDestructiveLifecycle(
     {
       operation: 'worktree-archive',
       workspaceId: options.workspaceId,
       worktreeId: options.worktreeId,
+      capturedKeys: {
+        storageKey: captured.storageKey,
+        checkoutName: captured.checkoutName,
+      },
       createdAt: manifest.createdAt,
       allowMissingRow: !target,
       resumeArchiveCleanup: true,
@@ -6755,13 +7151,17 @@ export async function finishInterruptedArchiveCleanup(
       const response = await finalizeArchiveCleanup({
         ...options,
         w5Commit: options.w5Commit ?? { operation: 'core.worktree.archive' },
+        containerId: manifest.id,
         mode,
         setupRef: {
           workspaceId: options.workspaceId,
-          worktreeId: options.worktreeId,
+          // The listed row's ID: a journal written before the switch names it
+          // by its storage key, which the row removal does not match.
+          worktreeId: target?.uuid ?? options.worktreeId,
           createdAt: manifest.createdAt,
         },
         persistedWorktree: target,
+        captured,
         archiveContainer: { manifest, warnings: [] },
         archiveAlreadyCommitted: true,
         cleanupResult: {
@@ -6805,7 +7205,7 @@ export async function findWorktreeArchiveSourceRefusal(
   });
   const available = new Set<string>();
   for (const worktreeId of worktreeIds) {
-    const target = list.worktrees.find((row) => row.id === worktreeId);
+    const target = list.worktrees.find((row) => row.uuid === worktreeId);
     if (!target) {
       // An unreadable or partial list cannot prove the row absent.
       if (list.authority === 'unreadable' || list.authority === 'partial')
@@ -6835,18 +7235,26 @@ export async function findWorktreeArchiveSourceRefusal(
  * canonical row removal with its cleanup tombstone. A resumed discard whose
  * row is gone passes a null `persistedWorktree`.
  */
-export async function runWorktreeDiscardTail(options: {
-  workspaceId: string;
-  worktreeId: string;
-  createdAt: string;
-  persistedWorktree: WorktreeData | null;
-  turnDiffRepoPaths: readonly string[];
-  liveServices: WorktreeArchiveLiveServices;
-  onLiveSessionsDestroyed: () => void;
-  onArchiveDeletionCommitted: () => void;
-  removeTargets: () => Promise<string[]>;
-}): Promise<ArchiveWorktreeResponse> {
+export async function runWorktreeDiscardTail(
+  options: {
+    workspaceId: string;
+    worktreeId: string;
+    createdAt: string;
+    persistedWorktree: WorktreeData | null;
+    turnDiffRepoPaths: readonly string[];
+    liveServices: WorktreeArchiveLiveServices;
+    onLiveSessionsDestroyed: () => void;
+    onArchiveDeletionCommitted: () => void;
+    removeTargets: () => Promise<string[]>;
+  },
+  captured?: CapturedWorktreeKeys,
+): Promise<ArchiveWorktreeResponse> {
   const { workspaceId, worktreeId } = options;
+  const capturedKeys =
+    captured ??
+    (options.persistedWorktree
+      ? captureWorktreeKeys(workspaceId, options.persistedWorktree)
+      : undefined);
   const setupRef: WorktreeSetupCancellationRef = {
     workspaceId,
     worktreeId,
@@ -6890,40 +7298,48 @@ export async function runWorktreeDiscardTail(options: {
     consumeSetupCancellationOnError(setupRef, error);
   }
   const runtime = runtimeForMode('live-service');
-  const [cleanupResult, turnDiffCleanupResult] = await settleEach([
-    destructiveStep(
-      'pipeline-cleanup',
-      () => cleanupWorktreePipelines(workspaceId, worktreeId, runtime, {}),
-      { bestEffort: true },
-    ),
-    settleAll(
-      options.turnDiffRepoPaths.map((repoPath) =>
-        destructiveStep(
-          'turn-diff-cleanup',
-          () =>
-            cleanupPersistedTurnDiffTreeRefs(repoPath, workspaceId, worktreeId),
-          { bestEffort: true },
-        ),
+  const runTail = async (): Promise<ArchiveWorktreeResponse> => {
+    const [cleanupResult, turnDiffCleanupResult] = await settleEach([
+      destructiveStep(
+        'pipeline-cleanup',
+        () => cleanupWorktreePipelines(workspaceId, worktreeId, runtime, {}),
+        { bestEffort: true },
       ),
-    ).then(() => undefined),
-  ]);
-  const cleanup = await finalizeArchiveCleanup({
-    w5Commit: { operation: 'core.worktree.discard' },
-    workspaceId,
-    worktreeId,
-    mode: 'live-service',
-    liveServices: options.liveServices,
-    setupRef,
-    persistedWorktree: options.persistedWorktree,
-    cleanupResult,
-    turnDiffCleanupResult,
-    teardownResult: { status: 'fulfilled', value: warnings },
-    onArchiveDeletionCommitted: options.onArchiveDeletionCommitted,
-  });
-  return { success: true, ...cleanup };
+      settleAll(
+        options.turnDiffRepoPaths.map((repoPath) =>
+          destructiveStep(
+            'turn-diff-cleanup',
+            () =>
+              cleanupPersistedTurnDiffTreeRefs(
+                repoPath,
+                workspaceId,
+                worktreeId,
+              ),
+            { bestEffort: true },
+          ),
+        ),
+      ).then(() => undefined),
+    ]);
+    const cleanup = await finalizeArchiveCleanup({
+      w5Commit: { operation: 'core.worktree.discard' },
+      workspaceId,
+      worktreeId,
+      mode: 'live-service',
+      liveServices: options.liveServices,
+      setupRef,
+      persistedWorktree: options.persistedWorktree,
+      captured: capturedKeys,
+      cleanupResult,
+      turnDiffCleanupResult,
+      teardownResult: { status: 'fulfilled', value: warnings },
+      onArchiveDeletionCommitted: options.onArchiveDeletionCommitted,
+    });
+    return { success: true, ...cleanup };
+  };
+  return runWithCapturedWorktreeKeys(capturedKeys, runTail);
 }
 
-/** Ordinary removal checks before chat, browser, activity or archive lifecycles. */
+/** Read-only source checks, after restore finishes are retried and before teardown. */
 async function admitWorktreeArchiveSource(
   options: {
     workspaceId: string;
@@ -6941,6 +7357,36 @@ async function admitWorktreeArchiveSource(
     throw new WorktreeArchiveRefusedError(
       'source-unavailable',
       WORKTREE_ARCHIVE_SOURCE_UNAVAILABLE_MESSAGE,
+    );
+  }
+}
+
+async function resumePendingRestoresBeforeWorktreeArchive(
+  workspaceId: string,
+  worktreeId: string,
+  expectedCreatedAt?: string,
+): Promise<void> {
+  const destination = await findPersistedWorktree(workspaceId, worktreeId);
+  if (
+    !destination ||
+    (expectedCreatedAt !== undefined &&
+      destination.createdAt !== expectedCreatedAt)
+  ) {
+    return;
+  }
+  // Keep the worktree-service ↔ container-restore initialization cycle lazy.
+  const { resumePendingRestoredWorktreeFinishesForArchive } =
+    await import('./archived-container-restore');
+  if (
+    await resumePendingRestoredWorktreeFinishesForArchive(
+      workspaceId,
+      destination,
+      expectedCreatedAt,
+    )
+  ) {
+    throw new WorktreeArchiveRefusedError(
+      'restore-finish-pending',
+      "Couldn't archive this worktree because its previous restore is still finishing. Try again.",
     );
   }
 }
@@ -6990,14 +7436,23 @@ export async function archiveSingleRepoWorktree(
 async function archiveSingleRepoWorktreeAdmitted(
   options: Parameters<typeof archiveSingleRepoWorktree>[0],
 ): Promise<ArchiveWorktreeResponse> {
-  // Internal recovery must still enter the removal-pending lifecycle synchronously.
-  if (options.sourceAdmission === 'required')
-    await admitWorktreeArchiveSource(options, 'single-repo');
   return runWithWorktreeArchiveDeletionLifecycle(
     options.workspaceId,
     options.worktreeId,
-    (onLiveSessionsDestroyed, onArchiveDeletionCommitted) =>
+    (
+      onLiveSessionsDestroyed,
+      onArchiveDeletionCommitted,
+      prepareBrowserRetirement,
+    ) =>
       withArchivedWorkspaceOperationLock(options.workspaceId, async () => {
+        await resumePendingRestoresBeforeWorktreeArchive(
+          options.workspaceId,
+          options.worktreeId,
+          options.expectedCreatedAt,
+        );
+        if (options.sourceAdmission === 'required')
+          await admitWorktreeArchiveSource(options, 'single-repo');
+        await prepareBrowserRetirement();
         const recovered = await finishInterruptedArchiveCleanup(
           options,
           onLiveSessionsDestroyed,
@@ -7012,10 +7467,21 @@ async function archiveSingleRepoWorktreeAdmitted(
           options.workspaceId,
           options.worktreeId,
         );
-        await assertNoLegacyArchiveRecovery(
+        const captured = target
+          ? captureWorktreeKeys(options.workspaceId, target)
+          : undefined;
+        await runWithCapturedWorktreeKeys(captured, () =>
+          assertNoLegacyArchiveRecovery(
+            options.workspaceId,
+            options.worktreeId,
+            { admitMissingCheckoutCapture: true },
+          ),
+        );
+        const containerId = await archiveContainerIdForRow(
           options.workspaceId,
           options.worktreeId,
-          { admitMissingCheckoutCapture: true },
+          target,
+          captured,
         );
         return withDestructiveLifecycle(
           {
@@ -7026,6 +7492,14 @@ async function archiveSingleRepoWorktreeAdmitted(
             trigger: options.archiveTrigger ?? 'manual',
             workspaceId: options.workspaceId,
             worktreeId: options.worktreeId,
+            ...(captured
+              ? {
+                  capturedKeys: {
+                    storageKey: captured.storageKey,
+                    checkoutName: captured.checkoutName,
+                  },
+                }
+              : {}),
             createdAt: target?.createdAt ?? options.expectedCreatedAt,
             allowMissingRow: options.allowMissingRow,
             readCreatedAt: async () =>
@@ -7048,7 +7522,9 @@ async function archiveSingleRepoWorktreeAdmitted(
             );
             return archiveSingleRepoWorktreeWithoutOperationLock({
               ...options,
+              containerId,
               persistedWorktree: target,
+              captured,
               expectedCreatedAt: options.expectedCreatedAt ?? target?.createdAt,
               onLiveSessionsDestroyed,
               onArchiveDeletionCommitted,
@@ -7056,7 +7532,7 @@ async function archiveSingleRepoWorktreeAdmitted(
           },
         );
       }),
-    { telemetryParent: 'inherit' },
+    { deferBrowserRetirementPreparation: true, telemetryParent: 'inherit' },
   );
 }
 
@@ -7071,11 +7547,15 @@ export function runWithWorktreeArchiveDeletionLifecycle<T>(
   archiveOperation: (
     onLiveSessionsDestroyed: () => void,
     onArchiveDeletionCommitted: () => void,
+    prepareBrowserRetirement: () => Promise<void>,
   ) => Promise<T>,
-  telemetry?: ArchiveFailureTelemetryOptions,
+  options: {
+    deferBrowserRetirementPreparation?: boolean;
+  } & Partial<ArchiveFailureTelemetryOptions> = {},
 ): Promise<T> {
   // Admitted before teardown: archive ends by publishing the worktree list.
   // Admission starts the lifecycle synchronously unless ownership is changing.
+  const { telemetryParent, ...lifecycleOptions } = options;
   return withArchiveFailureTelemetry(
     { workspaceId, worktreeId },
     () =>
@@ -7085,10 +7565,11 @@ export function runWithWorktreeArchiveDeletionLifecycle<T>(
             workspaceId,
             worktreeId,
             archiveOperation,
+            lifecycleOptions,
           ),
         ),
       ),
-    telemetry,
+    telemetryParent ? { telemetryParent } : undefined,
   );
 }
 
@@ -7098,7 +7579,9 @@ async function runAdmittedArchiveDeletionLifecycle<T>(
   archiveOperation: (
     onLiveSessionsDestroyed: () => void,
     onArchiveDeletionCommitted: () => void,
+    prepareBrowserRetirement: () => Promise<void>,
   ) => Promise<T>,
+  options: { deferBrowserRetirementPreparation?: boolean },
 ): Promise<T> {
   // Before any await, so the row leaves every projection before the archive
   // waits on anything, admission included: an Auto Delete that is then refused
@@ -7116,6 +7599,7 @@ async function runAdmittedArchiveDeletionLifecycle<T>(
           workspaceId,
           worktreeId,
           archiveOperation,
+          options,
         ),
       JSON.stringify([workspaceId, worktreeId]),
     );
@@ -7139,7 +7623,9 @@ async function runMarkedWorktreeArchiveDeletionLifecycle<T>(
   archiveOperation: (
     onLiveSessionsDestroyed: () => void,
     onArchiveDeletionCommitted: () => void,
+    prepareBrowserRetirement: () => Promise<void>,
   ) => Promise<T>,
+  options: { deferBrowserRetirementPreparation?: boolean },
 ): Promise<T> {
   const diagnostic: ArchiveDiagnosticContext = {
     operationId: randomUUID(),
@@ -7172,7 +7658,10 @@ async function runMarkedWorktreeArchiveDeletionLifecycle<T>(
                 settleFailedTaskBrowserRetirement,
               } = await import('../browser/browser-profile-lifecycle');
               let browserRetirement: string | null = null;
-              try {
+              let browserRetirementPrepared = false;
+              const prepareBrowserRetirement = async (): Promise<void> => {
+                if (browserRetirementPrepared) return;
+                browserRetirementPrepared = true;
                 try {
                   browserRetirement = await withBrowserRetirementDeadline(
                     () => prepareTaskBrowserRetirement(workspaceId, worktreeId),
@@ -7192,19 +7681,28 @@ async function runMarkedWorktreeArchiveDeletionLifecycle<T>(
                   // is retired as an owner-removed task.
                   deferArchiveBrowserRetirement(error, 'prepare');
                 }
+              };
+              try {
+                if (!options.deferBrowserRetirementPreparation)
+                  await prepareBrowserRetirement();
                 const result = await withWorkspaceTargetArchiveDrain(
                   workspaceId,
                   worktreeId,
                   () =>
-                    archiveOperation(() => {
-                      sessionsDestroyed = true;
-                    }, commitQueueDeletion),
+                    archiveOperation(
+                      () => {
+                        sessionsDestroyed = true;
+                      },
+                      commitQueueDeletion,
+                      prepareBrowserRetirement,
+                    ),
                 );
                 commitQueueDeletion();
                 return result;
               } catch (error) {
                 // Report the archive failure, not a secondary settle failure;
                 // an unsettled fence stays for this owner's next archive.
+                if (!browserRetirementPrepared) throw error;
                 if (hasBrowserRetirementDeadlineExpired()) {
                   // This archive skips its remaining profile calls, but a
                   // fence prepared in time still sits on a worktree that is
@@ -7277,8 +7775,11 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
   /** Canonical row-removal decision only; never holds locks across teardown. */
   w5Commit?: W5CommitOptions;
   persistedWorktree?: WorktreeData | null;
+  captured?: CapturedWorktreeKeys;
   workspaceId: string;
   worktreeId: string;
+  /** See {@link archivedContainerIdOfWorktree}; defaults to the worktree ID. */
+  containerId?: string;
   expectedCreatedAt?: string;
   allowMissingRow?: boolean;
   expectedLastTouchedAt?: string;
@@ -7309,11 +7810,13 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
 }): Promise<ArchiveWorktreeResponse> {
   validateId(options.workspaceId, 'workspaceId');
   validateId(options.worktreeId, 'worktreeId');
+  const containerId = options.containerId ?? options.worktreeId;
   const mode = options.observabilityMode ?? 'persisted-only';
   const persistedWorktree =
     options.persistedWorktree !== undefined
       ? options.persistedWorktree
       : await findPersistedWorktree(options.workspaceId, options.worktreeId);
+  const captured = options.captured;
   assertAutoArchiveEligibilityUnchanged(persistedWorktree, options);
   const currentAutoArchivePolicy =
     await options.revalidateAutoArchivePolicy?.();
@@ -7380,7 +7883,7 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
       );
       const retentionDecision = await resolveArchiveRetentionDecision({
         workspaceId: options.workspaceId,
-        worktreeId: options.worktreeId,
+        containerId,
         worktreePath,
         retainAsArchivedContainer: options.retainAsArchivedContainer,
         deleteWithoutRetentionIfMissing:
@@ -7409,6 +7912,7 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
       const archiveContainer = await prepareWorktreeArchiveContainer({
         workspaceId: options.workspaceId,
         worktreeId: options.worktreeId,
+        containerId,
         workspaceType: 'multi-repo',
         worktreePath,
         persistedWorktree,
@@ -7503,7 +8007,7 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
               prepareArchivedContainerTeardown,
               {
                 workspaceId: options.workspaceId,
-                containerId: options.worktreeId,
+                containerId,
                 workspaceType: 'multi-repo',
                 gitState: archiveContainer.manifest.gitState,
                 expectedCreatedAt: archiveContainer.manifest.createdAt,
@@ -7541,7 +8045,7 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
                 deleteArchivedBranchesWithWorker,
                 {
                   projectId: options.workspaceId,
-                  containerId: options.worktreeId,
+                  containerId,
                   expectedCreatedAt: archiveContainer.manifest.createdAt,
                   branches: pendingBranchDeletions,
                   mode: teardown.branchDeletionMode ?? 'force',
@@ -7562,7 +8066,7 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
                   removeArchivedWorktreeWithWorker,
                   {
                     projectId: options.workspaceId,
-                    containerId: options.worktreeId,
+                    containerId,
                     expectedCreatedAt: archiveContainer.manifest.createdAt,
                     repoId: target.repoId,
                     referenceRepoPath: target.referenceRepoPath,
@@ -7595,7 +8099,7 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
                   removeArchivedWorktreeWithWorker,
                   {
                     projectId: options.workspaceId,
-                    containerId: options.worktreeId,
+                    containerId,
                     expectedCreatedAt: archiveContainer.manifest.createdAt,
                     repoId: rootTarget.repoId,
                     referenceRepoPath: rootTarget.referenceRepoPath,
@@ -7626,7 +8130,7 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
               removeArchivedDirectoryWithWorker,
               {
                 projectId: options.workspaceId,
-                containerId: options.worktreeId,
+                containerId,
                 expectedCreatedAt: archiveContainer.manifest.createdAt,
                 path: teardown.quarantinePath,
               },
@@ -7636,7 +8140,7 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
               deleteArchivedBranchesWithWorker,
               {
                 projectId: options.workspaceId,
-                containerId: options.worktreeId,
+                containerId,
                 expectedCreatedAt: archiveContainer.manifest.createdAt,
                 branches: pendingBranchDeletions,
                 mode: teardown.branchDeletionMode ?? 'force',
@@ -7769,29 +8273,38 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
             });
           };
 
-          const repoBranches = new Map<string, string>();
-          for (const repo of config.repos) {
-            const repoWorktreePath = getWorkspaceWorktreeRepoDir(
-              options.workspaceId,
-              options.worktreeId,
-              repo.id,
-            );
+          // Members sharing a repository share one checkout and branch: at the
+          // owner's folder, or a member's own folder on a row from before grouping.
+          const checkoutGroups = memberCheckouts(config.repos);
+          const groupBranches = new Map<string, string>();
+          for (const group of checkoutGroups) {
             let branchName: string | null = null;
-            try {
-              const branch = await getCurrentBranch(repoWorktreePath);
-              if (branch && branch !== 'HEAD') {
-                branchName = branch;
+            for (const repoId of group.memberIds) {
+              try {
+                const branch = await getCurrentBranch(
+                  getWorkspaceWorktreeRepoDir(
+                    options.workspaceId,
+                    options.worktreeId,
+                    repoId,
+                  ),
+                );
+                if (branch && branch !== 'HEAD') {
+                  branchName = branch;
+                  break;
+                }
+              } catch {
+                // Worktree may already be gone.
               }
-            } catch {
-              // Worktree may already be gone.
             }
-            if (branchName) {
-              repoBranches.set(repo.id, branchName);
-              await recordPendingBranchDeletion(
-                repo.id,
-                repo.repoPath,
-                branchName,
-              );
+            if (!branchName) continue;
+            groupBranches.set(group.dirName, branchName);
+            for (const repo of config.repos) {
+              if (group.memberIds.includes(repo.id))
+                await recordPendingBranchDeletion(
+                  repo.id,
+                  repo.repoPath,
+                  branchName,
+                );
             }
           }
 
@@ -7862,47 +8375,54 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
             }
           }
 
-          for (const repo of config.repos) {
-            const repoWorktreePath = getWorkspaceWorktreeRepoDir(
-              options.workspaceId,
-              options.worktreeId,
-              repo.id,
-            );
-            // Explicitly excluded, absent children grant no source cleanup.
-            // Retention's worktreeMissing flag does not cover explicit deletes.
-            if (
-              persistedWorktree?.includedRepoIds &&
-              !persistedWorktree.includedRepoIds.includes(repo.id)
-            ) {
-              const childAbsent = await lstat(repoWorktreePath).then(
-                () => false,
-                (error: unknown) => {
-                  if (isNodeErrorCode(error, 'ENOENT')) return true;
-                  throw error;
-                },
+          const includedRepoIds = persistedWorktree?.includedRepoIds;
+          const scopedRepoIds = new Set(
+            memberCheckoutSweep(
+              config.repos,
+              includedRepoIds ?? config.repos.map((repo) => repo.id),
+            ).map((repo) => repo.id),
+          );
+          for (const group of checkoutGroups) {
+            for (const repo of config.repos) {
+              if (!group.memberIds.includes(repo.id)) continue;
+              const repoWorktreePath = getWorkspaceWorktreeRepoDir(
+                options.workspaceId,
+                options.worktreeId,
+                repo.id,
               );
-              if (childAbsent) continue;
+              // Explicitly excluded, absent children grant no source cleanup.
+              // Retention's worktreeMissing flag does not cover explicit deletes.
+              if (includedRepoIds && !scopedRepoIds.has(repo.id)) {
+                const childAbsent = await lstat(repoWorktreePath).then(
+                  () => false,
+                  (error: unknown) => {
+                    if (isNodeErrorCode(error, 'ENOENT')) return true;
+                    throw error;
+                  },
+                );
+                if (childAbsent) continue;
+              }
+              warnings.push(
+                ...(await destructiveCall(
+                  'checkout-removal',
+                  safeRemoveWorktree,
+                  repo.repoPath,
+                  repoWorktreePath,
+                  {
+                    workspaceId: options.workspaceId,
+                    worktreeId: options.worktreeId,
+                    repoId: repo.id,
+                  },
+                )),
+              );
             }
-            warnings.push(
-              ...(await destructiveCall(
-                'checkout-removal',
-                safeRemoveWorktree,
-                repo.repoPath,
-                repoWorktreePath,
-                {
-                  workspaceId: options.workspaceId,
-                  worktreeId: options.worktreeId,
-                  repoId: repo.id,
-                },
-              )),
-            );
-            const branchToDelete = repoBranches.get(repo.id);
+            const branchToDelete = groupBranches.get(group.dirName);
             if (branchToDelete && branchDeleter && !shouldDeleteBranches) {
               await destructiveCall(
                 'branch-deletion',
                 deleteArchivedBranch,
                 branchDeleter,
-                repo.repoPath,
+                group.repoPath,
                 branchToDelete,
                 false,
               );
@@ -8016,52 +8536,57 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
   throwRejectedTeardown(setupRef, teardownResult);
   // Keep auxiliary cleanup behind the same teardown commit point as the
   // single-repo flow so a failed delete remains safely retryable.
-  const [cleanupResult, turnDiffCleanupResult] = await settleEach([
-    destructiveCall(
-      'pipeline-cleanup',
-      cleanupWorktreePipelines,
-      options.workspaceId,
-      options.worktreeId,
-      runtime,
-      {
-        ...(archiveContainer
-          ? {
-              relocateArtifactsTo: getArchivedContainerExecutionsDir(
+  const [cleanupResult, turnDiffCleanupResult] =
+    await runWithCapturedWorktreeKeys(captured, () =>
+      settleEach([
+        destructiveCall(
+          'pipeline-cleanup',
+          cleanupWorktreePipelines,
+          options.workspaceId,
+          options.worktreeId,
+          runtime,
+          {
+            ...(archiveContainer
+              ? {
+                  relocateArtifactsTo: getArchivedContainerExecutionsDir(
+                    options.workspaceId,
+                    containerId,
+                  ),
+                  archiveCaptureExecutor: (executionId, input): Promise<void> =>
+                    copyArchivedPipelinePayloadWithWorker({
+                      projectId: options.workspaceId,
+                      containerId,
+                      expectedCreatedAt: archiveContainer.manifest.createdAt,
+                      executionId,
+                      input,
+                    }),
+                }
+              : {}),
+          },
+        ),
+        settleAll(
+          turnDiffRepoPaths.map((repoPath) =>
+            destructiveCleanup('turn-diff-cleanup', () =>
+              cleanupPersistedTurnDiffTreeRefs(
+                repoPath,
                 options.workspaceId,
                 options.worktreeId,
               ),
-              archiveCaptureExecutor: (executionId, input): Promise<void> =>
-                copyArchivedPipelinePayloadWithWorker({
-                  projectId: options.workspaceId,
-                  containerId: options.worktreeId,
-                  expectedCreatedAt: archiveContainer.manifest.createdAt,
-                  executionId,
-                  input,
-                }),
-            }
-          : {}),
-      },
-    ),
-    settleAll(
-      turnDiffRepoPaths.map((repoPath) =>
-        destructiveCleanup('turn-diff-cleanup', () =>
-          cleanupPersistedTurnDiffTreeRefs(
-            repoPath,
-            options.workspaceId,
-            options.worktreeId,
+            ),
           ),
-        ),
-      ),
-    ).then(() => undefined),
-  ]);
+        ).then(() => undefined),
+      ]),
+    );
   const cleanup = await finalizeArchiveCleanup({
     w5Commit: options.w5Commit,
     workspaceId: options.workspaceId,
     worktreeId: options.worktreeId,
+    containerId,
     mode,
     liveServices: options.liveServices,
     setupRef,
     persistedWorktree,
+    captured,
     remainingWorktreeOrder: options.remainingWorktreeOrder,
     expectedRemainingWorktreeOrder: options.expectedRemainingWorktreeOrder,
     cleanupResult,
@@ -8131,13 +8656,23 @@ export async function archiveMultiRepoWorktree(
 async function archiveMultiRepoWorktreeAdmitted(
   options: Parameters<typeof archiveMultiRepoWorktree>[0],
 ): Promise<ArchiveWorktreeResponse> {
-  if (options.sourceAdmission === 'required')
-    await admitWorktreeArchiveSource(options, 'multi-repo');
   return runWithWorktreeArchiveDeletionLifecycle(
     options.workspaceId,
     options.worktreeId,
-    (onLiveSessionsDestroyed, onArchiveDeletionCommitted) =>
+    (
+      onLiveSessionsDestroyed,
+      onArchiveDeletionCommitted,
+      prepareBrowserRetirement,
+    ) =>
       withArchivedWorkspaceOperationLock(options.workspaceId, async () => {
+        await resumePendingRestoresBeforeWorktreeArchive(
+          options.workspaceId,
+          options.worktreeId,
+          options.expectedCreatedAt,
+        );
+        if (options.sourceAdmission === 'required')
+          await admitWorktreeArchiveSource(options, 'multi-repo');
+        await prepareBrowserRetirement();
         const recovered = await finishInterruptedArchiveCleanup(
           options,
           onLiveSessionsDestroyed,
@@ -8152,10 +8687,21 @@ async function archiveMultiRepoWorktreeAdmitted(
           options.workspaceId,
           options.worktreeId,
         );
-        await assertNoLegacyArchiveRecovery(
+        const captured = target
+          ? captureWorktreeKeys(options.workspaceId, target)
+          : undefined;
+        await runWithCapturedWorktreeKeys(captured, () =>
+          assertNoLegacyArchiveRecovery(
+            options.workspaceId,
+            options.worktreeId,
+            { admitMissingCheckoutCapture: true },
+          ),
+        );
+        const containerId = await archiveContainerIdForRow(
           options.workspaceId,
           options.worktreeId,
-          { admitMissingCheckoutCapture: true },
+          target,
+          captured,
         );
         return withDestructiveLifecycle(
           {
@@ -8166,6 +8712,14 @@ async function archiveMultiRepoWorktreeAdmitted(
             trigger: options.archiveTrigger ?? 'manual',
             workspaceId: options.workspaceId,
             worktreeId: options.worktreeId,
+            ...(captured
+              ? {
+                  capturedKeys: {
+                    storageKey: captured.storageKey,
+                    checkoutName: captured.checkoutName,
+                  },
+                }
+              : {}),
             createdAt: target?.createdAt ?? options.expectedCreatedAt,
             allowMissingRow: options.allowMissingRow,
             readCreatedAt: async () =>
@@ -8188,7 +8742,9 @@ async function archiveMultiRepoWorktreeAdmitted(
             );
             return archiveMultiRepoWorktreeWithoutOperationLock({
               ...options,
+              containerId,
               persistedWorktree: target,
+              captured,
               expectedCreatedAt: options.expectedCreatedAt ?? target?.createdAt,
               onLiveSessionsDestroyed,
               onArchiveDeletionCommitted,
@@ -8196,7 +8752,7 @@ async function archiveMultiRepoWorktreeAdmitted(
           },
         );
       }),
-    { telemetryParent: 'inherit' },
+    { deferBrowserRetirementPreparation: true, telemetryParent: 'inherit' },
   );
 }
 
@@ -8392,7 +8948,9 @@ async function computeWorktreeStats(
   diagnostics?: { diffStatsElapsedMs?: number },
 ): Promise<DiffStatsBatchResponseItem> {
   const workspace = await getStatsWorkspaceById(workspaceId);
-  const worktree = workspace.worktrees.find((entry) => entry.id === worktreeId);
+  const worktree = workspace.worktrees.find(
+    (entry) => entry.uuid === worktreeId,
+  );
 
   if (!(await isWorktreeObservationTarget(workspaceId, worktreeId)))
     return {
@@ -8859,13 +9417,15 @@ async function getAvailableWorktreeDiffStatsOnly(
   try {
     const workspace = await getWorkspaceById(workspaceId);
     const worktree = workspace.worktrees.find(
-      (entry) => entry.id === worktreeId,
+      (entry) => entry.uuid === worktreeId,
     );
     if (
       !worktree ||
       !(await isWorktreeReadAvailable(workspaceId, worktreeId))
     ) {
-      throw new Error(`Worktree ${worktreeId} is not ready`);
+      throw new Error(
+        `Worktree ${worktree ? worktreeNameOf(worktree) : worktreeId} is not ready`,
+      );
     }
 
     const resolveLocalBase = async (
@@ -8900,7 +9460,9 @@ async function getAvailableWorktreeDiffStatsOnly(
         getWorkspaceWorktreeRootRepoDir(workspaceId, worktreeId),
       );
       if (repositories.length === 0) {
-        throw new Error(`Worktree ${worktreeId} has no ready repositories`);
+        throw new Error(
+          `Worktree ${worktreeNameOf(worktree)} has no ready repositories`,
+        );
       }
       const results = await mapWithConcurrency(
         repositories,
@@ -8916,7 +9478,9 @@ async function getAvailableWorktreeDiffStatsOnly(
         (result): result is DiffStats => result !== null,
       );
       if (successful.length === 0) {
-        throw new Error(`Worktree ${worktreeId} repositories are unavailable`);
+        throw new Error(
+          `Worktree ${worktreeNameOf(worktree)} repositories are unavailable`,
+        );
       }
       stats = successful.reduce(
         (total, result): DiffStats => ({
@@ -8947,7 +9511,9 @@ export async function getWorktreeCliRecord(
   worktreeId: string,
 ): Promise<WorktreeCliRecord> {
   const workspace = await getWorkspaceById(workspaceId);
-  const worktree = workspace.worktrees.find((entry) => entry.id === worktreeId);
+  const worktree = workspace.worktrees.find(
+    (entry) => entry.uuid === worktreeId,
+  );
   if (!worktree) {
     throw new Error(`Worktree ${worktreeId} not found`);
   }
@@ -8961,7 +9527,12 @@ export async function getWorktreeCliRecord(
     workspaceId,
     workspaceName: workspace.name,
     workspaceType: workspace.type,
-    id: worktree.id,
+    id: worktree.uuid,
+    uuid: worktree.uuid,
+    displayName: worktree.displayName,
+    ...(worktree.storageKey === undefined
+      ? {}
+      : { storageKey: worktree.storageKey }),
     branchName: worktree.branchName,
     createdAt: worktree.createdAt,
     path,
@@ -8982,7 +9553,7 @@ export async function listWorktreeCliRows(
   const workspace = await getWorkspaceById(workspaceId);
   return settleAll(
     workspace.worktrees.map((worktree) =>
-      getWorktreeCliRecord(workspaceId, worktree.id),
+      getWorktreeCliRecord(workspaceId, worktree.uuid),
     ),
   );
 }
@@ -8996,7 +9567,7 @@ export async function listWorktreePipelineExecutions(options: {
   validateId(options.workspaceId, 'workspaceId');
   validateId(options.worktreeId, 'worktreeId');
   const workspace = await getWorkspaceById(options.workspaceId);
-  if (!workspace.worktrees.some((entry) => entry.id === options.worktreeId)) {
+  if (!workspace.worktrees.some((entry) => entry.uuid === options.worktreeId)) {
     throw new Error(`Worktree ${options.worktreeId} not found`);
   }
   const runtime = createCliExecutionRuntime({ cwd: process.cwd() });

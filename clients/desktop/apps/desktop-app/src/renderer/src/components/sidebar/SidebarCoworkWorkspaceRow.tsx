@@ -1,4 +1,4 @@
-import { ControlButton } from '@canopy/ui-shared/components';
+import { Button, ControlButton, MoreRow } from '@canopy/ui-shared/components';
 import {
   SidebarDropLine,
   SidebarWorkspaceFrame,
@@ -32,7 +32,7 @@ import type {
   SidebarSortMode,
   StandaloneChatMeta,
 } from '@canopy/desktop-shared/types';
-import { canDragSidebarRow, orderWorkEntryRows } from '@/lib/sidebar-ordering';
+import { canDragSidebarRow } from '@/lib/sidebar-ordering';
 import { SidebarSortMenuItems } from './SidebarSortMenuItems';
 import { coworkProjectMenuItems } from './cowork-project-menu-items';
 import { CHAT_UNIT_LABEL, CHAT_UNIT_LABEL_PLURAL } from '@canopy/protocol';
@@ -53,8 +53,6 @@ import {
   RailIconButton,
   SidebarFadePresence,
   SidebarPinnedBadge,
-  SidebarMoreRow,
-  SidebarToggleRow,
   WorkEntryRow,
   WorkEntryRowMenuItems,
   workEntryRowTestId,
@@ -74,10 +72,8 @@ import {
 import { useBackgroundTaskCounts } from '@/hooks/useBackgroundTaskCounts';
 import {
   useSidebarItemGroupsStore,
-  sidebarItemGroupScopeKey,
   observeCoworkSidebarEntries,
 } from '@/stores/sidebarItemGroupsStore';
-import type { SidebarItemGroup as GroupData } from '@canopy/protocol/sidebar';
 import { useSpaceNotificationControlsEnabled } from '@/hooks/useSpaceNotificationSidebarProps';
 import {
   spaceNotificationMenuStateFor,
@@ -86,6 +82,8 @@ import {
 } from '@/stores/spaceNotificationStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { ProjectIcon } from '../shared/ProjectIcon';
+import { useCoworkChatListSettingsStore } from '@/stores/coworkEarlierChatsStore';
+import { useCoworkChatList } from './useCoworkChatList';
 import {
   getChatTabAgentResponsePreview,
   useChatStore,
@@ -97,7 +95,10 @@ import {
   noteChatIntent,
   type ChatPrefetchTarget,
 } from '@/stores/chat/chat-prefetch';
-import { useSelectedCoworkEntryId } from './useSelectedCoworkEntryId';
+import {
+  useMorePageOpen,
+  useSelectedCoworkEntryId,
+} from './useSelectedCoworkEntryId';
 import {
   EMPTY_ARCHIVED_CONTAINERS,
   EMPTY_PENDING_ARCHIVED_CONTAINERS,
@@ -116,7 +117,6 @@ import {
 } from '@/stores/sharedContainersStore';
 import { withSelectionGroupItems } from '@canopy/ui-app';
 import {
-  ArchivedContainersNavLink,
   DEFAULT_MENU_ROW_STYLE,
   MenuRowStyleProvider,
   QUIET_MENU_ROW_STYLE,
@@ -129,27 +129,13 @@ import {
   type WorkEntryRemovalMode,
 } from '@canopy/ui-app/sidebar';
 import { WorkEntryRemovalConfirmDialog } from '../standalone-chat/WorkEntryRemovalConfirmDialog';
-import {
-  selectWorktreeHasLiveDelegates,
-  useDelegationActivityStore,
-} from '@/stores/delegationActivityStore';
-import {
-  removalBlockedReason,
-  recheckWorktreeRemovalBlockedReason,
-} from '@/stores/chat/close-guard';
-import {
-  selectWorktreeProviderBlocksClose,
-  useLiveBackgroundTaskStore,
-} from '@/stores/liveBackgroundTaskStore';
+import { useWorkEntryRemovalConfirmation } from './useWorkEntryRemovalConfirmation';
 import {
   scheduleStickyCollapseScrollAdjust,
   SidebarNoneFoundRow,
   CodeSidebarItemGroups,
-  buildSidebarItemGroupBlocks,
-  capSidebarItemGroupBlocks,
   WorktreeSortableStateContext,
   workEntryRecencyMs,
-  resolveSidebarSortMode,
   type CodeSidebarItemGroupCommands,
   type SidebarItemGroupBlock,
   SidebarSelectionRowsReporter,
@@ -171,9 +157,8 @@ import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
 import { openImportSessionModal } from '@/stores/importSessionModalStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
+import { DesktopBotsPinnedRows } from '@/components/bots/DesktopBotsPinnedRows';
 
-const EMPTY_ITEM_GROUPS: GroupData[] = [];
-const EMPTY_WORK_ENTRIES: CoworkWorkEntryMeta[] = [];
 const EMPTY_LEGACY_ARCHIVED: StandaloneChatMeta[] = [];
 const NO_MUTED_ENTRIES: ReadonlySet<string> = new Set();
 
@@ -538,9 +523,9 @@ function SidebarWorkEntryRowContent({
     (s) =>
       s.activeChatProjectId === workspaceId && s.activeWorkEntryId === entry.id,
   );
-  const selected = useNavigationStore((s) => s.activePage === 'chat')
-    ? selectedWorkEntry
-    : false;
+  const onChatPage = useNavigationStore((s) => s.activePage === 'chat');
+  const morePageOpen = useMorePageOpen();
+  const selected = onChatPage && !morePageOpen && selectedWorkEntry;
   const isPinnedCopy = pinnedSurface !== undefined;
   const rowTestId = `sidebar-work-entry-${entry.id}`;
   const selectionBinding = isPinnedCopy ? undefined : workEntryMultiSelect;
@@ -593,31 +578,21 @@ function SidebarWorkEntryRowContent({
       },
     );
   }, [entry.id, isPinnedCopy, sharedContainerInviteVisible, workspaceId]);
-  const [confirmingRemoval, setConfirmingRemoval] =
-    useState<WorkEntryRemovalMode | null>(null);
-  // The confirmation stays open, busy, until the removal settles: a removed
-  // entry unmounts with its row, and a failed one closes the dialog.
-  const [removalRequested, setRemovalRequested] = useState(false);
-  const [isRecheckingRemoval, setIsRecheckingRemoval] = useState(false);
-  const [removalCheckReason, setRemovalCheckReason] = useState<string>();
-  // Bumped whenever a pending confirmation stops being current (cancel,
-  // dismiss, a new confirmation, unmount), so a slow re-check cannot remove.
-  const removalAttemptRef = useRef(0);
-  useEffect(
-    () => (): void => {
-      removalAttemptRef.current += 1;
-    },
-    [],
-  );
-
-  useEffect(() => {
-    if (confirmingRemoval === null) return;
-    void useLiveBackgroundTaskStore
-      .getState()
-      .ensureWorktreesHydrated([
-        { projectId: workspaceId, worktreeId: entry.id },
-      ]);
-  }, [confirmingRemoval, entry.id, workspaceId]);
+  const {
+    removalDisabledReason,
+    confirmingRemoval,
+    begin: beginRemovalConfirmation,
+    cancel: cancelRemovalConfirmation,
+    confirm: handleConfirmRemoval,
+    busy: removalBusy,
+    blockedReason: removalBlockedNow,
+    confirmDisabled: isRecheckingRemoval,
+  } = useWorkEntryRemovalConfirmation({
+    workspaceId,
+    entryId: entry.id,
+    deleting,
+    onDelete,
+  });
 
   const entryKey = `${workspaceId}/${entry.id}`;
   // Live tab state wins for entries hydrated in the chat store (visited this
@@ -648,26 +623,11 @@ function SidebarWorkEntryRowContent({
         q.worktreeId === entry.id,
     ),
   );
-  // A chat in this entry with live managed delegates keeps the entry working
-  // (and unremovable) even after its own turn ended. Cowork chats key as
-  // `(workspaceId, workEntryId)`.
-  const hasLiveDelegates = useDelegationActivityStore((state) =>
-    selectWorktreeHasLiveDelegates(state, workspaceId, entry.id),
-  );
-  const hasLiveProviderWork = useLiveBackgroundTaskStore((state) =>
-    selectWorktreeProviderBlocksClose(state, workspaceId, entry.id),
-  );
   // A running turn draws the Working spinner; delegates and provider tasks
   // alone draw the background one (turn-state D15).
   const isThinking = liveStreaming ?? entry.hasActiveChat ?? false;
   const backgroundTasks =
     useBackgroundTaskCounts(workspaceId, [entry.id])[entry.id] ?? 0;
-  const removalDisabledReason = removalBlockedReason(
-    hasLiveDelegates ? 'delegates' : hasLiveProviderWork ? 'background' : null,
-  );
-  useEffect(() => {
-    if (removalDisabledReason === undefined) setRemovalCheckReason(undefined);
-  }, [removalDisabledReason]);
   const notificationControlsEnabled = useSpaceNotificationControlsEnabled();
   const spaceMuted = useSpaceNotificationStore(
     (state) =>
@@ -720,19 +680,6 @@ function SidebarWorkEntryRowContent({
     },
     [workspaceId, entry.id],
   );
-  const beginRemovalConfirmation = useCallback(
-    (mode: WorkEntryRemovalMode): void => {
-      removalAttemptRef.current += 1;
-      setRemovalCheckReason(undefined);
-      setRemovalRequested(false);
-      setConfirmingRemoval(mode);
-    },
-    [],
-  );
-  const cancelRemovalConfirmation = useCallback((): void => {
-    removalAttemptRef.current += 1;
-    setConfirmingRemoval(null);
-  }, []);
   const handleDeleteButton = useCallback(
     (): void => beginRemovalConfirmation('delete'),
     [beginRemovalConfirmation],
@@ -741,40 +688,6 @@ function SidebarWorkEntryRowContent({
     (): void => beginRemovalConfirmation('archive'),
     [beginRemovalConfirmation],
   );
-  const handleConfirmRemoval = useCallback(async (): Promise<void> => {
-    if (confirmingRemoval === null || removalRequested || deleting) return;
-    removalAttemptRef.current += 1;
-    const attempt = removalAttemptRef.current;
-    setIsRecheckingRemoval(true);
-    setRemovalCheckReason(undefined);
-    try {
-      const reason = await recheckWorktreeRemovalBlockedReason([
-        { projectId: workspaceId, worktreeId: entry.id },
-      ]);
-      if (attempt !== removalAttemptRef.current) return;
-      if (reason !== undefined) {
-        setRemovalCheckReason(reason);
-        return;
-      }
-      setRemovalRequested(true);
-      setIsRecheckingRemoval(false);
-      await onDelete(entry.id, { mode: confirmingRemoval });
-      // A removed entry has unmounted with its row by now; a failed one
-      // closes the dialog unless the user already started another attempt.
-      if (attempt !== removalAttemptRef.current) return;
-      setRemovalRequested(false);
-      setConfirmingRemoval(null);
-    } finally {
-      setIsRecheckingRemoval(false);
-    }
-  }, [
-    confirmingRemoval,
-    deleting,
-    entry.id,
-    onDelete,
-    removalRequested,
-    workspaceId,
-  ]);
   const handleTogglePinButton = useMemo(
     () =>
       onSetPinned === undefined
@@ -995,8 +908,8 @@ function SidebarWorkEntryRowContent({
           retentionDays={effectiveRetentionDays}
           rowTestId={rowTestId}
           pinnedSurface={pinnedSurface}
-          busy={removalRequested || deleting}
-          blockedReason={removalDisabledReason ?? removalCheckReason}
+          busy={removalBusy}
+          blockedReason={removalBlockedNow}
           // The re-check disables the action but keeps Cancel live, so the
           // user can still back out while it runs.
           confirmDisabled={isRecheckingRemoval}
@@ -1107,10 +1020,6 @@ function SidebarCoworkWorkspaceRowImpl({
   onMoveToOrganizationRequested,
   workEntryMultiSelect,
 }: SidebarCoworkWorkspaceRowProps): JSX.Element {
-  const [showAllEntries, setShowAllEntries] = useState(false);
-  // Early access: the list disclosure reads More / Less, with no count, and
-  // rows inside a group keep 1px between them like every other row.
-  const compactDisclosure = useLabsExperimentEnabled('sidebar');
   const navigate = useNavigationStore((s) => s.navigate);
   const openWorkspaceSettingsModal = useNavigationStore(
     (s) => s.openWorkspaceSettingsModal,
@@ -1120,7 +1029,6 @@ function SidebarCoworkWorkspaceRowImpl({
     (s) => s.activeChatProjectId,
   );
   const isActive = item.id === activeChatProjectId;
-  const activeWorkEntryId = useStandaloneChatStore((s) => s.activeWorkEntryId);
   const archiveOverlayChatId = useStandaloneChatStore(
     (s) => s.archiveOverlayChatId,
   );
@@ -1131,12 +1039,29 @@ function SidebarCoworkWorkspaceRowImpl({
   const expanded =
     hideWorkspaceHeader === true ? sectionCollapsed !== true : !item.collapsed;
   const toggleCollapsed = useProjectsStore((s) => s.toggleCollapsed);
+  // A refresh couldn't read this project's settings, so the row shows its
+  // last loaded state (CAN-7883). The warning rides the header instead of a
+  // second row, and Reload retries the list.
+  const loadFailed = useProjectsStore((s) =>
+    s.projectLoadWarnings.some(
+      (warning) =>
+        warning.code === 'workspace-load-failed' &&
+        warning.workspaceId === item.id,
+    ),
+  );
+  const [reloadingProjects, setReloadingProjects] = useState(false);
+  const reloadProjects = (): void => {
+    if (reloadingProjects) return;
+    setReloadingProjects(true);
+    // Without `requireSuccess` the load resolves after a failure too, which
+    // the store reports; the header only stops waiting.
+    void useProjectsStore
+      .getState()
+      .loadProjects({ silent: true })
+      .finally((): void => setReloadingProjects(false));
+  };
   const loadSidebarProjectEntries = useStandaloneChatStore(
     (s) => s.loadSidebarProjectEntries,
-  );
-  const renameWorkEntry = useStandaloneChatStore((s) => s.renameWorkEntry);
-  const setWorkEntryPinned = useStandaloneChatStore(
-    (s) => s.setWorkEntryPinned,
   );
   const setWorkspacePinned = useProjectsStore(
     (state) => state.setWorkspacePinned,
@@ -1144,119 +1069,47 @@ function SidebarCoworkWorkspaceRowImpl({
   const setWorkspaceItemSortMode = useProjectsStore(
     (state) => state.setWorkspaceItemSortMode,
   );
-  const setWorkEntryStatus = useStandaloneChatStore(
-    (s) => s.setWorkEntryStatus,
-  );
   const reorderWorkEntries = useStandaloneChatStore(
     (s) => s.reorderWorkEntries,
+  );
+  const renameWorkEntry = useStandaloneChatStore((s) => s.renameWorkEntry);
+  const setWorkEntryPinned = useStandaloneChatStore(
+    (s) => s.setWorkEntryPinned,
+  );
+  const setWorkEntryStatus = useStandaloneChatStore(
+    (s) => s.setWorkEntryStatus,
   );
   const deleteWorkEntry = useStandaloneChatStore((s) => s.deleteWorkEntry);
   const loadLegacyArchivedChats = useStandaloneChatStore(
     (s) => s.loadLegacyArchivedChats,
   );
 
-  // The active project's live Work Entry list when this row IS the active
-  // project, otherwise its lazily loaded sidebar snapshot. Returns a stable
-  // reference when unrelated projects change, so inactive rows don't
-  // re-render on every store update. Absent-key fallbacks MUST be the
-  // module-level EMPTY constants (a fresh [] per snapshot infinite-loops
-  // React's useSyncExternalStore).
-  const storedWorkEntries = useStandaloneChatStore((s) =>
-    isActive
-      ? s.workEntries
-      : (s.sidebarEntriesByProject[item.id] ?? EMPTY_WORK_ENTRIES),
-  );
-  const storedSidebarEntriesLoaded = useStandaloneChatStore(
-    (s) => s.sidebarEntriesByProject[item.id] !== undefined,
-  );
-  // Empty tasks stay out of the list, except the one open on the chat page: a
-  // task made with "+" shows right away, like a new code task does. That also
-  // covers an empty task a project switch opened, and the row drops out again
-  // once the user leaves the chat page or opens a sibling task.
-  // Only whether this project shows on the chat page: a move between pages
-  // must not re-render every other project's chat rows.
-  const isActiveOnChatPage = useNavigationStore(
-    (s) => isActive && s.activePage === 'chat',
-  );
-  const openEmptyEntryId = isActiveOnChatPage ? activeWorkEntryId : null;
-  // CAN-1074: pinned entries lead, then the tail follows the workspace's sort
-  // mode. Ordering happens before capping so a capped section (the Chats
-  // section's top rows) shows the head of the chosen order. New entries are
-  // prepended to the persisted manual order, so they stay visible under the
-  // cap in the default manual mode too.
-  const entrySortMode = resolveSidebarSortMode(item.itemSortMode);
-  const scope = useMemo(() => ({ workspaceLocalId: item.id }), [item.id]);
-  const scopeKey = sidebarItemGroupScopeKey(scope);
-  const itemGroups = useSidebarItemGroupsStore(
-    (state) => state.byScope[scopeKey] ?? EMPTY_ITEM_GROUPS,
-  );
-  useEffect(() => {
-    void useSidebarItemGroupsStore
-      .getState()
-      .hydrate(scope)
-      .catch(() => undefined);
-  }, [scope]);
+  const {
+    isActiveOnChatPage,
+    storedWorkEntries,
+    storedSidebarEntriesLoaded,
+    entrySortMode,
+    scope,
+    itemGroups,
+    visibleWorkEntries,
+    itemBlocks,
+    cappedBlocks,
+    earlierChats,
+  } = useCoworkChatList({
+    workspaceId: item.id,
+    itemSortMode: item.itemSortMode,
+    maxEntries,
+  });
   useEffect(() => {
     observeCoworkSidebarEntries(item.id, storedWorkEntries);
   }, [item.id, storedWorkEntries]);
-  const placementOrder = useSidebarItemGroupsStore(
-    (state) => state.orderByScope[scopeKey],
+  const publishChatListSettings = useCoworkChatListSettingsStore(
+    (state) => state.publish,
   );
-  const placedWorkEntries = useMemo(() => {
-    if (!placementOrder || entrySortMode !== 'manual') return storedWorkEntries;
-    const entries = new Map(
-      storedWorkEntries.map((entry) => [entry.id, entry]),
-    );
-    return [
-      ...placementOrder.flatMap((id) => {
-        const entry = entries.get(id);
-        entries.delete(id);
-        return entry ? [entry] : [];
-      }),
-      ...Array.from(entries.values()),
-    ];
-  }, [storedWorkEntries, placementOrder, entrySortMode]);
-  const visibleWorkEntries = useMemo(
-    () =>
-      orderWorkEntryRows(
-        placedWorkEntries.filter(
-          (entry) =>
-            entry.hasUserChanges === true ||
-            entry.pinned === true ||
-            entry.lastMessageAt !== undefined ||
-            entry.id === openEmptyEntryId,
-        ),
-        entrySortMode,
-      ),
-    [placedWorkEntries, openEmptyEntryId, entrySortMode],
-  );
-  const itemBlocks = useMemo(
-    () =>
-      buildSidebarItemGroupBlocks(
-        visibleWorkEntries.map((entry) => ({
-          rootId: entry.id,
-          itemIds: [entry.id],
-          pinned: entry.pinned,
-          recencyMs: workEntryRecencyMs(entry),
-        })),
-        itemGroups,
-        entrySortMode,
-        openEmptyEntryId ?? undefined,
-      ),
-    [visibleWorkEntries, itemGroups, entrySortMode, openEmptyEntryId],
-  );
-  const cappedBlocks = useMemo(
-    () =>
-      maxEntries === undefined || showAllEntries
-        ? { visible: itemBlocks, hidden: [] }
-        : capSidebarItemGroupBlocks(
-            itemBlocks,
-            maxEntries,
-            openEmptyEntryId ?? undefined,
-          ),
-    [itemBlocks, maxEntries, showAllEntries, openEmptyEntryId],
-  );
-  const hiddenEntryCount = cappedBlocks.hidden.length;
+  useEffect(() => {
+    if (maxEntries === undefined) return;
+    publishChatListSettings(item.id, { maxEntries });
+  }, [publishChatListSettings, item.id, maxEntries]);
 
   // Persisted rows may mount already expanded after a renderer reload. Load
   // inactive-project entries in that case instead of relying on an in-memory
@@ -1340,6 +1193,15 @@ function SidebarCoworkWorkspaceRowImpl({
   );
   const archivedOverviewOpen = useArchivedContainersStore(
     (s) => s.overview?.workspaceId === item.id,
+  );
+  // This project's More page, or an archived chat opened from it, is on
+  // screen. It is keyed by the project it was opened for, which need not be
+  // the active chat project. The page is read only while one is open here, so
+  // a move between pages renders no other project's row.
+  const morePageShown = useNavigationStore(
+    (s) =>
+      (archivedOverviewOpen || openContainerId !== null) &&
+      s.activePage === 'chat',
   );
 
   // Effective deletion-retention window for this workspace's work entries:
@@ -1814,6 +1676,9 @@ function SidebarCoworkWorkspaceRowImpl({
       mode={entrySortMode}
       commands={groupCommands}
       unitLabel={unitLabel}
+      // A group kept past the cap for its selected chat opens the More page,
+      // where the rest of its chats are, instead of expanding past the cap.
+      onRetainedGroupToggle={handleOpenArchivedOverview}
       rowGap="hairline"
       itemGap="hairline"
       // A drag of a selected entry carries the whole selection.
@@ -1974,7 +1839,7 @@ function SidebarCoworkWorkspaceRowImpl({
           type="button"
           onClick={handleToggleExpanded}
           aria-expanded={expanded}
-          aria-label={`${expanded ? 'Collapse' : 'Expand'} ${item.name}${item.pinned === true ? ', Pinned' : ''}`}
+          aria-label={`${expanded ? 'Collapse' : 'Expand'} ${item.name}${item.pinned === true ? ', Pinned' : ''}${loadFailed ? ", Couldn't load" : ''}`}
           data-workspace-drag-activator="label"
           data-testid={`sidebar-cowork-project-${item.id}-toggle${testIdSuffix}`}
           presentation="workspace-label-toggle"
@@ -1986,6 +1851,28 @@ function SidebarCoworkWorkspaceRowImpl({
             {item.name}
           </span>
         </ControlButton>
+
+        {loadFailed && (
+          <div
+            className="flex shrink-0 items-center gap-1.5 pr-1.5 text-xs"
+            data-testid={`sidebar-cowork-project-${item.id}-load-failed${testIdSuffix}`}
+          >
+            <span className="fg-secondary">Couldn't load</span>
+            <Button
+              variant="link"
+              disabled={reloadingProjects}
+              aria-label={`Reload ${item.name}`}
+              data-testid={`sidebar-cowork-project-${item.id}-reload${testIdSuffix}`}
+              onClick={(event): void => {
+                // The header's background click toggles the row.
+                event.stopPropagation();
+                reloadProjects();
+              }}
+            >
+              {reloadingProjects ? 'Reloading…' : 'Reload'}
+            </Button>
+          </div>
+        )}
 
         {item.pinned === true && (
           // Hidden while the hover actions overlay its pixels, like the
@@ -2149,6 +2036,11 @@ function SidebarCoworkWorkspaceRowImpl({
         </div>
       )}
 
+      {/* Bots pinned to this project (BOTS-08), only while Bots show. */}
+      {expanded && hideWorkspaceHeader !== true && (
+        <DesktopBotsPinnedRows projectId={item.id} />
+      )}
+
       {showsNoneFound && (
         <div className="mt-px">
           <SidebarNoneFoundRow
@@ -2167,52 +2059,26 @@ function SidebarCoworkWorkspaceRowImpl({
           <div className="flex flex-col gap-px">
             {renderBlocks(cappedBlocks.visible)}
           </div>
-          {maxEntries !== undefined &&
-            (hiddenEntryCount > 0 || showAllEntries) &&
-            (compactDisclosure ? (
-              // Early access: one more list row, 1px under the last entry
-              // like the gap between entries.
-              <div className="mt-px">
-                <SidebarMoreRow
-                  expanded={showAllEntries}
-                  onToggle={(): void => setShowAllEntries((shown) => !shown)}
-                  ariaLabel={
-                    showAllEntries
-                      ? `Show fewer ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`
-                      : `Show all ${visibleWorkEntries.length} ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`
-                  }
-                  testId={`sidebar-cowork-project-${item.id}-show-all`}
-                />
-              </div>
-            ) : (
-              <SidebarToggleRow
-                label={showAllEntries ? 'Show fewer' : 'Show all'}
-                expanded={showAllEntries}
-                onToggle={(): void => setShowAllEntries((shown) => !shown)}
-                ariaLabel={
-                  showAllEntries
-                    ? `Show fewer ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`
-                    : `Show all ${visibleWorkEntries.length} ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`
-                }
-                count={visibleWorkEntries.length}
-                testId={`sidebar-cowork-project-${item.id}-show-all`}
-                chevronTestId={`sidebar-cowork-project-${item.id}-show-all-chevron`}
-                countTestId={`sidebar-cowork-project-${item.id}-show-all-count`}
-              />
-            ))}
-
-          <ArchivedContainersNavLink
-            size={compactDisclosure ? 'row' : 'compact'}
+          {/* One More row: the chats past the cap and the archived and
+              deleted ones, all on the More page. */}
+          <MoreRow
             count={
+              // A chat being archived or deleted counts once, as the
+              // removal, even before it leaves the live list.
+              earlierChats.filter(
+                (chat) =>
+                  !pendingArchivedEntries.some(
+                    (entry) => entry.containerId === chat.id,
+                  ) && !archivedEntries.some((entry) => entry.id === chat.id),
+              ).length +
               archivedChats.length +
               archivedEntries.length +
               pendingArchivedEntries.length
             }
             selected={
-              isActiveOnChatPage &&
-              (archivedOverviewOpen ||
-                openContainerId !== null ||
-                archiveOverlayChatId !== null)
+              morePageShown ||
+              // The legacy single-chat archive belongs to the active project.
+              (isActiveOnChatPage && archiveOverlayChatId !== null)
             }
             onOpen={handleOpenArchivedOverview}
             testId={`sidebar-cowork-project-${item.id}-archived-link`}

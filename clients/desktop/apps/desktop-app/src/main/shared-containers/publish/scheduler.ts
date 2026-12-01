@@ -20,6 +20,7 @@ import {
 import { publishSharedContainerRevisionForTarget } from './dispatcher';
 import { getSharedContainerPublishErrorReason } from './errors';
 import { sharedContainerOwnerKey } from '../owner-scope';
+import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 
 export const SHARED_CONTAINER_PUBLISH_IDLE_DEBOUNCE_MS = 10_000;
 const MAX_RETRY_ATTEMPTS = 5;
@@ -240,7 +241,12 @@ export class SharedContainerPublishScheduler {
       await Promise.all(
         entries
           .filter((entry) => entry.isDirectory())
-          .map((entry) => this.scheduleKnown(projectId, entry.name)),
+          .map((entry) =>
+            this.scheduleKnown(
+              projectId,
+              worktreeIdForStorageKey(projectId, entry.name),
+            ),
+          ),
       );
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;

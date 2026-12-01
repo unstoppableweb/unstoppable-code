@@ -10,6 +10,7 @@ import type { EffectiveCapabilityGrants } from '@canopy/desktop-shared/node/capa
 import { cursorCanopyMcpServerNames } from '@canopy/desktop-shared/lib/cursor-mcp-tool-call';
 import type { ManagedDelegationSession } from '../agents/delegation/service';
 import type { AgentSessionOptions } from '../agents/types';
+import { artifactRepublishRuntimeFields } from '../agents/turn-account-resolution';
 import type { ApprovalSessionHandle } from '../approvals/approval-service';
 import { authorizeCursorMcpTool } from '../cursor/tool-approval';
 import { getMcpHttpProxyService } from '../mcp/http-proxy-service';
@@ -130,6 +131,8 @@ export async function openAntigravityAppTools(input: {
       projectId: options.projectId,
       worktreeId: options.worktreeId,
       chatId: options.chatId,
+      // CAN-8019: the automation turn's republish context.
+      ...artifactRepublishRuntimeFields(options),
       interfaceTools: options.interfaceTools ?? [],
       cwd: options.cwd,
       repoId: options.selectedRepoId,

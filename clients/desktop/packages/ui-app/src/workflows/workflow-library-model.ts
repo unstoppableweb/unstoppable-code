@@ -156,6 +156,67 @@ const LIBRARY_MENU_ORDER: readonly WorkflowLibraryAction[] = [
 /** Project filter value for rows that belong to no project. */
 export const WORKFLOW_NO_PROJECT = '__none__';
 
+/**
+ * Where a workflow runs, for the Library's Runs in column (CAN-8107). The
+ * host derives it from the workflow's steps and names the project; the view
+ * names only the built-in Bot, so a custom Bot or an unnamed project reads
+ * as a dash rather than an invented name.
+ */
+export type WorkflowLibraryRunsIn =
+  | { readonly kind: 'bot'; readonly botId: string; readonly name?: string }
+  | {
+      readonly kind: 'project';
+      readonly projectId: string;
+      readonly name?: string;
+    }
+  | { readonly kind: 'several' }
+  | { readonly kind: 'none' };
+
+/**
+ * Who made a workflow (BOTS-17), for the line under its name. The host
+ * derives it from its own record of who created the workflow and names the
+ * project; the view names only the built-in Bot, so a custom Bot reads as
+ * "a Bot" until Bot names reach the Library. `undefined` on a row means no
+ * known maker (saved before the record began, or a host that keeps none),
+ * and the row shows no line.
+ */
+export type WorkflowLibraryMaker =
+  | { readonly kind: 'you' }
+  | {
+      readonly kind: 'agent';
+      readonly projectId?: string;
+      readonly projectName?: string;
+    }
+  | { readonly kind: 'bot'; readonly botId: string; readonly name?: string };
+
+/** Who made a workflow's latest change, when an agent or Bot made it. */
+export type WorkflowLibraryChanger = Exclude<
+  WorkflowLibraryMaker,
+  { readonly kind: 'you' }
+>;
+
+/** The Made by filter: who made the workflows it keeps. */
+export type WorkflowLibraryMakerFilter = 'you' | 'agents' | 'bots';
+
+export const WORKFLOW_LIBRARY_MAKER_FILTERS: readonly WorkflowLibraryMakerFilter[] =
+  ['you', 'agents', 'bots'];
+
+export const WORKFLOW_LIBRARY_MAKER_LABELS: Readonly<
+  Record<WorkflowLibraryMakerFilter, string>
+> = {
+  you: 'You',
+  agents: 'Agents',
+  bots: 'Bots',
+};
+
+function makerFilterOf(
+  maker: WorkflowLibraryMaker | undefined,
+): WorkflowLibraryMakerFilter | undefined {
+  if (maker === undefined) return undefined;
+  if (maker.kind === 'you') return 'you';
+  return maker.kind === 'agent' ? 'agents' : 'bots';
+}
+
 export interface WorkflowLibraryRow {
   /** Stable and unique in the table: kind plus the backing locator. */
   readonly key: string;
@@ -211,6 +272,25 @@ export interface WorkflowLibraryRow {
   readonly actions: readonly WorkflowLibraryAction[];
   /** Why Run is disabled, as its accessible name. */
   readonly runUnavailableLabel?: string;
+  /**
+   * Runs in column (CAN-8107). `undefined` when the host has no target
+   * metadata for the row (pipelines, cloud rows): the cell shows a dash.
+   */
+  readonly runsIn?: WorkflowLibraryRunsIn;
+  /** The "Made by" line; `undefined` when no maker is known. */
+  readonly madeBy?: WorkflowLibraryMaker;
+  /**
+   * The quiet "Changed by" note (BOTS-17 D14): the agent or Bot whose change
+   * is the workflow's latest one and came after the person last opened it on
+   * this device. The host decides it; a change by the person never sets it.
+   */
+  readonly changedBy?: WorkflowLibraryChanger;
+  /**
+   * The "Added by" line of a schedule that runs no local user workflow
+   * (CAN-7409): who added it. `undefined` when the app itself did or no
+   * maker is known.
+   */
+  readonly addedBy?: WorkflowLibraryMaker;
 }
 
 export type WorkflowLibraryStatusFilter =
@@ -239,6 +319,8 @@ export interface WorkflowLibraryFilters {
   /** A project id, {@link WORKFLOW_NO_PROJECT}, or `null` for any. */
   readonly project: string | null;
   readonly source: WorkflowLibrarySource | null;
+  /** A row with no known maker matches no value. */
+  readonly madeBy: WorkflowLibraryMakerFilter | null;
 }
 
 export const EMPTY_WORKFLOW_LIBRARY_FILTERS: WorkflowLibraryFilters = {
@@ -247,6 +329,7 @@ export const EMPTY_WORKFLOW_LIBRARY_FILTERS: WorkflowLibraryFilters = {
   status: null,
   project: null,
   source: null,
+  madeBy: null,
 };
 
 export function workflowLibraryFiltersActive(
@@ -257,7 +340,8 @@ export function workflowLibraryFiltersActive(
     filters.triggers.length > 0 ||
     filters.status !== null ||
     filters.project !== null ||
-    filters.source !== null
+    filters.source !== null ||
+    filters.madeBy !== null
   );
 }
 
@@ -270,6 +354,7 @@ export function countActiveLibraryFacets(
     filters.status !== null,
     filters.project !== null,
     filters.source !== null,
+    filters.madeBy !== null,
   ].filter(Boolean).length;
 }
 
@@ -405,6 +490,8 @@ export function filterLibraryRows(
       return false;
     }
     if (filters.source !== null && row.source !== filters.source) return false;
+    if (filters.madeBy !== null && makerFilterOf(row.madeBy) !== filters.madeBy)
+      return false;
     return filters.query.trim() === '' || matchesQuery(row, filters.query);
   });
 }
@@ -413,6 +500,7 @@ export interface WorkflowLibraryFacetCounts {
   readonly triggers: Readonly<Record<WorkflowTriggerKind, number>>;
   readonly statuses: Readonly<Record<WorkflowLibraryStatusFilter, number>>;
   readonly sources: Readonly<Record<WorkflowLibrarySource, number>>;
+  readonly makers: Readonly<Record<WorkflowLibraryMakerFilter, number>>;
   /** Keyed by project id, plus {@link WORKFLOW_NO_PROJECT}. */
   readonly projects: Readonly<Record<string, number>>;
 }
@@ -444,6 +532,11 @@ export function countLibraryFacets(
     'built-in': 0,
     shared: 0,
   };
+  const makers: Record<WorkflowLibraryMakerFilter, number> = {
+    you: 0,
+    agents: 0,
+    bots: 0,
+  };
   const projects: Record<string, number> = {};
   for (const row of rows) {
     for (const trigger of new Set(row.triggers)) triggers[trigger] += 1;
@@ -451,11 +544,13 @@ export function countLibraryFacets(
       if (matchesStatus(row, status)) statuses[status] += 1;
     }
     sources[row.source] += 1;
+    const maker = makerFilterOf(row.madeBy);
+    if (maker !== undefined) makers[maker] += 1;
     for (const project of new Set(rowProjects(row))) {
       projects[project] = (projects[project] ?? 0) + 1;
     }
   }
-  return { triggers, statuses, sources, projects };
+  return { triggers, statuses, sources, makers, projects };
 }
 
 function compareNames(a: WorkflowLibraryRow, b: WorkflowLibraryRow): number {
@@ -679,7 +774,8 @@ export function describeNoLibraryMatches(
     filters.triggers.length > 1 ||
     filters.status !== null ||
     filters.project !== null ||
-    filters.source !== null;
+    filters.source !== null ||
+    filters.madeBy !== null;
   if (query === '' && trigger === undefined) parts.push('these filters');
   else if (others) parts.push('and these filters');
   return parts.join(' ');

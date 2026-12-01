@@ -103,6 +103,29 @@
     },
     {
       "group": "reads",
+      "name": "chat.list resolves a trimmed, case-insensitive worktree name",
+      "requires": ["chat.list"],
+      "args": {
+        "action": {
+          "type": "chat.list",
+          "inWorktreeId": " T2 ",
+          "includeArchived": true
+        }
+      },
+      "expect": {
+        "isError": false,
+        "json": {
+          "ok": true,
+          "result": {
+            "chats": [
+              { "chatId": "c3", "worktreeId": "t2", "state": "archived" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "group": "reads",
       "name": "chat.get returns the chat and its latest response",
       "requires": ["chat.get"],
       "args": { "action": { "type": "chat.get", "chatId": "c2" } },

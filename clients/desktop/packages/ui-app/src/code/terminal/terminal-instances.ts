@@ -73,6 +73,13 @@ export interface TerminalInstanceEntry {
   pendingReplayWrites: number;
   /** True once the renderer has successfully completed `terminalAttach`. */
   attached: boolean;
+  /**
+   * What the attach replies' producer said of the history painted here
+   * (CAN-8024): `partial` until a reply says it is `available`, which then
+   * repaints it in place, or until a reply without the field. `unknown`
+   * when no reply said either.
+   */
+  heldHistory: 'unknown' | 'partial' | 'complete';
   /** Lazily-installed xterm input subscription used by `TerminalPane`. */
   inputDisposable: IDisposable | null;
   /** Pane-owned transport pipeline; replaced atomically on cached remount. */
@@ -115,6 +122,7 @@ export function getOrCreateInstance(terminalId: string): TerminalInstanceEntry {
     lastReplayedSeq: -1,
     pendingReplayWrites: 0,
     attached: false,
+    heldHistory: 'unknown',
     inputDisposable: null,
     outputDisposable: null,
   };

@@ -303,6 +303,7 @@ const PAGE_SPECS: Readonly<
         'google-subscription',
         'codex-account-notice',
         'model-selection-notice',
+        'model-replaced-notice',
       ],
     },
     {

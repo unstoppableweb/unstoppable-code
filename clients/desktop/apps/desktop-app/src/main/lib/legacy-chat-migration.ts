@@ -338,7 +338,13 @@ export async function loadLegacyChatMigrationSource(
   // disagree about a chat, the newer component wins (restored chats stay
   // live, chats archived in the hole stay archived); a chat present in either
   // file is kept. The complete source is retained as evidence below.
-  const recovering = gap !== undefined;
+  // A scope whose tabs or archives family was set aside as unrecoverable
+  // (CAN-7851) recovers the same way: records for chats only that family held
+  // are skipped and counted, never thrown (CAN-8009).
+  const quarantined = sourceFiles.some((file) =>
+    /\.unrecoverable-\d+$/.test(file),
+  );
+  const recovering = gap !== undefined || quarantined;
   const archivedIds = new Set(archives.archived.map((entry) => entry.tab.id));
   const tabsBase: ChatTabsFile =
     recovering && staleComponent === 'tabs'

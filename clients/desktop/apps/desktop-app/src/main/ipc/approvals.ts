@@ -39,6 +39,10 @@ import { readWorkspaceApprovalsManifest } from '../lib/workspace-approvals-manif
 import { markGlobalApprovalRulesChanged } from '../approvals/rule-revisions';
 import { isApprovalPromptDecision } from '../approvals/approval-decision-validation';
 import { isApprovalMode } from '@canopy/desktop-shared/lib/approval-engine';
+import {
+  isRemoteBridgeSender,
+  remoteBridgeCommitGuard,
+} from '../remote-control/host/bridge-window';
 
 type ApprovalModeSetter = (req: ApprovalModeSetRequest) => Promise<void>;
 
@@ -73,6 +77,29 @@ export function setApprovalOwnerResolver(
 function approvalOwnersFor(sender: object): object[] {
   const mirrored = approvalOwnerResolver?.(sender) ?? sender;
   return mirrored === sender ? [sender] : [sender, mirrored];
+}
+
+/**
+ * A remote controller's bridge answers only a chat's approval, with the rule
+ * this computer builds from it (CAN-7865); this computer's windows as before.
+ */
+function isRemoteResponder(sender: object): boolean {
+  return (
+    'id' in sender &&
+    typeof sender.id === 'number' &&
+    isRemoteBridgeSender({ id: sender.id })
+  );
+}
+
+/**
+ * False once a remote controller's pairing is gone or its bridge closed, so
+ * an answer in flight then settles nothing (CAN-7865). True for this
+ * computer's own windows.
+ */
+function remotePairingHolds(sender: object): boolean {
+  if (!('id' in sender) || typeof sender.id !== 'number') return true;
+  const guard = remoteBridgeCommitGuard({ id: sender.id });
+  return guard === undefined || guard();
 }
 
 function responderIdOf(sender: object): string {
@@ -121,7 +148,8 @@ export function registerApprovalHandlers(): void {
       validateId(req.projectId, 'projectId');
       validateId(req.worktreeId, 'worktreeId');
       validateId(req.chatId, 'chatId');
-      if (!isApprovalPromptDecision(req.decision)) {
+      const remote = isRemoteResponder(event.sender);
+      if (!isApprovalPromptDecision(req.decision, { hostTarget: remote })) {
         throw new Error('Invalid approval decision');
       }
       if (
@@ -130,12 +158,14 @@ export function registerApprovalHandlers(): void {
       ) {
         throw new Error('Invalid approval policy revision');
       }
+      if (!remotePairingHolds(event.sender)) return false;
       return resolveApproval(
         req.requestId,
         req.decision,
         {
           id: responderIdOf(event.sender),
           owners: approvalOwnersFor(event.sender),
+          remote,
         },
         req,
         req.policyRevision,
@@ -150,12 +180,14 @@ export function registerApprovalHandlers(): void {
       validateId(req.projectId, 'projectId');
       validateId(req.worktreeId, 'worktreeId');
       validateId(req.chatId, 'chatId');
+      if (!remotePairingHolds(event.sender)) return false;
       return resolveApproval(
         req.requestId,
         { behavior: 'deny', scope: 'once' },
         {
           id: responderIdOf(event.sender),
           owners: approvalOwnersFor(event.sender),
+          remote: isRemoteResponder(event.sender),
         },
         req,
         undefined,
@@ -174,11 +206,11 @@ export function registerApprovalHandlers(): void {
       validateId(req.projectId, 'projectId');
       validateId(req.worktreeId, 'worktreeId');
       validateId(req.chatId, 'chatId');
-      // `mode` now reaches durable GLOBAL policy through the sticky-default
-      // write-back (CAN-3055), and `normalizeApprovalDefaults` falls back per
-      // key to the Full Access product default rather than to the previously
-      // persisted value — so an unvalidated mode would silently escalate a
-      // user's persisted Ask instead of being confined to one tab.
+      // `mode` reaches this chat's durable approval state, and malformed
+      // persisted modes do not always fail closed (CAN-3055), so an
+      // unvalidated mode could widen what the chat may do without asking.
+      // Changing the mode in a chat no longer writes the default permission
+      // mode (Settings, Permissions, 2026-11-23).
       if (!isApprovalMode(req.mode)) {
         throw new Error(`Invalid approval mode: ${String(req.mode)}`);
       }

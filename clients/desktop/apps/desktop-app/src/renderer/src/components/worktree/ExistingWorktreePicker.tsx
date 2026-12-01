@@ -123,6 +123,7 @@ export function ExistingWorktreePicker({
   // sidebar (these worktrees render there too), keyed by `${projectId}/${id}`.
   // Reuse that cache instead of recomputing per-candidate git stats backend-side.
   const diffStats = useProjectsStore((s) => s.diffStats);
+  const projects = useProjectsStore((s) => s.projects);
   // Per-workspace expand/collapse state; all groups start expanded.
   const [collapsedWorkspaceIds, setCollapsedWorkspaceIds] = useState<
     ReadonlySet<string>
@@ -248,6 +249,16 @@ export function ExistingWorktreePicker({
                           selected !== null &&
                           selected.workspaceId === candidate.workspaceId &&
                           selected.worktreeId === candidate.worktreeId;
+                        const project = projects.find(
+                          (entry) => entry.id === candidate.workspaceId,
+                        );
+                        const worktreeName =
+                          project && project.type !== 'cowork'
+                            ? (project.worktrees.find(
+                                (entry) => entry.uuid === candidate.worktreeId,
+                              )?.displayName ??
+                              getDisplayName(candidate.branchName))
+                            : getDisplayName(candidate.branchName);
                         const rowButton = (
                           <ListRow
                             onClick={() => onSelect(candidate)}
@@ -255,7 +266,7 @@ export function ExistingWorktreePicker({
                             selected={isSelected}
                             data-testid={`existing-worktree-picker-option-${candidate.workspaceId}-${candidate.worktreeId}`}
                             aria-pressed={isSelected}
-                            description={candidate.worktreeId}
+                            description={worktreeName}
                             trailing={
                               hasLineChanges ? (
                                 <DiffCounts stats={candidateStats} compact />

@@ -15,9 +15,10 @@ import {
   navigateToWorkspaceReadinessChat,
 } from '@/lib/workspaceReadinessLauncher';
 import {
+  createWorkspaceReadinessLaunchResolver,
   launchedReadinessFixesForTarget,
-  launchedReadinessFixKey,
-  type LaunchedReadinessFix,
+  readinessLaunchRoute,
+  type WorkspaceReadinessLaunchResolution,
 } from '@/lib/workspaceReadinessLaunches';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import {
@@ -30,6 +31,7 @@ import {
   snapshotWorkspaceReadinessLaunches,
   useWorkspaceReadinessLaunchStore,
 } from '@/stores/workspaceReadinessLaunchStore';
+import { useProjectsStore } from '@/stores/projectsStore';
 import { Button, LoadingSpinner } from '../shared';
 import {
   Stack,
@@ -76,6 +78,11 @@ export function WorkspaceReadinessRecommendations({
   const launchRecords = useWorkspaceReadinessLaunchStore(
     (state) => state.records,
   );
+  const projects = useProjectsStore((state) => state.projects);
+  const launchResolver = useMemo(
+    () => createWorkspaceReadinessLaunchResolver(projects),
+    [projects],
+  );
   const missingChats = useWorkspaceReadinessMissingChats(launchRecords);
   useWorkspaceReadinessLaunchReconciliation();
   const loadGeneration = useRef(0);
@@ -87,9 +94,13 @@ export function WorkspaceReadinessRecommendations({
     const generation = loadGeneration.current + 1;
     loadGeneration.current = generation;
     setLoadState('loading');
+    // Read the inventory now: a projects update must not restart the audit.
     const launchSnapshot = snapshotWorkspaceReadinessLaunches(
       workspaceId,
       worktreeId,
+      createWorkspaceReadinessLaunchResolver(
+        useProjectsStore.getState().projects,
+      ),
     );
     try {
       const response = await window.api.getWorkspaceReadiness({
@@ -155,21 +166,25 @@ export function WorkspaceReadinessRecommendations({
 
   const launchFor = (
     issue: WorkspaceReadinessIssue,
-  ): LaunchedReadinessFix | undefined =>
+  ): WorkspaceReadinessLaunchResolution | undefined =>
     selectWorkspaceReadinessLaunch(
       { records: launchRecords },
       workspaceId,
       worktreeId,
       workspaceReadinessIssueKey(issue),
+      launchResolver,
     );
 
-  const handleView = async (launched: LaunchedReadinessFix): Promise<void> => {
+  const handleView = async (
+    launched: WorkspaceReadinessLaunchResolution,
+  ): Promise<void> => {
     // Dismiss first so the chat is not opened behind this surface.
     if (!(await onViewConversation())) return;
+    const route = readinessLaunchRoute(launched);
     await navigateToWorkspaceReadinessChat(
-      workspaceId,
-      launched.worktreeId,
-      launched.chatId,
+      route.workspaceId,
+      route.worktreeId,
+      launched.saved.record.chatId,
     );
   };
 
@@ -178,6 +193,7 @@ export function WorkspaceReadinessRecommendations({
     launchRecords,
     workspaceId,
     worktreeId,
+    launchResolver,
   ).length;
   useCurrentUiStateReporter('workspaceReadiness.settings', {
     surface: 'settings',
@@ -246,7 +262,7 @@ export function WorkspaceReadinessRecommendations({
             const launched = launchFor(issue);
             const chatMissing =
               launched !== undefined &&
-              missingChats.includes(launchedReadinessFixKey(launched));
+              missingChats.includes(launched.saved.key);
             return (
               <div
                 key={key}
@@ -354,9 +370,7 @@ export function WorkspaceReadinessRecommendations({
                       const launched = launchFor(issue);
                       const chatMissing =
                         launched !== undefined &&
-                        missingChats.includes(
-                          launchedReadinessFixKey(launched),
-                        );
+                        missingChats.includes(launched.saved.key);
                       return (
                         <Surface variant="inset" key={key}>
                           <div className="flex items-center justify-between gap-4 px-3 py-3">

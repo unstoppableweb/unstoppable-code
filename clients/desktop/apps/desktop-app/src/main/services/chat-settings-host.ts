@@ -1,5 +1,6 @@
 import type {
   AgentModelConfig,
+  ChatCommandRequest,
   ChatCommandResult,
   ChatStateCommandPort,
   ChatTabSettingsPatch,
@@ -61,19 +62,25 @@ export function createCoreChatSettingsHost(
       dependencies.withChatSettingsLock(change.target, async () => {
         const { planMode, thinkingLevel, speed, target } = change;
         let modelConfig: AgentModelConfig | undefined;
+        let markExplicitEffort = false;
         if (thinkingLevel !== undefined || speed !== undefined) {
-          const current = (await dependencies.readTab(target))?.modelConfig;
-          modelConfig = { ...current };
-          if (thinkingLevel !== undefined)
+          const current = await dependencies.readTab(target);
+          modelConfig = { ...current?.modelConfig };
+          if (thinkingLevel !== undefined) {
             modelConfig.thinkingLevel = thinkingLevel;
+            markExplicitEffort =
+              current?.defaultStampModel !== undefined &&
+              !current.modelExplicitlyChosen;
+          }
           if (speed !== undefined)
             modelConfig = withCodexSpeed(modelConfig, speed);
         }
         const patch: ChatTabSettingsPatch = {
           ...(planMode === undefined ? {} : { planMode }),
           ...(modelConfig === undefined ? {} : { modelConfig }),
+          ...(markExplicitEffort ? { thinkingLevelExplicit: true } : {}),
         };
-        const result = await port.command({
+        const request: ChatCommandRequest = {
           schemaVersion: 1,
           commandId: change.commandId,
           projectId: target.projectId,
@@ -90,13 +97,24 @@ export function createCoreChatSettingsHost(
             tabId: target.chatId,
             patch,
           },
-        });
+        };
+        // Another computer's change commits with its guards (its pairing,
+        // checked again as it publishes).
+        const result = await (change.remote
+          ? port.command(request, change.remote.executionOptions)
+          : port.command(request));
         if (
           result.outcome !== 'applied' &&
           result.outcome !== 'already_applied' &&
           result.outcome !== 'not_found'
         )
           return result;
+        // Another computer's change reaches the live session only in the call
+        // whose commit applied it, under that commit's pairing check: one for
+        // a chat with no tab saved nothing, and a retry of one already saved
+        // answers already_applied and changes nothing live (CAN-8142). An
+        // effect that threw is repaired by the next change or a restart.
+        if (change.remote && result.outcome !== 'applied') return result;
         const tab =
           result.outcome === 'not_found'
             ? undefined

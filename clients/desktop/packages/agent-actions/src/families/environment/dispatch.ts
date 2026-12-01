@@ -8,6 +8,7 @@ import {
   portErrorResponse,
   runIdempotentWrite,
 } from '../../action-support';
+import type { WorktreeReferenceResult } from '@canopy/protocol/worktree-reference';
 import type { AgentActionLimitsPort } from '../../limits';
 import {
   AgentPortError,
@@ -19,6 +20,10 @@ import {
   type AgentStartChatReceipt,
 } from '../../port/environment-port';
 import type { AgentChatWatcherPort } from '../../port/watcher-port';
+import {
+  resolveWorkspaceWorktreeReference,
+  type ListedWorktreeReference,
+} from '../../port/worktree-reference';
 import type { AgentActionReceiptStore } from '../../receipts';
 import type { AgentActionToolResult } from '../../tools/definition';
 import type { AgentActionResponse } from '../../response';
@@ -262,25 +267,48 @@ export function createEnvironmentActionFamily<H>(
   };
 
   const chatList: Dispatcher<H, 'chat.list'> = async (action, scope, call) => {
-    const worktreeId = action.inWorktreeId ?? scope.worktreeId;
+    let worktreeId = action.inWorktreeId ?? scope.worktreeId;
     if (worktreeId !== scope.worktreeId) {
-      const notInWorkspace = agentActionError(
-        call,
-        'invalid_target',
-        `Worktree ${worktreeId} is not in the current workspace.`,
-      );
+      const notInWorkspace = (
+        candidates: readonly string[] = [],
+      ): AgentActionResponse =>
+        agentActionError(
+          call,
+          'invalid_target',
+          `Worktree ${worktreeId} is not in the current workspace.${
+            candidates.length > 0
+              ? ` Active worktrees: ${candidates.join(', ')}.`
+              : ''
+          }`,
+        );
+      const isNotFound = (error: unknown): boolean =>
+        error instanceof AgentPortError && error.code === 'not_found';
       try {
         const worktree = await port.query(
           'core.worktree.get',
           { scope: { workspaceId: scope.workspaceId }, worktreeId },
           call,
         );
-        if (worktree.workspaceId !== scope.workspaceId) return notInWorkspace;
+        if (worktree.workspaceId !== scope.workspaceId) return notInWorkspace();
       } catch (error) {
-        if (error instanceof AgentPortError && error.code === 'not_found') {
-          return notInWorkspace;
+        if (!isNotFound(error)) throw error;
+        // Not an ID: try it as a worktree name or UUID.
+        let resolved: WorktreeReferenceResult<ListedWorktreeReference>;
+        try {
+          resolved = await resolveWorkspaceWorktreeReference(
+            port,
+            scope.workspaceId,
+            worktreeId,
+            call,
+          );
+        } catch (listError) {
+          if (isNotFound(listError)) return notInWorkspace();
+          throw listError;
         }
-        throw error;
+        if (resolved.kind === 'not-found') {
+          return notInWorkspace(resolved.candidates);
+        }
+        worktreeId = resolved.row.worktreeId;
       }
     }
     const page = await port.query(

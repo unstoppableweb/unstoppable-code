@@ -37,6 +37,13 @@ export const REMOTE_IPC_CHANNELS = {
   appAdvisorToolResponse: 'app-advisor:tool-response',
   appAdvisorWatcherDelete: 'app-advisor:watcher-delete',
   appAdvisorWindowRendererReady: 'app-advisor:window-renderer-ready',
+  // CAN-7400: the Bot registry read for a host that announces `bots`.
+  botsList: 'bots:list',
+  // CAN-8299: Archive and Unarchive a custom Bot, and the running archive's
+  // steps, for a host that announces `botsArchive`.
+  botsArchive: 'bots:archive',
+  botsArchiveProgress: 'bots:archive-progress',
+  botsUnarchive: 'bots:unarchive',
   // The fixed sign-in commands' text stream (no resize: see the browser
   // sign-in policy in `./browser-arguments`).
   authTerminalExit: 'auth-terminal:exit',

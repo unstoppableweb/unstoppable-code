@@ -76,6 +76,7 @@ import { readWorkspaceConfig } from './workspace-persistence';
 import { observeWorktreeGit } from './worktree-git-observations';
 import type { BrowserWindow } from 'electron';
 import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 
 const VERIFY_TAIL_MAX_CHARS = 4000;
 const VERIFY_MAX_BUFFER_BYTES = 1024 * 1024 * 16;
@@ -1809,7 +1810,11 @@ async function processChild(argsIn: ProcessChildArgs): Promise<void> {
     await deps.setWorktreeGrouping(projectId, created.id);
   }
 
-  const childWorktreeId = child.worktreeId;
+  // Keep the map's saved reference for checkpoints; route with the current ID.
+  const childWorktreeId = worktreeIdForSavedReference(
+    projectId,
+    child.worktreeId,
+  );
   const childCwd = await deps.resolveChildWorktreePath(childWorktreeId);
 
   // 2. Carve ---------------------------------------------------------------

@@ -15,6 +15,8 @@ export function buildCodexSessionDynamicToolSpecs(options: {
   interfaceTools: readonly InterfaceToolName[];
   /** Only for a session that passed the Ledger exposure gate. */
   includeLedger?: boolean;
+  /** Only for a Bot chat session that started with the memory tools. */
+  includeAppAdvisorMemory?: boolean;
   /** Only for an interactive root chat with secret requests on. */
   includeSecretRequests?: boolean;
   toolSchemaProfile: AiGatewayToolSchemaProfile;
@@ -22,6 +24,7 @@ export function buildCodexSessionDynamicToolSpecs(options: {
   if (options.assistantMode === 'app-advisor') {
     return buildAppAdvisorDynamicToolSpecs({
       includeLedger: options.includeLedger === true,
+      includeMemory: options.includeAppAdvisorMemory === true,
       includeUiState: options.interfaceTools.includes(
         'ui.get_current_ui_state',
       ),

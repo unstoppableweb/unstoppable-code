@@ -14,7 +14,11 @@ import type {
   PreferencesUpdater,
   StoredPreferencesPayloadRead,
 } from '../repository';
-import { normalizePersistableModelSelection } from './model-normalizers';
+import { isRecord } from './field-normalizers';
+import {
+  isLocalModelChoice,
+  normalizePersistableModelSelection,
+} from './model-normalizers';
 import { preferencesNormalizationEnvironment } from './normalization-environment';
 
 export const APPROVAL_DEFAULTS_FULL_ACCESS_MIGRATION_KEY =
@@ -65,6 +69,12 @@ export interface ChatSummaryModelSelectionMigrationSnapshot {
   model?: unknown;
   readError?: boolean;
   source?: 'primary' | 'last-good';
+  /**
+   * The payload already stores the Models choices (`taskModels`; Settings,
+   * Models). Its model keys then say what those choices are, not what a
+   * profile from before them held, so the migration changes no choice.
+   */
+  storesTaskModels?: boolean;
 }
 
 export interface LocalMemoryModelMigrationSnapshot {
@@ -80,6 +90,8 @@ export interface LocalMemoryModelMigrationSnapshot {
   summaryModel?: unknown;
   summaryModelSetByUser?: unknown;
   summaryThinkingLevel?: unknown;
+  /** As {@link ChatSummaryModelSelectionMigrationSnapshot.storesTaskModels}. */
+  storesTaskModels?: boolean;
 }
 
 export interface PreferenceMigrationSnapshots {
@@ -126,6 +138,12 @@ export function createPreferenceFormatMigrations(ports: {
   store: PreferenceMigrationStore;
 }): PreferenceFormatMigrations {
   const { ledger, store } = ports;
+  /**
+   * Whether the chat title migration was already recorded when this process
+   * first reached it: an earlier launch ran it, and may have stopped before
+   * the memory-model migration that follows it.
+   */
+  let chatSummaryRecordedByEarlierLaunch: boolean | undefined;
   function chatSummaryModelSelectionSnapshot(
     read: StoredPreferencesPayloadRead,
   ): ChatSummaryModelSelectionMigrationSnapshot {
@@ -141,6 +159,7 @@ export function createPreferenceFormatMigrations(ports: {
           ? read.payload.summaryModelSetByUser
           : undefined,
       model: read.payload.summaryModel,
+      storesTaskModels: isRecord(read.payload.taskModels),
     };
   }
 
@@ -150,15 +169,30 @@ export function createPreferenceFormatMigrations(ports: {
   }
 
   /**
-   * Materialize whether a legacy chat-summary model was user-selected before
-   * every subsequent preference write serializes the full normalized object.
+   * Keeps a legacy chat title model the person chose, when it is a local
+   * (Ollama) one, before a preference write serializes the normalized object.
+   *
+   * Settings, Models merged the chat title model into the Small tasks row,
+   * which also sets handoffs, summaries, plan diagrams, schedules and If
+   * Commands. A profile from before it starts that row on Automatic; only a
+   * saved local model is carried, so chat text is not moved to a hosted
+   * provider (see `migratedSmallTasksModel`, which counts a title model only
+   * once the stored marker says it was chosen; here a profile without the
+   * marker chose any model other than the old defaults). A hosted title
+   * model is not carried: written as before, it would become the model of
+   * tasks it was never chosen for. Decided against the preferences the
+   * serialized update read: a row that already holds a model (the local
+   * handoff model comes first) and the choices a Models-era profile stores
+   * are left as they are.
    */
   async function migrateChatSummaryModelSelection(
     capturedSnapshot?: ChatSummaryModelSelectionMigrationSnapshot,
   ): Promise<void> {
-    if (await ledger.hasRun(CHAT_SUMMARY_MODEL_SELECTION_MIGRATION_KEY)) {
-      return;
-    }
+    const recorded = await ledger.hasRun(
+      CHAT_SUMMARY_MODEL_SELECTION_MIGRATION_KEY,
+    );
+    chatSummaryRecordedByEarlierLaunch ??= recorded;
+    if (recorded) return;
 
     const snapshot =
       capturedSnapshot ??
@@ -174,20 +208,24 @@ export function createPreferenceFormatMigrations(ports: {
     if (store.peekLoadError() && snapshot.source !== 'last-good') {
       return;
     }
-    const normalizedPersistedModel = normalizePersistableModelSelection(
-      snapshot.model,
+    const model = normalizePersistableModelSelection(snapshot.model);
+    const chosen =
+      model !== null && (snapshot.marker ?? !SEEDED_SUMMARY_MODELS.has(model));
+    const carried =
+      model !== null &&
+      chosen &&
+      snapshot.storesTaskModels !== true &&
+      isLocalModelChoice(model)
+        ? model
+        : null;
+    // Through the serialized update even with nothing to carry, as before:
+    // a profile that cannot be saved refuses it, and the migration stays
+    // unrecorded for the next launch.
+    await store.update((latest) =>
+      carried !== null && latest.taskModels.smallTasks === null
+        ? { summaryModel: carried, summaryModelSetByUser: true }
+        : null,
     );
-
-    await store.update(() => ({
-      ...(normalizedPersistedModel === null
-        ? {}
-        : { summaryModel: normalizedPersistedModel }),
-      summaryModelSetByUser:
-        normalizedPersistedModel === null
-          ? false
-          : (snapshot.marker ??
-            !SEEDED_SUMMARY_MODELS.has(normalizedPersistedModel)),
-    }));
     await ledger.markRun(CHAT_SUMMARY_MODEL_SELECTION_MIGRATION_KEY);
   }
 
@@ -454,6 +492,7 @@ export function createPreferenceFormatMigrations(ports: {
       summaryModel: read.payload.summaryModel,
       summaryModelSetByUser: read.payload.summaryModelSetByUser,
       summaryThinkingLevel: read.payload.summaryThinkingLevel,
+      storesTaskModels: isRecord(read.payload.taskModels),
     };
   }
 
@@ -520,16 +559,60 @@ export function createPreferenceFormatMigrations(ports: {
       snapshot.localMemoryModelSetByUser === true
         ? null
         : localMemoryModelFromSummary(snapshot);
-    if (choice !== null) {
-      await store.update(() => ({
-        localMemoryModel: choice.model,
-        localMemoryModelSetByUser: true,
-        ...(choice.thinkingLevel === undefined
-          ? {}
-          : { localMemoryThinkingLevel: choice.thinkingLevel }),
-      }));
+    if (choice !== null && !readsModelsChoices(snapshot, choice.model)) {
+      await store.update((latest) =>
+        replacesLocalMemoryModel(latest, choice.model)
+          ? null
+          : {
+              localMemoryModel: choice.model,
+              localMemoryModelSetByUser: true,
+              ...(choice.thinkingLevel === undefined
+                ? {}
+                : { localMemoryThinkingLevel: choice.thinkingLevel }),
+            },
+      );
     }
     await ledger.markRun(LOCAL_MEMORY_MODEL_FROM_SUMMARY_MIGRATION_KEY);
+  }
+
+  /**
+   * Whether the migration's model comes from the Models choices (Settings,
+   * Models) and not from a profile that predates them. A payload that stores
+   * those choices holds the Small tasks model in its chat title keys, never
+   * the model memory ran on: written, it would turn a Memory row left on
+   * Automatic into a choice nobody made. One exception keeps memory off a
+   * hosted provider: an earlier launch that carried a local title model (see
+   * {@link migrateChatSummaryModelSelection}) and stopped before this
+   * migration left the same payload, so a local model is still kept when
+   * that migration was recorded before this launch.
+   */
+  function readsModelsChoices(
+    snapshot: LocalMemoryModelMigrationSnapshot,
+    model: ChatModel,
+  ): boolean {
+    if (snapshot.storesTaskModels !== true) return false;
+    return !(
+      isLocalModelChoice(model) && chatSummaryRecordedByEarlierLaunch !== false
+    );
+  }
+
+  /**
+   * Whether the migration's model would take memory off a local (Ollama)
+   * model the latest preferences hold. The choice comes from the payload as
+   * captured, so a local Memory model saved since (a person's choice landing
+   * between the capture and this write) is newer than it. The write carries
+   * the same keys as a person's own choice, so merge cannot tell the two
+   * apart; decided here, against the preferences the serialized update read,
+   * a hosted model computed from the older payload never replaces the local
+   * one.
+   */
+  function replacesLocalMemoryModel(
+    latest: PreferencesData,
+    model: ChatModel,
+  ): boolean {
+    return (
+      isLocalModelChoice(latest.localMemoryModel) && !isLocalModelChoice(model)
+    );
   }
 
   /**

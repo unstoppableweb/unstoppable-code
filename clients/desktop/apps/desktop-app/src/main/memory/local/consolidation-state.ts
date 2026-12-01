@@ -1,12 +1,17 @@
 import type { MemoryConsolidationMetrics } from '@canopy/protocol/local-memory';
 import type { UnresolvedTopicLink } from '@canopy/memory-consolidation/link-health';
-import { open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
 import type { LocalMemoryConsolidationResult } from '@canopy/desktop-shared/types';
 import { isRecord } from '../../lib/type-guards';
 import type { RunConsolidationResult } from './consolidation-task';
-import { ensureOwnerOnlyDir } from '@canopy/memory-store/memory-files';
+import {
+  LocalMemoryWriteAdmissionError,
+  openContainedMemoryFile,
+  readMemoryText,
+  runWithMemoryWriteAdmission,
+  writeMemoryFileAtomicallyUnlocked,
+  type MemoryWriteAdmission,
+} from '@canopy/memory-store/memory-files';
 
 const CONSOLIDATION_STATE_VERSION = 1;
 const CONSOLIDATION_STATE_FILENAME = 'consolidation-state.json';
@@ -164,15 +169,9 @@ function normalizeConsolidationState(
 export async function readConsolidationState(
   scopeDir: string,
 ): Promise<ConsolidationState | null> {
-  let raw: string;
-  try {
-    raw = await readFile(join(scopeDir, CONSOLIDATION_STATE_FILENAME), 'utf8');
-  } catch (error) {
-    if (isNodeError(error, 'ENOENT')) {
-      return null;
-    }
-    throw error;
-  }
+  const path = join(scopeDir, CONSOLIDATION_STATE_FILENAME);
+  const raw = await readMemoryText(path, scopeDir);
+  if (raw === null) return null;
   try {
     const parsed: unknown = JSON.parse(raw);
     return normalizeConsolidationState(parsed);
@@ -188,7 +187,8 @@ export async function readConsolidationStatusState(
   const readBounded = async (
     filename: string,
   ): Promise<ConsolidationState | null> => {
-    const file = await open(join(scopeDir, filename), 'r').catch(
+    const path = join(scopeDir, filename);
+    const file = await openContainedMemoryFile(scopeDir, path).catch(
       (error: unknown) => {
         if (isNodeError(error, 'ENOENT')) return null;
         throw error;
@@ -293,14 +293,17 @@ export async function writeConsolidationState(
         }
       : {}),
   };
-  await writeFileAtomically(
+  // Recorded by the scheduler, the manual trigger and the profile refresh
+  // without the scope lock, so the temp file must survive a locked write's
+  // sweep of abandoned writes.
+  await writeMemoryFileAtomicallyUnlocked(
     scopeDir,
     filePath,
     `${JSON.stringify(payload, null, 2)}\n`,
   );
   // The full history/retry state stays canonical. A crash between the two
   // atomic replacements can leave an older status sample, never lose history.
-  await writeFileAtomically(
+  await writeMemoryFileAtomicallyUnlocked(
     scopeDir,
     join(scopeDir, CONSOLIDATION_STATUS_FILENAME),
     `${JSON.stringify(statusProjection(payload))}\n`,
@@ -320,6 +323,8 @@ function runOutcome(result: RunConsolidationResult): ConsolidationRunOutcome {
           };
     case 'clean':
       return { result: 'skipped', reason: 'clean' };
+    case 'skipped':
+      return { result: 'skipped', reason: result.reason };
     case 'cancelled':
       return { result: 'cancelled', reason: result.reason ?? 'cancelled' };
     case 'partial':
@@ -350,7 +355,7 @@ export function consolidationRunOutcome(
  */
 export async function recordConsolidationRun(
   scopeDir: string,
-  outcome: ConsolidationRunOutcome,
+  outcome: ConsolidationRunOutcome & { shouldContinue?: MemoryWriteAdmission },
 ): Promise<void> {
   const at = outcome.at ?? new Date().toISOString();
   if (outcome.metrics === undefined) {
@@ -389,7 +394,7 @@ export async function recordConsolidationRun(
           lastInputHash: previous.lastInputHash,
         }
       : {};
-  await writeConsolidationState(scopeDir, {
+  const state: Omit<ConsolidationState, 'version'> = {
     ...(succeeded
       ? { lastConsolidatedAt: at, lastInputHash: outcome.inputHash }
       : carried),
@@ -410,28 +415,22 @@ export async function recordConsolidationRun(
     lastRunAt: at,
     lastResult: recorded.result,
     ...(recorded.reason !== undefined ? { lastReason: recorded.reason } : {}),
-  });
+  };
+  try {
+    if (outcome.shouldContinue) {
+      await runWithMemoryWriteAdmission(outcome.shouldContinue, () =>
+        writeConsolidationState(scopeDir, state),
+      );
+    } else {
+      await writeConsolidationState(scopeDir, state);
+    }
+  } catch (error) {
+    if (error instanceof LocalMemoryWriteAdmissionError) return;
+    throw error;
+  }
   if (recorded.metrics !== undefined) {
     const { recordMemoryConsolidationTelemetry } =
       await import('../../lib/desktop-telemetry');
     recordMemoryConsolidationTelemetry(recorded.metrics);
-  }
-}
-
-async function writeFileAtomically(
-  scopeDir: string,
-  filePath: string,
-  content: string,
-): Promise<void> {
-  // Owner-only like every other local-memory directory (0o700 with
-  // fail-closed chmod), instead of a default-mode mkdir.
-  await ensureOwnerOnlyDir(scopeDir, { trustedScopeRoot: scopeDir });
-  const temporaryPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temporaryPath, content, { encoding: 'utf8', mode: 0o600 });
-    await rename(temporaryPath, filePath);
-  } catch (error) {
-    await unlink(temporaryPath).catch(() => undefined);
-    throw error;
   }
 }

@@ -2,7 +2,9 @@ import {
   APP_ADVISOR_TOOL_REGISTRY,
   getCanonicalAppAdvisorToolKey,
   isAppAdvisorLedgerToolKey,
+  isAppAdvisorMemoryToolKey,
   type AppAdvisorLedgerToolKey,
+  type AppAdvisorMemoryToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import {
   CANOPY_INJECTED_TOOL_REGISTRY,
@@ -160,12 +162,19 @@ export function isUpdateLedgerEntryToolName(
   );
 }
 
-/** The Ledger tool an App Advisor Ledger name calls, or `null`. */
+/**
+ * The shared tool an App Advisor Ledger or memory name calls, or `null`. A
+ * Bot chat's SaveMemory, SearchMemory and ReadMemory show as the memory
+ * tools do everywhere else (BOTS-25 phase 02c).
+ */
 function getAppAdvisorLedgerToolKey(
   toolName: string,
-): AppAdvisorLedgerToolKey | null {
+): AppAdvisorLedgerToolKey | AppAdvisorMemoryToolKey | null {
   const key = getCanonicalAppAdvisorToolKey(toolName);
-  return key !== null && isAppAdvisorLedgerToolKey(key) ? key : null;
+  return key !== null &&
+    (isAppAdvisorLedgerToolKey(key) || isAppAdvisorMemoryToolKey(key))
+    ? key
+    : null;
 }
 
 /**

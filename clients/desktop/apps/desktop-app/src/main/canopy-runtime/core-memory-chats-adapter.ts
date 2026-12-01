@@ -13,6 +13,11 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
+  APP_ADVISOR_BOT_ID,
+  projectIdForBotId,
+  type BotId,
+} from '@canopy/protocol/chat-targets';
+import {
   DEFAULT_COWORK_WORKSPACE_ID,
   type ChatSearchResult,
   type ChatSearchQueryRequest,
@@ -54,7 +59,14 @@ const desktopHost: CoreMemoryChatsHost = {
 };
 
 type CallerScope = MemoryChatSearchParams['scope'];
-type Policy = Extract<LocalMemoryPolicy, { kind: 'scoped' }>;
+/**
+ * A project or Personal Chats scope, or a custom Bot's own chats. The Bot
+ * comes from the calling chat's project through the memory policy, never
+ * from an argument.
+ */
+type Policy =
+  | Extract<LocalMemoryPolicy, { kind: 'scoped' }>
+  | { kind: 'bot'; botId: BotId; workspaceId: string };
 interface Match {
   caller: string;
   policy: string;
@@ -93,6 +105,8 @@ function callerKey(scope: CallerScope, caller: CanopyCallerDescriptor): string {
   ]);
 }
 function policyKey(policy: Policy): string {
+  if (policy.kind === 'bot')
+    return JSON.stringify(['bot', policy.botId, policy.workspaceId]);
   return JSON.stringify([
     policy.workspaceId,
     policy.privateMemory,
@@ -125,8 +139,24 @@ export function createCoreMemoryChatsAdapter(
       projectId: scope.workspaceId,
       worktreeId: scope.worktreeId,
     });
+    // A custom Bot searches its own chats: its earlier Primaries, its
+    // other chats and archives, and its calling chat's committed text
+    // (CAN-7402). It never falls back to Personal Chats.
+    if (policy.kind === 'bot' && policy.botId !== APP_ADVISOR_BOT_ID) {
+      if (scope.organizationId !== undefined)
+        throw refusal(
+          'core.memory.scopeUnavailable',
+          'The calling chat organization does not match its project.',
+        );
+      return {
+        kind: 'bot',
+        botId: policy.botId,
+        workspaceId: projectIdForBotId(policy.botId),
+      };
+    }
     // Outside a project, only Personal Chats is eligible, never other personal projects.
-    if (policy.kind === 'unscoped')
+    // The Orchestrator (the default Bot) keeps that scope.
+    if (policy.kind === 'unscoped' || policy.kind === 'bot')
       policy = await host.policy({
         projectId: DEFAULT_COWORK_WORKSPACE_ID,
         worktreeId: DEFAULT_COWORK_WORKSPACE_ID,
@@ -156,7 +186,7 @@ export function createCoreMemoryChatsAdapter(
   ): Promise<ChatSearchResult[]> =>
     host.query(
       { query: text, limit },
-      policy.owner
+      policy.kind === 'scoped' && policy.owner
         ? {
             kind: 'organization',
             organizationId: policy.owner.organizationId.toLowerCase(),
@@ -165,6 +195,7 @@ export function createCoreMemoryChatsAdapter(
       {
         projectId: policy.workspaceId,
         excludeChatId: scope.chatId,
+        ...(policy.kind === 'bot' ? { committedOnly: true } : {}),
         ...(documentId === undefined ? {} : { documentId, excerpt: true }),
       },
     );

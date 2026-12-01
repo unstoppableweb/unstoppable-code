@@ -19,24 +19,29 @@ import {
 } from '@canopy/desktop-shared/lib/prompt-mention-expansion';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 import {
-  getAppAdvisorHomeDir,
+  getBotHomeDirForProjectId,
   getCoworkWorkspaceRootDir,
   getWorkspacePromptsDir,
 } from './paths';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { isWorkEntryWorkspace } from './workspace-registry';
 import { isPathInside } from './path-safety';
 import { parseFrontmatterAndBody } from './frontmatter';
+
+/** A Work Entry's root: a Bot's home (a custom Bot its own), or a Cowork root. */
+function workEntryRoot(projectId: string): string {
+  return isBotProjectId(projectId)
+    ? getBotHomeDirForProjectId(projectId)
+    : getCoworkWorkspaceRootDir(resolveCoworkWorkspaceId(projectId));
+}
 
 /** Prompts dir a by-path read is allowed to resolve into, per workspace. */
 function promptsDirForProject(projectId: string): string {
   if (!isWorkEntryWorkspace(projectId)) {
     return getWorkspacePromptsDir(projectId);
   }
-  const workspaceRoot = isBotProjectId(projectId)
-    ? getAppAdvisorHomeDir()
-    : getCoworkWorkspaceRootDir(resolveCoworkWorkspaceId(projectId));
-  return getCoworkManagedSubdir(workspaceRoot, 'prompts');
+  return getCoworkManagedSubdir(workEntryRoot(projectId), 'prompts');
 }
 
 /**
@@ -50,15 +55,16 @@ export async function readWorkspacePromptBodyByPath(
   requestedPath: string,
 ): Promise<string> {
   const coworkRoot = isWorkEntryWorkspace(projectId)
-    ? isBotProjectId(projectId)
-      ? getAppAdvisorHomeDir()
-      : getCoworkWorkspaceRootDir(resolveCoworkWorkspaceId(projectId))
+    ? workEntryRoot(projectId)
     : null;
   const promptsDir = promptsDirForProject(projectId);
   const absolutePath = resolve(requestedPath);
   if (!isPathInside(promptsDir, absolutePath)) {
     throw new Error('Prompt path is outside the project prompts directory');
   }
+  // A custom Bot's prompts sit in its own home (CAN-7410): its entry guard
+  // runs before any file is touched (CAN-7448).
+  await guardBotEntry(projectId, [promptsDir, absolutePath]);
   const [canonicalPromptsDir, canonicalPath, canonicalCoworkRoot] =
     await Promise.all([
       realpath(promptsDir),

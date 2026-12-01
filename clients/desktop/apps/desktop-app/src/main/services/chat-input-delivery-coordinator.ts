@@ -77,6 +77,7 @@ import {
   withActivePlanInstruction,
 } from '../lib/active-plan-instruction';
 import { resolveAgentAttachmentsDir } from '../lib/agent-attachments';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 import { isModelBlockedByStoredPolicy } from '../lib/model-policy-state';
 import { resolveAiCreditsScopeOwner } from '../agents/work-owner';
 import type { ChatStateV2Repository } from './chat-state-v2-repository';
@@ -86,6 +87,7 @@ import {
   reserveTurnBindingSlot,
 } from './chat-turn-binding-slots';
 import { watcherDeliveryAuthorityGeneration } from './watcher-delivery-authority';
+import { recordBotChatSteeredInput } from '../bots/memory-session';
 import {
   inputHistoryVerdict,
   inputSettingsKey,
@@ -991,6 +993,7 @@ export class ChatInputDeliveryCoordinator {
     extra:
       | ChatCoreMutation[]
       | ((current: CanonicalChatState) => ChatCoreMutation[]) = [],
+    beforePublish?: () => void,
   ): Promise<void> {
     await this.repository.transactWith(
       target,
@@ -1043,6 +1046,7 @@ export class ChatInputDeliveryCoordinator {
         mutationId: receipt?.commandId ?? randomUUID(),
         ...(receipt ? { commandResult: receipt } : {}),
         chatIds: [target.chatId],
+        ...(beforePublish ? { beforePublish } : {}),
       },
     );
   }
@@ -1070,6 +1074,8 @@ export class ChatInputDeliveryCoordinator {
       request.projectId,
       request.worktreeId,
     );
+    // A custom Bot's attachments sit in its own home (CAN-7410).
+    await guardBotEntry(request.projectId, [attachmentBaseDir]);
     // A steered input bypasses the dispatch funnel, so it resolves the active
     // plan captured with it here. Resolution never throws.
     const activePlanInstruction = await resolveActivePlanSystemInstruction({
@@ -1889,6 +1895,13 @@ export class ChatInputDeliveryCoordinator {
     >;
     if (handoffsAtSend.length)
       this.handoffsByAttempt.set(attemptId, handoffsAtSend);
+    // A Bot chat's running turn keeps its memory admission only while every
+    // input it answers is the person's own (BOTS-25 phase 02c, R8-D02);
+    // recorded before the provider can act on this input.
+    recordBotChatSteeredInput({
+      ...(attempt.payloadSnapshot ?? row.payload),
+      origin: row.origin,
+    });
     try {
       result = await session.submitSteeringInput(
         text,
@@ -2794,7 +2807,16 @@ export class ChatInputDeliveryCoordinator {
     }
   }
 
-  async stop(target: Target, operation: () => Promise<void>): Promise<void> {
+  async stop(
+    target: Target,
+    operation: () => Promise<void>,
+    /**
+     * Checked when Stop's ledger update publishes; a throw commits no ledger
+     * change (a remote Run now's pairing check, CAN-7877). `operation` still
+     * runs and decides itself whether to interrupt.
+     */
+    beforePublish?: () => void,
+  ): Promise<void> {
     const key = this.key(target);
     this.suspended.set(key, (this.suspended.get(key) ?? 0) + 1);
     try {
@@ -2807,52 +2829,58 @@ export class ChatInputDeliveryCoordinator {
         const stopped: {
           settlements: AttemptSettlement[];
         } = { settlements: [] };
-        await this.update(target, (ledger) => {
-          stopped.settlements = [];
-          const now = Date.now();
-          return {
-            ...ledger,
-            epoch: ledger.epoch + 1,
-            rows: ledger.rows.map((row) => {
-              const attempt = row.attempts.find(
-                (candidate) => candidate.id === row.currentAttemptId,
-              );
-              // A pending row without admission evidence was handed over
-              // unconfirmed, so the provider may hold it just the same.
-              if (
-                row.state === 'pending' &&
-                capabilities?.withdraw === false &&
-                attempt !== undefined &&
-                attempt.pickedUpAt === undefined
-              ) {
-                const uncertain: InputRow = {
-                  ...row,
-                  revision: row.revision + 1,
-                  state: 'uncertain',
-                  reason:
-                    'The turn was stopped before pickup could be confirmed. This message will not be resent automatically.',
-                };
-                if (!attemptWasSettled(row, attempt))
-                  stopped.settlements.push({
-                    row: uncertain,
-                    attempt,
-                    outcome: 'unknown-restart',
-                    failure: chatInputDeliveryFailure('stopped'),
-                    uncertainAt: now,
-                  });
-                return uncertain;
-              }
-              return row.state === 'editing'
-                ? {
+        await this.update(
+          target,
+          (ledger) => {
+            stopped.settlements = [];
+            const now = Date.now();
+            return {
+              ...ledger,
+              epoch: ledger.epoch + 1,
+              rows: ledger.rows.map((row) => {
+                const attempt = row.attempts.find(
+                  (candidate) => candidate.id === row.currentAttemptId,
+                );
+                // A pending row without admission evidence was handed over
+                // unconfirmed, so the provider may hold it just the same.
+                if (
+                  row.state === 'pending' &&
+                  capabilities?.withdraw === false &&
+                  attempt !== undefined &&
+                  attempt.pickedUpAt === undefined
+                ) {
+                  const uncertain: InputRow = {
                     ...row,
                     revision: row.revision + 1,
-                    state: 'cancelled',
-                    editResubmits: false,
-                  }
-                : row;
-            }),
-          };
-        });
+                    state: 'uncertain',
+                    reason:
+                      'The turn was stopped before pickup could be confirmed. This message will not be resent automatically.',
+                  };
+                  if (!attemptWasSettled(row, attempt))
+                    stopped.settlements.push({
+                      row: uncertain,
+                      attempt,
+                      outcome: 'unknown-restart',
+                      failure: chatInputDeliveryFailure('stopped'),
+                      uncertainAt: now,
+                    });
+                  return uncertain;
+                }
+                return row.state === 'editing'
+                  ? {
+                      ...row,
+                      revision: row.revision + 1,
+                      state: 'cancelled',
+                      editResubmits: false,
+                    }
+                  : row;
+              }),
+            };
+          },
+          undefined,
+          [],
+          beforePublish,
+        );
         for (const settlement of stopped.settlements)
           this.recordOutcome(target, settlement);
       } finally {

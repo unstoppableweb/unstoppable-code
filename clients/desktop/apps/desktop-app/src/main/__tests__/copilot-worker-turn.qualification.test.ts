@@ -1285,6 +1285,38 @@ describe('Copilot turns on the local worker (CAN-4119)', () => {
     );
   });
 
+  it("a Copilot route carries its turn's signal, so a Stop ends the turn's tool calls (CAN-4169)", async () => {
+    const events: unknown[] = [];
+    const { session } = await startSession((event) => events.push(event));
+    let live: boolean | undefined;
+    let stopped = false;
+    jest.mocked(runCopilotTurn).mockImplementationOnce(async () => {
+      // The signal the proxy merges into each of this turn's tool calls.
+      const turnSignal =
+        mockProxy.registerCanopyWorktreeSessionRoute.mock.calls.at(-1)?.[0]
+          ?.turnSignal;
+      live = turnSignal?.aborted === false;
+      if (turnSignal) {
+        const ended = new Promise<void>((resolve) => {
+          turnSignal.addEventListener('abort', () => resolve(), {
+            once: true,
+          });
+        });
+        void session.cancel();
+        await ended;
+        stopped = turnSignal.aborted;
+      }
+      return { sessionId: 'fixture-session', text: 'Stopped', usage: USAGE };
+    });
+    try {
+      await sendAndSettle(session, events, 'Post a comment');
+      expect(live).toBe(true);
+      expect(stopped).toBe(true);
+    } finally {
+      await session.destroy();
+    }
+  });
+
   it('a native tool approval keeps the turn running and resolves through the approval session', async () => {
     jest
       .mocked(authorizeCopilotNativeTool)

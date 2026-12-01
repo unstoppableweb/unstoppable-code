@@ -19,6 +19,10 @@ import {
   spaceNotificationLevelSchema,
   type SpaceNotificationSource,
 } from '@canopy/protocol/space-notifications';
+import {
+  worktreeIdForSavedReference,
+  worktreeSavedReferences,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 import {
   EMPTY_SPACE_NOTIFICATION_POLICY_SNAPSHOT,
@@ -54,6 +58,7 @@ import { readAllSidebarItems } from '../lib/sidebar-items';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
 const SPACES_PATH = '/api/v1/notification-spaces';
+const SPACE_SCOPE_SEPARATOR = '\u001f';
 /** Remote changes reach this install within this interval at most. */
 export const SPACE_NOTIFICATION_SYNC_INTERVAL_MS = 60_000;
 /** Focus-triggered refreshes are coalesced to at most one per window. */
@@ -133,6 +138,67 @@ function sameSpaceState(
   );
 }
 
+/** Publish saved worktree keys under their current IDs without rewriting them. */
+function projectSnapshot(
+  snapshot: SpaceNotificationPolicySnapshot,
+): SpaceNotificationPolicySnapshot {
+  const projected = new Map<
+    string,
+    {
+      readonly state: SpaceNotificationSpaceState;
+      readonly isCurrentKey: boolean;
+    }
+  >();
+  let changed = false;
+  for (const [savedKey, state] of Object.entries(snapshot.spaces)) {
+    const parts = savedKey.split(SPACE_SCOPE_SEPARATOR);
+    if (parts.length !== 2) {
+      projected.set(savedKey, { state, isCurrentKey: true });
+      continue;
+    }
+    const projectId = parts[0];
+    const savedWorktreeId = parts[1];
+    if (projectId === undefined || savedWorktreeId === undefined) {
+      projected.set(savedKey, { state, isCurrentKey: true });
+      continue;
+    }
+    const currentKey = spaceNotificationScopeKey({
+      projectId,
+      worktreeId: worktreeIdForSavedReference(projectId, savedWorktreeId),
+    });
+    const isCurrentKey = currentKey === savedKey;
+    if (!isCurrentKey) changed = true;
+    const previous = projected.get(currentKey);
+    if (!previous || (isCurrentKey && !previous.isCurrentKey)) {
+      projected.set(currentKey, { state, isCurrentKey });
+    }
+  }
+  if (!changed) return snapshot;
+  const spaces: Record<string, SpaceNotificationSpaceState> = {};
+  for (const [key, value] of projected) spaces[key] = value.state;
+  return { ...snapshot, spaces };
+}
+
+/** Prefer the current saved key, then the older owner IDs for this worktree. */
+function savedScopeKey(
+  projectId: string,
+  worktreeId: string,
+  spaces: Readonly<Record<string, SpaceNotificationSpaceState>>,
+): string {
+  const currentKey = spaceNotificationScopeKey({ projectId, worktreeId });
+  for (const savedWorktreeId of worktreeSavedReferences(
+    projectId,
+    worktreeId,
+  )) {
+    const key = spaceNotificationScopeKey({
+      projectId,
+      worktreeId: savedWorktreeId,
+    });
+    if (key in spaces) return key;
+  }
+  return currentKey;
+}
+
 export interface SpaceNotificationSourceListing {
   readonly sources: SpaceNotificationSource[];
   /** False when some project's spaces could not be read: the listing is
@@ -153,7 +219,7 @@ export async function listLocalNotificationSources(): Promise<SpaceNotificationS
         sources.push({ workspaceId: item.id, spaceId: id });
     } else {
       for (const worktree of item.worktrees) {
-        sources.push({ workspaceId: item.id, spaceId: worktree.id });
+        sources.push({ workspaceId: item.id, spaceId: worktree.uuid });
       }
     }
   }
@@ -211,7 +277,7 @@ export class SpaceNotificationPolicyService {
   }
 
   getSnapshot(): SpaceNotificationPolicySnapshot {
-    return this.snapshot;
+    return projectSnapshot(this.snapshot);
   }
 
   subscribe(
@@ -276,19 +342,26 @@ export class SpaceNotificationPolicyService {
     } catch (error) {
       logMainProcessWarn('[space-notifications] refresh failed', error);
     }
-    return this.snapshot;
+    return projectSnapshot(this.snapshot);
   }
 
   async set(
     request: SpaceNotificationSetRequest,
   ): Promise<SpaceNotificationSetResult> {
     const accountKey = this.snapshot.accountKey;
-    const key = spaceNotificationScopeKey(request);
+    const key = savedScopeKey(
+      request.projectId,
+      request.worktreeId,
+      this.snapshot.spaces,
+    );
     const space = this.snapshot.spaces[key];
     if (!accountKey || !space)
-      return { status: 'unavailable', snapshot: this.snapshot };
+      return {
+        status: 'unavailable',
+        snapshot: projectSnapshot(this.snapshot),
+      };
     if (!this.snapshot.writesEnabled)
-      return { status: 'disabled', snapshot: this.snapshot };
+      return { status: 'disabled', snapshot: projectSnapshot(this.snapshot) };
     // All activity is stored as no override; send and compare it that way.
     const override = request.override === 'all' ? null : request.override;
     const generation = this.generation;
@@ -306,7 +379,7 @@ export class SpaceNotificationPolicyService {
         ),
       );
       if (generation !== this.generation)
-        return { status: 'failed', snapshot: this.snapshot };
+        return { status: 'failed', snapshot: projectSnapshot(this.snapshot) };
       if (
         body.spaceId === space.notificationSpaceId &&
         body.override === override &&
@@ -321,20 +394,23 @@ export class SpaceNotificationPolicyService {
         // A long history arrives paged from the oldest; re-read the recent
         // window the replica evaluates against.
         if (typeof body.nextRevision === 'number') await this.refresh(request);
-        return { status: 'saved', snapshot: this.snapshot };
+        return { status: 'saved', snapshot: projectSnapshot(this.snapshot) };
       }
     } catch (error) {
       if (generation !== this.generation)
-        return { status: 'failed', snapshot: this.snapshot };
+        return { status: 'failed', snapshot: projectSnapshot(this.snapshot) };
       if (error instanceof CanopyCloudClientError && error.status === 404)
-        return { status: 'unavailable', snapshot: this.snapshot };
+        return {
+          status: 'unavailable',
+          snapshot: projectSnapshot(this.snapshot),
+        };
       if (error instanceof CanopyCloudClientError && error.status === 503) {
         await this.refresh(request);
-        return { status: 'disabled', snapshot: this.snapshot };
+        return { status: 'disabled', snapshot: projectSnapshot(this.snapshot) };
       }
       if (error instanceof CanopyCloudClientError && error.status === 423) {
         await this.refresh(request);
-        return { status: 'busy', snapshot: this.snapshot };
+        return { status: 'busy', snapshot: projectSnapshot(this.snapshot) };
       }
       // Anything else, including a lost response, is settled by reading the
       // space again rather than by assuming the write failed.
@@ -346,13 +422,13 @@ export class SpaceNotificationPolicyService {
       latest.revision > request.expectedRevision &&
       latest.override === override
     )
-      return { status: 'saved', snapshot: this.snapshot };
+      return { status: 'saved', snapshot: projectSnapshot(this.snapshot) };
     return {
       status:
         latest && latest.revision > request.expectedRevision
           ? 'conflict'
           : 'failed',
-      snapshot: this.snapshot,
+      snapshot: projectSnapshot(this.snapshot),
     };
   }
 
@@ -380,6 +456,23 @@ export class SpaceNotificationPolicyService {
     if (!accountKey || sources.length === 0) return;
     const generation = this.generation;
     const producerId = await this.deps.producerId();
+    const scopeKeys = new Map<string, string>();
+    for (const source of sources) {
+      const currentKey = spaceNotificationScopeKey({
+        projectId: source.workspaceId,
+        worktreeId: source.spaceId,
+      });
+      if (!scopeKeys.has(currentKey)) {
+        scopeKeys.set(
+          currentKey,
+          savedScopeKey(
+            source.workspaceId,
+            source.spaceId,
+            this.snapshot.spaces,
+          ),
+        );
+      }
+    }
     for (
       let index = 0;
       index < sources.length;
@@ -416,10 +509,11 @@ export class SpaceNotificationPolicyService {
       for (const entry of result.spaces) {
         const source = local.get(refKey(entry));
         if (!source) continue;
-        const key = spaceNotificationScopeKey({
+        const currentKey = spaceNotificationScopeKey({
           projectId: source.workspaceId,
           worktreeId: source.spaceId,
         });
+        const key = scopeKeys.get(currentKey) ?? currentKey;
         const next: SpaceNotificationSpaceState = {
           notificationSpaceId: entry.policy.spaceId,
           revision: entry.policy.revision,
@@ -461,14 +555,27 @@ export class SpaceNotificationPolicyService {
     known: readonly string[],
     sources: readonly SpaceNotificationSource[],
   ): Promise<void> {
-    const listed = new Set(
-      sources.map((source) =>
-        spaceNotificationScopeKey({
-          projectId: source.workspaceId,
-          worktreeId: source.spaceId,
-        }),
-      ),
-    );
+    const listed = new Set<string>();
+    const seenScopes = new Set<string>();
+    for (const source of sources) {
+      const currentKey = spaceNotificationScopeKey({
+        projectId: source.workspaceId,
+        worktreeId: source.spaceId,
+      });
+      if (seenScopes.has(currentKey)) continue;
+      seenScopes.add(currentKey);
+      for (const savedWorktreeId of worktreeSavedReferences(
+        source.workspaceId,
+        source.spaceId,
+      )) {
+        listed.add(
+          spaceNotificationScopeKey({
+            projectId: source.workspaceId,
+            worktreeId: savedWorktreeId,
+          }),
+        );
+      }
+    }
     const stale = known.filter(
       (key) => !listed.has(key) && key in this.snapshot.spaces,
     );
@@ -538,8 +645,9 @@ export class SpaceNotificationPolicyService {
   }
 
   private emit(): void {
-    publishSpaceNotificationPolicy(this.snapshot);
-    this.listeners.forEach((listener): void => listener(this.snapshot));
+    const snapshot = projectSnapshot(this.snapshot);
+    publishSpaceNotificationPolicy(snapshot);
+    this.listeners.forEach((listener): void => listener(snapshot));
   }
 }
 

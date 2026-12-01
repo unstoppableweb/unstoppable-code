@@ -2650,6 +2650,7 @@ function AddRepoModalDraft({
         response.workspace.id,
         {
           id: response.worktree.id,
+          displayName: response.worktree.displayName,
           branchName: response.worktree.branchName,
           createdAt: response.worktree.createdAt,
           setupPhase: response.worktree.setupPhase ?? 'git-ready',
@@ -2681,7 +2682,7 @@ function AddRepoModalDraft({
       void loadProjects({ silent: true });
       await completeWorkspace(response.workspace.id, submission, {
         cowork: false,
-        worktreeId: finalized.id,
+        worktreeId: finalized.uuid,
       });
     } catch (cause) {
       const appError = toAppError(resolveClientAppError(cause));
@@ -3547,8 +3548,10 @@ export function AddWorkspaceModalHost(): JSX.Element {
       // Preselect the new workspace in the Home composer picker regardless of
       // where the add flow was triggered from — harmless off Home, and the
       // required behavior when triggered from the Home picker's
-      // "New project" row.
-      navigateAfterRepositoryWorkspaceCreated(workspaceId);
+      // "New project" row. The person made it, so it counts as their pick:
+      // nothing that finishes later (a first-run import) takes the composer
+      // away from it.
+      navigateAfterRepositoryWorkspaceCreated(workspaceId, { explicit: true });
       // A repository brought over from Cursor gets its rules review offered
       // right away instead of waiting in Settings (CAN-2053). Clones handed
       // off to the background make the same offer in AddRepoModal instead.

@@ -84,6 +84,7 @@ const WEB_REFUSALS: readonly SlackConnectThisComputerFailure[] = [
   'failed',
   'link_failed',
   'too_many_attempts',
+  'rate_limited',
 ];
 
 function isWebRefusal(

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type JSX } from 'react';
+import type { JSX, ReactNode } from 'react';
 import type { SharedArtifactsClient } from '@canopy/app-core';
 import {
   useSharedArtifactList,
@@ -12,10 +12,8 @@ import {
   Badge,
   CenteredLoadingSpinner,
   ListRow,
-  TabBar,
 } from '@canopy/ui-shared/primitives';
 import {
-  SHARED_ARTIFACT_AUDIENCE_LABELS,
   SHARED_ARTIFACT_COPY,
   SHARED_ARTIFACT_KIND_LABELS,
 } from './shared-artifact-copy';
@@ -36,7 +34,6 @@ function SharedArtifactRow({
 }): JSX.Element {
   const facts = [
     SHARED_ARTIFACT_KIND_LABELS[artifact.kind],
-    SHARED_ARTIFACT_AUDIENCE_LABELS[artifact.shareScope],
     ...(showOwner && artifact.owner.name ? [artifact.owner.name] : []),
     formatSharedArtifactTime(artifact.updatedAt),
   ].filter((fact) => fact !== '');
@@ -62,19 +59,29 @@ function SharedArtifactRow({
   );
 }
 
-/** One paged list of artifacts with its loading, empty and error states. */
+/**
+ * One paged list of artifacts with its loading, empty and error states: an
+ * organization's public artifacts (CAN-8018). The Artifacts page is the
+ * gallery (`ArtifactsGallery`, CAN-8227).
+ */
 export function SharedArtifactListBody({
   client,
   query,
   emptyLabel,
   showOwner,
   onOpen,
+  rowAction,
 }: {
   readonly client: SharedArtifactsClient | null;
   readonly query: SharedArtifactListQuery;
   readonly emptyLabel: string;
   readonly showOwner: boolean;
   readonly onOpen: (artifactId: string) => void;
+  /**
+   * An action beside a row (CAN-8018), such as an organization's takedown.
+   * Rendered next to the row, never inside its button.
+   */
+  readonly rowAction?: (artifact: SharedArtifact) => ReactNode;
 }): JSX.Element | null {
   const { state, loadMore, retry } = useSharedArtifactList(client, query);
   if (state.status === 'unavailable') return null;
@@ -107,14 +114,25 @@ export function SharedArtifactListBody({
   return (
     <Stack gap="item">
       <Stack gap="tight" data-testid="shared-artifact-list-rows">
-        {state.artifacts.map((artifact) => (
-          <SharedArtifactRow
-            key={artifact.id}
-            artifact={artifact}
-            showOwner={showOwner}
-            onOpen={onOpen}
-          />
-        ))}
+        {state.artifacts.map((artifact) => {
+          const row = (
+            <SharedArtifactRow
+              key={artifact.id}
+              artifact={artifact}
+              showOwner={showOwner}
+              onOpen={onOpen}
+            />
+          );
+          const action = rowAction?.(artifact);
+          if (action === undefined || action === null || action === false)
+            return row;
+          return (
+            <div key={artifact.id} className="flex items-center gap-2">
+              <div className="min-w-0 flex-1">{row}</div>
+              {action}
+            </div>
+          );
+        })}
       </Stack>
       {state.loadMoreFailure !== null && (
         <ErrorBanner
@@ -137,48 +155,6 @@ export function SharedArtifactListBody({
           {SHARED_ARTIFACT_COPY.listLoadMore}
         </Button>
       )}
-    </Stack>
-  );
-}
-
-type ListTab = 'mine' | 'sharedWithMe';
-
-/**
- * "Created by me" and "Shared with me" (CAN-8017). Built and storied here;
- * no web surface mounts it yet, and desktop mounts it in CAN-8018.
- */
-export function SharedArtifactsList({
-  client,
-  onOpen,
-}: {
-  readonly client: SharedArtifactsClient | null;
-  readonly onOpen: (artifactId: string) => void;
-}): JSX.Element {
-  const [tab, setTab] = useState<ListTab>('mine');
-  return (
-    <Stack gap="group" data-testid="shared-artifacts-list">
-      <TabBar<ListTab>
-        label={SHARED_ARTIFACT_COPY.listLabel}
-        value={tab}
-        onChange={(next): void => setTab(next)}
-        items={[
-          { id: 'mine', label: SHARED_ARTIFACT_COPY.listMine },
-          { id: 'sharedWithMe', label: SHARED_ARTIFACT_COPY.listSharedWithMe },
-        ]}
-      />
-      {/* Keyed by tab, so a page in flight for the other tab is dropped. */}
-      <SharedArtifactListBody
-        key={tab}
-        client={client}
-        query={{ view: tab }}
-        emptyLabel={
-          tab === 'mine'
-            ? SHARED_ARTIFACT_COPY.listEmptyMine
-            : SHARED_ARTIFACT_COPY.listEmptySharedWithMe
-        }
-        showOwner={tab === 'sharedWithMe'}
-        onOpen={onOpen}
-      />
     </Stack>
   );
 }

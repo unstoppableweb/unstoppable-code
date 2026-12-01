@@ -314,7 +314,7 @@ export async function resolveAiCreditsAttribution(
     readWorkspaceWorktrees(projectId).catch(() => []),
     readWorkspaceOwnership(projectId).catch(() => null),
   ]);
-  const worktree = worktrees.find((entry) => entry.id === worktreeId);
+  const worktree = worktrees.find((entry) => entry.uuid === worktreeId);
   return {
     ...(indexEntry?.name ? { workspaceName: indexEntry.name } : {}),
     ...(worktree?.branchName ? { worktreeName: worktree.branchName } : {}),

@@ -75,7 +75,14 @@ function fileName(fileKey: string): string {
 
 /** A scope's lasting key, so its rows keep their ids as scopes change. */
 export function memoryScopeKey(scope: LocalMemoryScope): string {
-  return scope.scope === 'user' ? 'user' : `workspace:${scope.workspaceId}`;
+  switch (scope.scope) {
+    case 'user':
+      return 'user';
+    case 'workspace':
+      return `workspace:${scope.workspaceId}`;
+    case 'bot':
+      return `bot:${scope.botId}`;
+  }
 }
 
 /**

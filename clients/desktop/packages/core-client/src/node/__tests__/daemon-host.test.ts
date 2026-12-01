@@ -210,6 +210,56 @@ describe('daemon host', () => {
     );
   });
 
+  // CAN-8192: a stopping daemon unlinks its token before its descriptor.
+  it('reads an absent token as null, and keeps failing a malformed, foreign or churning one', async () => {
+    const { descriptor } = host().ports;
+    const { tokenRef } = await publish();
+    await fs.rm(tokenRef);
+    await expect(descriptor.readToken(tokenRef, signal)).resolves.toBeNull();
+    // Unlinked while the permission check runs: absent, not exposed.
+    await fs.writeFile(tokenRef, SECRET, { mode: 0o600 });
+    const unlinking = host({
+      verifyPrivateFile: async (file) => {
+        await fs.rm(file);
+        throw new Error('gone');
+      },
+    }).ports.descriptor;
+    await expect(unlinking.readToken(tokenRef, signal)).resolves.toBeNull();
+    const failure = (pending: Promise<string | null>): Promise<string> =>
+      pending.then(
+        (value) => `resolved ${String(value)}`,
+        (error: unknown) =>
+          error instanceof CanopyClientError
+            ? `${error.payload.kind}: ${error.payload.message}`
+            : String(error),
+      );
+    const failures: string[] = [];
+    await fs.writeFile(tokenRef, 'not-a-token', { mode: 0o600 });
+    failures.push(await failure(descriptor.readToken(tokenRef, signal)));
+    failures.push(
+      await failure(
+        descriptor.readToken(join(root, `core-${randomUUID()}.token`), signal),
+      ),
+    );
+    // Replaced on every observation: churn is never absence.
+    let replacements = 0;
+    const churning = host({
+      verifyPrivateFile: async (file) => {
+        replacements += 1;
+        await fs.writeFile(`${file}.next`, SECRET, { mode: 0o600 });
+        await fs.rename(`${file}.next`, file);
+        throw new Error('replaced');
+      },
+    }).ports.descriptor;
+    failures.push(await failure(churning.readToken(tokenRef, signal)));
+    expect(replacements).toBe(3);
+    expect(failures).toEqual([
+      'failed_precondition: Core token is missing or malformed.',
+      'failed_precondition: Core token reference is foreign.',
+      'failed_precondition: Core runtime file changed during read.',
+    ]);
+  });
+
   it('fails closed on symlinked, foreign, or unverifiable references without deleting them', async () => {
     const { descriptor } = host().ports;
     const valid = await publish();

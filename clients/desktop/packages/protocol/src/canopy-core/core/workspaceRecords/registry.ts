@@ -502,7 +502,9 @@ export const CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS =
     'core.workspaceRecords.capture': defineCanopyQuery({
       plane: 'core',
       domain: 'workspaceRecords',
-      version: 1,
+      // 2: the result requires `log.logId` (CAN-7247), so a host refuses a
+      // daemon still serving 1 as version skew (CAN-8122).
+      version: 2,
       placement: 'core-only',
       idempotency: 'inherent',
       requiredGrants: ['core.workspaceRecords.read'],

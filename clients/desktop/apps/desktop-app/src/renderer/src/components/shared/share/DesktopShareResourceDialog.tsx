@@ -7,6 +7,7 @@ import {
   useState,
 } from 'react';
 import {
+  SHARE_PANEL_COPY,
   ShareResourceDialog,
   type CapabilityPackagePipelineAdd,
   type CapabilityPackageRepairBinding,
@@ -14,6 +15,7 @@ import {
   type ShareResourceAccount,
   type ShareResourceCopy,
   type ShareResourceDialogProps,
+  type ShareStopSharing,
   type ShareTargetSummary,
   toShareTarget,
 } from '@canopy/ui-app/sharing';
@@ -33,18 +35,25 @@ import { postShareToast } from '@/lib/share-toast';
 import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
 import { useSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
 import { desktopPersonalOrganizationUpgradePort } from '@/lib/personal-organization-upgrade-port';
+import { unshareMarketplaceResource } from '@/lib/marketplaceUnshare';
+import {
+  SHARED_AGENTS_CHANGED_EVENT,
+  SHARED_PLUGINS_CHANGED_EVENT,
+} from '@/hooks/useSharedMarketplaceShares';
 
 /**
- * The desktop binding of {@link ShareResourceDialog}. Every desktop share
- * modal renders this rather than the dialog directly, so the window-level
- * pieces are bound once: the cloud account (with the guest kind) and its
- * change event, organization/team membership, the team/organization loaders,
- * clipboard, the connect gate, organization setup (inside Settings, or on
- * the web through the authenticated portal bridge), the shared-resource
- * error copy, and package progress from main.
+ * The desktop binding of {@link ShareResourceDialog}, the share panel for
+ * every Customize resource. Every desktop share modal renders this rather
+ * than the panel directly, so the window-level pieces are bound once: the
+ * cloud account (with the guest kind) and its change event, organization
+ * and team membership, the team and organization loaders, clipboard, Open
+ * in the system browser, the connect gate, organization setup (inside
+ * Settings, or on the web through the authenticated portal bridge), Stop
+ * sharing through the Customize unshare, the shared-resource error copy,
+ * and package progress from main.
  *
  * Resource modals supply only the noun, offered audiences, capability,
- * package port, `share()`, `existingShare` and their own notes/options.
+ * package port, `share()`, `existingShare` and their own notes and rows.
  */
 
 const CLOUD_ACCOUNT_NAME = `${brandText.appName} Cloud`;
@@ -55,18 +64,14 @@ const DESKTOP_SHARE_GUEST_GATE_TITLE = 'Sign in to share';
 /** Desktop account copy: names the brand's cloud account. */
 export function desktopShareCopy(noun: string): Partial<ShareResourceCopy> {
   return {
-    accountLoading: `Checking ${CLOUD_ACCOUNT_NAME} account…`,
     emptyState: `No ${CLOUD_ACCOUNT_NAME} account configured.`,
     emptyAction: 'Open account settings',
     guestState: `Create an account to share ${noun}s. ${GUEST_WORK_PRESERVED}`,
     missingCapability: `This ${CLOUD_ACCOUNT_NAME} account does not support shared ${noun}s.`,
-    upgradeHint: `Team and organization sharing isn't available for this ${CLOUD_ACCOUNT_NAME} account.`,
   };
 }
 
-type DesktopShareAccount = ShareResourceAccount & {
-  readonly contextOrganizations: readonly ShareTargetSummary[];
-};
+type DesktopShareAccount = ShareResourceAccount;
 
 function toDesktopShareAccount(
   account: CanopyCloudAccountPublicState,
@@ -91,14 +96,10 @@ function toDesktopShareAccount(
       ? { hasTeam: account.teams.length > 0 }
       : {}),
     ...(organizationAccess !== undefined ? { organizationAccess } : {}),
-    contextOrganizations: (account.organizations ?? []).map((organization) => ({
-      id: organization.id,
-      name: organization.name,
-    })),
   };
 }
 
-async function loadDesktopShareAccount(): Promise<DesktopShareAccount | null> {
+export async function loadDesktopShareAccount(): Promise<DesktopShareAccount | null> {
   const account = await window.api.loadCanopyCloudAccount();
   return account ? toDesktopShareAccount(account) : null;
 }
@@ -106,7 +107,9 @@ async function loadDesktopShareAccount(): Promise<DesktopShareAccount | null> {
 /** The Organizations list, which creates an organization or accepts an invitation. */
 const ORGANIZATION_SETUP_CLOUD_PAGE_PATH = '/organization';
 
-function subscribeDesktopAccountChanged(listener: () => void): () => void {
+export function subscribeDesktopAccountChanged(
+  listener: () => void,
+): () => void {
   window.addEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, listener);
   return (): void => {
     window.removeEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, listener);
@@ -116,14 +119,14 @@ function subscribeDesktopAccountChanged(listener: () => void): () => void {
 // The dialog's ports take the query as a string; the shared desktop loaders
 // take `undefined` for an empty one. Module-level so the references stay
 // stable and the dialog's search hook does not reload on every render.
-async function listDesktopShareTeams(
+export async function listDesktopShareTeams(
   query: string,
 ): Promise<readonly ShareTargetSummary[]> {
   const teams = await loadSharedTeams(query || undefined);
   return teams.map(toShareTarget);
 }
 
-async function listDesktopShareOrganizations(
+export async function listDesktopShareOrganizations(
   query: string,
 ): Promise<readonly ShareTargetSummary[]> {
   const organizations = await loadSharedOrganizations(query || undefined);
@@ -153,6 +156,8 @@ export interface DesktopShareCapabilityPackage {
   readonly placement?: 'inline' | 'host';
   /** Offers an "Add pipeline" control in the review's Pipelines group. */
   readonly pipelineAdd?: CapabilityPackagePipelineAdd;
+  /** A public share needs the stricter public analysis first. */
+  readonly audienceSensitive?: boolean;
 }
 
 export type DesktopShareResourceDialogProps = Omit<
@@ -162,36 +167,70 @@ export type DesktopShareResourceDialogProps = Omit<
   | 'listTeams'
   | 'listOrganizations'
   | 'context'
-  | 'contextOrganizations'
   | 'copyText'
+  | 'openLink'
   | 'notify'
   | 'onConnect'
   | 'onSetUpOrganization'
   | 'capabilityPackage'
 > & {
   readonly capabilityPackage?: DesktopShareCapabilityPackage;
+  /**
+   * The account share's own id when the author may delete it: the summary
+   * `id`, or a plugin's `externalId`. With `marketplace`, Stop sharing
+   * deletes the shared copy through the Customize unshare; the local
+   * resource stays as it is.
+   */
+  readonly unshareId?: string | null;
+  /** After Stop sharing landed, before the panel closes. */
+  readonly onStoppedSharing?: () => void;
 };
+
+function openExternal(url: string): void {
+  void window.api.browser.openExternal({ url });
+}
 
 export function DesktopShareResourceDialog({
   resourceNoun,
   copy,
   capabilityPackage,
   resolveErrorMessage = resolveSharedResourceErrorMessage,
+  unshareId,
+  onStoppedSharing,
+  stopSharing: hostStopSharing,
   ...props
 }: DesktopShareResourceDialogProps): JSX.Element {
   const context = useSidebarScopingContext();
-  const [contextOrganizations, setContextOrganizations] = useState<
-    readonly ShareTargetSummary[]
-  >([]);
   const [upgradeAccount, setUpgradeAccount] =
     useState<ShareResourceAccount | null>(null);
   const loadAccount =
     useCallback(async (): Promise<ShareResourceAccount | null> => {
       const account = await loadDesktopShareAccount();
-      setContextOrganizations(account?.contextOrganizations ?? []);
       setUpgradeAccount(account);
       return account;
     }, []);
+  const marketplaceKind = props.marketplace?.kind;
+  const stopSharing = useMemo((): ShareStopSharing | undefined => {
+    if (hostStopSharing !== undefined) return hostStopSharing;
+    if (marketplaceKind === undefined || !unshareId) return undefined;
+    return {
+      body: SHARE_PANEL_COPY.stopSharingBody(resourceNoun),
+      onStop: async (): Promise<void> => {
+        await unshareMarketplaceResource(marketplaceKind, unshareId);
+        if (marketplaceKind === 'agent')
+          window.dispatchEvent(new Event(SHARED_AGENTS_CHANGED_EVENT));
+        if (marketplaceKind === 'plugin')
+          window.dispatchEvent(new Event(SHARED_PLUGINS_CHANGED_EVENT));
+        onStoppedSharing?.();
+      },
+    };
+  }, [
+    hostStopSharing,
+    marketplaceKind,
+    onStoppedSharing,
+    resourceNoun,
+    unshareId,
+  ]);
   const requestConnect = useCloudConnectGateStore((s) => s.requestConnect);
   const handleConnect = useCallback((): void => {
     requestConnect(
@@ -255,8 +294,8 @@ export function DesktopShareResourceDialog({
       {...props}
       resourceNoun={resourceNoun}
       copy={mergedCopy}
-      context={context}
-      contextOrganizations={contextOrganizations}
+      {...(context === undefined ? {} : { context })}
+      {...(stopSharing === undefined ? {} : { stopSharing })}
       {...(capabilityPackage
         ? {
             capabilityPackage: {
@@ -275,6 +314,9 @@ export function DesktopShareResourceDialog({
                 : {}),
               ...(capabilityPackage.pipelineAdd
                 ? { pipelineAdd: capabilityPackage.pipelineAdd }
+                : {}),
+              ...(capabilityPackage.audienceSensitive === true
+                ? { audienceSensitive: true }
                 : {}),
             },
           }
@@ -295,6 +337,7 @@ export function DesktopShareResourceDialog({
       listTeams={listDesktopShareTeams}
       listOrganizations={listDesktopShareOrganizations}
       copyText={copyTextToClipboard}
+      openLink={openExternal}
       notify={postShareToast}
       resolveErrorMessage={resolveErrorMessage}
       onConnect={handleConnect}

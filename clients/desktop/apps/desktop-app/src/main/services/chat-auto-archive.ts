@@ -4,6 +4,7 @@ import type {
   ChatStateChangedEvent,
   ChatStateSnapshot,
 } from '@canopy/desktop-shared/types';
+import { PRIMARY_CHAT_PROTECTED_CODE } from '@canopy/protocol/chat-targets';
 import type {
   ChatTurnStateCommit,
   ChatTurnStateScope,
@@ -256,6 +257,16 @@ export class ChatAutoArchiver {
       }
       if (result && applied(result)) {
         this.attempts.delete(key);
+        return;
+      }
+      if (
+        result?.outcome === 'rejected' &&
+        result.refusal?.code === PRIMARY_CHAT_PROTECTED_CODE
+      ) {
+        this.attempts.set(key, {
+          turnId,
+          count: AUTO_ARCHIVE_MAX_ATTEMPTS,
+        });
         return;
       }
       // Another commit in the scope landed after the read: check again now,

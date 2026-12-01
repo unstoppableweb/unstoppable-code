@@ -1,4 +1,5 @@
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { isRecord } from '../../lib/type-guards';
 import { observeWebContentsSends } from '../../lib/web-contents-send';
 import { observeMissingWindowSends } from '../../lib/window-send';
 
@@ -74,6 +75,68 @@ export function isMirrored(channel: string): boolean {
   );
 }
 
+/**
+ * A Bot memory change event: a Bot's memory belongs to the computer the Bot
+ * runs on, so its change events never reach a controller.
+ */
+function isBotMemoryChanged(
+  channel: string,
+  args: ReadonlyArray<unknown>,
+): boolean {
+  const scope = args[0];
+  return (
+    channel === IPC_CHANNELS.localMemoryChanged &&
+    typeof scope === 'object' &&
+    scope !== null &&
+    'scope' in scope &&
+    scope.scope === 'bot'
+  );
+}
+
+function isMirroredPush(
+  channel: string,
+  args: ReadonlyArray<unknown>,
+): boolean {
+  // An ordinary registry update is shared. A Connect receipt goes only to
+  // its initiating window, including a controller's own bridge.
+  if (
+    channel === IPC_CHANNELS.modelRegistryUpdated &&
+    isRecord(args[0]) &&
+    'antigravityConnectId' in args[0]
+  )
+    return false;
+  return isMirrored(channel) && !isBotMemoryChanged(channel, args);
+}
+
+/** Push sources with at least one listening remote session. */
+let listeningSources = 0;
+const listeningChanged = new Set<() => void>();
+
+/**
+ * Whether a remote session hears this computer's app window, so main must
+ * produce what it sends there, daemon terminal output included (CAN-8072).
+ */
+export function remoteSessionsListening(): boolean {
+  return listeningSources > 0;
+}
+
+/** Calls `listener` when {@link remoteSessionsListening} changes; returns its removal. */
+export function onRemoteSessionsListeningChanged(
+  listener: () => void,
+): () => void {
+  listeningChanged.add(listener);
+  return (): void => {
+    listeningChanged.delete(listener);
+  };
+}
+
+function countListening(delta: 1 | -1): void {
+  const was = listeningSources > 0;
+  listeningSources += delta;
+  if (was === listeningSources > 0) return;
+  for (const listener of Array.from(listeningChanged)) listener();
+}
+
 export function createMainWindowPushSource(
   getMainWebContents: () => object | null,
 ): MainWindowPushSource {
@@ -87,7 +150,7 @@ export function createMainWindowPushSource(
     channel: string,
     args: readonly unknown[],
   ): void => {
-    if (!isMirrored(channel) || target !== getMainWebContents()) {
+    if (!isMirroredPush(channel, args) || target !== getMainWebContents()) {
       return;
     }
     for (const listener of Array.from(listeners)) listener(channel, args);
@@ -98,7 +161,7 @@ export function createMainWindowPushSource(
   // them. Sends to a missing window while the app window is open were meant
   // for another window and are not mirrored.
   const observeMissing = (channel: string, args: readonly unknown[]): void => {
-    if (!isMirrored(channel) || getMainWebContents() !== null) return;
+    if (!isMirroredPush(channel, args) || getMainWebContents() !== null) return;
     for (const listener of Array.from(listeners)) listener(channel, args);
   };
 
@@ -112,12 +175,14 @@ export function createMainWindowPushSource(
           stopSends();
           stopMissing();
         };
+        countListening(1);
       }
       return (): void => {
         listeners.delete(listener);
         if (listeners.size === 0 && stopObserving !== null) {
           stopObserving();
           stopObserving = null;
+          countListening(-1);
         }
       };
     },

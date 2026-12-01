@@ -8,6 +8,7 @@ import type {
   AppAdvisorWatcherSummary,
   AutomationAction,
   ScheduledActivity,
+  ScheduledActivityAddedBy,
 } from '@canopy/desktop-shared/types';
 import {
   enumerateAutomationOccurrences,
@@ -18,9 +19,18 @@ import {
   pipelineAutomationWorkspaceId,
   resolveAutomationPipelineTarget,
 } from '@canopy/desktop-shared/lib/automation-pipeline-target';
+import { botIdForProjectId } from '@canopy/protocol/chat-targets';
+import {
+  workflowTargetsBot,
+  type WorkflowTarget,
+} from '@canopy/pipeline-interop/workflow-target';
 import type { RunFeedInput } from '@/lib/workflows/run-feed';
 import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
-import { workflowScheduleDestination } from '@canopy/desktop-shared/lib/workflow-schedule-destination';
+import {
+  workflowScheduleDestination,
+  workflowScheduleNextRun,
+  workflowScheduleStop,
+} from '@canopy/desktop-shared/lib/workflow-schedule-destination';
 
 /** Scope the panel filters by: the owning workspace and (optionally) worktree. */
 export interface AutomationsPanelScope {
@@ -31,6 +41,51 @@ export interface AutomationsPanelScope {
    * current worktree; when false, every workspace-scoped entry matches.
    */
   worktreeOnly: boolean;
+  /**
+   * The Bots experiment's scope rules (BOTS-19). Absent keeps the scope to
+   * where each entry's own action points, as before.
+   */
+  bots?: AutomationsPanelBotRules;
+}
+
+/**
+ * How Bot workflows join a scope (BOTS-19). A Bot workspace lists either the
+ * workflows that run in the Bot (its target, plus anything placed in its
+ * workspace) or the ones the Bot added. A project's whole-project scope also
+ * lists a workflow that runs in a Bot when an agent in that project added it.
+ */
+export interface AutomationsPanelBotRules {
+  /** Where a schedule runs, as main derived it; `undefined` when unknown. */
+  readonly targetOf: (
+    activity: ScheduledActivity,
+  ) => WorkflowTarget | undefined;
+  /**
+   * Who made the workflow a schedule belongs to, as the Library's "Made by"
+   * line reads it; `undefined` when it has none or the maker is unknown. A
+   * workflow's schedule carries no `addedBy` of its own (CAN-7409), so an
+   * agent's Orchestrator schedule is placed by its workflow's maker.
+   */
+  readonly workflowMakerOf?: (
+    activity: ScheduledActivity,
+  ) => ScheduledActivityAddedBy | undefined;
+  /** In a Bot workspace: its own workflows, or the ones it made. */
+  readonly view: 'runs-in' | 'made-by';
+}
+
+/**
+ * Who added a schedule: its own record, else its workflow's maker. Neither
+ * known places it nowhere beyond its own scope.
+ */
+function activityMaker(
+  activity: ScheduledActivity,
+  bots: AutomationsPanelBotRules,
+): ScheduledActivityAddedBy | undefined {
+  return activity.addedBy ?? bots.workflowMakerOf?.(activity);
+}
+
+/** The Bot a scope's workspace is, when the Bots rules apply to it. */
+function scopeBotId(scope: AutomationsPanelScope): string | null {
+  return scope.bots === undefined ? null : botIdForProjectId(scope.projectId);
 }
 
 /** Entries firing inside this window are always shown in Upcoming. */
@@ -144,7 +199,7 @@ function activityWorktreeId(activity: ScheduledActivity): string | undefined {
   );
 }
 
-function activityMatchesScope(
+function activityMatchesOwnScope(
   activity: ScheduledActivity,
   scope: AutomationsPanelScope,
 ): boolean {
@@ -153,6 +208,31 @@ function activityMatchesScope(
   }
   if (!scope.worktreeOnly) return true;
   return activityWorktreeId(activity) === scope.worktreeId;
+}
+
+function activityMatchesScope(
+  activity: ScheduledActivity,
+  scope: AutomationsPanelScope,
+): boolean {
+  const bots = scope.bots;
+  const botId = scopeBotId(scope);
+  if (bots !== undefined && botId !== null) {
+    if (bots.view === 'made-by') {
+      const maker = activityMaker(activity, bots);
+      return maker?.kind === 'bot' && maker.botId === botId;
+    }
+    return (
+      activityMatchesOwnScope(activity, scope) ||
+      workflowTargetsBot(bots.targetOf(activity), botId)
+    );
+  }
+  if (activityMatchesOwnScope(activity, scope)) return true;
+  // A Bot workflow an agent in this project added runs on the project's
+  // behalf, not in any one worktree, so only the whole-project scope has it.
+  if (bots === undefined || scope.worktreeOnly) return false;
+  if (bots.targetOf(activity)?.kind !== 'bot') return false;
+  const maker = activityMaker(activity, bots);
+  return maker?.kind === 'agent' && maker.projectId === scope.projectId;
 }
 
 /** Activities targeting the scope's workspace (and worktree when narrowed). */
@@ -222,6 +302,10 @@ function watcherMatchesScope(
     const activity = activitiesById.get(watcher.target.automationId);
     return activity ? activityMatchesScope(activity, scope) : false;
   }
+  // A watcher is no Bot's making, so Made by this Bot lists only those on
+  // its schedules.
+  if (scope.bots?.view === 'made-by' && scopeBotId(scope) !== null)
+    return false;
   if (watcherTargetWorkspaceId(watcher) !== scope.projectId) {
     return false;
   }
@@ -250,6 +334,8 @@ export function panelRunFeedPredicates(
     workspaceId: string | undefined,
     worktreeId: string | undefined,
   ): boolean =>
+    // Made by this Bot lists runs of the Bot's schedules only.
+    !(scope.bots?.view === 'made-by' && scopeBotId(scope) !== null) &&
     workspaceId === scope.projectId &&
     (!scope.worktreeOnly || worktreeId === scope.worktreeId);
   return {
@@ -303,8 +389,12 @@ export function buildUpcomingEntries(
   activities: ScheduledActivity[],
   now: Date,
 ): UpcomingEntry[] {
+  // A stopped schedule's fires are skipped, so it has none to list (CAN-8150).
+  const runnable = activities.filter(
+    (activity) => workflowScheduleStop(activity) === undefined,
+  );
   const soonBoundary = now.getTime() + UPCOMING_SOON_WINDOW_MS;
-  const { occurrences } = enumerateAutomationOccurrences(activities, {
+  const { occurrences } = enumerateAutomationOccurrences(runnable, {
     rangeStart: now,
     // The product rule is inclusive ("within the next 10 minutes"), while
     // the enumeration helper uses a half-open range.
@@ -324,7 +414,7 @@ export function buildUpcomingEntries(
   for (const occurrence of occurrences) {
     lastOccurrenceByActivity.set(occurrence.activity.id, occurrence.occursAt);
   }
-  const candidates = activities
+  const candidates = runnable
     .filter((activity) => activity.enabled)
     .map((activity) => {
       const cursor =
@@ -368,15 +458,14 @@ export function buildUpcomingEntries(
 /**
  * Renderer-authoritative next run. The persisted `nextRunAt` value is a
  * scheduler snapshot and may lag; the shared trigger calculation is the
- * contract source of truth for previews and details.
+ * contract source of truth for previews and details. A schedule whose fires
+ * are skipped for its workflow's triggers has none (CAN-8150).
  */
 export function getAutomationNextRun(
   activity: ScheduledActivity,
   now: Date,
 ): Date | null {
-  return activity.enabled
-    ? getNextAutomationTriggerRun(activity.schedule, now)
-    : null;
+  return workflowScheduleNextRun(activity, now);
 }
 
 /** The Library's type filter: every kind, or one. */

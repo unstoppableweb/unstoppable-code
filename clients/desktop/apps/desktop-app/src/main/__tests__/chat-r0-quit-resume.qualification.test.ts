@@ -9,9 +9,9 @@
  * for the chat. Pipeline runs are not chat interruptions: the quit leaves a
  * queued pipeline resume byte-identical.
  */
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
   type ResumeQueueSnapshot,
@@ -31,6 +31,7 @@ import {
   readUsageLimitedChats,
   recordInterruptedChats,
 } from '../lib/usage-limited-chats-registry';
+import type * as PathsModule from '../lib/paths';
 import { getResumeQueueFilePath } from '../lib/paths';
 import { getChatQueueService } from '../services/chat-queue-service';
 import type * as ChatStateModule from '../services/chat-state-service';
@@ -70,6 +71,7 @@ interface AppProcess {
   repositories: typeof RepositoryModule;
   sessions: typeof SessionManagerModule;
   registry: typeof RegistryModule;
+  paths: typeof PathsModule;
 }
 
 /**
@@ -79,14 +81,22 @@ interface AppProcess {
 async function inProcess<T>(run: (app: AppProcess) => Promise<T>): Promise<T> {
   let outcome: { value: T } | undefined;
   await jest.isolateModulesAsync(async () => {
-    outcome = {
-      value: await run({
-        chatState: await import('../services/chat-state-service'),
-        repositories: await import('../services/chat-state-v2-repository'),
-        sessions: await import('../agents/session-manager'),
-        registry: await import('../lib/usage-limited-chats-registry'),
-      }),
-    };
+    const paths = await import('../lib/paths');
+    // Fresh modules have no row source; main installs one at startup.
+    const uninstallRowSource = paths.installDesktopWorktreeRowSource();
+    try {
+      outcome = {
+        value: await run({
+          chatState: await import('../services/chat-state-service'),
+          repositories: await import('../services/chat-state-v2-repository'),
+          sessions: await import('../agents/session-manager'),
+          registry: await import('../lib/usage-limited-chats-registry'),
+          paths,
+        }),
+      };
+    } finally {
+      uninstallRowSource();
+    }
   });
   if (!outcome) throw new Error('The app process returned no result.');
   return outcome.value;
@@ -143,14 +153,14 @@ function standInSession(
 }
 
 /** A relaunch composed as production composes it, with no injected repository. */
-function relaunch(): Promise<{
+function relaunch(worktreeId = scope.worktreeId): Promise<{
   status: string | undefined;
   entries: UsageLimitedChatEntry[];
 }> {
   return inProcess(async ({ chatState, registry }) => {
     const app = new chatState.ChatStateService(inertHost());
     try {
-      const state = await app.getState(scope);
+      const state = await app.getState({ ...scope, worktreeId });
       return {
         status: state.runtimeByChatId['chat-1']?.status,
         entries: await registry.readUsageLimitedChats(true),
@@ -161,7 +171,8 @@ function relaunch(): Promise<{
   });
 }
 
-it('R0-F4 relaunch: a quit whose teardown never finishes still leaves exactly one app_shutdown entry after relaunch reconciliation', async () => {
+/** A quit during chat-1's accepted turn whose session teardown never finishes. */
+async function quitWithTeardownPending(): Promise<void> {
   await inProcess(async ({ chatState, repositories, sessions }) => {
     const repository = new repositories.ChatStateV2Repository({
       enableFormat4: true,
@@ -244,6 +255,10 @@ it('R0-F4 relaunch: a quit whose teardown never finishes still leaves exactly on
     // The process stops here, with quit teardown still pending.
     await repository.drainAll();
   });
+}
+
+it('R0-F4 relaunch: a quit whose teardown never finishes still leaves exactly one app_shutdown entry after relaunch reconciliation', async () => {
+  await quitWithTeardownPending();
 
   const first = await relaunch();
   expect(first.status).toBe('interrupted');
@@ -312,4 +327,42 @@ it('R0-F4 quit: each interrupted chat is recorded once as app_shutdown, existing
   });
   expect(entries.filter((item) => item.chatId === 'running')).toHaveLength(1);
   expect(await readFile(queueFile)).toEqual(queueBytes);
+});
+
+it('CAN-7153 R0-F4 relaunch: a quit while the worktree was keyed by its old name, relaunched with its UUID row, finds the chat in its old storage and leaves exactly one app_shutdown entry', async () => {
+  const LEGACY_UUID = '5b0d7c1e-3a2f-5e4d-9c8b-7a6f5e4d3c2b';
+  await quitWithTeardownPending();
+  await inProcess(async ({ paths }) => {
+    const path = paths.getWorkspaceWorktreesFilePath(scope.projectId);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(
+      path,
+      JSON.stringify({
+        version: 2,
+        worktrees: [
+          {
+            uuid: LEGACY_UUID,
+            displayName: 'renamed',
+            storageKey: scope.worktreeId,
+            branchName: 'renamed',
+            createdAt: new Date(0).toISOString(),
+          },
+        ],
+      }),
+    );
+  });
+
+  const first = await relaunch(LEGACY_UUID);
+  expect(first.status).toBe('interrupted');
+  expect(first.entries.filter((item) => item.chatId === 'chat-1')).toEqual([
+    expect.objectContaining({
+      chatId: 'chat-1',
+      resumeReason: 'app_shutdown',
+      interruptedUserMessageId: 'user-1',
+    }),
+  ]);
+
+  const second = await relaunch(LEGACY_UUID);
+  expect(second.status).toBe('interrupted');
+  expect(second.entries).toEqual(first.entries);
 });

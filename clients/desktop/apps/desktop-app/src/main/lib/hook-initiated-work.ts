@@ -51,7 +51,7 @@ export async function readPausedHookKeys(
 ): Promise<ReadonlySet<string>> {
   const list = await readWorkspaceWorktreesDetailed(projectId);
   const worktree = list.worktrees.find(
-    (candidate) => candidate.id === worktreeId,
+    (candidate) => candidate.uuid === worktreeId,
   );
   if (
     list.authority === 'unreadable' ||

@@ -56,7 +56,7 @@ export function scriptActionsReviewWorktreeId(
   const project = projects.find((entry) => entry.id === receipt.projectId);
   if (project === undefined || project.type === 'cowork') return null;
   const [only, ...others] = project.worktrees;
-  return only !== undefined && others.length === 0 ? only.id : null;
+  return only !== undefined && others.length === 0 ? only.uuid : null;
 }
 
 export interface DesktopScriptActionsReviewProps {

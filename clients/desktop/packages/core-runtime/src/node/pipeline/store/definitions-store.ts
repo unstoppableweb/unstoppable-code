@@ -167,6 +167,7 @@ export interface StoredPipelineWriteOptions {
   /** Trusted host effect that must succeed under the writer lock. */
   readonly finalize?: (
     saved: StoredPipelineInfo,
+    previousName: string | undefined,
   ) => StoredPipelineWriteResult<void>;
   readonly createId?: string;
   readonly expectedRevision?: number | null;
@@ -1577,7 +1578,7 @@ export function createPipelineDefinitionStore(
           // The document and index share a directory. Confirm their publication
           // before a host effect can change which metadata applies to them.
           if (!indexConfirmed) env.flushUserDirectory();
-          const finalized = finalize(saved);
+          const finalized = finalize(saved, existing?.name);
           if (!finalized.ok) {
             // The host could not undo its effect. Keep the confirmed revision
             // instead of restoring a definition whose prior metadata may be gone.

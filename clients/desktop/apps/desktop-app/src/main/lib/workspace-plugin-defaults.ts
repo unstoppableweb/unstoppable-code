@@ -141,6 +141,7 @@ export interface WorkspacePluginsUpdateRequest {
   workspaceId: string;
   change: WorkspacePluginsChange;
   source: WorkspacePluginsSource;
+  validateCurrent?: () => Promise<void>;
 }
 
 /**
@@ -149,7 +150,9 @@ export interface WorkspacePluginsUpdateRequest {
  * neither, as before.
  */
 export interface WorkspacePluginsUserChangeRequest
-  extends Omit<WorkspacePluginsUpdateRequest, 'change'>, W5BoundaryOptions {
+  extends
+    Omit<WorkspacePluginsUpdateRequest, 'change' | 'validateCurrent'>,
+    W5BoundaryOptions {
   change: WorkspacePluginsUserChange;
 }
 
@@ -162,7 +165,7 @@ export interface WorkspacePluginsUserChangeRequest
  */
 export interface WorkspacePluginsPruneRequest extends Omit<
   WorkspacePluginsUpdateRequest,
-  'change' | 'source'
+  'change' | 'source' | 'validateCurrent'
 > {
   change: Extract<WorkspacePluginsChange, { kind: 'pruneMarketplace' }>;
   source: 'marketplace_removal';
@@ -536,16 +539,18 @@ async function pruneMarketplace(
 async function updatePluginsConfig(
   workspaceId: string,
   change: Exclude<WorkspacePluginsChange, { kind: 'pruneMarketplace' }>,
+  validateCurrent?: () => Promise<void>,
 ): Promise<WorkspacePluginsUpdateOutcome> {
   try {
     return await updateWorkspaceConfig(
       workspaceId,
-      (
+      async (
         config: WorkspaceConfigFile,
         read: WorkspaceConfigUpdateRead,
-      ): WorkspacePluginsUpdateOutcome => {
+      ): Promise<WorkspacePluginsUpdateOutcome> => {
         if (read.authority === 'absent') throw notFound(workspaceId);
         const written = applyChange(config, change);
+        if (written) await validateCurrent?.();
         return {
           workspaceId,
           written,
@@ -1337,7 +1342,7 @@ export async function updateWorkspacePlugins(
     change.kind === 'removeSelections'
   ) {
     run = (): Promise<WorkspacePluginsUpdateOutcome> =>
-      updatePluginsConfig(workspaceId, change);
+      updatePluginsConfig(workspaceId, change, request.validateCurrent);
   } else {
     unkeyed =
       request.idempotencyKey === undefined &&

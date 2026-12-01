@@ -1,6 +1,7 @@
+import { scheduleTriggerStop } from '@canopy/desktop-shared/lib/schedule-run-event';
 import { getTriggerTypes } from '@canopy/execution-engine/types/pipeline';
 import { getStoredPipelineBySource } from '../pipelines/pipeline-service';
-import { SCHEDULE_DISPATCH_REQUIRED_MESSAGE } from './scheduled-workflow-refusal';
+import { scheduleTriggerStopMessage } from './scheduled-workflow-refusal';
 
 /**
  * Why an agent's automation can't target `action` (CAN-5782): an agent's
@@ -32,9 +33,12 @@ export function agentDispatchTargetRefusal(action: unknown): string | null {
   for (const source of sources) {
     const stored = getStoredPipelineBySource(source, pipelineId);
     if (!stored.success || !stored.data) continue;
-    return getTriggerTypes(stored.data.content.on).includes('dispatch')
-      ? null
-      : SCHEDULE_DISPATCH_REQUIRED_MESSAGE;
+    // The rule an agent's fires apply (CAN-8150).
+    const stop = scheduleTriggerStop(
+      getTriggerTypes(stored.data.content.on),
+      true,
+    );
+    return stop === undefined ? null : scheduleTriggerStopMessage(stop);
   }
   return null;
 }

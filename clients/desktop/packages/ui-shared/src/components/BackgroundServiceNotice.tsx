@@ -11,10 +11,15 @@ import {
   STARTUP_BACKUP_NOTICE_TITLE,
   STARTUP_BACKUP_NOTICE_MESSAGE,
   STARTUP_BACKUP_NOTICE_DISMISS_LABEL,
+  SETTINGS_HELD_MESSAGE,
+  SETTINGS_HELD_NOTICE_DISMISS_LABEL,
+  SETTINGS_HELD_NOTICE_MESSAGE,
+  SETTINGS_HELD_NOTICE_TITLE,
   backgroundServiceDiagnostics,
   backgroundServiceNoticeCopy,
 } from '../lib/background-service-copy';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
+import { useDelayedFlag } from '../lib/useDelayedFlag';
 import { CopyButton } from '../primitives/CopyButton';
 import { InlineCode } from '../primitives/InlineCode';
 import { NoticeButton } from '../primitives/Notice';
@@ -49,7 +54,8 @@ export interface BackgroundServiceNoticeProps {
  * and Portal: the failure, the action that applies where the person is (Try
  * again, or Restart app after a degraded startup handoff) and Copy
  * diagnostics. A closed notice stays closed until the service is reached
- * and lost again.
+ * and lost again. Settings changes kept for the service (CAN-8237) add a
+ * line to an outage, or show on their own while the service is reached.
  */
 export function BackgroundServiceNotice(
   props: BackgroundServiceNoticeProps,
@@ -58,6 +64,7 @@ export function BackgroundServiceNotice(
     <>
       <BackgroundServiceUnavailableNotice {...props} />
       <StartupBackupNotice {...props} />
+      <SettingsHeldNotice {...props} />
     </>
   );
 }
@@ -96,6 +103,57 @@ function StartupBackupNotice({
       }
     >
       <p>{STARTUP_BACKUP_NOTICE_MESSAGE}</p>
+    </ToastCardNotice>
+  );
+}
+
+// Outlasts the drain that follows a reach, which would otherwise flash it.
+const SETTINGS_HELD_NOTICE_DELAY_MS = 3_000;
+
+/**
+ * Reached but not saving settings yet, as while an earlier version's service
+ * is still running after an update: the app waits for it on its own.
+ */
+function SettingsHeldNotice({
+  status,
+  recovery,
+  onRetry,
+  writeClipboard,
+}: BackgroundServiceNoticeProps): JSX.Element | null {
+  const [closed, setClosed] = useState(false);
+  const held = status?.settingsHeld === true;
+  // An outage says it in its own notice; `reconnecting` stays hidden.
+  const waiting = useDelayedFlag(
+    held && status.state === 'ok',
+    SETTINGS_HELD_NOTICE_DELAY_MS,
+  );
+  // Saved: the next held change shows again. A restart alone keeps it closed.
+  if (!held && closed) setClosed(false);
+  if (closed || !waiting) return null;
+  return (
+    <ToastCardNotice
+      intent="neutral"
+      title={SETTINGS_HELD_NOTICE_TITLE}
+      onDismiss={() => setClosed(true)}
+      dismissLabel={SETTINGS_HELD_NOTICE_DISMISS_LABEL}
+      data-testid="settings-held-notice"
+      actions={
+        <CopyButton
+          value={backgroundServiceDiagnostics({
+            status,
+            recovery,
+            place: onRetry === undefined ? 'remote-control' : 'this-computer',
+          })}
+          label={BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL}
+          variant="secondary"
+          // The toast\'s 32px action row, like the `NoticeButton`s beside it.
+          size="md"
+          dataTestId="settings-held-notice-copy-diagnostics"
+          {...(writeClipboard === undefined ? {} : { write: writeClipboard })}
+        />
+      }
+    >
+      <p>{SETTINGS_HELD_NOTICE_MESSAGE}</p>
     </ToastCardNotice>
   );
 }
@@ -214,6 +272,12 @@ function BackgroundServiceUnavailableNotice({
           data-testid="background-service-notice-data-folder"
         >
           <InlineCode>{dataFolder}</InlineCode>
+        </p>
+      ) : null}
+      {/* The outage's own copy and action say what to do next. */}
+      {status.settingsHeld ? (
+        <p data-testid="background-service-notice-settings-held">
+          {SETTINGS_HELD_MESSAGE}
         </p>
       ) : null}
     </ToastCardNotice>

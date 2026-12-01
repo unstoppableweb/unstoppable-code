@@ -6,7 +6,13 @@
  * Either way the local skill is never linked to it. A share that names no
  * audience behaves as before.
  */
+import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { SKILLS_CHANNELS } from '@canopy/desktop-shared/constants/skill-channels';
+import type { ShareRemoteMetadata } from '@canopy/protocol/sharing';
+import type * as SkillPaths from '../paths';
+import type * as SkillService from '../skill-service';
 import type { SharedSkillDetail } from '@canopy/protocol/skills';
 import {
   CanopyCloudClientError,
@@ -24,10 +30,22 @@ jest.mock('../resource-lanes', () => ({
   ...jest.requireActual<object>('../resource-lanes'),
   skillResourceContextEnabled: (): boolean => false,
 }));
-const mockLinks: [string, unknown][] = [];
+const mockLinks: [string, ShareRemoteMetadata, number][] = [];
+/** The real writer, for the case that checks the stored link. */
+let mockRealWriter: typeof SkillService.writeSkillRemoteMetadata | undefined;
+let mockDataDir = '';
+jest.mock('../../lib/paths', () => ({
+  ...jest.requireActual<object>('../../lib/paths'),
+  getDataDir: (): string => mockDataDir,
+}));
 jest.mock('../skill-service', () => ({
-  writeSkillRemoteMetadata: (localId: string, remote: unknown): void => {
-    mockLinks.push([localId, remote]);
+  writeSkillRemoteMetadata: (
+    localId: string,
+    remote: ShareRemoteMetadata,
+    since: number,
+  ): Promise<void> => {
+    mockLinks.push([localId, remote, since]);
+    return mockRealWriter?.(localId, remote, since) ?? Promise.resolve();
   },
 }));
 type IpcHandler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
@@ -92,11 +110,16 @@ const sentBodies = (): unknown[] =>
   );
 
 beforeAll(() => {
+  mockDataDir = fs.mkdtempSync(join(tmpdir(), 'can-8020-'));
   registerSkillHandlers();
+});
+afterAll(() => {
+  fs.rmSync(mockDataDir, { recursive: true, force: true });
 });
 beforeEach(() => {
   request.mockReset();
   mockLinks.length = 0;
+  mockRealWriter = undefined;
 });
 
 describe('a new skill share with "Only me" never reuses a skill shared more widely (CAN-7037)', () => {
@@ -177,6 +200,44 @@ describe('a new skill share with "Only me" never reuses a skill shared more wide
     request.mockResolvedValue(detail());
     await expect(update(ONLY_ME_UPDATE)).resolves.toMatchObject({ ok: true });
     expect(mockLinks.map(([localId]) => localId)).toEqual(['custom:app/notes']);
+  });
+
+  it('stores the link under the name a skill renamed while it is shared now has (CAN-8020)', async () => {
+    const service = jest.requireActual<typeof SkillService>('../skill-service');
+    const { CUSTOM_SOURCE_ID, getSkillsRootDir, getSourceDir } =
+      jest.requireActual<typeof SkillPaths>('../paths');
+    const notes = join(getSourceDir(CUSTOM_SOURCE_ID), 'notes');
+    fs.mkdirSync(notes, { recursive: true });
+    fs.writeFileSync(join(notes, 'SKILL.md'), RAW);
+    mockRealWriter = service.writeSkillRemoteMetadata;
+    let renamed: Promise<{ success: boolean }> | undefined;
+    request.mockImplementation(async () => {
+      // The rename commits while the create is in the cloud.
+      renamed ??= service.saveCustomSkill({
+        name: 'later',
+        originalName: 'notes',
+        description: 'Notes.',
+        body: 'Notes.',
+      });
+      expect((await renamed).success).toBe(true);
+      return detail();
+    });
+
+    await expect(share(ONLY_ME)).resolves.toMatchObject({ ok: true });
+
+    expect(
+      JSON.parse(
+        fs.readFileSync(join(getSkillsRootDir(), '.share-links.json'), 'utf8'),
+      ),
+    ).toEqual({
+      'custom:app/later': {
+        accountId: 'acct-1',
+        remoteId: 'remote-1',
+        contentHash: 'a'.repeat(64),
+        shareScope: 'private',
+        sharedAt: AT,
+      },
+    });
   });
 
   it('behaves as before for a share that names no audience', async () => {

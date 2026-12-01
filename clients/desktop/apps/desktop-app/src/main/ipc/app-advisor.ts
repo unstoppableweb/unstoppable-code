@@ -7,6 +7,7 @@ import {
   APP_ADVISOR_WORKTREE_ID,
   IPC_CHANNELS,
   type AgentArtifactNavigationRequest,
+  type AppAdvisorWorkflowDraftRequest,
   type AgentArtifactNavigationResponse,
   type AppAdvisorAction,
   type AppAdvisorBrowserAction,
@@ -33,7 +34,12 @@ import {
   getAppAdvisorRendererToolRequestOriginChatId,
   getRendererToolRequestScopeKey,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  isBotId,
+  isBotProjectId,
+  type BotId,
+} from '@canopy/protocol/chat-targets';
 import {
   normalizeAgentArtifactNavigationError,
   normalizeAgentArtifactNavigationRequest,
@@ -300,6 +306,11 @@ export interface AppAdvisorRendererToolSurfaces {
 
 export interface AppAdvisorWindowAccessors extends AppAdvisorRendererToolSurfaces {
   openAppAdvisorApprovalsSettings: (sender: WebContents) => Promise<void>;
+  /** Opens a new workflow draft for one Bot in the main window (CAN-7371). */
+  openAppAdvisorWorkflowDraft: (
+    sender: WebContents,
+    botId: BotId,
+  ) => Promise<void>;
   /** `options` is untrusted renderer input (`AppAdvisorWindowCloseOptions`). */
   closeAppAdvisorWindow: (options?: unknown) => Promise<AppAdvisorWindowState>;
   toggleAppAdvisorWindow: (
@@ -697,6 +708,14 @@ function serializeWindowUiState(
     !(
       state.hasUnsentDraft === undefined ||
       typeof state.hasUnsentDraft === 'boolean'
+    ) ||
+    // BOTS-09: only a custom Bot is reported; the default Bot reads as null.
+    !(
+      state.botId === undefined ||
+      state.botId === null ||
+      (typeof state.botId === 'string' &&
+        isBotId(state.botId) &&
+        state.botId !== APP_ADVISOR_BOT_ID)
     )
   ) {
     throw new Error('Invalid App Advisor window UI state');
@@ -739,6 +758,7 @@ function serializeWindowUiState(
       ? {}
       : { hasUnsentDraft: state.hasUnsentDraft }),
     ...(batchRemovalDialog === undefined ? {} : { batchRemovalDialog }),
+    ...(typeof state.botId === 'string' ? { botId: state.botId } : {}),
   };
 }
 
@@ -1304,6 +1324,18 @@ export function registerAppAdvisorHandlers(
         throw new Error('Unexpected Orchestrator Settings request frame');
       }
       return accessors.openAppAdvisorApprovalsSettings(event.sender);
+    },
+  );
+  registerIpcHandler<[AppAdvisorWorkflowDraftRequest], void>(
+    IPC_CHANNELS.appAdvisorOpenWorkflowDraft,
+    (event, request) => {
+      if (event.senderFrame !== event.sender.mainFrame) {
+        throw new Error('Unexpected Orchestrator workflow draft request frame');
+      }
+      const botId: unknown = request?.botId;
+      if (typeof botId !== 'string' || !isBotId(botId))
+        throw new Error('Invalid workflow draft request.');
+      return accessors.openAppAdvisorWorkflowDraft(event.sender, botId);
     },
   );
   registerIpcHandler<[OpenTurnFileRequest], ShowFilesRendererResult>(

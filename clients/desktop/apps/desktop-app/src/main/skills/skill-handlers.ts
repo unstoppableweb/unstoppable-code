@@ -45,6 +45,7 @@ import { cloudCopyAudience } from '../cloud-copy/audience';
 import { registerIpcHandler } from '../ipc/register';
 import { refreshInvocableInventoryAfterMutation } from '../plugins/invocable-inventory-service';
 import * as service from './skill-service';
+import { skillLinkGeneration } from './skill-link-log';
 import {
   checkSkillUpdatesThroughCore,
   fetchAvailableSkillsThroughCore,
@@ -243,6 +244,8 @@ export function registerSkillHandlers(): void {
     SKILLS_CHANNELS.SHARED_CREATE,
     (_event, request: CreateSharedSkillRequest) =>
       toShareOperationResult(async () => {
+        // Before the skill is read by name, so its link follows a rename.
+        const linkSince = skillLinkGeneration();
         const credentials = await withShareStage('access', async () => {
           const resolved = request.sourceSkillId
             ? await resolveSkillShareCredentials()
@@ -274,16 +277,19 @@ export function registerSkillHandlers(): void {
           // Skill creation is content-addressed and can return an older,
           // deduplicated row. A failed local write therefore cannot safely
           // compensate by deleting the returned remote id; the share landed.
-          await withShareStage('finish', () => {
-            service.writeSkillRemoteMetadata(sourceSkillId, {
-              accountId: credentials.accountId,
-              remoteId: detail.id,
-              contentHash: detail.contentHash,
-              shareScope: detail.shareScope,
-              sharedAt: detail.updatedAt,
-            });
-            return Promise.resolve();
-          });
+          await withShareStage('finish', () =>
+            service.writeSkillRemoteMetadata(
+              sourceSkillId,
+              {
+                accountId: credentials.accountId,
+                remoteId: detail.id,
+                contentHash: detail.contentHash,
+                shareScope: detail.shareScope,
+                sharedAt: detail.updatedAt,
+              },
+              linkSince,
+            ),
+          );
         }
         return detail;
       }),
@@ -292,6 +298,7 @@ export function registerSkillHandlers(): void {
     SKILLS_CHANNELS.SHARED_UPDATE,
     (_event, request: UpdateSharedSkillRequest) =>
       toShareOperationResult(async () => {
+        const linkSince = skillLinkGeneration();
         const credentials = await withShareStage('access', async () => {
           const resolved = request.sourceSkillId
             ? await resolveSkillShareCredentials()
@@ -305,16 +312,19 @@ export function registerSkillHandlers(): void {
         const { sourceSkillId } = request;
         if (sourceSkillId && credentials) {
           // The update has landed; only storing its local link can fail here.
-          await withShareStage('finish', () => {
-            service.writeSkillRemoteMetadata(sourceSkillId, {
-              accountId: credentials.accountId,
-              remoteId: detail.id,
-              contentHash: detail.contentHash,
-              shareScope: detail.shareScope,
-              sharedAt: detail.updatedAt,
-            });
-            return Promise.resolve();
-          });
+          await withShareStage('finish', () =>
+            service.writeSkillRemoteMetadata(
+              sourceSkillId,
+              {
+                accountId: credentials.accountId,
+                remoteId: detail.id,
+                contentHash: detail.contentHash,
+                shareScope: detail.shareScope,
+                sharedAt: detail.updatedAt,
+              },
+              linkSince,
+            ),
+          );
         }
         return detail;
       }),
@@ -324,7 +334,7 @@ export function registerSkillHandlers(): void {
     async (_event, request: DeleteSharedSkillRequest) => {
       await assertSkillsSupported();
       await deleteSharedSkill(request);
-      service.clearSkillRemoteMetadataByRemoteId(request.skillId);
+      await service.clearSkillRemoteMetadataByRemoteId(request.skillId);
     },
   );
   registerIpcHandler(

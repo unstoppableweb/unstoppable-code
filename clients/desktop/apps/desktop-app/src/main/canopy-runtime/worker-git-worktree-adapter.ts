@@ -2,6 +2,12 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { relative, sep } from 'node:path';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
+  capturedWorktreeIdForCheckoutName,
+  worktreeCheckoutNameOfRow,
+  worktreeIdOfRow,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
+import {
   createWorkerGitWorktreeWriteHandlers,
   WorkerGitScopeError,
   type WorkerGitWorktreeScope,
@@ -97,14 +103,15 @@ export function createDesktopWorktreeGitAdapter(): ReturnType<
         scope.repoId === captured.scope.repoId
       )
         return port(captured.repoPath, captured.worktreePath);
+      const scopedWorktreeId = scope.worktreeId;
       if (
         operation === 'remove' &&
-        scope.worktreeId !== undefined &&
+        scopedWorktreeId !== undefined &&
         !(
           await readWorkspaceWorktrees(scope.workspaceId, {
             persistRemovalCleanup: false,
           })
-        ).some((row) => row.id === scope.worktreeId)
+        ).some((row) => isSavedReferenceOfWorktreeRow(row, scopedWorktreeId))
       )
         throw new WorkerGitScopeError(
           'unsupported',
@@ -143,20 +150,43 @@ export function createDesktopWorktreeGitAdapter(): ReturnType<
     },
   });
 }
+/**
+ * The worktree ID whose checkout directory is `checkoutName`: the captured
+ * keys of a worktree being created or cleaned up, then the listed row named
+ * by it. A checkout that names neither resolves to itself.
+ */
+async function worktreeIdForCheckoutName(
+  workspaceId: string,
+  checkoutName: string,
+): Promise<string> {
+  const capturedId = capturedWorktreeIdForCheckoutName(
+    workspaceId,
+    checkoutName,
+  );
+  if (capturedId !== undefined) return capturedId;
+  const rows = (
+    await readWorkspaceWorktrees(workspaceId, { persistRemovalCleanup: false })
+  ).filter((row) => worktreeCheckoutNameOfRow(row) === checkoutName);
+  const [row] = rows;
+  return rows.length === 1 && row ? worktreeIdOfRow(row) : checkoutName;
+}
 export function sourceChangeGit(
   workspaceId: string,
   dispatcher: Pick<DesktopCanopyDispatcher, 'instruction'>,
   caller: CanopyCallerDescriptor,
 ): SourceChangeGit {
   const repositories = new Map<string, Scope>();
-  const scopeFor = (path: string): WorkerGitCheckoutScope => {
+  // The checkout directory is named after the worktree's display name, not
+  // its ID, so the first path segment is resolved to the worktree ID (the
+  // row's UUID) the worker's scope carries.
+  const scopeFor = async (path: string): Promise<WorkerGitCheckoutScope> => {
     const parts = relative(
       getWorkspaceWorktreesRootDir(workspaceId),
       path,
     ).split(sep);
-    const [worktreeId, repos, repoId] = parts;
+    const [checkoutName, repos, repoId] = parts;
     if (
-      !worktreeId ||
+      !checkoutName ||
       !(
         parts.length === 1 ||
         (parts.length === 3 && repos === 'repos' && repoId)
@@ -166,8 +196,12 @@ export function sourceChangeGit(
         'invalid',
         'The worktree target is outside this workspace.',
       );
-    validateId(worktreeId, 'worktreeId');
+    validateId(checkoutName, 'worktreeId');
     if (repoId !== undefined) validateId(repoId, 'repoId');
+    const worktreeId = await worktreeIdForCheckoutName(
+      workspaceId,
+      checkoutName,
+    );
     return {
       workspaceId,
       worktreeId,
@@ -203,7 +237,7 @@ export function sourceChangeGit(
   };
   return {
     createWorktree: async (repoPath, worktreePath, branch) => {
-      const scope = scopeFor(worktreePath);
+      const scope = await scopeFor(worktreePath);
       repositories.set(repoPath, {
         workspaceId,
         ...(scope.repoId === undefined ? {} : { repoId: scope.repoId }),
@@ -221,7 +255,7 @@ export function sourceChangeGit(
       );
     },
     removeWorktree: async (repoPath, worktreePath) => {
-      const scope = scopeFor(worktreePath);
+      const scope = await scopeFor(worktreePath);
       repositories.set(repoPath, {
         workspaceId,
         ...(scope.repoId === undefined ? {} : { repoId: scope.repoId }),

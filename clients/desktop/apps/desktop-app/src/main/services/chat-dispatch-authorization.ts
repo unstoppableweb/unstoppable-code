@@ -17,6 +17,18 @@ export type ChatPairingCheck = () => boolean;
 export const CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE =
   'The paired session no longer authorizes this send.';
 
+/** A refused answer or dismissal; the question stays open for this computer. */
+export const CHAT_ANSWER_AUTHORIZATION_REVOKED_MESSAGE =
+  'The paired session no longer authorizes this answer.';
+
+/**
+ * A refused blocking answer: its provider stopped waiting (the question
+ * expired, or its session ended) before the answer committed, so nothing was
+ * saved and the provider never receives it (CAN-8168).
+ */
+export const CHAT_ANSWER_WAIT_CLOSED_MESSAGE =
+  'This question is no longer waiting for an answer.';
+
 export class ChatSendAuthorizationRevokedError extends Error {
   constructor(message = CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE) {
     super(message);

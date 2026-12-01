@@ -32,6 +32,18 @@ export function registerTelemetrySyncHandlers(
     (): Promise<TelemetrySyncStatus> => Promise.resolve(status.getStatus()),
   );
 
+  // "Try again" after a failed sync: upload what is waiting now instead of at
+  // the next scheduled retry. The service records a failed upload on its
+  // status, so the reply is that status either way. Marked user-initiated so
+  // repeated presses during an outage never count toward abandoning the batch.
+  registerIpcHandler(
+    IPC_CHANNELS.telemetrySyncSyncNow,
+    async (): Promise<TelemetrySyncStatus> => {
+      await service.flushAll({ userInitiated: true });
+      return status.getStatus();
+    },
+  );
+
   // Presence heartbeat (CAN-3195). One-way `on`, not `handle`: there is nothing
   // to return, and the renderer must never await a presence report. The service
   // only stamps an in-memory map, so this is cheap enough to sit on the main

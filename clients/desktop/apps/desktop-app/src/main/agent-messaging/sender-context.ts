@@ -17,6 +17,7 @@ import {
   ORCHESTRATOR_AGENT_NAME,
   ORCHESTRATOR_LABEL,
 } from '@canopy/protocol';
+import { isSavedWorktreeReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   APP_ADVISOR_BOT_ID,
   botIdForProjectId,
@@ -27,6 +28,7 @@ import {
 } from '@canopy/protocol/chat-targets';
 import { validateId } from '../lib/validation';
 import { isRecord } from '../lib/type-guards';
+import { isBotPrimaryScopeTask } from '../bots/primary-chat';
 
 export type AgentSenderContextErrorCode =
   | 'not_found'
@@ -371,26 +373,36 @@ async function resolveBotSender(
   const { listWorkEntryIds, resolveWorkEntryForChat } =
     await import('../lib/cowork-work-entries');
   const { readChatTabsFile } = await import('../lib/chat-tabs-reader');
-  const entryIds = await listWorkEntryIds(source.projectId);
-  if (!entryIds.includes(source.worktreeId)) {
-    throw refused(
-      'not_found',
-      'The Orchestrator sender task no longer exists.',
+  const botHome = isBotPrimaryScopeTask(botId, source.worktreeId);
+  if (!botHome) {
+    const entryIds = await listWorkEntryIds(source.projectId);
+    if (!entryIds.includes(source.worktreeId)) {
+      throw refused(
+        'not_found',
+        'The Orchestrator sender task no longer exists.',
+      );
+    }
+    const chatOwner = await resolveWorkEntryForChat(
+      source.projectId,
+      source.chatId,
     );
-  }
-  const chatOwner = await resolveWorkEntryForChat(
-    source.projectId,
-    source.chatId,
-  );
-  if (
-    chatOwner.entryId !== source.worktreeId ||
-    chatOwner.archivedInEntryId !== null
-  ) {
-    throw refused('not_found', 'The Orchestrator sender chat is not current.');
+    if (
+      chatOwner.entryId !== source.worktreeId ||
+      chatOwner.archivedInEntryId !== null
+    ) {
+      throw refused(
+        'not_found',
+        'The Orchestrator sender chat is not current.',
+      );
+    }
   }
   const tabs = await readChatTabsFile(source.projectId, source.worktreeId);
   const chatTitle = getChatTitle(tabs, source.chatId);
-  if (!chatTitle) {
+  if (
+    !chatTitle ||
+    (botHome &&
+      !tabs.tabs.some((tab) => tab.id === source.chatId && tab.kind !== 'file'))
+  ) {
     throw refused(
       'not_found',
       'The Orchestrator sender chat is not available.',
@@ -425,6 +437,7 @@ async function resolveProjectSender(
     );
   }
   const projectType = target.workspaceType === 'cowork' ? 'cowork' : 'code';
+  let currentWorktreeId = source.worktreeId;
 
   if (projectType === 'cowork') {
     const { listWorkEntryIds, resolveWorkEntryForChat } =
@@ -447,18 +460,26 @@ async function resolveProjectSender(
     const { readWorkspaceWorktreesDetailed } =
       await import('../lib/workspace-persistence');
     const worktrees = await readWorkspaceWorktreesDetailed(source.projectId);
-    if (
-      worktrees.authority !== 'ok' ||
-      !worktrees.worktrees.some((worktree) => worktree.id === source.worktreeId)
-    ) {
+    const worktree =
+      worktrees.authority === 'ok'
+        ? worktrees.worktrees.find((candidate) =>
+            isSavedWorktreeReference(
+              source.projectId,
+              candidate.uuid,
+              source.worktreeId,
+            ),
+          )
+        : undefined;
+    if (!worktree) {
       throw refused('not_found', 'The sender task no longer exists.');
     }
+    currentWorktreeId = worktree.uuid;
   }
 
   const { resolveProjectSavedOwner } = await import('../lib/project-owner');
   const owner = await resolveProjectSavedOwner({
     projectId: source.projectId,
-    worktreeId: source.worktreeId,
+    worktreeId: currentWorktreeId,
   });
   if (owner.kind === 'unknown') {
     throw refused(
@@ -473,7 +494,7 @@ async function resolveProjectSender(
     );
   }
   const { readChatTabsFile } = await import('../lib/chat-tabs-reader');
-  const tabs = await readChatTabsFile(source.projectId, source.worktreeId);
+  const tabs = await readChatTabsFile(source.projectId, currentWorktreeId);
   const chatTitle = getChatTitle(tabs, source.chatId);
   if (!chatTitle) {
     throw refused('not_found', 'The sender chat is not available.');
@@ -492,7 +513,7 @@ async function resolveProjectSender(
       kind: 'project',
       projectType,
       projectId: source.projectId,
-      taskId: source.worktreeId,
+      taskId: currentWorktreeId,
       chatId: source.chatId,
     },
     owner,
@@ -691,11 +712,11 @@ export function changesAuthority(override: ChatSendTurnOverride): boolean {
  * for a project agent, still have the run's owner. Orchestrator has no owner;
  * the run's owner alone bounds what it reaches.
  */
-export async function revalidatePipelineAgentOrigin(
+async function resolvePipelineAgentOrigin(
   origin: AgentSenderRuntimeSource,
   owner: ProjectOwnerContext,
   targetProjectId: string,
-): Promise<void> {
+): Promise<AgentSenderRuntimeSource> {
   let agent: ResolvedSender;
   try {
     agent = await resolveSender(origin);
@@ -713,6 +734,19 @@ export async function revalidatePipelineAgentOrigin(
       'The agent that started this run no longer has its owner.',
     );
   if (isBotProjectId(targetProjectId)) await ensureAppAdvisorAccess(agent);
+  // Project only the routing view; the pipeline provenance keeps the saved address.
+  return agent.sender.kind === 'project' &&
+    agent.sender.taskId !== origin.worktreeId
+    ? { ...origin, worktreeId: agent.sender.taskId }
+    : origin;
+}
+
+export async function revalidatePipelineAgentOrigin(
+  origin: AgentSenderRuntimeSource,
+  owner: ProjectOwnerContext,
+  targetProjectId: string,
+): Promise<void> {
+  await resolvePipelineAgentOrigin(origin, owner, targetProjectId);
 }
 
 /**
@@ -876,6 +910,21 @@ export async function revalidateAgentSteeringActor(
   }
 }
 
+/** Reads captured sender evidence only when the saved sender facts agree. */
+export function readCapturedAgentSender(value: unknown): {
+  agentSent: ChatAgentSentInfo;
+  provenance: AgentSenderProvenance;
+} | null {
+  if (!isRecord(value)) return null;
+  const provenance = parseAgentSenderProvenance(value.provenance);
+  const agentSent = parseChatAgentSentInfo(value.agentSent);
+  return provenance &&
+    agentSent &&
+    sameSender(provenance.sender, agentSent.sender)
+    ? { agentSent, provenance }
+    : null;
+}
+
 /**
  * Rebinds sender facts captured at scheduling time to one run's input ID.
  * Never refreshes the facts; delivery revalidates them and the owner rule.
@@ -887,13 +936,13 @@ export function rebindAgentSenderRequest(
 ): AgentSenderRequestFields {
   validateSafeId(acceptedInputId, 'acceptedInputId');
   validateSafeId(targetProjectId, 'targetProjectId');
-  const evidence = parseAgentSenderProvenance(captured.provenance);
-  const agentSent = parseChatAgentSentInfo(captured.agentSent);
-  if (!evidence || !agentSent || !sameSender(evidence.sender, agentSent.sender))
+  const sender = readCapturedAgentSender(captured);
+  if (!sender)
     throw refused(
       'validation_failed',
       'The scheduled sender metadata is malformed; refusing dispatch.',
     );
+  const { agentSent, provenance: evidence } = sender;
   return {
     agentSent,
     agentSenderProvenance: { ...evidence, acceptedInputId },
@@ -1073,37 +1122,68 @@ async function revalidateTarget(
   }
   const { listWorkEntryIds, resolveWorkEntryForChat } =
     await import('../lib/cowork-work-entries');
-  const entryIds = await listWorkEntryIds(request.projectId);
-  if (!entryIds.includes(request.worktreeId)) {
-    throw refused(
-      'not_found',
-      'The Orchestrator target task no longer exists.',
-    );
+  const botId = botIdForProjectId(request.projectId);
+  const requireLiveBot =
+    botId && botId !== APP_ADVISOR_BOT_ID
+      ? (await import('../project-discovery/bots/registry')).requireBotWorkspace
+      : undefined;
+  const assertLiveBot = (): void => {
+    if (!botId || !requireLiveBot) return;
+    try {
+      requireLiveBot(botId);
+    } catch {
+      throw refused('not_found', 'The target chat is not available.');
+    }
+  };
+  assertLiveBot();
+  const botHome =
+    botId !== null && isBotPrimaryScopeTask(botId, request.worktreeId);
+  if (!botHome) {
+    const entryIds = await listWorkEntryIds(request.projectId);
+    if (!entryIds.includes(request.worktreeId)) {
+      throw refused(
+        'not_found',
+        'The Orchestrator target task no longer exists.',
+      );
+    }
   }
-  if (request.chatId === undefined) return;
-  validateSafeId(request.chatId, 'target chatId');
-  const chatOwner = await resolveWorkEntryForChat(
-    request.projectId,
-    request.chatId,
-  );
-  if (
-    allowMissingTarget &&
-    chatOwner.entryId === null &&
-    chatOwner.archivedInEntryId === null
-  ) {
+  if (request.chatId === undefined) {
+    assertLiveBot();
+    if (botHome)
+      throw refused('not_found', 'The target chat is not available.');
     return;
   }
-  if (
-    chatOwner.entryId !== request.worktreeId ||
-    chatOwner.archivedInEntryId !== null
-  ) {
-    throw refused('not_found', 'The Orchestrator target chat is not current.');
+  validateSafeId(request.chatId, 'target chatId');
+  if (!botHome) {
+    const chatOwner = await resolveWorkEntryForChat(
+      request.projectId,
+      request.chatId,
+    );
+    if (
+      allowMissingTarget &&
+      chatOwner.entryId === null &&
+      chatOwner.archivedInEntryId === null
+    ) {
+      assertLiveBot();
+      return;
+    }
+    if (
+      chatOwner.entryId !== request.worktreeId ||
+      chatOwner.archivedInEntryId !== null
+    ) {
+      throw refused(
+        'not_found',
+        'The Orchestrator target chat is not current.',
+      );
+    }
   }
   const { readChatTabsFile } = await import('../lib/chat-tabs-reader');
   const tabs = await readChatTabsFile(request.projectId, request.worktreeId);
+  assertLiveBot();
   const advisorTab = tabs.tabs.find((tab) => tab.id === request.chatId);
   if (
     !getChatTitle(tabs, request.chatId) ||
+    (botHome && advisorTab?.kind === 'file') ||
     advisorTab?.readOnly ||
     advisorTab?.staleSessionDetected !== undefined
   ) {
@@ -1198,16 +1278,18 @@ export async function revalidateAgentSenderRequest(
     if (pipeline) {
       // The run's owner is the evidence: nothing reads the execution, which
       // may have finished or been deleted while the message waited.
-      if (pipeline.agentOrigin)
-        await revalidatePipelineAgentOrigin(
-          pipeline.agentOrigin,
-          pipeline.owner,
-          request.projectId,
-        );
+      // Preserve the provenance's saved address; use this view only for routing.
+      const currentAgentOrigin = pipeline.agentOrigin
+        ? await resolvePipelineAgentOrigin(
+            pipeline.agentOrigin,
+            pipeline.owner,
+            request.projectId,
+          )
+        : undefined;
       await revalidateTarget(request, options.allowMissingTarget === true);
       if (
-        pipeline.agentOrigin &&
-        !isBotProjectId(pipeline.agentOrigin.projectId) &&
+        currentAgentOrigin &&
+        !isBotProjectId(currentAgentOrigin.projectId) &&
         !isBotProjectId(request.projectId) &&
         request.chatId !== undefined
       ) {
@@ -1216,9 +1298,9 @@ export async function revalidateAgentSenderRequest(
           await import('../agent-actions/desktop-project-bot-port');
         await readmitQueuedProjectMessage(
           {
-            workspaceId: pipeline.agentOrigin.projectId,
-            worktreeId: pipeline.agentOrigin.worktreeId,
-            chatId: pipeline.agentOrigin.chatId,
+            workspaceId: currentAgentOrigin.projectId,
+            worktreeId: currentAgentOrigin.worktreeId,
+            chatId: currentAgentOrigin.chatId,
           },
           {
             workspaceId: request.projectId,
@@ -1268,6 +1350,8 @@ export async function revalidateAgentSenderRequest(
       await ensureAppAdvisorAccess(currentSender);
     }
     await revalidateTarget(request, options.allowMissingTarget === true);
+    if (evidence.sender.kind === 'project' && isBotProjectId(request.projectId))
+      await ensureAppAdvisorAccess(currentSender);
     if (
       evidence.sender.kind === 'project' &&
       !isBotProjectId(request.projectId) &&
@@ -1326,7 +1410,7 @@ export async function agentSendTargetReadiness(
     await import('../lib/workspace-persistence');
   const read = await readWorkspaceWorktreesDetailed(request.projectId);
   const worktree = read.worktrees.find(
-    (candidate) => candidate.id === request.worktreeId,
+    (candidate) => candidate.uuid === request.worktreeId,
   );
   if (read.authority !== 'ok' || !worktree)
     throw refused('not_found', 'The target task is not available.');

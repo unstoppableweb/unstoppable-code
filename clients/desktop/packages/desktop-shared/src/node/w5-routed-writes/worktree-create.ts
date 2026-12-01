@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { admitRoutedW5Storage } from './record-store';
 import type { W5CommitOptions } from '@canopy/core-runtime/node/w5/commit-scope';
@@ -7,6 +8,14 @@ import { createW5DecisionOnlyRetry } from '@canopy/core-runtime/node/w5/workspac
 import { decodeW5WorktreeOutcome } from '@canopy/core-runtime/node/w5/worktree-outcome';
 import type { WorkspaceCreationDiagnostics } from '@canopy/core-runtime/node/w5/commit-log/reservation-diagnostics';
 import {
+  newWorktreeId,
+  readWorktreeRowIdentity,
+} from '@canopy/core-runtime/node/w5/worktree-identity';
+import {
+  captureNewWorktreeKeys,
+  runWithCapturedWorktreeKeys,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
   applyReservedWorktreeRecordTo,
   applyWorktreeCreationReservationTo,
 } from '../worktree-record-decision-apply';
@@ -15,7 +24,9 @@ import { getWorkspaceItem } from '../lib/workspace-cli-reads';
 import {
   getSingleRepoWorktreeDir,
   getWorktreesFilePath,
-  multiRepoGitEntries,
+  multiRepoCheckoutEntries,
+  multiRepoMemberEntries,
+  normalizeWorktree,
 } from '../lib/worktree-cli-reads';
 import { updateCliWorktreeList } from '../lib/worktree-create-records';
 import {
@@ -33,11 +44,15 @@ import { acquireW5DesktopDeleteGate } from '@canopy/core-platform/w5-process-fil
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import { validateId } from '@canopy/execution-engine/node/lib/validation';
 import { assertNoConflictingW5Reservation } from './worktree-delete-records';
+import {
+  collectExternalWorktreeNameReservations,
+  reservedNamesOfRows,
+} from '../lib/worktree-name-reservations';
 
 async function readReservedImage(
   store: W5CommitLogFileStore,
   workspaceId: string,
-  worktreeId: string,
+  worktreeUuid: string,
 ): Promise<Record<string, unknown>> {
   const read = await store.read(getWorktreesFilePath(workspaceId));
   if (read.state !== 'present')
@@ -46,7 +61,7 @@ async function readReservedImage(
   if (!isRecord(document) || !Array.isArray(document.worktrees))
     throw new Error('Reserved worktree is unreadable');
   const row: unknown = document.worktrees.find(
-    (value: unknown) => isRecord(value) && value.id === worktreeId,
+    (value: unknown) => isRecord(value) && value.uuid === worktreeUuid,
   );
   if (!isRecord(row)) throw new Error('Reserved worktree is no longer tracked');
   return row;
@@ -57,6 +72,26 @@ export class CliWorktreeCoworkError extends Error {
     super(`Project ${workspaceId} is not single-repo`);
     this.name = 'CliWorktreeCoworkError';
   }
+}
+
+function decodeWorktreeCreationOutcome(
+  workspaceId: string,
+  value: unknown,
+): WorktreeData {
+  const normalized = normalizeWorktree(value, workspaceId);
+  if (normalized) return normalized;
+
+  const legacy = decodeW5WorktreeOutcome(value);
+  const identity = readWorktreeRowIdentity(workspaceId, 1, {
+    id: legacy.id,
+    createdAt: legacy.createdAt,
+  });
+  if (!identity) throw new Error('The saved worktree outcome is unreadable.');
+  const { id, ...worktree } = legacy;
+  void id;
+  const decoded = normalizeWorktree({ ...worktree, ...identity }, workspaceId);
+  if (!decoded) throw new Error('The saved worktree outcome is unreadable.');
+  return decoded;
 }
 
 /** W6h1: only the reserve and promote units retry; Git is never replayed. */
@@ -128,7 +163,7 @@ export function createRoutedCliWorktree(
             }
           },
         },
-        decodeW5WorktreeOutcome,
+        (value) => decodeWorktreeCreationOutcome(options.workspaceId, value),
         async (binding, attempt) => {
           const workspace = await getWorkspaceItem(
             options.workspaceId,
@@ -143,6 +178,23 @@ export function createRoutedCliWorktree(
               new CliWorktreeCoworkError(options.workspaceId),
             );
           const explicitBranch = normalizeBranchName(options.branchName);
+          // Use the workspace's checkout root, not an ID-resolved checkout path.
+          const checkoutRoot = join(
+            getCanopyDataDir(),
+            'workspaces',
+            workspace.id,
+            'worktrees',
+          );
+          const repositoryPaths =
+            workspace.type === 'single-repo'
+              ? [workspace.repoPath]
+              : multiRepoCheckoutEntries(workspace, workspace.id).map(
+                  (entry) => entry.repoPath,
+                );
+          const gitProbe = {
+            repositoryPaths,
+            reserveBranchNames: explicitBranch === null,
+          };
           const operationId = binding.reservationId;
           if (!operationId) throw new Error('Missing worktree reservation');
           const createdAt = new Date().toISOString();
@@ -152,32 +204,52 @@ export function createRoutedCliWorktree(
           };
           const { worktree, reservedWorktree } = await retry.run(
             'cli worktree reserve',
-            () =>
-              store.withCommit(reservationCommit, async () => {
+            async () => {
+              // Every attempt rereads the names held outside the list.
+              const externalReservations =
+                await collectExternalWorktreeNameReservations(
+                  workspace.id,
+                  checkoutRoot,
+                  gitProbe,
+                );
+              return store.withCommit(reservationCommit, async () => {
                 const worktree = await updateCliWorktreeList(
                   store,
                   workspace.id,
                   (rows) => {
                     // H10: allocate against the authoritative image on each decision attempt.
-                    const id = makeWorktreeId(
-                      rows.map((row) => row.id),
+                    const displayName = makeWorktreeId(
+                      [
+                        ...externalReservations,
+                        ...reservedNamesOfRows(rows, checkoutRoot),
+                      ],
                       explicitBranch,
                     );
-                    const entries =
-                      workspace.type === 'single-repo'
-                        ? [
-                            {
-                              repoPath: workspace.repoPath,
-                              worktreePath: getSingleRepoWorktreeDir(
-                                workspace.id,
-                                id,
-                              ),
-                            },
-                          ]
-                        : multiRepoGitEntries(workspace, id);
+                    // The switch makes the ID a UUID; the checkout and branch keep the name.
+                    const worktreeId = newWorktreeId();
+                    const entries = runWithCapturedWorktreeKeys(
+                      captureNewWorktreeKeys(
+                        workspace.id,
+                        worktreeId,
+                        displayName,
+                      ),
+                      () =>
+                        workspace.type === 'single-repo'
+                          ? [
+                              {
+                                repoPath: workspace.repoPath,
+                                worktreePath: getSingleRepoWorktreeDir(
+                                  workspace.id,
+                                  worktreeId,
+                                ),
+                              },
+                            ]
+                          : multiRepoCheckoutEntries(workspace, worktreeId),
+                    );
                     const row: WorktreeData = {
-                      id,
-                      branchName: explicitBranch ?? id,
+                      uuid: worktreeId,
+                      displayName,
+                      branchName: explicitBranch ?? displayName,
                       createdAt,
                       setupPhase: 'git-pending',
                       creation: {
@@ -221,10 +293,11 @@ export function createRoutedCliWorktree(
                   reservedWorktree: await readReservedImage(
                     store,
                     workspace.id,
-                    worktree.id,
+                    worktree.uuid,
                   ),
                 };
-              }),
+              });
+            },
           );
           attempt.beforeEffects();
           const diagnostics: WorkspaceCreationDiagnostics = {
@@ -238,16 +311,28 @@ export function createRoutedCliWorktree(
           };
           await store.updateReservationDiagnostics(operationId, diagnostics);
           signal.throwIfAborted();
+          // Git is not a commit, so it and its no-effect proof may run under
+          // the new worktree's keys: the checkout is named by the display
+          // name without a row lookup.
+          const newKeys = captureNewWorktreeKeys(
+            workspace.id,
+            worktree.uuid,
+            worktree.displayName,
+          );
           try {
-            await createWorktreeGit(workspace, worktree, options, signal);
+            await runWithCapturedWorktreeKeys(newKeys, () =>
+              createWorktreeGit(workspace, worktree, options, signal),
+            );
           } catch (error) {
             if (
               error instanceof Error &&
-              (await proveFailedWorktreeCreationAbsent(
-                error,
-                workspace,
-                worktree,
-                signal,
+              (await runWithCapturedWorktreeKeys(newKeys, () =>
+                proveFailedWorktreeCreationAbsent(
+                  error,
+                  workspace,
+                  worktree,
+                  signal,
+                ),
               ))
             ) {
               try {
@@ -261,7 +346,7 @@ export function createRoutedCliWorktree(
                       const image = await readReservedImage(
                         store,
                         workspace.id,
-                        worktree.id,
+                        worktree.uuid,
                       );
                       if (!isDeepStrictEqual(image, reservedWorktree))
                         throw new Error(
@@ -272,7 +357,7 @@ export function createRoutedCliWorktree(
                         workspace.id,
                         (rows) => {
                           const current = rows.find(
-                            (row) => row.id === worktree.id,
+                            (row) => row.uuid === worktree.uuid,
                           );
                           return {
                             rows: rows.filter((row) => row !== current),
@@ -303,12 +388,13 @@ export function createRoutedCliWorktree(
                   workspaceKind: 'multi-repo',
                   branchName: worktree.branchName,
                   trackedRepoBaseBranches: buildTrackedRepoBaseBranches(
-                    multiRepoGitEntries(workspace, worktree.id),
+                    multiRepoMemberEntries(workspace, worktree.uuid),
                     options.baseBranch,
                   ),
                 };
           const outcome: WorktreeData = {
-            id: worktree.id,
+            uuid: worktree.uuid,
+            displayName: worktree.displayName,
             branchName: worktree.branchName,
             createdAt,
             ...(promote.workspaceKind === 'single-repo'
@@ -318,13 +404,13 @@ export function createRoutedCliWorktree(
           };
           const finalizeCommit: W5CommitOptions = {
             ...binding,
-            outcome,
+            outcome: { id: outcome.uuid, ...outcome },
             beforeDecision: () => signal.throwIfAborted(),
           };
           await retry.run('cli worktree finalize', () =>
             store.withCommit(finalizeCommit, () =>
               updateCliWorktreeList(store, workspace.id, (rows) => {
-                const current = rows.find((row) => row.id === worktree.id);
+                const current = rows.find((row) => row.uuid === worktree.uuid);
                 if (current?.creation?.operationId !== operationId)
                   throw new Error('Reserved worktree is no longer tracked');
                 const decision = applyReservedWorktreeRecordTo(
@@ -337,7 +423,7 @@ export function createRoutedCliWorktree(
                 if (!decision.updated)
                   throw new Error('Reserved worktree is no longer tracked');
                 const promoted = decision.worktrees.find(
-                  (row) => row.id === worktree.id,
+                  (row) => row.uuid === worktree.uuid,
                 );
                 if (!promoted)
                   throw new Error('Reserved worktree is no longer tracked');
@@ -353,7 +439,7 @@ export function createRoutedCliWorktree(
           );
           context.onOutcome?.(outcome);
           if (!signal.aborted)
-            await seedCreatedWorktreePanelLayoutMode(options, worktree.id);
+            await seedCreatedWorktreePanelLayoutMode(options, worktree);
           return outcome;
         },
       ),

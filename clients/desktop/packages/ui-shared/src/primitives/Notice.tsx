@@ -19,7 +19,12 @@ import {
   InfoIcon,
   WarningIcon,
 } from '../icons/AppIcons';
-import { Button, buttonClassName, isAriaDisabled } from './Button';
+import {
+  Button,
+  QuietSecondaryButtons,
+  buttonClassName,
+  isAriaDisabled,
+} from './Button';
 import { LoadingSpinner } from './LoadingSpinner';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 import {
@@ -27,6 +32,13 @@ import {
   type NoticeErrorChokePoint,
 } from './notice-error-recording';
 import { ReservedLabel } from './busy-layers';
+import type { ComposerNoticeKind } from './composer-notice-order';
+import {
+  ComposerNoticeStackMembers,
+  useComposerNoticeRankContext,
+  useComposerNoticeSlot,
+  useInsideComposerNoticeStack,
+} from './composer-notice-slot';
 
 /**
  * The two tiers of action a notice can offer. `primary` is the single
@@ -43,7 +55,17 @@ export type NoticeButtonVariant = 'primary' | 'secondary';
  */
 export type NoticeButtonSize = 'sm' | 'md' | 'compact';
 
-const NoticeButtonSizeContext = createContext<NoticeButtonSize>('sm');
+/** The size the enclosing `Notice` gives its actions; `null` outside one. */
+const NoticeButtonSizeContext = createContext<NoticeButtonSize | null>(null);
+
+/**
+ * The action size of a region whose buttons all share one, set through
+ * `NoticeShapeProvider`'s `actionSize`: a Settings box, where every button
+ * has the 13px/18px label. `null` where no region sets one.
+ */
+const NoticeRegionActionSizeContext = createContext<NoticeButtonSize | null>(
+  null,
+);
 
 /**
  * Class string for a notice action rendered by something that is not a
@@ -105,7 +127,11 @@ export const NoticeButton = forwardRef<HTMLButtonElement, NoticeButtonProps>(
     },
     ref,
   ): JSX.Element {
-    const size = useContext(NoticeButtonSizeContext);
+    // Its notice's size; outside a notice (a row's Copy details), the
+    // region's; otherwise a banner's.
+    const noticeSize = useContext(NoticeButtonSizeContext);
+    const regionSize = useContext(NoticeRegionActionSizeContext);
+    const size = noticeSize ?? regionSize ?? 'sm';
     const isBusy =
       busy === true ||
       props['aria-busy'] === true ||
@@ -297,6 +323,12 @@ interface NoticeContentProps extends Omit<
   errorRecordingDisabled?: boolean;
   /** Catalog code when the caller knows why this displayed failure occurred. */
   displayErrorCode?: AppErrorCode;
+  /**
+   * This notice's rank in a composer's one-notice slot
+   * (`COMPOSER_NOTICE_ORDER`), over the nearest `ComposerNoticeRank`. Only
+   * read inside a `ComposerNoticeStack` under a `ComposerNoticeScope`.
+   */
+  composerRank?: ComposerNoticeKind;
 }
 
 /** Destructive notices name a stable operation in telemetry. */
@@ -381,14 +413,20 @@ function defaultIcon(intent: NoticeIntent): JSX.Element {
  * composer's drawer): the rows' 8px inset, so the glyph sits in their icon
  * column and the copy starts where their labels do, and one line is a row's
  * 32px. Pair it with `surface="none"`: the host is the surface, and a tray's
- * corners cannot nest in it.
+ * corners cannot nest in it. `row` is a line under a settings row, inside the
+ * settings box (Daniil, 2026-11-25): no surface, no inset of its own, the
+ * copy in the row subtitle's size (a failure in the destructive ink) and
+ * the actions as the quiet text buttons a row's control uses, at the
+ * trailing edge. A settings row sets it for the notices under it, so a
+ * failed load reads as part of its row and never as a box in a box.
  */
 export type NoticeShape =
   | 'default'
   | 'composer'
   | 'toast'
   | 'settings'
-  | 'menu';
+  | 'menu'
+  | 'row';
 
 const NoticeShapeContext = createContext<NoticeShape>('default');
 
@@ -402,6 +440,7 @@ const ACTION_SIZE_BY_SHAPE: Record<NoticeShape, NoticeButtonSize> = {
   toast: 'md',
   settings: 'compact',
   menu: 'compact',
+  row: 'compact',
 };
 
 /** The tray's fill and edge, shared with `PackageProblemTray`. */
@@ -416,6 +455,8 @@ const TRAY_RADIUS_BY_SHAPE: Record<NoticeShape, string> = {
   settings: 'rounded-lg',
   // A menu row's corner, for the rare menu line that keeps a tray.
   menu: 'rounded-md',
+  // Never drawn: a row line has no surface.
+  row: 'rounded-lg',
 };
 
 /**
@@ -424,15 +465,31 @@ const TRAY_RADIUS_BY_SHAPE: Record<NoticeShape, string> = {
  */
 export function NoticeShapeProvider({
   shape,
+  actionSize,
   children,
 }: {
   shape: NoticeShape;
+  /**
+   * The size of the actions of every notice here that takes this region's
+   * shape, and of a notice button that stands outside a notice (a row's
+   * Copy details), in place of the shape's own. A Settings box sets
+   * `compact`, so a notice's actions there have the label every Settings
+   * button has. A notice that picks its own shape keeps that shape's size.
+   */
+  actionSize?: NoticeButtonSize;
   children: ReactNode;
 }): JSX.Element {
-  return (
+  const shaped = (
     <NoticeShapeContext.Provider value={shape}>
       {children}
     </NoticeShapeContext.Provider>
+  );
+  return actionSize === undefined ? (
+    shaped
+  ) : (
+    <NoticeRegionActionSizeContext.Provider value={actionSize}>
+      {shaped}
+    </NoticeRegionActionSizeContext.Provider>
   );
 }
 
@@ -458,7 +515,7 @@ export function ComposerNoticeStack({
         data-composer-notice-stack
         className="flex flex-col gap-2 px-3 pb-2 empty:hidden"
       >
-        {children}
+        <ComposerNoticeStackMembers>{children}</ComposerNoticeStackMembers>
       </div>
     </NoticeShapeProvider>
   );
@@ -544,18 +601,44 @@ export function Notice({
   displayErrorCode,
   errorRecordingChokePoint = 'notice',
   errorRecordingDisabled = false,
+  composerRank,
   className = '',
   ...rest
-}: NoticeProps): JSX.Element {
+}: NoticeProps): JSX.Element | null {
   const contextShape = useContext(NoticeShapeContext);
+  // Inside a composer's stack, the notice takes part in its one-notice slot:
+  // its own rank, else the nearest `ComposerNoticeRank`, else `unranked`.
+  // Outside a stack, or with no scope above, it always shows.
+  const insideComposerStack = useInsideComposerNoticeStack();
+  const contextRank = useComposerNoticeRankContext();
+  const slotKind: ComposerNoticeKind | null = insideComposerStack
+    ? (composerRank ?? contextRank ?? 'unranked')
+    : null;
+  const testId: unknown = Reflect.get(rest, 'data-testid');
+  const slotStatus = useComposerNoticeSlot(slotKind, {
+    onOutranked: onDismiss,
+    ...(typeof testId === 'string' ? { label: testId } : {}),
+  });
+  const shown = slotStatus === 'shown';
   // The composer banner keeps its controls 12px from the edges (no 4px
   // pull-in) under 20px corners; the default notice pulls them to 8px under
   // 16px corners. Either way control radius + inset = surface radius.
   const resolvedShape = shape ?? contextShape;
+  // A notice that takes its region's shape also takes the region's action
+  // size, when the region sets one; a notice with its own shape keeps that
+  // shape's size.
+  const regionActionSize = useContext(NoticeRegionActionSizeContext);
+  const actionSize =
+    shape === undefined && regionActionSize !== null
+      ? regionActionSize
+      : ACTION_SIZE_BY_SHAPE[resolvedShape];
   const composerShape = resolvedShape === 'composer';
   // A toast keeps its controls 12px from the edges under 20px corners
   // (20 = 8 + 12) and gives the copy 16px on every side.
   const toastShape = resolvedShape === 'toast';
+  // A line under a settings row draws no surface of its own.
+  const rowShape = resolvedShape === 'row';
+  const drawnSurface = rowShape ? 'none' : surface;
   // Only the default notice pulls its controls 4px in; a settings notice
   // follows the settings card instead, with its controls on the 16px edge
   // like every row's control.
@@ -565,7 +648,8 @@ export function Notice({
   const recordsError =
     intent === 'destructive' && !toastShape && !errorRecordingDisabled;
   const copyRef = useNoticeErrorRecording({
-    enabled: recordsError,
+    // A waiting or dropped notice was never displayed.
+    enabled: recordsError && shown,
     chokePoint: errorRecordingChokePoint,
     identifier: errorSource,
     textKey: recordsError
@@ -583,6 +667,7 @@ export function Notice({
     ) : (
       children
     );
+  if (!shown) return null;
   const detailCopy =
     intent === 'destructive' && typeof detail === 'string' ? (
       <span className={REPLAY_BLOCK_CLASS}>{detail}</span>
@@ -599,10 +684,14 @@ export function Notice({
   const hasActions = actions !== undefined && actions !== null;
   const trailingActions = hasActions && actionsPlacement === 'trailing';
   const actionNodes = hasActions ? (
-    <NoticeButtonSizeContext.Provider
-      value={ACTION_SIZE_BY_SHAPE[resolvedShape]}
-    >
-      {actions}
+    <NoticeButtonSizeContext.Provider value={actionSize}>
+      {/* A row line's actions are the quiet text buttons of a row's
+          control. */}
+      {rowShape ? (
+        <QuietSecondaryButtons value>{actions}</QuietSecondaryButtons>
+      ) : (
+        actions
+      )}
     </NoticeButtonSizeContext.Provider>
   ) : null;
 
@@ -616,9 +705,14 @@ export function Notice({
         : {})}
       data-notice-intent={intent}
       data-notice-shape={resolvedShape}
-      data-notice-surface={surface}
-      className={`flex gap-2 text-xs fg-primary ${
-        surface === 'tray'
+      data-composer-notice-kind={slotKind ?? undefined}
+      data-notice-surface={drawnSurface}
+      className={`flex gap-2 ${
+        rowShape
+          ? `text-caption ${intent === 'destructive' ? 'fg-destructive' : 'fg-secondary'}`
+          : 'text-xs fg-primary'
+      } ${
+        drawnSurface === 'tray'
           ? `${NOTICE_TRAY_SURFACE_CLASS} ${TRAY_RADIUS_BY_SHAPE[resolvedShape]}`
           : ''
       } ${
@@ -639,7 +733,10 @@ export function Notice({
                 ? // A menu row's inset; the 28px glyph line plus 2px above
                   // and below makes one line a row's 32px.
                   'px-2 py-0.5'
-                : 'px-3 py-2'
+                : rowShape
+                  ? // The row it sits under owns the inset.
+                    ''
+                  : 'px-3 py-2'
       } ${trailingActions ? 'items-center' : 'items-start'} ${className}`}
       {...rest}
     >
@@ -664,7 +761,11 @@ export function Notice({
                 ? 'items-start gap-3'
                 : toastShape
                   ? 'items-start gap-3'
-                  : 'items-start gap-2'
+                  : rowShape
+                    ? // The glyph in a settings row's 16px mark column and
+                      // the copy 16px after it, where the row's title starts.
+                      'items-start gap-4'
+                    : 'items-start gap-2'
             }`}
           >
             {resolvedIcon !== null && (
@@ -684,7 +785,11 @@ export function Notice({
               className={
                 detailGap === 'inline'
                   ? 'flex min-w-0 flex-1 flex-col gap-2 py-1.25'
-                  : 'min-w-0 flex-1 py-1.25'
+                  : rowShape && !hasActions
+                    ? // A row line with no buttons beside it is plain text:
+                      // no inset to center it on a button's height.
+                      'min-w-0 flex-1'
+                    : 'min-w-0 flex-1 py-1.25'
               }
               {...(live && liveRegionScope === 'content'
                 ? {

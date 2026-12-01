@@ -83,14 +83,14 @@ const COMBINE_SOURCES: readonly CompositionRecordSource[] = [
   'workspace_combine',
   'existing_worktree_join',
 ];
-export type CompositionRowIdentity = WorktreeIncarnation;
+export type CompositionRowIdentity = Pick<WorktreeData, 'uuid' | 'createdAt'>;
 function admitRow(row: CompositionRowIdentity): void {
-  admitId(row.id, 'worktreeId');
+  admitId(row.uuid, 'worktreeId');
   if (!row.createdAt?.trim())
     throw refuse('invalid-request', 'Invalid composition worktree identity');
 }
 function incarnation(row: CompositionRowIdentity): WorktreeIncarnation {
-  return { id: row.id, createdAt: row.createdAt };
+  return { uuid: row.uuid, createdAt: row.createdAt };
 }
 async function listWrite<T>(write: () => Promise<T>): Promise<T> {
   try {
@@ -118,6 +118,7 @@ const EXISTING_LIST = {
 
 export interface JoinedWorktreeRecord extends CompositionRequest {
   worktreeId: string;
+  displayName: string;
   sourceWorktree: WorktreeData;
   consumedWorktrees?: readonly WorktreeData[];
   repoIdRewrites: Record<string, string>;
@@ -141,7 +142,7 @@ export async function recordJoinedWorktree(
 ): Promise<JoinedWorktreeOutcome> {
   admit(request.workspaceId, request.source, COMBINE_SOURCES);
   const identity = {
-    id: request.worktreeId,
+    uuid: request.worktreeId,
     createdAt: request.sourceWorktree.createdAt,
   };
   admitRow(identity);
@@ -151,6 +152,7 @@ export async function recordJoinedWorktree(
       {
         kind: 'composition.join.record',
         worktreeId: request.worktreeId,
+        displayName: request.displayName,
         sourceWorktree: request.sourceWorktree,
         consumedWorktrees: request.consumedWorktrees,
         repoIdRewrites: request.repoIdRewrites,
@@ -162,13 +164,13 @@ export async function recordJoinedWorktree(
     ),
   );
   const committed = rows.find((row) => isSameIncarnation(row, identity));
-  if (!committed) throw compositionIdentityChanged(identity.id);
+  if (!committed) throw compositionIdentityChanged(identity.uuid);
   return {
     worktree: committed,
     undo: recorded && {
       source: request.source,
       workspaceId: request.workspaceId,
-      worktree: identity,
+      worktree: { uuid: identity.uuid, createdAt: identity.createdAt },
       before: recorded.before,
       written: recorded.written,
     },
@@ -277,7 +279,7 @@ export async function recordCompositionSource(
     ),
   );
   if (!recorded)
-    throw refuse('not-found', `Worktree ${request.worktree.id} not found`);
+    throw refuse('not-found', `Worktree ${request.worktree.uuid} not found`);
   return {
     source: request.source,
     workspaceId: request.workspaceId,

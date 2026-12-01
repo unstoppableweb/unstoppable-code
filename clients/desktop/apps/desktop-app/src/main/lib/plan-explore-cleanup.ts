@@ -30,6 +30,7 @@ import {
   resolveChatJournalFilePath,
   resolveChatTabsFilePath,
 } from './resolve-worktree';
+import { guardBotStorage } from '../bots/bot-entry-guard';
 import { validateId } from './validation';
 import { cleanupLiveWorktreeState } from './worktree-live-cleanup';
 
@@ -188,18 +189,23 @@ function buildPlanFileStep(
     run: async (): Promise<void> => {
       // Drop the sync state (pending debounce, baseline, visibility) first so
       // nothing refreshes the working copy after its directory is removed.
+      const directory = getPlanExploreFileDir(
+        owner.projectId,
+        owner.worktreeId,
+        planId,
+      );
+      // A custom Bot's plan file sits in its folder (CAN-7448): a refusal
+      // keeps the file and, as a failed step, the registry row.
+      await guardBotStorage(owner.projectId, [directory]);
       getPlanFileSyncService().forgetPlanFile({
         projectId: owner.projectId,
         worktreeId: owner.worktreeId,
         planId,
       });
-      await rm(
-        getPlanExploreFileDir(owner.projectId, owner.worktreeId, planId),
-        {
-          recursive: true,
-          force: true,
-        },
-      );
+      await rm(directory, {
+        recursive: true,
+        force: true,
+      });
     },
   };
 }

@@ -11,15 +11,16 @@ import {
   type ScriptExecutionPlace,
 } from '@canopy/core-runtime/node/script/execution';
 import { getEnhancedEnv } from '../pipelines/config-paths';
+import { resolveMemberCheckoutPath } from './member-checkout-path';
 import {
   getAppAdvisorHomeDir,
   getSharedContainerRunRepoDir,
-  getWorkspaceWorktreeRepoDir,
   getWorkspaceWorktreeRootRepoDir,
   getWorktreeDir,
 } from './paths';
 import { buildSharedContainerRunEnv } from './shared-container-run-env';
 import { validateId } from './validation';
+import { readWorkspaceConfig } from './workspace-persistence';
 import { buildWorktreeDataEnv } from './worktree-data-env';
 
 function validIds(...ids: string[]): boolean {
@@ -85,10 +86,12 @@ export async function resolveScriptExecutionPlace(
       const childRepoEnv: NodeJS.ProcessEnv = {};
       setBrandEnv(childRepoEnv, 'WORKSPACE_CHILD_REPO_ID', context.repoId);
       return {
-        cwd: getWorkspaceWorktreeRepoDir(
+        // A member sharing a repository runs in its owner's checkout.
+        cwd: await resolveMemberCheckoutPath(
           workspaceId,
           worktreeId,
           context.repoId,
+          async () => (await readWorkspaceConfig(workspaceId)).repos,
         ),
         env: buildWorktreeDataEnv(workspaceId, worktreeId, childRepoEnv, {
           runtime: 'canopy',

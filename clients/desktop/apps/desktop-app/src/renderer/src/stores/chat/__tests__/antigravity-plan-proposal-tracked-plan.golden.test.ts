@@ -7,6 +7,10 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { ChatState } from '../state';
 import { createPlanSlice } from '../slices/plan';
+import {
+  CHAT_PLAN_SAVE_FAILED_TITLE,
+  CHAT_STATE_COMMAND_FAILED_NOTICE,
+} from '../revisioned-copy';
 import { recoverUntrackedPlanProposals } from '../plan-proposal-recovery';
 import { resolveComposerPendingPlanExit } from '../../../components/chat/resolveComposerPendingPlanExit';
 
@@ -269,9 +273,12 @@ it('recovers an antigravity proposal whose plan save failed', async () => {
 
   expect(plansCreate).toHaveBeenCalledTimes(1);
   expect(tabOf(store).trackedPlanId).toBeUndefined();
-  expect(store.getState().chatStateNotices[KEY]).toEqual(
-    expect.objectContaining({ kind: 'command_failed' }),
-  );
+  expect(store.getState().chatStateNotices[KEY]).toEqual({
+    kind: 'command_failed',
+    title: CHAT_PLAN_SAVE_FAILED_TITLE,
+    message: CHAT_STATE_COMMAND_FAILED_NOTICE,
+    chatId: CHAT_ID,
+  });
 
   recoverUntrackedPlanProposals('p', 'w');
   await settle();

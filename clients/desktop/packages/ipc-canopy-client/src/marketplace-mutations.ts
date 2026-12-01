@@ -74,13 +74,17 @@ async function invokeRaw(
 
 async function readInstalledItems(
   channels: ChannelClient,
+  { context }: QueryMap['installedItems.listStatus']['args'],
 ): Promise<QueryMap['installedItems.listStatus']['result']> {
+  // No context keeps the zero-argument call every host release accepts. An
+  // older host refuses `{ context }` as an unavailable channel, which reaches
+  // the caller as `RemoteHostOutdatedError`.
   const parsed = InstalledItemSnapshotSchema.safeParse(
     await invokeRaw(
       channels,
       C.installedItemsListStatus,
       INSTALLED_ITEM_STATUS_HOST_OUTDATED,
-      [],
+      context === undefined ? [] : [{ context }],
     ),
   );
   if (!parsed.success)
@@ -178,12 +182,12 @@ async function installBuiltInPlugin(
 }
 
 export function createMarketplaceMutationQueries(channels: ChannelClient): {
-  'installedItems.listStatus': () => Promise<
-    QueryMap['installedItems.listStatus']['result']
-  >;
+  'installedItems.listStatus': (
+    args: QueryMap['installedItems.listStatus']['args'],
+  ) => Promise<QueryMap['installedItems.listStatus']['result']>;
 } {
   return {
-    'installedItems.listStatus': () => readInstalledItems(channels),
+    'installedItems.listStatus': (args) => readInstalledItems(channels, args),
   };
 }
 
@@ -201,10 +205,24 @@ export function createMarketplaceMutationCommands(channels: ChannelClient): {
       changeInstalledItem(channels, C.installedItemsSetStatus, {
         target: args.target,
         status: args.status,
+        ...(args.context === undefined ? {} : { context: args.context }),
+        ...(args.expectedWorkspaceRevision === undefined
+          ? {}
+          : { expectedWorkspaceRevision: args.expectedWorkspaceRevision }),
+        ...(args.expectedAccountEpoch === undefined
+          ? {}
+          : { expectedAccountEpoch: args.expectedAccountEpoch }),
       }),
     'installedItems.uninstall': (args) =>
       changeInstalledItem(channels, C.installedItemsUninstall, {
         target: args.target,
+        ...(args.context === undefined ? {} : { context: args.context }),
+        ...(args.expectedWorkspaceRevision === undefined
+          ? {}
+          : { expectedWorkspaceRevision: args.expectedWorkspaceRevision }),
+        ...(args.expectedAccountEpoch === undefined
+          ? {}
+          : { expectedAccountEpoch: args.expectedAccountEpoch }),
       }),
     'plugins.install': (args) => installPlugin(channels, args),
     'plugins.installBuiltIn': (args) => installBuiltInPlugin(channels, args),

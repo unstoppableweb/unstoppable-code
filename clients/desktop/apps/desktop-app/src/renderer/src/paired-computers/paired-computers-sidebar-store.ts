@@ -3,12 +3,14 @@ import type {
   PairedComputerState,
   PairedComputerUpdate,
   PairedComputersApi,
+  RemoteHostUpdateStatus,
 } from '@canopy/desktop-shared/types';
 import {
   parseRemoteControlRepositoryIdentity,
   type RemoteControlWorkspaceLayout,
 } from '@canopy/protocol/remote-control/shell';
 import type { OrgProjectPlaceholderState } from '@canopy/protocol/org-projects';
+import { readProjectedSidebarItemGroups } from '@canopy/protocol/sidebar';
 import type { PairedSnapshotWorkspace } from '@canopy/desktop-shared/lib/project-groups';
 import type { SnapshotWorktree } from '@canopy/ui-app';
 
@@ -41,9 +43,13 @@ export interface PairedSidebarTask {
   readonly workspaceLocalId: string;
   readonly branch: string;
   readonly label?: string;
+  /** The task's name on its computer; absent from hosts before protocol 29. */
+  readonly displayName?: string;
   readonly order?: number;
   readonly createdAt?: string;
   readonly hidden?: boolean;
+  /** Pinned on that computer: it leads that computer's rows (CAN-8093). */
+  readonly pinned?: boolean;
 }
 
 /** A task's live status, from the fields the shared row derives it from. */
@@ -80,6 +86,12 @@ export interface PairedSidebarComputer {
    * Read only; answering is CAN-7865.
    */
   readonly toolApprovals: ReadonlySet<string>;
+  /**
+   * While `status` is `needs-update`, the update one of the two computers
+   * can run (CAN-7770); null when it can only be updated on that computer,
+   * and always null otherwise.
+   */
+  readonly update: RemoteHostUpdateStatus | null;
 }
 
 export interface PairedSidebarStructureEntry {
@@ -136,10 +148,16 @@ function writeComputers(
   next: ReadonlyMap<string, PairedSidebarComputer>,
 ): void {
   const previous = pairedSidebarStore.getState();
+  // A computer that needs an update lists no tasks, only its status row with
+  // the update (CAN-7770); they come back once it connects again.
   const structures = new Map(
     Array.from(next, ([deviceId, computer]) => [
       deviceId,
-      { name: computer.name, structure: computer.structure },
+      {
+        name: computer.name,
+        structure:
+          computer.status === 'needs-update' ? null : computer.structure,
+      },
     ]),
   );
   pairedSidebarStore.setState({
@@ -182,6 +200,28 @@ const LIVE_KEYS = [
   'lastActivityAt',
 ] as const satisfies readonly (keyof PairedSidebarTaskLive)[];
 
+/** Every field compared, as each state change carries a new status object. */
+function sameUpdateStatus(
+  a: RemoteHostUpdateStatus | null,
+  b: RemoteHostUpdateStatus | null,
+): boolean {
+  if (a === null || b === null) return a === b;
+  return (
+    a.target === b.target &&
+    a.hostVersion === b.hostVersion &&
+    a.localVersion === b.localVersion &&
+    a.hostFlavor === b.hostFlavor &&
+    a.localFlavor === b.localFlavor &&
+    a.phase === b.phase &&
+    a.reason === b.reason &&
+    a.progress === b.progress &&
+    a.detail === b.detail &&
+    a.waitingForChats === b.waitingForChats &&
+    a.requestedBy === b.requestedBy &&
+    a.canCancel === b.canCancel
+  );
+}
+
 function sameLive(a: PairedSidebarTaskLive, b: PairedSidebarTaskLive): boolean {
   return LIVE_KEYS.every((key) => a[key] === b[key]);
 }
@@ -192,13 +232,18 @@ function sameTask(a: PairedSidebarTask, b: PairedSidebarTask): boolean {
     a.workspaceLocalId === b.workspaceLocalId &&
     a.branch === b.branch &&
     a.label === b.label &&
+    a.displayName === b.displayName &&
     a.order === b.order &&
     a.createdAt === b.createdAt &&
-    a.hidden === b.hidden
+    a.hidden === b.hidden &&
+    a.pinned === b.pinned
   );
 }
 
-/** The fields the grouper and the project header read from a workspace. */
+/**
+ * The fields the grouper, the project header and the project's sidebar
+ * groups read from a workspace.
+ */
 function workspaceSignature(workspace: PairedSnapshotWorkspace): string {
   return JSON.stringify([
     workspace.localId,
@@ -210,6 +255,7 @@ function workspaceSignature(workspace: PairedSnapshotWorkspace): string {
     workspace.repositoryIdentity ?? null,
     workspace.placeholder ?? null,
     workspace.sharedFrom ?? null,
+    workspace.itemGroups ?? null,
   ]);
 }
 
@@ -288,9 +334,11 @@ function readTask(
       workspaceLocalId,
       branch,
       label: optionalString(value.label),
+      displayName: optionalString(value.displayName),
       order: optionalNumber(value.order),
       createdAt: optionalString(value.createdAt),
       hidden: optionalBoolean(value.hidden),
+      ...(value.pinned === true ? { pinned: true } : {}),
     },
     live: {
       isStreaming: optionalBoolean(value.isStreaming),
@@ -435,7 +483,21 @@ function readSnapshotWorkspace(value: unknown): PairedSnapshotWorkspace | null {
       ? {}
       : { placeholder: placeholder.placeholder }),
     ...(value.sharedFrom === true ? { sharedFrom: true } : {}),
+    ...itemGroupsOf(value.itemGroups),
   };
+}
+
+/**
+ * The project's sidebar groups as that computer sends them (CAN-8093), read
+ * as any transport projection is: a malformed group is dropped, never the
+ * project. Absent while it has none, so an unchanged project compares equal.
+ */
+function itemGroupsOf(
+  value: unknown,
+): Pick<PairedSnapshotWorkspace, 'itemGroups'> {
+  if (value === undefined) return {};
+  const itemGroups = readProjectedSidebarItemGroups(value);
+  return itemGroups.length === 0 ? {} : { itemGroups };
 }
 
 /**
@@ -526,6 +588,18 @@ export function applyPairedSnapshot(
  * for one it doesn't list: offline, unpaired, ended, or with Remote Control
  * or the switch off (CAN-7774 keeps offline computers listed later).
  */
+/**
+ * Why a paired computer's work can't be used, in a few words; none while it
+ * can. The sidebar rows and the task's top bar show the same words.
+ */
+export function pairedComputerUnavailableReason(
+  status: PairedSidebarComputerStatus,
+): string | undefined {
+  if (status === 'connecting') return 'connecting';
+  if (status === 'needs-update') return 'needs an update';
+  return undefined;
+}
+
 export function pairedSidebarStatus(
   state: PairedComputerState,
 ): PairedSidebarComputerStatus | null {
@@ -662,6 +736,31 @@ interface Followed {
  * list is released and its rows removed. `dispose` releases all of them, for
  * the switch turning off, signing out and the window closing.
  */
+/**
+ * Update steps a computer goes offline during, to restart (CAN-7770).
+ * `waiting` covers the moment it drops before its restart is reported;
+ * `reconnecting` is a connection lost without a restart, so it isn't one.
+ */
+const RESTART_PHASES: ReadonlySet<RemoteHostUpdateStatus['phase']> = new Set([
+  'waiting',
+  'restarting',
+  'not-back',
+]);
+
+/**
+ * A computer updating through its restart stays followed while it drops off
+ * the relay, so the hold keeps its update and the row says where it is (and
+ * that it hasn't come back), until it returns on its new version.
+ */
+function updatingThroughRestart(deviceId: string): boolean {
+  const computer = pairedSidebarStore.getState().computers.get(deviceId);
+  return (
+    computer?.status === 'needs-update' &&
+    computer.update !== null &&
+    RESTART_PHASES.has(computer.update.phase)
+  );
+}
+
 export class PairedComputersSidebarFollower {
   private readonly followed = new Map<string, Followed>();
   private disposed = false;
@@ -689,7 +788,8 @@ export class PairedComputersSidebarFollower {
     if (this.disposed) return;
     const wanted = new Map(computers.map((each) => [each.deviceId, each]));
     for (const deviceId of Array.from(this.followed.keys()))
-      if (!wanted.has(deviceId)) this.stop(deviceId);
+      if (!wanted.has(deviceId) && !updatingThroughRestart(deviceId))
+        this.stop(deviceId);
     for (const computer of wanted.values()) {
       const current = this.followed.get(computer.deviceId);
       if (current === undefined) this.start(computer);
@@ -739,6 +839,7 @@ export class PairedComputersSidebarFollower {
       structure: null,
       live: EMPTY_LIVE,
       toolApprovals: EMPTY_TASK_IDS,
+      update: null,
     }));
     // Subscribed before the hold, so no change between them is missed.
     const offState = this.api.onStateChanged(deviceId, (state) => {
@@ -814,10 +915,12 @@ export class PairedComputersSidebarFollower {
       this.drop(deviceId, entry);
       return;
     }
+    const update = state.status === 'needs-update' ? state.update : null;
     updateComputer(deviceId, (current) =>
-      current === undefined || current.status === status
+      current === undefined ||
+      (current.status === status && sameUpdateStatus(current.update, update))
         ? (current ?? null)
-        : { ...current, status },
+        : { ...current, status, update },
     );
     if (state.status === 'connected')
       entry.approvalsServed = state.capabilities.includes(APPROVALS_CAPABILITY);

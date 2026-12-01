@@ -25,15 +25,15 @@ export function resolveTrackedBaseBranchFallback(
  * A valid retained override takes precedence over a base-branch match.
  */
 export function resolveWorktreeGroupingParentId(
-  worktree: Pick<WorktreeData, 'id' | 'branchGroupingParentWorktreeId'>,
-  siblingWorktrees: ReadonlyArray<Pick<WorktreeData, 'id' | 'branchName'>>,
+  worktree: Pick<WorktreeData, 'uuid' | 'branchGroupingParentWorktreeId'>,
+  siblingWorktrees: ReadonlyArray<Pick<WorktreeData, 'uuid' | 'branchName'>>,
   resolvedBaseBranch: string | null | undefined,
 ): string | null {
   const retainedParentId = worktree.branchGroupingParentWorktreeId;
   if (
     retainedParentId &&
-    retainedParentId !== worktree.id &&
-    siblingWorktrees.some((sibling) => sibling.id === retainedParentId)
+    retainedParentId !== worktree.uuid &&
+    siblingWorktrees.some((sibling) => sibling.uuid === retainedParentId)
   ) {
     return retainedParentId;
   }
@@ -44,7 +44,7 @@ export function resolveWorktreeGroupingParentId(
   const parent = siblingWorktrees.find(
     (sibling) => normalizeBranch(sibling.branchName) === baseBranch,
   );
-  return parent && parent.id !== worktree.id ? parent.id : null;
+  return parent && parent.uuid !== worktree.uuid ? parent.uuid : null;
 }
 
 /** Complete root-first units; cycles fall back to independent rows. */
@@ -67,30 +67,30 @@ export function sidebarGroupStackUnits(
         item,
       ),
     );
-    if (parent) parents.set(item.id, parent);
+    if (parent) parents.set(item.uuid, parent);
   }
   const roots = new Map<string, string>();
   for (const item of worktrees) {
-    let root = item.id;
+    let root = item.uuid;
     const seen = new Set<string>();
     while (parents.has(root) && !seen.has(root)) {
       seen.add(root);
       root = parents.get(root) ?? root;
     }
-    roots.set(item.id, seen.has(root) ? item.id : root);
+    roots.set(item.uuid, seen.has(root) ? item.uuid : root);
   }
   const childrenByRoot = new Map<string, string[]>();
   for (const item of worktrees) {
-    const root = roots.get(item.id);
-    if (!root || root === item.id) continue;
+    const root = roots.get(item.uuid);
+    if (!root || root === item.uuid) continue;
     const children = childrenByRoot.get(root) ?? [];
-    children.push(item.id);
+    children.push(item.uuid);
     childrenByRoot.set(root, children);
   }
   const units: string[][] = [];
   for (const item of worktrees) {
-    if (roots.get(item.id) !== item.id) continue;
-    units.push([item.id, ...(childrenByRoot.get(item.id) ?? [])]);
+    if (roots.get(item.uuid) !== item.uuid) continue;
+    units.push([item.uuid, ...(childrenByRoot.get(item.uuid) ?? [])]);
   }
   return units;
 }

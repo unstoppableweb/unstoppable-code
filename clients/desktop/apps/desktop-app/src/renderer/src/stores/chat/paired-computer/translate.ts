@@ -69,7 +69,24 @@ export interface PairedExactCancelRequest {
   readonly expectedUserMessageId: string;
 }
 
+/** The acknowledgements a window sends for a chat it showed (CAN-7866). */
+export type PairedReadStateCommandType =
+  | 'chat.mark_read'
+  | 'chat.dismiss_attention';
+
+export type PairedReadStateCommandEnvelope = ChatCommandEnvelope<{
+  type: PairedReadStateCommandType;
+  chatId: string;
+  attentionVersion: number;
+  transcriptRevision: number;
+}>;
+
 const MAX_ONE_WINDOW_SEND_TEXT_LENGTH = 200_000;
+
+/** A revision from the other computer: a whole number, never negative. */
+function isPairedRevision(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
 
 /**
  * Typed refusal matching `isCapabilityUnavailable`: the paired-computer
@@ -972,6 +989,9 @@ function sanitizePairedTabMetadataPatch(
   copyOwnPatchField(patch, sanitized, 'pinned');
   copyOwnPatchField(patch, sanitized, 'unread');
   copyOwnPatchField(patch, sanitized, 'unreadMarkedManually');
+  // The marker this window's acknowledgement names (CAN-7866).
+  if (isPairedRevision(patch.markerRevision))
+    sanitized.markerRevision = patch.markerRevision;
   copyOwnPatchField(patch, sanitized, 'planMode');
   copyOwnPatchField(patch, sanitized, 'approvalMode');
   copyOwnPatchField(patch, sanitized, 'thinkingLevel');
@@ -1066,6 +1086,9 @@ export function qualifyPersistedTab(
   }
   if (transcriptWindow !== undefined) {
     qualified.transcriptWindow = transcriptWindow;
+  }
+  if (isPairedRevision(tab.markerRevision)) {
+    qualified.markerRevision = tab.markerRevision;
   }
   for (const key of PAIRED_TAB_PASSTHROUGH_KEYS) {
     copyOwnTabField(tab, qualified, key);
@@ -1989,6 +2012,37 @@ export function buildOneWindowSendCommandEnvelope(input: {
 }
 
 /**
+ * Builds the exact read or attention acknowledgement allowed by
+ * `ONE_WINDOW_CHAT_COMMAND_FIELDS` (CAN-7866): the chat, and the marker and
+ * committed transcript revisions this window saw of it, both required.
+ */
+export function buildOneWindowReadStateCommandEnvelope(input: {
+  readonly target: PairedDeviceTarget;
+  readonly type: PairedReadStateCommandType;
+  readonly attentionVersion: number;
+  readonly transcriptRevision: number;
+}): PairedReadStateCommandEnvelope {
+  if (
+    !isPairedRevision(input.attentionVersion) ||
+    !isPairedRevision(input.transcriptRevision)
+  ) {
+    throw new Error('Expected whole revisions for a read acknowledgement.');
+  }
+  return {
+    schemaVersion: 1,
+    commandId: generateOneWindowId(),
+    projectId: input.target.projectId,
+    worktreeId: input.target.worktreeId,
+    command: {
+      type: input.type,
+      chatId: input.target.chatId,
+      attentionVersion: input.attentionVersion,
+      transcriptRevision: input.transcriptRevision,
+    },
+  };
+}
+
+/**
  * Builds the exact `chat:cancel` request allowed by `ONE_WINDOW_REQUEST_FIELDS`
  * (every field required, naming the running turn by `expectedUserMessageId`).
  */
@@ -2004,6 +2058,76 @@ export function buildOneWindowCancelRequest(input: {
     worktreeId: input.target.worktreeId,
     chatId: input.target.chatId,
     expectedUserMessageId: input.expectedUserMessageId,
+  };
+}
+
+/**
+ * The exact `chat:model-change` request `ONE_WINDOW_REQUEST_FIELDS` allows
+ * (CAN-8345): the chat, the model and its harness. It never names the
+ * harness lock, which the paired computer takes from its saved chat, or a
+ * transcript notice; a move to another provider carries
+ * `providerSwitchConfirmed` only when the person confirmed it here.
+ */
+export interface PairedModelChangeRequest {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+  readonly model: string;
+  readonly executionHarness?: string;
+  readonly providerSwitchConfirmed?: true;
+}
+
+export function buildOneWindowModelChangeRequest(input: {
+  readonly target: PairedDeviceTarget;
+  readonly model: string;
+  readonly executionHarness?: string;
+  readonly providerSwitchConfirmed: boolean;
+}): PairedModelChangeRequest {
+  if (!isHostedId(input.model)) {
+    throw new Error('Expected a valid model id.');
+  }
+  if (
+    input.executionHarness !== undefined &&
+    !isHostedId(input.executionHarness)
+  ) {
+    throw new Error('Expected a valid harness id.');
+  }
+  return {
+    projectId: input.target.projectId,
+    worktreeId: input.target.worktreeId,
+    chatId: input.target.chatId,
+    model: input.model,
+    ...(input.executionHarness === undefined
+      ? {}
+      : { executionHarness: input.executionHarness }),
+    ...(input.providerSwitchConfirmed ? { providerSwitchConfirmed: true } : {}),
+  };
+}
+
+export type PairedModelSelectionPatchEnvelope = ChatCommandEnvelope<{
+  type: 'chat.patch_tab_settings';
+  tabId: string;
+  patch: { modelSelectionMode: 'auto' | null };
+}>;
+
+/**
+ * The `chat:command` settings patch `ONE_WINDOW_CHAT_COMMAND_FIELDS` allows
+ * for Auto (CAN-8345): `modelSelectionMode` alone, 'auto' or null.
+ */
+export function buildOneWindowModelSelectionPatchEnvelope(input: {
+  readonly target: PairedDeviceTarget;
+  readonly mode: 'auto' | 'manual';
+}): PairedModelSelectionPatchEnvelope {
+  return {
+    schemaVersion: 1,
+    commandId: generateOneWindowId(),
+    projectId: input.target.projectId,
+    worktreeId: input.target.worktreeId,
+    command: {
+      type: 'chat.patch_tab_settings',
+      tabId: input.target.chatId,
+      patch: { modelSelectionMode: input.mode === 'auto' ? 'auto' : null },
+    },
   };
 }
 

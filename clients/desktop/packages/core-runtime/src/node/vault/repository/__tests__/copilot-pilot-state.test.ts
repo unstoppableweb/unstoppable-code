@@ -19,7 +19,11 @@ import {
   type VaultStore,
   type VaultStoreFaults,
 } from '../store';
-import { storeFolder, type StoreFolder } from './store-fixtures';
+import {
+  storeFixtureClock,
+  storeFolder,
+  type StoreFolder,
+} from './store-fixtures';
 import { importRequest, migrationIdentity } from './migration-fixtures';
 import type { CopilotPilotState } from '../copilot-pilot-state';
 import {
@@ -60,6 +64,7 @@ async function reopen(): Promise<void> {
     minProbeIntervalMs: 0,
     holdPut: () => holdPut?.() ?? Promise.resolve(),
     holdDelete: () => holdDelete?.() ?? Promise.resolve(),
+    clock: storeFixtureClock,
   });
   if (result.kind !== 'opened') throw new Error('Vault did not open');
   vault = result.vault;

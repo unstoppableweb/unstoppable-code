@@ -36,12 +36,18 @@ export interface ShareRequest {
   source: ShareRequestSource;
   /** Document of the element that asked; pop-outs open the dialog there. */
   ownerDocument?: Document;
+  /**
+   * The Share button that asked (CAN-8230), for share panel v2 to anchor
+   * to. Absent: the panel opens centered.
+   */
+  anchor?: HTMLElement;
   origin?: ShareRequestNudgeOrigin;
 }
 
 export interface ShareRequestOptions {
   source: ShareRequestSource;
   ownerDocument?: Document;
+  anchor?: HTMLElement;
   origin?: ShareRequestNudgeOrigin;
 }
 
@@ -92,6 +98,7 @@ export const useShareRequestStore = create<ShareRequestState>((set, get) => ({
         ...(options.ownerDocument
           ? { ownerDocument: options.ownerDocument }
           : {}),
+        ...(options.anchor ? { anchor: options.anchor } : {}),
         ...(options.origin ? { origin: options.origin } : {}),
       },
     });

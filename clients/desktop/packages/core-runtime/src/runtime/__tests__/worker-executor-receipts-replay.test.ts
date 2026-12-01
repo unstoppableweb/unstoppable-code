@@ -1,5 +1,12 @@
 /** CAN-4733: a replayed key never reaches its handler twice, however its receipt ends. */
-import { peerScopedDispatchTag } from '../dispatch-tag-scope';
+import { createHash } from 'node:crypto';
+import {
+  DAEMON_DISPATCH_TAGS_PER_PRINCIPAL_MAX,
+  DESKTOP_DISPATCH_TAG_PRINCIPAL,
+  daemonDispatchTagsForPrincipal,
+  dispatchTagPrincipal,
+  peerScopedDispatchTag,
+} from '../dispatch-tag-scope';
 import {
   WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS,
   WORKER_FILESYSTEM_WRITE_INSTRUCTION_DEFINITIONS,
@@ -8,7 +15,11 @@ import {
 import { keyedInstructionReplay } from '../../kernel/keyed-instruction-fingerprint';
 import { CanopyOperationError } from '../errors';
 import type { CanopyHandlerContext } from '../types';
-import { createWorkerExecutorReceipts } from '../worker-executor-receipts';
+import {
+  WORKER_EXECUTOR_DISPATCH_TAGS_PER_PEER_MAX,
+  WORKER_EXECUTOR_REPLAYED_KEYS_MAX,
+  createWorkerExecutorReceipts,
+} from '../worker-executor-receipts';
 
 const OPERATION = 'worker.filesystem.entry.delete';
 const RESULT = { deleted: true, deletedEntryCount: 1, disposition: 'trash' };
@@ -295,5 +306,143 @@ describe('worker executor receipt replay (CAN-4733)', () => {
         state: 'settled',
         outcome: { status: 'completed', result: RESULT },
       });
+  });
+});
+
+describe('daemon dispatch tag principals (CAN-7201)', () => {
+  const tagCaller = (
+    principalId: string,
+    clientInstanceId: string,
+  ): Pick<CanopyCallerDescriptor, 'principalId' | 'clientInstanceId'> => ({
+    principalId,
+    clientInstanceId,
+  });
+
+  it('bounds every other principal at half the run, so the desktop keeps the other half', () => {
+    expect(DAEMON_DISPATCH_TAGS_PER_PRINCIPAL_MAX * 2).toBe(
+      WORKER_EXECUTOR_REPLAYED_KEYS_MAX,
+    );
+    expect(
+      daemonDispatchTagsForPrincipal(
+        dispatchTagPrincipal(DESKTOP_DISPATCH_TAG_PRINCIPAL),
+      ),
+    ).toBeUndefined();
+    for (const principal of ['local-user', 'desktop-owner', 'core'])
+      expect(
+        daemonDispatchTagsForPrincipal(dispatchTagPrincipal(principal)),
+      ).toBe(DAEMON_DISPATCH_TAGS_PER_PRINCIPAL_MAX);
+  });
+
+  it('refuses a client rotating peers at its principal bound while the desktop keeps recording', async () => {
+    const handler = jest.fn((): Promise<unknown> => Promise.resolve(RESULT));
+    const receipts = createWorkerExecutorReceipts(
+      WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS,
+      { maxDispatchTagsForPrincipal: daemonDispatchTagsForPrincipal },
+    );
+    const run = receipts.wrap({ [OPERATION]: handler })[OPERATION];
+    if (!run) throw new Error('Missing wrapped handler');
+    const record = (
+      caller: Pick<CanopyCallerDescriptor, 'principalId' | 'clientInstanceId'>,
+      tag: string,
+    ): Promise<unknown> =>
+      Promise.resolve(
+        run(params(tag), {
+          ...context('unused'),
+          metadata: { dispatchId: peerScopedDispatchTag(caller, tag) },
+        }),
+      );
+
+    let recorded = 0;
+    for (
+      let peer = 0;
+      recorded < DAEMON_DISPATCH_TAGS_PER_PRINCIPAL_MAX;
+      peer += 1
+    )
+      for (
+        let i = 0;
+        i < WORKER_EXECUTOR_DISPATCH_TAGS_PER_PEER_MAX &&
+        recorded < DAEMON_DISPATCH_TAGS_PER_PRINCIPAL_MAX;
+        i += 1024
+      ) {
+        const batch = Array.from({ length: 1024 }, (_, j) =>
+          record(tagCaller('local-user', `cli:${peer}`), `t${i + j}`),
+        );
+        for (const outcome of await Promise.all(batch))
+          expect(outcome).toEqual(RESULT);
+        recorded += 1024;
+      }
+    await expect(
+      record(tagCaller('local-user', 'cli:fresh'), 'one-more'),
+    ).rejects.toMatchObject({
+      payload: { details: { receipt: 'keys-exhausted', scope: 'principal' } },
+    });
+
+    const desktop = tagCaller(DESKTOP_DISPATCH_TAG_PRINCIPAL, 'desktop:1');
+    for (let i = 0; i < WORKER_EXECUTOR_DISPATCH_TAGS_PER_PEER_MAX; i += 1024) {
+      const batch = Array.from({ length: 1024 }, (_, j) =>
+        record(desktop, `d${i + j}`),
+      );
+      for (const outcome of await Promise.all(batch))
+        expect(outcome).toEqual(RESULT);
+    }
+    // The desktop's own peer is still bounded per peer.
+    await expect(record(desktop, 'past-peer')).rejects.toMatchObject({
+      payload: { details: { receipt: 'keys-exhausted', scope: 'peer' } },
+    });
+    await expect(
+      record(tagCaller(DESKTOP_DISPATCH_TAG_PRINCIPAL, 'desktop:2'), 'next'),
+    ).resolves.toEqual(RESULT);
+  }, 120_000);
+
+  it('keeps the proven desktop its own peer bound when another caller claims its client instance', async () => {
+    const handler = jest.fn((): Promise<unknown> => Promise.resolve(RESULT));
+    const receipts = createWorkerExecutorReceipts(
+      WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS,
+      { maxDispatchTagsForPrincipal: daemonDispatchTagsForPrincipal },
+    );
+    const run = receipts.wrap({ [OPERATION]: handler })[OPERATION];
+    if (!run) throw new Error('Missing wrapped handler');
+    const record = (
+      caller: Pick<
+        CanopyCallerDescriptor,
+        'principalId' | 'clientInstanceId' | 'dispatchTagPrincipal'
+      >,
+      tag: string,
+    ): Promise<unknown> =>
+      Promise.resolve(
+        run(params(tag), {
+          ...context('unused'),
+          metadata: { dispatchId: peerScopedDispatchTag(caller, tag) },
+        }),
+      );
+    const claimant = {
+      principalId: 'local-user',
+      clientInstanceId: 'desktop:1',
+    };
+    const desktop = {
+      ...claimant,
+      dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
+    };
+
+    for (let i = 0; i < WORKER_EXECUTOR_DISPATCH_TAGS_PER_PEER_MAX; i += 1024) {
+      const batch = Array.from({ length: 1024 }, (_, j) =>
+        record(claimant, `c${i + j}`),
+      );
+      for (const outcome of await Promise.all(batch))
+        expect(outcome).toEqual(RESULT);
+    }
+    await expect(record(claimant, 'past-peer')).rejects.toMatchObject({
+      payload: { details: { receipt: 'keys-exhausted', scope: 'peer' } },
+    });
+    await expect(record(desktop, 'still-recording')).resolves.toEqual(RESULT);
+  }, 120_000);
+
+  it('leaves the tag of a caller without a tag principal unchanged', () => {
+    const digest = (value: unknown): string =>
+      createHash('sha256').update(JSON.stringify(value)).digest('base64url');
+    const caller = { principalId: 'local-user', clientInstanceId: 'cli:1' };
+    expect(peerScopedDispatchTag(caller, 'tag')).toBe(
+      `peer:${digest('local-user')}:${digest(['local-user', 'cli:1'])}:${digest('tag')}`,
+    );
   });
 });

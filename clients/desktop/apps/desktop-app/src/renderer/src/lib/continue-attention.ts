@@ -38,7 +38,7 @@ export interface DesktopContinueAttentionContext {
   readonly isInContext: (workspaceId: string) => boolean;
   /** Visible worktree name: its label, else its branch display name. */
   readonly worktreeName: (worktree: {
-    id: string;
+    displayName: string;
     branchName: string;
     label?: string;
   }) => string;
@@ -69,9 +69,9 @@ function eligibleWorktrees(
     const workspaceName = getWorkspaceDisplayName(project);
     for (const worktree of project.worktrees) {
       if (worktree.hidden === true) continue;
-      byKey.set(worktreeKey(project.id, worktree.id), {
+      byKey.set(worktreeKey(project.id, worktree.uuid), {
         workspaceId: project.id,
-        worktreeId: worktree.id,
+        worktreeId: worktree.uuid,
         workspaceName,
         worktreeName: context.worktreeName(worktree),
       });

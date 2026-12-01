@@ -1,4 +1,4 @@
-import type { JSX, ReactNode } from 'react';
+import type { JSX, ReactNode, Ref } from 'react';
 import {
   CLAUDE_MODELS,
   CODEX_MODELS,
@@ -54,6 +54,8 @@ interface ModelThinkingPreferenceRowProps {
   includeCursor?: boolean;
   /** Optional prefix for stable automation hooks on the model/thinking selects. */
   testIdPrefix?: string;
+  /** The model dropdown, which a warning's Choose a model opens. */
+  modelSelectRef?: Ref<HTMLButtonElement>;
 }
 
 /**
@@ -85,6 +87,7 @@ export function ModelThinkingPreferenceRow({
   includeOllama = true,
   includeCursor = false,
   testIdPrefix,
+  modelSelectRef,
 }: ModelThinkingPreferenceRowProps): JSX.Element {
   // Neither hook touches the runtime while the caller has not opted in.
   const cursorAvailable = useCursorChatAvailable(includeCursor);
@@ -172,6 +175,7 @@ export function ModelThinkingPreferenceRow({
             <SettingsSelect
               width="fill"
               data-testid={testIdPrefix ? `${testIdPrefix}-model` : undefined}
+              {...(modelSelectRef ? { ref: modelSelectRef } : {})}
               options={modelOptions}
               value={model}
               disabled={disabled}

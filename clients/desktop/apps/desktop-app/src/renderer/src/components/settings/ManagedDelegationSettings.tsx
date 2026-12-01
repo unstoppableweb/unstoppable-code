@@ -32,6 +32,7 @@ import {
   subscribeManagedDelegationPreferenceUpdated,
 } from '@/lib/managedDelegationPreferenceEvents';
 import { SettingsGroup, SettingsRow, SettingsSection } from './SettingsLayout';
+import { holdsStoredPreferences } from './stored-preference-reads';
 
 const SAVE_ERROR_MESSAGE = "Couldn't save managed delegation settings.";
 
@@ -61,6 +62,11 @@ interface ManagedDelegationSettingsProps {
   initialMaxDepth?: number;
   initialLifetimeLimit?: number;
   initialModelPolicy?: ManagedDelegationModelPolicy;
+  /**
+   * Counts the page's reads of the values above. A new read replaces what the
+   * section holds, as mounting it again did.
+   */
+  initialRead?: number;
 }
 
 /** Host-neutral policy choices; model/runtime discovery belongs to the parent tool. */
@@ -71,6 +77,7 @@ export function ManagedDelegationSettings({
   initialLifetimeLimit,
   initialModelPolicy,
   initialRevocationIncomplete = false,
+  initialRead,
 }: ManagedDelegationSettingsProps): JSX.Element {
   const [modelPolicy, setModelPolicy] = useState(() =>
     normalizeManagedDelegationModelPolicy(initialModelPolicy),
@@ -111,6 +118,23 @@ export function ManagedDelegationSettings({
   const [revocationIncomplete, setRevocationIncomplete] = useState(
     initialRevocationIncomplete,
   );
+  // Settings keeps this page while another is shown, and the page reads the
+  // preferences again when it comes back: nothing here heard a broadcast
+  // meanwhile, so that read replaces the values held here.
+  const [adoptedRead, setAdoptedRead] = useState(initialRead);
+  if (adoptedRead !== initialRead) {
+    setAdoptedRead(initialRead);
+    setMode(initialMode);
+    setMaxConcurrent(
+      normalizeManagedDelegationMaxConcurrent(initialMaxConcurrent),
+    );
+    setMaxDepth(normalizeManagedDelegationMaxDepth(initialMaxDepth));
+    setLifetimeLimit(
+      normalizeManagedDelegationLifetimeLimit(initialLifetimeLimit),
+    );
+    setModelPolicy(normalizeManagedDelegationModelPolicy(initialModelPolicy));
+    setRevocationIncomplete(initialRevocationIncomplete);
+  }
   const windows = window.platform === 'win32';
   const supported =
     window.platform === 'darwin' || window.platform === 'linux' || windows;
@@ -129,6 +153,9 @@ export function ManagedDelegationSettings({
     const unsubscribePreferencesSync =
       typeof window.api.onPreferencesSynced === 'function'
         ? window.api.onPreferencesSynced((preferences) => {
+            // The model policy is saved whole, built on the one held here,
+            // so stand-ins never replace it.
+            if (!holdsStoredPreferences(preferences)) return;
             if (preferences.managedDelegationLifetimeLimit !== undefined)
               setLifetimeLimit(
                 normalizeManagedDelegationLifetimeLimit(
@@ -196,6 +223,11 @@ export function ManagedDelegationSettings({
     setError(null);
     try {
       const saved = await window.api.savePreferences(patch);
+      // A reply that holds stand-ins confirms nothing was stored.
+      if (!holdsStoredPreferences(saved)) {
+        setError({ error: SAVE_ERROR_MESSAGE });
+        return;
+      }
       const nextLifetimeLimit = normalizeManagedDelegationLifetimeLimit(
         saved.managedDelegationLifetimeLimit,
       );
@@ -232,27 +264,10 @@ export function ManagedDelegationSettings({
       setSaving(false);
     }
   }
+  const delegating = mode !== 'off';
   return (
     <SettingsSection
       title="Managed delegation"
-      description={
-        <>
-          Let Code worktree chats delegate tasks to another model. Tasks may use
-          additional tokens. Children can read and search, and edit with
-          explicit file permissions from the parent. Your approval settings
-          still apply. Tasks share the current worktree unless isolation is
-          requested.
-          {windows && (
-            <>
-              {' '}
-              <span data-testid="settings-managed-delegation-windows-codex">
-                On Windows, Codex tasks run without the Codex sandbox and follow
-                this chat&apos;s approval settings.
-              </span>
-            </>
-          )}
-        </>
-      }
       dataTestId="managed-delegation-settings"
     >
       <DesktopErrorBanner
@@ -282,9 +297,22 @@ export function ManagedDelegationSettings({
           label="Delegate tasks"
           htmlFor="managed-delegation-mode"
           description={
-            supported
-              ? 'Applies to new turns in Code worktree chats. Enabling replaces native subagent tools. Turning off cancels managed children; the parent chat continues.'
-              : 'Managed delegation is currently available on macOS, Windows, and Linux.'
+            supported ? (
+              <>
+                Applies to new turns in Code worktree chats.
+                {windows && (
+                  <>
+                    {' '}
+                    <span data-testid="settings-managed-delegation-windows-codex">
+                      On Windows, Codex tasks run without the Codex sandbox and
+                      follow the chat&apos;s approval settings.
+                    </span>
+                  </>
+                )}
+              </>
+            ) : (
+              'Managed delegation is currently available on macOS, Windows, and Linux.'
+            )
           }
           control={
             <SettingsSelect
@@ -301,90 +329,98 @@ export function ManagedDelegationSettings({
             />
           }
         />
-        <ManagedDelegationModelPolicyRow
-          policy={modelPolicy}
-          catalog={catalog}
-          onRetryCatalog={loadCatalog}
-          onChange={(next): void => {
-            void save({ managedDelegationModelPolicy: next });
-          }}
-          disabled={!supported || saving}
-          delegationOff={mode === 'off'}
-        />
-        <SettingsRow
-          label="Maximum concurrent subagents"
-          htmlFor="managed-delegation-concurrency"
-          description={
-            <span data-testid="settings-managed-delegation-concurrency-help">
-              {`Active managed subagents across the whole chat, including nested agents. Defaults to 5. Tasks over the limit wait their turn and start automatically. Changes apply to new tasks; running tasks continue. The application-wide limit is ${MAX_MANAGED_DELEGATION_CONCURRENCY}.`}
-            </span>
-          }
-          control={
-            <SettingsSelect
-              id="managed-delegation-concurrency"
-              data-testid="settings-managed-delegation-concurrency"
-              options={CONCURRENCY_OPTIONS}
-              value={String(maxConcurrent)}
-              disabled={!supported || saving}
-              onValueChange={(next) => {
-                void save({
-                  managedDelegationMaxConcurrent: Number(next),
-                });
-              }}
-            />
-          }
-        />
-        <SettingsRow
-          label="Maximum delegation depth"
-          htmlFor="managed-delegation-depth"
-          description="Direct children are depth 1. Each delegation must explicitly allow its child to delegate further. Changes limit new tasks; running tasks continue."
-          control={
-            <SettingsSelect
-              id="managed-delegation-depth"
-              data-testid="settings-managed-delegation-depth"
-              options={DEPTH_OPTIONS}
-              value={String(maxDepth)}
-              disabled={!supported || saving}
-              onValueChange={(next) => {
-                void save({
-                  managedDelegationMaxDepth: Number(next),
-                });
-              }}
-            />
-          }
-        />
-        <SettingsRow
-          label="Lifetime limit"
-          htmlFor="managed-delegation-lifetime-limit"
-          description={
-            <span data-testid="settings-managed-delegation-lifetime-limit-help">
-              Managed delegates a worktree can start over its lifetime, separate
-              from how many run at once.
-              {lifetimeLimitChoices.length === 1 &&
-                ` This build allows only ${lifetimeLimitChoices[0]}.`}
-            </span>
-          }
-          control={
-            <SettingsSelect
-              id="managed-delegation-lifetime-limit"
-              data-testid="settings-managed-delegation-lifetime-limit"
-              options={lifetimeLimitChoices.map((choice) => ({
-                value: String(choice),
-                label: String(choice),
-              }))}
-              value={String(lifetimeLimit)}
-              disabled={
-                !supported || saving || lifetimeLimitChoices.length === 1
-              }
-              onValueChange={(next) => {
-                void save({
-                  managedDelegationLifetimeLimit:
-                    normalizeManagedDelegationLifetimeLimit(Number(next)),
-                });
-              }}
-            />
-          }
-        />
+        {/* The limits matter only while tasks can be delegated, so they show
+            as their own rows under the mode once it is on. */}
+        {delegating && (
+          <ManagedDelegationModelPolicyRow
+            policy={modelPolicy}
+            catalog={catalog}
+            onRetryCatalog={loadCatalog}
+            onChange={(next): void => {
+              void save({ managedDelegationModelPolicy: next });
+            }}
+            disabled={!supported || saving}
+            delegationOff={false}
+          />
+        )}
+        {delegating && (
+          <SettingsRow
+            label="Maximum concurrent subagents"
+            htmlFor="managed-delegation-concurrency"
+            description={
+              <span data-testid="settings-managed-delegation-concurrency-help">
+                Active managed subagents across the whole chat, including nested
+                agents.
+              </span>
+            }
+            control={
+              <SettingsSelect
+                id="managed-delegation-concurrency"
+                data-testid="settings-managed-delegation-concurrency"
+                options={CONCURRENCY_OPTIONS}
+                value={String(maxConcurrent)}
+                disabled={!supported || saving}
+                onValueChange={(next) => {
+                  void save({
+                    managedDelegationMaxConcurrent: Number(next),
+                  });
+                }}
+              />
+            }
+          />
+        )}
+        {delegating && (
+          <SettingsRow
+            label="Maximum delegation depth"
+            htmlFor="managed-delegation-depth"
+            description="Direct children are depth 1."
+            control={
+              <SettingsSelect
+                id="managed-delegation-depth"
+                data-testid="settings-managed-delegation-depth"
+                options={DEPTH_OPTIONS}
+                value={String(maxDepth)}
+                disabled={!supported || saving}
+                onValueChange={(next) => {
+                  void save({
+                    managedDelegationMaxDepth: Number(next),
+                  });
+                }}
+              />
+            }
+          />
+        )}
+        {/* A build that allows one lifetime limit has nothing to choose, so
+            the row shows only when there is a choice. */}
+        {delegating && lifetimeLimitChoices.length > 1 && (
+          <SettingsRow
+            label="Lifetime limit"
+            htmlFor="managed-delegation-lifetime-limit"
+            description={
+              <span data-testid="settings-managed-delegation-lifetime-limit-help">
+                Managed delegates a worktree can start over its lifetime.
+              </span>
+            }
+            control={
+              <SettingsSelect
+                id="managed-delegation-lifetime-limit"
+                data-testid="settings-managed-delegation-lifetime-limit"
+                options={lifetimeLimitChoices.map((choice) => ({
+                  value: String(choice),
+                  label: String(choice),
+                }))}
+                value={String(lifetimeLimit)}
+                disabled={!supported || saving}
+                onValueChange={(next) => {
+                  void save({
+                    managedDelegationLifetimeLimit:
+                      normalizeManagedDelegationLifetimeLimit(Number(next)),
+                  });
+                }}
+              />
+            }
+          />
+        )}
       </SettingsGroup>
     </SettingsSection>
   );

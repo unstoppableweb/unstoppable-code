@@ -1,6 +1,8 @@
 import {
+  ANTIGRAVITY_DEFAULT_WRITE_APPROVAL_VERIFIED,
   CREDITS_LANE_DEFAULT_CANDIDATES,
   isCodexModelAvailableToAccount,
+  listCreditsLaneModels,
   personalGatewayEquivalentModel,
   repairLaneDefaults,
   resolveDefaultModelLane,
@@ -12,12 +14,14 @@ import {
 } from '@canopy/desktop-shared/lib/default-model-lane';
 import {
   AI_GATEWAY_MODELS,
+  ANTIGRAVITY_MODELS,
   APP_ADVISOR_PROJECT_ID,
   CLAUDE_MODELS,
   CODEX_ACCOUNT_MODELS,
   CODEX_MODELS,
   DEFAULT_APP_ADVISOR_MODEL,
   OLLAMA_MODELS,
+  PIPELINE_EDITOR_PROJECT_ID,
   clampThinkingLevelForModel,
   hasHydratedGatewayCatalog,
   hasHydratedModelRegistry,
@@ -78,8 +82,16 @@ import {
   getModelGatewayRequirementForOwner,
 } from './model-gateway-state';
 import { previewAccountProxySessionRoute } from '../account-proxy/routing';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { getOllamaService } from '../ollama';
-import { updatePreferencesFile } from './preferences-store';
+import {
+  readSeededDefaultBotSelection,
+  seedDefaultBotModelPreferences,
+} from '@canopy/core-runtime/node/preferences/domain';
+import {
+  readPreferencesFile,
+  updatePreferencesFile,
+} from './preferences-store';
 import {
   peekCodexAccountModelIds,
   readCodexSpeedCatalog,
@@ -180,6 +192,25 @@ export interface ResolveDefaultModelLaneForPreferencesInput {
   workspaceId?: string;
   /** Captured chat owner, used when this resolution belongs to a session. */
   workOwnerSession?: WorkOwnerSession;
+  /**
+   * Set false for read-only preflights (such as one-window remote creates)
+   * that must not trigger account-proxy client-key repair or preference
+   * recovery writes before commit.
+   */
+  allowAccountProxyRepair?: boolean;
+  /**
+   * Whether the account proxy can take a Claude or Codex session, read once by
+   * a preflight that also guards on it (one-window creates, CAN-7907), so the
+   * lane is chosen from the same snapshot. Replaces this resolution's own
+   * proxy previews.
+   */
+  accountProxyReadiness?: AccountProxyReadiness;
+}
+
+/** Whether the account proxy can take each harness's session now. */
+export interface AccountProxyReadiness {
+  readonly claude: boolean;
+  readonly codex: boolean;
 }
 
 /**
@@ -270,6 +301,13 @@ const pendingResolvedLanes = new Map<'chat' | 'worktree', BillingLane>();
  */
 const pendingClearedLanes = new Set<BillingLane>();
 let pendingMostRecentLane: BillingLane | undefined;
+let nextLaneWriteVersion = 0;
+const committedScopeLaneVersion: Record<'chat' | 'worktree', number> = {
+  chat: 0,
+  worktree: 0,
+};
+let committedScalarLaneVersion = 0;
+const clearedLaneVersion = new Map<BillingLane, number>();
 let resolvedLanePersistenceTimer: ReturnType<typeof setTimeout> | undefined;
 let pendingLanePersistenceSinceMs: number | undefined;
 
@@ -344,9 +382,53 @@ function persistResolvedLaneDebounced(
   scope: 'chat' | 'worktree',
   lane: BillingLane,
 ): void {
+  const version = ++nextLaneWriteVersion;
+  committedScopeLaneVersion[scope] = version;
+  committedScalarLaneVersion = version;
   pendingResolvedLanes.set(scope, lane);
   pendingClearedLanes.delete(lane);
   pendingMostRecentLane = lane;
+  scheduleResolvedLanePersistence();
+}
+
+/**
+ * Mint a write version for a deferred default-lane resolution without
+ * advancing any committed write version, so an unrelated preflight cannot
+ * suppress another create's committed lane write.
+ */
+export function captureDeferredDefaultLaneVersion(): number {
+  return ++nextLaneWriteVersion;
+}
+
+/**
+ * Remember a confirmed default billing lane after a deferred-persistence
+ * create commits (CAN-7907). Never call before the guarded create commits.
+ * Orders the scoped field and the legacy scalar field independently against
+ * committed writes so an older create cannot overwrite a newer committed lane
+ * while unrelated preflights or other scopes do not drop valid updates.
+ */
+export function rememberResolvedDefaultLane(
+  scope: 'chat' | 'worktree',
+  lane: BillingLane,
+  version?: number,
+): void {
+  if (version === undefined) {
+    persistResolvedLaneDebounced(scope, lane);
+    return;
+  }
+  if (version <= (clearedLaneVersion.get(lane) ?? 0)) return;
+  const applyScope = version > committedScopeLaneVersion[scope];
+  const applyScalar = version > committedScalarLaneVersion;
+  if (!applyScope && !applyScalar) return;
+  if (applyScope) {
+    committedScopeLaneVersion[scope] = version;
+    pendingResolvedLanes.set(scope, lane);
+  }
+  if (applyScalar) {
+    committedScalarLaneVersion = version;
+    pendingMostRecentLane = lane;
+  }
+  pendingClearedLanes.delete(lane);
   scheduleResolvedLanePersistence();
 }
 
@@ -357,6 +439,7 @@ function clearStoredLaneDebounced(lane: BillingLane): void {
     if (pending === lane) pendingWritesLane = true;
   });
   if (pendingWritesLane) return;
+  clearedLaneVersion.set(lane, ++nextLaneWriteVersion);
   pendingClearedLanes.add(lane);
   scheduleResolvedLanePersistence();
 }
@@ -388,6 +471,7 @@ function isModelRunnableOnLane(lane: BillingLane, model: ChatModel): boolean {
     return getExecutionHarnessForModel(model) === 'codex';
   }
   if (lane === 'ollama') return isSelectableOllamaModel(model);
+  if (lane === 'antigravity-native') return ANTIGRAVITY_MODELS.includes(model);
   // Fail open only while the gateway catalog is genuinely cold.
   if (!hasHydratedGatewayCatalog()) return true;
   return isGatewayRoutableModel(model);
@@ -426,16 +510,32 @@ export async function resolveDefaultModelLaneForPreferences(
     loadCanopyCloudAccount().catch(() => null),
     // A ready account proxy bills the harness's own models, so it keeps that
     // harness's native lane live without a native login (CAN-4020).
-    previewAccountProxySessionRoute({
-      harness: 'claude',
-      model: undefined,
-      resolveWorkOwner: () => ownerPromise,
-    }),
-    previewAccountProxySessionRoute({
-      harness: 'codex',
-      model: undefined,
-      resolveWorkOwner: () => ownerPromise,
-    }),
+    input.accountProxyReadiness
+      ? input.accountProxyReadiness.claude
+      : previewAccountProxySessionRoute(
+          {
+            harness: 'claude',
+            model: undefined,
+            resolveWorkOwner: () => ownerPromise,
+          },
+          false,
+          input.allowAccountProxyRepair === false
+            ? { allowRepair: false }
+            : undefined,
+        ),
+    input.accountProxyReadiness
+      ? input.accountProxyReadiness.codex
+      : previewAccountProxySessionRoute(
+          {
+            harness: 'codex',
+            model: undefined,
+            resolveWorkOwner: () => ownerPromise,
+          },
+          false,
+          input.allowAccountProxyRepair === false
+            ? { allowRepair: false }
+            : undefined,
+        ),
   ]);
   // A guest's AI Credits lane defaults only to allowlisted models, the same
   // rule the renderer seed applies. A signed-in account that has not purchased
@@ -516,7 +616,20 @@ export async function resolveDefaultModelLaneForPreferences(
   const firstReadyOllama = input.ollamaPinned
     ? undefined
     : readyOllamaModels?.[0];
+  const antigravity =
+    ANTIGRAVITY_DEFAULT_WRITE_APPROVAL_VERIFIED &&
+    input.preferredProvider === 'antigravity' &&
+    !input.creditsCandidates &&
+    !isBotProjectId(input.workspaceId ?? '') &&
+    input.workspaceId !== PIPELINE_EDITOR_PROJECT_ID &&
+    input.defaults.antigravity &&
+    (await (
+      await import('../antigravity/models')
+    ).resolveCurrentAntigravityDefaultAvailability())
+      ? input.defaults.antigravity
+      : null;
   const candidateModels = new Set<ChatModel>([
+    ...(antigravity ? [antigravity.model] : []),
     input.defaults.claude.model,
     input.defaults.codex.model,
     ...(input.defaults.ollama ? [input.defaults.ollama.model] : []),
@@ -600,7 +713,7 @@ export async function resolveDefaultModelLaneForPreferences(
               [...CODEX_MODELS, ...CODEX_ACCOUNT_MODELS]
             : lane === 'ollama'
               ? OLLAMA_MODELS
-              : AI_GATEWAY_MODELS,
+              : listCreditsLaneModels(),
       isPolicyBlocked: isPolicyBlockedForRepair,
       isModelInRegistry: (model) => resolveKnownModel(model) !== undefined,
       isLaneCatalogHydrated: (lane) =>
@@ -735,7 +848,11 @@ export async function resolveDefaultModelLaneForPreferences(
   // report an arbitrarily old answer; erasing a stored lane on that would
   // contradict `pendingClearedLanes` ("CONFIRMED unavailable").
   const probedLanes = new Set<BillingLane>();
-  for (const lane of laneOrder) {
+  const antigravityWins =
+    antigravity !== null &&
+    policyByModel.get(antigravity.model) === true &&
+    isRunnableOnLane('antigravity-native', antigravity.model);
+  for (const lane of antigravityWins ? [] : laneOrder) {
     if (lane === 'ollama') {
       // Availability is the pin itself — nothing to probe. A dispatchable
       // pinned Ollama lane wins outright and no native probe is needed.
@@ -808,6 +925,7 @@ export async function resolveDefaultModelLaneForPreferences(
         ? { claudeNativeAuthInconclusive: true }
         : {}),
       codexNativeAuth,
+      antigravityNativeAuth: antigravityWins,
       creditsEligible:
         creditsContext === null
           ? // `null` has TWO causes and they are not the same fact. A real
@@ -824,7 +942,7 @@ export async function resolveDefaultModelLaneForPreferences(
             ? creditsContext.creditsEligible
             : undefined,
     },
-    defaults: { ...repairedDefaults, ollama: ollamaCandidate },
+    defaults: { ...repairedDefaults, ollama: ollamaCandidate, antigravity },
     preferredProvider: input.preferredProvider,
     lastResolvedLane: input.lastResolvedLane,
     isModelAllowed: (model) => policyByModel.get(model),
@@ -1073,6 +1191,18 @@ export async function resolveConcreteModelDispatchability(
   return creditsContext.creditsEligible ? 'dispatchable' : 'no-billing-lane';
 }
 
+/** Unattended prompt defaults must support Canopy write approval. */
+export function approvalCompatibleDefaultProvider(
+  preferences: PreferencesData,
+  scope: 'chat' | 'worktree',
+): 'claude' | undefined {
+  const preferred =
+    scope === 'chat'
+      ? preferences.defaultChatProvider
+      : preferences.defaultWorktreeProvider;
+  return preferred === 'antigravity' ? 'claude' : undefined;
+}
+
 /** Resolve the configured standalone/worktree default against live lanes. */
 export async function resolveLaneAwareDefaultSelection(
   preferences: PreferencesData,
@@ -1083,6 +1213,8 @@ export async function resolveLaneAwareDefaultSelection(
   preferredProvider?: AgentProviderType,
   creditsCandidates?: readonly ChatModel[],
   stampProjection?: boolean,
+  persistLane = true,
+  accountProxyReadiness?: AccountProxyReadiness,
 ): Promise<DefaultModelLaneResolution> {
   const defaults =
     scope === 'chat'
@@ -1097,12 +1229,15 @@ export async function resolveLaneAwareDefaultSelection(
   // judging the scope's OWN preferred provider with the scope's own candidates.
   // A forced provider that differs, or a helper's cheap candidate list, answers
   // a narrower question and must not become the remembered lane.
-  const answersScopeDefault = preferred === scopeProvider && !creditsCandidates;
-  const storedLanes = [
-    preferences.lastResolvedDefaultLaneByScope?.chat,
-    preferences.lastResolvedDefaultLaneByScope?.worktree,
-    preferences.lastResolvedDefaultLane,
-  ].filter((lane): lane is BillingLane => lane !== undefined);
+  const answersScopeDefault =
+    persistLane && preferred === scopeProvider && !creditsCandidates;
+  const storedLanes = persistLane
+    ? [
+        preferences.lastResolvedDefaultLaneByScope?.chat,
+        preferences.lastResolvedDefaultLaneByScope?.worktree,
+        preferences.lastResolvedDefaultLane,
+      ].filter((lane): lane is BillingLane => lane !== undefined)
+    : [];
   return resolveDefaultModelLaneForPreferences({
     defaults,
     preferredProvider: preferred,
@@ -1115,6 +1250,8 @@ export async function resolveLaneAwareDefaultSelection(
     ...(creditsCandidates ? { creditsCandidates } : {}),
     ...(stampProjection === false ? { stampProjection: false } : {}),
     ...(answersScopeDefault ? { persistScope: scope } : {}),
+    ...(!persistLane ? { allowAccountProxyRepair: false } : {}),
+    ...(accountProxyReadiness ? { accountProxyReadiness } : {}),
   });
 }
 
@@ -1125,6 +1262,7 @@ export async function requireLaneAwareDefaultSelection(
   credentialScope: LaneCredentialScope,
   preferredProvider?: AgentProviderType,
   stampProjection?: boolean,
+  persistLane?: boolean,
 ): Promise<ProviderModelSelection> {
   const resolution = await resolveLaneAwareDefaultSelection(
     preferences,
@@ -1133,6 +1271,7 @@ export async function requireLaneAwareDefaultSelection(
     preferredProvider,
     undefined,
     stampProjection,
+    persistLane,
   );
   if (resolution.outcome === 'no-dispatchable-model') {
     throw new NoDispatchableModelError(resolution.missing);
@@ -1147,8 +1286,27 @@ export async function requireLaneAwareDefaultSelection(
  */
 export async function resolveAppAdvisorDefaultModel(
   preferences: PreferencesData,
+  persistLane?: boolean,
 ): Promise<ChatModel> {
-  const configured = preferences.appAdvisorModel ?? DEFAULT_APP_ADVISOR_MODEL;
+  return resolveBotStartModel(
+    preferences,
+    preferences.appAdvisorModel ?? DEFAULT_APP_ADVISOR_MODEL,
+    APP_ADVISOR_PROJECT_ID,
+    persistLane,
+  );
+}
+
+/**
+ * The lane-aware start model for a configured Bot model, judged in
+ * `workspaceId`. The shipped default model is an untouched seed; any other
+ * model is an explicit choice.
+ */
+async function resolveBotStartModel(
+  preferences: PreferencesData,
+  configured: ChatModel,
+  workspaceId: string,
+  persistLane?: boolean,
+): Promise<ChatModel> {
   // An explicit choice only changes when a Personal gateway could carry it,
   // so everyone else skips the lane resolution, as before.
   if (
@@ -1163,10 +1321,11 @@ export async function resolveAppAdvisorDefaultModel(
   const resolution = await resolveLaneAwareDefaultSelection(
     preferences,
     'chat',
-    { workspaceId: APP_ADVISOR_PROJECT_ID },
+    { workspaceId },
     undefined,
     undefined,
     false,
+    persistLane,
   );
   if (resolution.outcome !== 'resolved') return configured;
   // On the user's own AI gateway standing in for credits, any configured
@@ -1190,6 +1349,79 @@ export async function resolveAppAdvisorDefaultModel(
     !isModelRunnableOnLane(resolution.lane, configured)
     ? resolution.selection.model
     : configured;
+}
+
+let defaultBotSeedInFlight: Promise<PreferencesData> | undefined;
+
+/**
+ * One preferences write for the Default Bot model seed at a time. The
+ * updater re-checks under the preferences lock and returns `null` (no save)
+ * once the keys exist, so the seed runs once and never again.
+ */
+function seedDefaultBotModelOnce(): Promise<PreferencesData> {
+  defaultBotSeedInFlight ??= updatePreferencesFile((latest) =>
+    seedDefaultBotModelPreferences(latest),
+  ).finally(() => {
+    defaultBotSeedInFlight = undefined;
+  });
+  return defaultBotSeedInFlight;
+}
+
+/**
+ * The model and thinking level a new Bot chat starts on when it names none:
+ * the Default Bot model (BOTS-03), replacing
+ * {@link resolveAppAdvisorDefaultModel} for every Bot.
+ *
+ * - `bots` off (decision N1): exactly the Orchestrator's choice as before,
+ *   `appAdvisorModel` through the same lane resolution, with
+ *   `appAdvisorThinkingLevel`. Nothing is written.
+ * - `bots` on: the Default Bot model keys, seeded once from the Orchestrator's
+ *   choice, through the same lane resolution judged in the target Bot's
+ *   workspace. A seed that cannot be written yet (a refused save, or a model
+ *   the catalog cannot name) answers as with `bots` off and seeds later.
+ */
+export async function resolveDefaultBotModelSelection(
+  preferences: PreferencesData,
+  options: {
+    readonly botsEnabled: boolean;
+    /** The target Bot's project (`app-advisor` for the default Bot). */
+    readonly projectId: string;
+    readonly persistLane?: boolean;
+  },
+): Promise<ProviderModelSelection> {
+  const legacy = async (): Promise<ProviderModelSelection> => ({
+    model: await resolveAppAdvisorDefaultModel(
+      preferences,
+      options.persistLane,
+    ),
+    thinkingLevel: preferences.appAdvisorThinkingLevel,
+  });
+  if (!options.botsEnabled) return legacy();
+  let current = preferences;
+  if (seedDefaultBotModelPreferences(preferences) !== null) {
+    try {
+      await seedDefaultBotModelOnce();
+      // The updater returns the stored record; resolve from the runtime view.
+      current = await readPreferencesFile();
+    } catch {
+      return legacy();
+    }
+  }
+  const selection = readSeededDefaultBotSelection(current);
+  if (selection === undefined) return legacy();
+  return {
+    model: await resolveBotStartModel(
+      current,
+      selection.model,
+      options.projectId,
+      // Only the default Bot's answer may become the chat scope's
+      // remembered lane, as before; a custom Bot's stays read-only.
+      options.projectId === APP_ADVISOR_PROJECT_ID
+        ? options.persistLane
+        : false,
+    ),
+    thinkingLevel: selection.thinkingLevel,
+  };
 }
 
 /**

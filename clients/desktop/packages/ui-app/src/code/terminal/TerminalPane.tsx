@@ -69,6 +69,13 @@ export interface TerminalPaneProps {
    */
   onRestoreFailed?: (error: unknown) => void;
   restarting?: boolean;
+  /**
+   * Changes when the host's terminal history recovers (CAN-8024). A pane
+   * holding a replay its producer declared partial, or no replay, attaches
+   * again, with a few backed-off retries; a reply declaring the history
+   * available repaints it in place, live output following.
+   */
+  historyRevision?: number;
   /** Enables the terminal selection affordance that inserts text into chat. */
   addToChatSelectionHelper?: boolean;
   /** Enables the terminal selection affordance that copies text to clipboard. */
@@ -144,6 +151,10 @@ const RESIZE_DEBOUNCE_MS = 50;
 const RESTORE_FALLBACK_COLS = 80;
 const RESTORE_FALLBACK_ROWS = 24;
 const POST_MOUNT_REFIT_DELAYS_MS = [100, 300];
+// The terminal store's recovery backoff: 2s doubling to 30s, about a minute.
+const HISTORY_RETRY_BASE_MS = 2_000;
+const HISTORY_RETRY_MAX_MS = 30_000;
+const HISTORY_RETRY_LIMIT = 5;
 
 function TerminalPaneImpl({
   terminalId,
@@ -154,6 +165,7 @@ function TerminalPaneImpl({
   onRestart,
   onRestoreFailed,
   restarting = false,
+  historyRevision,
   addToChatSelectionHelper = true,
   copySelectionHelper = true,
   pasteDroppedFiles = false,
@@ -179,6 +191,8 @@ function TerminalPaneImpl({
   // still needs to drive the PTY size. Defaults to `live` when unspecified.
   const reportResizeRef = useRef(reportResize ?? live);
   const requestFitRef = useRef<(forceReport?: boolean) => void>(() => {});
+  // Set by the current transport owner: attaches again for recovered history.
+  const reattachForHistoryRef = useRef<() => void>(() => {});
   const fileDragDepthRef = useRef(0);
   const [isFileDropActive, setIsFileDropActive] = useState(false);
   const [selectionPill, setSelectionPill] = useState<{
@@ -421,26 +435,86 @@ function TerminalPaneImpl({
           }
         }
 
+        // Writes the whole replay over what the instance shows. Earlier
+        // queued writes land first, so the reset clears them too. The
+        // instance is cached, so this finishes even if the pane unmounts.
+        async function repaintHistory(
+          current: TerminalInstanceEntry,
+          replay: Uint8Array,
+        ): Promise<void> {
+          current.pendingReplayWrites += 1;
+          try {
+            await new Promise<void>((resolve) => {
+              current.term.write('', resolve);
+            });
+            if (current.disposed) return;
+            current.term.reset();
+            await new Promise<void>((resolve) => {
+              current.term.write(replay, resolve);
+            });
+          } finally {
+            current.pendingReplayWrites -= 1;
+          }
+          // Block ranges are rows of the buffer the reset cleared.
+          if (isActive()) setBlockSelections([]);
+        }
+
         async function attachOnce(
           current: TerminalInstanceEntry,
+          restore: boolean,
         ): Promise<void> {
           try {
-            await maybeRestoreTerminal();
+            if (restore) await maybeRestoreTerminal();
             if (!isActive()) return;
             // Resumes after what this cached instance holds; a host that
-            // ignores it replays its whole window, trimmed below.
+            // ignores it replays its whole window, trimmed below. A partial
+            // history asks for the whole window, which a repaint rewrites.
             const response = await client.command('terminal.attach', {
               terminalId,
-              ...(current.lastReplayedSeq > 0 && {
-                fromSeq: current.lastReplayedSeq,
-              }),
+              ...(current.lastReplayedSeq > 0 &&
+                current.heldHistory !== 'partial' && {
+                  fromSeq: current.lastReplayedSeq,
+                }),
             });
             if (!isActive()) {
               return;
             }
+            const history = response.history?.status;
             const delta = response.seq - current.lastReplayedSeq;
-            if (delta > 0) {
-              const replayStart = Math.max(0, response.replay.length - delta);
+            // The producer said the bytes shown lacked the terminal's history
+            // and this reply holds it (CAN-8024). The reset would clear live
+            // bytes past the reply, so a pane already ahead of it waits for
+            // a later reply.
+            const repaint =
+              history === 'available' &&
+              current.heldHistory === 'partial' &&
+              current.lastReplayedSeq <= response.seq;
+            // Marked before any write, so an overlapping owner neither
+            // repaints twice nor replays bytes already queued.
+            if (history === 'available') {
+              if (repaint || current.heldHistory !== 'partial')
+                current.heldHistory = 'complete';
+            } else if (history === 'unavailable') {
+              if (current.heldHistory === 'unknown')
+                current.heldHistory = 'partial';
+            }
+            // No field: the terminal is live or main holds it, so no later
+            // reply can repaint it; resume by delta again.
+            else if (current.heldHistory === 'partial')
+              current.heldHistory = 'unknown';
+            if (repaint) {
+              // A live terminal's output waits for the repaint, then follows it.
+              readyForLiveOutput = false;
+              current.lastReplayedSeq = response.seq;
+              await repaintHistory(current, response.replay);
+              if (!isActive()) return;
+            } else if (delta > 0) {
+              // A pane holding nothing writes it all: history main put above
+              // a live window (CAN-8024) is past the bytes `seq` counts.
+              const replayStart =
+                current.lastReplayedSeq < 0
+                  ? 0
+                  : Math.max(0, response.replay.length - delta);
               current.pendingReplayWrites += 1;
               // Account for bytes as soon as they are queued in xterm. A newer
               // owner must not replay them while this write callback is pending.
@@ -475,7 +549,40 @@ function TerminalPaneImpl({
             flushQueuedOutput();
           }
         }
-        void attachOnce(entry);
+        // Attaches run one at a time: a later one must not race a restore.
+        let attaching = attachOnce(entry, true);
+        // A recovered host can still answer `unavailable` for a moment, so a
+        // pane left without history retries on the store's recovery
+        // schedule, a bounded number of times per recovery.
+        let historyRetries = 0;
+        let historyRetryTimer: ReturnType<typeof setTimeout> | null = null;
+        const needsHistory = (): boolean =>
+          isActive() && (entry.heldHistory === 'partial' || !entry.attached);
+        const reattachForHistory = (): void => {
+          attaching = attaching.then(async (): Promise<void> => {
+            if (!needsHistory()) return;
+            await attachOnce(entry, false);
+            if (!needsHistory() || historyRetries >= HISTORY_RETRY_LIMIT)
+              return;
+            const delayMs = Math.min(
+              HISTORY_RETRY_MAX_MS,
+              HISTORY_RETRY_BASE_MS * 2 ** historyRetries,
+            );
+            historyRetries += 1;
+            // A recovery that landed mid-attach may already have one queued.
+            if (historyRetryTimer !== null) clearTimeout(historyRetryTimer);
+            historyRetryTimer = setTimeout((): void => {
+              historyRetryTimer = null;
+              reattachForHistory();
+            }, delayMs);
+          });
+        };
+        reattachForHistoryRef.current = (): void => {
+          historyRetries = 0;
+          if (historyRetryTimer !== null) clearTimeout(historyRetryTimer);
+          historyRetryTimer = null;
+          reattachForHistory();
+        };
 
         // ResizeObserver → fit + IPC resize, debounced. Guard proposed sizes so
         // route transitions / hidden panels cannot shrink the PTY to a transient
@@ -546,6 +653,8 @@ function TerminalPaneImpl({
             clearTimeout(resizeTimer);
           }
           requestFitRef.current = (): void => {};
+          reattachForHistoryRef.current = (): void => {};
+          if (historyRetryTimer !== null) clearTimeout(historyRetryTimer);
           for (const timer of postMountTimers) {
             clearTimeout(timer);
           }
@@ -573,6 +682,14 @@ function TerminalPaneImpl({
       }
     };
   }, [restoreOnMount, terminalId]);
+
+  // The mount's own attach covers the revision it mounted with.
+  const seenHistoryRevisionRef = useRef(historyRevision);
+  useEffect(() => {
+    if (seenHistoryRevisionRef.current === historyRevision) return;
+    seenHistoryRevisionRef.current = historyRevision;
+    reattachForHistoryRef.current();
+  }, [historyRevision]);
 
   // Must stay below the mount effect: effects run in declaration order, and
   // the find controller registers only once that effect has set `entryRef`.

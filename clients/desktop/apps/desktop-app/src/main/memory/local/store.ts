@@ -1,4 +1,4 @@
-import { lstat, readFile, readdir, realpath, stat } from 'node:fs/promises';
+import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { MemorySource, SearchHit } from '@canopy/desktop-shared/types';
 import {
@@ -20,10 +20,15 @@ import { normalizeMemoryText as normalizeText } from '@canopy/memory-consolidati
 import { normalizeTopicName } from '@canopy/memory-consolidation/topic-identity';
 import { withMemoryWriteLock } from './edit-coordination';
 import {
+  assertBotMemoryScopePathContained,
   ensureOwnerOnlyMemoryDir,
   isMemoryMarkdownFileName,
   isNodeError,
+  isBotMemoryScopeDir,
+  MemoryPathNotContainedError,
+  readMemoryFileBytes,
   writeNewMemoryFile,
+  assertMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
 import { prepareInboxNote, type PreparedInboxNote } from './prepared-note';
 import { memoryNoteCreatedMs } from '@canopy/memory-store/note-identity';
@@ -53,15 +58,24 @@ function yamlString(value: string): string {
   return JSON.stringify(value);
 }
 
-async function readNormalizedFile(path: string): Promise<string> {
+async function readNormalizedFile(
+  scopeDir: string,
+  path: string,
+): Promise<string> {
   try {
-    return normalizeText(await readFile(path, 'utf8'));
-  } catch {
+    const bytes = await readMemoryFileBytes(path, scopeDir);
+    return bytes === null ? '' : normalizeText(bytes.toString('utf8'));
+  } catch (error) {
+    if (error instanceof MemoryPathNotContainedError) throw error;
     return '';
   }
 }
 
-async function listMarkdownFiles(directory: string): Promise<string[]> {
+async function listMarkdownFiles(
+  scopeDir: string,
+  directory: string,
+): Promise<string[]> {
+  await assertMemoryAccessContained(scopeDir, directory);
   try {
     const entries = await readdir(directory, { withFileTypes: true });
     return entries
@@ -76,7 +90,7 @@ async function listMarkdownFiles(directory: string): Promise<string[]> {
 /** A shared search hit for one file of a scope. */
 function searchHitForFile(options: {
   fileKey: string;
-  scope: 'user' | 'workspace';
+  scope: SearchHit['scope'];
   content: string;
   terms: MemorySearchTerms;
 }): SearchHit | undefined {
@@ -96,7 +110,10 @@ function searchHitForFile(options: {
  * is small.
  */
 export async function readMemoryIndex(scopeDir: string): Promise<BoundaryClip> {
-  const content = await readNormalizedFile(join(scopeDir, 'MEMORY.md'));
+  const content = await readNormalizedFile(
+    scopeDir,
+    join(scopeDir, 'MEMORY.md'),
+  );
   return content ? fitMemoryIndex(content) : { text: '', truncated: false };
 }
 
@@ -156,9 +173,10 @@ async function readContainedMemoryFile(
       realpath(filePath),
     ]);
     if (!isInsideDirectory(realScopePath, realFilePath)) return undefined;
-    const content = normalizeText(await readFile(realFilePath, 'utf8'));
-    return content;
-  } catch {
+    const bytes = await readMemoryFileBytes(filePath, scopeDir);
+    return bytes === null ? undefined : normalizeText(bytes.toString('utf8'));
+  } catch (error) {
+    if (error instanceof MemoryPathNotContainedError) throw error;
     return undefined;
   }
 }
@@ -316,7 +334,10 @@ export async function savePreparedInboxNote(
   let target = resolveTarget();
   for (let move = 0; move < MAX_SCOPE_MOVES; move += 1) {
     const { dir } = target;
-    const replicaFields = localMemoryReplicaHooks()?.noteFields(dir) ?? null;
+    const botScope = isBotMemoryScopeDir(dir);
+    const replicaFields = botScope
+      ? null
+      : (localMemoryReplicaHooks()?.noteFields(dir) ?? null);
     const fileContent =
       replicaFields === null
         ? redactedContent
@@ -329,8 +350,13 @@ export async function savePreparedInboxNote(
         > => {
           const current = resolveTarget();
           if (current.dir !== dir) return { moved: current };
+          await assertBotMemoryScopePathContained(dir);
+          // A Bot save is admitted before it creates anything in the Bot's
+          // folder, so a refused save leaves it as it was (BOTS-25 R7-D08).
+          if (botScope && maySave && !(await maySave()))
+            return { moved: null, fileKey: '' };
           await ensureOwnerOnlyMemoryDir(dir, join(dir, 'inbox'));
-          if (maySave && !(await maySave()))
+          if (!botScope && maySave && !(await maySave()))
             return { moved: null, fileKey: '' };
           const fileKey = await writeNewInboxNote(
             dir,
@@ -341,7 +367,11 @@ export async function savePreparedInboxNote(
           );
           return { moved: null, fileKey };
         },
+        // For a Bot, the lock checks admission before it prepares the
+        // scope's manifest as well.
+        botScope ? maySave : undefined,
       );
+      if (outcome === undefined) return '';
       if (outcome.moved !== null) {
         if (!followsScopeMove(target, outcome.moved)) {
           process.emitWarning(
@@ -360,7 +390,8 @@ export async function savePreparedInboxNote(
     } catch (error) {
       if (
         error instanceof LocalMemoryScopeReadOnlyError ||
-        error instanceof LocalMemoryScopeLockLostError
+        error instanceof LocalMemoryScopeLockLostError ||
+        (botScope && error instanceof MemoryPathNotContainedError)
       ) {
         throw error;
       }
@@ -393,6 +424,7 @@ export async function readRecentInboxNoteEntries(
   scopeDir: string,
   opts?: { maxNotes?: number; maxCharsPerNote?: number },
 ): Promise<RecentInboxNote[]> {
+  await assertBotMemoryScopePathContained(scopeDir);
   const maxNotes = clampInteger(opts?.maxNotes, DEFAULT_RECENT_MAX_NOTES, 100);
   const maxCharsPerNote = clampInteger(
     opts?.maxCharsPerNote,
@@ -404,9 +436,11 @@ export async function readRecentInboxNoteEntries(
   // Filename timestamps only have second precision, so lexical order can
   // drop or misorder notes created within the same second; sort by mtime.
   const stamped = await Promise.all(
-    (await listMarkdownFiles(inboxDir)).map(async (filename) => {
+    (await listMarkdownFiles(scopeDir, inboxDir)).map(async (filename) => {
+      const path = join(inboxDir, filename);
+      await assertMemoryAccessContained(scopeDir, path);
       try {
-        const stats = await stat(join(inboxDir, filename));
+        const stats = await stat(path);
         return { filename, modifiedMs: stats.mtimeMs };
       } catch {
         return { filename, modifiedMs: 0 };
@@ -423,7 +457,10 @@ export async function readRecentInboxNoteEntries(
     .map((entry) => entry.filename);
   const notes: RecentInboxNote[] = [];
   for (const filename of filenames) {
-    const content = await readNormalizedFile(join(inboxDir, filename));
+    const content = await readNormalizedFile(
+      scopeDir,
+      join(inboxDir, filename),
+    );
     if (!content) continue;
     const body = memoryContentLines(content).join('\n').trim();
     if (!body) continue;
@@ -438,21 +475,26 @@ export async function readRecentInboxNoteEntries(
 }
 
 export async function searchMemory(
-  scopeDirs: { scope: 'user' | 'workspace'; dir: string }[],
+  scopeDirs: { scope: SearchHit['scope']; dir: string }[],
   query: string,
 ): Promise<SearchHit[]> {
   const terms = memorySearchTerms(query);
   if (terms === null) return [];
   const hits: SearchHit[] = [];
   for (const scopeDir of scopeDirs) {
+    await assertBotMemoryScopePathContained(scopeDir.dir);
     const index = (await readMemoryIndex(scopeDir.dir)).text;
     const candidates: { fileKey: string; content: string }[] = index
       ? [{ fileKey: 'MEMORY.md', content: index }]
       : [];
     for (const folder of ['topics', 'inbox']) {
-      const filenames = await listMarkdownFiles(join(scopeDir.dir, folder));
+      const filenames = await listMarkdownFiles(
+        scopeDir.dir,
+        join(scopeDir.dir, folder),
+      );
       for (const filename of filenames) {
         const content = await readNormalizedFile(
+          scopeDir.dir,
           join(scopeDir.dir, folder, filename),
         );
         if (content)
@@ -486,9 +528,10 @@ export async function searchMemory(
     if (canonicalScopePath === undefined) continue;
     for (const folder of ['inbox', 'imported']) {
       const archiveDir = join(scopeDir.dir, folder, '.consolidated');
-      const filenames = (await listMarkdownFiles(archiveDir)).filter(
-        (filename) =>
-          isAllowedMemoryFileKey(`${folder}/.consolidated/${filename}`),
+      const filenames = (
+        await listMarkdownFiles(scopeDir.dir, archiveDir)
+      ).filter((filename) =>
+        isAllowedMemoryFileKey(`${folder}/.consolidated/${filename}`),
       );
       // Bounded parallel I/O avoids thousands of open files or retained bodies.
       // No content cache: edits, deletes and scope changes take effect next call.
@@ -518,9 +561,10 @@ export async function searchMemory(
               try {
                 // Imports and legacy notes may have no created field. Archive
                 // moves preserve mtime, so it is a stable fallback, not prune time.
+                const path = join(archiveDir, filename);
+                await assertMemoryAccessContained(scopeDir.dir, path);
                 const savedMs =
-                  memoryNoteCreatedMs(content) ??
-                  (await stat(join(archiveDir, filename))).mtimeMs;
+                  memoryNoteCreatedMs(content) ?? (await stat(path)).mtimeMs;
                 return {
                   ...hit,
                   archived: true,
@@ -549,7 +593,7 @@ export async function listTopics(scopeDir: string): Promise<string[]> {
   // name round-trips through readTopic to the same file (a stem like
   // "release.md" from "release.md.md" normalizes to a different file and
   // must not be listed).
-  return (await listMarkdownFiles(join(scopeDir, 'topics')))
+  return (await listMarkdownFiles(scopeDir, join(scopeDir, 'topics')))
     .map((filename) => filename.slice(0, -3))
     .filter((name) => normalizeTopicName(name) === name);
 }
@@ -561,6 +605,7 @@ export async function readTopic(
   const normalizedTopic = normalizeTopicName(topic);
   if (!normalizedTopic) return undefined;
   const content = await readNormalizedFile(
+    scopeDir,
     join(scopeDir, 'topics', `${normalizedTopic}.md`),
   );
   return content || undefined;

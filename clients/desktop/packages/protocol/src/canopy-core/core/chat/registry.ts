@@ -78,6 +78,7 @@ import {
   CoreChatSendReceiptErrorSchema,
 } from './send-receipt';
 import { CORE_CHAT_TRANSFER_QUERY_DEFINITIONS } from './transfer';
+import { CoreCloudRecordSchema } from '../workspace/reads';
 import { z } from 'zod';
 
 /**
@@ -89,6 +90,15 @@ const CoreChatUpdateResultSchema = CoreChatLifecycleResultSchema.extend({
   capabilities: CoreChatCapabilityStateSchema.extend({
     outcome: z.enum(['staged', 'reverted', 'unchanged']),
   }).optional(),
+});
+
+/**
+ * `core.chat.fork`'s result. At revision 2 the web core also answers the
+ * chat, as `POST /cloud/chats/:id/fork` sends it in `{ chat }` (CAN-6924);
+ * the desktop core never sets it.
+ */
+const CoreChatForkResultSchema = CoreChatLifecycleResultSchema.extend({
+  chat: CoreCloudRecordSchema.optional(),
 });
 
 export const CORE_CHAT_INSTRUCTION_DEFINITIONS =
@@ -143,7 +153,7 @@ export const CORE_CHAT_INSTRUCTION_DEFINITIONS =
       version: 1,
       placement: 'core-only',
       params: CoreChatForkParamsSchema,
-      result: CoreChatLifecycleResultSchema,
+      result: CoreChatForkResultSchema,
       error: CoreChatForkErrorSchema,
       idempotency: 'keyed',
       requiredGrants: ['core.chat.write'],

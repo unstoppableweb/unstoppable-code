@@ -32,6 +32,13 @@ export interface CapabilityPackageSharePort {
      * Absent until the author changes one; the host then sends none.
      */
     pipelineSelections?: readonly string[];
+    /**
+     * The audience the analysis is for, when the share panel checks a move
+     * across public and not public: `public` is the stricter public
+     * analysis, `scoped` a team or organization one. Absent means the
+     * share's current audience.
+     */
+    audience?: 'public' | 'scoped';
   }) => Promise<PipelinePackageAnalysisSummary>;
   /** Releases a main-side analysis record the dialog no longer needs. */
   readonly cancel?: (analysisId: string) => Promise<void>;

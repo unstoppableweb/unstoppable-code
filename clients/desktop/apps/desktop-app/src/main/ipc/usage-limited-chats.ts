@@ -1,6 +1,7 @@
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
   configureResumeQueue,
   getResumeQueue,
@@ -32,8 +33,11 @@ import {
 } from '../automations/usage-limit-resume-gate';
 import type { BrowserWindow } from 'electron';
 import {
+  APP_ADVISOR_PROJECT_ID,
   CODE_REVIEW_CHAT_PROJECT_ID,
   COWORK_HOME_WORKTREE_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
   type WorkspaceIndexEntry,
   IPC_CHANNELS,
@@ -103,13 +107,80 @@ import { resumePipelineExecutionFromMain } from '../pipelines/pipeline-resume-se
 import { isRealWorkspaceTarget } from '../lib/chat-targets';
 import { getCodeReviewTarget } from '../lib/code-review-registry';
 import type { ChatReadSelection } from '../services/chat-state-v2-backend';
+import {
+  worktreeIdForSavedReference,
+  worktreeSavedReferences,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 
 export { isRealWorkspaceTarget } from '../lib/chat-targets';
+
+const NON_WORKTREE_CHAT_PROJECT_IDS = new Set<string>([
+  APP_ADVISOR_PROJECT_ID,
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+  STANDALONE_CHAT_PROJECT_ID,
+]);
+
+function hasWorktreeChatIdentity(target: UsageLimitedChatTarget): boolean {
+  return (
+    !NON_WORKTREE_CHAT_PROJECT_IDS.has(target.projectId) &&
+    target.worktreeId !== COWORK_HOME_WORKTREE_ID
+  );
+}
 
 function validateUsageLimitedChatTarget(target: UsageLimitedChatTarget): void {
   validateId(target.projectId, 'projectId');
   validateId(target.worktreeId, 'worktreeId');
   validateId(target.chatId, 'chatId');
+}
+
+function currentUsageLimitedChatTarget(
+  target: UsageLimitedChatTarget,
+): UsageLimitedChatTarget {
+  if (!hasWorktreeChatIdentity(target)) return target;
+  return {
+    ...target,
+    worktreeId: worktreeIdForSavedReference(
+      target.projectId,
+      target.worktreeId,
+    ),
+  };
+}
+
+function currentUsageLimitedSessionTarget(
+  target: UsageLimitedSessionTarget,
+): UsageLimitedSessionTarget {
+  // Keep the request's key order: claim keys hash the serialized target.
+  return target.kind === 'chat'
+    ? {
+        ...target,
+        worktreeId: currentUsageLimitedChatTarget(target).worktreeId,
+      }
+    : target;
+}
+
+function usageLimitedChatTargetReferences(
+  target: UsageLimitedChatTarget,
+): UsageLimitedChatTarget[] {
+  const current = currentUsageLimitedChatTarget(target);
+  if (!hasWorktreeChatIdentity(current)) return [current];
+  return worktreeSavedReferences(current.projectId, current.worktreeId).map(
+    (worktreeId) => ({ ...current, worktreeId }),
+  );
+}
+
+function sameUsageLimitedChatTarget(
+  left: UsageLimitedChatTarget,
+  right: UsageLimitedChatTarget,
+): boolean {
+  const currentLeft = currentUsageLimitedChatTarget(left);
+  const currentRight = currentUsageLimitedChatTarget(right);
+  return (
+    currentLeft.projectId === currentRight.projectId &&
+    currentLeft.worktreeId === currentRight.worktreeId &&
+    currentLeft.chatId === currentRight.chatId
+  );
 }
 
 interface ResumeWorkspace {
@@ -138,7 +209,9 @@ async function resolveResumeChatTarget(
 async function requireResumeChatTarget(
   target: UsageLimitedChatTarget,
 ): Promise<UsageLimitedChatTarget> {
-  const resolved = await resolveResumeChatTarget(target);
+  const resolved = await resolveResumeChatTarget(
+    currentUsageLimitedChatTarget(target),
+  );
   if (!resolved)
     throw new Error('Restore this archived chat before resuming it.');
   return resolved;
@@ -182,12 +255,12 @@ function createResumeWorkspaceLookup(): ResumeWorkspaceLookup {
     } else {
       for (const worktree of await readWorkspaceWorktrees(workspaceId)) {
         worktreePaths.set(
-          worktree.id,
-          getWorkspaceWorktreeDir(workspaceId, worktree.id),
+          worktree.uuid,
+          getWorkspaceWorktreeDir(workspaceId, worktree.uuid),
         );
         worktreeNames.set(
-          worktree.id,
-          worktree.label ?? worktree.branchName ?? worktree.id,
+          worktree.uuid,
+          worktree.label ?? worktree.branchName ?? worktreeNameOf(worktree),
         );
       }
     }
@@ -415,6 +488,9 @@ async function listUsageLimitedIdleChats(
       }
       refreshed.chats.push({
         ...chat,
+        // An entry saved before UUID worktree IDs holds the old id; callers
+        // match it against the worktree's current ID.
+        worktreeId: currentUsageLimitedChatTarget(chat).worktreeId,
         chatTitle: tab.title,
         worktreeName: worktreeName ?? chat.worktreeId,
         ...(resumePromptKind ? { resumePromptKind } : {}),
@@ -1001,8 +1077,20 @@ function deterministicResumeMessageId(claim: string): string {
 }
 
 function usageLimitResumeMessageId(entry: ResumeQueueEntry): string {
-  return deterministicResumeMessageId(
-    JSON.stringify(['usage-limit', entry.target, entry.interruptionId]),
+  return usageLimitResumeMessageIds(entry)[0] ?? '';
+}
+
+function usageLimitResumeMessageIds(entry: ResumeQueueEntry): string[] {
+  if (entry.target.kind !== 'chat')
+    return [
+      deterministicResumeMessageId(
+        JSON.stringify(['usage-limit', entry.target, entry.interruptionId]),
+      ),
+    ];
+  return usageLimitedChatTargetReferences(entry.target).map((target) =>
+    deterministicResumeMessageId(
+      JSON.stringify(['usage-limit', target, entry.interruptionId]),
+    ),
   );
 }
 
@@ -1010,8 +1098,9 @@ async function hasAcceptedResumeReceipt(
   target: Extract<ResumeQueueEntry['target'], { kind: 'chat' }>,
   messageIds: ReadonlySet<string>,
 ): Promise<boolean> {
-  const tabs = await readResumeChatTabsFile(target, {
-    chatIds: [target.chatId],
+  const currentTarget = currentUsageLimitedChatTarget(target);
+  const tabs = await readResumeChatTabsFile(currentTarget, {
+    chatIds: [currentTarget.chatId],
     pageOnly: true,
   });
   const tab = tabs.tabs.find((candidate) => candidate.id === target.chatId);
@@ -1029,15 +1118,16 @@ async function hasPersistedResumeMessage(
     ResumeUsageLimitedSessionsRequest['targets'][number],
     { kind: 'chat' }
   >,
-  userMessageId: string,
+  userMessageIds: ReadonlySet<string>,
 ): Promise<boolean> {
-  const tabs = await readResumeChatTabsFile(target, {
-    chatIds: [target.chatId],
+  const currentTarget = currentUsageLimitedChatTarget(target);
+  const tabs = await readResumeChatTabsFile(currentTarget, {
+    chatIds: [currentTarget.chatId],
   });
   return (
     tabs.tabs
       .find((tab) => tab.id === target.chatId)
-      ?.messages.some((message) => message.id === userMessageId) ?? false
+      ?.messages.some((message) => userMessageIds.has(message.id)) ?? false
   );
 }
 
@@ -1051,11 +1141,8 @@ async function resolveAuthenticationAttemptId(
       chatId: target.chatId,
     };
     validateUsageLimitedChatTarget(chatTarget);
-    const interrupted = (await readUsageLimitedChats(true)).find(
-      (entry) =>
-        entry.projectId === target.projectId &&
-        entry.worktreeId === target.worktreeId &&
-        entry.chatId === target.chatId,
+    const interrupted = (await readUsageLimitedChats(true)).find((entry) =>
+      sameUsageLimitedChatTarget(entry, chatTarget),
     );
     if (interrupted?.resumeReason !== 'provider_sign_in') return undefined;
     if (!interrupted.authenticationAttemptId)
@@ -1100,9 +1187,11 @@ export async function handleResumeUsageLimitedSessions(
   const failedTargets: ResumeUsageLimitedSessionsResponse['failedTargets'] = [];
   for (const target of req.targets) {
     let claim: string | undefined;
+    let claimKeys: string[] = [];
     let durableClaim = false;
     let dispatched = false;
     let resumeMessageId = queuedResumeMessageId;
+    const currentTarget = currentUsageLimitedSessionTarget(target);
     try {
       const persistedAttemptId = await resolveAuthenticationAttemptId(target);
       if (
@@ -1116,24 +1205,39 @@ export async function handleResumeUsageLimitedSessions(
         persistedAttemptId ?? req.authenticationAttemptId;
       if (authenticationAttemptId) {
         await codexLoginManager.assertResumeAllowed(authenticationAttemptId);
-        const candidateClaim = JSON.stringify([
-          authenticationAttemptId,
-          target,
-        ]);
+        const claimTargets: UsageLimitedSessionTarget[] =
+          currentTarget.kind === 'chat'
+            ? usageLimitedChatTargetReferences(currentTarget).map(
+                (chatTarget): UsageLimitedSessionTarget => ({
+                  ...currentTarget,
+                  worktreeId: chatTarget.worktreeId,
+                }),
+              )
+            : [currentTarget];
+        claimKeys = claimTargets.map((claimTarget) =>
+          JSON.stringify([authenticationAttemptId, claimTarget]),
+        );
+        const candidateClaim = claimKeys[0];
+        if (!candidateClaim)
+          throw new Error('Could not identify the authentication resume.');
         resumeMessageId ??= authenticationResumeMessageId(candidateClaim);
-        const existingClaim = authenticationResumeClaims.get(candidateClaim);
+        const existingKey = claimKeys.find((key) =>
+          authenticationResumeClaims.has(key),
+        );
+        const existingClaim = existingKey
+          ? authenticationResumeClaims.get(existingKey)
+          : undefined;
         if (existingClaim) {
-          if (existingClaim === 'cleanup-pending' && target.kind === 'chat') {
+          if (
+            existingClaim === 'cleanup-pending' &&
+            currentTarget.kind === 'chat'
+          ) {
             await clearAuthenticationInterruptedChat(
-              {
-                projectId: target.projectId,
-                worktreeId: target.worktreeId,
-                chatId: target.chatId,
-              },
+              currentTarget,
               authenticationAttemptId,
             );
-            await clearCodexAuthenticationResumeClaim(candidateClaim);
-            authenticationResumeClaims.delete(candidateClaim);
+            await clearCodexAuthenticationResumeClaim(claimKeys);
+            for (const key of claimKeys) authenticationResumeClaims.delete(key);
           }
           staleCount += 1;
           continue;
@@ -1142,16 +1246,22 @@ export async function handleResumeUsageLimitedSessions(
         // request can otherwise pass the durable-message probe while the first
         // request is still awaiting the registry claim and dispatch twice.
         claim = candidateClaim;
-        authenticationResumeClaims.set(claim, 'in-flight');
-        if (target.kind === 'chat') {
-          if (await hasPersistedResumeMessage(target, resumeMessageId)) {
+        for (const key of claimKeys)
+          authenticationResumeClaims.set(key, 'in-flight');
+        if (currentTarget.kind === 'chat') {
+          // A manual Resume also matches one sent under a saved reference. A
+          // queued Resume matches only its own ID: a manual Resume it follows,
+          // under any reference, is reconciled as resumed at dispatch, not
+          // refused as stale (CAN-7254).
+          const messageIds = new Set(
+            queuedResumeMessageId === undefined
+              ? claimKeys.map(authenticationResumeMessageId)
+              : [queuedResumeMessageId],
+          );
+          if (await hasPersistedResumeMessage(currentTarget, messageIds)) {
             try {
               await clearAuthenticationInterruptedChat(
-                {
-                  projectId: target.projectId,
-                  worktreeId: target.worktreeId,
-                  chatId: target.chatId,
-                },
+                currentTarget,
                 authenticationAttemptId,
               );
             } catch (error) {
@@ -1161,19 +1271,23 @@ export async function handleResumeUsageLimitedSessions(
                 error,
               );
             }
-            await clearCodexAuthenticationResumeClaim(candidateClaim);
+            await clearCodexAuthenticationResumeClaim(claimKeys);
             staleCount += 1;
             continue;
           }
-          durableClaim = await claimCodexAuthenticationResume(candidateClaim);
+          durableClaim = await claimCodexAuthenticationResume(
+            candidateClaim,
+            claimKeys,
+          );
         }
         await codexLoginManager.assertResumeAllowed(authenticationAttemptId);
       }
-      if (target.kind === 'chat') {
+      if (currentTarget.kind === 'chat') {
+        // Only these three fields: the resume message ID hashes the target.
         const chatTarget: UsageLimitedChatTarget = {
-          projectId: target.projectId,
-          worktreeId: target.worktreeId,
-          chatId: target.chatId,
+          projectId: currentTarget.projectId,
+          worktreeId: currentTarget.worktreeId,
+          chatId: currentTarget.chatId,
         };
         validateUsageLimitedChatTarget(chatTarget);
         const response = await handleResumeUsageLimitedChats(
@@ -1189,8 +1303,8 @@ export async function handleResumeUsageLimitedSessions(
                   ),
                 onDispatched: (): void => {
                   dispatched = true;
-                  if (claim)
-                    authenticationResumeClaims.set(claim, 'cleanup-pending');
+                  for (const key of claimKeys)
+                    authenticationResumeClaims.set(key, 'cleanup-pending');
                 },
               }
             : undefined,
@@ -1200,31 +1314,31 @@ export async function handleResumeUsageLimitedSessions(
         }
         resumedCount += 1;
         if (claim) {
-          await clearCodexAuthenticationResumeClaim(claim);
-          authenticationResumeClaims.delete(claim);
+          await clearCodexAuthenticationResumeClaim(claimKeys);
+          for (const key of claimKeys) authenticationResumeClaims.delete(key);
         }
         continue;
       }
-      if (target.kind !== 'pipeline') {
+      if (currentTarget.kind !== 'pipeline') {
         throw new Error('Usage-limited session target kind is invalid');
       }
-      validateId(target.executionId, 'executionId');
+      validateId(currentTarget.executionId, 'executionId');
       if (
-        !Array.isArray(target.statusReasonIds) ||
-        target.statusReasonIds.length === 0
+        !Array.isArray(currentTarget.statusReasonIds) ||
+        currentTarget.statusReasonIds.length === 0
       ) {
         throw new Error('Pipeline statusReasonIds must not be empty');
       }
       const result = await resumePipelineExecutionFromMain({
-        executionId: target.executionId,
-        statusReasonIds: target.statusReasonIds,
+        executionId: currentTarget.executionId,
+        statusReasonIds: currentTarget.statusReasonIds,
         allowStaleNoop: true,
         initiationSource: 'automation',
         getWindow,
       });
       if (result.status === 'started') resumedCount += 1;
       else staleCount += 1;
-      if (claim) authenticationResumeClaims.delete(claim);
+      for (const key of claimKeys) authenticationResumeClaims.delete(key);
     } catch (error) {
       failedTargets.push({
         target,
@@ -1233,10 +1347,10 @@ export async function handleResumeUsageLimitedSessions(
     } finally {
       if (claim && !dispatched) {
         if (durableClaim)
-          await clearCodexAuthenticationResumeClaim(claim).catch(
+          await clearCodexAuthenticationResumeClaim(claimKeys).catch(
             () => undefined,
           );
-        authenticationResumeClaims.delete(claim);
+        for (const key of claimKeys) authenticationResumeClaims.delete(key);
       }
     }
   }
@@ -1365,14 +1479,13 @@ async function reconcileResumeQueueEntry(entry: ResumeQueueEntry): Promise<{
   });
   const tab = tabs.tabs.find((candidate) => candidate.id === target.chatId);
   if (!tab) return { status: 'skipped' };
-  const durableMessageId = usageLimitResumeMessageId(entry);
+  const durableMessageIds = new Set(usageLimitResumeMessageIds(entry));
+  const resumeMessageIds = new Set([entry.id, ...durableMessageIds]);
   const canonicallyResumed =
-    tab.lastAcceptedUserMessageId === entry.id ||
-    tab.lastAcceptedUserMessageId === durableMessageId ||
+    (tab.lastAcceptedUserMessageId !== undefined &&
+      resumeMessageIds.has(tab.lastAcceptedUserMessageId)) ||
     (isTerminalBackedInterfaceMode(tab.interfaceMode) &&
-      tab.messages.some(
-        (message) => message.id === entry.id || message.id === durableMessageId,
-      ));
+      tab.messages.some((message) => resumeMessageIds.has(message.id)));
   if (canonicallyResumed) {
     const current = (await readUsageLimitedChats(true)).find(
       (candidate) =>
@@ -1398,9 +1511,7 @@ async function reconcileResumeQueueEntry(entry: ResumeQueueEntry): Promise<{
   // A persisted user prompt without acceptance is an ambiguous external-send
   // window. Never automatically replay it. Other waiting entries can continue.
   if (
-    tab.messages.some(
-      (message) => message.id === entry.id || message.id === durableMessageId,
-    ) ||
+    tab.messages.some((message) => resumeMessageIds.has(message.id)) ||
     (tab.transcript?.lastMessageAt ?? 0) > entry.createdAt
   )
     return {
@@ -1430,11 +1541,12 @@ export async function dispatchResumeQueueEntry(
     )
       return 'skipped';
     const resumeMessageId = usageLimitResumeMessageId(entry);
+    const resumeMessageIds = usageLimitResumeMessageIds(entry);
     if (
       current.resumeReason !== 'provider_sign_in' &&
       (await hasAcceptedResumeReceipt(
         target,
-        new Set([entry.id, resumeMessageId]),
+        new Set([entry.id, ...resumeMessageIds]),
       ))
     ) {
       await clearUsageLimitedChat(target, {

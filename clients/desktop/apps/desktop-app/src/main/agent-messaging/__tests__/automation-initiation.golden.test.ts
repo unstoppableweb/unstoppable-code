@@ -6,12 +6,19 @@
 // sender request, the chat command dispatch and the Orchestrator send, which
 // publishes the chat.initiated of an accepted initiated send as chat state
 // does (pinned by the chat state golden).
+//
+// #10559 adds the model of a first message into a reused blank Cowork tab.
+// For those tests only, the project lookup, the task list, the Cowork
+// scaffold and the preferences reads are replaced at their boundaries, and
+// the chat service mock offers the task's blank tab for reuse; every other
+// test here reads through the modules as before.
 import type {
   ChatStateChangedEvent,
   ChatStateCommandPort,
   ChatSendMessageRequest,
   ChatCommandEnvelope,
 } from '@canopy/desktop-shared/types';
+import type * as WorkspaceContext from '../../lib/workspace-context-service';
 import type * as SenderContext from '../sender-context';
 import type * as CoworkGuard from '../../lib/cowork-folder-guard';
 import type * as CommandAdapter from '../../canopy-runtime/core-chat-command-adapter';
@@ -20,6 +27,11 @@ import type * as MessageAdapter from '../../canopy-runtime/core-chat-message-com
 import type * as Paths from '../../lib/paths';
 import type * as ChatTabsReader from '../../lib/chat-tabs-reader';
 import type * as ResourceContext from '../../lib/resource-context';
+import type * as Errors from '../../project-discovery/errors';
+import type * as ChatProjectUtils from '../../lib/chat-project-utils';
+import type * as PreferencesStore from '../../lib/preferences-store';
+import type * as ChatsList from '../../project-discovery/chats-list';
+import type * as OwnerPolicy from '../../project-discovery/owner-policy';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,7 +45,37 @@ type Listener = (event: ChatStateChangedEvent) => void;
 const mockListeners = new Set<Listener>();
 const mockBotSends: ChatSendMessageRequest[] = [];
 const mockCommands: ChatCommandEnvelope[] = [];
-const mockTabs: { id: string; kind: 'chat' }[] = [];
+const mockTabs: {
+  id: string;
+  kind: 'chat';
+  model?: string;
+  defaultStampModel?: string;
+  modelExplicitlyChosen?: boolean;
+}[] = [];
+// A blank Cowork tab a creation may reuse, and the default model as saved
+// and as the runtime preferences hold it (#10559). Off, the modules below
+// are the real ones.
+const mockReuse: { on: boolean; savedLocal: boolean; runtimeLocal: boolean } = {
+  on: false,
+  savedLocal: false,
+  runtimeLocal: false,
+};
+
+function mockDefaults(local: boolean): object {
+  const byProvider = {
+    claude: { model: 'opus[1m]', thinkingLevel: 'high' },
+    codex: { model: 'gpt-6.1-sol', thinkingLevel: 'high' },
+    ollama: local ? { model: 'ollama-codellama', thinkingLevel: 'off' } : null,
+    aiCredits: null,
+  };
+  const provider = local ? 'ollama' : 'claude';
+  return {
+    defaultChatProvider: provider,
+    defaultChatModelByProvider: byProvider,
+    defaultWorktreeProvider: provider,
+    defaultWorktreeModelByProvider: byProvider,
+  };
+}
 const mockEntries: { id: string }[] = [];
 // The direct window calls and the sends of one run, in order.
 const mockOrder: string[] = [];
@@ -99,17 +141,54 @@ jest.mock('../../automations/native-chat-dispatch', () => ({
 jest.mock('../../ipc/chat-state', () => ({
   getChatStateCommandPort: (): ChatStateCommandPort => mockPort,
 }));
-jest.mock('../../project-discovery/bots/registry', () => ({
-  ensureBotRegistryLoaded: (): Promise<void> => Promise.resolve(),
-  requireBotWorkspace: (
+// CAN-7375: when set, only these Bots are registered and access is refused.
+const mockBotRegistry: { only?: ReadonlySet<string>; accessDenied: boolean } = {
+  accessDenied: false,
+};
+jest.mock('../../project-discovery/bots/registry', () => {
+  const { DiscoveryError } = jest.requireActual<typeof Errors>(
+    '../../project-discovery/errors',
+  );
+  // The default Bot, as the registry contract reports it.
+  const defaultBot = (
     botId: string,
-  ): { botId: string; projectId: string } => ({
-    botId,
-    projectId: 'app-advisor',
-  }),
-}));
+  ): { botId: string; projectId: string; kind: 'default' } => {
+    if (mockBotRegistry.only && !mockBotRegistry.only.has(botId))
+      throw new DiscoveryError('unknown_bot', 'Bot was not found.');
+    return { botId, projectId: 'app-advisor', kind: 'default' };
+  };
+  return {
+    ensureBotRegistryLoaded: (): Promise<void> => Promise.resolve(),
+    requireBot: defaultBot,
+    requireBotWorkspace: defaultBot,
+    requireBotWorkspaceReady: (botId: string): Promise<unknown> =>
+      Promise.resolve(defaultBot(botId)),
+  };
+});
 jest.mock('../../project-discovery/bots/target', () => ({
-  requireBotAccess: (): Promise<void> => Promise.resolve(),
+  // Access granted in the current account epoch, as the contract reports it.
+  requireBotAccess: (caller: unknown): Promise<unknown> =>
+    mockBotRegistry.accessDenied
+      ? Promise.reject(
+          new (jest.requireActual<typeof Errors>(
+            '../../project-discovery/errors',
+          ).DiscoveryError)(
+            'advisor_access_disabled',
+            'Orchestrator bot actions are off.',
+          ),
+        )
+      : Promise.resolve({
+          accountEpoch: jest
+            .requireActual<
+              typeof WorkspaceContext
+            >('../../lib/workspace-context-service')
+            .getWorkspaceContextService()
+            .accountEpoch(),
+          caller,
+          owner: null,
+          gate: { allowed: true },
+        }),
+  botAccessAgent: (): null => null,
   readBotEntries: (): Promise<{ id: string }[]> =>
     Promise.resolve([...mockEntries]),
 }));
@@ -117,6 +196,68 @@ jest.mock('../../project-discovery/runtime-state', () => ({
   readTaskRuntimeSnapshot: (): Promise<unknown> =>
     Promise.resolve({ tabsFile: { tabs: [...mockTabs] }, runtime: {} }),
 }));
+jest.mock('../../project-discovery/owner-policy', () => {
+  const actual = jest.requireActual<typeof OwnerPolicy>(
+    '../../project-discovery/owner-policy',
+  );
+  return {
+    ...actual,
+    requireAuthorizedProject: (
+      ...args: Parameters<typeof actual.requireAuthorizedProject>
+    ): Promise<unknown> =>
+      mockReuse.on
+        ? Promise.resolve({
+            projectId: args[0],
+            type: 'cowork',
+            readiness: 'ready',
+          })
+        : actual.requireAuthorizedProject(...args),
+  };
+});
+jest.mock('../../project-discovery/chats-list', () => {
+  const actual = jest.requireActual<typeof ChatsList>(
+    '../../project-discovery/chats-list',
+  );
+  return {
+    ...actual,
+    listDiscoverableTaskIds: (
+      ...args: Parameters<typeof actual.listDiscoverableTaskIds>
+    ): Promise<string[]> =>
+      mockReuse.on
+        ? Promise.resolve(['entry-1'])
+        : actual.listDiscoverableTaskIds(...args),
+  };
+});
+jest.mock('../../lib/chat-project-utils', () => {
+  const actual = jest.requireActual<typeof ChatProjectUtils>(
+    '../../lib/chat-project-utils',
+  );
+  return {
+    ...actual,
+    ensureCoworkHomeScaffold: (
+      ...args: Parameters<typeof actual.ensureCoworkHomeScaffold>
+    ): ReturnType<typeof actual.ensureCoworkHomeScaffold> =>
+      mockReuse.on
+        ? Promise.resolve()
+        : actual.ensureCoworkHomeScaffold(...args),
+  };
+});
+jest.mock('../../lib/preferences-store', () => {
+  const actual = jest.requireActual<typeof PreferencesStore>(
+    '../../lib/preferences-store',
+  );
+  return {
+    ...actual,
+    readPreferencesFile: (): Promise<unknown> =>
+      mockReuse.on
+        ? Promise.resolve(mockDefaults(mockReuse.runtimeLocal))
+        : actual.readPreferencesFile(),
+    readPersistedPreferencesFile: (): Promise<unknown> =>
+      mockReuse.on
+        ? Promise.resolve(mockDefaults(mockReuse.savedLocal))
+        : actual.readPersistedPreferencesFile(),
+  };
+});
 jest.mock('../../project-discovery/chat-target', () => ({
   resolveAuthorizedChat: (address: {
     projectId: string;
@@ -205,7 +346,9 @@ jest.mock('../../canopy-runtime/core-chat-message-command-adapter', () => ({
 jest.mock('../../services/chat-service', () => ({
   ExistingTabDispatchTargetNotFoundError: class extends Error {},
   assertTerminalChatAcceptsSettings: (): Promise<void> => Promise.resolve(),
-  isReusableEmptyChatTab: (): boolean => false,
+  // Off except where a test offers the task's blank tab for reuse.
+  isReusableEmptyChatTab: (): boolean => mockReuse.on,
+  isInheritedAntigravityDraft: (): boolean => false,
   buildExistingTabDispatchOptions: (): Promise<object> => Promise.resolve({}),
   getRegisteredAppAdvisorSurfaces: (): undefined => undefined,
   sendWorktreeChatMessage: (
@@ -281,6 +424,8 @@ import { registerInitiatedPresentation } from '../../app-advisor/initiated-prese
 import { assertUntrustedChatInput } from '../untrusted-input';
 import { withAutomationInitiation } from '../automation-dispatch';
 import { runPipelineProjectBotAction } from '../../agent-actions/desktop-project-bot-port';
+import { dispatchAgentChatSend } from '../send-orchestration';
+import { dispatchAgentChatCreation } from '../creation-orchestration';
 
 const automationCaller = {
   kind: 'pipeline' as const,
@@ -360,11 +505,16 @@ beforeEach(() => {
   mockOrder.length = 0;
   mockGroups.clear();
   mockRefusal.next = undefined;
+  mockBotRegistry.only = undefined;
+  mockBotRegistry.accessDenied = false;
   mockWarn.mockClear();
   mockBotSends.length = 0;
   mockCommands.length = 0;
   mockTabs.splice(0, mockTabs.length, { id: 'chat-1', kind: 'chat' });
   mockEntries.splice(0, mockEntries.length, { id: 'task-1' });
+  mockReuse.on = false;
+  mockReuse.savedLocal = false;
+  mockReuse.runtimeLocal = false;
 });
 
 describe("an automation's send and the Orchestrator window (CAN-4174)", () => {
@@ -1268,4 +1418,226 @@ describe('the window outcome of every automation path, develop against the react
       }
     },
   );
+});
+
+// CAN-7375: an explicit Bot send checks access before any target lookup and
+// reports a Bot that is not registered as unknown_bot, whatever its ID looks
+// like. Creation keeps its hidden not_found for an unknown Bot, as on develop.
+describe('Bot refusals of explicit sends and creations, as on develop (CAN-7375)', () => {
+  const malformed = 'bot_missing';
+  const unregistered = 'bot_01hzzzzzzzzzzzzzzzzzzzzzzz';
+  const refusal = (
+    run: Promise<unknown>,
+  ): Promise<{ code: unknown; message: unknown }> =>
+    run.then(
+      () => ({ code: 'accepted', message: '' }),
+      (error: unknown) => ({
+        code:
+          error instanceof Error && 'code' in error ? error.code : 'untyped',
+        message: error instanceof Error ? error.message : '',
+      }),
+    );
+  const send = (botId: string): Promise<unknown> =>
+    dispatchAgentChatSend(
+      {
+        type: 'bots.send_message',
+        botId,
+        taskId: 'task-1',
+        chatId: 'chat-1',
+        text: 'Summarize my day',
+      },
+      { caller: automationCaller },
+    );
+  const create = (botId: string): Promise<unknown> =>
+    dispatchAgentChatCreation(
+      {
+        type: 'bots.create_task',
+        botId,
+        title: 'Morning summary',
+        initialMessage: 'Summarize my day',
+      },
+      { caller: automationCaller },
+    );
+
+  beforeEach(() => {
+    mockBotRegistry.only = new Set(['app_advisor']);
+  });
+
+  it.each([malformed, unregistered])(
+    'a send to %s while Bot access is off is refused for access first',
+    async (botId) => {
+      mockBotRegistry.accessDenied = true;
+      await expect(refusal(send(botId))).resolves.toEqual({
+        code: 'advisor_access_disabled',
+        message: 'The target chat is not available.',
+      });
+      expect(mockBotSends).toHaveLength(0);
+    },
+  );
+
+  it.each([malformed, unregistered])(
+    'a send to %s with Bot access on is a typed unknown Bot',
+    async (botId) => {
+      await expect(refusal(send(botId))).resolves.toEqual({
+        code: 'unknown_bot',
+        message: 'Bot was not found.',
+      });
+      expect(mockBotSends).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ['off', true],
+    ['on', false],
+  ] as const)(
+    'a creation for a malformed Bot ID with Bot access %s keeps its hidden not_found',
+    async (_access, accessDenied) => {
+      mockBotRegistry.accessDenied = accessDenied;
+      await expect(refusal(create(malformed))).resolves.toEqual({
+        code: 'not_found',
+        message: 'The target chat is not available.',
+      });
+      expect(mockCommands).toHaveLength(0);
+    },
+  );
+
+  it('a creation for an unregistered Bot with Bot access on keeps its hidden not_found', async () => {
+    await expect(refusal(create(unregistered))).resolves.toEqual({
+      code: 'not_found',
+      message: 'The target chat is not available.',
+    });
+    expect(mockCommands).toHaveLength(0);
+  });
+});
+
+// Settings, Models (#10559): a send nobody sees that names no model never
+// moves from a saved local (Ollama) default to a hosted model. A creation
+// that sends a first message may reuse the task's blank tab, and the message
+// then runs on the tab's model. A tab that only inherited the default may
+// hold the hosted model the default fell back to while the local one could
+// not run, so it is not reused: the new chat's default seed refuses instead.
+// A model a person picked in the tab, and one the tab was created with, are
+// their choice.
+describe('a first message into a reusable blank Cowork tab, on a saved local default (#10559)', () => {
+  const LOCAL = 'ollama-codellama';
+  const HOSTED = 'opus[1m]';
+  const handRunStep = {
+    kind: 'pipeline' as const,
+    source: {
+      kind: 'step' as const,
+      executionId: 'execution-1',
+      pipelineId: 'pipeline-1',
+      pipelineName: 'Summary',
+      stepId: 'send',
+      owner: { kind: 'personal' as const },
+    },
+  };
+  // The send needs the desktop runtime the other cases here run on.
+  const createWithMessage = async (
+    caller: typeof handRunStep | typeof automationCaller = handRunStep,
+  ): Promise<unknown> => {
+    let outcome: unknown;
+    await withReaction(async () => {
+      outcome = await runPipelineProjectBotAction(
+        {
+          type: 'projects.create_task_chat',
+          projectId: 'cowork-project',
+          taskId: 'entry-1',
+          initialMessage: 'Summarize my notes',
+        },
+        caller,
+        {},
+      );
+    });
+    return outcome;
+  };
+  const commands = (): string[] =>
+    mockCommands.map(({ command }) =>
+      command.type === 'chat.send_message'
+        ? `${command.type}:${command.chatId}`
+        : command.type,
+    );
+  const blankTab = (tab: {
+    model?: string;
+    defaultStampModel?: string;
+    modelExplicitlyChosen?: boolean;
+  }): void => {
+    mockTabs.splice(0, mockTabs.length, { id: 'chat-1', kind: 'chat', ...tab });
+  };
+  const REFUSAL = {
+    code: 'target_not_ready',
+    message: 'No model is available for a new chat.',
+  };
+
+  beforeEach(() => {
+    mockReuse.on = true;
+    mockReuse.savedLocal = true;
+  });
+
+  it.each([
+    ['a hand-run workflow step', handRunStep],
+    ["an automation's run", automationCaller],
+  ])(
+    'is refused on a tab that inherited the hosted fallback, with nothing written (%s)',
+    async (_name, caller) => {
+      blankTab({ model: HOSTED, defaultStampModel: HOSTED });
+      await expect(createWithMessage(caller)).rejects.toMatchObject(REFUSAL);
+      expect(commands()).toEqual([]);
+    },
+  );
+
+  it('is refused on an old tab that holds no model', async () => {
+    blankTab({});
+    await expect(createWithMessage()).rejects.toMatchObject(REFUSAL);
+    expect(commands()).toEqual([]);
+  });
+
+  it('is sent into a tab on the local default', async () => {
+    mockReuse.runtimeLocal = true;
+    blankTab({ model: LOCAL, defaultStampModel: LOCAL });
+    await createWithMessage();
+    expect(commands()).toEqual(['chat.send_message:chat-1']);
+  });
+
+  it('is sent into a tab whose hosted model a person picked in its composer', async () => {
+    blankTab({
+      model: HOSTED,
+      defaultStampModel: HOSTED,
+      modelExplicitlyChosen: true,
+    });
+    await createWithMessage();
+    expect(commands()).toEqual(['chat.send_message:chat-1']);
+  });
+
+  it('is sent into a tab created with a model of its own (no default stamp)', async () => {
+    blankTab({ model: 'sonnet' });
+    await createWithMessage();
+    expect(commands()).toEqual(['chat.send_message:chat-1']);
+  });
+
+  it('is sent into an inherited hosted tab when the saved default is hosted', async () => {
+    mockReuse.savedLocal = false;
+    blankTab({ model: HOSTED, defaultStampModel: HOSTED });
+    await createWithMessage();
+    expect(commands()).toEqual(['chat.send_message:chat-1']);
+  });
+
+  it('a reuse without a first message is unchanged', async () => {
+    blankTab({ model: HOSTED, defaultStampModel: HOSTED });
+    await expect(
+      runPipelineProjectBotAction(
+        {
+          type: 'projects.create_task_chat',
+          projectId: 'cowork-project',
+          taskId: 'entry-1',
+        },
+        handRunStep,
+        {},
+      ),
+    ).resolves.toMatchObject({
+      address: { chatId: 'chat-1' },
+      chatCreated: false,
+    });
+    expect(commands()).toEqual([]);
+  });
 });

@@ -7,6 +7,7 @@ import {
   memo,
   Suspense,
   type JSX,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -75,6 +76,9 @@ import {
   useAppAdvisorActiveEntryId,
   useAppAdvisorSidebarEntries,
 } from '@/components/app-advisor/AppAdvisorSidebarEntries';
+import { botsNavHiddenKeys } from '@/components/bots/bots-nav';
+import { DesktopBotsSidebarProvider } from '@/components/bots/desktopBotsSidebarContext';
+import { useDesktopBotsSidebar } from '@/components/bots/useDesktopBotsSidebar';
 import {
   useLabsExperimentEnabled,
   useLabsHiddenSidebarKeys,
@@ -156,6 +160,7 @@ import { isDesktopSidebarShadowEnabled } from './desktop-sidebar-shadow-flag';
 import { devPagesEntryTarget, isDevPage } from '@/components/pages/dev-pages';
 import { isDesktopSharedSidebarEnabled } from './desktop-shared-sidebar-flag';
 import { localPlatform } from '@/lib/local-platform';
+import { useIsPageAvailable } from '@/lib/navigation/page-availability';
 
 const DesktopSidebarShadowPanel = lazy(() =>
   import('./DesktopSidebarShadowPanel').then((module) => ({
@@ -2468,6 +2473,7 @@ const NAV_PAGE_FOR_KEY: Record<string, NavigationPage> = {
   statistics: 'statistics',
   audit: 'audit',
   workers: 'workers',
+  'shared-artifacts': 'shared-artifacts',
 };
 
 /**
@@ -2806,15 +2812,65 @@ export function AppSidebar({
   const navKeyMarker = (key: string): JSX.Element | null =>
     labsOwnedKeys.includes(key) ? <SidebarNavMarker kind="labs" /> : null;
 
+  // Shared artifacts follows its page gate (`canopy-shared-artifacts`).
+  const sharedArtifactsVisible = useIsPageAvailable('shared-artifacts');
+
+  const appAdvisorDocked = useAppAdvisorStore(
+    (s) => s.open && s.layout === 'docked',
+  );
+  // The Orchestrator page experiment: the row then opens the Orchestrator as
+  // a page here and lists its chats under it; off, the row is unchanged.
+  const orchestratorPageEnabled = useLabsExperimentEnabled(
+    ORCHESTRATOR_PAGE_EXPERIMENT_ID,
+  );
+  // The Orchestrator's chats list under its row like a project's; with
+  // chats, its row collapses and expands them, as a project row does.
+  const appAdvisorEntries = useAppAdvisorSidebarEntries(
+    orchestratorPageEnabled,
+    appAdvisorDocked,
+  );
+  const appAdvisorActiveEntryId = useAppAdvisorActiveEntryId();
+  const appAdvisorCollapsed = useSidebarStore((s) => s.orchestratorCollapsed);
+
+  // The shared Bots section (BOTS-08): while it shows, it replaces the
+  // Orchestrator nav row in both regions, before overflow. The stored nav
+  // layout is unchanged, so turning Bots off restores the row in place.
+  const openBotsList = useCallback(
+    (): void => onNavigate('bots'),
+    [onNavigate],
+  );
+  const botsSidebar = useDesktopBotsSidebar({
+    appAdvisorEntries,
+    appAdvisorActiveEntryId,
+    appAdvisorDocked,
+    appAdvisorOpen,
+    appAdvisorThinking,
+    appAdvisorUnread,
+    orchestratorPageEnabled,
+    onOpenAppAdvisor: onAppAdvisorClick,
+    onOpenBotsList: openBotsList,
+  });
+  const navHiddenKeys = useMemo(
+    () => botsNavHiddenKeys(experimentHiddenKeys, botsSidebar.visible),
+    [botsSidebar.visible, experimentHiddenKeys],
+  );
+
   const navItemDefs = useMemo(() => getSidebarNavItemDefs(), []);
   const { mainNav, more } = useMemo(
     () =>
       deriveSidebarNavRegions(sidebarNavLayout, {
         workersVisible,
         ledgerEnabled,
-        experimentHiddenKeys,
+        sharedArtifactsVisible,
+        experimentHiddenKeys: navHiddenKeys,
       }),
-    [sidebarNavLayout, ledgerEnabled, workersVisible, experimentHiddenKeys],
+    [
+      sidebarNavLayout,
+      ledgerEnabled,
+      workersVisible,
+      sharedArtifactsVisible,
+      navHiddenKeys,
+    ],
   );
 
   useEffect(() => {
@@ -2892,22 +2948,6 @@ export function AppSidebar({
     setMoreOpen(false);
   };
 
-  const appAdvisorDocked = useAppAdvisorStore(
-    (s) => s.open && s.layout === 'docked',
-  );
-  // The Orchestrator page experiment: the row then opens the Orchestrator as
-  // a page here and lists its chats under it; off, the row is unchanged.
-  const orchestratorPageEnabled = useLabsExperimentEnabled(
-    ORCHESTRATOR_PAGE_EXPERIMENT_ID,
-  );
-  // The Orchestrator's chats list under its row like a project's; with
-  // chats, its row collapses and expands them, as a project row does.
-  const appAdvisorEntries = useAppAdvisorSidebarEntries(
-    orchestratorPageEnabled,
-    appAdvisorDocked,
-  );
-  const appAdvisorActiveEntryId = useAppAdvisorActiveEntryId();
-  const appAdvisorCollapsed = useSidebarStore((s) => s.orchestratorCollapsed);
   // Thinking outranks unread outranks open, in both regions.
   const appAdvisorStatus: MenuItemStatus | undefined = appAdvisorThinking
     ? 'active'
@@ -3265,7 +3305,7 @@ export function AppSidebar({
     shouldReserveSidebarTrafficLightRegion(localPlatform());
 
   return (
-    <>
+    <DesktopBotsSidebarProvider value={botsSidebar}>
       {appBottomStatusHost &&
         createPortal(
           <div
@@ -3770,6 +3810,10 @@ export function AppSidebar({
                           )}
                         </div>
 
+                        {/* The shared Bots section (BOTS-08), above
+                      Projects; absent while Bots are off. */}
+                        {botsSidebar.section}
+
                         {/* More, its literal 12px gap, and the one real
                       Projects header are rendered by the section as one
                       native sticky group. Only workspace rows move beneath it. */}
@@ -3975,9 +4019,10 @@ export function AppSidebar({
           onClose={() => setCustomizeOpen(false)}
           workersVisible={workersVisible}
           ledgerEnabled={ledgerEnabled}
+          sharedArtifactsVisible={sharedArtifactsVisible}
           experimentHiddenKeys={experimentHiddenKeys}
         />
       )}
-    </>
+    </DesktopBotsSidebarProvider>
   );
 }

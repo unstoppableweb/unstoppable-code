@@ -30,6 +30,7 @@ import {
   type VaultReadRepository,
 } from '../repository/read-repository';
 import {
+  storeFixtureClock,
   storeFolder,
   type StoreFolder,
 } from '../repository/__tests__/store-fixtures';
@@ -1784,6 +1785,7 @@ describe('Copilot authority on the durable encrypted vault', () => {
       slots: slots.port,
       signal: new AbortController().signal,
       minProbeIntervalMs: 0,
+      clock: storeFixtureClock,
     });
     if (opened.kind !== 'opened')
       throw new Error(`Vault failed to open: ${opened.step}`);

@@ -1,5 +1,4 @@
 import { type JSX, useCallback, useState } from 'react';
-import type { LaunchAtLoginStatus } from '@canopy/desktop-shared/types';
 import { toAppError } from '@canopy/protocol/app-errors';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
@@ -17,6 +16,7 @@ import {
   useLaunchAtLoginStatus,
   useLaunchAtLoginStore,
 } from '@/stores/launchAtLoginStore';
+import { launchAtLoginRendererPlatform } from './launch-at-login-platform';
 import { SettingsRow } from './SettingsLayout';
 
 const TOGGLE_ID = 'settings-launch-at-login-toggle';
@@ -25,11 +25,6 @@ function failureCopy(requested: boolean): string {
   return requested
     ? 'Could not turn this on. Try again.'
     : 'Could not turn this off. Try again.';
-}
-
-function rendererPlatform(): LaunchAtLoginStatus['platform'] {
-  const platform = typeof window !== 'undefined' ? window.platform : undefined;
-  return platform === 'darwin' || platform === 'win32' ? platform : 'linux';
 }
 
 /**
@@ -47,7 +42,7 @@ export function LaunchAtLoginSection(): JSX.Element | null {
   // The status names the platform the OS answered for (the E2E fake can
   // impersonate Windows); before it loads, the renderer's own platform keeps
   // the first paint from showing the wrong label.
-  const platform = status?.platform ?? rendererPlatform();
+  const platform = status?.platform ?? launchAtLoginRendererPlatform();
   const supported = status?.supported ?? false;
   const pendingApproval = status?.pendingApproval ?? false;
   const checked = (status?.enabled ?? false) || pendingApproval;

@@ -182,17 +182,18 @@ function selectExecutionWorktree(state: ExecutionState): void {
 
 /**
  * Selects the run's own worktree and waits until its chat tabs are loaded,
- * so the follow-up message is not dropped.
+ * so the follow-up message is not dropped. Resolves to the worktree the
+ * follow-up goes to, or null when there is none.
  */
 async function ensureExecutionChatContext(
   state: ExecutionState,
   showError: ShowActionError,
-): Promise<boolean> {
+): Promise<{ projectId: string; worktreeId: string } | null> {
   if (state.project_id && state.worktree_id) {
     selectExecutionWorktree(state);
   } else if (!useChatStore.getState().selectedWorktree) {
     showError('No worktree is selected for chat follow-up');
-    return false;
+    return null;
   }
 
   // selectWorktree fires loadTabs() without awaiting it, and loadTabs()
@@ -202,17 +203,17 @@ async function ensureExecutionChatContext(
     state.project_id && state.worktree_id
       ? { projectId: state.project_id, worktreeId: state.worktree_id }
       : useChatStore.getState().selectedWorktree;
-  if (!target) return false;
+  if (!target) return null;
   const targetKey = `${target.projectId}/${target.worktreeId}`;
   const deadline = Date.now() + 5000;
   while (!useChatStore.getState().worktreeChats[targetKey]) {
     if (Date.now() >= deadline) {
       showError('Timed out waiting for chat tabs to load', true);
-      return false;
+      return null;
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  return true;
+  return { projectId: target.projectId, worktreeId: target.worktreeId };
 }
 
 /** Reveal failure is recovered locally without sending the accepted message again. */
@@ -230,15 +231,37 @@ async function revealFollowUpTarget(
  */
 function dispatchFollowUpMessage(
   message: string,
+  worktree: { projectId: string; worktreeId: string },
 ): Promise<ChatPanelRevealTarget | undefined> {
   return new Promise<ChatPanelRevealTarget | undefined>((resolve, reject) => {
     let recipient: ChatPanelRevealTarget | undefined;
     const rejectDispatch = (): void => {
       reject(new Error('The chat could not accept this workflow follow-up'));
     };
+    // The run's own worktree's chat, never whatever is on screen when the
+    // send runs, such as a paired computer's task (CAN-8042). A file tab
+    // can be the active tab; the last chat written in, else the active one,
+    // else any writable chat there takes the follow-up.
+    const scope =
+      useChatStore.getState().worktreeChats[
+        `${worktree.projectId}/${worktree.worktreeId}`
+      ];
+    const editable = (id: string | undefined): boolean =>
+      scope?.tabs.some(
+        (tab) => tab.id === id && tab.kind !== 'file' && tab.readOnly !== true,
+      ) === true;
+    const chatId = [
+      scope?.lastActiveEditableChatId,
+      scope?.activeTabId,
+      ...(scope?.tabs.map((tab) => tab.id) ?? []),
+    ].find(editable);
+    if (chatId === undefined) {
+      rejectDispatch();
+      return;
+    }
     void useChatStore
       .getState()
-      .sendMessage(message, undefined, undefined, undefined, {
+      .sendMessage(message, undefined, { ...worktree, chatId }, undefined, {
         onTargetResolved: (target): void => {
           recipient = target;
         },
@@ -290,13 +313,14 @@ async function sendExecutionFollowUp(
       showError(missingMessage);
       return false;
     }
-    if (!(await ensureExecutionChatContext(state, showError))) return false;
+    const worktree = await ensureExecutionChatContext(state, showError);
+    if (!worktree) return false;
     // Re-select the run's worktree immediately before sending in case the
     // user changed selection while its tabs were loading.
     selectExecutionWorktree(state);
     let target: ChatPanelRevealTarget | undefined;
     const revealed = await revealFollowUpChat(
-      () => dispatchFollowUpMessage(message),
+      () => dispatchFollowUpMessage(message, worktree),
       (resolvedTarget) => {
         target = resolvedTarget;
       },

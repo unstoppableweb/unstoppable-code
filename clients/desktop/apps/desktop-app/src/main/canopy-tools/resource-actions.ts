@@ -1,14 +1,36 @@
+import {
+  validateAutomationCreateRequest,
+  validateAutomationTrigger,
+} from '@canopy/desktop-shared/lib/automations';
+import { isDeepStrictEqual } from 'node:util';
+import { isBotsExperimentEnabled } from '../bots/gate';
+import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
 import { filterAutomationTargets } from '@canopy/desktop-shared/lib/workflow-target';
 import { createHash } from 'node:crypto';
 import {
   AUTOMATION_TURN_SCHEDULE_ERROR,
+  BOT_SCHEDULE_LIMIT_ERROR,
+  askBeforeScheduleChange,
   refusesAutomationTurnScheduleMutation,
 } from '../automations/schedule-mutation-policy';
+import type { SendableBrowserWindow } from '../lib/window-send';
 import {
   portablePipelineTriggerTypes,
+  workflowCreatedByRow,
+  workflowProvenanceMatchesCreatedBy,
   type PipelinePackageManifestV1,
   type PipelinePackageRef,
+  type WorkflowCreatedByFilter,
+  type WorkflowCreatedByRow,
+  type WorkflowProvenanceChat,
 } from '@canopy/protocol/pipelines';
+import type { CommittedScheduleProvenance } from '../automations/service';
+import { getBotHomeDirForProjectId } from '../lib/paths';
+import {
+  provenanceChatReadDecider,
+  withReadableMakerChats,
+  type ProvenanceChatReadDecider,
+} from '../pipelines/workflow-provenance-reads';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import type { AgentArtifactChangedField } from '@canopy/protocol/agent-artifacts';
 import {
@@ -69,9 +91,13 @@ import type {
   AppAdvisorActionError,
   AppAdvisorActionResponse,
   AppAdvisorJson,
+  ApprovalRequestEvent,
   AutomationsListResponse,
+  AutomationAction,
+  AutomationUpdateRequest,
   ScheduledActivity,
 } from '@canopy/desktop-shared/types';
+import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type {
   Pipeline,
   PipelineAgentAuthor,
@@ -126,6 +152,11 @@ import {
 } from '@canopy/protocol/workspace-context';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { refreshInvocableInventoryAfterMutation } from '../plugins/invocable-inventory-service';
+import type { ProjectDiscoveryCaller } from '../project-discovery';
+import {
+  canonicalProjectTaskId,
+  canonicalWorktreeFields,
+} from '../project-discovery/task-reference';
 import * as pipelineStore from '../pipelines/pipeline-service';
 import {
   deleteUserPipeline,
@@ -236,6 +267,31 @@ export interface AgentResourceActionRuntime {
   definitionScope?: { workspaceId?: string };
   /** The chat to record as a write's agent author, when it lives outside this scope. */
   authorChat?: { projectId: string; worktreeId: string; chatId: string };
+  /** The chat whose approval cards ask, when it is not this runtime's chat. */
+  approvalChat?: { projectId: string; worktreeId: string; chatId: string };
+  /** The call's stop signal: a stopped turn changes no schedule. */
+  signal?: AbortSignal;
+  /** CAN-7370: how an agent's schedule change asks the person first. */
+  scheduleChangeAsk?: AgentScheduleChangeAskContext;
+}
+
+/** CAN-7370: the calling turn's facts for a schedule change's approval card. */
+export interface AgentScheduleChangeAskContext {
+  toolUseId?: string;
+  provider?: ApprovalRequestEvent['provider'];
+  /** The window the card shows in; defaults to the runtime's window. */
+  getWindow?: () => SendableBrowserWindow | null;
+  /**
+   * Host-only, never from tool input: the person already allowed this
+   * change, as when a create with inline watchers turns itself on once its
+   * watchers are armed.
+   */
+  approved?: true;
+  /**
+   * Host-only: a create with inline watchers is saved off until its watchers
+   * are armed; the card shows whether the agent asked for it on.
+   */
+  requestedEnabled?: boolean;
 }
 
 export function isAgentResourceActionType(type: string): boolean {
@@ -264,6 +320,18 @@ function agentAuthorForRuntime(
       chatId: runtime.chatId,
     },
     recordedAt: new Date().toISOString(),
+  };
+}
+
+function agentPipelineMarker(
+  runtime: AgentResourceActionRuntime,
+  owner?: string,
+): RequiredUserPipelineMarker {
+  const author = agentAuthorForRuntime(runtime);
+  return {
+    author,
+    owner,
+    provenance: workflowAuthorForAgentChat(author.chat),
   };
 }
 
@@ -423,6 +491,63 @@ function ipcFailure(message: string): AppAdvisorActionResponse {
     return failure('read_only_source', message);
   }
   return failure('validation_failed', message);
+}
+
+/**
+ * Adds each schedule's `createdBy` from its committed history and applies
+ * the `createdBy` filter (BOTS-17 phase 02). A schedule with no known
+ * maker has no field and matches no filter value; runs follow their
+ * schedules. Only rows the caller may already read come in, and a maker's
+ * chat address stays only when the caller may read that chat.
+ */
+async function withScheduleMakers<
+  T extends {
+    activities: readonly { id: string }[];
+    recentRuns: readonly { activityId: string }[];
+  },
+>(
+  listed: T,
+  createdBy: WorkflowCreatedByFilter | undefined,
+  caller: WorkflowProvenanceChat,
+  service: {
+    committedScheduleProvenance(): Promise<CommittedScheduleProvenance>;
+  },
+  canReadChat: ProvenanceChatReadDecider,
+): Promise<T> {
+  const committed = await service.committedScheduleProvenance();
+  const logs = new Map(
+    committed.schedules.map((schedule) => [schedule.scheduleId, schedule.log]),
+  );
+  const chat: WorkflowProvenanceChat = {
+    projectId: caller.projectId,
+    worktreeId: caller.worktreeId,
+    chatId: caller.chatId,
+  };
+  const activities = await withReadableMakerChats<
+    T['activities'][number] & { createdBy?: WorkflowCreatedByRow }
+  >(
+    listed.activities
+      .filter(
+        (activity) =>
+          createdBy === undefined ||
+          workflowProvenanceMatchesCreatedBy(
+            logs.get(activity.id),
+            createdBy,
+            chat,
+          ),
+      )
+      .map((activity) => {
+        const row = workflowCreatedByRow(logs.get(activity.id));
+        return row ? { ...activity, createdBy: row } : activity;
+      }),
+    canReadChat,
+  );
+  const kept = new Set(activities.map((activity) => activity.id));
+  return {
+    ...listed,
+    activities,
+    recentRuns: listed.recentRuns.filter((run) => kept.has(run.activityId)),
+  };
 }
 
 export function agentResourceActionFailure(
@@ -1438,7 +1563,7 @@ async function pipelineAction(
           const saved = await saveUserPipeline(
             saveData,
             PIPELINE_DEFINITION_AGENT_CALLER,
-            { author: agentAuthorForRuntime(runtime), owner: owner.owner },
+            agentPipelineMarker(runtime, owner.owner),
           );
           if (!saved.success || !saved.data) {
             const message = saved.error ?? 'Failed to create pipeline.';
@@ -1496,7 +1621,7 @@ async function pipelineAction(
               expectedRevision: current.info.revision ?? 0,
             },
             PIPELINE_DEFINITION_AGENT_CALLER,
-            { author: agentAuthorForRuntime(runtime) },
+            agentPipelineMarker(runtime),
           );
           if (!saved.success || !saved.data) {
             const message = saved.error ?? 'Failed to update pipeline.';
@@ -1581,10 +1706,7 @@ async function pipelineAction(
           // provenance. A project file found from this runtime's directory is
           // saved through core from the content read here, as core reads
           // project definitions by worktree scope.
-          const marker = {
-            author: agentAuthorForRuntime(runtime),
-            owner: owner.owner,
-          };
+          const marker = agentPipelineMarker(runtime, owner.owner);
           const saved =
             current.info.source === 'project'
               ? await saveAgentProjectCopy(
@@ -1953,12 +2075,78 @@ function automationReceipt(
 async function automationAction(
   action: AgentResourceAction,
   runtime: AgentResourceActionRuntime,
+  /**
+   * CAN-8143: removed schedules' stand-ins for `automation.list` to decide
+   * in place of the live schedules, by the same steps. It answers the ones
+   * it keeps, before any row projection.
+   */
+  removedStandIns?: readonly ScheduledActivity[],
 ): Promise<AppAdvisorActionResponse | null> {
   if (!action.type.startsWith('automation.')) return null;
   const listContext =
     action.type === 'automation.list' && resourceContextEnabled()
       ? await resourceContextSnapshot()
       : undefined;
+  const canonicalizeAutomationAction = async (
+    incoming: AutomationAction,
+    sessionUpdate = false,
+  ): Promise<AutomationAction> => {
+    const discoveryCaller: ProjectDiscoveryCaller =
+      runtime.projectId === APP_ADVISOR_PROJECT_ID
+        ? { kind: 'app_advisor', chatId: runtime.chatId }
+        : {
+            kind: 'project_agent',
+            projectId: runtime.projectId,
+            worktreeId: runtime.worktreeId,
+            chatId: runtime.chatId,
+          };
+    switch (incoming.type) {
+      case 'worktree_prompt':
+        return canonicalWorktreeFields(
+          incoming,
+          [
+            ['baseWorktreeId', 'workspaceId'],
+            ['existingWorktreeId', 'workspaceId'],
+          ],
+          discoveryCaller,
+        );
+      case 'worktree_pipeline': {
+        if (incoming.target?.kind === 'global') return incoming;
+        const withCanonicalBase = await canonicalWorktreeFields(
+          incoming,
+          [['baseWorktreeId', 'workspaceId']],
+          discoveryCaller,
+        );
+        if (
+          withCanonicalBase.target?.kind !== 'task' ||
+          typeof withCanonicalBase.workspaceId !== 'string'
+        ) {
+          return withCanonicalBase;
+        }
+        return {
+          ...withCanonicalBase,
+          target: {
+            ...withCanonicalBase.target,
+            taskId: await canonicalProjectTaskId(
+              withCanonicalBase.workspaceId,
+              withCanonicalBase.target.taskId,
+              discoveryCaller,
+            ),
+          },
+        };
+      }
+      case 'worktree_session_prompt':
+        return sessionUpdate
+          ? canonicalWorktreeFields(
+              incoming,
+              [['worktreeId', 'workspaceId']],
+              discoveryCaller,
+            )
+          : incoming;
+      default:
+        return incoming;
+    }
+  };
   const caller = {
     projectId: runtime.projectId,
     worktreeId: runtime.worktreeId,
@@ -1973,7 +2161,10 @@ async function automationAction(
 
   // Defer the scheduler/service graph until an automation resource action is
   // dispatched so non-automation agent calls do not initialize it eagerly.
-  const { getAutomationsService } = await import('../automations/service');
+  const {
+    automationActionWithCurrentWorktreeReferences,
+    getAutomationsService,
+  } = await import('../automations/service');
   const service = getAutomationsService();
   const snapshot = (): ReturnType<typeof service.list> =>
     callerContext ? service.listForContext(callerContext) : service.list();
@@ -2076,6 +2267,21 @@ async function automationAction(
       operation === 'delete' ? undefined : current.id,
     );
   };
+  const asksBeforeWrite = (): boolean =>
+    isBotsExperimentEnabled() && !runtime.scheduleChangeAsk?.approved;
+  const approvalConfiguration = (
+    activity: ScheduledActivity,
+  ): ScheduleApprovalConfiguration | undefined =>
+    asksBeforeWrite() ? scheduleApprovalConfiguration(activity) : undefined;
+  const staleApproval = (
+    approved: ScheduleApprovalConfiguration | undefined,
+    fresh: ScheduledActivity,
+  ): AppAdvisorActionResponse | undefined =>
+    staleScheduleApproval(
+      approved,
+      fresh,
+      automationActionWithCurrentWorktreeReferences,
+    );
   const currentPolicyFailure = (
     current: ScheduledActivity,
     operation: 'update' | 'disable' | 'run_now',
@@ -2137,6 +2343,9 @@ async function automationAction(
     receipt: boolean,
     before?: ScheduledActivity,
   ): Promise<AppAdvisorActionResponse> => {
+    // CAN-8174: the store's per-Bot limit refusal, typed as it is defined.
+    if (!response.ok && response.error === BOT_SCHEDULE_LIMIT_ERROR.message)
+      return { requestId: '', ok: false, error: BOT_SCHEDULE_LIMIT_ERROR };
     if (!response.ok) return ipcFailure(response.error);
     const responseActivity = response.activity;
     if (!responseActivity) return ok({ run: response.run });
@@ -2165,7 +2374,9 @@ async function automationAction(
   switch (action.type) {
     case 'automation.list': {
       if (callerOwner.kind === 'unknown') return automationOwnerUnavailable();
-      const listed = await snapshot();
+      const listed = removedStandIns
+        ? await service.listRecordsForContext(removedStandIns, callerContext)
+        : await snapshot();
       const contextState =
         callerOwner.kind === 'none'
           ? await scopeAutomationsToSelectedContext(listed)
@@ -2196,6 +2407,11 @@ async function automationAction(
           ),
         };
       }
+      if (removedStandIns) {
+        if (listContext !== undefined)
+          await assertResourceContextSnapshot(listContext);
+        return ok({ activities: state.activities });
+      }
       const projected = filterAutomationTargets(
         await service.withWorkflowTargets(
           state,
@@ -2207,10 +2423,15 @@ async function automationAction(
       );
       if (listContext !== undefined)
         await assertResourceContextSnapshot(listContext);
+      const made = await withScheduleMakers(
+        projected,
+        action.createdBy,
+        runtime.authorChat ?? runtime,
+        service,
+        provenanceChatReadDecider(callerOwner),
+      );
       return ok(
-        action.includeRuns === false
-          ? { activities: projected.activities }
-          : projected,
+        action.includeRuns === false ? { activities: made.activities } : made,
       );
     }
     case 'automation.get': {
@@ -2266,8 +2487,12 @@ async function automationAction(
       ]);
     }
     case 'automation.create': {
+      const createInput = {
+        ...action.input,
+        action: await canonicalizeAutomationAction(action.input.action),
+      };
       if (
-        action.input.action.type === 'app_advisor_prompt' &&
+        createInput.action.type === 'app_advisor_prompt' &&
         deniedAdvisorAccess
       ) {
         return deniedAdvisorAccess;
@@ -2280,28 +2505,46 @@ async function automationAction(
       // A pipeline with no project is owned by the caller's project (the
       // selected context for App Advisor), never by a caller-supplied value.
       let owner: string | undefined;
-      if (isGlobalPipelineAutomationAction(action.input.action)) {
+      if (isGlobalPipelineAutomationAction(createInput.action)) {
         const resolved = await agentPipelineOwnerContext(runtime);
         if ('refusal' in resolved)
           return failure('validation_failed', resolved.refusal);
         owner = resolved.owner;
       }
       const ownerFailure = automationOwnerDecisionFailure(
-        await decideOwnerForAction(action.input.action, initialView, owner),
+        await decideOwnerForAction(createInput.action, initialView, owner),
       );
       if (ownerFailure) return ownerFailure;
-      const policyError = validateAgentAutomationCreatePolicy(action.input);
+      const policyError = validateAgentAutomationCreatePolicy(createInput);
       if (policyError) return failure('validation_failed', policyError);
       if (
         !isClaudeTuiChatsEnabled() &&
-        hasAutomationTerminalInterfaceMode(action.input.action)
+        hasAutomationTerminalInterfaceMode(createInput.action)
       ) {
         return automationInterfaceModeFailure();
       }
+      // The service's first check, so an invalid request never asks.
+      if (asksBeforeWrite()) {
+        const requestError = validateAutomationCreateRequest(action.input);
+        if (requestError) return failure('validation_failed', requestError);
+      }
+      const createRefusal = await scheduleChangeRefusal(runtime, {
+        toolName: action.type,
+        title: 'Create a schedule?',
+        description: `The agent wants to create the schedule "${action.input.name}". Nothing is saved unless you allow it.`,
+        input:
+          runtime.scheduleChangeAsk?.requestedEnabled === undefined
+            ? action.input
+            : {
+                ...action.input,
+                enabled: runtime.scheduleChangeAsk.requestedEnabled,
+              },
+      });
+      if (createRefusal) return createRefusal;
       let guardRefusal: AppAdvisorActionResponse | undefined;
       const authorize = async (): Promise<boolean> => {
         const view = await freshOwnerView();
-        if (action.input.action.type === 'app_advisor_prompt') {
+        if (createInput.action.type === 'app_advisor_prompt') {
           guardRefusal = (await view.advisorFailure()) ?? undefined;
           if (guardRefusal) return false;
         }
@@ -2315,7 +2558,7 @@ async function automationAction(
         if (guardRefusal) return false;
         guardRefusal =
           automationOwnerDecisionFailure(
-            await decideOwnerForAction(action.input.action, view, owner),
+            await decideOwnerForAction(createInput.action, view, owner),
           ) ?? undefined;
         return guardRefusal === undefined;
       };
@@ -2324,11 +2567,12 @@ async function automationAction(
       const { createAutomationForAgent } =
         await import('../automations/chat-automation-save');
       const response = await createAutomationForAgent(
-        action.input,
+        createInput,
         {
           authorize,
           agentAuthor: agentAuthorForRuntime(runtime),
           ...(owner === undefined ? {} : { owner }),
+          botScheduleLimit: true,
         },
         service,
       );
@@ -2336,42 +2580,93 @@ async function automationAction(
       return respondMutation(action.type, response, true);
     }
     case 'automation.update': {
+      // The Orchestrator keeps extra patch keys at its tool boundary, so the
+      // card can only show what the write does when the patch has no others.
+      const unsupportedPatchFields = Object.keys(action.patch).filter(
+        (field) => !AGENT_SCHEDULE_PATCH_FIELDS.has(field),
+      );
+      if (asksBeforeWrite() && unsupportedPatchFields.length > 0)
+        return failure(
+          'validation_failed',
+          `A schedule patch cannot set ${unsupportedPatchFields.join(', ')}.`,
+        );
+      const patch =
+        action.patch.action === undefined
+          ? action.patch
+          : {
+              ...action.patch,
+              action: await canonicalizeAutomationAction(
+                action.patch.action,
+                true,
+              ),
+            };
       const current = await find(action.id);
       if (!current) return hiddenAutomationNotFound(action.id);
       const existingFailure = await currentActivityFailure(current, 'update');
       if (existingFailure) return existingFailure;
-      const targetFailure = await patchTargetFailure(current, action.patch);
+      const targetFailure = await patchTargetFailure(current, patch);
       if (targetFailure) return targetFailure;
       const policyError = validateAgentAutomationUpdatePolicy(
         agentPolicyAction(current),
-        action.patch,
+        patch,
         current.ifCommand,
         Boolean(current.agentScheduledSend),
       );
       if (policyError) return failure('validation_failed', policyError);
       if (
-        action.patch.action &&
+        patch.action &&
         !isClaudeTuiChatsEnabled() &&
-        hasAutomationTerminalInterfaceMode(action.patch.action)
+        hasAutomationTerminalInterfaceMode(patch.action)
       ) {
         return automationInterfaceModeFailure();
       }
+      if (asksBeforeWrite() && action.patch.schedule !== undefined) {
+        const triggerError = validateAutomationTrigger(action.patch.schedule);
+        if (triggerError) return failure('validation_failed', triggerError);
+      }
+      const onlyEnabled =
+        Object.keys(action.patch).length === 1 &&
+        action.patch.enabled !== undefined;
+      const approvedConfiguration = approvalConfiguration(current);
+      const updateRefusal = await scheduleChangeRefusal(runtime, {
+        toolName: action.type,
+        title: !onlyEnabled
+          ? 'Change a schedule?'
+          : action.patch.enabled
+            ? 'Turn on a schedule?'
+            : 'Turn off a schedule?',
+        description: `The agent wants to ${
+          !onlyEnabled
+            ? 'change'
+            : action.patch.enabled
+              ? 'turn on'
+              : 'turn off'
+        } the schedule "${approvedConfiguration?.details.name ?? current.name}". Nothing changes unless you allow it.`,
+        input: {
+          id: action.id,
+          current: approvedConfiguration?.details,
+          patch: action.patch,
+        },
+      });
+      if (updateRefusal) return updateRefusal;
       let guardRefusal: AppAdvisorActionResponse | undefined;
       const authorize = async (fresh: ScheduledActivity): Promise<boolean> => {
         const view = await freshOwnerView();
         guardRefusal =
           (await currentActivityFailure(fresh, 'update', view)) ?? undefined;
         if (guardRefusal) return false;
-        guardRefusal =
-          (await patchTargetFailure(fresh, action.patch, view)) ?? undefined;
+        guardRefusal = staleApproval(approvedConfiguration, fresh);
         if (guardRefusal) return false;
         guardRefusal =
-          currentPolicyFailure(fresh, 'update', action.patch) ?? undefined;
+          (await patchTargetFailure(fresh, patch, view)) ?? undefined;
+        if (guardRefusal) return false;
+        guardRefusal =
+          currentPolicyFailure(fresh, 'update', patch) ?? undefined;
         if (guardRefusal) return false;
         if (
-          action.patch.action &&
+          patch.action &&
           !isClaudeTuiChatsEnabled() &&
-          hasAutomationTerminalInterfaceMode(action.patch.action)
+          hasAutomationTerminalInterfaceMode(patch.action)
         ) {
           guardRefusal = automationInterfaceModeFailure();
           return false;
@@ -2383,11 +2678,12 @@ async function automationAction(
       const { updateAutomationForAgent } =
         await import('../automations/chat-automation-save');
       const response = await updateAutomationForAgent(
-        { id: action.id, ...action.patch },
+        { ...patch, id: action.id },
         {
           authorize,
           ...(callerContext ? { callerContext } : {}),
           agentAuthor: agentAuthorForRuntime(runtime),
+          botScheduleLimit: true,
           // Converting back writes an Orchestrator prompt natively, which
           // needs the caller's Orchestrator access, as a native create does.
           authorizeNative: async (native): Promise<boolean> => {
@@ -2412,6 +2708,14 @@ async function automationAction(
       if (existingFailure) return existingFailure;
       const policyFailure = currentPolicyFailure(current, 'disable');
       if (policyFailure) return policyFailure;
+      const approvedConfiguration = approvalConfiguration(current);
+      const disableRefusal = await scheduleChangeRefusal(runtime, {
+        toolName: action.type,
+        title: 'Turn off a schedule?',
+        description: `The agent wants to turn off the schedule "${approvedConfiguration?.details.name ?? current.name}". Nothing changes unless you allow it.`,
+        input: { id: action.id, current: approvedConfiguration?.details },
+      });
+      if (disableRefusal) return disableRefusal;
       let guardRefusal: AppAdvisorActionResponse | undefined;
       const authorize = async (fresh: ScheduledActivity): Promise<boolean> => {
         guardRefusal =
@@ -2421,13 +2725,22 @@ async function automationAction(
             await freshOwnerView(),
           )) ?? undefined;
         if (guardRefusal) return false;
+        guardRefusal = staleApproval(approvedConfiguration, fresh);
+        if (guardRefusal) return false;
         guardRefusal = currentPolicyFailure(fresh, 'disable') ?? undefined;
         return guardRefusal === undefined;
       };
       const updateRequest = { id: action.id, enabled: false };
-      const response = callerContext
-        ? await service.update(updateRequest, authorize, callerContext)
-        : await service.update(updateRequest, authorize);
+      const response = await service.update(
+        updateRequest,
+        authorize,
+        callerContext,
+        {
+          provenance: workflowAuthorForAgentChat(
+            agentAuthorForRuntime(runtime).chat,
+          ),
+        },
+      );
       if (guardRefusal) return guardRefusal;
       if (!response.ok && response.error === 'Activity not found.') {
         return hiddenAutomationNotFound(action.id);
@@ -2446,6 +2759,14 @@ async function automationAction(
       }
       const existingFailure = await currentActivityFailure(current, 'delete');
       if (existingFailure) return existingFailure;
+      const approvedConfiguration = approvalConfiguration(current);
+      const deleteRefusal = await scheduleChangeRefusal(runtime, {
+        toolName: action.type,
+        title: 'Delete a schedule?',
+        description: `The agent wants to delete the schedule "${approvedConfiguration?.details.name ?? current.name}". Nothing changes unless you allow it.`,
+        input: { id: action.id, current: approvedConfiguration?.details },
+      });
+      if (deleteRefusal) return deleteRefusal;
       let guardRefusal: AppAdvisorActionResponse | undefined;
       const authorize = async (fresh: ScheduledActivity): Promise<boolean> => {
         guardRefusal =
@@ -2454,12 +2775,16 @@ async function automationAction(
             'delete',
             await freshOwnerView(),
           )) ?? undefined;
+        guardRefusal ??= staleApproval(approvedConfiguration, fresh);
         return guardRefusal === undefined;
       };
       const deleteRequest = { id: action.id };
-      const response = callerContext
-        ? await service.delete(deleteRequest, authorize, callerContext)
-        : await service.delete(deleteRequest, authorize);
+      const response = await service.delete(
+        deleteRequest,
+        authorize,
+        callerContext,
+        workflowAuthorForAgentChat(agentAuthorForRuntime(runtime).chat),
+      );
       if (guardRefusal) return guardRefusal;
       return respondMutation(action.type, response, false);
     }
@@ -2593,6 +2918,101 @@ async function automationAction(
 }
 
 /** Execute resource actions without consulting or mutating renderer UI state. */
+/** The runtime Orchestrator's automation actions run under in main. */
+export function appAdvisorAutomationRuntime(
+  destination: { projectId: string; worktreeId: string; chatId: string },
+  getWindow: () => BrowserWindow | null,
+): AgentResourceActionRuntime {
+  return {
+    projectId: destination.projectId,
+    worktreeId: destination.worktreeId,
+    chatId: destination.chatId,
+    cwd: getBotHomeDirForProjectId(destination.projectId),
+    executionScope: 'directory',
+    getWindow,
+  };
+}
+
+/**
+ * The schedules this caller's `automation.list` lists now (BOTS-17 phase
+ * 02). It runs that action's own branch, so a history read shows exactly
+ * the schedules the caller may already list, under the same context, owner
+ * and Orchestrator decisions. A refusal (an owner that can't be confirmed)
+ * or a failure lists none.
+ *
+ * With `removedStandIns` (CAN-8143), which of those removed schedules the
+ * same branch would list were they live with their kept target and owner;
+ * the live schedules are not read.
+ */
+export async function agentListedScheduleIds(
+  runtime: AgentResourceActionRuntime,
+  removedStandIns?: readonly ScheduledActivity[],
+): Promise<ReadonlySet<string>> {
+  let response: AppAdvisorActionResponse | null;
+  try {
+    response = await automationAction(
+      { type: 'automation.list', includeRuns: false },
+      runtime,
+      removedStandIns,
+    );
+  } catch {
+    return new Set();
+  }
+  const result: unknown = response?.ok === true ? response.result : undefined;
+  const activities =
+    typeof result === 'object' &&
+    result !== null &&
+    'activities' in result &&
+    Array.isArray(result.activities)
+      ? result.activities
+      : [];
+  return new Set(
+    activities.flatMap((activity: unknown): string[] =>
+      typeof activity === 'object' &&
+      activity !== null &&
+      'id' in activity &&
+      typeof activity.id === 'string'
+        ? [activity.id]
+        : [],
+    ),
+  );
+}
+
+/**
+ * CAN-7370 (BOTS-16c): asks the agent's chat before a schedule change is
+ * written. Null when the person allowed it; otherwise the refusal to return,
+ * with nothing written.
+ */
+async function scheduleChangeRefusal(
+  runtime: AgentResourceActionRuntime,
+  card: {
+    toolName: string;
+    title: string;
+    description: string;
+    input: unknown;
+  },
+): Promise<AppAdvisorActionResponse | null> {
+  const ask = runtime.scheduleChangeAsk;
+  if (ask?.approved) return null;
+  const answer = await askBeforeScheduleChange({
+    chat: runtime.approvalChat ??
+      runtime.authorChat ?? {
+        projectId: runtime.projectId,
+        worktreeId: runtime.worktreeId,
+        chatId: runtime.chatId,
+      },
+    getWindow: ask?.getWindow ?? runtime.getWindow,
+    ...(ask?.provider ? { provider: ask.provider } : {}),
+    ...(ask?.toolUseId ? { toolUseId: ask.toolUseId } : {}),
+    ...(runtime.signal ? { signal: runtime.signal } : {}),
+    toolName: card.toolName,
+    title: card.title,
+    description: card.description,
+    inputSummary: JSON.stringify(card.input),
+  });
+  return answer.ok ? null : { requestId: '', ok: false, error: answer.error };
+}
+
 export async function dispatchAgentResourceAction(
   action: AgentResourceAction,
   runtime: AgentResourceActionRuntime,
@@ -2626,4 +3046,117 @@ export async function dispatchAgentResourceAction(
   } catch (cause) {
     return agentResourceActionFailure(cause);
   }
+}
+
+/** CAN-7370: what an agent's schedule patch may set; never the record's ID. */
+const AGENT_SCHEDULE_PATCH_FIELDS: ReadonlySet<string> = new Set([
+  'name',
+  'schedule',
+  'action',
+  'enabled',
+  'ifCommand',
+  'targetRequirement',
+  'installedFrom',
+  'dependencies',
+  'artifactRepublish',
+] satisfies Array<keyof Omit<AutomationUpdateRequest, 'id'>>);
+
+/** CAN-7370: the schedule an approval card was shown for. */
+interface ScheduleApprovalConfiguration {
+  /** What the card shows. */
+  details: { name: string; action: AutomationAction } & Record<string, unknown>;
+  /** Host-only bindings the card leaves out, compared all the same. */
+  binding: { action: AutomationAction } & Record<string, unknown>;
+}
+
+// Compare the material configuration, not the scheduler's cursor, result,
+// or timestamps. Give the person the same configuration in the card, but
+// keep the host-only authority and grant bindings out of its details.
+function scheduleApprovalConfiguration(
+  activity: ScheduledActivity,
+): ScheduleApprovalConfiguration {
+  const shown = projectOwnedChatAutomation(activity);
+  const republish = activity.artifactRepublish;
+  const installed = activity.installedFrom;
+  return {
+    details: {
+      name: shown.name,
+      enabled: shown.enabled,
+      schedule: shown.schedule,
+      action: shown.ownedPipeline?.chatAction ?? shown.action,
+      ifCommand: activity.ifCommand,
+      dependencies: activity.dependencies,
+      targetRequirement: activity.targetRequirementCleared
+        ? null
+        : activity.targetRequirement,
+      executionLocation: activity.executionLocation,
+      artifactRepublish: republish && { artifactId: republish.artifactId },
+    },
+    binding: {
+      // The record written is the one the card named.
+      id: activity.id,
+      action: activity.action,
+      executionContext: activity.executionContext,
+      cloudSchedule: activity.cloudSchedule,
+      targetRequirement: activity.targetRequirement,
+      publicInstallContext: activity.publicInstallContext,
+      agentAuthor: activity.agentAuthor,
+      agentScheduledSend: activity.agentScheduledSend,
+      source: installed && {
+        remoteId: installed.remoteId,
+        contentHash: installed.contentHash,
+        sourceKind: installed.sourceKind,
+        bundledPipelineLocalId: installed.bundledPipelineLocalId,
+        bundledPipelineContentHash: installed.bundledPipelineContentHash,
+        pipelineDependencies: installed.pipelineDependencies,
+        capabilityPackage: installed.capabilityPackage,
+        approvedRunCondition: installed.approvedRunCondition,
+      },
+      artifactGrant: republish && {
+        accountId: republish.accountId,
+        grantId: republish.grantId,
+        workflowContentHash: republish.workflowContentHash,
+      },
+    },
+  };
+}
+
+// Saved worktree references resolve first: a write that only rewrote a legacy
+// worktree name to its UUID leaves the approved schedule as it was.
+function withResolvedWorktreeReferences(
+  configuration: ScheduleApprovalConfiguration,
+  resolve: (action: AutomationAction) => AutomationAction,
+): ScheduleApprovalConfiguration {
+  return {
+    details: {
+      ...configuration.details,
+      action: resolve(configuration.details.action),
+    },
+    binding: {
+      ...configuration.binding,
+      action: resolve(configuration.binding.action),
+    },
+  };
+}
+
+function staleScheduleApproval(
+  approved: ScheduleApprovalConfiguration | undefined,
+  current: ScheduledActivity,
+  resolveWorktreeReferences: (action: AutomationAction) => AutomationAction,
+): AppAdvisorActionResponse | undefined {
+  if (
+    approved &&
+    !isDeepStrictEqual(
+      withResolvedWorktreeReferences(approved, resolveWorktreeReferences),
+      withResolvedWorktreeReferences(
+        scheduleApprovalConfiguration(current),
+        resolveWorktreeReferences,
+      ),
+    )
+  )
+    return failure(
+      'authorization_conflict',
+      'The schedule changed while approval was pending. Ask again before changing it.',
+    );
+  return undefined;
 }

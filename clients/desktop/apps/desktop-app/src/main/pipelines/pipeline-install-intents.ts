@@ -128,10 +128,11 @@ export const pipelineInstallJournalEnvironment: PipelineInstallJournalEnvironmen
   deleteUserPipelineLocalMetadata: (definitionId) => {
     deleteUserPipelineLocalMetadata(definitionId);
   },
-  clearInstalledPipelineMarker: ({ definitionId, revision }) => {
+  clearInstalledPipelineMarker: ({ definitionId, revision, event }) => {
     const result = setUserPipelineAgentAuthorIfCurrent(definitionId, null, {
       revision,
       requireDurable: true,
+      committedInstallEvent: event,
     });
     if (result === 'newer_revision') return;
     if (result !== 'written' && result !== 'unchanged')

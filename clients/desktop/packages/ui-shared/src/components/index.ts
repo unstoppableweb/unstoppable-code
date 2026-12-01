@@ -52,6 +52,7 @@ export * from './creditsPromptCopy';
 export * from './providerChoiceCopy';
 export * from './BillingHistoryTable';
 export * from './BillingStatusPill';
+export * from './LabsBadge';
 export * from './CreditLedgerTable';
 export * from '../primitives/DataTable';
 export * from './DetailFact';
@@ -142,6 +143,13 @@ export * from './UsageDataRows';
 export * from './DataChoicesCard';
 export * from './settings/ValueRows';
 export * from './settings/SettingsButtonRow';
+export * from './settings/SettingsAddRow';
+export * from './settings/SettingsRowFailure';
+export * from './settings/SettingsListItemRow';
+export * from './settings/SettingsMarkLabel';
+export * from './settings/AppWindowPreview';
+export * from './settings/SettingsShortcutRow';
+export * from './settings/SettingsSwitchWithChoice';
 export * from './settings/SettingsSaveBar';
 export * from '../primitives/ChoiceList';
 export * from './ProviderRowLabel';
@@ -262,6 +270,8 @@ export * from './MobileAppPromo';
 export * from './MobileAppQrPromo';
 export * from './CtaBanner';
 export * from '../primitives/Notice';
+export * from '../primitives/composer-notice-order';
+export * from '../primitives/composer-notice-slot';
 export * from './ModelSelectionNotice';
 export * from './UsageLimitNotice';
 export * from './StuckAgentNotice';
@@ -316,7 +326,6 @@ export * from './WakeTurnBoundary';
 export * from './WakeParkedNotice';
 export * from './SidebarMoreRow';
 export * from './SidebarSectionToggle';
-export * from './SidebarToggleRow';
 export * from './SidebarRowAge';
 export * from '../primitives/CometSpinner';
 export * from './chat-look';
@@ -331,6 +340,7 @@ export * from '../primitives/tooltip-handoff';
 export * from '../icons/ModelProviderIcon';
 export * from './ModelPickerMenu';
 export * from './ModelUnavailableNotice';
+export * from './ModelReplacedNotice';
 export * from './LockedModelRow';
 export * from './modelPickerRowCue';
 export * from './modelPickerHarnessSetup';
@@ -389,6 +399,7 @@ export * from './DescriptionMarkdown';
 export * from './PluginDetailContent';
 export * from './ProviderSupportIcons';
 export * from './UnifiedTable';
+export * from './UnifiedChoiceList';
 export * from './unified-table-virtualization';
 export * from './external-agents';
 export * from './PluginMemberDetails';
@@ -432,10 +443,14 @@ export {
 } from './ChecklistControls';
 export {
   BrowserProfileBadge,
+  BrowserProfileDot,
   BrowserProfilePermissions,
 } from './BrowserProfileControls';
 
 export * from './chat/WatcherFiredTitle';
+export * from './chat/BotSilentTurnNote';
+export * from './chat/BotSilentRunFold';
+export * from './chat/BotContextProjectChip';
 // "Sent by {client}" title row on user messages an external MCP agent sent.
 export * from './chat/AgentSentMarker';
 export * from './AddedPluginsList';
@@ -515,6 +530,8 @@ export * from './SidebarStylePicker';
 export * from './AppearanceSelect';
 
 export * from '../primitives/SettingsSelect';
+export * from '../primitives/settings-control-width';
+export * from './SettingsMultiSelect';
 export * from './settings/SettingsBackButton';
 
 export * from './ComposerLayout';
@@ -565,7 +582,18 @@ export {
   OlderFormatChatNotice,
   OLDER_FORMAT_CHAT_NOTICE_COPY,
 } from './OlderFormatChatNotice';
-export { BotGlyph, BotGlyphControl, BotGlyphPicker } from './bots';
+export {
+  BotGlyph,
+  BotGlyphControl,
+  BotGlyphPicker,
+  BotIdentityDirectoryProvider,
+  botTintColor,
+  createBotIdentityDirectory,
+  useBotIdentity,
+  type BotIdentity,
+  type BotIdentityDirectory,
+  type BotIdentitySource,
+} from './bots';
 export * from './MediaEditOverlay';
 export * from './OrganizationFeedCard';
 export * from './ScrollableTabFrame';
@@ -602,3 +630,4 @@ export * from './chat/TranscriptEventRow';
 export * from './ProjectlessChatOption';
 export * from './AttachmentItemRow';
 export * from './MediaViewer';
+export * from './onboarding';

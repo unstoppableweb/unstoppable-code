@@ -1,4 +1,10 @@
 'use client';
+
+import {
+  AllowPublicArtifactsSettingRow,
+  OrganizationPublicArtifactsList,
+} from '../../shared-artifacts';
+import { useSharedArtifactsHost } from '../../shared-artifacts/shared-artifacts-host';
 import {
   SETTINGS_CARD_CLASS,
   SETTINGS_CARD_GROUP_CLASS,
@@ -54,6 +60,7 @@ import { useSettingsErrorCopy } from '../errors';
 import {
   getOrgBillingSummary,
   updateAllowExternalContainerSharing,
+  updateAllowPublicArtifactSharing,
   updateEnforceMemberDataSharing,
   updateEnforcedSync,
   updateUsageStatsMinRole,
@@ -250,7 +257,11 @@ function EnforcedSettingsCard({
   const [savingKey, setSavingKey] = useState<DataSharingScopeKey | null>(null);
   const [savingMaster, setSavingMaster] = useState(false);
   const [savingExternalSharing, setSavingExternalSharing] = useState(false);
+  const [savingPublicArtifacts, setSavingPublicArtifacts] = useState(false);
   const [error, setError] = useState<SettingsFailure | null>(null);
+  // Shared artifacts (CAN-8018): offered only where the host can read them,
+  // never for a Personal organization. The card itself is Owners and Admins.
+  const artifactsHost = useSharedArtifactsHost();
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(
     null,
   );
@@ -301,13 +312,22 @@ function EnforcedSettingsCard({
   const orgId = detail.id;
   const enforcing = detail.enforceMemberDataSharing === true;
   const allowExternalSharing = detail.allowExternalContainerSharing === true;
+  const allowPublicArtifacts = detail.allowPublicArtifactSharing === true;
+  const showPublicArtifacts =
+    artifactsHost !== null &&
+    artifactsHost.capabilities.view &&
+    detail.isPersonal !== true;
   const enforcedSync = detail.enforcedSync ?? NO_ENFORCED_SYNC;
   // ANY in-flight save freezes the whole card. A per-scope PATCH is a full
   // four-scope replacement, so a second toggle started mid-flight would send the
   // first scope's PRE-toggle value back and silently revert it. The external
   // sharing save is included too: each save spreads the render-time `detail`
   // into `onDetailChange`, so two overlapping saves would revert each other.
-  const saving = savingMaster || savingKey !== null || savingExternalSharing;
+  const saving =
+    savingMaster ||
+    savingKey !== null ||
+    savingExternalSharing ||
+    savingPublicArtifacts;
 
   /**
    * The configuration the SERVER last confirmed, which is what the next PATCH
@@ -336,6 +356,10 @@ function EnforcedSettingsCard({
           setCoverage(
             enforcementCoverageFromCapabilities(summary.capabilities),
           );
+          // The latest read wins: a failure kept from an earlier one (a
+          // desktop Settings page reads again each time it is shown) ends
+          // with it, and the dialog stops saying the plan is unknown.
+          setCoverageError(null);
         }
       } catch (err) {
         // Leaves `coverage` null — unknown, not "covered". Failing closed would
@@ -409,6 +433,26 @@ function EnforcedSettingsCard({
       reportError(err, 'update sharing outside the organization');
     } finally {
       setSavingExternalSharing(false);
+    }
+  };
+
+  const savePublicArtifacts = async (next: boolean): Promise<void> => {
+    try {
+      setSavingPublicArtifacts(true);
+      setError(null);
+      const config = await updateAllowPublicArtifactSharing(
+        client,
+        orgId,
+        next,
+      );
+      onDetailChange({
+        ...detail,
+        allowPublicArtifactSharing: config.allowPublicArtifactSharing === true,
+      });
+    } catch (err) {
+      reportError(err, 'update public artifacts');
+    } finally {
+      setSavingPublicArtifacts(false);
     }
   };
 
@@ -599,6 +643,21 @@ function EnforcedSettingsCard({
           />
           {canManageExternalShares(detail.viewerRole) ? (
             <TeamExternalSharesList orgId={orgId} />
+          ) : null}
+          {showPublicArtifacts ? (
+            <>
+              <AllowPublicArtifactsSettingRow
+                checked={allowPublicArtifacts}
+                busy={saving}
+                onChange={(next) => void savePublicArtifacts(next)}
+              />
+              {/* Scoped to the organization selected in settings. */}
+              <OrganizationPublicArtifactsList
+                client={artifactsHost.client}
+                organizationId={orgId}
+                onOpen={artifactsHost.openArtifact}
+              />
+            </>
           ) : null}
         </Stack>
       </div>

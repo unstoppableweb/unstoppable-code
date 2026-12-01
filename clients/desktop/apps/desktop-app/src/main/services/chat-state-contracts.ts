@@ -72,6 +72,12 @@ export interface ChatStateCommit {
    * in for the change, so the revision chain has no gap to resync over.
    */
   advancedChatIds?: readonly string[];
+  /**
+   * Chats whose marker revision this commit raised (CAN-7866). Only their
+   * pushes carry a marker-only patch. Absent when the backend does not
+   * report it; publishers then add the patch to every change that can raise.
+   */
+  markerRaisedChatIds?: readonly string[];
 }
 
 export interface ChatMutationOptions {

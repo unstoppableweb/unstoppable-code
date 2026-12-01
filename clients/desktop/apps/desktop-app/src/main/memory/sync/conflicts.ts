@@ -68,11 +68,17 @@ export async function readReplicaConflict(
     detectedAt: conflict.detectedAt,
     reason: conflict.reason,
     merged: conflict.autoNotesQueued === true,
-    cloud: await readMemoryConflictSide(join(scopeDir, conflict.path)),
+    cloud: await readMemoryConflictSide(
+      join(scopeDir, conflict.path),
+      scopeDir,
+    ),
     mine:
       conflict.oursDeleted === true
         ? { kind: 'deleted' }
-        : await readMemoryConflictSide(join(scopeDir, conflict.oursFile)),
+        : await readMemoryConflictSide(
+            join(scopeDir, conflict.oursFile),
+            scopeDir,
+          ),
   };
 }
 
@@ -112,11 +118,11 @@ export function settleReplicaConflict(
       // that back would overwrite the person's file with the replacement.
       const mine: MemoryFileContent | null = deleted
         ? null
-        : await readMemoryFile(join(scopeDir, conflict.oursFile));
+        : await readMemoryFile(join(scopeDir, conflict.oursFile), scopeDir);
       if (!deleted && mine === null) return 'not_found';
-      const current = await readMemoryFile(live);
+      const current = await readMemoryFile(live, scopeDir);
       const unchanged = async (): Promise<boolean> =>
-        sameMemoryFileContent(await readMemoryFile(live), current);
+        sameMemoryFileContent(await readMemoryFile(live, scopeDir), current);
       await recordMemoryEdit(scopeDir);
       const written =
         mine === null

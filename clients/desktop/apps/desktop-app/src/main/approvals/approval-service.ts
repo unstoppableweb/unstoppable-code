@@ -168,6 +168,8 @@ export interface ApprovalSessionContext {
   trackChatTurn?: boolean;
   /** Read synchronously at check entry, before policy or receipt IO. */
   getTurnUserMessageId?: () => string | undefined;
+  /** A follow-up provider prompt in the same chat turn can reuse invocation IDs. */
+  isContinuation?: () => boolean;
 }
 
 interface SafetyReceiptIdentity {
@@ -949,6 +951,7 @@ export function createApprovalSession(
               turnUserMessageId ?? `${ctx.sessionKey}:${promptGeneration}`,
               display.subagentId ?? '',
               display.toolUseId,
+              ...(ctx.isContinuation?.() ? ['continuation'] : []),
             ]),
           )
           .digest('hex')}`

@@ -7,6 +7,9 @@ import {
 import { randomBytes } from 'node:crypto';
 import {
   createRuntimeProfileGraph,
+  daemonDispatchTagsForPrincipal,
+  DESKTOP_DISPATCH_TAG_PRINCIPAL,
+  dispatchTagPoolExcept,
   defineRuntimeModule,
   type CanopyHandlerContext,
   type CanopyRuntimeIdentity,
@@ -162,6 +165,20 @@ export const DAEMON_REPLAYED_KEYED_INSTRUCTIONS: ReadonlySet<string> = new Set([
 
 /** The caller principal id only a proven owner connection gets (CAN-5771). */
 export const DAEMON_OWNER_PRINCIPAL_ID = 'desktop-owner';
+
+/**
+ * The dispatch tag bounds of the daemon's worker receipts: every tag principal
+ * but the launching desktop's has its own bound, and every one but the
+ * desktop's and the owner's draws on the pool, so token clients can't take the
+ * desktop's half however many windows or peers they open.
+ */
+export const DAEMON_DISPATCH_TAG_BOUNDS = {
+  maxDispatchTagsForPrincipal: daemonDispatchTagsForPrincipal,
+  pooledDispatchTagPrincipal: dispatchTagPoolExcept([
+    DESKTOP_DISPATCH_TAG_PRINCIPAL,
+    DAEMON_OWNER_PRINCIPAL_ID,
+  ]),
+};
 
 /**
  * The grants the daemon's owner holds where it serves workflows (CAN-5771), and
@@ -551,6 +568,12 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
    * bundled composition only; production composes none.
    */
   readonly pipelineDefinitions?: RuntimeModule;
+  /**
+   * The preferences document and its `core.events` (CAN-8106), only where the
+   * rows make the daemon the preferences writer. The bundled composition
+   * only; production composes none.
+   */
+  readonly preferences?: readonly RuntimeModule[];
 }
 
 function authorityOf({ authorityId }: CanopyRuntimeIdentity): string {
@@ -608,6 +631,7 @@ export async function createCanopyDaemonGraph(
       ...(options.execution ? [options.execution] : []),
       ...(options.operations ? [options.operations] : []),
       ...(options.pipelineDefinitions ? [options.pipelineDefinitions] : []),
+      ...(options.preferences ?? []),
       ...coreModules(options),
     ],
     daemonEpoch: options.daemonEpoch,
@@ -622,6 +646,7 @@ export async function createCanopyDaemonGraph(
     }),
     ...(options.streamGuard && { streamGuard: options.streamGuard }),
     operationReceipts: true,
+    ...DAEMON_DISPATCH_TAG_BOUNDS,
     ...GRAPH_TIMING,
   });
 }
@@ -679,6 +704,7 @@ export function createCanopyDaemonWorkerGraph(
     ],
     replayedKeyedInstructions: DAEMON_REPLAYED_KEYED_INSTRUCTIONS,
     operationReceipts: true,
+    ...DAEMON_DISPATCH_TAG_BOUNDS,
     ...GRAPH_TIMING,
   });
 }

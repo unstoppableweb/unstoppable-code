@@ -33,6 +33,12 @@ type ToolUseBlock = Extract<DisplayBlock, { type: 'tool_use' }>;
 type ThinkingBlock = Extract<DisplayBlock, { type: 'thinking' }>;
 /** One agent step: a tool call, or (in the live step window) a thought. */
 export type ToolStepBlock = ToolUseBlock | ThinkingBlock;
+/**
+ * Tool calls the chat keeps on their own row by state the block does not
+ * carry: a Bot proposal that waits for an answer (CAN-8163,
+ * `bot-proposal-rows.ts`). Absent, roles are the block's alone.
+ */
+export type KeepsOwnRow = (block: ToolUseBlock) => boolean;
 
 /** Tools that render as something other than a plain tool row. */
 const STANDALONE_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -113,9 +119,12 @@ function stepsOf(messages: readonly DisplayMessage[]): ToolStepBlock[] {
  * work: a tool call (failed ones too), a thought, a helper agent, a question
  * still waiting for its answer. A break is something the person reads or
  * acts on: a reply, an answered question, a plan, a visual, an app notice, a
- * sign-in recovery.
+ * sign-in recovery, a tool call `keepsOwnRow` keeps (an open Bot proposal).
  */
-export function cleanBlockRole(block: DisplayBlock): CleanUnitRole {
+export function cleanBlockRole(
+  block: DisplayBlock,
+  keepsOwnRow?: KeepsOwnRow,
+): CleanUnitRole {
   if (block.isSystemMessage === true) return 'break';
   switch (block.type) {
     case 'thinking':
@@ -151,6 +160,8 @@ export function cleanBlockRole(block: DisplayBlock): CleanUnitRole {
       ) {
         return 'break';
       }
+      // A Bot proposal card that waits for an answer stays in view too.
+      if (keepsOwnRow?.(block) === true) return 'break';
       if (isAskUserQuestionToolName(block.toolName)) {
         return isAnsweredQuestion(block) ? 'break' : 'step';
       }
@@ -169,18 +180,24 @@ function isAnsweredQuestion(block: ToolUseBlock): boolean {
   );
 }
 
-function messageRole(message: DisplayMessage): CleanUnitRole {
+function messageRole(
+  message: DisplayMessage,
+  keepsOwnRow?: KeepsOwnRow,
+): CleanUnitRole {
   if (message.role !== 'assistant') return 'break';
   let role: CleanUnitRole = 'silent';
   for (const block of message.blocks) {
-    const blockRole = cleanBlockRole(block);
+    const blockRole = cleanBlockRole(block, keepsOwnRow);
     if (blockRole === 'break') return 'break';
     if (blockRole === 'step') role = 'step';
   }
   return role;
 }
 
-const cleanSplitMessages = new WeakMap<DisplayMessage, DisplayMessage[]>();
+const cleanSplitMessages = new WeakMap<
+  DisplayMessage,
+  { keepsOwnRow: KeepsOwnRow | undefined; pieces: DisplayMessage[] }
+>();
 
 /**
  * Splits a message with replies between its steps (a Claude event's content
@@ -188,12 +205,17 @@ const cleanSplitMessages = new WeakMap<DisplayMessage, DisplayMessage[]>();
  * join the runs around them. Pieces keep the message's id through
  * `stepPieceOf`, as the live step window's do.
  */
-function splitAtBreaks(message: DisplayMessage): DisplayMessage[] {
+function splitAtBreaks(
+  message: DisplayMessage,
+  keepsOwnRow?: KeepsOwnRow,
+): DisplayMessage[] {
   if (message.role !== 'assistant') return [message];
+  // A new rule (a proposal card read its record) can move a break.
   const cached = cleanSplitMessages.get(message);
-  if (cached) return cached;
+  if (cached !== undefined && cached.keepsOwnRow === keepsOwnRow)
+    return cached.pieces;
   const isBreak = (block: DisplayBlock): boolean =>
-    cleanBlockRole(block) === 'break';
+    cleanBlockRole(block, keepsOwnRow) === 'break';
   const starts: number[] = [];
   message.blocks.forEach((block, index) => {
     if (index === 0 || isBreak(block) !== isBreak(message.blocks[index - 1])) {
@@ -217,7 +239,7 @@ function splitAtBreaks(message: DisplayMessage): DisplayMessage[] {
           });
           return piece;
         });
-  cleanSplitMessages.set(message, pieces);
+  cleanSplitMessages.set(message, { keepsOwnRow, pieces });
   return pieces;
 }
 
@@ -245,10 +267,11 @@ type CleanAgentBlock = Extract<
  */
 export function segmentCleanSteps(
   messages: readonly DisplayMessage[],
+  keepsOwnRow?: KeepsOwnRow,
 ): CleanStepSegment[] {
   return groupCleanSteps(
-    messages.flatMap(splitAtBreaks),
-    messageRole,
+    messages.flatMap((message) => splitAtBreaks(message, keepsOwnRow)),
+    (message) => messageRole(message, keepsOwnRow),
     (message) => stepPieceOf(message).key,
   ).map((segment) =>
     segment.kind === 'item'

@@ -1,4 +1,11 @@
 import { assertCoworkChatRootPresent } from './cowork-folder-guard';
+import {
+  captureLocalBotEffectAdmission,
+  resolveBotEffectTarget,
+  runResolvedBotEffect,
+  type BotEffectAdmission,
+} from '../bots/bot-effect-admission';
+import { DiscoveryError } from '../project-discovery/errors';
 import { chatLastMessageRole } from './chat-last-message-role';
 import { publishSidebarItemGroupsChanged } from './sidebar-item-groups';
 import { ChatStorageV2 } from './chat-storage-v2';
@@ -24,7 +31,10 @@ import { LegacyChatInput } from './legacy-chat-input';
 import { loadLegacyChatMigrationSource } from './legacy-chat-migration';
 import { dirname, join } from 'node:path';
 import { CHAT_UNIT_LABEL } from '@canopy/protocol';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  BOT_PROJECT_ID_PREFIX,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import type {
   CoworkWorkEntriesFile,
@@ -115,6 +125,16 @@ export async function workEntryRegistryExists(
   projectId: string,
 ): Promise<boolean> {
   return workEntryRepository.exists(resolveWorkEntryWorkspaceId(projectId));
+}
+
+/** Check the installed registry after any in-flight write or rollback. */
+export function probeWorkEntryRegistryInstalled(
+  projectId: string,
+): Promise<boolean> {
+  const workspaceId = resolveWorkEntryWorkspaceId(projectId);
+  return workEntryRepository.transact(workspaceId, () =>
+    workEntryRepository.exists(workspaceId),
+  );
 }
 
 /**
@@ -629,7 +649,7 @@ async function hydrateMissingSummaries(
     }
   }
   return {
-    file: changed ? { version: 1, entries } : file,
+    file: changed ? { ...file, entries } : file,
     changed,
   };
 }
@@ -773,7 +793,7 @@ export async function syncWorkEntrySummaryFromWrite(
         // Rechecked before each rename attempt: a newer revision can publish
         // mid-write or during a sharing-violation backoff.
         await tx.write(
-          { version: 1, entries },
+          { ...file, entries },
           {
             assertCanCommit: () => {
               if (!isCurrent()) throw superseded;
@@ -821,7 +841,7 @@ export async function refreshWorkEntrySummaryStamp(
         ...entry,
         summary: { ...entry.summary, sourceMtimeNs: rotation.mtimeNs },
       };
-      await tx.write({ version: 1, entries });
+      await tx.write({ ...file, entries });
     });
   } catch (error) {
     logMainProcessWarn('Failed to refresh cowork Work Entry summary stamp', {
@@ -997,27 +1017,71 @@ export async function listWorkEntryChatSummaries(
   });
 }
 
+interface CreateWorkEntryOptions {
+  title?: string;
+  sidebarItemGroupId?: string;
+  id?: string;
+  createdAt?: string;
+  /** Defaults to true. Archive restore explicitly suppresses mode seeding. */
+  seedPanelLayoutMode?: boolean;
+  assertCanCommit?: () => void;
+  botAdmission?: BotEffectAdmission;
+}
+
+interface CreatedWorkEntry {
+  entry: CoworkWorkEntryMeta;
+  reusedExistingEmpty: boolean;
+}
+
+interface AlreadyProvisionedWorkEntry {
+  alreadyProvisioned: true;
+}
+
+export function createWorkEntry(
+  projectId: string,
+  options: CreateWorkEntryOptions & { firstTask: true },
+): Promise<CreatedWorkEntry | AlreadyProvisionedWorkEntry>;
+
 /**
  * Creates a new work entry, or reuses an untouched empty entry. Sidebar
  * customization and panel changes preserve an entry even before any message. Providing an explicit `title` (or `id`) always creates.
  */
+export function createWorkEntry(
+  projectId: string,
+  options?: CreateWorkEntryOptions,
+): Promise<CreatedWorkEntry>;
 export async function createWorkEntry(
   projectId: string,
-  options?: {
-    title?: string;
-    sidebarItemGroupId?: string;
-    id?: string;
-    createdAt?: string;
-    /** Defaults to true. Archive restore explicitly suppresses mode seeding. */
-    seedPanelLayoutMode?: boolean;
-    assertCanCommit?: () => void;
-  },
-): Promise<{ entry: CoworkWorkEntryMeta; reusedExistingEmpty: boolean }> {
+  options?: CreateWorkEntryOptions & { firstTask?: true },
+): Promise<CreatedWorkEntry | AlreadyProvisionedWorkEntry> {
+  const effectTarget = resolveBotEffectTarget({ projectId });
+  if (effectTarget.kind === 'unresolved')
+    throw new DiscoveryError('not_found', 'Task was not found.');
+  const admission =
+    effectTarget.kind === 'bot'
+      ? (options?.botAdmission ?? captureLocalBotEffectAdmission()).withBot(
+          effectTarget.botId,
+        )
+      : options?.botAdmission;
+  const assertCanCommit = admission
+    ? (): void => {
+        admission.assertCurrent();
+        options?.assertCanCommit?.();
+      }
+    : options?.assertCanCommit;
   const workspaceId = resolveWorkEntryWorkspaceId(projectId);
   await assertCoworkChatRootPresent(workspaceId, options?.id ?? 'home');
   const result = await workEntryRepository.transact(workspaceId, async (tx) => {
-    options?.assertCanCommit?.();
-    let file = await tx.read();
+    assertCanCommit?.();
+    const priorFile = await workEntryRepository.readIfPresent(workspaceId);
+    if (
+      options?.firstTask &&
+      (priorFile?.firstTaskCommitted || priorFile?.entries.length)
+    ) {
+      assertCanCommit?.();
+      return { alreadyProvisioned: true } satisfies AlreadyProvisionedWorkEntry;
+    }
+    let file = priorFile ?? EMPTY_FILE;
 
     if (!options?.title && !options?.id) {
       const hydrated = await hydrateMissingSummaries(workspaceId, file);
@@ -1098,19 +1162,21 @@ export async function createWorkEntry(
             lastTouchedAt: laterIso(reused.lastTouchedAt, new Date()),
           };
           delete row.status;
-          await tx.write(
-            {
-              version: 1,
-              entries: [
-                row,
-                ...file.entries.filter((entry) => entry.id !== row.id),
-              ],
-            },
-            {
-              sidebarItemGroupId: options?.sidebarItemGroupId,
-              newItemId: row.id,
-              assertCanCommit: options?.assertCanCommit,
-            },
+          await runResolvedBotEffect(effectTarget, admission, () =>
+            tx.write(
+              {
+                ...file,
+                entries: [
+                  row,
+                  ...file.entries.filter((entry) => entry.id !== row.id),
+                ],
+              },
+              {
+                sidebarItemGroupId: options?.sidebarItemGroupId,
+                newItemId: row.id,
+                assertCanCommit,
+              },
+            ),
           );
           const summary = summaryForEntry(workspaceId, row);
           return {
@@ -1151,20 +1217,24 @@ export async function createWorkEntry(
       chats: [],
     };
     let installed = false;
+    const restoreAbsence = priorFile === null && isBotProjectId(projectId);
     try {
-      await tx.write(
-        {
-          version: 1,
-          entries: [row, ...file.entries],
-        },
-        {
-          sidebarItemGroupId: options?.sidebarItemGroupId,
-          newItemId: id,
-          assertCanCommit: options?.assertCanCommit,
-        },
+      await runResolvedBotEffect(effectTarget, admission, () =>
+        tx.write(
+          {
+            ...file,
+            entries: [row, ...file.entries],
+            ...(options?.firstTask ? { firstTaskCommitted: true } : {}),
+          },
+          {
+            sidebarItemGroupId: options?.sidebarItemGroupId,
+            newItemId: id,
+            assertCanCommit,
+          },
+        ),
       );
       installed = true;
-      options?.assertCanCommit?.();
+      assertCanCommit?.();
       if (
         !isBotProjectId(projectId) &&
         options?.seedPanelLayoutMode !== false
@@ -1187,9 +1257,22 @@ export async function createWorkEntry(
           );
         }
       }
-      options?.assertCanCommit?.();
+      assertCanCommit?.();
     } catch (error) {
-      if (installed) await tx.write(file);
+      if (restoreAbsence) {
+        // The queue is the registry's only writer, so a registry present now
+        // is this transaction's install, even if a post-install step failed.
+        if (installed || (await workEntryRepository.exists(workspaceId))) {
+          try {
+            await tx.removeRegistry();
+          } catch (rollbackError) {
+            throw new AggregateError(
+              [error, rollbackError],
+              'Work Entry create and registry rollback failed',
+            );
+          }
+        }
+      } else if (installed) await tx.write(file);
       throw error;
     }
     return {
@@ -1198,8 +1281,12 @@ export async function createWorkEntry(
       listChanged: true,
     };
   });
+  if ('alreadyProvisioned' in result) return { alreadyProvisioned: true };
   // Prepending or moving a row to the top shifts every sibling's index.
-  if (result.listChanged) notifyWorkEntryListChanged(workspaceId);
+  if (result.listChanged)
+    await runResolvedBotEffect(effectTarget, admission, () =>
+      notifyWorkEntryListChanged(workspaceId),
+    );
   return {
     entry: result.entry,
     reusedExistingEmpty: result.reusedExistingEmpty,
@@ -1337,7 +1424,7 @@ async function updateWorkEntryWithoutActivity(
       return next;
     });
     if (!updated) return false;
-    await tx.write({ version: 1, entries });
+    await tx.write({ ...file, entries });
     return true;
   });
 }
@@ -1365,7 +1452,7 @@ export async function touchAllWorkEntries(
   await workEntryRepository.transact(workspaceId, async (tx) => {
     const file = await tx.read();
     await tx.write({
-      version: 1,
+      ...file,
       entries: file.entries.map((entry) => ({
         ...entry,
         lastTouchedAt: normalized,
@@ -1392,9 +1479,12 @@ export async function reorderWorkEntries(
   entryIds: string[],
 ): Promise<void> {
   const workspaceId = resolveCoworkWorkspaceId(projectId);
-  // No expected revision: the IPC reorder stays last-writer-wins.
-  await workEntryRepository.reorder(workspaceId, entryIds);
-  notifyWorkEntryListChanged(workspaceId);
+  // No expected revision: the IPC reorder stays last-writer-wins. A Bot
+  // registry must not exist before the first Task commits.
+  const changed = await workEntryRepository.reorder(workspaceId, entryIds, {
+    ifPresent: isBotProjectId(projectId),
+  });
+  if (changed) notifyWorkEntryListChanged(workspaceId);
 }
 
 /** Group operations share the existing registry queue and canonical writer. */
@@ -1411,7 +1501,7 @@ export async function updateWorkEntryRegistry(
     const entries = await updater(file.entries);
     tx.assertAdmitted();
     if (entries !== file.entries) {
-      await tx.write({ version: 1, entries }, options);
+      await tx.write({ ...file, entries }, options);
       changed = true;
     }
     try {
@@ -1426,6 +1516,14 @@ export async function updateWorkEntryRegistry(
   if (changed) notifyWorkEntryListChanged(workspaceId);
 }
 
+/** Whether `entryId` names the first Task of the Bot project `projectId`. */
+function isBotFirstTaskId(projectId: string, entryId: string): boolean {
+  return (
+    isBotProjectId(projectId) &&
+    entryId === `task-${projectId.slice(BOT_PROJECT_ID_PREFIX.length)}`
+  );
+}
+
 /**
  * Removes a work entry's registry row. Per-worktree data removal
  * (`cleanupPersistedWorktreeData`) and session teardown are the caller's
@@ -1436,7 +1534,20 @@ export async function removeWorkEntryRow(
   entryId: string,
 ): Promise<void> {
   const workspaceId = resolveWorkEntryWorkspaceId(projectId);
-  await workEntryRepository.removeRow(workspaceId, entryId);
+  if (isBotFirstTaskId(projectId, entryId)) {
+    // Removing a Bot's first Task keeps the durable proof it committed.
+    await workEntryRepository.transact(workspaceId, async (tx) => {
+      const file = await tx.read();
+      const entries = file.entries.filter((entry) => entry.id !== entryId);
+      await tx.write({
+        ...file,
+        entries,
+        ...(entries.length < file.entries.length
+          ? { firstTaskCommitted: true }
+          : {}),
+      });
+    });
+  } else await workEntryRepository.removeRow(workspaceId, entryId);
   liveSummaries.delete(summaryCacheKey(workspaceId, entryId));
   // Removal shifts the registry index of every later sibling.
   notifyWorkEntryListChanged(workspaceId);

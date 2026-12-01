@@ -29,7 +29,8 @@ function storefront(seen: string[]): SingleRepoSidebarItem {
     order: 0,
     worktrees: [
       {
-        id: 'csv-export',
+        uuid: 'csv-export',
+        displayName: 'csv-export',
         branchName: 'csv-export',
         createdAt: '2026-11-26T00:00:00.000Z',
         seenPipelineExecutionIds: seen,

@@ -2,6 +2,7 @@ import { readFile, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { z } from 'zod';
 import type { WorkEntryAutoDeleteArm } from '@canopy/protocol/work-entry-auto-delete';
+import { guardBotStorage } from '../../bots/bot-entry-guard';
 import { writeFileAtomically } from '../atomic-file';
 import { getWorkspaceWorkEntryAutoDeleteFilePath } from '../paths';
 import { isErrnoException, isRecord } from '../type-guards';
@@ -22,6 +23,7 @@ const armSchema = z.object({
   identity: z.object({
     createdAt: z.string().datetime(),
     branchName: z.string().optional(),
+    uuid: z.string().optional(),
   }),
   confirmationId: z.uuid().optional(),
   forceBranchPins: z
@@ -63,11 +65,25 @@ export async function readArms(
   return [...arms.values()];
 }
 
+/**
+ * A custom Bot's arms file sits in its folder (CAN-7448): the Bot exists with
+ * the bots experiment on (an archived Bot passes), and neither its folder nor
+ * the file passes through a link. Throws `BotHomeUnavailableError` otherwise.
+ * Every other workspace returns at once.
+ */
+export async function guardArmsFile(workspaceId: string): Promise<void> {
+  await guardBotStorage(workspaceId, [
+    getWorkspaceWorkEntryAutoDeleteFilePath(workspaceId),
+  ]);
+}
+
 export async function writeArms(
   workspaceId: string,
   arms: readonly WorkEntryAutoDeleteArm[],
 ): Promise<void> {
   const path = getWorkspaceWorkEntryAutoDeleteFilePath(workspaceId);
+  // A refusal leaves the stored arms as they were.
+  await guardArmsFile(workspaceId);
   await mkdir(dirname(path), { recursive: true });
   await writeFileAtomically(
     path,

@@ -1,3 +1,4 @@
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type { BrowserWindow } from 'electron';
 import {
   IPC_CHANNELS,
@@ -22,6 +23,7 @@ import {
   removePlanDiagramArtifact,
   setPlanDiagramArtifact,
 } from '../lib/plan-persistence';
+import { isUnavailableLocalModel } from '../lib/model-availability';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { sendToWindow } from '../lib/window-send';
@@ -62,6 +64,9 @@ const TASK_LABELS: Record<PlanDiagramKey, string> = {
   dataModelDiff: 'Plan Data Model Diagram',
 };
 
+const diagramModelUnavailableMessage = (model: ChatModel): string =>
+  `No execution harness is available for diagram model "${model}".`;
+
 /** The diagram model's settings, or why no harness serves it. */
 async function readDiagramSettings(): Promise<
   | {
@@ -76,9 +81,7 @@ async function readDiagramSettings(): Promise<
   const thinkingLevel = preferences.planDiagramThinkingLevel;
   const executionHarness = getExecutionHarnessForModel(model);
   if (!executionHarness) {
-    return {
-      unavailable: `No execution harness is available for diagram model "${model}".`,
-    };
+    return { unavailable: diagramModelUnavailableMessage(model) };
   }
   const modelConfig = resolveProviderModelConfig(
     executionHarness,
@@ -111,10 +114,15 @@ function generatorOptions(run: DiagramRun): {
 }
 
 function emitPlanUpdated(plan: TrackedPlanData, getWindow: WindowTarget): void {
+  // A plan saved before UUID worktree IDs names its worktree by the old id.
+  const worktreeId = worktreeIdForSavedReference(
+    plan.projectId,
+    plan.worktreeId,
+  );
   const event: TrackedPlansUpdatedEvent = {
     projectId: plan.projectId,
-    worktreeId: plan.worktreeId,
-    plan,
+    worktreeId,
+    plan: { ...plan, worktreeId },
   };
   sendToWindow(getWindow(), IPC_CHANNELS.trackedPlansUpdated, event);
 }
@@ -215,5 +223,11 @@ export function requestPlanDiagramGeneration(
 /** The diagram model's harness is available, or why not. */
 export async function planDiagramModelUnavailable(): Promise<string | null> {
   const settings = await readDiagramSettings();
-  return 'unavailable' in settings ? settings.unavailable : null;
+  if ('unavailable' in settings) return settings.unavailable;
+  // A local (Ollama) diagram model that cannot run right now is kept as
+  // chosen, never swapped for a hosted one: refuse the request up front. A
+  // background run reaches the helper, which refuses the model per diagram.
+  return isUnavailableLocalModel(settings.model)
+    ? diagramModelUnavailableMessage(settings.model)
+    : null;
 }

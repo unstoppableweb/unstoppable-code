@@ -38,7 +38,12 @@ import {
 import { normalizeManagedDelegationModelPolicy } from '@canopy/protocol/delegation/model-policy';
 import { reconcileSidebarNavLayout } from '@canopy/protocol/sidebar';
 import type { ChatModel } from '@canopy/protocol/chat-models';
-import { normalizeApprovalRules } from '@canopy/protocol/approval-policy';
+import {
+  APPROVAL_DEFAULT_SURFACES,
+  normalizeApprovalRules,
+  type ApprovalDefaults,
+  type ApprovalMode,
+} from '@canopy/protocol/approval-policy';
 import { normalizeGlobalInstructionsConfig } from '@canopy/protocol/global-instructions';
 import { normalizeSuggestionsState } from '@canopy/protocol/suggestions';
 import { normalizeOnboardingTipDismissals } from '@canopy/protocol/onboarding-tips';
@@ -51,7 +56,12 @@ import { normalizeFileIndexingPreferences } from '../../filesystem/file-indexing
 import type { DomainPreferencesData } from '../domain-preferences';
 import { DEFAULT_PREFERENCES } from './defaults';
 import { preferencesNormalizationEnvironment } from './normalization-environment';
+import { resetRemovedDomainSettings } from './removed-settings';
 import { normalizeTerminalSettingsRevision } from './terminal-settings';
+import {
+  normalizeTaskModelChoices,
+  projectTaskModelChoices,
+} from './task-model-choices';
 import {
   normalizeLastActiveContext,
   isBrowserDrawerTabId,
@@ -83,13 +93,16 @@ import {
   normalizeApprovalDefaults,
   normalizeProviderModelConfigDefaults,
   normalizeLastResolvedLaneByScope,
+  isLocalModelChoice,
   normalizePersistableModelSelectionOrDefault,
+  normalizeTaskModelSelectionOrDefault,
   normalizeUserSelectedModel,
   normalizePersistablePipelineAdvisorModelOrDefault,
   normalizeFiniteNumber,
   clampNumber,
   normalizeCodeGraphPreferences,
   normalizeProviderDefaults,
+  normalizeDefaultBotModel,
   normalizeRuntimeLimits,
 } from './model-normalizers';
 import {
@@ -121,6 +134,37 @@ function providerAwareDefaultModel(
     preferencesNormalizationEnvironment().resolveKnownModel(preferred) ??
     fallback
   );
+}
+
+const APPROVAL_MODE_PERMISSIVENESS: Readonly<Record<ApprovalMode, number>> = {
+  ask: 0,
+  auto: 1,
+  'full-access': 2,
+};
+
+/**
+ * One default permission mode for every surface (Settings, Permissions,
+ * 2026-11-23): new chats on every surface start in it, and changing the mode
+ * in a chat changes only that chat. The record keeps a key per surface for
+ * its readers. When they disagree (a profile from before the merge, written
+ * by the retired per-surface rows or the per-chat write-back), every surface
+ * takes the least permissive of them, so the merge never widens what an
+ * agent may do without asking.
+ */
+function unifyApprovalDefaults(defaults: ApprovalDefaults): ApprovalDefaults {
+  let mode: ApprovalMode = defaults.worktree;
+  for (const surface of APPROVAL_DEFAULT_SURFACES) {
+    const candidate = defaults[surface];
+    if (
+      APPROVAL_MODE_PERMISSIVENESS[candidate] <
+      APPROVAL_MODE_PERMISSIVENESS[mode]
+    ) {
+      mode = candidate;
+    }
+  }
+  const unified = { ...defaults };
+  for (const surface of APPROVAL_DEFAULT_SURFACES) unified[surface] = mode;
+  return unified;
 }
 
 /** Valid admissions only; a plugin listed more than once keeps none. */
@@ -192,11 +236,28 @@ export function normalizeOrgSharingNoticesSeen(
 /**
  * The domain document. Client-local keys (CAN-4472) have no default, field or
  * merge here, so no domain save can write them.
+ *
+ * Settings the Settings redesign removed behave the default way for
+ * everyone (see removed-settings.ts): the domain ones are reset here, and
+ * the two client-local ones in desktop-shared's
+ * `normalizeClientLocalPreferences`.
  */
 export function normalizeDomainPreferences(
-  data: Partial<PreferencesData> | Record<string, unknown> | undefined,
+  input: Partial<PreferencesData> | Record<string, unknown> | undefined,
   modelSelectionValidation: ModelSelectionValidation = 'runtime',
 ): DomainPreferencesData {
+  return resetRemovedDomainSettings(
+    normalizeDomainPreferenceFields(input, modelSelectionValidation),
+  );
+}
+
+function normalizeDomainPreferenceFields(
+  input: Partial<PreferencesData> | Record<string, unknown> | undefined,
+  modelSelectionValidation: ModelSelectionValidation,
+): DomainPreferencesData {
+  // Settings, Models: the per-task model keys follow the tab's choices, and
+  // the cowork default follows the one default (see task-model-choices.ts).
+  const data = projectTaskModelChoices(input);
   const providerDefaults = normalizeProviderDefaults(
     data,
     modelSelectionValidation,
@@ -257,6 +318,9 @@ export function normalizeDomainPreferences(
         ),
     },
     modelSelectionValidation,
+    // A local chat title model that is unavailable is kept too: the title
+    // run refuses it instead of sending the first prompt to a hosted model.
+    { keepUnavailableChoice: isLocalModelChoice(data?.summaryModel) },
   );
   const localMemoryModel = normalizeUserSelectedModel(
     data?.localMemoryModel,
@@ -272,7 +336,9 @@ export function normalizeDomainPreferences(
     modelSelectionValidation,
     // Memory runs refuse an unavailable chosen model (see
     // resolveLocalMemoryHelperModel) instead of sending saved memory to the
-    // default's provider.
+    // default's provider. "Same as default" (Settings, Models) names a model
+    // too, so a local default that is offline is never swapped for a hosted
+    // one; only Automatic follows the provider-aware default.
     { keepUnavailableChoice: true },
   );
   const handoffSummaryModel = normalizePersistableModelSelectionOrDefault(
@@ -390,12 +456,20 @@ export function normalizeDomainPreferences(
         : DEFAULT_PREFERENCES.groupChildBranchesWithBase,
     defaultChatProvider: providerDefaults.defaultChatProvider,
     defaultChatModelByProvider: providerDefaults.defaultChatModelByProvider,
+    ...normalizeDefaultBotModel(
+      data,
+      providerDefaults.defaultChatModelByProvider,
+      modelSelectionValidation,
+    ),
     defaultWorktreeProvider: providerDefaults.defaultWorktreeProvider,
     defaultWorktreeModelByProvider:
       providerDefaults.defaultWorktreeModelByProvider,
-    approvalDefaults: normalizeApprovalDefaults(
-      data?.approvalDefaults,
-      DEFAULT_PREFERENCES.approvalDefaults,
+    taskModels: normalizeTaskModelChoices(data.taskModels),
+    approvalDefaults: unifyApprovalDefaults(
+      normalizeApprovalDefaults(
+        data?.approvalDefaults,
+        DEFAULT_PREFERENCES.approvalDefaults,
+      ),
     ),
     claudeModAdmissions: normalizeClaudeModAdmissions(
       data?.claudeModAdmissions,
@@ -431,7 +505,7 @@ export function normalizeDomainPreferences(
       typeof data?.worktreeSummaryEnabled === 'boolean'
         ? data.worktreeSummaryEnabled
         : DEFAULT_PREFERENCES.worktreeSummaryEnabled,
-    worktreeSummaryModel: normalizePersistableModelSelectionOrDefault(
+    worktreeSummaryModel: normalizeTaskModelSelectionOrDefault(
       data?.worktreeSummaryModel,
       DEFAULT_PREFERENCES.worktreeSummaryModel,
       modelSelectionValidation,
@@ -440,7 +514,7 @@ export function normalizeDomainPreferences(
       data?.worktreeSummaryThinkingLevel,
       DEFAULT_PREFERENCES.worktreeSummaryThinkingLevel,
     ),
-    planDiagramModel: normalizePersistableModelSelectionOrDefault(
+    planDiagramModel: normalizeTaskModelSelectionOrDefault(
       data?.planDiagramModel,
       DEFAULT_PREFERENCES.planDiagramModel,
       modelSelectionValidation,
@@ -458,7 +532,7 @@ export function normalizeDomainPreferences(
       data?.codeReviewThinkingLevel,
       DEFAULT_PREFERENCES.codeReviewThinkingLevel,
     ),
-    prGenerationModel: normalizePersistableModelSelectionOrDefault(
+    prGenerationModel: normalizeTaskModelSelectionOrDefault(
       data?.prGenerationModel,
       DEFAULT_PREFERENCES.prGenerationModel,
       modelSelectionValidation,
@@ -473,7 +547,7 @@ export function normalizeDomainPreferences(
     prInstructionMode: isPrInstructionMode(data?.prInstructionMode)
       ? data.prInstructionMode
       : DEFAULT_PREFERENCES.prInstructionMode,
-    commitGenerationModel: normalizePersistableModelSelectionOrDefault(
+    commitGenerationModel: normalizeTaskModelSelectionOrDefault(
       data?.commitGenerationModel,
       DEFAULT_PREFERENCES.commitGenerationModel,
       modelSelectionValidation,
@@ -489,7 +563,7 @@ export function normalizeDomainPreferences(
     commitInstructionMode: isPrInstructionMode(data?.commitInstructionMode)
       ? data.commitInstructionMode
       : DEFAULT_PREFERENCES.commitInstructionMode,
-    branchNamingModel: normalizePersistableModelSelectionOrDefault(
+    branchNamingModel: normalizeTaskModelSelectionOrDefault(
       data?.branchNamingModel,
       DEFAULT_PREFERENCES.branchNamingModel,
       modelSelectionValidation,
@@ -545,7 +619,7 @@ export function normalizeDomainPreferences(
       DEFAULT_PREFERENCES.pipelineAdvisorThinkingLevel,
     ),
     disabledPipelineIds: normalizeStringArray(data?.disabledPipelineIds),
-    appAdvisorModel: normalizePersistableModelSelectionOrDefault(
+    appAdvisorModel: normalizeTaskModelSelectionOrDefault(
       data?.appAdvisorModel,
       DEFAULT_PREFERENCES.appAdvisorModel,
       modelSelectionValidation,
@@ -584,7 +658,7 @@ export function normalizeDomainPreferences(
       data?.splitPrEnabled,
       DEFAULT_PREFERENCES.splitPrEnabled,
     ),
-    splitPrPlannerModel: normalizePersistableModelSelectionOrDefault(
+    splitPrPlannerModel: normalizeTaskModelSelectionOrDefault(
       data?.splitPrPlannerModel,
       DEFAULT_PREFERENCES.splitPrPlannerModel,
       modelSelectionValidation,
@@ -653,7 +727,11 @@ export function normalizeDomainPreferences(
     agentRebaseResolutionModel: normalizePersistableModelSelectionOrDefault(
       data?.agentRebaseResolutionModel,
       DEFAULT_PREFERENCES.agentRebaseResolutionModel,
-      modelSelectionValidation,
+      // A saved local model is kept while it cannot run: the rebase chat
+      // refuses it rather than send conflicted code to the default's provider.
+      isLocalModelChoice(data?.agentRebaseResolutionModel)
+        ? 'persisted'
+        : modelSelectionValidation,
     ),
     agentRebaseResolutionThinkingLevel: normalizeOptionalThinkingLevel(
       data?.agentRebaseResolutionThinkingLevel,

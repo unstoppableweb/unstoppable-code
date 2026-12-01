@@ -34,6 +34,11 @@ export interface SidebarPageNavProps {
   readonly width?: number;
   /** Rendered above Back, such as a window drag strip. */
   readonly topInset?: ReactNode;
+  /**
+   * Stays under Back while the list scrolls, such as a search field. It sits
+   * outside the scroll area, so the list's top fade never covers it.
+   */
+  readonly pinned?: ReactNode;
   /** Rendered after the content layer, such as a resize handle. */
   readonly trailing?: ReactNode;
   /** Host interaction treatment, such as opting out of window drag regions. */
@@ -63,6 +68,7 @@ export function SidebarPageNav({
   backButtonRef,
   width,
   topInset,
+  pinned,
   trailing,
   controlsInDragRegion = false,
 }: SidebarPageNavProps): JSX.Element {
@@ -93,6 +99,7 @@ export function SidebarPageNav({
           >
             {backLabel}
           </SidebarNavRow>
+          {pinned ? <div className="pt-2">{pinned}</div> : null}
         </div>
         <SidebarScrollArea
           className="min-h-0 flex-1"

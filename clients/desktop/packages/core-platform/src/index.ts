@@ -11,8 +11,11 @@ export {
 } from './local-authority';
 export {
   createOwnedChildServices,
+  loadFolderEntryCommit,
   OWNED_CHILD_FILE,
   OwnedChildError,
+  type FolderCommitEntry,
+  type FolderEntryCommit,
   type OwnedChildChannel,
   type OwnedChildErrorCode,
   type OwnedChildLaunch,

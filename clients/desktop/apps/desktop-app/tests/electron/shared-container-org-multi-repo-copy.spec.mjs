@@ -273,11 +273,14 @@ test('copies a multi-repo organization share into a new bound workspace', async 
     // The copy's worktree carries its fork provenance.
     const worktrees = readJson(path.join(workspaceDir, 'worktrees.json'));
     expect(worktrees.worktrees).toHaveLength(1);
+    // A new row is version 2: its owned storage is under its UUID.
+    const [copyWorktree] = worktrees.worktrees;
+    expect(worktrees.version).toBe(2);
     const provenance = readJson(
       path.join(
         workspaceDir,
         'worktree-data',
-        worktrees.worktrees[0].id,
+        copyWorktree.storageKey ?? copyWorktree.uuid,
         'shared-container-fork.json',
       ),
     );

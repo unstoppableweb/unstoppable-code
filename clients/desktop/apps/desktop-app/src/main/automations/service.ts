@@ -1,7 +1,34 @@
+import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
+import { workflowProvenanceLogReader } from '../lib/workflow-provenance-references';
+import {
+  normalizeWorkflowProvenanceLog,
+  workflowProvenanceMaker,
+  type WorkflowProvenanceLog,
+  type WorkflowProvenanceAuthor,
+} from '@canopy/protocol/pipelines';
+import {
+  archiveScheduleHistory,
+  CONVERSION_SCHEDULE_AUTHOR,
+  DESKTOP_SCHEDULE_AUTHOR,
+  normalizeRemovedScheduleHistory,
+  type RemovedScheduleHistory,
+  recordScheduleCreation,
+  recordScheduleEdit,
+  noteInstallScheduleCreated,
+  recordScheduleWrite,
+  scheduleInstallWriteRefusal,
+} from './schedule-provenance';
+import { withScheduleAddedBy } from './schedule-added-by';
 import {
   deriveWorkflowTarget,
+  workflowTargetsBot,
   type WorkflowTarget,
 } from '@canopy/pipeline-interop/workflow-target';
+import { isBotsExperimentEnabled } from '../bots/gate';
+import {
+  BOT_SCHEDULE_LIMIT,
+  BOT_SCHEDULE_LIMIT_ERROR,
+} from './schedule-mutation-policy';
 import { nativeAutomationTarget } from '@canopy/desktop-shared/lib/workflow-target';
 import { withoutAccountsPickedOver } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
@@ -9,12 +36,29 @@ import {
   setAutomationAccountNoticeWindow,
 } from './automation-account-preflight';
 import { parsePipelineAgentAliasRoute } from '@canopy/pipeline-interop/agent-alias-model';
-import { assertAgentModelAdmission } from '../agents/agent-default-model';
+import {
+  assertAgentModelAdmission,
+  resolveBotChatStartSelection,
+} from '../agents/agent-default-model';
 import {
   assertCoworkChatRootPresent,
   assertCoworkWorkspaceRootPresent,
 } from '../lib/cowork-folder-guard';
 import { isDeepStrictEqual } from 'node:util';
+import {
+  DEFAULT_ARTIFACT_REPUBLISH_GRANT_DEPS,
+  artifactRepublishGrantLabel,
+  grantsOf,
+  isArtifactRepublishBinding,
+  isArtifactRepublishEligible,
+  isPendingGrantRevocation,
+  issueArtifactRepublishGrant,
+  revokeArtifactRepublishGrant,
+  withDroppedGrants,
+  type ArtifactRepublishGrantDeps,
+  type PendingGrantRevocation,
+} from './artifact-republish-grants';
+import { subscribeCanopyCloudAccountChanges } from '../lib/canopy-cloud-account-store';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import { normalizePipelineInputs } from '@canopy/pipeline-interop/normalize-pipeline';
 import { readStoredPipelineDocument } from '@canopy/execution-engine/pipelines/store';
@@ -57,6 +101,7 @@ import {
   recordSharedItemUninstall,
 } from '../canopy-cloud/shared-item-subscriptions';
 import { createHash, randomUUID } from 'node:crypto';
+import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { BrowserWindow } from 'electron';
@@ -82,6 +127,8 @@ import {
   type AppAdvisorWindowOpenRequest,
   type AppAdvisorWindowState,
   type AutomationAction,
+  type AutomationArtifactRepublishBinding,
+  type AutomationArtifactRepublishRequest,
   type ApproveAutomationSharedPipelineReviewRequest,
   type ApproveAutomationSharedPipelineReviewResponse,
   type AutomationCreateRequest,
@@ -115,6 +162,11 @@ import {
 } from '@canopy/desktop-shared/types';
 import type { PipelineShareInstallPin } from '@canopy/protocol/pipelines';
 import type { RemoteControlChatScheduledMessages } from '@canopy/protocol/remote-control/shell';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
+import {
+  isSavedWorktreeReference,
+  worktreeIdForSavedReference,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { CLOUD_MODEL_UNCONFIRMED_CODE } from '@canopy/protocol/canopy-core';
 import type {
   CloudModelPreflightResult,
@@ -148,25 +200,30 @@ import {
   type ResolvedAutomationPipelineTarget,
 } from '@canopy/desktop-shared/lib/automation-pipeline-target';
 import {
-  resolveAppAdvisorDefaultModel,
+  approvalCompatibleDefaultProvider,
   resolveOptionalLaneAwareDefaultSelection,
   type LaneCredentialScope,
 } from '../lib/default-model-lane-resolver';
+import { requireSavedLocalDefaultKept } from '../lib/saved-local-default';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import {
   getTriggerInputDefs,
   getTriggerTypes,
 } from '@canopy/execution-engine/types/pipeline';
-import { scheduleRunEvent } from '@canopy/desktop-shared/lib/schedule-run-event';
 import {
-  SCHEDULE_DISPATCH_REQUIRED_MESSAGE,
+  scheduleRunEvent,
+  scheduleTriggerStop,
+} from '@canopy/desktop-shared/lib/schedule-run-event';
+import {
   SCHEDULE_LIVE_SHARE_WORKFLOW_MESSAGE,
+  SCHEDULE_TRIGGER_REQUIRED_MESSAGE,
   SCHEDULE_PROJECT_WORKFLOW_MESSAGE,
   SCHEDULE_AUTOMATION_PACKAGE_WORKFLOW_MESSAGE,
   SCHEDULE_UNAPPROVED_WORKFLOW_MESSAGE,
   SCHEDULE_UNREADABLE_PACKAGE_MESSAGE,
   SCHEDULED_WORKFLOW_REFUSAL_CODE,
   ScheduledWorkflowRefusal,
+  scheduleTriggerStopMessage,
 } from './scheduled-workflow-refusal';
 import { readApprovedStoredUserPipeline } from '../pipelines/pipeline-person-approval';
 import { withPipelineScheduleGuard } from '../pipelines/pipeline-schedule-guard';
@@ -183,6 +240,7 @@ import {
   automationPipelineSpeedError,
   validateAutomationAction,
   validateAutomationActionForWrite,
+  validateAutomationArtifactRepublishRequest,
   validateAutomationCreateRequest,
   validateAutomationDependencies,
   validateAutomationIfCommand,
@@ -440,7 +498,59 @@ interface AutomationsFile {
   updatedAt: string;
   activities: ScheduledActivity[];
   recentRuns: ScheduledActivityRun[];
+  removedScheduleHistory?: RemovedScheduleHistory[];
+  /**
+   * CAN-8019 (A6): republish grants main still owes the server a revocation
+   * for, recorded in the same write that removed their binding.
+   */
+  pendingGrantRevocations?: PendingGrantRevocation[];
 }
+
+/**
+ * Schedule history as the automations file last committed it (BOTS-17
+ * phase 02). Readers get this, never the in-memory file a pending write is
+ * changing, so a read during a save sees the whole old or new history.
+ */
+export interface CommittedScheduleProvenance {
+  /** Current schedules with a log, and the workflow each targets now. */
+  readonly schedules: readonly {
+    readonly scheduleId: string;
+    readonly pipelineId?: string;
+    readonly log: WorkflowProvenanceLog;
+  }[];
+  /**
+   * Removed schedules' retained history, with the target and owner kept
+   * beside it since CAN-8143 (absent on older entries).
+   */
+  readonly removed: readonly RemovedScheduleHistory[];
+}
+
+function committedScheduleProvenance(
+  file: Pick<AutomationsFile, 'activities' | 'removedScheduleHistory'>,
+): CommittedScheduleProvenance {
+  return {
+    schedules: file.activities.flatMap((activity) => {
+      const log = activity.workflowProvenance;
+      if (!log) return [];
+      const pipelineId = scheduledUserPipelineId(activity);
+      return [
+        {
+          scheduleId: activity.id,
+          ...(pipelineId ? { pipelineId } : {}),
+          log,
+        },
+      ];
+    }),
+    removed: file.removedScheduleHistory ?? [],
+  };
+}
+
+/** A11: only a person's editor may set or clear the republish binding. */
+export const ARTIFACT_REPUBLISH_EDITOR_ONLY =
+  'Keeping an artifact updated can only be set up in the automation editor.';
+
+/** How long after startup, and between sweeps, pending revocations retry. */
+const GRANT_REVOCATION_RETRY_MS = 60_000;
 
 const SHARED_PIPELINE_REVIEW_MESSAGE =
   'This workflow was updated, so take a look before it runs again.';
@@ -737,6 +847,7 @@ function scheduleInputsOf(
 
 /** Facts main records from a trusted caller, never from a request body. */
 export interface AutomationTrustedWrite {
+  provenance?: WorkflowProvenanceAuthor | null;
   agentAuthor?: PipelineAgentAuthor | null;
   /**
    * Owner of a new pipeline automation with no project, resolved by a
@@ -750,6 +861,28 @@ export interface AutomationTrustedWrite {
    * guard lets it through.
    */
   restoresImpliedTargetRequirement?: true;
+  /**
+   * CAN-8019 (A11): the write comes from a person in the automation editor,
+   * the only caller that may set `artifactRepublish`. Set by the renderer's
+   * `automations:create` / `update` handlers only; Remote Control is refused
+   * before it reaches them.
+   */
+  personEditor?: true;
+  /**
+   * CAN-8174: an agent's write, which may not leave a Bot with more than
+   * {@link BOT_SCHEDULE_LIMIT} counted schedules while Bots is on. Set by
+   * the agent schedule paths only; a person's save never is limited.
+   */
+  botScheduleLimit?: true;
+}
+
+function scheduleWriteAuthor(
+  trusted: AutomationTrustedWrite,
+): WorkflowProvenanceAuthor | null {
+  if (trusted.provenance !== undefined) return trusted.provenance;
+  return trusted.agentAuthor
+    ? workflowAuthorForAgentChat(trusted.agentAuthor.chat)
+    : DESKTOP_SCHEDULE_AUTHOR;
 }
 
 /** A trusted update: the write's facts, and a write that lands with it. */
@@ -937,6 +1070,110 @@ function automationRunIdentity(
   };
 }
 
+/** Resolve persisted owner references only in the local action used to run. */
+export function automationActionWithCurrentWorktreeReferences(
+  action: AutomationAction,
+): AutomationAction {
+  switch (action.type) {
+    case 'worktree_prompt':
+      return {
+        ...action,
+        ...(action.existingWorktreeId
+          ? {
+              existingWorktreeId: worktreeIdForSavedReference(
+                action.workspaceId,
+                action.existingWorktreeId,
+              ),
+            }
+          : {}),
+        ...(action.baseWorktreeId
+          ? {
+              baseWorktreeId: worktreeIdForSavedReference(
+                action.workspaceId,
+                action.baseWorktreeId,
+              ),
+            }
+          : {}),
+      };
+    case 'worktree_session_prompt':
+      if (
+        action.workspaceId === APP_ADVISOR_PROJECT_ID ||
+        action.workspaceId === STANDALONE_CHAT_PROJECT_ID
+      )
+        return action;
+      return {
+        ...action,
+        worktreeId: worktreeIdForSavedReference(
+          action.workspaceId,
+          action.worktreeId,
+        ),
+      };
+    case 'worktree_pipeline': {
+      const workspaceId = pipelineAutomationWorkspaceId(action);
+      if (!workspaceId) return action;
+      const target = resolveAutomationPipelineTarget(action);
+      return {
+        ...action,
+        ...(target?.kind === 'task'
+          ? {
+              target: {
+                kind: 'task' as const,
+                taskId: worktreeIdForSavedReference(workspaceId, target.taskId),
+              },
+            }
+          : {}),
+        ...(action.baseWorktreeId
+          ? {
+              baseWorktreeId: worktreeIdForSavedReference(
+                workspaceId,
+                action.baseWorktreeId,
+              ),
+            }
+          : {}),
+      };
+    }
+    case 'pipeline_execution_resume':
+      if (
+        !action.projectId ||
+        !action.worktreeId ||
+        action.projectId === APP_ADVISOR_PROJECT_ID ||
+        action.projectId === STANDALONE_CHAT_PROJECT_ID
+      )
+        return action;
+      return {
+        ...action,
+        worktreeId: worktreeIdForSavedReference(
+          action.projectId,
+          action.worktreeId,
+        ),
+      };
+    default:
+      return action;
+  }
+}
+
+/**
+ * The action a fresh grant is bound to (CAN-8220). Saved worktree references
+ * resolve first, so a write that only canonicalizes a legacy name to its
+ * UUID leaves it the same action, as the A11 binding check reads it.
+ */
+function boundActionKey(action: AutomationAction): string {
+  return stableStringify(automationActionWithCurrentWorktreeReferences(action));
+}
+
+/**
+ * A request without `artifactRepublish`, which only the post-save grant
+ * step reads (CAN-8019); the save itself never stores a request's binding.
+ */
+function withoutArtifactRepublish<
+  T extends { artifactRepublish?: AutomationArtifactRepublishRequest | null },
+>(request: T): Omit<T, 'artifactRepublish'> {
+  if (!isRecord(request) || !('artifactRepublish' in request)) return request;
+  const rest = { ...request };
+  delete rest.artifactRepublish;
+  return rest;
+}
+
 function emptyAutomationsFile(): AutomationsFile {
   return {
     version: 1,
@@ -988,8 +1225,14 @@ function keepCloudFiredThrough(
 /** How long main shows a cloud stub's server record before reading it again. */
 const CLOUD_RECORDS_MAX_AGE_MS = 60_000;
 
-function cloneActivity(activity: ScheduledActivity): ScheduledActivity {
+function cloneStoredActivity(activity: ScheduledActivity): ScheduledActivity {
   return JSON.parse(JSON.stringify(activity)) as ScheduledActivity;
+}
+
+function cloneActivity(activity: ScheduledActivity): ScheduledActivity {
+  const { workflowProvenance, ...projected } = activity;
+  void workflowProvenance;
+  return cloneStoredActivity(projected);
 }
 
 function cloneRun(run: ScheduledActivityRun): ScheduledActivityRun {
@@ -1006,7 +1249,7 @@ function truncateCommandOutput(value: string | undefined): string | undefined {
 function targetForActivity(
   activity: ScheduledActivity,
 ): ScheduledActivityRun['target'] {
-  const action = activity.action;
+  const action = automationActionWithCurrentWorktreeReferences(activity.action);
   switch (action.type) {
     case 'worktree_prompt':
       return {
@@ -1075,7 +1318,7 @@ async function assignNewAutomationItemToSidebarGroup(args: {
 }
 
 async function contextSnapshot(
-  file: AutomationsFile,
+  file: Pick<AutomationsFile, 'activities' | 'recentRuns'>,
 ): Promise<AutomationsListResponse> {
   if (!resourceContextEnabled()) return cloneSnapshot(file);
   const snapshot = await resourceContextSnapshot();
@@ -1103,7 +1346,7 @@ async function contextSnapshot(
 }
 
 async function contextSnapshotForContext(
-  file: AutomationsFile,
+  file: Pick<AutomationsFile, 'activities' | 'recentRuns'>,
   context: WorkspaceContext,
 ): Promise<AutomationsListResponse> {
   if (!resourceContextEnabled()) return cloneSnapshot(file);
@@ -1251,26 +1494,38 @@ function automationRunDestination(
   action: AutomationAction,
   executionState: Awaited<ReturnType<typeof resumeExecutionState>>,
 ): { projectId: string; worktreeId?: string } {
+  const currentAction = automationActionWithCurrentWorktreeReferences(action);
+  const projectId =
+    currentAction.type === 'worktree_pipeline'
+      ? (pipelineAutomationWorkspaceId(currentAction) ?? '')
+      : 'workspaceId' in currentAction
+        ? currentAction.workspaceId
+        : currentAction.type === 'standalone_prompt'
+          ? resolveCoworkWorkspaceId(currentAction.chatProjectId)
+          : currentAction.type === 'app_advisor_prompt'
+            ? APP_ADVISOR_PROJECT_ID
+            : currentAction.type === 'pipeline_execution_resume'
+              ? executionState
+                ? (executionState.project_id ?? '')
+                : (currentAction.projectId ?? '')
+              : '';
+  const executionWorktreeId =
+    executionState?.worktree_id ??
+    (currentAction.type === 'pipeline_execution_resume'
+      ? currentAction.worktreeId
+      : undefined);
   return {
-    projectId:
-      action.type === 'worktree_pipeline'
-        ? (pipelineAutomationWorkspaceId(action) ?? '')
-        : 'workspaceId' in action
-          ? action.workspaceId
-          : action.type === 'standalone_prompt'
-            ? resolveCoworkWorkspaceId(action.chatProjectId)
-            : action.type === 'app_advisor_prompt'
-              ? APP_ADVISOR_PROJECT_ID
-              : action.type === 'pipeline_execution_resume'
-                ? executionState
-                  ? (executionState.project_id ?? '')
-                  : (action.projectId ?? '')
-                : '',
-    ...(action.type === 'pipeline_execution_resume'
+    projectId,
+    ...(currentAction.type === 'pipeline_execution_resume'
       ? {
-          worktreeId: executionState
-            ? executionState.worktree_id
-            : action.worktreeId,
+          ...(executionWorktreeId
+            ? {
+                worktreeId: worktreeIdForSavedReference(
+                  projectId,
+                  executionWorktreeId,
+                ),
+              }
+            : {}),
         }
       : {}),
   };
@@ -1292,9 +1547,14 @@ function sameAutomationDestination(
   a: ReturnType<typeof automationActionDestination>,
   b: ReturnType<typeof automationActionDestination>,
 ): boolean {
+  if (a?.projectId !== b?.projectId) return false;
   return (
-    a?.projectId === b?.projectId &&
-    (a?.worktreeId ?? null) === (b?.worktreeId ?? null)
+    (a?.worktreeId
+      ? worktreeIdForSavedReference(a.projectId, a.worktreeId)
+      : null) ===
+    (b?.worktreeId
+      ? worktreeIdForSavedReference(b.projectId, b.worktreeId)
+      : null)
   );
 }
 
@@ -1311,7 +1571,9 @@ function isSameContextOwnedShare(
   );
 }
 
-function cloneSnapshot(file: AutomationsFile): AutomationsListResponse {
+function cloneSnapshot(
+  file: Pick<AutomationsFile, 'activities' | 'recentRuns'>,
+): AutomationsListResponse {
   return {
     activities: file.activities.map(cloneActivity),
     recentRuns: file.recentRuns.map(cloneRun),
@@ -1337,12 +1599,21 @@ function isPersistedActivity(value: unknown): value is ScheduledActivity {
   if (!isRecord(value)) return false;
   // CAN-6183: an unknown location is kept and never fired here.
   normalizePersistedLocation(value);
+  // CAN-8019: a malformed republish binding is dropped, as the marker is.
+  if (
+    value.artifactRepublish !== undefined &&
+    !isArtifactRepublishBinding(value.artifactRepublish)
+  )
+    delete value.artifactRepublish;
   // A malformed agent marker is dropped; the automation itself stays valid.
   if (
     value.agentAuthor !== undefined &&
     !isPipelineAgentAuthor(value.agentAuthor)
   )
     delete value.agentAuthor;
+  const provenance = normalizeWorkflowProvenanceLog(value.workflowProvenance);
+  if (provenance) value.workflowProvenance = provenance;
+  else delete value.workflowProvenance;
   if (
     value.executionContext !== undefined &&
     typeof value.executionContext !== 'string'
@@ -1626,7 +1897,11 @@ function hasRunForOccurrence(
 function isWorktreeSessionPromptTargetBusy(
   action: Extract<AutomationAction, { type: 'worktree_session_prompt' }>,
 ): boolean {
-  return getActiveSessionInfos(action.workspaceId, action.worktreeId).some(
+  const worktreeId = worktreeIdForSavedReference(
+    action.workspaceId,
+    action.worktreeId,
+  );
+  return getActiveSessionInfos(action.workspaceId, worktreeId).some(
     (session) =>
       session.chatId === action.chatId &&
       (session.turnActive ||
@@ -1796,8 +2071,11 @@ type AutomationPromptAction = Extract<
  * (CAN-6252), for its turn's dispatch; empty when it allowed none.
  */
 function automationSharedConnectionWrites(
-  activity: Pick<ScheduledActivity, 'action'>,
-): { sharedConnectionWrites?: Record<string, string[]> } {
+  activity: Pick<ScheduledActivity, 'id' | 'action' | 'artifactRepublish'>,
+): {
+  sharedConnectionWrites?: Record<string, string[]>;
+  artifactRepublishAutomationId?: string;
+} {
   const action = activity.action;
   if (
     action.type !== 'app_advisor_prompt' &&
@@ -1806,9 +2084,17 @@ function automationSharedConnectionWrites(
     action.type !== 'worktree_session_prompt'
   )
     return {};
-  return action.sharedConnectionWrites === undefined
-    ? {}
-    : { sharedConnectionWrites: action.sharedConnectionWrites };
+  return {
+    ...(action.sharedConnectionWrites === undefined
+      ? {}
+      : { sharedConnectionWrites: action.sharedConnectionWrites }),
+    // CAN-8019: the automation's own send holds its republish grant, only
+    // while it has a binding; the port rereads the binding at call time.
+    ...(activity.artifactRepublish !== undefined &&
+    action.type !== 'app_advisor_prompt'
+      ? { artifactRepublishAutomationId: activity.id }
+      : {}),
+  };
 }
 
 function normalizeAutomationAction(action: AutomationAction): AutomationAction {
@@ -1899,11 +2185,21 @@ async function resolveAutomationLaneDefault(
   // from the NAMED model's provider — see `resolveAutomationPromptModelSettings`.
   // An Agent that inherits the default model still needs it.
   if (namesConcreteAutomationModel(action)) return undefined;
-  return resolveOptionalLaneAwareDefaultSelection(
+  // Nobody sees this run's model before its prompt is sent, so a saved local
+  // (Ollama) default that cannot run refuses it; it never takes the hosted
+  // model the default resolves to instead.
+  const keepSavedLocalDefault = await requireSavedLocalDefaultKept(
+    scope,
+    preferences,
+  );
+  const defaults = await resolveOptionalLaneAwareDefaultSelection(
     preferences,
     scope,
     credentialScope,
+    approvalCompatibleDefaultProvider(preferences, scope),
   );
+  keepSavedLocalDefault(defaults.selection?.model);
+  return defaults;
 }
 
 /** The model an automation names, as validation and resolution read it. */
@@ -2013,6 +2309,7 @@ function resolveAutomationPromptModelSettings(
 function automationTarget(
   action: AutomationAction,
 ): { projectId: string; worktreeId: string } | null {
+  action = automationActionWithCurrentWorktreeReferences(action);
   if (action.type === 'worktree_session_prompt') {
     return { projectId: action.workspaceId, worktreeId: action.worktreeId };
   }
@@ -2129,6 +2426,24 @@ async function sharedPipelineReadDecision(
   return null;
 }
 
+/** BOTS-56: one schedule an archive turned off, to turn back on after a failure. */
+export interface BotScheduleTurnOff {
+  readonly id: string;
+  /** The enabled intent the turn-off left; a later change moves it. */
+  readonly enabledIntentRevision: number;
+}
+
+/**
+ * BOTS-56: one archive attempt's turn-offs. A turn-off records each schedule
+ * here as it changes it, inside the mutation queue, so a restore queued after
+ * it finds what it turned off even when the archive stopped waiting for it.
+ */
+export interface BotScheduleTurnOffAttempt {
+  /** Aborted when the attempt ends; a turn-off that runs after that changes nothing. */
+  readonly signal: AbortSignal;
+  readonly turnedOff: BotScheduleTurnOff[];
+}
+
 export class AutomationsService {
   private surfaces: AutomationsServiceSurfaces | null = null;
   private file: AutomationsFile | null = null;
@@ -2143,7 +2458,23 @@ export class AutomationsService {
     string,
     ScheduledMessageContributor
   > | null = null;
+  /**
+   * Schedule history as the file on disk holds it. Only `readFile` (from
+   * what it read) and `writeFile` (after its rename) set it, so it is never
+   * a pending change and every load path (start, ensureFile) gets it.
+   */
+  private committedProvenance: CommittedScheduleProvenance | null = null;
+  /** Committed writes so far; a read that overlaps one keeps its snapshot. */
+  private committedWrites = 0;
   private writeQueue: Promise<unknown> = Promise.resolve();
+  /** CAN-8019: the grants the last read or write bound, by grant id. */
+  private persistedGrants: Map<string, PendingGrantRevocation> | null = null;
+  private grantDeps: ArtifactRepublishGrantDeps =
+    DEFAULT_ARTIFACT_REPUBLISH_GRANT_DEPS;
+  private grantRevocationSweep: Promise<void> | null = null;
+  private grantRevocationSweptAt = 0;
+  private grantRevocationTimer: ReturnType<typeof setTimeout> | null = null;
+  private accountChangeUnsubscribe: (() => void) | null = null;
   private interval: ReturnType<typeof setInterval> | null = null;
   private sessionActivityUnsubscribe: (() => void) | null = null;
   private dueCheckRunning = false;
@@ -2194,6 +2525,7 @@ export class AutomationsService {
         file.activities,
       );
     }
+    this.persistedGrants ??= grantsOf(file.activities);
     this.archiveMaintenance = this.archiveMaintenance
       .then(async () => {
         const preferences = await readPreferencesFile();
@@ -2219,6 +2551,18 @@ export class AutomationsService {
     this.sessionActivityUnsubscribe = subscribeChatSessionActivity(() => {
       void this.runDueCheck().catch(() => undefined);
     });
+    // CAN-8019 (A6): owed grant revocations retry after startup, never on
+    // it, and on sign-in; nothing on the start path calls the network.
+    this.grantRevocationTimer = setTimeout(() => {
+      this.grantRevocationTimer = null;
+      void this.retryGrantRevocations({ force: true });
+    }, GRANT_REVOCATION_RETRY_MS);
+    this.grantRevocationTimer.unref?.();
+    this.accountChangeUnsubscribe = subscribeCanopyCloudAccountChanges(
+      (entry) => {
+        if (entry !== null) void this.retryGrantRevocations({ force: true });
+      },
+    );
     // Off the start path, ahead of the next write: a failure never keeps
     // the scheduler from starting.
     void this.enqueueMutation(() => this.claimInstalledPipelines()).catch(
@@ -2255,6 +2599,12 @@ export class AutomationsService {
     }
     this.sessionActivityUnsubscribe?.();
     this.sessionActivityUnsubscribe = null;
+    if (this.grantRevocationTimer !== null) {
+      clearTimeout(this.grantRevocationTimer);
+      this.grantRevocationTimer = null;
+    }
+    this.accountChangeUnsubscribe?.();
+    this.accountChangeUnsubscribe = null;
     this.dueCheckRunning = false;
     this.dueCheckRequested = false;
     this.ifCommandAbortHandlers.forEach((abortIfCommand: () => void) => {
@@ -2312,6 +2662,32 @@ export class AutomationsService {
     return file.activities.map(cloneActivity);
   }
 
+  /**
+   * Schedule history as last committed to disk. Takes no write lock, so a
+   * read never waits for or stalls a save, and never sees a pending one.
+   */
+  async committedScheduleProvenance(): Promise<CommittedScheduleProvenance> {
+    if (!this.committedProvenance) await this.ensureFile();
+    // Every load reads the file, which sets the snapshot; a failed read
+    // throws above, so this fallback is never the answer for a loaded file.
+    const committed = this.committedProvenance ?? {
+      schedules: [],
+      removed: [],
+    };
+    // Saved chat addresses may still name a worktree by its legacy name.
+    const read = workflowProvenanceLogReader();
+    return {
+      schedules: committed.schedules.map((schedule) => ({
+        ...schedule,
+        log: read(schedule.log),
+      })),
+      removed: committed.removed.map((entry) => ({
+        ...entry,
+        log: read(entry.log),
+      })),
+    };
+  }
+
   async list(): Promise<AutomationsListResponse> {
     // CAN-6183: a read of the cloud stubs' records that finds a change
     // republishes the list.
@@ -2335,13 +2711,96 @@ export class AutomationsService {
     return { ...snapshot, activities };
   }
 
+  /**
+   * CAN-8174: whether an enabled schedule counts toward `botId`'s limit:
+   * the Bot made it (the `createdBy` maker rule) or it targets the Bot (the
+   * workflow target rule, read as the schedule's own owner, so the answer
+   * is the same for every caller).
+   */
+  private async countsTowardBot(
+    activity: ScheduledActivity,
+    botId: string,
+  ): Promise<boolean> {
+    if (!activity.enabled) return false;
+    return this.belongsToBot(activity, botId);
+  }
+
+  /** The CAN-8174 rule above, whether or not the schedule is on. */
+  private async belongsToBot(
+    activity: ScheduledActivity,
+    botId: string,
+  ): Promise<boolean> {
+    const maker = workflowProvenanceMaker(activity.workflowProvenance);
+    if (maker?.kind === 'bot' && maker.botId === botId) return true;
+    return workflowTargetsBot(
+      await this.readWorkflowTarget(activity, activity.executionContext),
+      botId,
+    );
+  }
+
+  /** The Bots an enabled schedule counts toward. */
+  private async countedBots(activity: ScheduledActivity): Promise<string[]> {
+    if (!activity.enabled) return [];
+    const bots = new Set<string>();
+    const maker = workflowProvenanceMaker(activity.workflowProvenance);
+    if (maker?.kind === 'bot') bots.add(maker.botId);
+    const target = await this.readWorkflowTarget(
+      activity,
+      activity.executionContext,
+    );
+    if (target?.kind === 'bot') bots.add(target.botId);
+    return [...bots];
+  }
+
+  /**
+   * CAN-8174: the refusal when `next`, stored in place of `previous` (none
+   * for a create), would give a Bot one more counted schedule while it
+   * already has {@link BOT_SCHEDULE_LIMIT}. Runs inside the mutation queue
+   * over the stored records, so the count is every owner's and context's,
+   * and the write it guards is the next one. Only Bots that exist now are
+   * limited, so the refusal tells nothing about a removed one. Nothing is
+   * refused while Bots is off, and nothing stored is changed.
+   */
+  private async botScheduleLimitRefusal(
+    activities: readonly ScheduledActivity[],
+    next: ScheduledActivity,
+    previous: ScheduledActivity | undefined,
+  ): Promise<string | undefined> {
+    if (!isBotsExperimentEnabled()) return undefined;
+    const gained = new Set(await this.countedBots(next));
+    if (previous)
+      for (const botId of await this.countedBots(previous))
+        gained.delete(botId);
+    if (gained.size === 0) return undefined;
+    const { readVisibleBots } = await import('../bots/visibility');
+    const existing = new Set([
+      APP_ADVISOR_BOT_ID,
+      ...(await readVisibleBots()).map((bot) => bot.botId),
+    ]);
+    for (const botId of gained) {
+      if (!existing.has(botId)) continue;
+      let counted = 0;
+      for (const activity of activities) {
+        if (activity.id === next.id) continue;
+        if (!(await this.countsTowardBot(activity, botId))) continue;
+        counted += 1;
+        if (counted >= BOT_SCHEDULE_LIMIT)
+          return BOT_SCHEDULE_LIMIT_ERROR.message;
+      }
+    }
+    return undefined;
+  }
+
   private async readWorkflowTarget(
     activity: ScheduledActivity,
     callerContext: string | undefined,
   ): Promise<WorkflowTarget | undefined> {
     // A cloud schedule may run a pinned snapshot of the local definition.
     if (!firesLocally(activity)) return undefined;
-    const action = activity.action;
+    // Read the checkout a run reads: saved references resolve to current IDs.
+    const action = automationActionWithCurrentWorktreeReferences(
+      activity.action,
+    );
     if (action.type === 'standalone_prompt')
       return nativeAutomationTarget({
         ...action,
@@ -2605,12 +3064,35 @@ export class AutomationsService {
     return this.file?.activities.map(cloneActivity);
   }
 
+  /**
+   * CAN-7409: the windows' list with each schedule's `addedBy`, read from the
+   * loaded records' history. Only the windows' list and its push use it.
+   */
+  withAddedBy(snapshot: AutomationsListResponse): AutomationsListResponse {
+    return withScheduleAddedBy(snapshot, this.file?.activities ?? []);
+  }
+
   /** Read activity visibility using a trusted caller's owner context. */
   async listForContext(
     context: WorkspaceContext,
   ): Promise<AutomationsListResponse> {
     const file = await this.ensureFile();
     return contextSnapshotForContext(file, context);
+  }
+
+  /**
+   * CAN-8143: which of these records `list()`, or `listForContext()` with
+   * `context`, would keep, by the same context check. For removed
+   * schedules' stand-ins, which are never stored.
+   */
+  async listRecordsForContext(
+    activities: readonly ScheduledActivity[],
+    context: WorkspaceContext | undefined,
+  ): Promise<AutomationsListResponse> {
+    const records = { activities: [...activities], recentRuns: [] };
+    return context
+      ? contextSnapshotForContext(records, context)
+      : contextSnapshot(records);
   }
 
   /**
@@ -2627,7 +3109,7 @@ export class AutomationsService {
       const current = await this.ensureFile();
       const file: AutomationsFile = {
         ...current,
-        activities: current.activities.map(cloneActivity),
+        activities: current.activities.map(cloneStoredActivity),
       };
       const rebound: string[] = [];
       const updatedAt = new Date().toISOString();
@@ -2691,7 +3173,9 @@ export class AutomationsService {
       decision: Extract<ResourceContextDecision, { allow: false }> | null;
     };
   }> {
-    const action = activity.action;
+    const action = automationActionWithCurrentWorktreeReferences(
+      activity.action,
+    );
     const resources: ReturnType<typeof pipelineContextResources> = [
       automationDefinitionResource(activity),
       {
@@ -2954,13 +3438,12 @@ export class AutomationsService {
     activityId: string | undefined,
     identity: AutomationRunIdentity | undefined,
   ): void {
-    const event = scheduleRunEvent(getTriggerTypes(pipeline.on));
-    if (
-      event === 'unsupported' ||
-      (event !== 'dispatch' &&
-        this.requiresDispatch(activityId, identity?.agentScheduled === true))
-    )
-      throw new ScheduledWorkflowRefusal(SCHEDULE_DISPATCH_REQUIRED_MESSAGE);
+    const stop = scheduleTriggerStop(
+      getTriggerTypes(pipeline.on),
+      this.requiresDispatch(activityId, identity?.agentScheduled === true),
+    );
+    if (stop !== undefined)
+      throw new ScheduledWorkflowRefusal(scheduleTriggerStopMessage(stop));
   }
 
   /**
@@ -2978,15 +3461,19 @@ export class AutomationsService {
     pipeline: Pipeline,
     mode: { readonly running: boolean; readonly timed: boolean },
   ): Promise<void> {
-    const event = scheduleRunEvent(getTriggerTypes(pipeline.on));
+    const triggers = getTriggerTypes(pipeline.on);
+    const event = scheduleRunEvent(triggers);
     // A run an agent started needs `dispatch`; a change to the record needs
     // it only when the record's author is an agent, so a person's edit isn't
     // held to an agent's Run now waiting on the same schedule.
+    // CAN-8150: the schedule lists show the same rule's answer for a fire
+    // (`scheduleTriggerStop`), so a skipped schedule never reads as running.
     const agentRule = mode.running
       ? this.requiresDispatch(activity.id, activity.agentAuthor !== undefined)
       : activity.agentAuthor !== undefined;
-    if (event === 'unsupported' || (event !== 'dispatch' && agentRule))
-      throw new ScheduledWorkflowRefusal(SCHEDULE_DISPATCH_REQUIRED_MESSAGE);
+    const stop = scheduleTriggerStop(triggers, agentRule);
+    if (stop !== undefined)
+      throw new ScheduledWorkflowRefusal(scheduleTriggerStopMessage(stop));
     if (event !== 'workflow') return;
     const source = action.pipelineSource;
     if (source === 'bundled') return;
@@ -3018,7 +3505,7 @@ export class AutomationsService {
     const currentEvent = scheduleRunEvent(getTriggerTypes(current.content.on));
     if (currentEvent === 'dispatch') return;
     if (currentEvent === 'unsupported')
-      throw new ScheduledWorkflowRefusal(SCHEDULE_DISPATCH_REQUIRED_MESSAGE);
+      throw new ScheduledWorkflowRefusal(SCHEDULE_TRIGGER_REQUIRED_MESSAGE);
     // Its saved inputs meet the Workflow trigger's when the schedule is
     // created, edited or enabled, so a timed fire never fails on one.
     if (!mode.running) {
@@ -3105,7 +3592,9 @@ export class AutomationsService {
     /** A timed fire (not a Run now): it needs a person's approval (CAN-5782). */
     timed = false,
   ): Promise<void> {
-    const action = activity.action;
+    const action = automationActionWithCurrentWorktreeReferences(
+      activity.action,
+    );
     // CAN-5782: a timed fire that comes due while a save of its workflow
     // holds the schedule guard waits for the save, so it reads the
     // committed definition, not the one the save is replacing.
@@ -3227,7 +3716,11 @@ export class AutomationsService {
                   : undefined;
           if (
             worktreeId &&
-            !workspace.worktrees.some((entry) => entry.id === worktreeId)
+            !workspace.worktrees.some(
+              (entry) =>
+                entry.uuid ===
+                worktreeIdForSavedReference(workspace.id, worktreeId),
+            )
           ) {
             throw new Error(
               'Choose an existing chat or worktree in the automation editor.',
@@ -3420,7 +3913,11 @@ export class AutomationsService {
     const exists =
       workspace.type === 'cowork'
         ? (await listWorkEntryIds(workspace.id)).includes(target.taskId)
-        : workspace.worktrees.some((entry) => entry.id === target.taskId);
+        : workspace.worktrees.some(
+            (entry) =>
+              entry.uuid ===
+              worktreeIdForSavedReference(workspace.id, target.taskId),
+          );
     if (!exists) throw new Error(PIPELINE_TARGET_TASK_MISSING_ERROR);
   }
 
@@ -3714,7 +4211,42 @@ export class AutomationsService {
    * mutation queue: nothing that holds a schedule guard waits for the queue,
    * so the order can't cycle.
    */
+  /**
+   * Creates an automation. CAN-8019: a person's editor may also ask it to
+   * keep an artifact updated; the automation is saved first, then main
+   * creates the grant and stores the binding. A failed grant call leaves the
+   * automation saved without it and answers `artifactRepublishFailure`.
+   */
   async create(
+    request: AutomationCreateRequest,
+    trusted: AutomationTrustedCreate = {},
+  ): Promise<AutomationMutationResponse> {
+    const artifactRequest = isRecord(request)
+      ? request.artifactRepublish
+      : undefined;
+    if (artifactRequest !== undefined && trusted.personEditor !== true)
+      return { ok: false, error: ARTIFACT_REPUBLISH_EDITOR_ONLY };
+    const created = await this.createUnbound(
+      withoutArtifactRepublish(request),
+      trusted,
+    );
+    if (
+      !created.ok ||
+      !created.activity ||
+      created.created === false ||
+      artifactRequest === undefined ||
+      artifactRequest === null
+    )
+      return created;
+    return this.applyArtifactRepublishRequest(
+      created,
+      created.activity.id,
+      artifactRequest,
+      undefined,
+    );
+  }
+
+  private async createUnbound(
     request: AutomationCreateRequest,
     trusted: AutomationTrustedCreate = {},
   ): Promise<AutomationMutationResponse> {
@@ -3936,6 +4468,20 @@ export class AutomationsService {
               if (refusal) return { ok: false, error: refusal };
             }
             await assertAutomationContext(activity);
+            // The maker is recorded before the limit reads it.
+            const provenance = scheduleWriteAuthor(trusted);
+            if (provenance) recordScheduleCreation(activity, provenance);
+            noteInstallScheduleCreated(activity);
+            // CAN-8174: in the queue, after every other refusal and before
+            // anything is taken back, so two creations can't both pass.
+            if (trusted.botScheduleLimit) {
+              const limitRefusal = await this.botScheduleLimitRefusal(
+                file.activities,
+                activity,
+                undefined,
+              );
+              if (limitRefusal) return { ok: false, error: limitRefusal };
+            }
             // CAN-7228: under the pipeline's guard and before the write, so
             // a person's save before this agent's write no longer makes its
             // runs theirs, and the write never lands without it.
@@ -3950,13 +4496,14 @@ export class AutomationsService {
             )
               return { ok: false, error: AGENT_SCHEDULE_AUTHOR_UNRECORDED };
             activity.nextRunAt = nextRunForEnabledActivity(activity, file, now);
-            file.activities.push(activity);
+            const storedActivities = file.activities;
+            file.activities = [...storedActivities, activity];
             // CAN-7285: an install owns the bundled pipeline it saved.
             claimInstalledPipeline(file.activities, activity);
             try {
               await this.persistAndNotify(file);
             } catch (error) {
-              if (gated) file.activities.pop();
+              file.activities = storedActivities;
               // An agent's create that never landed takes nothing back.
               if (scheduledPipeline !== undefined && takenBack !== undefined)
                 restoreUserPipelinePersonAuthored(scheduledPipeline, takenBack);
@@ -3983,13 +4530,316 @@ export class AutomationsService {
    * record targets before and after it, as {@link create} does, taken inside
    * the mutation queue from the record as it is there.
    */
-  update(
+  async update(
     request: AutomationUpdateRequest,
     authorize?: (activity: ScheduledActivity) => Promise<boolean>,
     callerContext?: WorkspaceContext,
     trusted: AutomationTrustedUpdate = {},
   ): Promise<AutomationMutationResponse> {
-    return this.updateUnguarded(request, authorize, callerContext, trusted);
+    const artifactRequest = isRecord(request)
+      ? request.artifactRepublish
+      : undefined;
+    if (artifactRequest !== undefined) {
+      if (trusted.personEditor !== true)
+        return { ok: false, error: ARTIFACT_REPUBLISH_EDITOR_ONLY };
+      const error = validateAutomationArtifactRepublishRequest(artifactRequest);
+      if (error) return { ok: false, error };
+    }
+    // CAN-8019: the name before the write, to reissue the grant on a rename.
+    const before =
+      isRecord(request) && typeof request.id === 'string'
+        ? (await this.ensureFile()).activities.find(
+            (activity) => activity.id === request.id,
+          )
+        : undefined;
+    // A snapshot: the write below updates the stored record in place.
+    const nameBefore = before?.name;
+    const updated = await this.updateUnguarded(
+      withoutArtifactRepublish(request),
+      authorize,
+      callerContext,
+      trusted,
+    );
+    if (!updated.ok || !updated.activity) return updated;
+    // A11: only a person's editor manages the grant. A write from anyone
+    // else (an agent, the CLI, Remote Control) never reissues it; one that
+    // changes what a bound automation does already dropped the binding in
+    // its own write (see `updateUnguarded`). Name, enabled and schedule
+    // changes keep it.
+    if (trusted.personEditor !== true) return updated;
+    return this.applyArtifactRepublishRequest(
+      updated,
+      updated.activity.id,
+      artifactRequest,
+      nameBefore,
+    );
+  }
+
+  /**
+   * CAN-8019: the grant writes a person's editor save asks for, after the
+   * automation itself is saved. The hosted calls run outside the mutation
+   * queue; each binding change is one queued file write, and a binding it
+   * drops is owed a revocation in that same write (see `writeFile`).
+   *
+   * - `null` turns the option off: the binding is cleared.
+   * - A new artifact, or the same one while refused, creates a grant and
+   *   binds it; a failure keeps the old binding (marked refused when it is
+   *   the same artifact and the server was reached).
+   * - A rename reissues the grant so the viewer's label follows, but only
+   *   for the account that holds the binding (D8), and never while the gate
+   *   is closed; D5 returns the old grant with its old label, which the
+   *   issue revokes first.
+   * - Anything else makes no network call.
+   */
+  private async applyArtifactRepublishRequest(
+    response: Extract<AutomationMutationResponse, { ok: true }>,
+    id: string,
+    requested: AutomationArtifactRepublishRequest | null | undefined,
+    nameBefore: string | undefined,
+  ): Promise<AutomationMutationResponse> {
+    const current = (await this.ensureFile()).activities.find(
+      (activity) => activity.id === id,
+    );
+    if (!current) return response;
+    const binding = current.artifactRepublish;
+    if (requested === null) {
+      if (!binding) return response;
+      const cleared = await this.writeArtifactRepublishBinding(id, () => null);
+      return cleared ? { ...response, activity: cleared } : response;
+    }
+    const renamed =
+      binding !== undefined &&
+      nameBefore !== undefined &&
+      artifactRepublishGrantLabel(nameBefore) !==
+        artifactRepublishGrantLabel(current.name);
+    const artifactId = requested?.artifactId ?? binding?.artifactId;
+    if (artifactId === undefined) return response;
+    const sameArtifact = binding?.artifactId === artifactId;
+    const chosen =
+      requested !== undefined &&
+      (!sameArtifact || binding?.refusedAt !== undefined);
+    const reissue = !chosen && renamed && sameArtifact;
+    if (!chosen && !reissue) return response;
+    if (!isArtifactRepublishEligible(current))
+      return {
+        ...response,
+        artifactRepublishFailure: { kind: 'failed_precondition' },
+      };
+    // A rename alone never moves the grant to another account, and a closed
+    // gate leaves the binding as it is, unmarked: nothing was revoked.
+    if (reissue && (await this.grantAccountId()) !== binding?.accountId)
+      return response;
+    // A workflow an agent last wrote, or one whose authorship can't be
+    // read, isn't known to be the person's setup, so it gets no grant until
+    // the person saves it themselves. A rename alone chose nothing: the
+    // binding keeps its grant and label, unmarked, and the port still
+    // refuses its runs.
+    const refusal = await this.grantDeps.workflowAuthorshipRefusal(current);
+    if (refusal !== null)
+      return reissue
+        ? response
+        : {
+            ...response,
+            artifactRepublishFailure: {
+              kind: 'failed_precondition',
+              code: refusal,
+            },
+          };
+    const startGrantId = binding?.grantId;
+    // CAN-8220: what the person bound, read before the call. A rename keeps
+    // the workflow content the person bound before; it chose nothing new.
+    const startAction = boundActionKey(current.action);
+    const workflowContentHash = reissue
+      ? binding?.workflowContentHash
+      : await this.grantDeps.workflowContentHash(current);
+    const outcome = await issueArtifactRepublishGrant(this.grantDeps, {
+      activityId: id,
+      name: current.name,
+      artifactId,
+      nonce: randomUUID(),
+      ...(workflowContentHash === undefined ? {} : { workflowContentHash }),
+    });
+    if (outcome.ok) {
+      const bound = await this.bindIssuedGrant(
+        id,
+        { grantId: startGrantId, action: startAction },
+        outcome.binding,
+      );
+      return bound ? { ...response, activity: bound } : response;
+    }
+    // A failed reissue for the bound artifact keeps the binding, marked so
+    // the editor shows it and saving again retries (A5). A closed gate or a
+    // server without the operations reached nothing, so nothing is marked.
+    if (sameArtifact && outcome.failure.kind !== 'capability_unavailable') {
+      const refusedAt = new Date().toISOString();
+      const marked = await this.writeArtifactRepublishBinding(id, (existing) =>
+        existing ? { ...existing, refusedAt } : null,
+      );
+      if (marked) response = { ...response, activity: marked };
+    }
+    return { ...response, artifactRepublishFailure: outcome.failure };
+  }
+
+  /** The account the grant calls would run as, or null while the gate is closed. */
+  private async grantAccountId(): Promise<string | null> {
+    try {
+      return (await this.grantDeps.requireAccount()).accountId;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Binds a freshly issued grant, but only while the binding still names the
+   * grant the save started from and the automation still does what it did
+   * then (`start.action`, its normalized action). When the automation was
+   * deleted, turned off, rebound or given another action while the call ran,
+   * the new grant is owed a revocation instead, in this same write, so it is
+   * never left live and unbound. The action check matters on a first bind
+   * (CAN-8220): with no binding yet, a write that changed the action dropped
+   * nothing, so the grant id alone can't tell.
+   */
+  private bindIssuedGrant(
+    id: string,
+    start: { readonly grantId: string | undefined; readonly action: string },
+    issued: AutomationArtifactRepublishBinding,
+  ): Promise<ScheduledActivity | undefined> {
+    return this.enqueueMutation(async () => {
+      const file = await this.ensureFile();
+      const activity = file.activities.find((entry) => entry.id === id);
+      if (
+        activity &&
+        activity.artifactRepublish?.grantId === start.grantId &&
+        boundActionKey(activity.action) === start.action &&
+        isArtifactRepublishEligible(activity)
+      ) {
+        activity.artifactRepublish = issued;
+        await this.persistAndNotify(file);
+        return cloneActivity(activity);
+      }
+      const bound = grantsOf(file.activities).has(issued.grantId);
+      const owed = file.pendingGrantRevocations ?? [];
+      if (!bound && !owed.some((entry) => entry.grantId === issued.grantId)) {
+        file.pendingGrantRevocations = [
+          ...owed,
+          {
+            accountId: issued.accountId,
+            artifactId: issued.artifactId,
+            grantId: issued.grantId,
+          },
+        ];
+        await this.persistAndNotify(file);
+      }
+      return activity ? cloneActivity(activity) : undefined;
+    });
+  }
+
+  /**
+   * One queued write of an activity's binding: `next` gets the stored
+   * binding and answers the new one, or null to clear it. Answers the
+   * stored activity, or undefined when it is gone.
+   */
+  private writeArtifactRepublishBinding(
+    id: string,
+    next: (
+      existing: AutomationArtifactRepublishBinding | undefined,
+    ) => AutomationArtifactRepublishBinding | null,
+  ): Promise<ScheduledActivity | undefined> {
+    return this.enqueueMutation(async () => {
+      const file = await this.ensureFile();
+      const activity = file.activities.find((entry) => entry.id === id);
+      if (!activity) return undefined;
+      const value = next(activity.artifactRepublish);
+      if (value === null) delete activity.artifactRepublish;
+      else activity.artifactRepublish = value;
+      await this.persistAndNotify(file);
+      return cloneActivity(activity);
+    });
+  }
+
+  /**
+   * CAN-8019, step 6: a run's republish was refused by the server
+   * (`grantRequired` or `not_found`). Marked only while the binding still
+   * names the grant the run used, so a rename or artifact change during the
+   * run never marks the new grant. It never stops a later run from trying.
+   */
+  markArtifactRepublishRefused(id: string, grantId: string): Promise<void> {
+    return this.writeArtifactRepublishBinding(id, (existing) => {
+      if (!existing) return null;
+      if (existing.grantId !== grantId) return existing;
+      return { ...existing, refusedAt: new Date().toISOString() };
+    }).then(() => undefined);
+  }
+
+  /** CAN-8019, step 6: a run published; clears `refusedAt`, refreshes the title. */
+  recordArtifactRepublishPublished(
+    id: string,
+    grantId: string,
+    artifactTitle: string,
+  ): Promise<void> {
+    return this.writeArtifactRepublishBinding(id, (existing) => {
+      if (!existing) return null;
+      if (existing.grantId !== grantId) return existing;
+      const next = { ...existing, artifactTitle };
+      delete next.refusedAt;
+      return next;
+    }).then(() => undefined);
+  }
+
+  /** Test seam: the hosted grant calls. */
+  setArtifactRepublishGrantDeps(deps: ArtifactRepublishGrantDeps): void {
+    this.grantDeps = deps;
+  }
+
+  /**
+   * CAN-8019 (A6): sends owed revocations for the signed-in account and
+   * drops each that succeeded or the server no longer knows. Never blocks a
+   * write; at most one sweep runs, and without `force` at most once a minute.
+   */
+  retryGrantRevocations(
+    options: { readonly force?: boolean } = {},
+  ): Promise<void> {
+    // A forced retry (sign-in, startup, a newly owed revocation) runs once
+    // more after a sweep already in flight, which may have read less.
+    if (this.grantRevocationSweep)
+      return options.force === true
+        ? this.grantRevocationSweep.then(() =>
+            this.retryGrantRevocations(options),
+          )
+        : this.grantRevocationSweep;
+    if (
+      options.force !== true &&
+      Date.now() - this.grantRevocationSweptAt < GRANT_REVOCATION_RETRY_MS
+    )
+      return Promise.resolve();
+    const sweep = (async (): Promise<void> => {
+      this.grantRevocationSweptAt = Date.now();
+      const pending = [
+        ...((await this.ensureFile()).pendingGrantRevocations ?? []),
+      ];
+      const done = new Set<string>();
+      for (const entry of pending)
+        if (
+          (await revokeArtifactRepublishGrant(this.grantDeps, entry)) === 'done'
+        )
+          done.add(entry.grantId);
+      if (done.size === 0) return;
+      await this.enqueueMutation(async () => {
+        const file = await this.ensureFile();
+        file.pendingGrantRevocations = (
+          file.pendingGrantRevocations ?? []
+        ).filter((entry) => !done.has(entry.grantId));
+        await this.writeFile(file);
+      });
+    })()
+      .catch((error: unknown) =>
+        logMainProcessError('Failed to revoke republish grants', error),
+      )
+      .finally(() => {
+        this.grantRevocationSweep = null;
+      });
+    this.grantRevocationSweep = sweep;
+    return sweep;
   }
 
   private async updateUnguarded(
@@ -4066,6 +4916,9 @@ export class AutomationsService {
       if (!activity) return { ok: false, error: 'Activity not found.' };
       if (authorize && !(await authorize(cloneActivity(activity))))
         return { ok: false, error: 'Activity not found.' };
+      // CAN-8147: a shared install never writes over a newer save.
+      const installRefusal = scheduleInstallWriteRefusal(activity);
+      if (installRefusal) return { ok: false, error: installRefusal };
       // CAN-6183: the server record is authoritative for a cloud schedule,
       // and a location this version doesn't know is never rewritten here.
       if (!firesLocally(activity)) return locationRefusal(activity);
@@ -4369,6 +5222,24 @@ export class AutomationsService {
             return { ok: false, error: refusal };
           }
         }
+        // CAN-8174: the record as this update would store it, checked in
+        // the queue before anything is released or written.
+        if (trusted.botScheduleLimit) {
+          const next = cloneActivity(activity);
+          next.action = effectiveAction;
+          next.enabled = effectiveEnabled;
+          next.executionContext =
+            bindingContext ??
+            (effectiveGlobal
+              ? candidate.executionContext
+              : activity.executionContext);
+          const limitRefusal = await this.botScheduleLimitRefusal(
+            file.activities,
+            next,
+            activity,
+          );
+          if (limitRefusal) return { ok: false, error: limitRefusal };
+        }
         // CAN-5782: nothing can refuse the update past here.
         if (
           trusted.releasesOwnedPipeline &&
@@ -4376,7 +5247,7 @@ export class AutomationsService {
         )
           return { ok: false, error: WORKFLOW_RELEASE_FAILED };
         // What the cache goes back to when the write below fails.
-        const stored = cloneActivity(activity);
+        const stored = cloneStoredActivity(activity);
         // Only after the refusal: a refused update records nothing.
         if (
           resourceContextEnabled() &&
@@ -4412,6 +5283,26 @@ export class AutomationsService {
             activity.action,
             normalizedRequestedAction,
           );
+          // CAN-8019 (A11): only a person's editor may change what a bound
+          // automation does and keep its standing grant. Anyone else's change
+          // drops the binding in this same write, which owes its revocation.
+          // Both sides resolve saved worktree references: agent writes arrive
+          // canonicalized to the UUID a stored legacy name resolves to.
+          if (
+            trusted.personEditor !== true &&
+            activity.artifactRepublish !== undefined &&
+            !isDeepStrictEqual(
+              normalizeAutomationAction(
+                automationActionWithCurrentWorktreeReferences(activity.action),
+              ),
+              normalizeAutomationAction(
+                automationActionWithCurrentWorktreeReferences(
+                  normalizedRequestedAction,
+                ),
+              ),
+            )
+          )
+            delete activity.artifactRepublish;
           activity.action = normalizedRequestedAction;
           if (clearsSharedPipelineReview) {
             delete activity.sharedPipelineReview;
@@ -4450,6 +5341,12 @@ export class AutomationsService {
         else if (trusted.agentAuthor)
           activity.agentAuthor = trusted.agentAuthor;
         activity.updatedAt = new Date().toISOString();
+        recordScheduleWrite(
+          stored,
+          activity,
+          scheduleWriteAuthor(trusted),
+          automationActionWithCurrentWorktreeReferences,
+        );
         if (scheduleActionOrNameChanged || request.enabled !== undefined) {
           activity.nextRunAt = nextRunForEnabledActivity(
             activity,
@@ -4553,6 +5450,7 @@ export class AutomationsService {
     request: AutomationDeleteRequest,
     authorize?: (activity: ScheduledActivity) => Promise<boolean>,
     callerContext?: WorkspaceContext,
+    provenance: WorkflowProvenanceAuthor | null = DESKTOP_SCHEDULE_AUTHOR,
   ): Promise<AutomationMutationResponse> {
     if (!isRecord(request) || typeof request.id !== 'string') {
       return { ok: false, error: 'Automation id is required.' };
@@ -4598,6 +5496,7 @@ export class AutomationsService {
           workflowPipelineId,
           authorize,
           callerContext,
+          provenance,
         );
       if (isActivityRunning(file, request.id)) {
         return {
@@ -4658,8 +5557,9 @@ export class AutomationsService {
         return { ok: false, error: WORKFLOW_RELEASE_FAILED };
       // What the cache goes back to when the write below fails.
       const storedSuccessor =
-        successor === undefined ? undefined : cloneActivity(successor);
+        successor === undefined ? undefined : cloneStoredActivity(successor);
       const storedRuns = file.recentRuns;
+      const storedHistory = file.removedScheduleHistory;
       if (successor !== undefined) {
         successor.installedFrom = structuredClone(target.installedFrom);
         if (target.publicInstallContext !== undefined)
@@ -4672,6 +5572,12 @@ export class AutomationsService {
         successor.updatedAt = new Date().toISOString();
       }
       const [activity] = file.activities.splice(index, 1);
+      if (provenance)
+        file.removedScheduleHistory = archiveScheduleHistory(
+          storedHistory,
+          [activity],
+          provenance,
+        );
       file.recentRuns = file.recentRuns.filter(
         (run) => run.activityId !== request.id,
       );
@@ -4681,15 +5587,10 @@ export class AutomationsService {
         if (successor !== undefined && storedSuccessor !== undefined) {
           file.activities[file.activities.indexOf(successor)] = storedSuccessor;
         }
-        if (
-          storedSuccessor !== undefined ||
-          request.pendingUsageLimitResumeOnly ||
-          isUsageResumeAction(activity.action)
-        ) {
-          file.activities.splice(index, 0, activity);
-          file.recentRuns = storedRuns;
-          await handoff?.undo();
-        }
+        file.activities.splice(index, 0, activity);
+        file.recentRuns = storedRuns;
+        file.removedScheduleHistory = storedHistory;
+        await handoff?.undo();
         throw error;
       }
       this.enabledIntentRevisions.delete(activity.id);
@@ -4737,6 +5638,7 @@ export class AutomationsService {
     pipelineId: string,
     authorize: ((activity: ScheduledActivity) => Promise<boolean>) | undefined,
     callerContext: WorkspaceContext | undefined,
+    provenance: WorkflowProvenanceAuthor | null,
   ): Promise<AutomationMutationResponse> {
     // A sourceless schedule tied to a project may run its project's workflow
     // of that ID instead: it goes only when it runs this one, and stays when
@@ -4793,15 +5695,23 @@ export class AutomationsService {
         return { ok: false, error: WORKFLOW_DELETE_FAILED };
     }
     const ids = new Set(schedules.map((schedule) => schedule.id));
-    const { activities, recentRuns } = file;
+    const { activities, recentRuns, removedScheduleHistory } = file;
     file.activities = activities.filter((entry) => !ids.has(entry.id));
     file.recentRuns = recentRuns.filter((run) => !ids.has(run.activityId));
+    if (provenance)
+      file.removedScheduleHistory = archiveScheduleHistory(
+        removedScheduleHistory,
+        schedules,
+        provenance,
+        pipelineId,
+      );
     try {
       await this.persistAndNotify(file);
     } catch (error) {
       // Memory follows disk, which still has the schedules.
       file.activities = activities;
       file.recentRuns = recentRuns;
+      file.removedScheduleHistory = removedScheduleHistory;
       throw error;
     }
     for (const id of ids) this.enabledIntentRevisions.delete(id);
@@ -4871,7 +5781,7 @@ export class AutomationsService {
         };
       }
       const converted: ScheduledActivity = {
-        ...cloneActivity(activity),
+        ...cloneStoredActivity(activity),
         action: replacement.action,
         executionContext:
           activity.executionContext ?? replacement.executionContext,
@@ -4880,6 +5790,12 @@ export class AutomationsService {
       // A global pipeline takes no run restriction; `save` checked it is the
       // one the chat action implies, which converting back restores.
       delete converted.targetRequirement;
+      recordScheduleWrite(
+        activity,
+        converted,
+        CONVERSION_SCHEDULE_AUTHOR,
+        automationActionWithCurrentWorktreeReferences,
+      );
       try {
         file.activities[index] = converted;
         await this.writeFile(file);
@@ -4953,6 +5869,7 @@ export class AutomationsService {
 
   async approveSharedPipelineReview(
     request: ApproveAutomationSharedPipelineReviewRequest,
+    provenance: WorkflowProvenanceAuthor = DESKTOP_SCHEDULE_AUTHOR,
   ): Promise<ApproveAutomationSharedPipelineReviewResponse> {
     if (!isRecord(request) || typeof request.id !== 'string') {
       return { ok: false, error: 'Automation id is required.' };
@@ -5044,6 +5961,7 @@ export class AutomationsService {
       };
       const targetRefusal = await this.targetCompatibilityRefusal(candidate);
       if (targetRefusal) return { ok: false as const, error: targetRefusal };
+      const stored = cloneStoredActivity(activity);
       const approvalTime = new Date();
       const consumedOneTimeReviewSlot =
         activity.schedule.kind === 'one_time' &&
@@ -5083,8 +6001,22 @@ export class AutomationsService {
       ) {
         activity.enabled = false;
       }
-      activity.updatedAt = new Date().toISOString();
-      await this.persistAndNotify(file);
+      activity.updatedAt = approvalTime.toISOString();
+      recordScheduleEdit(
+        stored,
+        activity,
+        provenance,
+        automationActionWithCurrentWorktreeReferences,
+      );
+      try {
+        await this.persistAndNotify(file);
+      } catch (error) {
+        // The persisted pin and pending review are still current after a
+        // failed replacement. Restore the history with them so approval can retry.
+        const index = file.activities.indexOf(activity);
+        if (index !== -1) file.activities[index] = stored;
+        throw error;
+      }
       return { ok: true as const, activity: cloneActivity(activity) };
     });
     if (!approved.ok || request.runNow !== true) return approved;
@@ -5300,6 +6232,138 @@ export class AutomationsService {
       this.notifyRunWatchers(run);
       controller.abort();
       return { ok: true, run: cloneRun(run) };
+    });
+  }
+
+  /**
+   * BOTS-56: what of `botId`'s schedules (made by it or targeting it, the
+   * CAN-8174 rule) can still run: each enabled one, and each run that has
+   * not dispatched yet.
+   */
+  async countBotScheduleActivity(botId: string): Promise<number> {
+    return this.enqueueMutation(async () => {
+      const file = await this.ensureFile();
+      let count = 0;
+      const owned = new Set<string>();
+      for (const activity of file.activities) {
+        if (!(await this.belongsToBot(activity, botId))) continue;
+        owned.add(activity.id);
+        if (activity.enabled) count += 1;
+      }
+      for (const run of file.recentRuns)
+        if (
+          owned.has(run.activityId) &&
+          run.status === 'running' &&
+          run.cancellable &&
+          this.cancellableRuns.has(run.id)
+        )
+          count += 1;
+      return count;
+    });
+  }
+
+  /** BOTS-56: the IDs of every schedule `botId` made or that targets it. */
+  async botScheduleIds(botId: string): Promise<string[]> {
+    return this.enqueueMutation(async () => {
+      const ids: string[] = [];
+      for (const activity of (await this.ensureFile()).activities)
+        if (await this.belongsToBot(activity, botId)) ids.push(activity.id);
+      return ids;
+    });
+  }
+
+  /**
+   * BOTS-56: turn off each of `botId`'s enabled schedules, as a person's
+   * turn-off would, and cancel its runs that have not dispatched yet.
+   * Records what it turned off in `attempt`, for {@link restoreBotSchedules};
+   * changes nothing once `attempt` has ended.
+   */
+  async turnOffBotSchedules(
+    botId: string,
+    attempt: BotScheduleTurnOffAttempt,
+  ): Promise<void> {
+    await this.enqueueMutation(async () => {
+      if (attempt.signal.aborted) return;
+      const file = await this.ensureFile();
+      if (attempt.signal.aborted) return;
+      let turnedOff = 0;
+      const owned = new Set<string>();
+      for (const activity of file.activities) {
+        if (!(await this.belongsToBot(activity, botId))) continue;
+        owned.add(activity.id);
+        if (!activity.enabled) continue;
+        activity.enabled = false;
+        delete activity.nextRunAt;
+        activity.updatedAt = new Date().toISOString();
+        const enabledIntentRevision =
+          (this.enabledIntentRevisions.get(activity.id) ?? 0) + 1;
+        this.enabledIntentRevisions.set(activity.id, enabledIntentRevision);
+        attempt.turnedOff.push({ id: activity.id, enabledIntentRevision });
+        turnedOff += 1;
+      }
+      const canceled: ScheduledActivityRun[] = [];
+      for (const run of file.recentRuns) {
+        const controller = this.cancellableRuns.get(run.id);
+        if (
+          !owned.has(run.activityId) ||
+          run.status !== 'running' ||
+          !run.cancellable ||
+          !controller
+        )
+          continue;
+        run.status = 'canceled';
+        run.cancellable = false;
+        run.completedAt = new Date().toISOString();
+        run.durationMs = Math.max(
+          0,
+          Date.parse(run.completedAt) - Date.parse(run.startedAt),
+        );
+        run.error = 'Canceled before dispatch: the Bot is being archived.';
+        const activity = file.activities.find(
+          (entry) => entry.id === run.activityId,
+        );
+        if (activity) this.applyRunResult(activity, run);
+        await this.archive.appendRun(run);
+        this.cancellableRuns.delete(run.id);
+        controller.abort();
+        canceled.push(run);
+      }
+      if (turnedOff > 0 || canceled.length > 0)
+        await this.persistAndNotify(file);
+      for (const run of canceled) this.notifyRunWatchers(run);
+    });
+  }
+
+  /**
+   * BOTS-56, after a failed archive: turn back on each schedule
+   * {@link turnOffBotSchedules} turned off in `attempt`, unless it was
+   * changed since (its enabled intent moved) or removed. Queued after every
+   * turn-off of the attempt, so it also undoes one the archive stopped
+   * waiting for. Call it after the attempt's signal is aborted.
+   */
+  async restoreBotSchedules(attempt: BotScheduleTurnOffAttempt): Promise<void> {
+    await this.enqueueMutation(async () => {
+      const turnedOff = attempt.turnedOff.splice(0);
+      if (turnedOff.length === 0) return;
+      const file = await this.ensureFile();
+      const now = new Date();
+      let changed = false;
+      for (const { id, enabledIntentRevision } of turnedOff) {
+        const activity = file.activities.find((entry) => entry.id === id);
+        if (
+          !activity ||
+          activity.enabled ||
+          (this.enabledIntentRevisions.get(id) ?? 0) !== enabledIntentRevision
+        )
+          continue;
+        activity.enabled = true;
+        activity.nextRunAt = nextRunForEnabledActivity(activity, file, now);
+        if (!activity.enabled) delete activity.nextRunAt;
+        activity.updatedAt = now.toISOString();
+        this.enabledIntentRevisions.set(id, enabledIntentRevision + 1);
+        changed = true;
+      }
+      if (changed) await this.persistAndNotify(file);
     });
   }
 
@@ -5556,7 +6620,7 @@ export class AutomationsService {
           )
             continue;
 
-          const candidate = cloneActivity(activity);
+          const candidate = cloneStoredActivity(activity);
           if (decision.kind === 'defer') {
             candidate.schedule = {
               ...activity.schedule,
@@ -6286,13 +7350,15 @@ export class AutomationsService {
     const executionContext = backgroundExecutionContextEnabled()
       ? activity.executionContext
       : undefined;
-    const action =
+    const interpolatedAction =
       ifCommandOutput !== undefined
         ? interpolateAutomationActionIfCommandOutput(
             activity.action,
             ifCommandOutput,
           )
         : activity.action;
+    const action =
+      automationActionWithCurrentWorktreeReferences(interpolatedAction);
     const packageOverlay =
       action.type === 'app_advisor_prompt' ||
       action.type === 'standalone_prompt' ||
@@ -6325,7 +7391,12 @@ export class AutomationsService {
         const appAdvisorModel = namesConcreteAutomationModel(action)
           ? undefined
           : namesInheritingAutomationAgent(action)
-            ? await resolveAppAdvisorDefaultModel(preferences)
+            ? (
+                await resolveBotChatStartSelection(
+                  preferences,
+                  APP_ADVISOR_PROJECT_ID,
+                )
+              ).model
             : preferences.appAdvisorModel;
         const { model, providerType, executionHarness, modelConfig } =
           resolveAutomationPromptModelSettings(
@@ -7020,7 +8091,11 @@ export class AutomationsService {
           const current = (await readUsageLimitedChats()).find(
             (entry) =>
               entry.projectId === target.projectId &&
-              entry.worktreeId === target.worktreeId &&
+              isSavedWorktreeReference(
+                target.projectId,
+                target.worktreeId,
+                entry.worktreeId,
+              ) &&
               entry.chatId === target.chatId,
           );
           const createdAt = Date.parse(activity.createdAt);
@@ -7094,6 +8169,7 @@ export class AutomationsService {
           tabOptions,
           {
             model: action.model,
+            approvalCompatibleDefault: true,
             modelConfig: action.modelConfig,
             planMode: action.planMode,
             approvalMode: action.approvalMode,
@@ -7449,9 +8525,13 @@ export class AutomationsService {
     const workspaceId = target.workspaceId;
     let cwd: string;
     if (target.kind === 'task') {
-      if (!workspace.worktrees.some((entry) => entry.id === target.taskId))
+      const worktreeId = worktreeIdForSavedReference(
+        workspaceId,
+        target.taskId,
+      );
+      if (!workspace.worktrees.some((entry) => entry.uuid === worktreeId))
         throw new Error(PIPELINE_TARGET_TASK_MISSING_ERROR);
-      cwd = this.resolveWorktreeCwd(workspaceId, target.taskId, action.repoId);
+      cwd = this.resolveWorktreeCwd(workspaceId, worktreeId, action.repoId);
     } else {
       // The configured source folder, not its main checkout: dispatch
       // authorizes the run against the project's configured roots, and the
@@ -7906,7 +8986,10 @@ export class AutomationsService {
   async sourcelessScheduleRuns(
     activity: ScheduledActivity,
   ): Promise<'project' | 'stored' | 'unknown'> {
-    const { action } = activity;
+    // Look in the checkout the fire runs in: saved references resolve first.
+    const action = automationActionWithCurrentWorktreeReferences(
+      activity.action,
+    );
     if (
       action.type !== 'worktree_pipeline' ||
       action.pipelineSource !== undefined
@@ -7964,7 +9047,7 @@ export class AutomationsService {
     }
     const projectEvent = scheduleRunEvent(pipelineInfo.triggerTypes ?? []);
     if (projectEvent === 'unsupported')
-      throw new ScheduledWorkflowRefusal(SCHEDULE_DISPATCH_REQUIRED_MESSAGE);
+      throw new ScheduledWorkflowRefusal(SCHEDULE_TRIGGER_REQUIRED_MESSAGE);
     // A project file is written outside the editor's save, so nothing marks a
     // person's approval of it (CAN-5782).
     if (projectEvent === 'workflow')
@@ -8001,7 +9084,7 @@ export class AutomationsService {
       throw new Error('Workflow is not a stored workflow.');
     }
     if (scheduleRunEvent(getTriggerTypes(data.content.on)) === 'unsupported')
-      throw new ScheduledWorkflowRefusal(SCHEDULE_DISPATCH_REQUIRED_MESSAGE);
+      throw new ScheduledWorkflowRefusal(SCHEDULE_TRIGGER_REQUIRED_MESSAGE);
     return {
       pipeline: data.content,
       storedPipelineRemoteId: data.info.remoteId ?? data.info.id,
@@ -8039,15 +9122,19 @@ export class AutomationsService {
     if (workspace.type === 'cowork') {
       throw new Error('Cannot target a worktree in a cowork project.');
     }
+    const currentWorktreeId = worktreeIdForSavedReference(
+      workspaceId,
+      existingWorktreeId,
+    );
     const worktree = workspace.worktrees.find(
-      (entry) => entry.id === existingWorktreeId,
+      (entry) => entry.uuid === currentWorktreeId,
     );
     if (!worktree) {
       throw new Error(
         `Worktree "${existingWorktreeId}" was not found in project "${workspaceId}".`,
       );
     }
-    return worktree.id;
+    return worktree.uuid;
   }
 
   private async createReadyWorktree(
@@ -8069,8 +9156,11 @@ export class AutomationsService {
     if (workspace.type === 'cowork') {
       throw new Error('Cannot create a worktree for a cowork project.');
     }
-    const existingWorktreeIds = workspace.worktrees.map(
-      (worktree) => worktree.id,
+    const baseWorktreeId = action.baseWorktreeId
+      ? worktreeIdForSavedReference(workspaceId, action.baseWorktreeId)
+      : undefined;
+    const existingWorktreeIds = workspace.worktrees.map((worktree) =>
+      worktreeNameOf(worktree),
     );
     let lastSetupPhase = 'reserving';
     let setupFailureReason: WorktreeGitFailedEvent['failureReason'];
@@ -8130,7 +9220,7 @@ export class AutomationsService {
           ? await createSingleRepoWorktree({
               workspaceId: workspaceId,
               existingWorktreeIds,
-              baseWorktreeId: action.baseWorktreeId,
+              baseWorktreeId,
               baseBranch,
               existingBranch,
               getWindow: this.surfaces.getMainWindow,
@@ -8142,7 +9232,7 @@ export class AutomationsService {
           : await createMultiRepoWorktree({
               workspaceId: workspaceId,
               existingWorktreeIds,
-              baseWorktreeId: action.baseWorktreeId,
+              baseWorktreeId,
               baseBranch,
               existingBranch,
               getWindow: this.surfaces.getMainWindow,
@@ -8239,10 +9329,12 @@ export class AutomationsService {
   private normalizeFile(file: AutomationsFile): AutomationsFile {
     const now = new Date();
     const normalized: AutomationsFile = {
-      version: 1,
-      updatedAt: file.updatedAt,
-      activities: file.activities.map(cloneActivity),
+      ...file,
+      activities: file.activities.map(cloneStoredActivity),
       recentRuns: trimRecentRuns(file.recentRuns.map(cloneRun)),
+      ...(file.pendingGrantRevocations
+        ? { pendingGrantRevocations: [...file.pendingGrantRevocations] }
+        : {}),
     };
     const restartedAt = now.toISOString();
     const recovered: ScheduledActivityRun[] = [];
@@ -8350,10 +9442,12 @@ export class AutomationsService {
     file: AutomationsFile,
   ): Promise<AutomationsFile> {
     const reconciled: AutomationsFile = {
-      version: 1,
-      updatedAt: file.updatedAt,
-      activities: file.activities.map(cloneActivity),
+      ...file,
+      activities: file.activities.map(cloneStoredActivity),
       recentRuns: file.recentRuns.map(cloneRun),
+      ...(file.pendingGrantRevocations
+        ? { pendingGrantRevocations: [...file.pendingGrantRevocations] }
+        : {}),
     };
     for (let index = 0; index < reconciled.recentRuns.length; index += 1) {
       const hotRun = reconciled.recentRuns[index];
@@ -8381,6 +9475,7 @@ export class AutomationsService {
         this.persistedScheduledMessageContributors =
           scheduledMessageContributors(file.activities);
       }
+      this.persistedGrants ??= grantsOf(file.activities);
       const normalized = this.normalizeFile(
         await this.reconcileArchivedTerminalRuns(file),
       );
@@ -8405,22 +9500,39 @@ export class AutomationsService {
     if (pending.length > 0) await Promise.all(pending);
   }
 
+  /**
+   * Reads the file and takes its schedule history as the committed
+   * snapshot, unless a write committed while it read: that write's snapshot
+   * is newer than what this read may have seen.
+   */
   private async readFile(): Promise<AutomationsFile> {
+    const writesBefore = this.committedWrites;
+    const file = await this.readFileFromDisk();
+    if (this.committedWrites === writesBefore)
+      this.committedProvenance = committedScheduleProvenance(file);
+    return file;
+  }
+
+  private async readFileFromDisk(): Promise<AutomationsFile> {
     try {
       const raw = await readFile(getAutomationsFilePath(), 'utf8');
       const parsed = JSON.parse(raw) as unknown;
       if (!isRecord(parsed) || parsed.version !== 1) {
         return emptyAutomationsFile();
       }
+      const removedScheduleHistory = normalizeRemovedScheduleHistory(
+        parsed.removedScheduleHistory,
+      );
       return {
         version: 1,
+        ...(removedScheduleHistory && { removedScheduleHistory }),
         updatedAt:
           typeof parsed.updatedAt === 'string'
             ? parsed.updatedAt
             : new Date().toISOString(),
         activities: Array.isArray(parsed.activities)
           ? parsed.activities.filter(isPersistedActivity).map((record) => {
-              const activity = cloneActivity(record);
+              const activity = cloneStoredActivity(record);
               if (activity.enabled && isUsageResumeAction(activity.action)) {
                 activity.schedule = capUsageResumeSchedule(
                   activity.schedule,
@@ -8435,6 +9547,17 @@ export class AutomationsService {
               parsed.recentRuns.filter(isPersistedRun).map(cloneRun),
             )
           : [],
+        ...(Array.isArray(parsed.pendingGrantRevocations)
+          ? {
+              pendingGrantRevocations: parsed.pendingGrantRevocations
+                .filter(isPendingGrantRevocation)
+                .map((entry) => ({
+                  accountId: entry.accountId,
+                  artifactId: entry.artifactId,
+                  grantId: entry.grantId,
+                })),
+            }
+          : {}),
       };
     } catch (error) {
       if (
@@ -8456,12 +9579,33 @@ export class AutomationsService {
     const filePath = getAutomationsFilePath();
     const dir = dirname(filePath);
     await mkdir(dir, { recursive: true });
+    // CAN-8019: a cloud schedule or an Orchestrator automation holds no
+    // binding, so moving one there or changing its kind drops it; any grant
+    // this write stops binding is owed a revocation, recorded here (A6).
+    for (const activity of file.activities)
+      if (activity.artifactRepublish && !isArtifactRepublishEligible(activity))
+        delete activity.artifactRepublish;
+    const grantsBefore = this.persistedGrants ?? new Map();
+    const grantsAfter = grantsOf(file.activities);
+    const pendingBefore = file.pendingGrantRevocations ?? [];
+    const pendingGrantRevocations = withDroppedGrants(
+      pendingBefore,
+      grantsBefore,
+      grantsAfter,
+    );
     const payload: AutomationsFile = {
-      version: 1,
+      ...file,
       updatedAt: new Date().toISOString(),
       activities: file.activities,
       recentRuns: trimRecentRuns(file.recentRuns),
+      ...(pendingGrantRevocations.length > 0
+        ? { pendingGrantRevocations }
+        : {}),
     };
+    // `...file` keeps the file's other fields (CAN-7409); the owed list is
+    // only this write's, so an emptied or re-bound one is not written back.
+    if (pendingGrantRevocations.length === 0)
+      delete payload.pendingGrantRevocations;
     const previousContributors =
       this.persistedScheduledMessageContributors ?? new Map();
     const nextContributors = scheduledMessageContributors(payload.activities);
@@ -8480,7 +9624,19 @@ export class AutomationsService {
       renamed = true;
       file.updatedAt = payload.updatedAt;
       file.recentRuns = payload.recentRuns;
+      file.pendingGrantRevocations = pendingGrantRevocations;
+      this.persistedGrants = grantsAfter;
+      // Never blocks the write: a newly owed revocation goes out at once,
+      // older ones at most once a minute.
+      const added = pendingGrantRevocations.some(
+        (entry) =>
+          !pendingBefore.some((before) => before.grantId === entry.grantId),
+      );
+      if (pendingGrantRevocations.length > 0)
+        void this.retryGrantRevocations({ force: added });
       this.persistedScheduledMessageContributors = nextContributors;
+      this.committedWrites += 1;
+      this.committedProvenance = committedScheduleProvenance(payload);
       notifyScheduledMessageChanges(
         changedScheduledMessageTargets(previousContributors, nextContributors),
       );
@@ -8657,7 +9813,7 @@ export class AutomationsService {
       );
       if ('ok' in placed) return placed;
       const localEnabled = pending?.localEnabled ?? activity.enabled;
-      const original = cloneActivity(activity);
+      const original = cloneStoredActivity(activity);
       const passed = activity.lastScheduledFor;
       const values = {
         owner,

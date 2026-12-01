@@ -20,6 +20,7 @@ import {
   loadShareablePluginCatalog,
   resolveShareablePluginRefs,
 } from '../plugins/shareable-plugin-resolution';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 type ConfiguredPromptFilesystemDispatcher = Pick<
   DesktopCanopyDispatcher,
@@ -79,6 +80,7 @@ export async function resolveConfiguredPrompt(args: {
     return { prompt: args.interpolateText?.(args.prompt) ?? args.prompt };
   }
 
+  await guardBotEntry(args.projectId);
   const roots = await readExecutionRoots(args.projectId, args.worktreeId);
   const cwd = resolveWorktreeCwd(
     args.projectId,
@@ -144,8 +146,9 @@ export async function resolveConfiguredPrompt(args: {
         throw new Error(
           'A referenced repository is unavailable at the execution target.',
         );
-      const rootReal = await realpath(root.absolutePath);
       absolutePath = join(root.absolutePath, ref.relativePath);
+      await guardBotEntry(args.projectId, [absolutePath]);
+      const rootReal = await realpath(root.absolutePath);
       const targetReal = await realpath(absolutePath).catch(() => {
         throw new Error(`Referenced file is missing: ${ref.relativePath}`);
       });

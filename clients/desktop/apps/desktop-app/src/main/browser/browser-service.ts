@@ -23,6 +23,12 @@ import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { BrowserScratchOwner } from '@canopy/desktop-shared/node/browser-profiles/owned-scratch';
 import { browserTaskOwnerIds } from '@canopy/desktop-shared/node/browser-profiles/owners';
 import {
+  browserTaskOwnerKey,
+  currentBrowserTaskScope,
+  sameBrowserTaskOwner,
+} from '@canopy/desktop-shared/node/browser-profiles/scope-references';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
   IPC_CHANNELS,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
   type AppLinkBrowserEvent,
@@ -95,7 +101,6 @@ import type {
   BrowserProfileUsage,
 } from '@canopy/protocol/browser-profiles';
 import {
-  browserTaskScopeTuple,
   isBrowserProfileSelection,
   isProfileId,
   type BrowserTaskScope,
@@ -318,6 +323,7 @@ import {
 import {
   prepareChosenDestination,
   prepareWorkspaceDestination,
+  type CopyDestination,
 } from './files/workspace-copy';
 import { requestChatApproval } from '../approvals/approval-session-registry';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
@@ -337,6 +343,7 @@ import {
   type BrowserFileInputTarget,
 } from '@canopy/desktop-shared/types';
 import { denyPermission, onPermissionDenied } from './permission-denials';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 /** A host window is still resizing this long after its last `resize`. */
 const HOST_RESIZE_ACTIVE_MS = 400;
@@ -2719,7 +2726,11 @@ export class BrowserService {
       );
     for (const tab of preview.tabs) {
       let snapshot: BrowserSessionSnapshot | undefined;
-      await this.mutateWorktreeState(tab.projectId, tab.worktreeId, (state) => {
+      const worktreeId = worktreeIdForSavedReference(
+        tab.projectId,
+        tab.worktreeId,
+      );
+      await this.mutateWorktreeState(tab.projectId, worktreeId, (state) => {
         const current = state.snapshots.get(tab.browserId);
         if (
           current?.profile?.resolvedProfileId !== preview.profileId ||
@@ -2795,7 +2806,7 @@ export class BrowserService {
       binding.runtimeGeneration === owner.runtimeGeneration &&
       binding.taskIncarnationId === owner.taskIncarnationId &&
       !!snapshot.taskScope &&
-      JSON.stringify(snapshot.taskScope) === JSON.stringify(owner.taskScope)
+      sameBrowserTaskOwner(snapshot.taskScope, owner.taskScope)
     );
   }
   async scratchOwnerSnapshot(
@@ -2806,7 +2817,7 @@ export class BrowserService {
       return this.matchesScratchOwner(owner)
         ? this.sessions.get(owner.browserId)?.snapshot
         : undefined;
-    const ids = browserTaskOwnerIds(owner.taskScope);
+    const ids = browserTaskOwnerIds(currentBrowserTaskScope(owner.taskScope));
     const loaded = await loadWorktreeBrowserStateAsync(
       ids.projectId,
       ids.worktreeId,
@@ -2856,12 +2867,13 @@ export class BrowserService {
     const defaults: BrowserProfileUsage['defaults'] = [];
     for (const slot of slots) {
       if (slot.lifecycle !== 'active') continue;
+      const scope = currentBrowserTaskScope(slot.scope);
       if (
         slot.defaultSelection.kind === 'named' &&
         slot.defaultSelection.profileId === profileId
       )
-        defaults.push(slot.scope);
-      const { projectId, worktreeId } = browserTaskOwnerIds(slot.scope);
+        defaults.push(scope);
+      const { projectId, worktreeId } = browserTaskOwnerIds(scope);
       const key = worktreeKey(projectId, worktreeId);
       const rejected = this.rejectedWorktreeStates.get(key);
       if (rejected !== undefined)
@@ -4817,13 +4829,23 @@ export class BrowserService {
           message: 'Only a finished download can be saved.',
         },
       };
-    let root: string;
+    let destination: CopyDestination;
     try {
-      root = (
+      const root = (
         this.options.resolveWorkspaceRoot ??
         ((target: BrowserTaskFilesScope): string =>
           resolveWorktreeCwd(target.projectId, target.worktreeId))
       )(scope);
+      await guardBotEntry(scope.projectId, [root]);
+      const prepared = await prepareWorkspaceDestination(root, request.path);
+      if (!prepared.ok) return { ok: false, error: prepared.error };
+      destination = prepared.destination;
+      await guardBotEntry(scope.projectId, [
+        join(
+          root,
+          relative(destination.containmentRoot ?? root, destination.path),
+        ),
+      ]);
     } catch {
       return {
         ok: false,
@@ -4833,9 +4855,6 @@ export class BrowserService {
         },
       };
     }
-    const prepared = await prepareWorkspaceDestination(root, request.path);
-    if (!prepared.ok) return { ok: false, error: prepared.error };
-    const { destination } = prepared;
     if (destination.exists && !request.overwrite)
       return {
         ok: false,
@@ -8142,20 +8161,33 @@ export class BrowserService {
         attached ??= await (
           this.options.chatAttachmentPaths ?? transcriptAttachmentPaths
         )(approvalChat).catch((): undefined => undefined);
-        const resolved = attached
-          ? attachmentUploadSource(
-              (
-                this.options.resolveAttachmentsFolder ??
-                ((target): string =>
-                  resolveAgentAttachmentsDir(
-                    target.projectId,
-                    target.worktreeId,
-                  ))
-              )(approvalChat),
-              file.attachmentId,
-              attached,
-            )
+        const folder = attached
+          ? (
+              this.options.resolveAttachmentsFolder ??
+              ((target): string =>
+                resolveAgentAttachmentsDir(target.projectId, target.worktreeId))
+            )(approvalChat)
           : undefined;
+        // A custom Bot's attachments sit in its own home (CAN-7410): nothing
+        // is uploaded out of it before the Bot entry guard passes.
+        const guarded =
+          folder === undefined ||
+          (await guardBotEntry(approvalChat.projectId, [folder]).then(
+            () => true,
+            () => false,
+          ));
+        if (!guarded)
+          return refuse(
+            sequence,
+            browserInputError(
+              'file_not_eligible',
+              "This chat's attachments could not be read.",
+            ),
+          );
+        const resolved =
+          attached && folder !== undefined
+            ? attachmentUploadSource(folder, file.attachmentId, attached)
+            : undefined;
         if (!resolved?.ok)
           return refuse(
             sequence,
@@ -10290,11 +10322,11 @@ export class BrowserService {
         'operation_conflict',
         'Browser temporary data cannot be removed before task retirement commits.',
       );
-    const key = browserTaskScopeTuple(scope);
+    const key = browserTaskOwnerKey(scope);
     await this.profileData.scratch.cleanup(
       (owner) =>
         owner.taskIncarnationId === incarnationId &&
-        browserTaskScopeTuple(owner.taskScope) === key,
+        browserTaskOwnerKey(owner.taskScope) === key,
     );
   }
 

@@ -33,7 +33,7 @@ jest.mock('../../lib/main-process-logging', () => ({
 const mockAntigravity: {
   supported: boolean;
   installed: boolean;
-  enabled: boolean;
+  enabled: boolean | undefined;
   /** Holds the next status read until released. */
   gate: Promise<void> | null;
 } = { supported: true, installed: false, enabled: true, gate: null };
@@ -50,7 +50,7 @@ jest.mock('../../antigravity/connection', () => ({
       phase: 'idle',
     };
   },
-  isAntigravityConnectionEnabled: (): Promise<boolean> =>
+  readAntigravityConnectionEnabled: (): Promise<boolean | undefined> =>
     Promise.resolve(mockAntigravity.enabled),
 }));
 // Linux and macOS pin an Antigravity CLI; Windows doesn't.
@@ -93,6 +93,7 @@ jest.mock('../../models/model-registry', () => ({
   broadcastModelRegistryUpdated: (): void => mockRegistryBroadcast(),
 }));
 
+import { setAntigravitySignIn } from '../../antigravity/account';
 import { subscribeDesktopSessionSnapshotInvalidation } from '../../services/desktop-session-snapshot-invalidation';
 import {
   deriveProviderSetupState,
@@ -107,11 +108,13 @@ import {
 
 beforeEach(() => {
   resetProviderSetupFactsForTesting();
+  setAntigravitySignIn('unknown');
   mockNotify.mockClear();
   mockCursorStatus.mockClear();
   mockOpenCodeArtifact.mockClear();
   mockCatalogListeners.length = 0;
   mockAntigravity.installed = false;
+  mockAntigravity.enabled = true;
   mockAntigravity.gate = null;
   mockAntigravityPinned = true;
   mockStatusReads.mockClear();
@@ -162,6 +165,34 @@ describe('provider setup state', () => {
     // Nothing checked yet says nothing.
     expect(derive(undefined)).toBeUndefined();
     expect(derive(undefined, true)).toBe('ready');
+  });
+
+  it('asks for Google sign-in only after an authentication-required response', async () => {
+    mockAntigravity.installed = true;
+    await refreshProviderSetupFacts();
+    for (const state of ['connected', 'unknown', 'required'] as const) {
+      setAntigravitySignIn(state);
+      expect(
+        peekRemoteControlProviderSetup({ antigravity: false }).antigravity,
+      ).toBe(state === 'required' ? 'signed_out' : 'unavailable');
+    }
+  });
+
+  it('offers another check when the Google connection preference cannot be read', async () => {
+    mockAntigravity.installed = true;
+    mockAntigravity.enabled = undefined;
+    setAntigravitySignIn('required');
+    await refreshProviderSetupFacts();
+    for (const available of [false, true]) {
+      expect(
+        peekRemoteControlProviderSetup({ antigravity: available }).antigravity,
+      ).toBe('unavailable');
+    }
+    mockAntigravity.enabled = false;
+    await refreshProviderSetupFacts();
+    expect(
+      peekRemoteControlProviderSetup({ antigravity: false }).antigravity,
+    ).toBe('disabled');
   });
 
   it('projects what it knows at once and reads the rest in the background, without launching a provider', async () => {
@@ -366,7 +397,9 @@ describe('the wire and the pickers', () => {
     ).toBe('Install the Antigravity CLI in Settings on the paired computer.');
     expect(
       modelPickerHarnessSetupReason('antigravity', 'unavailable', paired),
-    ).toBe('Connect your personal Google account on the paired computer.');
+    ).toBe(
+      'Check Antigravity in Settings on the paired computer and refresh models.',
+    );
     expect(modelPickerHarnessSetupReason('copilot', 'disabled', paired)).toBe(
       'Connect GitHub Copilot in Settings on the paired computer.',
     );

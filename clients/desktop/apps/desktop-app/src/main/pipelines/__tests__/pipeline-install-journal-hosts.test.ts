@@ -516,57 +516,107 @@ describe('pipeline install journal on every host (CAN-7058)', () => {
     },
   );
 
-  it('replays a committed marker clear without rolling back the definition', async () => {
-    const id = 'committed-marker';
-    const previous = yaml('Before');
-    const next = yaml('After');
-    seedDefinition(id, previous);
-    const clearMarker = jest.fn().mockImplementationOnce(() => {
-      throw new Error('interrupted before marker cleanup');
-    });
-    const environment = {
-      ...pipelineInstallJournalEnvironment,
-      clearInstalledPipelineMarker: clearMarker,
-    };
-    const installer = createPipelineInstallJournal(environment);
-    const intent = await installer.beginPipelineInstallIntent('automation');
-    await intent.noteDefinition({
-      definitionId: id,
-      change: 'replaced',
-      contentHash: sha(next),
-    });
-    const saved = saveStoredPipeline({
-      id,
-      name: 'Installed',
-      description: '',
-      icon: '',
-      content: parsePipelineText(next),
-      rawContent: next,
-    });
-    if (!saved.success || !saved.data) throw new Error(saved.error);
-    const { revision } = saved.data;
-    const marker = { definitionId: id, revision };
-    await expect(intent.finish([marker])).rejects.toMatchObject({
-      name: 'PipelineInstallCleanupPendingError',
-    });
-    expect(clearMarker).toHaveBeenCalledWith(marker);
-    expect(installer.isPipelineDefinitionClaimed(id)).toBe(true);
+  it.each([
+    { withProvenance: false, withSubscription: false, version: 3 },
+    { withProvenance: false, withSubscription: true, version: 4 },
+    { withProvenance: true, withSubscription: false, version: 6 },
+    { withProvenance: true, withSubscription: true, version: 6 },
+  ])(
+    'replays a committed marker clear (provenance: $withProvenance, subscription: $withSubscription)',
+    async ({ withProvenance, withSubscription, version }) => {
+      const id = 'committed-marker';
+      const previous = yaml('Before');
+      const next = yaml('After');
+      seedDefinition(id, previous);
+      const clearMarker = jest.fn().mockImplementationOnce(() => {
+        throw new Error('interrupted before marker cleanup');
+      });
+      const recordSubscription = jest.fn();
+      const environment = {
+        ...pipelineInstallJournalEnvironment,
+        clearInstalledPipelineMarker: clearMarker,
+        recordCommittedSubscription: recordSubscription,
+      };
+      const installer = createPipelineInstallJournal(environment);
+      const intent = await installer.beginPipelineInstallIntent(
+        withSubscription ? 'shared' : withProvenance ? 'curated' : 'automation',
+      );
+      await intent.noteDefinition({
+        definitionId: id,
+        change: 'replaced',
+        contentHash: sha(next),
+      });
+      const saved = saveStoredPipeline({
+        id,
+        name: 'Installed',
+        description: '',
+        icon: '',
+        content: parsePipelineText(next),
+        rawContent: next,
+      });
+      if (!saved.success || !saved.data) throw new Error(saved.error);
+      const { revision } = saved.data;
+      const event = {
+        change: 'edited',
+        actor: { kind: 'system', reason: 'install' },
+        via: 'desktop',
+        at: '2026-11-26T00:00:00.000Z',
+      } as const;
+      const marker = {
+        definitionId: id,
+        revision,
+        ...(withProvenance && { event }),
+      };
+      const subscription = withSubscription
+        ? {
+            remoteId: 'shared-workflow',
+            localId: id,
+            sourceKind: 'shared' as const,
+            contentHash: sha(next),
+          }
+        : undefined;
+      await expect(intent.finish([marker], subscription)).rejects.toMatchObject(
+        {
+          name: 'PipelineInstallCleanupPendingError',
+        },
+      );
+      expect(clearMarker).toHaveBeenCalledWith(marker);
+      expect(installer.isPipelineDefinitionClaimed(id)).toBe(true);
 
-    cpSync(electronRoot(), daemonRoot(), { recursive: true });
-    const before = stamps(daemonRoot());
-    const daemon = daemonJournal();
-    await daemon.recoverInterruptedPipelineInstalls();
-    expect(stamps(daemonRoot())).toEqual(before);
-    expect(daemon.isPipelineDefinitionClaimed(id)).toBe(true);
+      const intents = join(electronRoot(), 'pipeline-install-intents');
+      const file = readdirSync(intents).find((name) => name.endsWith('.json'));
+      if (!file) throw new Error('Expected a committed receipt');
+      // Earlier readers set aside committed clears at version 5 or below, and
+      // leave records with a version greater than 5.
+      expect(
+        JSON.parse(readFileSync(join(intents, file), 'utf8')),
+      ).toMatchObject({
+        version,
+        markerClears: [marker],
+        ...(subscription && { subscription }),
+      });
 
-    await createPipelineInstallJournal(
-      environment,
-    ).recoverInterruptedPipelineInstalls();
-    expect(clearMarker.mock.calls).toEqual([[marker], [marker]]);
-    expect(hostState(electronRoot(), id).document).toBe(next);
-    expect(tree(join(electronRoot(), 'pipeline-install-intents'))).toEqual({});
-    expect(getStoredPipeline(id).data?.info.revision).toBe(revision);
-  });
+      cpSync(electronRoot(), daemonRoot(), { recursive: true });
+      const before = stamps(daemonRoot());
+      const daemon = daemonJournal();
+      await daemon.recoverInterruptedPipelineInstalls();
+      expect(stamps(daemonRoot())).toEqual(before);
+      expect(daemon.isPipelineDefinitionClaimed(id)).toBe(true);
+
+      await createPipelineInstallJournal(
+        environment,
+      ).recoverInterruptedPipelineInstalls();
+      expect(clearMarker.mock.calls).toEqual([[marker], [marker]]);
+      expect(recordSubscription.mock.calls).toEqual(
+        subscription ? [[subscription, 'replay']] : [],
+      );
+      expect(hostState(electronRoot(), id).document).toBe(next);
+      expect(tree(join(electronRoot(), 'pipeline-install-intents'))).toEqual(
+        {},
+      );
+      expect(getStoredPipeline(id).data?.info.revision).toBe(revision);
+    },
+  );
 
   it('sets an unreadable record aside the same way on both hosts', async () => {
     const intentId = randomUUID();

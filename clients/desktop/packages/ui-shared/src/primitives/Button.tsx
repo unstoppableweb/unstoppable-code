@@ -27,6 +27,9 @@ import {
 import { KbdChip } from './KbdChip';
 import { ButtonHrefAnchor, type ButtonLinkProps } from './button-href';
 import { BusyLayers, type BusyLayersPresentation } from './busy-layers';
+import { QuietAwareActionButton } from './quiet-secondary-buttons';
+
+export { QuietSecondaryButtons } from './quiet-secondary-buttons';
 
 /**
  * The five button looks (design decision, 2026-11-18). `primary` is the one
@@ -86,7 +89,8 @@ interface ButtonLoadingProps {
   /**
    * While loading, the spinner alone takes the label's place, so the button
    * keeps its resting width. `loadingLabel` is then read to assistive
-   * technology only.
+   * technology only. A Settings row's control shows the spinner alone
+   * unless this is `false`, so the row's buttons keep their own width.
    */
   loadingSpinnerOnly?: boolean;
   /** Test hook for the spinner, scoped inside this button. */
@@ -294,7 +298,7 @@ export const DROPDOWN_INVALID_CLASS =
 // `hover:` and `active:`, so each disabled class below outranks the hover or
 // press class for the same property. Loader-equipped busy buttons can opt
 // into retaining their variant paint; disabled semantics still block presses.
-const BASE_CLASS_NAME = `focus-ring inline-flex [-webkit-tap-highlight-color:transparent] shrink-0 select-none items-center justify-center gap-1.5 font-medium transition-[opacity,transform,scale] ${BUTTON_PRESS_CLASS} before:absolute before:inset-x-0 before:content-[''] disabled:scale-100 disabled:cursor-not-allowed disabled:not-data-[busy-appearance=preserved]:shadow-none aria-disabled:scale-100 aria-disabled:cursor-not-allowed`;
+const BASE_CLASS_NAME = `focus-ring inline-flex [-webkit-tap-highlight-color:transparent] shrink-0 select-none items-center justify-center gap-1.5 transition-[opacity,transform,scale] ${BUTTON_PRESS_CLASS} before:absolute before:inset-x-0 before:content-[''] disabled:scale-100 disabled:cursor-not-allowed disabled:not-data-[busy-appearance=preserved]:shadow-none aria-disabled:scale-100 aria-disabled:cursor-not-allowed`;
 const ARIA_DISABLED_DIM_CLASS_NAME =
   'aria-disabled:not-data-[busy-appearance=preserved]:opacity-60';
 // A read-only value keeps its ink; only the hover fill is withheld.
@@ -347,6 +351,19 @@ const SIZE_CLASS_NAMES: Record<ButtonSize, string> = {
   lg: 'h-9 text-s',
   compact: 'h-7 text-xs',
   field: `h-7 text-xs ${DROPDOWN_INVALID_CLASS}`,
+};
+
+/**
+ * A button's label is medium. The field rectangle (`size="field"`, a
+ * dropdown) shows a value, so it reads at the regular weight of the value in
+ * a `TextInput` of the same height beside it (Daniil, 2026-11-26).
+ */
+const SIZE_WEIGHT_CLASS_NAMES: Record<ButtonSize, string> = {
+  sm: 'font-medium',
+  md: 'font-medium',
+  lg: 'font-medium',
+  compact: 'font-medium',
+  field: 'font-normal',
 };
 
 const SIZE_RADIUS_CLASS_NAMES: Record<ButtonSize, string> = {
@@ -566,7 +583,7 @@ export function buttonClassName({
   const heightClassName = multiline
     ? 'min-h-11 py-2 text-s'
     : `max-h-9 ${SIZE_CLASS_NAMES[size]}`;
-  return `${position}${BASE_CLASS_NAME} ${states} ${VARIANT_CLASS_NAMES[variant]} ${heightClassName} ${radiusClassName} ${contentSizeClassName} ${className}`;
+  return `${position}${BASE_CLASS_NAME} ${SIZE_WEIGHT_CLASS_NAMES[size]} ${states} ${VARIANT_CLASS_NAMES[variant]} ${heightClassName} ${radiusClassName} ${contentSizeClassName} ${className}`;
 }
 
 const CONTROL_RECIPES = {
@@ -690,38 +707,52 @@ export function Button(props: ButtonActionProps): JSX.Element;
 export function Button(
   props: ButtonHrefProps | ButtonActionProps,
 ): JSX.Element {
-  return props.href === undefined
-    ? renderActionButton(props)
-    : renderHrefButton(props);
+  return props.href === undefined ? (
+    <QuietAwareActionButton {...props} />
+  ) : (
+    renderHrefButton(props)
+  );
 }
 
-function renderActionButton({
-  variant = 'secondary',
-  size = 'md',
-  iconOnly = false,
-  iconShape = 'default',
-  leadingIcon = false,
-  fillRow = false,
-  groupHover = false,
-  pressedHover = false,
-  quietWhenDisabled = false,
-  readOnlyAppearance = false,
-  contentWidth = false,
-  busyAppearance = 'default',
-  touchArea,
-  railPlacement,
-  type = 'button',
-  className = '',
-  style,
-  children,
-  shortcut,
-  loading,
-  loadingLabel,
-  loadingSpinnerOnly,
-  spinnerTestId,
-  ref,
-  ...rest
-}: ButtonActionProps): JSX.Element {
+/**
+ * The action button's markup. `quietSecondary` is true in a Settings row's
+ * control; `QuietAwareActionButton` reads it and is the only caller.
+ */
+export function renderActionButton(
+  {
+    variant = 'secondary',
+    size = 'md',
+    iconOnly = false,
+    iconShape = 'default',
+    leadingIcon = false,
+    fillRow = false,
+    groupHover = false,
+    pressedHover = false,
+    quietWhenDisabled = false,
+    readOnlyAppearance = false,
+    contentWidth = false,
+    busyAppearance = 'default',
+    touchArea,
+    railPlacement,
+    type = 'button',
+    className = '',
+    style,
+    children,
+    shortcut,
+    loading,
+    loadingLabel,
+    loadingSpinnerOnly,
+    spinnerTestId,
+    ref,
+    ...rest
+  }: ButtonActionProps,
+  quietSecondary: boolean,
+): JSX.Element {
+  const shownVariant =
+    // A `field` button is a dropdown or picker, which keeps its field edge.
+    quietSecondary && variant === 'secondary' && size !== 'field'
+      ? 'ghost'
+      : variant;
   // A loading button reports its work: busy, and unavailable while busy.
   const props =
     loading === undefined
@@ -741,7 +772,16 @@ function renderActionButton({
         .filter(Boolean)
         .join(' ')
     : '';
+  // A row's ghost text button has no edge to show its inset, so it sits
+  // 2px closer to the row's right edge than a filled control would.
+  const rowEndAlign =
+    quietSecondary &&
+    !iconOnly &&
+    (shownVariant === 'ghost' || shownVariant === 'ghost-destructive')
+      ? 'last:-mr-0.5'
+      : '';
   const placementClassName = [
+    rowEndAlign,
     withShortcut ? SHORTCUT_END_PADDING_CLASS_NAMES[size] : '',
     className,
     railClasses,
@@ -756,8 +796,8 @@ function renderActionButton({
       ref={ref}
       type={type}
       className={buttonClassName({
-        variant,
-        size,
+        variant: shownVariant,
+        size: size,
         iconOnly,
         iconShape,
         leadingIcon,
@@ -768,7 +808,7 @@ function renderActionButton({
         contentWidth,
         touchArea,
         className: fillRow
-          ? `${FILL_ROW_CLASS_NAME} ${variant === 'link' || variant === 'cost-row-stack' || variant === 'cost-row-inline' ? '' : FILL_ROW_HOVER_CLASS_NAMES[variant]} ${placementClassName}`
+          ? `${FILL_ROW_CLASS_NAME} ${shownVariant === 'link' || shownVariant === 'cost-row-stack' || shownVariant === 'cost-row-inline' ? '' : FILL_ROW_HOVER_CLASS_NAMES[shownVariant]} ${placementClassName}`
           : placementClassName,
       })}
       style={fillRow ? { ...FILL_ROW_STYLE, ...style } : style}
@@ -786,7 +826,7 @@ function renderActionButton({
         <BusyLayers
           busy={loading}
           busyLabel={loadingLabel}
-          spinnerOnly={loadingSpinnerOnly}
+          spinnerOnly={loadingSpinnerOnly ?? quietSecondary}
           spinnerTestId={spinnerTestId}
         >
           {children}

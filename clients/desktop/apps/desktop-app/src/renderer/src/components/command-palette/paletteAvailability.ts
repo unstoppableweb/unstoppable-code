@@ -4,6 +4,10 @@ import {
 } from '@/lib/keyboardShortcuts';
 import { useChatStore } from '@/stores/chatStore';
 import { isCoworkChatTarget } from '@/lib/cowork';
+import {
+  pairedTaskBlocksCommand,
+  shownTaskProjectId,
+} from '@/lib/panels/paired-computer-support';
 
 export interface PaletteCommandAvailability {
   hasNormalSelectedWorktree: boolean;
@@ -12,11 +16,14 @@ export interface PaletteCommandAvailability {
   hasActiveChatTab: boolean;
   /** The active tab is a conversation, not a file. */
   hasActiveConversationTab?: boolean;
+  /** The project of the task the window shows, on any computer. */
+  shownTaskProjectId?: string | null;
 }
 
 export function getPaletteCommandAvailability(
   selectedWorktree: { projectId: string; worktreeId: string } | null,
   selectedWorktreeKey: string | null,
+  shownProjectId: string | null = shownTaskProjectId(useChatStore.getState()),
 ): PaletteCommandAvailability {
   const isCowork =
     selectedWorktree !== null && isCoworkChatTarget(selectedWorktree.projectId);
@@ -39,6 +46,7 @@ export function getPaletteCommandAvailability(
     hasActiveChatTab: Boolean(activeTabId),
     hasActiveConversationTab:
       activeTab !== undefined && activeTab.kind !== 'file',
+    shownTaskProjectId: selectedWorktree?.projectId ?? shownProjectId,
   };
 }
 
@@ -48,6 +56,12 @@ export function isPaletteCommandAvailable(
   paletteCommandIds: readonly CommandId[],
 ): boolean {
   if (!paletteCommandIds.includes(definition.id)) {
+    return false;
+  }
+
+  // A task on another computer lists none of the commands for the panels it
+  // hides (CAN-7769).
+  if (pairedTaskBlocksCommand(definition.id, availability.shownTaskProjectId)) {
     return false;
   }
 

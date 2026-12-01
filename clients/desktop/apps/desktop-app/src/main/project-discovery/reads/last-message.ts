@@ -138,7 +138,9 @@ export function finalAssistantMessageInTurn(
     const message = page.messages[index];
     if (!message || !finalMessageIds.includes(message.id)) continue;
     if (serializeVisibleReadMessage(message, turn.id)?.role === 'assistant')
-      return message;
+      // A Bot's silent reply (BOTS-05) is not a reply: the turn has none, so
+      // it never counts as the last reply or answers a reply wait.
+      return message.silent === true ? undefined : message;
   }
   return undefined;
 }

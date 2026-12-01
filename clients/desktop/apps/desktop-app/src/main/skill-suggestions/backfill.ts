@@ -45,6 +45,7 @@ import {
 import { buildTurnFingerprint, extendChatChain } from './recording';
 import type { SkillSuggestionsRegistry } from './registry';
 import type { TimeSlicer } from './time-slicer';
+import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 
 /**
  * First-scan backfill for repeat-task skill suggestions (CAN-385): a bounded,
@@ -464,7 +465,8 @@ export async function enumerateUserChats(
       ...manifestIds,
     ]);
     // Live copies first, so an archive never shadows them.
-    for (const worktreeId of Array.from(liveIds)) {
+    for (const storageKey of Array.from(liveIds)) {
+      const worktreeId = worktreeIdForStorageKey(projectId, storageKey);
       try {
         const tabs = await service.getCompatibilityTabs({
           projectId,
@@ -483,7 +485,8 @@ export async function enumerateUserChats(
         complete = false;
       }
     }
-    for (const worktreeId of Array.from(archiveIds)) {
+    for (const storageKey of Array.from(archiveIds)) {
+      const worktreeId = worktreeIdForStorageKey(projectId, storageKey);
       try {
         const archives = await service.getCompatibilityArchives({
           projectId,

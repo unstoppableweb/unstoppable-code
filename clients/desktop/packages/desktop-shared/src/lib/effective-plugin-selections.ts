@@ -971,7 +971,9 @@ export function hasLegacyAccountMcpRefs(
   selections: Pick<PluginSelectionTombstones, 'mcpServerRefs'> | undefined,
 ): boolean {
   return (selections?.mcpServerRefs ?? []).some(
-    (ref) => legacyAccountMcpConnectionId(ref.serverId) !== undefined,
+    (ref) =>
+      ref.owner === undefined &&
+      legacyAccountMcpConnectionId(ref.serverId) !== undefined,
   );
 }
 
@@ -982,7 +984,10 @@ function normalizeAccountMcpRefs(
   const dropped: McpServerRef[] = [];
   const mapped: McpServerRef[] = [];
   for (const ref of refs) {
-    if (legacyAccountMcpConnectionId(ref.serverId) === undefined) {
+    if (
+      ref.owner !== undefined ||
+      legacyAccountMcpConnectionId(ref.serverId) === undefined
+    ) {
       mapped.push(ref);
       continue;
     }

@@ -39,6 +39,10 @@ import {
 
 import { KEYED_RECEIPT_RETRY_WINDOW_MS } from '../../../kernel/keyed-receipt';
 import {
+  worktreeIdForSavedReference,
+  worktreeSavedReferences,
+} from '../../w5/worktree-storage-keys';
+import {
   OPERATION_LEDGER_RETENTION_INDEXES,
   migrateOperationLedgerDatabase,
   openOperationLedgerDatabase,
@@ -249,6 +253,25 @@ function parseNullableColumn<T>(
   return text === null ? null : parseColumn(schema, text);
 }
 
+function projectSavedWorktreeReference(
+  scope: CanopyWorkspaceScope,
+): CanopyWorkspaceScope {
+  const { workspaceId, worktreeId } = scope;
+  if (workspaceId === undefined || worktreeId === undefined) return scope;
+  const currentWorktreeId = worktreeIdForSavedReference(
+    workspaceId,
+    worktreeId,
+  );
+  return currentWorktreeId === worktreeId
+    ? scope
+    : { ...scope, worktreeId: currentWorktreeId };
+}
+
+function projectOperationScope(operation: OperationRecord): OperationRecord {
+  const scope = projectSavedWorktreeReference(operation.scope);
+  return scope === operation.scope ? operation : { ...operation, scope };
+}
+
 function asStatus(value: unknown): OperationStatus {
   return parseColumn(OperationStatusSchema, JSON.stringify(asText(value)));
 }
@@ -265,7 +288,9 @@ function toRecord(row: Row): OperationRecord {
     authorityId: asNullableText(row.authority_id),
     executionTargetId: asNullableText(row.execution_target_id),
     runtimeDelegationId: asNullableText(row.runtime_delegation_id),
-    scope: parseColumn(CanopyWorkspaceScopeSchema, asText(row.scope_json)),
+    scope: projectSavedWorktreeReference(
+      parseColumn(CanopyWorkspaceScopeSchema, asText(row.scope_json)),
+    ),
     origin: parseColumn(OperationOriginSchema, asText(row.origin_json)),
     owner: parseColumn(OperationOwnerSchema, asText(row.owner_json)),
     receipt: {
@@ -303,6 +328,7 @@ function toRecord(row: Row): OperationRecord {
 
 function toEvent(row: Row): OperationLedgerEvent {
   const previous = asNullableText(row.previous_status);
+  const operation = parseColumn(OperationRecordSchema, asText(row.record_json));
   return {
     sequence: asInteger(row.sequence),
     event: parseColumn(
@@ -311,7 +337,7 @@ function toEvent(row: Row): OperationLedgerEvent {
     ),
     previousStatus: previous === null ? null : asStatus(previous),
     occurredAt: asText(row.occurred_at),
-    operation: parseColumn(OperationRecordSchema, asText(row.record_json)),
+    operation: projectOperationScope(operation),
   };
 }
 
@@ -1250,6 +1276,16 @@ export class OperationLedger {
     for (const [field, column] of SCOPE_COLUMNS) {
       const value = query.scope?.[field];
       if (value === undefined) continue;
+      if (field === 'worktreeId') {
+        const workspaceId = query.scope?.workspaceId;
+        const references =
+          workspaceId === undefined
+            ? [value]
+            : worktreeSavedReferences(workspaceId, value);
+        where.push(`${column} IN (${references.map(() => '?').join(', ')})`);
+        values.push(...references);
+        continue;
+      }
       where.push(`${column} = ?`);
       values.push(value);
     }

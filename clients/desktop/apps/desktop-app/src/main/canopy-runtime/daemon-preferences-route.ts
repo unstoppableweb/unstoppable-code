@@ -5,6 +5,7 @@ import {
   type CanopyClientInstructionOptions,
   type CanopyEventDelivery,
   type CanopyEventsConnection,
+  type CanopyRuntimeIdentity,
 } from '@canopy/core-client';
 import {
   CORE_CONFIG_COMMITTED_EVENT,
@@ -34,9 +35,10 @@ import type {
  * that can hold `core.config.document.own`. Commit events come from
  * `core.events.subscribe` on the interface session, family `core.config`.
  *
- * Unselected: nothing constructs it until the flip, which also grants the
- * sessions their config grants and lets the runtime profiles serve the
- * document. It never opens, leases or starts a daemon. With no session open
+ * The preference store constructs it only under a daemon-owned preferences
+ * row (CAN-5722 F1c1), over `electron-daemon-access`'s session getters; the
+ * compiled rows keep preferences legacy. It never opens, leases or starts a
+ * daemon. With no session open
  * a call fails as `DAEMON_PREFERENCES_UNAVAILABLE_CODE` before anything is
  * sent, a definite refusal and never an unknown outcome, so a caller (the
  * preference outbox, CAN-7993) can hold the save and send it later. No call
@@ -46,6 +48,37 @@ import type {
 /** Nothing was sent: no daemon session, or this app is not its owner. */
 export const DAEMON_PREFERENCES_UNAVAILABLE_CODE =
   'core.config.daemonUnavailable';
+
+/**
+ * COMPATIBILITY DEBT (CAN-5722 item 12): another build's daemon refused the
+ * call as an operation it doesn't serve or grant, so nothing ran. Unavailable,
+ * so the outbox holds the save, but the daemon was reached: no health latch.
+ */
+export const DAEMON_PREFERENCES_ANOTHER_BUILD_CODE =
+  'core.config.daemonAnotherBuild';
+
+/** Nothing was sent: no owner session, as when this app isn't the daemon's owner. */
+export const DAEMON_PREFERENCES_OWNER_UNAVAILABLE_CODE =
+  'core.config.ownerUnavailable';
+
+/** A live session's daemon answered `unavailable`, as its write latch does (CAN-8139). */
+export const DAEMON_PREFERENCES_DEFERRED_CODE = 'core.config.daemonDeferred';
+
+const REACHED_REFUSAL_CODES: ReadonlySet<string> = new Set([
+  DAEMON_PREFERENCES_ANOTHER_BUILD_CODE,
+  DAEMON_PREFERENCES_OWNER_UNAVAILABLE_CODE,
+  DAEMON_PREFERENCES_DEFERRED_CODE,
+]);
+
+/**
+ * An `unavailable` refusal that doesn't show the daemon unreachable: its
+ * interface session reached it. Only the rest latch health.
+ */
+export function isReachedDaemonPreferencesRefusal(error: unknown): boolean {
+  if (!(error instanceof CanopyClientError)) return false;
+  const { code } = error.payload;
+  return code !== undefined && REACHED_REFUSAL_CODES.has(code);
+}
 
 /** While subscribed with no live stream, how often a new session is looked for. */
 export const DAEMON_PREFERENCES_EVENTS_RECHECK_MS = 250;
@@ -107,6 +140,11 @@ export interface DaemonPreferencesRouteOptions {
   readonly client: () => PreferencesDocumentSessionClient | null;
   /** The owner session's client; rejects while there is none. Read at each owner call. */
   readonly ownerClient: () => Promise<PreferencesDocumentOwnerClient>;
+  /**
+   * Whether the session's daemon is another build of this app (CAN-8121).
+   * Without it every refusal stays typed.
+   */
+  readonly isAnotherBuild?: (identity: CanopyRuntimeIdentity) => boolean;
   readonly log: { warn(message: string, error?: unknown): void };
 }
 
@@ -115,14 +153,64 @@ export interface DaemonPreferencesRoute extends PreferencesDocumentRoute {
   close(): Promise<void>;
 }
 
-function unavailable(message: string): CanopyClientError {
+function unavailable(
+  message: string,
+  code:
+    | typeof DAEMON_PREFERENCES_UNAVAILABLE_CODE
+    | typeof DAEMON_PREFERENCES_OWNER_UNAVAILABLE_CODE = DAEMON_PREFERENCES_UNAVAILABLE_CODE,
+): CanopyClientError {
   return new CanopyClientError({
     kind: 'unavailable',
-    code: DAEMON_PREFERENCES_UNAVAILABLE_CODE,
+    code,
     message,
     // Not `same_idempotency_key` or `never`: either reads as a write whose
     // outcome is unknown, and this one never left the app.
     retry: { kind: 'same_request' },
+  });
+}
+
+/**
+ * An older build lists no `core.config.document.*`, so its client refuses the
+ * call before sending it (`capability_unavailable`); one that lists it
+ * without the grant refuses at dispatch (`permission_denied`). The same build
+ * never does, so its refusal stays typed.
+ */
+function anotherBuildRefusal(
+  client: PreferencesDocumentSessionClient,
+  error: unknown,
+  isAnotherBuild: DaemonPreferencesRouteOptions['isAnotherBuild'],
+): CanopyClientError | null {
+  if (!(error instanceof CanopyClientError)) return null;
+  const { kind } = error.payload;
+  if (kind !== 'capability_unavailable' && kind !== 'permission_denied')
+    return null;
+  if (isAnotherBuild?.(client.identity) !== true) return null;
+  return new CanopyClientError({
+    kind: 'unavailable',
+    code: DAEMON_PREFERENCES_ANOTHER_BUILD_CODE,
+    message:
+      "The background service is another version of this app and can't save preferences yet.",
+    retry: { kind: 'same_request' },
+  });
+}
+
+/**
+ * A definite `unavailable` the daemon answered on a session still live: it
+ * was reached, so the refusal never latches health. A closed connection or
+ * an unknown outcome keeps its own error.
+ */
+function deferredByDaemon(
+  client: PreferencesDocumentSessionClient,
+  error: unknown,
+): CanopyClientError | null {
+  if (!(error instanceof CanopyClientError) || client.signal.aborted)
+    return null;
+  const { payload } = error;
+  if (payload.kind !== 'unavailable' || payload.retry.kind !== 'same_request')
+    return null;
+  return new CanopyClientError({
+    ...payload,
+    code: DAEMON_PREFERENCES_DEFERRED_CODE,
   });
 }
 
@@ -255,39 +343,70 @@ export function createDaemonPreferencesRoute(
     return client;
   }
 
+  /** An interface call; a reached daemon's refusal reads as nothing sent. */
+  function call<R>(
+    run: (client: PreferencesDocumentSessionClient) => Promise<R>,
+  ): Promise<R> {
+    return Promise.resolve().then(async () => {
+      const client = connected();
+      try {
+        return await run(client);
+      } catch (error) {
+        throw (
+          anotherBuildRefusal(client, error, options.isAnotherBuild) ??
+          deferredByDaemon(client, error) ??
+          error
+        );
+      }
+    });
+  }
+
   async function owner(): Promise<PreferencesDocumentOwnerClient> {
     try {
       return await options.ownerClient();
     } catch {
-      throw unavailable('No background service owner session is open.');
+      // Held, never latched: the owner session reaches only a daemon this
+      // process spawned, and the interface session reports reachability.
+      throw unavailable(
+        'No background service owner session is open.',
+        DAEMON_PREFERENCES_OWNER_UNAVAILABLE_CODE,
+      );
     }
   }
 
   return {
     clientInstanceId: options.clientInstanceId,
     ownerClientInstanceId: options.ownerClientInstanceId,
-    get: () =>
-      Promise.resolve().then(() =>
-        connected().query('core.config.document.get', {}),
-      ),
+    get: () => call((client) => client.query('core.config.document.get', {})),
     legacyClientLocal: () =>
-      Promise.resolve().then(() =>
-        connected().query('core.config.legacyClientLocal.get', {}),
-      ),
+      call((client) => client.query('core.config.legacyClientLocal.get', {})),
     update: (params, callOptions) =>
-      Promise.resolve().then(() =>
-        connected().instruction(
-          'core.config.document.update',
+      call((client) =>
+        client.instruction('core.config.document.update', params, callOptions),
+      ),
+    ownerUpdate: async (params, callOptions) => {
+      const client = await owner();
+      try {
+        return await client.instruction(
+          'core.config.document.ownerUpdate',
           params,
           callOptions,
-        ),
-      ),
-    ownerUpdate: async (params, callOptions) =>
-      (await owner()).instruction(
-        'core.config.document.ownerUpdate',
-        params,
-        callOptions,
-      ),
+        );
+      } catch (error) {
+        // The owner session reports no reachability, so neither does its refusal.
+        const payload =
+          error instanceof CanopyClientError ? error.payload : null;
+        if (
+          payload?.kind === 'unavailable' &&
+          payload.retry.kind === 'same_request'
+        )
+          throw new CanopyClientError({
+            ...payload,
+            code: DAEMON_PREFERENCES_OWNER_UNAVAILABLE_CODE,
+          });
+        throw error;
+      }
+    },
     acknowledgeLoadError: async (params) =>
       (await owner()).instruction('core.config.loadError.acknowledge', params),
     subscribe: (next) => {

@@ -14,6 +14,7 @@ import {
   type GitIgnoreHostPort,
   type ReadOnlyDirectoryInputs,
 } from '@canopy/core-runtime/node';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import {
   createRecordedWorkerGitHosts,
   GitRepositoryReadError,
@@ -26,6 +27,25 @@ import { CANOPY_IN_PROCESS_WORKER_TARGET_ID } from '@canopy/protocol/canopy-core
 export const TEAM_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 export const TEAM_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 
+export const LEGACY_WORKTREE_ID = 'task';
+export const LEGACY_WORKTREE_CREATED_AT = 'now';
+
+export function legacyWorktreeUuid(workspaceId: string): string {
+  return deriveWorktreeUuid(
+    workspaceId,
+    LEGACY_WORKTREE_ID,
+    LEGACY_WORKTREE_CREATED_AT,
+  );
+}
+
+export const WORKTREE_IDS = {
+  single: legacyWorktreeUuid('single'),
+  multi: legacyWorktreeUuid('multi'),
+  teamA: legacyWorktreeUuid('team-a'),
+  teamB: legacyWorktreeUuid('team-b'),
+  malformed: legacyWorktreeUuid('malformed'),
+};
+
 export const binding = (organizationId: string): Record<string, unknown> => ({
   type: 'organization',
   organizationId,
@@ -35,12 +55,12 @@ export const binding = (organizationId: string): Record<string, unknown> => ({
 });
 
 export const SCOPES = {
-  single: { workspaceId: 'single', worktreeId: 'task' },
-  multi: { workspaceId: 'multi', worktreeId: 'task' },
+  single: { workspaceId: 'single', worktreeId: WORKTREE_IDS.single },
+  multi: { workspaceId: 'multi', worktreeId: WORKTREE_IDS.multi },
   cowork: { workspaceId: 'cowork' },
-  teamA: { workspaceId: 'team-a', worktreeId: 'task' },
-  teamB: { workspaceId: 'team-b', worktreeId: 'task' },
-  malformed: { workspaceId: 'malformed', worktreeId: 'task' },
+  teamA: { workspaceId: 'team-a', worktreeId: WORKTREE_IDS.teamA },
+  teamB: { workspaceId: 'team-b', worktreeId: WORKTREE_IDS.teamB },
+  malformed: { workspaceId: 'malformed', worktreeId: WORKTREE_IDS.malformed },
 } as const;
 
 async function json(
@@ -64,7 +84,13 @@ async function file(
 }
 
 export function worktreeHome(dataRoot: string, workspaceId: string): string {
-  return paths.join(dataRoot, 'workspaces', workspaceId, 'worktrees', 'task');
+  return paths.join(
+    dataRoot,
+    'workspaces',
+    workspaceId,
+    'worktrees',
+    LEGACY_WORKTREE_ID,
+  );
 }
 
 /**
@@ -109,7 +135,13 @@ export async function seedFilesystemRecords(dataRoot: string): Promise<void> {
     if (type === 'cowork') continue;
     await json(dataRoot, `workspaces/${id}/worktrees.json`, {
       version: 1,
-      worktrees: [{ id: 'task', branchName: 'topic', createdAt: 'now' }],
+      worktrees: [
+        {
+          id: LEGACY_WORKTREE_ID,
+          branchName: 'topic',
+          createdAt: LEGACY_WORKTREE_CREATED_AT,
+        },
+      ],
     });
     await file(dataRoot, `workspaces/${id}/worktrees/task/README.md`, id);
   }

@@ -1,46 +1,48 @@
 import type { JSX, ReactNode } from 'react';
 import type { AccountSettingsPage } from '@canopy/protocol/settings';
-import {
-  DelayedLoadingPlaceholder,
-  Divider,
-  NoticeShapeProvider,
-  Skeleton,
-  ToggleSwitch,
-} from '@canopy/ui-shared/components';
-import { SettingsCard } from '@canopy/ui-shared/components/settings/SettingsCard';
+import { usePersonalCatalog } from '@canopy/ui-app/settings/account/personal-catalog-card';
 import { ProviderAuthPanel } from '@/components/auth/ProviderAuthPanel';
-import { brandText } from '@/lib/brand';
 import { CanopyCloudAccountSection } from '../CanopyCloudAccountSection';
 import { LinearKeyRow } from '../LinearKeyRow';
 import {
-  CategoryRows,
-  InAppNotificationRows,
-  OsNotificationRows,
-  PromotionalNotificationRows,
-  PromotionalNotificationsLoadFailedNotice,
+  NotifyAboutSection,
+  PromotionalNotificationsSection,
+  ShowNotificationsDeviceRows,
 } from '../NotificationDeviceSections';
 import { useNotificationSettings } from '../notification-settings';
-import { PersonalCatalogRows } from '../PersonalCatalogSettings';
-import { SettingsRow } from '../SettingsLayout';
+import { SettingsGroup, SettingsSection } from '../SettingsLayout';
+import {
+  DesktopPersonalProjectsSwitch,
+  useDeviceRowInHostedPage,
+} from './DesktopAccountDeviceSlots';
+import { useGitHubRowsInHostedPage } from './DesktopIntegrationsDeviceSlots';
+import { useNotificationRowsInHostedPage } from './DesktopNotificationsDeviceSlots';
 import {
   SlackMentionsFallback,
   type SlackFallbackHostState,
 } from './DesktopSlackSettings';
 
 /**
- * Desktop-only "On this computer" sections under a hosted account page
- * (rendered through the shared frame's `after` region). They hold what the
- * hosted page cannot: this computer's cloud sign-in, notification
- * preferences, GitHub sign-in, Linear key, the Slack mentions turn-off
+ * Desktop-only sections under a hosted account page (rendered through the
+ * shared frame's `after` region). They hold what is stored on this computer
+ * rather than in the account: this computer's cloud sign-in, notification
+ * preferences (only while the shared page is not showing them itself),
+ * GitHub sign-in, Linear key, the Slack mentions turn-off
  * fallback (the switch itself sits in the shared Slack section) and
  * personal-catalog choice.
  *
+ * No section is headed "On this computer": that heading said where a
+ * setting is stored, not what it does, and signed out it sat over the
+ * page's only content. Each section is named by its own rows, and the
+ * region keeps the name for assistive technology.
+ *
  * The sections read and write through `window.api` only, never the hosted
  * settings client or store, so they work signed out and while hosted data
- * loads or fails. They render as shared `SettingsCard` sections, the same
- * text-only heading and grouped rows as the hosted sections above them, so
- * "On this computer" reads as one more section of the page rather than a
- * second card style.
+ * loads or fails. One exception: turning Personal projects off also asks
+ * the web to remove the list, which only the hosted client can do; when
+ * that fails, the row says so. They render as shared `SettingsCard`
+ * sections, the same grouped rows as the hosted sections above them, so they
+ * read as more of the page rather than a second card style.
  */
 
 function DeviceSettingsRegion({
@@ -62,200 +64,144 @@ function DeviceSettingsRegion({
 }
 
 /**
- * A section body: the desktop rows, divided like a settings group. The rows
- * bring their own 12px inset; `data-settings-card-rows` tells the shared box
- * to drop its own vertical inset, as it does for shared rows.
+ * This computer's sign-in. The shared Account page shows it as the last row
+ * of its Profile section (`DesktopAccountDeviceSlots`); until that page shows
+ * (signed out, loading, failed), it shows here on its own, so signing in
+ * never needs the account.
  */
-function DeviceCardRows({
-  notice,
-  children,
+function AccountPageDeviceSettings({
+  page,
+  signInNeeded,
 }: {
-  notice?: ReactNode;
-  children: ReactNode;
-}): JSX.Element {
+  readonly page: AccountSettingsPage;
+  /** The page above is signed out, so this row asks to sign in. */
+  readonly signInNeeded: boolean;
+}): JSX.Element | null {
+  const inHostedPage = useDeviceRowInHostedPage('account');
+  if (inHostedPage) return null;
   return (
-    <div className="flex flex-col gap-3" data-settings-card-rows="">
-      {notice}
-      <div className="flex flex-col divide-y *:py-3">
-        {/* A notice inside a row is part of that row, not a card. */}
-        <NoticeShapeProvider shape="default">{children}</NoticeShapeProvider>
-      </div>
-    </div>
-  );
-}
-
-function AccountPageDeviceSettings(): JSX.Element {
-  return (
-    <DeviceSettingsRegion page="account">
-      <SettingsCard
-        title="On this computer"
-        testId="account-device-card-cloud-account"
+    <DeviceSettingsRegion page={page}>
+      <SettingsSection
+        ariaLabel="Sign in"
+        dataTestId="account-device-card-cloud-account"
       >
-        <DeviceCardRows>
-          <CanopyCloudAccountSection />
-        </DeviceCardRows>
-      </SettingsCard>
+        {/* Signed out this is the page: the centered sign-in. Otherwise the
+            row, in its own box. */}
+        <CanopyCloudAccountSection
+          presentation="switch-account"
+          signInNeeded={signInNeeded}
+          standalone
+        />
+      </SettingsSection>
     </DeviceSettingsRegion>
   );
 }
 
-function ProfilePageDeviceSettings(): JSX.Element | null {
+/**
+ * This computer's Personal projects switch, on its own while the shared
+ * Public profile page failed to show it among the account's rows. Signed out
+ * there is nothing to share the list with, so the page is its sign-in state
+ * alone; while the page loads, the row waits for its place in it. It is the
+ * same switch as in the shared page: turning it off removes the list from
+ * the web too.
+ */
+function ProfilePageDeviceSettings({
+  hostState,
+}: {
+  readonly hostState: SlackFallbackHostState;
+}): JSX.Element | null {
+  const inHostedPage = useDeviceRowInHostedPage('profile');
+  if (inHostedPage || hostState === 'signed_out' || hostState === 'loading')
+    return null;
+  return <ProfilePageDeviceRow />;
+}
+
+function ProfilePageDeviceRow(): JSX.Element | null {
+  // The removal only: the page that reads the list is the one that failed,
+  // and this row shows no count.
+  const catalog = usePersonalCatalog({ readList: false });
   // Nothing at all, not even the heading, while the catalog is hidden.
   return (
-    <PersonalCatalogRows
-      placement="public-profile"
-      renderFrame={({ notices, row }) => (
+    <DesktopPersonalProjectsSwitch
+      removeFromWeb={catalog.removeFromWeb}
+      removeFailure={catalog.removeError}
+      renderFrame={(row) => (
         <DeviceSettingsRegion page="profile">
-          <SettingsCard
-            title="On this computer"
-            subtitle="Only you can see your personal projects on the web. Project names and repository details can be sensitive."
-            testId="personal-catalog-settings"
+          <SettingsSection
+            ariaLabel="Personal projects"
+            dataTestId="personal-catalog-settings"
           >
-            <DeviceCardRows notice={notices}>{row}</DeviceCardRows>
-          </SettingsCard>
+            <SettingsGroup>{row}</SettingsGroup>
+          </SettingsSection>
         </DeviceSettingsRegion>
       )}
     />
   );
 }
 
-const noop = (): void => undefined;
-
-/** Plain notification rows the loading skeleton lays out. */
-const SAMPLE_NOTIFICATION_ROWS = [
-  {
-    label: 'Show in-app banners',
-    description: 'Banners inside the app for the events you choose below.',
-  },
-  {
-    label: 'Send OS notifications',
-    description:
-      'Native desktop notifications while the app is in the background.',
-  },
-  {
-    label: 'Skip when focused',
-    description: 'No OS notification while this window is in front.',
-  },
-] as const;
-
 /**
- * The notifications card while preferences load: the "On this computer"
- * card and its switch rows, from sample rows. No switch shows a value the
- * user did not choose: the skeleton draws over them unseen.
+ * This computer's notification rows. The shared Notifications page places
+ * them among the account's rows once it shows (see
+ * `DesktopNotificationsDeviceSlots`); until then (signed out, loading,
+ * failed) they show here on their own, under the same headings.
  */
-function NotificationsDeviceSkeleton(): JSX.Element {
-  return (
-    <DelayedLoadingPlaceholder slowNote="Still loading notification settings…">
-      <Skeleton
-        loading
-        label="Loading notification settings"
-        testId="account-device-settings-loading"
-      >
-        <SettingsCard title="On this computer">
-          <DeviceCardRows>
-            {SAMPLE_NOTIFICATION_ROWS.map((row) => (
-              <SettingsRow
-                key={row.label}
-                label={row.label}
-                description={row.description}
-                control={
-                  <ToggleSwitch
-                    checked={false}
-                    label={row.label}
-                    onChange={noop}
-                  />
-                }
-              />
-            ))}
-          </DeviceCardRows>
-        </SettingsCard>
-      </Skeleton>
-    </DelayedLoadingPlaceholder>
-  );
+function NotificationsPageDeviceSettings(): JSX.Element | null {
+  const inHostedPage = useNotificationRowsInHostedPage();
+  return inHostedPage ? null : <NotificationsDeviceRegion />;
 }
 
-function NotificationsPageDeviceSettings(): JSX.Element {
+function NotificationsDeviceRegion(): JSX.Element {
   const settings = useNotificationSettings();
   return (
     <DeviceSettingsRegion page="notifications">
-      {settings.loaded ? (
-        <>
-          <SettingsCard
-            title="On this computer"
-            testId="account-device-card-notifications"
-          >
-            <div data-testid="account-device-card-in-app-notifications">
-              <DeviceCardRows>
-                <InAppNotificationRows settings={settings} />
-              </DeviceCardRows>
-            </div>
-            <div data-testid="account-device-card-os-notifications">
-              <Divider />
-              <DeviceCardRows>
-                <OsNotificationRows settings={settings} />
-              </DeviceCardRows>
-            </div>
-          </SettingsCard>
-          {settings.activationJourneyEnabled ? (
-            <SettingsCard
-              title="Promotional notifications"
-              subtitle={`Tips and product news from ${brandText.appName}, sent as OS notifications. Agent, approval, and failure alerts are not affected.`}
-              testId="notifications-promotional-section"
-            >
-              <DeviceCardRows
-                notice={
-                  <PromotionalNotificationsLoadFailedNotice
-                    settings={settings}
-                  />
-                }
-              >
-                <PromotionalNotificationRows settings={settings} />
-              </DeviceCardRows>
-            </SettingsCard>
-          ) : null}
-          <SettingsCard
-            title="Categories"
-            subtitle={
-              <>
-                Which events show a banner and which send an OS notification.
-                Sounds set to <em>Default</em> use the default sound above.
-              </>
-            }
-            testId="account-device-card-notification-categories"
-          >
-            <DeviceCardRows>
-              <CategoryRows settings={settings} />
-            </DeviceCardRows>
-          </SettingsCard>
-        </>
-      ) : (
-        <NotificationsDeviceSkeleton />
-      )}
+      <SettingsSection
+        title="Show notifications"
+        headingId="notifications-device-show-heading"
+        dataTestId="account-device-card-notifications"
+      >
+        <SettingsGroup>
+          <ShowNotificationsDeviceRows settings={settings} />
+        </SettingsGroup>
+      </SettingsSection>
+      <NotifyAboutSection settings={settings} />
+      <PromotionalNotificationsSection settings={settings} />
     </DeviceSettingsRegion>
   );
 }
 
+/**
+ * This computer's Connections rows: the GitHub sign-in, on its own only while
+ * the shared page is not showing it in its GitHub card (see
+ * `DesktopIntegrationsDeviceSlots`), the Linear key and the Slack mentions
+ * turn-off fallback (the switch itself sits in the shared Slack section).
+ */
 function IntegrationsPageDeviceSettings({
   hostState,
 }: {
   readonly hostState: SlackFallbackHostState;
 }): JSX.Element {
+  const githubInHostedPage = useGitHubRowsInHostedPage();
   return (
     <DeviceSettingsRegion page="integrations">
-      <SettingsCard title="On this computer" testId="account-device-card-tools">
-        <div data-testid="account-device-card-github">
-          <DeviceCardRows>
-            <ProviderAuthPanel provider="github" layout="row" />
-          </DeviceCardRows>
-        </div>
-        <div data-testid="account-device-card-linear">
-          <Divider />
-          <DeviceCardRows>
-            <LinearKeyRow />
-          </DeviceCardRows>
-        </div>
-        <SlackMentionsFallback hostState={hostState} />
-      </SettingsCard>
+      {githubInHostedPage ? null : (
+        <SettingsSection
+          ariaLabel="GitHub"
+          dataTestId="account-device-card-github"
+        >
+          <SettingsGroup>
+            <ProviderAuthPanel provider="github" layout="card" />
+          </SettingsGroup>
+        </SettingsSection>
+      )}
+      <SettingsSection
+        ariaLabel="Linear"
+        dataTestId="account-device-card-linear"
+      >
+        <SettingsGroup>
+          <LinearKeyRow />
+        </SettingsGroup>
+      </SettingsSection>
+      <SlackMentionsFallback hostState={hostState} />
     </DeviceSettingsRegion>
   );
 }
@@ -272,7 +218,8 @@ export interface AccountDeviceSettingsProps {
 
 /**
  * This computer's settings for a hosted account page, or `null` for pages
- * without device content (Digests, Security, Billing and their detail
+ * without device content (Digests, Billing, whose device row needs the
+ * shared page, and their detail
  * routes, and Labs, Plugins and MCP servers, which desktop shows in its own
  * sections).
  */
@@ -282,15 +229,21 @@ export function AccountDeviceSettings({
 }: AccountDeviceSettingsProps): JSX.Element | null {
   switch (page) {
     case 'account':
-      return <AccountPageDeviceSettings />;
+    case 'security':
+      // Security is the Account page opened at Sign-in.
+      return (
+        <AccountPageDeviceSettings
+          page={page}
+          signInNeeded={hostState === 'signed_out'}
+        />
+      );
     case 'profile':
-      return <ProfilePageDeviceSettings />;
+      return <ProfilePageDeviceSettings hostState={hostState} />;
     case 'notifications':
       return <NotificationsPageDeviceSettings />;
     case 'integrations':
       return <IntegrationsPageDeviceSettings hostState={hostState} />;
     case 'digests':
-    case 'security':
     case 'model-providers':
     case 'ai-gateway':
     case 'billing':

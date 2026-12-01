@@ -10,6 +10,8 @@ import { broadcastPreferencesSynced } from '../lib/preferences-broadcast';
 import {
   APP_ADVISOR_PROJECT_ID,
   IPC_CHANNELS,
+  getModelDisplayName,
+  isOllamaModel,
   type AppAdvisorSettingsPatchResponse,
 } from '@canopy/desktop-shared/types';
 import {
@@ -18,6 +20,7 @@ import {
 } from '@canopy/desktop-shared/lib/app-advisor-project-agent-access';
 import {
   OrchestratorInstructionsConflictError,
+  type RemoteControlAppAdvisorModelFallback,
   type RemoteControlAppAdvisorProjectAgentAccess,
   type RemoteControlAppAdvisorSettings,
 } from '@canopy/protocol/remote-control/shell';
@@ -41,6 +44,7 @@ import { setAppAdvisorProjectAgentAccess } from '../lib/app-advisor-project-agen
 import {
   projectPreferencesForRuntime,
   readPreferencesFile,
+  readServedModelFallbacks,
   updatePreferencesFile,
 } from '../lib/preferences-store';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
@@ -80,15 +84,42 @@ function isRemoteControlAppAdvisorProjectAgentAccess(
   });
 }
 
+/**
+ * The saved Orchestrator model this desktop replaces (CAN-8111), from the
+ * list `preferences:load` serves. The view loads without it.
+ */
+async function readAppAdvisorModelFallback(): Promise<
+  RemoteControlAppAdvisorModelFallback | undefined
+> {
+  const fallbacks = await readServedModelFallbacks().catch(() => undefined);
+  const replaced = fallbacks?.find((entry) => entry.row === 'orchestrator');
+  if (!replaced) return undefined;
+  return {
+    storedModelLabel: getModelDisplayName(replaced.storedModel),
+    inUseModelLabel:
+      replaced.inUseModel === null
+        ? null
+        : getModelDisplayName(replaced.inUseModel),
+    status: replaced.status,
+    localModel: isOllamaModel(replaced.storedModel),
+  };
+}
+
 /** The settings the desktop modal shows, read from its backing stores. */
 export async function readAppAdvisorSettingsView(): Promise<RemoteControlAppAdvisorSettings> {
-  const [{ buildPluginCatalog }, preferences, instructions, settings] =
-    await Promise.all([
-      import('../services/plugin-catalog-service'),
-      readPreferencesFile(),
-      readAppAdvisorClaudeMd(),
-      readAppAdvisorWorkspaceSettings(),
-    ]);
+  const [
+    { buildPluginCatalog },
+    preferences,
+    instructions,
+    settings,
+    modelFallback,
+  ] = await Promise.all([
+    import('../services/plugin-catalog-service'),
+    readPreferencesFile(),
+    readAppAdvisorClaudeMd(),
+    readAppAdvisorWorkspaceSettings(),
+    readAppAdvisorModelFallback(),
+  ]);
   const pluginCatalog = await buildPluginCatalog();
   const organizations = getWorkspaceContextService().getState().organizations;
   return {
@@ -122,6 +153,7 @@ export async function readAppAdvisorSettingsView(): Promise<RemoteControlAppAdvi
     pluginCatalog,
     approvalsUpgradeNoticeDismissed:
       preferences.approvalsUpgradeNoticeDismissed,
+    ...(modelFallback ? { modelFallback } : {}),
   };
 }
 

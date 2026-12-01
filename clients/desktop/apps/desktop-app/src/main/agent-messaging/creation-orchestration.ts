@@ -1,4 +1,9 @@
 import { readCoworkFolderMissing } from '@canopy/protocol/canopy-core';
+import {
+  resolveBotEffectTarget,
+  runResolvedBotEffect,
+} from '../bots/bot-effect-admission';
+import { isBotPrimaryScopeTask } from '../bots/primary-chat';
 import { removeUnstartedWorkEntry } from '../lib/cowork-work-entries';
 import { getChatStateService } from '../services/chat-state-service';
 import {
@@ -19,19 +24,17 @@ import {
   type ChatCommand,
   type ChatCommandEnvelope,
 } from '@canopy/desktop-shared/types';
-import {
-  botIdForProjectId,
-  isBotProjectId,
-} from '@canopy/protocol/chat-targets';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   AgentChatSendError,
+  authorizeAgentChatBots,
+  requireReadyBotForAgent,
   canonicalSource,
   dispatchAgentChatSend,
   pipelineDiscoveryCaller,
   type AgentChatSendContext,
   type PipelineNativeGrantSeed,
   type PipelineNewChatSeed,
-  type TrustedSendCaller,
 } from './send-orchestration';
 import type {
   AgentSenderRuntimeSource,
@@ -49,14 +52,8 @@ import { requireAuthorizedProject } from '../project-discovery/owner-policy';
 import { listDiscoverableTaskIds } from '../project-discovery/chats-list';
 import { DiscoveryError } from '../project-discovery/errors';
 import { readTaskRuntimeSnapshot } from '../project-discovery/runtime-state';
-import {
-  requireBotAccess,
-  readBotEntries,
-} from '../project-discovery/bots/target';
-import {
-  ensureBotRegistryLoaded,
-  requireBotWorkspace,
-} from '../project-discovery/bots/registry';
+import { readBotEntries } from '../project-discovery/bots/target';
+import { requireBot } from '../project-discovery/bots/registry';
 import {
   createWorkEntry,
   removeWorkEntryRow,
@@ -71,35 +68,7 @@ import {
 } from '../canopy-runtime/core-chat-command-adapter';
 import { getChatStateCommandPort } from '../ipc/chat-state';
 import type { CreationModelSelection } from './creation-model';
-
-async function requireBotWorkspaceForProjectId(
-  projectId: string,
-): Promise<void> {
-  const botId = botIdForProjectId(projectId);
-  if (botId) {
-    await ensureBotRegistryLoaded?.();
-    requireBotWorkspace(botId);
-  }
-}
-
-async function requireCreationBotWorkspaces(
-  action: ChatCreationAction,
-  caller: TrustedSendCaller,
-): Promise<void> {
-  if (
-    action.type === 'bots.create_task' ||
-    action.type === 'bots.create_task_chat'
-  ) {
-    await ensureBotRegistryLoaded?.();
-    requireBotWorkspace(action.botId);
-  } else await requireBotWorkspaceForProjectId(action.projectId);
-
-  const sourceProjectId =
-    caller.kind === 'pipeline'
-      ? caller.source.agentOrigin?.projectId
-      : caller.source.projectId;
-  if (sourceProjectId) await requireBotWorkspaceForProjectId(sourceProjectId);
-}
+import type { RemoteCreateTabSeed } from '../remote-control/host/remote-chat-create';
 
 /**
  * Orchestrator chats keep their own runtime: only these seed settings apply.
@@ -234,6 +203,45 @@ async function agentPluginRefusal(
     : `${because}, as an agent started this run. To choose plugins, run the workflow yourself.`;
 }
 
+/**
+ * The seed of a new chat that names no model: the destination's default.
+ *
+ * A creation that sends its first message shows nobody the model before the
+ * message is sent (an agent's or a workflow step's new chat). It never moves
+ * from a saved local (Ollama) default to a hosted model: it is refused as a
+ * creation with no dispatchable model is. A creation without a message waits
+ * for a person, who sees the model in the composer.
+ */
+async function resolveDefaultCreationSeed(
+  projectId: string,
+  scope: 'chat' | 'worktree',
+  unattended: boolean,
+  sendsFirstMessage: boolean,
+): Promise<RemoteCreateTabSeed | { noDispatchableModel: string }> {
+  const [
+    { resolveRemoteCreateTabSeed },
+    lanes,
+    { requireSavedLocalDefaultKept },
+  ] = await Promise.all([
+    import('../remote-control/host/remote-chat-create'),
+    import('../lib/default-model-lane-resolver'),
+    import('../lib/saved-local-default'),
+  ]);
+  try {
+    const keepSavedLocalDefault = sendsFirstMessage
+      ? await requireSavedLocalDefaultKept(scope)
+      : undefined;
+    const seed = await resolveRemoteCreateTabSeed(projectId, undefined, {
+      approvalCompatibleDefault: unattended,
+    });
+    if (!('noDispatchableModel' in seed)) keepSavedLocalDefault?.(seed.model);
+    return seed;
+  } catch (error) {
+    if (!(error instanceof lanes.NoDispatchableModelError)) throw error;
+    return { noDispatchableModel: error.missing };
+  }
+}
+
 async function create(
   input: ChatCreationAction,
   context: AgentChatSendContext,
@@ -243,7 +251,6 @@ async function create(
     throw new AgentChatSendError('validation_failed', parsed.message);
   const action = parsed.action;
   const trusted = context.caller;
-  await requireCreationBotWorkspaces(action, trusted);
   // A creation's settings are its seed; a turn override is for existing chats.
   if (context.turnOverride)
     throw new AgentChatSendError(
@@ -259,10 +266,9 @@ async function create(
   // CAN-4551: a converted automation's send step starts its chat as the
   // automation's own send would, apart from the Agent route (the step
   // resolves its own model).
-  const automationRun =
-    trusted.kind === 'pipeline' &&
-    isAutomationRunSource(trusted.source) &&
-    !agentOriginated;
+  const unattended =
+    trusted.kind === 'pipeline' && isAutomationRunSource(trusted.source);
+  const automationRun = unattended && !agentOriginated;
   const projectAction =
     action.type === 'projects.create_task' ||
     action.type === 'projects.create_task_chat';
@@ -286,21 +292,26 @@ async function create(
         'validation_failed',
         'The trusted sender runtime is inconsistent.',
       );
-    await resolveAgentSenderIdentity(source);
     caller =
       trusted.kind === 'app_advisor'
         ? { kind: 'app_advisor', chatId: source.chatId }
         : { kind: 'project_agent', ...source };
   }
+  const effectTarget = resolveBotEffectTarget(action);
+  if (effectTarget.kind === 'unresolved')
+    throw new AgentChatSendError(
+      'not_found',
+      'The target chat is not available.',
+    );
+  const botAdmission = await authorizeAgentChatBots(action, trusted, caller);
+  if (source) await resolveAgentSenderIdentity(source);
   // D11: before any effect, the run's agent must still be current, keep the
   // run's owner and, for an Orchestrator target, have its access, as a send's.
   if (trusted.kind === 'pipeline' && trusted.source.agentOrigin)
     await revalidatePipelineAgentOrigin(
       trusted.source.agentOrigin,
       trusted.source.owner,
-      projectAction
-        ? action.projectId
-        : requireBotWorkspace(action.botId).projectId,
+      projectAction ? action.projectId : requireBot(action.botId).projectId,
     );
   const actionModel =
     action.type === 'projects.create_task' ||
@@ -427,6 +438,12 @@ async function create(
         requestedModel,
         { projectId, taskId },
         {
+          ...(unattended ? { approvalCompatibleDefault: true } : {}),
+          // A first message is sent before anybody sees the model an Agent
+          // that inherits the default was pinned to.
+          ...(action.initialMessage !== undefined
+            ? { keepSavedLocalDefault: true }
+            : {}),
           ...(actionHarness === undefined
             ? {}
             : { executionHarness: actionHarness }),
@@ -451,16 +468,26 @@ async function create(
       await ensureCoworkHomeScaffold(projectId);
     }
   } else {
-    const bot = requireBotWorkspace(action.botId);
-    await requireBotAccess(caller);
+    const bot = await requireReadyBotForAgent(action.botId, caller);
     projectId = bot.projectId;
     if (
       action.type === 'bots.create_task_chat' &&
-      !(await readBotEntries(bot.botId)).some(
-        (entry) => entry.id === action.taskId,
-      )
+      isBotPrimaryScopeTask(bot.botId, action.taskId)
     )
-      throw new AgentChatSendError('not_found', 'The task is not available.');
+      throw new AgentChatSendError(
+        'unsupported_action',
+        'The home scope is not a Task. Create a Task with bots.create_task.',
+      );
+    if (action.type === 'bots.create_task_chat') {
+      const entries = await readBotEntries(bot.botId);
+      await runResolvedBotEffect(effectTarget, botAdmission, () => {
+        if (!entries.some((entry) => entry.id === action.taskId))
+          throw new AgentChatSendError(
+            'not_found',
+            'The task is not available.',
+          );
+      });
+    }
   }
 
   const taskCreated =
@@ -509,13 +536,27 @@ async function create(
     context.newChat !== true &&
     !replacesStarter
   ) {
-    const { isReusableEmptyChatTab } = await import('../services/chat-service');
+    const { isReusableEmptyChatTab, isInheritedAntigravityDraft } =
+      await import('../services/chat-service');
+    // A first message into a reused tab runs on the tab's model before
+    // anybody sees it. While the saved default is a local (Ollama) model, a
+    // tab that only inherited the default may hold the hosted model the
+    // default fell back to, so it is not reused: the new chat takes the
+    // default seed below, which refuses rather than send on a hosted model.
+    const { holdsInheritedHostedModel, isSavedDefaultModelLocal } =
+      await import('../lib/saved-local-default');
+    const skipsInheritedHostedTabs =
+      projectAction &&
+      action.initialMessage !== undefined &&
+      (await isSavedDefaultModelLocal(codeProject ? 'worktree' : 'chat'));
     const snapshot = await readTaskRuntimeSnapshot(projectId, taskId);
     chatId = snapshot.tabsFile.tabs.find(
       (tab) =>
         !tab.readOnly &&
         tab.staleSessionDetected === undefined &&
         tab.kind !== 'file' &&
+        !(unattended && isInheritedAntigravityDraft(tab)) &&
+        !(skipsInheritedHostedTabs && holdsInheritedHostedModel(tab)) &&
         !(
           source &&
           source.projectId === projectId &&
@@ -551,7 +592,7 @@ async function create(
   let ambiguousInput = false;
   // Main-owned chat commands on the task, under the creation's own client
   // identity: the tab creation, a starter replacement and the harness pin.
-  const dispatchCreationCommand = (
+  const dispatchCreationCommand = async (
     commandId: string,
     command: ChatCommand,
   ): ReturnType<typeof dispatchTrustedChatCommand> => {
@@ -561,25 +602,39 @@ async function create(
         'target_not_ready',
         'Chat command dispatch is unavailable.',
       );
-    return dispatchTrustedChatCommand(
-      {
-        schemaVersion: 1,
-        commandId,
-        projectId,
-        worktreeId: taskId,
-        command,
-      } satisfies ChatCommandEnvelope,
-      {
-        ...createChatCommandDispatchOptions(port, getActiveDesktopRuntime(), {
-          principalId: 'local-desktop-user',
-          clientInstanceId: 'agent-chat-creation',
-          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-          interfaceKind: 'mcp',
-          grants: ['core.chat.write'],
-        }),
-        executionOptions: { preserveActiveTab: true },
-      },
+    const result = await runResolvedBotEffect(
+      effectTarget,
+      botAdmission,
+      (assertCurrent) =>
+        dispatchTrustedChatCommand(
+          {
+            schemaVersion: 1,
+            commandId,
+            projectId,
+            worktreeId: taskId,
+            command,
+          } satisfies ChatCommandEnvelope,
+          {
+            ...createChatCommandDispatchOptions(
+              port,
+              getActiveDesktopRuntime(),
+              {
+                principalId: 'local-desktop-user',
+                clientInstanceId: 'agent-chat-creation',
+                authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+                interfaceKind: 'mcp',
+                grants: ['core.chat.write'],
+              },
+            ),
+            executionOptions: {
+              preserveActiveTab: true,
+              ...(botAdmission ? { canCommitCreate: assertCurrent } : {}),
+            },
+          },
+        ),
     );
+    botAdmission?.assertCurrent();
+    return result;
   };
   // A named harness is pinned on an unstarted tab through the same
   // main-owned transition the pickers use, before its first message captures
@@ -595,13 +650,15 @@ async function create(
         'target_not_ready',
         `No provider is available for model "${model}".`,
       );
-    const pinned = await dispatchCreationCommand(randomUUID(), {
-      type: 'chat.set_model',
-      tabId,
-      model,
-      providerType,
-      executionHarness,
-    });
+    const pinned = await runResolvedBotEffect(effectTarget, botAdmission, () =>
+      dispatchCreationCommand(randomUUID(), {
+        type: 'chat.set_model',
+        tabId,
+        model,
+        providerType,
+        executionHarness,
+      }),
+    );
     if (pinned.outcome !== 'applied' && pinned.outcome !== 'already_applied')
       throw new AgentChatSendError(
         'target_not_ready',
@@ -630,10 +687,14 @@ async function create(
               seedModel,
               selection?.fromDestinationDefault,
               seedProvider,
+              unattended ? { approvalCompatibleDefault: true } : undefined,
             )
-          : await (
-              await import('../remote-control/host/remote-chat-create')
-            ).resolveRemoteCreateTabSeed(projectId);
+          : await resolveDefaultCreationSeed(
+              projectId,
+              codeProject ? 'worktree' : 'chat',
+              unattended,
+              action.initialMessage !== undefined,
+            );
         if ('noDispatchableModel' in defaults)
           throw new AgentChatSendError(
             'target_not_ready',
@@ -791,11 +852,19 @@ async function create(
       // advisor-chat.create_entry. Do not stamp project defaults on bots.
       if (taskCreated && !codeTask) {
         const title = 'title' in action ? action.title?.trim() : undefined;
-        const created = await createWorkEntry(projectId, {
-          id: taskId,
-          createdAt: new Date().toISOString(),
-          ...(title ? { title } : {}),
-        });
+        const created = await runResolvedBotEffect(
+          effectTarget,
+          botAdmission,
+          (assertCurrent) =>
+            createWorkEntry(projectId, {
+              id: taskId,
+              createdAt: new Date().toISOString(),
+              ...(title ? { title } : {}),
+              ...(botAdmission
+                ? { assertCanCommit: assertCurrent, botAdmission }
+                : {}),
+            }),
+        );
         allocatedEntry = !created.reusedExistingEmpty;
         if (allocatedEntry) allocatedEntryCreatedAt = created.entry.createdAt;
       }
@@ -808,12 +877,17 @@ async function create(
         // Refused when the starter is no longer blank, and only creates the
         // replacement in place of the task's last tab: either way the chat
         // is then created beside the others.
-        const replaced = await dispatchCommand(randomUUID(), {
-          type: 'chat.close_tab',
-          tabId: starterTabId,
-          mode: 'discard_empty',
-          replacementTab: createTab,
-        });
+        const replaced = await runResolvedBotEffect(
+          effectTarget,
+          botAdmission,
+          () =>
+            dispatchCommand(randomUUID(), {
+              type: 'chat.close_tab',
+              tabId: starterTabId,
+              mode: 'discard_empty',
+              replacementTab: createTab,
+            }),
+        );
         if (
           (replaced.outcome === 'applied' ||
             replaced.outcome === 'already_applied') &&
@@ -824,9 +898,14 @@ async function create(
           chatId = tabId;
       }
       if (chatId === undefined) {
-        const result = await dispatchCommand(
-          context.fixedIds?.createTabCommandId ?? randomUUID(),
-          createTab,
+        const result = await runResolvedBotEffect(
+          effectTarget,
+          botAdmission,
+          () =>
+            dispatchCommand(
+              context.fixedIds?.createTabCommandId ?? randomUUID(),
+              createTab,
+            ),
         );
         if (
           result.outcome !== 'applied' &&
@@ -838,9 +917,14 @@ async function create(
           );
         chatId = result.entityId;
       }
+      // A refused creation has no chat ID to pin or remove.
+      if (chatId === undefined)
+        throw new AgentChatSendError(
+          'target_not_ready',
+          'The created chat is not available.',
+        );
       const snapshot = await readTaskRuntimeSnapshot(projectId, taskId);
       if (
-        !chatId ||
         !snapshot.tabsFile.tabs.some(
           (tab) => tab.id === chatId && tab.kind !== 'file',
         )
@@ -850,16 +934,23 @@ async function create(
           'The created chat is not available.',
         );
       if (selection?.executionHarness !== undefined) {
+        const createdChatId = chatId;
         try {
-          await pinHarness(chatId, selection.executionHarness, selection.model);
+          await pinHarness(
+            createdChatId,
+            selection.executionHarness,
+            selection.model,
+          );
         } catch (error) {
           // The tab exists but never started: discard it, and the entry this
           // creation allocated, so a retry does not leave a duplicate behind.
-          await dispatchCommand(randomUUID(), {
-            type: 'chat.close_tab',
-            tabId: chatId,
-            mode: 'discard_empty',
-          }).catch(() => undefined);
+          await runResolvedBotEffect(effectTarget, botAdmission, () =>
+            dispatchCommand(randomUUID(), {
+              type: 'chat.close_tab',
+              tabId: createdChatId,
+              mode: 'discard_empty',
+            }),
+          ).catch(() => undefined);
           if (allocatedEntryCreatedAt !== undefined)
             await removeUnstartedWorkEntry(
               projectId,
@@ -886,7 +977,10 @@ async function create(
     const address = projectAction
       ? { projectId, taskId, chatId }
       : { botId: action.botId, taskId, chatId };
-    await context.onChatResolved?.({ chatId, created: chatCreated });
+    const resolvedChat = { chatId, created: chatCreated };
+    await runResolvedBotEffect(effectTarget, botAdmission, () =>
+      context.onChatResolved?.(resolvedChat),
+    );
     // Readback of an explicit selection: the stored model and any Agent.
     const selected = selection ?? {};
     if (action.initialMessage !== undefined) {
@@ -917,24 +1011,29 @@ async function create(
       const { admission: _admission, ...unadmitted } = context;
       void _admission;
       try {
-        const accepted = await dispatchAgentChatSend(
-          sendAction,
-          nativeGrant?.approvalMode !== undefined
-            ? unadmitted
-            : // A worktree in the caller's own project is admitted as a started
-              // chat, against the caller's carried root; one elsewhere takes
-              // the ordinary send admission, which its start admission matched.
-              codeTask && source?.projectId === projectId
-              ? { ...context, startedChat: true }
-              : context,
+        const accepted = await runResolvedBotEffect(
+          effectTarget,
+          botAdmission,
+          () =>
+            dispatchAgentChatSend(
+              sendAction,
+              nativeGrant?.approvalMode !== undefined
+                ? unadmitted
+                : // A worktree in the caller's own project is admitted as a started
+                  // chat, against the caller's carried root; one elsewhere takes
+                  // the ordinary send admission, which its start admission matched.
+                  codeTask && source?.projectId === projectId
+                  ? { ...context, startedChat: true }
+                  : context,
+            ),
         );
-        return {
+        return await runResolvedBotEffect(effectTarget, botAdmission, () => ({
           address,
           taskCreated,
           chatCreated,
           ...selected,
           input: accepted,
-        };
+        }));
       } catch (error) {
         // Typed send refusals precede acceptance. An unconfirmed provider or
         // transport failure may have accepted the input: retain partial state.
@@ -942,7 +1041,12 @@ async function create(
         throw error;
       }
     }
-    return { address, taskCreated, chatCreated, ...selected };
+    return await runResolvedBotEffect(effectTarget, botAdmission, () => ({
+      address,
+      taskCreated,
+      chatCreated,
+      ...selected,
+    }));
   } catch (error) {
     const missingFolder = readCoworkFolderMissing(error);
     if (missingFolder) {

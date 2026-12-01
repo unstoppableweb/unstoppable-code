@@ -476,7 +476,46 @@ export async function discoverExternalProjects(
     diagnostics,
     providersDetected,
     detectedPlugins: await detectProviderPlugins(),
+    customRootCandidateIds: await resolveCustomRootCandidates(
+      request.customRoots ?? [],
+      candidates,
+    ),
   };
+}
+
+/**
+ * The candidate each picked folder resolved to, keyed by the folder as the
+ * request sent it: the custom-folder candidate whose root or linked worktree
+ * holds the folder's real path most closely. Discovery canonicalizes picked
+ * folders (symlinks, a folder inside a repository), so a picker can't match
+ * the path it sent against candidate roots itself.
+ */
+async function resolveCustomRootCandidates(
+  customRoots: readonly string[],
+  candidates: readonly ExternalProjectCandidate[],
+): Promise<Record<string, string>> {
+  const picked = candidates.filter((candidate) =>
+    candidate.surfaces.includes('custom-folder'),
+  );
+  const resolved: Record<string, string> = {};
+  for (const customRoot of customRoots) {
+    if (typeof customRoot !== 'string' || !path.isAbsolute(customRoot))
+      continue;
+    const real = await safeRealpath(customRoot);
+    let best: { readonly id: string; readonly depth: number } | null = null;
+    for (const candidate of picked) {
+      for (const root of [
+        candidate.rootPath,
+        ...candidate.linkedWorktreePaths,
+      ]) {
+        const holds = real === root || real.startsWith(`${root}${path.sep}`);
+        if (holds && (best === null || root.length > best.depth))
+          best = { id: candidate.id, depth: root.length };
+      }
+    }
+    if (best !== null) resolved[customRoot] = best.id;
+  }
+  return resolved;
 }
 
 /**

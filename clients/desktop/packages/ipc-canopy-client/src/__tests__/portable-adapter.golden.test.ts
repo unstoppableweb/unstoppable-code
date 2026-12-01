@@ -215,6 +215,33 @@ const PROJECTS = {
       type: 'single-repo',
       repoPath: '/repos/single',
       worktrees: [
+        {
+          uuid: 'wt-a',
+          displayName: 'otter',
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+        { uuid: 'wt-b', displayName: 'heron' },
+      ],
+    },
+    {
+      id: 'multi',
+      type: 'multi-repo',
+      worktrees: [
+        { uuid: 'wt-a', displayName: 'otter' },
+        { uuid: 'wt-b', displayName: 'heron' },
+      ],
+    },
+    { id: 'cowork', type: 'cowork' },
+  ],
+};
+/** `PROJECTS` as a host before protocol 29 lists it: rows keyed by `id`, their name. */
+const LEGACY_PROJECTS = {
+  items: [
+    {
+      id: 'single',
+      type: 'single-repo',
+      repoPath: '/repos/single',
+      worktrees: [
         { id: 'wt-a', createdAt: '2026-01-01T00:00:00.000Z' },
         { id: 'wt-b' },
       ],
@@ -882,6 +909,48 @@ const ADVISOR_STATE = {
 const ADVISOR_REPLIES: Replies = {
   [C.workEntriesList]: () => WORK_ENTRIES,
   [C.chatGetState]: () => ADVISOR_STATE,
+};
+/**
+ * A custom Bot (CAN-7400): its project, its Primary scope's one chat and the
+ * computer's visible Bots. `chat:get-state` answers the Primary scope with
+ * the Primary chat and a Work Entry with the Orchestrator fixture's tabs.
+ */
+const CUSTOM_BOT_ID = 'bot_01hzx3k7q8m2v4c6b9n0p1r5st';
+const CUSTOM_BOT_PROJECT = 'bot--01hzx3k7q8m2v4c6b9n0p1r5st';
+const CUSTOM_BOT_REPLIES: Replies = {
+  [C.botsList]: () => ({
+    bots: [
+      { botId: 'app_advisor', kind: 'default', name: 'Orchestrator' },
+      {
+        botId: CUSTOM_BOT_ID,
+        kind: 'custom',
+        name: 'Scout',
+        primaryChatId: 'primary-1',
+      },
+    ],
+  }),
+  [C.workEntriesList]: () => WORK_ENTRIES,
+  [C.chatGetState]: (request) =>
+    typeof request === 'object' &&
+    request !== null &&
+    Reflect.get(request, 'worktreeId') === 'home'
+      ? {
+          tabsFile: {
+            activeTabId: 'primary-1',
+            tabs: [
+              // Demoted by a Primary repair: unarchived, never served.
+              { id: 'demoted-1', title: 'Old', createdAt: NOW },
+              {
+                id: 'primary-1',
+                title: 'Scout',
+                createdAt: NOW,
+                role: 'primary',
+              },
+            ],
+          },
+          runtimeByChatId: {},
+        }
+      : ADVISOR_STATE,
 };
 const ADVISOR_QUESTION = {
   question: 'Which city?',
@@ -2927,6 +2996,74 @@ const QUERY_SCENARIOS: QueryScenarios = {
           }),
         ]),
     },
+    {
+      name: "lists a custom Bot's Primary chat, then its Tasks, when the computer announces Bots and shows the Bot (CAN-7400)",
+      args: { botId: CUSTOM_BOT_ID },
+      ports: { botsSupport: () => 'supported' },
+      replies: CUSTOM_BOT_REPLIES,
+      calls: [
+        call(C.botsList),
+        call(C.workEntriesList, { projectId: CUSTOM_BOT_PROJECT }),
+        call(C.chatGetState, {
+          projectId: CUSTOM_BOT_PROJECT,
+          worktreeId: 'home',
+        }),
+        call(C.chatGetState, {
+          projectId: CUSTOM_BOT_PROJECT,
+          worktreeId: 'entry-a',
+        }),
+      ],
+      result: (value) => {
+        expect(value.chats.map((chat) => chat.chatId)).toEqual([
+          'primary-1',
+          'adv-1',
+          'adv-2',
+        ]);
+        expect(value.chats[0]).toEqual(
+          expect.objectContaining({
+            workEntryId: 'home',
+            workEntryTitle: 'Scout',
+            role: 'primary',
+            active: true,
+          }),
+        );
+        expect(value.chats[1]?.role).toBeUndefined();
+        // The Primary scope is not a Task: no nav row of its own.
+        expect(value.workEntries).toEqual([
+          expect.objectContaining({ id: 'entry-a' }),
+        ]);
+      },
+    },
+    {
+      name: 'refuses a custom Bot the computer does not show, after reading only its Bots (CAN-7400)',
+      args: { botId: CUSTOM_BOT_ID },
+      ports: { botsSupport: () => 'supported' },
+      replies: {
+        [C.botsList]: () => ({
+          bots: [
+            { botId: 'app_advisor', kind: 'default', name: 'Orchestrator' },
+          ],
+        }),
+      },
+      calls: [call(C.botsList)],
+      rejects: UnsupportedOperationError,
+    },
+    {
+      name: 'refuses a custom Bot before the transport when the computer does not announce Bots (CAN-7400)',
+      args: { botId: CUSTOM_BOT_ID },
+      ports: { botsSupport: () => 'unsupported' },
+      replies: CUSTOM_BOT_REPLIES,
+      calls: [],
+      rejects: UnsupportedOperationError,
+    },
+    {
+      name: 'refuses a custom Bot before the transport while the announcement is unknown (CAN-7400)',
+      args: { botId: CUSTOM_BOT_ID },
+      ports: { botsSupport: () => 'unknown' },
+      replies: CUSTOM_BOT_REPLIES,
+      calls: [],
+      rejects: UnsupportedOperationError,
+    },
   ],
   'catalog.invocables.list': [
     {
@@ -3444,6 +3581,13 @@ const QUERY_SCENARIOS: QueryScenarios = {
       channels: [C.appAdvisorSettingsView],
       rejects: RemoteIpcMalformedReplyError,
     },
+    {
+      name: "refuses a custom Bot's settings before the transport, even on a computer that announces Bots (CAN-7400)",
+      args: { botId: CUSTOM_BOT_ID },
+      ports: { botsSupport: () => 'supported' },
+      calls: [],
+      rejects: UnsupportedOperationError,
+    },
   ],
   'turnFeedback.list': [
     {
@@ -3494,6 +3638,25 @@ const QUERY_SCENARIOS: QueryScenarios = {
       args: {},
       replies: { [C.installedItemsListStatus]: () => INSTALLED_SNAPSHOT },
       calls: [call(C.installedItemsListStatus)],
+      result: (value) => expect(value).toEqual(INSTALLED_SNAPSHOT),
+    },
+    {
+      name: 'sends an explicit scope as its single argument',
+      args: {
+        context: {
+          kind: 'organization',
+          organizationId: '11111111-1111-4111-8111-111111111111',
+        },
+      },
+      replies: { [C.installedItemsListStatus]: () => INSTALLED_SNAPSHOT },
+      calls: [
+        call(C.installedItemsListStatus, {
+          context: {
+            kind: 'organization',
+            organizationId: '11111111-1111-4111-8111-111111111111',
+          },
+        }),
+      ],
       result: (value) => expect(value).toEqual(INSTALLED_SNAPSHOT),
     },
     {
@@ -4068,6 +4231,44 @@ const COMMAND_SCENARIOS: CommandScenarios = {
       result: (value) => expect(value).toEqual(MUTATION_RESULT),
     },
     {
+      name: 'sends the displayed Personal scope with a status change',
+      args: {
+        target: PLUGIN_TARGET,
+        status: 'available',
+        context: { kind: 'personal' },
+      },
+      replies: { [C.installedItemsSetStatus]: () => MUTATION_RESULT },
+      calls: [
+        call(C.installedItemsSetStatus, {
+          target: PLUGIN_TARGET,
+          status: 'available',
+          context: { kind: 'personal' },
+        }),
+      ],
+      result: (value) => expect(value).toEqual(MUTATION_RESULT),
+    },
+    {
+      name: 'forwards stale-request preconditions with a status change',
+      args: {
+        target: PLUGIN_TARGET,
+        status: 'available',
+        context: { kind: 'personal' },
+        expectedWorkspaceRevision: 12,
+        expectedAccountEpoch: 7,
+      },
+      replies: { [C.installedItemsSetStatus]: () => MUTATION_RESULT },
+      calls: [
+        call(C.installedItemsSetStatus, {
+          target: PLUGIN_TARGET,
+          status: 'available',
+          context: { kind: 'personal' },
+          expectedWorkspaceRevision: 12,
+          expectedAccountEpoch: 7,
+        }),
+      ],
+      result: (value) => expect(value).toEqual(MUTATION_RESULT),
+    },
+    {
       name: "rejects with the computer's message",
       args: { target: PLUGIN_TARGET, status: 'active' },
       replies: {
@@ -4111,6 +4312,64 @@ const COMMAND_SCENARIOS: CommandScenarios = {
         }),
       },
       calls: [call(C.installedItemsUninstall, { target: PLUGIN_TARGET })],
+      result: (value) => expect(value.removed).toEqual([PLUGIN_TARGET]),
+    },
+    {
+      name: 'sends the displayed organization scope with an uninstall',
+      args: {
+        target: PLUGIN_TARGET,
+        context: {
+          kind: 'organization',
+          organizationId: 'organization-1',
+        },
+      },
+      replies: {
+        [C.installedItemsUninstall]: () => ({
+          ...MUTATION_RESULT,
+          requestedStatus: undefined,
+          removed: [PLUGIN_TARGET],
+        }),
+      },
+      calls: [
+        call(C.installedItemsUninstall, {
+          target: PLUGIN_TARGET,
+          context: {
+            kind: 'organization',
+            organizationId: 'organization-1',
+          },
+        }),
+      ],
+      result: (value) => expect(value.removed).toEqual([PLUGIN_TARGET]),
+    },
+    {
+      name: 'forwards stale-request preconditions with an uninstall',
+      args: {
+        target: PLUGIN_TARGET,
+        context: {
+          kind: 'organization',
+          organizationId: 'organization-1',
+        },
+        expectedWorkspaceRevision: 12,
+        expectedAccountEpoch: 7,
+      },
+      replies: {
+        [C.installedItemsUninstall]: () => ({
+          ...MUTATION_RESULT,
+          requestedStatus: undefined,
+          removed: [PLUGIN_TARGET],
+        }),
+      },
+      calls: [
+        call(C.installedItemsUninstall, {
+          target: PLUGIN_TARGET,
+          context: {
+            kind: 'organization',
+            organizationId: 'organization-1',
+          },
+          expectedWorkspaceRevision: 12,
+          expectedAccountEpoch: 7,
+        }),
+      ],
       result: (value) => expect(value.removed).toEqual([PLUGIN_TARGET]),
     },
     {
@@ -5464,7 +5723,7 @@ const COMMAND_SCENARIOS: CommandScenarios = {
         call(C.worktreeCreate, {
           projectId: 'single',
           repoPath: '/repos/single',
-          existingWorktreeIds: ['wt-a', 'wt-b'],
+          existingWorktreeIds: ['otter', 'heron'],
           baseBranch: 'local:feature',
         }),
         call(C.desktopSessionSnapshotInvalidate),
@@ -5477,6 +5736,21 @@ const COMMAND_SCENARIOS: CommandScenarios = {
         }),
     },
     {
+      name: "avoids an older host's id-keyed worktree names",
+      args: { workspaceId: 'single', baseBranch: 'local:feature' },
+      replies: { [C.projectsLoad]: () => LEGACY_PROJECTS },
+      calls: [
+        call(C.projectsLoad),
+        call(C.worktreeCreate, {
+          projectId: 'single',
+          repoPath: '/repos/single',
+          existingWorktreeIds: ['wt-a', 'wt-b'],
+          baseBranch: 'local:feature',
+        }),
+        call(C.desktopSessionSnapshotInvalidate),
+      ],
+    },
+    {
       name: 'branches in a multi-repo workspace and carries open tabs',
       args: {
         workspaceId: 'multi',
@@ -5487,7 +5761,7 @@ const COMMAND_SCENARIOS: CommandScenarios = {
         call(C.projectsLoad),
         call(C.workspaceCreateWorktree, {
           workspaceId: 'multi',
-          existingWorktreeIds: ['wt-a', 'wt-b'],
+          existingWorktreeIds: ['otter', 'heron'],
           baseWorktreeId: 'wt-a',
         }),
         call(C.desktopSessionSnapshotInvalidate),
@@ -5636,6 +5910,53 @@ const COMMAND_SCENARIOS: CommandScenarios = {
       ],
     },
     {
+      name: "archives from an older host's id-keyed rows",
+      args: { workspaceId: 'single', worktreeId: 'wt-a' },
+      replies: { [C.projectsLoad]: () => LEGACY_PROJECTS },
+      calls: [
+        call(C.projectsLoad),
+        call(C.worktreeArchive, {
+          projectId: 'single',
+          worktreeId: 'wt-a',
+          repoPath: '/repos/single',
+          remainingWorktreeOrder: ['wt-b'],
+          expectedRemainingWorktreeOrder: ['wt-b'],
+          expectedCreatedAt: '2026-01-01T00:00:00.000Z',
+        }),
+        call(C.desktopSessionSnapshotInvalidate),
+      ],
+    },
+    {
+      name: 'does not archive a worktree only its name matches',
+      args: { workspaceId: 'single', worktreeId: 'otter' },
+      rejects: /Worktree to archive was not found/,
+    },
+    {
+      name: "keeps an older host's remaining order on recovery",
+      args: {
+        workspaceId: 'multi',
+        worktreeId: 'wt-a',
+        recovery: { intent: 'archive', expectedCreatedAt: NOW },
+      },
+      replies: {
+        [C.projectsLoad]: () => LEGACY_PROJECTS,
+        [C.workspaceArchiveWorktree]: () => ({ success: true, warnings: [] }),
+      },
+      calls: [
+        call(C.projectsLoad),
+        call(C.workspaceArchiveWorktree, {
+          workspaceId: 'multi',
+          worktreeId: 'wt-a',
+          expectedCreatedAt: NOW,
+          remainingWorktreeOrder: ['wt-b'],
+          expectedRemainingWorktreeOrder: ['wt-b'],
+          lockAfterArchive: true,
+          typedRefusal: true,
+        }),
+        call(C.desktopSessionSnapshotInvalidate),
+      ],
+    },
+    {
       name: 'archives in a multi-repo workspace',
       args: { workspaceId: 'multi', worktreeId: 'wt-b' },
       channels: [
@@ -5706,6 +6027,19 @@ const COMMAND_SCENARIOS: CommandScenarios = {
       },
       channels: [C.appAdvisorSettingsPatch],
       rejects: /Invalid Orchestrator settings/,
+    },
+    {
+      name: "refuses a custom Bot's save before the transport, so it never writes the Orchestrator's settings (CAN-7400)",
+      args: { botId: CUSTOM_BOT_ID, thinkingLevel: 'high' },
+      ports: { botsSupport: () => 'supported' },
+      calls: [],
+      rejects: UnsupportedOperationError,
+    },
+    {
+      name: "keeps the default Bot's ID off the wire (CAN-7400)",
+      args: { botId: 'app_advisor', thinkingLevel: 'high' },
+      replies: { [C.appAdvisorSettingsPatch]: () => ({ ok: true }) },
+      calls: [call(C.appAdvisorSettingsPatch, { thinkingLevel: 'high' })],
     },
   ],
   'script.run': [
@@ -6907,6 +7241,73 @@ describe('portable CanopyClient adapter (golden)', () => {
     );
   });
 
+  // CAN-8318: the paired computer's Bots, read-only over `bots:list` and
+  // only from a computer that announces Bots; no write is ever sent.
+  test('bots reads the visible Bots and sends no write', async () => {
+    const listed = {
+      bots: [
+        {
+          botId: 'app_advisor',
+          kind: 'default',
+          name: 'Orchestrator',
+          description: null,
+          glyph: { kind: 'default' },
+          pins: [],
+          showInSidebar: true,
+          pinnedToTop: false,
+          primaryChatId: null,
+          primaryRevision: 0,
+          createdAt: NOW,
+          updatedAt: NOW,
+          revision: 1,
+          deletedAt: null,
+        },
+      ],
+    };
+    const capabilities: CanopyCapabilities = { ...CAPABILITIES, bots: true };
+    const context = harness(
+      { [C.botsList]: () => listed },
+      { capabilities, botsSupport: () => 'supported' },
+    );
+    const bots = context.client.bots;
+    if (!bots) throw new Error('missing bots');
+    await expect(bots.list()).resolves.toStrictEqual({
+      status: 'ready',
+      bots: listed.bots,
+      writable: false,
+    });
+    await expect(
+      bots.updatePlacement({
+        botId: 'app_advisor',
+        expectedRevision: 1,
+        patch: { pinnedToTop: true },
+        _meta: { idempotencyKey: 'placement-1' },
+      }),
+    ).resolves.toStrictEqual({ ok: false, reason: 'unavailable' });
+    expect(context.fake.calls).toEqual([call(C.botsList)]);
+    expectWithinManifest(
+      REMOTE_MEMBER_CHANNELS.bots,
+      context.fake.calls.map((entryCall) => entryCall.channel),
+      [],
+    );
+    observe(
+      observedInvokes,
+      'member:bots',
+      context.fake.calls.map((entryCall) => entryCall.channel),
+    );
+    // A computer that does not announce Bots is never read.
+    const older = harness(
+      { [C.botsList]: () => listed },
+      { capabilities, botsSupport: () => 'unsupported' },
+    );
+    await expect(older.client.bots?.list()).resolves.toStrictEqual({
+      status: 'unavailable',
+    });
+    expect(older.fake.calls).toEqual([]);
+    // Without the capability there is no member.
+    expect(harness().client.bots).toBeUndefined();
+  });
+
   // Gap 1 of CAN-6718: the harness setup member maps each call to its
   // channel with the exact arguments the browser policies accept, reads
   // every reply and push through the protocol readers, and never uses
@@ -7407,6 +7808,125 @@ describe('portable CanopyClient adapter (golden)', () => {
     const channels = context.fake.calls.map(({ channel }) => channel);
     expect(channels).not.toContain(C.trackedPlansUpdate);
     expect(channels).not.toContain(C.trackedPlansDelete);
+  });
+
+  test('bots sends archive only to a computer that announced it, and keeps its refusal (CAN-8299)', async () => {
+    const botId = 'bot_01hzx3k7q8m2v4c6b9n0p1r5st';
+    const bot = {
+      botId,
+      kind: 'custom',
+      name: 'Scout',
+      description: null,
+      glyph: { kind: 'default' },
+      pins: [],
+      showInSidebar: true,
+      pinnedToTop: false,
+      primaryChatId: 'primary-1',
+      primaryRevision: 1,
+      createdAt: NOW,
+      updatedAt: NOW,
+      revision: 2,
+      deletedAt: null,
+      // A key a newer computer adds is dropped, not a refusal.
+      laterField: true,
+    };
+    const archived = { ...bot, archive: { state: 'archived', since: NOW } };
+    const step = {
+      kind: 'turns',
+      status: 'stopping',
+      found: 1,
+      remaining: 1,
+      reason: null,
+    };
+    let announced: 'supported' | 'unsupported' | 'unknown' = 'unknown';
+    const context = harness(
+      {
+        [C.botsList]: () => ({ bots: [bot] }),
+        [C.botsArchive]: () => ({ ok: true, bot: archived }),
+        [C.botsUnarchive]: () => ({
+          ok: false,
+          reason: 'unknown_bot',
+          message: 'Not shown.',
+        }),
+        [C.botsArchiveProgress]: () => ({ steps: [step] }),
+      },
+      { botsSupport: () => 'supported', botsArchiveSupport: () => announced },
+    );
+    const bots = context.client.bots;
+    if (!bots) throw new Error('missing bots');
+    // Not announced (or the session not open yet): nothing is sent.
+    for (const value of ['unknown', 'unsupported'] as const) {
+      announced = value;
+      await expect(bots.archive({ botId })).resolves.toEqual({
+        ok: false,
+        reason: 'unavailable',
+        message: null,
+      });
+      await expect(bots.unarchive({ botId })).resolves.toMatchObject({
+        reason: 'unavailable',
+      });
+      await expect(bots.archiveProgress({ botId })).resolves.toEqual({
+        status: 'unavailable',
+      });
+      await expect(bots.list()).resolves.toMatchObject({
+        status: 'ready',
+        writable: false,
+      });
+    }
+    expect(context.fake.calls.map((entry) => entry.channel)).toEqual([
+      C.botsList,
+      C.botsList,
+    ]);
+    announced = 'supported';
+    const notified: number[] = [];
+    const off = bots.subscribe(() => notified.push(1));
+    const listed = await bots.list();
+    expect(listed).toMatchObject({ status: 'ready', writable: true });
+    expect(
+      listed.status === 'ready' ? listed.bots[0] : null,
+    ).not.toHaveProperty('laterField');
+    await expect(bots.archiveProgress({ botId })).resolves.toEqual({
+      status: 'running',
+      steps: [step],
+    });
+    await expect(bots.archive({ botId })).resolves.toMatchObject({
+      ok: true,
+      bot: { botId, archive: { state: 'archived' } },
+    });
+    // A refusal's sentence is kept only for the archive's own reasons.
+    await expect(bots.unarchive({ botId })).resolves.toEqual({
+      ok: false,
+      reason: 'unknown_bot',
+      message: null,
+    });
+    expect(context.fake.calls.slice(2)).toEqual([
+      call(C.botsList),
+      call(C.botsArchiveProgress, { botId }),
+      call(C.botsArchive, { botId }),
+      call(C.botsUnarchive, { botId }),
+    ]);
+    expect(notified.length).toBe(2);
+    off();
+    // Other registry writes are not served over Remote Control.
+    await expect(
+      bots.delete({
+        botId,
+        expectedRevision: 2,
+        _meta: { idempotencyKey: 'k' },
+      }),
+    ).resolves.toEqual({ ok: false, reason: 'unavailable' });
+    expectWithinManifest(
+      REMOTE_MEMBER_CHANNELS.bots,
+      context.fake.calls.map((entry) => entry.channel),
+      [],
+    );
+    observe(
+      observedInvokes,
+      'member:bots',
+      context.fake.calls.map((entry) => entry.channel),
+    );
+    // A host without the announcement ports has no member.
+    expect(harness().client.bots).toBeUndefined();
   });
 
   test('every manifest channel is exercised by some scenario', () => {

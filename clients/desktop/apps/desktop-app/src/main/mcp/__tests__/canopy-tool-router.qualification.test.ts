@@ -45,6 +45,7 @@ import {
   type CanopyInjectedToolKey,
 } from '@canopy/execution-engine/lib/canopy-injected-tools';
 import { executeCanopyInjectedTool } from '../../canopy-tools/core';
+import { handleCanopyDynamicToolCall } from '../../codex/canopy-dynamic-tools';
 import { respondToFileCommentInSession } from '../../canopy-tools/session-runtime';
 import { ledgerUnavailableResult } from '../../canopy-tools/ledger-tools-runtime';
 import { CODE_GRAPH_UNAVAILABLE_MESSAGE } from '../../lib/code-graph-availability';
@@ -55,6 +56,7 @@ import {
 import { toMcpToolResult } from '../canopy-route-tools';
 import type { InterfaceToolRequests } from '../interface-tool-requests';
 import { McpHttpProxyService } from '../http-proxy-service';
+import { deferredToolsReloadCoordinator } from '../../deferred-tools/reload-coordinator';
 import { readRequestBody } from '../integration-http';
 import { canopyRouteFixtures } from './helpers/canopy-route-fixtures';
 
@@ -293,6 +295,315 @@ describe('Canopy tool router (CAN-4125)', () => {
     }
   }, 60_000);
 
+  it("a route's turn signal ends that turn's in-flight DispatchAction writes on Stop, comment and pipeline alike, and the next turn's calls run live (CAN-4169)", async () => {
+    const service = new McpHttpProxyService();
+    await service.ensureStarted(await freePort());
+    // A native Claude chat's route: one per session, reading its current turn.
+    let turn = new AbortController();
+    const route: CanopyWorktreeSessionRoute = {
+      ...fixture('native-sdk-full'),
+      get turnSignal(): AbortSignal {
+        return turn.signal;
+      },
+    };
+    const signals: (AbortSignal | undefined)[] = [];
+    // Resolves once the executor has received `count` calls; fails clearly
+    // instead of hanging if a call never arrives.
+    let arrival: { count: number; resolve: () => void } | undefined;
+    const received = (count: number): Promise<void> =>
+      new Promise<void>((resolve, reject) => {
+        if (signals.length >= count) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          reject(new Error(`call ${String(count)} never reached the executor`));
+        }, 10_000);
+        arrival = {
+          count,
+          resolve: (): void => {
+            clearTimeout(timer);
+            resolve();
+          },
+        };
+      });
+    // The write waits on its hosted lookup until the call's signal ends it.
+    execute.mockImplementation((_key, _args, _runtime, context) => {
+      signals.push(context?.signal);
+      if (arrival && signals.length >= arrival.count) arrival.resolve();
+      return new Promise((resolve) => {
+        if (!context?.signal) return;
+        context.signal.addEventListener(
+          'abort',
+          () => resolve({ text: 'stopped', isError: true }),
+          { once: true },
+        );
+      });
+    });
+    try {
+      await service.registerCanopyWorktreeSessionRoute(route);
+      const url = service.getCanopyWorktreeMcpUrl(route.sessionKey);
+      const dispatch = (id: number, action: unknown): Promise<string> =>
+        fetch(url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+            authorization: `Bearer ${route.authToken}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            method: 'tools/call',
+            params: {
+              name: displayName('dispatch_action'),
+              arguments: { action },
+              _meta: { 'claudecode/toolUseId': `toolu_${String(id)}` },
+            },
+          }),
+        }).then((response) => response.text());
+      const comment = dispatch(1, {
+        type: 'shared_run.comment.create',
+        body: 'x',
+      });
+      const run = dispatch(2, { type: 'pipeline.run', pipelineId: 'p' });
+      await received(2);
+      expect(signals.map((signal) => signal?.aborted)).toEqual([false, false]);
+
+      // Stop: the session ends this turn's calls and starts the next turn's.
+      turn.abort();
+      turn = new AbortController();
+      await Promise.all([comment, run]);
+      expect(signals.map((signal) => signal?.aborted)).toEqual([true, true]);
+
+      const third = dispatch(3, {
+        type: 'shared_run.comment.create',
+        body: 'y',
+      });
+      await received(3);
+      expect(signals[2]?.aborted).toBe(false);
+      turn.abort();
+      // Drain the last call so its connection closes before shutdown.
+      await third;
+    } finally {
+      await service.shutdown();
+    }
+  }, 60_000);
+
+  it("a Stop while a request's body is still arriving ends that request's call, even once the next turn has started (CAN-4169)", async () => {
+    const service = new McpHttpProxyService();
+    await service.ensureStarted(await freePort());
+    // A native Claude chat's route: Stop ends the turn's signal, and only the
+    // next turn's start replaces it.
+    let turn = new AbortController();
+    const route: CanopyWorktreeSessionRoute = {
+      ...fixture('native-sdk-full'),
+      get turnSignal(): AbortSignal {
+        return turn.signal;
+      },
+    };
+    const actual = jest.requireActual<typeof IntegrationHttp>(
+      '../integration-http',
+    ).readRequestBody;
+    let bodyHeld = (): void => undefined;
+    const holding = new Promise<void>((resolve) => {
+      bodyHeld = resolve;
+    });
+    let releaseBody = (): void => undefined;
+    const released = new Promise<void>((resolve) => {
+      releaseBody = resolve;
+    });
+    jest.mocked(readRequestBody).mockImplementationOnce(async (req) => {
+      bodyHeld();
+      await released;
+      return actual(req);
+    });
+    const signals: (AbortSignal | undefined)[] = [];
+    execute.mockImplementation((_key, _args, _runtime, context) => {
+      signals.push(context?.signal);
+      return Promise.resolve({
+        text: context?.signal?.aborted ? 'stopped' : 'sent',
+        isError: context?.signal?.aborted === true,
+      });
+    });
+    try {
+      await service.registerCanopyWorktreeSessionRoute(route);
+      const call = fetch(service.getCanopyWorktreeMcpUrl(route.sessionKey), {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: `Bearer ${route.authToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: displayName('dispatch_action'),
+            arguments: {
+              action: { type: 'shared_run.comment.create', body: 'x' },
+            },
+            _meta: { 'claudecode/toolUseId': 'toolu_late' },
+          },
+        }),
+      }).then((response) => response.text());
+      await holding;
+      const pendingDuringBody = service.hasPendingSessionPosts(
+        route.sessionKey,
+      );
+      turn.abort();
+      // A steer's continued turn starts before the stopped call's body is in.
+      turn = new AbortController();
+      releaseBody();
+      await call;
+      expect(pendingDuringBody).toBe(true);
+      expect(service.hasPendingSessionPosts(route.sessionKey)).toBe(false);
+      expect(signals).toHaveLength(1);
+      expect(signals[0]?.aborted).toBe(true);
+      turn.abort();
+    } finally {
+      await service.shutdown();
+    }
+  }, 60_000);
+
+  it('a request admitted with no turn gets no turn signal, even once the first turn starts while its body arrives (CAN-4169)', async () => {
+    const service = new McpHttpProxyService();
+    await service.ensureStarted(await freePort());
+    // A Claude terminal chat's route before its first prompt: no turn yet.
+    let turn: AbortController | undefined;
+    const route: CanopyWorktreeSessionRoute = {
+      ...fixture('native-sdk-full'),
+      get turnSignal(): AbortSignal | undefined {
+        return turn?.signal;
+      },
+    };
+    const actual = jest.requireActual<typeof IntegrationHttp>(
+      '../integration-http',
+    ).readRequestBody;
+    let bodyHeld = (): void => undefined;
+    const holding = new Promise<void>((resolve) => {
+      bodyHeld = resolve;
+    });
+    let releaseBody = (): void => undefined;
+    const released = new Promise<void>((resolve) => {
+      releaseBody = resolve;
+    });
+    jest.mocked(readRequestBody).mockImplementationOnce(async (req) => {
+      bodyHeld();
+      await released;
+      return actual(req);
+    });
+    const signals: (AbortSignal | undefined)[] = [];
+    execute.mockImplementation((_key, _args, _runtime, context) => {
+      signals.push(context?.signal);
+      return Promise.resolve({ text: 'answered' });
+    });
+    try {
+      await service.registerCanopyWorktreeSessionRoute(route);
+      const call = fetch(service.getCanopyWorktreeMcpUrl(route.sessionKey), {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: `Bearer ${route.authToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: displayName('dispatch_action'),
+            arguments: {
+              action: { type: 'shared_run.comment.create', body: 'x' },
+            },
+            _meta: { 'claudecode/toolUseId': 'toolu_before_turn' },
+          },
+        }),
+      }).then((response) => response.text());
+      await holding;
+      turn = new AbortController();
+      releaseBody();
+      await call;
+      // No turn signal reaches the port, which then refuses the write.
+      expect(signals).toHaveLength(1);
+      expect(signals[0]).toBeUndefined();
+      turn.abort();
+    } finally {
+      await service.shutdown();
+    }
+  }, 60_000);
+
+  it("a comment write whose client goes away ends, so its card can't post later (CAN-4169)", async () => {
+    const service = new McpHttpProxyService();
+    await service.ensureStarted(await freePort());
+    const turn = new AbortController();
+    const route: CanopyWorktreeSessionRoute = {
+      ...fixture('native-sdk-full'),
+      get turnSignal(): AbortSignal {
+        return turn.signal;
+      },
+    };
+    let reached: (signal: AbortSignal | undefined) => void = () => undefined;
+    const reachedTool = new Promise<AbortSignal | undefined>((resolve) => {
+      reached = resolve;
+    });
+    // The write waits on its approval card until the call's signal ends it.
+    execute.mockImplementation(
+      (_key, _args, _runtime, context) =>
+        new Promise((resolve) => {
+          reached(context?.signal);
+          context?.signal?.addEventListener('abort', () =>
+            resolve({ text: 'withdrawn', isError: true }),
+          );
+        }),
+    );
+    const client = new AbortController();
+    try {
+      await service.registerCanopyWorktreeSessionRoute(route);
+      const call = fetch(service.getCanopyWorktreeMcpUrl(route.sessionKey), {
+        method: 'POST',
+        signal: client.signal,
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: `Bearer ${route.authToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: displayName('dispatch_action'),
+            arguments: {
+              action: { type: 'shared_run.comment.create', body: 'x' },
+            },
+            _meta: { 'claudecode/toolUseId': 'toolu_gone' },
+          },
+        }),
+      }).catch(() => undefined);
+      const signal = await reachedTool;
+      expect(signal?.aborted).toBe(false);
+
+      client.abort();
+      await call;
+      const ended = await new Promise<boolean>((resolve) => {
+        if (signal?.aborted) return resolve(true);
+        const timer = setTimeout(() => resolve(false), 10_000);
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          resolve(true);
+        });
+      });
+      // false: the disconnected client's call kept a live signal for 10 s.
+      expect(ended).toBe(true);
+      expect(turn.signal.aborted).toBe(false);
+    } finally {
+      turn.abort();
+      await service.shutdown();
+    }
+  }, 60_000);
+
   it('SaveMemory carries the provider invocation id, so a replay keys the same save (CAN-5993)', async () => {
     const router = new CanopyToolRouter({ interfaceRequests: fakeInterface() });
     execute.mockResolvedValue({ text: 'ok' });
@@ -365,6 +676,9 @@ describe('Canopy tool router (CAN-4125)', () => {
     [{ type: 'pipeline.execution_cancel', executionId: 'e' }],
     [{ type: 'pipeline.execution_resume', executionId: 'e' }],
     [{ type: 'pull_request.review.publish', pullRequest: 'o/r#1' }],
+    [{ type: 'shared_run.comment.create', body: 'x' }],
+    [{ type: 'shared_run.comment.reply', threadId: 't', body: 'x' }],
+    [{ type: 'shared_run.comment.update', threadId: 't', status: 'open' }],
   ])(
     'a worktree chat keys %o by the provider tool_use id, never the per-connection request id (CAN-5830)',
     async (action) => {
@@ -400,8 +714,32 @@ describe('Canopy tool router (CAN-4125)', () => {
       );
       expect(ids.slice(0, 3)).toEqual(['toolu_a', 'toolu_b', 'toolu_a']);
       expect(ids[3]).toMatch(/^[0-9a-f-]+:1$/);
+      // Only Claude's own id is marked stable: the stand-in's request id
+      // restarts when the route is initialized again.
+      expect(
+        execute.mock.calls.map(([, , , context]) => context?.toolUseIdStable),
+      ).toEqual([true, true, true, undefined]);
     },
   );
+
+  it('a native Codex call marks its own call id stable, so a comment write keys by the call in every turn', async () => {
+    execute.mockResolvedValue({ text: 'ok' });
+    await handleCanopyDynamicToolCall(
+      {
+        tool: CANOPY_INJECTED_TOOL_REGISTRY.dispatch_action.codexToolName,
+        arguments: { action: { type: 'shared_run.comment.create', body: 'x' } },
+        threadId: 't',
+        turnId: 'u',
+        callId: 'call_1',
+      } as unknown as Parameters<typeof handleCanopyDynamicToolCall>[0],
+      {} as CanopyInjectedToolRuntime,
+    );
+    const calls = execute.mock.calls;
+    expect(calls[calls.length - 1]?.[3]).toMatchObject({
+      toolUseId: 'codex-call_1',
+      toolUseIdStable: true,
+    });
+  });
 
   const postMcp = (
     service: McpHttpProxyService,
@@ -537,6 +875,162 @@ describe('Canopy tool router (CAN-4125)', () => {
     }
   }, 60_000);
 
+  it('a comment write whose body is still arriving when the session re-initializes keeps its arrival nonce and native receipt, so a later write under the new session is distinct (CAN-4169)', async () => {
+    execute.mockResolvedValue({ text: 'ok' });
+    const { readRequestBody: read } = jest.requireActual<
+      typeof IntegrationHttp
+    >('../integration-http');
+    let reading = (): void => {};
+    const bodyReading = new Promise<void>((resolve) => {
+      reading = resolve;
+    });
+    let arrive = (): void => {};
+    const arrived = new Promise<void>((resolve) => {
+      arrive = resolve;
+    });
+    // A Copilot-style route: a live turn and its own tool-result receipt.
+    const turn = new AbortController();
+    const delivered: string[] = [];
+    const route: CanopyWorktreeSessionRoute = {
+      ...fixture('native-sdk-full'),
+      get turnSignal(): AbortSignal {
+        return turn.signal;
+      },
+      nativeToolResultDelivery: ({ toolUseId }) => {
+        delivered.push(toolUseId);
+      },
+    };
+    const write = (id: number, threadId: string): Promise<string> =>
+      postMcp(service, route, {
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: {
+          name: displayName('dispatch_action'),
+          arguments: {
+            action: {
+              type: 'shared_run.comment.update',
+              threadId,
+              status: 'resolved',
+            },
+          },
+        },
+      }).then((response) => response.text());
+    const service = new McpHttpProxyService();
+    await service.ensureStarted(await freePort());
+    try {
+      await service.registerCanopyWorktreeSessionRoute(route);
+      await postMcp(service, route, initialize).then((r) => r.text());
+      await write(2, 'thread-a');
+      jest.mocked(readRequestBody).mockImplementationOnce(async (req) => {
+        reading();
+        await arrived;
+        return read(req);
+      });
+      const held = write(3, 'thread-a');
+      await bodyReading;
+      expect((await postMcp(service, route, initialize)).status).toBe(200);
+      arrive();
+      await held;
+      // The new session's request 3 is a different write.
+      await write(3, 'thread-a');
+      const ids = keyedToolUseIds();
+      expect(ids).toHaveLength(3);
+      expect(ids[0]).toMatch(/^[0-9a-f-]+:2$/);
+      expect(ids[1]).toBe(String(ids[0]).replace(/:2$/, ':3'));
+      expect(ids[2]).toMatch(/^[0-9a-f-]+:3$/);
+      expect(ids[2]).not.toBe(ids[1]);
+      // Each write's result reaches the route's own receipt.
+      expect(delivered).toHaveLength(3);
+    } finally {
+      turn.abort();
+      await service.shutdown();
+    }
+  }, 60_000);
+
+  it('a comment write that completes normally keeps its signal live (CAN-4169)', async () => {
+    const signals: (AbortSignal | undefined)[] = [];
+    execute.mockImplementation((_key, _args, _runtime, context) => {
+      signals.push(context?.signal);
+      return Promise.resolve({ text: 'sent' });
+    });
+    const turn = new AbortController();
+    const route: CanopyWorktreeSessionRoute = {
+      ...fixture('native-sdk-full'),
+      get turnSignal(): AbortSignal {
+        return turn.signal;
+      },
+    };
+    const service = new McpHttpProxyService();
+    await service.ensureStarted(await freePort());
+    try {
+      await service.registerCanopyWorktreeSessionRoute(route);
+      const answered = await postMcp(service, route, {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: {
+          name: displayName('dispatch_action'),
+          arguments: {
+            action: { type: 'shared_run.comment.create', body: 'x' },
+          },
+          _meta: { 'claudecode/toolUseId': 'toolu_done' },
+        },
+      }).then((response) => response.text());
+      expect(answered).toContain('sent');
+      // The response's own close after it finished is not a client leaving.
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(signals).toHaveLength(1);
+      expect(signals[0]?.aborted).toBe(false);
+    } finally {
+      turn.abort();
+      await service.shutdown();
+    }
+  }, 60_000);
+
+  it('a comment write marks its result delivered for a pending deferred-tools reload (CAN-4169)', async () => {
+    execute.mockResolvedValue({ text: 'ok' });
+    const delivered = jest
+      .spyOn(
+        deferredToolsReloadCoordinator,
+        'markToolResultDeliveredAndWaitForResume',
+      )
+      .mockResolvedValue(false);
+    const turn = new AbortController();
+    const route: CanopyWorktreeSessionRoute = {
+      ...fixture('native-sdk-full'),
+      get turnSignal(): AbortSignal {
+        return turn.signal;
+      },
+    };
+    const service = new McpHttpProxyService();
+    await service.ensureStarted(await freePort());
+    try {
+      await service.registerCanopyWorktreeSessionRoute(route);
+      await postMcp(service, route, {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: displayName('dispatch_action'),
+          arguments: {
+            action: { type: 'shared_run.comment.create', body: 'x' },
+          },
+          _meta: { 'claudecode/toolUseId': 'toolu_reload' },
+        },
+      }).then((response) => response.text());
+      expect(delivered).toHaveBeenCalledTimes(1);
+      expect(delivered).toHaveBeenCalledWith(
+        expect.objectContaining({ chatId: route.chatId }),
+        expect.any(String),
+      );
+    } finally {
+      delivered.mockRestore();
+      turn.abort();
+      await service.shutdown();
+    }
+  }, 60_000);
+
   it('a watcher call retried after a re-initialize keeps its Claude tool_use id, so it dedupes (CAN-4169)', async () => {
     execute.mockResolvedValue({ text: 'ok' });
     const service = new McpHttpProxyService();
@@ -647,7 +1141,7 @@ describe('Canopy tool router (CAN-4125)', () => {
   );
 
   it.each([['worker-rw-pipeline-agent'], ['ledger-subprocess-pipeline-agent']])(
-    'a pipeline agent route %s runs the action tools restricted to posting a review, for its execution (CAN-7742)',
+    'a pipeline agent route %s runs the action tools restricted to posting a review or republishing its automation artifact, for its execution (CAN-7742, CAN-8019)',
     async (name) => {
       const router = new CanopyToolRouter({
         interfaceRequests: fakeInterface(),
@@ -682,7 +1176,10 @@ describe('Canopy tool router (CAN-4125)', () => {
           worktreeId: 'w',
           // Never the route's own chat: the calls run under no real chat.
           chatId: 'pipeline:e',
-          allowedActionTypes: ['pull_request.review.publish'],
+          allowedActionTypes: [
+            'pull_request.review.publish',
+            'shared_artifact.republish',
+          ],
           pipelineExecutionId: 'e',
         });
         expect(runtime.worktreeActionRuntime?.getWindow()).toBeNull();
@@ -690,6 +1187,47 @@ describe('Canopy tool router (CAN-4125)', () => {
       }
     },
   );
+
+  it("an automation turn's route hands its host-set automation run to DispatchAction's runtime, and nothing else can (CAN-8019)", async () => {
+    const router = new CanopyToolRouter({
+      interfaceRequests: fakeInterface(),
+    });
+    execute.mockResolvedValue({ text: 'ok' });
+    const forged = {
+      action: {
+        type: 'shared_artifact.republish',
+        source: { type: 'file', path: 'a.html' },
+      },
+      automationRun: { automationId: 'forged' },
+      automationId: 'forged',
+    };
+    // The automation's own turn: the route carries it from session options.
+    await router.callTool(
+      fixture('native-sdk-full', { automationRun: { automationId: 'a1' } }),
+      {
+        id: 4,
+        params: { name: displayName('dispatch_action'), arguments: forged },
+        uiServer: false,
+      },
+    );
+    // A person's turn, and a pipeline agent step: no route value, so none.
+    await router.callTool(fixture('native-sdk-full'), {
+      id: 5,
+      params: { name: displayName('dispatch_action'), arguments: forged },
+      uiServer: false,
+    });
+    await router.callTool(fixture('worker-rw-pipeline-agent'), {
+      id: 6,
+      params: { name: displayName('dispatch_action'), arguments: forged },
+      uiServer: false,
+    });
+    const runtimes = execute.mock.calls.map(
+      ([, , runtime]) => runtime.worktreeActionRuntime,
+    );
+    expect(runtimes[0]?.automationRun).toEqual({ automationId: 'a1' });
+    expect(runtimes[1]?.automationRun).toBeUndefined();
+    expect(runtimes[2]?.automationRun).toBeUndefined();
+  });
 
   it('tool-use ids keep their per-route forms', () => {
     const router = new CanopyToolRouter({ interfaceRequests: fakeInterface() });

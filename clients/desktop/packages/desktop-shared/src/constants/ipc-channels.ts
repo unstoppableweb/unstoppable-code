@@ -7,6 +7,8 @@ export const PIPELINE_CHANNELS = {
   CURATED_IMPORT: REMOTE_IPC_CHANNELS.pipelinesCuratedImport,
   DISCOVER_PROJECT: REMOTE_IPC_CHANNELS.pipelinesDiscoverProject,
   GET: REMOTE_IPC_CHANNELS.pipelinesGet,
+  // A user workflow's History on the Workflow page (CAN-7409).
+  HISTORY: 'pipelines:history',
   SAVE: 'pipelines:save',
   // A person's Approve for schedules of a workflow's saved content (CAN-5782).
   APPROVE_FOR_SCHEDULES: 'pipelines:approve-for-schedules',

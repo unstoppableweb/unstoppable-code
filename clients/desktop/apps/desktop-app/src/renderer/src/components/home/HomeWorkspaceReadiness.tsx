@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type JSX } from 'react';
+import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import type { WorkspaceReadinessIssue } from '@canopy/desktop-shared/types';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { HomeSection, SuggestionRow } from '@canopy/ui-shared';
@@ -11,13 +11,13 @@ import {
 } from '@/lib/workspaceReadinessLauncher';
 import { workspaceReadinessIssueKey } from '@/lib/workspaceReadinessIssueKey';
 import {
-  findLaunchWorktree,
+  createWorkspaceReadinessLaunchResolver,
   launchDestinationLabel,
-  launchedReadinessFixKey,
+  readinessLaunchRoute,
   resolveLaunchedReadinessFixStatus,
   workspaceReadinessLaunchNoun,
-  type LaunchedReadinessFix,
   type LaunchedReadinessFixStatus,
+  type WorkspaceReadinessLaunchResolution,
 } from '@/lib/workspaceReadinessLaunches';
 import { hydratedKeys } from '@/stores/chat/hydration';
 import { useChatStore } from '@/stores/chatStore';
@@ -48,14 +48,13 @@ function LaunchedReadinessFixRow({
   launch,
 }: {
   issue: WorkspaceReadinessIssue;
-  launch: LaunchedReadinessFix;
+  launch: WorkspaceReadinessLaunchResolution;
 }): JSX.Element {
-  const { workspaceId, worktreeId, chatId } = launch;
+  const { record, key: launchKey } = launch.saved;
+  const { workspaceId, worktreeId } = readinessLaunchRoute(launch);
+  const { chatId } = record;
   const chatKey = `${workspaceId}/${worktreeId}`;
-  const launchKey = launchedReadinessFixKey(launch);
-  const worktree = useProjectsStore((state) =>
-    findLaunchWorktree(state.projects, workspaceId, worktreeId),
-  );
+  const worktree = launch.kind === 'live' ? launch.current.worktree : undefined;
   const tab = useChatStore((state) =>
     state.worktreeChats[chatKey]?.tabs.find((entry) => entry.id === chatId),
   );
@@ -117,6 +116,11 @@ export function HomeWorkspaceReadiness({
   const busy = useRef(false);
   const mounted = useRef(false);
   const records = useWorkspaceReadinessLaunchStore((state) => state.records);
+  const projects = useProjectsStore((state) => state.projects);
+  const launchResolver = useMemo(
+    () => createWorkspaceReadinessLaunchResolver(projects),
+    [projects],
+  );
   useWorkspaceReadinessLaunchReconciliation();
   useEffect(() => {
     mounted.current = true;
@@ -188,6 +192,7 @@ export function HomeWorkspaceReadiness({
             workspaceId,
             undefined,
             issueKey,
+            launchResolver,
           );
           return (
             <li key={issueKey}>

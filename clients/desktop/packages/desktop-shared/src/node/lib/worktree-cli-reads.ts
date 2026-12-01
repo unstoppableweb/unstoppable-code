@@ -1,7 +1,19 @@
+import { isSavedReferenceOfWorktreeRow } from '../../lib/worktree-saved-references';
 import { execFile } from 'node:child_process';
 import { lstat, readFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
+import {
+  resolveWorktreeReference,
+  worktreeIdOf,
+} from '@canopy/protocol/worktree-reference';
+import { readWorktreeRowIdentity } from '@canopy/core-runtime/node/w5/worktree-identity';
+import { readWorktreeList } from '@canopy/core-runtime/node/workspace/read-formats';
+import { worktreeCheckoutName } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
+  memberCheckoutDirName,
+  memberCheckouts,
+} from '@canopy/core-runtime/node/workspace/member-checkouts';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import { getGitExecutableCommand } from '../../lib/git-executable';
 import { WORKSPACE_ROOT_REPO_ID, WORKSPACE_ROOT_REPO_NAME } from '../../types';
@@ -64,14 +76,22 @@ export function getSingleRepoWorktreeDir(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  return path.join(getWorkspaceDir(workspaceId), 'worktrees', worktreeId);
+  return path.join(
+    getWorkspaceDir(workspaceId),
+    'worktrees',
+    worktreeCheckoutName(workspaceId, worktreeId),
+  );
 }
 
 export function getMultiRepoWorktreeDir(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  return path.join(getWorkspaceDir(workspaceId), 'worktrees', worktreeId);
+  return path.join(
+    getWorkspaceDir(workspaceId),
+    'worktrees',
+    worktreeCheckoutName(workspaceId, worktreeId),
+  );
 }
 
 export function getMultiRepoRepoWorktreeDir(
@@ -125,19 +145,25 @@ export async function runGit(
   }
 }
 
-export function normalizeWorktree(value: unknown): WorktreeData | null {
+export function normalizeWorktree(
+  value: unknown,
+  workspaceId: string,
+): WorktreeData | null {
   if (!isRecord(value)) {
     return null;
   }
   if (
-    typeof value.id !== 'string' ||
     typeof value.branchName !== 'string' ||
     typeof value.createdAt !== 'string'
   ) {
     return null;
   }
+  const identity = readWorktreeRowIdentity(workspaceId, 2, value);
+  if (!identity) {
+    return null;
+  }
   const worktree: WorktreeData = {
-    id: value.id,
+    ...identity,
     branchName: value.branchName,
     createdAt: value.createdAt,
   };
@@ -678,18 +704,43 @@ export async function readWorktrees(
   workspaceId: string,
 ): Promise<WorktreeData[]> {
   try {
-    const parsed: unknown = JSON.parse(
-      await readFile(getWorktreesFilePath(workspaceId), 'utf8'),
+    const list = readWorktreeList(
+      {
+        state: 'present',
+        raw: await readFile(getWorktreesFilePath(workspaceId), 'utf8'),
+      },
+      workspaceId,
     );
-    if (!isRecord(parsed) || !Array.isArray(parsed.worktrees)) {
-      return [];
-    }
-    return parsed.worktrees
-      .map((worktree) => normalizeWorktree(worktree))
+    if (list.authority !== 'ok') return [];
+    return list.worktrees
+      .map((worktree) => normalizeWorktree(worktree, workspaceId))
       .filter((worktree): worktree is WorktreeData => worktree !== null);
   } catch {
     return [];
   }
+}
+
+/**
+ * The reference a CLI worktree argument names: the worktree's UUID or name,
+ * matched against the workspace's list file only (no Git or record
+ * hydration). A miss, including an unreadable list, is the existing
+ * not-found error. A workspace with no list file (unknown or never used)
+ * passes the reference through, so the command reports it as before.
+ */
+export async function resolveWorktreeCliReference(
+  workspaceId: string,
+  reference: string,
+): Promise<{ id: string } | { error: string }> {
+  if (!(await pathExists(getWorktreesFilePath(workspaceId)))) {
+    return { id: reference };
+  }
+  const resolved = resolveWorktreeReference(
+    await readWorktrees(workspaceId),
+    reference,
+  );
+  return resolved.kind === 'match'
+    ? { id: worktreeIdOf(resolved.row) }
+    : { error: `Worktree ${reference} not found` };
 }
 
 export async function pathExists(filePath: string): Promise<boolean> {
@@ -701,21 +752,64 @@ export async function pathExists(filePath: string): Promise<boolean> {
   }
 }
 
-export function multiRepoGitEntries(
+interface MultiRepoGitEntry {
+  id: string;
+  name: string;
+  repoPath: string;
+  worktreePath: string;
+}
+
+/**
+ * The source repository and every member, each with its checkout path.
+ * Members sharing a repository name the same checkout, at their owner's folder.
+ */
+export function multiRepoMemberEntries(
   workspace: SidebarItem & { type: 'multi-repo' },
   worktreeId: string,
-): Array<{ id: string; name: string; repoPath: string; worktreePath: string }> {
-  const entries = workspace.repos.map((repo) => ({
-    id: repo.id,
-    name: repo.name,
-    repoPath: repo.repoPath,
-    worktreePath: getMultiRepoRepoWorktreeDir(
-      workspace.id,
-      worktreeId,
-      repo.id,
-    ),
-  }));
+): MultiRepoGitEntry[] {
+  return withSourceRepoEntry(
+    workspace,
+    worktreeId,
+    workspace.repos.map((repo) => ({
+      id: repo.id,
+      name: repo.name,
+      repoPath: repo.repoPath,
+      worktreePath: getMultiRepoRepoWorktreeDir(
+        workspace.id,
+        worktreeId,
+        memberCheckoutDirName(workspace.repos, repo.id),
+      ),
+    })),
+  );
+}
 
+/** The source repository and one entry per member repository: its owner's. */
+export function multiRepoCheckoutEntries(
+  workspace: SidebarItem & { type: 'multi-repo' },
+  worktreeId: string,
+): MultiRepoGitEntry[] {
+  const names = new Map(workspace.repos.map((repo) => [repo.id, repo.name]));
+  return withSourceRepoEntry(
+    workspace,
+    worktreeId,
+    memberCheckouts(workspace.repos).map((group) => ({
+      id: group.dirName,
+      name: names.get(group.dirName) ?? group.dirName,
+      repoPath: group.repoPath,
+      worktreePath: getMultiRepoRepoWorktreeDir(
+        workspace.id,
+        worktreeId,
+        group.dirName,
+      ),
+    })),
+  );
+}
+
+function withSourceRepoEntry(
+  workspace: SidebarItem & { type: 'multi-repo' },
+  worktreeId: string,
+  entries: MultiRepoGitEntry[],
+): MultiRepoGitEntry[] {
   if (!workspace.sourceRepoPath) {
     return entries;
   }
@@ -883,7 +977,7 @@ export async function aggregateMultiRepoDiffStats(
       ? [worktreePath]
       : workspace.type === 'cowork'
         ? []
-        : multiRepoGitEntries(workspace, worktreeId).map(
+        : multiRepoCheckoutEntries(workspace, worktreeId).map(
             (entry) => entry.worktreePath,
           );
   const stats = await settleAll(
@@ -915,8 +1009,10 @@ export async function getWorktreeCliRecord(
   worktreeId: string,
 ): Promise<WorktreeCliRecord> {
   const workspace = await getWorkspaceItem(workspaceId);
-  const worktree = (await readWorktrees(workspaceId)).find(
-    (candidate) => candidate.id === worktreeId,
+  // A saved target, such as a child pipeline step's, may name the row by the
+  // ID it had before the UUID switch.
+  const worktree = (await readWorktrees(workspaceId)).find((candidate) =>
+    isSavedReferenceOfWorktreeRow(candidate, worktreeId),
   );
   if (!worktree) {
     throw new Error(`Worktree ${worktreeId} not found`);
@@ -925,16 +1021,21 @@ export async function getWorktreeCliRecord(
     workspaceId,
     workspaceName: workspace.name,
     workspaceType: workspace.type,
-    id: worktree.id,
+    id: worktree.uuid,
+    uuid: worktree.uuid,
+    displayName: worktree.displayName,
+    ...(worktree.storageKey === undefined
+      ? {}
+      : { storageKey: worktree.storageKey }),
     branchName: worktree.branchName,
     createdAt: worktree.createdAt,
-    path: worktreePathFor(workspace, worktree.id),
+    path: worktreePathFor(workspace, worktree.uuid),
     status: worktree.status,
     trackedBaseBranch: worktree.trackedBaseBranch,
     stats: await aggregateMultiRepoDiffStats(
       workspaceId,
       worktreeId,
-      worktreePathFor(workspace, worktree.id),
+      worktreePathFor(workspace, worktree.uuid),
     ),
   };
 }
@@ -944,7 +1045,9 @@ export async function listWorktreeCliRows(
 ): Promise<WorktreeCliRecord[]> {
   const worktrees = await readWorktrees(workspaceId);
   return settleAll(
-    worktrees.map((worktree) => getWorktreeCliRecord(workspaceId, worktree.id)),
+    worktrees.map((worktree) =>
+      getWorktreeCliRecord(workspaceId, worktree.uuid),
+    ),
   );
 }
 

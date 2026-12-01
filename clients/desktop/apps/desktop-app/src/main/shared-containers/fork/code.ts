@@ -1,4 +1,5 @@
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
   assertForkWorkspaceOwner,
   assertNewForkOwner,
@@ -576,7 +577,7 @@ async function inspectForkMultiRepoCopy(
   if (!workspace || workspace.type !== 'multi-repo') return { kind: 'other' };
   for (const worktree of workspace.worktrees) {
     const provenance = await readSharedContainerForkProvenance(
-      getSharedContainerForkProvenancePath(workspace.id, worktree.id),
+      getSharedContainerForkProvenancePath(workspace.id, worktree.uuid),
     ).catch((error: unknown): null => {
       if (
         error instanceof SyntaxError ||
@@ -764,7 +765,9 @@ async function createDestinationWorktree(
     w5BoundaryCommit: commit,
     w5BoundaryAttempt: attempt,
     workspaceId: destination.workspace.id,
-    existingWorktreeIds: destination.workspace.worktrees.map((item) => item.id),
+    existingWorktreeIds: destination.workspace.worktrees.map((item) =>
+      worktreeNameOf(item),
+    ),
     allowBaseBranchNetwork: !destination.createdWorkspace,
   };
   if (destination.workspace.type === 'single-repo') {

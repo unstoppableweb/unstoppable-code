@@ -24,7 +24,7 @@ import {
   createWorkEntry,
   listWorkEntryIds,
 } from '../../lib/cowork-work-entries';
-import { resolveAppAdvisorDefaultModel } from '../../lib/default-model-lane-resolver';
+import { resolveBotChatStartSelection } from '../../agents/agent-default-model';
 import { getAppAdvisorSlackConversationsFilePath } from '../../lib/paths';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
 import { getFeatureFlagService } from '../../feature-flags';
@@ -444,8 +444,9 @@ export function createHostedOrchestratorDesktop(
               };
           } else {
             // The Orchestrator's own model, never the generic worktree default.
-            const model = await resolveAppAdvisorDefaultModel(
+            const { model } = await resolveBotChatStartSelection(
               await readPreferencesFile(),
+              APP_ADVISOR_PROJECT_ID,
             );
             const seed = await resolveRemoteCreateTabSeed(
               APP_ADVISOR_PROJECT_ID,

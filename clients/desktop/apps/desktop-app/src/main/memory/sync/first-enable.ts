@@ -48,6 +48,7 @@ import {
   isMemoryMarkdownFileName,
   isNodeError,
   readMemoryFile,
+  assertMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
 import {
   memoryNoteId,
@@ -114,7 +115,7 @@ async function readSourceFile(
   fileKey: string,
 ): Promise<ReadSourceFile> {
   const path = join(dir, fileKey);
-  const content = await readMemoryFile(path);
+  const content = await readMemoryFile(path, dir);
   if (content === null) return { kind: 'missing' };
   if (content.text === null) {
     return {
@@ -122,6 +123,7 @@ async function readSourceFile(
       hash: createHash('sha256').update(content.bytes).digest('hex'),
     };
   }
+  await assertMemoryAccessContained(dir, path);
   const info = await stat(path);
   return {
     kind: 'file',
@@ -138,6 +140,7 @@ async function topicNames(
   dir: string,
 ): Promise<{ files: string[]; others: string[] }> {
   let entries: Dirent[];
+  await assertMemoryAccessContained(dir, join(dir, 'topics'));
   try {
     entries = await readdir(join(dir, 'topics'), { withFileTypes: true });
   } catch (error) {
@@ -167,6 +170,7 @@ function normalized(text: string): string {
 export async function readFirstEnableSource(
   dir: string,
 ): Promise<MemoryFirstEnableSource> {
+  await assertMemoryAccessContained(dir, dir);
   const documents: MemoryFirstEnableSource['documents'] = [];
   const notText: Array<[string, string]> = [];
   const skipped: string[] = [];
@@ -734,11 +738,13 @@ export function freeNoteFileKey(
 }
 
 async function noteIdsIn(
+  scopeDir: string,
   folder: string,
   onName?: (name: string) => void,
 ): Promise<Set<string>> {
   const noteIds = new Set<string>();
   let entries: string[];
+  await assertMemoryAccessContained(scopeDir, folder);
   try {
     entries = await readdir(folder);
   } catch (error) {
@@ -750,7 +756,7 @@ async function noteIdsIn(
   for (const name of entries) {
     onName?.(name);
     if (!isMemoryMarkdownFileName(name)) continue;
-    const content = await readMemoryFile(join(folder, name));
+    const content = await readMemoryFile(join(folder, name), scopeDir);
     // Bytes that are not UTF-8 hold no note: a lossy decode could read an
     // ID out of a file sync can never carry.
     const noteId =
@@ -772,10 +778,13 @@ export async function readReplicaInboxNotes(dir: string): Promise<{
   consumedNoteIds: Set<string>;
 }> {
   const names = new Set<string>();
-  const pending = await noteIdsIn(join(dir, 'inbox'), (name) =>
+  const pending = await noteIdsIn(dir, join(dir, 'inbox'), (name) =>
     names.add(portableFileNameIdentity(`inbox/${name}`)),
   );
-  const consumedNoteIds = await noteIdsIn(join(dir, 'inbox', '.consolidated'));
+  const consumedNoteIds = await noteIdsIn(
+    dir,
+    join(dir, 'inbox', '.consolidated'),
+  );
   return {
     names,
     noteIds: new Set([...pending, ...consumedNoteIds]),

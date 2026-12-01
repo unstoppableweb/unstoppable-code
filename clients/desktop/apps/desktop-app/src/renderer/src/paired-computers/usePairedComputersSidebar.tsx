@@ -24,14 +24,15 @@ import {
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useCanopyCloudAccountId } from '@/hooks/useCanopyCloudConnected';
 import {
+  pairedComputerUnavailableReason,
   pairedTaskKey,
   PairedComputersSidebarFollower,
   pairedSidebarStore,
   type PairedComputerToFollow,
   type PairedSidebarComputer,
-  type PairedSidebarComputerStatus,
   type PairedSidebarStructure,
 } from './paired-computers-sidebar-store';
+import { PairedComputerUpdateRow } from './PairedComputerUpdateRow';
 import {
   createPairedSidebarRowsBuilder,
   NO_PAIRED_SIDEBAR_ROWS,
@@ -82,15 +83,6 @@ export function usePairedComputersSidebarFollower(): void {
       }),
     );
   }, [follower, online]);
-}
-
-/** Why a paired computer's rows can't be used, in a few words; none while they can. */
-function unavailableReason(
-  status: PairedSidebarComputerStatus,
-): string | undefined {
-  if (status === 'connecting') return 'connecting';
-  if (status === 'needs-update') return 'needs an update';
-  return undefined;
 }
 
 /**
@@ -183,7 +175,7 @@ export function usePairedWorktreeRowOverrides(
   });
   return useMemo((): WorktreeRowOverrides | undefined => {
     if (status === undefined || name === undefined) return undefined;
-    const reason = unavailableReason(status);
+    const reason = pairedComputerUnavailableReason(status);
     const marker = (
       <RowComputerMarker
         computerName={name}
@@ -409,9 +401,10 @@ function hasProjectedTreeTask(
 }
 
 /**
- * One row for each paired computer the sidebar lists that has no projected
- * tree tasks and cannot be reached: connecting or needing an update. Once a
- * computer's tree tasks arrive, they list under their projects instead.
+ * One row for each paired computer the sidebar lists that cannot be reached:
+ * connecting with no projected tree tasks yet, whose tasks list under their
+ * projects once they arrive, or needing an update, whose tasks aren't listed
+ * until it connects again and whose row offers the update (CAN-7770).
  */
 export interface PairedComputerStatusRowsProps {
   /**
@@ -433,10 +426,12 @@ export function PairedComputerStatusRows({
       Array.from(state.computers.values())
         .filter(
           (computer) =>
-            !(visibleDeviceIds !== undefined
+            // One that needs an update lists no tasks, only this row.
+            computer.status === 'needs-update' ||
+            (!(visibleDeviceIds !== undefined
               ? visibleDeviceIds.has(computer.deviceId)
               : hasProjectedTreeTask(computer.structure)) &&
-            computer.status !== 'connected',
+              computer.status !== 'connected'),
         )
         .map(
           (computer) =>
@@ -449,13 +444,17 @@ export function PairedComputerStatusRows({
     <>
       {waiting.map((line) => {
         const [deviceId = '', status = '', ...name] = line.split('\t');
-        return (
+        return status === 'needs-update' ? (
+          <PairedComputerUpdateRow
+            key={deviceId}
+            deviceId={deviceId}
+            name={name.join('\t')}
+          />
+        ) : (
           <SidebarComputerStatusRow
             key={deviceId}
             computerName={name.join('\t')}
-            status={
-              status === 'needs-update' ? 'Needs an update' : 'Connecting…'
-            }
+            status="Connecting…"
             data-testid="sidebar-paired-computer-status"
           />
         );

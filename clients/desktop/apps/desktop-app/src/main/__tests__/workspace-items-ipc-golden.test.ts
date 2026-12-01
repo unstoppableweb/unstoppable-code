@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import type { IpcMainInvokeEvent } from 'electron';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import {
   APP_ADVISOR_PROJECT_ID,
   IPC_CHANNELS,
@@ -101,7 +102,10 @@ jest.mock('../shared-containers/publish/scheduler', () => ({
 }));
 
 import { registerWorkspaceItemHandlers } from '../ipc/workspace-items';
-import { registerWorkspaceTypes } from '../lib/workspace-registry';
+import {
+  beginWorkspaceRegistryRead,
+  publishWorkspaceRegistry,
+} from '../lib/workspace-registry';
 import {
   createDesktopRuntime,
   type DesktopCanopyDispatcher,
@@ -113,7 +117,11 @@ import {
 } from '../lib/cowork-migration-map';
 import { writeSharedContainerFileScope } from '../shared-containers/file-scope-store';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
-import { getAppAdvisorHomeDir, getWorkspaceHomeDir } from '../lib/paths';
+import {
+  getAppAdvisorHomeDir,
+  getWorkspaceHomeDir,
+  getWorkspacesRootDir,
+} from '../lib/paths';
 
 jest.setTimeout(30_000);
 
@@ -148,6 +156,7 @@ const WORKSPACE_TYPES: ReadonlyArray<[string, WorkspaceType]> = [
   ['code-ws', 'single-repo'],
   ['multi-ws', 'multi-repo'],
   ['cowork-ws', 'cowork'],
+  [STANDALONE_CHAT_PROJECT_ID, 'cowork'],
   ['legacy-chat', 'cowork'],
 ];
 
@@ -168,7 +177,16 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  registerWorkspaceTypes(new Map(WORKSPACE_TYPES));
+  publishWorkspaceRegistry(
+    beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+    new Map(WORKSPACE_TYPES),
+    new Map([
+      ['cowork-ws', null],
+      ['legacy-chat', null],
+      [STANDALONE_CHAT_PROJECT_ID, null],
+    ]),
+    { completeIndex: true },
+  );
   rmSync(dataDir, { recursive: true, force: true });
   mkdirSync(dataDir, { recursive: true });
   coworkMigrationMapTestExports.resetCache();
@@ -223,10 +241,13 @@ function describeError(error: unknown): Record<string, unknown> {
     name: error.name,
     // Cowork reads open and stat the file in parallel, so a missing file
     // reports whichever call fails first.
-    message: scrub(error.message).replace(
-      /^ENOENT: no such file or directory, (?:open|stat) /,
-      'ENOENT: no such file or directory, <open or stat> ',
-    ),
+    message: scrub(error.message)
+      .replace(
+        /^ENOENT: no such file or directory, (?:open|stat) /,
+        'ENOENT: no such file or directory, <open or stat> ',
+      )
+      // CAN-4735: a write installs through a `.<uuid>.write-tmp` sibling.
+      .replace(/\.[0-9a-f-]{36}\.write-tmp/, '.<uuid>.write-tmp'),
     ...(typeof code === 'string' ? { code } : {}),
   };
 }
@@ -388,6 +409,8 @@ async function published(): Promise<string[]> {
   return [...mockPublished];
 }
 
+const WORKTREE_CREATED_AT = '2020-01-01T00:00:00.000Z';
+
 function writeWorktrees(
   workspaceId: string,
   rows: ReadonlyArray<[string, string]>,
@@ -401,10 +424,15 @@ function writeWorktrees(
       worktrees: rows.map(([id, branchName]) => ({
         id,
         branchName,
-        createdAt: '2020-01-01T00:00:00.000Z',
+        createdAt: WORKTREE_CREATED_AT,
       })),
     }),
   );
+}
+
+/** The worktree ID readers assign to a row `writeWorktrees` seeds as `name`. */
+function worktreeUuid(workspaceId: string, name: string): string {
+  return deriveWorktreeUuid(workspaceId, name, WORKTREE_CREATED_AT);
 }
 
 /** A file with a fixed 2020 modification time. */
@@ -465,7 +493,7 @@ describe('CAN-4152 workspace items IPC golden: layouts', () => {
         projectId,
         title: 'Release checklist',
         content: '# Release checklist\n- ship it\n',
-        originWorktreeId: 'wt-1',
+        originWorktreeId: worktreeUuid(projectId, 'wt-1'),
       });
       const listedAfterCreate = await list(projectId);
       const readAfterCreate = await read(projectId, 'release-checklist');
@@ -830,7 +858,7 @@ describe('CAN-4152 workspace items IPC golden: origins', () => {
         projectId: 'code-ws',
         title: 'Live origin',
         content: 'a',
-        originWorktreeId: 'wt-1',
+        originWorktreeId: worktreeUuid('code-ws', 'wt-1'),
       });
       const missing = await save({
         projectId: 'code-ws',
@@ -848,14 +876,14 @@ describe('CAN-4152 workspace items IPC golden: origins', () => {
         [idKey]: 'no-origin',
         title: 'No origin',
         content: 'c2',
-        originWorktreeId: 'wt-2',
+        originWorktreeId: worktreeUuid('code-ws', 'wt-2'),
       });
       const keptOrigin = await save({
         projectId: 'code-ws',
         [idKey]: 'live-origin',
         title: 'Live origin renamed',
         content: 'a2',
-        originWorktreeId: 'wt-2',
+        originWorktreeId: worktreeUuid('code-ws', 'wt-2'),
       });
       writeWorktrees('code-ws', [
         ['wt-1', 'feature/one-renamed'],
@@ -1038,8 +1066,9 @@ describe('CAN-4152 workspace items IPC golden: limits', () => {
     'creates a long name but pins a rename onto it for a %s',
     async (_name, projectId, kind) => {
       const { save, list, idKey } = ops(kind);
-      // A 240-byte stem fits a file name, but not the code store's
-      // temporary rename name.
+      // A 240-byte stem fits a file name. The rename onto it failed while
+      // the code store's temporary name embedded the target; since CAN-4735
+      // every write installs through a short sibling, so it succeeds.
       const created = await save({
         projectId,
         title: 'b'.repeat(240),
@@ -1105,7 +1134,7 @@ describe('CAN-4152 workspace items IPC golden: limits', () => {
         [idKey]: 'dropped',
         title: 'Dropped',
         content: '# Dropped\nedited\n',
-        originWorktreeId: 'wt-1',
+        originWorktreeId: worktreeUuid('code-ws', 'wt-1'),
       });
       // The unindexed file's creation time is not kept.
       expect(field(saved, 'createdAt')).toBe(field(saved, 'updatedAt'));
@@ -1116,7 +1145,7 @@ describe('CAN-4152 workspace items IPC golden: limits', () => {
           [idKey]: 'dropped',
           title: 'Dropped',
           content: '# Dropped\nagain\n',
-          originWorktreeId: 'wt-1',
+          originWorktreeId: worktreeUuid('code-ws', 'wt-1'),
         }),
         files: storeFiles(),
       }).toMatchSnapshot();

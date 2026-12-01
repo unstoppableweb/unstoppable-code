@@ -54,7 +54,7 @@ async function resolveCheckouts(
       'Select an available code workspace.',
     );
   const trees = await readWorkspaceWorktrees(context.projectId);
-  if (!trees.some((tree) => tree.id === context.worktreeId))
+  if (!trees.some((tree) => tree.uuid === context.worktreeId))
     throw new ScriptActionsError(
       'invalid_target',
       'Worktree does not belong to this workspace.',

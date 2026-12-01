@@ -70,7 +70,7 @@ export function compareDesktopSidebarParity({
   readonly sortedProjects: ReadonlyArray<{
     readonly id: string;
     readonly type: string;
-    readonly worktrees?: ReadonlyArray<{ readonly id: string }>;
+    readonly worktrees?: ReadonlyArray<{ readonly uuid: string }>;
   }>;
   readonly nativeSelection: string | null;
   readonly sharedSelection: string | null;
@@ -92,7 +92,7 @@ export function compareDesktopSidebarParity({
     );
     const nativeIds =
       nativeProject?.type !== 'cowork'
-        ? (nativeProject?.worktrees ?? []).map((item) => item.id)
+        ? (nativeProject?.worktrees ?? []).map((item) => item.uuid)
         : [];
     const sharedIds = snapshot.worktrees
       .filter((item) => item.workspaceLocalId === workspace.localId)

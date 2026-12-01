@@ -1,7 +1,10 @@
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { getRemoteChannelDisposition } from '@canopy/desktop-shared/remote-control/channel-dispositions';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import type { RemoteHostUpdateStatus } from '@canopy/desktop-shared/types';
+import type {
+  PairedComputerUpdateAction,
+  RemoteHostUpdateStatus,
+} from '@canopy/desktop-shared/types';
 import {
   RemoteChannelUnavailableError,
   type AppAdvisorWindowStateParams,
@@ -12,7 +15,7 @@ import {
 } from '../remote-protocol';
 import type { SecureSession } from '../transport/session-manager';
 import { RemoteHostConnection } from './host-connection';
-import type { LocalRelease } from './host-update';
+import type { HostUpdateAllowed, LocalRelease } from './host-update';
 
 /** The controller profile a hello carries. */
 export type HelloControllerProfile = NonNullable<HelloParams['controller']>;
@@ -134,6 +137,9 @@ export interface PairedComputerConnectionsOptions {
   /** Opens a control session to the computer. */
   connect: (computer: PairedComputer) => Promise<SecureSession>;
   log?: (message: string, context?: unknown) => void;
+  /** Reconnect backoff bounds; `RemoteHostConnection`'s defaults if absent. */
+  minRetryDelayMs?: number;
+  maxRetryDelayMs?: number;
 }
 
 const NO_DIALOG: DialogOpenResult = { canceled: true, filePaths: [] };
@@ -296,6 +302,37 @@ export class PairedComputerConnections {
     );
   }
 
+  /**
+   * Runs an update step on a held computer that answered on a version this
+   * one can't use (CAN-7770), over the session its connection kept for
+   * updates (CAN-5899). `reconnect` reads the computer again now, on that
+   * session or a new one. Progress and the reconnect arrive as `state` and
+   * `reconnected` events. `allowed` is checked before each write the step
+   * sends, so a window that lets go stops its step even while another
+   * window keeps the connection.
+   */
+  updateComputer(
+    deviceId: string,
+    action: PairedComputerUpdateAction,
+    allowed?: HostUpdateAllowed,
+  ): Promise<void> {
+    const entry = this.policy ? this.entries.get(deviceId) : undefined;
+    if (!entry) {
+      return Promise.reject(
+        classifyError(
+          new Error('This computer is not connected to that computer.'),
+          'external.state_changed',
+        ),
+      );
+    }
+    if (action === 'reconnect') {
+      entry.connection.keepConnected();
+      this.emit({ type: 'state', deviceId });
+      return Promise.resolve();
+    }
+    return entry.connection.updateHost(action, allowed);
+  }
+
   addListener(listener: PairedComputerListener): () => void {
     this.listeners.add(listener);
     return () => {
@@ -367,6 +404,12 @@ export class PairedComputerConnections {
       version: this.options.version,
       ...(this.options.release ? { release: this.options.release } : {}),
       ...(this.options.log ? { log: this.options.log } : {}),
+      ...(this.options.minRetryDelayMs !== undefined
+        ? { minRetryDelayMs: this.options.minRetryDelayMs }
+        : {}),
+      ...(this.options.maxRetryDelayMs !== undefined
+        ? { maxRetryDelayMs: this.options.maxRetryDelayMs }
+        : {}),
       controllerProfile: policy.controllerProfile,
       connect: (): Promise<SecureSession> => this.options.connect(computer),
       onPush: (channel, args, surface, fromLiveSession): void => {

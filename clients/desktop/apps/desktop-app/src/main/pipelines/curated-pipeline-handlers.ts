@@ -1,3 +1,4 @@
+import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { PIPELINE_CHANNELS } from '@canopy/desktop-shared/constants/ipc-channels';
 import type { IPCResult } from '@canopy/execution-engine/types/pipeline';
 import type {
@@ -32,7 +33,14 @@ export function registerCuratedPipelineHandlers(): void {
   );
   registerIpcHandler(
     PIPELINE_CHANNELS.CURATED_IMPORT,
-    (_, request: ImportCuratedPipelineRequest) =>
-      result(() => importCuratedPipeline(request)),
+    (event, request: ImportCuratedPipelineRequest) =>
+      result(() =>
+        importCuratedPipeline(
+          request,
+          resolveRemoteBridgeSender(event.sender)
+            ? 'remote_control'
+            : 'desktop',
+        ),
+      ),
   );
 }

@@ -11,7 +11,9 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function isApprovalRuleTarget(value: unknown): value is ApprovalRuleTarget {
+export function isApprovalRuleTarget(
+  value: unknown,
+): value is ApprovalRuleTarget {
   if (!isRecord(value)) return false;
   switch (value.kind) {
     case 'command':
@@ -37,9 +39,14 @@ function isApprovalRuleTarget(value: unknown): value is ApprovalRuleTarget {
   }
 }
 
-/** Runtime validation for renderer-originated approval decisions. */
+/**
+ * Runtime validation for renderer-originated approval decisions. With
+ * `hostTarget`, a remote controller's decision may leave a rule's target out:
+ * the host builds it from the request it settles (`resolveApproval`).
+ */
 export function isApprovalPromptDecision(
   value: unknown,
+  options: { hostTarget?: boolean } = {},
 ): value is ApprovalPromptDecision {
   if (!isRecord(value)) return false;
   if (value.behavior !== 'allow' && value.behavior !== 'deny') return false;
@@ -53,7 +60,10 @@ export function isApprovalPromptDecision(
   }
   if (value.scope === 'once') {
     if (value.target !== undefined) return false;
-  } else if (!isApprovalRuleTarget(value.target)) {
+  } else if (
+    !(options.hostTarget === true && value.target === undefined) &&
+    !isApprovalRuleTarget(value.target)
+  ) {
     return false;
   }
   if (value.message !== undefined && typeof value.message !== 'string') {
@@ -69,4 +79,17 @@ export function isApprovalPromptDecision(
     return false;
   }
   return true;
+}
+
+/** Whether two rule targets name the same thing, field by field. */
+export function sameApprovalRuleTarget(
+  left: ApprovalRuleTarget,
+  right: ApprovalRuleTarget,
+): boolean {
+  const leftEntries = Object.entries(left).filter(([, v]) => v !== undefined);
+  const rightEntries = Object.entries(right).filter(([, v]) => v !== undefined);
+  return (
+    leftEntries.length === rightEntries.length &&
+    leftEntries.every(([key, value]) => Reflect.get(right, key) === value)
+  );
 }

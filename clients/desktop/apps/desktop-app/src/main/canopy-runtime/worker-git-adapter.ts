@@ -96,6 +96,7 @@ import { resolveWorkspaceReferenceRepoPath } from '../lib/workspace-reference-re
 import { desktopWorktreeHealthSources } from '../lib/worktree-health';
 import { resolveWorktreeRepoPath } from '../lib/worktree-repo-path';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 /** The dispatcher surface the `worker.git.*` projections use. */
 export interface WorkerGitDispatcher {
@@ -186,8 +187,10 @@ export async function resolveRepository(
 ): Promise<string | null> {
   const workspaceId = scope.workspaceId ?? '';
   checkedId(() => validateId(workspaceId, 'workspaceId'));
-  if (repository.kind === 'reference')
+  if (repository.kind === 'reference') {
+    await guardBotEntry(workspaceId);
     return resolveHomeBranchRepoPath(workspaceId, signal);
+  }
   if (APP_MANAGED_CHAT_PROJECT_IDS.has(workspaceId))
     throw new WorkerGitScopeError(
       'unsupported',
@@ -196,11 +199,18 @@ export async function resolveRepository(
   const worktreeId = scope.worktreeId ?? '';
   checkedId(() => validateId(worktreeId, 'worktreeId'));
   checkedId(() => validateOptionalRepoId(scope.repoId, 'repoId'));
-  return resolveWorktreeRepoPath({
+  return resolveGuardedCheckout({
     projectId: workspaceId,
     worktreeId,
     ...(scope.repoId === undefined ? {} : { repoId: scope.repoId }),
   });
+}
+
+async function resolveGuardedCheckout(
+  request: Parameters<typeof resolveWorktreeRepoPath>[0],
+): Promise<string> {
+  await guardBotEntry(request.projectId);
+  return resolveWorktreeRepoPath(request);
 }
 
 /**
@@ -353,7 +363,7 @@ export const desktopWorkerGitWorktreeHealthHost: WorkerGitWorktreeHealthHost<Des
   {
     // No enrolled targets: any explicit target is refused.
     authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-    resolveWorktree: ({ scope }) => {
+    resolveWorktree: async ({ scope }) => {
       const { workspaceId, worktreeId } = scope;
       checkedId(() => validateId(workspaceId, 'workspaceId'));
       if (APP_MANAGED_CHAT_PROJECT_IDS.has(workspaceId))
@@ -362,11 +372,12 @@ export const desktopWorkerGitWorktreeHealthHost: WorkerGitWorktreeHealthHost<Des
           'App-managed chat scopes are checked before worktree health.',
         );
       checkedId(() => validateId(worktreeId, 'worktreeId'));
-      return Promise.resolve({
+      await guardBotEntry(workspaceId);
+      return {
         workspaceId,
         worktreeId,
         worktreePath: resolveWorktreeCwd(workspaceId, worktreeId),
-      });
+      };
     },
     sources: ({ workspaceId, worktreeId, worktreePath }) =>
       desktopWorktreeHealthSources(workspaceId, worktreeId, worktreePath),
@@ -415,8 +426,11 @@ function readShortstatOnce(
  * may differ or fails, and `core.quotePath` when an untracked name depends on
  * it. Other dispatcher callers run only the engine's reads.
  */
-function desktopChangeSetReads(repoPath: string): GitChangeSetReader {
-  const reads = gitChangeSetReads(repoPath);
+function desktopChangeSetReads(
+  repoPath: string,
+  signal?: AbortSignal,
+): GitChangeSetReader {
+  const reads = gitChangeSetReads(repoPath, signal);
   const diffStats = changeSetCapture.getStore()?.diffStats;
   if (!diffStats) return reads;
   return {
@@ -458,6 +472,7 @@ export async function resolveDiffRepository({
     );
   const worktreeId = scope.worktreeId ?? '';
   checkedId(() => validateId(worktreeId, 'worktreeId'));
+  await guardBotEntry(workspaceId);
   const worktreePath = resolveWorktreeCwd(workspaceId, worktreeId);
   if (repoId === WORKSPACE_ROOT_REPO_ID) return worktreePath;
   if (
@@ -486,7 +501,7 @@ export const desktopWorkerGitDiffHost: WorkerGitDiffHost<string> = {
     if (capture && repoPath !== null) capture.repoPath = repoPath;
     return repoPath;
   },
-  reads: (repoPath) => desktopChangeSetReads(repoPath),
+  reads: (repoPath, { signal }) => desktopChangeSetReads(repoPath, signal),
   patchReads: (repoPath) => gitPatchReads(repoPath),
   observe: (_repoPath, sample) => {
     const capture = changeSetCapture.getStore();
@@ -514,13 +529,11 @@ export const desktopWorkerGitBranchWriteHost: WorkerGitBranchWriteHost<string> =
         );
       checkedId(() => validateId(worktreeId, 'worktreeId'));
       checkedId(() => validateOptionalRepoId(repoId, 'repoId'));
-      return Promise.resolve(
-        resolveWorktreeRepoPath({
-          projectId: workspaceId,
-          worktreeId,
-          ...(repoId === undefined ? {} : { repoId }),
-        }),
-      );
+      return resolveGuardedCheckout({
+        projectId: workspaceId,
+        worktreeId,
+        ...(repoId === undefined ? {} : { repoId }),
+      });
     },
     port: (checkoutPath, context) =>
       gitBranchWritePort(checkoutPath, context.signal),

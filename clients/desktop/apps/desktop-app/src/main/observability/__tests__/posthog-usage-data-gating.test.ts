@@ -571,6 +571,7 @@ describe('PostHog main gating by usage-data policy', () => {
         root.render(createElement(UsageDataSection));
       });
       expect(toggle('productAnalytics').disabled).toBe(false);
+      const storedBeforeToggles = (await open().read('persisted')).usageData;
       flushSync(() => {
         toggle('productAnalytics').click();
       });
@@ -582,6 +583,8 @@ describe('PostHog main gating by usage-data policy', () => {
       expect(toggle('productAnalytics').getAttribute('aria-checked')).toBe(
         'false',
       );
+      // Each switch saves its own flow and no other: active use counts and
+      // personalized feature rollouts are separate choices with their own rows.
       expect(saves[0]).toEqual({ usageData: { productAnalytics: false } });
       expect((await open().read('persisted')).usageData.productAnalytics).toBe(
         false,
@@ -601,6 +604,14 @@ describe('PostHog main gating by usage-data policy', () => {
       // A fresh repository represents exit/relaunch, with only disk carried over.
       const relaunched = await open().read('persisted');
       expect(relaunched.usageData.productAnalytics).toBe(false);
+      // Untouched by the Usage analytics switch: still the stored choices,
+      // each shown on its own row.
+      for (const key of ['activeUseSignal', 'featureFlagIdentity'] as const) {
+        expect(relaunched.usageData[key]).toBe(storedBeforeToggles[key]);
+        expect(toggle(key).getAttribute('aria-checked')).toBe(
+          String(storedBeforeToggles[key]),
+        );
+      }
       expect(relaunched.usageData.errorReports).toBe(false);
       flushSync(() => {
         toggle('productAnalytics').click();

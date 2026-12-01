@@ -2,19 +2,36 @@ import { CHAT_LEARNING_SCHEDULER_CALLER } from '../memory/local/transcript-learn
 import { CanopyOperationError } from '@canopy/core-runtime';
 import { KeyedOutcomes } from '@canopy/core-runtime/node/operations';
 import type {
+  CanopyCallerDescriptor,
   CanopyOperationCode,
   CanopyWorkspaceScope,
   MemoryScopeKind,
   MemorySearchResult,
 } from '@canopy/protocol/canopy-core';
+import { isBotProjectId, type BotId } from '@canopy/protocol/chat-targets';
 import type {
   LocalMemoryScopeRequest,
   SearchHit,
 } from '@canopy/desktop-shared/types';
-import type { LocalMemoryPolicy } from '../memory/local/policy';
+import {
+  BotMemoryUnavailableError,
+  type LocalMemoryPolicy,
+} from '../memory/local/policy';
 import type { LocalMemoryStore } from '../memory/local/memory-store';
 import { LocalMemoryScopeReadOnlyError } from '../memory/local/scope-manifest';
 import type { DesktopDomainAdapter } from './desktop-runtime';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+
+/**
+ * One turn of a Bot's own chat, as the Bot memory admission sees it: the Bot
+ * from the memory policy, the chat's project ID, and the chat the calling
+ * executor names in its caller descriptor.
+ */
+export interface BotMemoryTurn {
+  botId: BotId;
+  projectId: string;
+  chatId: string;
+}
 
 /** What `core.memory.*` reads and writes; Electron main's store by default, tests inject one. */
 export interface CoreMemoryHost {
@@ -23,6 +40,16 @@ export interface CoreMemoryHost {
     projectId: string;
     worktreeId: string;
   }): Promise<LocalMemoryPolicy>;
+  /**
+   * The Bot memory admission's host input (BOTS-25 phase 02, R8-D02). True
+   * only when `chatId` is this Bot's own chat and its current turn was
+   * started by the person at this computer. A Portal, paired-viewer or bridge
+   * turn, a turn whose origin is not known, and a chat of another project
+   * answer false. Without this member no caller gets a Bot's memory: the
+   * App Advisor chat service supplies it when Bot chats get the memory tools
+   * (phase 02c).
+   */
+  isLocalPersonBotTurn?(turn: BotMemoryTurn): Promise<boolean>;
   store: Pick<
     LocalMemoryStore,
     'saveNote' | 'search' | 'readFile' | 'recordUsage' | 'seedUsage'
@@ -45,6 +72,10 @@ const desktopMemoryHost: CoreMemoryHost = {
     const { resolveLocalMemoryPolicy } = await import('../memory/local/policy');
     return resolveLocalMemoryPolicy(location);
   },
+  // The App Advisor chat service's record of each Bot chat's session and
+  // the origin of its current turn (BOTS-25 phase 02c).
+  isLocalPersonBotTurn: async (turn) =>
+    (await import('../bots/memory-session')).isLocalPersonBotMemoryTurn(turn),
   store: {
     saveNote: async (...args) =>
       (await import('../memory/local/memory-store')).localMemoryStore.saveNote(
@@ -97,6 +128,26 @@ const POLICY_UNAVAILABLE = (): CanopyOperationError =>
     'core.memory.policyUnavailable',
     'Project memory is unavailable because its configuration could not be read.',
   );
+/**
+ * Every Bot memory refusal: a Bot deleted, never created or unreadable in the
+ * registry, the `bots` experiment off, a caller that is not the Bot's own
+ * chat on a local person's turn, or any of these found again where the data
+ * is returned or a save commits. One answer, so a refusal never tells the
+ * causes apart (CAN-8146).
+ */
+const BOT_MEMORY_UNAVAILABLE = POLICY_UNAVAILABLE;
+/**
+ * The default Bot's answer while the `bots` experiment is off (R7-D06): its
+ * memory is off, typed as the disabled refusal. A custom Bot gets
+ * {@link BOT_MEMORY_UNAVAILABLE} instead. Under canopy#24 option A a session
+ * that started with the memory tools keeps them after the experiment turns
+ * off, and each call gets this answer.
+ */
+const BOT_MEMORY_OFF = (): CanopyOperationError =>
+  refused(
+    'core.memory.disabled',
+    'Memory is off for this Bot. Do not call SaveMemory, SearchMemory or ReadMemory.',
+  );
 const USER_IN_PRIVATE_PROJECT = (): CanopyOperationError =>
   refused(
     'core.memory.scopeUnavailable',
@@ -116,30 +167,106 @@ function chatLocation(scope: CanopyWorkspaceScope): {
   return { projectId: scope.workspaceId, worktreeId: scope.worktreeId };
 }
 
-/** The policy for a call, refusing a disabled store or an unreadable project. */
+type AdmittedPolicy = Exclude<LocalMemoryPolicy, { kind: 'blocked' }>;
+
+const AGENT_ACTION_INSTANCE = 'agent-action:';
+
+/**
+ * The chat an agent-action executor names, or null for any other caller.
+ * The desktop host builds this descriptor in process for the chat that runs
+ * the tool call (`app-advisor/advisor-*-host.ts`); a renderer relay caller is
+ * `local-desktop-renderer:<surface>` and cannot take this shape.
+ */
+function executorChatId(caller: CanopyCallerDescriptor): string | null {
+  if (
+    caller.principalId !== 'local-desktop-user' ||
+    caller.interfaceKind !== 'mcp' ||
+    caller.authorityId !== LOCAL_DESKTOP_AUTHORITY_ID ||
+    !caller.clientInstanceId.startsWith(AGENT_ACTION_INSTANCE)
+  )
+    return null;
+  const chatId = caller.clientInstanceId.slice(AGENT_ACTION_INSTANCE.length);
+  return chatId === '' ? null : chatId;
+}
+
+/**
+ * Resolves the calling chat's memory policy once for the call. A `bot`
+ * policy is served only to that Bot's own chat executor on a turn the host
+ * says the person at this computer started; every other caller under it
+ * (renderer relay, Portal, paired viewer, bridge, the generic agent tools,
+ * an executor without a known local turn) gets the Bot refusal and reads or
+ * writes nothing, not even user memory. An executor of a Bot project whose
+ * policy is not `bot` is refused: the default Bot, whose policy is
+ * `unscoped` while the experiment is off, gets the typed memory-off answer,
+ * and a custom Bot the Bot refusal. Fails
+ * closed: an absent or failing host answer is not a local turn.
+ */
 async function admittedPolicy(
   host: CoreMemoryHost,
   scope: CanopyWorkspaceScope,
-): Promise<Exclude<LocalMemoryPolicy, { kind: 'blocked' }>> {
+  caller: CanopyCallerDescriptor,
+): Promise<AdmittedPolicy> {
   const location = chatLocation(scope);
   if (!(await host.enabled())) throw DISABLED();
   const policy = await host.policy(location);
   if (policy.kind === 'blocked') throw POLICY_UNAVAILABLE();
+  const chatId = executorChatId(caller);
+  if (policy.kind === 'bot') {
+    if (chatId === null) throw BOT_MEMORY_UNAVAILABLE();
+    let local = false;
+    try {
+      local =
+        (await host.isLocalPersonBotTurn?.({
+          botId: policy.botId,
+          projectId: location.projectId,
+          chatId,
+        })) === true;
+    } catch {
+      local = false;
+    }
+    if (!local) throw BOT_MEMORY_UNAVAILABLE();
+    return policy;
+  }
+  if (chatId !== null && isBotProjectId(location.projectId))
+    throw policy.kind === 'unscoped'
+      ? BOT_MEMORY_OFF()
+      : BOT_MEMORY_UNAVAILABLE();
   return policy;
 }
 
 /** The store scope one memory kind names under a policy, or the refusal. */
 function scopeFor(
-  policy: Exclude<LocalMemoryPolicy, { kind: 'blocked' }>,
+  policy: AdmittedPolicy,
   memory: MemoryScopeKind,
   noProjectMessage: string,
 ): LocalMemoryScopeRequest {
+  if (policy.kind === 'bot')
+    // A Bot has no project of its own: `workspace` means its Bot scope.
+    return memory === 'user'
+      ? { scope: 'user' }
+      : { scope: 'bot', botId: policy.botId };
+  if (memory === 'bot')
+    throw refused(
+      'core.memory.scopeUnavailable',
+      'Bot memory is available only in a Bot’s own chat.',
+    );
   if (policy.kind === 'scoped' && policy.privateMemory && memory === 'user')
     throw USER_IN_PRIVATE_PROJECT();
   if (memory === 'user') return { scope: 'user' };
   if (policy.kind !== 'scoped')
     throw refused('core.memory.scopeUnavailable', noProjectMessage);
   return { scope: 'workspace', workspaceId: policy.workspaceId };
+}
+
+/** The store's Bot refusal (CAN-8146) as the wire's one Bot refusal. */
+async function botChecked<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof BotMemoryUnavailableError)
+      throw BOT_MEMORY_UNAVAILABLE();
+    throw error;
+  }
 }
 
 const hit = (entry: SearchHit): MemorySearchResult['hits'][number] => ({
@@ -162,6 +289,10 @@ const hit = (entry: SearchHit): MemorySearchResult['hits'][number] => ({
 export function createCoreMemoryAdapter(
   host: CoreMemoryHost = desktopMemoryHost,
 ): DesktopDomainAdapter {
+  // A Bot save refused when it was about to commit is not kept for its key,
+  // as a refusal at admission is not: a retry is admitted again, and writes
+  // once if the Bot is admitted by then.
+  const botCommitRefusals = new WeakSet<object>();
   const appends = new KeyedOutcomes<{
     memory: MemoryScopeKind;
     fileKey: string;
@@ -172,20 +303,33 @@ export function createCoreMemoryAdapter(
         message: 'This idempotency key was used with other parameters.',
         retry: { kind: 'never' },
       }),
+    forget: (error): boolean =>
+      typeof error === 'object' &&
+      error !== null &&
+      botCommitRefusals.has(error),
   });
   return {
     queries: {
-      'core.memory.search': async (params) => {
-        const policy = await admittedPolicy(host, params.scope);
+      'core.memory.search': async (params, context) => {
+        const policy = await admittedPolicy(host, params.scope, context.caller);
         const userScope: LocalMemoryScopeRequest = { scope: 'user' };
-        const scopes: LocalMemoryScopeRequest[] =
-          policy.kind === 'scoped' && policy.privateMemory ? [] : [userScope];
-        const workspaceScope: LocalMemoryScopeRequest | null =
+        // A Bot's chat searches its own Bot scope first, then user memory.
+        const ownScope: LocalMemoryScopeRequest | null =
           policy.kind === 'scoped'
             ? { scope: 'workspace', workspaceId: policy.workspaceId }
-            : null;
-        if (workspaceScope !== null) scopes.push(workspaceScope);
-        const hits = await host.store.search(scopes, params.query);
+            : policy.kind === 'bot'
+              ? { scope: 'bot', botId: policy.botId }
+              : null;
+        const scopes: LocalMemoryScopeRequest[] = [];
+        if (policy.kind === 'bot' && ownScope !== null) scopes.push(ownScope);
+        if (!(policy.kind === 'scoped' && policy.privateMemory))
+          scopes.push(userScope);
+        if (policy.kind === 'scoped' && ownScope !== null)
+          scopes.push(ownScope);
+        // The store checks a Bot scope's admission again before it returns.
+        const hits = await botChecked(() =>
+          host.store.search(scopes, params.query),
+        );
         const keys = (memory: MemoryScopeKind): string[] =>
           Array.from(
             new Set(
@@ -195,25 +339,28 @@ export function createCoreMemoryAdapter(
             ),
           );
         const userKeys = keys('user');
-        const workspaceKeys = keys('workspace');
+        const ownKeys = ownScope === null ? [] : keys(ownScope.scope);
         await Promise.all([
           ...(userKeys.length > 0
             ? [host.store.recordUsage(userScope, userKeys)]
             : []),
-          ...(workspaceScope !== null && workspaceKeys.length > 0
-            ? [host.store.recordUsage(workspaceScope, workspaceKeys)]
+          ...(ownScope !== null && ownKeys.length > 0
+            ? [host.store.recordUsage(ownScope, ownKeys)]
             : []),
         ]);
         return { hits: hits.map(hit) };
       },
-      'core.memory.entry.get': async (params) => {
-        const policy = await admittedPolicy(host, params.scope);
+      'core.memory.entry.get': async (params, context) => {
+        const policy = await admittedPolicy(host, params.scope, context.caller);
         const scope = scopeFor(
           policy,
           params.memory,
           'Project memory is not available in this session because no project is selected.',
         );
-        const content = await host.store.readFile(scope, params.fileKey);
+        // The store checks a Bot scope's admission again before it returns.
+        const content = await botChecked(() =>
+          host.store.readFile(scope, params.fileKey),
+        );
         if (content === undefined)
           throw new CanopyOperationError({
             kind: 'not_found',
@@ -258,9 +405,18 @@ export function createCoreMemoryAdapter(
           ? host.learnFromChats(scope, context.signal)
           : { status: 'skipped', notes: 0 };
       },
-      'core.memory.entry.append': (params, context) =>
-        appends.run(context, params, async () => {
-          const policy = await admittedPolicy(host, params.scope);
+      'core.memory.entry.append': async (params, context) => {
+        // A Bot project's admission runs before a saved outcome is replayed,
+        // so a retry after the Bot is deleted or Bots is turned off is
+        // refused and writes nothing (R4-D04). Other projects keep resolving
+        // inside the keyed run, as before.
+        const botAdmission = isBotProjectId(params.scope.workspaceId ?? '')
+          ? await admittedPolicy(host, params.scope, context.caller)
+          : null;
+        return appends.run(context, params, async () => {
+          const policy =
+            botAdmission ??
+            (await admittedPolicy(host, params.scope, context.caller));
           const scope = scopeFor(
             policy,
             params.memory,
@@ -268,6 +424,8 @@ export function createCoreMemoryAdapter(
           );
           let fileKey: string;
           try {
+            // A Bot scope's save checks admission again under the scope's
+            // write lock before it commits (CAN-8146).
             fileKey = await host.store.saveNote(scope, {
               text: params.content,
               source: params.source,
@@ -286,6 +444,11 @@ export function createCoreMemoryAdapter(
           } catch (error) {
             if (error instanceof LocalMemoryScopeReadOnlyError)
               throw refused('core.memory.scopeReadOnly', error.message);
+            if (error instanceof BotMemoryUnavailableError) {
+              const refusal = BOT_MEMORY_UNAVAILABLE();
+              botCommitRefusals.add(refusal);
+              throw refusal;
+            }
             throw error;
           }
           if (!fileKey)
@@ -297,7 +460,8 @@ export function createCoreMemoryAdapter(
           host.changed(scope);
           await host.store.seedUsage(scope, fileKey);
           return { memory: params.memory, fileKey };
-        }),
+        });
+      },
     },
   };
 }

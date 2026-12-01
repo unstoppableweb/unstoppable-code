@@ -25,6 +25,7 @@ import {
 import {
   PipelineTriggers,
   WorkflowEditShell,
+  cancelFieldRequests,
   resolveWorkflowEditPlan,
   type UnsavedChangesSaveResult,
 } from '@canopy/ui-app/workflows';
@@ -71,17 +72,22 @@ import {
   PipelineViewModeControls,
 } from '../../pipeline/PipelineToolbar';
 import { usePipelineEditorSession } from '../../pipeline/usePipelineEditorSession';
+import type { PipelineHostSaveResult } from '../../pipeline/pipeline-save-command';
 import {
+  PipelineHistorySection,
   PipelineRunsSection,
   PipelineTriggerSection,
 } from './PipelineEditSections';
 import { replaceSavedDraft } from './replaceSavedDraft';
 import { useWorkflowEditGuard } from './useWorkflowEditGuard';
 import { useWorkflowSchedules } from './useWorkflowSchedules';
+import { FormStateScheduleSetup } from './FormStateScheduleSetup';
+import { hasChatAuthoredPayload } from '../../automations/form/automationFormState';
 import { useWorkflowSendAs } from './useWorkflowSendAs';
 import { tryParseAndValidateYaml } from '@/lib/pipeline-yaml';
 import { usePipelineAssistantDraft } from '@/components/pipeline/pipelineAssistantDraft';
 import { WorkflowEditNotFound } from './WorkflowEditNotFound';
+import { useWorkflowLastOpenedStore } from '@/stores/workflowLastOpenedStore';
 
 type PipelineTarget = Extract<WorkflowEditTarget, { kind: 'pipeline' }>;
 
@@ -250,7 +256,9 @@ export function PipelineEditAdapter({
     [target.cwd, targetKey],
   );
 
-  const saveCommandRef = useRef<() => void>(() => undefined);
+  const saveCommandRef = useRef<
+    (agentPipelineId?: string) => Promise<PipelineHostSaveResult>
+  >(() => Promise.resolve({ ok: false }));
   const session = usePipelineEditorSession(
     {
       pipelineId: target.pipelineId,
@@ -276,7 +284,8 @@ export function PipelineEditAdapter({
       onSaved: handleSaved,
       // CAN-7186: the pipeline.save command saves through the page's Save,
       // with its "Send as" check and preference write.
-      saveCommand: (): void => saveCommandRef.current(),
+      saveCommand: (agentPipelineId): Promise<PipelineHostSaveResult> =>
+        saveCommandRef.current(agentPipelineId),
     },
   );
 
@@ -298,7 +307,7 @@ export function PipelineEditAdapter({
       reads.push(
         ensureWorktreeEffective(
           project.id,
-          project.worktrees.map((worktree) => worktree.id),
+          project.worktrees.map((worktree) => worktree.uuid),
         ),
       );
     }
@@ -334,6 +343,20 @@ export function PipelineEditAdapter({
         ? parsedRawDraft.pipeline
         : null;
 
+  // BOTS-17 D14: the person sees this workflow now, and saw it until they
+  // leave, so the Library's "Changed by" note covers only agent changes
+  // made after that.
+  const openedUserPipelineId =
+    session.pipelineInfo?.source === 'user'
+      ? session.pipelineInfo.id
+      : undefined;
+  useEffect(() => {
+    if (openedUserPipelineId === undefined) return undefined;
+    const { markOpened } = useWorkflowLastOpenedStore.getState();
+    markOpened(openedUserPipelineId);
+    return (): void => markOpened(openedUserPipelineId);
+  }, [openedUserPipelineId]);
+
   // CAN-5782: a workflow page's schedules, edited on its Trigger tab.
   const listedInfo = session.pipelineInfo
     ? pipelines.pipelines.find(
@@ -351,6 +374,7 @@ export function PipelineEditAdapter({
     sendAsPipeline: pipelineForSave ?? session.pipeline,
     automations,
     pipelines,
+    triggerShown: section === 'trigger',
     ...(session.canDuplicate ? { onDuplicateWorkflow: session.duplicate } : {}),
     ...(session.pipelineInfo !== null
       ? { onDeleteWorkflow: requestDelete }
@@ -392,15 +416,26 @@ export function PipelineEditAdapter({
   const [grantChoice, setGrantChoice] = useState<
     ((choice: GrantChoice) => void) | null
   >(null);
+  // CAN-8148: the choice waits for the person, so an agent's save command
+  // waiting on this save is told it is not done. A choice asked again
+  // replaces the one shown, which no longer waits.
+  const { noteConfirmationOpen } = session;
+  const closeGrantChoiceRef = useRef<(() => void) | null>(null);
   const askGrant = useCallback(
     (): Promise<GrantChoice> =>
       new Promise((resolve) => {
+        closeGrantChoiceRef.current?.();
+        const close = noteConfirmationOpen();
+        closeGrantChoiceRef.current = close;
         setGrantChoice(() => (choice: GrantChoice): void => {
+          close();
+          if (closeGrantChoiceRef.current === close)
+            closeGrantChoiceRef.current = null;
           setGrantChoice(null);
           resolve(choice);
         });
       }),
-    [],
+    [noteConfirmationOpen],
   );
 
   // A failed save, from Save, ⌘S or the unsaved-changes prompt: the item
@@ -430,8 +465,15 @@ export function PipelineEditAdapter({
   const save = useCallback(
     async ({
       schedules: withSchedules = true,
-    }: { schedules?: boolean } = {}): Promise<UnsavedChangesSaveResult> => {
+      agentPipelineId,
+    }: {
+      schedules?: boolean;
+      agentPipelineId?: string;
+    } = {}): Promise<PipelineHostSaveResult> => {
       setSaveFailure(null);
+      // A schedule's generated cron still being written is dropped, not
+      // applied after this save: it keeps what was typed.
+      if (withSchedules) cancelFieldRequests();
       if (sendAsChecking) {
         const message =
           'Checking which accounts the send steps use. Try saving again in a moment.';
@@ -471,6 +513,9 @@ export function PipelineEditAdapter({
         return { ok: false, message };
       }
       let pendingSent = false;
+      // CAN-8148: whether this save stored the definition, so a later
+      // failure tells the pipeline.save command what was written.
+      let definitionSaved = false;
       if (sessionDirty) {
         if (agentGranted) {
           const choice = await askGrant();
@@ -484,9 +529,12 @@ export function PipelineEditAdapter({
           : null;
         pendingSent = pending !== null && Object.keys(pending).length > 0;
         setPendingScheduleInputs(pending);
-        const result = await sessionSave().finally(() =>
-          setPendingScheduleInputs(null),
-        );
+        // The Designer save stores this workflow, the one the Send as,
+        // grant and schedule checks above passed, or none.
+        const result = await sessionSave({
+          agentPipelineId,
+          checked: rawDraft === null ? pipelineForSave : undefined,
+        }).finally(() => setPendingScheduleInputs(null));
         if (!result.ok) {
           if (result.message !== undefined) {
             setSaveFailure(result.message);
@@ -497,22 +545,28 @@ export function PipelineEditAdapter({
           }
           return result;
         }
+        definitionSaved = true;
       }
       // CAN-5782: a failure after the workflow saved on the schedules'
       // edited inputs says the schedules weren't written yet.
-      const unwritten = (failure: string): UnsavedChangesSaveResult => {
+      const unwritten = (failure: string): PipelineHostSaveResult => {
         const message = pendingSent
           ? `${failure} The workflow is saved, but its schedules aren't yet: save again before they run, or they keep their old inputs.`
           : failure;
         setSaveFailure(message);
-        return { ok: false, message };
+        return definitionSaved
+          ? { ok: false, message, definitionSaved: true }
+          : { ok: false, message };
       };
       // The pipeline first, then its send steps' accounts on this machine,
       // which need its saved identity, then each changed schedule, under the
       // name the pipeline save stored.
       const sentAs = await saveSendAs(savedInfoRef.current ?? sessionInfo);
       if (!sentAs.ok) return unwritten(sentAs.message);
-      if (!withSchedules) return { ok: true };
+      // CAN-8148: the command is told whether this save wrote anything.
+      if (!withSchedules) {
+        return { ok: true, changes: definitionSaved || sentAs.written };
+      }
       // Checked again right before each schedule is written, since a
       // schedule can still change while the save reads preferences.
       const targetChanged = (): UnsavedChangesSaveResult | null =>
@@ -572,9 +626,10 @@ export function PipelineEditAdapter({
     void save();
   }, [save]);
   useEffect(() => {
-    saveCommandRef.current = (): void => {
-      void save({ schedules: false });
-    };
+    saveCommandRef.current = (
+      agentPipelineId,
+    ): Promise<PipelineHostSaveResult> =>
+      save({ schedules: false, agentPipelineId });
   }, [save]);
 
   // A related row (similar pipelines, its skills and plugins) leaves the
@@ -726,6 +781,11 @@ export function PipelineEditAdapter({
     automations.error === null &&
     projectsLoadCount > 0 &&
     hooksReadForLoad === projectsLoadCount;
+  const editedSchedule =
+    pageSchedules?.expandedKey !== null &&
+    pageSchedules?.expandedKey !== undefined
+      ? schedules.scheduleForm(pageSchedules.expandedKey)
+      : undefined;
   const designerTrigger = useMemo((): DesignerTriggerHost => {
     if (pageSchedules)
       return {
@@ -737,15 +797,35 @@ export function PipelineEditAdapter({
           enabled: row.enabled,
         })),
         addsInPlace: true,
-        onEditSchedule: (key): void => {
-          pageSchedules.onExpand(key);
-          setSection('trigger');
-        },
+        // A page's schedules are edited in the trigger's panel (CAN-7836
+        // phase 07), over the same drafts the Trigger tab edits, and saved
+        // with the page; the rest of a schedule's settings stay there.
+        onEditSchedule: (key): void => pageSchedules.onExpand(key),
         ...(pageSchedules.onAdd
+          ? { onAddSchedule: (kind): void => addPageSchedule(kind) }
+          : {}),
+        ...(editedSchedule !== undefined && pageSchedules.expandedKey !== null
           ? {
-              onAddSchedule: (kind): void => {
-                setSection('trigger');
-                addPageSchedule(kind);
+              editingSchedule: {
+                key: pageSchedules.expandedKey,
+                setup: (
+                  <FormStateScheduleSetup
+                    state={editedSchedule.state}
+                    onChange={editedSchedule.change}
+                    runsIn={editedSchedule.runsIn}
+                    // The Designer is in Definition; hidden, it doesn't scan.
+                    active={section === 'definition'}
+                    allowKindChange
+                    // As the Trigger tab: a schedule a chat wrote keeps its
+                    // time.
+                    readonly={
+                      editedSchedule.saving ||
+                      hasChatAuthoredPayload(editedSchedule.state)
+                    }
+                  />
+                ),
+                onDone: (): void => pageSchedules.onExpand(null),
+                onMore: (): void => setSection('trigger'),
               },
             }
           : {}),
@@ -799,6 +879,8 @@ export function PipelineEditAdapter({
     };
   }, [
     addPageSchedule,
+    editedSchedule,
+    section,
     automations.activities,
     info,
     listedPipelines,
@@ -1127,12 +1209,22 @@ export function PipelineEditAdapter({
           {...(workflowApproval ? { workflowApproval } : {})}
         />
       ) : (
-        <PipelineRunsSection
-          pipeline={info}
-          pipelines={listedPipelines}
-          automations={automations}
-          {...(schedules.schedulable ? { scheduleIds } : {})}
-        />
+        <>
+          <PipelineRunsSection
+            pipeline={info}
+            pipelines={listedPipelines}
+            automations={automations}
+            {...(schedules.schedulable ? { scheduleIds } : {})}
+          />
+          {/* BOTS-17: only this computer's own workflows keep a History. */}
+          {info.source === 'user' ? (
+            <PipelineHistorySection
+              pipelineId={info.id}
+              listed={listedInfo}
+              activities={automations.activities}
+            />
+          ) : null}
+        </>
       );
     return <div className="min-h-0 flex-1 overflow-auto pb-8">{content}</div>;
   };

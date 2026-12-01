@@ -885,6 +885,16 @@ function createControllerEngine(
     void load(flow, signal, true);
   }
 
+  /**
+   * A host can keep the controller mounted while its page is hidden (desktop
+   * Settings) and start it again when the page comes back. The cleanup has
+   * superseded whatever was running, so its busy state and its failure are
+   * over: the read this start makes is the one that counts.
+   */
+  function settleKeptState(flow: number): void {
+    apply(flow, { busy: null, error: null });
+  }
+
   return {
     setOptions: (next): void => {
       options = next;
@@ -897,6 +907,7 @@ function createControllerEngine(
       if (!inline) {
         // The browser handoff: no callback lands here, nothing is followed.
         const { flow, signal } = begin();
+        settleKeptState(flow);
         void (async (): Promise<void> => {
           // As below: Strict Mode's discarded run cancels before it sends.
           await Promise.resolve();
@@ -911,6 +922,7 @@ function createControllerEngine(
       }
       const owner = Symbol('github-cloud-connection');
       const { flow, signal } = begin();
+      settleKeptState(flow);
       captureCallback(nextUserId);
       void (async (): Promise<void> => {
         // Strict Mode re-runs this effect synchronously: one microtask lets

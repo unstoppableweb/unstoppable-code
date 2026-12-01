@@ -9,46 +9,57 @@ import {
   CursorConnectionRow,
   useCursorConnection,
 } from '@canopy/ui-app/harness-setup';
-import type { HarnessCursorAccountIntent } from '@canopy/protocol/remote-control/harness-setup';
+import type {
+  HarnessCursorAccountIntent,
+  HarnessCursorStatus,
+} from '@canopy/protocol/remote-control/harness-setup';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { DesktopHarnessSetupHost } from './DesktopHarnessSetupHost';
-import { GrokUnifyHint } from './GrokUnifyHint';
-import { ProviderCarryoverNote } from './ProviderCarryoverNote';
-import { SettingsGroup, SettingsSection } from './SettingsLayout';
+import { LabsBadge } from '@canopy/ui-shared/components';
 
 interface CursorConnectionProps {
+  /** Cursor is still a Labs feature: its name takes the Labs badge. */
+  readonly preview?: boolean;
   /**
-   * `row`: one provider row inside the caller's group, as on Accounts beside
-   * Claude and Codex. `section` (default): its own untitled section and box,
-   * as on Experiments.
+   * The status the Providers page read to place this row. The row starts on
+   * it, so it never opens empty and then fills in (Daniil, 2026-11-26).
    */
-  readonly placement?: 'row' | 'section';
+  readonly hostStatus?: HarnessCursorStatus;
 }
 
 /**
  * The shared Cursor row (`@canopy/ui-app/harness-setup`) with the desktop's
  * own additions: the plan from the account-usage read, App Advisor's
- * `cursor.connection` action, the UI state report, what carries over and the
- * Grok hint.
+ * `cursor.connection` action and the UI state report. The row is its name
+ * over one line of state and nothing under it (Daniil, 2026-11-26).
+ * One provider row inside the caller's group, on Settings, Providers;
+ * nothing while Cursor is unsupported on this computer.
  */
 export function CursorConnection({
-  placement = 'section',
+  preview = false,
+  hostStatus,
 }: CursorConnectionProps = {}): JSX.Element | null {
   const client = useOptionalCanopyClient()?.harnessSetup?.cursor;
   if (!client) return null;
   return (
     <DesktopHarnessSetupHost>
-      <DesktopCursorConnection client={client} placement={placement} />
+      <DesktopCursorConnection
+        client={client}
+        preview={preview}
+        hostStatus={hostStatus}
+      />
     </DesktopHarnessSetupHost>
   );
 }
 
 function DesktopCursorConnection({
   client,
-  placement,
+  preview,
+  hostStatus,
 }: {
   readonly client: HarnessSetupClient['cursor'];
-  readonly placement: 'row' | 'section';
+  readonly preview: boolean;
+  readonly hostStatus: HarnessCursorStatus | undefined;
 }): JSX.Element | null {
   // The subscription comes from the account-usage read the Usage page shares;
   // it is the same source the peer tiles' plan line draws on.
@@ -67,6 +78,7 @@ function DesktopCursorConnection({
   // A new sign-in changes the account and its plan; the usage read is the
   // only thing that knows the plan, and nothing else re-runs it.
   const state = useCursorConnection(client, {
+    ...(hostStatus ? { hostStatus } : {}),
     onAccountChanged: (): void => {
       void refreshUsage('cursor').catch((cause: unknown) => {
         reportClientAppError(cause);
@@ -155,23 +167,18 @@ function DesktopCursorConnection({
       actionHandler.current(operation),
     );
   }, [loaded]);
-  const row = (
+  if (!status?.supported) return null;
+  return (
     <CursorConnectionRow
       state={state}
       {...(plan ? { plan } : {})}
-      // Detail under the row, so the row keeps its subtitle short.
-      signedInDetail={<ProviderCarryoverNote provider="cursor" enabled />}
-      // Grok's plans reach this app through a Cursor sign-in, so its hint
-      // shows wherever, and only where, Cursor can be connected.
-      footer={<GrokUnifyHint />}
+      {...(preview
+        ? {
+            titleBadge: (
+              <LabsBadge data-testid="settings-provider-labs-badge" />
+            ),
+          }
+        : {})}
     />
-  );
-  if (!status?.supported) return null;
-  if (placement === 'row') return row;
-  return (
-    // Untitled: the row itself names Cursor, so a heading would repeat it.
-    <SettingsSection>
-      <SettingsGroup>{row}</SettingsGroup>
-    </SettingsSection>
   );
 }

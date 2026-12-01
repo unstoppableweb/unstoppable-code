@@ -27,6 +27,11 @@ export type DesktopChoiceRow = ProviderChoiceRow<DesktopChoiceModel>;
  * rules stay with `resolveCreditsPrompt`.
  */
 export interface DesktopProviderChoiceContext {
+  /**
+   * The chat this list belongs to. A sign-in started from the list reopens it
+   * only while the list still belongs to the same chat.
+   */
+  readonly chatKey?: string;
   /** The source this chat bills now, or `null` when it has none. */
   readonly current: ProviderSourceId | null;
   /** The chat's model, for "Stays on {model}" and the resolver's target. */

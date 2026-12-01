@@ -208,8 +208,9 @@ export function conflictNoteId(entry: ConflictEntry, index: number): string {
 /** The file at `path` as a conflict side, by its bytes. */
 export async function readMemoryConflictSide(
   path: string,
+  scopeDir: string,
 ): Promise<MemoryConflictSide> {
-  const content = await readMemoryFile(path);
+  const content = await readMemoryFile(path, scopeDir);
   if (content === null) return { kind: 'deleted' };
   if (content.text === null) return { kind: 'not_text' };
   return { kind: 'text', text: content.text };
@@ -258,14 +259,20 @@ export async function queueConflictNotes(
     const ours: MemoryConflictSide =
       entry.oursDeleted === true
         ? { kind: 'deleted' }
-        : await readMemoryConflictSide(join(scopeDir, entry.oursFile));
+        : await readMemoryConflictSide(
+            join(scopeDir, entry.oursFile),
+            scopeDir,
+          );
     // The kept copy is gone: the entry is left as it is.
     if (entry.oursDeleted !== true && ours.kind === 'deleted') continue;
     const bodies = conflictNoteBodies({
       path: entry.path,
       deviceLabel: device.label,
       ours,
-      current: await readMemoryConflictSide(join(scopeDir, entry.path)),
+      current: await readMemoryConflictSide(
+        join(scopeDir, entry.path),
+        scopeDir,
+      ),
     });
     const ids = bodies.map(
       (_body, part) => entry.autoNoteIds?.[part] ?? conflictNoteId(entry, part),

@@ -1,12 +1,4 @@
-import {
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type JSX,
-  type RefObject,
-} from 'react';
+import { useEffect, useId, useRef, type JSX } from 'react';
 import {
   useCapabilities,
   useOnboardingTipsStore,
@@ -18,11 +10,15 @@ import {
   type OnboardingTipId,
 } from '@canopy/protocol/onboarding-tips';
 import {
+  ComposerNoticeClaimed,
   OnboardingTip,
+  useComposerNoticeSlot,
+  type ComposerNoticeKind,
   type OnboardingTipPlacement,
   type OnboardingTipProps,
 } from '@canopy/ui-shared/components';
 import { ONBOARDING_TIP_COPY, type OnboardingTipContext } from './tip-copy';
+import { useRenderedOnScreen } from './use-rendered-on-screen';
 
 export interface OnboardingTipSlotProps {
   readonly placement: OnboardingTipPlacement;
@@ -56,6 +52,12 @@ export interface OnboardingTipSlotProps {
   readonly onAction?: Partial<Record<OnboardingTipId, () => void>>;
   /** How a composer tip draws: a drawer section or its own notice. */
   readonly appearance?: OnboardingTipProps['appearance'];
+  /**
+   * The tip's rank in the chat's one-notice slot, for a composer tip under a
+   * `ComposerNoticeScope`: it holds its place while it has the tip and shows
+   * only while no higher notice is up, in a drawer or a notice stack.
+   */
+  readonly composerRank?: ComposerNoticeKind;
   /** Placement only (margins), applied while a tip shows. */
   readonly className?: string;
   readonly 'data-testid'?: string;
@@ -77,6 +79,7 @@ export function OnboardingTipSlot({
   context = {},
   onAction,
   appearance,
+  composerRank,
   className,
   'data-testid': testId,
 }: OnboardingTipSlotProps): JSX.Element {
@@ -157,67 +160,55 @@ export function OnboardingTipSlot({
 
   useEffect(() => (): void => leave(slot), [leave, slot]);
 
+  // The tip is chosen on arrival; the composer's slot then decides whether
+  // it is on screen, so a tip waiting behind another notice draws nothing.
+  const holdsTip = current !== null && current.slot === slot;
+  const composerSlot = useComposerNoticeSlot(
+    holdsTip && composerRank !== undefined ? composerRank : null,
+    testId !== undefined ? { label: testId } : undefined,
+  );
+
   const marker = (
     <span ref={sentinel} aria-hidden="true" className="block h-0 w-full" />
   );
-  if (current === null || current.slot !== slot) return marker;
+  if (current === null || !holdsTip || composerSlot !== 'shown') return marker;
   const tipId = current.tipId;
   const copy = ONBOARDING_TIP_COPY[tipId];
   const runAction = onAction?.[tipId];
+  const tip = (
+    <OnboardingTip
+      placement={placement}
+      icon={copy.icon}
+      title={copy.title(context)}
+      action={
+        copy.actionLabel !== undefined && runAction !== undefined
+          ? {
+              label: copy.actionLabel,
+              onClick: (): void => {
+                dismiss(tipId);
+                runAction();
+              },
+              ...(testId ? { testId: `${testId}-action` } : {}),
+            }
+          : undefined
+      }
+      onDismiss={(): void => dismiss(tipId)}
+      appearance={appearance}
+      className={className}
+      data-testid={testId}
+    >
+      {copy.body(context)}
+    </OnboardingTip>
+  );
   return (
     <>
       {marker}
-      <OnboardingTip
-        placement={placement}
-        icon={copy.icon}
-        title={copy.title(context)}
-        action={
-          copy.actionLabel !== undefined && runAction !== undefined
-            ? {
-                label: copy.actionLabel,
-                onClick: (): void => {
-                  dismiss(tipId);
-                  runAction();
-                },
-                ...(testId ? { testId: `${testId}-action` } : {}),
-              }
-            : undefined
-        }
-        onDismiss={(): void => dismiss(tipId)}
-        appearance={appearance}
-        className={className}
-        data-testid={testId}
-      >
-        {copy.body(context)}
-      </OnboardingTip>
+      {/* Its own claim holds its place, so the notice doesn't register. */}
+      {composerRank !== undefined ? (
+        <ComposerNoticeClaimed>{tip}</ComposerNoticeClaimed>
+      ) : (
+        tip
+      )}
     </>
   );
-}
-
-/**
- * Whether an element is rendered on screen: not inside a `display: none` or
- * `visibility: hidden` ancestor. Unknown (false) until measured before the
- * first paint, so a hidden slot never claims the tip for a moment. A size
- * change is how a hidden page or tab shows again, so a ResizeObserver
- * re-checks then. Hosts without layout (a test DOM) count as shown.
- */
-function useRenderedOnScreen(ref: RefObject<HTMLElement | null>): boolean {
-  const [shown, setShown] = useState(false);
-  useLayoutEffect(() => {
-    const element = ref.current;
-    if (element === null) return;
-    if (typeof element.checkVisibility !== 'function') {
-      setShown(true);
-      return;
-    }
-    const check = (): void => {
-      setShown(element.checkVisibility({ visibilityProperty: true }));
-    };
-    check();
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(check);
-    observer.observe(element);
-    return (): void => observer.disconnect();
-  }, [ref]);
-  return shown;
 }

@@ -45,6 +45,7 @@ import {
   type PanelSplitDirection,
 } from '@canopy/ui-shared/panels';
 import type { SidebarItem } from '@canopy/desktop-shared/types';
+import { worktreeNameForId } from '@/lib/worktreeNameForId';
 import { canPanelKindPopOut } from '@/lib/panels/panel-capabilities';
 import { schedulePanelGroupFocus } from '@/lib/panels/panel-focus';
 import {
@@ -173,14 +174,22 @@ export function getAuxWindowSourceLabel(
   const project = projects.find((item) => item.id === projectId);
   const worktree =
     project && project.type !== 'cowork'
-      ? project.worktrees.find((entry) => entry.id === worktreeId)
+      ? project.worktrees.find((entry) => entry.uuid === worktreeId)
       : undefined;
 
   const worktreeLabel = worktree?.label?.trim();
-  const worktreeName =
+  const userLabel =
     worktreeLabel !== undefined && worktreeLabel.length > 0
       ? worktreeLabel
-      : (worktree?.branchName ?? worktreeId);
+      : undefined;
+  const worktreeName =
+    userLabel ??
+    worktreeNameForId({
+      projects,
+      projectId,
+      worktreeId,
+      liveName: (row) => row.branchName ?? row.displayName,
+    });
 
   return project ? `${project.name} · ${worktreeName}` : worktreeName;
 }

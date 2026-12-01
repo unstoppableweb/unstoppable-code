@@ -33,7 +33,7 @@ import {
   type WindowsPipeSecurity,
 } from './windows-pipe';
 
-export { EndpointAliasError } from './alias';
+export { EndpointAliasError, verifySocketAlias } from './alias';
 export {
   evaluatePipeDescriptor,
   loadWindowsPipeSecurity,

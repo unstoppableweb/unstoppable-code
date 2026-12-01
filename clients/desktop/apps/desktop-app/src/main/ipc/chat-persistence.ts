@@ -353,6 +353,13 @@ export function registerChatPersistenceHandlers(
       assertWritableScope(req.projectId);
       validateId(req.tabId, 'chatId');
 
+      const chatState = getChatStateService();
+      await chatState.assertPrimaryTabsUnprotected(
+        { projectId: req.projectId, worktreeId: req.worktreeId },
+        [req.tabId],
+        'archive',
+      );
+
       // Keep the chat open while delegates, provider agents, or workflows
       // need it. Auto-archive retries after they settle; user close surfaces
       // the specific blocking reason before any teardown or persistence.
@@ -381,7 +388,6 @@ export function registerChatPersistenceHandlers(
 
       // Archive the canonical tab — the renderer names it by id and can no
       // longer supply (and therefore never stale-overwrite) its snapshot.
-      const chatState = getChatStateService();
       const live = await chatState.getCompatibilityTabs(
         { projectId: req.projectId, worktreeId: req.worktreeId },
         { chatIds: [req.tabId] },

@@ -11,7 +11,10 @@ import {
 } from '../../approvals/approval-broker';
 import { windowApprovalPort } from '../../approvals/prompt-bridge';
 import { windowAgentInterfacePort } from '../../agents/agent-interface-port';
-import { resetDesktopChatWaitsForTest } from '../../chat-waits/desktop-chat-waits';
+import {
+  resetDesktopChatWaitsForTest,
+  setDesktopChatWaitPresence,
+} from '../../chat-waits/desktop-chat-waits';
 import { modelGatewayAccountFields } from '@canopy/desktop-shared/lib/org-enforced-parsing';
 import {
   resolveModelGatewayIndex,
@@ -263,10 +266,12 @@ jest.mock('../../app-advisor/watchers', () => {
 
 import {
   AgentPortError,
+  createSharedRunCommentsActionFamily,
   transcriptReadActionSchema,
   createInMemoryAgentActionLimits,
   createInMemoryAgentActionReceipts,
   type AgentActionCall,
+  type AgentSharedRunCommentsPort,
   type AgentTranscriptReadOwner,
   type AgentExperimentWriteResult,
   type AgentInventorySyncState,
@@ -308,6 +313,116 @@ import { createDesktopAgentActionSurface } from '../desktop-surface';
 import { desktopAgentActionCapabilities } from '../desktop-surface';
 import { desktopChatWatcherPort } from '../desktop-watcher-port';
 import { seedEmptyApprovalRuleSources } from '../../__tests__/helpers/approval-rule-sources';
+import { writeWorkspaceApprovals } from '../../lib/approvals-persistence';
+import type { DesktopCanopyDispatcher } from '../../canopy-runtime/desktop-runtime';
+import type {
+  ApprovalMode,
+  ApprovalRequestEvent,
+  ApprovalRule,
+} from '@canopy/desktop-shared/types';
+import {
+  createApprovalSession,
+  type ApprovalSessionHandle,
+} from '../../approvals/approval-service';
+import { requestChatApproval } from '../../approvals/approval-session-registry';
+import { createDesktopSharedRunCommentsPort } from '../desktop-shared-run-comments-port';
+import {
+  SharedRunCommentStateSchema,
+  type SharedRunCommentState,
+} from '@canopy/protocol/canopy-core';
+import { getChatStateService } from '../../services/chat-state-service';
+
+function sharedRunCommentsFake(): AgentSharedRunCommentsPort<CanopyInjectedToolRuntime> {
+  let state = commentState([]).comments;
+  return {
+    list: () =>
+      Promise.resolve({ comments: state, lastSeenCommentRevision: 0 }),
+    write: (_chat, request) => {
+      if (request.type === 'shared_run.comment.create') {
+        const [started] = commentState([request.body]).comments.commentThreads;
+        if (started)
+          state = {
+            ...state,
+            commentThreads: [
+              ...state.commentThreads,
+              { ...started, id: `web:t${state.commentThreads.length}` },
+            ],
+          };
+        return Promise.resolve({ comments: state });
+      }
+      const thread = state.commentThreads.find(
+        (each) => each.id === request.threadId,
+      );
+      if (!thread)
+        return Promise.reject(
+          new AgentPortError('invalid_target', 'No such thread on this run.'),
+        );
+      const changed =
+        request.type === 'shared_run.comment.reply'
+          ? {
+              ...thread,
+              comments: [
+                ...thread.comments,
+                {
+                  id: `c${thread.comments.length}`,
+                  author: {
+                    userId: 'u1',
+                    displayName: '/dev',
+                    image: '/avatar.png',
+                  },
+                  body: request.body,
+                  createdAt: '2026-11-25T00:00:00.000Z',
+                },
+              ],
+            }
+          : { ...thread, status: request.status };
+      state = {
+        ...state,
+        commentThreads: state.commentThreads.map((each) =>
+          each.id === thread.id ? changed : each,
+        ),
+      };
+      return Promise.resolve({ comments: state });
+    },
+  };
+}
+
+/**
+ * A shared run's comment state, one thread per body, checked against the
+ * operation's own schema so the fakes answer only what production could. A
+ * thread on the whole run has no preview; one on a message previews it.
+ */
+function commentState(
+  bodies: readonly string[],
+  messageId?: string,
+): { comments: SharedRunCommentState } {
+  return {
+    comments: SharedRunCommentStateSchema.parse({
+      commentThreads: bodies.map((body, index) => ({
+        id: `web:t${index}`,
+        status: 'open',
+        anchor:
+          messageId === undefined
+            ? { kind: 'run' }
+            : { kind: 'message', messageId },
+        anchorState: 'matched',
+        anchorText: messageId === undefined ? null : body.slice(0, 256),
+        createdAt: '2026-11-25T00:00:00.000Z',
+        comments: [
+          {
+            id: `c${index}`,
+            // People choose their names; a name may start with '/'.
+            author: { userId: 'u1', displayName: '/dev', image: '/avatar.png' },
+            body,
+            createdAt: '2026-11-25T00:00:00.000Z',
+          },
+        ],
+      })),
+      commentRevision: bodies.length,
+      viewerUserId: 'u1',
+    }),
+  };
+}
 
 const inventorySyncState: AgentInventorySyncState = {
   enabled: true,
@@ -402,8 +517,11 @@ function makeDesktopHost(world: ConformanceWorld): {
   const worktrees = new Map<string, WorktreeData[]>([
     [
       workspaceId,
+      // After the switch a row's ID is its UUID; this fake host keys chats
+      // by the world's worktree IDs, so those stand in as the UUIDs.
       world.worktrees.map((worktree) => ({
-        id: worktree.worktreeId,
+        uuid: worktree.worktreeId,
+        displayName: worktree.worktreeId,
         branchName: worktree.branch,
         label: worktree.name,
         createdAt: CREATED_AT,
@@ -414,7 +532,8 @@ function makeDesktopHost(world: ConformanceWorld): {
       world.foreign.workspaceId,
       [
         {
-          id: world.foreign.worktreeId,
+          uuid: world.foreign.worktreeId,
+          displayName: world.foreign.worktreeId,
           branchName: 'foreign',
           createdAt: CREATED_AT,
           trackedBaseBranch: null,
@@ -963,6 +1082,11 @@ function makeDesktopHost(world: ConformanceWorld): {
         chatWatchers: desktopChatWatcherPort,
         split,
         receipts,
+        // A shared run whose writes land: a create starts a thread, a reply
+        // joins the thread it names, an update sets its status, and an
+        // unknown thread is refused. The real port's approval and dispatcher
+        // call are the shared run comments desktop boundaries below.
+        sharedRunComments: sharedRunCommentsFake(),
       },
     }),
   };
@@ -1005,10 +1129,777 @@ describe('desktop agent action host', () => {
       limitValues: DESKTOP_AGENT_ACTION_LIMITS,
     };
   });
+
+  // The web host stays off until CAN-7880; desktop chats must not skip the
+  // shared run comments contract.
+  it('offers the shared run comment actions', () => {
+    const host = makeDesktopHost(loadConformanceWorld());
+    expect(desktopAgentActionCapabilities(host.runtime).actionTypes).toEqual(
+      expect.arrayContaining([
+        'shared_run.comment.list',
+        'shared_run.comment.create',
+        'shared_run.comment.reply',
+        'shared_run.comment.update',
+      ]),
+    );
+  });
 });
 
 // These boundary contracts are part of the desktop settings action host: a replayable
 // approval must never acquire a secret, and Personal policy must never govern team work.
+// The desktop port on the real approval broker: each write's check goes
+// through the calling chat's own approval session (its mode, saved and
+// session rules, then a prompt in its window), the call's signal, and the
+// result bounds. The dispatcher is a fake; the
+// operations behind it are the shared run comments goldens' (CAN-4169).
+describe('shared run comments desktop boundaries', () => {
+  const world = loadConformanceWorld();
+  const chat = {
+    projectId: world.workspace.workspaceId,
+    worktreeId: 'comments-worktree',
+    chatId: 'comments-chat',
+  };
+  const SAVED_ALLOW_PROJECT = 'comments-saved-allow';
+  const sender = {
+    isCrashed: (): boolean => false,
+    isDestroyed: (): boolean => false,
+    send: jest.fn(),
+    mainFrame: { detached: false, isDestroyed: (): boolean => false },
+  };
+  const chatWindow = { isDestroyed: (): boolean => false, webContents: sender };
+  const responder = { id: 'webcontents:comments', owners: [sender] };
+  const create = {
+    type: 'shared_run.comment.create',
+    body: '/retry this step',
+  };
+
+  interface Outcome {
+    ok: boolean;
+    result?: {
+      comments: {
+        commentThreads: { id: string; comments: { id: string }[] }[];
+      } | null;
+      omittedThreads?: { id: string; status: string; commentCount: number }[];
+      omittedCommentCount?: number;
+      omittedThreadCount?: number;
+    };
+    error?: { code: string; retryable?: boolean; message?: string };
+  }
+
+  function setup(
+    options: {
+      projectId?: string;
+      windowOpen?: boolean;
+      turnKnown?: false;
+      turn?: string;
+      // A transport stand-in for the tool-use id (no provider id on the call).
+      standIn?: true;
+      // The calling chat's own approval session, as its provider holds it.
+      mode?: ApprovalMode;
+      sessionRules?: ApprovalRule[];
+      liveSession?: false;
+      // A route that gives its calls no turn signal.
+      noSignal?: true;
+      // The turn a managed Claude terminal is running for this chat.
+      terminalTurn?: string;
+    } = {},
+  ): {
+    dispatcher: { query: jest.Mock; instruction: jest.Mock };
+    terminal: { interruptTurn: jest.Mock };
+    controller: AbortController;
+    session: ApprovalSessionHandle | undefined;
+    dispatch: (action: object) => Promise<Outcome>;
+  } {
+    const projectId = options.projectId ?? chat.projectId;
+    const getWindow = (): typeof chatWindow | null =>
+      options.windowOpen === false ? null : chatWindow;
+    const session =
+      options.liveSession === false
+        ? undefined
+        : createApprovalSession({
+            sessionKey: `comments-provider-${sessions.length}`,
+            projectId,
+            worktreeId: chat.worktreeId,
+            chatId: chat.chatId,
+            provider: 'claude',
+            workspaceRoot: process.cwd(),
+            mode: options.mode ?? 'ask',
+            sessionRules: options.sessionRules ?? [],
+            getWindow,
+          });
+    if (session) sessions.push(session);
+    const dispatcher = {
+      query: jest.fn(() =>
+        Promise.resolve({ comments: null, lastSeenCommentRevision: 0 }),
+      ),
+      instruction: jest.fn(() =>
+        Promise.resolve(commentState(['/retry this step'])),
+      ),
+    };
+    const terminal = {
+      runningTurnUserMessageId: jest.fn(() => options.terminalTurn),
+      interruptTurn: jest.fn(() => Promise.resolve()),
+    };
+    const controller = new AbortController();
+    const call: AgentActionCall<CanopyInjectedToolRuntime> = {
+      host: {
+        worktreeActionRuntime: {
+          projectId,
+          worktreeId: chat.worktreeId,
+          chatId: chat.chatId,
+          cwd: process.cwd(),
+          getWindow,
+        },
+      } as unknown as CanopyInjectedToolRuntime,
+      scope: {
+        workspaceId: projectId,
+        worktreeId: chat.worktreeId,
+        chatId: chat.chatId,
+      },
+      toolUseId: 'toolu_comment',
+      ...(options.standIn ? {} : { toolUseIdStable: true }),
+      // As the desktop surface resolves it for a keyed write.
+      ...(options.turnKnown === false
+        ? {}
+        : { turnKey: `${chat.chatId}:${options.turn ?? 'turn-message-1'}` }),
+      ...(options.noSignal ? {} : { signal: controller.signal }),
+    };
+    const family = createSharedRunCommentsActionFamily({
+      port: createDesktopSharedRunCommentsPort({
+        runtime: () => dispatcher as unknown as DesktopCanopyDispatcher,
+        terminal: () => terminal,
+      }),
+    });
+    return {
+      dispatcher,
+      terminal,
+      controller,
+      session,
+      dispatch: async (action) => {
+        const parsed = family.parse(action);
+        if (!parsed?.ok) throw new Error('the action did not parse');
+        return (await parsed.dispatch(call)) as unknown as Outcome;
+      },
+    };
+  }
+
+  const sessions: ApprovalSessionHandle[] = [];
+
+  function cards(): ApprovalRequestEvent[] {
+    return sender.send.mock.calls
+      .filter(([channel]) => channel === 'approval:request')
+      .map(([, payload]) => payload as ApprovalRequestEvent);
+  }
+
+  async function card(): Promise<ApprovalRequestEvent> {
+    for (let i = 0; i < 200 && cards().length === 0; i += 1)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    const [first] = cards();
+    if (!first) throw new Error('no approval card');
+    return first;
+  }
+
+  function answer(
+    event: ApprovalRequestEvent,
+    behavior: 'allow' | 'deny',
+    stopTurn?: true,
+  ): void {
+    expect(
+      resolveApproval(
+        event.requestId,
+        { behavior, scope: 'once', ...(stopTurn ? { stopTurn } : {}) },
+        responder,
+        chat,
+        event.policyRevision,
+      ),
+    ).toBe(true);
+  }
+
+  beforeAll(async () => {
+    await writeWorkspaceApprovals(SAVED_ALLOW_PROJECT, {
+      version: 1,
+      rules: [
+        {
+          id: 'comments-saved-allow',
+          behavior: 'allow',
+          target: { kind: 'tool', toolName: 'shared_run.comment.create' },
+          createdAt: CREATED_AT,
+          origin: 'settings',
+        },
+        {
+          id: 'comments-saved-allow-reply',
+          behavior: 'allow',
+          target: { kind: 'tool', toolName: 'shared_run.comment.reply' },
+          createdAt: CREATED_AT,
+          origin: 'settings',
+        },
+      ],
+    });
+  });
+
+  // The calling chat isn't in this world's chat state; pausing its turn
+  // while a card stands is chat state's own concern (CAN-5827).
+  let pause: jest.SpyInstance;
+  beforeEach(() => {
+    sender.send.mockClear();
+    resetDesktopApprovalBrokerForTests();
+    pause = jest
+      .spyOn(getChatStateService(), 'commitTurnPause')
+      .mockResolvedValue(undefined);
+    setDesktopChatWaitPresence({
+      getMainWindow: () => chatWindow,
+      remoteControllerAttached: () => false,
+    });
+  });
+  afterEach(() => {
+    for (const session of sessions.splice(0)) session.dispose();
+    pause.mockRestore();
+    setDesktopChatWaitPresence(null);
+  });
+
+  // Resolves with what the promise settled to, or 'still waiting'.
+  const within = <T>(promise: Promise<T>): Promise<T | 'still waiting'> =>
+    Promise.race([
+      promise,
+      new Promise<'still waiting'>((resolve) =>
+        setTimeout(() => resolve('still waiting'), 1_000),
+      ),
+    ]);
+
+  it('lists with read grants and no prompt', async () => {
+    const { dispatcher, controller, dispatch } = setup();
+    await expect(
+      dispatch({ type: 'shared_run.comment.list' }),
+    ).resolves.toMatchObject({ ok: true, result: { comments: null } });
+    expect(dispatcher.query).toHaveBeenCalledWith(
+      'core.publication.comment.list',
+      chat,
+      expect.objectContaining({
+        caller: expect.objectContaining({
+          grants: ['core.publication.read', 'core.workspace.read'],
+        }) as unknown,
+        signal: controller.signal,
+      }),
+    );
+    expect(cards()).toEqual([]);
+  });
+
+  it('asks in the chat window, then sends the write keyed, with write grants and the signal, and answers a body that starts with /', async () => {
+    const { dispatcher, controller, dispatch } = setup();
+    const written = dispatch(create);
+    const asked = await card();
+    expect(asked.details).toMatchObject({
+      kind: 'tool',
+      toolName: 'shared_run.comment.create',
+    });
+    expect(dispatcher.instruction).not.toHaveBeenCalled();
+    answer(asked, 'allow');
+    const outcome = await written;
+    expect(outcome.ok).toBe(true);
+    expect(outcome.result?.comments?.commentThreads).toHaveLength(1);
+    expect(dispatcher.instruction).toHaveBeenCalledTimes(1);
+    expect(dispatcher.instruction).toHaveBeenCalledWith(
+      'core.publication.comment.create',
+      { ...chat, body: '/retry this step' },
+      expect.objectContaining({
+        caller: expect.objectContaining({
+          grants: ['core.publication.write', 'core.workspace.write'],
+        }) as unknown,
+        metadata: {
+          idempotencyKey: expect.stringContaining('toolu_comment') as unknown,
+        },
+        signal: controller.signal,
+      }),
+    );
+  });
+
+  it('sends nothing when the person declines, and stops no turn', async () => {
+    const { dispatcher, dispatch } = setup();
+    const written = dispatch(create);
+    answer(await card(), 'deny');
+    const declined = await written;
+    expect(declined).toMatchObject({
+      ok: false,
+      error: { code: 'authorization_conflict' },
+    });
+    expect(declined.error?.message).toContain(
+      'an earlier attempt of this call may already have posted',
+    );
+    expect(dispatcher.instruction).not.toHaveBeenCalled();
+  });
+
+  it('stops the calling turn, and only it, on Deny and stop, and sends nothing', async () => {
+    const { dispatcher, dispatch } = setup();
+    const written = dispatch(create);
+    answer(await card(), 'deny', true);
+    await expect(written).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'authorization_conflict' },
+    });
+    expect(dispatcher.instruction).toHaveBeenCalledTimes(1);
+    expect(dispatcher.instruction).toHaveBeenCalledWith(
+      'core.chat.turn.cancel',
+      { chatId: chat.chatId, turnId: 'turn-message-1', reason: 'user' },
+      expect.objectContaining({
+        caller: expect.objectContaining({
+          grants: ['core.chat.write'],
+        }) as unknown,
+      }),
+    );
+
+    // With no known calling turn there is nothing to name: refused, no Stop.
+    sender.send.mockClear();
+    resetDesktopApprovalBrokerForTests();
+    const unknown = setup({ turnKnown: false });
+    const refused = unknown.dispatch(create);
+    answer(await card(), 'deny', true);
+    await expect(refused).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'authorization_conflict' },
+    });
+    expect(unknown.dispatcher.instruction).not.toHaveBeenCalled();
+  });
+
+  it('stops a Claude terminal turn on Deny and stop through its terminal, and only that turn', async () => {
+    const { dispatcher, terminal, dispatch } = setup({
+      terminalTurn: 'turn-message-1',
+    });
+    const written = dispatch(create);
+    answer(await card(), 'deny', true);
+    await expect(written).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'authorization_conflict' },
+    });
+    expect(terminal.interruptTurn).toHaveBeenCalledWith({
+      projectId: chat.projectId,
+      worktreeId: chat.worktreeId,
+      chatId: chat.chatId,
+      userMessageId: 'turn-message-1',
+    });
+    expect(dispatcher.instruction).not.toHaveBeenCalled();
+
+    // The terminal running another turn: the native exact-turn Stop as before.
+    sender.send.mockClear();
+    resetDesktopApprovalBrokerForTests();
+    const other = setup({ terminalTurn: 'turn-message-2' });
+    const refused = other.dispatch(create);
+    answer(await card(), 'deny', true);
+    await expect(refused).resolves.toMatchObject({ ok: false });
+    expect(other.terminal.interruptTurn).not.toHaveBeenCalled();
+    expect(other.dispatcher.instruction).toHaveBeenCalledWith(
+      'core.chat.turn.cancel',
+      { chatId: chat.chatId, turnId: 'turn-message-1', reason: 'user' },
+      expect.anything(),
+    );
+  });
+
+  it('sends nothing after a Stop, whether it lands while asking or right after the allow', async () => {
+    const asking = setup();
+    const stopped = asking.dispatch(create);
+    await card();
+    asking.controller.abort();
+    await expect(stopped).resolves.toMatchObject({ ok: false });
+    expect(asking.dispatcher.instruction).not.toHaveBeenCalled();
+
+    sender.send.mockClear();
+    resetDesktopApprovalBrokerForTests();
+    const approved = setup();
+    const written = approved.dispatch(create);
+    answer(await card(), 'allow');
+    approved.controller.abort();
+    await expect(written).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'authorization_conflict' },
+    });
+    expect(approved.dispatcher.instruction).not.toHaveBeenCalled();
+  });
+
+  it('keys a write by its tool call, not its turn, so a retry after the turn ends replays the same key', async () => {
+    const first = setup({ projectId: SAVED_ALLOW_PROJECT, windowOpen: false });
+    const retry = setup({
+      projectId: SAVED_ALLOW_PROJECT,
+      windowOpen: false,
+      turn: 'turn-message-2',
+    });
+    await expect(first.dispatch(create)).resolves.toMatchObject({ ok: true });
+    await expect(retry.dispatch(create)).resolves.toMatchObject({ ok: true });
+    const keyOf = (dispatcher: {
+      instruction: jest.Mock<
+        unknown,
+        [unknown, unknown, { metadata?: unknown }]
+      >;
+    }): unknown => dispatcher.instruction.mock.calls[0]?.[2].metadata;
+    expect(keyOf(retry.dispatcher)).toEqual(keyOf(first.dispatcher));
+  });
+
+  it('keys a transport stand-in id by its turn too, so the same request id in a later turn posts again', async () => {
+    const first = setup({
+      projectId: SAVED_ALLOW_PROJECT,
+      windowOpen: false,
+      standIn: true,
+    });
+    const later = setup({
+      projectId: SAVED_ALLOW_PROJECT,
+      windowOpen: false,
+      standIn: true,
+      turn: 'turn-message-2',
+    });
+    await expect(first.dispatch(create)).resolves.toMatchObject({ ok: true });
+    await expect(later.dispatch(create)).resolves.toMatchObject({ ok: true });
+    const keyOf = (dispatcher: {
+      instruction: jest.Mock<
+        unknown,
+        [unknown, unknown, { metadata?: unknown }]
+      >;
+    }): unknown => dispatcher.instruction.mock.calls[0]?.[2].metadata;
+    expect(keyOf(later.dispatcher)).not.toEqual(keyOf(first.dispatcher));
+  });
+
+  it('opens no card for a Stop that lands while the approval is loading', async () => {
+    const { dispatcher, controller, dispatch } = setup();
+    const written = dispatch(create);
+    controller.abort();
+    const outcome = await Promise.race([
+      written,
+      new Promise<'still waiting'>((resolve) =>
+        setTimeout(() => resolve('still waiting'), 1_000),
+      ),
+    ]);
+    expect(outcome).toMatchObject({
+      ok: false,
+      error: { code: 'authorization_conflict' },
+    });
+    expect(cards()).toEqual([]);
+    expect(dispatcher.instruction).not.toHaveBeenCalled();
+  });
+
+  it('lets a saved allow rule send with no chat window open', async () => {
+    const saved = setup({ projectId: SAVED_ALLOW_PROJECT, windowOpen: false });
+    await expect(saved.dispatch(create)).resolves.toMatchObject({ ok: true });
+    expect(saved.dispatcher.instruction).toHaveBeenCalledTimes(1);
+    expect(cards()).toEqual([]);
+  });
+
+  it("withdraws the card when the chat's turn stops, and sends nothing", async () => {
+    const { dispatcher, session, dispatch } = setup();
+    const written = dispatch(create);
+    await card();
+    session?.invalidatePending?.();
+    expect(await within(written)).toMatchObject({
+      ok: false,
+      error: { code: 'authorization_conflict' },
+    });
+    expect(dispatcher.instruction).not.toHaveBeenCalled();
+  });
+
+  it("leaves the chat's other approvals to the chat's own session while a card stands", async () => {
+    const other = { kind: 'tool', toolName: 'comments_other_tool' } as const;
+    const { dispatch } = setup({
+      sessionRules: [
+        {
+          id: 'chat-allows-other',
+          behavior: 'allow',
+          target: other,
+          createdAt: CREATED_AT,
+          origin: 'prompt',
+        },
+      ],
+    });
+    const written = dispatch(create);
+    const asked = await card();
+    const outcome = await within(
+      requestChatApproval(chat.projectId, chat.worktreeId, chat.chatId, other, {
+        title: 'Other',
+        details: { kind: 'tool', toolName: other.toolName, inputSummary: '{}' },
+      }),
+    );
+    expect(outcome).toMatchObject({ decision: 'allow' });
+    expect(cards()).toHaveLength(1);
+    answer(asked, 'deny');
+    await written;
+  });
+
+  it("keeps one attempt's card when another attempt of the same tool call settles", async () => {
+    const { dispatcher, dispatch } = setup();
+    const first = dispatch(create);
+    const firstCard = await card();
+    const second = dispatch(create);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    answer(firstCard, 'allow');
+    await expect(first).resolves.toMatchObject({ ok: true });
+    // The chat's session asks one card at a time: the second attempt's is next.
+    for (let i = 0; i < 200 && cards().length < 2; i += 1)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    const [, secondCard] = cards();
+    if (!secondCard) throw new Error('the second attempt was not asked');
+    answer(secondCard, 'allow');
+    expect(await within(second)).toMatchObject({ ok: true });
+    expect(dispatcher.instruction).toHaveBeenCalledTimes(2);
+  });
+
+  it("applies the chat's session deny rule over a saved allow rule", async () => {
+    const { dispatcher, dispatch } = setup({
+      projectId: SAVED_ALLOW_PROJECT,
+      windowOpen: false,
+      sessionRules: [
+        {
+          id: 'chat-denies-comments',
+          behavior: 'deny',
+          target: { kind: 'tool', toolName: 'shared_run.comment.create' },
+          createdAt: CREATED_AT,
+          origin: 'prompt',
+        },
+      ],
+    });
+    expect(await within(dispatch(create))).toMatchObject({
+      ok: false,
+      error: { code: 'authorization_conflict' },
+    });
+    expect(dispatcher.instruction).not.toHaveBeenCalled();
+    expect(cards()).toEqual([]);
+  });
+
+  it('refuses a write from a route its Stop cannot reach, before asking, and still lists', async () => {
+    const { dispatcher, dispatch } = setup({
+      mode: 'full-access',
+      noSignal: true,
+    });
+    const refused = await within(dispatch(create));
+    expect(refused).toMatchObject({
+      ok: false,
+      error: { code: 'surface_unavailable' },
+    });
+    expect(cards()).toEqual([]);
+    expect(dispatcher.instruction).not.toHaveBeenCalled();
+    await expect(
+      dispatch({ type: 'shared_run.comment.list' }),
+    ).resolves.toMatchObject({ ok: true });
+  });
+
+  it("follows the chat's mode: Full Access sends without a card, and a chat with no live session sends nothing", async () => {
+    const full = setup({ mode: 'full-access' });
+    expect(await within(full.dispatch(create))).toMatchObject({ ok: true });
+    expect(cards()).toEqual([]);
+    for (const session of sessions.splice(0)) session.dispose();
+
+    const none = setup({ liveSession: false });
+    expect(await within(none.dispatch(create))).toMatchObject({
+      ok: false,
+      error: { code: 'authorization_conflict' },
+    });
+    expect(none.dispatcher.instruction).not.toHaveBeenCalled();
+  });
+
+  // Twenty threads of the same size, each about a sixth of the budget.
+  const twentyBigThreads = commentState(
+    Array.from({ length: 20 }, (_, index) => `${index % 10}`.repeat(16_000)),
+  );
+  const ids = (outcome: Outcome): string[] =>
+    (outcome.result?.comments?.commentThreads ?? []).map((thread) => thread.id);
+
+  it('fills the result budget newest first, in order, and names each thread it left out so it can be read by id', async () => {
+    const { dispatcher, dispatch } = setup();
+    dispatcher.query.mockResolvedValue({
+      ...twentyBigThreads,
+      lastSeenCommentRevision: 3,
+    });
+    const outcome = await dispatch({ type: 'shared_run.comment.list' });
+    const kept = ids(outcome);
+    expect(kept.length).toBeGreaterThan(0);
+    expect(kept.length).toBeLessThan(20);
+    const all = Array.from({ length: 20 }, (_, index) => `web:t${index}`);
+    expect(kept).toEqual(all.slice(20 - kept.length));
+    const omitted = outcome.result?.omittedThreads ?? [];
+    expect(omitted).toEqual(
+      all
+        .slice(0, 20 - kept.length)
+        .map((id) => ({ id, status: 'open', commentCount: 1 })),
+    );
+    const [first] = omitted;
+    if (!first) throw new Error('nothing was left out');
+    const read = await dispatch({
+      type: 'shared_run.comment.list',
+      threadId: first.id,
+    });
+    expect(ids(read)).toEqual([first.id]);
+  });
+
+  it("answers a write's own thread even when older and newer threads fill the budget", async () => {
+    const { dispatcher, dispatch } = setup({
+      projectId: SAVED_ALLOW_PROJECT,
+      windowOpen: false,
+    });
+    dispatcher.instruction.mockResolvedValue(twentyBigThreads);
+    const created = await dispatch(create);
+    expect(ids(created)).toContain('web:t19');
+    const replied = await dispatch({
+      type: 'shared_run.comment.reply',
+      threadId: 'web:t10',
+      body: 'Done.',
+    });
+    expect(ids(replied)).toContain('web:t10');
+  });
+
+  it('answers a comment anchored to a message whose id starts with /, on its create and on a list', async () => {
+    const { dispatcher, dispatch } = setup({
+      projectId: SAVED_ALLOW_PROJECT,
+      windowOpen: false,
+    });
+    const anchored = commentState(['/look at this step'], '/message-1');
+    dispatcher.instruction.mockResolvedValue(anchored);
+    dispatcher.query.mockResolvedValue({
+      ...anchored,
+      lastSeenCommentRevision: 1,
+    });
+    await expect(
+      dispatch({
+        type: 'shared_run.comment.create',
+        body: '/look at this step',
+        anchor: { kind: 'message', messageId: '/message-1' },
+      }),
+    ).resolves.toMatchObject({ ok: true });
+    await expect(
+      dispatch({ type: 'shared_run.comment.list' }),
+    ).resolves.toMatchObject({ ok: true });
+  });
+
+  it('offers to save a rule for the comment write on its card, as for any tool', async () => {
+    const { dispatch } = setup();
+    const written = dispatch(create);
+    const asked = await card();
+    expect(asked.suggestedTarget).toEqual({
+      kind: 'tool',
+      toolName: 'shared_run.comment.create',
+    });
+    answer(asked, 'deny');
+    await written;
+  });
+
+  it("keeps a reply's own thread, trimmed to its newest comments, when it alone passes the budget", async () => {
+    const { dispatcher, dispatch } = setup({
+      projectId: SAVED_ALLOW_PROJECT,
+      windowOpen: false,
+    });
+    const state = commentState(['a', 'b', 'c']);
+    const [, big] = state.comments.commentThreads;
+    const [author] = big?.comments ?? [];
+    if (!big || !author) throw new Error('no second thread');
+    big.comments = Array.from({ length: 10 }, (_, index) => ({
+      ...author,
+      id: `big${index}`,
+      body: `${index}`.repeat(16_000),
+    }));
+    dispatcher.instruction.mockResolvedValue(state);
+    const replied = await dispatch({
+      type: 'shared_run.comment.reply',
+      threadId: 'web:t1',
+      body: 'Done.',
+    });
+    const thread = replied.result?.comments?.commentThreads.find(
+      (each) => each.id === 'web:t1',
+    );
+    const kept = thread?.comments.map((comment) => comment.id) ?? [];
+    expect(kept.length).toBeGreaterThan(0);
+    expect(kept).toEqual(
+      Array.from({ length: 10 }, (_, index) => `big${index}`).slice(
+        10 - kept.length,
+      ),
+    );
+    expect(replied.result?.omittedCommentCount).toBe(10 - kept.length);
+    expect(JSON.stringify(thread).length).toBeLessThanOrEqual(100_000);
+  });
+
+  it("keeps a create's own thread when a replay finds newer threads filling the budget", async () => {
+    const { dispatcher, dispatch } = setup({
+      projectId: SAVED_ALLOW_PROJECT,
+      windowOpen: false,
+    });
+    const body = `/retry ${'r'.repeat(8_000)}`;
+    dispatcher.instruction.mockResolvedValue(
+      commentState([
+        body,
+        ...Array.from({ length: 19 }, (_, index) =>
+          `${index % 10}`.repeat(16_000),
+        ),
+      ]),
+    );
+    const created = await dispatch({ type: 'shared_run.comment.create', body });
+    expect(ids(created)).toContain('web:t0');
+  });
+
+  it("keeps a create's new comment when the left-out threads' summaries alone would fill the budget", async () => {
+    const { dispatcher, dispatch } = setup({
+      projectId: SAVED_ALLOW_PROJECT,
+      windowOpen: false,
+    });
+    // 999 resolved threads with long hosted ids, then the one just created.
+    const state = commentState([...Array<string>(999).fill('x'), create.body]);
+    const longId = 'h'.repeat(120);
+    dispatcher.instruction.mockResolvedValue({
+      comments: SharedRunCommentStateSchema.parse({
+        ...state.comments,
+        commentThreads: state.comments.commentThreads.map((thread, index) =>
+          index < 999
+            ? { ...thread, id: `web:${longId}${index}`, status: 'resolved' }
+            : thread,
+        ),
+      }),
+    });
+    const created = await dispatch(create);
+    const own = created.result?.comments?.commentThreads.find(
+      (thread) => thread.id === 'web:t999',
+    );
+    expect(own?.comments.map((comment) => comment.id)).toEqual(['c999']);
+    expect(created.result?.omittedCommentCount).toBeUndefined();
+    expect(created.result?.omittedThreadCount).toBeGreaterThan(0);
+    expect(
+      JSON.stringify(created.result?.comments?.commentThreads ?? []).length +
+        JSON.stringify(created.result?.omittedThreads ?? []).length,
+    ).toBeLessThanOrEqual(100_000);
+  });
+
+  it('reads one thread by id, keeping its newest comments within the budget', async () => {
+    const { dispatcher, dispatch } = setup();
+    const state = commentState(['a', 'b', 'c']);
+    const [, big] = state.comments.commentThreads;
+    if (!big) throw new Error('no second thread');
+    const [author] = big.comments;
+    if (!author) throw new Error('no comment');
+    big.comments = Array.from({ length: 10 }, (_, index) => ({
+      ...author,
+      id: `big${index}`,
+      body: `${index}`.repeat(16_000),
+    }));
+    dispatcher.query.mockResolvedValue({
+      ...state,
+      lastSeenCommentRevision: 3,
+    });
+    const outcome = await dispatch({
+      type: 'shared_run.comment.list',
+      threadId: 'web:t1',
+    });
+    const threads = outcome.result?.comments?.commentThreads ?? [];
+    expect(threads.map((thread) => thread.id)).toEqual(['web:t1']);
+    const kept = threads[0]?.comments.map((comment) => comment.id) ?? [];
+    expect(kept.length).toBeGreaterThan(0);
+    expect(kept.length).toBeLessThan(10);
+    expect(kept).toEqual(
+      Array.from({ length: 10 }, (_, index) => `big${index}`).slice(
+        10 - kept.length,
+      ),
+    );
+    expect(outcome.result?.omittedCommentCount).toBe(10 - kept.length);
+    expect(outcome.result?.omittedThreads).toBeUndefined();
+    expect(JSON.stringify(threads[0]).length).toBeLessThanOrEqual(100_000);
+    await expect(
+      dispatch({ type: 'shared_run.comment.list', threadId: 'web:none' }),
+    ).resolves.toMatchObject({
+      ok: true,
+      result: { comments: { commentThreads: [] } },
+    });
+  });
+});
+
 describe('AI gateway desktop action boundaries', () => {
   const organizationId = '11111111-1111-4111-8111-111111111111';
   it('approval:secret-input is consumed once by its bound renderer, outside generic decisions and replay', async () => {

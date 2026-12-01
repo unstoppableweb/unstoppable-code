@@ -69,7 +69,13 @@ jest.mock('../org-billing-state', () => ({
   isOrganizationTeamsLapsed: (): Promise<boolean> => Promise.resolve(false),
 }));
 jest.mock('../sidebar-items', () => ({
-  readAllSidebarItemsSnapshot: (): undefined => undefined,
+  readAllSidebarItemsSnapshot: (): Pick<
+    SidebarItemsSnapshot,
+    'indexAuthority' | 'workspaceReads'
+  > => ({
+    indexAuthority: 'ok',
+    workspaceReads: new Map(),
+  }),
 }));
 jest.mock('../sidebar-items-preservation', () => ({
   getSidebarItemsPreserveWorkspaceIds: (): string[] => [],
@@ -93,6 +99,7 @@ import {
   resetOrgCoworkBindingForTests,
   startOrgDefaultCoworkProvisioning,
 } from '../org-cowork-binding-deps';
+import type { SidebarItemsSnapshot } from '../sidebar-items';
 
 let now = 0;
 const start = (): Promise<void> => startOrgDefaultCoworkProvisioning('org-1');

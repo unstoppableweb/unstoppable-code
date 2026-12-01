@@ -7,7 +7,10 @@ import {
   openClaudeAmbientSecretEnv,
   type ClaudeAmbientSecretEnv,
 } from '../agent-secrets/ambient-env';
-import { unattendedPluginOptions } from './turn-account-resolution';
+import {
+  artifactRepublishRuntimeFields,
+  unattendedPluginOptions,
+} from './turn-account-resolution';
 import {
   APPROVAL_CANCELLED_MESSAGE,
   APPROVAL_CHECK_FAILED_MESSAGE,
@@ -307,6 +310,7 @@ import {
 } from '../lib/chat-turn-audit';
 import { requestShowFilesThroughLease } from '../canopy-tools/show-files-runtime';
 import { hasInterfaceTool } from './interface-tool-binding';
+import { claudeQueryFailureState, turnEndStateStamp } from './turn-end-state';
 import { createE2eClaudeQueryWithPrelude } from '../lib/e2e-claude-query-prelude';
 import { assertAgentWorkerContext } from '../agent-runs/agent-worker-context';
 
@@ -1390,6 +1394,13 @@ export class ClaudeCodeProvider implements AgentProvider {
     );
     let queryRef: Query | null = null;
     let approvalSessionRef: ApprovalSessionHandle | null = null;
+    // A turn's in-flight tool calls end where its approval cards are
+    // withdrawn, and stay ended for a late request until the next turn
+    // starts: the routes read this signal on every call (CAN-4169).
+    let turnCalls = new AbortController();
+    const endTurnCalls = (): void => {
+      turnCalls.abort();
+    };
     let rtkEnabled = opts.rtkEnabled !== false;
     let activeTurn: QueuedClaudeMessage | undefined;
     // Transcript ownership outlives receipt ownership while a terminal admits.
@@ -2550,6 +2561,7 @@ export class ClaudeCodeProvider implements AgentProvider {
         if (fence.turnId === undefined && fence.userMessageId === undefined)
           return { outcome: 'interrupted', fence };
         approvalSessionRef?.invalidatePending?.();
+        endTurnCalls();
 
         // A query can be unavailable while the first invocation is still
         // preparing. Abort against the captured owner before withdrawing its
@@ -2673,6 +2685,12 @@ export class ClaudeCodeProvider implements AgentProvider {
           waitingForMessage = resolver;
         },
         (message) => {
+          // A new user turn ends the last one's calls; a steer that didn't
+          // interrupt keeps the running turn's.
+          if (!message.steering || turnCalls.signal.aborted) {
+            turnCalls.abort();
+            turnCalls = new AbortController();
+          }
           if (!message.steering) {
             activeTurn = message;
             lastCreditsFailureTurn = undefined;
@@ -2817,6 +2835,7 @@ export class ClaudeCodeProvider implements AgentProvider {
         (connectionId) => {
           accountProxyConnectionId = connectionId;
         },
+        () => turnCalls.signal,
       );
     });
     // _runQuery settles (it catches its own startup/runtime errors) exactly
@@ -2850,6 +2869,7 @@ export class ClaudeCodeProvider implements AgentProvider {
               type: 'error',
               error:
                 'The managed session could not start or finish its owned cleanup.',
+              ...turnEndStateStamp('managed_session_failed'),
             },
             { kind: 'no-live-session' },
           ),
@@ -2950,6 +2970,7 @@ export class ClaudeCodeProvider implements AgentProvider {
       withdrawSteeringInput: (attemptId) => inputDelivery.withdraw(attemptId),
       async interruptWithPendingSweep() {
         approvalSessionRef?.invalidatePending?.();
+        endTurnCalls();
         let settle = (): void => undefined;
         const terminal = new Promise<void>((resolve) => {
           settle = resolve;
@@ -2983,6 +3004,7 @@ export class ClaudeCodeProvider implements AgentProvider {
       },
       async cancel() {
         approvalSessionRef?.invalidatePending?.();
+        endTurnCalls();
         try {
           if (inputDelivery.hasPending()) await inputDelivery.sweep();
         } finally {
@@ -2999,6 +3021,7 @@ export class ClaudeCodeProvider implements AgentProvider {
         destroyRequested = true;
         if (ownsSession()) notifySteeringEligibilityChanged(key);
         abortController.abort();
+        endTurnCalls();
         ownedKey.release();
         // Unblock any waiting message promise so the generator can exit
         if (waitingForMessage) {
@@ -3181,6 +3204,7 @@ export class ClaudeCodeProvider implements AgentProvider {
     ownsSession: () => boolean,
     readLedgerSettings?: () => LedgerChatSettings,
     setAccountProxyConnectionId?: (connectionId: string | undefined) => void,
+    turnSignal?: () => AbortSignal,
   ): Promise<void> {
     const getWindow = (): BrowserWindow | null => interfacePort.legacyWindow();
     let terminalEmitted = false;
@@ -3833,6 +3857,9 @@ export class ClaudeCodeProvider implements AgentProvider {
         const authToken = randomBytes(32).toString('base64url');
         const proxyService = getMcpHttpProxyService();
         await proxyService.registerCanopyWorktreeSessionRoute({
+          get turnSignal(): AbortSignal | undefined {
+            return turnSignal?.();
+          },
           sessionKey: key,
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
@@ -3850,6 +3877,13 @@ export class ClaudeCodeProvider implements AgentProvider {
           hookHandler: () => undefined,
           appAdvisorRuntime: opts.appAdvisorRuntime,
           ...(ledger.tools ? { ledgerTools: ledger.tools } : {}),
+          ...(opts.appAdvisorMemoryTools === true
+            ? {
+                appAdvisorMemoryTools: {
+                  provider: opts.providerType ?? 'claude',
+                },
+              }
+            : {}),
         });
         const mainUrl = proxyService.getCanopyWorktreeMcpUrl(key);
         const uiUrl = proxyService.getCanopyWorktreeUiMcpUrl(key);
@@ -3875,6 +3909,9 @@ export class ClaudeCodeProvider implements AgentProvider {
         const authToken = randomBytes(32).toString('base64url');
         const proxyService = getMcpHttpProxyService();
         await proxyService.registerCanopyWorktreeSessionRoute({
+          get turnSignal(): AbortSignal | undefined {
+            return turnSignal?.();
+          },
           sessionKey: key,
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
@@ -3934,6 +3971,9 @@ export class ClaudeCodeProvider implements AgentProvider {
         const authToken = randomBytes(32).toString('base64url');
         const proxyService = getMcpHttpProxyService();
         await proxyService.registerCanopyWorktreeSessionRoute({
+          get turnSignal(): AbortSignal | undefined {
+            return turnSignal?.();
+          },
           sessionKey: key,
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
@@ -3943,6 +3983,8 @@ export class ClaudeCodeProvider implements AgentProvider {
           toolSurface: isCoworkWorkspace(opts.projectId)
             ? 'native-sdk-standalone'
             : 'native-sdk',
+          // CAN-8019: the automation turn's republish context.
+          ...artifactRepublishRuntimeFields(opts),
           // RequestSecrets: interactive root chats only (a background run
           // carries an executionContext), and only while the flag is on.
           ...((opts.providerType ?? 'claude') === 'claude' &&
@@ -5652,6 +5694,7 @@ export class ClaudeCodeProvider implements AgentProvider {
         {
           type: 'error',
           error: error instanceof Error ? error.message : String(error),
+          ...turnEndStateStamp(claudeQueryFailureState(error)),
           ...(errorCode === OLLAMA_SERVER_UNAVAILABLE_ERROR_CODE
             ? {
                 error_code: OLLAMA_SERVER_UNAVAILABLE_ERROR_CODE,

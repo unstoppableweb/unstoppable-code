@@ -78,6 +78,8 @@ import {
   ScheduleIcon,
   ChevronDownMediumIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
+import { NewChatModelReplacedNotice } from '@/components/chat/NewChatModelReplacedNotice';
+import { useNewChatModelReplacement } from '@/components/chat/useNewChatModelReplacement';
 import {
   ComposerDrawer,
   ComposerHeroFrame,
@@ -107,6 +109,7 @@ import { HomeRestoreNotices } from './HomeRestoreNotices';
 import { HomeUnavailableProjectNotice } from './HomeUnavailableProjectNotice';
 import {
   isHomeSeedFallbackDismissed,
+  resolveHomeSeedWorkspace,
   useHomeSeedFallback,
   useHomeSeedFallbackRecovery,
 } from './homeSeedFallback';
@@ -130,6 +133,8 @@ import {
   type NavigationPage,
 } from '@/stores/navigationStore';
 import { useStartupResumeStore } from '@/stores/startupResumeStore';
+import { useChatStore } from '@/stores/chatStore';
+import { canDiscoverAntigravityDefault } from '@/stores/chat/defaults';
 import {
   isHomeAttachmentImportCurrent,
   isHomeSendEnabled,
@@ -441,19 +446,26 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
   const personalDefaultRegistered = useProjectsStore((state) =>
     isPersonalDefaultChatsRegistered(state.projects),
   );
+  const seedFallbackWorkspaceId =
+    workspaceId === null
+      ? resolveHomeSeedWorkspace(homeScope, null, (id) =>
+          isHomeSendTargetUsable(id, failedWorkspaceIds),
+        )
+      : null;
+  const targetUsable = isHomeSendTargetUsable(workspaceId, failedWorkspaceIds);
   const needsPersonalDefaultChats =
     homeScope.defaultCoworkId === DEFAULT_COWORK_WORKSPACE_ID &&
     (workspaceId === DEFAULT_COWORK_WORKSPACE_ID ||
       (workspaceId === null &&
-        (homeScope.fallbackWorkspaceId === null ||
-          homeScope.fallbackWorkspaceId === DEFAULT_COWORK_WORKSPACE_ID)));
+        (seedFallbackWorkspaceId === null ||
+          seedFallbackWorkspaceId === DEFAULT_COWORK_WORKSPACE_ID)));
   const defaultChats = useHomeDefaultChatsTarget(needsPersonalDefaultChats);
   const resolvedReadiness = resolveHomeTargetReadiness({
     workspaceId,
-    fallbackWorkspaceId: homeScope.fallbackWorkspaceId,
+    fallbackWorkspaceId: seedFallbackWorkspaceId,
     personalDefaultRegistered,
     defaultChats: defaultChats.state,
-    targetUsable: isHomeSendTargetUsable(workspaceId, failedWorkspaceIds),
+    targetUsable,
     hydrated: projectsHydrated,
     contextReady,
   });
@@ -570,6 +582,11 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
   const unbillableModelSwitch = useUnbillableModelSwitch(
     effectiveSettings.model,
   );
+  // CAN-8111: the draft starts on a replacement for the saved default, until
+  // someone picks a model.
+  const modelReplacement = useNewChatModelReplacement(
+    model === undefined ? effectiveSettings.model : undefined,
+  );
 
   // Seed the default workspace from the MRU preference (falling back to the
   // first project) while no workspace is selected. Both stay inside the
@@ -583,7 +600,6 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
   // so it retries once any of those change rather than leaving Home on
   // "Choose project" with Send disabled.
   const seedAttemptKey = useRef<string | null>(null);
-  const seedFallbackWorkspaceId = homeScope.fallbackWorkspaceId;
   const seedKey = homeSeedKey({
     contextKey: JSON.stringify([
       homeSendTargetSessionKey(),
@@ -592,10 +608,7 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
       scopedWorkspaceId,
     ]),
     fallbackWorkspaceId: seedFallbackWorkspaceId,
-    fallbackUsable: isHomeSendTargetUsable(
-      seedFallbackWorkspaceId,
-      failedWorkspaceIds,
-    ),
+    fallbackUsable: seedFallbackWorkspaceId !== null,
     projectCount: projects.length,
     projectIds: projects.map((project) => project.id),
     hydrated: projectsHydrated,
@@ -646,28 +659,24 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
         return;
       }
       const scope = getHomeScope();
-      const mruStillExists =
-        mruWorkspaceId !== null &&
-        scope.projects.some((project) => project.id === mruWorkspaceId);
-      const seededWorkspaceId = mruStillExists
-        ? mruWorkspaceId
-        : scope.fallbackWorkspaceId;
+      const seededWorkspaceId = resolveHomeSeedWorkspace(
+        scope,
+        mruWorkspaceId,
+        isHomeSendTargetUsable,
+      );
 
       // Personal's Chats is seeded only once registered: before that its id
       // would dispatch as a code project. Its registration changes the seed
       // key, which retries this.
-      if (
-        seededWorkspaceId !== null &&
-        isHomeSendTargetUsable(seededWorkspaceId)
-      ) {
+      if (seededWorkspaceId !== null) {
         selectWorkspace(seededWorkspaceId, { preserveDraft: true });
-        // CAN-7326: the last project failed to load (it is missing, not
-        // deleted), so say where new tasks go instead. `selectWorkspace`
+        // CAN-7326: the last project failed to load, so say where new tasks
+        // go instead. `selectWorkspace`
         // clears the record, so this must follow it.
         if (
           mruWorkspaceId !== null &&
-          !mruStillExists &&
           seededWorkspaceId !== mruWorkspaceId &&
+          !scope.isOutOfScope(mruWorkspaceId) &&
           useProjectsStore.getState().failedWorkspaceIds.has(mruWorkspaceId) &&
           useStandaloneChatStore.getState().scopedWorkspaceId === null &&
           !isHomeSeedFallbackDismissed(mruWorkspaceId)
@@ -1742,7 +1751,9 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
     return project.repos.map((repo) => ({ id: repo.id, name: repo.name }));
   }, [projects, workspaceId]);
   const linkProjectPreview = useHomeLinkProjectPreview();
-  const seedFallbackNotice = useHomeSeedFallback();
+  const seedFallbackNotice = useHomeSeedFallback(
+    targetUsable && linkProjectPreview === null,
+  );
   useHomeSeedFallbackRecovery();
   const showWorkspacePicker =
     shouldShowHomeWorkspacePicker(
@@ -1769,11 +1780,20 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
   // A cloud (web-core) target is funded by the web account (its own keys,
   // gateway or credits), which desktop readiness does not read, so the gate
   // leaves it alone, as the Home send guard does.
-  const billingGateShown =
-    useDesktopBillingGate().gate.shown && !isHomeCloudTarget(workspaceId);
   // The project the next Home chat would start in, for the gate's policy
   // dead-end check.
   const billingGateProjectId = workspaceId ?? homeScope.fallbackWorkspaceId;
+  const canRetryDefault = useChatStore(
+    (state) =>
+      mode === 'chat' &&
+      model === undefined &&
+      billingGateProjectId !== null &&
+      canDiscoverAntigravityDefault(billingGateProjectId, state.modelDefaults),
+  );
+  const billingGateShown =
+    useDesktopBillingGate().gate.shown &&
+    !isHomeCloudTarget(workspaceId) &&
+    !canRetryDefault;
   const [voiceRecording, setVoiceRecording] = useState(false);
   const [planModeHint, setPlanModeHint] = useState<PlanModeSuggestion | null>(
     null,
@@ -1875,6 +1895,14 @@ function HomeSurfaceContent({ variant }: HomeSurfaceProps): JSX.Element {
               modelLabel={unbillableModelSwitch.modelLabel}
               reason={unbillableModelSwitch.reason}
               onChooseModel={() => requestModelPickerOpen({ scope: 'home' })}
+            />
+          ) : modelReplacement ? (
+            <NewChatModelReplacedNotice
+              key="model-replaced"
+              replacement={modelReplacement}
+              onChooseModel={() => requestModelPickerOpen({ scope: 'home' })}
+              testId="home-composer-model-replaced"
+              className="pointer-events-auto"
             />
           ) : null,
           missingFolderRecovery ? (

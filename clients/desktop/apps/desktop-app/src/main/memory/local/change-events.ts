@@ -6,7 +6,11 @@ import {
   type LocalMemoryScopeRequest,
 } from '@canopy/desktop-shared/types';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
+import { rendererContentsOf } from '../../lib/renderer-surface';
 import { sendToWebContents } from '../../lib/web-contents-send';
+import { resolveRemoteBridgeSender } from '../../remote-control/host/bridge-window';
+import { isBotsExperimentEnabled } from '../../bots/gate';
+import { assertBotMemoryScopePathContained } from '@canopy/memory-store/memory-files';
 
 /**
  * Change notifications for the local memory explorer.
@@ -39,13 +43,27 @@ interface ScopeWatch {
   retry: { timer: ReturnType<typeof setTimeout>; delayMs: number } | null;
 }
 
+export interface BotWatchAdmission {
+  isCurrent(): boolean;
+  onRegistered(): void;
+}
+
 const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const botBroadcastVersions = new Map<string, number>();
 const watches = new Map<string, ScopeWatch>();
 const destroyHooks = new Set<number>();
-const retiredWatchers = new Set<FSWatcher>();
+const retiredWatchers = new Map<FSWatcher, LocalMemoryScopeRequest['scope']>();
+let botWatchGeneration = 0;
 
 export function localMemoryScopeKey(scope: LocalMemoryScopeRequest): string {
-  return scope.scope === 'user' ? 'user' : `workspace:${scope.workspaceId}`;
+  switch (scope.scope) {
+    case 'user':
+      return 'user';
+    case 'workspace':
+      return `workspace:${scope.workspaceId}`;
+    case 'bot':
+      return `bot:${scope.botId}`;
+  }
 }
 
 function isNodeError(error: unknown, code: string): boolean {
@@ -62,13 +80,26 @@ function errorMessage(error: unknown): string {
 }
 
 function sendToAllWindows(scope: LocalMemoryScopeRequest): void {
+  const botEntry =
+    scope.scope === 'bot' ? watches.get(localMemoryScopeKey(scope)) : null;
+  if (scope.scope === 'bot' && !botEntry) return;
+  const delivered = new Set<number>();
   for (const window of BrowserWindow.getAllWindows()) {
-    if (!window.isDestroyed() && !window.webContents.isDestroyed())
-      sendToWebContents(
-        window.webContents,
-        IPC_CHANNELS.localMemoryChanged,
-        scope,
-      );
+    if (window.isDestroyed() || window.webContents.isDestroyed()) continue;
+    let recipient: WebContents = window.webContents;
+    if (scope.scope === 'bot') {
+      const renderer = rendererContentsOf(window.webContents);
+      if (
+        renderer.isDestroyed() ||
+        delivered.has(renderer.id) ||
+        !botEntry?.subscribers.has(renderer.id) ||
+        resolveRemoteBridgeSender(renderer) !== null
+      )
+        continue;
+      delivered.add(renderer.id);
+      recipient = renderer;
+    }
+    sendToWebContents(recipient, IPC_CHANNELS.localMemoryChanged, scope);
   }
 }
 
@@ -76,14 +107,31 @@ export function broadcastLocalMemoryChanged(
   scope: LocalMemoryScopeRequest,
 ): void {
   const key = localMemoryScopeKey(scope);
+  if (!isBotScopeEnabled(scope)) return;
+  if (scope.scope === 'bot') {
+    botBroadcastVersions.set(key, (botBroadcastVersions.get(key) ?? 0) + 1);
+  }
   const existing = debounceTimers.get(key);
   if (existing) clearTimeout(existing);
-  const timer = setTimeout(() => {
+  const timer = setTimeout((): void => {
     debounceTimers.delete(key);
+    if (scope.scope === 'bot') {
+      const version = botBroadcastVersions.get(key);
+      if (version !== undefined) {
+        void broadcastBotMemoryChanged(scope, key, version).catch(
+          (error: unknown) => {
+            logMainProcessWarn('Bot memory change notification failed', {
+              error: errorMessage(error),
+            });
+          },
+        );
+      }
+      return;
+    }
     // A write may have created the scope directory or one of its
     // subdirectories; attach the watchers that were missing before it.
     const entry = watches.get(key);
-    if (entry) reconcileWatchers(entry);
+    if (entry) reconcileWatchersNow(entry);
     sendToAllWindows(scope);
   }, LOCAL_MEMORY_CHANGE_DEBOUNCE_MS);
   timer.unref?.();
@@ -105,7 +153,62 @@ function retireWatcher(entry: ScopeWatch, directory: string): void {
   const watcher = entry.watchers.get(directory);
   if (!watcher) return;
   entry.watchers.delete(directory);
-  retiredWatchers.add(watcher);
+  retiredWatchers.set(watcher, entry.scope.scope);
+}
+
+function closeRetiredWatcher(watcher: FSWatcher): void {
+  retiredWatchers.delete(watcher);
+  try {
+    watcher.close();
+  } catch {
+    // Already stopped after its watched directory disappeared.
+  }
+}
+
+function dropBotScopeWatch(key: string): void {
+  botBroadcastVersions.set(key, (botBroadcastVersions.get(key) ?? 0) + 1);
+  const timer = debounceTimers.get(key);
+  if (timer) {
+    clearTimeout(timer);
+    debounceTimers.delete(key);
+  }
+  const entry = watches.get(key);
+  if (entry?.scope.scope === 'bot') releaseEntry(key, entry);
+}
+
+export function dropBotLocalMemoryWatches(): void {
+  botWatchGeneration++;
+  for (const key of new Set([
+    ...botBroadcastVersions.keys(),
+    ...watches.keys(),
+  ])) {
+    if (key.startsWith('bot:')) dropBotScopeWatch(key);
+  }
+  for (const [watcher, scope] of retiredWatchers) {
+    if (scope === 'bot') closeRetiredWatcher(watcher);
+  }
+}
+
+function isBotScopeEnabled(scope: LocalMemoryScopeRequest): boolean {
+  if (scope.scope !== 'bot' || isBotsExperimentEnabled()) return true;
+  dropBotScopeWatch(localMemoryScopeKey(scope));
+  return false;
+}
+
+async function broadcastBotMemoryChanged(
+  scope: Extract<LocalMemoryScopeRequest, { scope: 'bot' }>,
+  key: string,
+  version: number,
+): Promise<void> {
+  if (!isBotScopeEnabled(scope)) return;
+  const entry = watches.get(key);
+  if (entry) {
+    await reconcileBotWatchers(entry);
+    if (watches.get(key) !== entry) return;
+  }
+  if (!isBotScopeEnabled(scope)) return;
+  if (botBroadcastVersions.get(key) !== version) return;
+  sendToAllWindows(scope);
 }
 
 function watchDirectory(
@@ -127,6 +230,13 @@ function watchDirectory(
       if (watches.get(localMemoryScopeKey(entry.scope)) !== entry) return;
       if (entry.watchers.get(directory) !== watcher) return;
       if (entry.subscribers.size === 0) return;
+      if (entry.scope.scope === 'bot') {
+        if (!isBotScopeEnabled(entry.scope)) return;
+        if (directory !== entry.scopeDir && entry.watchers.has(entry.scopeDir))
+          return;
+        broadcastLocalMemoryChanged(entry.scope);
+        return;
+      }
       // A parent watcher only bridges an initially absent scope directory.
       // Keep its native handle dormant after the scope appears: closing an
       // fs.watch handle can synchronously block Electron main for hundreds of
@@ -193,17 +303,40 @@ function scheduleWatchRetry(entry: ScopeWatch, previousDelayMs = 0): void {
     previousDelayMs === 0
       ? LOCAL_MEMORY_WATCH_RETRY_MIN_MS
       : Math.min(previousDelayMs * 2, LOCAL_MEMORY_WATCH_RETRY_MAX_MS);
-  const timer = setTimeout(() => {
+  const timer = setTimeout((): void => {
     entry.retry = null;
-    if (watches.get(localMemoryScopeKey(entry.scope)) !== entry) return;
+    const key = localMemoryScopeKey(entry.scope);
+    if (watches.get(key) !== entry) return;
     const before = entry.watchers.size;
-    reconcileWatchers(entry);
+    if (entry.scope.scope === 'bot') {
+      void retryBotWatchers(entry, before, delayMs).catch((error: unknown) => {
+        logMainProcessWarn('Bot memory watcher retry failed', {
+          error: errorMessage(error),
+        });
+        scheduleWatchRetry(entry, delayMs);
+      });
+      return;
+    }
+    reconcileWatchersNow(entry);
     // Nothing new attached (still failing or the directory is still gone):
     // keep trying, slower. A successful attach cleared the retry already.
     if (entry.watchers.size <= before) scheduleWatchRetry(entry, delayMs);
   }, delayMs);
   timer.unref?.();
   entry.retry = { timer, delayMs };
+}
+
+async function retryBotWatchers(
+  entry: ScopeWatch,
+  previousWatcherCount: number,
+  delayMs: number,
+): Promise<void> {
+  await reconcileBotWatchers(entry);
+  if (watches.get(localMemoryScopeKey(entry.scope)) !== entry) return;
+  // Nothing new attached (still failing or the directory is still gone):
+  // keep trying, slower. A successful attach cleared the retry already.
+  if (entry.watchers.size <= previousWatcherCount)
+    scheduleWatchRetry(entry, delayMs);
 }
 
 /**
@@ -213,14 +346,14 @@ function scheduleWatchRetry(entry: ScopeWatch, previousDelayMs = 0): void {
  * after that, the parent handle remains dormant so navigation never pays the
  * synchronous FSWatcher.close() cost on Electron main.
  */
-function reconcileWatchers(entry: ScopeWatch): void {
+function reconcileWatchersNow(entry: ScopeWatch): void {
   for (const directory of Array.from(entry.watchers.keys())) {
     if (!existsSync(directory)) retireWatcher(entry, directory);
   }
   for (const [directory, { watcher }] of Array.from(entry.dormant)) {
     if (existsSync(directory)) continue;
     entry.dormant.delete(directory);
-    retiredWatchers.add(watcher);
+    retiredWatchers.set(watcher, entry.scope.scope);
   }
   const parent = dirname(entry.scopeDir);
   if (existsSync(entry.scopeDir)) {
@@ -238,13 +371,14 @@ function moveWatch(entry: ScopeWatch, scopeDir: string): void {
   for (const [directory, watcher] of Array.from(entry.watchers)) {
     const recursive = directory === entry.scopeDir;
     const replaced = entry.dormant.get(directory);
-    if (replaced !== undefined) retiredWatchers.add(replaced.watcher);
+    if (replaced !== undefined)
+      retiredWatchers.set(replaced.watcher, entry.scope.scope);
     entry.dormant.set(directory, { watcher, recursive });
   }
   entry.watchers.clear();
   clearWatchRetry(entry);
   entry.scopeDir = scopeDir;
-  reconcileWatchers(entry);
+  reconcileWatchersNow(entry);
 }
 
 /**
@@ -255,6 +389,7 @@ export function retargetLocalMemoryWatches(
   dirFor: (scope: LocalMemoryScopeRequest) => string,
 ): void {
   for (const entry of Array.from(watches.values())) {
+    if (entry.scope.scope === 'bot') continue;
     const scopeDir = resolve(dirFor(entry.scope));
     if (scopeDir === entry.scopeDir) continue;
     moveWatch(entry, scopeDir);
@@ -277,11 +412,37 @@ function releaseEntry(key: string, entry: ScopeWatch): void {
   if (watches.get(key) === entry) watches.delete(key);
 }
 
-export function watchLocalMemoryScope(
+async function reconcileBotWatchers(entry: ScopeWatch): Promise<void> {
+  const key = localMemoryScopeKey(entry.scope);
+  if (watches.get(key) !== entry || entry.scope.scope !== 'bot') return;
+  if (entry.subscribers.size === 0) {
+    releaseEntry(key, entry);
+    return;
+  }
+  if (!isBotScopeEnabled(entry.scope)) return;
+  try {
+    await assertBotMemoryScopePathContained(entry.scopeDir);
+  } catch {
+    if (watches.get(key) === entry) dropBotScopeWatch(key);
+    return;
+  }
+  if (
+    watches.get(key) !== entry ||
+    entry.subscribers.size === 0 ||
+    !isBotScopeEnabled(entry.scope)
+  ) {
+    if (watches.get(key) === entry && entry.subscribers.size === 0)
+      releaseEntry(key, entry);
+    return;
+  }
+  reconcileWatchersNow(entry);
+}
+
+function subscribeToScope(
   scope: LocalMemoryScopeRequest,
   scopeDir: string,
   sender: WebContents,
-): void {
+): ScopeWatch {
   const key = localMemoryScopeKey(scope);
   let entry = watches.get(key);
   if (!entry) {
@@ -295,7 +456,20 @@ export function watchLocalMemoryScope(
     };
     watches.set(key, entry);
   } else if (resolve(scopeDir) !== entry.scopeDir) {
-    moveWatch(entry, resolve(scopeDir));
+    if (scope.scope === 'bot') {
+      releaseEntry(key, entry);
+      entry = {
+        scope,
+        scopeDir: resolve(scopeDir),
+        watchers: new Map(),
+        dormant: new Map(),
+        subscribers: new Map(),
+        retry: null,
+      };
+      watches.set(key, entry);
+    } else {
+      moveWatch(entry, resolve(scopeDir));
+    }
   }
   entry.subscribers.set(sender.id, (entry.subscribers.get(sender.id) ?? 0) + 1);
   if (!destroyHooks.has(sender.id)) {
@@ -306,7 +480,57 @@ export function watchLocalMemoryScope(
       dropLocalMemoryWatchers(senderId);
     });
   }
-  reconcileWatchers(entry);
+  return entry;
+}
+
+export function watchLocalMemoryScope(
+  scope: LocalMemoryScopeRequest,
+  scopeDir: string,
+  sender: WebContents,
+): void {
+  if (scope.scope === 'bot') {
+    void watchBotLocalMemoryScope(scope, scopeDir, sender).catch(
+      () => undefined,
+    );
+    return;
+  }
+  const entry = subscribeToScope(scope, scopeDir, sender);
+  reconcileWatchersNow(entry);
+}
+
+export async function watchBotLocalMemoryScope(
+  scope: Extract<LocalMemoryScopeRequest, { scope: 'bot' }>,
+  scopeDir: string,
+  sender: WebContents,
+  admission?: BotWatchAdmission,
+): Promise<void> {
+  const key = localMemoryScopeKey(scope);
+  const generation = botWatchGeneration;
+  const isCurrent = (): boolean =>
+    generation === botWatchGeneration && (admission?.isCurrent() ?? true);
+  if (!isCurrent()) return;
+  if (!isBotScopeEnabled(scope)) return;
+  const resolvedScopeDir = resolve(scopeDir);
+  try {
+    await assertBotMemoryScopePathContained(resolvedScopeDir);
+  } catch (error) {
+    if (!isCurrent()) return;
+    dropBotScopeWatch(key);
+    throw error;
+  }
+  if (!isCurrent()) return;
+  if (!isBotScopeEnabled(scope)) return;
+  try {
+    await assertBotMemoryScopePathContained(resolvedScopeDir);
+  } catch {
+    if (isCurrent()) dropBotScopeWatch(key);
+    return;
+  }
+  if (!isCurrent() || sender.isDestroyed()) return;
+  if (!isBotScopeEnabled(scope)) return;
+  const entry = subscribeToScope(scope, resolvedScopeDir, sender);
+  reconcileWatchersNow(entry);
+  admission?.onRegistered();
 }
 
 export function unwatchLocalMemoryScope(
@@ -319,12 +543,20 @@ export function unwatchLocalMemoryScope(
   const count = entry.subscribers.get(webContentsId) ?? 0;
   if (count <= 1) entry.subscribers.delete(webContentsId);
   else entry.subscribers.set(webContentsId, count - 1);
+  if (entry.scope.scope === 'bot' && entry.subscribers.size === 0) {
+    releaseEntry(key, entry);
+    return;
+  }
   if (entry.subscribers.size === 0) clearWatchRetry(entry);
 }
 
 export function dropLocalMemoryWatchers(webContentsId: number): void {
   for (const entry of Array.from(watches.values())) {
     if (!entry.subscribers.delete(webContentsId)) continue;
+    if (entry.scope.scope === 'bot' && entry.subscribers.size === 0) {
+      releaseEntry(localMemoryScopeKey(entry.scope), entry);
+      continue;
+    }
     if (entry.subscribers.size === 0) clearWatchRetry(entry);
   }
 }
@@ -342,16 +574,10 @@ export const localMemoryChangeEventsTestExports = {
     for (const timer of Array.from(debounceTimers.values()))
       clearTimeout(timer);
     debounceTimers.clear();
+    botBroadcastVersions.clear();
     for (const [key, entry] of Array.from(watches.entries()))
       releaseEntry(key, entry);
-    for (const watcher of Array.from(retiredWatchers)) {
-      try {
-        watcher.close();
-      } catch {
-        // Already stopped after its watched directory disappeared.
-      }
-    }
-    retiredWatchers.clear();
+    for (const watcher of retiredWatchers.keys()) closeRetiredWatcher(watcher);
     destroyHooks.clear();
   },
 };

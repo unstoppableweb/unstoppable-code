@@ -1,4 +1,5 @@
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { isSavedWorktreeReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   ManagedMessageReceiptDecodeError,
   boundManagedMessageSnapshot,
@@ -193,6 +194,7 @@ import { resolveAgentModelRuntime } from '../agent-model-runtime';
 import { getAuthoritativeConfiguredModel } from '../../lib/model-config';
 import { isModelBlockedByStoredPolicy } from '../../lib/model-policy-state';
 import { getWorktreeDataDir } from '../../lib/paths';
+import { guardBotEntry } from '../../bots/bot-entry-guard';
 import { validateId } from '../../lib/validation';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
 import { sendToWindow } from '../../lib/window-send';
@@ -1103,6 +1105,9 @@ async function actorFor(
   surface: ManagedDelegationSurface,
 ): Promise<Actor> {
   const directory = delegationDirectory(options);
+  // Every actor of a custom Bot scope reads and writes its delegation folder
+  // in the Bot folder: the Bot entry guard runs first.
+  await guardBotEntry(options.projectId, [directory]);
   for (;;) {
     if (shuttingDown || closingScopes.has(directory))
       throw new Error('Delegation scope is closing');
@@ -1836,11 +1841,14 @@ async function actorFor(
     const [
       { migrateDelegateWatchersToNotices },
       { getAppAdvisorWatcherService },
+      { resolveBotEffectTarget, runSystemMaintenanceEffect },
     ] = await Promise.all([
       import('./notice-migration'),
       import('../../app-advisor/watchers'),
+      import('../../bots/bot-effect-admission'),
     ]);
     const watcherService = getAppAdvisorWatcherService();
+    const maintenance = resolveBotEffectTarget({ kind: 'system_maintenance' });
     const records = await Promise.all(
       Array.from(noticeRecords.values()).map(async (record) => {
         const base = {
@@ -1868,7 +1876,12 @@ async function actorFor(
             projectId: options.projectId,
             worktreeId: options.worktreeId,
           }),
-        remove: (ids) => watcherService.removeLegacyDelegateWatchers(ids),
+        remove: (ids) =>
+          runSystemMaintenanceEffect(maintenance.target, () =>
+            watcherService.removeLegacyDelegateWatchers(ids, {
+              maintenance: maintenance.target,
+            }),
+          ),
       },
     }).catch((error: unknown) => {
       logMainProcessWarn('[delegation] Delegate watcher migration failed', {
@@ -3093,7 +3106,11 @@ export async function readManagedDelegationLifetimeSnapshot(
       loaded.records.some(
         (record) =>
           record.parent.projectId !== scope.projectId ||
-          record.parent.worktreeId !== scope.worktreeId,
+          !isSavedWorktreeReference(
+            scope.projectId,
+            scope.worktreeId,
+            record.parent.worktreeId,
+          ),
       )
     )
       return { kind: 'error', reason: 'read_failed' };
@@ -3171,6 +3188,8 @@ export async function extendManagedDelegationLifetimeLimit(scope: {
   }
   initializeManagedService();
   try {
+    // A live actor writes the new limit too: guard before the prior actor.
+    await guardBotEntry(scope.projectId, [directory]);
     const prior = actors.get(directory);
     if (prior) return await (await prior).lifetime.extendLifetimeLimit();
     const [{ resolveWorktreeCwd }, { readPreferencesFile }] = await Promise.all(
@@ -3303,7 +3322,11 @@ function sameChat(
 ): boolean {
   return (
     record.parent.projectId === target.projectId &&
-    record.parent.worktreeId === target.worktreeId &&
+    isSavedWorktreeReference(
+      target.projectId,
+      target.worktreeId,
+      record.parent.worktreeId,
+    ) &&
     record.parent.chatId === target.chatId
   );
 }
@@ -3954,10 +3977,7 @@ export async function messageManagedDelegationForUser(
               path.join(delegationDirectory(req), 'runs'),
             ).loadOne(req.delegationId);
             outcome =
-              retained &&
-              retained.parent.projectId === req.projectId &&
-              retained.parent.worktreeId === req.worktreeId &&
-              retained.parent.chatId === req.chatId
+              retained && sameChat(retained, req)
                 ? userMessageError(
                     'parent_unavailable',
                     'This chat has no live delegation broker.',
@@ -4035,7 +4055,11 @@ export async function readManagedDelegationTreeForUser(
   const retained = records.filter(
     (record) =>
       record.parent.projectId === target.projectId &&
-      record.parent.worktreeId === target.worktreeId &&
+      isSavedWorktreeReference(
+        target.projectId,
+        target.worktreeId,
+        record.parent.worktreeId,
+      ) &&
       record.parent.chatId === target.chatId,
   );
   const inputs = new Map(
@@ -4396,7 +4420,11 @@ export async function readManagedDelegationTranscriptForUser(
     if (
       !record ||
       record.parent.projectId !== req.projectId ||
-      record.parent.worktreeId !== req.worktreeId ||
+      !isSavedWorktreeReference(
+        req.projectId,
+        req.worktreeId,
+        record.parent.worktreeId,
+      ) ||
       record.parent.chatId !== req.chatId
     )
       return {
@@ -4530,7 +4558,11 @@ export async function readManagedDelegationRootsForUser(scope: {
   for (const record of records) {
     if (
       record.parent.projectId !== scope.projectId ||
-      record.parent.worktreeId !== scope.worktreeId
+      !isSavedWorktreeReference(
+        scope.projectId,
+        scope.worktreeId,
+        record.parent.worktreeId,
+      )
     )
       continue;
     const entries = grouped.get(record.parent.chatId);

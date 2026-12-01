@@ -1,3 +1,4 @@
+import { worktreeIdForSavedReference } from '../w5/worktree-storage-keys';
 import type {
   DataModelDiffDiagram,
   DataModelDiffGenerationResult,
@@ -401,7 +402,11 @@ export function createPlanDiagramScheduler<
     schedule(plan, target, options = {}) {
       const ref: PlanDiagramRef = {
         projectId: plan.projectId,
-        worktreeId: plan.worktreeId,
+        // The current ID, whichever form the plan saved: these keys are in memory.
+        worktreeId: worktreeIdForSavedReference(
+          plan.projectId,
+          plan.worktreeId,
+        ),
         planId: plan.id,
       };
       const key = planKey(ref);

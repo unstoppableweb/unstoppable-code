@@ -65,6 +65,14 @@ import {
   webCoreRelayRefuseParams,
 } from '../canopy-runtime/renderer-relay/web-core-relay-definitions';
 
+/**
+ * Grants no renderer relay caller holds: the renderer gets only the Bot
+ * registry reads it needs, and a Bot registry write needs its own grant.
+ */
+const RENDERER_WITHHELD_GRANTS: ReadonlySet<string> = new Set([
+  'core.bots.write',
+]);
+
 export const RENDERER_RELAY_GRANTS: readonly CanopyCallerDescriptor['grants'][number][] =
   Array.from(
     new Set(
@@ -74,7 +82,11 @@ export const RENDERER_RELAY_GRANTS: readonly CanopyCallerDescriptor['grants'][nu
         ...Object.values(RELAY_DEFINITIONS.streams),
       ].flatMap((definition) => definition.requiredGrants),
     ),
-  ).filter((grant) => !WORKER_GIT_COMMAND_ONLY_GRANTS.has(grant));
+  ).filter(
+    (grant) =>
+      !WORKER_GIT_COMMAND_ONLY_GRANTS.has(grant) &&
+      !RENDERER_WITHHELD_GRANTS.has(grant),
+  );
 
 /**
  * The web-core authority's relay: cloud chat and cloud workflow run

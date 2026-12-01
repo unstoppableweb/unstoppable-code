@@ -41,6 +41,7 @@ import {
 } from './monitor.mjs';
 import { assessResponsiveness } from './responsiveness.mjs';
 import { RESPONSIVENESS_THRESHOLDS } from './profiles.mjs';
+import { DEMO_WORKTREE_ID } from './seeded-worktree-ids.mjs';
 import {
   beginProductionHeadlessEvidence,
   endProductionHeadlessEvidence,
@@ -99,7 +100,11 @@ if (frameTraceDiagnostic) {
   );
 }
 const output = path.resolve(repoRoot, values.output);
-const owner = { projectId: 'demo-ts-pnpm-vite', worktreeId: 'demo-main' };
+const owner = {
+  projectId: 'demo-ts-pnpm-vite',
+  worktreeId: DEMO_WORKTREE_ID,
+  worktreeStorageKey: 'demo-main',
+};
 const extraOwners = [
   { projectId: 'profile-benchmark-cowork', worktreeId: 'cowork-first' },
   { projectId: 'profile-benchmark-cowork', worktreeId: 'cowork-second' },
@@ -180,7 +185,7 @@ async function seed(userDataDir) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: owner.projectId,
-    worktreeId: owner.worktreeId,
+    worktreeId: owner.worktreeStorageKey,
     providerType: 'claude',
     tabs: [{ id: 'seed-chat', title: 'Chat' }],
   });
@@ -189,7 +194,7 @@ async function seed(userDataDir) {
     'workspaces',
     owner.projectId,
     'worktree-data',
-    owner.worktreeId,
+    owner.worktreeStorageKey,
   );
   await mkdir(taskDir, { recursive: true });
   await writeFile(
@@ -361,6 +366,7 @@ async function runSample(ordinal) {
   );
   await seed(userDataDir);
   let electronApp;
+  let productMainEntryPath;
   let monitor;
   let diagnosticCapture;
   let diagnosticStopPromise;
@@ -477,27 +483,28 @@ async function runSample(ordinal) {
     const diagnosticLaunch = frameTraceDiagnostic
       ? await prepareDiagnosticLaunch(`${output}.sample-${ordinal}-frame-trace`)
       : undefined;
-    ({ electronApp, headlessAdapter } = await launchCanopy({
-      buildKind: 'production',
-      productionWindowMode: values['window-mode'],
-      productionAdapterArchivePath: `${output}.sample-${ordinal}-launch-${sample.adapterLaunches?.length ?? 0}.adapter.cjs`,
-      userDataDir,
-      // CANOPY_DATA_DIR isolates application metadata, but only E2E builds
-      // redirect Electron's userData themselves. Isolate the production runtime
-      // before startup, including Chromium's default session and partitions.
-      electronArgs: [
-        `--user-data-dir=${userDataDir}`,
-        ...(diagnosticLaunch?.electronArgs ?? []),
-      ],
-      env: diagnosticLaunch
-        ? {
-            CANOPY_PERFORMANCE_PROFILE_PLAIN_JS: '1',
-            CANOPY_PERFORMANCE_UTILITY_CPU_PROFILE_DIR:
-              diagnosticLaunch.utilityCpuProfileDir,
-          }
-        : undefined,
-      viewportSize: null,
-    }));
+    ({ electronApp, headlessAdapter, productMainEntryPath } =
+      await launchCanopy({
+        buildKind: 'production',
+        productionWindowMode: values['window-mode'],
+        productionAdapterArchivePath: `${output}.sample-${ordinal}-launch-${sample.adapterLaunches?.length ?? 0}.adapter.cjs`,
+        userDataDir,
+        // CANOPY_DATA_DIR isolates application metadata, but only E2E builds
+        // redirect Electron's userData themselves. Isolate the production runtime
+        // before startup, including Chromium's default session and partitions.
+        electronArgs: [
+          `--user-data-dir=${userDataDir}`,
+          ...(diagnosticLaunch?.electronArgs ?? []),
+        ],
+        env: diagnosticLaunch
+          ? {
+              CANOPY_PERFORMANCE_PROFILE_PLAIN_JS: '1',
+              CANOPY_PERFORMANCE_UTILITY_CPU_PROFILE_DIR:
+                diagnosticLaunch.utilityCpuProfileDir,
+            }
+          : undefined,
+        viewportSize: null,
+      }));
     sample.adapterLaunches ??= [];
     sample.adapterLaunches.push(headlessAdapter);
     page = await getMainWindow(electronApp);
@@ -514,6 +521,9 @@ async function runSample(ordinal) {
         electronApp,
         page,
         launch: diagnosticLaunch,
+        generatedOutputRoot: path.dirname(
+          path.dirname(await realpath(productMainEntryPath)),
+        ),
         scenarioName: 'browser-profile-common-frame-trace',
         benchmarkContext: {
           diagnosticOnly: true,

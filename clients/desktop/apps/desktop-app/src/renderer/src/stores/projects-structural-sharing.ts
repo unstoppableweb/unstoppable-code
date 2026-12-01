@@ -35,14 +35,15 @@ function plainDataEqual(left: unknown, right: unknown): boolean {
   );
 }
 
-function shareById<T extends { readonly id: string }>(
+function shareById<T>(
   previous: T[],
   next: T[],
+  idOf: (item: T) => string,
   share: (previousItem: T, nextItem: T) => T,
 ): T[] {
-  const previousById = new Map(previous.map((item) => [item.id, item]));
+  const previousById = new Map(previous.map((item) => [idOf(item), item]));
   const shared = next.map((item) => {
-    const previousItem = previousById.get(item.id);
+    const previousItem = previousById.get(idOf(item));
     return previousItem === undefined ? item : share(previousItem, item);
   });
   const unchanged =
@@ -68,12 +69,17 @@ function shareUnchangedWorktree(
   return next;
 }
 
-/** `next`, reusing the previous worktrees that are unchanged (matched by id). */
+/** `next`, reusing the previous worktrees that are unchanged (matched by uuid). */
 function shareUnchangedWorktrees(
   previous: WorktreeData[],
   next: WorktreeData[],
 ): WorktreeData[] {
-  return shareById(previous, next, shareUnchangedWorktree);
+  return shareById(
+    previous,
+    next,
+    (worktree) => worktree.uuid,
+    shareUnchangedWorktree,
+  );
 }
 
 function shareUnchangedProject(
@@ -94,5 +100,10 @@ export function shareUnchangedProjects(
   previous: SidebarItem[],
   next: SidebarItem[],
 ): SidebarItem[] {
-  return shareById(previous, next, shareUnchangedProject);
+  return shareById(
+    previous,
+    next,
+    (project) => project.id,
+    shareUnchangedProject,
+  );
 }

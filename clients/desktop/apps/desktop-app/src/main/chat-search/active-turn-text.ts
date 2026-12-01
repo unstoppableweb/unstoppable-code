@@ -32,7 +32,10 @@ export class ActiveTurnSearchText {
   private readonly chats = new Map<string, CachedChat>();
 
   public constructor(
-    private readonly extract: (message: PersistedChatMessage) => string,
+    private readonly extract: (
+      message: PersistedChatMessage,
+      key: string,
+    ) => string,
     private readonly limit = DEFAULT_CACHED_CHATS,
   ) {}
 
@@ -102,7 +105,7 @@ export class ActiveTurnSearchText {
     }
     const texts = new Map<string, string>();
     for (const message of delta.changed)
-      texts.set(message.id, this.extract(message));
+      texts.set(message.id, this.extract(message, key));
     for (const id of delta.order) {
       if (texts.has(id)) continue;
       const cached = chat.texts.get(id);

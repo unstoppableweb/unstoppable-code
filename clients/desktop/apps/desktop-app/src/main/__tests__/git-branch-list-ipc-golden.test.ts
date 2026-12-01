@@ -47,6 +47,7 @@ import {
   hostLocalAuthorityObservation,
 } from '@canopy/core-platform';
 import { connectCanopyClient } from '@canopy/core-client/node';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import {
   createGitBranch,
   checkoutGitBranch,
@@ -266,15 +267,37 @@ function workspaceEntry(id: string, type: string, order: number): object {
   return { id, name: id, type, color: '#38BDF8', collapsed: false, order };
 }
 
+const LEGACY_CREATED_AT = '2026-10-26T00:00:00.000Z';
+
 function writeWorktrees(workspaceId: string, ids: string[]): void {
   writeJson(join(workspaceDir(workspaceId), 'worktrees.json'), {
     version: 1,
     worktrees: ids.map((id) => ({
       id,
       branchName: id,
-      createdAt: '2026-10-26T00:00:00.000Z',
+      createdAt: LEGACY_CREATED_AT,
     })),
   });
+}
+
+/** The worktree ID every reader assigns to a seeded version 1 row. */
+function worktreeUuid(workspaceId: string, name: string): string {
+  return deriveWorktreeUuid(workspaceId, name, LEGACY_CREATED_AT);
+}
+
+/** The checkout directory of a listed worktree, named after its display name. */
+function checkoutDirOf(workspaceId: string, worktreeId: string): string {
+  const list: unknown = JSON.parse(
+    readFileSync(join(workspaceDir(workspaceId), 'worktrees.json'), 'utf8'),
+  );
+  const rows: unknown = Reflect.get(Object(list), 'worktrees');
+  const row: unknown = Array.isArray(rows)
+    ? rows.find((entry) => Reflect.get(Object(entry), 'uuid') === worktreeId)
+    : undefined;
+  const name: unknown = Reflect.get(Object(row), 'displayName');
+  if (typeof name !== 'string')
+    throw new Error(`Worktree ${worktreeId} missing`);
+  return worktreeDir(workspaceId, name);
 }
 
 function addSingleRepoWorkspace(id: string, repo: string): void {
@@ -984,7 +1007,10 @@ describe('daemon branch-list route equivalence', () => {
     return route;
   };
   const checkout: WorkerGitBranchListParams = {
-    scope: { workspaceId: REPAIR_WS, worktreeId: WORKTREE },
+    scope: {
+      workspaceId: REPAIR_WS,
+      worktreeId: worktreeUuid(REPAIR_WS, WORKTREE),
+    },
     repository: { kind: 'checkout' },
   };
   const neverDirect = jest.fn(
@@ -1103,23 +1129,27 @@ describe('daemon branch-list route equivalence', () => {
     const cases = [
       [
         IPC_CHANNELS.worktreeListBranches,
-        { projectId: FRESH_WS, worktreeId: WORKTREE },
+        { projectId: FRESH_WS, worktreeId: worktreeUuid(FRESH_WS, WORKTREE) },
       ],
       [
         IPC_CHANNELS.worktreeListBranches,
-        { projectId: MULTI_WS, worktreeId: WORKTREE },
+        { projectId: MULTI_WS, worktreeId: worktreeUuid(MULTI_WS, WORKTREE) },
       ],
       [
         IPC_CHANNELS.worktreeListBranches,
         {
           projectId: MULTI_WS,
-          worktreeId: WORKTREE,
+          worktreeId: worktreeUuid(MULTI_WS, WORKTREE),
           repoId: WORKSPACE_ROOT_REPO_ID,
         },
       ],
       [
         IPC_CHANNELS.worktreeListBranches,
-        { projectId: MULTI_WS, worktreeId: WORKTREE, repoId: 'member' },
+        {
+          projectId: MULTI_WS,
+          worktreeId: worktreeUuid(MULTI_WS, WORKTREE),
+          repoId: 'member',
+        },
       ],
       [IPC_CHANNELS.homeListBranchTargets, { workspaceId: FRESH_WS }],
       [IPC_CHANNELS.homeListBranchTargets, { workspaceId: MULTI_WS }],
@@ -1304,7 +1334,7 @@ describe('daemon branch-list route equivalence', () => {
       const before = freshnessBytes();
       const head = originHead(repos[workspaceId]);
       const result = await list(routeFor(), {
-        scope: { workspaceId, worktreeId: WORKTREE },
+        scope: { workspaceId, worktreeId: worktreeUuid(workspaceId, WORKTREE) },
         repository: { kind: 'checkout' },
       });
       expect(result.defaultBranchSource).toBe(source);
@@ -1781,31 +1811,38 @@ describe('daemon branch-list route equivalence', () => {
     const ROUTED = [
       [
         IPC_CHANNELS.worktreeListBranches,
-        { projectId: FRESH_WS, worktreeId: WORKTREE },
+        { projectId: FRESH_WS, worktreeId: worktreeUuid(FRESH_WS, WORKTREE) },
       ],
       [
         IPC_CHANNELS.worktreeListBranches,
-        { projectId: NO_ORIGIN_WS, worktreeId: WORKTREE },
+        {
+          projectId: NO_ORIGIN_WS,
+          worktreeId: worktreeUuid(NO_ORIGIN_WS, WORKTREE),
+        },
       ],
       [
         IPC_CHANNELS.worktreeListBranches,
-        { projectId: MULTI_WS, worktreeId: WORKTREE },
+        { projectId: MULTI_WS, worktreeId: worktreeUuid(MULTI_WS, WORKTREE) },
       ],
       [
         IPC_CHANNELS.worktreeListBranches,
         {
           projectId: MULTI_WS,
-          worktreeId: WORKTREE,
+          worktreeId: worktreeUuid(MULTI_WS, WORKTREE),
           repoId: WORKSPACE_ROOT_REPO_ID,
         },
       ],
       [
         IPC_CHANNELS.worktreeListBranches,
-        { projectId: MULTI_WS, worktreeId: WORKTREE, repoId: 'member' },
+        {
+          projectId: MULTI_WS,
+          worktreeId: worktreeUuid(MULTI_WS, WORKTREE),
+          repoId: 'member',
+        },
       ],
       [
         IPC_CHANNELS.worktreeListBranches,
-        { projectId: REPAIR_WS, worktreeId: WORKTREE },
+        { projectId: REPAIR_WS, worktreeId: worktreeUuid(REPAIR_WS, WORKTREE) },
       ],
       [IPC_CHANNELS.homeListBranchTargets, { workspaceId: FRESH_WS }],
       [IPC_CHANNELS.homeListBranchTargets, { workspaceId: NO_ORIGIN_WS }],
@@ -1958,7 +1995,7 @@ describe('daemon branch-list route equivalence', () => {
           JSON.stringify(
             await ipc(IPC_CHANNELS.worktreeListBranches, {
               projectId: MULTI_WS,
-              worktreeId: WORKTREE,
+              worktreeId: worktreeUuid(MULTI_WS, WORKTREE),
               repoId,
             }),
           );
@@ -3008,7 +3045,7 @@ describe('exact Git identity through branch entry points', () => {
       ];
       for (const { entry, base, tip } of entries) {
         const worktree = await createWorktree(base ?? {});
-        const path = worktreeDir(FRESH_WS, worktree.id);
+        const path = worktreeDir(FRESH_WS, worktree.displayName);
         expect({ entry, tip: git(path, ['rev-parse', 'HEAD']) }).toEqual({
           entry,
           tip,
@@ -3834,7 +3871,7 @@ describe('exact worktree bases negotiated by desktop peers', () => {
       const worktreeId = send.mock.calls[0]?.[0].worktreeId;
       if (!worktreeId) throw new Error('Scheduled worktree missing');
       expect(
-        git(worktreeDir(FRESH_WS, worktreeId), ['rev-parse', 'HEAD']),
+        git(checkoutDirOf(FRESH_WS, worktreeId), ['rev-parse', 'HEAD']),
       ).toBe(remote);
     } finally {
       send.mockRestore();

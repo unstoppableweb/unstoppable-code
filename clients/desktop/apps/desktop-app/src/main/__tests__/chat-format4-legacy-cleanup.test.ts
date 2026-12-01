@@ -6,12 +6,14 @@
  * ordinary open as well as the sweep. Cleanup then removes only the scope's
  * own enumerated files, never through a symlink and never outside the scope.
  */
+import { createHash } from 'node:crypto';
 import {
   chmod,
   lstat,
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   readlink,
   rm,
   stat,
@@ -43,6 +45,14 @@ import {
   chatFormat4SweepComplete,
   repositoryChatFormat4SweepTarget,
 } from '../services/chat-format4-sweep';
+import type { ChatFormat4Outcome } from '../services/chat-format4-telemetry';
+import {
+  probeLegacyScope,
+  setAsideLostRecords,
+  writeProbeMarker,
+} from '../lib/legacy-chat-quarantine';
+import { LegacyChatInput } from '../lib/legacy-chat-input';
+import { loadLegacyChatMigrationSource } from '../lib/legacy-chat-migration';
 import { message, scopeSource } from './helpers/chat-delta-journal-harness';
 import {
   drainAfterTest,
@@ -78,6 +88,9 @@ jest.mock('../lib/fsync-directory', () => {
 
 /** Every file opened for hashing, so a test can see what cleanup read. */
 const mockReadLog: string[] = [];
+
+/** Every file written by path, so a test can see where a probe wrote. */
+const mockWriteLog: string[] = [];
 
 jest.mock('node:fs', () => {
   const actual = jest.requireActual<typeof FsModule>('node:fs');
@@ -120,6 +133,12 @@ jest.mock('node:fs/promises', () => {
         throw new Error('fault in the delete');
       await actual.unlink(path);
       if (step?.kind === 'unlink') mockDeleteFault.unlinks += 1;
+    },
+    writeFile: async (
+      ...args: Parameters<typeof actual.writeFile>
+    ): Promise<void> => {
+      if (typeof args[0] === 'string') mockWriteLog.push(args[0]);
+      await actual.writeFile(...args);
     },
     rm: async (
       path: Parameters<typeof actual.rm>[0],
@@ -289,6 +308,7 @@ async function absent(path: string): Promise<boolean> {
 function repository(
   options: {
     onBoundary?: (point: DeltaJournalBoundary) => Promise<void>;
+    format4Telemetry?: (outcome: ChatFormat4Outcome) => void;
   } = {},
 ): ChatStateV2Repository {
   return drainAfterTest(
@@ -301,6 +321,9 @@ function repository(
       idleScopeUnloadMs: 0,
       ...(options.onBoundary
         ? { deltaJournalOnBoundary: options.onBoundary }
+        : {}),
+      ...(options.format4Telemetry
+        ? { format4Telemetry: options.format4Telemetry }
         : {}),
     }),
   );
@@ -1307,6 +1330,17 @@ describe('a legacy tabs file no reader can recover (CAN-7851, design A)', () => 
   const quarantined = (path: string, n = 1): string =>
     `${path}.unrecoverable-${n}`;
 
+  /** What each test's sweeps and repositories reported (CAN-8009). */
+  const reports: ChatFormat4Outcome[] = [];
+  beforeEach(() => {
+    reports.length = 0;
+  });
+  const report = (outcome: ChatFormat4Outcome): void => {
+    reports.push(outcome);
+  };
+  const quarantineReports = (): ChatFormat4Outcome[] =>
+    reports.filter((outcome) => outcome.event === 'sweep_scope_quarantined');
+
   /** The bytes of every recovery-evidence copy the store records. */
   async function evidenceTexts(): Promise<string[]> {
     const recovery = JSON.parse(
@@ -1332,7 +1366,7 @@ describe('a legacy tabs file no reader can recover (CAN-7851, design A)', () => 
   ): Promise<void> {
     let now = 0;
     for (let launch = 0; launch < count; launch += 1) {
-      const target = repository();
+      const target = repository({ format4Telemetry: report });
       const sweep = new ChatFormat4Sweep({
         dataDir,
         target: {
@@ -1340,6 +1374,7 @@ describe('a legacy tabs file no reader can recover (CAN-7851, design A)', () => 
           sweepAllowed: (): boolean => true,
         },
         resolveStore: storeFor,
+        report,
         conditions: {
           turnInFlight: (): boolean => false,
           idleMs: (): number => Number.MAX_SAFE_INTEGER,
@@ -1463,9 +1498,12 @@ describe('a legacy tabs file no reader can recover (CAN-7851, design A)', () => 
     expect(await absent(tabs)).toBe(true);
     expect(await readFile(quarantined(tabs))).toEqual(bytes);
     expect(await chatsOf()).toEqual({ old: ['Archived chat'] });
+    expect(quarantineReports()).toEqual([
+      { event: 'sweep_scope_quarantined', lostRecords: 0, trigger: 'sweep' },
+    ]);
   });
 
-  it('never sets the file aside while the journal still needs it: a message for a chat only that file held keeps the scope counting, every byte in place (review of #10972)', async () => {
+  it('sets the file aside though a journal message targets a chat only that file held: the message is skipped and counted, and the scope reaches format 4 (CAN-8009)', async () => {
     await seedCorrupt();
     const { journal } = pathsFor(SCOPE);
     await put(
@@ -1490,16 +1528,19 @@ describe('a legacy tabs file no reader can recover (CAN-7851, design A)', () => 
         ],
       }) + '\n',
     );
-    const before = await legacyBytes(legacyFamily());
     await launches(5);
-    expect(await storeFor().format()).toBe('v1');
-    expect(await chatFormat4SweepComplete(dataDir)).toBe(false);
-    expect(await legacyBytes(legacyFamily())).toEqual(before);
-    for (const path of legacyFamily())
-      expect(await absent(quarantined(path))).toBe(true);
+    expect(await storeFor().format()).toBe('v4');
+    expect(await chatFormat4SweepComplete(dataDir)).toBe(true);
+    expect(await readFile(quarantined(pathsFor(SCOPE).tabs), 'utf8')).toBe(
+      CORRUPT,
+    );
+    expect(await chatsOf()).toEqual({ old: ['Archived chat'] });
+    expect(quarantineReports()).toEqual([
+      { event: 'sweep_scope_quarantined', lostRecords: 1, trigger: 'sweep' },
+    ]);
   });
 
-  it('never sets the file aside when recovering without it would skip a journal write: the scope keeps counting, every byte in place (review of #10972)', async () => {
+  it('sets the file aside though recovering without it skips a journal write across a revision gap: the write is counted, and the scope reaches format 4 (CAN-8009)', async () => {
     const { tabs, archives, journal } = pathsFor(SCOPE);
     await put(tabs, CORRUPT);
     await put(
@@ -1538,16 +1579,19 @@ describe('a legacy tabs file no reader can recover (CAN-7851, design A)', () => 
         ],
       }) + '\n',
     );
-    const before = await legacyBytes(legacyFamily());
     await launches(5);
-    expect(await storeFor().format()).toBe('v1');
-    expect(await chatFormat4SweepComplete(dataDir)).toBe(false);
-    expect(await legacyBytes(legacyFamily())).toEqual(before);
-    for (const path of legacyFamily())
-      expect(await absent(quarantined(path))).toBe(true);
+    expect(await storeFor().format()).toBe('v4');
+    expect(await chatFormat4SweepComplete(dataDir)).toBe(true);
+    expect(await readFile(quarantined(pathsFor(SCOPE).tabs), 'utf8')).toBe(
+      CORRUPT,
+    );
+    expect(await chatsOf()).toEqual({ old: ['Archived chat'] });
+    expect(quarantineReports()).toEqual([
+      { event: 'sweep_scope_quarantined', lostRecords: 1, trigger: 'sweep' },
+    ]);
   });
 
-  it('never sets the file aside while a journal runtime record refers to a chat only that file held, though migration would drop it unseen (review of #10972)', async () => {
+  it('sets the file aside though a journal runtime record refers to a chat only that file held: the record migration drops unseen is counted, and the scope reaches format 4 (CAN-8009)', async () => {
     await seedCorrupt();
     const { journal } = pathsFor(SCOPE);
     await put(
@@ -1567,13 +1611,67 @@ describe('a legacy tabs file no reader can recover (CAN-7851, design A)', () => 
         ],
       }) + '\n',
     );
-    const before = await legacyBytes(legacyFamily());
     await launches(5);
-    expect(await storeFor().format()).toBe('v1');
-    expect(await chatFormat4SweepComplete(dataDir)).toBe(false);
-    expect(await legacyBytes(legacyFamily())).toEqual(before);
-    for (const path of legacyFamily())
-      expect(await absent(quarantined(path))).toBe(true);
+    expect(await storeFor().format()).toBe('v4');
+    expect(await chatFormat4SweepComplete(dataDir)).toBe(true);
+    expect(await readFile(quarantined(pathsFor(SCOPE).tabs), 'utf8')).toBe(
+      CORRUPT,
+    );
+    expect(await chatsOf()).toEqual({ old: ['Archived chat'] });
+    expect(quarantineReports()).toEqual([
+      { event: 'sweep_scope_quarantined', lostRecords: 1, trigger: 'sweep' },
+    ]);
+  });
+
+  it('counts an archive read state and removal for a chat only the set-aside file held, which migration drops unseen, and the scope reaches format 4 (CAN-8009)', async () => {
+    await seedCorrupt();
+    const { journal } = pathsFor(SCOPE);
+    await put(
+      journal,
+      [
+        {
+          revision: 1,
+          mutationId: 'read-lost-archive',
+          mutation: {
+            type: 'archive.read_state_changed',
+            chatId: 'lost-archived',
+            archiveEntryId: 'lost-archived',
+            unread: false,
+          },
+        },
+        {
+          revision: 2,
+          mutationId: 'remove-lost-archive',
+          mutation: {
+            type: 'archive.removed',
+            chatId: 'lost-archived',
+            archiveEntryId: 'lost-archived',
+          },
+        },
+      ]
+        .map(
+          ({ revision, mutationId, mutation }) =>
+            JSON.stringify({
+              v: 1,
+              revision,
+              mutationId,
+              occurredAt: '2026-11-12T00:00:01Z',
+              source: 'migration',
+              mutations: [mutation],
+            }) + '\n',
+        )
+        .join(''),
+    );
+    await launches(5);
+    expect(await storeFor().format()).toBe('v4');
+    expect(await chatFormat4SweepComplete(dataDir)).toBe(true);
+    expect(await readFile(quarantined(pathsFor(SCOPE).tabs), 'utf8')).toBe(
+      CORRUPT,
+    );
+    expect(await chatsOf()).toEqual({ old: ['Archived chat'] });
+    expect(quarantineReports()).toEqual([
+      { event: 'sweep_scope_quarantined', lostRecords: 2, trigger: 'sweep' },
+    ]);
   });
 
   it('sets the file aside when the journal only adds chats of its own, and the scope reaches format 4 with them (review of #10972)', async () => {
@@ -1601,6 +1699,488 @@ describe('a legacy tabs file no reader can recover (CAN-7851, design A)', () => 
     ).toHaveLength(1);
   });
 
+  it('counts a journal switch of the active tab to a chat only the set-aside file held, which migration skips, and the scope reaches format 4 (review of #11021)', async () => {
+    await seedCorrupt();
+    await put(
+      pathsFor(SCOPE).journal,
+      JSON.stringify({
+        v: 1,
+        revision: 1,
+        mutationId: 'active-lost',
+        occurredAt: '2026-11-12T00:00:01Z',
+        source: 'migration',
+        mutations: [{ type: 'tab.active_changed', activeTabId: 'lost' }],
+      }) + '\n',
+    );
+    await launches(5);
+    expect(await storeFor().format()).toBe('v4');
+    expect(await chatsOf()).toEqual({ old: ['Archived chat'] });
+    expect(quarantineReports()).toEqual([
+      { event: 'sweep_scope_quarantined', lostRecords: 1, trigger: 'sweep' },
+    ]);
+  });
+
+  it('a crash after the quarantine and before the promotion still reports the journal records for chats only the set-aside file held when the next session promotes the scope (review of #11021)', async () => {
+    const { tabs, archives, journal } = pathsFor(SCOPE);
+    await put(quarantined(tabs), CORRUPT);
+    await put(archives, archivesFile([tab('old', 'Archived chat')]));
+    await put(
+      journal,
+      JSON.stringify({
+        v: 1,
+        revision: 1,
+        mutationId: 'later-lost',
+        occurredAt: '2026-11-12T00:00:01Z',
+        source: 'migration',
+        mutations: [
+          {
+            type: 'message.upserted',
+            chatId: 'lost',
+            message: {
+              id: 'lost-m2',
+              role: 'user',
+              timestamp: 2,
+              blocks: [{ type: 'text', text: 'Later' }],
+            },
+          },
+        ],
+      }) + '\n',
+    );
+    await launches(1);
+    expect(await storeFor().format()).toBe('v4');
+    expect(await chatsOf()).toEqual({ old: ['Archived chat'] });
+    expect(quarantineReports()).toEqual([
+      { event: 'sweep_scope_quarantined', lostRecords: 1, trigger: 'sweep' },
+    ]);
+  });
+
+  /** A journal with one message for a chat only the set-aside file held. */
+  const lostMessageJournal = (): string =>
+    JSON.stringify({
+      v: 1,
+      revision: 1,
+      mutationId: 'later-lost',
+      occurredAt: '2026-11-12T00:00:01Z',
+      source: 'migration',
+      mutations: [
+        {
+          type: 'message.upserted',
+          chatId: 'lost',
+          message: {
+            id: 'lost-m2',
+            role: 'user',
+            timestamp: 2,
+            blocks: [{ type: 'text', text: 'Later' }],
+          },
+        },
+      ],
+    }) + '\n';
+
+  /** A scope an earlier attempt set aside and stopped before promoting. */
+  async function seedSetAside(): Promise<void> {
+    const { tabs, archives, journal } = pathsFor(SCOPE);
+    await put(quarantined(tabs), CORRUPT);
+    await put(archives, archivesFile([tab('old', 'Archived chat')]));
+    await put(journal, lostMessageJournal());
+  }
+
+  it('an ordinary open that promotes a set-aside scope reports its skipped journal records once, from the load (review of #11021, round 2)', async () => {
+    await seedSetAside();
+    const open = repository({ format4Telemetry: report });
+    await open.getState(SCOPE);
+    await open.drainAll();
+    expect(await storeFor().format()).toBe('v4');
+    expect(await chatsOf()).toEqual({ old: ['Archived chat'] });
+    for (const path of legacyFamily()) expect(await absent(path)).toBe(true);
+    expect(quarantineReports()).toEqual([
+      { event: 'sweep_scope_quarantined', lostRecords: 1, trigger: 'load' },
+    ]);
+  });
+
+  it('a set-aside scope with no journal reports 0 skipped records once when an ordinary open promotes it (review of #11021, round 2)', async () => {
+    const { tabs, archives, journal } = pathsFor(SCOPE);
+    await put(quarantined(tabs), CORRUPT);
+    await put(archives, archivesFile([tab('old', 'Archived chat')]));
+    const open = repository({ format4Telemetry: report });
+    await open.getState(SCOPE);
+    await open.drainAll();
+    expect(await storeFor().format()).toBe('v4');
+    expect(await absent(journal)).toBe(true);
+    expect(await chatsOf()).toEqual({ old: ['Archived chat'] });
+    expect(quarantineReports()).toEqual([
+      { event: 'sweep_scope_quarantined', lostRecords: 0, trigger: 'load' },
+    ]);
+  });
+
+  it('a set-aside scope whose sweep attempt stopped at format 3 reports its skipped journal records once when a later load promotes it (review of #11021, round 2)', async () => {
+    await seedSetAside();
+    const stopped = jest
+      .spyOn(ChatStateV2Backend.prototype, 'promoteToFormat4')
+      .mockResolvedValue(false);
+    const first = repository({ format4Telemetry: report });
+    await sweepPass(first);
+    await first.drainAll();
+    stopped.mockRestore();
+    expect(await storeFor().format()).toBe('v3');
+    expect(quarantineReports()).toEqual([]);
+    const retry = repository({ format4Telemetry: report });
+    await retry.getState(SCOPE);
+    await retry.drainAll();
+    expect(await storeFor().format()).toBe('v4');
+    expect(await chatsOf()).toEqual({ old: ['Archived chat'] });
+    expect(quarantineReports()).toEqual([
+      { event: 'sweep_scope_quarantined', lostRecords: 1, trigger: 'load' },
+    ]);
+  });
+
+  it('a set-aside scope is reported by the residency that cleans it up, and never again by a later one (review of #11021, round 2)', async () => {
+    await seedCorrupt();
+    await put(pathsFor(SCOPE).journal, lostMessageJournal());
+    await launches(5);
+    expect(await storeFor().format()).toBe('v4');
+    expect(quarantineReports()).toHaveLength(1);
+    await visit('open', repository({ format4Telemetry: report }));
+    await launches(1);
+    expect(quarantineReports()).toHaveLength(1);
+  });
+
+  it('an ordinary scope reads its format no extra time between its format 4 promotion and its legacy cleanup (review of #11021, round 2)', async () => {
+    await seedFullLegacy();
+    let opened = false;
+    let between = false;
+    let reads = 0;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- Called with call(this) below.
+    const promote = ChatStateV2Backend.prototype.promoteToFormat4;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- Called with call(this) below.
+    const cleanup = ChatStorageV2.prototype.completeLegacyCleanup;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- Called with call(this) below.
+    const format = ChatStorageV2.prototype.format;
+    jest
+      .spyOn(ChatStateV2Backend.prototype, 'promoteToFormat4')
+      .mockImplementation(async function (this: ChatStateV2Backend) {
+        const value = await promote.call(this);
+        if (!opened) {
+          opened = true;
+          between = true;
+        }
+        return value;
+      });
+    jest
+      .spyOn(ChatStorageV2.prototype, 'completeLegacyCleanup')
+      .mockImplementation(function (this: ChatStorageV2) {
+        between = false;
+        return cleanup.call(this);
+      });
+    jest.spyOn(ChatStorageV2.prototype, 'format').mockImplementation(function (
+      this: ChatStorageV2,
+    ) {
+      if (between) reads += 1;
+      return format.call(this);
+    });
+    const open = repository({ format4Telemetry: report });
+    await open.getState(SCOPE);
+    await open.drainAll();
+    expect(opened).toBe(true);
+    expect(reads).toBe(0);
+    expect(await storeFor().format()).toBe('v4');
+    expect(quarantineReports()).toEqual([]);
+  });
+
+  describe('the count agrees with replay (review of #11021, round 2)', () => {
+    type ParityKind = 'message' | 'archive' | 'runtime' | 'runtime-removed';
+    /**
+     * `family` is the one left readable, at `snapshot`; the other is set
+     * aside. The journal has one mutation under test at `revision` for chat
+     * `x`: a message or runtime patch when the tabs are readable, an archive
+     * removal when the archives are. A runtime patch for a chat the journal
+     * later removes has that removal one revision later, as context on both
+     * sides of the comparison.
+     */
+    const CASES: Array<{
+      kind: ParityKind;
+      family: 'tabs' | 'archives';
+      snapshot: number;
+      revision: number;
+      expected: number;
+    }> = [
+      {
+        kind: 'archive',
+        family: 'archives',
+        snapshot: 10,
+        revision: 9,
+        expected: 0,
+      },
+      {
+        kind: 'archive',
+        family: 'archives',
+        snapshot: 10,
+        revision: 10,
+        expected: 0,
+      },
+      {
+        kind: 'archive',
+        family: 'archives',
+        snapshot: 10,
+        revision: 11,
+        expected: 1,
+      },
+      {
+        kind: 'message',
+        family: 'tabs',
+        snapshot: 10,
+        revision: 9,
+        expected: 0,
+      },
+      {
+        kind: 'message',
+        family: 'tabs',
+        snapshot: 10,
+        revision: 11,
+        expected: 1,
+      },
+      {
+        kind: 'message',
+        family: 'tabs',
+        snapshot: 0,
+        revision: 1,
+        expected: 1,
+      },
+      {
+        kind: 'runtime',
+        family: 'tabs',
+        snapshot: 10,
+        revision: 9,
+        expected: 1,
+      },
+      {
+        kind: 'runtime-removed',
+        family: 'tabs',
+        snapshot: 10,
+        revision: 11,
+        expected: 0,
+      },
+    ];
+    const LABELS: Record<ParityKind, string> = {
+      message: 'a message',
+      archive: 'an archive removal',
+      runtime: 'a runtime patch',
+      'runtime-removed': 'a runtime patch for a chat the journal later removes',
+    };
+
+    const record = (revision: number, mutation: unknown): string =>
+      JSON.stringify({
+        v: 1,
+        revision,
+        mutationId: `parity-${revision}`,
+        occurredAt: '2026-11-12T00:00:01Z',
+        source: 'migration',
+        mutations: [mutation],
+      }) + '\n';
+
+    function underTest({ kind }: (typeof CASES)[number]): unknown {
+      if (kind === 'archive')
+        return { type: 'archive.removed', chatId: 'x', archiveEntryId: 'x' };
+      if (kind === 'message')
+        return {
+          type: 'message.upserted',
+          chatId: 'x',
+          message: {
+            id: 'x-m2',
+            role: 'user',
+            timestamp: 2,
+            blocks: [{ type: 'text', text: 'Later' }],
+          },
+        };
+      return {
+        type: 'runtime.patched',
+        chatId: 'x',
+        runtime: {
+          status: 'idle',
+          queuedMessageIds: [],
+          lastActivityAt: 9_999,
+        },
+      };
+    }
+
+    /** A legacy scope with `x` in its readable family or not, and its journal. */
+    async function seedParity(
+      scope: ChatScopeKey,
+      entry: (typeof CASES)[number],
+      { holdsX, withMutation }: { holdsX: boolean; withMutation: boolean },
+    ): Promise<void> {
+      const { family, snapshot, revision } = entry;
+      const { tabs, archives, journal } = pathsFor(scope);
+      const chats = [tab(family === 'tabs' ? 'live' : 'old', 'Kept chat')];
+      if (holdsX) chats.push(tab('x', 'Chat x'));
+      if (family === 'tabs') {
+        await put(quarantined(archives), CORRUPT);
+        await put(
+          tabs,
+          JSON.stringify({
+            version: 1,
+            revision: snapshot,
+            activeTabId: 'live',
+            tabs: chats,
+          }) + '\n',
+        );
+      } else {
+        await put(quarantined(tabs), CORRUPT);
+        await put(
+          archives,
+          JSON.stringify({
+            version: 1,
+            revision: snapshot,
+            archived: chats.map((chat) => ({
+              tab: chat,
+              archivedAt: chat.createdAt,
+              turnCount: 1,
+            })),
+          }) + '\n',
+        );
+      }
+      await put(
+        journal,
+        (withMutation ? record(revision, underTest(entry)) : '') +
+          (entry.kind === 'runtime-removed'
+            ? record(revision + 1, { type: 'tab.removed', tabId: 'x' })
+            : ''),
+      );
+    }
+
+    /** What real replay builds for a scope: its index, runtime included, and its chats. */
+    async function replayed(scope: ChatScopeKey): Promise<string> {
+      const scratch = await mkdtemp(join(tmpdir(), 'format4-parity-'));
+      const input = await LegacyChatInput.create(scratch);
+      try {
+        const source = await loadLegacyChatMigrationSource(
+          input,
+          pathsFor(scope),
+        );
+        return JSON.stringify({
+          index: source.index,
+          chats: await chatsOf(scope),
+        });
+      } finally {
+        await input.close();
+        await rm(scratch, { recursive: true, force: true });
+      }
+    }
+
+    for (const [index, entry] of CASES.entries())
+      it(`${LABELS[entry.kind]} at revision ${entry.revision} over a readable ${entry.family} snapshot at revision ${entry.snapshot} counts ${entry.expected}`, async () => {
+        const scope = (name: string): ChatScopeKey => ({
+          projectId: 'project',
+          worktreeId: `parity-${index}-${name}`,
+        });
+        await seedParity(scope('with'), entry, {
+          holdsX: true,
+          withMutation: true,
+        });
+        await seedParity(scope('without'), entry, {
+          holdsX: true,
+          withMutation: false,
+        });
+        await seedParity(scope('lost'), entry, {
+          holdsX: false,
+          withMutation: true,
+        });
+        await seedParity(scope('lost-context'), entry, {
+          holdsX: false,
+          withMutation: false,
+        });
+        const count =
+          ((await setAsideLostRecords(pathsFor(scope('lost')))) ?? Number.NaN) -
+          ((await setAsideLostRecords(pathsFor(scope('lost-context')))) ??
+            Number.NaN);
+        const applied =
+          (await replayed(scope('with'))) !==
+          (await replayed(scope('without')));
+        expect({ replay: applied ? 1 : 0, count }).toEqual({
+          replay: entry.expected,
+          count: entry.expected,
+        });
+      });
+
+    /**
+     * Tabs readable from a primary and a `.bak` at the given revisions, with
+     * `x` only in the `.bak` and the archives set aside. The journal reaches
+     * both files with a message for `live` at revision 11, then has a message
+     * for `x` at revision 12 or not. Replay builds the tabs from one file.
+     */
+    async function seedBackupParity(
+      scope: ChatScopeKey,
+      { primary, backup }: { primary: number; backup: number },
+      withMutation: boolean,
+    ): Promise<void> {
+      const { tabs, archives, journal } = pathsFor(scope);
+      const file = (revision: number, ids: string[]): string =>
+        JSON.stringify({
+          version: 1,
+          revision,
+          activeTabId: 'live',
+          tabs: ids.map((id) => tab(id, `Chat ${id}`)),
+        }) + '\n';
+      await put(quarantined(archives), CORRUPT);
+      await put(tabs, file(primary, ['live']));
+      await put(`${tabs}.bak`, file(backup, ['live', 'x']));
+      const message = (chatId: string): unknown => ({
+        type: 'message.upserted',
+        chatId,
+        message: {
+          id: `${chatId}-m2`,
+          role: 'user',
+          timestamp: 2,
+          blocks: [{ type: 'text', text: 'Later' }],
+        },
+      });
+      await put(
+        journal,
+        record(11, message('live')) +
+          (withMutation ? record(12, message('x')) : ''),
+      );
+    }
+
+    for (const row of [
+      {
+        name: 'a chat only in a superseded backup counts its record as lost, as replay skips it',
+        primary: 10,
+        backup: 5,
+        replay: 0,
+        count: 1,
+      },
+      {
+        name: 'a chat only in a newer backup the journal reaches is read from that backup, so replay applies its record and none is lost',
+        primary: 5,
+        backup: 10,
+        replay: 1,
+        count: 0,
+      },
+    ])
+      it(row.name, async () => {
+        const scope = (name: string): ChatScopeKey => ({
+          projectId: 'project',
+          worktreeId: `backup-${row.primary}-${row.backup}-${name}`,
+        });
+        const revisions = { primary: row.primary, backup: row.backup };
+        await seedBackupParity(scope('count-with'), revisions, true);
+        await seedBackupParity(scope('count-without'), revisions, false);
+        await seedBackupParity(scope('replay-with'), revisions, true);
+        await seedBackupParity(scope('replay-without'), revisions, false);
+        const count =
+          ((await setAsideLostRecords(pathsFor(scope('count-with')))) ??
+            Number.NaN) -
+          ((await setAsideLostRecords(pathsFor(scope('count-without')))) ??
+            Number.NaN);
+        const applied =
+          (await replayed(scope('replay-with'))) !==
+          (await replayed(scope('replay-without')));
+        expect({ replay: applied ? 1 : 0, count }).toEqual({
+          replay: row.replay,
+          count: row.count,
+        });
+      });
+  });
+
   it('when copying the quarantined file into the evidence fails, the migration fails, the bytes stay, and a later session promotes the scope', async () => {
     await seedCorrupt();
     const { tabs } = pathsFor(SCOPE);
@@ -1625,5 +2205,59 @@ describe('a legacy tabs file no reader can recover (CAN-7851, design A)', () => 
     await visit('open', repository());
     expect(await readFile(quarantined(tabs), 'utf8')).toBe(CORRUPT);
     for (const path of legacyFamily()) expect(await absent(path)).toBe(true);
+  });
+
+  /** Every path under a folder, sorted, with each file's sha256. */
+  async function folderPrint(root: string): Promise<string[]> {
+    const names = (await readdir(root, { recursive: true })).sort();
+    const out: string[] = [];
+    for (const name of names) {
+      const path = join(root, name);
+      const info = await lstat(path);
+      if (!info.isFile()) {
+        out.push(`${name} ${info.isDirectory() ? 'folder' : 'other'}`);
+        continue;
+      }
+      const hash = createHash('sha256').update(await readFile(path));
+      out.push(`${name} ${hash.digest('hex')}`);
+    }
+    return out;
+  }
+
+  it('a probe that writes its set-aside marker leaves the chat-data folder byte-identical: the marker is only ever in its own scratch folder (CAN-8009)', async () => {
+    await seedCorrupt();
+    const paths = pathsFor(SCOPE);
+    const before = await folderPrint(dataDir);
+    mockWriteLog.length = 0;
+    const probe = await probeLegacyScope(paths);
+    expect(probe).toMatchObject({ state: 'corrupt', corrupt: [paths.tabs] });
+    expect(probe.fingerprint).toEqual(expect.any(String));
+    const markers = mockWriteLog.filter((path) =>
+      path.endsWith('.unrecoverable-0'),
+    );
+    expect(markers).toEqual([
+      expect.stringContaining(
+        join(dirname(dirname(paths.tabs)), '.chat-quarantine-probe-'),
+      ),
+    ]);
+    expect(await folderPrint(dataDir)).toEqual(before);
+  });
+
+  it('refuses a set-aside marker outside the probe scratch folder and writes nothing there (CAN-8009)', async () => {
+    const scratch = await mkdtemp(join(dataDir, '.chat-quarantine-probe-'));
+    const refused = [
+      join(scratch, '..', 'scope.json.unrecoverable-0'),
+      `${scratch}-other.unrecoverable-0`,
+      join(outside, 'scope.json.unrecoverable-0'),
+    ];
+    for (const target of refused) {
+      await expect(writeProbeMarker(scratch, target)).rejects.toThrow(
+        'A probe marker must stay inside its scratch folder',
+      );
+      expect(await absent(target)).toBe(true);
+    }
+    const inside = join(scratch, 'scope.json.unrecoverable-0');
+    await writeProbeMarker(scratch, inside);
+    expect(await readFile(inside, 'utf8')).toBe('');
   });
 });

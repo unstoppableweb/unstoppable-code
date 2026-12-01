@@ -212,3 +212,28 @@ export const useFeatureFlagsStore = create<FeatureFlagsStoreState>(
     };
   },
 );
+
+declare global {
+  interface Window {
+    /** E2E only, and read-only: a listener gets no state, so no setter. */
+    __canopyFeatureFlagsTestApi?: {
+      read: (key: ClientFeatureFlagKey) => Record<string, unknown>;
+      subscribe: (listener: () => void) => () => void;
+    };
+  }
+}
+
+if (__CANOPY_E2E__) {
+  window.__canopyFeatureFlagsTestApi = {
+    read: (key): Record<string, unknown> => {
+      const state = useFeatureFlagsStore.getState();
+      return {
+        core: state.core?.flags[key],
+        ipc: state.ipcSnapshot.values[key],
+        enabled: state.isEnabled(key),
+      };
+    },
+    subscribe: (listener): (() => void) =>
+      useFeatureFlagsStore.subscribe(() => listener()),
+  };
+}

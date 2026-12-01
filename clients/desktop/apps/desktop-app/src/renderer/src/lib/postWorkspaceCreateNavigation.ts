@@ -5,9 +5,19 @@ import { useProjectsStore } from '@/stores/projectsStore';
 
 export function navigateAfterRepositoryWorkspaceCreated(
   workspaceId: string,
+  options?: {
+    /**
+     * The person created this project themselves (the Add project dialog,
+     * Home's "New project"), so selecting it is their choice, as a pick in
+     * the composer's picker is (`workspaceSelectionExplicit`).
+     */
+    readonly explicit?: boolean;
+  },
 ): void {
   const homeComposer = useHomeComposerStore.getState();
-  homeComposer.selectWorkspace(workspaceId);
+  homeComposer.selectWorkspace(workspaceId, {
+    explicit: options?.explicit === true,
+  });
   if (homeComposer.pendingCreateFromReference) {
     return;
   }

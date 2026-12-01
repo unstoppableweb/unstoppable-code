@@ -32,14 +32,21 @@ import { createFilesystemSearchEngine } from '../file-search';
 
 let dataRoot: string;
 let dependencies: FilesystemScopeDependencies;
-const scope = { workspaceId: 'project', worktreeId: 'task' };
+// The worktree's ID is its UUID; `task` is its name and checkout directory.
+const TASK_UUID = '7a5c0b3e-1d2f-4e6a-8b9c-0d1e2f3a4b5c';
+const scope = { workspaceId: 'project', worktreeId: TASK_UUID };
 const entry = {
   id: 'project',
   name: 'Project',
   type: 'single-repo',
   color: '#fff',
 };
-const row = { id: 'task', branchName: 'topic', createdAt: 'now' };
+const row = {
+  id: 'task',
+  uuid: TASK_UUID,
+  branchName: 'topic',
+  createdAt: 'now',
+};
 async function json(relative: string, document: unknown): Promise<void> {
   const target = paths.join(dataRoot, relative);
   await mkdir(paths.dirname(target), { recursive: true });
@@ -131,7 +138,7 @@ it.each([undefined, 'external'])(
     await seed('cowork', external ? { externalPath: home } : {});
     await json('workspaces/project/work-entries.json', {
       version: 1,
-      entries: [{ id: 'task', createdAt: 'now', status: 'future' }],
+      entries: [{ id: TASK_UUID, createdAt: 'now', status: 'future' }],
     });
     const catalog = await readFilesystemScope(scope, dependencies);
     expect(catalog.roots[0]?.name).toBe('Project');
@@ -196,7 +203,7 @@ it('rejects absent selected records and distinguishes unreadable selected author
     invalid,
   );
 });
-it.each([{ id: 'other' }, { id: 'task' }, {}])(
+it.each([{ id: 'other' }, { id: 'task', uuid: TASK_UUID }, {}])(
   'handles partial worktree authority %j',
   async (bad) => {
     await json('workspaces/project/worktrees.json', {
@@ -680,7 +687,7 @@ it.each([undefined, 'home'])(
     ).toBeNull();
     await json('workspaces/project/work-entries.json', {
       version: 1,
-      entries: [{ id: 'task', createdAt: 'now' }],
+      entries: [{ id: TASK_UUID, createdAt: 'now' }],
     });
     expect(
       (await readFilesystemScope(selected, dependencies)).containerCreatedAt,
@@ -720,7 +727,7 @@ it.each(['single-repo', 'cowork'])(
     const registry = type === 'cowork' ? 'work-entries.json' : 'worktrees.json';
     const document = (createdAt: string): unknown =>
       type === 'cowork'
-        ? { version: 1, entries: [{ id: 'task', createdAt }] }
+        ? { version: 1, entries: [{ id: TASK_UUID, createdAt }] }
         : { version: 1, worktrees: [{ ...row, createdAt }] };
     await json(`workspaces/project/${registry}`, document('first'));
     const revision = requireFilesystemCatalogRevision(

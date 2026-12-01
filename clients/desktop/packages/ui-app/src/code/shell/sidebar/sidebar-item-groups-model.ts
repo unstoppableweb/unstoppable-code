@@ -202,19 +202,42 @@ export function capSidebarItemGroupBlocks(
       used += block.group?.collapsed
         ? 1
         : Math.max(1, block.visibleItemIds.length);
-    } else {
-      hidden.push(block);
-      if (
-        selectedId &&
-        block.units.some((unit) => unit.itemIds.includes(selectedId))
-      ) {
-        visible.push({
+    } else if (block.kind === 'group' && block.units.length === 0) {
+      // A saved group with no rows yet. Past the cap it would leave nothing
+      // on the More page and no way to reach it, so it keeps its header.
+      visible.push(block);
+    } else if (
+      selectedId &&
+      block.units.some((unit) => unit.itemIds.includes(selectedId))
+    ) {
+      // The selection stays in the list past the cap, and only the
+      // selection: its group (if any) shows its header and that one row,
+      // whether or not the group is expanded, so opening one Earlier chat
+      // never lifts the cap. The rest stay on the More page.
+      const retained: SidebarItemGroupBlock = {
+        ...block,
+        group: block.group ? { ...block.group, collapsed: true } : undefined,
+        retainedSelection: true,
+        visibleItemIds: [selectedId],
+      };
+      visible.push(retained);
+      // Only rows the retained copy leaves out are past the cap, so the
+      // hidden block drops the units it shows: every consumer then counts and
+      // lists just those, and a block shown whole has nothing behind the More
+      // row.
+      const shown = new Set(retained.visibleItemIds);
+      const units = block.units.filter(
+        (unit) => !unit.itemIds.some((id) => shown.has(id)),
+      );
+      if (units.length > 0) {
+        hidden.push({
           ...block,
-          group: block.group ? { ...block.group, collapsed: true } : undefined,
-          retainedSelection: true,
-          visibleItemIds: [selectedId],
+          units,
+          visibleItemIds: block.visibleItemIds.filter((id) => !shown.has(id)),
         });
       }
+    } else {
+      hidden.push(block);
     }
   }
   return { visible, hidden };

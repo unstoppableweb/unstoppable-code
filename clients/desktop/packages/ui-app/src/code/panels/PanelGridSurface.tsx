@@ -116,6 +116,11 @@ export interface PanelGridSurfaceServices {
    * the handler will actually do.
    */
   canCloseTab?: (tab: PanelTabModel) => boolean;
+  /**
+   * Whether a tab may be dragged. Omitted, every tab may be, as `draggable`
+   * allows. A Bot's Primary tab stays first (BOTS-09).
+   */
+  canDragTab?: (tab: PanelTabModel) => boolean;
   /** Omitted by hosts that cannot open panels in auxiliary windows. */
   canPopOutPanel?: (kind: string) => boolean;
   ensureLayout: (worktreeKey: string) => Promise<void>;
@@ -320,6 +325,7 @@ export function PanelGridSurface({
     getStartPageMenuState,
     onToggleStartPage,
     canCloseTab,
+    canDragTab,
     canPopOutPanel,
     ensureLayout,
     disposeLayoutHydration,
@@ -883,6 +889,7 @@ export function PanelGridSurface({
               renderTabTrailing={renderTabTrailing}
               renderTabAttention={renderTabAttention}
               canCloseTab={canCloseTab}
+              canDragTab={canDragTab}
               tabStyle={tabStyle}
               canPopOutGroup={
                 fixedTopology ? undefined : popOut?.canPopOutGroup

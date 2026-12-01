@@ -29,6 +29,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1593,6 +1594,174 @@ done:
 }
 #endif
 
+// Bot memory folder commit (Darwin and Linux, CAN-7392). Node has no
+// renameat, linkat or unlinkat, so a rename, hard link or removal by absolute
+// path resolves the parent folder again after the caller checked it. Here
+// each parent folder is reached from the anchor (the real `<data>/bots`)
+// through O_NOFOLLOW directory handles, the handle must be the folder the
+// caller checked (device and inode), each entry must still be the regular
+// file the caller checked (or absent where it expected none), and the
+// operation runs relative to that handle. A folder swapped or relinked after
+// the check is refused; one moved after the open keeps the handle, so the
+// operation never lands in another folder. What stays between the entry
+// check and the call is an entry swapped inside that same checked folder: a
+// rename or link never follows the names it is given, and the result stays
+// in the checked folder. Errors carry fixed text, no paths: an errno code
+// for a failed call, ERR_MEMORY_FOLDER_CHANGED for a folder or entry that is
+// not the one checked, ERR_MEMORY_FOLDER_COMMIT for malformed arguments.
+#define MEMORY_FOLDER_CHANGED "ERR_MEMORY_FOLDER_CHANGED"
+#define MEMORY_FOLDER_ABSENT "absent"
+
+static const char *memory_errno_code(int error) {
+  if (error == ENOENT) return "ENOENT";
+  if (error == EEXIST) return "EEXIST";
+  if (error == EXDEV) return "EXDEV";
+  if (error == EPERM) return "EPERM";
+  if (error == EACCES) return "EACCES";
+  if (error == ENOTSUP || error == EOPNOTSUPP) return "ENOTSUP";
+  if (error == EMLINK) return "EMLINK";
+  if (error == ENOSYS) return "ENOSYS";
+  if (error == ENOSPC) return "ENOSPC";
+  if (error == EROFS) return "EROFS";
+  if (error == EBUSY) return "EBUSY";
+  if (error == EISDIR || error == ENOTDIR || error == ELOOP ||
+      error == ENOTEMPTY)
+    return MEMORY_FOLDER_CHANGED;
+  return "EIO";
+}
+
+static bool memory_component(const char *name) {
+  return name[0] && strcmp(name, ".") && strcmp(name, "..") &&
+         !strchr(name, '/');
+}
+
+static bool memory_identity(const struct stat *info, const char *expected) {
+  char observed[64];
+  snprintf(observed, sizeof observed, "%llu:%llu",
+           (unsigned long long)info->st_dev, (unsigned long long)info->st_ino);
+  return !strcmp(observed, expected);
+}
+
+// Opens the folder that all but the last of `components` name below
+// `anchor`, never following a link, and checks it is the folder `identity`
+// names. Returns its handle and the last component in *leaf, or -1 with
+// *code set.
+static int memory_folder(const char *anchor, char **components,
+                         const char *identity, const char **leaf,
+                         const char **code) {
+  size_t count = 0;
+  while (components[count]) count++;
+  *code = MEMORY_FOLDER_CHANGED;
+  if (anchor[0] != '/' || count == 0) return -1;
+  for (size_t n = 0; n < count; n++)
+    if (!memory_component(components[n])) return -1;
+  int folder = open(anchor, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (folder < 0) {
+    *code = errno == ENOENT ? "ENOENT" : MEMORY_FOLDER_CHANGED;
+    return -1;
+  }
+  for (size_t n = 0; n + 1 < count; n++) {
+    int child = openat(folder, components[n],
+                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int error = errno;
+    close(folder);
+    if (child < 0) {
+      *code = error == ENOENT ? "ENOENT" : MEMORY_FOLDER_CHANGED;
+      return -1;
+    }
+    folder = child;
+  }
+  struct stat info;
+  if (fstat(folder, &info) || !S_ISDIR(info.st_mode) ||
+      !memory_identity(&info, identity)) {
+    close(folder);
+    return -1;
+  }
+  *leaf = components[count - 1];
+  *code = NULL;
+  return folder;
+}
+
+// NULL when `name` in `folder` is the regular file `identity` names, or is
+// absent where `identity` is "absent"; otherwise the error code. A missing
+// source is ENOENT, as for rename; a missing target that was checked
+// present is a changed entry.
+static const char *memory_entry(int folder, const char *name,
+                                const char *identity, bool source) {
+  struct stat info;
+  bool absent = !strcmp(identity, MEMORY_FOLDER_ABSENT);
+  if (fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW)) {
+    if (errno != ENOENT) return memory_errno_code(errno);
+    if (source) return "ENOENT";
+    return absent ? NULL : MEMORY_FOLDER_CHANGED;
+  }
+  if (absent) return source ? MEMORY_FOLDER_CHANGED : "EEXIST";
+  return S_ISREG(info.st_mode) && memory_identity(&info, identity)
+             ? NULL
+             : MEMORY_FOLDER_CHANGED;
+}
+
+// folderEntryCommit("unlink", anchor, from, fromFolder, fromEntry)
+// folderEntryCommit("rename" | "link", anchor, from, fromFolder, fromEntry,
+//                   to, toFolder, toEntry)
+// `from` and `to` are the components below `anchor`, the entry name last;
+// the folder and entry identities are "<dev>:<ino>", or "absent" for a
+// target the caller found free.
+static napi_value folder_entry_commit(napi_env env, napi_callback_info info) {
+  size_t argc = 8;
+  napi_value args[8];
+  char *operation = NULL, *anchor = NULL, *from_folder = NULL,
+       *from_entry = NULL, *to_folder = NULL, *to_entry = NULL;
+  char **from = NULL, **to = NULL;
+  const char *from_name = NULL, *to_name = NULL;
+  int from_fd = -1, to_fd = -1;
+  const char *code = "ERR_MEMORY_FOLDER_COMMIT";
+  if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok ||
+      (argc != 5 && argc != 8))
+    goto done;
+  operation = copy_string(env, args[0]);
+  anchor = copy_string(env, args[1]);
+  from = copy_vector(env, args[2], 1);
+  from_folder = copy_string(env, args[3]);
+  from_entry = copy_string(env, args[4]);
+  if (!operation || !anchor || !from || !from_folder || !from_entry) goto done;
+  bool removal = !strcmp(operation, "unlink");
+  bool renaming = !strcmp(operation, "rename");
+  bool linking = !strcmp(operation, "link");
+  if (removal ? argc != 5 : !(renaming || linking) || argc != 8) goto done;
+  if (!strcmp(from_entry, MEMORY_FOLDER_ABSENT)) goto done;
+  if (!removal) {
+    to = copy_vector(env, args[5], 1);
+    to_folder = copy_string(env, args[6]);
+    to_entry = copy_string(env, args[7]);
+    if (!to || !to_folder || !to_entry) goto done;
+  }
+  from_fd = memory_folder(anchor, from, from_folder, &from_name, &code);
+  if (from_fd < 0) goto done;
+  if (!removal) {
+    to_fd = memory_folder(anchor, to, to_folder, &to_name, &code);
+    if (to_fd < 0) goto done;
+  }
+  code = memory_entry(from_fd, from_name, from_entry, true);
+  if (!code && !removal) code = memory_entry(to_fd, to_name, to_entry, false);
+  if (code) goto done;
+  int result = removal    ? unlinkat(from_fd, from_name, 0)
+               : renaming ? renameat(from_fd, from_name, to_fd, to_name)
+                          : linkat(from_fd, from_name, to_fd, to_name, 0);
+  code = result ? memory_errno_code(errno) : NULL;
+done:
+  if (from_fd >= 0) close(from_fd);
+  if (to_fd >= 0) close(to_fd);
+  free(operation); free(anchor); free(from_folder); free(from_entry);
+  free(to_folder); free(to_entry);
+  free_vector(from); free_vector(to);
+  if (code) {
+    throw_code(env, code, "Memory folder commit refused.");
+    return NULL;
+  }
+  return make_bool(env, true);
+}
+
 NAPI_MODULE_INIT() {
   instance *inst = calloc(1, sizeof *inst);
   if (!inst || napi_add_env_cleanup_hook(env, env_cleanup, inst) != napi_ok) {
@@ -1621,6 +1790,8 @@ NAPI_MODULE_INIT() {
        inst},
       {"channelClose", NULL, channel_close, NULL, NULL, NULL, napi_enumerable,
        inst},
+      {"folderEntryCommit", NULL, folder_entry_commit, NULL, NULL, NULL,
+       napi_enumerable, inst},
 #ifdef __linux__
       {"linuxMigrationImage", NULL, linux_migration_image, NULL, NULL, NULL, napi_enumerable, inst},
       {"linuxMigrationCurrent", NULL, linux_migration_current, NULL, NULL, NULL, napi_enumerable, inst},

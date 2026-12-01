@@ -24,6 +24,7 @@ import { isRecord } from '../lib/type-guards';
 import { getObservabilityService } from '../observability';
 import { sharedContainerOwnerKey } from './owner-scope';
 import { sendToWebContents } from '../lib/web-contents-send';
+import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 
 /**
  * Record one publish status transition for this worktree.
@@ -346,16 +347,18 @@ export class SharedContainerPublicationStateStore {
   ): Promise<SharedContainerPublicationRecord | null> {
     const state = await this.readCachedStateFile(projectId, worktreeId);
     const record = state.organizations[sharedContainerOwnerKey(organizationId)];
-    return record ? { ...record } : null;
+    return record ? { ...record, worktreeId } : null;
   }
 
   async list(
     projectId: string,
     worktreeId: string,
   ): Promise<SharedContainerPublicationRecord[]> {
+    // A file holds only its worktree's records; one saved before the UUID
+    // switch names the worktree by its old ID, so report the caller's ID.
     return Object.values(
       (await this.readCachedStateFile(projectId, worktreeId)).organizations,
-    ).map((record) => ({ ...record }));
+    ).map((record) => ({ ...record, worktreeId }));
   }
 
   private forgetCachedFile(path: string): void {
@@ -499,7 +502,10 @@ export class SharedContainerPublicationStateStore {
         throw error;
       }
       for (const worktree of worktrees.filter((entry) => entry.isDirectory())) {
-        const records = await this.list(workspaceId, worktree.name);
+        const records = await this.list(
+          workspaceId,
+          worktreeIdForStorageKey(workspaceId, worktree.name),
+        );
         for (const record of records) {
           restored.push(record);
           this.broadcast(publicPublicationState(record));

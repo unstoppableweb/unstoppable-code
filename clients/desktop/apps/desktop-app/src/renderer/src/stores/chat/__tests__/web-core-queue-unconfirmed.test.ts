@@ -14,6 +14,7 @@ import { useGitHubStore } from '@/stores/githubStore';
 import { createEmptyTab } from '../tab-utils';
 import { RevisionedChatSync } from '../revisioned-sync';
 import {
+  CHAT_MODEL_FAILED_TITLE,
   CHAT_STATE_COMMAND_FAILED_NOTICE,
   CHAT_STATE_UNCONFIRMED_NOTICE,
 } from '../revisioned-copy';
@@ -501,6 +502,9 @@ describe('a cloud queued message command that can’t be confirmed (CAN-7196)', 
   ] as const)(
     'a tab command that failed some other way (%s) still says Try again',
     async (_case, failure) => {
+      // A chat's failure never replaces a live view-wide notice, so start
+      // from none: an earlier case may leave its "couldn't confirm" up.
+      useChatStore.setState({ chatStateNotices: {} });
       command.mockRejectedValue(failure);
       await useChatStore.getState().dispatchChatCommand(
         { projectId: PROJECT, worktreeId: WORKTREE },
@@ -510,13 +514,16 @@ describe('a cloud queued message command that can’t be confirmed (CAN-7196)', 
           model: 'claude-sonnet',
           providerType: 'claude',
         },
+        { failureNotice: { title: CHAT_MODEL_FAILED_TITLE, scope: 'chat' } },
       );
       expect(command).toHaveBeenCalledTimes(1);
       expect(
         useChatStore.getState().chatStateNotices[`${PROJECT}/${WORKTREE}`],
       ).toEqual({
         kind: 'command_failed',
+        title: CHAT_MODEL_FAILED_TITLE,
         message: CHAT_STATE_COMMAND_FAILED_NOTICE,
+        chatId: CHAT,
       });
     },
   );

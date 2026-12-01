@@ -46,7 +46,10 @@ import {
   type W5HostRecoveryReport,
   type W5RecoveryRetryOutcome,
 } from './commit-log/worker-contract';
-import type { W5CommitLogHostPort } from './commit-log-file-store';
+import type {
+  W5CommitLogHostPort,
+  W5CaptureOptions,
+} from './commit-log-file-store';
 
 const WORKER_NAME = 'w5-commit-log';
 const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
@@ -138,7 +141,10 @@ export class W5CommitLogHostError extends Error {
   constructor(
     readonly reason: W5CommitLogHostFailure,
     message: string,
-    readonly unavailableCause?: 'queue-full' | 'queued-wait',
+    readonly unavailableCause?:
+      | 'queue-full'
+      | 'queued-wait'
+      | 'no-ready-worker',
   ) {
     super(message);
     this.name = 'W5CommitLogHostError';
@@ -282,6 +288,7 @@ interface PendingCall {
   readonly reject: (error: W5CommitLogCallError) => void;
   /** A capture that already replaced a worker that had no capture root. */
   reanchored: boolean;
+  readonly readySession: WorkerSession | undefined;
   queuedTimer: ReturnType<typeof setTimeout> | undefined;
   queuedDeadline: number | undefined;
 }
@@ -538,19 +545,27 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
   }
 
   /** Private single-position read; launch recovery remains a lifecycle prerequisite. */
-  async capture(request: W5CaptureRequest): Promise<W5CaptureResult> {
+  async capture(
+    request: W5CaptureRequest,
+    _signal?: AbortSignal,
+    options?: W5CaptureOptions,
+  ): Promise<W5CaptureResult> {
     if (!isW5CaptureRequest(request))
       throw new W5CommitLogHostError(
         'malformed',
         'The W5 capture request is malformed',
       );
     // Own the request while queued; callers cannot change its dependency set.
-    const result = await this.call('capture', [
-      {
-        files: request.files.map((file) => ({ ...file })),
-        discoverWorkspaces: request.discoverWorkspaces,
-      },
-    ]);
+    const result = await this.call(
+      'capture',
+      [
+        {
+          files: request.files.map((file) => ({ ...file })),
+          discoverWorkspaces: request.discoverWorkspaces,
+        },
+      ],
+      options,
+    );
     if (!isW5CaptureResult(result)) throw unexpectedResult();
     return freezeW5Capture(result);
   }
@@ -606,7 +621,17 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
   private call(
     method: W5CommitLogMethod,
     args: readonly unknown[],
+    options?: W5CaptureOptions,
   ): Promise<unknown> {
+    const readySession = options?.launch === 'never' ? this.session : undefined;
+    if (options?.launch === 'never' && !readySession?.ready)
+      return Promise.reject(
+        new W5CommitLogHostError(
+          'unavailable',
+          'No ready W5 commit-log worker',
+          'no-ready-worker',
+        ),
+      );
     if (this.snapshotOnly && method !== 'snapshot')
       return Promise.reject(
         unavailable('The W5 backup host permits snapshots only'),
@@ -644,6 +669,7 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
         resolve,
         reject,
         reanchored: false,
+        readySession,
         queuedTimer: undefined,
         queuedDeadline: undefined,
       };
@@ -707,6 +733,8 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
 
   private pump(): void {
     if (this.checkingRequest || this.closing || this.queuedCalls === 0) return;
+    this.rejectStrandedPinnedCalls();
+    if (this.queuedCalls === 0) return;
     const session = this.session;
     if (!session) {
       if (!this.launching) void this.launch();
@@ -716,6 +744,34 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     this.pumpWrites(session);
     if (this.session === session && !this.checkingRequest)
       this.pumpReads(session);
+  }
+
+  /**
+   * Pins no-launch reads to the ready session present at enqueue time: once
+   * that session is gone or not ready, they fail instead of waiting for, or
+   * starting, another worker.
+   */
+  private rejectStrandedPinnedCalls(): void {
+    const session = this.session;
+    for (const queue of [this.writeQueue, this.readQueue]) {
+      for (let index = queue.length - 1; index >= 0; index -= 1) {
+        const call = queue[index];
+        if (
+          !call.readySession ||
+          (call.readySession === session && session.ready)
+        )
+          continue;
+        queue.splice(index, 1);
+        this.rejectPinnedCall(call, 'No ready W5 commit-log worker');
+      }
+    }
+  }
+
+  private rejectPinnedCall(call: PendingCall, message: string): void {
+    this.clearQueuedTimer(call);
+    call.reject(
+      new W5CommitLogHostError('unavailable', message, 'no-ready-worker'),
+    );
   }
 
   private pumpWrites(session: WorkerSession): void {
@@ -734,6 +790,15 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
       if (EXCLUSIVE_METHODS.has(next.request.method) && session.reads.size > 0)
         return;
       if (this.needsAnchor(session, next)) {
+        // A no-launch read never replaces the worker it is pinned to.
+        if (next.readySession) {
+          this.writeQueue.shift();
+          this.rejectPinnedCall(
+            next,
+            'The ready worker has no anchored capture root',
+          );
+          continue;
+        }
         if (!isIdle(session)) return;
         next.reanchored = true;
         this.replaceIdle(session);
@@ -770,6 +835,15 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
         continue;
       }
       if (this.needsAnchor(session, next)) {
+        // A no-launch read never replaces the worker it is pinned to.
+        if (next.readySession) {
+          this.readQueue.shift();
+          this.rejectPinnedCall(
+            next,
+            'The ready worker has no anchored capture root',
+          );
+          continue;
+        }
         if (!isIdle(session)) return;
         next.reanchored = true;
         this.replaceIdle(session);
@@ -1110,7 +1184,15 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
       ...this.readQueue.splice(0),
     ]) {
       this.clearQueuedTimer(call);
-      call.reject(error);
+      call.reject(
+        call.readySession
+          ? new W5CommitLogHostError(
+              'unavailable',
+              'No ready W5 commit-log worker',
+              'no-ready-worker',
+            )
+          : error,
+      );
     }
   }
 

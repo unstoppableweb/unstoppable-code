@@ -1,5 +1,5 @@
 {
-  "protocolVersion": 28,
+  "protocolVersion": 29,
   "channels": {
     "account-proxy:changed": "2e8db8fcd60cb113370e6cb7f0f1c87a",
     "account-proxy:status": "a8b33fb1d3df772b5182cbcb77e4b2fc",
@@ -14,29 +14,33 @@
     "antigravity-runtime:status": "abbc1c9a67e49e573813e3ba4b5ca6f2",
     "app-advisor:settings-changed": "a6acea2f56761e521c52e486926c4ddf",
     "app-advisor:settings-patch": "8cdb3e4dad2b6167f689eee6bf754508",
-    "app-advisor:settings-view": "78a1b265021b85609e45bdb710abec90",
-    "app-advisor:tool-request": "a899e6e85c817d5e212f4efcb94ac436",
+    "app-advisor:settings-view": "3d65b59c6bec8f86ee615cfff0f681bf",
+    "app-advisor:tool-request": "12a8080a49a6f61a18c1200f420175c2",
     "app-advisor:tool-request-cancelled": "eb6d99c177f13dd318ab7d48daf81ee3",
-    "app-advisor:tool-response": "2f152ac110bd4f193390c59c5fe0e52f",
+    "app-advisor:tool-response": "1d5fcf287556c7babdceb6e46b1d023b",
     "app-advisor:watcher-delete": "0bd4c99f5b87e1d0543266030099b9d9",
     "app-advisor:watchers-changed": "f4de95736f68b3d9c700c84a46a500a9",
     "app-advisor:watchers-completed-list": "c3bd64889e0ba2e278bb589cad32f9cd",
     "app-advisor:watchers-list": "506f956c6ed68c13cb823fa1fa937f5f",
-    "app-advisor:window-command": "65ebf1b4134156b910470fd20d7a6283",
+    "app-advisor:window-command": "754bc093cf437a34b31ad47a704be4fa",
     "app-advisor:window-renderer-ready": "6a3b4bddadee081f2fccf48ca3e2716a",
     "auth-terminal:exit": "a8196bc040e9874844d1bad4d78be2e1",
     "auth-terminal:output": "a6f9d05589e59ac51c45692494bef440",
     "auth-terminal:start": "141a5d44cdfd8a9a1e402b94cbcdc6f8",
     "auth-terminal:stop": "04e60106d69ccd9733499548afcae769",
     "auth-terminal:write": "459ba822efc01bc00b46b9e0b29f2ee1",
+    "bots:archive": "4cab8601c6ce72d5e3ecf57d0bf6a623",
+    "bots:archive-progress": "f85386abc8478db54e0f696d0c65697a",
+    "bots:list": "d79230af8e636f2430877031f8dfbd02",
+    "bots:unarchive": "4cab8601c6ce72d5e3ecf57d0bf6a623",
     "chat-project:list": "278f428577f2aa7d115d41effccd1a02",
     "chat-search:catalog": "fc4dfd40a4ad7ab8ee3ff2bea830891e",
     "chat-search:updated": "3279b2989130ee7aeea331eebc0201da",
     "chat:cancel": "c58fe62e00cb82b567c81d8028dcd164",
-    "chat:command": "a526501a8494499d906083a50e85ff5f",
-    "chat:event": "ad7a11372e1869ffe272e2206cb2c737",
-    "chat:get-state": "0de33aceb5361df940acc53b970d95db",
-    "chat:get-transcript-page": "2db916bf0e5475356d458c275ad4530d",
+    "chat:command": "310847f0eb73cf9e86ffb7f2ead22734",
+    "chat:event": "100418c8200a45a642fd87e14182fdd6",
+    "chat:get-state": "685fb89fbbd8e864bee6f7e1170dde45",
+    "chat:get-transcript-page": "99875c19be4e2e9ce25c2c1f55bd30dd",
     "chat:queue-cancel": "3dc9775b61a06dccfe4782a505486c54",
     "chat:queue-edit": "21eb177996f20d6f548e6927709215ca",
     "chat:queue-force": "3dc9775b61a06dccfe4782a505486c54",
@@ -47,10 +51,10 @@
     "chat:read-delegation-content": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-delegation-page": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-visual": "23e58d7a12b51ce12639d64678c68028",
-    "chat:send-message": "71161edbb4f14c00706a3d592596d4bc",
+    "chat:send-message": "02ec3542bb577c75fdc3e6816d0165ba",
     "chat:set-interest": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "chat:set-state-scopes": "ed3f4e9c7ceaefb2d01241be6f7c614a",
-    "chat:state-changed": "bbc8dd97b841c19835f5b57de9db6f63",
+    "chat:state-changed": "a570876ac1f49769057a6114953c4d35",
     "claude-mods:get": "b9dfb904b13996cec92989e4333b66ac",
     "claude-mods:surface-command": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "claude-mods:surface-push": "ac5097008a0984b8cbfdebf0cc123126",
@@ -61,7 +65,7 @@
     "clone-jobs:dismiss": "fd141fd5d6a4925a17c4c956a727b2b1",
     "clone-jobs:list": "9672230862371960f251333dea88227d",
     "code-graph:build-status-changed": "7a18297c1bf2f4989c448be3458ea0c1",
-    "codex-login:cancel": "b3f90aa2ddacab35e4dcb1e3759a1a4c",
+    "codex-login:cancel": "8853230d89a58987cf441ea0451f7e55",
     "codex-login:retry-verification": "b3f90aa2ddacab35e4dcb1e3759a1a4c",
     "codex-login:start": "959546579f8565d5f55a836e1ecee4e6",
     "codex-login:state": "e37074e9cbb127f532f78b45af8b517b",
@@ -80,7 +84,7 @@
     "cursor-connection:disconnect": "f4cac6475bf68c7f6ff16d2c25d36e6f",
     "cursor-connection:progress": "fea4faaef296c25c063ef98f61b09bc6",
     "cursor-connection:status": "29ab33360bcf7cd35dce445ec11a9dd5",
-    "desktop:session-snapshot": "ce32a1dc3b915ffcd67cef5e5fccfbea",
+    "desktop:session-snapshot": "89ae5878c726de49e89e032484da516e",
     "desktop:session-snapshot-invalidate": "f4cac6475bf68c7f6ff16d2c25d36e6f",
     "desktop:session-snapshot-stale": "3279b2989130ee7aeea331eebc0201da",
     "editor:list-invocables": "278f49d0a9a1e4f4f105824923cbe6e3",
@@ -91,15 +95,15 @@
     "file-tree:directory": "88479ae44f8fa42573fa6d6cf17618c3",
     "file-tree:roots": "abb0e32e4da2cea4bd2173a0bbc28cdd",
     "file:read-content": "8d8490766f9c47f167c8201406f3a286",
-    "github:commit-and-push": "a124fa8ca3652df23875de945fec8341",
-    "github:create-pr": "92f7a64e96714237e01211aac18fdf8a",
+    "github:commit-and-push": "930b22e50bc879a1ea11ba920181d5b7",
+    "github:create-pr": "ea377ce8aa82e1b9e853c4c4c837299f",
     "github:get-pr-state": "209a580acbc3bd7a184cf0e346af9a77",
-    "github:merge-pr": "a7f40b5b6ac369e4203378040b196fb7",
+    "github:merge-pr": "097bbdf632c7377ecef45c9ef732d792",
     "github:merge-pr-progress": "483c3dd62779014ec75c8c9a83e186c7",
     "github:pr-creation-progress": "02dcb26225d4bea00013a10334cbabdb",
     "github:pr-status-event": "ea2c0b796780a9da14fe8bb70c292106",
-    "github:pull": "0506ad986945b416f5b1a8c126a6f17e",
-    "github:push-only": "9ed8e6454c3c615c16a600351329c8f0",
+    "github:pull": "803ae8efece674e4b1996ed9624b7d55",
+    "github:push-only": "891b9fc6e145c505d6070b957a192dd2",
     "github:request-fast-refresh": "83142aa33c8349db1b27e623f3ab11ac",
     "github:request-refresh": "b15d988f3300d684a06f4a348b296673",
     "home:list-branch-targets": "136038dd9105deb1c45db4c6573e04c0",
@@ -111,7 +115,7 @@
     "hook:started": "847660aa50869d9d2eedefb8b0897f8e",
     "hook:stop": "d3a9f5f5db731e123d6cffaa3b43d3b4",
     "installed-items:changed": "8f0f26d74a558bce12ba4dda8594fa91",
-    "installed-items:list-status": "dc9befd2f366b93c078f09c847238e74",
+    "installed-items:list-status": "c0f683dbb51e7229c2cea0f8202aab5c",
     "installed-items:set-status": "aa3ae99e1c413df9f7c8f089e3814e04",
     "installed-items:uninstall": "aa3ae99e1c413df9f7c8f089e3814e04",
     "invocable-inventory:changed": "3279b2989130ee7aeea331eebc0201da",
@@ -124,7 +128,7 @@
     "managed-delegation:stop-all": "44df5e80b489eafbc5fe38ed43e9b630",
     "managed-delegation:tree": "a464b43777c56182e7a3ac1d0b028573",
     "mcp-servers:load-index": "c23ec8d0dc1e23225f6a8ae60f7248df",
-    "model-registry:get": "84104329b4d6a9cdb77d5fce862f9e4f",
+    "model-registry:get": "d1790ac7c1910084b898778d2e3ca790",
     "observability:event": "f290ab553268ea476b8a1e0e8aa775dc",
     "observability:load-snapshot": "f66c831e6dfdb5921ddc58a84f7c84b6",
     "observability:refresh-usage": "8cd0f769a2469e434525d20c16cce597",
@@ -139,15 +143,15 @@
     "personal-organization-upgrade:list": "6101ed85b980baafd88363a17b99a4d0",
     "personal-organization-upgrade:status": "e30de21f6e2fab099e44c120c67c8313",
     "pipelines:cancel-execution": "94dff6a0182cbac72ce2b2ad35916ec7",
-    "pipelines:curated-import": "c3e3bc4f22028510b2b4b4aae9fcb575",
-    "pipelines:discover-project": "61283bf335499a92afdbafa13d8f2065",
+    "pipelines:curated-import": "4ca9360919d43197aa48f14e58eca3de",
+    "pipelines:discover-project": "81a7f3ecb5ea5882e431fdf151eb5914",
     "pipelines:execute": "6b86a24b2c71463f779f5f0af0bd2d2a",
     "pipelines:execution-event": "51248513e782ca33bde6be816c45fe27",
-    "pipelines:get": "d38f3c3c114ad32a45f6a6a593a6915c",
+    "pipelines:get": "b609a989fe203906f2a502b50476db8a",
     "pipelines:get-execution": "5103f3d1060524b9ada4f86cd041d178",
     "pipelines:get-for-worktree": "f91b741731664f3eba7567db4a6e7768",
     "pipelines:get-worktree-execution": "6ca33bedd588e6760f70033b10722e94",
-    "pipelines:list": "d0dca4090813a50b798f470c8fcd2f1f",
+    "pipelines:list": "f1ccd1249276b8ae503170cebe2aca17",
     "pipelines:list-executions": "10c7d20b113aced31aab5dcf4a88fc3a",
     "pipelines:list-for-worktree": "9c7027bf160873d375bd7682cc1c1d63",
     "pipelines:list-worktree-executions": "1ecef79ba2f2f604806f17ed172bb876",
@@ -159,18 +163,18 @@
     "pipelines:retry-execution": "13036552eaaa197188fc286f1945a4b4",
     "pipelines:step-output-event": "b189b6d662881260d02fa9712d7719aa",
     "plugin-catalog:list": "7c4b93036038f30ff93220271a6c9c9f",
-    "plugins:install-built-in-plugin": "65e152d471c8767b7bc14beeb54d1fae",
-    "plugins:install-plugin": "f06fcbbf4ef19d0d0ef1ed07b4701902",
+    "plugins:install-built-in-plugin": "a62cef07acc59ee7f5d758f12cc1e781",
+    "plugins:install-plugin": "7eeb91806c0e33b9ea36b7bd51d80e8a",
     "plugins:loadCacheOnly": "21a9deee2d87e6e8408b350801b36213",
     "preferences:changed": "3279b2989130ee7aeea331eebc0201da",
-    "preferences:load": "9f3740316d2d75218f33819a1287897b",
-    "preferences:load-onboarding-tips": "a16a62d33531066219575e937fedd404",
+    "preferences:load": "bc6eacc38ee9e8269ced4da99dff52f9",
+    "preferences:load-onboarding-tips": "bc4290197a0eb56f61c83a3be6f4b8f7",
     "preferences:load-suggestions": "966ca9fe08a0a6749a1c7447b2683ff6",
-    "preferences:update-onboarding-tips": "c880667f181253d5c24ac169332dffda",
+    "preferences:update-onboarding-tips": "d304f7243d361bac4925fe024df51376",
     "preferences:update-suggestions": "a40cfb5a008e9586ad2e287bd0379eaa",
     "project:delete": "7d41c3d171258b68a385f911507b600a",
-    "projects:load": "9e04e1dcfe6c031ad763e95cf24bcfe7",
-    "projects:save": "8f2385f08e2877532be0605b25f8dc8d",
+    "projects:load": "816f7c59fc0796e2638f69ef898e2691",
+    "projects:save": "667e490b70a473c79c19b07ea514a141",
     "provider-usage:limits-get": "33a348975c21ac8d5aa6712303530adb",
     "provider-usage:load": "cf1de7fb939dc53201aa34b0793f267f",
     "provider-usage:refresh": "cf1de7fb939dc53201aa34b0793f267f",
@@ -209,9 +213,9 @@
     "work-entries:update": "efb54952985e28537c14d8717221b086",
     "workspace-items:delete-attachment": "f8299aa8625cadb22944f0548cf52d99",
     "workspace-items:import-attachments": "5ff4a616f492ae7d9b2dc205ea0747e4",
-    "workspace:add-from-remote": "296f56ae95d4f63d4b2712f6b6a4de78",
+    "workspace:add-from-remote": "8bbc5f7e7dc99294c50fc54f7774408c",
     "workspace:archive-worktree": "14f1f188818de4462e0a06c70785f8b0",
-    "workspace:create-worktree": "ff6ac8d7c2fde17d5123c20fabeb1903",
+    "workspace:create-worktree": "b0e381c7e302345b318e87b7f29fea25",
     "workspace:delete": "de0b53515eed4ec4f73a3c91b8742f9a",
     "workspace:delete-discard-describe": "94621faac4bbfcdd74ca0e78efca997f",
     "workspace:load-claude-md": "678b0ad0a36a1fc9b7a6adcf2a7746bc",
@@ -221,7 +225,7 @@
     "workspace:save-claude-md": "db49c06bb3e1b8d546eae07c890d4fbb",
     "workspace:set-archive-retention": "4a60bad29adc44144c2a92f8af95e47c",
     "workspace:update-metadata": "759253650cf6c32bf0b14c6479cc9e6b",
-    "workspace:worktrees-updated": "20c93bf93756456a67a73cc70950fea2",
+    "workspace:worktrees-updated": "248f67bcb9db6476c972e8fd625d3c66",
     "worktree-summary:generating": "c0ad62043ba176aa1295104b9223bdb8",
     "worktree-summary:load": "f4cedb1b760cdbd072a581375ae6a442",
     "worktree-summary:refresh": "b15d988f3300d684a06f4a348b296673",
@@ -229,11 +233,11 @@
     "worktree:activity-entities": "ad2908c90e429ba345cda8bde0b8ad36",
     "worktree:archive": "b03796c7d17abaa7cd39a32a67fccf4a",
     "worktree:branch-changed": "a8b20017c87f6a94efa2c1e230c88353",
-    "worktree:create": "ed17de78a049ce6a5c52175cac98ae70",
+    "worktree:create": "933813e75b88090a13902732f64785ad",
     "worktree:discard": "fda92517d78a294893fa2317048a03c7",
     "worktree:discard-describe": "ecab621b58287935fd7f3d4d801bf1a5",
     "worktree:get-path": "a81177d1ca0e66c46fd12f1dc1821963",
-    "worktree:git-failed": "2e07310ab2eb739a715536aa2c3815e1",
+    "worktree:git-failed": "55e0ddec9177e472b02302224f99582e",
     "worktree:git-ready": "48bb9e0db1777681dcfdcff13a0170b7",
     "worktree:list-repo-entries": "4beacccc2cc6a863986ab5aed7325432",
     "worktree:recovery-finish": "1864dd7c27b117343ae985400d33da09",
@@ -253,5 +257,318 @@
     "terminal:running-changed",
     "terminal:spawned"
   ],
+  "oneWindow": {
+    "floor": 29,
+    "entries": {
+      "approval:auto-resolved": {
+        "capability": "approvals",
+        "shape": "906cd7901eb07cf87ebd995d02ff9a3a",
+        "fingerprint": "d17760d0c276943f0c1ae7f6b3739761"
+      },
+      "approval:cancelled": {
+        "capability": "approvals",
+        "shape": "fc6ba46b70f5e16f3a86abc5dfa03962",
+        "fingerprint": "200c7842ba465f4b1fca433724f913ce"
+      },
+      "approval:dismiss": {
+        "capability": "answerApprovals",
+        "fields": ["chatId", "projectId", "requestId", "worktreeId"],
+        "allFieldsRequired": true,
+        "shape": "28c7e90dcbb42665f1914ef954a285d0",
+        "fingerprint": "f967f14b94361b56fc17ec19db281299"
+      },
+      "approval:pending-requests": {
+        "capability": "approvals",
+        "shape": "9a26906fb399bdfd97603b23a31e4dc4",
+        "fingerprint": "b066141035f16017d21eb439811b68e7"
+      },
+      "approval:request": {
+        "capability": "approvals",
+        "shape": "e6c29f945da50eb031081fecf405dde9",
+        "fingerprint": "a6f7fa2d330fcb767c1974c304bd7493"
+      },
+      "approval:resolved-default": {
+        "capability": "composer",
+        "shape": "eb39c6db3ab6020948c1c9f21ecf5cd1",
+        "fingerprint": "7d17ed4f34ce51e498bebc57ecc16f5b"
+      },
+      "approval:respond": {
+        "capability": "answerApprovals",
+        "fields": [
+          "chatId",
+          "decision",
+          "decision.behavior",
+          "decision.message",
+          "decision.scope",
+          "decision.stopTurn",
+          "policyRevision",
+          "projectId",
+          "requestId",
+          "worktreeId"
+        ],
+        "shape": "4599ecd2eb3e3bd48789c3e922cf88f4",
+        "fingerprint": "b5cd93ad8dfa33c08462d7aaa94cacb0"
+      },
+      "chat:active-sessions": {
+        "capability": "chats",
+        "shape": "e05a75a0a3be932a9ba529ea16576e19",
+        "fingerprint": "6da2dae2a6b971100fa366290e27e556"
+      },
+      "chat:cancel": {
+        "capability": "send",
+        "fields": [
+          "chatId",
+          "expectedUserMessageId",
+          "projectId",
+          "worktreeId"
+        ],
+        "allFieldsRequired": true,
+        "shape": "c58fe62e00cb82b567c81d8028dcd164",
+        "fingerprint": "5443c37aeda7a5a3945f27e18dd7baa2"
+      },
+      "chat:event": {
+        "capability": "chats",
+        "shape": "100418c8200a45a642fd87e14182fdd6",
+        "fingerprint": "1296b954251187c43f9e9f00230f6ee4"
+      },
+      "chat:get-state": {
+        "capability": "chats",
+        "shape": "685fb89fbbd8e864bee6f7e1170dde45",
+        "fingerprint": "0c092e0a1f0418ff16b4908cc6e23b68"
+      },
+      "chat:get-transcript-page": {
+        "capability": "chats",
+        "shape": "99875c19be4e2e9ce25c2c1f55bd30dd",
+        "fingerprint": "427b0faa27c94acfd7e19a56ad8cec8c"
+      },
+      "chat:load-tabs": {
+        "capability": "chats",
+        "shape": "9492e330aff02ab4acfc7a6d540920ca",
+        "fingerprint": "646737882b2373b470c88225e27afa3e"
+      },
+      "chat:model-change": {
+        "capability": "settings",
+        "fields": [
+          "chatId",
+          "executionHarness",
+          "model",
+          "projectId",
+          "providerSwitchConfirmed",
+          "worktreeId"
+        ],
+        "allFieldsRequired": true,
+        "shape": "8c34df6f1da7bb83ff988c6e23f28772",
+        "fingerprint": "61b10ee1ebca8447e8fc98180b122093"
+      },
+      "chat:queue-get-snapshot": {
+        "capability": "chats",
+        "shape": "fee59687f83ab85ca9c28fe160da6841",
+        "fingerprint": "a084205a6d56e61c3606bb53041961d0"
+      },
+      "chat:queue-updated": {
+        "capability": "chats",
+        "shape": "d3d30d7e0701174cd50f87934b491d5e",
+        "fingerprint": "4130e9d1f8d3df55e95355b0e566a0f7"
+      },
+      "chat:set-interest": {
+        "capability": "chats",
+        "shape": "ed3f4e9c7ceaefb2d01241be6f7c614a",
+        "fingerprint": "856fd6f2b6d87d72851a95ed392a1231"
+      },
+      "chat:set-state-scopes": {
+        "capability": "chats",
+        "shape": "ed3f4e9c7ceaefb2d01241be6f7c614a",
+        "fingerprint": "856fd6f2b6d87d72851a95ed392a1231"
+      },
+      "chat:state-changed": {
+        "capability": "chats",
+        "shape": "a570876ac1f49769057a6114953c4d35",
+        "fingerprint": "a3ce73b37029a07d2ee75c13b8674713"
+      },
+      "desktop:session-snapshot": {
+        "capability": "sidebar",
+        "shape": "89ae5878c726de49e89e032484da516e",
+        "fingerprint": "9fb0b64ffa3b814c99b987816828c1e9"
+      },
+      "desktop:session-snapshot-stale": {
+        "capability": "sidebar",
+        "shape": "3279b2989130ee7aeea331eebc0201da",
+        "fingerprint": "eccd7d7cd4ef5a31fd1d32068e9de5e0"
+      },
+      "model-registry:get": {
+        "capability": "composer",
+        "shape": "d1790ac7c1910084b898778d2e3ca790",
+        "fingerprint": "c8ce0fca46898a944eb4fe9cc11537c2"
+      },
+      "chat:command#chat.answer_question": {
+        "capability": "answerQuestions",
+        "fields": [
+          "command",
+          "command.answers",
+          "command.chatId",
+          "command.questionId",
+          "command.type",
+          "commandId",
+          "projectId",
+          "schemaVersion",
+          "worktreeId"
+        ],
+        "shape": "8a7cfb9a39a26b031893f17a6706932c",
+        "fingerprint": "4e9961178f38c270d8bcb07d3abdadeb"
+      },
+      "chat:command#chat.create_tab": {
+        "capability": "createChat",
+        "fields": [
+          "command",
+          "command.model",
+          "command.planMode",
+          "command.pluginSelections",
+          "command.tabId",
+          "command.type",
+          "commandId",
+          "projectId",
+          "schemaVersion",
+          "worktreeId"
+        ],
+        "shape": "f76f7f30ccf12161c7494e666decbfd7",
+        "fingerprint": "b6990f4a54cd2a2645355c180879e000"
+      },
+      "chat:command#chat.dismiss_attention": {
+        "capability": "readState",
+        "fields": [
+          "command",
+          "command.attentionVersion",
+          "command.chatId",
+          "command.transcriptRevision",
+          "command.type",
+          "commandId",
+          "projectId",
+          "schemaVersion",
+          "worktreeId"
+        ],
+        "shape": "ffab917acbb7dae789f3e7d94e86df9c",
+        "fingerprint": "3fbd244cae39484255adda1dfc189e0c"
+      },
+      "chat:command#chat.mark_read": {
+        "capability": "readState",
+        "fields": [
+          "command",
+          "command.attentionVersion",
+          "command.chatId",
+          "command.transcriptRevision",
+          "command.type",
+          "commandId",
+          "projectId",
+          "schemaVersion",
+          "worktreeId"
+        ],
+        "shape": "5c8e199d3a26e86e4854300751ef4dfc",
+        "fingerprint": "68ff36a688502f279e111ab8341ef298"
+      },
+      "chat:command#chat.mark_unread": {
+        "capability": "readState",
+        "fields": [
+          "command",
+          "command.chatId",
+          "command.manual",
+          "command.type",
+          "commandId",
+          "projectId",
+          "schemaVersion",
+          "worktreeId"
+        ],
+        "shape": "1e904bdb6528f7fbefdde579b6f1cac3",
+        "fingerprint": "c730b85a4358cdbd169411b001a8b60d"
+      },
+      "chat:command#chat.patch_tab_settings": {
+        "capability": "settings",
+        "fields": [
+          "command",
+          "command.patch",
+          "command.tabId",
+          "command.type",
+          "commandId",
+          "projectId",
+          "schemaVersion",
+          "worktreeId"
+        ],
+        "shape": "816ea5d2121724874db0e50d4112a9e2",
+        "fingerprint": "ac41674a75d18d54cdf43f9bdea3193e"
+      },
+      "chat:command#chat.send_message": {
+        "capability": "send",
+        "fields": [
+          "command",
+          "command.chatId",
+          "command.text",
+          "command.type",
+          "command.userMessageId",
+          "commandId",
+          "projectId",
+          "schemaVersion",
+          "worktreeId"
+        ],
+        "shape": "9b2017b5028b6b75f4ef67952123f86c",
+        "fingerprint": "9434bbd6803e19ded9fe136494c2b96f"
+      }
+    },
+    "reviews": [
+      {
+        "channel": "chat:command#chat.answer_question",
+        "fingerprint": "4e9961178f38c270d8bcb07d3abdadeb",
+        "reason": "CAN-7722 (BOTS-04): the reply gains the optional refusal (code primary_chat_protected and the refused operation), set only beside outcome \"rejected\" and its reason. Older desktops read the outcome and reason and ignore the extra field; an older host never sends it."
+      },
+      {
+        "channel": "chat:command#chat.patch_tab_settings",
+        "fingerprint": "ac41674a75d18d54cdf43f9bdea3193e",
+        "reason": "CAN-7722 (BOTS-04): the reply gains the optional refusal (code primary_chat_protected and the refused operation), set only beside outcome \"rejected\" and its reason. Older desktops read the outcome and reason and ignore the extra field; an older host never sends it."
+      },
+      {
+        "channel": "chat:command#chat.send_message",
+        "fingerprint": "9434bbd6803e19ded9fe136494c2b96f",
+        "reason": "CAN-7369 (BOTS-08) adds the page id \"bots\" to NavigationPage, behind the Bots Labs experiment. The App Advisor UI-state snapshot a pending send carries may report activePage \"bots\" or list it in availablePages. The host reads that context only as text and filters availablePages against its own page list, so a desktop on an older release ignores the unknown id; an older sender never includes it, and required fields are unchanged."
+      },
+      {
+        "channel": "approval:auto-resolved",
+        "fingerprint": "d17760d0c276943f0c1ae7f6b3739761",
+        "reason": "CAN-7399 adds optional silent (literal true) and silentInput ('person' or 'background') to transcript chat messages, set only on a Bot reply that was exactly [SILENCE]. A desktop on an older release drops the unknown keys and shows the stored reply text; requests and required fields are unchanged. CAN-7399 adds an optional contextProjectId (a project id string) to Bot chat send requests and to the person's transcript chat messages: hidden project context for one Bot message. An older desktop ignores the unknown request key and the Bot names no message project; controllers and older desktops ignore the extra message key; required fields are unchanged."
+      },
+      {
+        "channel": "chat:event",
+        "fingerprint": "1296b954251187c43f9e9f00230f6ee4",
+        "reason": "CAN-7399 adds optional silent (literal true) and silentInput ('person' or 'background') to transcript chat messages, set only on a Bot reply that was exactly [SILENCE]. A desktop on an older release drops the unknown keys and shows the stored reply text; requests and required fields are unchanged. CAN-7399 adds an optional contextProjectId (a project id string) to Bot chat send requests and to the person's transcript chat messages: hidden project context for one Bot message. An older desktop ignores the unknown request key and the Bot names no message project; controllers and older desktops ignore the extra message key; required fields are unchanged."
+      },
+      {
+        "channel": "chat:get-transcript-page",
+        "fingerprint": "427b0faa27c94acfd7e19a56ad8cec8c",
+        "reason": "CAN-7399 adds optional silent (literal true) and silentInput ('person' or 'background') to transcript chat messages, set only on a Bot reply that was exactly [SILENCE]. A desktop on an older release drops the unknown keys and shows the stored reply text; requests and required fields are unchanged. CAN-7399 adds an optional contextProjectId (a project id string) to Bot chat send requests and to the person's transcript chat messages: hidden project context for one Bot message. An older desktop ignores the unknown request key and the Bot names no message project; controllers and older desktops ignore the extra message key; required fields are unchanged."
+      },
+      {
+        "channel": "chat:load-tabs",
+        "fingerprint": "646737882b2373b470c88225e27afa3e",
+        "reason": "CAN-7866 adds an optional markerRevision to each persisted chat, which counts raises of its unread and attention markers. Older controllers ignore it and still show the markers."
+      },
+      {
+        "channel": "chat:command#chat.create_tab",
+        "fingerprint": "b6990f4a54cd2a2645355c180879e000",
+        "reason": "CAN-7866 adds the optional markerRevision to the persisted seed type only; the one-window request allowlist excludes the seed, so no host receives it."
+      },
+      {
+        "channel": "model-registry:get",
+        "fingerprint": "c8ce0fca46898a944eb4fe9cc11537c2",
+        "reason": "CAN-8324 adds optional Google session, discovery and Connect identity fields. Older hosts ignore the optional Connect identity and older controllers ignore the new status and receipt fields. New controllers accept older replies and direct users to Providers on the paired computer when needed."
+      },
+      {
+        "channel": "chat:get-state",
+        "fingerprint": "0c092e0a1f0418ff16b4908cc6e23b68",
+        "reason": "CAN-7866 adds an optional markerRevision to each persisted chat, which counts raises of its unread and attention markers. Older controllers ignore it and still show the markers. CAN-7877 part 1b-5a adds an optional remoteCommandId (string) to a host queue row in runtime.queuedMessages, set only on the transient admitting row of a remote send. Controllers do not read it; an older host sends none and an older controller drops the unknown key. Requests and required fields are unchanged."
+      },
+      {
+        "channel": "chat:state-changed",
+        "fingerprint": "a3ce73b37029a07d2ee75c13b8674713",
+        "reason": "CAN-7866 adds an optional markerRevision to each persisted chat, which counts raises of its unread and attention markers. Older controllers ignore it and still show the markers. CAN-7877 part 1b-5a adds an optional remoteCommandId (string) to a host queue row in runtime.queuedMessages, set only on the transient admitting row of a remote send. Controllers do not read it; an older host sends none and an older controller drops the unknown key. Requests and required fields are unchanged."
+      }
+    ]
+  },
   "reviews": []
 }

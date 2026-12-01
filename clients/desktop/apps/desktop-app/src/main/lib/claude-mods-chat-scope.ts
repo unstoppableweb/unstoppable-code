@@ -12,6 +12,7 @@ import {
   validateWorktreeChatScope,
 } from './validation';
 import { listWorkspaceWorktreeRepoEntries } from './worktree-repo-entries';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 /**
  * Resolve the folders a chat's Claude launches read project settings from:
@@ -30,6 +31,7 @@ export async function resolveClaudeModsChatScope(
     const { projectId, worktreeId, repoId } = parsedContext;
     validateWorktreeChatScope(projectId, worktreeId);
     validateOptionalRepoId(repoId, 'repoId');
+    await guardBotEntry(projectId);
 
     if (repoId !== undefined && repoId !== WORKSPACE_ROOT_REPO_ID) {
       // Only a repository of this worktree, never a caller-chosen folder.
@@ -46,6 +48,7 @@ export async function resolveClaudeModsChatScope(
     const gitRoot = findClaudeProjectGitRoot(cwd);
     return gitRoot && gitRoot !== path.resolve(cwd) ? [cwd, gitRoot] : [cwd];
   } catch {
+    // A refused Bot scope must not fall back to an unscoped plugin lookup.
     return null;
   }
 }

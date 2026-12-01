@@ -25,7 +25,11 @@ import {
   type TextareaHTMLAttributes,
 } from 'react';
 import type { AppError } from '@canopy/protocol/app-errors';
-import { ChevronDownMediumIcon, WarningIcon } from '../icons/AppIcons';
+import {
+  ChevronDownMediumIcon,
+  ChevronTopMediumIcon,
+  WarningIcon,
+} from '../icons/AppIcons';
 import { REPLAY_BLOCK_CLASS, REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { ControlButton } from './Button';
 import {
@@ -187,8 +191,159 @@ function Adornment({
   );
 }
 
+/**
+ * The in-place field: no edge until hover, the value's own width, and
+ * medium-weight text. Focus and the invalid edge stay the field's.
+ */
+function inPlaceFieldClass(base: string): string {
+  return `${base
+    .replace('w-full ', 'w-auto max-w-full field-sizing-content ')
+    .replace(
+      'shadow-field transition-shadow',
+      'transition-shadow hover:shadow-field',
+    )} font-medium`;
+}
+
 function withPlacement(base: string, className: string): string {
   return className ? `${base} ${className}` : base;
+}
+
+/** A limit an input states (`min`, `max`), or `null` when it states none. */
+function statedLimit(text: string): number | null {
+  const limit = text === '' ? Number.NaN : Number(text);
+  return Number.isFinite(limit) ? limit : null;
+}
+
+/**
+ * Steps a `step="any"` input by 1. Such a field has no step, so `stepUp()`
+ * and `stepDown()` throw for it. An empty field counts from 0, the result
+ * stays within `min` and `max`, and it keeps the decimals the value had
+ * (0.57 becomes 1.57, never 1.5699999999999998).
+ */
+function stepAnyNumberInput(
+  input: HTMLInputElement,
+  direction: 'up' | 'down',
+): void {
+  const text = input.value;
+  const current = text === '' ? 0 : Number(text);
+  if (!Number.isFinite(current)) return;
+  const min = statedLimit(input.min);
+  const max = statedLimit(input.max);
+  let next = current + (direction === 'up' ? 1 : -1);
+  if (max !== null && next > max) next = max;
+  if (min !== null && next < min) next = min;
+  const decimals = /\.(\d+)$/.exec(text)?.[1]?.length ?? 0;
+  // The input's own setter, not the one React tracks the value through: the
+  // `input` event below then reports a change, as it does after `stepUp()`.
+  Object.getOwnPropertyDescriptor(
+    HTMLInputElement.prototype,
+    'value',
+  )?.set?.call(input, String(Number(next.toFixed(Math.min(decimals, 20)))));
+}
+
+/**
+ * Steps a number input by its own `step`, within its `min` and `max`, as its
+ * arrow keys do, and tells React the value changed. The input takes focus,
+ * so the arrow keys carry on from there.
+ */
+function stepNumberInput(
+  input: HTMLInputElement | null,
+  direction: 'up' | 'down',
+): void {
+  if (!input || input.disabled || input.readOnly) return;
+  if (input.step.toLowerCase() === 'any') {
+    stepAnyNumberInput(input, direction);
+  } else if (direction === 'up') {
+    input.stepUp();
+  } else {
+    input.stepDown();
+  }
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.focus();
+}
+
+/**
+ * Whether a controlled number field's value sits at its `min` or `max`. An
+ * empty or uncontrolled field is at neither.
+ */
+function numberFieldLimits(
+  value: InputHTMLAttributes<HTMLInputElement>['value'],
+  min: InputHTMLAttributes<HTMLInputElement>['min'],
+  max: InputHTMLAttributes<HTMLInputElement>['max'],
+): { readonly atMin: boolean; readonly atMax: boolean } {
+  const current =
+    typeof value === 'number' || (typeof value === 'string' && value !== '')
+      ? Number(value)
+      : Number.NaN;
+  if (!Number.isFinite(current)) return { atMin: false, atMax: false };
+  return {
+    atMin: min !== undefined && min !== '' && current <= Number(min),
+    atMax: max !== undefined && max !== '' && current >= Number(max),
+  };
+}
+
+/** The press stays off the field, so the input keeps the focus it has. */
+function keepFocus(event: { preventDefault(): void }): void {
+  event.preventDefault();
+}
+
+/**
+ * The two chevrons at the end of a number field, in place of the browser's
+ * spin buttons: up and down, stacked. Pointer only (the arrow keys already
+ * step the value), so they stay out of the tab order.
+ */
+function NumberFieldStepper({
+  disabled,
+  atMin = false,
+  atMax = false,
+  onStep,
+}: {
+  readonly disabled: boolean;
+  /** The value is at its minimum: Decrease has nowhere to go. */
+  readonly atMin?: boolean;
+  /** The value is at its maximum: Increase has nowhere to go. */
+  readonly atMax?: boolean;
+  readonly onStep: (direction: 'up' | 'down') => void;
+}): JSX.Element {
+  return (
+    <span
+      data-field-stepper=""
+      className="-mr-1.5 flex shrink-0 flex-col self-center"
+    >
+      <ControlButton
+        type="button"
+        presentation="number-field-step"
+        tabIndex={-1}
+        aria-label="Increase"
+        disabled={disabled || atMax}
+        onMouseDown={keepFocus}
+        onClick={(): void => onStep('up')}
+      >
+        <ChevronTopMediumIcon
+          size={12}
+          exactSize
+          drawnStrokeWidth={1.5}
+          aria-hidden
+        />
+      </ControlButton>
+      <ControlButton
+        type="button"
+        presentation="number-field-step"
+        tabIndex={-1}
+        aria-label="Decrease"
+        disabled={disabled || atMin}
+        onMouseDown={keepFocus}
+        onClick={(): void => onStep('down')}
+      >
+        <ChevronDownMediumIcon
+          size={12}
+          exactSize
+          drawnStrokeWidth={1.5}
+          aria-hidden
+        />
+      </ControlButton>
+    </span>
+  );
 }
 
 export interface TextInputProps extends InputHTMLAttributes<HTMLInputElement> {
@@ -200,6 +355,13 @@ export interface TextInputProps extends InputHTMLAttributes<HTMLInputElement> {
    * its value at rest (an address bar showing only the host).
    */
   readonly align?: 'start' | 'center';
+  /**
+   * A value edited in place, such as a name under a profile photo: it reads
+   * as medium-weight text at rest, is as wide as its value, and shows the
+   * field edge on hover and the field focus while editing. Not for a field
+   * with `leading` or `trailing`.
+   */
+  readonly inPlace?: boolean;
   /**
    * Fixed text or a glyph inside the field edge before the value (`@` before
    * a username), in the tertiary ink like `SearchField`'s icon.
@@ -218,6 +380,9 @@ export interface TextInputProps extends InputHTMLAttributes<HTMLInputElement> {
  * `leading` or `trailing`, the field box moves to a wrapper around the
  * adornments and the input; `ref`, `id`, and every input prop stay on the
  * input, and `className` places the box.
+ *
+ * A number field ends in the app's two chevrons instead of the browser's
+ * spin buttons (Daniil, 2026-11-26), so it always draws the wrapped box.
  */
 export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(
   function TextInput(
@@ -226,6 +391,7 @@ export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(
       density = 'default',
       mono = false,
       align = 'start',
+      inPlace = false,
       className = '',
       leading,
       trailing,
@@ -240,7 +406,14 @@ export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(
       props['aria-label'],
       props['aria-labelledby'],
     );
-    if (leading !== undefined || trailing !== undefined) {
+    const inputRef = useRef<HTMLInputElement | null>(null);
+    const setInputRef = (node: HTMLInputElement | null): void => {
+      inputRef.current = node;
+      if (typeof ref === 'function') ref(node);
+      else if (ref) ref.current = node;
+    };
+    const numberField = type === 'number' && !inPlace;
+    if (leading !== undefined || trailing !== undefined || numberField) {
       return (
         <span
           className={withPlacement(
@@ -266,8 +439,9 @@ export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(
             <Adornment side="leading">{leading}</Adornment>
           ) : null}
           <input
-            ref={ref}
+            ref={setInputRef}
             type={type}
+            data-number-field={numberField ? '' : undefined}
             className={`min-w-0 flex-1 bg-transparent outline-none placeholder:fg-tertiary disabled:cursor-not-allowed ${ADORNED_INPUT_CLASS[density]} ${align === 'center' ? 'text-center' : ''} ${mono ? 'font-mono' : ''}`}
             aria-describedby={describedBy}
             aria-labelledby={labelledBy}
@@ -281,6 +455,15 @@ export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(
               <Adornment side="trailing">{trailing}</Adornment>
             </FieldButtonNestProvider>
           ) : null}
+          {numberField ? (
+            <NumberFieldStepper
+              disabled={props.disabled === true || props.readOnly === true}
+              {...numberFieldLimits(props.value, props.min, props.max)}
+              onStep={(direction): void =>
+                stepNumberInput(inputRef.current, direction)
+              }
+            />
+          ) : null}
         </span>
       );
     }
@@ -288,10 +471,11 @@ export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(
       align === 'center'
         ? `${TEXT_INPUT_CLASS[density]} text-center`
         : TEXT_INPUT_CLASS[density];
-    const treatment = mono ? `${base} font-mono` : base;
+    const sized = inPlace ? inPlaceFieldClass(base) : base;
+    const treatment = mono ? `${sized} font-mono` : sized;
     return (
       <input
-        ref={ref}
+        ref={setInputRef}
         type={type}
         className={withPlacement(treatment, className)}
         aria-describedby={describedBy}
@@ -395,7 +579,25 @@ export interface TextAreaProps extends TextareaHTMLAttributes<HTMLTextAreaElemen
    * field edge, one line that grows with what is typed, never resized.
    */
   readonly variant?: 'field' | 'composer';
+  /**
+   * `settings` is the text area beside 28px settings fields: their 13px
+   * text, 10px corners and 10px side inset, so a row's text area and the
+   * inputs around it read as one size. `default` is the form field.
+   */
+  readonly density?: 'default' | 'settings';
+  /**
+   * Grow with what is typed, from `rows` up to about twelve lines, then
+   * scroll. Dragging the grip still sets a height by hand. For a short free
+   * text (a bio) whose box should not hide most of it behind a scrollbar.
+   * Off by default: the field keeps the height `rows` gives it.
+   */
+  readonly autoGrow?: boolean;
 }
+
+/** The settings-density text area: the 28px fields' text, corner and inset. */
+// `block`: an inline text area leaves a text line's descender space under
+// it, which reads as extra padding at the bottom of its row.
+const SETTINGS_TEXT_AREA_CLASS = `block min-h-7 rounded-row px-2.5 py-1.5 pointer-coarse:min-h-11 ${FIELD_SURFACE_CLASS.replace('text-s ', 'text-xs ')}`;
 
 /** The composer prompt's text row: the composer's text, no field edge. */
 const COMPOSER_TEXT_AREA_CLASS =
@@ -412,6 +614,8 @@ export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(
       rows,
       mono = false,
       variant = 'field',
+      density = 'default',
+      autoGrow = false,
       className = '',
       'aria-describedby': ariaDescribedBy,
       onKeyDown,
@@ -428,7 +632,11 @@ export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(
     const treatment =
       variant === 'composer'
         ? COMPOSER_TEXT_AREA_CLASS
-        : `${FIELD_CLASS} field-resize-grip resize-y${mono ? ' font-mono' : ''}`;
+        : `${density === 'settings' ? SETTINGS_TEXT_AREA_CLASS : FIELD_CLASS} field-resize-grip resize-y${
+            // Sized by its text, never under two lines of it (the field
+            // ignores `rows` once its content sizes it).
+            autoGrow ? ' field-sizing-content min-h-12 max-h-60' : ''
+          }${mono ? ' font-mono' : ''}`;
     return (
       <textarea
         ref={ref}

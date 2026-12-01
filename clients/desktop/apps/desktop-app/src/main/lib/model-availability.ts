@@ -17,3 +17,12 @@ export function resolveAvailableModel(model: unknown): ChatModel | null {
   if (isOllamaModel(resolved) && !__CANOPY_OLLAMA_ENABLED__) return null;
   return resolved;
 }
+
+/**
+ * Whether `model` is a local (Ollama) model this install cannot run right
+ * now. Runtime preferences keep such a task model as chosen instead of
+ * swapping in a hosted one, so a background task that reads it skips.
+ */
+export function isUnavailableLocalModel(model: ChatModel): boolean {
+  return isOllamaModel(model) && resolveAvailableModel(model) === null;
+}

@@ -81,7 +81,21 @@ export interface WorkspaceCommitEventHandlers {
    * reconciles main's per-worktree state from a complete read and reloads the
    * renderer's projects. Never throws.
    */
-  handleExternalWorktreeList(workspaceId: string, read: WorktreeListRead): void;
+  handleExternalWorktreeList(
+    workspaceId: string,
+    read: WorktreeListRead,
+    /** The rows this subscriber last read, so cleanup keeps a removed row's keys. */
+    previousWorktrees: readonly WorktreeData[],
+  ): void;
+}
+
+function membershipRows(
+  rows: readonly WorktreeData[],
+): readonly WorktreeMembershipRow[] {
+  return rows.map((row) => ({
+    id: row.uuid,
+    ...(row.setupPhase === undefined ? {} : { setupPhase: row.setupPhase }),
+  }));
 }
 
 /** What the binding reads from an existing daemon session; it opens none. */
@@ -174,7 +188,7 @@ export function createWorkspaceCommitEventBinding({
   retryDelayMs,
 }: WorkspaceCommitEventBindingOptions): WorkspaceCommitEventBinding {
   // Each list's membership as this subscriber last read it.
-  const memberships = new Map<string, readonly WorktreeMembershipRow[]>();
+  const memberships = new Map<string, readonly WorktreeData[]>();
   // Each list file's bytes as this subscriber last read them on a live
   // stream, for the broad compare, which takes an unknown one silently. An
   // own commit of the list forgets it, so own writes are never announced. A
@@ -254,10 +268,14 @@ export function createWorkspaceCommitEventBinding({
     } else {
       memberships.set(workspaceId, read.worktrees);
       if (previous === undefined) handlers.publishWorktreeMembershipChange();
-      else handlers.publishWorktreeListWrite(previous, read.worktrees);
+      else
+        handlers.publishWorktreeListWrite(
+          membershipRows(previous),
+          membershipRows(read.worktrees),
+        );
     }
     keepBaseline(workspaceId, epoch, content);
-    handlers.handleExternalWorktreeList(workspaceId, read);
+    handlers.handleExternalWorktreeList(workspaceId, read, previous ?? []);
   };
 
   /**
@@ -277,7 +295,11 @@ export function createWorkspaceCommitEventBinding({
     const read = await handlers.readWorktreeList(workspaceId);
     // Forgotten meanwhile: the move may be an own commit; the watcher covers a drop.
     if (keepBaseline(workspaceId, epoch, content))
-      handlers.handleExternalWorktreeList(workspaceId, read);
+      handlers.handleExternalWorktreeList(
+        workspaceId,
+        read,
+        memberships.get(workspaceId) ?? [],
+      );
   };
 
   /** Rejects when any handler failed, so the bridge never acknowledges it. */

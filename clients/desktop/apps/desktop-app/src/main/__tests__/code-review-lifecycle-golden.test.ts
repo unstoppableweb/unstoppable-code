@@ -2760,6 +2760,46 @@ describe('scope identity (CAN-6848 PR 4)', () => {
     expect(scopeFiles(current)).toEqual({});
   });
 
+  it('CAN-7153 resolves a target saved under the old name of a worktree to its UUID, and deleting the worktree by its UUID removes it and its chats', async () => {
+    const LEGACY_UUID = '5b0d7c1e-3a2f-5e4d-9c8b-7a6f5e4d3c2b';
+    // The row of a worktree created before UUID IDs: storage keeps its old name.
+    const listPath = join(
+      root,
+      'workspaces',
+      owner.projectId,
+      'worktrees.json',
+    );
+    mkdirSync(dirname(listPath), { recursive: true });
+    writeFileSync(
+      listPath,
+      JSON.stringify({
+        version: 2,
+        worktrees: [
+          {
+            uuid: LEGACY_UUID,
+            displayName: 'renamed',
+            storageKey: owner.worktreeId,
+            branchName: 'renamed',
+            createdAt: new Date(0).toISOString(),
+          },
+        ],
+      }),
+    );
+    writeHistoricalRegistry({ [key]: owner });
+    await fixture.createChat(scope);
+    await fixture.repository.flushScope(scope);
+    expect(Object.keys(scopeFiles(key))).not.toEqual([]);
+    expect(await getCodeReviewTarget(key)).toEqual({
+      ...owner,
+      worktreeId: LEGACY_UUID,
+    });
+    expect(
+      await removeCodeReviewChatsForWorktree(owner.projectId, LEGACY_UUID),
+    ).toEqual([]);
+    expect(await listCodeReviewTargets()).toEqual({});
+    expect(scopeFiles(key)).toEqual({});
+  });
+
   it("keeps an ambiguous historical scope through its recorded owner's deletion, and still finishes a committed retirement", async () => {
     // `(amb--tree, part)` built this key too; the row records the last writer.
     const ambiguous = { projectId: 'amb', worktreeId: 'tree--part' };

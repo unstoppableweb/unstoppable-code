@@ -1177,6 +1177,8 @@ describe('controller profiles', () => {
       pairingProof: true,
       hostedDelegation: true,
       pairRevoke: true,
+      bots: true,
+      botsArchive: true,
     });
     expect(await invokeCode(rpc, NOT_A_MOBILE_CHANNEL)).toBe('ok');
     expect(await invokeCode(rpc, 'no-such:channel')).toBe(
@@ -1211,6 +1213,42 @@ describe('controller profiles', () => {
     expect(await invokeCode(rpc, channel)).toBe('remote_channel_unavailable');
     expect(host.bridge.invokes).not.toContain(channel);
   });
+
+  it.each(['desktop', 'mobile', 'browser'] as const)(
+    "keeps a Bot proposal's card route from a %s controller: it can't read or answer a proposal (CAN-8133)",
+    async (kind) => {
+      // Answering acts as this computer's person: Create Bot or Apply changes
+      // stays with this computer's own app window.
+      const hub = new Hub();
+      const controller = addController(hub, kind);
+      const host = await createHost(hub, {
+        settings: { pairedControllers: [pinned(controller, kind)] },
+      });
+      const { rpc } = await control(host, controller);
+      await hello(
+        rpc,
+        kind === 'browser'
+          ? { version: VERSION, controller: { kind, minVersion: 1 } }
+          : { version: VERSION },
+      );
+      const ask = {
+        chatId: 'chat-1',
+        proposalId: 'bot_proposal_00000000-0000-4000-8000-000000000000',
+      };
+      for (const [channel, args] of [
+        [IPC_CHANNELS.botProposalGet, [ask]],
+        [IPC_CHANNELS.botProposalAnswer, [{ ...ask, answer: 'accept' }]],
+        [IPC_CHANNELS.botProposalAnswer, [{ ...ask, answer: 'decline' }]],
+      ] satisfies [string, unknown[]][]) {
+        expect(await invokeCodeWith(rpc, channel, args)).toBe(
+          'remote_channel_unavailable',
+        );
+      }
+      // Refused before the bridge: no call reaches main's proposal handlers,
+      // so nothing is read, no Bot is created and the record is unchanged.
+      expect(host.bridge.invokes).toEqual([]);
+    },
+  );
 
   it('narrows a legacy desktop pairing to the authenticated mobile kind, durably, before access', async () => {
     const hub = new Hub();
@@ -1484,24 +1522,21 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       expect(BROWSER_CONTROLLER_CHANNELS).not.toContain(channel);
       expect(oneWindowChannelAllowed(channel)).toBe(true);
     }
-    // The queue's actions wait for CAN-7877, and answering an approval until
-    // the host ties the answer to a chat's approval; secret
-    // input, a terminal and the approval mode setter, which writes this
-    // computer's default for every chat, never reach a one-window session.
+    // The queue's actions wait for CAN-7877; secret input, a terminal and
+    // the approval mode setter, which writes this computer's default for
+    // every chat, never reach a one-window session. Answering an approval is
+    // on the list (CAN-7865): the host settles it only for a chat's approval.
     for (const channel of [
       IPC_CHANNELS.chatQueueEdit,
       IPC_CHANNELS.chatQueueSetEditLock,
       IPC_CHANNELS.chatQueueCancel,
       IPC_CHANNELS.chatQueueForce,
-      // A chat's settings stay off: the setters save without checking the
-      // pairing again, and plan mode restarts a terminal-backed chat's
-      // terminal, ending its running turn.
+      // The plan, thinking and speed setters stay off (CAN-8142): they save
+      // without checking the pairing again, and plan mode restarts a
+      // terminal-backed chat's terminal, ending its running turn.
       IPC_CHANNELS.planModeToggle,
       IPC_CHANNELS.thinkingLevelToggle,
       IPC_CHANNELS.chatCodexFastModeToggle,
-      IPC_CHANNELS.approvalRespond,
-      IPC_CHANNELS.approvalDismiss,
-      IPC_CHANNELS.chatModelChange,
       IPC_CHANNELS.approvalSecretInput,
       IPC_CHANNELS.approvalModeSet,
       NOT_A_MOBILE_CHANNEL,
@@ -1550,20 +1585,34 @@ describe('one-window desktop controllers (CAN-7758)', () => {
         worktreeId: 'worktree',
         chatId: 'chat-1',
       };
-      // Approval requests are shown, not answered: the host settles a
-      // response by its request ID alone, which also names prompts that
-      // belong to no chat, and saves the rule target the caller sends.
+      // Approval answers reach the host's settlement, which settles only a
+      // chat's approval with a rule it builds itself (CAN-7865); one carrying
+      // a rule target is refused before the bridge.
       for (const [channel, request] of [
         [
           IPC_CHANNELS.approvalRespond,
-          { ...approval, decision: { behavior: 'allow', scope: 'once' } },
+          {
+            ...approval,
+            decision: { behavior: 'allow', scope: 'once' },
+            policyRevision: 1,
+          },
         ],
         [IPC_CHANNELS.approvalDismiss, approval],
       ] as const) {
-        expect(await invokeCodeWith(rpc, channel, [request])).toBe(
-          'remote_channel_unavailable',
-        );
+        expect(await invokeCodeWith(rpc, channel, [request])).toBe('ok');
       }
+      expect(
+        await invokeCodeWith(rpc, IPC_CHANNELS.approvalRespond, [
+          {
+            ...approval,
+            decision: {
+              behavior: 'allow',
+              scope: 'session',
+              target: { kind: 'tool', toolName: 'Bash' },
+            },
+          },
+        ]),
+      ).toBe('remote_channel_unavailable');
       // Outside the list: refused before the bridge, as an older host refuses
       // a channel it does not tunnel, so the feature reports itself unavailable.
       for (const channel of [
@@ -1597,6 +1646,8 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       ).toBe('ok');
       expect(host.bridge.invokes).toEqual([
         LIST_CHANNEL,
+        IPC_CHANNELS.approvalRespond,
+        IPC_CHANNELS.approvalDismiss,
         IPC_CHANNELS.modelRegistryGet,
       ]);
       expect(
@@ -1816,10 +1867,19 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     for (const type of ONE_WINDOW_CHAT_COMMANDS) {
       expect(type).not.toMatch(/archive|fork|reset|close|restore/);
     }
-    // A send, held to the pairing at commit (CAN-7872); a new chat waits
-    // until the host gives it this computer's defaults (CAN-7907), and the
-    // queue's commands wait for CAN-7877.
-    expect(ONE_WINDOW_CHAT_COMMANDS).toEqual(['chat.send_message']);
+    // A new chat, a send, a settings patch, a question's answer and read
+    // state, each held to the pairing at commit (CAN-7872, CAN-7907,
+    // CAN-7868, CAN-7877, CAN-7865 and CAN-7866); the queue's commands and
+    // a question's dismissal stay off.
+    expect(ONE_WINDOW_CHAT_COMMANDS).toEqual([
+      'chat.answer_question',
+      'chat.create_tab',
+      'chat.dismiss_attention',
+      'chat.mark_read',
+      'chat.mark_unread',
+      'chat.patch_tab_settings',
+      'chat.send_message',
+    ]);
     // Allowed commands carry only their reviewed fields: no auto-archive,
     // session, pin or approval keys in a settings patch, no seeded or
     // session-carrying new chat, no approval mode, and no host-set origin.
@@ -1864,15 +1924,31 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       },
       { type: 'chat.create_tab', tabId: 'chat-2', approvalMode: 'full-access' },
       {
+        type: 'chat.create_tab',
+        tabId: 'chat-2',
+        deferredToolsAllowed: true,
+      },
+      {
+        type: 'chat.create_tab',
+        tabId: 'chat-2',
+        aiCreditsRouting: { active: true, scope: 'persistent', activatedAt: 1 },
+      },
+      {
+        type: 'chat.create_tab',
+        tabId: 'chat-2',
+        subscriptionBillingOverride: true,
+      },
+      {
         type: 'chat.set_approval_mode',
         tabId: 'chat-1',
         approvalMode: 'full-access',
       },
       { type: 'chat.dismiss_question', chatId: 'chat-1', questionId: 'q-1' },
-      // Question answers wait until the host refuses a remote answer to a
-      // secret or person-only question; chat.set_model takes the provider
-      // from its caller (a model change is chat:model-change); read and
-      // attention state waits until the host checks the version named.
+      // An answer is held to the hosted answer's bounds (CAN-7865), so one
+      // whose answers are not a list is refused; chat.set_model takes the
+      // provider from its caller (a model change is chat:model-change); a
+      // read or attention acknowledgement must name the transcript revision
+      // it saw, and a mark unread carries only the user's `manual` (CAN-7866).
       {
         type: 'chat.answer_question',
         chatId: 'chat-1',
@@ -1887,8 +1963,8 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       },
       { type: 'chat.set_model', tabId: 'chat-1', model: 'model-1' },
       { type: 'chat.mark_read', chatId: 'chat-1' },
-      { type: 'chat.mark_unread', chatId: 'chat-1' },
-      { type: 'chat.dismiss_attention', chatId: 'chat-1', attentionVersion: 1 },
+      { type: 'chat.mark_unread', chatId: 'chat-1', manual: false },
+      { type: 'chat.dismiss_attention', chatId: 'chat-1' },
     ]) {
       expect(
         await invokeCodeWith(
@@ -1913,16 +1989,9 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       mcpHttpAuthPreferences: { 'server-1': 'oauth' },
     };
     for (const command of [
-      // No settings patch: turning on Auto would let a later send route the
-      // chat to another provider with its transcript, unasked; plan mode
-      // and model settings skip the live-session update their dedicated
-      // setters make; and a patch replaces plugin selections whole,
-      // dropping this computer's MCP auth preferences.
-      {
-        type: 'chat.patch_tab_settings',
-        tabId: 'chat-1',
-        patch: { modelSelectionMode: 'auto' },
-      },
+      // A settings patch sets Auto and plugin selections (CAN-7868), or one
+      // thinking or speed setting under `modes` (CAN-8142), never both. Plan
+      // mode stays off (CAN-8360).
       {
         type: 'chat.patch_tab_settings',
         tabId: 'chat-1',
@@ -1931,27 +2000,23 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       {
         type: 'chat.patch_tab_settings',
         tabId: 'chat-1',
-        patch: { modelConfig: { thinkingLevel: 'high' } },
-      },
-      {
-        type: 'chat.patch_tab_settings',
-        tabId: 'chat-1',
-        patch: { modelConfig: { speed: 'ultrafast' } },
-      },
-      {
-        type: 'chat.patch_tab_settings',
-        tabId: 'chat-1',
-        patch: { pluginSelections: selections },
-      },
-      {
-        type: 'chat.patch_tab_settings',
-        tabId: 'chat-1',
         patch: { modelSelectionMode: 'auto', planMode: true },
       },
       {
-        type: 'chat.create_tab',
-        tabId: 'chat-2',
-        pluginSelections: selections,
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat-1',
+        patch: { modelConfig: { thinkingLevel: 'high', fastMode: true } },
+      },
+      // One setting per patch (CAN-8142).
+      {
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat-1',
+        patch: { planMode: true, modelConfig: { thinkingLevel: 'high' } },
+      },
+      {
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat-1',
+        patch: { modelConfig: { thinkingLevel: 'low', speed: 'fast' } },
       },
       {
         type: 'chat.patch_tab_settings',
@@ -2009,20 +2074,58 @@ describe('one-window desktop controllers (CAN-7758)', () => {
         ]),
       ).toBe('remote_channel_unavailable');
     }
-    // A new chat waits for CAN-7907: the controller sends no defaults.
-    expect(
-      await invokeCodeWith(
-        rpc,
-        IPC_CHANNELS.chatCommand,
-        commandRequest({
-          type: 'chat.create_tab',
-          tabId: 'chat-2',
-          model: 'model-1',
-          planMode: true,
-        }),
-      ),
-    ).toBe('remote_channel_unavailable');
-    expect(host.bridge.invokeArgs).toEqual([send]);
+    const newChat = commandRequest({
+      type: 'chat.create_tab',
+      tabId: 'chat-2',
+      model: 'model-1',
+      planMode: true,
+    });
+    const defaultNewChat = commandRequest({
+      type: 'chat.create_tab',
+      tabId: 'chat-3',
+    });
+    // Auto on or off and plugin selections in the hosted shape (CAN-7868),
+    // on a chat or a new one.
+    const settings = [
+      {
+        type: 'chat.create_tab',
+        tabId: 'chat-4',
+        pluginSelections: selections,
+      },
+      ...[
+        { modelSelectionMode: 'auto' },
+        { modelSelectionMode: null },
+        { pluginSelections: selections },
+        { modelSelectionMode: 'auto', pluginSelections: selections },
+      ].map((patch) => ({
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat-1',
+        patch,
+      })),
+    ].map(commandRequest);
+    // Thinking and speed under `modes`, one per patch (CAN-8142).
+    const modes = [
+      { modelConfig: { thinkingLevel: 'high' } },
+      { modelConfig: { speed: 'ultrafast' } },
+    ]
+      .map((patch) => ({
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat-1',
+        patch,
+      }))
+      .map(commandRequest);
+    for (const accepted of [newChat, defaultNewChat, ...settings, ...modes]) {
+      expect(
+        await invokeCodeWith(rpc, IPC_CHANNELS.chatCommand, accepted),
+      ).toBe('ok');
+    }
+    expect(host.bridge.invokeArgs).toEqual([
+      send,
+      newChat,
+      defaultNewChat,
+      ...settings,
+      ...modes,
+    ]);
   });
 
   it('holds every call that changes something to its reviewed fields, one case per call', async () => {
@@ -2047,6 +2150,19 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     };
     const entry = { ...scope, entryId: 'entry-1' };
     const stop = { ...scope, expectedUserMessageId: 'message-1' };
+    const dismiss = { ...scope, requestId: 'request-1' };
+    const respond = {
+      ...dismiss,
+      decision: { behavior: 'allow', scope: 'session' },
+      policyRevision: 2,
+    };
+    const answerCommand = {
+      type: 'chat.answer_question',
+      chatId: 'chat-1',
+      questionId: 'question-1',
+      answers: [{ question: 'Which?', selectedOptions: ['A'] }],
+    };
+    const answer = { ...send, commandId: 'command-2', command: answerCommand };
     // Each call with the fields it may carry, and with one it may not.
     const cases: Array<
       [string, Record<string, unknown>, Record<string, unknown>[]]
@@ -2088,6 +2204,66 @@ describe('one-window desktop controllers (CAN-7758)', () => {
           { ...stop, expectedUserMessageId: true },
         ],
       ],
+      // An approval answer never carries a rule target or a project or
+      // global scope: the host builds a session rule from the request it
+      // settles (CAN-7865).
+      [
+        IPC_CHANNELS.approvalRespond,
+        respond,
+        [
+          {
+            ...respond,
+            decision: {
+              behavior: 'allow',
+              scope: 'session',
+              target: { kind: 'tool', toolName: 'Bash' },
+            },
+          },
+          { ...respond, decision: { behavior: 'allow', scope: 'project' } },
+          { ...respond, decision: { behavior: 'allow', scope: 'global' } },
+          { ...respond, secret: 'value' },
+          // An Allow answers the card's revision, which the host requires.
+          { ...dismiss, decision: { behavior: 'allow', scope: 'once' } },
+          { ...respond, requestId: { id: 'request-1' } },
+        ],
+      ],
+      [
+        IPC_CHANNELS.approvalDismiss,
+        dismiss,
+        [
+          { ...dismiss, decision: { behavior: 'deny', scope: 'once' } },
+          { ...dismiss, chatId: 7 },
+          scope,
+        ],
+      ],
+      // A question's answer (CAN-7865), held to the hosted answer's bounds:
+      // option labels and free text only, never a secret or an attribution.
+      [
+        IPC_CHANNELS.chatCommand,
+        answer,
+        [
+          { secret: 'value' },
+          { answeredByPerson: true },
+          { agentSent: {} },
+          { answers: [] },
+          {
+            answers: Array.from({ length: 17 }, () => ({
+              question: 'Which?',
+              selectedOptions: ['A'],
+            })),
+          },
+          {
+            answers: [
+              { question: 'Which?', selectedOptions: ['A'], secret: 'value' },
+            ],
+          },
+          { answers: [{ question: 'Which?', selectedOptions: [7] }] },
+          { questionId: { id: 'question-1' } },
+        ].map((extra) => ({
+          ...answer,
+          command: { ...answerCommand, ...extra },
+        })),
+      ],
     ];
     for (const [channel, allowed, refused] of cases) {
       for (const request of refused) {
@@ -2101,23 +2277,46 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       );
       expect(await invokeCodeWith(rpc, channel, [allowed])).toBe('ok');
     }
-    // The older send takes the session and settings from its caller; a
-    // model change waits until the host derives the chat's harness lock for
-    // a remote caller instead of taking it from the request; and editing a
-    // queued message waits until attachments join: an edit that omits them
-    // clears the entry's.
+    // The older send takes the session and settings from its caller, and
+    // editing a queued message waits until attachments join: an edit that
+    // omits them clears the entry's.
     expect(
       await invokeCodeWith(rpc, IPC_CHANNELS.chatSendMessage, [
         { ...scope, userMessageId: 'message-1', text: 'Hello' },
       ]),
     ).toBe('remote_channel_unavailable');
+    // A model change (CAN-7868) names the chat, the model and optionally its
+    // harness, and confirms a move to another provider with exactly `true`.
+    // It never names the harness lock, which the host takes from the saved
+    // chat, or a notice, which would write into the transcript.
+    const modelChange = { ...scope, model: 'model-1' };
     for (const request of [
-      { ...scope, model: 'model-1' },
-      { ...scope, model: 'model-1', lockedHarness: 'claude' },
+      { ...modelChange, lockedHarness: 'claude' },
+      { ...modelChange, lockedProvider: 'claude' },
+      {
+        ...modelChange,
+        notice: { id: 'notice-1', timestamp: 1, text: 'Switched' },
+      },
+      { ...modelChange, providerSwitchConfirmed: false },
+      { ...modelChange, providerSwitchConfirmed: 'yes' },
+      { ...modelChange, executionHarness: 7 },
+      { ...modelChange, model: { id: 'model-1' } },
+      { projectId: 'project', worktreeId: 'worktree', model: 'model-1' },
+      { ...scope },
     ]) {
       expect(
         await invokeCodeWith(rpc, IPC_CHANNELS.chatModelChange, [request]),
       ).toBe('remote_channel_unavailable');
+    }
+    const allowedModelChanges = [
+      modelChange,
+      { ...modelChange, executionHarness: 'codex' },
+      { ...modelChange, providerSwitchConfirmed: true },
+    ];
+    for (const request of allowedModelChanges) {
+      expect(
+        await invokeCodeWith(rpc, IPC_CHANNELS.chatModelChange, [request]),
+      ).toBe('ok');
     }
     for (const channel of [
       IPC_CHANNELS.chatQueueEdit,
@@ -2181,9 +2380,10 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     await until(() => host.bridge.posts.length > 0);
     await settle(20);
     expect(host.bridge.posts).toEqual([IPC_CHANNELS.chatSetInterest]);
-    expect(host.bridge.invokeArgs).toEqual(
-      cases.map(([, allowed]) => [allowed]),
-    );
+    expect(host.bridge.invokeArgs).toEqual([
+      ...cases.map(([, allowed]) => [allowed]),
+      ...allowedModelChanges.map((request) => [request]),
+    ]);
   });
 
   it('refuses an incompatible second hello on an admitted session, which keeps serving its list', async () => {
@@ -2335,19 +2535,24 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       features: HOST_FEATURES_BEFORE_ONE_WINDOW,
     };
     const readOnly = oneWindowHostChannels(olderHost, VERSION);
+    const changing: readonly string[] = [
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.send,
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.answerApprovals,
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.answerQuestions,
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.settings,
+    ];
     expect(readOnly).toEqual(
       new Set(
         ONE_WINDOW_CONTROLLER_CHANNELS.filter(
-          (channel) =>
-            !(
-              ONE_WINDOW_CAPABILITY_CHANNELS.send as readonly string[]
-            ).includes(channel),
+          (channel) => !changing.includes(channel),
         ),
       ),
     );
     for (const channel of [
       IPC_CHANNELS.chatCommand,
       IPC_CHANNELS.chatCancel,
+      IPC_CHANNELS.approvalRespond,
+      IPC_CHANNELS.approvalDismiss,
       IPC_CHANNELS.planModeToggle,
       IPC_CHANNELS.thinkingLevelToggle,
       IPC_CHANNELS.chatCodexFastModeToggle,
@@ -2382,6 +2587,7 @@ describe("the main window's per-computer API (CAN-7761)", () => {
     IPC_CHANNELS.remoteControlComputerInvoke,
     IPC_CHANNELS.remoteControlComputerSend,
     IPC_CHANNELS.remoteControlComputerState,
+    IPC_CHANNELS.remoteControlComputerUpdate,
     IPC_CHANNELS.remoteControlComputerEvent,
   ];
   type Version = { protocolVersion: number; appVersion: string };
@@ -2581,7 +2787,18 @@ describe("the main window's per-computer API (CAN-7761)", () => {
         ),
       ).rejects.toThrow("Only this computer's own windows");
       api.send(sender, deviceId, LIST_CHANNEL, [READ]);
+      // Updating a paired computer from here (CAN-7770), likewise.
+      await expect(
+        Promise.resolve().then(() => api.update(sender, deviceId, 'update')),
+      ).rejects.toThrow("Only this computer's own windows");
     }
+    // One of this computer's own windows that doesn't hold the computer
+    // can't update it either.
+    await expect(
+      Promise.resolve().then(() =>
+        api.update(new Window(3), deviceId, 'update'),
+      ),
+    ).rejects.toThrow('This window is not connected to that computer.');
     await settle(20);
     expect(await connectedControllers(hosts[0]?.host ?? fail('no host'))).toBe(
       0,
@@ -3434,6 +3651,97 @@ describe('browser controller channels', () => {
     });
     expect(await invokeCode(fromBrowser.rpc, channel)).toBe('ok');
     expect(host.bridge.invokes).toEqual([channel]);
+  });
+
+  it('announces Bots and serves the Bot registry read and Bot archive to desktops and browsers only (CAN-7400, CAN-8299)', async () => {
+    // A controller names a custom Bot only after the host announces Bots,
+    // and reads the visible Bots first. Bot chats themselves use the
+    // Orchestrator channels and the host's own Bot admission. Archive,
+    // Unarchive and the running archive follow `botsArchive` (CAN-8299).
+    const channel = IPC_CHANNELS.botsList;
+    expect(channel).toBe('bots:list');
+    const archiveChannels = [
+      IPC_CHANNELS.botsArchive,
+      IPC_CHANNELS.botsUnarchive,
+      IPC_CHANNELS.botsArchiveProgress,
+    ];
+    expect(archiveChannels).toEqual([
+      'bots:archive',
+      'bots:unarchive',
+      'bots:archive-progress',
+    ]);
+    for (const each of [channel, ...archiveChannels]) {
+      expect(getRemoteChannelDisposition(each)).toBe('tunnel');
+      expect(BROWSER_CONTROLLER_CHANNELS).toContain(each);
+      expect(MOBILE_CONTROLLER_CHANNELS).not.toContain(each);
+      expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(each);
+      expect(ONE_WINDOW_CONTROLLER_CHANNELS).not.toContain(each);
+    }
+    const hub = new Hub();
+    const root = generateDeviceKeyPair();
+    const browser = addController(hub, 'browser');
+    const phone = addController(hub, 'mobile');
+    const desktop = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(browser, 'browser'),
+          pinned(phone, 'mobile'),
+          pinned(desktop),
+          {
+            deviceId: root.deviceId,
+            name: 'Agents',
+            platform: 'linux',
+            kind: 'hosted',
+            publicKey: root.publicKey,
+            pairedAt: new Date(0).toISOString(),
+          },
+        ],
+      },
+    });
+    const fromPhone = await control(host, phone);
+    const phoneHello = await hello(fromPhone.rpc, {
+      version: VERSION,
+      controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(phoneHello.features).not.toHaveProperty('bots');
+    expect(phoneHello.features).not.toHaveProperty('botsArchive');
+    for (const each of [channel, ...archiveChannels])
+      expect(await invokeCode(fromPhone.rpc, each)).toBe(
+        'remote_channel_unavailable',
+      );
+    const child = addController(hub, 'hosted');
+    const hosted = await control(
+      host,
+      child,
+      delegate(root, child.identity.publicKey, Date.now() + 60_000),
+    );
+    const hostedHello = await hello(hosted.rpc);
+    expect(hostedHello.features).not.toHaveProperty('bots');
+    expect(hostedHello.features).not.toHaveProperty('botsArchive');
+    for (const each of [channel, ...archiveChannels])
+      expect(await invokeCode(hosted.rpc, each)).toBe(
+        'remote_channel_unavailable',
+      );
+    expect(host.bridge.invokes).toEqual([]);
+    const fromBrowser = await control(host, browser);
+    const browserHello = await hello(fromBrowser.rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(browserHello.features).toMatchObject({
+      bots: true,
+      botsArchive: true,
+    });
+    for (const each of [channel, ...archiveChannels])
+      expect(await invokeCode(fromBrowser.rpc, each)).toBe('ok');
+    const fromDesktop = await control(host, desktop);
+    expect((await hello(fromDesktop.rpc)).features).toMatchObject({
+      bots: true,
+      botsArchive: true,
+    });
+    expect(await invokeCode(fromDesktop.rpc, channel)).toBe('ok');
+    expect(host.bridge.invokes).toEqual([channel, ...archiveChannels, channel]);
   });
 
   it('serves the archive recovery list, Resolve, Finish and Set aside to browsers and desktops only (CAN-7439, CAN-7444)', async () => {
@@ -4664,8 +4972,7 @@ describe('browser controller channels', () => {
     }
   });
 
-  // CAN-6718 review W1: only harness setup's argument refusals carry their
-  // own code; another browser policy keeps its documented refusal.
+  // Checked browser argument shapes have a distinct refusal from missing channels.
   it('refuses a browser harness setup value with its own code, other channels as before', async () => {
     const hub = new Hub();
     const controller = addController(hub, 'browser');
@@ -4701,7 +5008,7 @@ describe('browser controller channels', () => {
     );
     expect(
       await codeOf(INSTALLED_ITEM_CHANNELS.LIST_STATUS, [{ unexpected: true }]),
-    ).toBe(CHANNEL_UNAVAILABLE_CODE);
+    ).toBe(ARGUMENTS_REFUSED_CODE);
     expect(host.bridge.invokes).toEqual([]);
   });
 
@@ -4914,7 +5221,32 @@ describe('browser controller channels', () => {
     };
     const invoked: readonly (readonly [string, readonly unknown[]])[] = [
       [INSTALLED_ITEM_CHANNELS.LIST_STATUS, []],
+      [
+        INSTALLED_ITEM_CHANNELS.LIST_STATUS,
+        [{ context: { kind: 'personal' } }],
+      ],
+      [
+        INSTALLED_ITEM_CHANNELS.LIST_STATUS,
+        [
+          {
+            context: {
+              kind: 'organization',
+              organizationId: '11111111-1111-4111-8111-111111111111',
+            },
+          },
+        ],
+      ],
       [INSTALLED_ITEM_CHANNELS.SET_STATUS, [{ target, status: 'disabled' }]],
+      [
+        INSTALLED_ITEM_CHANNELS.SET_STATUS,
+        [
+          {
+            target,
+            status: 'available',
+            context: { kind: 'personal' },
+          },
+        ],
+      ],
       [INSTALLED_ITEM_CHANNELS.UNINSTALL, [{ target }]],
       [PLUGINS_CHANNELS.INSTALL_PLUGIN, ['acme', 'lint', '']],
       [
@@ -5066,7 +5398,6 @@ describe('browser controller channels', () => {
           {},
         ],
       ],
-      [INSTALLED_ITEM_CHANNELS.LIST_STATUS, [{}]],
       [INSTALLED_ITEM_CHANNELS.SET_STATUS, []],
       [INSTALLED_ITEM_CHANNELS.UNINSTALL, [{ target }, {}]],
     ];
@@ -7744,6 +8075,18 @@ describe('hosted delegation', () => {
         type: 'chat.patch_tab_settings',
         tabId: 'chat-1',
         patch,
+      });
+    }
+    // A hosted patch reaches the computer marked as a remote controller's,
+    // so it refuses this controller's Auto for a started chat Auto would
+    // move to another provider, as for a bridge (CAN-7868).
+    for (const patch of [{ modelSelectionMode: 'auto' }, { planMode: true }]) {
+      const before = host.hostedChat.dispatched.length;
+      await request('chat:command', [
+        envelope({ type: 'chat.patch_tab_settings', tabId: 'chat-1', patch }),
+      ]);
+      expect(host.hostedChat.dispatched[before]?.options).toMatchObject({
+        remoteController: true,
       });
     }
     // Open point D: turning plan mode off while a plan waits for review is

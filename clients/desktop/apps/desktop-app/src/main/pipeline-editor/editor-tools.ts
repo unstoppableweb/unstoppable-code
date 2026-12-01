@@ -1,6 +1,6 @@
 import {
   canopyJsonValueSchemaWithin,
-  INTERFACE_TOOL_INPUT_MAX_BYTES,
+  INTERFACE_TOOL_CATALOG,
   type InterfaceToolName,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -19,7 +19,22 @@ export type PipelineEditorInterfaceToolName = Extract<
   `ui.pipeline_editor.${string}`
 >;
 
-const inputSchema = canopyJsonValueSchemaWithin(INTERFACE_TOOL_INPUT_MAX_BYTES);
+const inputSchemas = new Map<
+  number,
+  ReturnType<typeof canopyJsonValueSchemaWithin>
+>();
+
+function inputSchemaFor(
+  toolName: PipelineEditorInterfaceToolName,
+): ReturnType<typeof canopyJsonValueSchemaWithin> {
+  const maxBytes = INTERFACE_TOOL_CATALOG[toolName].inputMaxBytes;
+  let schema = inputSchemas.get(maxBytes);
+  if (!schema) {
+    schema = canopyJsonValueSchemaWithin(maxBytes);
+    inputSchemas.set(maxBytes, schema);
+  }
+  return schema;
+}
 
 /** The interface tools the live session of this Pipeline Editor chat was created with. */
 export async function boundPipelineEditorInterfaceTools(
@@ -56,7 +71,7 @@ export async function invokePipelineEditorTool(input: {
   const serialized: unknown = JSON.parse(
     JSON.stringify({ ...input.args, originChatId: chatId }),
   );
-  const parsed = inputSchema.safeParse(serialized);
+  const parsed = inputSchemaFor(toolName).safeParse(serialized);
   if (
     !parsed.success ||
     typeof parsed.data !== 'object' ||

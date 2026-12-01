@@ -125,6 +125,59 @@ export function SidebarChatsSectionMenuItems({
   );
 }
 
+export type SidebarProjectsView = 'all' | 'hidden';
+
+export interface SidebarProjectsViewMenuItemsProps {
+  readonly view: SidebarProjectsView;
+  /** Projects hidden from the list, shown beside Hidden. */
+  readonly hiddenCount: number;
+  readonly onSelect: (view: SidebarProjectsView) => void;
+  readonly dividerAfter?: boolean;
+}
+
+/**
+ * The Projects menu's Show choice: the list shows every project that is not
+ * hidden, or only the hidden ones. Hidden projects live here instead of in a
+ * row under the list.
+ */
+export function SidebarProjectsViewMenuItems({
+  view,
+  hiddenCount,
+  onSelect,
+  dividerAfter = false,
+}: SidebarProjectsViewMenuItemsProps): JSX.Element {
+  const labelId = useId();
+  const options: { view: SidebarProjectsView; label: string }[] = [
+    { view: 'all', label: 'All' },
+    { view: 'hidden', label: 'Hidden' },
+  ];
+  return (
+    <>
+      <MenuLabel id={labelId}>Show</MenuLabel>
+      <div role="group" aria-labelledby={labelId} className="contents">
+        {options.map((option) => (
+          <MenuItem
+            key={option.view}
+            data-testid={`sidebar-projects-view-${option.view}`}
+            aria-checked={view === option.view}
+            role="menuitemradio"
+            onClick={(): void => onSelect(option.view)}
+          >
+            <MenuItemIcon>
+              {view === option.view ? <CheckIcon size="md" /> : null}
+            </MenuItemIcon>
+            <span className="min-w-0 flex-1 truncate">{option.label}</span>
+            {option.view === 'hidden' && (
+              <MenuItemTrailing>{hiddenCount}</MenuItemTrailing>
+            )}
+          </MenuItem>
+        ))}
+      </div>
+      {dividerAfter && <MenuDivider />}
+    </>
+  );
+}
+
 export interface SidebarProjectVisibilityOption {
   readonly id: string;
   readonly name: string;

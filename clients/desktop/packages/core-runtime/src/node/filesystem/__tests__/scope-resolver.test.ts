@@ -43,6 +43,8 @@ async function json(relative: string, document: unknown): Promise<void> {
   await mkdir(paths.dirname(target), { recursive: true });
   await writeFile(target, JSON.stringify(document));
 }
+// The worktree's ID is its UUID; `task` is its name and checkout directory.
+const TASK_UUID = '7a5c0b3e-1d2f-4e6a-8b9c-0d1e2f3a4b5c';
 async function workspace(id: string, owner?: unknown): Promise<void> {
   await json(`workspaces/${id}/workspace.json`, {
     version: 1,
@@ -52,7 +54,9 @@ async function workspace(id: string, owner?: unknown): Promise<void> {
   });
   await json(`workspaces/${id}/worktrees.json`, {
     version: 1,
-    worktrees: [{ id: 'task', branchName: 'topic', createdAt: 'now' }],
+    worktrees: [
+      { id: 'task', uuid: TASK_UUID, branchName: 'topic', createdAt: 'now' },
+    ],
   });
   await mkdir(paths.join(dataRoot, `workspaces/${id}/worktrees/task`), {
     recursive: true,
@@ -95,7 +99,7 @@ it('resolves Personal and two organization owners per request from one data root
     ['team-b', TEAM_B],
     ['team-a', TEAM_A],
   ] as const) {
-    const scope = { workspaceId, worktreeId: 'task' };
+    const scope = { workspaceId, worktreeId: TASK_UUID };
     const dependencies = await resolve(scope, 'roots');
     expect(dependencies.organizationId).toBe(organizationId);
     expect(dependencies).toMatchObject({

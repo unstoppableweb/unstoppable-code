@@ -42,11 +42,13 @@ import {
   type CuratedMarketplaceScanDeps,
 } from '../curated-plugin-marketplace';
 import { DEFAULT_PREFERENCES } from '@canopy/desktop-shared/node/preferences/defaults';
+import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { resolvePlugins } from '@canopy/execution-engine/node/plugins/plugin-resolver';
 import type {
   PluginsCache,
   PluginsCacheV1,
 } from '@canopy/execution-engine/types/plugins';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { CURATED_PLUGIN_MARKETPLACE_ID } from '@canopy/execution-engine/types/plugins';
 import {
   addMarketplace,
@@ -81,7 +83,7 @@ import {
 } from '../../lib/preferences-store';
 import { cloneRepo, getHeadCommitSha } from '../../lib/git';
 import type * as GitModule from '../../lib/git';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { getMcpServersIndexFilePath } from '../../lib/paths';
 import * as pluginPaths from '../../lib/paths';
 import { runClaudeCliProcessOffMain } from '../../agents/claude-process-host-runner';
@@ -100,6 +102,30 @@ import {
   resolvePluginInfoPath,
   resolvePlugins as resolveSessionPlugins,
 } from '../plugin-resolver';
+
+import type { AccountMcpConnection } from '@canopy/protocol/mcp-servers';
+import {
+  installedItemKey,
+  type InstalledItemSnapshot,
+  type InstalledItemStatus,
+} from '@canopy/protocol/installed-items';
+import type {
+  ChatTabPluginSelections,
+  PreferencesData,
+} from '@canopy/desktop-shared/types';
+import * as accountCatalog from '../../mcp/account-catalog';
+import * as organizationCapabilities from '../../organization-capabilities/service';
+import * as mcpConnections from '../../canopy-cloud/mcp-connections';
+import * as workspaceContext from '../../lib/workspace-context-service';
+import * as collectionStore from '../../collections/collection-store';
+import type * as CodexMarketplaceService from '../codex-marketplace-service';
+import * as cloudAccountStore from '../../lib/canopy-cloud-account-store';
+import { resolveEffectiveChatPluginContext } from '../global-plugin-overlay';
+import {
+  createInstalledItemStatusService,
+  type InstalledItemRecord,
+  type InstalledItemStatusPort,
+} from '../../installed-items/installed-item-status-service';
 
 const lookupMock = jest.fn<Promise<LookupAddress[]>, [string]>();
 const codexPluginListRequest = jest.fn<
@@ -174,6 +200,401 @@ jest.mock('../../codex/codex-executable-availability', () => {
       mockCodexAvailability.real ? actual.withInstalledCodex(read) : read(),
   };
 });
+
+describe('CAN-7860 account selection identity', () => {
+  const account = (
+    id: string,
+    configId: string,
+    isDefault: boolean,
+  ): AccountMcpConnection => ({
+    id,
+    serverKey: 'shared-service',
+    configId,
+    displayName: id,
+    status: 'CONNECTED',
+    routeId: `route-${id}`,
+    enabledTools: null,
+    kind: 'CURATED',
+    isDefault,
+  });
+
+  it('changes one account without removing another account default selection', async () => {
+    const first = account('account-a', 'default', true);
+    const second = account('account-b', 'account-b', false);
+    const records: InstalledItemRecord[] = [first, second].map(
+      (connection) => ({
+        ref: { kind: 'account-mcp', connectionId: connection.id },
+        selectionRef: {
+          serverId: connection.serverKey,
+          configId: connection.configId,
+        },
+        accountConnection: connection,
+        enabled: true,
+        removable: true,
+      }),
+    );
+    const defaultRef = {
+      serverId: 'shared-service',
+      configId: 'device-default',
+    };
+    let preferences: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      globalPluginSelections: {
+        collectionIds: [],
+        pluginRefs: [],
+        skillRefs: [],
+        mcpServerRefs: [defaultRef],
+      },
+    };
+    const service = createInstalledItemStatusService({
+      hostScope: () => ({ kind: 'personal' }),
+      readPreferences: () => Promise.resolve(preferences),
+      updatePreferences: async (update) => {
+        preferences = { ...preferences, ...(await update(preferences)) };
+        return preferences;
+      },
+      list: () => Promise.resolve(records),
+      scopeSelections: (_context, current) =>
+        Promise.resolve(
+          normalizePluginSelections(current.globalPluginSelections),
+        ),
+      canonical: (ref) => Promise.resolve(ref),
+      serialize: (operation) => operation(),
+      setClaudeEnabled: () => Promise.resolve(),
+      parkCodex: () => Promise.resolve(),
+      restoreCodex: () => Promise.resolve(),
+      setMcpEnabled: () => Promise.resolve(),
+      remove: () => Promise.resolve(),
+      removeDeviceServer: () => Promise.resolve(),
+      prune: () => Promise.resolve(),
+      publish: () => Promise.resolve(),
+    });
+
+    await expect(
+      service.setStatus({
+        target: records[1].ref,
+        status: 'available',
+      }),
+    ).resolves.toMatchObject({ success: true, errors: [] });
+    expect(preferences.globalPluginSelections?.mcpServerRefs).toEqual([
+      defaultRef,
+    ]);
+
+    await expect(
+      service.setStatus({ target: records[1].ref, status: 'active' }),
+    ).resolves.toMatchObject({ success: true, errors: [] });
+    expect(preferences.globalPluginSelections?.mcpServerRefs).toEqual(
+      expect.arrayContaining([
+        defaultRef,
+        { serverId: 'shared-service', configId: 'account-b' },
+      ]),
+    );
+  });
+
+  it.each(['status', 'uninstall'] as const)(
+    'returns no scoped identities when response admission expires after %s persistence',
+    async (operation) => {
+      const target = {
+        kind: 'collection' as const,
+        collectionId: 'scoped-collection',
+      };
+      const record: InstalledItemRecord = {
+        ref: target,
+        enabled: true,
+        removable: true,
+      };
+      let current = true;
+      let preferences: PreferencesData = {
+        ...DEFAULT_PREFERENCES,
+        globalPluginSelections: normalizePluginSelections(undefined),
+      };
+      const port: InstalledItemStatusPort = {
+        readPreferences: () => Promise.resolve(preferences),
+        updatePreferences: async (update) => {
+          preferences = { ...preferences, ...(await update(preferences)) };
+          return preferences;
+        },
+        list: () => Promise.resolve([record]),
+        scopeSelections: (_context, stored) =>
+          Promise.resolve(
+            normalizePluginSelections(stored.globalPluginSelections),
+          ),
+        canonical: (ref) => Promise.resolve(ref),
+        serialize: (run) => run(),
+        setClaudeEnabled: () => Promise.resolve(),
+        parkCodex: () => Promise.resolve(),
+        restoreCodex: () => Promise.resolve(),
+        setMcpEnabled: () => Promise.resolve(),
+        remove: () => Promise.resolve(),
+        removeDeviceServer: () => Promise.resolve(),
+        prune: () => Promise.resolve(),
+        publish: () => {
+          current = false;
+          return Promise.resolve();
+        },
+      };
+      const service = createInstalledItemStatusService(port);
+      const admission = {
+        validateCurrent: (): Promise<void> =>
+          current
+            ? Promise.resolve()
+            : Promise.reject(new Error('Workspace scope changed.')),
+      };
+      const context = { kind: 'personal' as const };
+
+      const outcome =
+        operation === 'status'
+          ? await service.setStatus(
+              { target, status: 'active', context },
+              admission,
+            )
+          : await service.uninstall({ target, context }, admission);
+
+      expect(outcome).toMatchObject({
+        success: false,
+        snapshot: { items: [] },
+        errors: [{ code: 'state_unavailable' }],
+      });
+    },
+  );
+
+  it('publishes a saved status change when post-write verification is unavailable', async () => {
+    const target = {
+      kind: 'collection' as const,
+      collectionId: 'saved-collection',
+    };
+    const record: InstalledItemRecord = {
+      ref: target,
+      enabled: true,
+      removable: true,
+    };
+    let preferences: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      globalPluginSelections: normalizePluginSelections(undefined),
+    };
+    let saved = false;
+    let postWriteReads = 0;
+    const publish = jest.fn(() => Promise.resolve());
+    const service = createInstalledItemStatusService({
+      readPreferences: () => {
+        if (saved && postWriteReads++ === 0)
+          return Promise.reject(new Error('Preference read failed'));
+        return Promise.resolve(preferences);
+      },
+      updatePreferences: async (update) => {
+        preferences = { ...preferences, ...(await update(preferences)) };
+        saved = true;
+        return preferences;
+      },
+      list: () => Promise.resolve([record]),
+      scopeSelections: (_context, stored) =>
+        Promise.resolve(
+          normalizePluginSelections(stored.globalPluginSelections),
+        ),
+      canonical: (ref) => Promise.resolve(ref),
+      serialize: (run) => run(),
+      setClaudeEnabled: () => Promise.resolve(),
+      parkCodex: () => Promise.resolve(),
+      restoreCodex: () => Promise.resolve(),
+      setMcpEnabled: () => Promise.resolve(),
+      remove: () => Promise.resolve(),
+      removeDeviceServer: () => Promise.resolve(),
+      prune: () => Promise.resolve(),
+      publish,
+    });
+
+    await expect(
+      service.setStatus({ target, status: 'active' }),
+    ).resolves.toMatchObject({
+      success: false,
+      errors: [{ code: 'state_unavailable' }],
+    });
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(preferences.globalPluginSelections?.collectionIds).toContain(
+      target.collectionId,
+    );
+  });
+
+  it('passes scoped admission to the Claude provider mutation boundary', async () => {
+    const target = {
+      kind: 'plugin' as const,
+      marketplaceId: 'm',
+      pluginName: 'p',
+    };
+    const record: InstalledItemRecord = {
+      ref: target,
+      enabled: true,
+      removable: true,
+      claudeIds: ['p@m'],
+      claudeEnabled: false,
+    };
+    let preferences: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      globalPluginSelections: normalizePluginSelections(undefined),
+    };
+    let terminalGuard: (() => Promise<void>) | undefined;
+    const service = createInstalledItemStatusService({
+      readPreferences: () => Promise.resolve(preferences),
+      updatePreferences: async (update) => {
+        preferences = { ...preferences, ...(await update(preferences)) };
+        return preferences;
+      },
+      list: () => Promise.resolve([record]),
+      scopeSelections: (_context, stored) =>
+        Promise.resolve(
+          normalizePluginSelections(stored.globalPluginSelections),
+        ),
+      canonical: (ref) => Promise.resolve(ref),
+      serialize: (operation) => operation(),
+      setClaudeEnabled: async (_id, _enabled, validateCurrent) => {
+        terminalGuard = validateCurrent;
+        await validateCurrent?.();
+      },
+      parkCodex: () => Promise.resolve(),
+      restoreCodex: () => Promise.resolve(),
+      setMcpEnabled: () => Promise.resolve(),
+      remove: () => Promise.resolve(),
+      removeDeviceServer: () => Promise.resolve(),
+      prune: () => Promise.resolve(),
+      publish: () => Promise.resolve(),
+    });
+    const admission = { validateCurrent: jest.fn(() => Promise.resolve()) };
+
+    await expect(
+      service.setStatus({ target, status: 'available' }, admission),
+    ).resolves.toMatchObject({ success: true, errors: [] });
+    expect(terminalGuard).toBe(admission.validateCurrent);
+  });
+
+  it('hides scoped uninstall receipts while workspace scoping is unavailable', async () => {
+    const target = {
+      kind: 'collection' as const,
+      collectionId: 'organization-collection',
+    };
+    const preferences: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      pendingInstalledItemUninstalls: [
+        {
+          target,
+          refs: [target],
+          context: {
+            kind: 'organization',
+            organizationId: '11111111-1111-4111-8111-111111111111',
+          },
+        },
+      ],
+    };
+    const service = createInstalledItemStatusService({
+      readPreferences: () => Promise.resolve(preferences),
+      updatePreferences: () => Promise.resolve(preferences),
+      list: () => Promise.resolve([]),
+      scopeSelections: () =>
+        Promise.resolve(normalizePluginSelections(undefined)),
+      canonical: (ref) => Promise.resolve(ref),
+      serialize: (operation) => operation(),
+      setClaudeEnabled: () => Promise.resolve(),
+      parkCodex: () => Promise.resolve(),
+      restoreCodex: () => Promise.resolve(),
+      setMcpEnabled: () => Promise.resolve(),
+      remove: () => Promise.resolve(),
+      removeDeviceServer: () => Promise.resolve(),
+      prune: () => Promise.resolve(),
+      publish: () => Promise.resolve(),
+    });
+
+    await expect(service.listStatus(undefined)).resolves.toEqual({ items: [] });
+  });
+
+  it('replays an absent saved skill through its idempotent removal marker path', async () => {
+    const target = {
+      kind: 'skill' as const,
+      sourceId: 'github:owner/repo',
+      skillName: 'removed-skill',
+    };
+    let preferences: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      pendingInstalledItemUninstalls: [
+        { target, refs: [target], context: { kind: 'personal' } },
+      ],
+    };
+    const remove = jest.fn(() => Promise.resolve());
+    const service = createInstalledItemStatusService({
+      readPreferences: () => Promise.resolve(preferences),
+      updatePreferences: async (update) => {
+        preferences = { ...preferences, ...(await update(preferences)) };
+        return preferences;
+      },
+      list: () => Promise.resolve([]),
+      assertAbsent: () => Promise.resolve(),
+      scopeSelections: () =>
+        Promise.resolve(normalizePluginSelections(undefined)),
+      canonical: (ref) => Promise.resolve(ref),
+      serialize: (operation) => operation(),
+      setClaudeEnabled: () => Promise.resolve(),
+      parkCodex: () => Promise.resolve(),
+      restoreCodex: () => Promise.resolve(),
+      setMcpEnabled: () => Promise.resolve(),
+      remove,
+      removeDeviceServer: () => Promise.resolve(),
+      prune: () => Promise.resolve(),
+      publish: () => Promise.resolve(),
+    });
+
+    await expect(
+      service.uninstall({ target, context: { kind: 'personal' } }),
+    ).resolves.toMatchObject({ success: true, removed: [target] });
+    expect(remove).toHaveBeenCalledWith(
+      { ref: target, enabled: true, removable: true },
+      { kind: 'personal' },
+      undefined,
+    );
+    expect(preferences.pendingInstalledItemUninstalls).toEqual([]);
+  });
+});
+
+describe('CAN-7860 provider terminal admission', () => {
+  it('revalidates after the Claude settings read and before its CLI mutation', async () => {
+    write(healthy());
+    write(
+      { enabledPlugins: { 'p@m': false } },
+      path.join(root, 'settings.json'),
+    );
+    const validateCurrent = jest.fn(() =>
+      Promise.reject(new Error('Workspace scope changed.')),
+    );
+
+    await expect(
+      Reflect.apply(setClaudeInstalledItemEnabled, undefined, [
+        'p@m',
+        true,
+        validateCurrent,
+      ]),
+    ).rejects.toThrow('Workspace scope changed.');
+    expect(validateCurrent).toHaveBeenCalledTimes(1);
+    expect(runClaudeCliProcessOffMain).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['installCodexPlugin', [{ pluginName: 'p', marketplacePath: '/m' }]],
+    ['uninstallCodexPlugin', ['plugin-id']],
+  ] as const)(
+    'revalidates inside the Codex connection before %s dispatch',
+    async (operation, args) => {
+      const actual = jest.requireActual<typeof CodexMarketplaceService>(
+        '../codex-marketplace-service',
+      );
+      const validateCurrent = jest.fn(() =>
+        Promise.reject(new Error('Workspace scope changed.')),
+      );
+
+      await expect(
+        Reflect.apply(actual[operation], undefined, [...args, validateCurrent]),
+      ).rejects.toThrow('Workspace scope changed.');
+      expect(validateCurrent).toHaveBeenCalledTimes(1);
+      expect(codexPluginListRequest).not.toHaveBeenCalled();
+    },
+  );
+});
 jest.mock('../../lib/preferences-store', () => ({
   readPreferencesFile: jest.fn(),
   writePreferencesFile: jest.fn(),
@@ -181,6 +602,7 @@ jest.mock('../../lib/preferences-store', () => ({
   peekPreferencesLoadError: (): null => null,
 }));
 
+const repositoryRoot = path.resolve(__dirname, '../../../../../..');
 let root: string;
 let catalogPath: string;
 let indexPath: string;
@@ -354,6 +776,20 @@ beforeEach(() => {
     .mocked(readPreferencesFile)
     .mockResolvedValue({ ...DEFAULT_PREFERENCES });
 });
+/**
+ * Removes a test's temporary tree. A file written into it as the tree is
+ * removed leaves a directory non-empty for an instant, which a busy runner
+ * hits (CAN-8361): `rmSync` retries ENOTEMPTY, EBUSY and EPERM when asked.
+ */
+function removeTempTree(dir: string): void {
+  fs.rmSync(dir, {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 100,
+  });
+}
+
 afterEach(async () => {
   await flushMarketplaceSelectionPruneForTests();
   await settleDetachedWork();
@@ -362,7 +798,7 @@ afterEach(async () => {
   else process.env.CANOPY_DATA_DIR = previousDataDir;
   if (previousClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = previousClaudeDir;
-  fs.rmSync(root, { recursive: true, force: true });
+  removeTempTree(root);
 });
 
 describe('catalog persistence contract shared by desktop and pipeline execution (CAN-5878)', () => {
@@ -441,6 +877,836 @@ describe('catalog persistence contract shared by desktop and pipeline execution 
     fs.mkdirSync(path.dirname(index), { recursive: true });
     fs.writeFileSync(index, '{invalid json');
     await expect(installedItemService.listStatus()).rejects.toThrow();
+  });
+
+  test('legacy installed-item writes stay inside the captured host scope (CAN-7860)', async () => {
+    const { createInstalledItemStatusService } =
+      await import('../../installed-items/installed-item-status-service');
+    const record = {
+      ref: { kind: 'collection', collectionId: 'organization-only' } as const,
+      enabled: true,
+      removable: true,
+    };
+    let stored: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      globalPluginSelections: {
+        collectionIds: ['organization-only'],
+        pluginRefs: [],
+        skillRefs: [],
+        mcpServerRefs: [],
+      },
+    };
+    const service = createInstalledItemStatusService({
+      hostScope: () => ({ kind: 'personal' }),
+      readPreferences: () => Promise.resolve(stored),
+      updatePreferences: async (update) => {
+        stored = { ...stored, ...(await update(stored)) };
+        return stored;
+      },
+      list: (_target, context) =>
+        Promise.resolve(context?.kind === 'personal' ? [] : [record]),
+      scopeSelections: (_context, preferences) =>
+        Promise.resolve(
+          normalizePluginSelections(preferences.globalPluginSelections),
+        ),
+      canonical: (ref) => Promise.resolve(ref),
+      serialize: (operation) => operation(),
+      setClaudeEnabled: () => Promise.resolve(),
+      parkCodex: () => Promise.resolve(),
+      restoreCodex: () => Promise.resolve(),
+      setMcpEnabled: () => Promise.resolve(),
+      remove: () => Promise.resolve(),
+      removeDeviceServer: () => Promise.resolve(),
+      prune: () => Promise.resolve(),
+      publish: () => Promise.resolve(),
+    });
+
+    await expect(
+      service.setStatus({
+        target: record.ref,
+        status: 'available',
+      }),
+    ).resolves.toMatchObject({
+      success: false,
+      errors: [expect.objectContaining({ code: 'not_found' })],
+      snapshot: { items: [] },
+    });
+  });
+
+  test('organization skill status persists the owner required by saved-intent verification (CAN-7860)', async () => {
+    const { createInstalledItemStatusService } =
+      await import('../../installed-items/installed-item-status-service');
+    const organizationId = '11111111-1111-4111-8111-111111111111';
+    const target = {
+      kind: 'skill' as const,
+      sourceId: `org:${organizationId}`,
+      skillName: 'review-1a2b3c4d',
+    };
+    const record: InstalledItemRecord = {
+      ref: target,
+      enabled: true,
+      removable: true,
+    };
+    let preferences: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      globalPluginSelections: normalizePluginSelections(undefined),
+    };
+    const service = createInstalledItemStatusService({
+      readPreferences: () => Promise.resolve(preferences),
+      updatePreferences: async (update) => {
+        preferences = { ...preferences, ...(await update(preferences)) };
+        return preferences;
+      },
+      list: () => Promise.resolve([record]),
+      scopeSelections: (_context, stored) =>
+        Promise.resolve(
+          normalizePluginSelections(stored.globalPluginSelections),
+        ),
+      canonical: (ref) => Promise.resolve(ref),
+      serialize: (operation) => operation(),
+      setClaudeEnabled: () => Promise.resolve(),
+      parkCodex: () => Promise.resolve(),
+      restoreCodex: () => Promise.resolve(),
+      setMcpEnabled: () => Promise.resolve(),
+      remove: () => Promise.resolve(),
+      removeDeviceServer: () => Promise.resolve(),
+      prune: () => Promise.resolve(),
+      publish: () => Promise.resolve(),
+    });
+
+    await expect(
+      service.setStatus({ target, status: 'active' }),
+    ).resolves.toMatchObject({
+      success: true,
+      errors: [],
+      snapshot: {
+        items: [expect.objectContaining({ target, status: 'active' })],
+      },
+    });
+    expect(preferences.globalPluginSelections?.skillRefs).toEqual([
+      {
+        sourceId: target.sourceId,
+        skillName: target.skillName,
+        owner: { type: 'organization', organizationId },
+      },
+    ]);
+  });
+
+  test.each([
+    {
+      captured: { kind: 'personal' as const },
+      foreign: {
+        kind: 'organization' as const,
+        organizationId: '11111111-1111-4111-8111-111111111111',
+      },
+    },
+    {
+      captured: {
+        kind: 'organization' as const,
+        organizationId: '11111111-1111-4111-8111-111111111111',
+      },
+      foreign: { kind: 'personal' as const },
+    },
+  ])(
+    'does not disclose a $foreign.kind fallback when a legacy $captured.kind refresh fails',
+    async ({ captured, foreign }) => {
+      const { createInstalledItemStatusService } =
+        await import('../../installed-items/installed-item-status-service');
+      const foreignTarget = {
+        kind: 'collection' as const,
+        collectionId: `foreign-${foreign.kind}`,
+      };
+      const requestedTarget = {
+        kind: 'collection' as const,
+        collectionId: `requested-${captured.kind}`,
+      };
+      const foreignRecord = {
+        ref: foreignTarget,
+        enabled: true,
+        removable: true,
+      };
+      const calls: Array<WorkspaceContext | null | undefined> = [];
+      let capturedReads = 0;
+      const service = createInstalledItemStatusService({
+        hostScope: () => captured,
+        readPreferences: () => Promise.resolve(DEFAULT_PREFERENCES),
+        updatePreferences: () => Promise.resolve(DEFAULT_PREFERENCES),
+        list: (_target, context) => {
+          calls.push(context);
+          if (context === undefined) return Promise.resolve([foreignRecord]);
+          if (JSON.stringify(context) === JSON.stringify(captured)) {
+            capturedReads += 1;
+            if (capturedReads > 1)
+              return Promise.reject(new Error('Refresh failed'));
+            return Promise.resolve([]);
+          }
+          return Promise.resolve([foreignRecord]);
+        },
+        scopeSelections: () =>
+          Promise.resolve(normalizePluginSelections(undefined)),
+        canonical: (ref) => Promise.resolve(ref),
+        serialize: (operation) => operation(),
+        setClaudeEnabled: () => Promise.resolve(),
+        parkCodex: () => Promise.resolve(),
+        restoreCodex: () => Promise.resolve(),
+        setMcpEnabled: () => Promise.resolve(),
+        remove: () => Promise.resolve(),
+        removeDeviceServer: () => Promise.resolve(),
+        prune: () => Promise.resolve(),
+        publish: () => Promise.resolve(),
+      });
+
+      await expect(
+        service.setStatus({ target: requestedTarget, status: 'available' }),
+      ).resolves.toMatchObject({
+        success: false,
+        snapshot: { items: [] },
+      });
+      expect(calls).toEqual([captured, captured]);
+    },
+  );
+
+  test('installed-item status follows fresh chats in its scope and verifies picker writes independently (CAN-7860)', async () => {
+    const { installedItemService } =
+      await import('../../installed-items/installed-item-service');
+    write(healthy());
+    const claudePlugins = path.join(root, 'plugins');
+    fs.mkdirSync(claudePlugins, { recursive: true });
+    write(
+      {
+        version: 2,
+        plugins: {
+          'p@m': [{ scope: 'user', installPath: pluginPath }],
+        },
+      },
+      path.join(claudePlugins, 'installed_plugins.json'),
+    );
+    write(
+      { enabledPlugins: { 'p@m': true } },
+      path.join(root, 'settings.json'),
+    );
+    const organizationId = '11111111-1111-4111-8111-111111111111';
+    const scope = { kind: 'organization', organizationId } as const;
+    jest
+      .spyOn(cloudAccountStore, 'readCanopyCloudAccountWithStatus')
+      .mockResolvedValue({
+        status: 'ok',
+        entry: {
+          apiKey: 'csk_can7860',
+          capabilities: ['resource-context-v1'],
+          account: {
+            id: 'can-7860-account',
+            name: 'CAN-7860 account',
+            email: 'can-7860@example.test',
+            role: 'DEVELOPER',
+          },
+          organizations: [
+            {
+              id: organizationId,
+              name: 'Current organization',
+              role: 'MEMBER',
+              createdAt: '2026-11-25T00:00:00.000Z',
+              updatedAt: '2026-11-25T00:00:00.000Z',
+            },
+          ],
+          createdAt: '2026-11-25T00:00:00.000Z',
+          updatedAt: '2026-11-25T00:00:00.000Z',
+        },
+      });
+    const scopingContext = jest
+      .spyOn(workspaceContext, 'getWorkspaceScopingContext')
+      .mockReturnValue(scope);
+    const contextService = workspaceContext.getWorkspaceContextService();
+    const contextState = jest
+      .spyOn(contextService, 'getState')
+      .mockReturnValue({
+        context: scope,
+        revision: 1,
+        organizations: [
+          { id: organizationId, name: 'Current organization', role: 'MEMBER' },
+        ],
+      });
+    jest.spyOn(contextService, 'personalOrganizationId').mockReturnValue(null);
+    jest
+      .spyOn(accountCatalog, 'accountMcpConnectionsEnabled')
+      .mockReturnValue(true);
+    jest
+      .spyOn(mcpConnections, 'accountMcpConnectionsEditable')
+      .mockResolvedValue(true);
+    const connection = (
+      id: string,
+      status: AccountMcpConnection['status'] = 'CONNECTED',
+    ): AccountMcpConnection => ({
+      id,
+      serverKey: id,
+      configId: 'default',
+      displayName: id,
+      status,
+      routeId: 'route',
+      enabledTools: ['read'],
+      kind: 'CURATED',
+    });
+    const accounts = [
+      connection('in-project', 'REAUTH_REQUIRED'),
+      connection('in-collection'),
+      connection('disabled-collection'),
+      connection('pending-collection'),
+      connection('denied-collection'),
+      connection('damaged-collection'),
+      connection('global-only'),
+      connection('other-account'),
+      connection('unauthorized-organization-account'),
+      connection('revoked-project-account'),
+      connection('former-organization-account'),
+      connection('unverified-project-account'),
+      { ...connection('off'), enabled: false },
+      connection('pending', 'PENDING'),
+      connection('disconnected', 'DISCONNECTED'),
+      { ...connection('cancelled', 'PENDING'), lastError: 'access_denied' },
+      connection('no-config'),
+    ];
+    jest
+      .spyOn(mcpConnections, 'listAccountMcpConnections')
+      .mockResolvedValue(accounts);
+    const updateConnection = jest
+      .spyOn(mcpConnections, 'updateAccountMcpConnection')
+      .mockImplementation((id, update) => {
+        const account = accounts.find((candidate) => candidate.id === id);
+        if (!account)
+          return Promise.reject(new Error('Unknown fixture account'));
+        Object.assign(account, update);
+        return Promise.resolve(account);
+      });
+    const selections = (
+      mcpServerRefs: ChatTabPluginSelections['mcpServerRefs'],
+    ): ChatTabPluginSelections => ({
+      collectionIds: [],
+      pluginRefs: [],
+      skillRefs: [],
+      mcpServerRefs,
+    });
+    const ref = (serverId: string): { serverId: string; configId: string } => ({
+      serverId,
+      configId: 'default',
+    });
+    const disabledCollectionId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const pendingCollectionId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    let preferences: PreferencesData = {
+      ...DEFAULT_PREFERENCES,
+      disabledInstalledItems: [
+        installedItemKey({
+          kind: 'collection',
+          collectionId: disabledCollectionId,
+        }),
+      ],
+      globalPluginSelections: selections([
+        ref('account:global-only'),
+        ref('off'),
+        ref('pending'),
+        ref('disconnected'),
+        ref('cancelled'),
+      ]),
+    };
+    jest
+      .mocked(readPreferencesFile)
+      .mockImplementation(() => Promise.resolve(preferences));
+    jest.mocked(updatePreferencesFile).mockImplementation(async (update) => {
+      preferences = { ...preferences, ...(await update(preferences)) };
+      return preferences;
+    });
+
+    const idA = 'can-7860-project-a';
+    const idB = 'can-7860-project-b';
+    const idC = 'can-7860-project-c';
+    const idD = 'can-7860-project-d';
+    const idE = 'can-7860-project-revoked';
+    const index = pluginPaths.getWorkspaceIndexFilePath();
+    fs.mkdirSync(path.dirname(index), { recursive: true });
+    write(
+      {
+        version: 1,
+        workspaces: [idA, idB, idC, idD, idE].map((id, order) => ({
+          id,
+          name: id,
+          type: 'cowork',
+          color: 'blue',
+          collapsed: false,
+          order,
+        })),
+      },
+      index,
+    );
+    const owner = {
+      type: 'organization' as const,
+      organizationId,
+      projectId: '22222222-2222-4222-8222-222222222222',
+      instanceId: '33333333-3333-4333-8333-333333333333',
+      bindingGeneration: 1,
+    };
+    const organizationRef = {
+      ...ref('other-account'),
+      owner: { type: 'organization', organizationId },
+    } as const;
+    const unauthorizedOrganizationRef = {
+      ...ref('unauthorized-organization-account'),
+      owner: { type: 'organization', organizationId },
+    } as const;
+    const organizationSelections: ChatTabPluginSelections = {
+      ...selections([organizationRef]),
+      pluginRefs: [
+        {
+          marketplaceId: 'm',
+          pluginName: 'p',
+          owner: { type: 'organization', organizationId },
+        },
+      ],
+    };
+    const organizationLayer = {
+      layer: organizationSelections,
+      allowed: { organizationId, selections: organizationSelections },
+      items: [],
+    };
+    let rejectProjectLayer = false;
+    jest
+      .spyOn(organizationCapabilities, 'organizationLayerForWorkspace')
+      .mockImplementation((id) =>
+        Promise.resolve(id === idA ? organizationLayer : undefined),
+      );
+    jest
+      .spyOn(organizationCapabilities, 'cachedOrganizationLayerForWorkspace')
+      .mockImplementation((id) =>
+        rejectProjectLayer && id === idB
+          ? Promise.reject(new Error('organization transport failed'))
+          : Promise.resolve(
+              id === idA ? organizationLayer : id === idE ? null : undefined,
+            ),
+      );
+    const collectionId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const deniedCollectionId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const damagedCollectionId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const collectionFile =
+      pluginPaths.getCollectionConfigFilePath(collectionId);
+    fs.mkdirSync(path.dirname(collectionFile), { recursive: true });
+    const collection = (
+      id: string,
+      serverId: string,
+    ): { version: 2; collection: object } => ({
+      version: 2,
+      collection: {
+        id,
+        name: serverId,
+        description: '',
+        skills: [],
+        plugins: [],
+        mcpServers: [ref(serverId)],
+        updatedAt: '2026-11-25T00:00:00.000Z',
+      },
+    });
+    write(
+      {
+        ...collection(collectionId, 'in-collection'),
+        collection: {
+          ...collection(collectionId, 'in-collection').collection,
+          mcpServers: [ref('in-collection'), unauthorizedOrganizationRef],
+        },
+      },
+      collectionFile,
+    );
+    write(
+      collection(disabledCollectionId, 'disabled-collection'),
+      pluginPaths.getCollectionConfigFilePath(disabledCollectionId),
+    );
+    write(
+      collection(pendingCollectionId, 'pending-collection'),
+      pluginPaths.getCollectionConfigFilePath(pendingCollectionId),
+    );
+    write(
+      collection(deniedCollectionId, 'denied-collection'),
+      pluginPaths.getCollectionConfigFilePath(deniedCollectionId),
+    );
+    fs.writeFileSync(
+      pluginPaths.getCollectionConfigFilePath(damagedCollectionId),
+      '{invalid json',
+    );
+    write(
+      {
+        version: 2,
+        entrySchema: 2,
+        memberCountsSchema: 1,
+        authorLinkSchema: 1,
+        collections: [
+          [collectionId, 'in-collection'],
+          [disabledCollectionId, 'disabled-collection'],
+          [pendingCollectionId, 'pending-collection'],
+          [deniedCollectionId, 'denied-collection'],
+          [damagedCollectionId, 'damaged-collection'],
+        ].map(([id, name]) => ({
+          id,
+          name,
+          description: '',
+          updatedAt: '2026-11-25T00:00:00.000Z',
+          skillCount: 0,
+          pluginCount: 0,
+          mcpServerCount: 1,
+          hasExistingShare: false,
+        })),
+      },
+      pluginPaths.getCollectionsIndexFilePath(),
+    );
+    const projectSelections: ChatTabPluginSelections = {
+      ...selections([ref('in-project'), organizationRef]),
+      collectionIds: [
+        collectionId,
+        disabledCollectionId,
+        pendingCollectionId,
+        deniedCollectionId,
+      ],
+    };
+    const seedProject = (id: string, config: object): void => {
+      const file = pluginPaths.getWorkspaceConfigPath(id);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      write({ version: 1, type: 'cowork', repos: [], ...config }, file);
+    };
+    seedProject(idA, { owner, defaultPluginSelections: projectSelections });
+    seedProject(idB, {
+      owner,
+      defaultPluginSelections: selections([ref('unverified-project-account')]),
+    });
+    seedProject(idC, {
+      disabledGlobalPluginSelections: { mcpServerRefs: [ref('global-only')] },
+    });
+    seedProject(idD, {
+      owner: {
+        ...owner,
+        organizationId: '44444444-4444-4444-8444-444444444444',
+      },
+      defaultPluginSelections: selections([ref('former-organization-account')]),
+    });
+    seedProject(idE, {
+      owner,
+      defaultPluginSelections: selections([ref('revoked-project-account')]),
+    });
+    const freshChat = (
+      projectId: string,
+    ): ReturnType<typeof resolveEffectiveChatPluginContext> =>
+      resolveEffectiveChatPluginContext(
+        undefined,
+        { projectId, worktreeId: '', chatId: '' },
+        { chatTombstones: {}, inheritsProjectDefaults: true },
+      );
+    expect((await freshChat(idA)).selections.mcpServerRefs).toEqual(
+      expect.arrayContaining([ref('in-project'), organizationRef]),
+    );
+    const resolvedProjectSelections = await resolveEffectivePluginSelectionRefs(
+      (await freshChat(idA)).selections,
+      [],
+      idA,
+      {
+        ...preferences,
+        pendingInstalledItemUninstalls: [
+          {
+            target: {
+              kind: 'collection',
+              collectionId: pendingCollectionId,
+            },
+            refs: [
+              {
+                kind: 'collection',
+                collectionId: pendingCollectionId,
+              },
+            ],
+          },
+        ],
+      },
+    );
+    expect(
+      resolvedProjectSelections.mcpServerRefs.some(
+        ({ serverId, configId }) =>
+          serverId === 'in-collection' && configId === 'default',
+      ),
+    ).toBe(true);
+    expect(
+      resolvedProjectSelections.mcpServerRefs.some(
+        ({ serverId }) => serverId === 'unauthorized-organization-account',
+      ),
+    ).toBe(false);
+    expect(
+      resolvedProjectSelections.mcpServerRefs.some(
+        ({ serverId }) => serverId === 'pending-collection',
+      ),
+    ).toBe(false);
+    expect(resolvedProjectSelections.sharedConnectionRefs).toContainEqual({
+      serverId: 'unauthorized-organization-account',
+      configId: 'default',
+      organizationId,
+    });
+    const skippedMcp = await resolveSessionPlugins(
+      selections([unauthorizedOrganizationRef]),
+      idA,
+      'worktree',
+      'chat',
+      {
+        skipMcpServers: true,
+        claudeModAdmissionContext: undefined,
+        preferences,
+      },
+    );
+    expect(skippedMcp.warnings).not.toContain(
+      'Shared connections skipped: the local proxy is unavailable.',
+    );
+    expect((await freshChat(idB)).selections.mcpServerRefs).toContainEqual(
+      ref('unverified-project-account'),
+    );
+    expect((await freshChat(idC)).selections.mcpServerRefs).not.toContainEqual(
+      ref('global-only'),
+    );
+    const { createResourceInstallReceiptsStore } =
+      await import('../../lib/resource-install-receipts');
+    await createResourceInstallReceiptsStore('former-account').record({
+      family: 'collections',
+      remoteId: 'denied-remote-collection',
+      localResourceIds: [deniedCollectionId],
+      shareScope: 'organization',
+      ownerContext: {
+        kind: 'organization',
+        organizationId: '44444444-4444-4444-8444-444444444444',
+      },
+      hash: 'denied-collection-hash',
+      authorizedAt: '2026-11-25T00:00:00.000Z',
+    });
+    seedProject(idA, {
+      owner,
+      defaultPluginSelections: {
+        ...projectSelections,
+        collectionIds: [
+          ...projectSelections.collectionIds,
+          damagedCollectionId,
+        ],
+      },
+    });
+    await expect(
+      collectionStore.readCollectionConfigForContext(collectionId, scope),
+    ).resolves.toMatchObject({ collection: { id: collectionId } });
+
+    const accountStatus = (
+      snapshot: InstalledItemSnapshot,
+    ): Partial<Record<string, InstalledItemStatus | null>> =>
+      Object.fromEntries(
+        snapshot.items.flatMap(({ target, status }) =>
+          target.kind === 'account-mcp' ? [[target.connectionId, status]] : [],
+        ),
+      );
+    const pluginStatus = (
+      snapshot: InstalledItemSnapshot,
+    ): InstalledItemStatus | null | undefined =>
+      snapshot.items.find(
+        ({ target }) =>
+          target.kind === 'plugin' &&
+          target.marketplaceId === 'm' &&
+          target.pluginName === 'p',
+      )?.status;
+    const savedBefore = JSON.stringify(preferences);
+    const validCollectionFile = JSON.parse(
+      fs.readFileSync(collectionFile, 'utf8'),
+    ) as { collection: { mcpServers: unknown[] } };
+    write(
+      {
+        ...validCollectionFile,
+        collection: {
+          ...validCollectionFile.collection,
+          mcpServers: [null, ...validCollectionFile.collection.mcpServers],
+        },
+      },
+      collectionFile,
+    );
+    rejectProjectLayer = true;
+    const organizationSnapshot = await installedItemService.listStatus();
+    rejectProjectLayer = false;
+    write(validCollectionFile, collectionFile);
+    expect(accountStatus(organizationSnapshot)).toEqual({
+      'in-project': 'active',
+      'in-collection': 'active',
+      'disabled-collection': 'available',
+      'pending-collection': 'active',
+      'denied-collection': 'available',
+      'damaged-collection': 'available',
+      'global-only': 'available',
+      'other-account': 'available',
+      'unauthorized-organization-account': 'available',
+      'revoked-project-account': 'available',
+      'former-organization-account': 'available',
+      'unverified-project-account': 'available',
+      off: 'disabled',
+      pending: 'available',
+      disconnected: 'available',
+      cancelled: 'available',
+      'no-config': 'available',
+    });
+    expect(pluginStatus(organizationSnapshot)).toBe('active');
+    expect(
+      organizationSnapshot.items.some(
+        ({ target }) =>
+          target.kind === 'collection' && target.collectionId === collectionId,
+      ),
+    ).toBe(true);
+    expect(
+      organizationSnapshot.items.some(
+        ({ target }) =>
+          target.kind === 'collection' &&
+          target.collectionId === deniedCollectionId,
+      ),
+    ).toBe(false);
+    const personalSnapshot = await installedItemService.listStatus({
+      kind: 'personal',
+    });
+    expect(accountStatus(personalSnapshot)).toMatchObject({
+      'in-project': 'available',
+      'global-only': 'active',
+    });
+    expect(
+      personalSnapshot.items.some(
+        ({ target }) =>
+          target.kind === 'collection' &&
+          target.collectionId === deniedCollectionId,
+      ),
+    ).toBe(false);
+    contextState.mockReturnValue({
+      context: { kind: 'personal' },
+      revision: 2,
+      organizations: [],
+    });
+    expect(
+      accountStatus(await installedItemService.listStatus(null)),
+    ).toMatchObject({
+      'in-project': 'active',
+      'in-collection': 'active',
+      'global-only': 'active',
+      'former-organization-account': 'available',
+    });
+    expect(
+      accountStatus(
+        await installedItemService.listStatus({
+          kind: 'organization',
+          organizationId: '44444444-4444-4444-8444-444444444444',
+        }),
+      ),
+    ).toMatchObject({ 'in-project': 'available', 'global-only': 'available' });
+    expect(JSON.stringify(preferences)).toBe(savedBefore);
+    expect(updateConnection).not.toHaveBeenCalled();
+
+    const missingPendingCollectionId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    preferences = {
+      ...preferences,
+      pendingInstalledItemUninstalls: [
+        {
+          target: {
+            kind: 'collection',
+            collectionId: missingPendingCollectionId,
+          },
+          refs: [
+            {
+              kind: 'collection',
+              collectionId: missingPendingCollectionId,
+            },
+          ],
+          context: scope,
+        },
+      ],
+    };
+    const hasMissingPendingCollection = ({
+      items,
+    }: InstalledItemSnapshot): boolean =>
+      items.some(
+        ({ target }) =>
+          target.kind === 'collection' &&
+          target.collectionId === missingPendingCollectionId,
+      );
+    expect(
+      hasMissingPendingCollection(await installedItemService.listStatus(scope)),
+    ).toBe(true);
+    expect(
+      hasMissingPendingCollection(
+        await installedItemService.listStatus({ kind: 'personal' }),
+      ),
+    ).toBe(false);
+    preferences = { ...preferences, pendingInstalledItemUninstalls: [] };
+
+    const persistedActive = await installedItemService.setStatus({
+      target: { kind: 'account-mcp', connectionId: 'in-project' },
+      status: 'active',
+    });
+    expect(persistedActive).toMatchObject({ success: true, errors: [] });
+    expect(accountStatus(persistedActive.snapshot)['in-project']).toBe(
+      'active',
+    );
+    expect(preferences.globalPluginSelections?.mcpServerRefs).toContainEqual(
+      ref('in-project'),
+    );
+    scopingContext.mockReturnValue(undefined);
+    const available = await installedItemService.setStatus(
+      {
+        target: { kind: 'account-mcp', connectionId: 'in-project' },
+        status: 'available',
+      },
+      {
+        requestedScope: null,
+        validateCurrent: () => Promise.resolve(),
+      },
+    );
+    scopingContext.mockReturnValue(scope);
+    expect(available).toMatchObject({ success: true, errors: [] });
+    expect(accountStatus(available.snapshot)['in-project']).toBe('active');
+    const active = await installedItemService.setStatus({
+      target: { kind: 'account-mcp', connectionId: 'global-only' },
+      status: 'active',
+    });
+    expect(active).toMatchObject({ success: true, errors: [] });
+    expect(accountStatus(active.snapshot)['global-only']).toBe('available');
+    expect(preferences.globalPluginSelections?.mcpServerRefs).toContainEqual(
+      ref('global-only'),
+    );
+    preferences = {
+      ...preferences,
+      globalPluginSelections: {
+        ...normalizePluginSelections(preferences.globalPluginSelections),
+        mcpServerRefs: [
+          ...(preferences.globalPluginSelections?.mcpServerRefs ?? []),
+          { serverId: 'global-only', configId: 'obsolete' },
+        ],
+      },
+    };
+    const staleAvailable = await installedItemService.setStatus({
+      target: { kind: 'account-mcp', connectionId: 'global-only' },
+      status: 'available',
+    });
+    expect(staleAvailable).toMatchObject({ success: true, errors: [] });
+    expect(accountStatus(staleAvailable.snapshot)['global-only']).toBe(
+      'available',
+    );
+    expect(
+      preferences.globalPluginSelections?.mcpServerRefs,
+    ).not.toContainEqual({ serverId: 'global-only', configId: 'obsolete' });
+    await installedItemService.setStatus({
+      target: { kind: 'account-mcp', connectionId: 'global-only' },
+      status: 'active',
+    });
+    expect((await freshChat(idA)).selections.mcpServerRefs).toEqual(
+      expect.arrayContaining([ref('in-project'), organizationRef]),
+    );
+    expect(accounts[0]).toMatchObject({
+      status: 'REAUTH_REQUIRED',
+      enabledTools: ['read'],
+    });
+    jest.mocked(updatePreferencesFile).mockResolvedValueOnce(preferences);
+    await expect(
+      installedItemService.setStatus({
+        target: { kind: 'account-mcp', connectionId: 'global-only' },
+        status: 'available',
+      }),
+    ).resolves.toMatchObject({
+      success: false,
+      errors: [{ code: 'provider_pending' }],
+    });
   });
 
   test('installed-item management keeps working on a damaged catalog (CAN-4481)', async () => {
@@ -1844,7 +3110,7 @@ describe('catalog persistence contract shared by desktop and pipeline execution 
         if (index.state === 'valid')
           expect(index.data.entries['m/p']).toBeUndefined();
       } finally {
-        fs.rmSync(base, { recursive: true, force: true });
+        removeTempTree(base);
       }
     },
   );
@@ -2533,7 +3799,7 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
   });
   afterEach(async () => {
     await settleDetachedWork();
-    fs.rmSync(marketplaceRoot, { recursive: true, force: true });
+    removeTempTree(marketplaceRoot);
   });
   function cloneFixture(installedName = 'p'): void {
     jest.mocked(getHeadCommitSha).mockResolvedValue(head);
@@ -4346,6 +5612,28 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
     const row = catalog().marketplaces[0].plugins[0];
     expect(row.cachePath).toBeUndefined();
     expect(row.provenance).toBeUndefined();
+  });
+
+  test('uninstall revalidates inside the cache lock before retiring an installed copy', async () => {
+    write(baseCatalog());
+    marketplaceFixture('owner/p');
+    cloneFixture('installed-name');
+    await install();
+    const beforeCatalog = fs.readFileSync(catalogPath);
+    const beforeIndex = fs.readFileSync(indexPath);
+    const installedPath = index().entries['m/p'].cachePath;
+    const validateCurrent = jest.fn(() =>
+      Promise.reject(new Error('Workspace scope changed.')),
+    );
+
+    await expect(
+      removeInstalledPluginCache('m', 'installed-name', validateCurrent),
+    ).rejects.toThrow('Workspace scope changed.');
+
+    expect(validateCurrent).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(catalogPath)).toEqual(beforeCatalog);
+    expect(fs.readFileSync(indexPath)).toEqual(beforeIndex);
+    expect(installedPath && fs.existsSync(installedPath)).toBe(true);
   });
 
   test.each(['./local', 'owner/shared'])(
@@ -9287,6 +10575,74 @@ describe('downloaded copy provenance and retirement (CAN-4481 R31b)', () => {
     });
     expect(fs.existsSync(copy)).toBe(false);
   });
+
+  test('a reader in another process protects the copy it observed until it exits (CAN-7843)', async () => {
+    marketplaceFixture('owner/p');
+    const copy = path.join(root, 'plugin-cache', 'reader-1234abcd');
+    fs.mkdirSync(copy, { recursive: true });
+    fs.writeFileSync(path.join(copy, 'payload'), 'keep');
+    const observed = baseCatalog();
+    observed.marketplaces[0].plugins[0].cachePath = copy;
+    write(observed);
+    const catalogReader = path.join(
+      repositoryRoot,
+      'packages/execution-engine/src/node/plugins/catalog-read-health.ts',
+    );
+    // A headless pipeline host's catalog read, in a process of its own.
+    const reader = spawn(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '-e',
+        [
+          `const { readPluginCatalog } = require(${JSON.stringify(catalogReader)});`,
+          `if (readPluginCatalog(process.env.READER_CATALOG).state !== 'valid') process.exit(2);`,
+          `process.stdin.resume();`,
+        ].join('\n'),
+      ],
+      {
+        cwd: repositoryRoot,
+        env: { ...process.env, READER_CATALOG: catalogPath },
+        stdio: ['pipe', 'ignore', 'inherit'],
+      },
+    );
+    const exited = new Promise<number | null>((settle) =>
+      reader.once('exit', settle),
+    );
+    const leases = path.join(root, 'plugin-copy-readers');
+    const leasedByReader = (name: string): boolean =>
+      name.startsWith(`${String(reader.pid)}-`);
+    try {
+      const leased = (): boolean =>
+        fs.existsSync(leases) && fs.readdirSync(leases).some(leasedByReader);
+      for (const deadline = Date.now() + 30_000; !leased(); ) {
+        if (reader.exitCode !== null || Date.now() > deadline)
+          throw new Error(`reader never leased (exit ${reader.exitCode})`);
+        await new Promise((tick) => setTimeout(tick, 50));
+      }
+      write(baseCatalog());
+      const retired = [{ cachePath: copy, retiredAt: '2000-01-01T00:00:00Z' }];
+      write({ version: 1, entries: {}, retired }, indexPath);
+      await jest.isolateModulesAsync(async () => {
+        await refreshedInIsolatedLifetime();
+        expect(fs.readFileSync(path.join(copy, 'payload'), 'utf8')).toBe(
+          'keep',
+        );
+        expect(index().retired).toEqual(retired);
+        reader.stdin?.end();
+        expect(await exited).toBe(0);
+        // Same sweeping lifetime: only the reader's exit changed.
+        await refreshedInIsolatedLifetime();
+        expect(fs.existsSync(copy)).toBe(false);
+        expect(index().retired).toEqual([]);
+        expect(fs.readdirSync(leases).filter(leasedByReader)).toEqual([]);
+      });
+    } finally {
+      reader.kill();
+      await exited;
+    }
+  }, 60_000);
 
   test('a recovered shared read during cleanup protects the next copy before removal', async () => {
     write(baseCatalog());

@@ -146,16 +146,8 @@ export function ProviderKeyRow({
   const [removeOpen, setRemoveOpen] = useState(false);
   const busyRef = useRef(false);
   const editButtonRef = useRef<HTMLButtonElement>(null);
-  const mountedRef = useRef(true);
   const inputRef = useRef<HTMLInputElement>(null);
   const errorId = useId();
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return (): void => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   useEffect(() => {
     if (editing) inputRef.current?.focus();
@@ -171,7 +163,9 @@ export function ProviderKeyRow({
     setError(null);
     try {
       const outcome = await call();
-      if (!mountedRef.current) return outcome.ok;
+      // Applied whether or not the row is on screen: a desktop Settings page
+      // keeps it mounted and hidden, and shows it again with this state. The
+      // typed key must not stay in it after the save that used it.
       if (outcome.ok) {
         setKey('');
         setEditing(false);
@@ -181,7 +175,7 @@ export function ProviderKeyRow({
       return outcome.ok;
     } finally {
       busyRef.current = false;
-      if (mountedRef.current) setBusy(null);
+      setBusy(null);
     }
   };
 
@@ -351,7 +345,7 @@ export function ProviderKeyRow({
             // On success the row drops back to Connect; on failure the dialog
             // stays open with the reason.
             void run('remove', onRemove).then((removed) => {
-              if (removed && mountedRef.current) setRemoveOpen(false);
+              if (removed) setRemoveOpen(false);
             })
           }
         />

@@ -2,54 +2,91 @@
 
 import {
   memo,
-  useCallback,
+  useId,
   useMemo,
   useState,
   type JSX,
   type ReactNode,
 } from 'react';
 import type { AutomationsPanelVariant } from '@canopy/protocol/panels';
-import { WORKTREE_UNIT_LABEL } from '@canopy/protocol';
+import { ORCHESTRATOR_LABEL, WORKTREE_UNIT_LABEL } from '@canopy/protocol';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import type {
+  WorkflowsPanelBotView,
   WorkflowsPanelScope,
   WorkflowsPanelIntent,
+  WorkflowsPanelMakerLine,
+  WorkflowsPanelRowPlace,
+  WorkflowsPanelTarget,
   WorkflowsPanelUpcomingEntry as UpcomingEntry,
   WorkflowsPanelLibraryRow as LibraryRow,
   WorkflowsPanelRunRow as WorkflowRunRow,
   WorkflowsPanelRunStatus as WorkflowRunStatus,
   WorkflowsPanelTypeFilter as LibraryTypeFilter,
+  WorkflowsPanelWorkspace,
 } from '@canopy/app-core';
 import { useCanopyClient, useWorkflowsPanelFeed } from '@canopy/app-state';
 import {
   Surface,
-  Badge,
+  BotGlyph,
   Button,
   Notice,
   NoticeButton,
-  DataTable,
   ListRow,
+  ProjectAvatarBadge,
   SearchField,
   SegmentedControl,
+  TabBar,
   Tooltip,
   ControlButton,
-  Count,
   EmptyState,
-  type DataTableColumn,
-  type BadgeTone,
+  useBotIdentity,
+  type TabBarItem,
 } from '@canopy/ui-shared/components';
 import {
   BranchIcon,
   BulletListIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
+  CircleCheckIcon,
+  CircleDashedIcon,
+  CircleStopIcon,
+  CircleXIcon,
   PlayCircleIcon,
   PlusIcon,
   ScheduleIcon,
+  WatcherEyeIcon,
+  WorkflowIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { WORKFLOW_KIND_LABELS } from '@canopy/ui-shared/lib/workflow-labels';
+import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { WORKFLOWS_TAB_LABELS } from '@canopy/ui-shared/lib';
 import { WORKFLOW_RUN_STATUS_LABELS } from './workflow-run-model';
 
-type SectionId = 'upcoming' | 'overview' | 'completed';
+/** The panel's tabs, in the Workflows page's order (Runs | Schedule | Library). */
+type PanelTab = 'runs' | 'schedule' | 'library';
+
+const PANEL_TABS: readonly PanelTab[] = ['runs', 'schedule', 'library'];
+
+/** Same labels and icons as the Workflows page's tab bar. */
+const PANEL_TAB_LABELS: Readonly<Record<PanelTab, string>> = {
+  runs: WORKFLOWS_TAB_LABELS.workflows,
+  schedule: WORKFLOWS_TAB_LABELS['workflows-schedule'],
+  library: WORKFLOWS_TAB_LABELS['workflows-library'],
+};
+
+const PANEL_TAB_ICONS: Readonly<Record<PanelTab, JSX.Element>> = {
+  runs: <PlayCircleIcon size="sm" />,
+  schedule: <ScheduleIcon size="sm" />,
+  library: <BulletListIcon size="sm" />,
+};
+
+/** A one-list preset shows that list alone, with no tab bar. */
+const PRESET_TABS: Readonly<
+  Record<Exclude<AutomationsPanelVariant, 'full'>, PanelTab>
+> = {
+  upcoming: 'schedule',
+  overview: 'library',
+  completed: 'runs',
+};
 
 export interface AutomationsPanelProps {
   readonly panelId: string;
@@ -60,59 +97,163 @@ export interface AutomationsPanelProps {
   readonly onNavigate?: () => void;
 }
 
-/** Collapsible header + body in the `full` variant; body-only in presets. */
-function PanelSectionShell({
-  id,
-  title,
-  icon,
-  count,
-  collapsible,
-  collapsed,
-  onToggle,
-  children,
+function EmptyRow({
+  label,
+  testId,
 }: {
-  id: SectionId;
-  title: string;
-  icon: ReactNode;
-  count: number;
-  collapsible: boolean;
-  collapsed: boolean;
-  onToggle: (id: SectionId) => void;
-  children: ReactNode;
+  label: string;
+  testId: string;
 }): JSX.Element {
-  if (!collapsible) {
-    return <div className="flex min-h-0 flex-col">{children}</div>;
-  }
   return (
-    <div className="flex min-h-0 flex-col">
-      <ControlButton
-        type="button"
-        onClick={(): void => onToggle(id)}
-        aria-expanded={!collapsed}
-        data-testid={`automations-panel-section-${id}`}
-        presentation="automation-section-toggle"
-      >
-        {collapsed ? (
-          <ChevronRightIcon size="sm" aria-hidden="true" />
-        ) : (
-          <ChevronDownIcon size="sm" aria-hidden="true" />
-        )}
-        {icon}
-        <span>{title}</span>
-        <Count value={count} />
-      </ControlButton>
-      {!collapsed && children}
-    </div>
-  );
-}
-
-function EmptyRow({ label }: { label: string }): JSX.Element {
-  return (
-    <div className="px-3 py-3 text-xs fg-secondary">
+    <div className="px-3 py-3 text-xs fg-secondary" data-testid={testId}>
       <span>{label}</span>
     </div>
   );
 }
+
+/** A Bot's display name: the directory's, the built-in Bot's, or "a Bot". */
+function useBotName(botId: string | undefined): string | undefined {
+  const identity = useBotIdentity(botId);
+  if (botId === undefined) return undefined;
+  return (
+    identity?.name ??
+    (botId === APP_ADVISOR_BOT_ID ? ORCHESTRATOR_LABEL : undefined)
+  );
+}
+
+/** The header's mark: the project's avatar, or the Bot's glyph. */
+function ScopeMark({
+  workspace,
+}: {
+  readonly workspace: WorkflowsPanelWorkspace;
+}): JSX.Element {
+  const identity = useBotIdentity(
+    workspace.kind === 'bot' ? workspace.botId : undefined,
+  );
+  if (workspace.kind === 'bot')
+    return (
+      <BotGlyph value={identity?.glyph ?? { kind: 'default' }} size="xs" />
+    );
+  return (
+    <ProjectAvatarBadge
+      kind={workspace.badge}
+      size="sm"
+      {...(workspace.color !== undefined ? { color: workspace.color } : {})}
+      {...(workspace.temporary ? { temporary: true } : {})}
+      testIdSuffix="-automations-panel"
+    />
+  );
+}
+
+/** A row's target, named: a Bot, a project, or several places. */
+function TargetText({
+  target,
+}: {
+  readonly target: WorkflowsPanelTarget;
+}): JSX.Element {
+  const botName = useBotName(target.kind === 'bot' ? target.botId : undefined);
+  if (target.kind === 'several') return <span>Several places</span>;
+  if (target.kind === 'bot') {
+    // An unnamed Bot reads as the Library reads it.
+    const name = botName ?? 'a Bot';
+    return <span>{name}</span>;
+  }
+  // A project's title is user-authored, so session replay masks it.
+  return target.name === undefined ? (
+    <span>another project</span>
+  ) : (
+    <span className={REPLAY_MASK_CLASS}>{target.name}</span>
+  );
+}
+
+/** "Made by …" or "Added by …", worded as the Library words it (BOTS-17). */
+function MakerText({
+  maker,
+}: {
+  readonly maker: WorkflowsPanelMakerLine;
+}): JSX.Element {
+  const by = maker.by;
+  const botName = useBotName(by.kind === 'bot' ? by.botId : undefined);
+  let who: ReactNode;
+  if (by.kind === 'you') who = 'you';
+  else if (by.kind === 'bot') who = botName ?? 'a Bot';
+  else if (by.projectName === undefined) who = 'an agent';
+  else
+    who = (
+      <>
+        an agent in <span className={REPLAY_MASK_CLASS}>{by.projectName}</span>
+      </>
+    );
+  return (
+    <span data-testid="automations-panel-row-maker">
+      {maker.line === 'made' ? 'Made by' : 'Added by'} {who}
+    </span>
+  );
+}
+
+/**
+ * The one detail line every row shares (BOTS-19): what the row is, where it
+ * runs when that is not this workspace, and who made it, joined by dots.
+ */
+function RowDetail({
+  lead,
+  place,
+  tail,
+}: {
+  readonly lead?: ReactNode;
+  readonly place: WorkflowsPanelRowPlace;
+  readonly tail?: ReactNode;
+}): JSX.Element | null {
+  const parts: Array<{ key: string; node: ReactNode }> = [];
+  if (lead !== undefined) parts.push({ key: 'lead', node: lead });
+  if (place.target !== undefined)
+    parts.push({
+      key: 'target',
+      node: (
+        <span data-testid="automations-panel-row-target">
+          <TargetText target={place.target} />
+        </span>
+      ),
+    });
+  if (place.maker !== undefined)
+    parts.push({ key: 'maker', node: <MakerText maker={place.maker} /> });
+  if (tail !== undefined) parts.push({ key: 'tail', node: tail });
+  if (parts.length === 0) return null;
+  return (
+    <span className="block min-w-0 truncate">
+      {parts.map((part, index) => (
+        <span key={part.key}>
+          {index > 0 ? ' · ' : null}
+          {part.node}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+/** The leading mark of a Schedule or Library row: its Bot, or its kind. */
+function TargetMark({
+  target,
+  fallback,
+}: {
+  readonly target: WorkflowsPanelTarget | undefined;
+  readonly fallback: ReactNode;
+}): JSX.Element {
+  const identity = useBotIdentity(
+    target?.kind === 'bot' ? target.botId : undefined,
+  );
+  if (target?.kind === 'bot')
+    return (
+      <BotGlyph value={identity?.glyph ?? { kind: 'default' }} size="xs" />
+    );
+  return <>{fallback}</>;
+}
+
+const KIND_ICONS = {
+  automation: <ScheduleIcon size="sm" aria-hidden="true" />,
+  pipeline: <WorkflowIcon size="sm" aria-hidden="true" />,
+  watcher: <WatcherEyeIcon size="sm" aria-hidden="true" />,
+} as const;
 
 function UpcomingSection({
   entries,
@@ -124,71 +265,62 @@ function UpcomingSection({
   onOpen: (activityId: string) => void;
 }): JSX.Element {
   if (entries.length === 0) {
-    return <EmptyRow label="No scheduled runs coming up." />;
+    return (
+      <EmptyRow
+        label="No scheduled runs coming up."
+        testId="automations-panel-schedule-empty"
+      />
+    );
   }
   return (
     <ul
       className="flex flex-col px-1"
       data-testid="automations-panel-upcoming-list"
+      aria-label="Scheduled runs"
     >
-      {entries.map((entry) => (
-        <li key={entry.key}>
-          <ListRow
-            onClick={(): void => onOpen(entry.activityId)}
-            data-testid={`automations-panel-upcoming-${entry.key}`}
-            trailing={new Date(entry.occursAt).toLocaleString()}
-          >
-            <span className="flex min-w-0 items-center gap-2">
-              <Badge muted={!entry.withinSoonWindow}>
-                {formatTimeUntil(now, new Date(entry.occursAt))}
-              </Badge>
+      {entries.map((entry) => {
+        const occursAt = new Date(entry.occursAt);
+        return (
+          <li key={entry.key}>
+            <ListRow
+              onClick={(): void => onOpen(entry.activityId)}
+              data-testid={`automations-panel-upcoming-${entry.key}`}
+              title={occursAt.toLocaleString()}
+              icon={
+                <TargetMark
+                  target={entry.target}
+                  fallback={KIND_ICONS.automation}
+                />
+              }
+              description={<RowDetail place={entry} />}
+              trailing={
+                <span
+                  className={entry.withinSoonWindow ? 'fg-primary' : undefined}
+                >
+                  {formatTimeUntil(now, occursAt)}
+                </span>
+              }
+            >
               <span className="min-w-0 truncate">{entry.name}</span>
-            </span>
-          </ListRow>
-        </li>
-      ))}
+            </ListRow>
+          </li>
+        );
+      })}
     </ul>
   );
 }
 
-const OVERVIEW_COLUMNS: ReadonlyArray<DataTableColumn<LibraryRow>> = [
-  {
-    key: 'name',
-    header: 'Name',
-    width: '45%',
-    overflow: 'truncate',
-    render: (row) => row.name,
-  },
-  {
-    key: 'type',
-    header: 'Type',
-    width: '15%',
-    overflow: 'truncate',
-    render: (row) => WORKFLOW_KIND_LABELS[row.kind],
-  },
-  {
-    key: 'trigger',
-    header: 'Trigger',
-    width: '20%',
-    overflow: 'truncate',
-    render: (row) => row.trigger,
-  },
-  {
-    key: 'status',
-    header: 'Status',
-    width: '20%',
-    overflow: 'truncate',
-    render: (row) =>
-      row.reviewNeeded ? (
-        <span className="fg-warning">{row.status}</span>
-      ) : (
-        row.status
-      ),
-  },
-];
+/** A Library row's status note: only what needs the person's eye. */
+function libraryStatusNote(row: LibraryRow): ReactNode {
+  if (row.reviewNeeded) return <span className="fg-warning">{row.status}</span>;
+  if (row.kind === 'automation' && row.status === 'Disabled') return row.status;
+  if (row.kind === 'watcher' && row.status !== '') return row.status;
+  return undefined;
+}
 
 function OverviewSection({
   rows,
+  libraryEmpty,
   typeFilter,
   onTypeFilterChange,
   search,
@@ -196,6 +328,8 @@ function OverviewSection({
   onOpen,
 }: {
   rows: LibraryRow[];
+  /** The scope has no workflow or watcher at all, before any filter. */
+  libraryEmpty: boolean;
   typeFilter: LibraryTypeFilter;
   onTypeFilterChange: (filter: LibraryTypeFilter) => void;
   search: string;
@@ -231,87 +365,85 @@ function OverviewSection({
           className="min-w-0 flex-1"
         />
       </div>
-      {rows.length === 0 ? (
-        <EmptyRow label="No workflows or watchers match." />
+      {libraryEmpty ? (
+        <EmptyRow
+          label="No workflows or watchers yet."
+          testId="automations-panel-library-empty"
+        />
+      ) : rows.length === 0 ? (
+        <EmptyRow
+          label="No workflows or watchers match."
+          testId="automations-panel-library-no-match"
+        />
       ) : (
-        <div className="px-3">
-          <DataTable
-            layout="fixed"
-            caption="Workflows and watchers"
-            testId="automations-panel-overview-body"
-            rows={rows}
-            rowKey={(row) => row.key}
-            rowAttributes={(row) => ({
-              'data-testid': `automations-panel-overview-${row.kind}-${row.id}`,
-              ...(row.title ? { title: row.title } : {}),
-            })}
-            onRowActivate={onOpen}
-            columns={OVERVIEW_COLUMNS}
-          />
-        </div>
+        <ul
+          className="flex flex-col px-1"
+          data-testid="automations-panel-overview-body"
+          aria-label="Workflows and watchers"
+        >
+          {rows.map((row) => (
+            <li key={row.key}>
+              <ListRow
+                onClick={(): void => onOpen(row)}
+                data-testid={`automations-panel-overview-${row.kind}-${row.id}`}
+                {...(row.title ? { title: row.title } : {})}
+                icon={
+                  <TargetMark
+                    target={row.target}
+                    fallback={KIND_ICONS[row.kind]}
+                  />
+                }
+                description={
+                  <RowDetail
+                    lead={WORKFLOW_KIND_LABELS[row.kind]}
+                    place={row}
+                    tail={libraryStatusNote(row)}
+                  />
+                }
+                trailing={row.trigger}
+              >
+                <span className="min-w-0 truncate">{row.name}</span>
+              </ListRow>
+            </li>
+          ))}
+        </ul>
       )}
     </div>
   );
 }
 
-/** The status chip's colors, by how the run stands. */
-function runStatusTone(status: WorkflowRunStatus): BadgeTone {
+/** The result glyph that leads a Runs row, colored by how the run stands. */
+function RunResultMark({
+  status,
+}: {
+  readonly status: WorkflowRunStatus;
+}): JSX.Element {
   switch (status) {
     case 'failure':
     case 'delivery-failed':
-      return 'danger';
+      return (
+        <CircleXIcon size="sm" className="fg-destructive" aria-hidden="true" />
+      );
     case 'skipped':
     case 'canceled':
     case 'missed':
-      return 'neutral';
+      return (
+        <CircleStopIcon size="sm" className="fg-tertiary" aria-hidden="true" />
+      );
     case 'queued':
     case 'running':
     case 'waiting':
     case 'watching':
-      return 'info';
+      return (
+        <CircleDashedIcon size="sm" className="fg-info" aria-hidden="true" />
+      );
     case 'success':
     case 'fired':
-      return 'success';
+      return (
+        <CircleCheckIcon size="sm" className="fg-success" aria-hidden="true" />
+      );
   }
 }
-
-const RUN_COLUMNS: ReadonlyArray<DataTableColumn<WorkflowRunRow>> = [
-  {
-    key: 'name',
-    header: 'Name',
-    width: '40%',
-    overflow: 'truncate',
-    render: (row) => row.name,
-  },
-  {
-    key: 'type',
-    header: 'Type',
-    width: '20%',
-    overflow: 'truncate',
-    render: (row) => WORKFLOW_KIND_LABELS[row.kind],
-  },
-  {
-    key: 'result',
-    header: 'Result',
-    width: '15%',
-    render: (row) => (
-      <Badge tone={runStatusTone(row.status)}>
-        {WORKFLOW_RUN_STATUS_LABELS[row.status]}
-      </Badge>
-    ),
-  },
-  {
-    key: 'started',
-    header: 'Started',
-    width: '25%',
-    overflow: 'truncate',
-    // The feed sorts by when a run started, as the page does.
-    render: (row) => {
-      const at = row.startedAt ?? row.endedAt;
-      return at !== undefined ? new Date(at).toLocaleString() : '';
-    },
-  },
-];
 
 function RunsSection({
   rows,
@@ -362,25 +494,68 @@ function RunsSection({
     );
   }
   if (rows.length === 0) {
-    return <EmptyRow label="No workflow runs or watcher fires yet." />;
+    return (
+      <EmptyRow
+        label="No workflow runs or watcher fires yet."
+        testId="automations-panel-runs-empty"
+      />
+    );
   }
   return (
-    <div className="px-3">
-      <DataTable
-        layout="fixed"
-        caption="Workflow runs"
-        testId="automations-panel-completed-body"
-        rows={rows}
-        rowKey={(row) => row.key}
-        rowAttributes={(row) => ({
-          'data-testid': `automations-panel-completed-${row.key}`,
-        })}
-        onRowActivate={onOpen}
-        columns={RUN_COLUMNS}
-      />
-    </div>
+    <ul
+      className="flex flex-col px-1"
+      data-testid="automations-panel-completed-body"
+      aria-label="Workflow runs"
+    >
+      {rows.map((row) => {
+        // The feed sorts by when a run started, as the page does.
+        const at = row.startedAt ?? row.endedAt;
+        return (
+          <li key={row.key}>
+            <ListRow
+              onClick={(): void => onOpen(row)}
+              data-testid={`automations-panel-completed-${row.key}`}
+              icon={<RunResultMark status={row.status} />}
+              description={
+                <RowDetail
+                  lead={
+                    <span data-testid="automations-panel-run-status">
+                      {WORKFLOW_RUN_STATUS_LABELS[row.status]}
+                    </span>
+                  }
+                  place={row}
+                />
+              }
+              trailing={at !== undefined ? formatRanAt(new Date(at)) : ''}
+              {...(at !== undefined
+                ? { title: new Date(at).toLocaleString() }
+                : {})}
+            >
+              <span className="min-w-0 truncate">{row.name}</span>
+            </ListRow>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
+
+const BOT_VIEW_OPTIONS: ReadonlyArray<{
+  readonly value: WorkflowsPanelBotView;
+  readonly label: string;
+  readonly dataTestId: string;
+}> = [
+  {
+    value: 'runs-in',
+    label: 'Runs in this Bot',
+    dataTestId: 'automations-panel-bot-view-runs-in',
+  },
+  {
+    value: 'made-by',
+    label: 'Made by this Bot',
+    dataTestId: 'automations-panel-bot-view-made-by',
+  },
+];
 
 /** Shared workspace panel. Hosts supply their data and navigation through the client. */
 export const AutomationsPanel = memo(function AutomationsPanel({
@@ -392,9 +567,10 @@ export const AutomationsPanel = memo(function AutomationsPanel({
 }: AutomationsPanelProps): JSX.Element {
   const client = useCanopyClient();
   const [worktreeOnly, setWorktreeOnly] = useState(true);
-  const [collapsedSections, setCollapsedSections] = useState<
-    Record<SectionId, boolean>
-  >({ upcoming: false, overview: false, completed: false });
+  const [botView, setBotView] = useState<WorkflowsPanelBotView>('runs-in');
+  // Runs first, like the Workflows page. The pick lasts the panel's lifetime.
+  const [pickedTab, setPickedTab] = useState<PanelTab>('runs');
+  const tabIdPrefix = useId();
   const [typeFilter, setTypeFilter] = useState<LibraryTypeFilter>('all');
   const [search, setSearch] = useState('');
   const scope: WorkflowsPanelScope = {
@@ -402,6 +578,7 @@ export const AutomationsPanel = memo(function AutomationsPanel({
     projectId,
     worktreeId,
     worktreeOnly,
+    botView,
   };
   const { available, header, snapshot } = useWorkflowsPanelFeed(scope);
   const overviewRows = useMemo(() => {
@@ -418,14 +595,6 @@ export const AutomationsPanel = memo(function AutomationsPanel({
         row.searchName.toLowerCase().includes(needle),
     );
   }, [snapshot, typeFilter, search]);
-  const toggleSection = useCallback(
-    (id: SectionId): void =>
-      setCollapsedSections((previous) => ({
-        ...previous,
-        [id]: !previous[id],
-      })),
-    [],
-  );
   const dispatch = (intent: WorkflowsPanelIntent, navigate = false): void => {
     client.workflowsPanel?.dispatch(scope, intent);
     if (navigate) onNavigate?.();
@@ -444,12 +613,40 @@ export const AutomationsPanel = memo(function AutomationsPanel({
   const now = new Date(snapshot?.now ?? Date.now());
   const isCowork = header?.hasWorktrees !== true;
   const worktreeLabel = header?.worktreeLabel ?? worktreeId;
+  const botViews = header?.botViews === true;
+  const scopeBotId =
+    header?.workspace?.kind === 'bot' ? header.workspace.botId : undefined;
+  const scopeBotName = useBotName(scopeBotId);
+  // Nothing at all in this scope: no workflow, schedule, watcher or run, and
+  // nothing still loading or failed that could change that.
+  const isEmpty =
+    snapshot !== null &&
+    upcomingEntries.length === 0 &&
+    snapshot.library.length === 0 &&
+    runRows.length === 0 &&
+    !snapshot.runsLoading &&
+    snapshot.runsError === null;
 
-  const showSection = useCallback(
-    (id: SectionId): boolean => variant === 'full' || variant === id,
-    [variant],
-  );
-  const collapsible = variant === 'full';
+  const hasTabs = variant === 'full';
+  const tab = variant === 'full' ? pickedTab : PRESET_TABS[variant];
+  const tabElementId = (id: PanelTab): string => `${tabIdPrefix}-tab-${id}`;
+  const tabPanelId = `${tabIdPrefix}-tab-panel`;
+  const showTabs =
+    hasTabs && loadErrors.length === 0 && !dataLoading && !isEmpty;
+  const tabCounts: Readonly<Record<PanelTab, number>> = {
+    runs: runRows.length,
+    schedule: upcomingEntries.length,
+    library: snapshot?.library.length ?? 0,
+  };
+  const tabItems: readonly TabBarItem<PanelTab>[] = PANEL_TABS.map((id) => ({
+    id,
+    label: PANEL_TAB_LABELS[id],
+    icon: PANEL_TAB_ICONS[id],
+    count: tabCounts[id],
+    dataTestId: `automations-panel-tab-${id}`,
+    countTestId: `automations-panel-tab-count-${id}`,
+    tabId: tabElementId(id),
+  }));
 
   const worktreeToggleLabel = worktreeOnly
     ? `Showing workflows for this ${WORKTREE_UNIT_LABEL.toLowerCase()} only — click to show the whole project`
@@ -468,13 +665,31 @@ export const AutomationsPanel = memo(function AutomationsPanel({
         />
       ) : (
         <>
-          <Surface variant="section" boundary="bottom" className="shrink-0">
+          <Surface
+            variant="section"
+            boundary={showTabs ? 'none' : 'bottom'}
+            className="shrink-0"
+          >
             <div className="flex shrink-0 items-center justify-between gap-2 px-3 py-2">
-              <div className="min-w-0 truncate text-xs fg-secondary">
-                {header?.workspaceLabel ?? projectId}
-                {!isCowork && worktreeOnly ? (
-                  <span className="fg-secondary"> · {worktreeLabel}</span>
+              <div
+                className="flex min-w-0 items-center gap-2 text-xs fg-secondary"
+                data-testid="automations-panel-scope"
+              >
+                {header?.workspace !== undefined ? (
+                  <span
+                    className="inline-flex shrink-0"
+                    data-testid="automations-panel-scope-mark"
+                    data-scope-kind={header.workspace.kind}
+                  >
+                    <ScopeMark workspace={header.workspace} />
+                  </span>
                 ) : null}
+                <span className="min-w-0 truncate">
+                  {scopeBotName ?? header?.workspaceLabel ?? projectId}
+                  {!isCowork && worktreeOnly ? (
+                    <span className="fg-secondary"> · {worktreeLabel}</span>
+                  ) : null}
+                </span>
               </div>
               <div className="flex shrink-0 items-center gap-1">
                 {!isCowork && (
@@ -507,6 +722,34 @@ export const AutomationsPanel = memo(function AutomationsPanel({
                 )}
               </div>
             </div>
+            {botViews ? (
+              <div
+                className="flex shrink-0 px-3 pb-2"
+                data-testid="automations-panel-bot-view"
+              >
+                <SegmentedControl
+                  value={botView}
+                  options={BOT_VIEW_OPTIONS}
+                  onChange={setBotView}
+                  label="Which workflows of this Bot"
+                  width="fill"
+                />
+              </div>
+            ) : null}
+            {showTabs ? (
+              <div className="flex px-3">
+                <TabBar
+                  items={tabItems}
+                  value={tab}
+                  onChange={setPickedTab}
+                  label="Workflows"
+                  panelId={tabPanelId}
+                  scrollable
+                  dataTestId="automations-panel-tabs"
+                  className="min-w-0 flex-1"
+                />
+              </div>
+            ) : null}
           </Surface>
           <div className="min-h-0 flex-1 overflow-y-auto">
             {loadErrors.length > 0 ? (
@@ -537,68 +780,77 @@ export const AutomationsPanel = memo(function AutomationsPanel({
               >
                 Loading workflows…
               </div>
+            ) : isEmpty ? (
+              <EmptyState
+                testId="automations-panel-empty"
+                icon={<WorkflowIcon size="md" aria-hidden="true" />}
+                title={
+                  botViews && botView === 'made-by'
+                    ? 'This Bot hasn’t made any workflows yet'
+                    : 'No workflows here yet'
+                }
+                subtitle={
+                  header?.canCreate
+                    ? 'A workflow runs on a schedule or when something happens. Create one, or ask an agent to make one.'
+                    : 'A workflow runs on a schedule or when something happens. Ask an agent to make one.'
+                }
+                action={
+                  header?.canCreate ? (
+                    <Button
+                      variant="secondary"
+                      size="compact"
+                      leadingIcon
+                      onClick={openCreate}
+                      data-testid="automations-panel-empty-add"
+                    >
+                      <PlusIcon size="sm" aria-hidden="true" />
+                      New workflow
+                    </Button>
+                  ) : undefined
+                }
+              />
             ) : (
-              <div className="divide-y">
-                {showSection('upcoming') && (
-                  <PanelSectionShell
-                    id="upcoming"
-                    title="Schedule"
-                    icon={<ScheduleIcon size="sm" aria-hidden="true" />}
-                    count={upcomingEntries.length}
-                    collapsible={collapsible}
-                    collapsed={collapsedSections.upcoming}
-                    onToggle={toggleSection}
-                  >
-                    <UpcomingSection
-                      entries={upcomingEntries}
-                      now={now}
-                      onOpen={openRuns}
-                    />
-                  </PanelSectionShell>
-                )}
-                {showSection('overview') && (
-                  <PanelSectionShell
-                    id="overview"
-                    title="Library"
-                    icon={<BulletListIcon size="sm" aria-hidden="true" />}
-                    count={overviewRows.length}
-                    collapsible={collapsible}
-                    collapsed={collapsedSections.overview}
-                    onToggle={toggleSection}
-                  >
-                    <OverviewSection
-                      rows={overviewRows}
-                      typeFilter={typeFilter}
-                      onTypeFilterChange={setTypeFilter}
-                      search={search}
-                      onSearchChange={setSearch}
-                      onOpen={(row): void =>
-                        dispatch(
-                          { kind: 'library', key: row.key },
-                          row.kind !== 'watcher',
-                        )
-                      }
-                    />
-                  </PanelSectionShell>
-                )}
-                {showSection('completed') && (
-                  <PanelSectionShell
-                    id="completed"
-                    title="Runs"
-                    icon={<PlayCircleIcon size="sm" aria-hidden="true" />}
-                    count={runRows.length}
-                    collapsible={collapsible}
-                    collapsed={collapsedSections.completed}
-                    onToggle={toggleSection}
-                  >
-                    <RunsSection
-                      rows={runRows}
-                      loading={snapshot?.runsLoading ?? true}
-                      error={snapshot?.runsError ?? null}
-                      onRetry={retryRuns}
-                      onOpen={openRunRow}
-                    />
-                  </PanelSectionShell>
+              <div
+                {...(hasTabs
+                  ? {
+                      role: 'tabpanel',
+                      id: tabPanelId,
+                      'aria-labelledby': tabElementId(tab),
+                    }
+                  : {})}
+                data-testid="automations-panel-tab-panel"
+                data-tab={tab}
+                className="pt-1"
+              >
+                {tab === 'schedule' ? (
+                  <UpcomingSection
+                    entries={upcomingEntries}
+                    now={now}
+                    onOpen={openRuns}
+                  />
+                ) : tab === 'library' ? (
+                  <OverviewSection
+                    rows={overviewRows}
+                    libraryEmpty={(snapshot?.library.length ?? 0) === 0}
+                    typeFilter={typeFilter}
+                    onTypeFilterChange={setTypeFilter}
+                    search={search}
+                    onSearchChange={setSearch}
+                    onOpen={(row): void =>
+                      dispatch(
+                        { kind: 'library', key: row.key },
+                        row.kind !== 'watcher',
+                      )
+                    }
+                  />
+                ) : (
+                  <RunsSection
+                    rows={runRows}
+                    loading={snapshot?.runsLoading ?? true}
+                    error={snapshot?.runsError ?? null}
+                    onRetry={retryRuns}
+                    onOpen={openRunRow}
+                  />
                 )}
               </div>
             )}
@@ -621,4 +873,14 @@ function formatTimeUntil(now: Date, occursAt: Date): string {
     return remainder > 0 ? `in ${hours}h ${remainder}m` : `in ${hours}h`;
   }
   return `in ${Math.floor(hours / 24)}d`;
+}
+
+/** When a run ran, short enough for a row's trailing slot. */
+function formatRanAt(at: Date): string {
+  return at.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
 }

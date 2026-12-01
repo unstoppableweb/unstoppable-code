@@ -30,6 +30,7 @@ import type {
 import {
   Button,
   ConfirmDialog,
+  DialogModal,
   EmptyState,
   DelayedLoadingPlaceholder,
   FormField,
@@ -120,6 +121,14 @@ export interface MemoryPanelProps {
   readonly onEmptyChange?: (empty: boolean) => void;
   /** The sync view open in the panel, for the host's assistant context. */
   readonly onSyncViewChange?: (view: MemorySyncPanelUiState | null) => void;
+  /**
+   * Where an opened memory shows. `panel` (the default) replaces the list
+   * with it, under a back control, as a side panel has to. `dialog` opens it
+   * over the list, for a page that already has a title and a back control of
+   * its own (Settings): the list stays where it was, and the memory's Edit,
+   * Delete and Done sit in the dialog's footer.
+   */
+  readonly detail?: 'panel' | 'dialog';
 }
 
 /**
@@ -323,7 +332,9 @@ export function MemoryPanel({
   hideWhenEmpty = false,
   onEmptyChange,
   onSyncViewChange,
+  detail = 'panel',
 }: MemoryPanelProps): JSX.Element {
+  const detailInDialog = detail === 'dialog';
   // Each scope's files under the scope's key, so a scope added or removed
   // leaves every other scope's rows, ids and filter choice as they were.
   const [lists, setLists] = useState<
@@ -642,18 +653,28 @@ export function MemoryPanel({
         scope,
       } of pending.current.values()) {
         clearTimeout(timer);
+        // Settled as the timed delete is: a host can keep the panel mounted
+        // and hidden, and it comes back with its rows. A delete that failed
+        // shows its memory again.
         void client
           .deleteFile(scope, {
             fileKey: entry.file.fileKey,
             revision,
           })
-          .catch(() => {
-            failedDeletes.current.add(entry.id);
-            notifyRef.current({
-              message: `Couldn't delete “${entry.title}”.`,
-              tone: 'error',
-            });
-          });
+          .then(
+            () => {
+              refresh();
+              finishedDeletes.current.set(entry.id, version.current);
+            },
+            () => {
+              failedDeletes.current.add(entry.id);
+              setHidden((current) => without(current, entry.id));
+              notifyRef.current({
+                message: `Couldn't delete “${entry.title}”.`,
+                tone: 'error',
+              });
+            },
+          );
       }
       pending.current.clear();
     };
@@ -662,7 +683,7 @@ export function MemoryPanel({
       window.removeEventListener('pagehide', flush);
       flush();
     };
-  }, []);
+  }, [refresh]);
 
   const listedEntry =
     view.kind === 'detail'
@@ -674,12 +695,13 @@ export function MemoryPanel({
   const removedWhileEditing =
     view.kind === 'detail' && view.editing && !loading && !listedEntry;
   // History, conflicts and an open memory replace the list, and with it the
-  // list's error state.
+  // list's error state. A memory opened in a dialog leaves the list showing.
   const listShown =
     !(
       (view.kind === 'conflicts' || view.kind === 'history') &&
       client.sync !== undefined
-    ) && !openEntry;
+    ) &&
+    (detailInDialog || !openEntry);
   const listShownRef = useRef(listShown);
   useEffect(() => {
     listShownRef.current = listShown;
@@ -853,18 +875,24 @@ export function MemoryPanel({
           body: draftBody,
         },
       );
-      if (!active.current) return;
       // A save that finishes after the user moved on leaves their view alone.
+      // One that finishes while the panel is out of view (a host can keep it
+      // mounted and hidden) still ends the edit it was made from: the panel
+      // comes back with the saved memory, not an editor on the old revision.
       if (navigation.current === opened) {
         setDocumentState({ id: saved.id, document: updated, error: null });
         setView({ kind: 'detail', id: saved.id, editing: false });
       }
+      if (!active.current) return;
       notify({ message: 'Memory saved', tone: 'success' });
       refresh();
     } catch (failure) {
-      if (!active.current) return;
       if (navigation.current !== opened) {
-        notify({ message: `Couldn't save “${saved.title}”.`, tone: 'error' });
+        if (active.current)
+          notify({
+            message: `Couldn't save “${saved.title}”.`,
+            tone: 'error',
+          });
         return;
       }
       setSaveError(
@@ -875,7 +903,8 @@ export function MemoryPanel({
             : "Couldn't save this memory. Your draft is kept; try again.",
       );
     } finally {
-      if (active.current) setSaving(false);
+      // Whether or not the panel is in view: a hidden panel keeps this state.
+      setSaving(false);
     }
   }
 
@@ -891,16 +920,16 @@ export function MemoryPanel({
       })
       .then(
         () => {
-          if (!active.current) return;
           // The row stays hidden until the list fetched by this refresh
-          // arrives without it.
+          // arrives without it. Settled in view or out of it: a panel kept
+          // hidden comes back with these rows.
           refresh();
           finishedDeletes.current.set(id, version.current);
         },
         (failure: unknown) => {
           failedDeletes.current.add(id);
           // Reported even after the panel closed: the memory is still there.
-          if (active.current) setHidden((current) => without(current, id));
+          setHidden((current) => without(current, id));
           notifyRef.current({
             tone: 'error',
             message: conflict(failure)
@@ -997,7 +1026,8 @@ export function MemoryPanel({
             : current,
         );
     } finally {
-      if (active.current) setConsolidating(false);
+      // Whether or not the panel is in view: a hidden panel keeps this state.
+      setConsolidating(false);
       refresh();
     }
   }
@@ -1034,7 +1064,7 @@ export function MemoryPanel({
           lastRunAt: status?.lastRunAt ?? null,
         });
     } finally {
-      if (active.current) setRebuilding(false);
+      setRebuilding(false);
       refresh();
     }
   }
@@ -1201,8 +1231,9 @@ export function MemoryPanel({
           className="px-4 py-6 text-center text-xs fg-tertiary"
           data-testid="memory-empty"
         >
-          Ask in a chat to remember something about you or your projects. Saved
-          memories will appear here.
+          {maintenance?.scope === 'bot'
+            ? 'This Bot has no saved memories yet. Memories it saves will appear here.'
+            : 'Ask in a chat to remember something about you or your projects. Saved memories will appear here.'}
         </p>
       );
     const visible = visibleEntries(entries, filters, query, hidden);
@@ -1351,7 +1382,11 @@ export function MemoryPanel({
     );
   }
 
-  function renderEditor(entry: MemoryEntry): JSX.Element {
+  /** The editor's fields and its Cancel and Save, for either placement. */
+  function editorParts(entry: MemoryEntry): {
+    readonly fields: JSX.Element;
+    readonly actions: JSX.Element;
+  } {
     const titled = content?.title !== undefined;
     const titleMissing = titled && !draftTitle.trim();
     const bodyMissing = !titled && !draftBody.trim();
@@ -1362,8 +1397,8 @@ export function MemoryPanel({
     };
     const onKeyDown = (event: Parameters<typeof editorKeyDown>[0]): void =>
       editorKeyDown(event, () => void save(), cancel);
-    return (
-      <div className="flex flex-col gap-3.5" data-testid="memory-item-editor">
+    const fields = (
+      <>
         {titled && (
           <FormField
             id="memory-edit-title"
@@ -1417,32 +1452,149 @@ export function MemoryPanel({
             />
           )}
         </Stack>
-        <div className="flex justify-end gap-2">
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={cancel}
-            disabled={saving}
-            data-testid="memory-item-cancel"
-          >
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={() => void save()}
-            disabled={
-              saving || titleMissing || bodyMissing || removedWhileEditing
-            }
-            data-testid="memory-item-save"
-          >
-            {saving ? 'Saving…' : 'Save'}
-            <span aria-hidden="true" className="pl-1.5 opacity-70">
-              {isMac() ? '⌘↵' : 'Ctrl+↵'}
-            </span>
-          </Button>
-        </div>
+      </>
+    );
+    const actions = (
+      <>
+        <Button
+          variant="secondary"
+          size={detailInDialog ? 'compact' : 'sm'}
+          onClick={cancel}
+          disabled={saving}
+          data-testid="memory-item-cancel"
+        >
+          Cancel
+        </Button>
+        <Button
+          variant="primary"
+          size={detailInDialog ? 'compact' : 'sm'}
+          onClick={() => void save()}
+          disabled={
+            saving || titleMissing || bodyMissing || removedWhileEditing
+          }
+          data-testid="memory-item-save"
+        >
+          {saving ? 'Saving…' : 'Save'}
+          <span aria-hidden="true" className="pl-1.5 opacity-70">
+            {isMac() ? '⌘↵' : 'Ctrl+↵'}
+          </span>
+        </Button>
+      </>
+    );
+    return { fields, actions };
+  }
+
+  function renderEditor(entry: MemoryEntry): JSX.Element {
+    const { fields, actions } = editorParts(entry);
+    return (
+      <div className="flex flex-col gap-3.5" data-testid="memory-item-editor">
+        {fields}
+        <div className="flex justify-end gap-2">{actions}</div>
       </div>
+    );
+  }
+
+  /** The open memory's text: its failure, its Markdown, or its skeleton. */
+  function renderDocument(): ReactNode {
+    return document?.error ? (
+      <ErrorBanner errorSource="memory-panel-document" error={document.error} />
+    ) : content ? (
+      content.body && (
+        <MemoryBody testId="memory-detail-body">
+          <Markdown options={markdown ?? undefined}>{content.body}</Markdown>
+        </MemoryBody>
+      )
+    ) : (
+      <DelayedLoadingPlaceholder slowNote="Still opening…">
+        <Skeleton loading label="Opening memory" testId="memory-detail-loading">
+          <MemoryBody>
+            {SAMPLE_MEMORY_PARAGRAPHS.map((paragraph) => (
+              <p key={paragraph}>{paragraph}</p>
+            ))}
+          </MemoryBody>
+        </Skeleton>
+      </DelayedLoadingPlaceholder>
+    );
+  }
+
+  /**
+   * The open memory over the list (`detail="dialog"`): its title is the
+   * dialog's, its text and facts the body, and its actions the footer.
+   * Editing swaps the body for the fields and the footer for Cancel and
+   * Save; the dialog then closes only through them or its close button, so a
+   * stray press outside never drops a draft.
+   */
+  function renderDetailDialog(entry: MemoryEntry): JSX.Element {
+    const parts = editing ? editorParts(entry) : null;
+    return (
+      <DialogModal
+        title={
+          <span className={REPLAY_MASK_CLASS} data-testid="memory-detail-title">
+            {content?.title || entry.title}
+          </span>
+        }
+        maxWidth="xl"
+        dataTestId="memory-detail"
+        onClose={closeDetail}
+        closeOnBackdrop={!editing}
+        closeOnEscape={!editing}
+        footer={
+          parts ? (
+            parts.actions
+          ) : (
+            <>
+              {entry.file.kind !== 'index' && (
+                <div className="mr-auto">
+                  <Button
+                    variant="ghost-destructive"
+                    size="compact"
+                    disabled={!content}
+                    onClick={() => void deleteEntry(entry)}
+                    data-testid="memory-detail-delete"
+                  >
+                    <TrashIcon size="sm" aria-hidden="true" />
+                    Delete
+                  </Button>
+                </div>
+              )}
+              <Button
+                variant="secondary"
+                size="compact"
+                disabled={
+                  !content || document?.document?.markdown === undefined
+                }
+                onClick={() => void startEditing(entry)}
+                data-testid="memory-detail-edit"
+              >
+                <PencilIcon size="sm" aria-hidden="true" />
+                Edit
+              </Button>
+              <Button
+                variant="secondary"
+                size="compact"
+                onClick={closeDetail}
+                data-testid="memory-detail-done"
+              >
+                Done
+              </Button>
+            </>
+          )
+        }
+      >
+        {parts ? (
+          <div
+            className="flex flex-col gap-3.5"
+            data-testid="memory-item-editor"
+          >
+            {parts.fields}
+          </div>
+        ) : (
+          <div>
+            {renderDocument()}
+            {renderFacts(entry)}
+          </div>
+        )}
+      </DialogModal>
     );
   }
 
@@ -1487,34 +1639,7 @@ export function MemoryPanel({
                 </span>
               </Heading>
               <div>
-                {document?.error ? (
-                  <ErrorBanner
-                    errorSource="memory-panel-document"
-                    error={document.error}
-                  />
-                ) : content ? (
-                  content.body && (
-                    <MemoryBody testId="memory-detail-body">
-                      <Markdown options={markdown ?? undefined}>
-                        {content.body}
-                      </Markdown>
-                    </MemoryBody>
-                  )
-                ) : (
-                  <DelayedLoadingPlaceholder slowNote="Still opening…">
-                    <Skeleton
-                      loading
-                      label="Opening memory"
-                      testId="memory-detail-loading"
-                    >
-                      <MemoryBody>
-                        {SAMPLE_MEMORY_PARAGRAPHS.map((paragraph) => (
-                          <p key={paragraph}>{paragraph}</p>
-                        ))}
-                      </MemoryBody>
-                    </Skeleton>
-                  </DelayedLoadingPlaceholder>
-                )}
+                {renderDocument()}
                 <Stack gap="group">
                   {renderFacts(entry)}
                   <Inline align="stretch">
@@ -1573,7 +1698,7 @@ export function MemoryPanel({
           notify={notify}
           onBack={() => setView({ kind: 'list' })}
         />
-      ) : openEntry ? (
+      ) : openEntry && !detailInDialog ? (
         renderDetail(openEntry)
       ) : (
         <>
@@ -1623,6 +1748,7 @@ export function MemoryPanel({
           </div>
         </>
       )}
+      {openEntry && detailInDialog ? renderDetailDialog(openEntry) : null}
       {reviewingProject &&
         workspaceId !== undefined &&
         client.sync !== undefined && (
@@ -1641,7 +1767,9 @@ export function MemoryPanel({
             <>
               {maintenance?.scope === 'workspace'
                 ? "This project's memories are rebuilt"
-                : 'Your memories are rebuilt'}{' '}
+                : maintenance?.scope === 'bot'
+                  ? "This Bot's memories are rebuilt"
+                  : 'Your memories are rebuilt'}{' '}
               from every saved note and import with the memory model. The
               current index and topics are replaced after a snapshot of them is
               saved. This can take several minutes.

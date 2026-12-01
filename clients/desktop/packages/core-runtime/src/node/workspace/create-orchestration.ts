@@ -1174,13 +1174,24 @@ export interface ExternalProjectChatDestinationPort<
   workEntryIds(workspaceId: string): Promise<string[]>;
   /** Removes an empty Work Entry with its data. */
   removeWorkEntry(workspaceId: string, worktreeId: string): Promise<void>;
-  /** A new worktree in the single-repo project; returns its id. */
+  /**
+   * A new worktree in the single-repo project, named clear of
+   * `existingWorktreeNames`; returns its id.
+   */
   createWorktree(
     workspaceId: string,
-    existingWorktreeIds: string[],
+    existingWorktreeNames: string[],
   ): Promise<string>;
-  /** A single-repo item's worktree ids; empty for any other item. */
-  worktreeIds(item: Item): string[];
+  /** A single-repo item's worktree names; empty for any other item. */
+  worktreeNames(item: Item): string[];
+  /**
+   * The current id of the single-repo item's worktree that a saved owner id
+   * names, or null when none does.
+   */
+  savedWorktreeId(
+    destination: ExternalProjectDestination<Item>,
+    savedWorktreeId: string,
+  ): string | null;
   /** Archives an empty worktree this import created, deleting its branch. */
   removeWorktree(workspaceId: string, worktreeId: string): Promise<void>;
 }
@@ -1200,23 +1211,26 @@ export async function createExternalChatDestination<
   }
   return port.createWorktree(
     destination.id,
-    port.worktreeIds(destination.item),
+    port.worktreeNames(destination.item),
   );
 }
 
-async function externalChatDestinationExists<Item extends ExternalProjectItem>(
+/** The current id of the destination a saved owner id names, if it exists. */
+async function existingExternalChatDestination<
+  Item extends ExternalProjectItem,
+>(
   port: ExternalProjectChatDestinationPort<Item>,
   destination: ExternalProjectDestination<Item>,
-  worktreeId: string,
-): Promise<boolean> {
+  savedWorktreeId: string,
+): Promise<string | null> {
   if (destination.type === 'cowork') {
     const entries = await port
       .workEntryIds(destination.id)
       .catch((): string[] => []);
-    return entries.includes(worktreeId);
+    return entries.includes(savedWorktreeId) ? savedWorktreeId : null;
   }
-  if (destination.item.type !== 'single-repo') return false;
-  return port.worktreeIds(destination.item).includes(worktreeId);
+  if (destination.item.type !== 'single-repo') return null;
+  return port.savedWorktreeId(destination, savedWorktreeId);
 }
 
 /** What an earlier import of the project recorded about its chats. */
@@ -1251,8 +1265,13 @@ export async function reusableExternalChatDestination<
     candidates.push(newest.worktreeId);
   }
   for (const worktreeId of candidates) {
-    if (await externalChatDestinationExists(port, destination, worktreeId))
-      return worktreeId;
+    // Route with the current id; the import ledger keeps its saved owner id.
+    const existing = await existingExternalChatDestination(
+      port,
+      destination,
+      worktreeId,
+    );
+    if (existing !== null) return existing;
   }
   return null;
 }

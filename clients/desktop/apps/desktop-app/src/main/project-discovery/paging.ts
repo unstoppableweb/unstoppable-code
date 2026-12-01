@@ -63,6 +63,7 @@ export function pageRows<T>(
   identity: (row: T) => { id: string; incarnation: string },
   sortKey: (row: T) => string,
   freezeMatches = false,
+  leadingIds: readonly string[] = [],
 ): PageResult<T> {
   const page = cursors.page(
     rows.map((row) => ({ ...identity(row), sortKey: sortKey(row), row })),
@@ -72,6 +73,7 @@ export function pageRows<T>(
       cursor: action.cursor,
       order: action.order,
       freezeMatches,
+      leadingIds,
     },
   );
   return { ...page, items: page.items.map((item) => item.row) };

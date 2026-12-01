@@ -20,6 +20,7 @@ import {
   reorderWorkEntries,
 } from '../lib/cowork-work-entries';
 import { validateId } from '../lib/validation';
+import { assertBotAdmitsNewTask } from '../bots/bot-chat-scope';
 import { assertWritableScope } from '../lib/read-only-scope';
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
@@ -73,6 +74,9 @@ export function registerWorkEntryHandlers(): void {
     CoworkWorkEntryCreateResponse
   >(IPC_CHANNELS.workEntriesCreate, async (_event, request) => {
     const workspaceId = assertWorkEntryWorkspace(request.projectId);
+    // A custom Bot's Task needs an active Bot with Bots on (CAN-7400 F1), so
+    // a stale target never leaves a Work Entry behind.
+    await assertBotAdmitsNewTask(workspaceId);
     return createWorkEntry(workspaceId, {
       ...(request.sidebarItemGroupId === undefined
         ? {}

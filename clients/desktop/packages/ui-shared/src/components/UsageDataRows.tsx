@@ -1,5 +1,6 @@
-import type { JSX } from 'react';
+import type { JSX, ReactNode } from 'react';
 import { ToggleSwitch } from '../primitives/ToggleSwitch';
+import { SettingsMarkLabel } from './settings/SettingsMarkLabel';
 import { SettingsRowsRow, SettingsRowsSubRow } from './settings/SettingsRows';
 import { SettingsLockedLabel } from './SettingsLockedLabel';
 
@@ -28,6 +29,12 @@ export interface UsageDataRowsProps<K extends string> {
   /** The member's stored choices; `null` while loading (rows show on). */
   readonly value: Readonly<Record<K, boolean>> | null;
   readonly locks?: UsageDataRowLocks<K>;
+  /**
+   * A mark per flow, at `size="md"`, for a host whose rows lead with one
+   * (Settings, Privacy). A row with a mark draws it in the mark column, with
+   * the description beside it; a row without one is the plain row.
+   */
+  readonly marks?: Partial<Readonly<Record<K, ReactNode>>>;
   /** False disables every row, for example while the values load. */
   readonly ready?: boolean;
   readonly onToggle: (key: K, checked: boolean) => void;
@@ -50,6 +57,7 @@ export function UsageDataRows<K extends string>({
   rows,
   value,
   locks,
+  marks,
   ready = true,
   onToggle,
   idPrefix,
@@ -77,14 +85,33 @@ export function UsageDataRows<K extends string>({
     );
   }
 
-  function renderLabel(row: UsageDataRow<K>): JSX.Element {
-    return (
+  /**
+   * The row's label and description. With a mark the label holds both, so
+   * the description sits beside the mark instead of under it.
+   */
+  function rowText(row: UsageDataRow<K>): {
+    readonly label: JSX.Element;
+    readonly description?: string;
+  } {
+    const label = (
       <SettingsLockedLabel
         label={row.label}
         reason={lockFor(row.key)}
         dataTestId={`${testIdPrefix}-lock-badge-${row.key}`}
       />
     );
+    const mark = marks?.[row.key];
+    return mark
+      ? {
+          label: (
+            <SettingsMarkLabel
+              mark={mark}
+              title={label}
+              subtitle={row.description}
+            />
+          ),
+        }
+      : { label, description: row.description };
   }
 
   return (
@@ -101,8 +128,7 @@ export function UsageDataRows<K extends string>({
             data-locked={lock ? 'true' : undefined}
           >
             <SettingsRowsRow
-              label={renderLabel(row)}
-              description={row.description}
+              {...rowText(row)}
               htmlFor={`${idPrefix}-${row.key}`}
               control={renderToggle(row, false)}
             >
@@ -113,8 +139,7 @@ export function UsageDataRows<K extends string>({
                   data-locked={lockFor(child.key) ? 'true' : undefined}
                 >
                   <SettingsRowsSubRow
-                    label={renderLabel(child)}
-                    description={child.description}
+                    {...rowText(child)}
                     htmlFor={`${idPrefix}-${child.key}`}
                     control={renderToggle(child, parentOff)}
                   />

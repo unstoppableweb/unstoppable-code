@@ -29,18 +29,22 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { isValidFileLabelPattern } from '@canopy/desktop-shared/file-labels';
 import {
-  ChevronRightIcon,
+  CloseIcon,
   DragHandleIcon,
-  PlusIcon,
+  PencilIcon,
   TrashIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { Tooltip } from '@canopy/ui-shared';
 import {
   Stack,
   Button,
+  DetailMoreMenu,
+  FormField,
+  DialogModal,
   ToggleSwitch,
   FieldError,
-  DisclosureButton,
+  SettingsAddRow,
+  SettingsListItemRow,
 } from '@canopy/ui-shared/components';
 import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import { useEarlyAccessTitle } from '@/lib/earlyAccessTitles';
@@ -48,7 +52,6 @@ import {
   SettingsGroup,
   SettingsRow,
   SettingsSection,
-  SettingsSubRow,
   SettingsTextField,
 } from './SettingsLayout';
 
@@ -56,36 +59,6 @@ interface FileLabelsSectionProps {
   labels: FileLabelBucket[];
   saveStatus: 'idle' | 'saving' | 'error';
   onSave: (labels: FileLabelBucket[]) => void;
-  /**
-   * Monotonic counter from a caller that wants this section expanded (the
-   * changed-file filter menus' Settings entry). A non-zero value expands on
-   * mount; later increments expand an already-open Files tab.
-   */
-  expandRequest?: number;
-}
-
-// ---------------------------------------------------------------------------
-// Section disclosure
-// ---------------------------------------------------------------------------
-
-/**
- * Collapsed-by-default state for the Labels list. `expandRequest` opens it
- * from outside (see `FileLabelsSectionProps`).
- */
-function useSectionDisclosure(expandRequest: number): {
-  expanded: boolean;
-  toggle: () => void;
-} {
-  const [expanded, setExpanded] = useState(expandRequest > 0);
-  const lastExpandRequestRef = useRef(expandRequest);
-  useEffect(() => {
-    if (expandRequest !== lastExpandRequestRef.current) {
-      lastExpandRequestRef.current = expandRequest;
-      setExpanded(true);
-    }
-  }, [expandRequest]);
-  const toggle = useCallback((): void => setExpanded((v) => !v), []);
-  return { expanded, toggle };
 }
 
 function generateId(prefix: string): string {
@@ -98,14 +71,16 @@ function generateId(prefix: string): string {
 
 interface MatcherRowProps {
   matcher: FileLabelMatcher;
-  onDraftChange: (updated: FileLabelMatcher) => void;
   onChange: (updated: FileLabelMatcher) => void;
   onDelete: () => void;
 }
 
+/**
+ * One pattern of a label, in the label's dialog: drag to reorder, its
+ * switch, the glob, whether a match stops further labels, and remove.
+ */
 function MatcherRow({
   matcher,
-  onDraftChange,
   onChange,
   onDelete,
 }: MatcherRowProps): JSX.Element {
@@ -162,16 +137,8 @@ function MatcherRow({
               width="full"
               value={matcher.pattern}
               onChange={(e) =>
-                onDraftChange({ ...matcher, pattern: e.target.value })
+                onChange({ ...matcher, pattern: e.target.value })
               }
-              onBlur={() => {
-                if (isValidFileLabelPattern(matcher.pattern)) {
-                  onChange({ ...matcher, pattern: matcher.pattern.trim() });
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') e.currentTarget.blur();
-              }}
               placeholder="**/*.test.ts"
               aria-label="Matcher glob pattern"
               aria-invalid={!patternValid}
@@ -182,7 +149,7 @@ function MatcherRow({
         <Tooltip label="When this matcher matches, stop assigning further labels to the file.">
           {/* The caption is the switch's label, so clicking it flips it. */}
           <span className="shrink-0">
-            <SettingsSubRow
+            <SettingsRow
               htmlFor={stopId}
               label="Don't keep matching"
               control={
@@ -202,13 +169,13 @@ function MatcherRow({
         {!matcher.builtin && (
           <Button
             size="compact"
-            variant="secondary"
+            variant="ghost"
             iconOnly
             onClick={onDelete}
-            aria-label={`Delete matcher ${matcher.pattern}`}
+            aria-label={`Remove pattern ${matcher.pattern}`}
             data-testid={`file-label-matcher-delete-${matcher.id}`}
           >
-            <TrashIcon size="sm" />
+            <CloseIcon size="sm" />
           </Button>
         )}
       </div>
@@ -253,25 +220,27 @@ function AddMatcherInput({
   return (
     <Stack gap="tight">
       <div className="flex items-center gap-2">
-        <SettingsTextField
-          mono
-          type="text"
-          width="md"
-          value={value}
-          onChange={(e) => {
-            setValue(e.target.value);
-            if (error) setError(null);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              submit();
-            }
-          }}
-          placeholder="Add glob matcher…"
-          aria-label="New glob matcher"
-          data-testid={`file-label-add-matcher-input-${bucketId}`}
-        />
+        <div className="min-w-0 flex-1">
+          <SettingsTextField
+            mono
+            type="text"
+            width="full"
+            value={value}
+            onChange={(e) => {
+              setValue(e.target.value);
+              if (error) setError(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                submit();
+              }
+            }}
+            placeholder="Add glob matcher…"
+            aria-label="New glob matcher"
+            data-testid={`file-label-add-matcher-input-${bucketId}`}
+          />
+        </div>
         <Button
           size="compact"
           variant="secondary"
@@ -295,37 +264,107 @@ function AddMatcherInput({
 }
 
 // ---------------------------------------------------------------------------
-// Bucket row
+// Label row
 // ---------------------------------------------------------------------------
 
-interface BucketRowProps {
+interface LabelRowProps {
   bucket: FileLabelBucket;
-  onDraftChange: (updated: FileLabelBucket) => void;
   onChange: (updated: FileLabelBucket) => void;
+  onEdit: () => void;
   onDelete: () => void;
 }
 
-function BucketRow({
+/**
+ * One label in the list: its name, its switch, and a More menu with Edit
+ * (opens the label in a dialog) and, for a label you added, Remove. Every row
+ * ends the same way, so the switches line up down the list (Daniil,
+ * 2026-11-26).
+ */
+function LabelRow({
   bucket,
-  onDraftChange,
   onChange,
+  onEdit,
   onDelete,
-}: BucketRowProps): JSX.Element {
-  const {
-    attributes,
-    listeners,
-    setNodeRef,
-    transform,
-    transition,
-    isDragging,
-  } = useSortable({ id: bucket.id });
-  const [expanded, setExpanded] = useState(false);
+}: LabelRowProps): JSX.Element {
+  const switchId = `file-label-switch-${bucket.id}`;
+  const name = bucket.name.trim().length > 0 ? bucket.name : 'Untitled label';
+  return (
+    <SettingsListItemRow
+      label={name}
+      htmlFor={switchId}
+      dataTestId={`file-label-bucket-${bucket.id}`}
+      control={
+        <>
+          <ToggleSwitch
+            id={switchId}
+            checked={bucket.enabled}
+            label={`Use label ${bucket.name}`}
+            dataTestId={`file-label-toggle-${bucket.id}`}
+            onChange={() => onChange({ ...bucket, enabled: !bucket.enabled })}
+          />
+          <DetailMoreMenu
+            name={name}
+            variant="ghost"
+            placement="bottom-right"
+            triggerTestId={`file-label-more-${bucket.id}`}
+            menuTestId={`file-label-menu-${bucket.id}`}
+            items={[
+              {
+                id: 'edit',
+                label: 'Edit',
+                icon: <PencilIcon size={16} aria-hidden />,
+                testId: `file-label-expand-${bucket.id}`,
+                onSelect: onEdit,
+              },
+              ...(bucket.builtin
+                ? []
+                : [
+                    {
+                      id: 'remove',
+                      label: 'Remove',
+                      icon: <TrashIcon size={16} aria-hidden />,
+                      testId: `file-label-delete-${bucket.id}`,
+                      onSelect: onDelete,
+                      destructive: true,
+                    },
+                  ]),
+            ]}
+          />
+        </>
+      }
+    />
+  );
+}
 
-  const style: React.CSSProperties = {
-    transform: CSS.Transform.toString(transform),
-    transition,
-    opacity: isDragging ? 0.4 : 1,
-  };
+// ---------------------------------------------------------------------------
+// The label dialog
+// ---------------------------------------------------------------------------
+
+/** The label a dialog edits: a new one, or one already in the list. */
+interface EditedLabel {
+  readonly bucket: FileLabelBucket;
+  readonly isNew: boolean;
+}
+
+interface LabelDialogProps {
+  edited: EditedLabel;
+  onSave: (bucket: FileLabelBucket) => void;
+  onClose: () => void;
+}
+
+/**
+ * A label's name, whether a match stops further labels, and its patterns,
+ * in a dialog. It edits a draft: nothing reaches the list until Add label or
+ * Save, and Cancel leaves the list as it was. Built-in labels keep their
+ * name; their patterns can be switched, reordered and added to. A label
+ * needs a name, and every pattern of your own a valid glob.
+ */
+function LabelDialog({
+  edited,
+  onSave,
+  onClose,
+}: LabelDialogProps): JSX.Element {
+  const [bucket, setBucket] = useState(edited.bucket);
 
   const matcherSensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -339,174 +378,107 @@ function BucketRow({
     [bucket.matchers],
   );
 
-  const handleMatcherChange = useCallback(
-    (updated: FileLabelMatcher): void => {
-      onChange({
-        ...bucket,
-        matchers: bucket.matchers.map((m) =>
-          m.id === updated.id ? updated : m,
-        ),
-      });
-    },
-    [bucket, onChange],
-  );
+  const handleMatcherChange = (updated: FileLabelMatcher): void => {
+    setBucket({
+      ...bucket,
+      matchers: bucket.matchers.map((m) => (m.id === updated.id ? updated : m)),
+    });
+  };
 
-  const handleMatcherDraftChange = useCallback(
-    (updated: FileLabelMatcher): void => {
-      onDraftChange({
-        ...bucket,
-        matchers: bucket.matchers.map((m) =>
-          m.id === updated.id ? updated : m,
-        ),
-      });
-    },
-    [bucket, onDraftChange],
-  );
+  const handleMatcherDragEnd = (event: DragEndEvent): void => {
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+    const oldIndex = bucket.matchers.findIndex(
+      (m) => m.id === String(active.id),
+    );
+    const newIndex = bucket.matchers.findIndex((m) => m.id === String(over.id));
+    if (oldIndex < 0 || newIndex < 0) return;
+    setBucket({
+      ...bucket,
+      matchers: arrayMove(bucket.matchers, oldIndex, newIndex),
+    });
+  };
 
-  const handleMatcherDelete = useCallback(
-    (id: string): void => {
-      onChange({
-        ...bucket,
-        matchers: bucket.matchers.filter((m) => m.id !== id),
-      });
-    },
-    [bucket, onChange],
-  );
+  const handleAddMatcher = (pattern: string): void => {
+    const matcher: FileLabelMatcher = {
+      id: generateId('matcher'),
+      pattern,
+      enabled: true,
+      stopMatching: false,
+      builtin: false,
+    };
+    setBucket({ ...bucket, matchers: [...bucket.matchers, matcher] });
+  };
 
-  const handleMatcherDragEnd = useCallback(
-    (event: DragEndEvent): void => {
-      const { active, over } = event;
-      if (!over || active.id === over.id) return;
-      const oldIndex = bucket.matchers.findIndex(
-        (m) => m.id === String(active.id),
-      );
-      const newIndex = bucket.matchers.findIndex(
-        (m) => m.id === String(over.id),
-      );
-      if (oldIndex < 0 || newIndex < 0) return;
-      onChange({
-        ...bucket,
-        matchers: arrayMove(bucket.matchers, oldIndex, newIndex),
-      });
-    },
-    [bucket, onChange],
-  );
-
-  const handleAddMatcher = useCallback(
-    (pattern: string): void => {
-      const matcher: FileLabelMatcher = {
-        id: generateId('matcher'),
-        pattern,
-        enabled: true,
-        stopMatching: false,
-        builtin: false,
-      };
-      onChange({ ...bucket, matchers: [...bucket.matchers, matcher] });
-    },
-    [bucket, onChange],
-  );
-
-  const enabledMatchers = bucket.matchers.filter((m) => m.enabled).length;
   const nameValid = bucket.name.trim().length > 0;
+  const patternsValid = bucket.matchers.every(
+    (matcher) => matcher.builtin || isValidFileLabelPattern(matcher.pattern),
+  );
+  const nameId = `file-label-name-input-${bucket.id}`;
   const stopId = `file-label-stop-switch-${bucket.id}`;
 
   return (
-    <div
-      ref={setNodeRef}
-      style={style}
-      className="flex flex-col gap-3"
-      data-testid={`file-label-bucket-${bucket.id}`}
-    >
-      <Stack gap="tight">
-        <div className="flex min-h-10 items-center gap-2">
-          <span
-            className="shrink-0 cursor-grab fg-secondary hover:fg-primary active:cursor-grabbing"
-            aria-label={`Reorder label ${bucket.name}`}
-            {...attributes}
-            {...listeners}
+    <DialogModal
+      title={edited.isNew ? 'Add label' : 'Edit label'}
+      maxWidth="sm"
+      onClose={onClose}
+      dataTestId={`file-label-dialog-${bucket.id}`}
+      footer={
+        <>
+          <Button size="compact" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            size="compact"
+            variant="primary"
+            disabled={!nameValid || !patternsValid}
+            onClick={(): void => {
+              onSave({
+                ...bucket,
+                name: bucket.name.trim(),
+                matchers: bucket.matchers.map((matcher) =>
+                  matcher.builtin
+                    ? matcher
+                    : { ...matcher, pattern: matcher.pattern.trim() },
+                ),
+              });
+              onClose();
+            }}
+            data-testid={`file-label-save-${bucket.id}`}
           >
-            <DragHandleIcon size="sm" className="shrink-0" />
-          </span>
-          <ToggleSwitch
-            id={`file-label-switch-${bucket.id}`}
-            checked={bucket.enabled}
-            label={`Enable label ${bucket.name}`}
-            dataTestId={`file-label-toggle-${bucket.id}`}
-            onChange={() => onChange({ ...bucket, enabled: !bucket.enabled })}
-          />
-          {bucket.builtin ? (
-            <div className="min-w-0 flex-1">
-              <SettingsRow
-                htmlFor={`file-label-switch-${bucket.id}`}
-                label={bucket.name}
-              />
-            </div>
-          ) : (
-            <div className="min-w-0 flex-1">
+            {edited.isNew ? 'Add label' : 'Save'}
+          </Button>
+        </>
+      }
+    >
+      {/* A small form, like the other add dialogs: each label over its
+          field, in one column (Daniil, 2026-11-26). */}
+      <div className="flex flex-col gap-4">
+        {!bucket.builtin && (
+          <FormField label="Name" id={nameId}>
+            <div className="flex w-full min-w-0 flex-col gap-1">
               <SettingsTextField
+                id={nameId}
                 type="text"
                 width="full"
                 value={bucket.name}
-                onChange={(e) =>
-                  onDraftChange({ ...bucket, name: e.target.value })
-                }
-                onBlur={() => {
-                  if (nameValid) {
-                    onChange({ ...bucket, name: bucket.name.trim() });
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') e.currentTarget.blur();
-                }}
+                onChange={(e) => setBucket({ ...bucket, name: e.target.value })}
                 placeholder="Label name"
-                aria-label="Label name"
                 aria-invalid={!nameValid}
                 data-testid={`file-label-name-${bucket.id}`}
               />
+              {!nameValid && (
+                <FieldError id={`file-label-name-error-${bucket.id}`}>
+                  Enter a label name.
+                </FieldError>
+              )}
             </div>
-          )}
-          <Button
-            size="compact"
-            variant="secondary"
-            onClick={() => setExpanded((v) => !v)}
-            aria-expanded={expanded}
-            data-testid={`file-label-expand-${bucket.id}`}
-          >
-            <ChevronRightIcon
-              size="sm"
-              className={`shrink-0 transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
-            />
-            {`${enabledMatchers}/${bucket.matchers.length} matcher${bucket.matchers.length === 1 ? '' : 's'}`}
-          </Button>
-          {!bucket.builtin && (
-            <Button
-              size="compact"
-              variant="secondary"
-              iconOnly
-              onClick={onDelete}
-              aria-label={`Delete label ${bucket.name}`}
-              data-testid={`file-label-delete-${bucket.id}`}
-            >
-              <TrashIcon />
-            </Button>
-          )}
-        </div>
-        {!nameValid && (
-          <div className="pl-16">
-            <FieldError id={`file-label-name-error-${bucket.id}`}>
-              Enter a label name.
-            </FieldError>
-          </div>
+          </FormField>
         )}
-      </Stack>
-
-      {expanded && (
-        <div className="flex flex-col gap-2 pl-16">
-          {/* The label's second switch is a detail of the label, so it sits
-              with the matchers instead of beside the label's own switch. */}
-          <SettingsSubRow
+        <SettingsGroup surface="plain">
+          <SettingsRow
             label="Stop further labels"
-            description="When a file matches this label, stop assigning further labels."
+            description="Matching files get no further labels."
             htmlFor={stopId}
             control={
               <ToggleSwitch
@@ -515,35 +487,45 @@ function BucketRow({
                 label={`Stop further labels after ${bucket.name}`}
                 dataTestId={`file-label-stop-${bucket.id}`}
                 onChange={(next) =>
-                  onChange({ ...bucket, stopFurtherLabels: next })
+                  setBucket({ ...bucket, stopFurtherLabels: next })
                 }
               />
             }
           />
-          <DndContext
-            sensors={matcherSensors}
-            collisionDetection={closestCenter}
-            onDragEnd={handleMatcherDragEnd}
-          >
-            <SortableContext
-              items={matcherIds}
-              strategy={verticalListSortingStrategy}
+        </SettingsGroup>
+        <FormField label="Patterns">
+          <div className="flex w-full min-w-0 flex-col gap-2">
+            <DndContext
+              sensors={matcherSensors}
+              collisionDetection={closestCenter}
+              onDragEnd={handleMatcherDragEnd}
             >
-              {bucket.matchers.map((matcher) => (
-                <MatcherRow
-                  key={matcher.id}
-                  matcher={matcher}
-                  onDraftChange={handleMatcherDraftChange}
-                  onChange={handleMatcherChange}
-                  onDelete={() => handleMatcherDelete(matcher.id)}
-                />
-              ))}
-            </SortableContext>
-          </DndContext>
-          <AddMatcherInput bucketId={bucket.id} onAdd={handleAddMatcher} />
-        </div>
-      )}
-    </div>
+              <SortableContext
+                items={matcherIds}
+                strategy={verticalListSortingStrategy}
+              >
+                {bucket.matchers.map((matcher) => (
+                  <MatcherRow
+                    key={matcher.id}
+                    matcher={matcher}
+                    onChange={handleMatcherChange}
+                    onDelete={() =>
+                      setBucket({
+                        ...bucket,
+                        matchers: bucket.matchers.filter(
+                          (m) => m.id !== matcher.id,
+                        ),
+                      })
+                    }
+                  />
+                ))}
+              </SortableContext>
+            </DndContext>
+            <AddMatcherInput bucketId={bucket.id} onAdd={handleAddMatcher} />
+          </div>
+        </FormField>
+      </div>
+    </DialogModal>
   );
 }
 
@@ -552,35 +534,29 @@ function BucketRow({
 // ---------------------------------------------------------------------------
 
 /**
- * The Files page's Labels section: the ordered file-label buckets, one per
- * row of the section's group, behind the section's disclosure. Follows the
- * `BranchDisplayMappings` editing model: local mirror state, valid changes
- * saved through `onSave`, text drafts committed on blur, dnd-kit vertical
- * reordering, built-in rows toggle/reorder-only, custom rows fully editable.
+ * The Files tab's Labels section: one row per label with its switch, and
+ * Add label. A label is added and edited in a dialog. Labels keep their
+ * stored order ("they match in order"); a new label goes last. Changes save
+ * through `onSave`.
  */
 export function FileLabelsSection({
   labels,
   saveStatus,
   onSave,
-  expandRequest = 0,
 }: FileLabelsSectionProps): JSX.Element {
-  const { expanded, toggle } = useSectionDisclosure(expandRequest);
   const changedFilesTitle = useEarlyAccessTitle('Changed Files');
   const [localLabels, setLocalLabels] = useState<FileLabelBucket[]>(labels);
+  const [edited, setEdited] = useState<EditedLabel | null>(null);
   const lastSavedLabelsRef = useRef<FileLabelBucket[]>(labels);
 
+  // Settings keeps this page while another is shown, and reads the labels
+  // again when it comes back: a list the page read replaces the copy here. A
+  // change made here comes back as the list it saved, which changes nothing.
   useEffect(() => {
+    if (labels === lastSavedLabelsRef.current) return;
     lastSavedLabelsRef.current = labels;
+    setLocalLabels(labels);
   }, [labels]);
-
-  const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
-    useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
-    }),
-  );
-
-  const ids = useMemo(() => localLabels.map((b) => b.id), [localLabels]);
 
   const update = useCallback(
     (next: FileLabelBucket[]): void => {
@@ -624,12 +600,6 @@ export function FileLabelsSection({
     [onSave],
   );
 
-  const handleDraftChange = useCallback((updated: FileLabelBucket): void => {
-    setLocalLabels((current) =>
-      current.map((bucket) => (bucket.id === updated.id ? updated : bucket)),
-    );
-  }, []);
-
   const handleChange = useCallback(
     (updated: FileLabelBucket): void => {
       update(localLabels.map((b) => (b.id === updated.id ? updated : b)));
@@ -644,94 +614,71 @@ export function FileLabelsSection({
     [localLabels, update],
   );
 
-  const handleDragEnd = useCallback(
-    (event: DragEndEvent): void => {
-      const { active, over } = event;
-      if (!over || active.id === over.id) return;
-      const oldIndex = localLabels.findIndex((b) => b.id === String(active.id));
-      const newIndex = localLabels.findIndex((b) => b.id === String(over.id));
-      if (oldIndex < 0 || newIndex < 0) return;
-      update(arrayMove(localLabels, oldIndex, newIndex));
+  // A new label is a draft in the dialog: it joins the list, at the end,
+  // only once it is saved there.
+  const handleAdd = useCallback((): void => {
+    setEdited({
+      isNew: true,
+      bucket: {
+        id: generateId('label'),
+        name: 'New label',
+        enabled: true,
+        stopFurtherLabels: false,
+        builtin: false,
+        matchers: [],
+      },
+    });
+  }, []);
+
+  const handleSave = useCallback(
+    (saved: FileLabelBucket): void => {
+      update(
+        localLabels.some((b) => b.id === saved.id)
+          ? localLabels.map((b) => (b.id === saved.id ? saved : b))
+          : [...localLabels, saved],
+      );
     },
     [localLabels, update],
   );
 
-  const handleAdd = useCallback((): void => {
-    const bucket: FileLabelBucket = {
-      id: generateId('label'),
-      name: 'New label',
-      enabled: true,
-      stopFurtherLabels: false,
-      builtin: false,
-      matchers: [],
-    };
-    update([...localLabels, bucket]);
-  }, [localLabels, update]);
-
-  // The summary counts what is saved, so it matches the rest of the app.
-  const enabledLabels = labels.filter((b) => b.enabled).length;
-
   return (
     <SettingsSection
-      title="Changed files"
+      title="Labels"
+      description={`Labels filter the ${changedFilesTitle} card and the Review Changes view.`}
       dataTestId="settings-files-labels-section"
     >
       <DesktopErrorBanner
         errorSource="settings-files-labels-error"
         className=""
-        error={
-          expanded && saveStatus === 'error'
-            ? 'Couldn’t save label settings.'
-            : null
-        }
+        error={saveStatus === 'error' ? 'Couldn’t save label settings.' : null}
         testId="settings-files-labels-error"
       />
-      <DndContext
-        sensors={sensors}
-        collisionDetection={closestCenter}
-        onDragEnd={handleDragEnd}
-      >
-        <SortableContext items={ids} strategy={verticalListSortingStrategy}>
-          <SettingsGroup>
-            <SettingsRow
-              label="Labels"
-              description={`Labels such as Tests and Documentation filter the ${changedFilesTitle} card and Review Changes view. They match in order, and a file can get several.`}
-              control={
-                <>
-                  {expanded && (
-                    <Button
-                      size="compact"
-                      variant="secondary"
-                      onClick={handleAdd}
-                      data-testid="file-labels-add-label"
-                    >
-                      <PlusIcon size="sm" />
-                      Add label
-                    </Button>
-                  )}
-                  <DisclosureButton
-                    open={expanded}
-                    onToggle={toggle}
-                    closedLabel={`${enabledLabels}/${labels.length} labels enabled`}
-                    openLabel="Hide labels"
-                    dataTestId="settings-files-labels-section-toggle"
-                  />
-                </>
-              }
-            />
-            {expanded &&
-              localLabels.map((bucket) => (
-                <BucketRow
-                  key={bucket.id}
-                  bucket={bucket}
-                  onDraftChange={handleDraftChange}
-                  onChange={handleChange}
-                  onDelete={() => handleDelete(bucket.id)}
-                />
-              ))}
-          </SettingsGroup>
-        </SortableContext>
-      </DndContext>
+      <SettingsGroup>
+        {localLabels.map((bucket) => (
+          <LabelRow
+            key={bucket.id}
+            bucket={bucket}
+            onChange={handleChange}
+            onEdit={() => setEdited({ bucket, isNew: false })}
+            onDelete={() => handleDelete(bucket.id)}
+          />
+        ))}
+        <SettingsAddRow
+          label="Add label"
+          aria-haspopup="dialog"
+          onClick={handleAdd}
+          data-testid="file-labels-add-label"
+        />
+      </SettingsGroup>
+      {edited === null ? null : (
+        <LabelDialog
+          // A dialog holds one label's draft.
+          key={edited.bucket.id}
+          edited={edited}
+          onSave={handleSave}
+          onClose={() => setEdited(null)}
+        />
+      )}
     </SettingsSection>
   );
 }

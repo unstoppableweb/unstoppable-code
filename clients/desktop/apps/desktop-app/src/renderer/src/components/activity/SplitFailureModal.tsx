@@ -15,7 +15,7 @@ export interface SplitFailureModalFailure {
 }
 
 export interface SplitFailureModalProps {
-  worktreeId: string;
+  worktreeName: string;
   failure: SplitFailureModalFailure;
   /**
    * Whether a stored approved plan + snapshot are available for the key. When
@@ -50,7 +50,7 @@ export interface SplitFailureModalProps {
  *    never transitioned to `failed` for that code.
  */
 export function SplitFailureModal({
-  worktreeId,
+  worktreeName,
   failure,
   canRecover,
   onLeave,
@@ -66,7 +66,7 @@ export function SplitFailureModal({
       inset="flush"
       onClose={onLeave}
       title="Split PR failed"
-      subtitle={`Worktree ${worktreeId}`}
+      subtitle={`Worktree ${worktreeName}`}
       maxWidth="lg"
       dataTestId="split-failure-modal"
     >

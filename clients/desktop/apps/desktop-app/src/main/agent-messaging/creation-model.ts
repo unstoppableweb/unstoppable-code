@@ -55,6 +55,9 @@ export async function resolveCreationModelSelection(
   options: {
     /** A harness the action named; must be one the model offers a chat. */
     executionHarness?: AgentExecutionHarness;
+    approvalCompatibleDefault?: boolean;
+    /** The creation sends a first message nobody sees the model of. */
+    keepSavedLocalDefault?: boolean;
   } = {},
 ): Promise<CreationModelSelection> {
   const known = resolveKnownModel(requested);
@@ -79,7 +82,11 @@ export async function resolveCreationModelSelection(
       : options.executionHarness;
   let model: ChatModel;
   try {
-    model = await pinInheritingAgentToDestination(known, target.projectId);
+    model = await pinInheritingAgentToDestination(
+      known,
+      target.projectId,
+      options,
+    );
   } catch (error) {
     throw error instanceof AgentModelSelectionError &&
       error.code === 'destination_default_unavailable'
@@ -188,12 +195,17 @@ export async function resolveCreationModelSeed(
    * provider and keeps the seeded settings.
    */
   providerType?: AgentProviderType,
+  options?: { approvalCompatibleDefault?: boolean },
 ): Promise<CreateTabSeed | { noDispatchableModel: string }> {
   const { resolveRemoteCreateTabSeed } =
     await import('../remote-control/host/remote-chat-create');
   const route = parseAgentRouteModelId(model);
   if (route && fromDestinationDefault && !providerType) {
-    const defaults = await resolveRemoteCreateTabSeed(projectId);
+    const defaults = await resolveRemoteCreateTabSeed(
+      projectId,
+      undefined,
+      options,
+    );
     if (
       !('noDispatchableModel' in defaults) &&
       defaults.model !== undefined &&

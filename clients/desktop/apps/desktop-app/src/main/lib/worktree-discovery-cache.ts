@@ -5,6 +5,10 @@ import type {
   WorktreeDiscovery,
 } from '@canopy/desktop-shared/types';
 import { writeFileAtomically } from '@canopy/execution-engine/node/lib/atomic-file';
+import {
+  worktreeStorageKeyOfRow,
+  type WorktreeKeyRow,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { logMainProcessWarn } from './main-process-logging';
 import { isRecord } from './type-guards';
 
@@ -17,10 +21,10 @@ import { isRecord } from './type-guards';
  * losing it only means the next discovery repopulates it.
  */
 
-/** The discovery file of one worktree, from the trusted path helper. */
+/** The discovery file under a row's storage key, from the trusted path helper. */
 export type WorktreeDiscoveryPath = (
   workspaceId: string,
-  worktreeId: string,
+  storageKey: string,
 ) => string;
 
 const VERSION = 1;
@@ -100,14 +104,14 @@ function newer(
  * newer.
  */
 export async function withCachedWorktreeDiscovery<
-  Row extends { id: string; discovery?: WorktreeDiscovery },
+  Row extends WorktreeKeyRow & { discovery?: WorktreeDiscovery },
 >(
   workspaceId: string,
   rows: Row[],
   pathOf: WorktreeDiscoveryPath,
 ): Promise<Row[]> {
   const stored = await Promise.all(
-    rows.map((row) => load(pathOf(workspaceId, row.id))),
+    rows.map((row) => load(pathOf(workspaceId, worktreeStorageKeyOfRow(row)))),
   );
   return rows.map((row, index) => {
     const discovery = newer(row.discovery, stored[index]);
@@ -155,11 +159,16 @@ function storeOne(
  */
 export async function storeWorktreeDiscovery(
   workspaceId: string,
-  rows: readonly { id: string; discovery?: WorktreeDiscovery }[],
+  rows: readonly (WorktreeKeyRow & { discovery?: WorktreeDiscovery })[],
   pathOf: WorktreeDiscoveryPath,
 ): Promise<void> {
   await Promise.all(
-    rows.map((row) => storeOne(pathOf(workspaceId, row.id), row.discovery)),
+    rows.map((row) =>
+      storeOne(
+        pathOf(workspaceId, worktreeStorageKeyOfRow(row)),
+        row.discovery,
+      ),
+    ),
   );
 }
 
@@ -169,10 +178,12 @@ export async function storeWorktreeDiscovery(
  */
 export async function forgetWorktreeDiscovery(
   workspaceId: string,
-  worktreeIds: readonly string[],
+  rows: readonly WorktreeKeyRow[],
   pathOf: WorktreeDiscoveryPath,
 ): Promise<void> {
-  const paths = worktreeIds.map((id) => pathOf(workspaceId, id));
+  const paths = rows.map((row) =>
+    pathOf(workspaceId, worktreeStorageKeyOfRow(row)),
+  );
   await Promise.all(paths.map((path) => writes.get(path) ?? Promise.resolve()));
   for (const path of paths) loaded.delete(path);
 }

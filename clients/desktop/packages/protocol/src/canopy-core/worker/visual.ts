@@ -27,6 +27,17 @@ export const WORKER_VISUAL_LIMITS = Object.freeze({
   imageBudgetBytes: 1024 * 1024,
   diagnostics: { console: 100, cspViolations: 50, blockedRequests: 50 },
   diagnosticChars: 4096,
+  /**
+   * A first screen (CAN-8231, an artifact's poster) renders the artifact's
+   * own document: an 8 MiB artifact, or an image as a data URL with its
+   * wrapper.
+   */
+  firstScreenMaxChars: 12 * 1024 * 1024,
+  firstScreenDeadlineMs: 10_000,
+  firstScreenSizes: 4,
+  /** The largest side of an encoded first screen, as a poster allows. */
+  firstScreenMaxSide: 1_280,
+  firstScreenImageMaxBytes: 512 * 1024,
 });
 
 /**
@@ -82,6 +93,55 @@ export const WorkerVisualRenderParamsSchema = z.discriminatedUnion('mode', [
       .int()
       .min(0)
       .max(WORKER_VISUAL_LIMITS.imageBudgetBytes),
+  }),
+  /**
+   * The document's first screen at a fixed viewport, without measuring or
+   * growing the frame (CAN-8231), encoded as PNG within the first of `sizes`
+   * that fits `maxBytes`.
+   */
+  z.strictObject({
+    scope: WorkerVisualScopeSchema,
+    mode: z.literal('firstScreen'),
+    prepared: z.strictObject({
+      html: z.string().max(WORKER_VISUAL_LIMITS.firstScreenMaxChars),
+    }),
+    appearance: z.enum(['light', 'dark']),
+    viewport: z.strictObject({
+      width,
+      height: z
+        .number()
+        .int()
+        .min(WORKER_VISUAL_LIMITS.minHeight)
+        .max(WORKER_VISUAL_LIMITS.maxHeight),
+    }),
+    sizes: z
+      .array(
+        z.strictObject({
+          width: z
+            .number()
+            .int()
+            .min(1)
+            .max(WORKER_VISUAL_LIMITS.firstScreenMaxSide),
+          height: z
+            .number()
+            .int()
+            .min(1)
+            .max(WORKER_VISUAL_LIMITS.firstScreenMaxSide),
+        }),
+      )
+      .min(1)
+      .max(WORKER_VISUAL_LIMITS.firstScreenSizes),
+    maxBytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(WORKER_VISUAL_LIMITS.firstScreenImageMaxBytes),
+    /** Absolute budget, including any wait for a free render slot. */
+    deadlineMs: z
+      .number()
+      .int()
+      .min(0)
+      .max(WORKER_VISUAL_LIMITS.firstScreenDeadlineMs),
   }),
 ]);
 
@@ -160,6 +220,21 @@ export const WorkerVisualRenderResultSchema = z.discriminatedUnion('mode', [
       totalMs: ms,
     }),
   }),
+  z.strictObject({
+    mode: z.literal('firstScreen'),
+    status,
+    /** Null unless `status` is `ok`, and when no size fits `maxBytes`. */
+    png: z
+      .strictObject({
+        base64: z
+          .string()
+          .max(
+            Math.ceil(WORKER_VISUAL_LIMITS.firstScreenImageMaxBytes / 3) * 4,
+          ),
+        bytes: count.max(WORKER_VISUAL_LIMITS.firstScreenImageMaxBytes),
+      })
+      .nullable(),
+  }),
 ]);
 
 export type WorkerVisualRenderResult = z.output<
@@ -173,8 +248,8 @@ export const WorkerVisualRenderErrorSchema = CanopyErrorPayloadSchema.extend({
 });
 
 /**
- * `worker.visual.render` measures or previews a prepared visual in the
- * host's render engine. It writes nothing. A host without a render engine
+ * `worker.visual.render` measures or previews a prepared visual, or captures
+ * a document's first screen (CAN-8231), in the host's render engine. It writes nothing. A host without a render engine
  * does not serve it, so a call there fails with `capability_unavailable`.
  */
 export const WORKER_VISUAL_QUERY_DEFINITIONS = defineCanopyQueryRegistry(

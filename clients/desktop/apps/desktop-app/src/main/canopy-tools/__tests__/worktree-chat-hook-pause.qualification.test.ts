@@ -100,7 +100,10 @@ import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-wor
 import { W5CommitLogHost } from '../../w5-commit-log/commit-log-host';
 import { __setDesktopW5FileStoreForTests } from '../../lib/w5-commit-log-file-store';
 import { nodeW5FileStore } from '../../lib/w5-file-store';
-import { createW5BoundaryFixture } from '../../lib/__tests__/fixtures/w5-boundary-fixture';
+import {
+  createW5BoundaryFixture,
+  legacyWorktreeId,
+} from '../../lib/__tests__/fixtures/w5-boundary-fixture';
 import { shutdownW5BoundaryHost } from '../../lib/__tests__/fixtures/w5-boundary-host';
 import { installW5StoreSide } from '../../lib/__tests__/fixtures/w5-store-sides';
 import {
@@ -126,11 +129,14 @@ let dbPath: string;
 let runtime: DesktopCanopyDispatcher;
 let originalDataDir: string | undefined;
 let teardownStoreSide = (): Promise<void> => Promise.resolve();
+/** The seeded legacy row's ID: the UUID it is read with. A live chat runs with it. */
+let worktreeId: string;
 
 beforeEach(async () => {
-  ({ dir, root } = createW5BoundaryFixture((createdAt) => [
-    { id: 'one', branchName: 'first', createdAt },
-  ]));
+  ({ dir, root } = createW5BoundaryFixture((createdAt) => {
+    worktreeId = legacyWorktreeId({ id: 'one', createdAt }, 'a');
+    return [{ id: 'one', branchName: 'first', createdAt }];
+  }));
   dbPath = join(dir, 'data', 'w5', 'commit-log.sqlite');
   originalDataDir = process.env.CANOPY_DATA_DIR;
   process.env.CANOPY_DATA_DIR = join(dir, 'data');
@@ -177,7 +183,7 @@ async function dispatch(
 ): Promise<unknown> {
   const worktreeActionRuntime: WorktreeActionRuntime = {
     projectId: 'a',
-    worktreeId: 'one',
+    worktreeId,
     chatId: 'chat-1',
     cwd: join(root, 'a'),
     getWindow: (): null => null,
@@ -187,7 +193,7 @@ async function dispatch(
   if (!parsed?.ok) throw new Error('The action did not parse');
   return parsed.dispatch({
     host: { worktreeActionRuntime } as unknown as CanopyInjectedToolRuntime,
-    scope: { workspaceId: 'a', worktreeId: 'one', chatId: 'chat-1' },
+    scope: { workspaceId: 'a', worktreeId, chatId: 'chat-1' },
     actorKey: 'local-desktop-user',
     ...(turnKey ? { turnKey } : {}),
     ...(toolUseId ? { toolUseId } : {}),
@@ -203,7 +209,7 @@ function pausedHookKeys(): readonly string[] {
       .object({
         worktrees: z.array(
           z.object({
-            id: z.string(),
+            uuid: z.string().optional(),
             pausedHookKeys: z.array(z.string()).optional(),
           }),
         ),
@@ -211,7 +217,7 @@ function pausedHookKeys(): readonly string[] {
       .parse(
         JSON.parse(readFileSync(join(root, 'a', 'worktrees.json'), 'utf8')),
       )
-      .worktrees.find((row) => row.id === 'one')?.pausedHookKeys ?? []
+      .worktrees.find((row) => row.uuid === worktreeId)?.pausedHookKeys ?? []
   );
 }
 
@@ -226,7 +232,7 @@ describe('worktree chat hook pause through core.worktree.hooks.setPaused (CAN-58
       ok: true,
       result: {
         projectId: 'a',
-        worktreeId: 'one',
+        worktreeId,
         pausedHookKeys: ['project:before-commit'],
       },
     });
@@ -236,7 +242,7 @@ describe('worktree chat hook pause through core.worktree.hooks.setPaused (CAN-58
         name: 'core.worktree.hooks.setPaused',
         params: {
           workspaceId: 'a',
-          worktreeId: 'one',
+          worktreeId,
           change: { kind: 'pause', hookKeys: ['project:before-commit'] },
           _meta: { idempotencyKey: TOOL_1_PAUSE_KEY },
         },
@@ -253,7 +259,10 @@ describe('worktree chat hook pause through core.worktree.hooks.setPaused (CAN-58
         IPC_CHANNELS.workspaceWorktreesUpdated,
         {
           workspaceId: 'a',
-          worktree: { id: 'one', pausedHookKeys: ['project:before-commit'] },
+          worktree: {
+            uuid: worktreeId,
+            pausedHookKeys: ['project:before-commit'],
+          },
         },
       ],
     ]);
@@ -372,7 +381,7 @@ describe('worktree chat hook pause through core.worktree.hooks.setPaused (CAN-58
     const host = {
       worktreeActionRuntime: {
         projectId: 'a',
-        worktreeId: 'one',
+        worktreeId,
         chatId: 'chat-1',
         cwd: join(root, 'a'),
         getWindow: (): null => null,

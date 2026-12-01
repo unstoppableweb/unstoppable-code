@@ -42,9 +42,14 @@ jest.mock('../app-advisor/chat-watcher-access', () => ({
         address: { projectId: 'project-1', taskId: 'worktree-1' },
       },
     }),
-  decideChatWatcherAccess: (): Promise<unknown> =>
+  // An allowed decision carries the resolved target, as the contract requires.
+  decideChatWatcherAccess: (
+    _recipient: unknown,
+    target: unknown,
+  ): Promise<unknown> =>
     Promise.resolve({
       allowed: true,
+      target,
       sourceOwner: null,
       resourceIncarnation: 'presenter-test',
     }),

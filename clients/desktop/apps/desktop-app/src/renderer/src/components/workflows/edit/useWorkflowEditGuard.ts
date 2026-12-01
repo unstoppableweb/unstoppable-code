@@ -4,6 +4,8 @@ import type {
   AppWindowConfirmCloseResponder,
 } from '@canopy/desktop-shared/types';
 import {
+  commitFocusedWorkflowField,
+  hasPendingWorkflowFieldEdits,
   useUnsavedChangesGuard,
   type UnsavedChangesSaveResult,
   type WorkflowEditUnsavedPrompt,
@@ -66,7 +68,15 @@ export function useWorkflowEditGuard({
 
   useEffect(
     () =>
-      registerNavigationGuard(() => (canLeaveNow() ? true : confirmLeave())),
+      registerNavigationGuard(() => {
+        if (!hasPendingWorkflowFieldEdits()) {
+          return canLeaveNow() ? true : confirmLeave();
+        }
+        return (async (): Promise<boolean> => {
+          await commitFocusedWorkflowField();
+          return canLeaveNow() ? true : confirmLeave();
+        })();
+      }),
     [canLeaveNow, confirmLeave],
   );
 
@@ -95,8 +105,21 @@ export function useWorkflowEditGuard({
   useEffect(() => {
     const api = getAppWindowApi();
     if (!api) return undefined;
-    return api.onConfirmClose((_request, responder) => {
+    let active = true;
+    const handleConfirmClose = async (
+      responder: AppWindowConfirmCloseResponder,
+    ): Promise<void> => {
+      const flushedPending = hasPendingWorkflowFieldEdits();
+      if (flushedPending) {
+        await commitFocusedWorkflowField();
+        if (!active) {
+          responder.acknowledgeShown();
+          responder.resolve(true);
+          return;
+        }
+      }
       if (canLeaveNow()) {
+        if (flushedPending) await reportUnsavedChanges(false);
         responder.acknowledgeShown();
         responder.resolve(true);
         return;
@@ -109,17 +132,23 @@ export function useWorkflowEditGuard({
       if (!alreadyShown) pendingAckRef.current = responder;
       const decision = confirmLeave();
       if (alreadyShown) responder.acknowledgeShown();
-      void decision.then(async (proceed) => {
-        if (pendingAckRef.current === responder) {
-          // Answered before the dialog rendered (a replaced prompt).
-          pendingAckRef.current = null;
-          responder.acknowledgeShown();
-        }
-        // Clear the report first so main's second close is not asked about.
-        if (proceed) await reportUnsavedChanges(false);
-        responder.resolve(proceed);
-      });
+      const proceed = await decision;
+      if (pendingAckRef.current === responder) {
+        // Answered before the dialog rendered (a replaced prompt).
+        pendingAckRef.current = null;
+        responder.acknowledgeShown();
+      }
+      // Clear the report first so main's second close is not asked about.
+      if (proceed) await reportUnsavedChanges(false);
+      responder.resolve(proceed);
+    };
+    const unsubscribe = api.onConfirmClose((_request, responder) => {
+      void handleConfirmClose(responder);
     });
+    return (): void => {
+      active = false;
+      unsubscribe();
+    };
   }, [canLeaveNow, confirmLeave]);
 
   const prompt = useMemo<WorkflowEditUnsavedPrompt | null>(

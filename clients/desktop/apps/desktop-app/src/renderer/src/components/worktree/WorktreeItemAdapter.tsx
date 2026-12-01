@@ -242,10 +242,10 @@ export function WorktreeItemAdapter({
     () =>
       resolveWorktreeLaunchEntry(
         project,
-        worktree.id,
+        worktree.uuid,
         appliedProjectWorktreeScripts,
       ),
-    [appliedProjectWorktreeScripts, project, worktree.id],
+    [appliedProjectWorktreeScripts, project, worktree.uuid],
   );
   const hasActiveLaunchRun = useMemo(
     (): boolean => isWorktreeLaunchActive(launchEntry, worktreeScriptRuns),
@@ -256,14 +256,14 @@ export function WorktreeItemAdapter({
   const handleActionsMenuOpen = useCallback((): void => {
     void useProjectsStore
       .getState()
-      .ensureWorktreeEffective(project.id, [worktree.id]);
-  }, [project.id, worktree.id]);
+      .ensureWorktreeEffective(project.id, [worktree.uuid]);
+  }, [project.id, worktree.uuid]);
   const handleLaunchWorktree = useCallback((): void => {
     if (!launchEntry || hasActiveLaunchRun) {
       return;
     }
-    void launchWorktreeFresh(project.id, worktree.id);
-  }, [hasActiveLaunchRun, launchEntry, project.id, worktree.id]);
+    void launchWorktreeFresh(project.id, worktree.uuid);
+  }, [hasActiveLaunchRun, launchEntry, project.id, worktree.uuid]);
   const pipelineStatus = resolvePipelineStatus({
     worktreeKey,
     pipelineRunningWorktreeKeys,

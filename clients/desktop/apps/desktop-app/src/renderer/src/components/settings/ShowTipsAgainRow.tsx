@@ -1,10 +1,9 @@
-import { useEffect, useState, type JSX } from 'react';
+import { useState, type JSX } from 'react';
 import { useOnboardingTipsStore } from '@canopy/app-state';
-import { ONBOARDING_TIP_IDS } from '@canopy/protocol/onboarding-tips';
 import { Button, ErrorBanner } from '@canopy/ui-shared/components';
-import { useStore } from 'zustand';
-import { getPlanModeHintStore, resetPlanModeHint } from '@/lib/planModeHint';
+import { resetPlanModeHint } from '@/lib/planModeHint';
 import { SettingsRow } from './SettingsLayout';
+import { useTipsToShowAgain } from './show-tips-again';
 
 /**
  * "Show tips again" (CAN-4904): brings back every onboarding tip the user
@@ -12,28 +11,12 @@ import { SettingsRow } from './SettingsLayout';
  * once a contextual tip or the plan hint has been retired.
  */
 export function ShowTipsAgainRow(): JSX.Element | null {
-  const planHintRetired = useStore(getPlanModeHintStore(), (state) =>
-    Boolean(state.record?.dismissedAt || state.record?.triedAt),
-  );
-  const status = useOnboardingTipsStore((state) => state.status);
-  const dismissed = useOnboardingTipsStore((state) => state.dismissed);
-  const load = useOnboardingTipsStore((state) => state.load);
+  const tips = useTipsToShowAgain();
   const reset = useOnboardingTipsStore((state) => state.reset);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  const hasDismissed = ONBOARDING_TIP_IDS.some(
-    (id) => dismissed[id] !== undefined,
-  );
-  if (
-    status !== 'ready' ||
-    (!hasDismissed && !planHintRetired && error === null)
-  )
-    return null;
+  if (!tips.ready || (!tips.retired && error === null)) return null;
 
   const showAgain = async (): Promise<void> => {
     setPending(true);

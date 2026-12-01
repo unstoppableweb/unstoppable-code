@@ -51,6 +51,7 @@ export {
   type LedgerBindScopeResult,
   type LedgerCommitHookContext,
   type LedgerFindGlobalScopeInput,
+  type LedgerFindContainerScopesInput,
   type LedgerFindScopeInput,
   type LedgerGetEntryInput,
   type LedgerHandBackEntryInput,

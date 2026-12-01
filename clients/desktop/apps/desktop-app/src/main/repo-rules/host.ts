@@ -30,7 +30,7 @@ export async function resolveRepoRuleCheckouts(
     throw new Error('The code workspace is unavailable.');
   if (request.worktreeId) {
     const worktrees = await readWorkspaceWorktrees(request.workspaceId);
-    if (!worktrees.some((w) => w.id === request.worktreeId))
+    if (!worktrees.some((w) => w.uuid === request.worktreeId))
       throw new Error(
         'The checkout is unavailable. Select another checkout and scan again.',
       );

@@ -33,7 +33,8 @@ import {
  */
 type DesktopNavigationLink =
   | DesktopDeepLink
-  | { destination: 'settings'; section: 'approvals' };
+  | { destination: 'settings'; section: 'approvals' }
+  | { destination: 'workflow-draft'; botId: string };
 
 export type DeepLinkSender = (link: DesktopNavigationLink) => boolean;
 export type WebLinkSender = (url: string) => Promise<boolean>;
@@ -193,6 +194,14 @@ function queueNavigationLink(link: DesktopNavigationLink): void {
 /** Queue this local Settings action until the main renderer can receive it. */
 export function queueApprovalsSettingsOpen(): void {
   queueNavigationLink({ destination: 'settings', section: 'approvals' });
+}
+
+/**
+ * Queue a new workflow draft for this Bot until the main renderer can receive
+ * it (CAN-7371): the Orchestrator window's Workflows panel has no editor.
+ */
+export function queueWorkflowDraftOpen(botId: string): void {
+  queueNavigationLink({ destination: 'workflow-draft', botId });
 }
 
 /**

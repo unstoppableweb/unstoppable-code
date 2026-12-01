@@ -435,9 +435,16 @@ export function preserveRendererOnlyTabFields(
 
   const preserved: ChatTab = {
     ...next,
-    ...(incomingBodyless && previous.transcriptStale
+    ...(previous.thinkingLevelExplicit && previous.model === next.model
+      ? { thinkingLevelExplicit: true }
+      : {}),
+    ...((incomingBodyless || next.messages === previous.messages) &&
+    previous.transcriptStale
       ? { transcriptStale: true }
       : {}),
+    ...(previous.pairedReadAcknowledged === undefined
+      ? {}
+      : { pairedReadAcknowledged: previous.pairedReadAcknowledged }),
     pendingUserMessages: previous.pendingUserMessages,
     pendingTurn: previous.pendingTurn,
     pendingQueueDispatch: previous.pendingQueueDispatch,

@@ -192,7 +192,10 @@ export function CloudDigestSettings(): JSX.Element | null {
         if (appError)
           setError(inlineFailure(appError, 'Could not save digest settings.'));
       } finally {
-        if (mounted.current) setSaving(false);
+        // Never guarded: `mounted` is also false while Settings keeps this
+        // page hidden, and a flag skipped then would still disable every
+        // toggle when the page is shown again.
+        setSaving(false);
       }
     },
     [state],

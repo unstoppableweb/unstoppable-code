@@ -56,11 +56,17 @@ const EPOCH = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 /**
  * The minor schema revision of `core.mutationFence.publish` (protocol rule 5,
  * CAN-4730 E2 2b): revision 2 adds `writes` to the result, and the daemon
- * admits writes only for a set published at revision 2. The desktop owner
- * always sends it to the daemon it spawned; one that predates it rejects
- * the param, so the publish fails closed. Advertising it is CAN-7472.
+ * admits writes only for a set published at revision 2. The daemon
+ * advertises it (CAN-7472), and the owner sends it only when advertised.
  */
 export const CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION = 2;
+
+/** The revisions the daemon's fence module serves above version 1. */
+export const CORE_MUTATION_FENCE_SCHEMA_REVISIONS: Readonly<
+  Record<string, number>
+> = {
+  'core.mutationFence.publish': CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION,
+};
 const REVISION = z
   .literal(CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION)
   .optional();

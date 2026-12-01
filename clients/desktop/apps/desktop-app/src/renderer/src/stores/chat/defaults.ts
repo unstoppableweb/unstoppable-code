@@ -27,14 +27,18 @@ import {
   type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { isWebCoreScope } from '@/lib/chat-authority';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import {
   isModelBlocked,
   isModelBlockedTriState,
 } from '@canopy/desktop-shared/lib/model-policy';
 import {
+  ANTIGRAVITY_DEFAULT_WRITE_APPROVAL_VERIFIED,
   isCodexModelAvailableToAccount,
   isGuestAllowedCreditsModel,
+  listCreditsLaneModels,
   personalGatewayEquivalentModel,
   personalGatewayStandsIn,
   repairLaneDefaults,
@@ -79,6 +83,46 @@ import {
 import type { ChatState } from './state';
 import { isPipelineEditorChatTarget } from './surface';
 
+function antigravityDefaultAvailable(): boolean {
+  return (
+    ANTIGRAVITY_MODELS.length > 0 &&
+    useFeatureFlagsStore
+      .getState()
+      .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key)
+  );
+}
+
+export function antigravityDefaultScope(
+  projectId: string,
+  defaults: ChatState['modelDefaults'],
+): 'chat' | 'worktree' | undefined {
+  if (
+    projectId === PIPELINE_EDITOR_PROJECT_ID ||
+    isBotProjectId(projectId) ||
+    isWebCoreScope(projectId) ||
+    isPairedComputerId(projectId)
+  ) {
+    return undefined;
+  }
+  if (isCoworkChatTarget(projectId)) {
+    return defaults?.chatProvider === 'antigravity' ? 'chat' : undefined;
+  }
+  return defaults?.worktreeProvider === 'antigravity' ? 'worktree' : undefined;
+}
+
+export function canDiscoverAntigravityDefault(
+  projectId: string,
+  defaults: ChatState['modelDefaults'],
+): boolean {
+  return (
+    ANTIGRAVITY_DEFAULT_WRITE_APPROVAL_VERIFIED &&
+    antigravityDefaultScope(projectId, defaults) !== undefined &&
+    useFeatureFlagsStore
+      .getState()
+      .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key)
+  );
+}
+
 /**
  * Tri-state policy predicate over the renderer's cached policy snapshot.
  *
@@ -120,6 +164,7 @@ function isModelRunnableOnLane(lane: BillingLane, model: ChatModel): boolean {
     return getExecutionHarnessForModel(model) === 'codex';
   }
   if (lane === 'ollama') return isSelectableOllamaModel(model);
+  if (lane === 'antigravity-native') return ANTIGRAVITY_MODELS.includes(model);
   // Fail OPEN only while the gateway catalog is genuinely COLD.
   //
   // `hasGatewayModelRoutes()` cannot express that: it also reads false for a
@@ -195,6 +240,7 @@ function laneWalkOrder(
     : lanes;
   return ordered.filter((lane) => {
     if (lane === 'ollama') return ollama !== 'closed';
+    if (lane === 'antigravity-native') return antigravityDefaultAvailable();
     if (lane === 'claude-native')
       return availability.claudeNativeAuth !== false;
     if (lane === 'codex-native') return availability.codexNativeAuth !== false;
@@ -223,7 +269,7 @@ function orgGatewayLane(): EnforcedOrgGatewayLane | undefined {
   if (!getRendererModelGatewayEnforced()) return undefined;
   return {
     enforced: true,
-    models: listRendererEnforcedGatewayModels(laneCatalog('ai-credits')),
+    models: listRendererEnforcedGatewayModels(AI_GATEWAY_MODELS),
   };
 }
 
@@ -249,7 +295,7 @@ function personalGatewayCreditsLane(): PersonalGatewayLane | undefined {
 function personalGatewayModels(): readonly ChatModel[] {
   return listPersonalGatewayDefaultModels(
     getRendererModelGatewayIndex(),
-    laneCatalog('ai-credits'),
+    AI_GATEWAY_MODELS,
   ).filter((model) => !isOrgGatewayExcluded(model));
 }
 
@@ -336,7 +382,7 @@ export interface PersonalGatewaySwitch {
 export function personalGatewaySwitch(): PersonalGatewaySwitch {
   const listed = listPersonalGatewayDefaultModels(
     getRendererModelGatewayIndex(),
-    laneCatalog('ai-credits'),
+    AI_GATEWAY_MODELS,
   );
   if (listed.length === 0) return { keyHeld: false };
   const usable = listed.filter((model) => !isOrgGatewayExcluded(model));
@@ -367,7 +413,7 @@ export function personalGatewaySwitch(): PersonalGatewaySwitch {
 export function personalGatewaySendableModels(): readonly ChatModel[] {
   const listed = listPersonalGatewayDefaultModels(
     getRendererModelGatewayIndex(),
-    laneCatalog('ai-credits'),
+    AI_GATEWAY_MODELS,
   );
   const sendable = sendableGatewayModelFilter();
   return listed.filter(
@@ -427,7 +473,12 @@ function laneCatalog(lane: BillingLane): readonly ChatModel[] {
   if (lane === 'codex-native')
     return [...CODEX_MODELS, ...CODEX_ACCOUNT_MODELS];
   if (lane === 'ollama') return OLLAMA_MODELS;
-  return AI_GATEWAY_MODELS;
+  if (lane === 'antigravity-native') return ANTIGRAVITY_MODELS;
+  // API-only entries first, then hosted-routable Claude and Codex models, so
+  // repair prefers an API-only model and falls back to a native one on
+  // credits only when none is usable (CAN-7996). Own-gateway scans above
+  // read AI_GATEWAY_MODELS directly.
+  return listCreditsLaneModels();
 }
 
 /**
@@ -489,7 +540,10 @@ export function resolveFallbackDefaultModel(): ChatModel | undefined {
   if (!claudeLaneExcluded && !policyBlocked && !gatewayExcluded) {
     return DEFAULT_MODEL;
   }
-  return firstDispatchableModel(lastLane, 'closed');
+  return firstDispatchableModel(
+    lastLane === 'antigravity-native' ? undefined : lastLane,
+    'closed',
+  );
 }
 
 export interface SelectableDefaultResult {
@@ -658,8 +712,21 @@ export function resolveLaneForTarget(
         }
       : configuredOllama;
   return resolveDefaultModelLane({
-    availability: getRendererBillingLaneAvailability(),
-    defaults: { ...repairedDefaults, ollama: ollamaCandidate },
+    availability: {
+      ...getRendererBillingLaneAvailability(),
+      antigravityNativeAuth:
+        canDiscoverAntigravityDefault(projectId, modelDefaults) &&
+        antigravityDefaultAvailable() &&
+        Boolean(
+          byProvider.antigravity &&
+          isModelAllowedTriState(byProvider.antigravity.model) === true,
+        ),
+    },
+    defaults: {
+      ...repairedDefaults,
+      ollama: ollamaCandidate,
+      antigravity: byProvider.antigravity ?? null,
+    },
     preferredProvider,
     lastResolvedLane:
       modelDefaults.lastResolvedLaneByScope?.[
@@ -807,6 +874,7 @@ export function resolveTabDefaults(
       ? {
           model: lane.selection.model,
           thinkingLevel:
+            lane.lane !== 'antigravity-native' &&
             lane.selection.model === persisted.model
               ? persisted.thinkingLevel
               : lane.selection.thinkingLevel,
@@ -866,6 +934,9 @@ export function resolveDefaultChatInterfaceMode(
   projectId: string,
   modelDefaults: ChatState['modelDefaults'],
 ): ChatInterfaceMode | undefined {
+  // A Claude model seeded while Gemini discovery settles stays in the app
+  // composer. An explicitly selected terminal mode is applied separately.
+  if (canDiscoverAntigravityDefault(projectId, modelDefaults)) return 'canopy';
   return getEffectiveClaudeChatInterfaceMode(
     resolvePersistedDefaultChatInterfaceMode(projectId, modelDefaults),
   );
@@ -903,6 +974,9 @@ export function resolveBillingSeed(
     // shape a deliberate user toggle writes, which `toPersistedTab` then
     // persisted. It self-corrected only while the tab stayed active and
     // pristine; switching worktrees or quitting first made the guess durable.
+    if (lane?.outcome === 'resolved' && lane.lane === 'antigravity-native') {
+      return undefined;
+    }
     if (
       lane?.outcome === 'resolved' &&
       !lane.provisional &&
@@ -993,12 +1067,8 @@ export function resolveProviderDefaults(
   const byProvider = isCoworkChatTarget(projectId)
     ? modelDefaults.chatModelByProvider
     : modelDefaults.worktreeModelByProvider;
-  if (provider === 'ollama') {
-    if (!byProvider.ollama) return {};
-    return {
-      model: byProvider.ollama.model,
-      thinkingLevel: byProvider.ollama.thinkingLevel,
-    };
+  if (provider === 'ollama' || provider === 'antigravity') {
+    return byProvider[provider] ?? {};
   }
   const selection = provider === 'codex' ? byProvider.codex : byProvider.claude;
   return { model: selection.model, thinkingLevel: selection.thinkingLevel };

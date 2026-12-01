@@ -105,6 +105,7 @@ export function TurnMoreActions({
           onClose={shareAction.close}
           onShare={shareAction.submit}
           checkEligibility={shareAction.checkEligibility}
+          onUnshare={shareAction.unshare}
           onShared={shareAction.onShared}
         />
       )}

@@ -23,9 +23,10 @@ import { isW5CaptureLimitRefusal } from './record-port/batching-reader';
  * The read cache's update paths over its projection (CAN-7155, W5 readers
  * S-9): the W5e cache step, broad refill and own-commit refill. Host-neutral
  * and timer-free; the host holds the instance, supplies its capture and
- * retries what is still owed. TRANSITIONAL compatibility path, replaced by
- * W10's core read model (CAN-7153). The dispatcher's workspace reads consult
- * its projection (CAN-7155 PR 3, Seam A); direct readers follow in PR 4.
+ * retries what is still owed. Electron main holds one as its accepted client
+ * cache (CAN-7153 q-1): its dispatcher's workspace reads consult the
+ * projection (CAN-7155 PR 3, Seam A) and its direct readers serve through it
+ * (CAN-7835). The daemon's W5 read model holds another (CAN-8350).
  *
  * Any capture shows a new log at once (CAN-7247): its evidence names another
  * log, or its commit id or abandoned-commit count is below what one requested

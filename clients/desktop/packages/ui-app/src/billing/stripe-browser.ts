@@ -12,7 +12,8 @@
 // T7 (CAN-1026), which supplies a SetupIntent `clientSecret`.
 // ---------------------------------------------------------------------------
 
-import { loadStripe, type Stripe as StripeJs } from '@stripe/stripe-js';
+import type { Stripe as StripeJs } from '@stripe/stripe-js';
+import { loadStripe } from '@stripe/stripe-js/pure';
 
 let cached: { key: string; promise: Promise<StripeJs | null> } | null = null;
 

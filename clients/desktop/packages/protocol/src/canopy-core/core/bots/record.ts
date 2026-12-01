@@ -77,6 +77,13 @@ export const BotDescriptionSchema = z
   .transform((value) => value.trim())
   .pipe(z.string().max(BOT_DESCRIPTION_MAX_LENGTH));
 
+/** Where a custom Bot is in its archive lifecycle (BOTS-56). */
+export const BotArchiveStateSchema = z.strictObject({
+  state: z.enum(['archiving', 'archived']),
+  /** When the Bot entered `state`. */
+  since: IsoTimestampSchema,
+});
+
 /**
  * One registry row. The internal project ID is derived from `botId`
  * (`projectIdForBotId`), never stored. Instructions, model, plugins and
@@ -90,13 +97,24 @@ export const BotRecordSchema = z.strictObject({
   glyph: BotGlyphSchema,
   /** Ordered. */
   pins: z.array(BotPinSchema),
-  /** Listed in the Bots section; true when there are no pins. */
+  /** Listed in the Bots section; true for a new Bot, pinned or not. */
   showInSidebar: z.boolean(),
   /** Bots section seat, as for Work Entries. */
   pinnedToTop: z.boolean(),
-  /** Reserved for BOTS-04 (Primary chat identity); null until then. */
+  /**
+   * The current Primary chat's tab ID, in the Bot-level chat scope
+   * `(projectIdForBotId(botId), 'home')`. Instance state, not definition.
+   * Set at creation for a custom Bot. The default Bot's is set once, the
+   * first time the host runs with the Bots experiment on (BOTS-20); null
+   * before that, and for a custom Bot saved before BOTS-04, which the host
+   * repairs on first use.
+   */
   primaryChatId: z.string().min(1).nullable(),
-  /** Reserved for BOTS-04; increments on handoff. 0 until then. */
+  /**
+   * Increments each time `primaryChatId` changes (a repair or a handoff), so
+   * holders of the `chatId: 'primary'` alias can fence late work. 0 while
+   * `primaryChatId` is null; 1 for a new custom Bot's first Primary.
+   */
   primaryRevision: z.number().int().nonnegative(),
   createdAt: IsoTimestampSchema,
   updatedAt: IsoTimestampSchema,
@@ -104,11 +122,18 @@ export const BotRecordSchema = z.strictObject({
   revision: z.number().int().nonnegative(),
   /** Tombstone; a deleted Bot is unknown to every read. */
   deletedAt: IsoTimestampSchema.nullable(),
+  /**
+   * BOTS-56: absent while the Bot is active. `archiving` while the archive
+   * stops the Bot's activity (nothing new starts); `archived` once all of it
+   * has stopped. Optional so records saved before BOTS-56 stay valid.
+   */
+  archive: BotArchiveStateSchema.optional(),
 });
 
 export type BotPin = z.output<typeof BotPinSchema>;
 export type BotRecord = z.output<typeof BotRecordSchema>;
 export type BotKind = BotRecord['kind'];
+export type BotArchiveState = z.output<typeof BotArchiveStateSchema>;
 
 /** Compile-time agreement with the portable glyph types, in both directions. */
 type Agrees<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;

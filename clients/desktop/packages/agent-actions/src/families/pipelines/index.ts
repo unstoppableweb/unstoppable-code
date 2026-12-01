@@ -8,6 +8,10 @@ import {
   type AgentWritePreparation,
 } from '../../action-support';
 import type {
+  AgentPipelineHistory,
+  AgentPipelineHistoryActor,
+  AgentPipelineHistoryChat,
+  AgentPipelineHistoryLog,
   AgentPipelineRunRejectionReason,
   AgentPipelineRunResult,
   AgentPipelinesPort,
@@ -22,7 +26,11 @@ import {
   type AgentActionFamily,
 } from '../../surface/family';
 import type { AgentActionToolResult } from '../../tools/definition';
-import { PIPELINES_ACTION_TYPES, pipelineRunActionSchema } from './actions';
+import {
+  PIPELINES_ACTION_TYPES,
+  pipelinesActionSchema,
+  type PipelineHistoryAction,
+} from './actions';
 import {
   cloudPipelinesDispatchJsonSchema,
   pipelineRunsCloudOnly,
@@ -33,16 +41,22 @@ import {
 export {
   APP_ADVISOR_PIPELINE_RUN_TARGET_MESSAGE,
   appAdvisorPipelineRunActionSchema,
+  CLOUD_PIPELINE_TYPES,
   GLOBAL_PIPELINE_RUN_MODE_MESSAGE,
   GLOBAL_PIPELINE_RUN_TARGET_MESSAGE,
   GLOBAL_PIPELINE_RUN_WATCHERS_MESSAGE,
   PIPELINE_RUN_MAX_WATCHERS,
   PIPELINE_RUN_MODES,
   PIPELINES_ACTION_TYPES,
+  pipelineHistoryActionSchema,
   pipelineRunActionSchema,
   pipelineRunWatcherSchema,
+  pipelinesActionSchema,
   type AppAdvisorPipelineRunAction,
+  type PipelineHistoryAction,
   type PipelineRunAction,
+  type PipelinesAction,
+  type PipelinesActionType,
   type PipelineRunLocation,
   type PipelineRunWatcher,
 } from './actions';
@@ -92,6 +106,100 @@ function runResultJson(
       ? { inlineWatcherSetup: result.inlineWatcherSetup }
       : {}),
   };
+}
+
+/** The one answer for a workflow the caller can't read, seen or not. */
+export function pipelineHistoryNotFoundMessage(pipelineId: string): string {
+  return `Workflow ${pipelineId} was not found.`;
+}
+
+/**
+ * The actor's chat, only when the port supplied one. A chat the reader may
+ * not read is absent, never an empty object, and so is a delegate's ID.
+ */
+function historyChatJson(chat: AgentPipelineHistoryChat | undefined): {
+  chat?: AgentJson;
+} {
+  return chat !== undefined ? { chat: { ...chat } } : {};
+}
+
+function historyActorJson(actor: AgentPipelineHistoryActor): AgentJson {
+  switch (actor.kind) {
+    case 'person':
+      return { kind: 'person' };
+    case 'bot':
+      return {
+        kind: 'bot',
+        botId: actor.botId,
+        ...(actor.name !== undefined ? { name: actor.name } : {}),
+        ...historyChatJson(actor.chat),
+      };
+    case 'agent':
+      return {
+        kind: 'agent',
+        ...historyChatJson(actor.chat),
+        ...(actor.chat !== undefined && actor.agentId !== undefined
+          ? { agentId: actor.agentId }
+          : {}),
+      };
+    case 'workflow_assistant':
+      return { kind: 'workflow_assistant', ...historyChatJson(actor.chat) };
+    case 'web_mcp':
+      return { kind: 'web_mcp', clientName: actor.clientName };
+    case 'system':
+      return { kind: 'system', reason: actor.reason };
+  }
+}
+
+function historyLogJson(log: AgentPipelineHistoryLog): AgentJson {
+  return {
+    events: log.events.map((event) => ({
+      change: event.change,
+      actor: historyActorJson(event.actor),
+      via: event.via,
+      at: event.at,
+      ...(event.pipelineId !== undefined
+        ? { pipelineId: event.pipelineId }
+        : {}),
+      ...(event.previousPipelineId !== undefined
+        ? { previousPipelineId: event.previousPipelineId }
+        : {}),
+    })),
+    dropped: log.dropped,
+  };
+}
+
+function historyJson(history: AgentPipelineHistory): AgentJson {
+  return {
+    pipelineId: history.pipelineId,
+    madeBy: history.madeBy ? historyActorJson(history.madeBy) : null,
+    workflow: historyLogJson(history.workflow),
+    schedules: history.schedules.map((schedule) => ({
+      scheduleId: schedule.scheduleId,
+      removed: schedule.removed,
+      log: historyLogJson(schedule.log),
+    })),
+  };
+}
+
+/**
+ * `pipeline.history`: a read with no receipt and no limit. The family
+ * builds the result from the port's projected fields only, so nothing else
+ * the host holds reaches the caller.
+ */
+async function pipelineHistoryResponse<H>(
+  port: AgentPipelinesPort<H>,
+  action: PipelineHistoryAction,
+  call: AgentActionCall<H>,
+): Promise<AgentActionDispatchOutput> {
+  const result = await port.history(action, call);
+  if (result.status === 'not_found')
+    return agentActionError(
+      call,
+      'not_found',
+      pipelineHistoryNotFoundMessage(action.pipelineId),
+    );
+  return agentActionResult(call, action.type, historyJson(result.history));
 }
 
 /**
@@ -145,13 +253,20 @@ export function createPipelinesActionFamily<H>(options: {
   return defineAgentActionFamily({
     id: 'pipelines',
     types: PIPELINES_ACTION_TYPES,
-    actionSchema: pipelineRunActionSchema,
+    actionSchema: pipelinesActionSchema,
     supportedTypes: () => PIPELINES_ACTION_TYPES,
     catalog: () => pipelinesActionCatalogFor(capabilities),
     dispatchJsonSchema: pipelineRunsCloudOnly(capabilities)
       ? cloudPipelinesDispatchJsonSchema
       : pipelinesDispatchJsonSchema,
     dispatch: async (action, call): Promise<AgentActionDispatchOutput> => {
+      if (action.type === 'pipeline.history') {
+        try {
+          return await pipelineHistoryResponse(options.port, action, call);
+        } catch (error) {
+          return portErrorResponse(call, action.type, error);
+        }
+      }
       try {
         return await runIdempotentWrite({
           receipts: options.receipts,

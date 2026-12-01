@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
+import { isSavedWorktreeReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type {
   ExternalProjectChatDestinationPort,
   ExternalProjectRegistrationPorts,
 } from '@canopy/core-runtime/node/workspace/create-orchestration';
 import type { SidebarItem } from '@canopy/desktop-shared/types';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
   createWorkEntry,
   listWorkEntryIds,
@@ -93,12 +95,28 @@ export const externalProjectChatDestinationPort: ExternalProjectChatDestinationP
         }
       });
     },
-    createWorktree: async (workspaceId, existingWorktreeIds) =>
-      (await createSingleRepoWorktree({ workspaceId, existingWorktreeIds })).id,
-    worktreeIds: (item) =>
+    createWorktree: async (workspaceId, existingWorktreeNames) =>
+      (
+        await createSingleRepoWorktree({
+          workspaceId,
+          existingWorktreeIds: existingWorktreeNames,
+        })
+      ).id,
+    worktreeNames: (item) =>
       item.type === 'single-repo'
-        ? item.worktrees.map((worktree) => worktree.id)
+        ? item.worktrees.map((worktree) => worktreeNameOf(worktree))
         : [],
+    savedWorktreeId: (destination, savedWorktreeId) => {
+      if (destination.item.type !== 'single-repo') return null;
+      const match = destination.item.worktrees.find((worktree) =>
+        isSavedWorktreeReference(
+          destination.id,
+          worktree.uuid,
+          savedWorktreeId,
+        ),
+      );
+      return match?.uuid ?? null;
+    },
     removeWorktree: async (workspaceId, worktreeId) => {
       await archiveSingleRepoWorktree({
         archiveTrigger: 'import',

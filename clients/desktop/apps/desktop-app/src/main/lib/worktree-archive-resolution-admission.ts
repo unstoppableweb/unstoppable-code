@@ -1,3 +1,4 @@
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import {
   matchesRecordedDirectoryIdentity,
   matchesRecordedRepositoryIdentity,
@@ -136,7 +137,9 @@ async function admitResolutionInspection(
   });
   if (list.authority !== 'ok')
     throw new Error('Canonical worktree inventory is unreadable.');
-  const row = list.worktrees.find((entry) => entry.id === worktreeId);
+  const row = list.worktrees.find((entry) =>
+    isSavedReferenceOfWorktreeRow(entry, worktreeId),
+  );
   const checkout = getWorkspaceWorktreeDir(workspaceId, worktreeId);
   const quarantine = join(
     dirname(checkout),

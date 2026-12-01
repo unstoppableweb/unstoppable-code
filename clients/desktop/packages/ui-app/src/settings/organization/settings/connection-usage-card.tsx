@@ -158,7 +158,7 @@ export function ConnectionUsageCard({
       >
         <SettingsSelect
           aria-label="Connection"
-          width="field"
+          width="wide"
           value={filter.connectionId}
           onValueChange={choose('connectionId')}
           options={[
@@ -173,7 +173,7 @@ export function ConnectionUsageCard({
         />
         <SettingsSelect
           aria-label="Project"
-          width="field"
+          width="wide"
           value={filter.projectId}
           onValueChange={choose('projectId')}
           options={[
@@ -188,7 +188,7 @@ export function ConnectionUsageCard({
         />
         <SettingsSelect
           aria-label="Person"
-          width="field"
+          width="wide"
           value={filter.personId}
           onValueChange={choose('personId')}
           options={[

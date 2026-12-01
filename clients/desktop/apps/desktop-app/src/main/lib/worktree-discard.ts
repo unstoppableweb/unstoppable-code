@@ -26,7 +26,7 @@ import { logMainProcessWarn } from './main-process-logging';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type {
   ArchiveWorktreeResponse,
   WorkspaceConfigFile,
@@ -44,7 +44,15 @@ import type {
   WorktreeDiscardTarget,
   WorktreeDiscardTargetKind,
 } from '@canopy/protocol/remote-control/shell';
+import {
+  captureWorktreeKeys,
+  runWithCapturedWorktreeKeys,
+  worktreeSavedReferences,
+  type CapturedWorktreeKeys,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { archivedContainerIdOfWorktree } from './archived-container-of-worktree';
 import { W5CommitRefusedError } from '@canopy/desktop-shared/node/w5-commit-log/errors';
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { runArchiveIoRequest } from '../archive/archive-io-runner';
 import { assertWorktreeDiscardAdmitted } from './worktree-discard-admission';
 import {
@@ -341,6 +349,7 @@ function gitRefEvidenceOf(
 interface DiscardPlan {
   createdAt: string;
   row: WorktreeData | null;
+  captured: CapturedWorktreeKeys;
   /** The stranded record a fresh discard supersedes. */
   supersede?: DestructiveRecoveryRecord;
   /** The interrupted discard a retry resumes. */
@@ -351,6 +360,8 @@ interface DiscardPlan {
   sources: PlannedSource[];
   canonicalPath: string;
   quarantinePath: string;
+  /** Where this worktree's archive artifacts sit; see `discardContainerIdOf`. */
+  containerId: string;
 }
 
 interface Inspection {
@@ -367,17 +378,24 @@ class DiscardRefused extends Error {
   }
 }
 
-function quarantinePathOf(canonicalPath: string, worktreeId: string): string {
-  return join(dirname(canonicalPath), `.${worktreeId}.archive-quarantine`);
+function quarantinePathOf(canonicalPath: string): string {
+  return join(
+    dirname(canonicalPath),
+    `.${basename(canonicalPath)}.archive-quarantine`,
+  );
 }
 
-/** A target's aside: a sibling only its discard uses (see `removeTarget`). */
+/**
+ * A target's aside: a sibling only its discard uses (see `removeTarget`),
+ * named after the checkout like the quarantine, so name reservations hold
+ * it and a discard begun before UUID IDs resumes onto the same aside.
+ */
 function discardAsidePathOf(
   path: string,
-  worktreeId: string,
+  checkoutName: string,
   kind: WorktreeDiscardTargetKind,
 ): string {
-  return join(dirname(path), `.${worktreeId}.discard-aside-${kind}`);
+  return join(dirname(path), `.${checkoutName}.discard-aside-${kind}`);
 }
 
 function statIdentity(stats: Stats): string {
@@ -496,11 +514,11 @@ function targetKindOfOwnedPath(
   path: string,
   plan: Pick<DiscardPlan, 'canonicalPath' | 'quarantinePath'>,
   workspaceId: string,
-  worktreeId: string,
+  containerId: string,
   record: DestructiveRecoveryRecord,
 ): WorktreeDiscardTargetKind | null {
   if (path === plan.quarantinePath) return 'git-quarantine';
-  if (path === getArchivedContainerDir(workspaceId, worktreeId))
+  if (path === getArchivedContainerDir(workspaceId, containerId))
     return 'files-only-recovery';
   if (path !== plan.canonicalPath) return null;
   return record.ownedPaths.some(
@@ -587,6 +605,34 @@ interface WorktreeDiscardDescribeOptions {
   readonly retainedArchives?: boolean;
 }
 
+/**
+ * The container of this worktree's archive artifacts. An interrupted discard
+ * binds the container it recorded among its owned paths, which it may already
+ * have moved aside; otherwise `archivedContainerIdOfWorktree` decides.
+ */
+function discardContainerIdOf(
+  workspaceId: string,
+  worktreeId: string,
+  captured: CapturedWorktreeKeys,
+  unfinished: DestructiveRecoveryRecord | null,
+): Promise<string> {
+  return runWithCapturedWorktreeKeys(captured, () => {
+    if (unfinished && isWorktreeDiscardRecord(unfinished)) {
+      const recorded = worktreeSavedReferences(workspaceId, worktreeId).find(
+        (reference) =>
+          unfinished.ownedPaths.some(
+            (owned) =>
+              owned.path === getArchivedContainerDir(workspaceId, reference),
+          ),
+      );
+      return recorded !== undefined
+        ? Promise.resolve(recorded)
+        : archivedContainerIdOfWorktree(workspaceId, worktreeId);
+    }
+    return archivedContainerIdOfWorktree(workspaceId, worktreeId, unfinished);
+  });
+}
+
 /** The read-only description, also the discard's binding (CAN-5334 §2). */
 async function inspectWorktreeDiscard(
   workspaceId: string,
@@ -595,10 +641,6 @@ async function inspectWorktreeDiscard(
 ): Promise<Inspection> {
   validateId(workspaceId, 'workspaceId');
   validateId(worktreeId, 'worktreeId');
-  const canonicalPath = resolve(
-    getWorkspaceWorktreeDir(workspaceId, worktreeId),
-  );
-  const quarantinePath = quarantinePathOf(canonicalPath, worktreeId);
   const base: Omit<WorktreeDiscardDescription, 'confirmation'> = {
     version: 1,
     workspaceId,
@@ -643,7 +685,7 @@ async function inspectWorktreeDiscard(
   }
   if (list.authority !== 'ok' && list.authority !== 'absent')
     return refuse('list-unreadable');
-  const row = list.worktrees.find((worktree) => worktree.id === worktreeId);
+  const row = list.worktrees.find((worktree) => worktree.uuid === worktreeId);
   const interrupted =
     unfinished !== null && isWorktreeDiscardRecord(unfinished)
       ? unfinished
@@ -661,6 +703,49 @@ async function inspectWorktreeDiscard(
   }
   if (!row && !(interrupted && isMissingRowResume(interrupted)))
     return refuse('not-found');
+  // A journal without captured keys predates them: its saved ID, the old
+  // name, was then both the storage key and the checkout name.
+  const interruptedKeyFallback = interrupted?.worktreeId ?? worktreeId;
+  const captured: CapturedWorktreeKeys = interrupted
+    ? {
+        workspaceId,
+        worktreeId,
+        storageKey:
+          interrupted.capturedKeys?.storageKey ?? interruptedKeyFallback,
+        checkoutName:
+          interrupted.capturedKeys?.checkoutName ?? interruptedKeyFallback,
+      }
+    : row
+      ? captureWorktreeKeys(workspaceId, row)
+      : {
+          workspaceId,
+          worktreeId,
+          storageKey: worktreeId,
+          checkoutName: worktreeId,
+        };
+  const { canonicalPath, quarantinePath } = runWithCapturedWorktreeKeys(
+    captured,
+    () => {
+      const canonicalPath = resolve(
+        getWorkspaceWorktreeDir(workspaceId, worktreeId),
+      );
+      return {
+        canonicalPath,
+        quarantinePath: quarantinePathOf(canonicalPath),
+      };
+    },
+  );
+  let containerId: string;
+  try {
+    containerId = await discardContainerIdOf(
+      workspaceId,
+      worktreeId,
+      captured,
+      unfinished,
+    );
+  } catch {
+    return refuse('evidence-unreadable');
+  }
   const createdAt = row?.createdAt ?? interrupted?.createdAt ?? '';
   const known = { createdAt };
   // Non-exact probes retain sidebar admission; only an exact review binds an operation.
@@ -704,7 +789,8 @@ async function inspectWorktreeDiscard(
 
   // Without its row, a resume names only the sources its journal recorded.
   const worktree: WorktreeData = row ?? {
-    id: worktreeId,
+    uuid: worktreeId,
+    displayName: interrupted?.capturedKeys?.checkoutName ?? worktreeId,
     branchName: '',
     createdAt,
   };
@@ -738,7 +824,7 @@ async function inspectWorktreeDiscard(
   ): PlannedTarget => ({
     kind,
     path,
-    asidePath: discardAsidePathOf(path, worktreeId, kind),
+    asidePath: discardAsidePathOf(path, captured.checkoutName, kind),
     location: path,
     identity,
     allowedRoot: allowedRootOf(kind, workspaceId),
@@ -759,11 +845,11 @@ async function inspectWorktreeDiscard(
         owned.path,
         { canonicalPath, quarantinePath },
         workspaceId,
-        worktreeId,
+        containerId,
         interrupted,
       );
       const asidePath = kind
-        ? discardAsidePathOf(owned.path, worktreeId, kind)
+        ? discardAsidePathOf(owned.path, captured.checkoutName, kind)
         : null;
       let actual: string | null;
       let aside: string | null;
@@ -794,12 +880,14 @@ async function inspectWorktreeDiscard(
     const plan: DiscardPlan = {
       createdAt,
       row: row ?? null,
+      captured,
       resume: interrupted,
       targets,
       protectedPaths: [],
       sources,
       canonicalPath,
       quarantinePath,
+      containerId,
     };
     const resumedTargets: WorktreeDiscardTarget[] = [];
     for (const target of targets)
@@ -807,7 +895,7 @@ async function inspectWorktreeDiscard(
     // Read only to name the refs that may remain, never to refuse (§1.14).
     // Once the recovery data's removal started, an absent descriptor may have
     // named refs too.
-    const read = await readGitRefEvidence(workspaceId, worktreeId);
+    const read = await readGitRefEvidence(workspaceId, containerId);
     let { evidence } = read;
     if (
       evidence.state === 'absent' &&
@@ -834,7 +922,7 @@ async function inspectWorktreeDiscard(
         mayRemain: gitResidueOf(
           await predictGitCleanup(
             sources,
-            recordedRefsOf(read.descriptor, workspaceId, worktreeId),
+            recordedRefsOf(read.descriptor, workspaceId, containerId),
             { canonicalPath, quarantinePath },
             recordedGitCleanup(interrupted),
           ),
@@ -859,7 +947,7 @@ async function inspectWorktreeDiscard(
   try {
     descriptor = await readArchivedGitStagedDescriptor(
       workspaceId,
-      worktreeId,
+      containerId,
       {
         readOnly: true,
         recoveryOnly: true,
@@ -867,27 +955,27 @@ async function inspectWorktreeDiscard(
     );
     recoveryJournal = await readArchivedContainerRecoveryJournal(
       workspaceId,
-      worktreeId,
+      containerId,
     );
     [canonical, quarantine, container] = await Promise.all([
       lstatOrNull(canonicalPath),
       lstatOrNull(quarantinePath),
-      lstatOrNull(getArchivedContainerDir(workspaceId, worktreeId)),
+      lstatOrNull(getArchivedContainerDir(workspaceId, containerId)),
     ]);
     manifestPresent =
       (await lstatOrNull(
-        getArchivedContainerManifestPath(workspaceId, worktreeId),
+        getArchivedContainerManifestPath(workspaceId, containerId),
       )) !== null;
     const asides = await Promise.all(
       REMOVAL_ORDER.map((kind) =>
         lstatOrNull(
           discardAsidePathOf(
             kind === 'files-only-recovery'
-              ? getArchivedContainerDir(workspaceId, worktreeId)
+              ? getArchivedContainerDir(workspaceId, containerId)
               : kind === 'git-quarantine'
                 ? quarantinePath
                 : canonicalPath,
-            worktreeId,
+            captured.checkoutName,
             kind,
           ),
         ),
@@ -922,7 +1010,7 @@ async function inspectWorktreeDiscard(
     // Q4 A: a committed archive is F's (CAN-5345), or its verified cleanup's.
     const manifest = await readArchivedContainerManifestIncludingExpired(
       workspaceId,
-      worktreeId,
+      containerId,
     ).catch(() => null);
     if (
       unfinished &&
@@ -1031,7 +1119,7 @@ async function inspectWorktreeDiscard(
         parent === null ||
         parent !== root ||
         project === null ||
-        !isPathInside(project, join(parent, worktreeId)) ||
+        !isPathInside(project, join(parent, basename(canonicalPath))) ||
         identity === null ||
         !isVerifiedProtectedPathIdentity(identity) ||
         identity !== statIdentity(canonical)
@@ -1067,7 +1155,7 @@ async function inspectWorktreeDiscard(
     targets.push(
       targetOf(
         'files-only-recovery',
-        getArchivedContainerDir(workspaceId, worktreeId),
+        getArchivedContainerDir(workspaceId, containerId),
         statIdentity(container),
       ),
     );
@@ -1081,12 +1169,14 @@ async function inspectWorktreeDiscard(
   const plan: DiscardPlan = {
     createdAt,
     row,
+    captured,
     ...(unfinished ? { supersede: unfinished } : {}),
     targets,
     protectedPaths,
     sources,
     canonicalPath,
     quarantinePath,
+    containerId,
   };
   return finish(
     {
@@ -1101,7 +1191,7 @@ async function inspectWorktreeDiscard(
       mayRemain: gitResidueOf(
         await predictGitCleanup(
           sources,
-          recordedRefsOf(descriptor, workspaceId, worktreeId),
+          recordedRefsOf(descriptor, workspaceId, containerId),
           { canonicalPath, quarantinePath },
         ),
         gitRefEvidenceOf(descriptor),
@@ -1237,7 +1327,7 @@ async function removeTarget(
 /** Read-only and never refusing: an unreadable descriptor is `unknown` evidence. */
 async function readGitRefEvidence(
   workspaceId: string,
-  worktreeId: string,
+  containerId: string,
 ): Promise<{
   evidence: GitRefEvidence;
   descriptor: ArchivedGitStagedDescriptor | null;
@@ -1245,7 +1335,7 @@ async function readGitRefEvidence(
   try {
     const descriptor = await readArchivedGitStagedDescriptor(
       workspaceId,
-      worktreeId,
+      containerId,
       { readOnly: true, recoveryOnly: true },
     );
     return { evidence: gitRefEvidenceOf(descriptor), descriptor };
@@ -1274,12 +1364,12 @@ async function cleanUpGitMetadata(
 ): Promise<GitCleanupResult[]> {
   const { evidence, descriptor } = await readGitRefEvidence(
     workspaceId,
-    worktreeId,
+    plan.containerId,
   );
   const earlier = plan.resume
     ? recordedGitCleanup(plan.resume)
     : new Map<string, GitCleanupOutcome>();
-  const recordedOf = recordedRefsOf(descriptor, workspaceId, worktreeId);
+  const recordedOf = recordedRefsOf(descriptor, workspaceId, plan.containerId);
   const results: GitCleanupResult[] = [];
   for (const source of plan.sources) {
     const recorded = recordedOf(source.repoId);
@@ -1488,7 +1578,7 @@ async function executeDiscard(
         { workspaceId, worktreeId, phase: 'discard-row' },
       );
     return (
-      list.worktrees.find((worktree) => worktree.id === worktreeId)
+      list.worktrees.find((worktree) => worktree.uuid === worktreeId)
         ?.createdAt ?? null
     );
   };
@@ -1506,6 +1596,10 @@ async function executeDiscard(
       workspaceId,
       worktreeId,
       createdAt: plan.createdAt,
+      capturedKeys: {
+        storageKey: plan.captured.storageKey,
+        checkoutName: plan.captured.checkoutName,
+      },
       ...(plan.supersede ? { supersede: plan.supersede } : {}),
       ...(plan.resume ? { resume: plan.resume } : {}),
       ownedPaths: [
@@ -1534,91 +1628,98 @@ async function executeDiscard(
       const sourceSet = sourceSetPhaseOf(plan.sources);
       if (plan.row && lastSourceSetPhase(plan.resume) !== sourceSet)
         await destructiveStep(sourceSet, () => Promise.resolve());
-      const response = await runWorktreeDiscardTail({
-        workspaceId,
-        worktreeId,
-        createdAt: plan.createdAt,
-        persistedWorktree: plan.row,
-        turnDiffRepoPaths: plan.sources
-          .filter((source) => source.state === 'available')
-          .map((source) => source.path),
-        liveServices: {
-          cleanupLiveState: cleanupLiveWorktreeState,
-          purgeObservabilityData: purgeLiveWorktreeObservabilityData,
-        },
-        onLiveSessionsDestroyed,
-        onArchiveDeletionCommitted,
-        removeTargets: async () => {
-          for (const kind of REMOVAL_ORDER.filter(
-            (candidate) => candidate !== 'files-only-recovery',
-          ))
-            for (const target of plan.targets.filter(
-              (candidate) => candidate.kind === kind,
-            )) {
-              await destructiveStep(`${TARGET_PHASE_PREFIX}${kind}`, () =>
-                removeTarget(workspaceId, worktreeId, plan.createdAt, target),
+      const response = await runWorktreeDiscardTail(
+        {
+          workspaceId,
+          worktreeId,
+          createdAt: plan.createdAt,
+          persistedWorktree: plan.row,
+          turnDiffRepoPaths: plan.sources
+            .filter((source) => source.state === 'available')
+            .map((source) => source.path),
+          liveServices: {
+            cleanupLiveState: cleanupLiveWorktreeState,
+            purgeObservabilityData: purgeLiveWorktreeObservabilityData,
+          },
+          onLiveSessionsDestroyed,
+          onArchiveDeletionCommitted,
+          removeTargets: async () => {
+            for (const kind of REMOVAL_ORDER.filter(
+              (candidate) => candidate !== 'files-only-recovery',
+            ))
+              for (const target of plan.targets.filter(
+                (candidate) => candidate.kind === kind,
+              )) {
+                await destructiveStep(`${TARGET_PHASE_PREFIX}${kind}`, () =>
+                  removeTarget(workspaceId, worktreeId, plan.createdAt, target),
+                );
+                removed.add(kind);
+              }
+            if (plan.resume && stepDone('discard:git-cleanup'))
+              gitCleanup = resumedGitCleanup(plan.resume, plan.sources);
+            else
+              gitCleanup = await destructiveStep(
+                'discard:git-cleanup',
+                async () => {
+                  const results = await cleanUpGitMetadata(
+                    workspaceId,
+                    worktreeId,
+                    plan,
+                  );
+                  // Journaled before the step is done, so a retry reports them.
+                  for (const result of results)
+                    await destructiveStep(
+                      `${GIT_RESULT_PHASE_PREFIX}${result.outcome}:${result.repoId}`,
+                      () => Promise.resolve(),
+                      { error: result.error },
+                    );
+                  return results;
+                },
               );
-              removed.add(kind);
-            }
-          if (plan.resume && stepDone('discard:git-cleanup'))
-            gitCleanup = resumedGitCleanup(plan.resume, plan.sources);
-          else
-            gitCleanup = await destructiveStep(
-              'discard:git-cleanup',
-              async () => {
-                const results = await cleanUpGitMetadata(
-                  workspaceId,
-                  worktreeId,
-                  plan,
-                );
-                // Journaled before the step is done, so a retry reports them.
-                for (const result of results)
-                  await destructiveStep(
-                    `${GIT_RESULT_PHASE_PREFIX}${result.outcome}:${result.repoId}`,
-                    () => Promise.resolve(),
-                    { error: result.error },
-                  );
-                return results;
-              },
-            );
-          for (const target of plan.targets.filter(
-            (candidate) => candidate.kind === 'files-only-recovery',
-          )) {
-            await destructiveStep(
-              'discard:target:files-only-recovery',
-              async () => {
-                // A manifest committed since describe makes it a retained archive.
-                if (
-                  await lstatOrNull(
-                    getArchivedContainerManifestPath(workspaceId, worktreeId),
+            for (const target of plan.targets.filter(
+              (candidate) => candidate.kind === 'files-only-recovery',
+            )) {
+              await destructiveStep(
+                'discard:target:files-only-recovery',
+                async () => {
+                  // A manifest committed since describe makes it a retained archive.
+                  if (
+                    await lstatOrNull(
+                      getArchivedContainerManifestPath(
+                        workspaceId,
+                        plan.containerId,
+                      ),
+                    )
                   )
-                )
-                  throw new Error(
-                    'A retained archive appeared; its files were preserved.',
+                    throw new Error(
+                      'A retained archive appeared; its files were preserved.',
+                    );
+                  await removeTarget(
+                    workspaceId,
+                    worktreeId,
+                    plan.createdAt,
+                    target,
                   );
-                await removeTarget(
+                },
+              );
+              removed.add(target.kind);
+            }
+            if (supersedes && !stepDone('discard:retire-superseded'))
+              await destructiveStep('discard:retire-superseded', () =>
+                retireSupersededDestructiveRecord(
                   workspaceId,
                   worktreeId,
-                  plan.createdAt,
-                  target,
-                );
-              },
+                  supersedes,
+                ),
+              );
+            return gitCleanup.flatMap(
+              (result) =>
+                gitCleanupWarning(result.outcome, result.repoId) ?? [],
             );
-            removed.add(target.kind);
-          }
-          if (supersedes && !stepDone('discard:retire-superseded'))
-            await destructiveStep('discard:retire-superseded', () =>
-              retireSupersededDestructiveRecord(
-                workspaceId,
-                worktreeId,
-                supersedes,
-              ),
-            );
-          return gitCleanup.flatMap(
-            (result) => gitCleanupWarning(result.outcome, result.repoId) ?? [],
-          );
+          },
         },
-      });
+        plan.captured,
+      );
       return {
         ...response,
         removed: removedInOrder(),
@@ -1697,6 +1798,7 @@ export async function discardWorktree(request: {
             const verdict = await verifyArchivedGitQuarantineSnapshots(
               workspaceId,
               worktreeId,
+              plan.captured,
             );
             if (verdict === 'match')
               throw refusedWith(fresh, 'retry-available', 'delete-project');
@@ -1837,8 +1939,9 @@ export async function withTypedArchiveRefusal<
       })
         .then((list) =>
           list.authority === 'ok'
-            ? list.worktrees.find((row) => row.id === request.worktreeId)
-                ?.createdAt
+            ? list.worktrees.find((row) =>
+                isSavedReferenceOfWorktreeRow(row, request.worktreeId),
+              )?.createdAt
             : undefined,
         )
         .catch(() => undefined));

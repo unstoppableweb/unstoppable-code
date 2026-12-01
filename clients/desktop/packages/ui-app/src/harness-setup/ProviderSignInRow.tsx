@@ -4,13 +4,18 @@ import type { JSX, ReactNode } from 'react';
 import type { HarnessProviderAuthStatus } from '@canopy/protocol/remote-control/harness-setup';
 import { subscriptionLabelForPlanType } from '@canopy/protocol/telemetry';
 import {
-  Button,
+  DetailMoreMenu,
+  SettingsMarkLabel,
+  SettingsRowsRow,
   StatusLabel,
-  type ProviderStatusDotTone,
 } from '@canopy/ui-shared/components';
-import { ClaudeLogo, CodexLogo } from '@canopy/ui-shared/icons';
+import {
+  ClaudeIcon,
+  CodexIcon,
+  SettingsIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import { ProviderSourceRow } from '../providers/ProviderSourceRow';
+import { ProviderRowAction } from './ProviderRowAction';
 
 /** A provider that signs in through its own command-line sign-in. */
 export type ProviderSignInRowProvider = 'claude' | 'codex';
@@ -50,17 +55,25 @@ export function signedInProviderLine(
   detail: ReactNode,
 ): ReactNode {
   // Session replay blocks the account label, not the copy around it.
+  // One line: a long address gives way with an ellipsis (the whole of it is
+  // its hover text) and the plan after it always shows.
   const account: ReactNode = status.accountLabel ? (
-    <span className={REPLAY_BLOCK_CLASS}>{status.accountLabel}</span>
+    <span
+      className={`min-w-0 truncate ${REPLAY_BLOCK_CLASS}`}
+      title={status.accountLabel}
+    >
+      {status.accountLabel}
+    </span>
   ) : (
     'Signed in'
   );
-  return detail ? (
-    <>
-      {account} · {detail}
-    </>
-  ) : (
-    account
+  return (
+    <span className="flex min-w-0 whitespace-nowrap">
+      {account}
+      {detail ? (
+        <span className="shrink-0 whitespace-pre"> · {detail}</span>
+      ) : null}
+    </span>
   );
 }
 
@@ -71,60 +84,100 @@ export interface ProviderSignInRowProps {
   /** The plan detail, usually {@link providerPlanDetail}. */
   readonly detail: ReactNode;
   readonly onSignIn: () => void;
+  /**
+   * Opens the provider's own settings, from the row's More menu. Sign in or
+   * Change account stays a control of its own beside it, so the account
+   * changes without opening anything.
+   */
+  readonly onOpenSettings?: () => void;
+  /** The row's test id; `auth-panel-<provider>` unless the host names it. */
+  readonly dataTestId?: string;
   /** Detail under the row and the sign-in surface while it is open. */
   readonly children?: ReactNode;
 }
 
 /**
- * Claude's or Codex's provider row: mark, name and status dot, one status
- * line (the account and plan when signed in, the provider's own error
- * otherwise) and Sign in or Change account.
+ * Claude's or Codex's provider row: the mark in its own column, the name
+ * over one status line, in words with no status dot (the account and plan when signed in, the provider's own error
+ * otherwise) and Sign in or Change account. With `onOpenSettings` the row
+ * also opens the provider's settings.
  */
 export function ProviderSignInRow({
   provider,
   status,
   detail,
   onSignIn,
+  onOpenSettings,
+  dataTestId = `auth-panel-${provider}`,
   children,
 }: ProviderSignInRowProps): JSX.Element {
   const name = provider === 'claude' ? 'Claude' : 'Codex';
-  const logo =
+  const mark =
     provider === 'claude' ? (
-      <ClaudeLogo className="h-4 w-4 shrink-0 fg-primary" aria-hidden />
+      <ClaudeIcon size="md" className="shrink-0 fg-primary" />
     ) : (
-      <CodexLogo className="h-4 w-4 shrink-0 fg-primary" aria-hidden />
+      <CodexIcon size="md" className="shrink-0 fg-primary" />
     );
-  const rowStatus: ProviderStatusDotTone | undefined = status
-    ? status.authenticated
-      ? 'connected'
-      : 'failed'
-    : undefined;
   const statusLine: ReactNode = !status ? (
     'Checking sign-in…'
   ) : status.authenticated ? (
     signedInProviderLine(status, detail)
   ) : (
-    <StatusLabel>{status.error || `${name} is not authenticated.`}</StatusLabel>
+    <StatusLabel>{status.error || 'Not signed in.'}</StatusLabel>
   );
-  return (
-    <ProviderSourceRow
-      dataTestId={`auth-panel-${provider}`}
-      icon={logo}
-      name={name}
-      {...(rowStatus !== undefined ? { status: rowStatus } : {})}
-      description={statusLine}
-      control={
-        <Button
-          onClick={onSignIn}
-          disabled={status === null}
-          data-testid={`auth-panel-${provider}-connect`}
-          size="compact"
-        >
-          {status?.authenticated ? 'Change account' : 'Sign in'}
-        </Button>
-      }
+  const label = (
+    <SettingsMarkLabel mark={mark} title={name} subtitle={statusLine} />
+  );
+  // A filled capsule, where a row's other actions are quiet text: changing
+  // the account is the row's one action, beside the chevron that opens the
+  // provider's settings (Daniil, 2026-11-26).
+  const account = (
+    <ProviderRowAction
+      onClick={onSignIn}
+      disabled={status === null}
+      data-testid={`auth-panel-${provider}-connect`}
     >
+      {status?.authenticated ? 'Change account' : 'Sign in'}
+    </ProviderRowAction>
+  );
+  if (onOpenSettings) {
+    // Every connected provider row ends the same way: its account action,
+    // then the More menu with the rest (Daniil, 2026-11-26). Here that is
+    // the provider's settings.
+    return (
+      <>
+        <SettingsRowsRow
+          dataTestId={dataTestId}
+          label={label}
+          control={
+            <>
+              {account}
+              <DetailMoreMenu
+                name={name}
+                variant="ghost"
+                placement="bottom-right"
+                triggerTestId={`${dataTestId}-more`}
+                menuTestId={`${dataTestId}-menu`}
+                items={[
+                  {
+                    id: 'settings',
+                    label: 'Settings',
+                    icon: <SettingsIcon size={16} aria-hidden />,
+                    testId: `${dataTestId}-settings`,
+                    onSelect: onOpenSettings,
+                  },
+                ]}
+              />
+            </>
+          }
+        />
+        {children}
+      </>
+    );
+  }
+  return (
+    <SettingsRowsRow dataTestId={dataTestId} label={label} control={account}>
       {children}
-    </ProviderSourceRow>
+    </SettingsRowsRow>
   );
 }

@@ -23,10 +23,11 @@ import type { DaemonRouteReason } from './daemon-route-telemetry';
  * request was selected, whether contact failed before the daemon answered,
  * and whether a result arrived, without reading the route's errors.
  *
- * Two exceptions read the daemon's own refusal of a changed-files diff: an
- * older daemon build that cannot serve its revision, and a missing object
- * the daemon will not fetch, which main lists once in process as Git there
- * fetches it (CAN-4729).
+ * Exceptions read the daemon's own refusal of a changed-files diff: an
+ * older daemon build that cannot serve its revision, a missing object the
+ * daemon will not fetch (Git in main fetches it), and an answer over the
+ * daemon's 48 MiB cap, which main's reads do not have; main lists those
+ * once in process (CAN-4729).
  */
 
 export interface DaemonGitReachability {
@@ -70,6 +71,8 @@ interface Attempt {
   objectMissing: boolean;
   /** A daemon read ended with no exit code: its Git host's request deadline. */
   readTimedOut: boolean;
+  /** The daemon's answer passed revision 3's 48 MiB cap; main's reads have none. */
+  tooLarge: boolean;
 }
 
 class DaemonGitBypass extends Error {
@@ -105,9 +108,11 @@ function instanceOf(client: DaemonGitQueryClient): string | null {
     : null;
 }
 
-function payloadOf(
-  error: unknown,
-): { readonly kind: string; readonly code?: string } | null {
+function payloadOf(error: unknown): {
+  readonly kind: string;
+  readonly code?: string;
+  readonly retry: { readonly kind: string; readonly resource?: string };
+} | null {
   return error instanceof CanopyClientError ||
     error instanceof CanopyOperationError
     ? error.payload
@@ -116,6 +121,16 @@ function payloadOf(
 
 function codeOf(error: unknown): string | undefined {
   return payloadOf(error)?.code;
+}
+
+/** Revision 3's answer cap refusal (worker-git-diff.ts tooLarge), which has no code. */
+function overAnswerCap(error: unknown): boolean {
+  const payload = payloadOf(error);
+  return (
+    payload?.kind === 'resource_exhausted' &&
+    payload.retry.kind === 'after_refresh' &&
+    payload.retry.resource === 'repository'
+  );
 }
 
 /**
@@ -244,6 +259,8 @@ export function createReachableDaemonGitRoute(
                     codeOf(error) === 'worker.git.diff.objectMissing'
                   )
                     attempt.objectMissing = true;
+                  if (name === 'worker.git.diff.get' && overAnswerCap(error))
+                    attempt.tooLarge = true;
                   throw error;
                 }
               },
@@ -282,6 +299,7 @@ export function createReachableDaemonGitRoute(
       skewed: null,
       objectMissing: false,
       readTimedOut: false,
+      tooLarge: false,
     };
     // A route that reads in-process itself after trying the daemon (a
     // pre-contact budget, CAN-6803) counts as not reached here, once.
@@ -317,6 +335,11 @@ export function createReachableDaemonGitRoute(
         if (attempt.readTimedOut) {
           attempt.fellBack = true;
           record('read_timed_out');
+          return fallback();
+        }
+        if (attempt.tooLarge) {
+          attempt.fellBack = true;
+          record('too_large');
           return fallback();
         }
         const reason = notReachedReason(attempt);
@@ -366,7 +389,7 @@ export function createReachableDaemonGitRoute(
             routedDirect,
           ),
         direct,
-        () => untilAborted(direct(), ended, CHANGED_FILES),
+        () => untilAborted(direct(ended), ended, CHANGED_FILES),
       );
     },
     ownerFor: (sender) => route.ownerFor(sender),

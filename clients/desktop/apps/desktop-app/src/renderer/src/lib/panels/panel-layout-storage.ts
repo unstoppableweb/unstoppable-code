@@ -9,6 +9,8 @@ import {
   type WorkspaceLayoutMode,
 } from '@canopy/desktop-shared/types';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { namesPairedComputer } from '@/lib/paired-storage';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 
 const STORAGE_KEY = 'canopy.webCorePanelLayouts.v1';
 /** Layouts kept for cloud tasks; the least recently saved drop first. */
@@ -21,6 +23,15 @@ interface StoredScope {
 
 type StoredScopes = Record<string, StoredScope>;
 
+/** A paired computer's task layouts: this session only, never stored. */
+const pairedScopes: StoredScopes = {};
+
+// They hold its chat tab titles: they go with its access (CAN-8042).
+registerPairedTeardown('paired panel layout copies', (drops) => {
+  for (const key of Object.keys(pairedScopes))
+    if (drops(key)) delete pairedScopes[key];
+});
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -31,7 +42,7 @@ function readScopes(): StoredScopes {
     if (!isRecord(parsed)) return {};
     const scopes: StoredScopes = {};
     for (const [key, value] of Object.entries(parsed)) {
-      if (!isRecord(value)) continue;
+      if (!isRecord(value) || namesPairedComputer(key)) continue;
       scopes[key] = {
         ...('layout' in value ? { layout: value.layout } : {}),
         ...(isWorkspaceLayoutMode(value.mode) ? { mode: value.mode } : {}),
@@ -45,6 +56,10 @@ function readScopes(): StoredScopes {
 }
 
 function writeScope(key: string, patch: StoredScope): void {
+  if (namesPairedComputer(key)) {
+    pairedScopes[key] = { ...pairedScopes[key], ...patch };
+    return;
+  }
   const scopes = readScopes();
   const next: StoredScope = { ...scopes[key], ...patch };
   delete scopes[key];
@@ -64,6 +79,10 @@ function scopeKey(request: { projectId: string; worktreeId: string }): string {
   return `${request.projectId}/${request.worktreeId}`;
 }
 
+function scopeFor(key: string): StoredScope | undefined {
+  return namesPairedComputer(key) ? pairedScopes[key] : readScopes()[key];
+}
+
 /**
  * A cloud task's panel layout and layout mode, kept in this renderer's
  * storage (CAN-6175 D5). Main resolves layout files from local project and
@@ -74,7 +93,7 @@ export const webCorePanelLayouts = {
   loadLayout: (
     request: LoadWorktreePanelLayoutRequest,
   ): LoadWorktreePanelLayoutResponse => ({
-    layout: readScopes()[scopeKey(request)]?.layout ?? null,
+    layout: scopeFor(scopeKey(request))?.layout ?? null,
   }),
   saveLayout: (request: SaveWorktreePanelLayoutRequest): void => {
     writeScope(scopeKey(request), {
@@ -85,7 +104,7 @@ export const webCorePanelLayouts = {
     });
   },
   loadMode: (request: LoadWorktreeModeRequest): LoadWorktreeModeResponse => ({
-    mode: readScopes()[scopeKey(request)]?.mode ?? null,
+    mode: scopeFor(scopeKey(request))?.mode ?? null,
   }),
   saveMode: (request: SaveWorktreeModeRequest): void => {
     writeScope(scopeKey(request), { mode: request.mode });

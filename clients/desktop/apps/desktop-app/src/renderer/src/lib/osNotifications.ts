@@ -1,4 +1,3 @@
-import { CHAT_UNIT_LABEL } from '@canopy/protocol';
 import { WORKFLOW_ITEM_LABEL } from '@canopy/ui-shared/lib/workflow-labels';
 import type {
   InAppNotificationPlacement,
@@ -12,7 +11,7 @@ import type {
   OsNotificationTopLevelSound,
 } from '@canopy/desktop-shared/types';
 import type { ToastCategory } from '@/stores/toastStore';
-import { brandText } from '@/lib/brand';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 import { noteOsNotificationOfferCompletion } from '@/lib/osNotificationOffer';
 
 /**
@@ -164,6 +163,12 @@ const inAppNotificationListeners = new Set<() => void>();
 // close, and a TTL sweep catches any events the OS never delivered.
 const pendingNotifications = new Map<string, PendingNotification>();
 const PENDING_TTL_MS = 5 * 60 * 1000;
+// A paired computer's banners open nothing once its access ends (CAN-8042).
+registerPairedTeardown('pending OS notifications', (drops) => {
+  for (const [id, entry] of pendingNotifications)
+    if (drops(entry.navigationTarget?.projectId))
+      pendingNotifications.delete(id);
+});
 let pendingSweepTimer: ReturnType<typeof setInterval> | null = null;
 let clickListenerUnsubscribe: (() => void) | null = null;
 let closeListenerUnsubscribe: (() => void) | null = null;
@@ -451,104 +456,4 @@ export function maybeFireOsNotification(payload: OsNotificationPayload): void {
     .catch(() => {
       pendingNotifications.delete(id);
     });
-}
-
-export interface FireTestOsNotificationOptions {
-  /**
-   * When provided, resolve the sound for this category (honoring the
-   * Default/None/system-sound settings). When absent, the top-level
-   * defaultSound is used.
-   */
-  categoryKey?: keyof OsNotificationPreferences['categorySounds'];
-  /**
-   * Used to override the audible feedback directly, bypassing preference
-   * lookup. Useful when previewing a sound choice from the settings UI
-   * before the user has saved it.
-   */
-  soundOverride?: OsNotificationCategorySound;
-  title?: string;
-  body?: string;
-}
-
-const CATEGORY_LABELS: Record<
-  keyof OsNotificationPreferences['categorySounds'],
-  string
-> = {
-  chat: CHAT_UNIT_LABEL,
-  script: 'Script',
-  hook: 'Hook',
-  gitCommit: 'Git commit',
-  gitPush: 'Git push',
-  prCreate: 'Create PR',
-  pipeline: WORKFLOW_ITEM_LABEL,
-  terminal: 'Terminal',
-  runComment: 'Run comment',
-  activation: 'Getting started',
-};
-
-/**
- * Fires a test notification bypassing the category/focus gates, so the user
- * can trigger the macOS Notification Center permission prompt from the
- * settings UI predictably and preview sounds per category. The master toggle
- * still gates this so we do not post unwanted alerts.
- */
-export async function fireTestOsNotification(
-  options: FireTestOsNotificationOptions = {},
-): Promise<'unsupported' | 'disabled' | 'shown' | 'error'> {
-  if (typeof window === 'undefined' || !window.api?.showOsNotification) {
-    return 'unsupported';
-  }
-
-  const prefs = cachedOsPreferences;
-  if (!prefs?.enabled) return 'disabled';
-
-  ensureEventSubscriptions();
-  ensureSweepTimer();
-
-  let resolved: ResolvedSound;
-  if (options.soundOverride !== undefined) {
-    resolved =
-      options.soundOverride === 'Default'
-        ? resolveSoundFromTopLevel(prefs.defaultSound)
-        : resolveSoundFromTopLevel(options.soundOverride);
-  } else if (options.categoryKey) {
-    resolved = resolveCategorySound(prefs, options.categoryKey);
-  } else {
-    resolved = resolveSoundFromTopLevel(prefs.defaultSound);
-  }
-
-  const title =
-    options.title ??
-    (options.categoryKey
-      ? `${brandText.appName} — ${CATEGORY_LABELS[options.categoryKey]}`
-      : brandText.appName);
-  const body =
-    options.body ??
-    (options.categoryKey
-      ? `Test ${CATEGORY_LABELS[options.categoryKey]} notification.`
-      : 'Notifications are working. You will be alerted when enabled events occur.');
-
-  const id = generateNotificationId();
-  pendingNotifications.set(id, {
-    navigationTarget: null,
-    firedAt: Date.now(),
-  });
-
-  try {
-    const response = await window.api.showOsNotification({
-      id,
-      title,
-      body,
-      silent: resolved.silent,
-      ...(resolved.sound ? { sound: resolved.sound } : {}),
-    });
-    if (!response.shown) {
-      pendingNotifications.delete(id);
-      return response.reason === 'unsupported' ? 'unsupported' : 'error';
-    }
-    return 'shown';
-  } catch {
-    pendingNotifications.delete(id);
-    return 'error';
-  }
 }

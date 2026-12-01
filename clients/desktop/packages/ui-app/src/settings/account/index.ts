@@ -9,16 +9,28 @@ export { AccountPageHeader } from './account-page-header';
 export {
   AccountBasicsSection,
   AccountPanel,
+  AccountProfileSection,
   ProfileSection,
   type AccountPanelProps,
 } from './AccountPanel';
 export {
+  AccountSignInSection,
   AuthSourceRow,
   PasswordSection,
   SecurityPanel,
   formatLinkedDate,
   type SecurityPanelProps,
 } from './SecurityPanel';
+export {
+  AccountSettingsSections,
+  type AccountSettingsSectionsProps,
+} from './account-settings-sections';
+export {
+  AccountDeviceSlotsProvider,
+  useAccountDeviceSlots,
+  type AccountDeviceSlots,
+  type PersonalProjectsRowSlotProps,
+} from './account-device-slots';
 export { TwoFactorSetupPanel } from './two-factor-setup-panel';
 export {
   ApiKeyRow,
@@ -32,7 +44,19 @@ export {
   usePublicProfileEditor,
   type UsePublicProfileEditorResult,
 } from './use-public-profile-editor';
-export { PersonalCatalogCard } from './personal-catalog-card';
+export {
+  PersonalCatalogCard,
+  personalCatalogCountLabel,
+  usePersonalCatalog,
+  type PersonalCatalog,
+  type PersonalCatalogState,
+} from './personal-catalog-card';
 export { PushPreferencesSection } from './push-preferences-section';
+export {
+  NotificationsDeviceSlotsProvider,
+  type NotificationsDeviceParts,
+  type NotificationsDeviceSlotProps,
+  type NotificationsDeviceSlots,
+} from './notifications-device-slots';
 export { ProfileRoutingBacktestSection } from './profile-routing-backtest-section';
 export { CopyTextButton } from './CopyTextButton';

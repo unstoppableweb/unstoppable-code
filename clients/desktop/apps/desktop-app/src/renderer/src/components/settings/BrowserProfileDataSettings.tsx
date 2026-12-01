@@ -329,7 +329,7 @@ export function BrowserProfileDataSettings({
   const jobActions = jobButtons.length > 0 ? jobButtons : undefined;
   return (
     <SettingsSection
-      title="Browser data"
+      title="Data"
       ariaLabel="Profile browser data"
       dataTestId="browser-profile-data"
     >
@@ -366,11 +366,11 @@ export function BrowserProfileDataSettings({
       <SettingsGroup>
         <SettingsRow
           label="Size"
-          description={`${
+          description={
             inventory?.measuredAt
-              ? `Last measured ${new Date(inventory.measuredAt).toLocaleString()}. `
-              : ''
-          }Cache, database, and file-system sizes may be unknown.`}
+              ? `Measured ${new Date(inventory.measuredAt).toLocaleString()}. Some stored data can't be counted.`
+              : "Some stored data can't be counted."
+          }
           control={
             <>
               <span
@@ -378,8 +378,8 @@ export function BrowserProfileDataSettings({
                 className="text-xs tabular-nums fg-secondary"
               >
                 {inventory?.approximateBytes == null
-                  ? 'Size not measured'
-                  : `Approximately ${bytes(inventory.approximateBytes)}`}
+                  ? 'Not measured'
+                  : `About ${bytes(inventory.approximateBytes)}`}
               </span>
               <Button
                 size="compact"
@@ -398,17 +398,14 @@ export function BrowserProfileDataSettings({
                   }, "Couldn't start measuring browser data.")
                 }
               >
-                Measure data
+                Measure
               </Button>
             </>
           }
         />
         <SettingsRow
-          label="Temporary attachments"
-          description="Up to 256 MiB per profile and 1 GiB in total. Saved downloads and copied chat attachments are kept."
-        />
-        <SettingsRow
-          label="HTTP cache"
+          label="Cache"
+          description="Copies of pages and files kept to load them faster."
           control={
             <Button
               size="compact"
@@ -417,13 +414,13 @@ export function BrowserProfileDataSettings({
               data-testid="browser-profile-clear-cache"
               onClick={() => showPreview({ kind: 'cache' })}
             >
-              Clear HTTP cache
+              Clear cache
             </Button>
           }
         />
         <SettingsRow
-          label="Reset data"
-          description="Clears all browser data for this profile."
+          label="Reset profile"
+          description="Signs out of every site and clears all its data."
           control={
             <Button
               size="compact"
@@ -432,13 +429,13 @@ export function BrowserProfileDataSettings({
               data-testid="browser-profile-reset"
               onClick={() => showPreview({ kind: 'reset' })}
             >
-              Reset {profile.kind === 'task' ? 'Task' : 'profile'}
+              Reset
             </Button>
           }
         />
         <SettingsRow
-          label="Observed sites"
-          description="Site summaries are partial."
+          label="Sites"
+          description="Sites that stored data here. The list may be incomplete."
         >
           <div
             className="max-h-56 divide-y overflow-auto"
@@ -460,7 +457,7 @@ export function BrowserProfileDataSettings({
                 </div>
                 <Button
                   size="compact"
-                  variant="secondary"
+                  variant="ghost"
                   className="shrink-0"
                   disabled={blocked}
                   aria-label={`Clear site data for ${site.origin}`}
@@ -474,7 +471,7 @@ export function BrowserProfileDataSettings({
             ))}
             {inventory && inventory.sites.length === 0 && (
               <p className="py-2 text-s fg-secondary">
-                No observed sites. Other stored data may still exist.
+                No sites listed. Other stored data may still exist.
               </p>
             )}
             {inventory?.nextOffset !== undefined && (
@@ -535,7 +532,7 @@ export function BrowserProfileDataSettings({
               preview.operation.kind === 'site'
                 ? `Clear ${preview.operation.origin}?`
                 : preview.operation.kind === 'cache'
-                  ? 'Clear HTTP cache?'
+                  ? 'Clear the cache?'
                   : `Reset ${profile.displayName}?`
             }
             message={
@@ -554,7 +551,9 @@ export function BrowserProfileDataSettings({
                 </p>
               </Stack>
             }
-            confirmLabel="Confirm cleanup"
+            confirmLabel={
+              preview.operation.kind === 'reset' ? 'Reset profile' : 'Clear'
+            }
             destructive
             busy={busy}
             errorMessage={inlineFailureText(error)}

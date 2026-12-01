@@ -41,6 +41,7 @@ import {
 import { useNavigationStore } from '@/stores/navigationStore';
 import { PluginsPage } from '../../pages/PluginsPage';
 import { openInAppAgentInstall } from '../../share/usePublicShareLanding';
+import { batchOutcome } from '../installedEntryBatch';
 
 // The page hands its Install to the review with the revision it shows; the
 // review's own behavior is covered by share-install-agent.test.tsx.
@@ -52,6 +53,27 @@ declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
 }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+describe('installed-item batch feedback', () => {
+  it('keeps the primary effective status after companion successes', () => {
+    expect(
+      batchOutcome([
+        { ok: true, notices: [], effectiveStatus: 'active' },
+        { ok: true, notices: [], effectiveStatus: 'available' },
+      ]),
+    ).toEqual({ ok: true, notices: [], effectiveStatus: 'active' });
+  });
+
+  it('reports a companion failure before successful status feedback', () => {
+    const failure = { ok: false, notices: [], message: 'companion failed' };
+    expect(
+      batchOutcome([
+        { ok: true, notices: [], effectiveStatus: 'active' },
+        failure,
+      ]),
+    ).toBe(failure);
+  });
+});
 
 const FULL_INSTRUCTIONS = `${'Check the whole diff. '.repeat(20)}FULL-INSTRUCTIONS-END`;
 const PREVIEW = FULL_INSTRUCTIONS.slice(0, 200);

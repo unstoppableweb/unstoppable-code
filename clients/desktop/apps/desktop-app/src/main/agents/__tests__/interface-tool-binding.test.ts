@@ -213,7 +213,8 @@ describe('agent interface port over the main window (CAN-6995)', () => {
       repairIssues: [],
     };
     const worktree: WorktreeData = {
-      id: 'wt-new',
+      uuid: 'wt-new',
+      displayName: 'wt-new',
       branchName: 'agent/continue',
       createdAt: '2026-11-20T00:00:00.000Z',
     };

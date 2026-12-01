@@ -661,6 +661,24 @@ body[data-app-advisor-docked] {
   box-shadow: var(--inset-card-shadow);
 }
 
+/* A worktree or chat page whose top bar gives way to a page over it (a More
+ * page, an archived chat) is one card that still holds its panel grid,
+ * mounted and covered. The grid's rule above lets its cards' shadows reach
+ * 4px past the page, which left the page over it with square corners. The
+ * card clips at its own rounded edge. */
+[data-window-layout='inset']
+  main[data-main-frame='split']:not([data-main-frame-under-host-bar]):not(
+    :has(
+      :is(
+        [data-testid='worktree-top-bar'],
+        [data-testid='cowork-top-bar'],
+        [data-testid='app-advisor-top-bar']
+      ):not([data-main-page-hidden] *)
+    )
+  ) {
+  overflow-clip-margin: 0px;
+}
+
 /* Settings pages bring 32px above their heading; 24px more seats it 56px
  * under the card's top edge. The card itself is the rule above
  * (`[data-settings-layout='inset']`). */
@@ -2044,6 +2062,13 @@ tr:has(td[data-review-selected]) td:first-child {
 .app-sidebar-page[aria-hidden='true'] .app-sidebar-content,
 [data-app-main-shell][aria-hidden='true'] {
   content-visibility: hidden;
+}
+
+/* Settings → Appearance's preview is a copy of the app's window
+ * (`AppWindowMirror`), laid out in a smaller window than the one it was
+ * taken from. It is a picture, so nothing in it shows a scrollbar. */
+[data-app-window-mirror] * {
+  scrollbar-width: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

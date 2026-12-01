@@ -145,6 +145,10 @@ export interface CanopyDaemonControlPlaneOptions {
   ) => CanopyCallerDescriptor;
   /** Admits owner connections; without it every owner proof is refused (CAN-5771). */
   readonly ownerProof?: CanopyOwnerProofVerifier;
+  /** The dispatch tag principal of a connection's calls; undefined keeps the caller's own. */
+  readonly dispatchTagPrincipalFor?: (
+    connection: CanopyControlConnectionIdentity,
+  ) => string | undefined;
   /** Admits window connections; without it every window ticket is refused. */
   readonly windowTickets?: CanopyWindowTicketVerifier;
   /**
@@ -239,6 +243,7 @@ type CanopyControlServingOptions = Pick<
   | 'operations'
   | 'callerFor'
   | 'ownerProof'
+  | 'dispatchTagPrincipalFor'
   | 'windowTickets'
   | 'operationsFor'
   | 'buildVersion'
@@ -489,6 +494,15 @@ function desktopPeerProofOf(params: Record<string, unknown>): unknown {
   return Object.prototype.hasOwnProperty.call(client, 'desktopPeerProof')
     ? Reflect.get(client, 'desktopPeerProof')
     : undefined;
+}
+
+function withDispatchTagPrincipal(
+  caller: CanopyCallerDescriptor,
+  dispatchTagPrincipal: string | undefined,
+): CanopyCallerDescriptor {
+  return dispatchTagPrincipal === undefined
+    ? caller
+    : { ...caller, dispatchTagPrincipal };
 }
 
 /** `client.windowTicket` as sent, of any type; undefined when absent (CAN-8039). */
@@ -969,6 +983,12 @@ function serveControlConnection(
           : connection.signal,
         // The admitting lease, for handlers that bind state to it (E2-G).
         ...(fence && { lease: { leaseId: fence.leaseId } }),
+        ...(options.dispatchTagPrincipalFor && {
+          caller: withDispatchTagPrincipal(
+            caller,
+            options.dispatchTagPrincipalFor(identity()),
+          ),
+        }),
         // Same-host input for this request only; the dispatcher refuses it
         // on operations that do not accept it (CAN-5496).
         ...hostExecutionOption(execution),

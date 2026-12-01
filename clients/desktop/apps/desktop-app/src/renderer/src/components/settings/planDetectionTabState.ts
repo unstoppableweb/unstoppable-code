@@ -5,6 +5,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { BUILTIN_PLAN_DETECTION_RULES } from '@canopy/desktop-shared/plan-detection';
 import type { InheritedRuleRow } from '@/components/shared/PlanDetectionRulesEditor';
+import { holdsStoredPreferences } from './stored-preference-reads';
 
 export interface PlanDetectionTabState {
   status: 'loading' | 'ready' | 'error';
@@ -16,6 +17,9 @@ export async function loadPlanDetectionTabState(
 ): Promise<PlanDetectionTabState> {
   try {
     const prefs = await api.loadPreferences();
+    // Stand-ins are no answer: every save writes the whole rule list, and one
+    // built on a stand-in would erase the stored rules.
+    if (!holdsStoredPreferences(prefs)) return { status: 'error' };
     return { status: 'ready', planDetection: prefs.planDetection };
   } catch {
     return { status: 'error' };

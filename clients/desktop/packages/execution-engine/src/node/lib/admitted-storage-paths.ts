@@ -249,6 +249,24 @@ function codeReviewRow(
 // macOS and Windows data roots are case-insensitive.
 const fold = (path: string): string => resolve(path).toLowerCase();
 
+/**
+ * A Bot's memory folder, `<data>/bots/{}/memory`, and everything beneath it
+ * (CAN-7379). `{}` is any one segment: the resolver validates the Bot ID.
+ * A `null` root matches the shape under any folder.
+ */
+function isBotMemoryPath(target: string, dataRoot: string | null): boolean {
+  const parts = (
+    dataRoot === null ? fold(target) : relative(fold(dataRoot), fold(target))
+  ).split(sep);
+  return parts.some(
+    (part, index) =>
+      (dataRoot === null || index === 0) &&
+      part === 'bots' &&
+      (parts[index + 1] ?? '') !== '' &&
+      parts[index + 2] === 'memory',
+  );
+}
+
 function isNativeArtifactPath(
   target: string,
   dataRoot: string | null,
@@ -315,6 +333,7 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
     isPluginCachePath(target, null) ||
     WORKSPACE_FILES.has(name) ||
     TERMINAL_RECORD_FILE.test(name) ||
+    isBotMemoryPath(target, null) ||
     name === GITHUB_CREDENTIAL_FENCE_FILE ||
     isNativeArtifactPath(target, null) ||
     name === 'vault' ||
@@ -333,6 +352,20 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
  * reaches a terminal row through an alias needs the writer's identity check.
  */
 export function admittedStorageRowForPath(
+  targetPath: string,
+  dataRoot: string | null,
+  secureDataRoot?: string | null,
+  resolvePath?: (path: string) => string,
+): AdmittedStorageNamespace | undefined {
+  // Bot memory is checked last, so a file shape another row already claims
+  // keeps its row and its shape-only refusal in the synchronous writer.
+  return (
+    fileRowForPath(targetPath, dataRoot, secureDataRoot, resolvePath) ??
+    (isBotMemoryPath(resolve(targetPath), dataRoot) ? 'bot_memory' : undefined)
+  );
+}
+
+function fileRowForPath(
   targetPath: string,
   dataRoot: string | null,
   secureDataRoot?: string | null,
@@ -435,14 +468,17 @@ export function admittedStorageRowForSyncWrite(
   if (
     row !== undefined &&
     row !== 'terminal_record' &&
-    row !== 'terminal_record_outbox'
+    row !== 'terminal_record_outbox' &&
+    row !== 'bot_memory'
   )
     return row;
   if (row === undefined && terminalRecordsRoot(targetPath) === undefined)
     return row;
   // Do not extend legacy shape-only refusals to user files named like the new
-  // terminal rows. Before canopy-paths registers a root, preserve their prior
-  // unfenced behavior; the writer still validates explicit owner claims.
+  // terminal rows, or to a `bots/<name>/memory` folder, which a user's
+  // checkout may well contain: Bot memory binds to the registered data root.
+  // Before canopy-paths registers a root, preserve their prior unfenced
+  // behavior; the writer still validates explicit owner claims.
   const dataRoot = registeredCanopyDataRootResolver()?.();
   return dataRoot === undefined
     ? undefined

@@ -5,7 +5,10 @@
  * schedules and the save changes the event `scheduleRunEvent` picks for them
  * or removes Manual or Workflow.
  */
-import { scheduleRunEvent } from '@canopy/desktop-shared/lib/schedule-run-event';
+import {
+  scheduleRunEvent,
+  scheduleTriggerStop,
+} from '@canopy/desktop-shared/lib/schedule-run-event';
 import { normalizePipeline } from '@canopy/execution-engine/pipelines/normalize-pipeline';
 import {
   getNormalizedTriggerInputDefs,
@@ -126,10 +129,13 @@ export function scheduleSaveRefusal(
   // The executor's own view: its normalized definition (model aliases
   // resolved) for the event the schedules would run as.
   // An agent's schedules stop once Manual is gone (they need it to run), so
-  // the stop confirmation covers them, not this input check.
-  const agentStops = after.includes('dispatch')
-    ? []
-    : enabled.filter((activity) => activity.agentAuthor !== undefined);
+  // the stop confirmation covers them, not this input check. The rule their
+  // fires apply, which the schedule lists show too (CAN-8150).
+  const agentStops = enabled.filter(
+    (activity) =>
+      scheduleTriggerStop(after, activity.agentAuthor !== undefined) !==
+      undefined,
+  );
   const declared = executorInputDefs(next, event);
   const broken = enabled.flatMap((activity) => {
     if (

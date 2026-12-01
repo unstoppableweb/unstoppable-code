@@ -58,7 +58,10 @@ import type {
   RemoteControlChatTabPluginSelections,
   RemoteControlChatTurnGroup,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  botIdForProjectId,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
 import {
   chatAgentSent,
   type AgentSentInfo,
@@ -69,6 +72,8 @@ import {
   PIPELINE_EDITOR_PROJECT_ID,
   PIPELINE_EDITOR_WORKTREE_ID,
   APP_ADVISOR_WORKTREE_ID,
+  CANOPY_ACCEPTED_CLAIMS_CHAT_START_FIELD,
+  CANOPY_ACCEPTED_STAGED_PROMPT_FIELD,
   CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
   IPC_CHANNELS,
   getExecutionHarnessForModel,
@@ -161,8 +166,11 @@ import { projectRemoteControlLastTurnEnd } from '../lib/remote-control-turn-end'
 import { assertNotSplitLocked } from './split-lock-service';
 import {
   applyLiveSessionSettings,
+  applyRequestModelToLiveSession,
   decideTurnSessionReuse,
   holdsForBackgroundWork,
+  liveSessionSettingsOverlay,
+  liveSettingsKeepRestrictions,
   TurnHeldForBackgroundWorkError,
 } from '../lib/turn-session-reuse';
 import {
@@ -226,6 +234,8 @@ export interface ChatServiceOptions {
   queueDispatch?: { authorization?: AuthorizedChatDispatch };
   /** Host-only live pairing check for remote sends; never a DTO or persisted. */
   canCommit?: ChatPairingCheck;
+  /** Host-only: a Run now receipt that commits with this send's acceptance. */
+  acceptanceReceipt?: ChatQueueDispatchOptions['acceptanceReceipt'];
 }
 
 interface LocalChatDispatchOptions extends ChatServiceOptions {
@@ -255,7 +265,10 @@ let autoModelRoutingDispatcher:
     ) => Promise<ChatSendMessageRequest>)
   | undefined;
 let sendModelPreparer:
-  | ((request: ChatSendMessageRequest) => Promise<ChatSendMessageRequest>)
+  | ((
+      request: ChatSendMessageRequest,
+      remote?: { canCommit?: ChatPairingCheck },
+    ) => Promise<ChatSendMessageRequest>)
   | undefined;
 let queuedAppAdvisorSurfaces: ChatServiceOptions['appAdvisorSurfaces'];
 
@@ -298,7 +311,11 @@ export function setAutoModelRoutingDispatcher(
  * Lives in `ipc/chat.ts` for the same import-cycle reason as above.
  */
 export function setSendModelPreparer(
-  prepare: (request: ChatSendMessageRequest) => Promise<ChatSendMessageRequest>,
+  prepare: (
+    request: ChatSendMessageRequest,
+    /** Another device's send: its pin is a remote model change (CAN-8210). */
+    remote?: { canCommit?: ChatPairingCheck },
+  ) => Promise<ChatSendMessageRequest>,
 ): void {
   sendModelPreparer = prepare;
 }
@@ -390,26 +407,85 @@ function acceptedUserPromptData(
   };
 }
 
+interface AcceptanceFacts {
+  /** A guarded send's prompt, written with `:accepted` when its row is missing. */
+  stagedPrompt?: Record<string, unknown>;
+  /**
+   * A `chat.send_message` send claims the chat-start marker as it commits;
+   * `defer` leaves it pending when the prompt went into a disposed session.
+   */
+  claimsChatStart?: boolean | 'defer';
+  /** A Run now receipt, durable only once its send is accepted. */
+  commandResult?: ChatServiceOptions['acceptanceReceipt'];
+}
+
+/**
+ * Saves a Run now receipt for a send that was already delivered. The send
+ * stands even if this write fails: rethrowing would make queue recovery treat
+ * a delivered prompt as undispatched and send it again.
+ */
+async function recordDeliveredSendReceipt(
+  target: Pick<ChatSendMessageRequest, 'projectId' | 'worktreeId' | 'chatId'>,
+  receipt: ChatServiceOptions['acceptanceReceipt'],
+): Promise<void> {
+  if (!receipt) return;
+  await getChatStateService()
+    .recordCommandReceipt(target, receipt)
+    .catch((error: unknown) => {
+      logMainProcessWarn(
+        '[chat-service] Failed to save the Run now receipt of a delivered send',
+        error,
+      );
+    });
+}
+
 async function commitAcceptedUserPrompt(
   target: Pick<
     ChatSendMessageRequest,
     'projectId' | 'worktreeId' | 'chatId' | 'userMessageId'
   >,
   consumedPendingSystemInstructionIds?: readonly string[],
-): Promise<ReturnType<typeof acceptedUserPromptData>> {
+  facts: AcceptanceFacts = {},
+): Promise<{
+  data: ReturnType<typeof acceptedUserPromptData>;
+  applied: boolean;
+}> {
   const data = acceptedUserPromptData(
     target,
     consumedPendingSystemInstructionIds,
   );
-  await getChatStateService().ingestProviderEvent({
+  const result = await getChatStateService().ingestProviderEventWithResult({
     projectId: target.projectId,
     worktreeId: target.worktreeId,
     chatId: target.chatId,
-    data,
+    data: {
+      ...data,
+      ...(facts.stagedPrompt
+        ? { [CANOPY_ACCEPTED_STAGED_PROMPT_FIELD]: facts.stagedPrompt }
+        : {}),
+      ...(facts.claimsChatStart
+        ? { [CANOPY_ACCEPTED_CLAIMS_CHAT_START_FIELD]: facts.claimsChatStart }
+        : {}),
+    },
     mutationId: `${target.chatId}:${target.userMessageId}:accepted`,
     turnUserMessageId: target.userMessageId,
+    ...(facts.commandResult ? { commandResult: facts.commandResult } : {}),
   });
-  return data;
+  // A retried attempt finds `:accepted` already durable, so its receipt
+  // needs its own write.
+  if (facts.commandResult && result.outcome !== 'applied')
+    await getChatStateService().recordCommandReceipt(
+      target,
+      facts.commandResult,
+    );
+  // Fired only after the write that claimed the marker is durable.
+  if (result.outcome === 'applied' && result.newChatStartedAt)
+    await notifyCanonicalChatStarted(
+      target,
+      target.userMessageId,
+      result.newChatStartedAt,
+    ).catch(() => undefined);
+  return { data, applied: result.outcome === 'applied' };
 }
 
 function sendAcceptedUserPrompt(
@@ -435,10 +511,12 @@ async function emitAcceptedUserPrompt(
     'projectId' | 'worktreeId' | 'chatId' | 'userMessageId'
   >,
   consumedPendingSystemInstructionIds?: readonly string[],
+  facts?: AcceptanceFacts,
 ): Promise<void> {
-  const data = await commitAcceptedUserPrompt(
+  const { data } = await commitAcceptedUserPrompt(
     target,
     consumedPendingSystemInstructionIds,
+    facts,
   );
   sendAcceptedUserPrompt(getWindow, target, data);
 }
@@ -460,9 +538,23 @@ export async function assertWatcherDeliveryIngress(request: {
   if (!check.allowed) throw new WatcherDeliveryHeldError(check.reason);
 }
 
+/**
+ * The host's Bot admission for a send (CAN-7400): the same for this
+ * computer's windows and Remote Control, which adds no check of its own.
+ */
+async function assertBotSendScope(
+  request: Pick<ChatSendMessageRequest, 'projectId' | 'worktreeId' | 'chatId'>,
+): Promise<void> {
+  if (!isBotProjectId(request.projectId)) return;
+  const { assertBotChatScope } = await import('../bots/bot-chat-scope');
+  await assertBotChatScope(request, 'send');
+}
+
 export async function dispatchLocalWorktreeChatMessage(
   request: ChatSendMessageRequest,
   canCommit?: ChatPairingCheck,
+  /** Another device's send its decision passed (CAN-8210). */
+  remoteSend = false,
 ): Promise<void> {
   assertChatPairingAuthorized(canCommit);
   if (
@@ -479,6 +571,9 @@ export async function dispatchLocalWorktreeChatMessage(
   validateOptionalRepoId(request.selectedRepoId, 'selectedRepoId');
   // Refuse a legacy plan chat before a durable queue row is written.
   assertChatScopeAcceptsTurns(request.projectId);
+  // A Bot turn must name an active Bot and a scope of its own (CAN-7400 F1,
+  // F2) before the queue row, the chat or its prompt become durable.
+  await assertBotSendScope(request);
   // The active plan rides the request through the host queue unchanged and is
   // resolved against this request's own scope when the turn dispatches.
   parseChatActivePlanContext(request.activePlan);
@@ -490,7 +585,10 @@ export async function dispatchLocalWorktreeChatMessage(
     // Before the queue row is written, so a queued turn keeps the route it was
     // sent with even if Settings change while it waits.
     const prepared = sendModelPreparer
-      ? await sendModelPreparer(request)
+      ? await sendModelPreparer(
+          request,
+          remoteSend ? (canCommit ? { canCommit } : {}) : undefined,
+        )
       : request;
     // A send held for setup commits its prompt now and dispatches after this
     // returns, so refuse a known-broken dependency first, as dispatch would,
@@ -524,7 +622,12 @@ export async function dispatchLocalWorktreeChatMessage(
         const { getChatQueueService } = await import('./chat-queue-service');
         if (canCommit) immediateSendPairingGuards.set(prepared, canCommit);
         try {
-          await getChatQueueService().submit(prepared, 'desktop');
+          // A queued row keeps the sender's pairing check (CAN-7877).
+          await (canCommit
+            ? getChatQueueService().submit(prepared, 'desktop', undefined, {
+                canCommit,
+              })
+            : getChatQueueService().submit(prepared, 'desktop'));
         } finally {
           if (canCommit) immediateSendPairingGuards.delete(prepared);
         }
@@ -536,6 +639,7 @@ export async function dispatchLocalWorktreeChatMessage(
         getChatStateService().restoreRetainedTerminalAgentInputAfterFailedNativeAdmission(
           request,
         ),
+      canCommit,
     );
   } catch (error) {
     await getChatStateService().restoreRetainedTerminalAgentInputAfterFailedNativeAdmission(
@@ -592,6 +696,9 @@ async function dispatchLocalWorktreeChatMessageNow(
   // Before the chat or its prompt become durable: covers stopped-turn resume
   // and drains of queue rows written before plan chats were retired.
   assertChatScopeAcceptsTurns(request.projectId);
+  // Again for a drained row: the Bot or its Primary may have changed while
+  // it waited.
+  await assertBotSendScope(request);
   const getWindow = options.getWindow ?? getNullWindow;
   const hiddenContinuation = options.hiddenContinuation;
   const shouldEmitUserPrompt =
@@ -617,6 +724,9 @@ async function dispatchLocalWorktreeChatMessageNow(
   // It runs on every drain, not only on the immediate send, so a message queued
   // behind a long turn is judged against the auth state at the moment it
   // actually dispatches rather than when it was typed.
+  const authRequest = request.useLiveSessionSettings
+    ? applyLiveSessionSettings(request)
+    : request;
   await turnDispatchTiming.measure('auth_preflight', () =>
     assertTurnAuthDependencies({
       target: {
@@ -624,10 +734,12 @@ async function dispatchLocalWorktreeChatMessageNow(
         worktreeId: request.worktreeId,
         chatId: request.chatId,
       },
-      ...(request.pluginSelections
-        ? { pluginSelections: request.pluginSelections }
+      ...(authRequest.pluginSelections
+        ? { pluginSelections: authRequest.pluginSelections }
         : {}),
-      ...(request.providerType ? { providerType: request.providerType } : {}),
+      ...(authRequest.providerType
+        ? { providerType: authRequest.providerType }
+        : {}),
     }),
   );
   // An enforced organization gateway is judged here too, before anything is
@@ -653,8 +765,11 @@ async function dispatchLocalWorktreeChatMessageNow(
     options.canCommit ?? options.queueDispatch?.authorization?.canDispatch;
   assertChatPairingAuthorized(canCommit);
   await getChatStateService().ensureChatForTrustedSend(request, canCommit);
-  let commitStagedPromptOnce: (() => Promise<void>) | undefined;
-  let stagedPromptCommitPromise: Promise<void> | undefined;
+  // A guarded send writes its prompt only with `:accepted` (one transaction),
+  // so a revoked send leaves nothing and `:accepted` never lacks its prompt.
+  let stagedUserPrompt: Record<string, unknown> | undefined;
+  let announceStagedPrompt: (() => void) | undefined;
+  let acceptanceCommit: Promise<void> | undefined;
   let turnHandoffAccepted = false;
   if (!hiddenContinuation) {
     const persistedUserMessage = buildPersistedUserMessage(
@@ -703,6 +818,12 @@ async function dispatchLocalWorktreeChatMessageNow(
           `${request.chatId}:${request.userMessageId}:accepted`,
         );
         if (accepted) {
+          // An earlier build could accept a guarded send without its prompt.
+          await getChatStateService().repairAcceptedUserPrompt(
+            request,
+            userPromptEvent,
+            canCommit,
+          );
           getChatQueueService().onTurnTerminal(
             request,
             'complete',
@@ -711,36 +832,8 @@ async function dispatchLocalWorktreeChatMessageNow(
           return;
         }
       }
-      commitStagedPromptOnce = (): Promise<void> => {
-        if (!stagedPromptCommitPromise) {
-          const attempt = (async (): Promise<void> => {
-            await getChatStateService().commitAutomationStartBanner(request);
-            const committed = await turnDispatchTiming.measure(
-              'prompt_commit',
-              () =>
-                getChatStateService().ingestProviderEvent({
-                  projectId: request.projectId,
-                  worktreeId: request.worktreeId,
-                  chatId: request.chatId,
-                  mutationId: `${request.chatId}:${request.userMessageId}:user-prompt`,
-                  data: userPromptEvent,
-                  ...(request.providerType
-                    ? { providerType: request.providerType }
-                    : {}),
-                  turnUserMessageId: request.userMessageId,
-                }),
-            );
-            if (committed && shouldEmitUserPrompt) announceUserPrompt();
-          })();
-          stagedPromptCommitPromise = attempt;
-          void attempt.catch(() => {
-            if (stagedPromptCommitPromise === attempt) {
-              stagedPromptCommitPromise = undefined;
-            }
-          });
-        }
-        return stagedPromptCommitPromise;
-      };
+      stagedUserPrompt = userPromptEvent;
+      if (shouldEmitUserPrompt) announceStagedPrompt = announceUserPrompt;
     } else {
       const committed = await turnDispatchTiming.measure('prompt_commit', () =>
         getChatStateService().ingestProviderEvent({
@@ -786,6 +879,53 @@ async function dispatchLocalWorktreeChatMessageNow(
           revalidateAgentSenderRequest,
         )
       : dispatchTurn(turn);
+  let sessionDisposedAtAcceptance = false;
+  const commitAcceptanceOnce = (
+    consumedInstructionIds: readonly string[] | undefined,
+  ): Promise<void> => {
+    if (!acceptanceCommit) {
+      const facts: AcceptanceFacts = {
+        ...(stagedUserPrompt ? { stagedPrompt: stagedUserPrompt } : {}),
+        // A prompt sent into a disposed session never runs, so it leaves
+        // the chat's one-time start pending for the next accepted send.
+        ...(request.startsNewTrackedChat
+          ? { claimsChatStart: sessionDisposedAtAcceptance ? 'defer' : true }
+          : {}),
+        ...(options.acceptanceReceipt
+          ? { commandResult: options.acceptanceReceipt }
+          : {}),
+      };
+      const attempt = (async (): Promise<void> => {
+        if (stagedUserPrompt)
+          await getChatStateService().commitAutomationStartBanner(request);
+        const { data, applied } = await commitAcceptedUserPrompt(
+          request,
+          consumedInstructionIds,
+          facts,
+        ).catch(async (error: unknown) => {
+          // The send was handed off even though its acceptance write
+          // failed, so its Run now receipt still has to be durable.
+          if (facts.commandResult)
+            await getChatStateService()
+              .recordCommandReceipt(request, facts.commandResult)
+              .catch(() => undefined);
+          throw error;
+        });
+        // A deduplicated `:accepted` (a funded credit retry) wrote no
+        // prompt, and the renderer already shows the first one.
+        if (applied) announceStagedPrompt?.();
+        if (shouldEmitUserPrompt)
+          sendAcceptedUserPrompt(getWindow, request, data);
+      })();
+      acceptanceCommit = attempt;
+      // A failed acceptance wrote nothing, so the next provider event retries
+      // it; the chat-start claim and the Run now receipt ride on it.
+      void attempt.catch(() => {
+        if (acceptanceCommit === attempt) acceptanceCommit = undefined;
+      });
+    }
+    return acceptanceCommit;
+  };
   const acceptanceTasks: Promise<void>[] = [];
   try {
     await dispatchWorktreeChatTurn({
@@ -816,8 +956,9 @@ async function dispatchLocalWorktreeChatMessageNow(
             hiddenContinuationKind: 'stopped_turn_resume' as const,
           }
         : {
-            onTurnAccepted: (): void => {
+            onTurnAccepted: (accepted): void => {
               turnHandoffAccepted = true;
+              sessionDisposedAtAcceptance = accepted?.sessionDisposed === true;
               options.onTurnAccepted?.();
               const consumedInstructionIds =
                 request.pendingSystemInstructions?.map(
@@ -829,29 +970,20 @@ async function dispatchLocalWorktreeChatMessageNow(
                 (userMessageId) => userMessageId !== request.userMessageId,
               );
               const task = (async (): Promise<void> => {
-                if (commitStagedPromptOnce) {
-                  await commitStagedPromptOnce().catch((error: unknown) => {
+                // A failed constituent write must not skip this send's own
+                // acceptance, which carries its Run now receipt.
+                for (const userMessageId of constituentUserMessageIds) {
+                  await commitAcceptedUserPrompt({
+                    ...request,
+                    userMessageId,
+                  }).catch((error: unknown) => {
                     logMainProcessWarn(
-                      '[chat-service] Failed to commit staged local prompt on turn acceptance',
+                      '[chat-service] Failed to commit an accepted consolidated watcher prompt',
                       error,
                     );
                   });
                 }
-                for (const userMessageId of constituentUserMessageIds) {
-                  await commitAcceptedUserPrompt({ ...request, userMessageId });
-                }
-                if (shouldEmitUserPrompt) {
-                  await emitAcceptedUserPrompt(
-                    getWindow,
-                    request,
-                    consumedInstructionIds,
-                  );
-                } else {
-                  await commitAcceptedUserPrompt(
-                    request,
-                    consumedInstructionIds,
-                  );
-                }
+                await commitAcceptanceOnce(consumedInstructionIds);
               })().catch((error: unknown) => {
                 logMainProcessWarn(
                   '[chat-service] Failed to commit accepted local turn',
@@ -862,10 +994,14 @@ async function dispatchLocalWorktreeChatMessageNow(
             },
           }),
       onBeforeChatEvent: async (event) => {
-        if (turnHandoffAccepted && commitStagedPromptOnce) {
-          await commitStagedPromptOnce().catch((error: unknown) => {
+        // A failed acceptance wrote nothing: retry it, with a guarded send's
+        // prompt, before this event's output.
+        if (turnHandoffAccepted) {
+          await commitAcceptanceOnce(
+            request.pendingSystemInstructions?.map(({ id }) => id),
+          ).catch((error: unknown) => {
             logMainProcessWarn(
-              '[chat-service] Failed to commit staged local prompt before provider event',
+              '[chat-service] Failed to commit local acceptance before provider event',
               error,
             );
           });
@@ -961,6 +1097,7 @@ export async function dispatchHostQueuedWorktreeChatMessage(
   };
   const onTurnAccepted = (): void => {
     turnAccepted = true;
+    queueOptions.reportHandoff?.(true);
     cancelAutomaticRetry();
   };
   const state = getChatStateService();
@@ -1139,6 +1276,7 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
     (request.managedDelegationDeliveryId !== request.userMessageId ||
       !isDelegationDeliveryActive(request, request.managedDelegationDeliveryId))
   ) {
+    queueOptions.reportHandoff?.(false);
     getChatQueueService().onTurnTerminal(
       request,
       'cancelled',
@@ -1161,6 +1299,7 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       'queued-manual-send',
     );
     if (cancelledAutomaticRetry) {
+      queueOptions.reportHandoff?.(false);
       getChatQueueService().onTurnTerminal(
         request,
         'cancelled',
@@ -1184,11 +1323,10 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
   }
   const automationExecutionContext =
     await applyAutomationExecutionContext(request);
-  // Run now on a held row and generated deliveries run with the live
-  // session's settings; dispatch applies them, so the request (and the tab
-  // settings saved from it) keeps the user's choice for a later turn. They
-  // skip Auto routing, which would pick a model the session does not run.
-  const usesLiveSessionSettings =
+  // Explicit Run now and generated deliveries use captured live settings.
+  // Ordinary input keeps live-applicable choices; only a refused send may
+  // fall back below, after routing and session reuse have been checked.
+  let usesLiveSessionSettings =
     (request.useLiveSessionSettings === true ||
       isGeneratedInputRequest(request)) &&
     getSessionTurnSettings(
@@ -1256,13 +1394,22 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       appAdvisorSurfaces: queuedAppAdvisorSurfaces,
       ...(canCommit ? { canCommit } : {}),
     });
-    // The terminal session gates its own turns and never reports them to the
-    // host queue, so release this turn now or later sends never drain.
-    getChatQueueService().onTurnTerminal(
-      dispatchRequest,
-      'complete',
-      dispatchRequest.userMessageId,
-    );
+    // The terminal session reports no acceptance; it took the prompt.
+    queueOptions.reportHandoff?.(true);
+    try {
+      await recordDeliveredSendReceipt(
+        dispatchRequest,
+        queueOptions.acceptanceReceipt,
+      );
+    } finally {
+      // The terminal session gates its own turns and never reports them to
+      // the host queue, so release this turn now or later sends never drain.
+      getChatQueueService().onTurnTerminal(
+        dispatchRequest,
+        'complete',
+        dispatchRequest.userMessageId,
+      );
+    }
     return;
   }
 
@@ -1290,6 +1437,7 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       let decision:
         | Awaited<ReturnType<typeof decideTurnSessionReuse>>
         | undefined;
+      let fellBackToLiveSettings = false;
       try {
         // A live-settings send can still need a restart (an account, owner
         // or routing change); recreate markers wait for a later turn.
@@ -1299,6 +1447,24 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
               { deferRecreateMarkers: true },
             )
           : await decideTurnSessionReuse(dispatchRequest);
+        // Only a refused ordinary send needs a fallback. Never replace a
+        // requested Plan/proposal restriction with broader live permissions.
+        if (
+          !usesLiveSessionSettings &&
+          holdsForBackgroundWork(target, decision) &&
+          liveSettingsKeepRestrictions(dispatchRequest)
+        ) {
+          dispatchRequest = {
+            ...dispatchRequest,
+            useLiveSessionSettings: true,
+          };
+          usesLiveSessionSettings = true;
+          fellBackToLiveSettings = true;
+          decision = await decideTurnSessionReuse(
+            applyLiveSessionSettings(dispatchRequest),
+            { deferRecreateMarkers: true },
+          );
+        }
       } catch (error) {
         logMainProcessWarn(
           '[chat] Session reuse decision failed before dispatch:',
@@ -1308,6 +1474,12 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       if (decision !== undefined && holdsForBackgroundWork(target, decision)) {
         assertChatPairingAuthorized(canCommit);
         throw new TurnHeldForBackgroundWorkError();
+      }
+      // The fallback still sends on the model the person chose, so its
+      // reply neither runs on nor reports the live model over their choice.
+      if (fellBackToLiveSettings) {
+        assertChatPairingAuthorized(canCommit);
+        await applyRequestModelToLiveSession(dispatchRequest);
       }
     }
   }
@@ -1325,6 +1497,11 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
           canCommit,
         ),
       revalidateAgentSenderRequest,
+    );
+    queueOptions.reportHandoff?.(true);
+    await recordDeliveredSendReceipt(
+      dispatchRequest,
+      queueOptions.acceptanceReceipt,
     );
     return;
   }
@@ -1348,6 +1525,9 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       creditRetryAttemptId: queueOptions.creditRetryAttemptId,
       requiredAccountProxyConnectionId:
         queueOptions.requiredAccountProxyConnectionId,
+      ...(queueOptions.acceptanceReceipt
+        ? { acceptanceReceipt: queueOptions.acceptanceReceipt }
+        : {}),
       // Watchers defer the root/steering decision to the host and therefore
       // have no optimistic renderer message, even when they arrive idle.
       emitUserPrompt:
@@ -1368,12 +1548,17 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
       : {}),
     queueDispatch,
     ...(canCommit ? { canCommit } : {}),
+    ...(queueOptions.acceptanceReceipt
+      ? { acceptanceReceipt: queueOptions.acceptanceReceipt }
+      : {}),
     ...(queueOptions.requiredAccountProxyConnectionId !== undefined
       ? {
           requiredAccountProxyConnectionId:
             queueOptions.requiredAccountProxyConnectionId,
         }
       : {}),
+    // Reports the handoff only once the provider accepted the prompt.
+    onTurnAccepted,
   });
 }
 
@@ -1633,7 +1818,7 @@ function firstLineTitle(text: string): string {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .find(Boolean);
-  return first ? first.slice(0, 60) : `${REMOTE_CONTROL_LABEL} Chat`;
+  return first ? first.slice(0, 60) : `${REMOTE_CONTROL_LABEL} chat`;
 }
 
 /**
@@ -2417,6 +2602,17 @@ export function isReusableEmptyChatTab(tab: PersistedChatTab): boolean {
   );
 }
 
+export function isInheritedAntigravityDraft(tab: PersistedChatTab): boolean {
+  return (
+    tab.model !== undefined &&
+    tab.model === tab.defaultStampModel &&
+    (tab.executionHarness ?? tab.providerType) === 'antigravity' &&
+    !tab.modelExplicitlyChosen &&
+    !tab.billingExplicitlyChosen &&
+    isReusableEmptyChatTab(tab)
+  );
+}
+
 /**
  * Persist the tab a later `sendWorktreeChatMessage` with the same request
  * adopts, before that send, through the same chat state owner. A no-op for an
@@ -2604,9 +2800,19 @@ async function sendWorktreeChatMessageNow(
     ) {
       throw new Error('App Advisor legacy global chats are read-only.');
     }
-    const entryIds = await listWorkEntryIds(request.projectId);
-    if (!entryIds.includes(request.worktreeId)) {
-      throw new Error(`Unknown App Advisor Work Entry ${request.worktreeId}.`);
+    // A custom Bot's Primary scope ('home') is not a Work Entry (D15,
+    // canopy#22); every other Bot scope must be one (R1-D02).
+    const botId = botIdForProjectId(request.projectId);
+    const { isBotPrimaryScopeTask } = await import('../bots/primary-chat');
+    const primaryScope =
+      botId !== null && isBotPrimaryScopeTask(botId, request.worktreeId);
+    if (!primaryScope) {
+      const entryIds = await listWorkEntryIds(request.projectId);
+      if (!entryIds.includes(request.worktreeId)) {
+        throw new Error(
+          `Unknown App Advisor Work Entry ${request.worktreeId}.`,
+        );
+      }
     }
   }
 
@@ -2959,12 +3165,23 @@ async function sendWorktreeChatMessageNow(
   // the ordinary path writes the tab and the user message before it.
   //
   // Only the selections this service actually dispatches are judged
-  // (`request.pluginSelections`, which the Portal adapter and automations fold
-  // the tab's own value into via `buildExistingTabDispatchOptions`), mirroring
+  // (captured live selections for a live-session send, otherwise the pending
+  // request selections filled by the Portal adapter and automations), mirroring
   // how `request.model` is the only model judged above. The preflight is
   // cached-only and issues no network, subprocess, or browser call — see
   // `lib/auth-preflight.ts` (CAN-399/CAN-492) — so a dependency whose cached
   // state is merely unknown falls through and gets dispatch's own error.
+  const authRequest =
+    'useLiveSessionSettings' in request && request.useLiveSessionSettings
+      ? {
+          ...request,
+          ...liveSessionSettingsOverlay({
+            projectId: request.projectId,
+            worktreeId: request.worktreeId,
+            chatId,
+          }),
+        }
+      : request;
   await turnDispatchTiming.measure('auth_preflight', () =>
     assertTurnAuthDependencies({
       target: {
@@ -2972,10 +3189,12 @@ async function sendWorktreeChatMessageNow(
         worktreeId: request.worktreeId,
         chatId,
       },
-      ...(request.pluginSelections
-        ? { pluginSelections: request.pluginSelections }
+      ...(authRequest.pluginSelections
+        ? { pluginSelections: authRequest.pluginSelections }
         : {}),
-      ...(request.providerType ? { providerType: request.providerType } : {}),
+      ...(authRequest.providerType
+        ? { providerType: authRequest.providerType }
+        : {}),
     }),
   );
 
@@ -3515,7 +3734,11 @@ async function sendWorktreeChatMessageNow(
       await queue.submit(queuedRequest, 'portal', undefined, {
         requiredAccountProxyConnectionId:
           options.requiredAccountProxyConnectionId,
+        ...(canCommit ? { canCommit } : {}),
       });
+    } else if (canCommit) {
+      // A queued row keeps the sender's pairing check (CAN-7877).
+      await queue.submit(queuedRequest, 'portal', undefined, { canCommit });
     } else {
       await queue.submit(queuedRequest, 'portal');
     }
@@ -3534,13 +3757,6 @@ async function sendWorktreeChatMessageNow(
       : chatId;
   assertChatPairingAuthorized(canCommit);
   const deferPortalPromptCommit = Boolean(canCommit && !appAdvisorSurfaces);
-  if (deferPortalPromptCommit && options.creditRetryAttemptId === undefined) {
-    const alreadyAccepted = await getChatStateService().hasMutation(
-      { projectId: request.projectId, worktreeId: request.worktreeId },
-      `${chatId}:${userMessageId}:accepted`,
-    );
-    if (alreadyAccepted) return { ok: true, chatId };
-  }
   const compatibilityTabs = deferPortalPromptCommit
     ? nextTabs.map((tab) =>
         tab.id === chatId
@@ -3569,6 +3785,21 @@ async function sendWorktreeChatMessageNow(
       : {}),
     canopy_persisted_messages: [userMessage],
   };
+  if (deferPortalPromptCommit && options.creditRetryAttemptId === undefined) {
+    const alreadyAccepted = await getChatStateService().hasMutation(
+      { projectId: request.projectId, worktreeId: request.worktreeId },
+      `${chatId}:${userMessageId}:accepted`,
+    );
+    if (alreadyAccepted) {
+      if (canCommit)
+        await getChatStateService().repairAcceptedUserPrompt(
+          { ...request, chatId, userMessageId },
+          portalUserPromptData,
+          canCommit,
+        );
+      return { ok: true, chatId };
+    }
+  }
   await turnDispatchTiming.measure('prompt_commit', async () => {
     await getChatStateService().replaceCompatibilityTabs(
       { projectId: request.projectId, worktreeId: request.worktreeId },
@@ -3674,17 +3905,37 @@ async function sendWorktreeChatMessageNow(
       chatId,
       userMessageId,
     };
-    const acceptedData = await commitAcceptedUserPrompt(acceptedTarget);
-    sendAcceptedUserPrompt(
-      appAdvisorSurfaces.getMainWindow,
+    const accepted = await commitAcceptedUserPrompt(
       acceptedTarget,
-      acceptedData,
-    );
-    sendAcceptedUserPrompt(
-      appAdvisorSurfaces.getAppAdvisorWindow,
-      acceptedTarget,
-      acceptedData,
-    );
+      undefined,
+      options.acceptanceReceipt
+        ? { commandResult: options.acceptanceReceipt }
+        : {},
+    ).catch(async (error: unknown) => {
+      // The advisor already has the prompt, so the send stands and its Run
+      // now receipt still has to be durable, as on the worktree path.
+      logMainProcessWarn(
+        '[chat-service] Failed to commit accepted App Advisor turn',
+        error,
+      );
+      await recordDeliveredSendReceipt(
+        acceptedTarget,
+        options.acceptanceReceipt,
+      );
+      return undefined;
+    });
+    if (accepted) {
+      sendAcceptedUserPrompt(
+        appAdvisorSurfaces.getMainWindow,
+        acceptedTarget,
+        accepted.data,
+      );
+      sendAcceptedUserPrompt(
+        appAdvisorSurfaces.getAppAdvisorWindow,
+        acceptedTarget,
+        accepted.data,
+      );
+    }
     if (advisorPendingSystemInstructions?.length) {
       const consumed = await consumePersistedPendingSystemInstructions({
         workspaceId: request.projectId,
@@ -3737,27 +3988,40 @@ async function sendWorktreeChatMessageNow(
       activateTab: false,
     });
   }
+  const pendingSystemInstructions =
+    'pendingSystemInstructions' in request &&
+    request.pendingSystemInstructions?.length
+      ? request.pendingSystemInstructions
+      : existingTab?.pendingSystemInstructions;
+  const acceptedTarget = { ...queuedRequest, chatId, userMessageId };
+  const acceptedInstructionIds = pendingSystemInstructions?.map(
+    (instruction) => instruction.id,
+  );
+  const acceptanceFacts: AcceptanceFacts = {
+    ...('startsNewTrackedChat' in request && request.startsNewTrackedChat
+      ? { claimsChatStart: true }
+      : {}),
+    ...(options.acceptanceReceipt
+      ? { commandResult: options.acceptanceReceipt }
+      : {}),
+  };
+  // A guarded portal send commits its prompt only with `:accepted`.
   let commitStagedPortalPromptOnce: (() => Promise<void>) | undefined;
   let stagedPortalPromptCommitPromise: Promise<void> | undefined;
   let portalTurnHandoffAccepted = false;
   commitStagedPortalPromptOnce = (): Promise<void> => {
     if (!stagedPortalPromptCommitPromise) {
       stagedPortalPromptCommitPromise = (async (): Promise<void> => {
+        let acceptedData: ReturnType<typeof acceptedUserPromptData> | undefined;
         if (deferPortalPromptCommit) {
           await getChatStateService().commitAutomationStartBanner(
             queuedRequest,
           );
-          await getChatStateService().ingestProviderEvent({
-            projectId: request.projectId,
-            worktreeId: request.worktreeId,
-            chatId,
-            mutationId: `${chatId}:${userMessageId}:user-prompt`,
-            data: portalUserPromptData,
-            ...(request.providerType
-              ? { providerType: request.providerType }
-              : {}),
-            turnUserMessageId: userMessageId,
-          });
+          ({ data: acceptedData } = await commitAcceptedUserPrompt(
+            acceptedTarget,
+            acceptedInstructionIds,
+            { ...acceptanceFacts, stagedPrompt: portalUserPromptData },
+          ));
         }
         sendToWindow(getWindow(), IPC_CHANNELS.chatEvent, {
           projectId: request.projectId,
@@ -3773,6 +4037,8 @@ async function sendWorktreeChatMessageNow(
             canopy_persisted_messages: [userMessage],
           },
         });
+        if (acceptedData)
+          sendAcceptedUserPrompt(getWindow, acceptedTarget, acceptedData);
         if (startsNewTrackedChat) {
           await notifyCanonicalChatStarted(
             {
@@ -3798,11 +4064,6 @@ async function sendWorktreeChatMessageNow(
     await commitStagedPortalPromptOnce();
     commitStagedPortalPromptOnce = undefined;
   }
-  const pendingSystemInstructions =
-    'pendingSystemInstructions' in request &&
-    request.pendingSystemInstructions?.length
-      ? request.pendingSystemInstructions
-      : existingTab?.pendingSystemInstructions;
   const requestWithPendingSystemInstructions = {
     ...request,
     ...(pendingSystemInstructions?.length ? { pendingSystemInstructions } : {}),
@@ -3879,29 +4140,29 @@ async function sendWorktreeChatMessageNow(
       onTurnAccepted: () => {
         portalTurnHandoffAccepted = true;
         options.onTurnAccepted?.();
-        const acceptedPromptTask = (async (): Promise<void> => {
-          if (commitStagedPortalPromptOnce) {
-            await commitStagedPortalPromptOnce().catch((error: unknown) => {
-              logMainProcessWarn(
-                '[chat-service] Failed to commit staged portal prompt on turn acceptance',
-                error,
-              );
-            });
-          }
-          await emitAcceptedUserPrompt(
-            getWindow,
-            {
-              ...queuedRequest,
-              chatId,
-              userMessageId,
-            },
-            pendingSystemInstructions?.map((instruction) => instruction.id),
-          );
-        })().catch((error: unknown) => {
+        const acceptedPromptTask = (
+          commitStagedPortalPromptOnce
+            ? commitStagedPortalPromptOnce()
+            : emitAcceptedUserPrompt(
+                getWindow,
+                acceptedTarget,
+                acceptedInstructionIds,
+                acceptanceFacts,
+              )
+        ).catch(async (error: unknown) => {
           logMainProcessWarn(
             '[chat-service] Failed to commit accepted turn state',
             error,
           );
+          // The send was handed off, so its Run now receipt stays durable
+          // even when the acceptance write failed.
+          if (acceptanceFacts.commandResult)
+            await getChatStateService()
+              .recordCommandReceipt(
+                acceptedTarget,
+                acceptanceFacts.commandResult,
+              )
+              .catch(() => undefined);
         });
         acceptanceCleanupTasks.push(acceptedPromptTask);
         const cleanupTask = clearPersistedUsageLimitBanner({

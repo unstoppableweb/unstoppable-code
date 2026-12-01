@@ -1,7 +1,11 @@
-import type {
-  PreferencesModelFacts,
-  PreferencesModelStatus,
+import {
+  SAME_AS_DEFAULT_TASK_MODEL,
+  type ModelPreferenceFallback,
+  type ModelSourceHydration,
+  type PreferencesModelFacts,
+  type PreferencesModelStatus,
 } from '@canopy/protocol/preferences';
+import { modelPreferenceFallbacks } from '@canopy/core-runtime/node/preferences/domain';
 import {
   DEFAULT_SUMMARY_FALLBACK_MODEL,
   DEFAULT_SUMMARY_MODEL,
@@ -492,10 +496,17 @@ describe('preference helper qualification (CAN-4471)', () => {
   });
 
   it('retains saved models on unrelated patches and validates new handoff selections', () => {
+    // The chat title model is set through Settings › Models' small tasks
+    // model (2026-11-23), which projects onto `summaryModel`.
     const existing = normalizePreferences(
       {
-        summaryModel: 'org-gateway/offline-model',
-        summaryModelSetByUser: true,
+        taskModels: {
+          smallTasks: 'org-gateway/offline-model',
+          codeReview: null,
+          gitWriting: null,
+          memory: null,
+          orchestrator: null,
+        },
       },
       'persisted',
     );
@@ -511,7 +522,7 @@ describe('preference helper qualification (CAN-4471)', () => {
       mergePreferenceUpdate(
         existing,
         {
-          handoffSummaryModel: 'org-gateway/offline-model',
+          handoffSummaryModel: 'org-gateway/other-offline-model',
         },
         context,
       ),
@@ -673,6 +684,135 @@ describe('preference helper qualification (CAN-4471)', () => {
     ).toEqual(second.orgSharingNoticesSeen);
   });
 
+  // One default model for new chats (Settings, Models, #10559) replaces the
+  // code default and the standalone (Cowork) default of earlier releases. The
+  // chat-scope default, which a saved schedule that names no model resolves
+  // from, follows the code default, except for a local (Ollama) Cowork
+  // default beside a hosted code default: that one becomes the one default.
+  describe('the one default of a profile that stored two', () => {
+    const local = { model: 'ollama-qwen3-coder', thinkingLevel: 'low' };
+    const codeLocal = { model: 'ollama-llama3', thinkingLevel: 'off' };
+    const cowork = {
+      claude: { model: 'sonnet', thinkingLevel: 'low' },
+      codex: { model: 'gpt-6.1-sol', thinkingLevel: 'medium' },
+      aiCredits: null,
+    };
+    const code = {
+      claude: { model: 'opus[1m]', thinkingLevel: 'high' },
+      codex: { model: 'gpt-6.1-sol', thinkingLevel: 'high' },
+      aiCredits: null,
+    };
+    const stored = (
+      coworkProvider: string,
+      codeProvider: string,
+      codeOllama: typeof local | null,
+      extra: Record<string, unknown> = {},
+    ): Record<string, unknown> => ({
+      defaultChatProvider: coworkProvider,
+      defaultChatModelByProvider: { ...cowork, ollama: local },
+      defaultWorktreeProvider: codeProvider,
+      defaultWorktreeModelByProvider: { ...code, ollama: codeOllama },
+      ...extra,
+    });
+
+    it.each([
+      [
+        'a local Cowork default beside a hosted code default',
+        stored('ollama', 'claude', null),
+        'ollama',
+        local,
+      ],
+      [
+        'the same, over a local model the code map held',
+        stored('ollama', 'claude', codeLocal),
+        'ollama',
+        local,
+      ],
+      ['both hosted', stored('claude', 'claude', null), 'claude', code.claude],
+      [
+        'both local',
+        stored('ollama', 'ollama', codeLocal),
+        'ollama',
+        codeLocal,
+      ],
+      [
+        'a local code default beside a hosted Cowork default',
+        stored('claude', 'ollama', codeLocal),
+        'ollama',
+        codeLocal,
+      ],
+      [
+        'a profile that already stores the Models choices',
+        stored('ollama', 'claude', null, {
+          taskModels: { smallTasks: null },
+        }),
+        'claude',
+        code.claude,
+      ],
+    ])('%s', (_name, profile, provider, selection) => {
+      const prefs = normalizePreferences(profile, 'persisted');
+      expect(prefs.defaultWorktreeProvider).toBe(provider);
+      expect(prefs.defaultChatProvider).toBe(provider);
+      expect(prefs.defaultChatModelByProvider).toEqual(
+        prefs.defaultWorktreeModelByProvider,
+      );
+      expect(
+        prefs.defaultChatModelByProvider[prefs.defaultChatProvider],
+      ).toEqual(selection);
+      // The code default's hosted picks stay in the map either way.
+      expect(prefs.defaultWorktreeModelByProvider).toMatchObject(code);
+      // Written with the first save, and never decided again.
+      const saved = mergePreferenceUpdate(
+        prefs,
+        { fileAutoSave: true },
+        {
+          loadError: null,
+          migrationTimestamp: () => '2026-01-01T00:00:00.000Z',
+        },
+      );
+      expect(saved.defaultChatProvider).toBe(provider);
+      expect(
+        saved.defaultChatModelByProvider[saved.defaultChatProvider],
+      ).toEqual(selection);
+      expect(normalizePreferences(saved, 'persisted')).toMatchObject({
+        defaultWorktreeProvider: provider,
+        defaultWorktreeModelByProvider: saved.defaultWorktreeModelByProvider,
+        taskModels: saved.taskModels,
+      });
+    });
+
+    it('keeps a hosted default the person picks afterwards', () => {
+      const context = {
+        loadError: null,
+        migrationTimestamp: (): string => '2026-01-01T00:00:00.000Z',
+      };
+      const migrated = mergePreferenceUpdate(
+        normalizePreferences(stored('ollama', 'claude', null), 'persisted'),
+        { fileAutoSave: true },
+        context,
+      );
+      expect(migrated.defaultWorktreeProvider).toBe('ollama');
+      const picked = mergePreferenceUpdate(
+        migrated,
+        {
+          defaultWorktreeProvider: 'claude',
+          defaultWorktreeModelByProvider:
+            migrated.defaultWorktreeModelByProvider,
+          defaultChatProvider: 'claude',
+          defaultChatModelByProvider: migrated.defaultWorktreeModelByProvider,
+        },
+        context,
+      );
+      for (const prefs of [picked, normalizePreferences(picked, 'persisted')]) {
+        expect(prefs.defaultWorktreeProvider).toBe('claude');
+        expect(prefs.defaultChatProvider).toBe('claude');
+        expect(prefs.defaultChatModelByProvider.claude).toEqual(code.claude);
+        // The local model stays in the map for when they choose it again.
+        expect(prefs.defaultChatModelByProvider.ollama).toEqual(local);
+      }
+    });
+  });
+
   describe('model facts of the core doing the normalizing', () => {
     const context = {
       loadError: null,
@@ -698,6 +838,18 @@ describe('preference helper qualification (CAN-4471)', () => {
 
     it('replaces an unavailable model in the runtime view and keeps it in the persisted view', () => {
       install(catalogFacts(offlineSonnet));
+      // The per-task model keys are chosen through Settings › Models
+      // (2026-11-23): `taskModels` projects onto them, and onto the two
+      // "set by user" flags.
+      const stored = {
+        taskModels: {
+          smallTasks: 'sonnet',
+          codeReview: 'sonnet',
+          gitWriting: null,
+          memory: 'sonnet',
+          orchestrator: null,
+        },
+      };
       const saved = {
         codeReviewModel: 'sonnet',
         localMemoryModel: 'sonnet',
@@ -705,8 +857,11 @@ describe('preference helper qualification (CAN-4471)', () => {
         summaryModel: 'sonnet',
         summaryModelSetByUser: true,
       };
-      expect(normalizePreferences(saved, 'persisted')).toMatchObject(saved);
-      expect(normalizePreferences(saved, 'runtime')).toMatchObject({
+      expect(normalizePreferences(stored, 'persisted')).toMatchObject({
+        ...stored,
+        ...saved,
+      });
+      expect(normalizePreferences(stored, 'runtime')).toMatchObject({
         codeReviewModel: DEFAULT_PREFERENCES.codeReviewModel,
         // Memory keeps an unavailable choice; its runs refuse it.
         localMemoryModel: 'sonnet',
@@ -715,6 +870,86 @@ describe('preference helper qualification (CAN-4471)', () => {
       });
       // The catalog still registers it: availability is the facts' answer.
       expect(resolveKnownModel('sonnet')).toBe('sonnet');
+    });
+
+    // A changed hosted model the core cannot run is replaced at the save. A
+    // changed local (Ollama) one is kept as sent (#10559): replacing it would
+    // store the hosted fallback as the one default, which a scheduled prompt
+    // that names no model takes without showing it.
+    it('keeps a changed local default the facts call unavailable, on both scopes', () => {
+      install(
+        catalogFacts((model) =>
+          resolveKnownModel(model) ? 'available' : 'unavailable',
+        ),
+      );
+      const existing = normalizePreferences(undefined, 'persisted');
+      expect(existing.defaultWorktreeProvider).toBe('claude');
+      const local = {
+        model: 'ollama-removed-model',
+        thinkingLevel: 'low' as const,
+      };
+      const byProvider = {
+        ...existing.defaultWorktreeModelByProvider,
+        ollama: local,
+      };
+      // As the Models page saves the one default, and as an older client
+      // saves the code default alone.
+      for (const patch of [
+        {
+          defaultWorktreeProvider: 'ollama',
+          defaultWorktreeModelByProvider: byProvider,
+          defaultChatProvider: 'ollama',
+          defaultChatModelByProvider: byProvider,
+        },
+        {
+          defaultWorktreeProvider: 'ollama',
+          defaultWorktreeModelByProvider: byProvider,
+        },
+      ] as const) {
+        const saved = mergePreferenceUpdate(existing, patch, context);
+        expect(saved).toMatchObject({
+          defaultWorktreeProvider: 'ollama',
+          defaultWorktreeModelByProvider: { ollama: local },
+          defaultChatProvider: 'ollama',
+          defaultChatModelByProvider: { ollama: local },
+        });
+        // It stays through a later save that changes another provider's model.
+        expect(
+          mergePreferenceUpdate(
+            saved,
+            {
+              defaultWorktreeModelByProvider: {
+                ...saved.defaultWorktreeModelByProvider,
+                claude: { model: 'sonnet', thinkingLevel: 'high' as const },
+              },
+            },
+            context,
+          ),
+        ).toMatchObject({
+          defaultWorktreeProvider: 'ollama',
+          defaultChatProvider: 'ollama',
+          defaultChatModelByProvider: {
+            ollama: local,
+            claude: { model: 'sonnet' },
+          },
+        });
+      }
+      // A hosted model the core cannot run still takes the default.
+      expect(
+        mergePreferenceUpdate(
+          existing,
+          {
+            defaultWorktreeModelByProvider: {
+              ...existing.defaultWorktreeModelByProvider,
+              claude: {
+                model: 'claude-retired-model',
+                thinkingLevel: 'high' as const,
+              },
+            },
+          },
+          context,
+        ).defaultWorktreeModelByProvider.claude.model,
+      ).toBe(DEFAULT_PREFERENCES.defaultWorktreeModelByProvider.claude.model);
     });
 
     it('refuses a changed handoff model the facts call unavailable', () => {
@@ -759,6 +994,88 @@ describe('preference helper qualification (CAN-4471)', () => {
       expect(normalizePreferences(undefined, 'persisted').summaryModel).toBe(
         DEFAULT_SUMMARY_MODEL,
       );
+    });
+
+    // Automatic follows the core's providers for the Memory and chat title
+    // models (Settings, Models, #10559). The same model named by a person, as
+    // an older client's Memory or chat title row and the Memory settings
+    // operation send it, is therefore a choice and not a repeat.
+    it('pins a model named with its chosen marker, also when it equals what Automatic stores', () => {
+      install(catalogFacts(() => 'available'));
+      const existing = normalizePreferences(undefined, 'persisted');
+      expect(existing).toMatchObject({
+        taskModels: { smallTasks: null, memory: null },
+        localMemoryModelSetByUser: false,
+        summaryModelSetByUser: false,
+      });
+      // A save that repeats the stored keys, markers included, chooses nothing.
+      expect(
+        mergePreferenceUpdate(existing, { ...existing }, context).taskModels,
+      ).toEqual(existing.taskModels);
+      // Nor does a marker without its model.
+      expect(
+        mergePreferenceUpdate(
+          existing,
+          { localMemoryModelSetByUser: true, summaryModelSetByUser: true },
+          context,
+        ).taskModels,
+      ).toEqual(existing.taskModels);
+      const chosen = mergePreferenceUpdate(
+        existing,
+        {
+          localMemoryModel: existing.localMemoryModel,
+          localMemoryModelSetByUser: true,
+          localMemoryThinkingLevel: existing.localMemoryThinkingLevel,
+        },
+        context,
+      );
+      expect(chosen).toMatchObject({
+        taskModels: { smallTasks: null, memory: existing.localMemoryModel },
+        localMemoryModel: existing.localMemoryModel,
+        localMemoryModelSetByUser: true,
+      });
+      // The chat title row chooses Small tasks, the row it was merged into.
+      expect(
+        mergePreferenceUpdate(
+          existing,
+          { summaryModel: existing.summaryModel, summaryModelSetByUser: true },
+          context,
+        ),
+      ).toMatchObject({
+        taskModels: { smallTasks: existing.summaryModel, memory: null },
+        summaryModelSetByUser: true,
+        handoffSummaryModel: existing.summaryModel,
+      });
+      // The Models tab's own row decides over keys the same save repeats.
+      expect(
+        mergePreferenceUpdate(
+          existing,
+          {
+            taskModels: existing.taskModels,
+            localMemoryModel: existing.localMemoryModel,
+            localMemoryModelSetByUser: true,
+          },
+          context,
+        ).taskModels.memory,
+      ).toBeNull();
+      // On a core without Codex, Automatic takes the other provider's model;
+      // the chosen model stays, and memory runs refuse it.
+      install({
+        ...catalogFacts(() => 'available'),
+        resolveKnownModel: (model) => {
+          const known = resolveKnownModel(model);
+          return known && getProviderForModel(known) === 'codex'
+            ? undefined
+            : known;
+        },
+      });
+      expect(
+        normalizePreferences(existing, 'runtime').localMemoryModel,
+      ).not.toBe(existing.localMemoryModel);
+      expect(normalizePreferences(chosen, 'runtime')).toMatchObject({
+        localMemoryModel: existing.localMemoryModel,
+        localMemoryModelSetByUser: true,
+      });
     });
 
     it('keeps a changed model key as sent when the facts answer unknown', () => {
@@ -826,28 +1143,287 @@ describe('preference helper qualification (CAN-4471)', () => {
       const gatewayModel = 'org-gateway/new-model';
       install(catalogFacts(() => 'unknown'));
       const existing = normalizePreferences(undefined, 'persisted');
+      // One default for new chats on every surface (Settings › Models,
+      // 2026-11-23): a provider default is saved through the worktree keys,
+      // and the chat keys are its projection.
       const patch = {
-        defaultChatModelByProvider: {
-          ...existing.defaultChatModelByProvider,
-          ollama: discovered,
-        },
         defaultWorktreeModelByProvider: {
           ...existing.defaultWorktreeModelByProvider,
           claude: { model: gatewayModel, thinkingLevel: 'high' as const },
+          ollama: discovered,
         },
       };
       const kept = mergePreferenceUpdate(existing, patch, context);
-      expect(kept.defaultChatModelByProvider.ollama).toEqual(discovered);
+      expect(kept.defaultWorktreeModelByProvider.ollama).toEqual(discovered);
       expect(kept.defaultWorktreeModelByProvider.claude.model).toBe(
         gatewayModel,
       );
+      expect(kept.defaultChatModelByProvider.ollama).toEqual(discovered);
+      expect(kept.defaultChatModelByProvider.claude.model).toBe(gatewayModel);
       // The same save against facts that call them unavailable, as today.
       install(catalogFacts(() => 'unavailable'));
       const replaced = mergePreferenceUpdate(existing, patch, context);
-      expect(replaced.defaultChatModelByProvider.ollama).toBeNull();
+      expect(replaced.defaultWorktreeModelByProvider.ollama).toBeNull();
       expect(replaced.defaultWorktreeModelByProvider.claude).toEqual(
         existing.defaultWorktreeModelByProvider.claude,
       );
+      expect(replaced.defaultChatModelByProvider.ollama).toBeNull();
+      expect(replaced.defaultChatModelByProvider.claude).toEqual(
+        existing.defaultWorktreeModelByProvider.claude,
+      );
+    });
+  });
+
+  describe('the saved model choices this computer is replacing (CAN-8110)', () => {
+    const QWEN = 'ollama-qwen3-coder';
+    const UNKNOWN = 'claude-opus-9';
+    const LOADED: ModelSourceHydration = {
+      modelRegistry: true,
+      gatewayCatalog: true,
+      ollama: true,
+      agentModels: true,
+    };
+    const AUTOMATIC = {
+      smallTasks: null,
+      codeReview: null,
+      gitWriting: null,
+      memory: null,
+      orchestrator: null,
+    };
+    const fallbacksOf = (
+      saved: Record<string, unknown>,
+      hydration: ModelSourceHydration = LOADED,
+    ): ModelPreferenceFallback[] => {
+      // As main serves them: the runtime view projects the stored one.
+      const stored = normalizePreferences(saved, 'persisted');
+      return modelPreferenceFallbacks(
+        stored,
+        normalizePreferences(stored, 'runtime'),
+        NormalizationEnvironment.preferencesNormalizationEnvironment(),
+        hydration,
+      );
+    };
+    const withDefaults = (
+      provider: string,
+      byProvider: Record<string, unknown>,
+    ): Record<string, unknown> => ({
+      taskModels: AUTOMATIC,
+      defaultWorktreeProvider: provider,
+      defaultWorktreeModelByProvider: {
+        claude: { model: 'opus[1m]', thinkingLevel: 'high' },
+        codex: { model: 'gpt-6.1-sol', thinkingLevel: 'high' },
+        ollama: null,
+        ...byProvider,
+      },
+    });
+
+    it('lists an unknown model under its row, unavailable only once every source that could add it has loaded', () => {
+      const saved = { taskModels: { ...AUTOMATIC, codeReview: UNKNOWN } };
+      expect(fallbacksOf(saved)).toEqual([
+        {
+          key: 'codeReviewModel',
+          row: 'codeReview',
+          storedModel: UNKNOWN,
+          inUseModel: DEFAULT_PREFERENCES.codeReviewModel,
+          status: 'unavailable',
+        },
+      ]);
+      // The gateway catalog also delivers Claude and Codex models.
+      for (const hydration of [
+        { ...LOADED, gatewayCatalog: false },
+        { ...LOADED, modelRegistry: false },
+      ]) {
+        expect(fallbacksOf(saved, hydration)).toEqual([
+          expect.objectContaining({
+            key: 'codeReviewModel',
+            status: 'checking',
+          }),
+        ]);
+      }
+      // A row that sets several keys lists each; handoff summaries keep
+      // their saved model and are never listed (CAN-8112).
+      const smallTasks = fallbacksOf({
+        taskModels: { ...AUTOMATIC, smallTasks: UNKNOWN, gitWriting: UNKNOWN },
+      });
+      expect(smallTasks.map(({ key, row }) => [key, row])).toEqual([
+        ['summaryModel', 'smallTasks'],
+        ['worktreeSummaryModel', 'smallTasks'],
+        ['planDiagramModel', 'smallTasks'],
+        ['cronGenerationModel', 'smallTasks'],
+        ['ifCommandGenerationModel', 'smallTasks'],
+        ['branchNamingModel', 'gitWriting'],
+        ['prGenerationModel', 'gitWriting'],
+        ['commitGenerationModel', 'gitWriting'],
+        ['splitPrPlannerModel', 'gitWriting'],
+      ]);
+      expect(
+        fallbacksOf({ pipelineAdvisorModel: UNKNOWN, taskModels: AUTOMATIC }),
+      ).toEqual([
+        expect.objectContaining({
+          key: 'pipelineAdvisorModel',
+          row: 'workflowMonitor',
+          inUseModel: DEFAULT_PREFERENCES.pipelineAdvisorModel,
+        }),
+      ]);
+    });
+
+    it('calls a registered model its provider cannot run unavailable while the gateway catalog loads', () => {
+      const saved = withDefaults('claude', {
+        claude: { model: 'gpt-6.1-sol', thinkingLevel: 'high' },
+      });
+      expect(fallbacksOf(saved, { ...LOADED, gatewayCatalog: false })).toEqual([
+        {
+          key: 'defaultWorktreeModelByProvider.claude',
+          row: 'defaultModel',
+          storedModel: 'gpt-6.1-sol',
+          inUseModel:
+            DEFAULT_PREFERENCES.defaultWorktreeModelByProvider.claude.model,
+          status: 'unavailable',
+        },
+      ]);
+      // The AI Credits slot waits for the gateway catalog alone.
+      const credits = withDefaults('claude', {
+        aiCredits: { model: 'org-gateway/retired', thinkingLevel: 'high' },
+      });
+      const creditsEntry = {
+        key: 'defaultWorktreeModelByProvider.aiCredits',
+        row: 'defaultModel',
+        storedModel: 'org-gateway/retired',
+        inUseModel: null,
+      };
+      expect(
+        fallbacksOf(credits, { ...LOADED, gatewayCatalog: false }),
+      ).toEqual([{ ...creditsEntry, status: 'checking' }]);
+      expect(fallbacksOf(credits, { ...LOADED, modelRegistry: false })).toEqual(
+        [{ ...creditsEntry, status: 'unavailable' }],
+      );
+    });
+
+    it('lists each task a "Same as default" row sets, beside the default it follows', () => {
+      const saved = {
+        ...withDefaults('claude', {
+          claude: { model: UNKNOWN, thinkingLevel: 'high' },
+        }),
+        taskModels: {
+          ...AUTOMATIC,
+          codeReview: SAME_AS_DEFAULT_TASK_MODEL,
+          orchestrator: SAME_AS_DEFAULT_TASK_MODEL,
+        },
+      };
+      expect(fallbacksOf(saved)).toEqual([
+        {
+          key: 'defaultWorktreeModelByProvider.claude',
+          row: 'defaultModel',
+          storedModel: UNKNOWN,
+          inUseModel:
+            DEFAULT_PREFERENCES.defaultWorktreeModelByProvider.claude.model,
+          status: 'unavailable',
+        },
+        {
+          key: 'codeReviewModel',
+          row: 'codeReview',
+          storedModel: UNKNOWN,
+          inUseModel: DEFAULT_PREFERENCES.codeReviewModel,
+          status: 'unavailable',
+        },
+        {
+          key: 'appAdvisorModel',
+          row: 'orchestrator',
+          storedModel: UNKNOWN,
+          inUseModel: DEFAULT_PREFERENCES.appAdvisorModel,
+          status: 'unavailable',
+        },
+      ]);
+    });
+
+    it('lists an undiscovered Ollama default as nulled, and the provider switch beside it', () => {
+      ollamaEnabled = true;
+      initOllamaModels([]);
+      const slot = withDefaults('claude', {
+        ollama: { model: QWEN, thinkingLevel: 'high' },
+      });
+      const nulled = {
+        key: 'defaultWorktreeModelByProvider.ollama',
+        row: 'defaultModel',
+        storedModel: QWEN,
+        inUseModel: null,
+      };
+      expect(fallbacksOf(slot, { ...LOADED, ollama: false })).toEqual([
+        { ...nulled, status: 'checking' },
+      ]);
+      expect(fallbacksOf(slot)).toEqual([{ ...nulled, status: 'unavailable' }]);
+
+      const switched = withDefaults('ollama', {
+        ollama: { model: QWEN, thinkingLevel: 'high' },
+      });
+      expect(normalizePreferences(switched, 'persisted')).toMatchObject({
+        defaultWorktreeProvider: 'ollama',
+      });
+      expect(fallbacksOf(switched)).toEqual([
+        {
+          key: 'defaultWorktreeProvider',
+          row: 'defaultModel',
+          storedModel: QWEN,
+          inUseModel: 'opus[1m]',
+          status: 'unavailable',
+        },
+        { ...nulled, status: 'unavailable' },
+      ]);
+
+      // A build without Ollama never discovers one: no need to wait.
+      ollamaEnabled = false;
+      expect(
+        fallbacksOf(switched, { ...LOADED, ollama: false }).map(
+          ({ status }) => status,
+        ),
+      ).toEqual(['unavailable', 'unavailable']);
+
+      // Discovered: nothing is replaced.
+      ollamaEnabled = true;
+      initOllamaModels([
+        {
+          id: QWEN,
+          rawModelId: 'qwen3-coder',
+          label: 'qwen3-coder',
+          show: { capabilities: ['completion', 'tools'] },
+        },
+      ]);
+      expect(fallbacksOf(switched)).toEqual([]);
+    });
+
+    it('lists only choices a person made, not built-in defaults the in-use view swaps', () => {
+      // Automatic chat titles follow a provider-aware default, and the
+      // built-in Codex default is not registered here: both differ in use.
+      const automatic = { taskModels: AUTOMATIC };
+      const runtime = normalizePreferences(automatic, 'runtime');
+      expect(runtime.summaryModel).not.toBe(DEFAULT_PREFERENCES.summaryModel);
+      expect(resolveKnownModel(DEFAULT_PREFERENCES.pipelineAdvisorModel)).toBe(
+        undefined,
+      );
+      expect(fallbacksOf(automatic)).toEqual([]);
+      // The same built-in model, chosen: listed, since it is replaced.
+      expect(
+        fallbacksOf({
+          taskModels: {
+            ...AUTOMATIC,
+            smallTasks: DEFAULT_PREFERENCES.summaryModel,
+          },
+        }),
+      ).toContainEqual({
+        key: 'summaryModel',
+        row: 'smallTasks',
+        storedModel: DEFAULT_PREFERENCES.summaryModel,
+        inUseModel: runtime.summaryModel,
+        status: 'unavailable',
+      });
+      // Memory keeps a chosen model it cannot run, and skips with a reason.
+      expect(
+        fallbacksOf({ taskModels: { ...AUTOMATIC, memory: UNKNOWN } }),
+      ).toEqual([]);
+      // Chosen and runnable: nothing to list.
+      expect(
+        fallbacksOf({ taskModels: { ...AUTOMATIC, codeReview: 'sonnet' } }),
+      ).toEqual([]);
     });
   });
 });

@@ -21,16 +21,13 @@
  * per workspace type.
  */
 import { randomUUID } from 'node:crypto';
+import { open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import {
-  mkdir,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  stat,
-  writeFile,
-} from 'node:fs/promises';
-import { join } from 'node:path';
+  assertStorageWriteAllowed,
+  STORAGE_OWNERSHIP,
+} from '@canopy/core-runtime/storage';
 import type {
   WorkspaceItemIndexEntry,
   WorkspaceItemOrigin,
@@ -38,7 +35,15 @@ import type {
   WorkspacePromptItem,
   WorktreeData,
 } from '@canopy/desktop-shared/types';
-import { getWorkspaceNotesDir, getWorkspacePromptsDir } from './paths';
+import { worktreeSavedReferences } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
+import { createDirectoryDurably, renameWithRetry } from './atomic-file';
+import { isErrnoException } from './type-guards';
+import {
+  getDataDir,
+  getWorkspaceNotesDir,
+  getWorkspacePromptsDir,
+} from './paths';
 import { readWorkspaceWorktrees } from './workspace-persistence';
 import { resolveUniquePath } from './standalone-workspace-files';
 import { parseFrontmatterAndBody } from './frontmatter';
@@ -48,6 +53,48 @@ import { isRecord } from './type-guards';
 const INDEX_FILENAME = 'index.json';
 
 type WorkspaceItemKind = 'note' | 'prompt';
+
+/** The storage ownership row of each kind's store (CAN-4735). */
+const STORE = {
+  note: 'workspace_notes',
+  prompt: 'workspace_prompts',
+} as const satisfies Record<WorkspaceItemKind, string>;
+
+/** Refuses a write once Electron main no longer owns the kind's store. */
+export function assertWorkspaceItemWriteAllowed(kind: WorkspaceItemKind): void {
+  assertStorageWriteAllowed(STORE[kind], 'electron_main', STORAGE_OWNERSHIP);
+}
+
+/**
+ * Installs `data` at `target`: a complete, synced sibling is renamed over it,
+ * then the folder is flushed. The sibling's name stays short so an item name
+ * near the limit still fits.
+ */
+async function installItemFile(target: string, data: string): Promise<void> {
+  const temp = join(dirname(target), `.${randomUUID()}.write-tmp`);
+  // The rename replaces the target's inode, so a replaced file keeps its own
+  // mode explicitly; a new one is private to the user.
+  const mode = await stat(target).then(
+    (current) => current.mode & 0o777,
+    () => 0o600,
+  );
+  try {
+    // One handle from the exclusive create to the sync, so nothing swapped in
+    // at the temp's path is written, chmodded or synced.
+    const handle = await open(temp, 'wx', mode);
+    try {
+      await writeFile(handle, data, 'utf8');
+      await handle.chmod(mode);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await renameWithRetry(temp, target);
+  } finally {
+    await rm(temp, { force: true }).catch(() => undefined);
+  }
+  await flushDirectory(dirname(target));
+}
 
 interface WorkspaceItemsIndexFileShape {
   version: 1;
@@ -117,11 +164,10 @@ async function writeIndex(
   items: Record<string, WorkspaceItemIndexEntry>,
 ): Promise<void> {
   const file: WorkspaceItemsIndexFileShape = { version: 1, items };
-  await mkdir(dir, { recursive: true });
-  await writeFile(
+  await createDirectoryDurably(dir, { dataRoot: getDataDir() });
+  await installItemFile(
     join(dir, INDEX_FILENAME),
     JSON.stringify(file, null, 2),
-    'utf8',
   );
 }
 
@@ -152,7 +198,8 @@ function resolveOrigin(
   if (live !== undefined) {
     return {
       origin: {
-        worktreeId: entry.originWorktreeId,
+        worktreeId: live.uuid,
+        worktreeName: worktreeNameOf(live),
         branchName: live.branchName,
         worktreeExists: true,
       },
@@ -178,7 +225,21 @@ async function loadWorktreesById(
 ): Promise<Map<string, WorktreeData>> {
   try {
     const worktrees = await readWorkspaceWorktrees(workspaceId);
-    return new Map(worktrees.map((worktree) => [worktree.id, worktree]));
+    const worktreesById = new Map(
+      worktrees.map((worktree) => [worktree.uuid, worktree]),
+    );
+    for (const worktree of worktrees) {
+      for (const savedReference of worktreeSavedReferences(
+        workspaceId,
+        worktree.uuid,
+      )) {
+        // Current IDs were inserted first, so they win over another row's alias.
+        if (!worktreesById.has(savedReference)) {
+          worktreesById.set(savedReference, worktree);
+        }
+      }
+    }
+    return worktreesById;
   } catch {
     return new Map();
   }
@@ -266,6 +327,8 @@ async function listItems(
     Object.keys(index).length !== Object.keys(nextIndex).length
   ) {
     try {
+      // A read only repairs the index while Electron main owns the store.
+      assertWorkspaceItemWriteAllowed(kind);
       await writeIndex(dir, nextIndex);
     } catch {
       // Best-effort write-behind; listing still succeeds.
@@ -282,13 +345,18 @@ interface SaveItemParams {
   title: string;
   content: string;
   originWorktreeId?: string;
+  /**
+   * Runs before a renamed item's new file is installed, with its new ID; a
+   * failure fails the save with nothing changed (CAN-4735).
+   */
+  beforeRename?: (nextId: string) => Promise<void>;
 }
 
 async function saveItem(params: SaveItemParams): Promise<WorkspaceNoteItem> {
   const { workspaceId, kind, itemId, title, content, originWorktreeId } =
     params;
   const dir = itemsDir(workspaceId, kind);
-  await mkdir(dir, { recursive: true });
+  await createDirectoryDurably(dir, { dataRoot: getDataDir() });
 
   const index = await readIndex(dir);
   const existing = itemId !== undefined ? index[itemId] : undefined;
@@ -321,17 +389,17 @@ async function saveItem(params: SaveItemParams): Promise<WorkspaceNoteItem> {
     kind === 'prompt'
       ? `---\ntitle: ${JSON.stringify(trimmedTitle)}\ntags: []\n---\n${content}`
       : content;
-  if (renamedFromPath !== undefined) {
-    const tempPath = join(dir, `.${target.filename}.${randomUUID()}.write-tmp`);
-    try {
-      await writeFile(tempPath, raw, 'utf8');
-      await rename(tempPath, target.absolutePath);
-    } finally {
-      await rm(tempPath, { force: true }).catch(() => undefined);
-    }
-  } else {
-    await writeFile(target.absolutePath, raw, 'utf8');
-  }
+  // A requested ID with no file is a create, so it skips the rename's pre-add
+  // and its cap check; any other stat error counts as present (fails closed).
+  if (
+    renamedFromPath !== undefined &&
+    (await stat(renamedFromPath).then(
+      () => true,
+      (error: unknown) => !(isErrnoException(error) && error.code === 'ENOENT'),
+    ))
+  )
+    await params.beforeRename?.(target.id);
+  await installItemFile(target.absolutePath, raw);
 
   const now = new Date().toISOString();
   let entry: WorkspaceItemIndexEntry = {
@@ -371,10 +439,12 @@ async function saveItem(params: SaveItemParams): Promise<WorkspaceNoteItem> {
   await writeIndex(dir, index);
 
   // A renamed item is committed in data-safe order: replacement file first,
-  // then its index entry, and only then deletion of the original. Any failure
-  // before this point therefore leaves the user's previous copy intact.
+  // then its index entry, and only once both are flushed deletion of the
+  // original. Any failure before this point therefore leaves the user's
+  // previous copy intact; it then lists as a second item until deleted.
   if (renamedFromPath !== undefined) {
     await rm(renamedFromPath, { force: true });
+    await flushDirectory(dir);
   }
 
   const worktreesById = await loadWorktreesById(workspaceId);
@@ -433,12 +503,17 @@ async function deleteItem(
   if (!isPathInside(dir, absolutePath)) {
     throw new Error(`Invalid ${kind} id`);
   }
+  // Before the unlink, so a folder chain that cannot be made durable fails
+  // the delete with nothing changed.
+  await createDirectoryDurably(dir, { dataRoot: getDataDir() });
   await rm(absolutePath, { force: true });
   const index = await readIndex(dir);
-  if (index[itemId] !== undefined) {
-    delete index[itemId];
-    await writeIndex(dir, index);
+  if (index[itemId] === undefined) {
+    await flushDirectory(dir);
+    return;
   }
+  delete index[itemId];
+  await writeIndex(dir, index);
 }
 
 export function listWorkspaceNotes(
@@ -460,6 +535,7 @@ export function saveWorkspaceNote(params: {
   title: string;
   content: string;
   originWorktreeId?: string;
+  beforeRename?: (nextId: string) => Promise<void>;
 }): Promise<WorkspaceNoteItem> {
   return saveItem({
     workspaceId: params.workspaceId,
@@ -469,6 +545,9 @@ export function saveWorkspaceNote(params: {
     content: params.content,
     ...(params.originWorktreeId !== undefined
       ? { originWorktreeId: params.originWorktreeId }
+      : {}),
+    ...(params.beforeRename !== undefined
+      ? { beforeRename: params.beforeRename }
       : {}),
   });
 }
@@ -499,6 +578,7 @@ export function saveWorkspacePrompt(params: {
   title: string;
   content: string;
   originWorktreeId?: string;
+  beforeRename?: (nextId: string) => Promise<void>;
 }): Promise<WorkspacePromptItem> {
   return saveItem({
     workspaceId: params.workspaceId,
@@ -508,6 +588,9 @@ export function saveWorkspacePrompt(params: {
     content: params.content,
     ...(params.originWorktreeId !== undefined
       ? { originWorktreeId: params.originWorktreeId }
+      : {}),
+    ...(params.beforeRename !== undefined
+      ? { beforeRename: params.beforeRename }
       : {}),
   });
 }

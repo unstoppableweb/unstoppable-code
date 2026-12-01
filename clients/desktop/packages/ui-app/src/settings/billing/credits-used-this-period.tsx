@@ -51,6 +51,20 @@ export function CreditsUsedThisPeriod({
   );
 }
 
+/**
+ * The period's usage as a sentence ("120 credits used in the last 30 days"),
+ * or `null` when nothing was used. The same copy as the line above, for a
+ * row's state line.
+ */
+export function creditsUsedThisPeriodLabel(
+  summary: CreditsSummary,
+): string | null {
+  const usedCredits = Math.max(0, summary.usedThisCycleCredits);
+  return usedCredits > 0
+    ? usageLabel(formatCredits(usedCredits), summary)
+    : null;
+}
+
 /** The line's copy for each window kind. Exhaustive over the wire union. */
 function usageLabel(amount: string, summary: CreditsSummary): string {
   const kind = summary.usagePeriodKind;

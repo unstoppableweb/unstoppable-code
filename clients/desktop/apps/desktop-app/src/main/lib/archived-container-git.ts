@@ -99,6 +99,11 @@ import {
 import { resolveProjectReferenceRepoPath } from './project-reference-repo';
 import { resolveWorkspaceReferenceRepoPath } from './workspace-reference-repo';
 import { resolveEffectiveBaseBranchForRepo } from './worktree-base-branches';
+import {
+  includedMemberCheckouts,
+  memberCheckouts,
+  type MemberCheckoutRepo,
+} from '@canopy/core-runtime/node/workspace/member-checkouts';
 import { readWorkspaceConfig } from './workspace-persistence';
 import { readEffectiveWorkspaceConfig } from './workspace-source';
 import { isErrnoException, isRecord } from './type-guards';
@@ -106,6 +111,14 @@ import { validateId } from './validation';
 import { isPathInside } from './path-safety';
 import { captureArchivedWorkspaceRootPayload } from './archived-workspace-root-payload';
 import type { ArchivedQuarantineIdentity } from './archive-quarantine';
+import {
+  captureWorktreeKeys,
+  runWithCapturedWorktreeKeys,
+  worktreeSavedReferencesOfRow,
+  worktreeCheckoutName,
+  worktreeStorageKey,
+  type CapturedWorktreeKeys,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 export { renameArchiveQuarantine } from './archive-quarantine';
 import {
   assertGitMetadataSelfContained,
@@ -124,6 +137,45 @@ const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const GIT_OBJECT_ID_RE = /^[0-9a-f]{40,64}$/;
+
+async function captureArchivedWorktreeKeys(
+  workspaceId: string,
+  containerId: string,
+): Promise<CapturedWorktreeKeys> {
+  // Before its manifest is committed the archived row is still listed, and
+  // the seams return its keys; with neither, the ID is every key, as before.
+  const listedKeys = (): CapturedWorktreeKeys => ({
+    workspaceId,
+    worktreeId: containerId,
+    storageKey: worktreeStorageKey(workspaceId, containerId),
+    checkoutName: worktreeCheckoutName(workspaceId, containerId),
+  });
+  const { readArchivedContainerManifestIncludingExpired } =
+    await import('./archived-containers');
+  let manifest: Awaited<
+    ReturnType<typeof readArchivedContainerManifestIncludingExpired>
+  >;
+  try {
+    manifest = await readArchivedContainerManifestIncludingExpired(
+      workspaceId,
+      containerId,
+    );
+  } catch (error) {
+    if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
+    return listedKeys();
+  }
+  const row =
+    manifest.kind === 'worktree' ? manifest.originalWorktree : undefined;
+  // The archived row owns the checkout path even if a restore reused its ID.
+  return row?.uuid === containerId
+    ? captureWorktreeKeys(workspaceId, row)
+    : {
+        workspaceId,
+        worktreeId: containerId,
+        storageKey: containerId,
+        checkoutName: containerId,
+      };
+}
 const ARCHIVE_REF_NAMESPACE = 'refs/app/archived-containers';
 const CAPTURE_CONCURRENCY = 2;
 const PULL_REQUEST_CAPTURE_TIMEOUT_MS = 5_000;
@@ -972,6 +1024,18 @@ async function resolveRepositoryDefinitions(args: {
   workspaceType: 'single-repo' | 'multi-repo';
   worktreeRootPath?: string;
 }): Promise<ArchivedRepositoryDefinition[]> {
+  return (await resolveRepositoryDefinitionsWithMembers(args)).definitions;
+}
+
+/** Definitions per member, and the multi-repo members in config order. */
+async function resolveRepositoryDefinitionsWithMembers(args: {
+  workspaceId: string;
+  workspaceType: 'single-repo' | 'multi-repo';
+  worktreeRootPath?: string;
+}): Promise<{
+  definitions: ArchivedRepositoryDefinition[];
+  members: MemberCheckoutRepo[];
+}> {
   const canonicalRoot = args.worktreeRootPath
     ? resolve(args.worktreeRootPath)
     : undefined;
@@ -985,15 +1049,18 @@ async function resolveRepositoryDefinitions(args: {
     const referenceRepoPath = resolve(
       await resolveProjectReferenceRepoPath(config.repoPath),
     );
-    return [
-      {
-        repoId: SINGLE_REPO_USAGE_REPO_ID,
-        repoName: basename(referenceRepoPath),
-        relativePath: '.',
-        referenceRepoPath,
-        ...(canonicalRoot ? { worktreeRepoPath: canonicalRoot } : {}),
-      },
-    ];
+    return {
+      definitions: [
+        {
+          repoId: SINGLE_REPO_USAGE_REPO_ID,
+          repoName: basename(referenceRepoPath),
+          relativePath: '.',
+          referenceRepoPath,
+          ...(canonicalRoot ? { worktreeRepoPath: canonicalRoot } : {}),
+        },
+      ],
+      members: [],
+    };
   }
 
   const config = await readEffectiveWorkspaceConfig(args.workspaceId);
@@ -1024,9 +1091,59 @@ async function resolveRepositoryDefinitions(args: {
         : {}),
     });
   }
-  return definitions.sort((left, right) =>
-    left.repoId.localeCompare(right.repoId),
+  return {
+    definitions: definitions.sort((left, right) =>
+      left.repoId.localeCompare(right.repoId),
+    ),
+    members: config.repos.map((repo) => ({
+      id: repo.id,
+      repoPath: repo.repoPath,
+    })),
+  };
+}
+
+/**
+ * One member definition per checkout that members sharing a repository share:
+ * the member a ready staged capture recorded, else the first member, owner
+ * first, whose folder exists (a row created before grouping may hold an
+ * alias's folder). Otherwise an included group keeps its owner and an
+ * unscoped one is skipped.
+ */
+async function oneDefinitionPerCheckout(
+  definitions: ArchivedRepositoryDefinition[],
+  members: readonly MemberCheckoutRepo[],
+  includedRepoIds: readonly string[] | undefined,
+  stagedRepoIds: ReadonlySet<string>,
+): Promise<ArchivedRepositoryDefinition[]> {
+  const byId = new Map(
+    definitions.map((definition) => [definition.repoId, definition]),
   );
+  const selected = new Set<string>();
+  const root = byId.get(WORKSPACE_ROOT_REPO_ID);
+  if (
+    root &&
+    (includedRepoIds ||
+      (root.worktreeRepoPath && (await pathExists(root.worktreeRepoPath))))
+  )
+    selected.add(WORKSPACE_ROOT_REPO_ID);
+  const groups = includedRepoIds
+    ? includedMemberCheckouts(members, includedRepoIds)
+    : memberCheckouts(members);
+  for (const group of groups) {
+    let present = group.memberIds.find((id) => stagedRepoIds.has(id));
+    const probe =
+      present === undefined && (!includedRepoIds || group.memberIds.length > 1);
+    for (const id of probe ? group.memberIds : []) {
+      const path = byId.get(id)?.worktreeRepoPath;
+      if (path && (await pathExists(path))) {
+        present = id;
+        break;
+      }
+    }
+    const chosen = present ?? (includedRepoIds ? group.dirName : undefined);
+    if (chosen) selected.add(chosen);
+  }
+  return definitions.filter((definition) => selected.has(definition.repoId));
 }
 
 function assertStateMatchesDefinitions(args: {
@@ -1376,36 +1493,30 @@ async function selectArchivedGitCaptureDefinitions(args: {
   staged: ArchivedGitStagedDescriptor | null;
   allowEmptyRepositories?: boolean;
 }): Promise<ArchivedRepositoryDefinition[]> {
-  let definitions = await resolveRepositoryDefinitions({
+  const resolved = await resolveRepositoryDefinitionsWithMembers({
     workspaceId: args.workspaceId,
     workspaceType: args.workspaceType,
     worktreeRootPath: args.canonicalPath,
   });
+  let definitions = resolved.definitions;
   if (args.workspaceType === 'multi-repo') {
     const includedRepoIds = args.persistedWorktree.includedRepoIds;
-    if (includedRepoIds) {
-      const included = new Set(includedRepoIds);
-      definitions = definitions.filter(
-        (definition) =>
-          definition.repoId === WORKSPACE_ROOT_REPO_ID ||
-          included.has(definition.repoId),
-      );
-    } else if (args.staged?.status === 'ready') {
+    if (!includedRepoIds && args.staged?.status === 'ready') {
       definitions = capturedRepositoryDefinitions(
         definitions,
         args.staged.repositories,
       );
     } else {
-      const presentDefinitions: ArchivedRepositoryDefinition[] = [];
-      for (const definition of definitions) {
-        if (
-          definition.worktreeRepoPath &&
-          (await pathExists(definition.worktreeRepoPath))
-        ) {
-          presentDefinitions.push(definition);
-        }
-      }
-      definitions = presentDefinitions;
+      definitions = await oneDefinitionPerCheckout(
+        definitions,
+        resolved.members,
+        includedRepoIds,
+        new Set(
+          args.staged?.status === 'ready'
+            ? args.staged.repositories.map((repository) => repository.repoId)
+            : [],
+        ),
+      );
     }
   }
   if (definitions.length === 0 && !args.allowEmptyRepositories) {
@@ -1437,10 +1548,14 @@ export async function readArchivedGitCaptureSourceRepositories(args: {
 }): Promise<string[]> {
   validateId(args.workspaceId, 'workspaceId');
   validateId(args.containerId, 'containerId');
+  const captured = captureWorktreeKeys(
+    args.workspaceId,
+    args.persistedWorktree,
+  );
   const definitions = await selectArchivedGitCaptureDefinitions({
     ...args,
-    canonicalPath: resolve(
-      getWorkspaceWorktreeDir(args.workspaceId, args.containerId),
+    canonicalPath: runWithCapturedWorktreeKeys(captured, () =>
+      resolve(getWorkspaceWorktreeDir(args.workspaceId, args.containerId)),
     ),
   });
   return definitions.map((definition) => definition.referenceRepoPath);
@@ -1462,18 +1577,27 @@ export async function captureArchivedContainerGitState(args: {
 }> {
   validateId(args.workspaceId, 'workspaceId');
   validateId(args.containerId, 'containerId');
-  if (args.persistedWorktree.id !== args.containerId) {
+  // The container is the row's ID, or its old name for an archive a build
+  // before UUID IDs began.
+  if (
+    !worktreeSavedReferencesOfRow(args.persistedWorktree).includes(
+      args.containerId,
+    )
+  ) {
     throw new Error('Archived worktree identity changed before Git capture.');
   }
-  const canonicalPath = resolve(
-    getWorkspaceWorktreeDir(args.workspaceId, args.containerId),
+  const captured = captureWorktreeKeys(
+    args.workspaceId,
+    args.persistedWorktree,
+  );
+  const canonicalPath = runWithCapturedWorktreeKeys(captured, () =>
+    resolve(getWorkspaceWorktreeDir(args.workspaceId, args.containerId)),
   );
   if (resolve(args.worktreePath) !== canonicalPath) {
     throw new Error('Invalid archived worktree capture path.');
   }
-  let existing = await readArchivedGitStagedDescriptor(
-    args.workspaceId,
-    args.containerId,
+  let existing = await runWithCapturedWorktreeKeys(captured, () =>
+    readArchivedGitStagedDescriptor(args.workspaceId, args.containerId),
   );
   // CAN-3039: a checkout deleted outside the app cannot be captured, whether or
   // not an earlier attempt already staged a partial descriptor. Report it the
@@ -1648,9 +1772,10 @@ export async function captureArchivedContainerGitState(args: {
     // Preserve every valid descriptor here: the next capture/retention pass is
     // the single recovery owner and can release exactly the recorded refs.
     try {
-      const publishedDescriptor = await readArchivedGitStagedDescriptor(
-        args.workspaceId,
-        args.containerId,
+      const publishedDescriptor = await runWithCapturedWorktreeKeys(
+        captured,
+        () =>
+          readArchivedGitStagedDescriptor(args.workspaceId, args.containerId),
       );
       if (!publishedDescriptor && descriptor.repositories.length > 0) {
         await persistStagedDescriptor(
@@ -1960,15 +2085,20 @@ async function snapshotsMatchAtPath(args: {
 export async function verifyArchivedGitQuarantineSnapshots(
   workspaceId: string,
   containerId: string,
+  capturedKeys?: CapturedWorktreeKeys,
 ): Promise<'match' | 'mismatch' | 'error'> {
   try {
-    const descriptor = await readArchivedGitStagedDescriptor(
-      workspaceId,
-      containerId,
-      { readOnly: true, recoveryOnly: true },
+    const captured =
+      capturedKeys ??
+      (await captureArchivedWorktreeKeys(workspaceId, containerId));
+    const descriptor = await runWithCapturedWorktreeKeys(captured, () =>
+      readArchivedGitStagedDescriptor(workspaceId, containerId, {
+        readOnly: true,
+        recoveryOnly: true,
+      }),
     );
-    const canonicalPath = resolve(
-      getWorkspaceWorktreeDir(workspaceId, containerId),
+    const canonicalPath = runWithCapturedWorktreeKeys(captured, () =>
+      resolve(getWorkspaceWorktreeDir(workspaceId, containerId)),
     );
     const quarantinePath = quarantinePathFor(canonicalPath);
     if (
@@ -2377,8 +2507,12 @@ export async function prepareArchivedContainerTeardown(args: {
   };
   expectedCreatedAt?: string;
 }): Promise<ArchivedContainerTeardownPlan> {
-  const canonicalPath = resolve(
-    getWorkspaceWorktreeDir(args.workspaceId, args.containerId),
+  const captured = await captureArchivedWorktreeKeys(
+    args.workspaceId,
+    args.containerId,
+  );
+  const canonicalPath = runWithCapturedWorktreeKeys(captured, () =>
+    resolve(getWorkspaceWorktreeDir(args.workspaceId, args.containerId)),
   );
   const quarantinePath = quarantinePathFor(canonicalPath);
   const definitions = await resolveRepositoryDefinitions({
@@ -2393,9 +2527,8 @@ export async function prepareArchivedContainerTeardown(args: {
     allowAdditionalDefinitions: args.workspaceType === 'multi-repo',
   });
   await validatePinnedRepositories(args.gitState.repositories);
-  const loadedDescriptor = await readArchivedGitStagedDescriptor(
-    args.workspaceId,
-    args.containerId,
+  const loadedDescriptor = await runWithCapturedWorktreeKeys(captured, () =>
+    readArchivedGitStagedDescriptor(args.workspaceId, args.containerId),
   );
   if (!loadedDescriptor || loadedDescriptor.status !== 'ready') {
     throw new Error('Archived Git state is not ready for teardown.');
@@ -3623,6 +3756,7 @@ export async function recoverArchivedGitTeardownsForWorkspace(
   await recoverArchivedFileTeardownsForWorkspace(workspaceId);
   const config = await readWorkspaceConfig(workspaceId);
   if (config.type !== 'single-repo' && config.type !== 'multi-repo') return;
+  const workspaceType = config.type;
   const definitions = await resolveRepositoryDefinitions({
     workspaceId,
     workspaceType: config.type,
@@ -3641,11 +3775,15 @@ export async function recoverArchivedGitTeardownsForWorkspace(
     try {
       validateId(entry.name, 'containerId');
       await assertNoDestructiveRecovery(workspaceId, entry.name, true);
-      let descriptor = await readArchivedGitStagedDescriptor(
+      const captured = await captureArchivedWorktreeKeys(
         workspaceId,
         entry.name,
       );
+      let descriptor = await runWithCapturedWorktreeKeys(captured, () =>
+        readArchivedGitStagedDescriptor(workspaceId, entry.name),
+      );
       if (!descriptor?.teardown) continue;
+      const preserveBranches = descriptor.teardown.preserveBranches === true;
       await refuseInterruptedArchiveJournal(
         workspaceId,
         entry.name,
@@ -3657,8 +3795,8 @@ export async function recoverArchivedGitTeardownsForWorkspace(
         repositories: descriptor.repositories,
         definitions,
       });
-      const canonicalPath = resolve(
-        getWorkspaceWorktreeDir(workspaceId, entry.name),
+      const canonicalPath = runWithCapturedWorktreeKeys(captured, () =>
+        resolve(getWorkspaceWorktreeDir(workspaceId, entry.name)),
       );
       const quarantinePath = quarantinePathFor(canonicalPath);
       if (
@@ -3692,12 +3830,14 @@ export async function recoverArchivedGitTeardownsForWorkspace(
             quarantinePath,
           });
         }
-        await continueRecoveredArchive({
-          workspaceId,
-          containerId: entry.name,
-          workspaceType: config.type,
-          preserveBranches: descriptor.teardown?.preserveBranches === true,
-        });
+        await runWithCapturedWorktreeKeys(captured, () =>
+          continueRecoveredArchive({
+            workspaceId,
+            containerId: entry.name,
+            workspaceType,
+            preserveBranches,
+          }),
+        );
         continue;
       }
       if (canonicalExists && !quarantineExists) {
@@ -3744,12 +3884,14 @@ export async function recoverArchivedGitTeardownsForWorkspace(
           canonicalPath,
           quarantinePath,
         });
-        await continueRecoveredArchive({
-          workspaceId,
-          containerId: entry.name,
-          workspaceType: config.type,
-          preserveBranches: descriptor.teardown?.preserveBranches === true,
-        });
+        await runWithCapturedWorktreeKeys(captured, () =>
+          continueRecoveredArchive({
+            workspaceId,
+            containerId: entry.name,
+            workspaceType,
+            preserveBranches,
+          }),
+        );
         continue;
       }
       throw new Error(

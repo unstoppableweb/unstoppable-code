@@ -17,6 +17,7 @@ import {
   archiveListCases,
   archiveOperationId,
   archiveRecovery,
+  multiCopySetAsideRecovery,
   recoveryActions,
   recoveryHold,
   recoveryProjectName,
@@ -40,7 +41,28 @@ type DialogCase = {
   readonly outcome?: Result;
   readonly name?: string;
   readonly canResolve?: boolean;
+  readonly check?: Parameters<typeof multiCopySetAsideRecovery>[0];
 };
+
+/** CAN-7284: several copies move into one set-aside folder. */
+function folderSetAsideResult(): WorktreeRecoverySetAsideResult {
+  const folder = `set-aside-${'a'.repeat(64)}-${'b'.repeat(64)}-20261128T120000000Z-1a2b3c4d-${archiveOperationId}`;
+  const putBackCopies = [
+    `${'c'.repeat(64)}.json`,
+    `${archiveOperationId}.json`,
+  ].map((originalName) => ({
+    originalName,
+    quarantinedName: `${folder}/${originalName}`,
+  }));
+  return {
+    status: 'set-aside',
+    operationId: archiveOperationId,
+    quarantinedNames: putBackCopies.map((copy) => copy.quarantinedName),
+    putBackCopies,
+    journalLocationLabel: '<data>/w5/destructive-lifecycles',
+    quarantineLocationLabel: '<data>/w5/quarantined-lifecycles',
+  };
+}
 
 function result(
   action: RecoveryAction | 'set-aside',
@@ -234,6 +256,32 @@ const dialogCases: readonly DialogCase[] = [
     action: 'set-aside',
     error: 'unconfirmed',
   },
+  {
+    label: 'set-aside: several copies, offer',
+    action: 'set-aside',
+    check: 'conflicting-journal-copies',
+  },
+  {
+    label: 'set-aside: several copies, result',
+    action: 'set-aside',
+    check: 'conflicting-journal-copies',
+    outcome: folderSetAsideResult(),
+  },
+  {
+    label: 'set-aside: several copies, stopped partway',
+    action: 'set-aside',
+    check: 'conflicting-journal-copies',
+    outcome: {
+      status: 'interrupted',
+      operationId: archiveOperationId,
+      check: 'unconfirmed',
+    },
+  },
+  {
+    label: 'set-aside: unfinished, offer',
+    action: 'set-aside',
+    check: 'set-aside-unfinished',
+  },
 ];
 
 /** Real dialogs, fixture-only callbacks; opening a case focuses its dialog. */
@@ -259,16 +307,20 @@ export function WorktreeRecoverySpecimen(): JSX.Element {
         <WorktreeRecoveryDialog
           name={selected.name ?? 'Worktree'}
           recovery={
-            selected.action === 'set-aside'
-              ? setAsideRecovery()
-              : archiveRecovery(selected.action)
+            selected.check
+              ? multiCopySetAsideRecovery(selected.check)
+              : selected.action === 'set-aside'
+                ? setAsideRecovery()
+                : archiveRecovery(selected.action)
           }
           canResolve={selected.canResolve ?? true}
           canSetAside
           onSetAside={() =>
             setSelected({
               ...selected,
-              outcome: result('set-aside'),
+              outcome: selected.check
+                ? folderSetAsideResult()
+                : result('set-aside'),
               error: null,
             })
           }

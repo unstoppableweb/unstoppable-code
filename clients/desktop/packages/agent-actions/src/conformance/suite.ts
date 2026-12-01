@@ -43,6 +43,11 @@ import {
   PULL_REQUEST_REVIEW_ACTION_TYPES,
   pullRequestReviewActionCatalog,
 } from '../families/pull-request-review';
+import { sharedArtifactActionCatalog } from '../families/shared-artifacts';
+import {
+  SHARED_RUN_COMMENT_ACTION_TYPES,
+  sharedRunCommentActionCatalog,
+} from '../families/shared-run-comments';
 import { PROJECT_ACTION_TYPES } from '../families/projects/actions';
 import { PROJECT_ACTION_CATALOG } from '../families/projects/catalog';
 import { PIPELINES_ACTION_TYPES } from '../families/pipelines/actions';
@@ -578,6 +583,7 @@ function sharedActionOffer(
     ),
     ...PULL_REQUEST_ACTION_TYPES,
     ...PULL_REQUEST_REVIEW_ACTION_TYPES,
+    ...SHARED_RUN_COMMENT_ACTION_TYPES,
     ...PROJECT_ACTION_TYPES,
     ...CHAT_CONTROL_ACTION_TYPES,
     ...PIPELINES_ACTION_TYPES,
@@ -595,6 +601,8 @@ function sharedActionOffer(
       ...(aiGateway ? aiGatewayActionCatalog : []),
       ...pullRequestActionCatalog(),
       ...pullRequestReviewActionCatalog(),
+      ...sharedArtifactActionCatalog(),
+      ...sharedRunCommentActionCatalog(),
       ...PROJECT_ACTION_CATALOG,
       ...chatControlActionCatalog(),
       ...pipelinesActionCatalogFor(capabilities),
@@ -1086,6 +1094,129 @@ export function runAgentActionConformance<H>(
           at(noop.json, 'result', 'changed'),
           false,
           'writing the current state changes nothing',
+        );
+      },
+    );
+  });
+
+  t.describe('shared run comments contract', () => {
+    t.it(
+      "reads and writes the calling chat's shared run, refuses malformed payloads before the port, and is unsupported elsewhere",
+      async () => {
+        const current = await session();
+        const actions = [
+          { type: 'shared_run.comment.list' },
+          // Comment text may start with '/', like a path; it is free text.
+          { type: 'shared_run.comment.create', body: '/retry this step' },
+          {
+            type: 'shared_run.comment.reply',
+            threadId: 'web:thread-1',
+            body: 'Done.',
+          },
+          {
+            type: 'shared_run.comment.update',
+            threadId: 'web:thread-1',
+            status: 'resolved',
+          },
+        ];
+        if (!current.supports('shared_run.comment.list')) {
+          // Desktop only until the web core serves shared runs (CAN-7880).
+          for (const action of actions)
+            checkErrorCode(
+              await current.dispatch(action),
+              ['unsupported_action'],
+              `${action.type} on an unsupported host`,
+            );
+          return;
+        }
+        for (const invalid of [
+          // The target is always the calling chat, never the payload.
+          { type: 'shared_run.comment.list', chatId: 'other-chat' },
+          { type: 'shared_run.comment.list', threadId: 'a b' },
+          { type: 'shared_run.comment.create', body: '   ' },
+          {
+            type: 'shared_run.comment.create',
+            body: 'x',
+            anchor: { kind: 'message' },
+          },
+          { type: 'shared_run.comment.reply', threadId: 'a b', body: 'x' },
+          {
+            type: 'shared_run.comment.update',
+            threadId: 'web:thread-1',
+            status: 'closed',
+          },
+        ]) {
+          const rejected = await current.dispatch(invalid);
+          check(
+            rejected.result.isError === true &&
+              rejected.result.text.includes('Invalid arguments'),
+            `invalid ${invalid.type} payload is refused before dispatch`,
+          );
+        }
+        const [list, create] = actions;
+        const read = await current.dispatch(list);
+        check(at(read.json, 'ok') === true, 'shared run comments read');
+        check(
+          typeof at(read.json, 'result', 'lastSeenCommentRevision') ===
+            'number',
+          'the seen revision is explicit',
+        );
+        // Each write answers the run's comment state with the thread it wrote:
+        // a create's new thread, then a reply and a resolve on that thread.
+        const threads = (written: { json: unknown }): unknown[] =>
+          arrayAt(written.json, 'result', 'comments', 'commentThreads');
+        const created = await current.dispatch(create);
+        check(
+          at(created.json, 'ok') === true,
+          'shared_run.comment.create succeeds',
+        );
+        const threadId = at(
+          threads(created).find(
+            (thread) =>
+              at(thread, 'comments', 0, 'body') === '/retry this step',
+          ),
+          'id',
+        );
+        check(
+          typeof threadId === 'string',
+          'the create answers the thread it started',
+        );
+        const replied = await current.dispatch({
+          type: 'shared_run.comment.reply',
+          threadId,
+          body: 'Done.',
+        });
+        check(
+          threads(replied).some(
+            (thread) =>
+              at(thread, 'id') === threadId &&
+              arrayAt(thread, 'comments')
+                .map((comment) => at(comment, 'body'))
+                .join('\n') === '/retry this step\nDone.',
+          ),
+          'the reply joins the thread it named, after its first comment',
+        );
+        const resolved = await current.dispatch({
+          type: 'shared_run.comment.update',
+          threadId,
+          status: 'resolved',
+        });
+        check(
+          threads(resolved).some(
+            (thread) =>
+              at(thread, 'id') === threadId &&
+              at(thread, 'status') === 'resolved',
+          ),
+          'the update resolves the thread it named',
+        );
+        const unknown = await current.dispatch({
+          type: 'shared_run.comment.reply',
+          threadId: 'web:no-such-thread',
+          body: 'Done.',
+        });
+        check(
+          at(unknown.json, 'ok') === false,
+          'a reply to an unknown thread is refused',
         );
       },
     );
@@ -2369,6 +2500,81 @@ export function runAgentActionConformance<H>(
             if (!(step.requires ?? []).every(current.supports)) return;
             await runStep(current, step);
           });
+        }
+        if (group === 'reads') {
+          t.it(
+            'resolves chat.list by worktree UUID and names active worktrees on a miss',
+            async () => {
+              const current = await session();
+              if (
+                !current.supports('worktree.list') ||
+                !current.supports('chat.list')
+              )
+                return;
+              const listed = await current.dispatch({ type: 'worktree.list' });
+              const target = arrayAt(listed.json, 'result', 'worktrees').find(
+                (worktree) =>
+                  at(worktree, 'isCurrent') === false &&
+                  typeof stringAt(worktree, 'uuid') === 'string',
+              );
+              // Hosts whose worktrees have no UUID (cloud tasks) skip.
+              if (target === undefined) return;
+              const uuid = stringAt(target, 'uuid');
+              const worktreeId = stringAt(target, 'worktreeId');
+              if (uuid === undefined || worktreeId === undefined) return;
+              const displayName = stringAt(target, 'displayName') ?? worktreeId;
+              const byUuid = await current.dispatch({
+                type: 'chat.list',
+                inWorktreeId: uuid.toUpperCase(),
+                includeArchived: true,
+              });
+              const byWorktreeId = await current.dispatch({
+                type: 'chat.list',
+                inWorktreeId: worktreeId,
+                includeArchived: true,
+              });
+              checkSubset(byUuid.json, { ok: true }, 'chat.list by UUID');
+              checkSubset(
+                byWorktreeId.json,
+                { ok: true },
+                'chat.list by worktree ID',
+              );
+              const uuidChats = arrayAt(byUuid.json, 'result', 'chats');
+              const worktreeChats = arrayAt(
+                byWorktreeId.json,
+                'result',
+                'chats',
+              );
+              checkEqual(
+                uuidChats.map((chat) => stringAt(chat, 'chatId')),
+                worktreeChats.map((chat) => stringAt(chat, 'chatId')),
+                'chat.list chat IDs by UUID and worktree ID',
+              );
+              for (const chat of [...uuidChats, ...worktreeChats]) {
+                checkEqual(
+                  stringAt(chat, 'worktreeId'),
+                  worktreeId,
+                  'chat.list worktree ID for UUID target',
+                );
+              }
+              const missed = await current.dispatch({
+                type: 'chat.list',
+                inWorktreeId: 'no-such-worktree',
+              });
+              checkErrorCode(
+                missed,
+                ['invalid_target'],
+                'chat.list with an unknown worktree reference',
+              );
+              const errorMessage = stringAt(missed.json, 'error', 'message');
+              check(
+                errorMessage !== undefined &&
+                  errorMessage.includes('Active worktrees:') &&
+                  errorMessage.includes(displayName),
+                `chat.list miss names ${displayName} among active worktrees`,
+              );
+            },
+          );
         }
       });
     }

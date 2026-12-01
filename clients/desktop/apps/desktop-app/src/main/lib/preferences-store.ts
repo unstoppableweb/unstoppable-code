@@ -11,12 +11,20 @@ import {
   trackPreferencesAuthoritySave,
 } from '../approvals/rule-revisions';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import {
   USAGE_DATA_KEYS,
+  hasHydratedGatewayCatalog,
+  hasHydratedModelRegistry,
   type UsageDataKey,
 } from '@canopy/desktop-shared/types';
+import type {
+  ModelPreferenceFallback,
+  ModelSourceHydration,
+} from '@canopy/protocol/preferences';
+import { modelPreferenceFallbacks } from '@canopy/core-runtime/node/preferences/domain';
 import {
   withUsageDataConsentJournal,
   recordUsageDataRevocations,
@@ -52,7 +60,10 @@ import {
   type ForeignPreferenceCommitChange,
 } from './preference-commit-effects';
 import { ELECTRON_PREFERENCES_MODEL_FACTS } from './preferences-model-facts';
-import { installPreferencesNormalizationEnvironment } from '@canopy/desktop-shared/node/preferences/normalization-environment';
+import {
+  installPreferencesNormalizationEnvironment,
+  preferencesNormalizationEnvironment,
+} from '@canopy/desktop-shared/node/preferences/normalization-environment';
 import { DEFAULT_PREFERENCES } from '@canopy/desktop-shared/node/preferences/defaults';
 import {
   assertPreferencesRowWritable,
@@ -95,6 +106,23 @@ import {
   type DaemonPreferencesHooks,
   type PreferencesDocumentRoute,
 } from '../canopy-runtime/preferences-daemon-client';
+import type { CanopyRuntimeIdentity } from '@canopy/core-client';
+import {
+  createDaemonPreferencesRoute,
+  type DaemonPreferencesRouteOptions,
+} from '../canopy-runtime/daemon-preferences-route';
+import { DAEMON_PIPELINE_OWNER_CLIENT_INSTANCE_ID } from '../canopy-runtime/daemon-owner-identity';
+import type { ElectronDaemonPreferenceSessions } from '../canopy-runtime/electron-daemon-access';
+import type { ElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import { isDaemonPreferencesWriter } from '@canopy/core-runtime/node/preferences/daemon-writer-row';
+import {
+  createPreferenceOutboxPort,
+  PreferenceOutboxStore,
+  readPreferencesProjection,
+  warnThroughDaemonHealth,
+  type PreferenceOutboxClientSeam,
+  type PreferenceOutboxPort,
+} from './preference-outbox';
 
 export { normalizePreferences } from '@canopy/desktop-shared/node/preferences/normalize-preferences';
 
@@ -349,6 +377,15 @@ let rendererRuntimeProjection: {
   source: PreferencesData;
   result: PreferencesData;
 } | null = null;
+let modelFallbacksCache: {
+  source: PreferencesData;
+  runtime: PreferencesData;
+  result: readonly ModelPreferenceFallback[];
+} | null = null;
+let projectedHydration: string | null = null;
+let ollamaDiscoveryAnswered: () => boolean = () => false;
+let agentModelsLoaded = false;
+const warnedModelFallbacks = new Map<string, string>();
 
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -545,13 +582,23 @@ const daemonPreferencesHooks: DaemonPreferencesHooks<StoredDomainPreferences> =
     },
   };
 
+const daemonPreferencesLog = {
+  error: (message: string, error?: unknown): void => {
+    // eslint-disable-next-line no-console
+    console.error(message, error);
+  },
+};
+
 /**
- * The daemon-backed domain port over `route`, with the store's own hooks
- * and commit consumer (CAN-5722 E2). Nothing selects it yet: the flip passes
- * it to `selectDomainPreferences`.
+ * The daemon-backed domain port over `route` (CAN-5722 E2). Its hooks and
+ * commit consumer are the store's own, or the outbox's wrapping of them.
  */
 export function createDaemonDomainPreferences(
   route: PreferencesDocumentRoute,
+  seam: PreferenceOutboxClientSeam<StoredDomainPreferences> = {
+    hooks: daemonPreferencesHooks,
+    applyForeignCommit: applyForeignPreferenceCommit,
+  },
 ): DaemonPreferencesClient<StoredDomainPreferences> {
   const filePath = getPreferencesFilePath();
   return createDaemonPreferencesClient<StoredDomainPreferences>({
@@ -560,25 +607,151 @@ export function createDaemonDomainPreferences(
       DESKTOP_PREFERENCES_CODEC,
       CLIENT_LOCAL_PREFERENCE_KEYS,
     ),
-    hooks: daemonPreferencesHooks,
-    applyForeignCommit: applyForeignPreferenceCommit,
+    hooks: seam.hooks,
+    ...(seam.applyForeignCommit !== undefined && {
+      applyForeignCommit: seam.applyForeignCommit,
+    }),
     paths: {
       document: filePath,
       lastGood: createPreferencesLastGoodPath(filePath),
     },
-    log: {
-      error: (message, error) => {
-        // eslint-disable-next-line no-console
-        console.error(message, error);
-      },
-    },
+    log: daemonPreferencesLog,
   });
 }
 
-// Every domain read and write goes through the port (CAN-5722, slice E1).
-const domainPreferences = selectDomainPreferences(preferencesRepository, {
-  readStoredProductAnalyticsChoice: observeStoredProductAnalyticsChoice,
-});
+/** The route's session getters, as `electron-daemon-access` serves them. */
+export interface DaemonPreferenceSessions
+  extends
+    Pick<DaemonPreferencesRouteOptions, 'client' | 'ownerClient'>,
+    Pick<ElectronDaemonPreferenceSessions, 'attempted' | 'onReached'> {
+  isAnotherBuild(identity: CanopyRuntimeIdentity): boolean;
+}
+
+/** Main's daemon modules, loaded only under a daemon-owned row. */
+export interface DaemonPreferencesHost {
+  /** `electron-daemon-access`'s getters (T37): the route's only sessions. */
+  readonly sessions: (
+    clientInstanceId: string,
+  ) => Promise<DaemonPreferenceSessions>;
+  readonly health: () => Promise<
+    Pick<
+      ElectronDaemonHealth,
+      'noteFallback' | 'noteSettingsHeld' | 'setConsumerEnabled'
+    >
+  >;
+}
+
+const MAIN_DAEMON_PREFERENCES_HOST: DaemonPreferencesHost = {
+  sessions: async (clientInstanceId) =>
+    (
+      await import('../canopy-runtime/electron-daemon-access')
+    ).getElectronDaemonPreferenceSessions(clientInstanceId),
+  health: async () =>
+    (
+      await import('../canopy-runtime/electron-daemon-health')
+    ).getElectronDaemonHealth(),
+};
+
+/**
+ * The domain port under a daemon-owned preferences row (CAN-5722 F1c1): the
+ * outbox around the daemon client, over main's daemon sessions, read lazily
+ * at each call. Saves are held until the first attach attempt, and only then
+ * can a fallback show the background service notice and latch health, or a
+ * held save its settings changes line (CAN-8237).
+ */
+export function createDaemonOwnedDomainPreferences(
+  host: DaemonPreferencesHost = MAIN_DAEMON_PREFERENCES_HOST,
+): PreferenceOutboxPort<StoredDomainPreferences> {
+  const filePath = getPreferencesFilePath();
+  const dataRoot = dirname(filePath);
+  // Unique per process, so no other Electron's commits count as this one's.
+  const clientInstanceId = `electron-main:preferences:${randomUUID()}`;
+  const loaded = Promise.all([host.sessions(clientInstanceId), host.health()]);
+  let sessions: DaemonPreferenceSessions | null = null;
+  let warn: ((cause?: unknown) => void) | null = null;
+  let held = false;
+  let noteSettingsHeld: ((held: boolean) => void) | null = null;
+  const reconnected = new Set<() => void>();
+  const reconnect = (): void => {
+    for (const listener of Array.from(reconnected)) listener();
+  };
+  const route = createDaemonPreferencesRoute({
+    clientInstanceId,
+    ownerClientInstanceId: DAEMON_PIPELINE_OWNER_CLIENT_INSTANCE_ID,
+    client: () => sessions?.client() ?? null,
+    ownerClient: async () => (await loaded)[0].ownerClient(),
+    isAnotherBuild: (identity) => sessions?.isAnotherBuild(identity) ?? false,
+    log: {
+      warn: (message, error) => {
+        // eslint-disable-next-line no-console
+        console.warn(message, error);
+      },
+    },
+  });
+  const port = createPreferenceOutboxPort<StoredDomainPreferences>({
+    createClient: (seam) => createDaemonDomainPreferences(route, seam),
+    hooks: daemonPreferencesHooks,
+    applyForeignCommit: applyForeignPreferenceCommit,
+    codec: preserveStoredKeys(
+      DESKTOP_PREFERENCES_CODEC,
+      CLIENT_LOCAL_PREFERENCE_KEYS,
+    ),
+    store: new PreferenceOutboxStore(() => dataRoot),
+    readProjection: () =>
+      readPreferencesProjection(
+        {
+          document: filePath,
+          lastGood: createPreferencesLastGoodPath(filePath),
+          usageDataDenials: createUsageDataDenialsPath(filePath),
+        },
+        USAGE_DATA_KEYS,
+      ),
+    usageDataKeys: USAGE_DATA_KEYS,
+    denyUsageData: (flows) =>
+      denyUsageData(USAGE_DATA_KEYS.filter((key) => flows.includes(key))),
+    warn: (cause) => warn?.(cause),
+    onHeldChanged: (next) => {
+      held = next;
+      noteSettingsHeld?.(next);
+    },
+    onReconnect: (listener) => {
+      reconnected.add(listener);
+      return (): void => {
+        reconnected.delete(listener);
+      };
+    },
+    log: daemonPreferencesLog,
+  });
+  void loaded
+    .then(async ([found, health]) => {
+      sessions = found;
+      warn = warnThroughDaemonHealth(health);
+      noteSettingsHeld = (next): void => health.noteSettingsHeld(next);
+      health.noteSettingsHeld(held);
+      found.onReached(reconnect);
+      await found.attempted;
+      // A read before this proves nothing about the daemon (CAN-5541).
+      health.setConsumerEnabled('preferences', true);
+      reconnect();
+    })
+    .catch((error: unknown) =>
+      daemonPreferencesLog.error(
+        'Preferences could not reach the background service.',
+        error,
+      ),
+    );
+  return port;
+}
+
+// Every domain read and write goes through the port (CAN-5722, slice E1):
+// under a daemon-owned row, the outbox around the daemon client (F1c1).
+const domainPreferences = selectDomainPreferences(
+  preferencesRepository,
+  { readStoredProductAnalyticsChoice: observeStoredProductAnalyticsChoice },
+  isDaemonPreferencesWriter()
+    ? { daemon: createDaemonOwnedDomainPreferences() }
+    : {},
+);
 
 const legacyClientLocalSource: LegacyClientLocalSource = {
   read: () => domainPreferences.readLegacyClientLocal(),
@@ -670,7 +843,13 @@ export async function readPreferencesFileDetailed(
   };
 }
 
-async function readPersistedPreferencesFile(): Promise<PreferencesData> {
+/**
+ * The preferences as saved, before the runtime view replaces what cannot run
+ * right now (a local default model while Ollama is stopped becomes the hosted
+ * default there). For main code that must know what the person chose; it
+ * writes nothing.
+ */
+export async function readPersistedPreferencesFile(): Promise<PreferencesData> {
   await clientLocalPreferences.ready();
   return withClientLocal(await domainPreferences.read('persisted'));
 }
@@ -715,17 +894,122 @@ export function invalidateRendererRuntimePreferencesCache(): void {
   rendererRuntimeProjection = null;
 }
 
+/** Whether Ollama has answered once since launch; set by its registry handlers. */
+export function setOllamaDiscoveryProbe(probe: () => boolean): void {
+  ollamaDiscoveryAnswered = probe;
+}
+
+/** Set once this launch has read the custom Agent models (`agent-models.ts`). */
+export function markAgentModelsLoaded(): void {
+  agentModelsLoaded = true;
+}
+
+function readModelSourceHydration(): ModelSourceHydration {
+  return {
+    modelRegistry: hasHydratedModelRegistry(),
+    gatewayCatalog: hasHydratedGatewayCatalog(),
+    ollama: ollamaDiscoveryAnswered(),
+    agentModels: agentModelsLoaded,
+  };
+}
+
+function warnChangedModelFallbacks(
+  fallbacks: readonly ModelPreferenceFallback[],
+): void {
+  const current = new Map(
+    fallbacks.map((fallback) => [
+      fallback.key,
+      `saved ${fallback.storedModel}, using ${fallback.inUseModel ?? 'none'} (${fallback.status})`,
+    ]),
+  );
+  for (const [key, line] of current) {
+    if (warnedModelFallbacks.get(key) === line) continue;
+    // eslint-disable-next-line no-console
+    console.warn(`[preferences] Replacing saved model choice ${key}: ${line}`);
+  }
+  warnedModelFallbacks.clear();
+  for (const [key, line] of current) warnedModelFallbacks.set(key, line);
+}
+
+/**
+ * The saved model choices the runtime view of `preferences` replaces,
+ * computed from the projection it is served with, so the two never disagree.
+ * Follows the projection's own invalidation (registry and gateway catalog
+ * broadcasts), and a model source answering for the first time.
+ */
+export function modelFallbacksForRuntime(
+  preferences: PreferencesData,
+): readonly ModelPreferenceFallback[] {
+  const hydration = readModelSourceHydration();
+  const signature = Object.values(hydration).join('/');
+  // Ollama's startup registers its cached models without a registry
+  // broadcast, so a projection from before a source answered is stale.
+  if (projectedHydration !== signature) {
+    rendererRuntimeProjection = null;
+    projectedHydration = signature;
+  }
+  const runtime = projectPreferencesForRuntime(preferences);
+  if (
+    modelFallbacksCache?.source === preferences &&
+    modelFallbacksCache.runtime === runtime
+  ) {
+    return modelFallbacksCache.result;
+  }
+  const result = modelPreferenceFallbacks(
+    preferences,
+    runtime,
+    preferencesNormalizationEnvironment(),
+    hydration,
+  );
+  modelFallbacksCache = { source: preferences, runtime, result };
+  warnChangedModelFallbacks(result);
+  return result;
+}
+
+/** The derived list never fails a load; without it the field is absent. */
+function servedModelFallbacks(
+  preferences: PreferencesData,
+): Pick<PreferencesLoadResult, '__modelFallbacks'> {
+  try {
+    return { __modelFallbacks: modelFallbacksForRuntime(preferences) };
+  } catch (error) {
+    // eslint-disable-next-line no-console
+    console.warn(
+      '[preferences] Could not list the replaced saved model choices',
+      error,
+    );
+    return {};
+  }
+}
+
+/**
+ * The replaced saved model choices `preferences:load` serves, for main's
+ * other views of the same preferences (the Orchestrator settings view);
+ * undefined when they cannot be listed, or while the preferences are
+ * unconfirmed, as the window's own reader treats them.
+ */
+export async function readServedModelFallbacks(): Promise<
+  readonly ModelPreferenceFallback[] | undefined
+> {
+  const persisted = await readPersistedPreferencesForRenderer();
+  if (arePreferencesUnconfirmed()) return undefined;
+  return servedModelFallbacks(rendererPreferencesCache ?? persisted)
+    .__modelFallbacks;
+}
+
 export async function readPreferencesFileForRenderer(
   options?: PreferencesProjectionOptions,
 ): Promise<PreferencesLoadResult> {
   const persisted = await readPersistedPreferencesForRenderer();
+  const source = rendererPreferencesCache ?? persisted;
   const mainState = {
     ...(arePreferencesUnconfirmed() ? { __preferencesUnconfirmed: true } : {}),
     __oneWindowEnabled: isOneWindowEnabled(),
+    ...servedModelFallbacks(source),
   };
   if (options?.view === 'persisted') return { ...persisted, ...mainState };
   return {
-    ...projectPreferencesForRuntime(rendererPreferencesCache ?? persisted),
+    ...projectPreferencesForRuntime(source),
     ...(persisted.__dataDir ? { __dataDir: persisted.__dataDir } : {}),
     ...(persisted.__error ? { __error: persisted.__error } : {}),
     ...mainState,

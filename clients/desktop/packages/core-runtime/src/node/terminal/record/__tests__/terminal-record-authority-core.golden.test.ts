@@ -3060,6 +3060,83 @@ describe('R19 delayed history and imported identity compatibility', () => {
         ).toBe(false);
     },
   );
+
+  it('revision 2 upserts a stored ID past the new-ID bound and never creates one (CAN-8025)', () => {
+    const terminalId = 't'.repeat(600);
+    const legacy = legacyTerminalStatePath(root, 'workspaces', 'proj', 'wt');
+    mkdirSync(dirname(legacy), { recursive: true });
+    writeFileSync(
+      legacy,
+      JSON.stringify({
+        ...createEmptyState(),
+        version: 2,
+        lineage: 'stored-id',
+        bindings: [],
+        terminals: [
+          {
+            session: session(terminalId),
+            scrollbackLines: ['before'],
+            exitCode: 0,
+            signal: 'app-quit',
+          },
+        ],
+      }),
+    );
+    const authority = make();
+    const producer = { id: 'legacy-ids', runId: 'r8025' };
+    const batch = (
+      seq: number,
+      ops: unknown[],
+      revision?: number,
+    ): ReturnType<typeof WorkerTerminalRecordApplyParamsSchema.safeParse> =>
+      WorkerTerminalRecordApplyParamsSchema.safeParse({
+        client,
+        producer,
+        seq,
+        ...(revision !== undefined && { revision }),
+        ops,
+      });
+    const restored = { ...session(terminalId), createdAt: 2 };
+    expect(
+      batch(1, [{ op: 'session.upsert', session: restored }]).success,
+    ).toBe(false);
+    const upsert = batch(1, [{ op: 'session.upsert', session: restored }], 2);
+    if (!upsert.success) throw upsert.error;
+    expect(authority.apply(upsert.data).outcome).toBe('applied');
+    expect(make().open(client).terminals[0]).toMatchObject({
+      session: { id: terminalId, createdAt: 2 },
+      exitCode: null,
+      signal: null,
+    });
+    // As a short ID's: the record no longer holds the quit, so it keeps the exit.
+    const exit = batch(
+      2,
+      [{ op: 'exit', terminalId, exitCode: null, signal: '9' }],
+      2,
+    );
+    if (!exit.success) throw exit.error;
+    authority.apply(exit.data);
+    expect(make().open(client).terminals[0]).toMatchObject({
+      exitCode: null,
+      signal: '9',
+    });
+    expect(authority.historyRead({ client, terminalId }).text).toBe('before');
+    const unknown = batch(
+      3,
+      [{ op: 'session.upsert', session: session('u'.repeat(600)) }],
+      2,
+    );
+    if (!unknown.success) throw unknown.error;
+    expect(authority.apply(unknown.data).outcome).toBe('applied');
+    expect(
+      make()
+        .open(client)
+        .terminals.map((entry) => entry.session.id),
+    ).toEqual([terminalId]);
+    expect(
+      batch(4, [{ op: 'session.upsert', session: session('') }], 2).success,
+    ).toBe(false);
+  });
 });
 
 describe('R18 record ownership and stored evidence', () => {

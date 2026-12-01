@@ -1,6 +1,10 @@
 'use client';
 
-import { TextLink } from '@canopy/ui-shared/components';
+import {
+  TextLink,
+  SidebarProjectsViewMenuItems,
+  type SidebarProjectsView,
+} from '@canopy/ui-shared/components';
 import {
   ControlButton,
   SidebarProjectsReturn,
@@ -94,8 +98,7 @@ import {
   MenuLinkItem,
   MenuDivider,
   SearchField,
-  SIDEBAR_LIST_ICON_CLASSNAME,
-  SIDEBAR_NAV_ICON_CLASSNAME,
+  sidebarNavIconClassName,
   sidebarNavIconItemClassName,
   sidebarNavItemClassName,
   SidebarNavRow,
@@ -230,6 +233,7 @@ import {
 } from './sidebar-model';
 import {
   isWorktreeDone,
+  partitionWorkspaces,
   snapshotWorkspaceMatchesContext,
   worktreeRowKey,
   type WorkspaceSectionsSnapshot,
@@ -1107,6 +1111,8 @@ export interface SidebarSurfaceProps {
    * collapsible-section rules for host rows cannot drop them.
    */
   readonly pendingProjects?: WorkspacesSidebarSectionsProps['pendingProjects'];
+  /** Projects the host could not load; forwarded like `pendingProjects`. */
+  readonly unavailableProjects?: WorkspacesSidebarSectionsProps['unavailableProjects'];
   readonly additionalProjects?: WorkspacesSidebarSectionsProps['additionalProjects'];
   readonly linkedPersonalWorkspaceIds?: WorkspacesSidebarSectionsProps['linkedPersonalWorkspaceIds'];
   readonly onWorktreeIntent?: WorkspacesSidebarSectionsProps['onWorktreeIntent'];
@@ -1195,8 +1201,6 @@ export interface SidebarSurfaceProps {
   readonly showChatActivityAge?: boolean;
   /** Where the Chats rows show their status (`WorkEntryRow`). */
   readonly chatsRowStatusPlacement?: 'trailing' | 'leading';
-  /** The Chats and project list disclosures read `More` / `Less`, no count. */
-  readonly compactListDisclosures?: boolean;
   /** Project headers drop their row counters. */
   readonly hideWorkspaceCounts?: boolean;
   /** `hairline`: 1px between every worktree row, stacks and groups included. */
@@ -1263,6 +1267,7 @@ export interface SidebarSurfaceProps {
     workspaceLocalId: string,
   ) => number | undefined;
   readonly renderArchivedSection?: WorkspacesSidebarSectionsProps['renderArchivedSection'];
+  readonly renderWorkspaceLeadingRows?: WorkspacesSidebarSectionsProps['renderWorkspaceLeadingRows'];
   readonly renderCoworkArchivedSection?: (workspaceId: string) => ReactNode;
   /**
    * Per workspace, `'more'` moves hidden worktrees out of the list and onto
@@ -1272,14 +1277,6 @@ export interface SidebarSurfaceProps {
    */
   readonly hiddenWorktreesPlacement?: WorkspacesSidebarSectionsProps['hiddenWorktreesPlacement'];
   readonly archivedCount?: WorkspacesSidebarSectionsProps['archivedCount'];
-  readonly archivedEntries?: WorkspacesSidebarSectionsProps['archivedEntries'];
-  readonly onLoadArchived?: WorkspacesSidebarSectionsProps['onLoadArchived'];
-  readonly archivedExpanded?: WorkspacesSidebarSectionsProps['archivedExpanded'];
-  readonly onArchivedExpandedChange?: WorkspacesSidebarSectionsProps['onArchivedExpandedChange'];
-  readonly onViewArchived?: WorkspacesSidebarSectionsProps['onViewArchived'];
-  readonly onRestoreArchived?: WorkspacesSidebarSectionsProps['onRestoreArchived'];
-  readonly onDeleteArchived?: WorkspacesSidebarSectionsProps['onDeleteArchived'];
-  readonly renderArchivedActions?: WorkspacesSidebarSectionsProps['renderArchivedActions'];
   readonly footer?: ReactNode;
   /**
    * Rendered in place of an empty Personal Projects list that sits under the
@@ -1288,6 +1285,13 @@ export interface SidebarSurfaceProps {
    * nothing renders (desktop).
    */
   readonly emptyProjectsSlot?: ReactNode;
+  /**
+   * Rendered at the top of the scrolling list, above Chats and Projects (or
+   * Activity), where desktop places its Bots section. Omitted ⇒ nothing
+   * renders. The web `/chat` rail puts the shared Bots section here
+   * (CAN-8318); desktop renders its own outside this surface.
+   */
+  readonly beforeProjectsSlot?: ReactNode;
   /** Omitted → no search affordance renders (host opts in). */
   readonly chatSearch?: SidebarChatSearchHost;
   /**
@@ -1652,7 +1656,7 @@ function sidebarNavItemPresentation(
       className: sidebarNavRowClassName(active, touch),
       content: (
         <>
-          <span className={SIDEBAR_NAV_ICON_CLASSNAME}>{icon}</span>
+          <span className={sidebarNavIconClassName(active)}>{icon}</span>
           {label}
         </>
       ),
@@ -1661,13 +1665,7 @@ function sidebarNavItemPresentation(
   }
   return {
     className: sidebarNavIconItemClassName(active),
-    content: (
-      <span
-        className={`${SIDEBAR_LIST_ICON_CLASSNAME} ${active ? 'fg-primary' : 'fg-secondary'}`}
-      >
-        {icon}
-      </span>
-    ),
+    content: <span className={sidebarNavIconClassName(active)}>{icon}</span>,
     ariaLabel: label,
   };
 }
@@ -2280,6 +2278,38 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   };
   const [createOpen, setCreateOpen] = useState(false);
   const [workspacesMenuOpen, setWorkspacesMenuOpen] = useState(false);
+  // The Projects menu's Show choice (All / Hidden). It offers Hidden only
+  // while a project is hidden, and falls back to All once none is.
+  const [projectsViewChoice, setProjectsView] =
+    useState<SidebarProjectsView>('all');
+  const [hiddenProjectCount, setHiddenProjectCount] = useState(0);
+  const projectsView: SidebarProjectsView =
+    hiddenProjectCount > 0 ? projectsViewChoice : 'all';
+  // Once nothing is hidden the choice really falls back to All, so hiding a
+  // project later never reopens the Hidden view on its own.
+  useEffect(() => {
+    if (hiddenProjectCount === 0) setProjectsView('all');
+  }, [hiddenProjectCount]);
+  const hostProjectsMenuItems = props.renderWorkspacesSectionMenuItems;
+  const renderProjectsMenuItems =
+    hiddenProjectCount > 0 || hostProjectsMenuItems !== undefined
+      ? (close: () => void): ReactNode => (
+          <>
+            {hiddenProjectCount > 0 && (
+              <SidebarProjectsViewMenuItems
+                view={projectsView}
+                hiddenCount={hiddenProjectCount}
+                onSelect={(view): void => {
+                  setProjectsView(view);
+                  close();
+                }}
+                dividerAfter={hostProjectsMenuItems !== undefined}
+              />
+            )}
+            {hostProjectsMenuItems?.(close)}
+          </>
+        )
+      : undefined;
   const [chatSearchQuery, setChatSearchQuery] = useState('');
   const chatSearchInHeader =
     props.chatSearch !== undefined &&
@@ -3906,6 +3936,9 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   ): JSX.Element => {
     // Pending projects belong to the viewer's own list, not Shared with me.
     const listPendingProjects = readOnly ? [] : (props.pendingProjects ?? []);
+    const listUnavailableProjects = readOnly
+      ? []
+      : (props.unavailableProjects ?? []);
     // An organization's empty Projects list still reaches the host's empty
     // state below its Chats section (CAN-3537); an empty Personal list under
     // Chats renders no row, but still reports that it is empty.
@@ -3913,6 +3946,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
       suppressContextEmptyState &&
       listWorkspaces.length === 0 &&
       listPendingProjects.length === 0 &&
+      listUnavailableProjects.length === 0 &&
       props.context?.kind !== 'organization'
     ) {
       return readOnly ? (
@@ -3939,8 +3973,12 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         // Chats lists its one owner's rows; project pagination has nothing
         // to bound there.
         paginateProjects={!headerless}
+        projectPaginationKey={readOnly ? 'shared' : 'projects'}
+        // The Show choice belongs to the owned Projects list only: Chats is
+        // headerless, and the read-only Shared with you list must not filter
+        // to its own hidden rows.
+        projectsView={headerless || readOnly ? 'all' : projectsView}
         headerless={headerless}
-        compactProjectPagination={props.compactListDisclosures}
         hideWorkspaceCounts={props.hideWorkspaceCounts}
         // Early access (compact rows): project menus open by right-click
         // too, so their hover `•••` goes the way of the worktree rows'.
@@ -4048,6 +4086,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
             : props.additionalRows
         }
         pendingProjects={headerless ? undefined : listPendingProjects}
+        unavailableProjects={headerless ? undefined : listUnavailableProjects}
         additionalProjects={headerless ? undefined : props.additionalProjects}
         linkedPersonalWorkspaceIds={props.linkedPersonalWorkspaceIds}
         onWorktreeIntent={props.onWorktreeIntent}
@@ -4220,17 +4259,10 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
             ) : null)
         }
         renderArchivedSection={props.renderArchivedSection}
+        renderWorkspaceLeadingRows={props.renderWorkspaceLeadingRows}
         hiddenWorktreesPlacement={props.hiddenWorktreesPlacement}
         hiddenWorktreeActions={hiddenWorktreeActions}
         archivedCount={props.archivedCount}
-        archivedEntries={props.archivedEntries}
-        onLoadArchived={props.onLoadArchived}
-        archivedExpanded={props.archivedExpanded}
-        onArchivedExpandedChange={props.onArchivedExpandedChange}
-        onViewArchived={props.onViewArchived}
-        onRestoreArchived={props.onRestoreArchived}
-        onDeleteArchived={props.onDeleteArchived}
-        renderArchivedActions={props.renderArchivedActions}
         onOpenWorkspaceSettings={
           !readOnly &&
           (props.onOpenWorkspaceSettingsOverride ||
@@ -4258,7 +4290,6 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           workspaceContextMenu: testIds?.workspaceContextMenu,
           workspaceEmpty: testIds?.workspaceEmpty,
           worktreeRow: testIds?.worktreeRow,
-          hiddenWorkspacesToggle: listTestIds.hiddenWorkspacesToggle,
           hiddenWorktreesToggle: (id) =>
             testIds?.hiddenWorktreesToggle?.(id) ??
             `remote-control-hidden-worktrees-toggle-${id}`,
@@ -4324,13 +4355,110 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         (workspace) => !props.sharedWorkspaceIds?.has(workspace.localId),
       )
     : listedSections;
+  // The Projects menu's Show choice counts the hidden owned projects. It is
+  // derived here, from the same partition the list body draws, rather than
+  // reported by the body: a collapsed Projects section unmounts the body,
+  // which left the count at 0 (or stale after a scope switch) and dropped
+  // the only way back to a hidden project.
+  // Keyed on the snapshot and id sets, not on the per-render section and
+  // worktree arrays, so a render that changes neither does not rescan every
+  // project's worktrees.
+  const chatsOwnerId = chatsOwner?.localId;
+  const { ownedHiddenProjectIds, ownedProjectIds } = useMemo(() => {
+    const owned = scopedSnapshot.workspaces
+      .filter(
+        (workspace) =>
+          workspace.localId !== chatsOwnerId &&
+          props.sharedWorkspaceIds?.has(workspace.localId) !== true,
+      )
+      .map((workspace) => ({
+        ...workspace,
+        type: workspace.type ?? workspaceKind(workspace),
+        layout: workspaceLayout(workspace),
+      }));
+    const worktrees = props.hiddenWorktreeIds
+      ? scopedSnapshot.worktrees.filter(
+          (worktree) => !props.hiddenWorktreeIds?.has(worktree.localId),
+        )
+      : scopedSnapshot.worktrees;
+    const hiddenIds: ReadonlySet<string> = new Set(
+      partitionWorkspaces(owned, worktrees, {
+        includeFlat: true,
+        visibleWorkspaceIds: props.visibleWorkspaceIds,
+        context: props.context,
+        linkedPersonalWorkspaceIds: props.linkedPersonalWorkspaceIds,
+        standaloneChats: scopedSnapshot.standaloneChats,
+      }).hidden.map((workspace) => workspace.localId),
+    );
+    const ownedIds: ReadonlySet<string> = new Set(
+      owned.map((workspace) => workspace.localId),
+    );
+    return { ownedHiddenProjectIds: hiddenIds, ownedProjectIds: ownedIds };
+  }, [
+    scopedSnapshot,
+    chatsOwnerId,
+    props.sharedWorkspaceIds,
+    props.hiddenWorktreeIds,
+    props.visibleWorkspaceIds,
+    props.context,
+    props.linkedPersonalWorkspaceIds,
+  ]);
+  const ownedHiddenProjectCount = ownedHiddenProjectIds.size;
+  useEffect(() => {
+    setHiddenProjectCount(ownedHiddenProjectCount);
+  }, [ownedHiddenProjectCount]);
+  // A row waiting to be revealed (a worktree just created, say) in a project
+  // the Hidden view leaves out would never mount, and its reveal would never
+  // finish. Show All then; All keeps its own saved page. Each reveal request
+  // is acted on once: a host may keep passing a target it already revealed
+  // (web keeps the open worktree), and that must not undo a later explicit
+  // Show: Hidden. A request is settled once All shows it or once All is
+  // chosen for it; one inside the Hidden view stays open, so it still
+  // switches if its project then leaves Hidden.
+  const revealWorkspaceId = props.pendingRevealTarget?.workspaceLocalId;
+  const revealKey =
+    props.pendingRevealTarget === undefined ||
+    props.pendingRevealTarget === null
+      ? null
+      : `${props.pendingRevealTarget.workspaceLocalId}:${props.pendingRevealTarget.worktreeLocalId}`;
+  const settledRevealKey = useRef<string | null>(null);
+  useEffect(() => {
+    // A cleared target ends its request: the next one, even for the same
+    // worktree, is new.
+    if (revealKey === null) {
+      settledRevealKey.current = null;
+      return;
+    }
+    if (revealKey === settledRevealKey.current) return;
+    if (projectsView === 'all') {
+      settledRevealKey.current = revealKey;
+      return;
+    }
+    // Only an owned project the Hidden view leaves out needs All; a chat
+    // from Chats or Shared with you shows whatever Projects is set to.
+    if (
+      revealWorkspaceId !== undefined &&
+      ownedProjectIds.has(revealWorkspaceId) &&
+      !ownedHiddenProjectIds.has(revealWorkspaceId)
+    ) {
+      settledRevealKey.current = revealKey;
+      setProjectsView('all');
+    }
+  }, [
+    revealKey,
+    projectsView,
+    revealWorkspaceId,
+    ownedProjectIds,
+    ownedHiddenProjectIds,
+  ]);
   // A collapsed body unmounts its empty-state reporter. The canonical
   // partition still proves there is no owned project, so keep creation visible
   // even before the body first mounts; pending project rows make it nonempty.
   const projectsPartitionEmpty =
     contentState === 'ready' &&
     ownedSections.length === 0 &&
-    (props.pendingProjects?.length ?? 0) === 0;
+    (props.pendingProjects?.length ?? 0) === 0 &&
+    (props.unavailableProjects?.length ?? 0) === 0;
   // No headline for nothing: an empty Chats section renders nothing at all
   // (Daniil, 2026-09-16). Emptiness follows the section's own ownership rule
   // (unparented chats count only when the catch-all is the primary flat
@@ -4540,7 +4668,6 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           touchTargets={touch}
           showActivityAge={props.showChatActivityAge}
           rowStatusPlacement={props.chatsRowStatusPlacement}
-          compactDisclosure={props.compactListDisclosures}
           onSelectChat={(standaloneChatId) =>
             onSelect({ kind: 'standalone-chat', standaloneChatId })
           }
@@ -4708,15 +4835,17 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         testIds?.workspacesSectionMenuContent ??
         'remote-control-workspaces-menu-content'
       }
-      menuFiltered={props.workspacesSectionFiltered}
+      menuFiltered={
+        props.workspacesSectionFiltered === true || projectsView === 'hidden'
+      }
       actions={selectionActionsFor('projects')}
       renderMenuItems={
         !worktreeBulk.binding.enabled && !workEntryBulk.binding.enabled
-          ? props.renderWorkspacesSectionMenuItems
+          ? renderProjectsMenuItems
           : (close): ReactNode => (
               <>
-                {props.renderWorkspacesSectionMenuItems?.(close)}
-                {props.renderWorkspacesSectionMenuItems && <MenuDivider />}
+                {renderProjectsMenuItems?.(close)}
+                {renderProjectsMenuItems && <MenuDivider />}
                 <MenuItem
                   onClick={() => {
                     close();
@@ -4907,7 +5036,8 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
             rowStatusPlacement={props.chatsRowStatusPlacement}
           />
         ) : contentState === 'empty' &&
-          (props.pendingProjects?.length ?? 0) === 0 ? (
+          (props.pendingProjects?.length ?? 0) === 0 &&
+          (props.unavailableProjects?.length ?? 0) === 0 ? (
           <div className="px-2">
             <EmptyStateRow testId={testIds?.empty} title="Nothing here yet." />
           </div>
@@ -5256,6 +5386,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
                 : 'relative isolate h-full overflow-y-auto overflow-x-hidden overscroll-contain px-2 pb-2'
             }
           >
+            {props.beforeProjectsSlot}
             {activityAttached ? (
               <SidebarActivityModeSwitch
                 host={activityHost}

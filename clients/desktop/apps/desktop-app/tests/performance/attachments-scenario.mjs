@@ -14,6 +14,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { crc32, deflateSync } from 'node:zlib';
 import { expect } from '@playwright/test';
+import { signInRealCloudAccount } from './cloud-sign-in.mjs';
 
 /*
  * A Cowork project's Attachments section over a large folder (PR #10104).
@@ -338,100 +339,13 @@ async function showAttachments(page) {
 
 /**
  * A signed-in account, which the Attachments section needs (a guest's asks to
- * sign in instead of listing). An E2E build comes up signed out and takes a
- * mock key. A production bundle comes up as the mock cloud's guest, and a
- * manual key cannot replace a guest session, so it signs in through its own
- * desktop sign-in flow: the runner stands in for the browser, taking the
- * authorize URL main would open and answering main's loopback callback with
- * a code, which the mock exchanges for a real account's key.
+ * sign in instead of listing); see `signInRealCloudAccount`.
  */
-async function signInForAttachments(page, electronApp) {
-  const manual = await page.evaluate(async () => {
-    const result = await window.api.saveCanopyCloudApiKey({
-      apiKey: 'csk_attachments_list_perf',
-    });
-    return {
-      authenticated: result.status?.authenticated === true,
-      guest:
-        result.account?.credentialSource === 'guest' ||
-        result.account?.authMode === 'guest',
-      error: result.status?.error ?? null,
-    };
+function signInForAttachments(page, electronApp) {
+  return signInRealCloudAccount(page, electronApp, {
+    scenario: 'attachments-list-scroll',
+    manualKey: 'csk_attachments_list_perf',
   });
-  if (manual.authenticated) {
-    await page.evaluate(() =>
-      window.dispatchEvent(new Event('canopy:cloud-account-changed')),
-    );
-    return;
-  }
-  if (!manual.guest) {
-    throw new Error(
-      `attachments-list-scroll could not sign in: ${String(manual.error)}`,
-    );
-  }
-  await electronApp.evaluate(({ shell }) => {
-    const original = shell.openExternal;
-    globalThis.__attachmentsSignIn = { url: null, original };
-    shell.openExternal = async (url) => {
-      globalThis.__attachmentsSignIn.url = url;
-    };
-  });
-  try {
-    const login = page.evaluate(async () => {
-      const result = await window.api.startCanopyCloudOAuthLogin();
-      return {
-        authenticated: result.status?.authenticated === true,
-        guest:
-          result.account?.credentialSource === 'guest' ||
-          result.account?.authMode === 'guest',
-        error: result.status?.error ?? null,
-      };
-    });
-    // Awaited below; a failure before then must not go unhandled.
-    login.catch(() => undefined);
-    let authorizeUrl = null;
-    const deadline = Date.now() + 30_000;
-    while (authorizeUrl === null) {
-      authorizeUrl = await electronApp.evaluate(
-        () => globalThis.__attachmentsSignIn?.url ?? null,
-      );
-      if (authorizeUrl !== null) break;
-      if (Date.now() > deadline) {
-        throw new Error(
-          'attachments-list-scroll: the desktop sign-in never opened its authorize URL',
-        );
-      }
-      await delay(100);
-    }
-    const authorize = new URL(authorizeUrl);
-    const redirect = authorize.searchParams.get('redirect_uri');
-    const state = authorize.searchParams.get('state');
-    if (redirect === null || state === null) {
-      throw new Error(
-        'attachments-list-scroll: the authorize URL has no redirect or state',
-      );
-    }
-    const callback = new URL(redirect);
-    callback.searchParams.set('code', 'attachments-perf');
-    callback.searchParams.set('state', state);
-    const answered = await fetch(callback);
-    await answered.arrayBuffer();
-    const signedIn = await login;
-    if (!signedIn.authenticated || signedIn.guest) {
-      throw new Error(
-        `attachments-list-scroll could not sign in through the desktop sign-in: ${String(signedIn.error)}`,
-      );
-    }
-  } finally {
-    await electronApp.evaluate(({ shell }) => {
-      const signIn = globalThis.__attachmentsSignIn;
-      if (signIn !== undefined) shell.openExternal = signIn.original;
-      delete globalThis.__attachmentsSignIn;
-    });
-  }
-  await page.evaluate(() =>
-    window.dispatchEvent(new Event('canopy:cloud-account-changed')),
-  );
 }
 
 /**

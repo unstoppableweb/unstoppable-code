@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import {
   MemoryReplicaAccountFileSchema,
   MemorySyncOutboxFileSchema,
@@ -10,7 +9,7 @@ import {
 import type { z } from 'zod';
 import { rebindReplicaManifest } from '../local/scope-manifest';
 import {
-  isNodeError,
+  readMemoryText,
   writeMemoryFileAtomically,
   writeMemoryFileDurably,
 } from '@canopy/memory-store/memory-files';
@@ -37,11 +36,11 @@ export function sha256Hex(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-async function readJson(path: string): Promise<unknown> {
+async function readJson(scopeDir: string, path: string): Promise<unknown> {
   try {
-    return JSON.parse(await readFile(path, 'utf8'));
+    const text = await readMemoryText(path, scopeDir);
+    return text === null ? undefined : JSON.parse(text);
   } catch (error) {
-    if (isNodeError(error, 'ENOENT')) return undefined;
     if (error instanceof SyntaxError) return null;
     throw error;
   }
@@ -55,7 +54,7 @@ function serialize(value: unknown): string {
 export async function readMemorySyncState(
   scopeDir: string,
 ): Promise<MemorySyncStateFile | null | undefined> {
-  const raw = await readJson(memorySyncStateFile(scopeDir));
+  const raw = await readJson(scopeDir, memorySyncStateFile(scopeDir));
   if (raw === undefined) return undefined;
   const parsed = MemorySyncStateFileSchema.safeParse(raw);
   return parsed.success ? parsed.data : null;
@@ -127,7 +126,7 @@ export async function readMemorySyncOutbox(
   scopeDir: string,
   binding: MemoryReplicaBinding,
 ): Promise<MemorySyncOutboxFile | null> {
-  const raw = await readJson(memorySyncOutboxFile(scopeDir));
+  const raw = await readJson(scopeDir, memorySyncOutboxFile(scopeDir));
   if (raw === undefined) return { version: 1, binding, ops: [], usage: {} };
   const parsed = MemorySyncOutboxFileSchema.safeParse(raw);
   return parsed.success ? parsed.data : null;
@@ -147,7 +146,7 @@ export async function writeMemorySyncOutbox(
 export async function readMemoryReplicaAccount(
   accountDir: string,
 ): Promise<MemoryReplicaAccountFile | null | undefined> {
-  const raw = await readJson(memoryReplicaAccountFile(accountDir));
+  const raw = await readJson(accountDir, memoryReplicaAccountFile(accountDir));
   if (raw === undefined) return undefined;
   const parsed = MemoryReplicaAccountFileSchema.safeParse(raw);
   return parsed.success ? parsed.data : null;
@@ -181,7 +180,7 @@ export async function rebindMemoryReplicaFiles(
     throw new Error('The memory replica has no readable sync state');
   }
   await rebindReplicaManifest(scopeDir, binding);
-  const raw = await readJson(memorySyncOutboxFile(scopeDir));
+  const raw = await readJson(scopeDir, memorySyncOutboxFile(scopeDir));
   if (raw !== undefined) {
     const outbox = MemorySyncOutboxFileSchema.safeParse(raw);
     if (outbox.success) {

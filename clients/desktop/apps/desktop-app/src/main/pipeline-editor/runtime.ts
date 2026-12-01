@@ -159,6 +159,7 @@ async function saveFromWindow(
     toolName: PipelineEditorInterfaceToolName,
     args?: Record<string, unknown>,
   ) => Promise<PipelineEditorRendererToolResponse>,
+  identity: PipelineEditorToolRuntimeIdentity,
 ): Promise<PipelineEditorRendererToolResponse> {
   if (!prepared.ok) return normalized(prepared);
   const { snapshot } = prepared;
@@ -168,7 +169,7 @@ async function saveFromWindow(
       ok: false,
       error: INVALID_RESULT,
     });
-  const outcome = await savePipelineEditorSnapshot(snapshot);
+  const outcome = await savePipelineEditorSnapshot(snapshot, identity);
   // Reported whatever happened, so the editor frees its save guard. An
   // editor that cannot adopt keeps showing unsaved edits; its next save
   // is refused as stale rather than overwriting this one.
@@ -197,6 +198,7 @@ async function saveFromWindow(
 
 async function runEditorAction(
   action: PipelineEditorAction,
+  identity: PipelineEditorToolRuntimeIdentity,
   call: (
     toolName: PipelineEditorInterfaceToolName,
     args?: Record<string, unknown>,
@@ -215,11 +217,13 @@ async function runEditorAction(
       return saveFromWindow(
         await call('ui.pipeline_editor.set_yaml', { yaml: action.yaml }),
         call,
+        identity,
       );
     case 'pipeline.save':
       return saveFromWindow(
         await call('ui.pipeline_editor.prepare_save'),
         call,
+        identity,
       );
     case 'navigation.to_list':
       return call('ui.pipeline_editor.to_list');
@@ -274,7 +278,7 @@ export function createPipelineEditorToolRuntime(
         const boundTools = await boundPipelineEditorInterfaceTools(
           identity.chatId,
         );
-        return runEditorAction(action, (toolName, args) =>
+        return runEditorAction(action, identity, (toolName, args) =>
           invokePipelineEditorTool({
             toolName,
             requestId,
@@ -332,6 +336,11 @@ export function createPipelineEditorToolRuntime(
             cwd: getPipelineEditorHomeDir(),
             executionScope: 'directory',
             getWindow: surfaces.getMainWindow,
+            ...(options?.signal ? { signal: options.signal } : {}),
+            // CAN-7370: a schedule change asks in this chat first.
+            ...(options?.requestId
+              ? { scheduleChangeAsk: { toolUseId: options.requestId } }
+              : {}),
           });
         },
       ),

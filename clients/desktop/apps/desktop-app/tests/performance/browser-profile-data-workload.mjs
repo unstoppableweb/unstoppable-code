@@ -99,12 +99,26 @@ export async function runBrowserProfileDataWorkload({
   ) {
     const rows = page.locator('[data-testid^="browser-profile-row-"]');
     const previousCount = await rows.count();
+    // The same driver runs against the baseline and the candidate, and the
+    // pagination button is `Load more profiles` on one and `Load more` on the
+    // other. The pattern is anchored, so it matches those two names only.
     await page
-      .getByRole('button', { name: 'Load more profiles', exact: true })
+      .getByTestId('browser-profiles-settings')
+      .getByRole('button', { name: /^Load more( profiles)?$/ })
       .click();
     await expect.poll(() => rows.count()).toBeGreaterThan(previousCount);
   }
+  // Picking the row shows the profile's settings and data under the same test
+  // id in both layouts: inline under the list, or in a dialog over Settings.
   await profileRow.click();
+  const profileDetails = page.getByTestId('browser-profile-details');
+  await expect(profileDetails).toBeVisible();
+  // The details are on screen by now, so one read tells the layouts apart
+  // without waiting for a control only one of them has.
+  const profileDetailsDialog = page.locator(
+    '[role="dialog"][data-testid="browser-profile-details"]',
+  );
+  const detailsOpenInDialog = (await profileDetailsDialog.count()) > 0;
   await task('inventory_cancel_acknowledged', async () => {
     const job = await page.evaluate(
       (profile) =>
@@ -130,12 +144,14 @@ export async function runBrowserProfileDataWorkload({
     assert.equal(result.measuredAt, null);
   });
   await task('inventory_1gib_10000_files', async () => {
-    await page.getByTestId('browser-profile-measure').click();
+    await profileDetails.getByTestId('browser-profile-measure').click();
+    // Measure real keyboard input in the open profile's own name field.
+    // Nothing submits the rename, so the profile keeps its name.
     await page.evaluate(() => {
       window.__CANOPY_DESKTOP_PERF__.typingProbeActive = true;
     });
-    await page
-      .getByTestId('browser-profile-new-name')
+    await profileDetails
+      .getByRole('textbox', { name: 'Profile name', exact: true })
       .pressSequentially('Inventory stays interactive', { delay: 35 });
     await page.evaluate(
       () =>
@@ -253,6 +269,14 @@ export async function runBrowserProfileDataWorkload({
     }, tabs);
     return readJob(job.jobId);
   };
+  // A dialog covers the Settings rail, so close it before leaving Settings.
+  // Inline details have nothing to close.
+  if (detailsOpenInDialog) {
+    await profileDetailsDialog
+      .getByRole('button', { name: 'Close', exact: true })
+      .click();
+    await expect(profileDetailsDialog).toBeHidden();
+  }
   await app.closeSettings();
   // The local service worker writes independently of page JavaScript. Clearing
   // must quiesce it and every shared view before validating empty storage.

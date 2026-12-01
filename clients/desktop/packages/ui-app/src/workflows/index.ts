@@ -10,6 +10,8 @@ export * from './WorkflowsLibrary';
 export * from './unsaved-changes';
 export * from './WorkflowsNotices';
 export * from './PipelineTriggers';
+export * from './workflow-history-model';
+export * from './WorkflowHistory';
 export * from './SharedPipelineNotice';
 export * from './edit-shell';
 export * from './PipelineRunContextFields';

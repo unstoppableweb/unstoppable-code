@@ -58,6 +58,10 @@ import {
   type PendingDefinitionOwner,
 } from '../pipelines/daemon-definition-pending-owners';
 import { withRequiredUserPipelineMarker } from '../pipelines/pipeline-local-metadata-store';
+import type {
+  WorkflowProvenanceAuthor,
+  WorkflowProvenanceLog,
+} from '@canopy/protocol/pipelines';
 import { withPipelineEnablementCommit } from '../pipelines/pipeline-enablement-commit';
 import {
   withPipelinePresentation,
@@ -215,6 +219,8 @@ async function sendDefinitionWrite<Result>(
       marker.owner,
       inProcess,
       marker.preservePending,
+      marker.provenance,
+      marker.restoreProvenance,
     );
   }
   if (!route?.serves(operation)) return inProcess();
@@ -280,6 +286,8 @@ export interface RequiredUserPipelineMarker {
   author: PipelineAgentAuthor | null;
   owner?: string;
   preservePending?: true;
+  provenance?: WorkflowProvenanceAuthor;
+  restoreProvenance?: { readonly log?: WorkflowProvenanceLog };
 }
 
 export type UserPipelineWriteResult =
@@ -375,11 +383,12 @@ function rawContentMismatch(rawContent: string, content: Pipeline): boolean {
 
 /**
  * A saved pipeline an automation owns changes what that automation's chat
- * stands for (CAN-4551), so windows get the automations snapshot again and
- * an open editor sees the change. Best effort: a stale save is refused
- * regardless.
+ * stands for (CAN-4551), and a save of any scheduled pipeline can change
+ * whose restrictions its schedules' runs keep (CAN-8149), so windows get the
+ * automations snapshot again and an open editor sees the change. Best
+ * effort: a stale save is refused regardless.
  */
-async function republishOwnerAutomation(pipelineId: string): Promise<void> {
+async function republishPipelineSchedules(pipelineId: string): Promise<void> {
   try {
     const { readPipelineLocalMetadata } =
       await import('../pipelines/pipeline-local-metadata-store');
@@ -388,9 +397,20 @@ async function republishOwnerAutomation(pipelineId: string): Promise<void> {
       source: 'user',
       value: pipelineId,
     });
-    if (ownerAutomationId === undefined) return;
     const { getAutomationsService } = await import('../automations/service');
-    await getAutomationsService().republish();
+    const service = getAutomationsService();
+    if (ownerAutomationId === undefined) {
+      const { scheduledUserPipelineId } =
+        await import('../automations/workflow-schedules');
+      const activities = await service.allActivities();
+      if (
+        !activities.some(
+          (activity) => scheduledUserPipelineId(activity) === pipelineId,
+        )
+      )
+        return;
+    }
+    await service.republish();
   } catch {
     // Nothing to tell the windows; their next snapshot carries the change.
   }
@@ -440,7 +460,7 @@ export async function saveUserPipeline(
       (route, options) => route.upsert(params, options),
       { marker, owner: write.id === undefined ? write.owner : undefined },
     );
-    void republishOwnerAutomation(definition.definitionId);
+    void republishPipelineSchedules(definition.definitionId);
     return {
       success: true,
       data: savedPipelineInfo(definition, write.content),

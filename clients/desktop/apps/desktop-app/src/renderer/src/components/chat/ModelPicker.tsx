@@ -8,19 +8,13 @@ import {
 import {
   isAntigravityHarnessReleased,
   useAntigravityHostSupport,
-  getAntigravitySettingsSection,
 } from '@/lib/antigravity-settings';
 import { useOpenCodeChatAvailable } from '@/hooks/useOpenCodeChatAvailable';
 import { useOpenCodeModels } from '@/hooks/useOpenCodeModels';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { openAccountOrganizationPage } from '@/lib/navigation/settings-destinations';
-import {
-  getCursorSettingsSection,
-  isCursorHarnessReleased,
-} from '@/lib/cursor-settings';
-import { getCopilotSettingsSection } from '@/lib/copilot-settings';
-import { getOpenCodeSettingsSection } from '@/lib/opencode-settings';
+import { isCursorHarnessReleased } from '@/lib/cursor-settings';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { useCopilotChatAvailable } from '@/hooks/useCopilotChatAvailable';
 import { useCopilotModels } from '@/hooks/useCopilotModels';
@@ -79,10 +73,8 @@ import {
   resolveAgentModelDefinition,
   resolveKnownModel,
 } from '@canopy/desktop-shared/types';
-import {
-  isGatewayOnlyModel,
-  isGatewayRoutableModel,
-} from '@canopy/execution-engine/lib/gateway-model-availability';
+import { isGatewayOnlyModel } from '@canopy/execution-engine/lib/gateway-model-availability';
+import { isCreditsRoutableNativeModel } from '@canopy/desktop-shared/lib/default-model-lane';
 import { buildModelCatalogOption } from '@canopy/desktop-shared/lib/model-catalog-projection';
 import { getModelFamilyMetadata } from '@canopy/desktop-shared/model-config';
 import {
@@ -159,6 +151,7 @@ import { AuthLoginModal } from '@/components/settings/AuthLoginModal';
 import { GetAiCreditsCta } from './GetAiCreditsCta';
 import { BrandLogo } from '@/components/BrandLogo';
 import { DEFAULT_MODEL_PICKER_FAVORITES } from '@/lib/model-picker-default-favorites';
+import { modelGatewayCredentialTarget } from '@/lib/model-gateway-credential-target';
 import {
   resolveGuestModelFallback,
   revalidateGuestModelFallback,
@@ -1479,12 +1472,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
     const resolveCreditsRow = (row: ModelRow): ModelRow | undefined => {
       const gateModel =
         row.selectionModel === undefined ? row.model : row.runtimeModel;
-      if (
-        isGatewayOnlyModel(gateModel) ||
-        !isGatewayRoutableModel(gateModel) ||
-        orgGatewayOrganizationId(gateModel) !== undefined
-      )
-        return undefined;
+      if (!isCreditsRoutableNativeModel(gateModel)) return undefined;
       const provider = getProviderForModel(gateModel) ?? row.provider;
       const gate =
         providerAvailability === undefined
@@ -2477,7 +2465,19 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
             {
               id: 'antigravity' as const,
               connected: antigravityAvailable,
-              ...unsupportedHarnessReason('antigravity'),
+              ...(antigravityEnabled &&
+              !antigravityAvailable &&
+              (catalogSnapshot?.antigravitySignIn === 'connected' ||
+                catalogSnapshot?.antigravitySignIn === 'unknown')
+                ? {
+                    connectVia: 'settings' as const,
+                    unavailableReason: modelPickerHarnessSetupReason(
+                      'antigravity',
+                      'unavailable',
+                      { kind: 'local' },
+                    ),
+                  }
+                : unsupportedHarnessReason('antigravity')),
             },
           ]
         : []),
@@ -2526,18 +2526,10 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
     onConnectHarness: (harness): void => {
       if (harness === 'claude' || harness === 'codex') {
         setBillingLoginProvider(harness);
-      } else if (harness === 'antigravity') {
-        useNavigationStore
-          .getState()
-          .openSettings(getAntigravitySettingsSection());
-      } else if (harness === 'cursor') {
-        useNavigationStore.getState().openSettings(getCursorSettingsSection());
-      } else if (harness === 'copilot') {
-        useNavigationStore.getState().openSettings(getCopilotSettingsSection());
-      } else if (harness === 'opencode') {
-        useNavigationStore
-          .getState()
-          .openSettings(getOpenCodeSettingsSection());
+      } else if (harness !== 'ollama') {
+        // Cursor, Copilot, OpenCode and Antigravity connect from their rows
+        // on Settings, Providers.
+        useNavigationStore.getState().openSettings('account');
       }
     },
     onModelHarnessChange: (modelId, harness): void => {
@@ -3228,11 +3220,18 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
                           }}
                           onClick={(): void => {
                             dismissMenu();
-                            useNavigationStore
-                              .getState()
-                              .openSettings('account', {
-                                scrollTo: 'settings-model-gateway-credential',
-                              });
+                            useNavigationStore.getState().openSettings(
+                              'account',
+                              // Your own gateway's key row, not the first
+                              // gateway row on the page.
+                              personalGateway
+                                ? {
+                                    scrollTo: modelGatewayCredentialTarget(
+                                      personalGateway.organizationId,
+                                    ),
+                                  }
+                                : undefined,
+                            );
                           }}
                         >
                           Add your key on this computer

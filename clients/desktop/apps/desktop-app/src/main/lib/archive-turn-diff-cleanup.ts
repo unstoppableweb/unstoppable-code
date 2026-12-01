@@ -1,3 +1,4 @@
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import {
   ArchiveTurnDiffCleanupError,
   type ArchiveCleanupCheck,
@@ -138,7 +139,9 @@ export async function inspectCompletedTurnDiffCleanup(
     });
     if (
       rows.authority !== 'ok' ||
-      rows.worktrees.some((row) => row.id === worktreeId)
+      rows.worktrees.some((row) =>
+        isSavedReferenceOfWorktreeRow(row, worktreeId),
+      )
     )
       return refuse('cleanup-worktree-listed');
     if ((await readReceipts()).some((hold) => hold.worktreeId === worktreeId))

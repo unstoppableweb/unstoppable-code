@@ -9,6 +9,7 @@ import {
 import type {
   GlobalFocusShortcutFailureReason,
   GlobalFocusShortcutStatus,
+  GlobalFocusShortcutUpdateRequest,
 } from '@canopy/desktop-shared/types';
 import {
   acceleratorFromKeyboardEvent,
@@ -19,13 +20,12 @@ import {
 } from '@canopy/desktop-shared/lib/global-shortcut-accelerator';
 import {
   Button,
-  Kbd,
-  ToggleSwitch,
   ErrorBanner,
   FieldError,
+  Kbd,
+  SettingsShortcutRow,
 } from '@canopy/ui-shared/components';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
-import { brandText } from '@/lib/brand';
 import {
   findInAppShortcutConflict,
   GLOBAL_FOCUS_SHORTCUT_SETTINGS_TARGET,
@@ -44,8 +44,8 @@ import {
   SettingsTextField,
 } from './SettingsLayout';
 
-const TOGGLE_ID = 'settings-global-focus-shortcut-toggle';
-const TOGGLE_LABEL = 'Global shortcut';
+const LABEL = 'Open the app from anywhere';
+const DESCRIPTION = 'Works while you are in any other app.';
 
 interface RecorderState {
   /** Canonical accelerator captured so far; null before the first press. */
@@ -94,39 +94,51 @@ function validateRecorded(
   return `Already used by ${conflict.title}`;
 }
 
+/**
+ * The row's subtitle: what the shortcut does while it works, and why it
+ * doesn't when the system refused the chord.
+ */
 function statusText(
   status: GlobalFocusShortcutStatus | null,
   chord: string,
 ): string {
-  if (status === null || !status.enabled) return 'Off';
-  if (status.registered) {
-    return status.lastTriggeredAt !== undefined
-      ? 'Working'
-      : 'Active. Press it now to check it works';
+  if (status === null || !status.enabled || status.registered) {
+    return DESCRIPTION;
   }
   switch (status.failure) {
     case 'in-use':
-      return `Not active. Another app is using ${chord}.`;
+      return `Not working. Another app is using ${chord}.`;
     case 'reserved':
-      return `Not active. ${chord} is reserved by your system.`;
+      return `Not working. ${chord} is reserved by your system.`;
     case 'needs-modifier':
-      return 'Not active. Choose a shortcut with a modifier key.';
+      return 'Not working. Choose a shortcut with a modifier key.';
     case 'invalid':
-      return 'Not active. Choose another shortcut.';
+      return 'Not working. Choose another shortcut.';
     case undefined:
-      return 'Not active.';
+      return 'Not working.';
   }
 }
 
 /**
- * Settings → Shortcuts → "Focus from anywhere" (CAN-1963): the opt-in
- * toggle, the saved chord with its live registration status, and the
- * recorder for changing it. The main process owns registration; every
- * change goes through `window.api.globalFocusShortcut.update`, which
- * registers with the OS before saving and keeps the previous chord when the
- * new one is refused.
+ * Keyboard shortcuts → System-wide → "Open the app from anywhere"
+ * (CAN-1963): one row. Click it and press the keys; recording a chord turns
+ * the shortcut on, and Turn off clears it. While it is off the row says
+ * "Not set" (the last chord stays saved for when it comes back). The main
+ * process owns registration; every change goes through
+ * `window.api.globalFocusShortcut.update`, which registers with the OS before
+ * saving and keeps the previous chord when the new one is refused.
  */
 export function GlobalFocusShortcutSection(): JSX.Element {
+  return (
+    <SettingsSection title="System-wide">
+      <SettingsGroup>
+        <GlobalFocusShortcutRow />
+      </SettingsGroup>
+    </SettingsSection>
+  );
+}
+
+function GlobalFocusShortcutRow(): JSX.Element {
   const { status, hydrated, busy } = useGlobalFocusShortcutStatus();
   const platform = status?.platform ?? rendererShortcutPlatform();
   const chord = formatGlobalFocusShortcutForDisplay(status);
@@ -134,25 +146,22 @@ export function GlobalFocusShortcutSection(): JSX.Element {
   const [recorder, setRecorder] = useState<RecorderState | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const recorderInput = useRef<HTMLInputElement | null>(null);
+  const recording = recorder !== null;
 
   useEffect(() => {
-    if (recorder !== null) recorderInput.current?.focus();
-  }, [recorder]);
+    if (recording) recorderInput.current?.focus();
+  }, [recording]);
 
   useCurrentUiStateReporter('settings.globalFocusShortcut', {
     loaded: hydrated,
     enabled,
     shortcut: chord,
     registered: status?.registered ?? false,
-    recording: recorder !== null,
+    recording,
   });
 
   const update = useCallback(
-    async (
-      request: Parameters<
-        ReturnType<typeof useGlobalFocusShortcutStore.getState>['update']
-      >[0],
-    ): Promise<boolean> => {
+    async (request: GlobalFocusShortcutUpdateRequest): Promise<boolean> => {
       setSaveError(null);
       let response: Awaited<
         ReturnType<
@@ -164,7 +173,7 @@ export function GlobalFocusShortcutSection(): JSX.Element {
       } catch {
         // Main restored the OS registration before rethrowing a failed
         // preference write; the user still needs to hear that nothing was
-        // saved, not watch the toggle snap back in silence.
+        // saved, not watch the row snap back in silence.
         setSaveError("Couldn't save the shortcut. Try again.");
         return false;
       }
@@ -181,16 +190,28 @@ export function GlobalFocusShortcutSection(): JSX.Element {
     [platform],
   );
 
-  const handleToggle = useCallback((): void => {
-    void update({ enabled: !enabled });
-  }, [enabled, update]);
+  const stopRecording = useCallback((): void => {
+    setRecorder(null);
+    setSaveError(null);
+  }, []);
+
+  // A chord that passes the checks is saved at once and turns the shortcut
+  // on; one the system refuses keeps the recorder open with the reason.
+  const saveRecorded = useCallback(
+    (accelerator: string): void => {
+      void update({ accelerator, enabled: true }).then((ok) => {
+        if (ok) setRecorder(null);
+      });
+    },
+    [update],
+  );
 
   const handleRecorderKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLInputElement>): void => {
       const bare =
         !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
       // Tab and Shift+Tab are focus movement, never a chord: let them reach
-      // Save and Cancel (and back out) instead of trapping keyboard users.
+      // the buttons beside the recorder instead of trapping keyboard users.
       if (
         event.code === 'Tab' &&
         !event.metaKey &&
@@ -201,189 +222,152 @@ export function GlobalFocusShortcutSection(): JSX.Element {
       }
       event.preventDefault();
       event.stopPropagation();
-      const bareEscape = bare && event.code === 'Escape';
-      if (bareEscape) {
-        setRecorder(null);
-        setSaveError(null);
+      if (bare && event.code === 'Escape') {
+        stopRecording();
         return;
       }
       const accelerator = acceleratorFromKeyboardEvent(event, platform);
       if (accelerator === null) return;
       setSaveError(null);
-      setRecorder({
-        accelerator,
-        problem: validateRecorded(accelerator, platform),
-      });
+      const problem = validateRecorded(accelerator, platform);
+      setRecorder({ accelerator, problem });
+      if (problem === null) saveRecorded(accelerator);
     },
-    [platform],
+    [platform, saveRecorded, stopRecording],
   );
 
-  const handleSave = useCallback((): void => {
-    if (recorder === null || recorder.accelerator === null) return;
-    void update({ accelerator: recorder.accelerator }).then((ok) => {
+  const handleTurnOff = useCallback((): void => {
+    void update({ enabled: false }).then((ok) => {
       if (ok) setRecorder(null);
     });
-  }, [recorder, update]);
-
-  const handleReset = useCallback((): void => {
-    setRecorder(null);
-    void update({ accelerator: GLOBAL_FOCUS_SHORTCUT_DEFAULT_ACCELERATOR });
   }, [update]);
 
-  const canSave =
-    recorder !== null &&
-    recorder.accelerator !== null &&
-    recorder.problem === null;
+  const handleReset = useCallback((): void => {
+    void update({
+      accelerator: GLOBAL_FOCUS_SHORTCUT_DEFAULT_ACCELERATOR,
+      enabled: true,
+    }).then((ok) => {
+      if (ok) setRecorder(null);
+    });
+  }, [update]);
+
+  const description = hydrated ? (
+    <span data-testid="global-focus-shortcut-status" aria-live="polite">
+      {statusText(status, chord)}
+    </span>
+  ) : (
+    <SettingsDescriptionLoading />
+  );
+
+  // Every save starts from the recorder, and a failed one keeps it open with
+  // its error, so the resting row has none to show.
+  if (recorder === null) {
+    return (
+      <SettingsShortcutRow
+        label={LABEL}
+        description={description}
+        shortcut={enabled ? chord : null}
+        onClick={(): void => {
+          setSaveError(null);
+          setRecorder({ accelerator: null, problem: null });
+        }}
+        disabled={!hydrated || busy}
+        dataTestId={GLOBAL_FOCUS_SHORTCUT_SETTINGS_TARGET}
+        buttonTestId="global-focus-shortcut-change"
+        keysTestId="global-focus-shortcut-chord"
+      />
+    );
+  }
+
   const preview =
-    recorder?.accelerator === null || recorder === null
+    recorder.accelerator === null
       ? null
       : formatAcceleratorForDisplay(recorder.accelerator, platform);
-
+  const isDefault =
+    status?.accelerator === GLOBAL_FOCUS_SHORTCUT_DEFAULT_ACCELERATOR;
   return (
-    <SettingsSection
-      title="Focus from anywhere"
-      description={
-        <>
-          Press the shortcut in any app to bring {brandText.appName} to the
-          front.
-        </>
-      }
-      headingId="settings-global-focus-shortcut-heading"
+    <SettingsRow
+      label={LABEL}
       dataTestId={GLOBAL_FOCUS_SHORTCUT_SETTINGS_TARGET}
+      description={
+        recorder.problem !== null ? (
+          <FieldError
+            id="global-focus-shortcut-validation"
+            data-testid="global-focus-shortcut-validation"
+          >
+            {recorder.problem}
+          </FieldError>
+        ) : (
+          'Hold the modifier keys and press a key. Esc cancels.'
+        )
+      }
     >
-      <SettingsGroup>
-        <SettingsRow
-          label={TOGGLE_LABEL}
-          htmlFor={TOGGLE_ID}
-          control={
-            <ToggleSwitch
-              id={TOGGLE_ID}
-              checked={enabled}
-              disabled={!hydrated || busy}
-              label={TOGGLE_LABEL}
-              onChange={handleToggle}
-              dataTestId="global-focus-shortcut-toggle"
-            />
-          }
-        />
-        <SettingsRow
-          label="Shortcut"
-          description={
-            <span data-testid="global-focus-shortcut-status" aria-live="polite">
-              {hydrated ? (
-                statusText(status, chord)
-              ) : (
-                <SettingsDescriptionLoading />
-              )}
-            </span>
-          }
-          control={
-            <>
-              <span data-testid="global-focus-shortcut-chord">
-                <Kbd data-testid="shortcut-keys" shortcut={chord} />
-              </span>
-              {recorder === null && (
-                <Button
-                  size="compact"
-                  variant="secondary"
-                  data-testid="global-focus-shortcut-change"
-                  disabled={!hydrated || busy}
-                  onClick={(): void => {
-                    setSaveError(null);
-                    setRecorder({ accelerator: null, problem: null });
-                  }}
-                >
-                  Change shortcut
-                </Button>
-              )}
-              {recorder === null &&
-                status !== null &&
-                status.accelerator !==
-                  GLOBAL_FOCUS_SHORTCUT_DEFAULT_ACCELERATOR && (
-                  <Button
-                    size="compact"
-                    variant="secondary"
-                    data-testid="global-focus-shortcut-reset"
-                    disabled={busy}
-                    onClick={handleReset}
-                  >
-                    Reset to default
-                  </Button>
-                )}
-            </>
-          }
-        >
-          {recorder !== null && (
-            <div
-              className="flex flex-col gap-2"
-              data-testid="global-focus-shortcut-recorder-panel"
-            >
-              <div className="flex items-center gap-2">
-                <div className="min-w-0 flex-1">
-                  <SettingsTextField
-                    ref={recorderInput}
-                    type="text"
-                    width="full"
-                    readOnly
-                    value=""
-                    placeholder="Press the new shortcut"
-                    aria-label="Press the new shortcut"
-                    data-testid="global-focus-shortcut-recorder"
-                    onKeyDown={handleRecorderKeyDown}
-                  />
-                </div>
-                <span
-                  data-testid="global-focus-shortcut-preview"
-                  className="flex min-h-6 items-center"
-                  aria-live="polite"
-                >
-                  {preview !== null && (
-                    <Kbd data-testid="shortcut-keys" shortcut={preview} />
-                  )}
-                </span>
-                <Button
-                  size="compact"
-                  variant="secondary"
-                  data-testid="global-focus-shortcut-cancel"
-                  onClick={(): void => {
-                    setRecorder(null);
-                    setSaveError(null);
-                  }}
-                >
-                  Cancel
-                </Button>
-                <Button
-                  size="compact"
-                  variant="primary"
-                  data-testid="global-focus-shortcut-save"
-                  disabled={!canSave || busy}
-                  onClick={handleSave}
-                >
-                  Save
-                </Button>
-              </div>
-              {recorder.problem !== null ? (
-                <FieldError
-                  id="global-focus-shortcut-validation"
-                  data-testid="global-focus-shortcut-validation"
-                >
-                  {recorder.problem}
-                </FieldError>
-              ) : (
-                <p className="text-xs fg-secondary">
-                  Hold the modifier keys and press a key. Esc cancels.
-                </p>
-              )}
-            </div>
-          )}
-          <ErrorBanner
-            errorSource="global-focus-shortcut-error"
-            className=""
-            error={saveError}
-            testId="global-focus-shortcut-error"
+      {/* The recorder takes the line under the label: the field that hears
+          the keys, the chord it heard, and the ways out. */}
+      <div
+        className="flex items-center gap-2"
+        data-testid="global-focus-shortcut-recorder-panel"
+      >
+        <div className="min-w-0 flex-1">
+          <SettingsTextField
+            ref={recorderInput}
+            type="text"
+            width="full"
+            readOnly
+            value=""
+            placeholder="Press new keys"
+            aria-label="Press the new shortcut"
+            aria-describedby={
+              recorder.problem !== null
+                ? 'global-focus-shortcut-validation'
+                : undefined
+            }
+            data-testid="global-focus-shortcut-recorder"
+            onKeyDown={handleRecorderKeyDown}
           />
-        </SettingsRow>
-      </SettingsGroup>
-    </SettingsSection>
+        </div>
+        {preview !== null ? (
+          <span data-testid="global-focus-shortcut-preview">
+            <Kbd shortcut={[preview]} data-testid="shortcut-keys" />
+          </span>
+        ) : null}
+        {enabled ? (
+          <Button
+            size="compact"
+            variant="ghost"
+            data-testid="global-focus-shortcut-turn-off"
+            disabled={busy}
+            onClick={handleTurnOff}
+          >
+            Turn off
+          </Button>
+        ) : null}
+        {!isDefault ? (
+          <Button
+            size="compact"
+            variant="ghost"
+            data-testid="global-focus-shortcut-reset"
+            disabled={busy}
+            onClick={handleReset}
+          >
+            Reset
+          </Button>
+        ) : null}
+        <Button
+          size="compact"
+          variant="secondary"
+          data-testid="global-focus-shortcut-cancel"
+          onClick={stopRecording}
+        >
+          Cancel
+        </Button>
+      </div>
+      <ErrorBanner
+        errorSource="global-focus-shortcut-error"
+        className=""
+        error={saveError}
+        testId="global-focus-shortcut-error"
+      />
+    </SettingsRow>
   );
 }

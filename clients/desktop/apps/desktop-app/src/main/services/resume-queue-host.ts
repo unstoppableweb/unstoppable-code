@@ -11,6 +11,7 @@ import {
   logMainProcessInfo,
 } from '../lib/main-process-logging';
 import {
+  currentResumeQueueEntry,
   ResumeQueueService,
   type ResumeQueueDependencies,
 } from './resume-queue-service';
@@ -66,7 +67,9 @@ export function getResumeQueue(): ResumeQueueService {
         kind: entry.target.kind,
       });
       const startedAt = performance.now();
-      const result = await dependencies.dispatch(entry);
+      const result = await dependencies.dispatch(
+        currentResumeQueueEntry(entry),
+      );
       logMainProcessInfo('[resume-queue] Session dispatched', {
         id: entry.id,
         result,
@@ -76,7 +79,7 @@ export function getResumeQueue(): ResumeQueueService {
     },
     reconcile: (entry): ReturnType<ResumeQueueDependencies['reconcile']> => {
       if (!dependencies) throw new Error('Resume queue is not ready.');
-      return dependencies.reconcile(entry);
+      return dependencies.reconcile(currentResumeQueueEntry(entry));
     },
   });
   return queue;

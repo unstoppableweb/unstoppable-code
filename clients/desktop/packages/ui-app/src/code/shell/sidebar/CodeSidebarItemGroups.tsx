@@ -5,6 +5,7 @@ import {
   SidebarGroupStrip,
 } from '@canopy/ui-shared/components';
 import {
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -58,6 +59,10 @@ import {
 import type { SidebarSortMode } from './sidebar-ordering';
 import { findSelectedPinHosts } from './sticky-selected-item';
 import {
+  SidebarRowsList,
+  type SidebarRowListPosition,
+} from './WindowedSidebarRows';
+import {
   SIDEBAR_ROW_GAP_CLASS_NAMES,
   type SidebarListRowGap,
 } from './SidebarList';
@@ -85,6 +90,9 @@ interface Zone {
     | SidebarItemGroupDropTarget
     | { kind: 'child'; id: string; rootId: string; half: 'before' | 'after' };
 }
+
+/** How many frames a keyboard move waits for its slot's row to register. */
+const KEYBOARD_ZONE_FRAMES = 3;
 
 /** A multi-row drag previews this many rows, then counts the rest. */
 const CARRIED_PREVIEW_LIMIT = 3;
@@ -235,6 +243,12 @@ interface GroupBlockProps {
   onCreate: (groupId: string) => void;
   canCreate: boolean;
   onReadOnlyToggle?: (groupId: string) => void;
+  /**
+   * A group kept past the cap only for its selected row: its toggle goes
+   * here (the host's More page) instead of expanding a group the cap would
+   * keep collapsed.
+   */
+  onRetainedToggle?: (groupId: string) => void;
   onKeyboard: (source: Source, event: KeyboardEvent<HTMLDivElement>) => void;
   activatorProps?: ComponentProps<typeof SidebarItemGroup>['activatorProps'];
 }
@@ -251,6 +265,7 @@ function GroupBlock({
   unitLabel,
   activatorProps,
   onReadOnlyToggle,
+  onRetainedToggle,
 }: GroupBlockProps): JSX.Element | null {
   const fallback = useRef<HTMLDivElement | null>(null);
   const group = block.group;
@@ -270,6 +285,10 @@ function GroupBlock({
         activatorProps={activatorProps}
         actions={{
           onToggle: (): void => {
+            if (block.retainedSelection === true && onRetainedToggle) {
+              onRetainedToggle(group.id);
+              return;
+            }
             if (commands)
               void commands.update(group.id, { collapsed: !group.collapsed });
             else onReadOnlyToggle?.(group.id);
@@ -508,6 +527,9 @@ export function codeSidebarItemGroupRowMenu(
 export function CodeSidebarItemGroups({
   blocks: ownerBlocks,
   selectedItemId,
+  keepRenderedItemIds,
+  windowRows = false,
+  atRest = true,
   groups,
   onEditorChange,
   mode,
@@ -527,7 +549,13 @@ export function CodeSidebarItemGroups({
   itemGap = 'none',
   dragEnabled: requestedDragEnabled = true,
   unitLabel = { singular: 'worktree', plural: 'worktrees' },
+  onRetainedGroupToggle,
 }: {
+  /**
+   * Where a group kept past the cap for its selected row sends its toggle,
+   * such as the host's More page. Without it the toggle expands as usual.
+   */
+  onRetainedGroupToggle?: (groupId: string) => void;
   /** Collapsed workspace projections retain menus and selection without drag registrations. */
   onEditorChange?: (groupId: string | null) => void;
   dragEnabled?: boolean;
@@ -546,12 +574,35 @@ export function CodeSidebarItemGroups({
   commands?: CodeSidebarItemGroupCommands;
   /** Receives this list's editor opener while it is mounted. */
   editorHandle?: CodeSidebarItemGroupEditorHandle;
+  /** A windowed list passes each top-level row's place in the whole list. */
   renderRow: (
     id: string,
     menu: WorktreeMenuItem[],
     nested: boolean,
+    position?: SidebarRowListPosition,
   ) => ReactNode;
   renderPreview: (id: string) => ReactNode;
+  /**
+   * Rows whose blocks a long list keeps rendered wherever it is scrolled
+   * (CAN-8077): a row waiting to be revealed, which then scrolls itself into
+   * view. The selected row's block, the block whose group editor is open and
+   * every block during a drag stay rendered as well.
+   */
+  keepRenderedItemIds?: readonly string[];
+  /**
+   * Render the blocks through a windowed list, which above 30 rows renders
+   * only those near the viewport (CAN-8077). Only a host whose rows keep
+   * nothing a request needs while they are off screen opts in: Cowork rows,
+   * for one, listen for their own invite requests. Fixed for the list's
+   * lifetime.
+   */
+  windowRows?: boolean;
+  /**
+   * Whether nothing is under way in the host's section, so a windowed list
+   * may leave out the blocks far from the viewport. The host decides with
+   * `sidebarSectionAtRest` (CAN-8136).
+   */
+  atRest?: boolean;
   onCreate: (groupId: string) => void;
   /**
    * Offer the create affordances on each group (header `+`, menu and editor
@@ -620,8 +671,58 @@ export function CodeSidebarItemGroups({
   const editorReturnFocusRef = useRef<HTMLElement | null>(null);
   const [editorId, setEditorId] = useState<string | null>(null);
   const [editorItemId, setEditorItemId] = useState<string | null>(null);
+  // The row an editor opened from stays rendered while it is open. Let go
+  // a commit after it closes, once focus has gone back: a row focus went
+  // back to stays rendered as the focused row.
+  useEffect(() => {
+    if (editorId === null && editorItemId !== null) setEditorItemId(null);
+  }, [editorId, editorItemId]);
+  // Every group whose header editor is open stays rendered, each until its
+  // own editor closes, which a pending save holds open: scrolling never
+  // unmounts an editor with its draft, though another group's opens.
+  const [editingGroupIds, setEditingGroupIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const onEditorChangeRef = useRef(onEditorChange);
+  onEditorChangeRef.current = onEditorChange;
+  // One stable callback per block, so an editor's mount effect runs once.
+  const editorChangeCallbacks = useRef(
+    new Map<string, (groupId: string | null) => void>(),
+  );
+  const editorChangeFor = (
+    blockId: string,
+  ): ((groupId: string | null) => void) => {
+    const existing = editorChangeCallbacks.current.get(blockId);
+    if (existing) return existing;
+    const callback = (groupId: string | null): void => {
+      setEditingGroupIds((previous) => {
+        if (previous.has(blockId) === (groupId !== null)) return previous;
+        const next = new Set(previous);
+        if (groupId === null) next.delete(blockId);
+        else next.add(blockId);
+        return next;
+      });
+      onEditorChangeRef.current?.(groupId);
+    };
+    editorChangeCallbacks.current.set(blockId, callback);
+    return callback;
+  };
+  const keptItemIds = new Set<string>(keepRenderedItemIds);
+  if (selectedItemId !== undefined) keptItemIds.add(selectedItemId);
+  if (editorItemId !== null) keptItemIds.add(editorItemId);
   const [source, setSource] = useState<Source | null>(null);
   const [overZone, setOverZone] = useState<Zone | null>(null);
+  // Where a keyboard move would land now; its slot's row stays rendered, and
+  // its indicator is found once that row has registered its drop zones.
+  const [keyboardDrop, setKeyboardDrop] = useState<SidebarItemGroupDrop | null>(
+    null,
+  );
+  // A drag keeps the window rather than rendering every row (CAN-8077): the
+  // moving row stays rendered, rows scrolled into view register their zones
+  // as they mount, and a keyboard move keeps its slot's row.
+  if (source !== null && source.kind !== 'group') keptItemIds.add(source.id);
+  const keyboardAnchorId = keyboardDrop?.before ?? keyboardDrop?.after;
+  if (keyboardAnchorId !== undefined) keptItemIds.add(keyboardAnchorId);
   const over = overZone?.id ?? null;
   // A group lands only beside whole blocks, never among another group's rows.
   const groupDrag = source?.kind === 'group';
@@ -631,6 +732,7 @@ export function CodeSidebarItemGroups({
     setEditorItemId(null);
     setSource(null);
     setOverZone(null);
+    setKeyboardDrop(null);
   }
   const childTarget = useRef<string | null>(null);
   const keyboardState = useRef<SidebarItemGroupKeyboardDragState | null>(null);
@@ -805,23 +907,47 @@ export function CodeSidebarItemGroups({
       ? stepSidebarItemGroupKeyboardDrag(blocks, active, mode, next.state, ' ')
           .drop
       : null;
-    setOverZone(
-      preview
-        ? ([...zones.values()].find(
-            (zone) =>
-              zone.target.kind !== 'child' &&
-              (active.kind !== 'group' || zone.target.kind === 'block') &&
-              JSON.stringify(
-                resolveSidebarItemGroupDrop(blocks, active, zone.target, mode),
-              ) === JSON.stringify(preview),
-          ) ?? null)
-        : null,
-    );
+    setKeyboardDrop(preview);
+    if (preview === null) setOverZone(null);
     if (next.drop) {
       if (active.kind === 'item') moveItem(active.id, next.drop);
       else commands?.moveGroup(active.id, next.drop);
     }
   };
+  // After the commit that rendered the slot's row, and again for a few
+  // frames while a group that just mounted renders its rows through its own
+  // list: the slot's zones are known only then. A row's edge draws the line,
+  // so it wins over a block edge, and either over a group's inside.
+  useLayoutEffect(() => {
+    if (keyboardDrop === null || source === null || source.kind === 'child')
+      return undefined;
+    const view = rootRef.current?.ownerDocument.defaultView;
+    let frame = 0;
+    const resolve = (framesLeft: number): void => {
+      const matching = [...zones.values()].filter(
+        (candidate) =>
+          candidate.target.kind !== 'child' &&
+          (source.kind !== 'group' || candidate.target.kind === 'block') &&
+          JSON.stringify(
+            resolveSidebarItemGroupDrop(blocks, source, candidate.target, mode),
+          ) === JSON.stringify(keyboardDrop),
+      );
+      const zone =
+        matching.find((candidate) => candidate.target.kind === 'row') ??
+        matching.find((candidate) => candidate.target.kind === 'block') ??
+        matching[0] ??
+        null;
+      setOverZone((previous) => (previous?.id === zone?.id ? previous : zone));
+      if (zone?.target.kind !== 'row' && framesLeft > 0 && view)
+        frame = view.requestAnimationFrame(() => {
+          resolve(framesLeft - 1);
+        });
+    };
+    resolve(KEYBOARD_ZONE_FRAMES);
+    return (): void => {
+      view?.cancelAnimationFrame(frame);
+    };
+  });
   // The pinned copy that opened the editor, if any: its flow row is inert
   // while covered, so focus returns to the copy's menu button instead.
   const editorPinSurface = useRef<'pin-top' | 'pin-bottom' | null>(null);
@@ -907,7 +1033,12 @@ export function CodeSidebarItemGroups({
                   ) ?? element;
               }}
             >
-              {renderRow(id, child ? [] : menuFor(block, id), child)}
+              {renderRow(
+                id,
+                child ? [] : menuFor(block, id),
+                child,
+                child ? undefined : rowPositions.get(id),
+              )}
             </div>
           </WorktreeSortableStateContext.Provider>
         );
@@ -950,7 +1081,12 @@ export function CodeSidebarItemGroups({
               data-testid="worktree-nesting-rail"
             />
           )}
-          {renderRow(id, child ? [] : menuFor(block, id), child)}
+          {renderRow(
+            id,
+            child ? [] : menuFor(block, id),
+            child,
+            child ? undefined : rowPositions.get(id),
+          )}
           <DropZone
             zone={before}
             position="before"
@@ -1023,11 +1159,114 @@ export function CodeSidebarItemGroups({
       ? (resolveSidebarItemGroupDrop(blocks, source, overTarget, mode)
           ?.groupId ?? null)
       : null;
+  // A windowed list renders its blocks through one path at any length, so
+  // nothing remounts as it grows past 30 rows; above that it renders only
+  // the blocks near the viewport (CAN-8077). Each row gets its place among
+  // every top-level row, wherever its block is. An expanded group renders
+  // every one of its rows.
+  const rootIds = blocks.flatMap((block) =>
+    block.units
+      .filter((unit) => block.visibleItemIds.includes(unit.rootId))
+      .map((unit) => unit.rootId),
+  );
+  const rowPositions = new Map<string, SidebarRowListPosition>();
+  if (windowRows)
+    rootIds.forEach((id, index) => {
+      rowPositions.set(id, { setSize: rootIds.length, posInSet: index + 1 });
+    });
+  // One block: a group with its rows, or a run of ungrouped rows.
+  const renderBlock = (block: SidebarItemGroupBlock): ReactNode => {
+    const rows = (
+      <>
+        {block.units.map((unit) => renderUnit(block, unit))}
+        {block.group && !block.group.collapsed && block.units.length === 0 && (
+          <div
+            className={`py-1 ${SIDEBAR_ROW_TEXT_INSET_CLASSNAME} pr-2 text-s fg-quaternary`}
+            data-testid="sidebar-item-group-empty"
+          >
+            Nothing in this group
+          </div>
+        )}
+      </>
+    );
+    const children =
+      itemGap === 'none' ? (
+        rows
+      ) : (
+        <div
+          className={`flex flex-col ${SIDEBAR_ROW_GAP_CLASS_NAMES[itemGap]}`}
+        >
+          {rows}
+        </div>
+      );
+    if (!block.group)
+      return (
+        <div key={block.id} className="relative">
+          {children}
+          {edgeZones(block)}
+        </div>
+      );
+    sources.set(`group:${block.id}`, { kind: 'group', id: block.id });
+    const inside = register({
+      kind: 'collapsed-group',
+      groupId: block.id,
+      third: 'inside',
+    });
+    const color = sidebarItemGroupColor(block.group.color);
+    const highlighted = dropGroupId === block.id;
+    return (
+      <SidebarGroupDropSurface
+        key={block.id}
+        data-sidebar-group-block={block.id}
+        data-drop-target={highlighted || undefined}
+        style={
+          highlighted
+            ? {
+                backgroundColor: `color-mix(in srgb, ${color} 14%, transparent)`,
+              }
+            : undefined
+        }
+      >
+        <GroupContainer
+          block={block}
+          groups={groups}
+          unitLabel={unitLabel}
+          commands={commands}
+          onReadOnlyToggle={toggleReadOnly}
+          onRetainedToggle={onRetainedGroupToggle}
+          onEditorChange={editorChangeFor(block.id)}
+          onCreate={onCreate}
+          canCreate={canCreate}
+          onKeyboard={keyboard}
+          mode={mode}
+          status={renderStatus(block)}
+        >
+          {children}
+        </GroupContainer>
+        {dragEnabled && (
+          // The header and any space between rows add to the group's end;
+          // only the thin edges outside it place a row beside the group.
+          <DropZone
+            zone={inside}
+            position="inside"
+            active={rowDrop}
+            selected={over === inside.id}
+          />
+        )}
+        {block.units.length > 0 && edgeZones(block)}
+      </SidebarGroupDropSurface>
+    );
+  };
   return (
     <DndContext
       sensors={sensors}
       collisionDetection={pointerWithin}
       onDragStart={({ active }): void => {
+        // A keyboard move is ours, not dnd-kit's, so a pointer drag can start
+        // during one: it takes over, and the keyboard move's slot goes.
+        keyboardState.current = null;
+        setKeyboardDrop(null);
+        setOverZone(null);
         setSource(sources.get(String(active.id)) ?? null);
       }}
       onDragOver={({ over }): void =>
@@ -1036,12 +1275,14 @@ export function CodeSidebarItemGroups({
       onDragCancel={(): void => {
         setSource(null);
         setOverZone(null);
+        setKeyboardDrop(null);
       }}
       onDragEnd={({ over }): void => {
         const zone = over ? zones.get(String(over.id)) : undefined;
         if (source && zone) apply(source, zone);
         setSource(null);
         setOverZone(null);
+        setKeyboardDrop(null);
       }}
     >
       <div
@@ -1049,89 +1290,30 @@ export function CodeSidebarItemGroups({
         className={`flex min-w-0 flex-col ${SIDEBAR_ROW_GAP_CLASS_NAMES[rowGap]}`}
         data-testid="sidebar-code-item-groups"
       >
-        {blocks.map((block): ReactNode => {
-          const rows = (
-            <>
-              {block.units.map((unit) => renderUnit(block, unit))}
-              {block.group &&
-                !block.group.collapsed &&
-                block.units.length === 0 && (
-                  <div
-                    className={`py-1 ${SIDEBAR_ROW_TEXT_INSET_CLASSNAME} pr-2 text-s fg-quaternary`}
-                    data-testid="sidebar-item-group-empty"
-                  >
-                    Nothing in this group
-                  </div>
-                )}
-            </>
-          );
-          const children =
-            itemGap === 'none' ? (
-              rows
-            ) : (
-              <div
-                className={`flex flex-col ${SIDEBAR_ROW_GAP_CLASS_NAMES[itemGap]}`}
-              >
-                {rows}
-              </div>
-            );
-          if (!block.group)
-            return (
-              <div key={block.id} className="relative">
-                {children}
-                {edgeZones(block)}
-              </div>
-            );
-          sources.set(`group:${block.id}`, { kind: 'group', id: block.id });
-          const inside = register({
-            kind: 'collapsed-group',
-            groupId: block.id,
-            third: 'inside',
-          });
-          const color = sidebarItemGroupColor(block.group.color);
-          const highlighted = dropGroupId === block.id;
-          return (
-            <SidebarGroupDropSurface
-              key={block.id}
-              data-sidebar-group-block={block.id}
-              data-drop-target={highlighted || undefined}
-              style={
-                highlighted
-                  ? {
-                      backgroundColor: `color-mix(in srgb, ${color} 14%, transparent)`,
-                    }
-                  : undefined
-              }
-            >
-              <GroupContainer
-                block={block}
-                groups={groups}
-                unitLabel={unitLabel}
-                commands={commands}
-                onReadOnlyToggle={toggleReadOnly}
-                onEditorChange={onEditorChange}
-                onCreate={onCreate}
-                canCreate={canCreate}
-                onKeyboard={keyboard}
-                mode={mode}
-                status={renderStatus(block)}
-              >
-                {children}
-              </GroupContainer>
-              {dragEnabled && (
-                // The header and any space between rows add to the group's end;
-                // only the thin edges outside it place a row beside the group.
-                <DropZone
-                  zone={inside}
-                  position="inside"
-                  active={rowDrop}
-                  selected={over === inside.id}
-                />
-              )}
-              {block.units.length > 0 && edgeZones(block)}
-            </SidebarGroupDropSurface>
-          );
-        })}
+        <SidebarRowsList
+          role="presentation"
+          rowKeys={blocks.map((block) => block.id)}
+          rowCount={rootIds.length}
+          renderAll={!atRest}
+          windowed={windowRows}
+          keepRenderedKeys={blocks
+            .filter(
+              (block) =>
+                block.id === editorId ||
+                editingGroupIds.has(block.id) ||
+                block.id === keyboardDrop?.groupId ||
+                (source?.kind === 'group' && block.id === source.id) ||
+                block.units.some((unit) =>
+                  unit.itemIds.some((id) => keptItemIds.has(id)),
+                ),
+            )
+            .map((block) => block.id)}
+          rowGap={rowGap}
+          renderRow={(index): ReactNode => {
+            const block = blocks[index];
+            return block === undefined ? null : renderBlock(block);
+          }}
+        />
         <div className="sr-only" role="status" aria-live="polite">
           {source
             ? `Moving ${source.kind === 'group' ? 'group' : movingLabel}. Use arrows to choose a destination, Space to drop, Escape to cancel.`

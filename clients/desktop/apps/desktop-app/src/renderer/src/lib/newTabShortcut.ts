@@ -23,6 +23,7 @@ import {
   type NewTabSurfaceKind,
 } from '@/lib/newTabSurface';
 import { isInAppBrowserAvailable } from '@/lib/remote-control/in-app-browser-availability';
+import { pairedTaskBlocksCommand } from '@/lib/panels/paired-computer-support';
 import { useBrowserStore } from '@/stores/browserStore';
 import { getWorkspaceLayoutMode } from '@/stores/workspaceLayoutModeStore';
 import {
@@ -159,10 +160,17 @@ export function runNewTabShortcut(
     target,
     activePanelKind: getActivePanelKind(panelKey),
   });
-  // A window that shows another computer cannot open a Browser tab: the
-  // chord falls back to the surface's primary tab type, as elsewhere.
+  // A window that shows another computer cannot open a Browser tab, and a
+  // task on another computer has no terminal or Browser here yet (CAN-7769):
+  // the chord falls back to the surface's primary tab type, as elsewhere.
   const surface =
-    resolved === 'browser' && !isInAppBrowserAvailable() ? 'chat' : resolved;
+    (resolved === 'browser' &&
+      (!isInAppBrowserAvailable() ||
+        pairedTaskBlocksCommand('new-browser-tab', projectId))) ||
+    (resolved === 'terminal' &&
+      pairedTaskBlocksCommand('new-terminal-tab', projectId))
+      ? 'chat'
+      : resolved;
 
   if (surface === 'terminal') {
     // Keep the terminal panel visible/focused, then ask the mounted surface

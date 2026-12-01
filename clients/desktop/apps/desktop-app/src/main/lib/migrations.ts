@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import {
+  MIGRATION_LEDGER_VERSION,
+  readMigrationLedgerFile,
+  type MigrationLedgerState,
+} from '@canopy/core-runtime/node/preferences/migration-ledger';
 import { pruneDamagedCopies } from '@canopy/execution-engine/node/lib/damaged-copies';
 import {
   createDirectoryDurably,
@@ -18,20 +23,12 @@ import {
 } from './migrations-file-paths';
 import { getMigrationsFilePath } from './paths';
 import { reportStartupStepFailure } from './startup-step';
-import { isErrnoException, isRecord } from './type-guards';
-
-const MIGRATION_STATE_VERSION = 1;
 
 const MIGRATIONS_WRITER: AdmittedWriterTarget = {
   namespace: 'startup_migrations',
   writer: 'electron_main',
   module: 'main/lib/migrations',
 };
-
-type MigrationState = { version: typeof MIGRATION_STATE_VERSION } & Record<
-  string,
-  unknown
->;
 
 export type MigrationLedgerUnavailableReason = 'damaged' | 'newer_version';
 
@@ -51,45 +48,6 @@ export class MigrationLedgerUnavailableError extends Error {
     );
     this.name = 'MigrationLedgerUnavailableError';
     this.reason = reason;
-  }
-}
-
-type LedgerFile =
-  | { kind: 'missing' }
-  | { kind: 'ready'; state: MigrationState; bytes: Buffer }
-  | { kind: 'damaged'; bytes: Buffer }
-  | { kind: 'newer' };
-
-function parseLedger(bytes: Buffer): LedgerFile {
-  let value: unknown;
-  try {
-    value = JSON.parse(bytes.toString('utf8'));
-  } catch {
-    return { kind: 'damaged', bytes };
-  }
-  if (!isRecord(value)) return { kind: 'damaged', bytes };
-  if ('version' in value && value.version !== MIGRATION_STATE_VERSION) {
-    const newer =
-      typeof value.version === 'number' &&
-      Number.isInteger(value.version) &&
-      value.version > MIGRATION_STATE_VERSION;
-    return newer ? { kind: 'newer' } : { kind: 'damaged', bytes };
-  }
-  return {
-    kind: 'ready',
-    state: { version: MIGRATION_STATE_VERSION, ...value },
-    bytes,
-  };
-}
-
-async function readLedgerFile(filePath: string): Promise<LedgerFile> {
-  try {
-    return parseLedger(await readFile(filePath));
-  } catch (error) {
-    if (isErrnoException(error) && error.code === 'ENOENT') {
-      return { kind: 'missing' };
-    }
-    throw error;
   }
 }
 
@@ -153,7 +111,7 @@ async function confirmLastGood(filePath: string, bytes: Buffer): Promise<void> {
   if (confirmedLastGood.get(filePath)?.equals(bytes)) return;
   const lastGoodPath = createMigrationsLastGoodPath(filePath);
   try {
-    const lastGood = await readLedgerFile(lastGoodPath);
+    const lastGood = await readMigrationLedgerFile(lastGoodPath);
     if (lastGood.kind !== 'ready' || !lastGood.bytes.equals(bytes)) {
       await writeLedgerFile(lastGoodPath, bytes);
     }
@@ -198,17 +156,19 @@ async function keepDamagedCopy(filePath: string, bytes: Buffer): Promise<void> {
  * A damaged primary stays in place until the restore is installed, so a
  * restart never reads an empty ledger in its place.
  */
-async function loadLedger(filePath: string): Promise<MigrationState> {
-  const primary = await readLedgerFile(filePath);
+async function loadLedger(filePath: string): Promise<MigrationLedgerState> {
+  const primary = await readMigrationLedgerFile(filePath);
   if (primary.kind === 'ready') {
     await confirmLastGood(filePath, primary.bytes);
     return primary.state;
   }
   if (primary.kind === 'newer') throw unavailable(filePath, 'newer_version');
 
-  const lastGood = await readLedgerFile(createMigrationsLastGoodPath(filePath));
+  const lastGood = await readMigrationLedgerFile(
+    createMigrationsLastGoodPath(filePath),
+  );
   if (primary.kind === 'missing' && lastGood.kind === 'missing') {
-    return { version: MIGRATION_STATE_VERSION };
+    return { version: MIGRATION_LEDGER_VERSION };
   }
   if (primary.kind === 'damaged')
     await keepDamagedCopy(filePath, primary.bytes);

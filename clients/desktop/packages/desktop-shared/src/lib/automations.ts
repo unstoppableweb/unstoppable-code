@@ -297,6 +297,12 @@ function humanFieldName(name: FieldSpec['name']): string {
 const MAX_LOOKAHEAD_YEARS = 5;
 const MINUTE_MS = 60 * 1000;
 
+/** How far, in minutes, a lookup checks for a run by default (five years). */
+export const CRON_LOOKAHEAD_MINUTES = MAX_LOOKAHEAD_YEARS * 366 * 24 * 60;
+
+/** The refusal for a cron with no run within {@link CRON_LOOKAHEAD_MINUTES}. */
+export const CRON_NO_FUTURE_RUNS = 'Scheduled trigger has no future runs.';
+
 /**
  * Compute the next moment after `after` that matches `expression`, or `null`
  * when no occurrence exists in the next {@link MAX_LOOKAHEAD_YEARS} years.
@@ -304,11 +310,18 @@ const MINUTE_MS = 60 * 1000;
  * The implementation steps minute-by-minute through local wall-clock time
  * (via `Date.getXxx()`), which naturally inherits Node's local-timezone DST
  * rules: spring-forward gaps cannot match because the underlying `Date`
- * never reports the missing wall-clock minute, while fall-back overlaps
- * match a single real-time minute (the scheduler is responsible for the
- * second-occurrence dedupe via run keys).
+ * never reports the missing wall-clock minute, while in a fall-back overlap
+ * each pass is its own real-time minute and each can match.
+ *
+ * `withinMinutes` bounds the lookup, from the minute after `after`, for a
+ * caller that scans in steps (a preview); the default is
+ * {@link CRON_LOOKAHEAD_MINUTES}.
  */
-export function getNextCronRun(expression: string, after: Date): Date | null {
+export function getNextCronRun(
+  expression: string,
+  after: Date,
+  withinMinutes: number = CRON_LOOKAHEAD_MINUTES,
+): Date | null {
   const parsed = parseFiveFieldCron(expression);
   if ('error' in parsed) {
     return null;
@@ -316,19 +329,25 @@ export function getNextCronRun(expression: string, after: Date): Date | null {
   if (!(after instanceof Date) || Number.isNaN(after.getTime())) {
     return null;
   }
-  return advanceToNextCronMatch(parsed, after);
+  return advanceToNextCronMatch(parsed, after, withinMinutes);
 }
 
-function advanceToNextCronMatch(parsed: ParsedCron, after: Date): Date | null {
-  // Start at the next whole local minute strictly after `after`. We bump the
-  // candidate forward to the top of the next minute so the helper never
-  // returns the same moment it was given.
-  const candidate = new Date(after.getTime());
-  candidate.setSeconds(0, 0);
-  candidate.setTime(candidate.getTime() + MINUTE_MS);
+function advanceToNextCronMatch(
+  parsed: ParsedCron,
+  after: Date,
+  withinMinutes: number,
+): Date | null {
+  // Start at the next whole minute strictly after `after`, counted on the
+  // clock's instants, not its local fields: in the hour a fall-back clock
+  // change repeats, setting local seconds can land in the hour's first pass,
+  // an hour before `after`. Each later candidate is a minute on, so every
+  // instant after `after` is checked once, in order, and a local time the
+  // change repeats matches on each pass.
+  const candidate = new Date(
+    Math.floor(after.getTime() / MINUTE_MS) * MINUTE_MS + MINUTE_MS,
+  );
 
-  const limit =
-    candidate.getTime() + MAX_LOOKAHEAD_YEARS * 366 * 24 * 60 * MINUTE_MS;
+  const limit = candidate.getTime() + withinMinutes * MINUTE_MS;
 
   while (candidate.getTime() <= limit) {
     if (matchesCronAtLocalTime(parsed, candidate)) {
@@ -596,7 +615,7 @@ export function validateAutomationTrigger(trigger: unknown): string | null {
       return parsed.error;
     }
     if (getNextCronRun(trigger.expression, new Date()) === null) {
-      return 'Scheduled trigger has no future runs.';
+      return CRON_NO_FUTURE_RUNS;
     }
     return null;
   }
@@ -1445,6 +1464,31 @@ export function normalizeAutomationDependencies(
   return pipelines.length > 0 ? { pipelines } : undefined;
 }
 
+const ARTIFACT_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * CAN-8019: an `artifactRepublish` request is `{ artifactId }` (a UUID), or
+ * `null` to turn it off. The stored binding's other fields are main-written,
+ * so a request carrying any of them, or any other key, is refused.
+ */
+export function validateAutomationArtifactRepublishRequest(
+  input: unknown,
+): string | null {
+  if (input === undefined || input === null) return null;
+  if (!isPlainObject(input))
+    return 'Automation artifactRepublish must be an object or null.';
+  const keys = Object.keys(input);
+  if (keys.length !== 1 || keys[0] !== 'artifactId')
+    return 'Automation artifactRepublish accepts only artifactId.';
+  if (
+    typeof input.artifactId !== 'string' ||
+    !ARTIFACT_ID_PATTERN.test(input.artifactId)
+  )
+    return 'Automation artifactRepublish.artifactId must be an artifact id.';
+  return null;
+}
+
 export function validateAutomationCreateRequest(input: unknown): string | null {
   if (!isPlainObject(input)) {
     return 'Automation request must be an object.';
@@ -1491,7 +1535,7 @@ export function validateAutomationCreateRequest(input: unknown): string | null {
     );
     if (!result.ok) return result.error;
   }
-  return null;
+  return validateAutomationArtifactRepublishRequest(input.artifactRepublish);
 }
 
 /**

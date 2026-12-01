@@ -11,10 +11,7 @@ import type {
   WorkspaceConfigFile,
   WorkspaceIndexEntry,
 } from '@canopy/desktop-shared/types';
-import {
-  CanopyOperationError,
-  type CanopyHandlerContext,
-} from '@canopy/core-runtime';
+import type { CanopyHandlerContext } from '@canopy/core-runtime';
 import {
   readAllSidebarItems,
   readAllSidebarItemsSnapshot,
@@ -73,6 +70,7 @@ import {
   type CoreWorkspaceResourceProjection,
   type CoreWorkspaceSelection,
   type CoreWorkspaceSidebarRead,
+  unservedCoreWorkspaceRevision,
 } from '@canopy/core-runtime/node/workspace/core-workspace-projection';
 import {
   createCoreReadSnapshotStore,
@@ -577,7 +575,7 @@ export function readWorktreeRevisionEvidence(
     workspaceCapture(workspaceId, ['worktrees']),
     async (view) => {
       const { worktrees, detail } = await readWorktrees(services, workspaceId);
-      const worktree = worktrees.find((entry) => entry.id === worktreeId);
+      const worktree = worktrees.find((entry) => entry.uuid === worktreeId);
       if (!worktree) return null;
       const provenance = withSelectionProvenance(
         detail,
@@ -673,17 +671,7 @@ export function createCoreWorkspaceAdapter(
     'core.workspace.get': async (
       params: CanopyQueryParams<'core.workspace.get'>,
     ): Promise<CanopyQueryResult<'core.workspace.get'>> => {
-      // A cloud project's settings revision (CAN-6093); desktop advertises none.
-      if (params.revision !== undefined)
-        throw new CanopyOperationError({
-          kind: 'capability_unavailable',
-          message: 'Desktop workspaces do not serve this revision.',
-          details: { unsupported: ['revision'], reason: 'unserved' },
-          retry: {
-            kind: 'after_refresh',
-            resource: 'core.runtime.manifest.get',
-          },
-        });
+      if (params.revision !== undefined) throw unservedCoreWorkspaceRevision();
       checkCoreWorkspaceGetParams(params, LOCAL_DESKTOP_AUTHORITY_ID);
       const { workspaceId } = params;
       return withReadView(
@@ -838,7 +826,7 @@ export function createCoreWorkspaceAdapter(
               workspaceId,
             );
             const worktree = worktrees.find(
-              (entry) => entry.id === params.worktreeId,
+              (entry) => entry.uuid === params.worktreeId,
             );
             if (!worktree) throw worktreeNotFound();
             const selection = selectCoreWorktreeGet(workspaceId, worktree);

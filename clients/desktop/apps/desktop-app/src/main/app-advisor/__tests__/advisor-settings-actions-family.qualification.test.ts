@@ -224,14 +224,12 @@ describe('App Advisor settings actions in main (CAN-6004)', () => {
         patch: { claudeMaxTurns: 40 },
       },
     ]);
-    await h.route({ type: 'settings.set_navigation_mode', mode: 'work' });
     await h.route({
       type: 'settings.set_profile_role',
       role: 'other',
       roleDetail: 'Sculptor',
     });
     expect(updates.slice(1)).toEqual([
-      { namespace: 'navigation', expectedRevision: 1, patch: { mode: 'work' } },
       {
         namespace: 'profile',
         expectedRevision: 1,

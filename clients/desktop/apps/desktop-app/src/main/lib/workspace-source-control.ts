@@ -26,8 +26,9 @@ import { WORKSPACE_MANIFEST_STORAGE, withStorageAdmission } from './w5-storage';
 import { pipelineHookBindingsEnabled } from './workspace-source-record-policy';
 import { w5LifecycleReceiptCaller, type W5WireCall } from './w5-wire-call';
 import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { restoreWorkspaceRootInstructions } from '@canopy/core-runtime/node/workspace/workspace-instructions';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
   isHookTriggerName,
   normalizeHookInputMap,
@@ -441,7 +442,7 @@ async function repairExistingWorkspaceRootWorktreesWithoutOperationLock(
   for (const worktree of worktrees) {
     const worktreeRoot = getWorkspaceWorktreeRootRepoDir(
       workspaceId,
-      worktree.id,
+      worktree.uuid,
     );
     if (!(await pathExists(worktreeRoot))) {
       continue;
@@ -450,14 +451,13 @@ async function repairExistingWorkspaceRootWorktreesWithoutOperationLock(
     try {
       await repairExistingWorkspaceRootWorktree(
         workspaceId,
-        worktree.id,
-        worktree.branchName.trim() || worktree.id,
+        worktree.uuid,
+        worktree.branchName.trim() || worktreeNameOf(worktree),
         referenceRepoPath,
       );
     } catch (error) {
-      failures.push(
-        `${worktree.id}: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      const detail = error instanceof Error ? error.message : String(error);
+      failures.push(`${worktreeNameOf(worktree)}: ${detail}`);
     }
   }
 
@@ -710,7 +710,7 @@ async function repairExistingWorkspaceRootWorktree(
     return;
   }
 
-  const shelvedDir = await shelveWorkspaceRootEntries(worktreeRoot, worktreeId);
+  const shelvedDir = await shelveWorkspaceRootEntries(worktreeRoot);
   try {
     await createWorktree(referenceRepoPath, worktreeRoot, branchName);
     await restoreShelvedWorkspaceRootEntries(worktreeRoot, shelvedDir);
@@ -737,7 +737,6 @@ async function repairExistingWorkspaceRootWorktree(
 
 async function shelveWorkspaceRootEntries(
   worktreeRoot: string,
-  worktreeId: string,
 ): Promise<string | null> {
   if (!(await pathExists(worktreeRoot))) {
     return null;
@@ -749,7 +748,11 @@ async function shelveWorkspaceRootEntries(
     return null;
   }
 
-  const shelvedDir = join(dirname(worktreeRoot), `.${worktreeId}-root-repair`);
+  // A sibling of the checkout, named after it.
+  const shelvedDir = join(
+    dirname(worktreeRoot),
+    `.${basename(worktreeRoot)}-root-repair`,
+  );
   await rm(shelvedDir, { recursive: true, force: true });
   await mkdir(shelvedDir, { recursive: true });
 

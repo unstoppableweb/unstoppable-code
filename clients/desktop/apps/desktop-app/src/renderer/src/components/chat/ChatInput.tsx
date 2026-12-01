@@ -1,4 +1,7 @@
+import { saveChatPluginSelections } from '@/lib/chatPluginSelectionSave';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import { mintFenceTokenFor } from '@/stores/chat/paired-computer/dispatch-fence';
+import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import { resumeFailureUserIndex } from '@canopy/protocol/session-recovery';
 import { SessionResumeNotice } from '@canopy/ui-shared/components';
 import { chatModelRecoveryTarget } from '@/lib/composerModelRecoveryTarget';
@@ -55,6 +58,10 @@ import {
   usePromptSuggestionStore,
 } from '@/stores/promptSuggestionStore';
 import { isClaudeTurnLimitMessage } from '@canopy/agent-transcript';
+import {
+  pairedModelWriteInFlight,
+  pairedPickerAutoOption,
+} from './paired-model-picker';
 import {
   ClaudeModStatusDrawer,
   ComposerWorkDrawer,
@@ -206,15 +213,20 @@ import {
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { queueDesktopTryItSelectionUpdate } from '@/lib/tryItContinuationRunner';
 import {
+  chatTabHasConversationContent,
   connectorScopeForOwner,
   connectorScopeWorkspaceId,
   getProjectConnectorScope,
   getProjectPluginDefaults,
   getProjectPluginTombstones,
+  usesStampedChatDefault,
 } from '@/stores/chat/tab-utils';
+import { NewChatModelReplacedNotice } from './NewChatModelReplacedNotice';
+import { useNewChatModelReplacement } from './useNewChatModelReplacement';
 import { inheritedDefaultLayers } from '@/lib/chatPluginEditing';
 import { brandText, getBrandSourceRepository } from '@/lib/brand';
 import { isCoworkChatTarget } from '@/lib/cowork';
+import { canRetryChatAntigravityDefault } from '@/stores/chat/context';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isWebCoreScope, webCoreLocalId } from '@/lib/chat-authority';
 import { loadPairedComputerModels } from '@/stores/chat/paired-computer';
@@ -318,6 +330,7 @@ import {
   type AttachmentMeta,
   type AgentModelConfig,
   type ChatAttachmentPromptContext,
+  type HandoffSummaryModelUnavailable,
   type ChatModel,
   type ModelHarness,
   type ChatTabPluginSelections,
@@ -350,6 +363,11 @@ import {
 } from '@/stores/chat/empty-completion';
 import { EmptyCompletionRecoveryNotice } from './EmptyCompletionRecoveryNotice';
 import { StoppedTurnResumeNotice } from './StoppedTurnResumeNotice';
+import { HandoffModelRepairNotice } from './HandoffModelRepairNotice';
+import {
+  HandoffModelUnavailableError,
+  handoffModelRepairOffersRetry,
+} from '@/lib/handoff-model-repair';
 import { InterruptedTurnResumeNotice } from './InterruptedTurnResumeNotice';
 import {
   dismissInterruptedTurnResume,
@@ -411,6 +429,7 @@ import { openClaudeModPluginDetails } from './open-claude-mod-plugin-details';
 import { ScheduledAutomationsNotice } from './ScheduledAutomationsNotice';
 import { TryItSignInBanner } from './TryItSignInBanner';
 import {
+  chatBannerKey,
   useAiCreditsBannerStore,
   useAiCreditsRoutingActive,
   useVisibleUsageLimitBanner,
@@ -576,6 +595,12 @@ import {
   type ChatInterfaceModeControl,
 } from './chatInterfaceModes';
 import { SelectionContextChips } from './SelectionContextChips';
+import { BotContextProjectChip } from '@canopy/ui-shared/components';
+import {
+  customBotIdForProject,
+  isCustomBotPrimaryChat,
+} from '@/lib/bots/bot-workspace';
+import { useBotComposerContextStore } from '@/stores/bots/botComposerContextStore';
 import {
   appendSelectionContextBlocks,
   INSERT_CHAT_TEXT_EVENT,
@@ -638,18 +663,28 @@ import {
 } from '@canopy/ui-shared';
 import {
   ComposerDrawer,
+  ComposerNoticeClaimed,
+  ComposerNoticeOverlayBoundary,
+  ComposerNoticeRank,
+  ComposerNoticeScope,
   ComposerNoticeStack,
   MessageEditCancelSave,
   ModelUnavailableNotice,
   PendingTurnSettingsHint,
   useCompactQueue,
+  useComposerNoticeSuspended,
 } from '@canopy/ui-shared/components';
 import {
+  canContinueOnOtherHarness,
   canSwitchChatProvider,
   describeLockedProviderReason,
   isContinuableHarnessPair,
+  type ContinuableTabLike,
 } from '@/lib/chatProviderLock';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { nextMsgId } from '@/stores/chat/ids';
+import { ChatStateNotices } from './ChatStateNotices';
 import { hasPendingQuestionForChat } from '@/stores/chat/pending-questions';
 import { isTabAiCreditsRouted } from '@/stores/chat/tab-utils';
 import { tabRequestedCodexSpeed } from '@/stores/chat/codex-speed';
@@ -1038,10 +1073,17 @@ function chatDefaultModel(
 export const ChatInput = memo(function ChatInput(
   props: ChatInputProps,
 ): JSX.Element {
+  // One composer notice at a time for this chat. A host that already
+  // scoped the chat (`ChatContent`, `WorktreeChatSurface`) passes the same
+  // key, so this reuses its slot.
   return (
-    <ComposerTipArbiterProvider>
-      <ChatInputContent {...props} />
-    </ComposerTipArbiterProvider>
+    <ComposerNoticeScope
+      scopeKey={props.tab?.id ?? props.targetOverride?.chatId ?? 'chat-input'}
+    >
+      <ComposerTipArbiterProvider>
+        <ChatInputContent {...props} />
+      </ComposerTipArbiterProvider>
+    </ComposerNoticeScope>
   );
 });
 
@@ -1321,6 +1363,10 @@ function ChatInputContent({
     useShallow((s) =>
       modelChangeKey ? s.pendingModelChanges[modelChangeKey] : undefined,
     ),
+  );
+  // A paired computer's model change or Auto patch on its way (CAN-8345).
+  const pairedWriteInFlight = useChatStore((s) =>
+    pairedModelWriteInFlight(s, modelChangeKey),
   );
   const panelPlacement = usePanelPlacement();
   const openSettings = useNavigationStore((s) => s.openSettings);
@@ -1996,40 +2042,101 @@ function ChatInputContent({
     canSwitchProviderInPlace(lockedProvider, switchProbeProvider)
       ? switchProbeProvider
       : undefined;
+  // `lockedProvider` already encodes "this tab has conversation state", which
+  // is the only thing `getLockedProvider` reads `messages` for.
+  const continueSourceView = useMemo(
+    (): ContinuableTabLike => ({
+      messages: { length: 1 },
+      // The existing active-composer selector projects only the count. This
+      // keeps queued turns live without adding another store subscription and
+      // tab scan to every mounted composer.
+      queuedMessages: { length: tab?.queuedMessageCount ?? 0 },
+      providerType: lockedProvider,
+      ...(tab?.readOnly ? { readOnly: true } : {}),
+      ...(tab?.status ? { status: tab.status } : {}),
+      ...(tab?.interfaceMode ? { interfaceMode: tab.interfaceMode } : {}),
+      ...(tab?.pendingPlanExit ? { pendingPlanExit: tab.pendingPlanExit } : {}),
+      ...(hasUnansweredQuestion ? { hasUnansweredQuestion: true } : {}),
+    }),
+    [
+      hasUnansweredQuestion,
+      lockedProvider,
+      tab?.interfaceMode,
+      tab?.pendingPlanExit,
+      tab?.queuedMessageCount,
+      tab?.readOnly,
+      tab?.status,
+    ],
+  );
   const continueEligibility = useMemo(() => {
     if (!continueTargetProvider) return undefined;
-    // `lockedProvider` already encodes "this tab has conversation state", which
-    // is the only thing `getLockedProvider` reads `messages` for.
     return canSwitchChatProvider(
-      {
-        messages: { length: 1 },
-        // The existing active-composer selector projects only the count. This
-        // keeps queued turns live without adding another store subscription and
-        // tab scan to every mounted composer.
-        queuedMessages: { length: tab?.queuedMessageCount ?? 0 },
-        providerType: lockedProvider,
-        ...(tab?.readOnly ? { readOnly: true } : {}),
-        ...(tab?.status ? { status: tab.status } : {}),
-        ...(tab?.interfaceMode ? { interfaceMode: tab.interfaceMode } : {}),
-        ...(tab?.pendingPlanExit
-          ? { pendingPlanExit: tab.pendingPlanExit }
-          : {}),
-        ...(hasUnansweredQuestion ? { hasUnansweredQuestion: true } : {}),
-      },
+      continueSourceView,
       continueTargetProvider,
       composerProjectId,
     );
+  }, [composerProjectId, continueSourceView, continueTargetProvider]);
+  // A custom Bot's Primary never switches in place: on Claude and Codex it
+  // continues in a new chat, its handoff, which main makes the Primary
+  // (CAN-7402). Undefined for every other chat.
+  const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  const composerTabIsPrimary = useChatTabRenderState(
+    composerChatTarget,
+    ({ tab: storeTab }) => hasComposerChatId && storeTab?.role === 'primary',
+  );
+  // The project chip a custom Bot's Primary composer offers (BOTS-09).
+  const composerContextProject = useBotComposerContextStore((state) =>
+    composerTabIsPrimary === true &&
+    botsEnabled &&
+    composerProjectId !== undefined &&
+    customBotIdForProject(composerProjectId) !== null
+      ? state.contexts[composerProjectId]
+      : undefined,
+  );
+  const primaryHandoffEligibility = useMemo(() => {
+    if (
+      composerTabIsPrimary !== true ||
+      continueTargetProvider === undefined ||
+      !isContinuableHarnessPair(lockedProvider, continueTargetProvider)
+    )
+      return undefined;
+    return canContinueOnOtherHarness(
+      { ...continueSourceView, role: 'primary' },
+      continueTargetProvider,
+      composerProjectId,
+      { worktreeId: composerWorktreeId, botsEnabled },
+    );
   }, [
+    botsEnabled,
     composerProjectId,
+    composerTabIsPrimary,
+    composerWorktreeId,
+    continueSourceView,
     continueTargetProvider,
-    hasUnansweredQuestion,
     lockedProvider,
-    tab?.interfaceMode,
-    tab?.pendingPlanExit,
-    tab?.queuedMessageCount,
-    tab?.readOnly,
-    tab?.status,
   ]);
+  // Whether a pick of `picked` opens the switch dialog: an in-place switch,
+  // or a Bot Primary's handoff (Claude and Codex only).
+  const opensProviderChangeDialog = useCallback(
+    (picked: AgentProviderType): boolean =>
+      lockedProvider !== undefined &&
+      ((continueEligibility?.ok === true &&
+        canSwitchProviderInPlace(lockedProvider, picked)) ||
+        (primaryHandoffEligibility?.ok === true &&
+          isContinuableHarnessPair(lockedProvider, picked))),
+    [continueEligibility, lockedProvider, primaryHandoffEligibility],
+  );
+  // A transient block (busy, queued, a pending plan) explains the locked rows;
+  // a Bot Primary reads its handoff's.
+  const providerChangeEligibility =
+    primaryHandoffEligibility ?? continueEligibility;
+  const providerChangeBlock =
+    providerChangeEligibility?.ok === false &&
+    providerChangeEligibility.code !== 'not-continuable'
+      ? providerChangeEligibility.reason
+      : undefined;
+  // The dialog of a Bot Primary offers only its handoff, never a switch.
+  const continueIsPrimaryHandoff = primaryHandoffEligibility !== undefined;
   // Bind the pending continue to the chat it was opened FOR, not to whatever
   // chat happens to be active at confirm time. Not every surface remounts the
   // composer on a chat switch: Plan Explore and Pipeline Assistant render a
@@ -2061,6 +2168,12 @@ function ChatInputContent({
   // The shown text is a precondition, or a failure already recorded where it
   // was caught, so the dialog must not record it again.
   const [continueErrorUnrecorded, setContinueErrorUnrecorded] = useState(false);
+  // The summary model couldn't run for this pick: the dialog offers its
+  // repair. Keyed to the pick, so a new pick never shows an old repair.
+  const [continueRepairState, setContinueRepair] = useState<{
+    readonly pick: NonNullable<typeof continuePick>;
+    readonly unavailable: HandoffSummaryModelUnavailable;
+  } | null>(null);
   // Which answer the dialog is running, for its busy label.
   const [continueAction, setContinueAction] = useState<'switch' | 'fork'>(
     'switch',
@@ -2071,6 +2184,10 @@ function ChatInputContent({
     continuePick !== undefined && continuePick.tabId === tab?.id
       ? continuePick.model
       : undefined;
+  const continueRepair =
+    continueRepairState !== null && continueRepairState.pick === continuePick
+      ? continueRepairState.unavailable
+      : null;
 
   // Owner of the work this composer bills (CAN-3463). AI Credits spill only
   // onto that owner's organization pool, so every credits read on this surface
@@ -2127,6 +2244,15 @@ function ChatInputContent({
     handleSelectAuto,
   ]);
 
+  // The paired picker's Auto row: shown while the paired computer has Auto
+  // on, offered for turning on only as this window's Auto allows (CAN-8345).
+  const pairedAutoOption = pairedPickerAutoOption({
+    canChangeModel: scopeCapabilities.chatModelChange === true,
+    hostAutoOn: autoSelected,
+    available: autoPickerOption,
+    onSelect: handleSelectAuto,
+  });
+
   const handleModelChange = useCallback(
     (
       nextModel: ChatModel,
@@ -2149,10 +2275,8 @@ function ChatInputContent({
         );
       if (
         sourceTabId &&
-        lockedProvider &&
-        continueEligibility?.ok === true &&
         pickedProvider !== undefined &&
-        canSwitchProviderInPlace(lockedProvider, pickedProvider)
+        opensProviderChangeDialog(pickedProvider)
       ) {
         setContinueError(null);
         setContinuePick({
@@ -2181,8 +2305,7 @@ function ChatInputContent({
       }
     },
     [
-      continueEligibility,
-      lockedProvider,
+      opensProviderChangeDialog,
       setModel,
       setModelAndWait,
       setModelSelectionMode,
@@ -2249,11 +2372,9 @@ function ChatInputContent({
       );
       if (
         sourceTabId &&
-        lockedProvider &&
-        continueEligibility?.ok === true &&
         executionHarness !== 'opencode' &&
         pickedProvider !== undefined &&
-        canSwitchProviderInPlace(lockedProvider, pickedProvider)
+        opensProviderChangeDialog(pickedProvider)
       ) {
         setContinueError(null);
         setContinuePick({
@@ -2278,8 +2399,7 @@ function ChatInputContent({
     },
     [
       recoverySourceTarget,
-      continueEligibility,
-      lockedProvider,
+      opensProviderChangeDialog,
       selectedWorktree,
       setModelAndWait,
       tab?.id,
@@ -2329,6 +2449,7 @@ function ChatInputContent({
   const closeContinueDialog = useCallback((): void => {
     setContinuePick(undefined);
     setContinueError(null);
+    setContinueRepair(null);
   }, []);
 
   // Identifies the continue operation currently allowed to own the dialog's
@@ -2360,82 +2481,107 @@ function ChatInputContent({
     continueRunIdRef.current += 1;
     setContinuePick(undefined);
     setContinueError(null);
+    setContinueRepair(null);
     setContinueBusy(false);
   }, [activeComposerTabId]);
 
-  const handleConfirmContinue = useCallback((): void => {
-    if (continueBusy || continuePick === undefined) return;
-    // Re-check at confirm time: if the active chat moved on, the dialog is
-    // already hidden and confirming must not continue the newly-selected chat.
-    if (
-      continuePick.tabId !== tab?.id ||
-      continuePick.isStillWanted?.() === false
-    ) {
-      setContinuePick(undefined);
-      setContinueError(null);
-      return;
-    }
-    const { tabId, model, billingFramework } = continuePick;
-    const runId = continueRunIdRef.current + 1;
-    continueRunIdRef.current = runId;
-    setContinueAction('fork');
-    setContinueBusy(true);
-    setContinueError(null);
-    setContinueErrorUnrecorded(false);
-    void (async (): Promise<void> => {
-      try {
-        const result = await continueTabOnProvider(
-          tabId,
-          model,
-          continuePick.recoveryTarget ?? targetOverride,
-          billingFramework,
-          continuePick.isStillWanted,
-        );
-        if (result.status === 'created' && billingFramework) {
-          useChatStore.getState().rememberBillingFramework(billingFramework);
-        }
-        // A retired run still created (or failed to create) its chat in the
-        // store — that part is done and correct. It just no longer owns this
-        // dialog, so it reports nothing rather than reporting to the wrong one.
-        if (continueRunIdRef.current !== runId) return;
-        if (result.status === 'failed' || result.status === 'refused') {
-          // Keep the dialog open so the user sees why nothing happened. The
-          // store creates no tab on failure, so there is nothing to roll back.
-          // A refusal is an expected precondition, and a failure main already
-          // recorded is not recorded again, so the dialog records neither.
-          setContinueErrorUnrecorded(
-            result.status === 'refused' || result.recorded,
-          );
-          setContinueError(result.message);
-          return;
-        }
+  const runContinueOnProvider = useCallback(
+    (useDefault: boolean): void => {
+      if (continueBusy || continuePick === undefined) return;
+      // Re-check at confirm time: if the active chat moved on, the dialog is
+      // already hidden and confirming must not continue the newly-selected chat.
+      if (
+        continuePick.tabId !== tab?.id ||
+        continuePick.isStillWanted?.() === false
+      ) {
         setContinuePick(undefined);
-      } catch (error: unknown) {
-        // `continueTabOnProvider` converts expected failures into a `failed`
-        // result, so reaching here means something unexpected threw. Without
-        // this the dialog would just stop spinning and silently do nothing.
-        if (continueRunIdRef.current !== runId) return;
-        setContinueErrorUnrecorded(
-          toAppError(resolveClientAppError(error))?.recordedBy !== undefined,
-        );
-        setContinueError(extractIpcErrorMessage(error));
-      } finally {
-        if (continueRunIdRef.current === runId) setContinueBusy(false);
+        setContinueError(null);
+        setContinueRepair(null);
+        return;
       }
-    })();
-  }, [
-    continueBusy,
-    continuePick,
-    continueTabOnProvider,
-    tab?.id,
-    targetOverride,
-  ]);
+      const { tabId, model, billingFramework } = continuePick;
+      const runId = continueRunIdRef.current + 1;
+      continueRunIdRef.current = runId;
+      setContinueAction('fork');
+      setContinueBusy(true);
+      setContinueError(null);
+      setContinueErrorUnrecorded(false);
+      void (async (): Promise<void> => {
+        try {
+          const result = await continueTabOnProvider(
+            tabId,
+            model,
+            continuePick.recoveryTarget ?? targetOverride,
+            billingFramework,
+            continuePick.isStillWanted,
+            useDefault ? { useDefaultModel: true } : undefined,
+          );
+          if (result.status === 'created' && billingFramework) {
+            useChatStore.getState().rememberBillingFramework(billingFramework);
+          }
+          // A retired run still created (or failed to create) its chat in the
+          // store — that part is done and correct. It just no longer owns this
+          // dialog, so it reports nothing rather than reporting to the wrong one.
+          if (continueRunIdRef.current !== runId) return;
+          if (result.status === 'handoff-model-unavailable') {
+            // An expected precondition with its own repair, not a failure.
+            setContinueRepair({
+              pick: continuePick,
+              unavailable: result.unavailable,
+            });
+            return;
+          }
+          setContinueRepair(null);
+          if (result.status === 'failed' || result.status === 'refused') {
+            // Keep the dialog open so the user sees why nothing happened. The
+            // store creates no tab on failure, so there is nothing to roll back.
+            // A refusal is an expected precondition, and a failure main already
+            // recorded is not recorded again, so the dialog records neither.
+            setContinueErrorUnrecorded(
+              result.status === 'refused' || result.recorded,
+            );
+            setContinueError(result.message);
+            return;
+          }
+          setContinuePick(undefined);
+        } catch (error: unknown) {
+          // `continueTabOnProvider` converts expected failures into a `failed`
+          // result, so reaching here means something unexpected threw. Without
+          // this the dialog would just stop spinning and silently do nothing.
+          if (continueRunIdRef.current !== runId) return;
+          setContinueErrorUnrecorded(
+            toAppError(resolveClientAppError(error))?.recordedBy !== undefined,
+          );
+          setContinueError(extractIpcErrorMessage(error));
+        } finally {
+          if (continueRunIdRef.current === runId) setContinueBusy(false);
+        }
+      })();
+    },
+    [
+      continueBusy,
+      continuePick,
+      continueTabOnProvider,
+      tab?.id,
+      targetOverride,
+    ],
+  );
+
+  const handleConfirmContinue = useCallback(
+    (): void => runContinueOnProvider(false),
+    [runContinueOnProvider],
+  );
+  const handleContinueWithDefaultHandoffModel = useCallback(
+    (): void => runContinueOnProvider(true),
+    [runContinueOnProvider],
+  );
 
   // Switch this chat to the picked provider in place (CAN-6445). Main parks
   // the current provider's session, and the next turn carries the
   // conversation to the new one; the notice says so in the transcript.
   const handleConfirmSwitch = useCallback((): void => {
     if (continueBusy || continuePick === undefined) return;
+    setContinueRepair(null);
     if (
       continuePick.tabId !== tab?.id ||
       continuePick.isStillWanted?.() === false
@@ -2466,7 +2612,12 @@ function ChatInputContent({
     void (async (): Promise<void> => {
       try {
         const switchTarget = continuePick.recoveryTarget ?? targetOverride;
-        if (!continuePick.isStillWanted)
+        // A paired computer turns Auto off only when it takes the switch.
+        if (
+          !continuePick.isStillWanted &&
+          (composerProjectId === undefined ||
+            !isPairedComputerId(composerProjectId))
+        )
           void setModelSelectionMode('manual', switchTarget);
         const switched = await setModelAndWait(
           model,
@@ -2509,6 +2660,7 @@ function ChatInputContent({
       }
     })();
   }, [
+    composerProjectId,
     continueBusy,
     continueEligibility,
     continuePick,
@@ -2893,6 +3045,45 @@ function ChatInputContent({
         : pairedComputerPickerModels(pairedComputerModels, model),
     [model, pairedComputerModels, pairedComputerProjectId],
   );
+  // A paired computer's chat takes the pick on that computer (CAN-8345). A
+  // pick from another provider in a started chat opens the same switch
+  // dialog, and only its Switch chat sends the move as confirmed.
+  const handlePairedModelChange = useCallback(
+    (modelId: ChatModel, harness?: ModelHarness): void => {
+      if (scopeCapabilities.chatModelChange !== true) return;
+      const option = pairedComputerModels?.find((row) => row.id === modelId);
+      const pickedProvider =
+        harness ??
+        (option === undefined || option.provider === 'unknown'
+          ? undefined
+          : option.provider);
+      if (
+        tab?.id !== undefined &&
+        pickedProvider !== undefined &&
+        opensProviderChangeDialog(pickedProvider)
+      ) {
+        setContinueError(null);
+        setContinuePick({
+          tabId: tab.id,
+          model: modelId,
+          provider: pickedProvider,
+          ...(harness ? { executionHarness: harness } : {}),
+        });
+        return;
+      }
+      // No separate Auto-off write: the paired computer turns Auto off only
+      // when it takes the model, so a refused pick leaves Auto as it was.
+      void setModelAndWait(modelId, targetOverride, harness);
+    },
+    [
+      opensProviderChangeDialog,
+      pairedComputerModels,
+      scopeCapabilities.chatModelChange,
+      setModelAndWait,
+      tab?.id,
+      targetOverride,
+    ],
+  );
   const pairedComputerLabel = usePairedComputerModelCatalogStore((state) =>
     pairedComputerProjectId === undefined
       ? undefined
@@ -3075,6 +3266,34 @@ function ChatInputContent({
           ]?.tabs.map((entry) => entry.id) ?? [])
         : [],
     ),
+  );
+  // CAN-8111: a new local chat that starts on a replacement for the saved
+  // default says so. A chat with messages, or whose model someone picked,
+  // does not.
+  const startsOnStampedDefault = useChatStore((s) => {
+    const selection = targetOverride ?? s.selectedWorktree;
+    const chatId = targetOverride?.chatId ?? tab?.id;
+    if (!selection || !chatId) return false;
+    const chat = s.worktreeChats[
+      `${selection.projectId}/${selection.worktreeId}`
+    ]?.tabs.find((entry) => entry.id === chatId);
+    return (
+      chat !== undefined &&
+      !chatTabHasConversationContent(chat) &&
+      usesStampedChatDefault(chat)
+    );
+  });
+  const replacedDefaultStartingModel =
+    !nonLocalProject &&
+    startsOnStampedDefault &&
+    !isEditingQueued &&
+    !readOnly &&
+    pendingModelChange === undefined
+      ? (model ?? fallbackModel)
+      : undefined;
+  const modelReplacement = useNewChatModelReplacement(
+    replacedDefaultStartingModel,
+    isAppAdvisorComposer ? 'orchestrator' : 'defaultModel',
   );
   const appAdvisorQuestion = useAppAdvisorStore((s) =>
     isAppAdvisorComposer && !isEditingQueued && !readOnly
@@ -3364,6 +3583,19 @@ function ChatInputContent({
   const [pipelineRunError, setPipelineRunError] = useState<string | null>(null);
   const [handoffLoading, setHandoffLoading] = useState(false);
   const [handoffError, setHandoffError] = useState<string | null>(null);
+  // The summary model couldn't run: the read-only notice offers its repair.
+  // Keyed to the tab that handed off, since this composer outlives tab
+  // switches and Hand off acts on whichever tab is active.
+  const [handoffRepairState, setHandoffRepair] = useState<{
+    readonly tabId: string | undefined;
+    readonly unavailable: HandoffSummaryModelUnavailable;
+  } | null>(null);
+  const handoffRepair =
+    handoffRepairState !== null && handoffRepairState.tabId === tabId
+      ? handoffRepairState.unavailable
+      : null;
+  // Which hand off is running, so only its own button shows busy.
+  const [handoffUsingDefault, setHandoffUsingDefault] = useState(false);
 
   const setPluginSelections = useChatStore((s) => s.setPluginSelections);
 
@@ -3427,7 +3659,9 @@ function ChatInputContent({
     const project = projects.find((p) => p.id === slashCommandTarget.projectId);
     const worktree =
       project && project.type !== 'cowork'
-        ? project.worktrees.find((w) => w.id === slashCommandTarget.worktreeId)
+        ? project.worktrees.find(
+            (w) => w.uuid === slashCommandTarget.worktreeId,
+          )
         : undefined;
     const slashCommands = selectDiscoverySlashCommands({
       providerType: discoveryProviderType,
@@ -4129,7 +4363,11 @@ function ChatInputContent({
   // reaching main, whose typed refusal ("You're signed out of …") returns the
   // prompt to the composer; only spendable-credits-free locks block here.
   const billingModelProvider = getProviderForModel(modelForBilling);
+  const canRetryDefault = useChatStore((s) =>
+    canRetryChatAntigravityDefault(s, targetOverride),
+  );
   const billingSendBlocked =
+    !canRetryDefault &&
     webCoreProjectId === undefined &&
     (billingModelProvider === 'claude' || billingModelProvider === 'codex') &&
     !isOrgGatewayRoute(modelForBilling) &&
@@ -4438,7 +4676,7 @@ function ChatInputContent({
     const project = projects.find((p) => p.id === sessionChatTarget.projectId);
     const worktree =
       project && project.type !== 'cowork'
-        ? project.worktrees.find((w) => w.id === sessionChatTarget.worktreeId)
+        ? project.worktrees.find((w) => w.uuid === sessionChatTarget.worktreeId)
         : undefined;
     return {
       workspaceName: project ? getWorkspaceDisplayName(project) : undefined,
@@ -4458,7 +4696,7 @@ function ChatInputContent({
     const worktree =
       project && project.type !== 'cowork'
         ? project.worktrees.find(
-            (candidate) => candidate.id === worktreeChatTarget.worktreeId,
+            (candidate) => candidate.uuid === worktreeChatTarget.worktreeId,
           )
         : undefined;
     const worktreeName = worktree?.label ?? worktree?.branchName;
@@ -4821,7 +5059,9 @@ function ChatInputContent({
       const rejected = (): void => {
         setTurnLimitResumeError("Couldn't resume this chat.");
       };
+      const pairedFence = mintFenceTokenFor(sessionChatTarget.projectId);
       await sendMessage('Continue', undefined, sessionChatTarget, 'typed', {
+        ...(pairedFence ? { pairedFence } : {}),
         composerAttachmentsReserved: true,
         onDispatchRejected: rejected,
         onPreDispatchRejected: rejected,
@@ -4872,7 +5112,18 @@ function ChatInputContent({
       owner: recoveryWorkOwner,
       useAccountPolicy: !orgProjectsEnabled,
     });
-    return models.find((id) => id === 'antigravity:gemini-4-neon') ?? models[0];
+    const configured = providerChoiceProjectId
+      ? resolveProviderDefaults(
+          providerChoiceProjectId,
+          providerChoiceModelDefaults,
+          'antigravity',
+        ).model
+      : undefined;
+    return (
+      models.find((id) => id === configured) ??
+      models.find((id) => id === 'antigravity:gemini-4-neon') ??
+      models[0]
+    );
     // The native catalog and policy are read through the model facts version.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
@@ -4880,6 +5131,8 @@ function ChatInputContent({
     hasBannerTarget,
     modelFactsVersion,
     orgProjectsEnabled,
+    providerChoiceModelDefaults,
+    providerChoiceProjectId,
     recoveryWorkOwner,
   ]);
   // A usage limit is the account's, not the chat's: a limit another chat
@@ -5048,6 +5301,7 @@ function ChatInputContent({
             }),
           ];
     return {
+      chatKey: chatBannerKey(bannerTarget),
       current: chatOnGateway ? 'gateway' : current,
       ...(modelForBilling
         ? { currentModel: toChoiceModel(modelForBilling) }
@@ -5234,6 +5488,8 @@ function ChatInputContent({
       }
       setEmptyCompletionBusy(true);
       setEmptyCompletionError(null);
+      // The press is the intent: a paired chat's resend carries its fence.
+      const pairedFence = mintFenceTokenFor(sessionChatTarget.projectId);
       try {
         if (mode === 'resume') {
           // The same session, nudged. The agent reads its own history first,
@@ -5243,6 +5499,7 @@ function ChatInputContent({
             undefined,
             sessionChatTarget,
             'typed',
+            pairedFence ? { pairedFence } : undefined,
           );
           return;
         }
@@ -5271,6 +5528,7 @@ function ChatInputContent({
           sessionChatTarget,
           prompt.inputMode ?? 'typed',
           {
+            ...(pairedFence ? { pairedFence } : {}),
             ...(prompt.attachmentPaths?.length
               ? { attachmentPaths: prompt.attachmentPaths }
               : {}),
@@ -5686,6 +5944,7 @@ function ChatInputContent({
     if (!staleSessionDetected) {
       setHandoffLoading(false);
       setHandoffError(null);
+      setHandoffRepair(null);
     }
   }, [staleSessionDetected]);
 
@@ -6066,13 +6325,13 @@ function ChatInputContent({
           try {
             const save = (
               pluginSelections: ChatTabPluginSelections,
-            ): ReturnType<typeof window.api.chat.updatePlugins> => {
+            ): ReturnType<typeof saveChatPluginSelections> => {
               const liveTab = useChatStore
                 .getState()
                 .worktreeChats[
                   `${destination.projectId}/${destination.worktreeId}`
                 ]?.tabs.find((candidate) => candidate.id === destination.chatId);
-              return window.api.chat.updatePlugins({
+              return saveChatPluginSelections({
                 ...destination,
                 pluginSelections,
                 materializeCodexThread: shouldMaterializeCodexThread({
@@ -6162,6 +6421,13 @@ function ChatInputContent({
   const handleSend = useCallback(() => {
     if (!editingState && tab?.firstSendPreparing) return;
     if (cloudUploading || cloudChatDeleted) return;
+    // A paired computer's send carries the fence of this press, before the
+    // submission waits behind earlier ones (CAN-8042).
+    const pairedFence = mintFenceTokenFor(
+      targetOverride?.projectId ??
+        activeChatSelection(useChatStore.getState())?.projectId ??
+        '',
+    );
     // Slate mutates the editor tree before React commits the corresponding
     // `value` update. A queued-message Save can therefore run in the same
     // interaction window as the final edit and must read the live tree rather
@@ -6268,6 +6534,23 @@ function ChatInputContent({
     );
     const reserveComposerInputs =
       !editingState && !isTerminalMode && !tab?.scheduledSendDraft?.runAt;
+    // A custom Bot's project chip goes with this message only, as its hidden
+    // context project (BOTS-09); a refused send gives it back below.
+    const submittedContextProject =
+      reserveComposerInputs &&
+      attachmentTarget !== undefined &&
+      isCustomBotPrimaryChat(
+        attachmentTarget.projectId,
+        useChatStore
+          .getState()
+          .worktreeChats[
+            `${attachmentTarget.projectId}/${attachmentTarget.worktreeId}`
+          ]?.tabs.find((candidate) => candidate.id === attachmentTarget.chatId)
+          ?.role,
+        botsEnabled,
+      )
+        ? useBotComposerContextStore.getState().take(attachmentTarget.projectId)
+        : undefined;
     let submittedRevertAttachmentPath: string | undefined;
     if (reserveComposerInputs) {
       const chatStore = useChatStore.getState();
@@ -6310,9 +6593,18 @@ function ChatInputContent({
           attachmentTarget,
         );
       }
+      if (submittedContextProject !== undefined && attachmentTarget) {
+        useBotComposerContextStore
+          .getState()
+          .restore(attachmentTarget.projectId, submittedContextProject);
+      }
     };
 
     const submission = pendingSendRef.current.then(async (): Promise<void> => {
+      // A paired send pressed before an account switch or an unpair touches
+      // nothing once it is let through (CAN-8042): no draft of the chat as
+      // reopened since is cleared, and nothing is sent.
+      if (pairedFence !== undefined && !pairedFence.isCurrent()) return;
       // Prompt @-mentions expand into the outgoing text before anything else
       // (path rewriting, scheduling, send); note/attachment mentions pass
       // through as pills. Skipped when no workspace scope is known.
@@ -6422,6 +6714,7 @@ function ChatInputContent({
       let clearedDraftRevision: number | undefined;
       // Prompt expansion is asynchronous while the composer remains editable.
       // Preserve any newer draft the user created while this send was waiting.
+      if (pairedFence !== undefined && !pairedFence.isCurrent()) return;
       if (draftRevisionRef.current === submittedDraftRevision) {
         resetEditor(editor);
         setValue(createEmptyValue());
@@ -6642,6 +6935,10 @@ function ChatInputContent({
                     ? { attachmentPromptContexts }
                     : {}),
                   ...(activePlan ? { activePlan } : {}),
+                  ...(submittedContextProject
+                    ? { contextProjectId: submittedContextProject.projectId }
+                    : {}),
+                  ...(pairedFence ? { pairedFence } : {}),
                   replaceFailedFirstSend: tab?.failedFirstSend,
                   composerAttachmentsReserved: reserveComposerInputs,
                   reservedRevertAttachmentPath: submittedRevertAttachmentPath,
@@ -6653,6 +6950,10 @@ function ChatInputContent({
                 }
               : {
                   ...(activePlan ? { activePlan } : {}),
+                  ...(submittedContextProject
+                    ? { contextProjectId: submittedContextProject.projectId }
+                    : {}),
+                  ...(pairedFence ? { pairedFence } : {}),
                   replaceFailedFirstSend: tab?.failedFirstSend,
                   composerAttachmentsReserved: reserveComposerInputs,
                   reservedRevertAttachmentPath: submittedRevertAttachmentPath,
@@ -6679,6 +6980,7 @@ function ChatInputContent({
       () => submittingDraftRevisionsRef.current.delete(submittedDraftRevision),
     );
   }, [
+    botsEnabled,
     billingSendBlocked,
     cloudUploading,
     cloudChatDeleted,
@@ -8142,6 +8444,7 @@ function ChatInputContent({
 
   const handleStartNewSession = useCallback((): void => {
     setHandoffError(null);
+    setHandoffRepair(null);
     void handleStaleSessionStartNew().catch((err: unknown) => {
       setHandoffError(
         err instanceof Error ? err.message : 'Failed to start new session',
@@ -8149,25 +8452,51 @@ function ChatInputContent({
     });
   }, [handleStaleSessionStartNew]);
 
-  const handleHandOffSession = useCallback((): void => {
-    if (handoffLoading) {
-      return;
-    }
+  const runHandOffSession = useCallback(
+    (useDefaultModel: boolean): void => {
+      if (handoffLoading) {
+        return;
+      }
 
-    setHandoffLoading(true);
-    setHandoffError(null);
-    void handleStaleSessionHandOff()
-      .catch((err: unknown) => {
-        setHandoffError(
-          err instanceof Error
-            ? err.message
-            : 'Failed to create handoff summary',
-        );
-      })
-      .finally(() => {
-        setHandoffLoading(false);
-      });
-  }, [handoffLoading, handleStaleSessionHandOff]);
+      setHandoffLoading(true);
+      setHandoffUsingDefault(useDefaultModel);
+      setHandoffError(null);
+      // The repair stays up while its own button runs, then settles.
+      void handleStaleSessionHandOff(
+        useDefaultModel ? { useDefaultModel: true } : undefined,
+      )
+        .then(() => {
+          setHandoffRepair(null);
+        })
+        .catch((err: unknown) => {
+          if (err instanceof HandoffModelUnavailableError) {
+            setHandoffRepair({ tabId, unavailable: err.unavailable });
+            return;
+          }
+          setHandoffRepair(null);
+          setHandoffError(
+            err instanceof Error
+              ? err.message
+              : 'Failed to create handoff summary',
+          );
+        })
+        .finally(() => {
+          setHandoffLoading(false);
+        });
+    },
+    [handoffLoading, handleStaleSessionHandOff, tabId],
+  );
+  const handleHandOffSession = useCallback(
+    (): void => runHandOffSession(false),
+    [runHandOffSession],
+  );
+  const handleHandOffSessionWithDefault = useCallback(
+    (): void => runHandOffSession(true),
+    [runHandOffSession],
+  );
+  const clearHandoffRepair = useCallback((): void => {
+    setHandoffRepair(null);
+  }, []);
 
   // Expanded, the editor sizes to its text like the one-line composer;
   // the density step only caps its height on short panels.
@@ -8249,22 +8578,30 @@ function ChatInputContent({
       .saveTabDraft(id, [{ type: 'paragraph', children: [{ text }] }]);
   };
 
+  const startNewSessionButton = (
+    <NoticeButton
+      data-testid="read-only-start-new-session"
+      onClick={handleStartNewSession}
+      disabled={handoffLoading}
+    >
+      Start new session
+    </NoticeButton>
+  );
+  const handOffSessionButton = (
+    <NoticeButton
+      data-testid="read-only-hand-off-session"
+      onClick={handleHandOffSession}
+      disabled={handoffLoading}
+    >
+      {handoffLoading && !handoffUsingDefault
+        ? 'Handing off…'
+        : 'Hand off session'}
+    </NoticeButton>
+  );
   const readOnlySessionActions = (
     <>
-      <NoticeButton
-        data-testid="read-only-start-new-session"
-        onClick={handleStartNewSession}
-        disabled={handoffLoading}
-      >
-        Start new session
-      </NoticeButton>
-      <NoticeButton
-        data-testid="read-only-hand-off-session"
-        onClick={handleHandOffSession}
-        disabled={handoffLoading}
-      >
-        {handoffLoading ? 'Handing off…' : 'Hand off session'}
-      </NoticeButton>
+      {startNewSessionButton}
+      {handOffSessionButton}
     </>
   );
 
@@ -8334,6 +8671,19 @@ function ChatInputContent({
       trackGitHubStarPromptAction('opened', { fallback }),
     onDismissed: () => trackGitHubStarPromptAction('dismissed'),
   });
+  // The chat-state notices (refresh, paired connection, refused changes)
+  // ride the stack of whichever composer shows: the chat's main composer,
+  // or the queued-message editor while the main one is hidden behind it.
+  const composerSuspended = useComposerNoticeSuspended();
+  const chatStateTarget = targetOverride ?? selectedWorktree;
+  const chatStateNotices =
+    !composerSuspended && chatStateTarget ? (
+      <ChatStateNotices
+        projectId={chatStateTarget.projectId}
+        worktreeId={chatStateTarget.worktreeId}
+        {...(tabId !== undefined ? { chatId: tabId } : {})}
+      />
+    ) : null;
   if (readOnly) {
     return (
       <div
@@ -8342,6 +8692,11 @@ function ChatInputContent({
         data-chat-composer-tab-id={tabId}
         className="relative z-30 mx-auto w-full max-w-[var(--chat-composer-shell-width)] chat-width-transition shrink-0 px-4 pb-4 pt-2"
       >
+        {/* A refresh error or paired-computer notice still shows on a
+            read-only chat, in the composer's stack. */}
+        <ComposerNoticeStack data-testid="chat-input-notices">
+          {chatStateNotices}
+        </ComposerNoticeStack>
         {/* The banners above the composer, in place of the box. */}
         <NoticeShapeProvider shape="composer">
           {pairedComputerProjectId !== undefined ? (
@@ -8353,6 +8708,19 @@ function ChatInputContent({
             >
               Messages are read-only on the paired computer.
             </Notice>
+          ) : handoffRepair !== null ? (
+            // In place of the notice whose Hand off stopped: one problem,
+            // one notice. Choose a model brings that notice back.
+            <HandoffModelRepairNotice
+              unavailable={handoffRepair}
+              kind="stale-session"
+              busy={handoffLoading && handoffUsingDefault}
+              disabled={handoffLoading}
+              onUseDefault={handleHandOffSessionWithDefault}
+              onChooseModel={clearHandoffRepair}
+              leadingActions={startNewSessionButton}
+              retryAction={handOffSessionButton}
+            />
           ) : staleSessionDetected ? (
             <Notice
               intent="attention"
@@ -8774,68 +9142,95 @@ function ChatInputContent({
           corners, and collapses when none render. Every notice is the shared
           `Notice` primitive. */}
       <ComposerNoticeStack data-testid="chat-input-notices">
+        {/* One notice shows at a time: each member's rank is in
+            `COMPOSER_NOTICE_ORDER`, set on the notice or around its
+            wrapper here. Outside the queued-edit guards: the editor
+            renders them while it hides the main composer, so a refresh
+            error never hides during a queued edit. */}
+        {chatStateNotices}
         {speechModelPrompt.offering ? (
-          <SpeechModelDownloadPrompt
-            size={speechModelPrompt.size}
-            onDownload={speechModelPrompt.download}
-            onNotNow={speechModelPrompt.notNow}
-          />
+          <ComposerNoticeRank kind="speech-model-download">
+            <SpeechModelDownloadPrompt
+              size={speechModelPrompt.size}
+              onDownload={speechModelPrompt.download}
+              onNotNow={speechModelPrompt.notNow}
+            />
+          </ComposerNoticeRank>
         ) : null}
-        {unbillableModelSwitch ? (
-          <ModelUnavailableNotice
-            testId="chat-input-model-unavailable"
-            modelLabel={unbillableModelSwitch.modelLabel}
-            reason={unbillableModelSwitch.reason}
-            onChooseModel={openModelPicker}
-          />
-        ) : null}
-        {!unbillableModelSwitch && strandedGatewayModel ? (
-          strandedGatewaySwitchModel ? (
+        <ComposerNoticeRank kind="model-unavailable">
+          {unbillableModelSwitch ? (
             <ModelUnavailableNotice
-              testId="chat-input-gateway-model-unavailable"
-              modelLabel={strandedGatewayModel.modelLabel}
-              reason={strandedGatewayModel.reason}
+              testId="chat-input-model-unavailable"
+              modelLabel={unbillableModelSwitch.modelLabel}
+              reason={unbillableModelSwitch.reason}
               onChooseModel={openModelPicker}
             />
-          ) : (
-            <Notice
-              intent="attention"
-              title={`Can’t use ${strandedGatewayModel.modelLabel}`}
-              data-testid="chat-input-gateway-model-unavailable"
-            >
-              {`${strandedGatewayModel.reason} Start a new chat to use another model.`}
-            </Notice>
-          )
+          ) : null}
+          {!unbillableModelSwitch && strandedGatewayModel ? (
+            strandedGatewaySwitchModel ? (
+              <ModelUnavailableNotice
+                testId="chat-input-gateway-model-unavailable"
+                modelLabel={strandedGatewayModel.modelLabel}
+                reason={strandedGatewayModel.reason}
+                onChooseModel={openModelPicker}
+              />
+            ) : (
+              <Notice
+                intent="attention"
+                title={`Can’t use ${strandedGatewayModel.modelLabel}`}
+                data-testid="chat-input-gateway-model-unavailable"
+              >
+                {`${strandedGatewayModel.reason} Start a new chat to use another model.`}
+              </Notice>
+            )
+          ) : null}
+        </ComposerNoticeRank>
+        {!unbillableModelSwitch && !strandedGatewayModel && modelReplacement ? (
+          <ComposerNoticeRank kind="model-replaced">
+            <NewChatModelReplacedNotice
+              replacement={modelReplacement}
+              onChooseModel={openModelPicker}
+              testId="chat-input-model-replaced"
+            />
+          </ComposerNoticeRank>
         ) : null}
         {/* A cloud task the web core refused to create says why first, with
             Try again (CAN-6098). */}
         {webCoreProjectId !== undefined && composerWorktreeId !== undefined ? (
-          <CloudTaskCreationNotice
-            projectId={webCoreProjectId}
-            worktreeId={composerWorktreeId}
-            draftText={isEditingQueued ? '' : serializedDraft.text.trim()}
-            readDraftText={readComposerText}
-          />
+          <ComposerNoticeRank kind="cloud-task-creation">
+            <CloudTaskCreationNotice
+              projectId={webCoreProjectId}
+              worktreeId={composerWorktreeId}
+              draftText={isEditingQueued ? '' : serializedDraft.text.trim()}
+              readDraftText={readComposerText}
+            />
+          </ComposerNoticeRank>
         ) : null}
         {/* A cloud task deleted on another device keeps its draft and
             attachments, and offers a new chat with them (CAN-6614). */}
         {webCoreProjectId !== undefined && composerWorktreeId !== undefined ? (
-          <CloudChatDeletedNotice
-            projectId={webCoreProjectId}
-            worktreeId={composerWorktreeId}
-            tabId={tabId}
-            composerHasText={
-              !isEditingQueued && serializedDraft.text.trim() !== ''
-            }
-          />
+          <ComposerNoticeRank kind="cloud-chat-deleted">
+            <CloudChatDeletedNotice
+              projectId={webCoreProjectId}
+              worktreeId={composerWorktreeId}
+              tabId={tabId}
+              composerHasText={
+                !isEditingQueued && serializedDraft.text.trim() !== ''
+              }
+            />
+          </ComposerNoticeRank>
         ) : null}
         {webCoreProjectId !== undefined ? (
-          <CloudChatFilesNotAttachedNotice tabId={tabId} />
+          <ComposerNoticeRank kind="files-not-attached">
+            <CloudChatFilesNotAttachedNotice tabId={tabId} />
+          </ComposerNoticeRank>
         ) : null}
         {/* A cloud chat whose models could not be read says so, with Try
             again, instead of a raw model id and a disabled Send (CAN-6615). */}
         {webCoreProjectId !== undefined ? (
-          <WebCoreModelCatalogNotice projectId={webCoreProjectId} />
+          <ComposerNoticeRank kind="model-catalog">
+            <WebCoreModelCatalogNotice projectId={webCoreProjectId} />
+          </ComposerNoticeRank>
         ) : null}
         {/* A send refused before it was saved: the draft is back above, and
             this says why (CAN-6364 cloud, CAN-6701 local gateway refusal), as
@@ -8845,6 +9240,7 @@ function ChatInputContent({
         sendRefusal !== undefined ? (
           <Notice
             errorSource="chat-input-send-refused"
+            composerRank="send-refused"
             intent="destructive"
             data-testid="chat-input-send-refused"
             onDismiss={(): void => dismissSendRefusal(composerRefusalTarget)}
@@ -8859,6 +9255,7 @@ function ChatInputContent({
         cloudUnlockFailure !== null ? (
           <Notice
             errorSource="chat-input-unlock-failed"
+            composerRank="unlock-failed"
             intent="destructive"
             data-testid="chat-input-unlock-failed"
             onDismiss={(): void => setCloudUnlockFailure(null)}
@@ -8880,6 +9277,7 @@ function ChatInputContent({
         !stopFailedDismissed ? (
           <Notice
             errorSource="chat-input-stop-failed"
+            composerRank="stop-failed"
             intent="destructive"
             data-testid="chat-input-stop-failed"
             onDismiss={(): void => setStopFailedDismissed(true)}
@@ -8891,14 +9289,17 @@ function ChatInputContent({
         {!isEditingQueued &&
         resumeFailedMessage &&
         (targetOverride ?? selectedWorktree) ? (
-          <SessionResumeNotice
-            onCreateChat={createResumeRecoveryChat}
-            disabled={isStreaming}
-          />
+          <ComposerNoticeRank kind="resume-failed">
+            <SessionResumeNotice
+              onCreateChat={createResumeRecoveryChat}
+              disabled={isStreaming}
+            />
+          </ComposerNoticeRank>
         ) : null}
         {!isEditingQueued && attachmentProblems.length > 0 ? (
           <Notice
             intent="attention"
+            composerRank="attachment-problems"
             data-testid="chat-input-attachment-problems"
             onDismiss={(): void => setAttachmentProblems([])}
             dismissLabel="Dismiss"
@@ -8913,6 +9314,7 @@ function ChatInputContent({
         {!isEditingQueued && tabId !== undefined && draftRestoreFailed ? (
           <Notice
             intent="attention"
+            composerRank="draft-restore-failed"
             data-testid="chat-input-draft-restore-failed"
             title={DRAFT_RESTORE_FAILED_TITLE}
             onDismiss={(): void =>
@@ -8926,6 +9328,7 @@ function ChatInputContent({
         {!isEditingQueued && draftSaveFailed ? (
           <Notice
             intent="attention"
+            composerRank="draft-save-failed"
             data-testid="chat-input-draft-save-failed"
             title={DRAFT_SAVE_FAILED_TITLE}
             onDismiss={(): void =>
@@ -8940,27 +9343,32 @@ function ChatInputContent({
             the stack: it says why the prompt above never sent. Only the
             chat the user is looking at takes focus. */}
         {!isEditingQueued && sessionChatTarget && tab?.failedFirstSend ? (
-          <FirstSendFailedSlot
-            target={sessionChatTarget}
-            failure={tab.failedFirstSend}
-            active={composerShortcutsEnabled && hostVisible}
-          />
+          <ComposerNoticeRank kind="first-send-failed">
+            <FirstSendFailedSlot
+              target={sessionChatTarget}
+              failure={tab.failedFirstSend}
+              active={composerShortcutsEnabled && hostVisible}
+            />
+          </ComposerNoticeRank>
         ) : null}
         {slashCommandTarget &&
         !isCoworkChatTarget(slashCommandTarget.projectId) &&
         tabId ? (
-          <LifetimeLimitNotice
-            projectId={slashCommandTarget.projectId}
-            worktreeId={slashCommandTarget.worktreeId}
-            placement="chat"
-            chatId={tabId}
-          />
+          <ComposerNoticeRank kind="lifetime-limit">
+            <LifetimeLimitNotice
+              projectId={slashCommandTarget.projectId}
+              worktreeId={slashCommandTarget.worktreeId}
+              placement="chat"
+              chatId={tabId}
+            />
+          </ComposerNoticeRank>
         ) : null}
         {/* Resource-guard warning (chat send blocked by memory pressure or concurrency cap) */}
         {!isEditingQueued && resourceGuardMessage && (
           <Notice
             intent="attention"
             title="Sending paused"
+            composerRank="resource-guard"
             data-testid="chat-input-resource-guard-warning"
             actions={
               <NoticeButton
@@ -8984,22 +9392,24 @@ function ChatInputContent({
           emptyCompletionRecovery !== undefined &&
           emptyCompletionRecovery.turnUserMessageId !==
             dismissedEmptyCompletionTurnId && (
-            <EmptyCompletionRecoveryNotice
-              recovery={emptyCompletionRecovery}
-              onDismiss={(): void =>
-                setDismissedEmptyCompletionTurnId(
-                  emptyCompletionRecovery.turnUserMessageId,
-                )
-              }
-              busy={emptyCompletionBusy}
-              error={emptyCompletionError}
-              onResume={(): void => {
-                void dispatchEmptyCompletionRecovery('resume');
-              }}
-              onRetry={(): void => {
-                void dispatchEmptyCompletionRecovery('retry');
-              }}
-            />
+            <ComposerNoticeRank kind="empty-completion">
+              <EmptyCompletionRecoveryNotice
+                recovery={emptyCompletionRecovery}
+                onDismiss={(): void =>
+                  setDismissedEmptyCompletionTurnId(
+                    emptyCompletionRecovery.turnUserMessageId,
+                  )
+                }
+                busy={emptyCompletionBusy}
+                error={emptyCompletionError}
+                onResume={(): void => {
+                  void dispatchEmptyCompletionRecovery('resume');
+                }}
+                onRetry={(): void => {
+                  void dispatchEmptyCompletionRecovery('retry');
+                }}
+              />
+            </ComposerNoticeRank>
           )}
 
         {!isEditingQueued &&
@@ -9012,6 +9422,7 @@ function ChatInputContent({
               errorSource="claude-turn-limit-notice"
               intent="destructive"
               title="Claude turn limit reached"
+              composerRank="turn-limit"
               data-testid="claude-turn-limit-notice"
               onDismiss={(): void => setTurnLimitDismissed(true)}
               dismissLabel="Dismiss"
@@ -9044,28 +9455,30 @@ function ChatInputContent({
         {showInterruptedTurnResume &&
           sessionChatTarget !== null &&
           interruptedTurnResumeUserMessageId !== undefined && (
-            <InterruptedTurnResumeNotice
-              {...(tab?.interruptedTurnResumePromptKind
-                ? { promptKind: tab.interruptedTurnResumePromptKind }
-                : {})}
-              busy={interruptedTurnResumeSession?.phase === 'resuming'}
-              {...(interruptedTurnResumeSession?.error
-                ? { error: interruptedTurnResumeSession.error }
-                : {})}
-              onResume={(): void => {
-                void resumeInterruptedTurn(
-                  sessionChatTarget,
-                  interruptedTurnResumeUserMessageId,
-                  scopeCapabilities,
-                );
-              }}
-              onDismiss={(): void => {
-                dismissInterruptedTurnResume(
-                  sessionChatTarget,
-                  interruptedTurnResumeUserMessageId,
-                );
-              }}
-            />
+            <ComposerNoticeRank kind="interrupted-resume">
+              <InterruptedTurnResumeNotice
+                {...(tab?.interruptedTurnResumePromptKind
+                  ? { promptKind: tab.interruptedTurnResumePromptKind }
+                  : {})}
+                busy={interruptedTurnResumeSession?.phase === 'resuming'}
+                {...(interruptedTurnResumeSession?.error
+                  ? { error: interruptedTurnResumeSession.error }
+                  : {})}
+                onResume={(): void => {
+                  void resumeInterruptedTurn(
+                    sessionChatTarget,
+                    interruptedTurnResumeUserMessageId,
+                    scopeCapabilities,
+                  );
+                }}
+                onDismiss={(): void => {
+                  dismissInterruptedTurnResume(
+                    sessionChatTarget,
+                    interruptedTurnResumeUserMessageId,
+                  );
+                }}
+              />
+            </ComposerNoticeRank>
           )}
 
         {/* Explicit Resume for a turn the user stopped (CAN-3137). One resume
@@ -9080,21 +9493,25 @@ function ChatInputContent({
           }) &&
           sessionChatTarget !== null &&
           stoppedTurnResumeUserMessageId !== undefined && (
-            <StoppedTurnResumeNotice
-              {...(tab?.stoppedTurnResumeError
-                ? { error: tab.stoppedTurnResumeError }
-                : {})}
-              onResume={(): void => {
-                void resumeStoppedTurn(sessionChatTarget);
-              }}
-            />
+            <ComposerNoticeRank kind="stopped-resume">
+              <StoppedTurnResumeNotice
+                {...(tab?.stoppedTurnResumeError
+                  ? { error: tab.stoppedTurnResumeError }
+                  : {})}
+                onResume={(): void => {
+                  void resumeStoppedTurn(sessionChatTarget);
+                }}
+              />
+            </ComposerNoticeRank>
           )}
 
         {/* Catching up: main is behind the agent, so a quiet transcript is
             not a stuck agent. It replaces the stuck warning and offers no
             action that touches the turn; Stop stays. */}
         {!isEditingQueued && catchingUpLag !== null && (
-          <CatchingUpNotice lagMs={catchingUpLag.lagMs} />
+          <ComposerNoticeRank kind="catching-up">
+            <CatchingUpNotice lagMs={catchingUpLag.lagMs} />
+          </ComposerNoticeRank>
         )}
 
         {/* Stuck agent warning */}
@@ -9102,12 +9519,13 @@ function ChatInputContent({
           stuckMinutes !== null &&
           !stuckDismissed &&
           catchingUpLag === null && (
-            <StuckAgentNotice
-              key={tab?.id}
-              minutes={stuckMinutes}
-              onCheckStatus={handleCheckStatus}
-              onDismiss={(): void => setStuckDismissed(true)}
-            />
+            <ComposerNoticeRank key={tab?.id} kind="stuck-agent">
+              <StuckAgentNotice
+                minutes={stuckMinutes}
+                onCheckStatus={handleCheckStatus}
+                onDismiss={(): void => setStuckDismissed(true)}
+              />
+            </ComposerNoticeRank>
           )}
 
         {/* Shared, universal AI Credits usage-limit + routing-status banners.
@@ -9119,145 +9537,172 @@ function ChatInputContent({
             once (CAN-4757). */}
         {!isEditingQueued && pairedComputerProjectId === undefined && (
           <>
-            <AiCreditsUsageLimitBanner
-              target={showUsageLimitForProvider ? bannerTarget : null}
-              providerChoice={providerChoiceContext}
-              {...(billingResolution.framework !== null
-                ? {
-                    billsToAiCredits:
-                      billingResolution.framework === 'ai-credits',
-                  }
-                : {})}
-              aiCreditsCardVisible={aiCreditsCardVisible}
-              modelRoutability={creditsModelRoutability}
-              {...(worktreeChatTarget
-                ? { onUseJustThisTime: handleUseAiCreditsJustThisTime }
-                : {})}
-              {...(canUseCreditsForThisChat
-                ? { onUseCreditsForThisChat: handleUseCreditsForThisChat }
-                : {})}
-              {...(sessionChatTarget !== null
-                ? { onContinueAfterUsingCredits: handleContinueOnAiCredits }
-                : {})}
-              {...(canScheduleUsageLimitResume
-                ? {
-                    scheduleResume: {
-                      onSchedule: (): void => {
-                        void handleScheduleResume();
-                      },
-                      onCancel: (): void => {
-                        void handleCancelResume();
-                      },
-                      inFlight: scheduleResumeInFlight,
-                      disabled: false,
-                      error: scheduleResumeError,
-                      status: existingResumeAutomation
-                        ? null
-                        : (scheduleResumeStatus ??
-                          (stoppedUsageLimitCheck === 'expired'
-                            ? USAGE_LIMIT_RESUME_COPY.expired(
-                                usageLimitBanner.provider === 'codex'
-                                  ? 'Codex'
-                                  : 'Claude',
-                              )
-                            : stoppedUsageLimitCheck === 'unreadable'
-                              ? USAGE_LIMIT_RESUME_COPY.unreadable(
+            <ComposerNoticeRank kind="usage-limit">
+              <AiCreditsUsageLimitBanner
+                target={showUsageLimitForProvider ? bannerTarget : null}
+                providerChoice={providerChoiceContext}
+                {...(billingResolution.framework !== null
+                  ? {
+                      billsToAiCredits:
+                        billingResolution.framework === 'ai-credits',
+                    }
+                  : {})}
+                aiCreditsCardVisible={aiCreditsCardVisible}
+                modelRoutability={creditsModelRoutability}
+                {...(worktreeChatTarget
+                  ? { onUseJustThisTime: handleUseAiCreditsJustThisTime }
+                  : {})}
+                {...(canUseCreditsForThisChat
+                  ? { onUseCreditsForThisChat: handleUseCreditsForThisChat }
+                  : {})}
+                {...(sessionChatTarget !== null
+                  ? { onContinueAfterUsingCredits: handleContinueOnAiCredits }
+                  : {})}
+                {...(canScheduleUsageLimitResume
+                  ? {
+                      scheduleResume: {
+                        onSchedule: (): void => {
+                          void handleScheduleResume();
+                        },
+                        onCancel: (): void => {
+                          void handleCancelResume();
+                        },
+                        inFlight: scheduleResumeInFlight,
+                        disabled: false,
+                        error: scheduleResumeError,
+                        status: existingResumeAutomation
+                          ? null
+                          : (scheduleResumeStatus ??
+                            (stoppedUsageLimitCheck === 'expired'
+                              ? USAGE_LIMIT_RESUME_COPY.expired(
                                   usageLimitBanner.provider === 'codex'
                                     ? 'Codex'
                                     : 'Claude',
                                 )
-                              : null)),
-                      scheduledForLabel: formatUsageLimitTimeLabel(
-                        existingResumeAutomation?.nextRunAt,
-                      ),
-                      pendingKind: existingResumeAutomation
-                        ? isUsageLimitResumeCheck(existingResumeAutomation)
-                          ? 'check'
-                          : 'reset'
-                        : null,
-                      checkAtLabel: formatUsageLimitCheckTimeLabel(
-                        existingResumeAutomation?.nextRunAt,
-                      ),
-                    },
-                  }
-                : {})}
-            />
-            <TransientRetryBanner target={bannerTarget} />
+                              : stoppedUsageLimitCheck === 'unreadable'
+                                ? USAGE_LIMIT_RESUME_COPY.unreadable(
+                                    usageLimitBanner.provider === 'codex'
+                                      ? 'Codex'
+                                      : 'Claude',
+                                  )
+                                : null)),
+                        scheduledForLabel: formatUsageLimitTimeLabel(
+                          existingResumeAutomation?.nextRunAt,
+                        ),
+                        pendingKind: existingResumeAutomation
+                          ? isUsageLimitResumeCheck(existingResumeAutomation)
+                            ? 'check'
+                            : 'reset'
+                          : null,
+                        checkAtLabel: formatUsageLimitCheckTimeLabel(
+                          existingResumeAutomation?.nextRunAt,
+                        ),
+                      },
+                    }
+                  : {})}
+              />
+            </ComposerNoticeRank>
+            <ComposerNoticeRank kind="transient-retry">
+              <TransientRetryBanner target={bannerTarget} />
+            </ComposerNoticeRank>
             {sessionChatTarget !== null &&
               effectiveProviderType === 'claude' &&
               !isEditingQueued && (
-                <ClaudeConnectorNotice
-                  chatKey={JSON.stringify([
-                    sessionChatTarget.projectId,
-                    sessionChatTarget.worktreeId,
-                    sessionChatTarget.chatId,
-                  ])}
-                  availability={tab?.claudeConnectorAvailability}
-                  appName={brandText.appName}
-                  onManageConnections={(): void =>
-                    useNavigationStore
-                      .getState()
-                      .navigate('mcp-account-connections')
-                  }
-                />
+                <ComposerNoticeRank kind="connector-problem">
+                  <ClaudeConnectorNotice
+                    chatKey={JSON.stringify([
+                      sessionChatTarget.projectId,
+                      sessionChatTarget.worktreeId,
+                      sessionChatTarget.chatId,
+                    ])}
+                    availability={tab?.claudeConnectorAvailability}
+                    appName={brandText.appName}
+                    onManageConnections={(): void =>
+                      useNavigationStore
+                        .getState()
+                        .navigate('mcp-account-connections')
+                    }
+                  />
+                </ComposerNoticeRank>
               )}
-            <AiCreditsRoutingStatusBanner
-              persistedRefusal={creditRefusal}
-              target={bannerTarget}
-              model={modelForBilling}
-              active={aiCreditsCardVisible}
-              turnActive={isStreaming}
-              {...(billingProvider === 'claude' || billingProvider === 'codex'
-                ? { provider: billingProvider }
-                : {})}
-              {...(handleSwitchToSubscription
-                ? { onSwitchToSubscription: handleSwitchToSubscription }
-                : {})}
-              {...(billingAccountChangedAt !== undefined
-                ? { accountChangedAt: billingAccountChangedAt }
-                : {})}
-              {...(sessionRoutingEnd !== undefined
-                ? { sessionRouting: sessionRoutingEnd }
-                : {})}
-              {...(aiCreditsCardVisible &&
-              interruptedTurnPending &&
-              sessionChatTarget !== null
-                ? {
-                    continueInterruptedTurn: {
-                      onContinue: handleContinueOnAiCredits,
-                      busy: continueOnAiCreditsBusy,
-                      error: continueOnAiCreditsError,
-                    },
-                  }
-                : {})}
-            />
-            {subscriptionAvailabilityNoticeProvider ? (
-              <SubscriptionAvailabilityNotice
-                provider={subscriptionAvailabilityNoticeProvider}
-                onDismiss={dismissSubscriptionAvailabilityNotice}
+            {/* While the usage-limit notice yields to this card, the card
+                stands in for it and takes its rank, so "This chat needs a
+                provider" can't take the slot from it. */}
+            <ComposerNoticeRank
+              kind={
+                usageLimitBanner !== null && aiCreditsCardVisible
+                  ? 'usage-limit'
+                  : 'credits-routing'
+              }
+            >
+              <AiCreditsRoutingStatusBanner
+                persistedRefusal={creditRefusal}
+                target={bannerTarget}
+                model={modelForBilling}
+                active={aiCreditsCardVisible}
+                turnActive={isStreaming}
+                {...(billingProvider === 'claude' || billingProvider === 'codex'
+                  ? { provider: billingProvider }
+                  : {})}
+                {...(handleSwitchToSubscription
+                  ? { onSwitchToSubscription: handleSwitchToSubscription }
+                  : {})}
+                {...(billingAccountChangedAt !== undefined
+                  ? { accountChangedAt: billingAccountChangedAt }
+                  : {})}
+                {...(sessionRoutingEnd !== undefined
+                  ? { sessionRouting: sessionRoutingEnd }
+                  : {})}
+                {...(aiCreditsCardVisible &&
+                interruptedTurnPending &&
+                sessionChatTarget !== null
+                  ? {
+                      continueInterruptedTurn: {
+                        onContinue: handleContinueOnAiCredits,
+                        busy: continueOnAiCreditsBusy,
+                        error: continueOnAiCreditsError,
+                      },
+                    }
+                  : {})}
               />
+            </ComposerNoticeRank>
+            {subscriptionAvailabilityNoticeProvider ? (
+              <ComposerNoticeRank kind="subscription-availability">
+                <SubscriptionAvailabilityNotice
+                  provider={subscriptionAvailabilityNoticeProvider}
+                  onDismiss={dismissSubscriptionAvailabilityNotice}
+                />
+              </ComposerNoticeRank>
             ) : null}
             {/* A confirmed advanced-model unlock, in the chat it started in
                 (CAN-5027). Hidden, not dismissed, while a queued message is
                 being edited. */}
-            <ModelUnlockConfirmedBanner
-              target={tab ? bannerTarget : null}
-              model={model}
-            />
+            <ComposerNoticeRank kind="unlock-confirmed">
+              <ModelUnlockConfirmedBanner
+                target={tab ? bannerTarget : null}
+                model={model}
+              />
+            </ComposerNoticeRank>
             {/* An org gateway the member has no working key for. Reads its own
                 state rather than the target-keyed store: nothing has failed at
                 runtime yet — the point is to catch it BEFORE the first turn. */}
             {pairedComputerProjectId === undefined ? (
-              <ModelGatewayKeyBanner
-                selectedGatewayOrganizationId={selectedGatewayOrganizationId}
-              />
+              <ComposerNoticeRank kind="gateway-key">
+                <ModelGatewayKeyBanner
+                  selectedGatewayOrganizationId={selectedGatewayOrganizationId}
+                />
+              </ComposerNoticeRank>
             ) : null}
-            <AgentSecretsComposerRestartNotice
-              secrets={agentSecrets}
-              agentName={agentSecretsAgentName}
-            />
+            <ComposerNoticeRank kind="secrets-restart">
+              <AgentSecretsComposerRestartNotice
+                secrets={agentSecrets}
+                agentName={agentSecretsAgentName}
+              />
+            </ComposerNoticeRank>
             {scopeCapabilities.chatApprovalMode === true && (
-              <ApprovalsUpgradeNotice />
+              <ComposerNoticeRank kind="approvals-upgrade">
+                <ApprovalsUpgradeNotice />
+              </ComposerNoticeRank>
             )}
             {/* Neither a native login nor spendable credits: nothing can pay for
                 the next turn, and the raw provider `Please run /login` names only
@@ -9277,29 +9722,33 @@ function ChatInputContent({
             {pairedComputerProjectId !== undefined ||
             isOrgGatewayRoute(modelForBilling) ||
             unbillableModelSwitch ? null : (
-              <NoBillingSourceBanner
-                provider={billingProvider}
-                {...(providerChoiceContext !== undefined
-                  ? { providerChoice: providerChoiceContext }
-                  : {})}
-                availability={providerAvailability[billingProvider]}
-                target={bannerTarget}
-                queuedCreditHeld={creditNotice.queuedCreditNoticeVisible}
-                persistedRefusal={creditRefusal}
-                gatewayOnlyModel={isGatewayOnlyModel(modelForBilling)}
-                effectiveBillingFramework={billingResolution.framework ?? null}
-                noDispatchableModel={noDispatchableModel}
-                turnActive={isStreaming}
-                aiCreditsCardVisible={aiCreditsCardVisible}
-                aiCreditsCardExpected={aiCreditsCardExpected}
-                signedOutNoSource={
-                  billingResolution.lockKind === 'no-billing-source'
-                }
-                {...(signedOutNoSourceWhenFunded
-                  ? { onCreditsArrived: handleSignedOutCreditsArrived }
-                  : {})}
-                recoveryRequest={billingRecoveryRequest}
-              />
+              <ComposerNoticeRank kind="no-billing-source">
+                <NoBillingSourceBanner
+                  provider={billingProvider}
+                  {...(providerChoiceContext !== undefined
+                    ? { providerChoice: providerChoiceContext }
+                    : {})}
+                  availability={providerAvailability[billingProvider]}
+                  target={bannerTarget}
+                  queuedCreditHeld={creditNotice.queuedCreditNoticeVisible}
+                  persistedRefusal={creditRefusal}
+                  gatewayOnlyModel={isGatewayOnlyModel(modelForBilling)}
+                  effectiveBillingFramework={
+                    billingResolution.framework ?? null
+                  }
+                  noDispatchableModel={noDispatchableModel}
+                  turnActive={isStreaming}
+                  aiCreditsCardVisible={aiCreditsCardVisible}
+                  aiCreditsCardExpected={aiCreditsCardExpected}
+                  signedOutNoSource={
+                    billingResolution.lockKind === 'no-billing-source'
+                  }
+                  {...(signedOutNoSourceWhenFunded
+                    ? { onCreditsArrived: handleSignedOutCreditsArrived }
+                    : {})}
+                  recoveryRequest={billingRecoveryRequest}
+                />
+              </ComposerNoticeRank>
             )}
           </>
         )}
@@ -9307,90 +9756,116 @@ function ChatInputContent({
             (CAN-5030). Beside the billing notices but outside their
             queued-edit guard: while the purchase is pending, this is the only
             cue that it is still being followed, so it never hides. */}
-        <ModelUnlockPendingBanner chatId={tabId} />
+        <ComposerNoticeRank kind="unlock-pending">
+          <ModelUnlockPendingBanner chatId={tabId} />
+        </ComposerNoticeRank>
 
         {/* Plan detection banner */}
         {!isEditingQueued && worktreeChatTarget && (
-          <PlanDetectionBanner
-            projectId={worktreeChatTarget.projectId}
-            worktreeId={worktreeChatTarget.worktreeId}
-            chatId={worktreeChatTarget.chatId}
-          />
+          <ComposerNoticeRank kind="plan-detection">
+            <PlanDetectionBanner
+              projectId={worktreeChatTarget.projectId}
+              worktreeId={worktreeChatTarget.worktreeId}
+              chatId={worktreeChatTarget.chatId}
+            />
+          </ComposerNoticeRank>
         )}
 
         {/* Suggests sharing a skill or plugin this chat keeps using, in the
               shared suggestion corner (renders nothing here). Session
               target so Cowork chats are covered too. */}
         {!isEditingQueued && sessionChatTarget && (
-          <SkillShareNudgeBanner
-            projectId={sessionChatTarget.projectId}
-            worktreeId={sessionChatTarget.worktreeId}
-            chatId={sessionChatTarget.chatId}
-            streaming={isStreaming}
-            isComposerVisible={isComposerVisible}
-          />
+          // Offers into the suggestion corner, not this stack, so it takes
+          // no part in the composer's slot.
+          <ComposerNoticeOverlayBoundary>
+            <SkillShareNudgeBanner
+              projectId={sessionChatTarget.projectId}
+              worktreeId={sessionChatTarget.worktreeId}
+              chatId={sessionChatTarget.chatId}
+              streaming={isStreaming}
+              isComposerVisible={isComposerVisible}
+            />
+          </ComposerNoticeOverlayBoundary>
         )}
 
-        {/* A guest Try it chat whose capability needs an account. */}
-        {!isEditingQueued && sessionChatTarget ? (
-          <TryItSignInBanner
-            target={sessionChatTarget}
-            unresolvedCapabilities={
-              effectivePluginSelections?.unresolvedCapabilities ?? []
-            }
-          />
+        {/* A guest Try it chat whose capability needs an account. A paired
+            computer's chat has no Try it here: its plugins aren't edited
+            from this window (CAN-8379). */}
+        {!isEditingQueued &&
+        sessionChatTarget &&
+        pairedComputerProjectId === undefined ? (
+          <ComposerNoticeRank kind="try-it-sign-in">
+            <TryItSignInBanner
+              target={sessionChatTarget}
+              unresolvedCapabilities={
+                effectivePluginSelections?.unresolvedCapabilities ?? []
+              }
+            />
+          </ComposerNoticeRank>
         ) : null}
 
         {/* Offers to turn a request the user keeps repeating into a skill. */}
         {!isEditingQueued && sessionChatTarget && (
-          <SkillSuggestionBannerHost
-            projectId={sessionChatTarget.projectId}
-            worktreeId={sessionChatTarget.worktreeId}
-            chatId={sessionChatTarget.chatId}
-            streaming={isStreaming}
-            isComposerVisible={isComposerVisible}
-          />
+          <ComposerNoticeRank kind="skill-suggestion">
+            <SkillSuggestionBannerHost
+              projectId={sessionChatTarget.projectId}
+              worktreeId={sessionChatTarget.worktreeId}
+              chatId={sessionChatTarget.chatId}
+              streaming={isStreaming}
+              isComposerVisible={isComposerVisible}
+            />
+          </ComposerNoticeRank>
         )}
 
         {/* Recurring automations that target this chat. Session target, not
               the worktree target: Cowork and App Advisor chats schedule too. */}
         {!isEditingQueued && (
-          <ScheduledAutomationsNotice target={sessionChatTarget} />
+          <ComposerNoticeRank kind="scheduled-automations">
+            <ScheduledAutomationsNotice target={sessionChatTarget} />
+          </ComposerNoticeRank>
         )}
 
         {/* Mods of plugins this chat turned on that its next message won't
             load, from discovery for the provider the chat uses now. */}
         {sessionChatTarget !== null && organizationPicksLeftOut.length > 0 ? (
-          <OrganizationItemsLeftOutNotice
-            items={organizationPicksLeftOut}
-            // Any save of the chat's plugins resolves them against the
-            // project, which leaves these out.
-            onRemove={(): Promise<void> =>
-              editChatPlugins(
-                useChatStore.getState,
-                sessionChatTarget,
-                (current) => current,
-              )
-            }
-          />
+          <ComposerNoticeRank kind="organization-items-left-out">
+            <OrganizationItemsLeftOutNotice
+              items={organizationPicksLeftOut}
+              // Any save of the chat's plugins resolves them against the
+              // project, which leaves these out.
+              onRemove={(): Promise<void> =>
+                editChatPlugins(
+                  useChatStore.getState,
+                  sessionChatTarget,
+                  (current) => current,
+                )
+              }
+            />
+          </ComposerNoticeRank>
         ) : null}
         {connectorScopeWorkspace !== undefined &&
         orgProjectConnectorsLeftOut.length > 0 ? (
-          <OrgProjectConnectorsNoticeHost
-            workspaceId={connectorScopeWorkspace}
-            refs={orgProjectConnectorsLeftOut}
-          />
+          <ComposerNoticeRank kind="connectors-left-out">
+            <OrgProjectConnectorsNoticeHost
+              workspaceId={connectorScopeWorkspace}
+              refs={orgProjectConnectorsLeftOut}
+            />
+          </ComposerNoticeRank>
         ) : null}
         {!isEditingQueued &&
         claudeModsComposerContext &&
         tabDiscovery?.skippedMods &&
         tabDiscovery.providerType === discoveryProviderType ? (
-          <ClaudeModsComposerNotice
+          <ComposerNoticeRank
             key={claudeModsComposerContext.chatId}
-            context={claudeModsComposerContext}
-            mods={tabDiscovery.skippedMods}
-            onOpenDetails={openClaudeModPluginDetails}
-          />
+            kind="mods-skipped"
+          >
+            <ClaudeModsComposerNotice
+              context={claudeModsComposerContext}
+              mods={tabDiscovery.skippedMods}
+              onOpenDetails={openClaudeModPluginDetails}
+            />
+          </ComposerNoticeRank>
         ) : null}
       </ComposerNoticeStack>
 
@@ -9418,31 +9893,38 @@ function ChatInputContent({
         <>
           {!isEditingQueued && (
             <ComposerNoticeStack>
-              <PlanModeHint hint={hint} appearance="notice" />
-              <GitHubStarPrompt
-                prompt={starPrompt}
-                appName={brandText.appName}
-                starLogin={starLogin}
-                appearance="notice"
-              />
-              <OnboardingTipSlot
-                placement="composer"
-                appearance="notice"
-                eligible={worktreeChatTarget ? WORKTREE_CHAT_TIPS : NO_TIPS}
-                arrivalKey={worktreeChatTarget?.chatId ?? ''}
-                {...(worktreeChatTarget && worktreeTipTranscript
-                  ? {
-                      worktreeChat: {
-                        chatId: worktreeChatTarget.chatId,
-                        workspaceLocalId: worktreeChatTarget.projectId,
-                        worktreeLocalId: worktreeChatTarget.worktreeId,
-                        transcript: worktreeTipTranscript,
-                      },
-                    }
-                  : {})}
-                context={worktreeTipContext}
-                data-testid="chat-input-onboarding-tip"
-              />
+              {/* Each tip holds its own place in the chat's one-notice
+                  slot (its tip claim or `composerRank`), so it records an
+                  impression or claims the shared suggestion slot only while
+                  it shows. */}
+              <ComposerNoticeClaimed>
+                <PlanModeHint hint={hint} appearance="notice" />
+                <GitHubStarPrompt
+                  prompt={starPrompt}
+                  appName={brandText.appName}
+                  starLogin={starLogin}
+                  appearance="notice"
+                />
+                <OnboardingTipSlot
+                  placement="composer"
+                  appearance="notice"
+                  composerRank="onboarding-tip"
+                  eligible={worktreeChatTarget ? WORKTREE_CHAT_TIPS : NO_TIPS}
+                  arrivalKey={worktreeChatTarget?.chatId ?? ''}
+                  {...(worktreeChatTarget && worktreeTipTranscript
+                    ? {
+                        worktreeChat: {
+                          chatId: worktreeChatTarget.chatId,
+                          workspaceLocalId: worktreeChatTarget.projectId,
+                          worktreeLocalId: worktreeChatTarget.worktreeId,
+                          transcript: worktreeTipTranscript,
+                        },
+                      }
+                    : {})}
+                  context={worktreeTipContext}
+                  data-testid="chat-input-onboarding-tip"
+                />
+              </ComposerNoticeClaimed>
             </ComposerNoticeStack>
           )}
           {!isEditingQueued && bannerTarget ? (
@@ -9491,6 +9973,7 @@ function ChatInputContent({
           />
           <OnboardingTipSlot
             placement="composer"
+            composerRank="onboarding-tip"
             eligible={worktreeChatTarget ? WORKTREE_CHAT_TIPS : NO_TIPS}
             arrivalKey={worktreeChatTarget?.chatId ?? ''}
             {...(worktreeChatTarget && worktreeTipTranscript
@@ -9550,6 +10033,20 @@ function ChatInputContent({
         <UnresolvedCapabilitySelection
           capabilities={effectivePluginSelections?.unresolvedCapabilities}
         />
+        {composerContextProject !== undefined &&
+          composerProjectId !== undefined && (
+            <div
+              className="flex min-w-0 px-2 pt-2"
+              data-testid="bot-context-project-chip"
+            >
+              <BotContextProjectChip
+                name={composerContextProject.name}
+                onRemove={(): void =>
+                  useBotComposerContextStore.getState().clear(composerProjectId)
+                }
+              />
+            </div>
+          )}
         {/* Attachments lead the box, above the text: code selections first,
             then files, in one strip. */}
         {(pendingAttachments.length > 0 || pendingSelections.length > 0) && (
@@ -9652,7 +10149,9 @@ function ChatInputContent({
                 // Nothing on the row collapses: the model name truncates as
                 // the row narrows, its icon folding away at the first ellipsis.
                 className="flex min-w-0 items-center"
-                aria-busy={pendingModelChange !== undefined}
+                aria-busy={
+                  pendingModelChange !== undefined || pairedWriteInFlight
+                }
               >
                 {pairedComputerPickerRows !== undefined ? (
                   <RemoteControlModelPicker
@@ -9665,8 +10164,12 @@ function ChatInputContent({
                       : { currentModelLabel: pairedComputerLabel })}
                     menuAlignRef={dropContainerRef}
                     triggerTooltip={null}
+                    // An Auto patch on its way: the chip keeps the paired
+                    // computer's value until it answers (CAN-8345).
                     disabled={
-                      isTerminalMode || tab?.firstSendPreparing === true
+                      isTerminalMode ||
+                      tab?.firstSendPreparing === true ||
+                      pairedWriteInFlight
                     }
                     {...(scopeCapabilities.chatModelChange === false
                       ? {
@@ -9674,11 +10177,11 @@ function ChatInputContent({
                             'Change model on the paired computer.',
                         }
                       : {})}
+                    {...(pairedAutoOption === undefined
+                      ? {}
+                      : { autoOption: pairedAutoOption })}
                     openSignal={modelPickerOpenSignal}
-                    onSelect={(modelId): void => {
-                      if (scopeCapabilities.chatModelChange === false) return;
-                      void setModelAndWait(modelId, targetOverride);
-                    }}
+                    onSelect={handlePairedModelChange}
                   />
                 ) : webCorePickerRows !== undefined ? (
                   // A cloud chat lists its web core catalog in the shared
@@ -9741,12 +10244,14 @@ function ChatInputContent({
                       tab?.executionHarnessExplicitlyChosen
                     }
                     lockedProviderBehavior={
-                      continueEligibility?.ok === true ? 'continue' : 'disabled'
+                      continueEligibility?.ok === true
+                        ? 'continue'
+                        : primaryHandoffEligibility?.ok === true
+                          ? 'continue-new-chat'
+                          : 'disabled'
                     }
-                    {...(continueEligibility &&
-                    continueEligibility.ok === false &&
-                    continueEligibility.code !== 'not-continuable'
-                      ? { lockedProviderReason: continueEligibility.reason }
+                    {...(providerChangeBlock !== undefined
+                      ? { lockedProviderReason: providerChangeBlock }
                       : {})}
                     providerAvailability={providerAvailability}
                     aiCreditsRoutingMode={aiCreditsRoutingMode}
@@ -10069,7 +10574,7 @@ function ChatInputContent({
                   ),
                   added,
                 );
-                const response = await window.api.chat.updatePlugins({
+                const response = await saveChatPluginSelections({
                   ...watcherDestination,
                   pluginSelections,
                   ...(pluginsModalInheritedLayers
@@ -10190,18 +10695,34 @@ function ChatInputContent({
                 <span>Your files aren't changed.</span>
               </span>
             }
-            confirmLabel="Switch chat"
+            {...(continueIsPrimaryHandoff
+              ? {
+                  // A Bot Primary only continues in a new chat (CAN-7402).
+                  confirmLabel: 'Start new chat',
+                  confirmTestId: 'continue-on-provider-confirm',
+                  onConfirm: handleConfirmContinue,
+                }
+              : {
+                  confirmLabel: 'Switch chat',
+                  onConfirm: handleConfirmSwitch,
+                })}
             busy={continueBusy}
             busyLabel={continueAction === 'fork' ? 'Setting up…' : 'Switching…'}
             errorMessage={continueError}
             {...(continueErrorUnrecorded
               ? { errorRecordingDisabled: true as const }
               : { errorSource: 'chat-input-continue-draft' })}
-            onConfirm={handleConfirmSwitch}
             onCancel={closeContinueDialog}
-            {...(isContinuableHarnessPair(lockedProvider, continuePick.provider)
+            {...(!continueIsPrimaryHandoff &&
+            // A paired computer's chat switches in place only: the new
+            // chat's summary would run on this computer (CAN-8345).
+            pairedComputerProjectId === undefined &&
+            (continueRepair === null ||
+              handoffModelRepairOffersRetry(continueRepair.reason)) &&
+            isContinuableHarnessPair(lockedProvider, continuePick.provider)
               ? {
                   // The explicit fork: a new chat that starts from a summary.
+                  // After a local model's refusal it is also the retry.
                   secondaryAction: {
                     label: 'Start new chat',
                     onSelect: handleConfirmContinue,
@@ -10210,7 +10731,22 @@ function ChatInputContent({
                 }
               : {})}
             ownerDocument={getDocument(composerRootRef.current)}
-          />
+          >
+            {continueRepair !== null ? (
+              // Start new chat steps aside unless the model is local (start
+              // Ollama, then retry); otherwise it would stop the same way.
+              // Switch chat doesn't use the handoff model. The dialog's own
+              // spinner reports the one-time default run.
+              <HandoffModelRepairNotice
+                unavailable={continueRepair}
+                kind="continue-on-other-harness"
+                disabled={continueBusy}
+                inDialog
+                onUseDefault={handleContinueWithDefaultHandoffModel}
+                onChooseModel={closeContinueDialog}
+              />
+            ) : null}
+          </ConfirmDialog>
         )}
     </div>
   );

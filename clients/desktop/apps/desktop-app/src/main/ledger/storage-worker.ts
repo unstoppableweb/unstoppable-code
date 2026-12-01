@@ -78,8 +78,8 @@ const HANDLERS: LedgerStorageHandlers = {
   getWorkSummary: (repository, input) => repository.getWorkSummary(input),
   getStorageCounts: (repository) => repository.getStorageCounts(),
   listScopes: (repository) => repository.listScopes(),
-  findContainerScopes: (repository, container) =>
-    repository.findContainerScopes(container),
+  findContainerScopes: (repository, input) =>
+    repository.findContainerScopes(input),
   setScopeLifecycle: (repository, input) => repository.setScopeLifecycle(input),
   rebindScope: (repository, input) => repository.rebindScope(input),
   purgeScope: (repository, ledgerId) => repository.purgeScope(ledgerId),

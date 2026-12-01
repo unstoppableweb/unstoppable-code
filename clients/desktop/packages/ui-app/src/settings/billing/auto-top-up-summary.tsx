@@ -1,7 +1,13 @@
 'use client';
 
-import type { JSX, ReactNode } from 'react';
-import { Stack, ProgressBar } from '@canopy/ui-shared/components';
+import { createContext, useContext, type JSX, type ReactNode } from 'react';
+import {
+  ErrorBanner,
+  ProgressBar,
+  SettingsRowsRow,
+  Stack,
+  ToggleSwitch,
+} from '@canopy/ui-shared/components';
 import { formatMonthDay, formatUsd } from '@canopy/ui-shared/lib';
 import {
   AI_CREDIT_AUTO_TOP_UP_DEFAULT_AMOUNT_USD,
@@ -129,6 +135,40 @@ export function AutoTopUpSettingsDetails({
   );
 }
 
+/**
+ * How the panel draws: `panel` under a wallet card's balance (organization
+ * pools), or `row`, one settings row among the personal Billing page's AI
+ * Credits rows. A page sets it around the panel, so the host's editor (a
+ * web slot that renders {@link AutoTopUpSummary}) follows without a prop.
+ */
+type AutoTopUpLayout = 'panel' | 'row';
+
+const AutoTopUpLayoutContext = createContext<AutoTopUpLayout>('panel');
+
+/** Draws the automatic top-up inside it as a settings row. */
+export function AutoTopUpRowLayout({
+  children,
+}: {
+  readonly children: ReactNode;
+}): JSX.Element {
+  return (
+    <AutoTopUpLayoutContext.Provider value="row">
+      {children}
+    </AutoTopUpLayoutContext.Provider>
+  );
+}
+
+/** "Buys $20 when your balance drops below 100 credits, up to $50/month." */
+function autoTopUpSummarySentence(settings: CreditsAutoTopUpSettings): string {
+  const { amountUsd, thresholdCredits } = autoTopUpEffectiveTuning(settings);
+  const cap = settings.maxMonthlyUsd;
+  return `Buys ${formatUsd(amountUsd)} when your balance drops below ${thresholdCredits} credits${
+    cap !== null
+      ? `, up to ${formatUsd(cap)}/month.`
+      : ', with no monthly limit.'
+  }`;
+}
+
 /** The switch, when the viewer can change it in place (the web editor). */
 export interface AutoTopUpToggle {
   readonly disabled: boolean;
@@ -172,7 +212,22 @@ export function AutoTopUpSummary({
   learnMoreHref,
   children,
 }: AutoTopUpSummaryProps): JSX.Element {
+  const layout = useContext(AutoTopUpLayoutContext);
   const tid = (suffix: string): string => `${testIdPrefix}${suffix}`;
+  if (layout === 'row') {
+    return (
+      <AutoTopUpRow
+        settings={settings}
+        monthlySpentUsd={monthlySpentUsd}
+        monthlyResetAt={monthlyResetAt}
+        tid={tid}
+        action={action}
+        toggle={toggle}
+      >
+        {children}
+      </AutoTopUpRow>
+    );
+  }
   return (
     <BillingTogglePanel
       testId={tid('credits-auto-top-up')}
@@ -202,6 +257,82 @@ export function AutoTopUpSummary({
   );
 }
 
+/**
+ * The automatic top-up as one settings row: what it does (or the rule it
+ * follows while on) beside its control, the month's spend under it while
+ * on. A host that edits it in place gets the switch, with its "Adjust"
+ * beside it while on; a host that hands off gets Manage alone, never a
+ * switch that cannot be pressed.
+ */
+function AutoTopUpRow({
+  settings,
+  monthlySpentUsd,
+  monthlyResetAt,
+  tid,
+  action,
+  toggle,
+  children,
+}: {
+  readonly settings: CreditsAutoTopUpSettings;
+  readonly monthlySpentUsd: number;
+  readonly monthlyResetAt: string;
+  readonly tid: (suffix: string) => string;
+  readonly action?: ReactNode;
+  readonly toggle?: AutoTopUpToggle;
+  readonly children?: ReactNode;
+}): JSX.Element {
+  const cap = settings.maxMonthlyUsd;
+  return (
+    <SettingsRowsRow
+      label="Automatic top-up"
+      description={
+        settings.enabled ? (
+          <span data-testid={tid('credits-auto-top-up-summary')}>
+            {autoTopUpSummarySentence(settings)}
+          </span>
+        ) : (
+          'Buy more credits when the balance runs low.'
+        )
+      }
+      dataTestId={tid('credits-auto-top-up')}
+      control={
+        <>
+          {/* "Adjust" edits a running top-up; the switch turns it on. */}
+          {toggle === undefined || settings.enabled ? action : null}
+          {toggle !== undefined ? (
+            <ToggleSwitch
+              checked={settings.enabled}
+              label="Toggle automatic credit top-up"
+              disabled={toggle.disabled}
+              onChange={() => toggle.onToggle()}
+              dataTestId={tid('credits-auto-top-up-toggle')}
+            />
+          ) : null}
+        </>
+      }
+    >
+      {settings.enabled ? (
+        <p
+          className="text-xs fg-secondary"
+          data-testid={tid('credits-auto-top-up-meter')}
+        >
+          {cap !== null
+            ? `${formatUsd(monthlySpentUsd)} of ${formatUsd(cap)} spent this month. Resets ${monthlyResetAt}.`
+            : `${formatUsd(monthlySpentUsd)} spent this month. Resets ${monthlyResetAt}.`}
+        </p>
+      ) : null}
+      {toggle?.error ? (
+        <ErrorBanner
+          errorSource="billing-toggle-panel"
+          className=""
+          error={toggle.error}
+        />
+      ) : null}
+      {children}
+    </SettingsRowsRow>
+  );
+}
+
 export interface WalletAutoTopUpProps {
   readonly owner: SettingsPaymentOwner;
   readonly summary: CreditsSummary;
@@ -215,6 +346,8 @@ export interface WalletAutoTopUpProps {
   readonly testIdPrefix?: '' | 'team-';
   /** Opens the "Adjust" editor once per new request id. */
   readonly openAdjustRequestId: string | null;
+  /** The handoff CTA's label, when the row already names the action. */
+  readonly manageLabel?: string;
 }
 
 /**
@@ -232,6 +365,7 @@ export function WalletAutoTopUp({
   orgVariant,
   testIdPrefix,
   openAdjustRequestId,
+  manageLabel,
 }: WalletAutoTopUpProps): JSX.Element | null {
   const slots = useBillingSettingsSlots();
   const handoff = usePaymentAreaMode().kind === 'handoff';
@@ -267,6 +401,7 @@ export function WalletAutoTopUp({
         canManage ? (
           <PaymentAreaCta
             action="auto-top-up"
+            label={manageLabel}
             testId={`${testIdPrefix ?? ''}billing-manage-auto-top-up`}
           />
         ) : null

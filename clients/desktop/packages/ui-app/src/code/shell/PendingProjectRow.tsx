@@ -1,7 +1,8 @@
-import { useState, type JSX } from 'react';
+import { useId, useState, type JSX } from 'react';
 import { Button, LoadingSpinner } from '@canopy/ui-shared/components';
 import { FolderIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { Surface } from '@canopy/ui-shared/components';
+import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
 /**
  * A project the host is still adding: a clone that has not produced a
@@ -84,6 +85,11 @@ export function PendingProjectRow({
     });
   };
   const showsSpinner = !failed && project.active !== false;
+  // The buttons take the project's name from its masked title, so session
+  // replay records no name in their labels either.
+  const titleId = useId();
+  const retryId = useId();
+  const dismissId = useId();
   return (
     <div
       className="flex items-start gap-2 py-1.5 pl-2 pr-3"
@@ -107,12 +113,18 @@ export function PendingProjectRow({
       </Surface>
       <div className="min-w-0 flex-1 flex flex-col gap-1">
         <div>
-          <div className="truncate text-s fg-primary" title={project.name}>
+          {/* The project's own name, and a status line that can repeat it:
+              masked in session replay. */}
+          <div
+            id={titleId}
+            className={`truncate text-s fg-primary ${REPLAY_MASK_CLASS}`}
+            title={project.name}
+          >
             {project.name}
           </div>
           <div
             role="status"
-            className="break-words text-xs fg-secondary"
+            className={`break-words text-xs fg-secondary ${REPLAY_MASK_CLASS}`}
             data-testid={`sidebar-pending-project-status-${project.id}`}
           >
             {statusLine}
@@ -125,7 +137,8 @@ export function PendingProjectRow({
               <Button
                 variant="link"
                 disabled={project.retrying === true}
-                aria-label={`Try again for ${project.name}`}
+                id={retryId}
+                aria-labelledby={`${retryId} ${titleId}`}
                 data-testid={`sidebar-pending-project-retry-${project.id}`}
                 className="shrink-0"
                 onClick={project.onRetry}
@@ -148,7 +161,8 @@ export function PendingProjectRow({
             {project.onDismiss && (
               <Button
                 variant="link"
-                aria-label={`Dismiss ${project.name}`}
+                id={dismissId}
+                aria-labelledby={`${dismissId} ${titleId}`}
                 data-testid={`sidebar-pending-project-dismiss-${project.id}`}
                 className="shrink-0"
                 onClick={project.onDismiss}

@@ -19,7 +19,9 @@ export function invalidateCopilotRuntimeAvailability(): void {
 }
 
 /** An explicit execution or cold Portal probe may load the managed status reader. */
-export async function isCopilotRuntimeAvailable(): Promise<boolean> {
+export async function isCopilotRuntimeAvailable(options?: {
+  allowPreferenceRecovery?: boolean;
+}): Promise<boolean> {
   try {
     const { isCopilotHarnessEnabled } = await import('./feature-flag');
     if (!isCopilotHarnessEnabled()) {
@@ -27,7 +29,7 @@ export async function isCopilotRuntimeAvailable(): Promise<boolean> {
       return false;
     }
     const { copilotConnectionStatus } = await import('./connection');
-    const status = await copilotConnectionStatus();
+    const status = await copilotConnectionStatus(options);
     return (
       status.supported && status.installed && status.enabled && !!status.account
     );

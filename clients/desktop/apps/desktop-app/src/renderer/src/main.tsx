@@ -36,6 +36,7 @@ import { applyBrandDocumentHead } from '@/lib/brandDocumentHead';
 import { installBrandDefaultTheme, installUiZoomMetrics } from '@/lib/theme';
 import { installWindowCornerRadius } from '@/lib/windowCornerRadius';
 import { RootErrorBoundary } from './components/shared/RootErrorBoundary';
+import { DesktopSharedArtifactsHostProvider } from './components/shared-artifacts/DesktopSharedArtifactsHost';
 import { installRendererErrorLogging } from './lib/renderer-error-logging';
 import { installSurfacedErrorRecording } from '@/lib/surfaced-error-recording';
 import {
@@ -69,6 +70,8 @@ import { EarlyAccessUiProviders } from './components/EarlyAccessUiProviders';
 import { DesktopCostCurrencyProvider } from './components/activity/cost/DesktopCostCurrencyProvider';
 import { localPlatform } from '@/lib/local-platform';
 import { WorkspaceStartupGate } from './components/startup/WorkspaceStartupGate';
+import { followMainProcessAccountChanges } from '@/lib/canopyCloudAccountChange';
+import { purgeStoredPairedChatDrafts } from '@/lib/chatDraftStorage';
 
 /**
  * The window a renderer page serves. Each window has its own HTML page and
@@ -126,35 +129,39 @@ export function startRenderer(
       <RootErrorBoundary>
         <WorkspaceStartupGate>
           <CanopyClientProvider client={ipcCanopyClient}>
-            <CreditsPurchaseProvider client={ipcCanopyClient}>
-              <HostMermaidExportProvider notify={postDiagramExportToast}>
-                <EarlyAccessUiProviders>
-                  {/* One-at-a-time suggestions and their master switch (CAN-4343). */}
-                  <SuggestionsProvider>
-                    <DesktopCostCurrencyProvider>
-                      <DesktopTerminalRuntime />
-                      <OrgProjectDeepLinkBridge />
-                      <OrgProjectAddStoreBridge />
-                      <OnboardingTipsPreferencesBridge />
-                      <SuggestionsPreferencesBridge />
-                      {/* The desktop file-session controller owns file tabs only in
+            {/* Shared artifacts (CAN-8018): the main window only; the App
+            Advisor window has no share dialog host. */}
+            <DesktopSharedArtifactsHostProvider enabled={isMainSurface}>
+              <CreditsPurchaseProvider client={ipcCanopyClient}>
+                <HostMermaidExportProvider notify={postDiagramExportToast}>
+                  <EarlyAccessUiProviders>
+                    {/* One-at-a-time suggestions and their master switch (CAN-4343). */}
+                    <SuggestionsProvider>
+                      <DesktopCostCurrencyProvider>
+                        <DesktopTerminalRuntime />
+                        <OrgProjectDeepLinkBridge />
+                        <OrgProjectAddStoreBridge />
+                        <OnboardingTipsPreferencesBridge />
+                        <SuggestionsPreferencesBridge />
+                        {/* The desktop file-session controller owns file tabs only in
                       the main window; the standalone App Advisor renderer has
                       none. */}
-                      {isMainSurface && <DesktopFileSessionRuntime />}
-                      {/* Deletion and archive refusals open this review (CAN-5335). */}
-                      <LifecycleJournalQuarantineHost
-                        client={ipcCanopyClient}
-                      />
-                      {/* A refused single-row removal offers a discard (CAN-5336). */}
-                      <DesktopWorktreeDiscardHost />
-                      {/* A refused project deletion offers its discards (CAN-5337). */}
-                      {isMainSurface && <DesktopProjectDeletionDiscardHost />}
-                      <RootApp />
-                    </DesktopCostCurrencyProvider>
-                  </SuggestionsProvider>
-                </EarlyAccessUiProviders>
-              </HostMermaidExportProvider>
-            </CreditsPurchaseProvider>
+                        {isMainSurface && <DesktopFileSessionRuntime />}
+                        {/* Deletion and archive refusals open this review (CAN-5335). */}
+                        <LifecycleJournalQuarantineHost
+                          client={ipcCanopyClient}
+                        />
+                        {/* A refused single-row removal offers a discard (CAN-5336). */}
+                        <DesktopWorktreeDiscardHost />
+                        {/* A refused project deletion offers its discards (CAN-5337). */}
+                        {isMainSurface && <DesktopProjectDeletionDiscardHost />}
+                        <RootApp />
+                      </DesktopCostCurrencyProvider>
+                    </SuggestionsProvider>
+                  </EarlyAccessUiProviders>
+                </HostMermaidExportProvider>
+              </CreditsPurchaseProvider>
+            </DesktopSharedArtifactsHostProvider>
           </CanopyClientProvider>
         </WorkspaceStartupGate>
       </RootErrorBoundary>,
@@ -223,6 +230,11 @@ function installRendererRuntime(): void {
   // so hot-reloaded modules don't double-subscribe (see store implementation).
   initClaudeTerminalSubscriptions();
   initTerminalActivitySubscriptions();
+  // Account changes made in the main process reach this window (CAN-8160).
+  const stopFollowingAccountChanges = followMainProcessAccountChanges();
+  // Paired computers' drafts are never kept across a restart (CAN-8042);
+  // drop any stored before that rule, before a chat restores one.
+  purgeStoredPairedChatDrafts();
   // Cloud chats' agent tasks reach the activity tray (CAN-6175 R2b).
   installWebCoreAgentTasksPublisher();
   import.meta.hot?.dispose(() => {
@@ -233,6 +245,7 @@ function installRendererRuntime(): void {
     uninstallPanelErrorSink();
     disposeClaudeTerminalSubscriptions();
     disposeTerminalActivitySubscriptions();
+    stopFollowingAccountChanges();
     disposePostHogInstrumentationClient();
   });
 }

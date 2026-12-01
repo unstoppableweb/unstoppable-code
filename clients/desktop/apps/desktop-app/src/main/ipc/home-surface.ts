@@ -50,6 +50,7 @@ import type { WorkerGitDispatcher } from '../canopy-runtime/worker-git-adapter';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
 import { runProviderDiscovery } from './worktree-discovery';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 const HOME_DISCOVERY_CACHE_TTL_MS = 5 * 60 * 1000;
 const discoveryCache = new Map<
@@ -134,6 +135,7 @@ export async function resolveHomeDiscoveryCwd(
   workspaceId: string,
   target: HomeDiscoveryTarget,
 ): Promise<string | null> {
+  await guardBotEntry(workspaceId);
   if (target.kind === 'worktree') {
     return resolveWorktreeCwd(workspaceId, target.worktreeId, target.repoId);
   }

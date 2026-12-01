@@ -6,10 +6,9 @@
 // status snapshot — to the cloud as hash-diffed documents so the web reads
 // them from the database instead of asking this machine live over Remote
 // Control. The list documents are the exact `Portal*ListResult` shapes the
-// portal browse commands already return, and `installed_items` is the
-// snapshot the live installed-items command returns (built by the same
-// readers), so nothing leaves the machine that the portal did not already
-// transmit, and nothing is projected twice.
+// Portal browse commands already return. The same readers build
+// `installed_items` for live reads and sync. Sync uses Personal when
+// workspace scoping is enabled.
 //
 // Design: docs/planning/2026-09-06-desktop-inventory-cloud-sync/design.md
 //
@@ -60,6 +59,8 @@
 // first, since a captive portal answers the same way.
 // ---------------------------------------------------------------------------
 
+import { PERSONAL_WORKSPACE_CONTEXT } from '@canopy/protocol/workspace-context';
+import { getWorkspaceScopingContext } from '../lib/workspace-context-service';
 import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { BRAND } from '@canopy/brand/current';
@@ -205,7 +206,12 @@ const DEFAULT_READERS: Readers = {
   collections: listPersonalRemoteControlCollections,
   // The status snapshot the live installed-items command and the settings
   // sections read; it starts no MCP probes.
-  installed_items: () => installedItemService.listStatus(),
+  installed_items: () =>
+    installedItemService.listStatus(
+      getWorkspaceScopingContext() === undefined
+        ? null
+        : PERSONAL_WORKSPACE_CONTEXT,
+    ),
   pipelines: listWorktreePipelineInventoryDocuments,
 };
 

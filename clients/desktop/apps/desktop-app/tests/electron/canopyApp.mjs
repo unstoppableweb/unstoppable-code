@@ -653,12 +653,15 @@ export class CanopyAppDriver {
     ).toHaveCount(0);
   }
 
-  /** Opens Settings → Environments (CAN-4269: it left the sidebar). */
+  /**
+   * Opens the environments list (CAN-4269: it left the sidebar), which the
+   * Settings redesign moved onto Settings › Terminal.
+   */
   async openEnvironmentsSettings() {
     await this.openSettings();
-    await this.openSettingsSection('environment');
+    await this.openSettingsSection('terminal');
     await expect(
-      this.window.getByTestId('settings-tab-environment'),
+      this.window.getByTestId('environments-new-environment'),
     ).toBeVisible();
   }
 
@@ -732,12 +735,15 @@ export class CanopyAppDriver {
   }
 
   /**
-   * Selects a worktree row by its stable worktree id, branch attribute, or
-   * visible text. The sidebar now promotes the active chat title over the
-   * branch label, so callers that hold a worktree id must not depend on that
-   * branch text remaining visible.
+   * Selects a worktree row by its generated name, stable worktree id, branch
+   * attribute, or visible text. The sidebar now promotes the active chat
+   * title over the branch label, so callers that hold a name or id must not
+   * depend on that branch text remaining visible.
    */
   async selectWorktree(branchOrText, options = {}) {
+    const byWorktreeName = this.window.locator(
+      `[data-testid="worktree-row"][data-worktree-name="${branchOrText}"]`,
+    );
     const byWorktreeId = this.window.locator(
       `[data-testid="worktree-row"][data-worktree-id="${branchOrText}"]`,
     );
@@ -747,10 +753,10 @@ export class CanopyAppDriver {
     const byVisibleText = this.window
       .getByTestId('worktree-row')
       .filter({ hasText: branchOrText });
-    const exactRow = byWorktreeId.or(byBranch).first();
-    // Wait for an exact identity match through renderer hydration before
-    // falling back to visible text. Keeping the fuzzy locator separate
-    // prevents an earlier substring match from winning by DOM order.
+    const exactRow = byWorktreeName.or(byWorktreeId).or(byBranch).first();
+    // Wait for an exact name, identity, or branch match through renderer
+    // hydration before falling back to visible text. Keeping the fuzzy locator
+    // separate prevents an earlier substring match from winning by DOM order.
     const exactRowVisible = await exactRow
       .waitFor({ state: 'visible', timeout: 2_000 })
       .then(() => true)
@@ -974,7 +980,7 @@ export class CanopyAppDriver {
     await expect(this.window.getByTestId('remote-control-modal')).toBeVisible();
     await expect(
       this.window.getByRole('heading', {
-        name: 'Remote Control',
+        name: 'Remote control',
         exact: true,
       }),
     ).toBeVisible();

@@ -94,8 +94,9 @@ export function openPersonalCatalogSettings(
 export function useSettingsLocationLabel(
   kind: 'account' | 'integrations',
 ): string {
-  if (!useHostedSettingsAvailable()) return 'Settings → Accounts';
-  return kind === 'account' ? 'Settings → Account' : 'Settings → Integrations';
+  // Without hosted settings both are sections of the Providers page.
+  if (!useHostedSettingsAvailable()) return 'Settings → Providers';
+  return kind === 'account' ? 'Settings → Account' : 'Settings → Connections';
 }
 
 // ---------------------------------------------------------------------------

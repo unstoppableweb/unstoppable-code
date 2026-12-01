@@ -25,10 +25,18 @@ export const installedItemActionSchema = z.discriminatedUnion('type', [
     type: z.literal('installed_items.force_mcp_removal'),
   }),
   z.object({ type: z.literal('installed_items.list_status') }).strict(),
-  SetInstalledItemStatusRequestSchema.extend({
+  SetInstalledItemStatusRequestSchema.omit({
+    context: true,
+    expectedAccountEpoch: true,
+    expectedWorkspaceRevision: true,
+  }).extend({
     type: z.literal('installed_items.set_status'),
   }),
-  UninstallInstalledItemRequestSchema.extend({
+  UninstallInstalledItemRequestSchema.omit({
+    context: true,
+    expectedAccountEpoch: true,
+    expectedWorkspaceRevision: true,
+  }).extend({
     type: z.literal('installed_items.uninstall'),
   }),
 ]);

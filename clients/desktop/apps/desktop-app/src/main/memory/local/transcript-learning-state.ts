@@ -1,9 +1,9 @@
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { withMemoryWriteLock } from './edit-coordination';
 import {
   assertMemoryPathContained,
+  readMemoryText,
   writeMemoryFileAtomically,
 } from '@canopy/memory-store/memory-files';
 
@@ -47,19 +47,12 @@ const STATE_FILE = 'chat-learning-state.json';
 
 async function readJson(dir: string, name: string): Promise<unknown> {
   await assertMemoryPathContained(dir, join(dir, name));
-  try {
-    const value: unknown = JSON.parse(await readFile(join(dir, name), 'utf8'));
-    return value;
-  } catch (error) {
-    if (
-      error !== null &&
-      typeof error === 'object' &&
-      'code' in error &&
-      error.code === 'ENOENT'
-    )
-      return undefined;
-    throw error; // Corrupt state must not reset throttles or spending.
-  }
+  // Corrupt state must not reset throttles or spending: only a missing file
+  // reads as no state.
+  const text = await readMemoryText(join(dir, name), dir);
+  if (text === null) return undefined;
+  const value: unknown = JSON.parse(text);
+  return value;
 }
 export async function readLearningState(dir: string): Promise<LearningState> {
   const value = await readJson(dir, STATE_FILE);

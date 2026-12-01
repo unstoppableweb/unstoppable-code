@@ -68,7 +68,7 @@ export function worktreeSummary(
   groupId?: string,
 ): AppAdvisorJson {
   return {
-    id: worktree.id,
+    id: worktree.uuid,
     ...(groupId ? { groupId } : {}),
     branchName: worktree.branchName,
     createdAt: worktree.createdAt,

@@ -8,7 +8,6 @@ import {
   STORAGE_OWNERSHIP,
   StorageOutcomeUnknownError,
   assertAdmittedWriter,
-  evaluateAdmittedWriter,
   type StorageOwnershipRow,
 } from '../../storage';
 import { pruneDamagedCopies } from '../damaged-copies';
@@ -18,6 +17,10 @@ import {
   type ClientLocalPreferenceKey,
 } from './client-local-keys';
 import type { PreferencesCodec } from './codec';
+import {
+  DAEMON_PREFERENCES_CLAIM,
+  isDaemonPreferencesWriter,
+} from './daemon-writer-row';
 import {
   recordUsageDataRevocations,
   withUsageDataConsentJournal,
@@ -30,7 +33,6 @@ import {
   type PreferencesDocumentSlot,
   type PreferencesLog,
 } from './document';
-import { PREFERENCES_NAMESPACE_ID } from './family';
 import { readPreferencesGeneration } from './generation';
 import {
   findFlipBackupRestore,
@@ -49,8 +51,8 @@ import {
 /*
  * The daemon's preferences document (CAN-7956, slice D1 of CAN-5722): the
  * data root's `preferences.json` family, through the shared repository, with
- * the domain codec injected (it stays in desktop-shared until T33) and the
- * client-local keys frozen as stored. Inert: nothing composes it yet, and
+ * the domain codec injected and the client-local keys frozen as stored. The
+ * daemon composes it only where the rows make it the writer (CAN-8106), and
  * every write is refused before any byte is written unless the ownership rows
  * name the daemon the row's writer and its owner record allows it. Under the
  * compiled rows the row is legacy, so `evaluateStorageWrite` refuses. Under
@@ -65,11 +67,7 @@ export type DaemonStoredPreferences = WithStoredKeys<
   ClientLocalPreferenceKey
 >;
 
-const CLAIM = {
-  namespace: PREFERENCES_NAMESPACE_ID,
-  writer: 'daemon',
-  module: 'packages/core-runtime/src/node/preferences/daemon-document.ts',
-} as const;
+const CLAIM = DAEMON_PREFERENCES_CLAIM;
 
 const SLOT_FILES: Record<PreferencesDocumentSlot, string> = {
   primary: 'preferences.json',
@@ -84,7 +82,7 @@ type SyncDirectory = (path: string) => Promise<'flushed' | 'unsupported'>;
 export interface DaemonPreferencesOptions<K extends string> {
   /** The data root holding `preferences.json`. */
   readonly dataRoot: string;
-  /** The domain codec, injected until it leaves desktop-shared. */
+  /** The domain codec; the daemon passes `DOMAIN_PREFERENCES_RECORD_CODEC`. */
   readonly codec: PreferencesCodec<DaemonPreferencesRecord>;
   /** The usage-data switches the consent journal tracks. */
   readonly usageDataKeys: readonly K[];
@@ -235,12 +233,7 @@ export function createDaemonPreferences<K extends string>(
     await installDurably(path, text, syncDirectory);
   };
   // r4 section 5.2: only where the rows make the daemon the row's writer.
-  const restoresFlipBackups = evaluateAdmittedWriter(
-    CLAIM.namespace,
-    CLAIM.writer,
-    CLAIM.module,
-    ownership,
-  ).allowed;
+  const restoresFlipBackups = isDaemonPreferencesWriter(ownership);
   const loggedRestores = new Set<string>();
   let served: FlipBackupRestore | undefined;
   const servedPrimary = async (stored: string): Promise<string> => {

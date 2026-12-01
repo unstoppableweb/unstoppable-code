@@ -12,7 +12,7 @@ import type {
 /*
  * Memory sync's App Advisor context (CAN-5188): the Settings › Memory Sync
  * section and the sync view open in a Memory panel, as the reporters in
- * `MemoryTab` and `MemorySection` publish them. Only known values pass;
+ * Personalization's memory rows and `MemorySection` publish them. Only known values pass;
  * memory names and contents and the computer's name never do.
  */
 

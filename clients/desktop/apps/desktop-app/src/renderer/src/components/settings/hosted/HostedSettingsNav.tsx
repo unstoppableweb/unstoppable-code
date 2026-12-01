@@ -1,4 +1,4 @@
-import { useEffect, useMemo, type JSX, type ReactNode } from 'react';
+import { useEffect, useMemo, type JSX } from 'react';
 import {
   selectSettingsBootstrap,
   useSettingsBootstrap,
@@ -11,8 +11,18 @@ import { useSettingsHost } from '@canopy/ui-app/settings/host';
 import {
   buildSettingsNavGroups,
   SettingsNavGroups,
+  SettingsNavRowLink,
   SettingsScopePicker,
 } from '@canopy/ui-app/settings/navigation';
+import {
+  searchSettings,
+  SettingsSearchResults,
+  type SettingsSearchTab,
+} from '@canopy/ui-app/sidebar';
+import type {
+  HostedRailRowRenderer,
+  PersonalRailRenderer,
+} from '../SettingsNav';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useDeviceAiGatewaySettingsAvailable } from '@/hooks/useDeviceAiGatewaySettingsAvailable';
@@ -30,6 +40,11 @@ import {
 
 /** Test-id prefix shared with the local rows (`settings-nav-<key>`). */
 export const HOSTED_SETTINGS_NAV_TEST_ID_PREFIX = 'settings-nav-';
+
+/** An organization's results list pages only, so no setting is opened. */
+function noSettingToOpen(): void {
+  // Nothing to do.
+}
 
 /**
  * Keeps the browsed organization in step with the hosted destination: an
@@ -53,25 +68,28 @@ function useBrowsedOrganizationSync(): void {
 export interface HostedSettingsNavProps {
   /** Settings is open; the bootstrap is fetched only then. */
   readonly open: boolean;
-  /** The local app group, placed after the scope's hosted rows. */
-  readonly appGroup: ReactNode;
-  /** The local groups after the app group (Agents onward). */
-  readonly trailingGroups: ReactNode;
+  /**
+   * Draws the rail for your own account: the settings rail's groups, which
+   * place each hosted page's row beside the local tabs.
+   */
+  readonly renderPersonalRail: PersonalRailRenderer;
+  /** What the rail's search field holds. */
+  readonly query: string;
 }
 
 /**
  * The settings rail with hosted settings available: the scope picker (your
- * account or the browsed organization) and that scope's hosted rows, then
- * the local app group (labeled with the product name) and the remaining
- * local groups. Hosted rows are links through the desktop host, so choosing
+ * account or the browsed organization), then for your account the settings
+ * rail's groups with each hosted page's row placed among the local tabs,
+ * and for an organization that organization's hosted rows. Hosted rows are links through the desktop host, so choosing
  * one navigates inside the overlay. The current row is selected only while a
  * hosted destination shows, so exactly one rail row is selected across
  * hosted and local groups.
  */
 export function HostedSettingsNav({
   open,
-  appGroup,
-  trailingGroups,
+  renderPersonalRail,
+  query,
 }: HostedSettingsNavProps): JSX.Element {
   useBrowsedOrganizationSync();
   const host = useSettingsHost();
@@ -146,6 +164,28 @@ export function HostedSettingsNav({
     location?.route ?? null,
     browsedOrganizationId,
   );
+  const rowsByKey = new Map(
+    groups.flatMap((group) => group.rows).map((row) => [row.key, row] as const),
+  );
+  const organizationTabs: readonly SettingsSearchTab[] = groups.flatMap(
+    (group) =>
+      group.rows.map((row) => {
+        const Icon = row.icon;
+        return { id: row.key, label: row.label, icon: <Icon size={16} /> };
+      }),
+  );
+  const hostedRow: HostedRailRowRenderer = (page, label, icon) => {
+    const row = rowsByKey.get(`account-${page}`);
+    if (row === undefined) return null;
+    return (
+      <SettingsNavRowLink
+        row={{ ...row, label, icon }}
+        selected={row.key === currentKey}
+        LinkComponent={host.Link}
+        testIdPrefix={HOSTED_SETTINGS_NAV_TEST_ID_PREFIX}
+      />
+    );
+  };
   return (
     <>
       {/* Held from the first render while the account loads, so rows never
@@ -167,14 +207,30 @@ export function HostedSettingsNav({
           maskClassName="ph-mask"
         />
       ) : null}
-      <SettingsNavGroups
-        groups={groups}
-        currentKey={currentKey}
-        LinkComponent={host.Link}
-        testIdPrefix={HOSTED_SETTINGS_NAV_TEST_ID_PREFIX}
-      />
-      {browsedOrganizationId === null ? appGroup : null}
-      {browsedOrganizationId === null ? trailingGroups : null}
+      {browsedOrganizationId === null ? (
+        renderPersonalRail(hostedRow)
+      ) : query.trim() !== '' ? (
+        // An organization's pages, found by name: the same results list the
+        // personal rail shows, with the rows this rail would have drawn.
+        <SettingsSearchResults
+          tabs={organizationTabs}
+          matches={searchSettings(organizationTabs, [], query)}
+          onOpenTab={(tab) => {
+            const row = rowsByKey.get(tab.id);
+            if (row !== undefined && !row.disabled) router.push(row.href);
+          }}
+          onOpenSetting={noSettingToOpen}
+          // The ids the personal rail's results carry.
+          testIdPrefix="settings-"
+        />
+      ) : (
+        <SettingsNavGroups
+          groups={groups}
+          currentKey={currentKey}
+          LinkComponent={host.Link}
+          testIdPrefix={HOSTED_SETTINGS_NAV_TEST_ID_PREFIX}
+        />
+      )}
     </>
   );
 }

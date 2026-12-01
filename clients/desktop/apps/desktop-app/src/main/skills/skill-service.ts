@@ -23,6 +23,7 @@ import { TextDecoder } from 'node:util';
 import * as yaml from 'js-yaml';
 import { BRAND } from '@canopy/brand/current';
 import { normalizeInstalledAt } from '@canopy/protocol/installed-items';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   isPipelinePackageDigest,
   isSafeCapabilityPackagePath,
@@ -109,6 +110,11 @@ import {
   parseShareRemoteMetadata,
   type ShareRemoteMetadata,
 } from '@canopy/protocol/sharing';
+import {
+  logSkillLinkMove,
+  skillLinkGeneration,
+  walkSkillLinkMoves,
+} from './skill-link-log';
 
 type SkillUpdateProgressReporter = (progress: SkillUpdateProgress) => void;
 
@@ -194,7 +200,7 @@ function writeSkillShareLinks(
   }
 }
 
-export function writeSkillRemoteMetadata(
+function writeSkillRemoteMetadataUnlocked(
   localId: string,
   remote: ShareRemoteMetadata,
 ): void {
@@ -203,16 +209,113 @@ export function writeSkillRemoteMetadata(
   writeSkillShareLinks(links, damagedBytes);
 }
 
-export function clearSkillRemoteMetadataByRemoteId(remoteId: string): number {
-  const links = readSkillShareLinks();
-  let count = 0;
-  for (const [localId, remote] of Object.entries(links)) {
-    if (remote.remoteId !== remoteId) continue;
-    delete links[localId];
-    count += 1;
-  }
-  if (count > 0) writeSkillShareLinks(links);
-  return count;
+async function skillFolderExists(localId: string): Promise<boolean> {
+  const slash = localId.lastIndexOf('/');
+  if (slash < 0) return false;
+  const sourceId = localId.slice(0, slash);
+  // A built-in skill lives in the app bundle and is never renamed or removed.
+  if (isBuiltinSourceId(sourceId)) return true;
+  const skillDir = validateSkillPath(sourceId, localId.slice(slash + 1));
+  if (skillDir === null) return false;
+  return fsp.stat(skillDir).then(
+    () => true,
+    (error: unknown) => {
+      // Only a missing folder is absent; any other error fails the write, so
+      // its caller can try again.
+      if (
+        hasFileSystemErrorCode(error, 'ENOENT') ||
+        hasFileSystemErrorCode(error, 'ENOTDIR')
+      )
+        return false;
+      throw error;
+    },
+  );
+}
+
+/**
+ * Whether a write that followed a rename must not land: a skill now at a
+ * name it left may be the one the caller read, and the new name's link to
+ * another cloud copy, or a newer one to this copy, came from its own share.
+ */
+async function followedLinkWriteRefused(
+  path: string[],
+  remote: ShareRemoteMetadata,
+): Promise<boolean> {
+  const current = path[path.length - 1];
+  if (current === undefined || path.length === 1) return false;
+  for (const name of path)
+    if (name !== current && (await skillFolderExists(name))) return true;
+  return (
+    readSkillShareLinks()[current] !== undefined &&
+    replacesOtherLink(current, remote)
+  );
+}
+
+/** A link of another account or cloud copy, or a newer one, isn't replaced. */
+function replacesOtherLink(
+  current: string,
+  remote: ShareRemoteMetadata,
+): boolean {
+  const existing = readSkillShareLinks()[current];
+  return (
+    existing === undefined ||
+    existing.accountId !== remote.accountId ||
+    existing.remoteId !== remote.remoteId ||
+    existing.sharedAt > remote.sharedAt
+  );
+}
+
+/**
+ * Under the skill lock, so a rename moves a link no writer touches meanwhile.
+ * `since` is the generation captured before the caller first read the skill
+ * by name; the link follows the renames logged after it. A skill uninstalled
+ * since, or a name the log can't vouch for, gets no new link. With
+ * `replaceOnly`, it only refreshes the same copy's link, so a link cleared
+ * or replaced meanwhile stands.
+ */
+export function writeSkillRemoteMetadata(
+  localId: string,
+  remote: ShareRemoteMetadata,
+  since = skillLinkGeneration(),
+  options: { replaceOnly?: boolean } = {},
+): Promise<void> {
+  return runSkillMutation(async () => {
+    const walk = walkSkillLinkMoves(localId, since);
+    const current = walk.path[walk.path.length - 1] ?? localId;
+    if (
+      walk.live &&
+      (await skillFolderExists(current)) &&
+      !(await followedLinkWriteRefused(walk.path, remote)) &&
+      !(options.replaceOnly === true && replacesOtherLink(current, remote))
+    ) {
+      writeSkillRemoteMetadataUnlocked(current, remote);
+    } else if (!replacesOtherLink(current, remote)) {
+      // The cloud has this copy's newer hash, and its link stayed at that
+      // name (kept by an uninstall, or moved by a rename): it gets the hash,
+      // so the next update isn't refused. No link is ever created here.
+      writeSkillRemoteMetadataUnlocked(current, remote);
+    } else {
+      logMainProcessWarn(
+        "[skills] A share link wasn't saved: its skill was renamed, replaced or removed while it was shared",
+      );
+    }
+  });
+}
+
+export function clearSkillRemoteMetadataByRemoteId(
+  remoteId: string,
+): Promise<number> {
+  return runSkillMutation(() => {
+    const links = readSkillShareLinks();
+    let count = 0;
+    for (const [localId, remote] of Object.entries(links)) {
+      if (remote.remoteId !== remoteId) continue;
+      delete links[localId];
+      count += 1;
+    }
+    if (count > 0) writeSkillShareLinks(links);
+    return Promise.resolve(count);
+  });
 }
 
 function moveSkillRemoteMetadata(
@@ -1022,13 +1125,17 @@ export async function installSkills(
 export async function removeSkillForContext(
   sourceId: string,
   skillName: string,
+  context?: WorkspaceContext,
+  validateCurrent?: () => Promise<void>,
 ): Promise<IPCResult<void>> {
   return runSkillMutation(async () => {
     try {
       const { prepareSkillUninstall } = await import('./skill-install-context');
       const commitRemoval = await prepareSkillUninstall(
         `${sourceId}/${skillName}`,
+        context,
       );
+      await validateCurrent?.();
       const result = removeSkillUnlocked(sourceId, skillName);
       if (result.success) await commitRemoval();
       return result;
@@ -1084,10 +1191,12 @@ function removeSkillUnlocked(
       try {
         fs.rmSync(skillDir, { recursive: true, force: true });
       } catch (error) {
-        if (clearsLink) writeSkillRemoteMetadata(localId, link);
+        if (clearsLink) writeSkillRemoteMetadataUnlocked(localId, link);
         throw error;
       }
     }
+    // A share that read this skill before now gets no link.
+    logSkillLinkMove(localId, null);
     if (!isCustomSourceId(sourceId)) {
       removeLockEntry(sourceId, skillName);
     }
@@ -1886,6 +1995,12 @@ async function saveCustomSkillUnlocked(
       persistOrigin,
     );
     stagingDir = null;
+    // Committed: a share that read the old name now links the new one.
+    if (isRename)
+      logSkillLinkMove(
+        `${CUSTOM_SOURCE_ID}/${originalName}`,
+        `${CUSTOM_SOURCE_ID}/${skillName}`,
+      );
 
     return { success: true, data: { name: skillName } };
   } catch (error) {

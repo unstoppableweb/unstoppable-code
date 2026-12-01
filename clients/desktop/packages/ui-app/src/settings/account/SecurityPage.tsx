@@ -2,19 +2,24 @@
 
 import type { JSX } from 'react';
 import type { SettingsPageProps } from '../pages/page-props';
-import { SecurityPanel } from './SecurityPanel';
+import { AccountSettingsSections } from './account-settings-sections';
+import { useAccountIdentityData } from './account-page-data';
 
 /**
- * `/account/security`: sign-in methods (with set/change password),
- * two-factor setup, and API keys.
+ * `/account/security`: the same Account page, opened at its Sign-in section.
+ * Security merged into Account; this route stays for links, the agent
+ * action's `security` destination and provider sign-in callbacks. Its own
+ * data drives Sign-in; the Profile section reads the Account route's.
  */
 export function SecurityPage({
   page,
 }: SettingsPageProps<'account.security'>): JSX.Element {
+  const identity = useAccountIdentityData(null);
   return (
-    <SecurityPanel
-      brandDisplayName={page.data.brandDisplayName}
-      emailPasswordAuthEnabled={page.data.emailPasswordAuthEnabled}
+    <AccountSettingsSections
+      identity={identity}
+      signIn={{ status: 'ready', data: page.data }}
+      focus="sign-in"
     />
   );
 }

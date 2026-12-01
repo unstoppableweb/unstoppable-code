@@ -1,7 +1,4 @@
 import { AntigravityAccountCard, OpenCodeAccountCard } from '@canopy/ui-shared';
-import { getCursorSettingsSection } from '@/lib/cursor-settings';
-import { getCopilotSettingsSection } from '@/lib/copilot-settings';
-import { getOpenCodeSettingsSection } from '@/lib/opencode-settings';
 /* eslint-disable react-refresh/only-export-components -- exports the shared
    provider-selection helpers (reused by the Usage panel) alongside the card
    components; splitting them would fragment a single cohesive display module. */
@@ -186,13 +183,7 @@ function ManagedAccountRow({ provider }: ManagedAccountRowProps): JSX.Element {
       <Button
         variant="secondary"
         size="compact"
-        onClick={(): void =>
-          openSettings(
-            provider.provider === 'copilot'
-              ? getCopilotSettingsSection()
-              : getCursorSettingsSection(),
-          )
-        }
+        onClick={(): void => openSettings('account')}
         data-testid={`usage-provider-${provider.provider}-manage`}
       >
         Manage {label}
@@ -683,7 +674,7 @@ export function OpenCodeUsageSection({
   return (
     <OpenCodeAccountCard
       snapshot={usage.openCodeAccounts}
-      onManageProviders={(): void => openSettings(getOpenCodeSettingsSection())}
+      onManageProviders={(): void => openSettings('account')}
     />
   );
 }

@@ -7,6 +7,58 @@ export interface WorkflowsPanelScope {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly worktreeOnly: boolean;
+  /**
+   * Inside a Bot workspace with the Bots experiment on (BOTS-19): list the
+   * workflows that run in this Bot, or the ones it made. Absent reads as
+   * `runs-in`; every other workspace ignores it.
+   */
+  readonly botView?: WorkflowsPanelBotView;
+}
+
+export type WorkflowsPanelBotView = 'runs-in' | 'made-by';
+
+/** The workspace the panel is scoped to, for its header mark (BOTS-19). */
+export type WorkflowsPanelWorkspace =
+  | {
+      readonly kind: 'project';
+      readonly badge: 'single-repo' | 'multi-repo' | 'cowork';
+      readonly color?: string;
+      readonly temporary?: boolean;
+    }
+  | { readonly kind: 'bot'; readonly botId: string };
+
+/**
+ * Where a row's workflow runs, when that is not the panel's own workspace
+ * (BOTS-19). A project carries its display name; a Bot is named by the view.
+ */
+export type WorkflowsPanelTarget =
+  | { readonly kind: 'bot'; readonly botId: string }
+  | {
+      readonly kind: 'project';
+      readonly projectId: string;
+      readonly name?: string;
+    }
+  | { readonly kind: 'several' };
+
+/** Who made a row's workflow (BOTS-17 provenance), for its detail line. */
+export type WorkflowsPanelMaker =
+  | { readonly kind: 'you' }
+  | { readonly kind: 'agent'; readonly projectName?: string }
+  | { readonly kind: 'bot'; readonly botId: string };
+
+/**
+ * The maker line: a workflow's "Made by", or a schedule's "Added by", as the
+ * Library words each.
+ */
+export interface WorkflowsPanelMakerLine {
+  readonly line: 'made' | 'added';
+  readonly by: WorkflowsPanelMaker;
+}
+
+/** Fields every row may carry for the shared row layout (BOTS-19). */
+export interface WorkflowsPanelRowPlace {
+  readonly target?: WorkflowsPanelTarget;
+  readonly maker?: WorkflowsPanelMakerLine;
 }
 
 export type WorkflowsPanelKind = 'automation' | 'pipeline' | 'watcher';
@@ -28,7 +80,7 @@ export type WorkflowsPanelRunStatus =
   | 'fired'
   | 'delivery-failed';
 
-export interface WorkflowsPanelUpcomingEntry {
+export interface WorkflowsPanelUpcomingEntry extends WorkflowsPanelRowPlace {
   readonly key: string;
   readonly activityId: string;
   readonly name: string;
@@ -36,7 +88,7 @@ export interface WorkflowsPanelUpcomingEntry {
   readonly withinSoonWindow: boolean;
 }
 
-export interface WorkflowsPanelLibraryRow {
+export interface WorkflowsPanelLibraryRow extends WorkflowsPanelRowPlace {
   readonly key: string;
   readonly id: string;
   readonly kind: WorkflowsPanelKind;
@@ -49,7 +101,7 @@ export interface WorkflowsPanelLibraryRow {
   readonly title?: string;
 }
 
-export interface WorkflowsPanelRunRow {
+export interface WorkflowsPanelRunRow extends WorkflowsPanelRowPlace {
   readonly key: string;
   readonly kind: WorkflowsPanelKind;
   readonly name: string;
@@ -63,6 +115,13 @@ export interface WorkflowsPanelSnapshot {
   readonly worktreeLabel: string;
   readonly hasWorktrees: boolean;
   readonly canCreate: boolean;
+  /** The header's mark; absent on a host that does not describe it. */
+  readonly workspace?: WorkflowsPanelWorkspace;
+  /**
+   * A Bot workspace with the Bots experiment on: offer the Runs in this Bot
+   * and Made by this Bot views (BOTS-19).
+   */
+  readonly botViews?: boolean;
   readonly now: number;
   readonly upcoming: readonly WorkflowsPanelUpcomingEntry[];
   readonly library: readonly WorkflowsPanelLibraryRow[];

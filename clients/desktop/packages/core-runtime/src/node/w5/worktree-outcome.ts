@@ -22,9 +22,16 @@ export { W5OutcomeDecodeError } from './outcome-decoding';
 const BRANCH_GROUPING_OVERRIDES = ['group', 'ungroup'] as const;
 const SETUP_PHASES = ['git-pending', 'git-ready'] as const;
 
-/** Portable row fields returned by keyed metadata commands; never host journals. */
+/**
+ * Portable row fields returned by keyed metadata commands; never host journals.
+ * `id` is the worktree's ID: its UUID, with its `displayName` and any
+ * `storageKey` beside it. A receipt saved before UUID IDs has no
+ * `displayName`, and its `id` is the worktree's name.
+ */
 export interface W5WorktreeOutcome {
   id: string;
+  displayName?: string;
+  storageKey?: string;
   branchName: string;
   createdAt: string;
   label?: string;
@@ -70,6 +77,14 @@ function decodeRow(
     branchName: text(input.branchName, at(path, 'branchName')),
     createdAt: text(input.createdAt, at(path, 'createdAt')),
   };
+  if ('displayName' in input)
+    row.displayName = optional(
+      input.displayName,
+      at(path, 'displayName'),
+      text,
+    );
+  if ('storageKey' in input)
+    row.storageKey = optional(input.storageKey, at(path, 'storageKey'), text);
   if ('label' in input)
     row.label = optional(input.label, at(path, 'label'), text);
   if ('hidden' in input)

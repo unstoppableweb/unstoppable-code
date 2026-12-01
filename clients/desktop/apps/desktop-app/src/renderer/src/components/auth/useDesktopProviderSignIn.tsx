@@ -57,6 +57,8 @@ export function useDesktopProviderSignIn(
   // Both reads run so the hook order never depends on the provider.
   const claudeStatus = useClaudeAuthStatus(claudeRefreshKey, {
     forceRefreshOnMount: provider === 'claude',
+    // The row shows the account, so it keeps the last one while it re-checks.
+    keepLastKnownOnMount: true,
   });
   const codexStatus = useCodexAuthStatus(codexRefreshKey);
   const status = provider === 'claude' ? claudeStatus : codexStatus;

@@ -17,13 +17,17 @@ export {
   APP_ADVISOR_BOT_ID,
   BOT_READ_TYPES as BOT_ACTION_TYPES,
   botReadActionSchema as botActionSchema,
+  botsGetActionSchema,
   botsGetLastAgentResponseActionSchema,
   botsGetLastUserMessageActionSchema,
   botsListActionSchema,
   botsListTaskChatsActionSchema,
   botsListTasksActionSchema,
+  botsProposeActionSchema,
   botsReadHistoryActionSchema,
   type BotReadAction as BotAction,
+  type BotsProposeAction,
+  type BotsGetAction,
   type BotsGetLastAgentResponseAction,
   type BotsGetLastUserMessageAction,
   type BotsListAction,
@@ -47,6 +51,8 @@ export type BotRow = {
   scope?: 'default' | 'global' | 'pinned';
   pins?: { projectId: string; name: string }[];
   showInSidebar?: boolean;
+  /** The Bot's registry revision, the expectedRevision bots.propose update checks. */
+  revision?: number;
   availability: 'available' | 'unavailable';
   unavailableReason?: string;
   taskCount: number | null;
@@ -65,8 +71,13 @@ export type BotTaskRow = Omit<
   Extract<ProjectTaskRow, { kind: 'work_entry' }>,
   'projectId'
 > & { botId: string };
-export type BotChatRow = BotChatAddress & ChatMetadata;
+/**
+ * `role: 'primary'` marks the Bot's Primary chat (BOTS-04); its address uses
+ * `taskId: 'home'` (`BOT_PRIMARY_SCOPE_ID`), the Bot-level chat scope.
+ */
+export type BotChatRow = BotChatAddress & ChatMetadata & { role?: 'primary' };
 export type BotsListResult = PageResult<BotRow>;
+export type BotsGetResult = { bot: BotRow };
 export type BotsListTasksResult = PageResult<BotTaskRow> & { botId: string };
 export type BotsListTaskChatsResult = PageResult<BotChatRow> & {
   botId: string;

@@ -11,6 +11,8 @@ import type {
   ArchiveRecoveryStore,
 } from '@canopy/desktop-shared/node/archive-recovery-store';
 import type { ArchiveRecoverySettlementPorts } from '../archive-recovery-settlement';
+import type { ArchiveJournalOperation } from '../stranded-archive-journals';
+import type { LifecycleJournalMoveProgress } from '../w5-lifecycle-journal-quarantine';
 import type { WorktreeRecoveryResolveParams } from '@canopy/protocol/canopy-core';
 import {
   CORE_WORKTREE_RECOVERY_QUERIES,
@@ -38,7 +40,10 @@ import type * as CostLifecycle from '../../cost-index/lifecycle';
 import type * as MainProcessLogging from '../main-process-logging';
 import type * as RecordDecisionPort from '../workspace-record-decision-port';
 import { z } from 'zod';
-import { createW5BoundaryFixture } from './fixtures/w5-boundary-fixture';
+import {
+  createW5BoundaryFixture,
+  legacyWorktreeId,
+} from './fixtures/w5-boundary-fixture';
 import { shutdownW5BoundaryHost } from './fixtures/w5-boundary-host';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 jest.mock('../workspace-record-decision-port', () => {
@@ -276,6 +281,10 @@ import {
 
 jest.setTimeout(60_000);
 let dir: string;
+let seededAt: string;
+/** A seeded legacy row's ID in `workspaceId`, whose list may be a copy of `a`'s. */
+const idOf = (name: string, workspaceId = 'a'): string =>
+  legacyWorktreeId({ id: name, createdAt: seededAt }, workspaceId);
 let root: string;
 let repo: string;
 let host: W5CommitLogHost;
@@ -370,10 +379,13 @@ beforeEach(() => {
     .mockImplementation(originalWatcherFactory);
   decisions.mockImplementation(actualPort.applyWorkspaceIndexRemoval);
   ({ dir, root, repo } = createW5BoundaryFixture(
-    (createdAt) => [
-      { id: 'one', branchName: 'old', createdAt },
-      { id: 'two', branchName: 'second', createdAt },
-    ],
+    (createdAt) => {
+      seededAt = createdAt;
+      return [
+        { id: 'one', branchName: 'old', createdAt },
+        { id: 'two', branchName: 'second', createdAt },
+      ];
+    },
     ['b'],
   ));
   originalDataDir = process.env.CANOPY_DATA_DIR;
@@ -409,7 +421,7 @@ it('retains verified files-only recovery after a permission refusal and retries 
   const quarantine = join(root, 'a', 'worktrees', '.one.archive-quarantine');
   const worktree = (
     await workspacePersistence.readWorkspaceWorktrees('a')
-  ).find((row) => row.id === 'one');
+  ).find((row) => row.displayName === 'one');
   if (!worktree) throw new Error('Missing worktree fixture');
   const {
     prepareArchivedContainerRecovery,
@@ -425,11 +437,11 @@ it('retains verified files-only recovery after a permission refusal and retries 
   writeFileSync(join(checkout, 'ordinary.txt'), 'captured before removal');
   const recovery = await prepareArchivedContainerRecovery({
     projectId: 'a',
-    worktreeId: 'one',
+    worktreeId: worktree.uuid,
     worktree,
   });
   const manifest: Extract<ArchivedContainerManifest, { version: 3 }> = {
-    ...archivedManifestFields('a', 'one'),
+    ...archivedManifestFields('a', worktree.uuid),
     version: 3,
     recovery,
     createdAt: worktree.createdAt,
@@ -477,7 +489,7 @@ it('retains verified files-only recovery after a permission refusal and retries 
       'external.removal_not_permitted',
     );
     expect(
-      await readArchivedContainerRecoveryJournal('a', 'one'),
+      await readArchivedContainerRecoveryJournal('a', worktree.uuid),
     ).toMatchObject({
       phase: 'verified',
     });
@@ -495,7 +507,9 @@ it('retains verified files-only recovery after a permission refusal and retries 
   }
   await finishArchivedContainerRecovery(manifest);
   expect(existsSync(quarantine)).toBe(false);
-  expect(await readArchivedContainerRecoveryJournal('a', 'one')).toMatchObject({
+  expect(
+    await readArchivedContainerRecoveryJournal('a', worktree.uuid),
+  ).toMatchObject({
     phase: 'removed',
   });
 });
@@ -1053,7 +1067,7 @@ describe('CAN-6899 live-state teardown failure', () => {
     await expect(
       archiveSingleRepoWorktree({
         workspaceId: 'a',
-        worktreeId: 'one',
+        worktreeId: idOf('one'),
         repoPath: repo,
         archiveTrigger: 'agent',
         runAutoArchiveTeardown: () => Promise.resolve(),
@@ -1073,7 +1087,7 @@ describe('CAN-6899 live-state teardown failure', () => {
   async function journal(): Promise<DestructiveRecoveryRecord | null> {
     const { readDestructiveRecovery } =
       await import('../w5-destructive-recovery');
-    return readDestructiveRecovery('a', 'one');
+    return readDestructiveRecovery('a', idOf('one'));
   }
 
   it('records why live state could not be torn down, and keeps the worktree', async () => {
@@ -1095,7 +1109,9 @@ describe('CAN-6899 live-state teardown failure', () => {
     expect(tree(checkout())).toEqual(before);
     const { readWorkspaceWorktrees } = await import('../workspace-persistence');
     expect(
-      (await readWorkspaceWorktrees('a')).some((entry) => entry.id === 'one'),
+      (await readWorkspaceWorktrees('a')).some(
+        (entry) => entry.uuid === idOf('one'),
+      ),
     ).toBe(true);
   });
 
@@ -1122,7 +1138,7 @@ describe('CAN-6899 live-state teardown failure', () => {
     await expect(
       archiveSingleRepoWorktree({
         workspaceId: 'a',
-        worktreeId: 'one',
+        worktreeId: idOf('one'),
         repoPath: repo,
         archiveTrigger: 'agent',
         runAutoArchiveTeardown: () => Promise.resolve(),
@@ -1153,7 +1169,7 @@ describe('CAN-6899 live-state teardown failure', () => {
     const { archiveSingleRepoWorktree } = await import('../worktree-service');
     await archiveSingleRepoWorktree({
       workspaceId: 'a',
-      worktreeId: 'one',
+      worktreeId: idOf('one'),
       repoPath: repo,
       archiveTrigger: 'agent',
       runAutoArchiveTeardown: () => Promise.resolve(),
@@ -1162,7 +1178,9 @@ describe('CAN-6899 live-state teardown failure', () => {
     });
     const { readWorkspaceWorktrees } = await import('../workspace-persistence');
     expect(
-      (await readWorkspaceWorktrees('a')).some((entry) => entry.id === 'one'),
+      (await readWorkspaceWorktrees('a')).some(
+        (entry) => entry.uuid === idOf('one'),
+      ),
     ).toBe(false);
     expect(existsSync(checkout())).toBe(false);
     expect((await journal())?.state ?? 'completed').toBe('completed');
@@ -1206,7 +1224,9 @@ describe('CAN-6899 live-state teardown failure', () => {
     ).toEqual(dataBefore);
     const { readWorkspaceWorktrees } = await import('../workspace-persistence');
     expect(
-      (await readWorkspaceWorktrees('a')).some((entry) => entry.id === 'one'),
+      (await readWorkspaceWorktrees('a')).some(
+        (entry) => entry.uuid === idOf('one'),
+      ),
     ).toBe(true);
     // The journal no longer blocks the worktree.
     const after = await journal();
@@ -1246,7 +1266,7 @@ describe('CAN-6899 live-state teardown failure', () => {
     await expect(
       archiveSingleRepoWorktree({
         workspaceId: 'a',
-        worktreeId: 'one',
+        worktreeId: idOf('one'),
         repoPath: repo,
         observabilityMode: 'live-service',
         liveServices: { cleanupLiveState: () => Promise.resolve() },
@@ -1320,7 +1340,7 @@ describe('CAN-6899 Linux writer inspection off the main thread', () => {
     const { archiveSingleRepoWorktree } = await import('../worktree-service');
     return archiveSingleRepoWorktree({
       workspaceId: 'a',
-      worktreeId: 'one',
+      worktreeId: idOf('one'),
       repoPath: repo,
       archiveTrigger: 'agent',
       runAutoArchiveTeardown: () => Promise.resolve(),
@@ -1332,7 +1352,7 @@ describe('CAN-6899 Linux writer inspection off the main thread', () => {
   async function journalCode(): Promise<string | undefined> {
     const { readDestructiveRecovery } =
       await import('../w5-destructive-recovery');
-    return (await readDestructiveRecovery('a', 'one'))?.steps.find(
+    return (await readDestructiveRecovery('a', idOf('one')))?.steps.find(
       (step) => step.phase === 'live-state-teardown',
     )?.code;
   }
@@ -1566,6 +1586,10 @@ type SharedManifestFields = Pick<
   | 'originalWorktree'
 >;
 
+const FUTURE_CONTAINER_ID = '00000000-0000-4000-8000-0000000000a2';
+/** Another worktree's archive: container IDs are worktree UUIDs. */
+const OTHER_CONTAINER_ID = '00000000-0000-4000-8000-0000000000b3';
+
 /** The fields every worktree archive manifest version shares. */
 function archivedManifestFields(
   workspaceId: string,
@@ -1585,7 +1609,8 @@ function archivedManifestFields(
     executionCount: 0,
     workspaceType: 'single-repo' as const,
     originalWorktree: {
-      id: containerId,
+      uuid: containerId,
+      displayName: 'archived',
       branchName: 'feature/archive',
       createdAt: '2099-01-01T00:00:00.000Z',
     },
@@ -1623,7 +1648,7 @@ function archivedManifest(
 async function plantPendingVersion3Archive(
   referenceRepoPath = join(dir, 'missing-source'),
 ): Promise<void> {
-  const containerId = 'pending';
+  const containerId = '00000000-0000-4000-8000-0000000000a1';
   const payloadId = '00000000-0000-4000-8000-000000000003';
   const containerDir = getArchivedContainerDir('a', containerId);
   const payload = join(containerDir, 'recovery-files', payloadId);
@@ -1692,15 +1717,21 @@ const strictListingCases = [
   {
     name: 'a version-4 manifest',
     plant: (): void => {
-      const container = join(getArchivedContainersRootDir('a'), 'future');
+      const container = join(
+        getArchivedContainersRootDir('a'),
+        FUTURE_CONTAINER_ID,
+      );
       mkdirSync(container, { recursive: true });
       writeFileSync(
         join(container, 'container.json'),
-        JSON.stringify({ ...archivedManifest('a', 'future'), version: 4 }),
+        JSON.stringify({
+          ...archivedManifest('a', FUTURE_CONTAINER_ID),
+          version: 4,
+        }),
       );
     },
     repair: (): void =>
-      rmSync(join(getArchivedContainersRootDir('a'), 'future'), {
+      rmSync(join(getArchivedContainersRootDir('a'), FUTURE_CONTAINER_ID), {
         recursive: true,
       }),
     error: {
@@ -1769,8 +1800,8 @@ describe('GB14 code and Cowork record removal', () => {
         { kind: 'workspaces' },
         { kind: 'workspace', workspaceId },
         { kind: 'worktrees', workspaceId },
-        { kind: 'worktree', workspaceId, worktreeId: 'one' },
-        { kind: 'worktree', workspaceId, worktreeId: 'two' },
+        { kind: 'worktree', workspaceId, worktreeId: idOf('one', workspaceId) },
+        { kind: 'worktree', workspaceId, worktreeId: idOf('two', workspaceId) },
       ];
       await shutdownW5BoundaryHost(host, dbPath);
       startHost(join(__dirname, 'fixtures/w5-delete-decision-exit-worker.ts'));
@@ -1943,17 +1974,12 @@ describe('GB14 code and Cowork record removal', () => {
     'advances %s list and row revisions in the index commit and refuses a stale revision-only peer',
     async (workspaceId) => {
       // Cowork ordinarily has no canonical rows, but legacy lists can remain.
+      const createdAt = new Date().toISOString();
       writeFileSync(
         join(root, workspaceId, 'worktrees.json'),
         JSON.stringify({
           version: 1,
-          worktrees: [
-            {
-              id: 'one',
-              branchName: 'old',
-              createdAt: new Date().toISOString(),
-            },
-          ],
+          worktrees: [{ id: 'one', branchName: 'old', createdAt }],
         }),
       );
       const peer = createW5CommitLogFileStore(() => host);
@@ -1986,7 +2012,11 @@ describe('GB14 code and Cowork record removal', () => {
         { kind: 'workspaces' },
         { kind: 'workspace', workspaceId },
         resource,
-        { kind: 'worktree', workspaceId, worktreeId: 'one' },
+        {
+          kind: 'worktree',
+          workspaceId,
+          worktreeId: legacyWorktreeId({ id: 'one', createdAt }, workspaceId),
+        },
       ]);
       expect(revisions.map(({ revision }) => revision)).toEqual([1, 1, 1, 1]);
       expect((await host.recoveryReport()).recoveryRequired).toEqual([]);
@@ -2085,8 +2115,8 @@ describe('GB14 code and Cowork record removal', () => {
         { kind: 'workspaces' },
         { kind: 'workspace', workspaceId },
         { kind: 'worktrees', workspaceId },
-        { kind: 'worktree', workspaceId, worktreeId: 'one' },
-        { kind: 'worktree', workspaceId, worktreeId: 'two' },
+        { kind: 'worktree', workspaceId, worktreeId: idOf('one', workspaceId) },
+        { kind: 'worktree', workspaceId, worktreeId: idOf('two', workspaceId) },
       ]);
       expect(revisions.map(({ revision }) => revision)).toEqual([
         0, 1, 0, 0, 0,
@@ -2678,8 +2708,8 @@ describe('GB14 code and Cowork record removal', () => {
         { kind: 'workspaces' },
         { kind: 'workspace', workspaceId: 'a' },
         { kind: 'worktrees', workspaceId: 'a' },
-        { kind: 'worktree', workspaceId: 'a', worktreeId: 'one' },
-        { kind: 'worktree', workspaceId: 'a', worktreeId: 'two' },
+        { kind: 'worktree', workspaceId: 'a', worktreeId: idOf('one') },
+        { kind: 'worktree', workspaceId: 'a', worktreeId: idOf('two') },
       ]);
       const rowRevision = record === 'worktrees.json' ? 0 : 1;
       expect(revisions.map(({ revision }) => revision)).toEqual([
@@ -3201,9 +3231,7 @@ describe('Cowork deletion admission compatibility', () => {
         await expect(deleteWorkspace(chatProjectRequest('o'))).rejects.toThrow(
           'Refusing to delete cowork project: its metadata directory and external folder overlap.',
         );
-        expect(projectionRead).toHaveBeenCalledWith(
-          expect.objectContaining({ id: 'o', externalPath: undefined }),
-        );
+        expect(projectionRead).toHaveBeenCalledWith(undefined);
         expect(prepareBrowserRetirement).not.toHaveBeenCalled();
       } finally {
         prepareBrowserRetirement.mockReset().mockResolvedValue([]);
@@ -3258,7 +3286,7 @@ describe('CAN-6478 lifecycle retention', () => {
       { operation: 'workspace-delete', workspaceId: 'b' },
       () =>
         runStepFreeChildLifecycles(() =>
-          expect(assertNoDestructiveRecovery('a', 'one')).rejects.toThrow(
+          expect(assertNoDestructiveRecovery('a', idOf('one'))).rejects.toThrow(
             receipt.operationId,
           ),
         ),
@@ -3266,23 +3294,23 @@ describe('CAN-6478 lifecycle retention', () => {
     await withDestructiveLifecycle(
       { operation: 'workspace-delete', workspaceId: 'a' },
       async () => {
-        await expect(assertNoDestructiveRecovery('a', 'one')).rejects.toThrow(
-          receipt.operationId,
-        );
+        await expect(
+          assertNoDestructiveRecovery('a', idOf('one')),
+        ).rejects.toThrow(receipt.operationId);
         await runStepFreeChildLifecycles(() =>
           withDestructiveLifecycle(
             {
               operation: 'worktree-archive',
               workspaceId: 'a',
-              worktreeId: 'two',
+              worktreeId: idOf('two'),
               createdAt: receipt.createdAt,
             },
-            () => assertNoDestructiveRecovery('a', 'one'),
+            () => assertNoDestructiveRecovery('a', idOf('one')),
           ),
         );
       },
     );
-    await expect(assertNoDestructiveRecovery('a', 'one')).rejects.toThrow(
+    await expect(assertNoDestructiveRecovery('a', idOf('one'))).rejects.toThrow(
       receipt.operationId,
     );
     expect(await store.read('a', receipt.operationId)).toEqual(receipt);
@@ -3302,7 +3330,7 @@ describe('CAN-6478 lifecycle retention', () => {
     async (shape) => {
       const git = (...args: string[]): string =>
         execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
-      const extraRef = 'refs/app/archived-containers/a/one/extra';
+      const extraRef = `refs/app/archived-containers/a/${idOf('one')}/extra`;
       git('update-ref', extraRef, git('rev-parse', 'HEAD'));
       let receipt = await cancelledResolutionForOne('project-delete', true);
       const { archiveRecoveryStore, assertNoArchiveResolution } =
@@ -3338,19 +3366,18 @@ describe('CAN-6478 lifecycle retention', () => {
         writeFileSync(join(store.stagingPath(receipt), 'unique'), 'changed');
       const { readWorkspaceWorktrees } =
         await import('../workspace-persistence');
-      expect((await readWorkspaceWorktrees('a')).map((row) => row.id)).toEqual([
-        'one',
-        'two',
-      ]);
+      expect(
+        (await readWorkspaceWorktrees('a')).map((row) => row.uuid),
+      ).toEqual([idOf('one'), idOf('two')]);
       if (shape === 'deleting' || shape === 'partially-deleted') {
-        await expect(assertNoArchiveResolution('a', 'one')).rejects.toThrow(
-          receipt.operationId,
-        );
+        await expect(
+          assertNoArchiveResolution('a', idOf('one')),
+        ).rejects.toThrow(receipt.operationId);
         const { assertNoDestructiveRecovery, withDestructiveLifecycle } =
           await import('../w5-destructive-recovery');
-        await expect(assertNoDestructiveRecovery('a', 'one')).rejects.toThrow(
-          receipt.operationId,
-        );
+        await expect(
+          assertNoDestructiveRecovery('a', idOf('one')),
+        ).rejects.toThrow(receipt.operationId);
         for (const operation of [
           'worktree-archive',
           'worktree-delete',
@@ -3359,7 +3386,7 @@ describe('CAN-6478 lifecycle retention', () => {
             withDestructiveLifecycle(
               {
                 workspaceId: 'a',
-                worktreeId: 'one',
+                worktreeId: idOf('one'),
                 operation,
                 trigger: 'project-deletion',
                 createdAt: receipt.createdAt,
@@ -3396,7 +3423,7 @@ describe('CAN-6478 lifecycle retention', () => {
             git(
               'for-each-ref',
               '--format=%(refname)',
-              'refs/app/archived-containers/a/one/__generations__/',
+              `refs/app/archived-containers/a/${idOf('one')}/__generations__/`,
             ),
           ).not.toBe('');
           expect(await readWorkspaceWorktrees('a')).toEqual([]);
@@ -3420,8 +3447,8 @@ describe('CAN-6478 lifecycle retention', () => {
         });
         await expect(deletion).rejects.toThrow(receipt.operationId);
         expect(
-          (await readWorkspaceWorktrees('a')).map((row) => row.id),
-        ).toEqual(['one', 'two']);
+          (await readWorkspaceWorktrees('a')).map((row) => row.uuid),
+        ).toEqual([idOf('one'), idOf('two')]);
         expect(existsSync(join(root, 'a/worktrees/one'))).toBe(true);
         expect(git('rev-parse', extraRef)).toBe(git('rev-parse', 'HEAD'));
         return;
@@ -3465,7 +3492,7 @@ describe('CAN-6478 lifecycle retention', () => {
       await import('../stranded-archive-journals');
     const { readWorkspaceWorktrees } = await import('../workspace-persistence');
     const row = (await readWorkspaceWorktrees('a')).find(
-      (entry) => entry.id === 'one',
+      (entry) => entry.uuid === idOf('one'),
     );
     if (!row) throw new Error('Missing row');
     const checkout = join(root, 'a/worktrees/one');
@@ -3478,7 +3505,8 @@ describe('CAN-6478 lifecycle retention', () => {
       operationId: randomUUID(),
       operation: 'worktree-archive',
       workspaceId: 'a',
-      worktreeId: 'one',
+      worktreeId: idOf('one'),
+      capturedKeys: { storageKey: 'one', checkoutName: 'one' },
       createdAt: row.createdAt,
       state: 'recovery-required',
       directoryIdentity: identity(getWorkspaceDir('a')),
@@ -3492,7 +3520,7 @@ describe('CAN-6478 lifecycle retention', () => {
       ownedPaths: [{ path: checkout, identity: identity(checkout) }],
     };
     const name = `${createHash('sha256')
-      .update(JSON.stringify(['a', 'one']))
+      .update(JSON.stringify(['a', idOf('one')]))
       .digest('hex')}.json`;
     mkdirSync(getW5DestructiveLifecycleDir(), { recursive: true });
     writeFileSync(
@@ -3512,16 +3540,19 @@ describe('CAN-6478 lifecycle retention', () => {
         '-C',
         repo,
         'update-ref',
-        'refs/app/archived-containers/a/one/__single_repo__',
+        `refs/app/archived-containers/a/${idOf('one')}/__single_repo__`,
         oid,
       ]);
     }
-    mkdirSync(store.stagingPath({ workspaceId: 'a', worktreeId: 'one' }), {
-      recursive: true,
-    });
+    mkdirSync(
+      store.stagingPath({ workspaceId: 'a', worktreeId: idOf('one') }),
+      {
+        recursive: true,
+      },
+    );
     writeFileSync(
       join(
-        store.stagingPath({ workspaceId: 'a', worktreeId: 'one' }),
+        store.stagingPath({ workspaceId: 'a', worktreeId: idOf('one') }),
         'unique',
       ),
       'discarded staging',
@@ -3529,7 +3560,7 @@ describe('CAN-6478 lifecycle retention', () => {
     return store.cancel(
       await store.prepare({
         workspaceId: 'a',
-        worktreeId: 'one',
+        worktreeId: idOf('one'),
         operationId: record.operationId,
         action: 'keep-worktree',
         createdAt: row.createdAt,
@@ -3540,7 +3571,7 @@ describe('CAN-6478 lifecycle retention', () => {
           await import('../archived-container-git')
         ).inspectArchiveRecoveryRepositories({
           workspaceId: 'a',
-          containerId: 'one',
+          containerId: idOf('one'),
           workspaceType: 'single-repo',
         }),
         capture: withRef ? 'unpublished' : 'none',
@@ -3576,7 +3607,7 @@ describe('CAN-6478 lifecycle retention', () => {
           repo,
           'update-ref',
           '-d',
-          'refs/app/archived-containers/a/one/__single_repo__',
+          `refs/app/archived-containers/a/${idOf('one')}/__single_repo__`,
         ]);
       }
       const { describePendingArchiveRecoveries } =
@@ -3638,7 +3669,7 @@ describe('CAN-6478 lifecycle retention', () => {
           JSON.stringify(record),
         );
       }
-      expect((await describeWorktreeDiscard('a', 'one')).status).toBe(
+      expect((await describeWorktreeDiscard('a', idOf('one'))).status).toBe(
         'discardable',
       );
       await expect(
@@ -3870,7 +3901,7 @@ describe('CAN-6478 lifecycle retention', () => {
           await import('../worktree-service')
         ).archiveSingleRepoWorktree({
           workspaceId: 'a',
-          worktreeId: 'one',
+          worktreeId: idOf('one'),
           repoPath: repo,
         });
       } else if (owner === 'delete') {
@@ -3878,7 +3909,7 @@ describe('CAN-6478 lifecycle retention', () => {
           await import('../worktree-archive')
         ).deleteWorktree({
           workspaceId: 'a',
-          worktreeId: 'one',
+          worktreeId: idOf('one'),
           source: 'single_repo',
           repoPath: repo,
         });
@@ -3905,7 +3936,7 @@ describe('CAN-6478 lifecycle retention', () => {
             {
               operation: 'worktree-delete',
               workspaceId: 'a',
-              worktreeId: 'one',
+              worktreeId: idOf('one'),
               createdAt: receipt.createdAt,
               readCreatedAt: () => Promise.resolve(receipt.createdAt),
             },
@@ -3916,7 +3947,7 @@ describe('CAN-6478 lifecycle retention', () => {
           ),
         ).rejects.toThrow('interrupted checkout removal');
         expect(
-          (await readDestructiveRecovery('a', 'one'))?.supersedesArchives,
+          (await readDestructiveRecovery('a', idOf('one')))?.supersedesArchives,
         ).toContain(receipt.operationId);
       }
       if (owner === 'discard') {
@@ -3925,7 +3956,7 @@ describe('CAN-6478 lifecycle retention', () => {
             {
               operation: 'worktree-delete',
               workspaceId: 'a',
-              worktreeId: 'one',
+              worktreeId: idOf('one'),
               createdAt: receipt.createdAt,
               readCreatedAt: () => Promise.resolve(receipt.createdAt),
             },
@@ -3948,10 +3979,10 @@ describe('CAN-6478 lifecycle retention', () => {
         ).rejects.toThrow('interrupted after checkout removal');
         const { describeWorktreeDiscard, discardWorktree } =
           await import('../worktree-discard');
-        const description = await describeWorktreeDiscard('a', 'one');
+        const description = await describeWorktreeDiscard('a', idOf('one'));
         const result = await discardWorktree({
           workspaceId: 'a',
-          worktreeId: 'one',
+          worktreeId: idOf('one'),
           confirmation: description.confirmation,
           source: 'desktop-ui',
         });
@@ -3961,7 +3992,7 @@ describe('CAN-6478 lifecycle retention', () => {
           await import('../worktree-service')
         ).archiveSingleRepoWorktree({
           workspaceId: 'a',
-          worktreeId: 'one',
+          worktreeId: idOf('one'),
           repoPath: repo,
         });
       } else {
@@ -3969,7 +4000,7 @@ describe('CAN-6478 lifecycle retention', () => {
           await import('../worktree-archive')
         ).deleteWorktree({
           workspaceId: 'a',
-          worktreeId: 'one',
+          worktreeId: idOf('one'),
           source: 'single_repo',
           repoPath: repo,
         });
@@ -3982,7 +4013,7 @@ describe('CAN-6478 lifecycle retention', () => {
       expect(
         await isArchiveRecoveryRefHeld(
           repo,
-          'refs/app/archived-containers/a/one/__single_repo__',
+          `refs/app/archived-containers/a/${idOf('one')}/__single_repo__`,
         ),
       ).toBe(false);
       const { freezeInternalRootArchiveRecovery } =
@@ -3997,7 +4028,7 @@ describe('CAN-6478 lifecycle retention', () => {
     'v%s Finish settles cancellation after archive progress consumed its sources',
     async (version) => {
       const receipt = await cancelledResolutionForOne();
-      const manifest = archivedManifest('a', 'one');
+      const manifest = archivedManifest('a', idOf('one'));
       manifest.createdAt = receipt.createdAt;
       const oid = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], {
         encoding: 'utf8',
@@ -4011,7 +4042,7 @@ describe('CAN-6478 lifecycle retention', () => {
         headCommit: oid,
         indexSnapshotCommit: oid,
         worktreeSnapshotCommit: oid,
-        snapshotRef: 'refs/app/archived-containers/a/one/__single_repo__',
+        snapshotRef: `refs/app/archived-containers/a/${idOf('one')}/__single_repo__`,
       });
       if (
         manifest.gitChanges.status !== 'complete' ||
@@ -4037,7 +4068,7 @@ describe('CAN-6478 lifecycle retention', () => {
       else {
         const payloadId = '00000000-0000-4000-8000-000000000003';
         const payload = join(
-          getArchivedContainerDir('a', 'one'),
+          getArchivedContainerDir('a', idOf('one')),
           'recovery-files',
           payloadId,
         );
@@ -4046,7 +4077,7 @@ describe('CAN-6478 lifecycle retention', () => {
         const digest = await workspaceRootPayloadDigest({ rootPath: payload });
         if (!digest) throw new Error('Missing payload digest');
         await commitArchivedContainer({
-          ...archivedManifestFields('a', 'one'),
+          ...archivedManifestFields('a', idOf('one')),
           createdAt: receipt.createdAt,
           originalWorktree: manifest.originalWorktree,
           version: 3,
@@ -4114,7 +4145,9 @@ describe('CAN-6478 lifecycle retention', () => {
           .read('a', receipt.operationId),
       ).toBeNull();
       expect(
-        existsSync(join(getArchivedContainerDir('a', 'one'), 'container.json')),
+        existsSync(
+          join(getArchivedContainerDir('a', idOf('one')), 'container.json'),
+        ),
       ).toBe(true);
     },
   );
@@ -4133,10 +4166,10 @@ describe('CAN-6478 lifecycle retention', () => {
       const { resolveWorktreeArchive } =
         await import('../worktree-archive-resolution');
       const receipt = await cancelledResolutionForOne(undefined, true);
-      const description = await describeWorktreeDiscard('a', 'one');
+      const description = await describeWorktreeDiscard('a', idOf('one'));
       const result = await discardWorktree({
         workspaceId: 'a',
-        worktreeId: 'one',
+        worktreeId: idOf('one'),
         confirmation: description.confirmation,
         source: 'desktop-ui',
       });
@@ -4149,7 +4182,7 @@ describe('CAN-6478 lifecycle retention', () => {
       expect(
         await isArchiveRecoveryRefHeld(
           repo,
-          'refs/app/archived-containers/a/one/__single_repo__',
+          `refs/app/archived-containers/a/${idOf('one')}/__single_repo__`,
         ),
       ).toBe(false);
       await (
@@ -4163,7 +4196,7 @@ describe('CAN-6478 lifecycle retention', () => {
             repo,
             'for-each-ref',
             '--format=%(refname)',
-            'refs/app/archived-containers/a/one',
+            `refs/app/archived-containers/a/${idOf('one')}`,
           ],
           { encoding: 'utf8' },
         ).trim(),
@@ -4183,7 +4216,9 @@ describe('CAN-6478 lifecycle retention', () => {
       await workspacePersistence.writeWorkspaceWorktrees('a', [
         ...rows,
         {
-          id: 'one',
+          uuid: idOf('one'),
+          displayName: 'one',
+          storageKey: 'one',
           branchName: 'recreated',
           createdAt: '2026-11-13T10:00:00.000Z',
         },
@@ -4193,7 +4228,7 @@ describe('CAN-6478 lifecycle retention', () => {
         execFileSync('git', ['-C', repo, 'worktree', 'remove', checkout]);
         await workspacePersistence.removeWorkspaceWorktrees(
           'a',
-          (entry) => entry.id === 'one',
+          (entry) => entry.uuid === idOf('one'),
         );
       }
       const diagnosis = (
@@ -4239,13 +4274,13 @@ describe('CAN-6478 lifecycle retention', () => {
         await symlink(canonicalCommonDir, commonDir, 'junction');
       }
       const oid = git('rev-parse', 'HEAD');
-      const ref = 'refs/app/archived-containers/a/one/__single_repo__';
+      const ref = `refs/app/archived-containers/a/${idOf('one')}/__single_repo__`;
       const orphan = 'refs/app/archived-containers/a/orphan/__single_repo__';
       git('update-ref', ref, oid);
       git('update-ref', orphan, oid);
       await archiveRecoveryStore().prepare({
         workspaceId: 'a',
-        worktreeId: 'one',
+        worktreeId: idOf('one'),
         operationId: randomUUID(),
         action: 'release',
         createdAt: '2026-11-01T00:00:00.000Z',
@@ -4291,7 +4326,7 @@ describe('CAN-6478 lifecycle retention', () => {
       await import('../archived-container-git');
     const { readWorkspaceWorktrees } = await import('../workspace-persistence');
     const row = (await readWorkspaceWorktrees('a')).find(
-      (entry) => entry.id === 'one',
+      (entry) => entry.uuid === idOf('one'),
     );
     if (!row) throw new Error('Missing row');
     const checkout = join(root, 'a', 'worktrees', 'one');
@@ -4305,7 +4340,8 @@ describe('CAN-6478 lifecycle retention', () => {
       operationId,
       operation: 'worktree-archive',
       workspaceId: 'a',
-      worktreeId: 'one',
+      worktreeId: idOf('one'),
+      capturedKeys: { storageKey: 'one', checkoutName: 'one' },
       createdAt: row.createdAt,
       state: 'recovery-required',
       directoryIdentity: identity(getWorkspaceDir('a')),
@@ -4314,13 +4350,13 @@ describe('CAN-6478 lifecycle retention', () => {
     };
     const git = (...args: string[]): string =>
       execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
-    const oldRef = 'refs/app/archived-containers/a/one/__single_repo__';
+    const oldRef = `refs/app/archived-containers/a/${idOf('one')}/__single_repo__`;
     const oid = git('rev-parse', 'HEAD');
     git('update-ref', oldRef, oid);
     mkdirSync(getW5DestructiveLifecycleDir(), { recursive: true });
     const copies = [
       `${createHash('sha256')
-        .update(JSON.stringify(['a', 'one']))
+        .update(JSON.stringify(['a', idOf('one')]))
         .digest('hex')}.json`,
       `${operationId}.json`,
     ];
@@ -4345,18 +4381,20 @@ describe('CAN-6478 lifecycle retention', () => {
     writeFileSync(join(checkout, 'after-keep.txt'), 'new unique file');
     await archiveSingleRepoWorktree({
       workspaceId: 'a',
-      worktreeId: 'one',
+      worktreeId: idOf('one'),
       repoPath: repo,
     });
     expect(
-      (await readWorkspaceWorktrees('a')).some((entry) => entry.id === 'one'),
+      (await readWorkspaceWorktrees('a')).some(
+        (entry) => entry.uuid === idOf('one'),
+      ),
     ).toBe(false);
     expect(existsSync(checkout)).toBe(false);
     const { isArchivedContainerManifest } =
       await import('@canopy/desktop-shared/lib/archived-container-contracts');
     const manifest: unknown = JSON.parse(
       readFileSync(
-        join(getArchivedContainerDir('a', 'one'), 'container.json'),
+        join(getArchivedContainerDir('a', idOf('one')), 'container.json'),
         'utf8',
       ),
     );
@@ -4391,7 +4429,7 @@ describe('CAN-6478 lifecycle retention', () => {
       const { readWorkspaceWorktrees } =
         await import('../workspace-persistence');
       const row = (await readWorkspaceWorktrees('a')).find(
-        (entry) => entry.id === 'one',
+        (entry) => entry.uuid === idOf('one'),
       );
       if (!row) throw new Error('Missing row');
       const checkout = join(root, 'a', 'worktrees', 'one');
@@ -4405,7 +4443,8 @@ describe('CAN-6478 lifecycle retention', () => {
         operationId,
         operation: 'worktree-archive',
         workspaceId: 'a',
-        worktreeId: 'one',
+        worktreeId: idOf('one'),
+        capturedKeys: { storageKey: 'one', checkoutName: 'one' },
         createdAt: row.createdAt,
         state: 'recovery-required',
         directoryIdentity: identity(getWorkspaceDir('a')),
@@ -4414,13 +4453,13 @@ describe('CAN-6478 lifecycle retention', () => {
       };
       const git = (...args: string[]): string =>
         execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
-      const oldRef = 'refs/app/archived-containers/a/one/__single_repo__';
+      const oldRef = `refs/app/archived-containers/a/${idOf('one')}/__single_repo__`;
       const oid = git('rev-parse', 'HEAD');
       git('update-ref', oldRef, oid);
       mkdirSync(getW5DestructiveLifecycleDir(), { recursive: true });
       const copies = [
         `${createHash('sha256')
-          .update(JSON.stringify(['a', 'one']))
+          .update(JSON.stringify(['a', idOf('one')]))
           .digest('hex')}.json`,
         `${operationId}.json`,
       ];
@@ -4443,19 +4482,22 @@ describe('CAN-6478 lifecycle retention', () => {
       ).operations.find((entry) => entry.record.operationId === operationId);
       if (!operation) throw new Error('No operation');
       const store = archiveRecoveryStore();
-      mkdirSync(store.stagingPath({ workspaceId: 'a', worktreeId: 'one' }), {
-        recursive: true,
-      });
+      mkdirSync(
+        store.stagingPath({ workspaceId: 'a', worktreeId: idOf('one') }),
+        {
+          recursive: true,
+        },
+      );
       writeFileSync(
         join(
-          store.stagingPath({ workspaceId: 'a', worktreeId: 'one' }),
+          store.stagingPath({ workspaceId: 'a', worktreeId: idOf('one') }),
           'unique',
         ),
         'retained',
       );
       const receipt = await store.prepare({
         workspaceId: 'a',
-        worktreeId: 'one',
+        worktreeId: idOf('one'),
         operationId,
         action: 'keep-worktree',
         revision: diagnosis.revision,
@@ -4464,7 +4506,7 @@ describe('CAN-6478 lifecycle retention', () => {
         sourceRecord: operation.record,
         repositories: await inspectArchiveRecoveryRepositories({
           workspaceId: 'a',
-          containerId: 'one',
+          containerId: idOf('one'),
           workspaceType: 'single-repo',
         }),
         capture: 'unpublished',
@@ -4483,7 +4525,7 @@ describe('CAN-6478 lifecycle retention', () => {
       git('worktree', 'remove', checkout);
       await workspacePersistence.removeWorkspaceWorktrees(
         'a',
-        (entry) => entry.id === 'one',
+        (entry) => entry.uuid === idOf('one'),
       );
       const release = (
         await listWorktreeRecovery({ workspaceId: 'a', operationId })
@@ -5534,12 +5576,8 @@ describe('CAN-6478 lifecycle retention', () => {
         verdict: 'refused',
         check: 'identity-unverified',
       });
-      // q-31 a: these same-kind two-copy variants are excluded until CAN-7284.
-      expect(
-        await offeredActions(receipt.operationId, [
-          { copies: 2, check: 'identity-unverified' },
-        ]),
-      ).toEqual([]);
+      // CAN-7284: nothing else continues these two copies, so Set aside does.
+      expect(await offeredActions(receipt.operationId)).toEqual(['set-aside']);
       const { resolveWorktreeArchive } =
         await import('../worktree-archive-resolution');
       expect(
@@ -5808,10 +5846,6 @@ describe('CAN-6478 lifecycle retention', () => {
   /** Exercises the query adapter and checks each offered action's writer admission. */
   async function offeredActions(
     operationId: string,
-    buttonlessMultiCopyExceptions: readonly {
-      copies: number;
-      check: string;
-    }[] = [],
   ): Promise<WorktreeRecoveryOfferedAction[]> {
     const runtime = recoveryRuntime();
     const listed = await runtime
@@ -5822,8 +5856,7 @@ describe('CAN-6478 lifecycle retention', () => {
       )
       .finally(() => runtime.shutdown());
     expect(listed.check).toBe('ok');
-    // q-31 a / CAN-7284: list each multi-copy exception; any new buttonless
-    // shape, including a single-copy entry, still fails this invariant.
+    // CAN-7284: no exceptions; every listed entry, single- or multi-copy, offers a button.
     expect(
       listed.entries
         .filter(
@@ -5834,10 +5867,7 @@ describe('CAN-6478 lifecycle retention', () => {
           copies: entry.diagnosis?.copies ?? 0,
           check: entry.diagnosis?.check ?? entry.check,
         })),
-    ).toEqual(buttonlessMultiCopyExceptions);
-    expect(
-      buttonlessMultiCopyExceptions.every((entry) => entry.copies > 1),
-    ).toBe(true);
+    ).toEqual([]);
     for (const entry of listed.entries)
       await assertOfferedActionsAdmitted(entry);
     const entry = listed.entries.find(
@@ -5847,7 +5877,7 @@ describe('CAN-6478 lifecycle retention', () => {
     return worktreeRecoveryOfferedActions(entry, RECOVERY_HOST);
   }
 
-  describe('CAN-7014 every single-copy archive recovery entry offers a button (multi-copy exclusions: CAN-7284)', () => {
+  describe('CAN-7014 / CAN-7284 every archive recovery entry offers a button', () => {
     const statIdentity = (path: string): string => {
       const info = lstatSync(path);
       return `${info.dev}:${info.ino}:${info.birthtimeMs}`;
@@ -5919,7 +5949,7 @@ describe('CAN-6478 lifecycle retention', () => {
       const { lifecycleJournalSlotName } =
         await import('../w5-destructive-recovery');
       const row = (await workspacePersistence.readWorkspaceWorktrees('a')).find(
-        (entry) => entry.id === 'one',
+        (entry) => entry.displayName === 'one',
       );
       const operationId = randomUUID();
       const contents = JSON.stringify({
@@ -5927,7 +5957,7 @@ describe('CAN-6478 lifecycle retention', () => {
         operationId,
         operation: 'worktree-archive',
         workspaceId: 'a',
-        worktreeId: 'one',
+        worktreeId: idOf('one'),
         createdAt: row?.createdAt ?? '2026-11-01T00:00:00.000Z',
         state: 'recovery-required',
         directoryIdentity: statIdentity(getWorkspaceDir('a')),
@@ -5939,7 +5969,7 @@ describe('CAN-6478 lifecycle retention', () => {
       });
       mkdirSync(getW5DestructiveLifecycleDir(), { recursive: true });
       const copies = new Map<string, string>();
-      const name = lifecycleJournalSlotName('a', 'one');
+      const name = lifecycleJournalSlotName('a', idOf('one'));
       writeFileSync(join(getW5DestructiveLifecycleDir(), name), contents);
       copies.set(name, contents);
       return { operationId, copies };
@@ -5949,7 +5979,7 @@ describe('CAN-6478 lifecycle retention', () => {
       execFileSync('git', ['-C', repo, 'worktree', 'remove', checkout()]);
       await workspacePersistence.removeWorkspaceWorktrees(
         'a',
-        (entry) => entry.id === 'one',
+        (entry) => entry.displayName === 'one',
       );
     }
 
@@ -5957,24 +5987,24 @@ describe('CAN-6478 lifecycle retention', () => {
       state = 'recovery-required',
     ): Promise<{ operationId: string; copies: Map<string, string> }> {
       const row = (await workspacePersistence.readWorkspaceWorktrees('a')).find(
-        (entry) => entry.id === 'one',
+        (entry) => entry.displayName === 'one',
       );
       if (!row) throw new Error('No original row');
       await removeOne();
       const oid = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], {
         encoding: 'utf8',
       }).trim();
-      const manifest = retentionManifest('one', oid);
+      const manifest = retentionManifest(idOf('one'), oid);
       execFileSync('git', [
         '-C',
         repo,
         'update-ref',
-        'refs/app/archived-containers/a/one/__single_repo__',
+        `refs/app/archived-containers/a/${idOf('one')}/__single_repo__`,
         oid,
       ]);
       manifest.createdAt = row.createdAt;
       manifest.originalWorktree = row;
-      const directory = getArchivedContainerDir('a', 'one');
+      const directory = getArchivedContainerDir('a', idOf('one'));
       mkdirSync(directory, { recursive: true });
       writeFileSync(
         join(directory, 'container.json'),
@@ -5983,7 +6013,7 @@ describe('CAN-6478 lifecycle retention', () => {
       const { readArchivedContainerManifestIncludingExpired } =
         await import('../archived-containers');
       expect(
-        await readArchivedContainerManifestIncludingExpired('a', 'one'),
+        await readArchivedContainerManifestIncludingExpired('a', idOf('one')),
       ).toEqual(manifest);
       return strand({
         state,
@@ -6096,7 +6126,7 @@ describe('CAN-6478 lifecycle retention', () => {
         const store = archiveRecoveryStore();
         const receipt = await store.prepare({
           workspaceId: 'a',
-          worktreeId: 'one',
+          worktreeId: idOf('one'),
           operationId: randomUUID(),
           action: 'release',
           revision: 'a'.repeat(64),
@@ -6106,7 +6136,9 @@ describe('CAN-6478 lifecycle retention', () => {
           repositories: [],
           capture: 'none',
         });
-        await expect(assertNoArchiveResolution('a', 'one')).rejects.toThrow();
+        await expect(
+          assertNoArchiveResolution('a', idOf('one')),
+        ).rejects.toThrow();
         const { listWorktreeRecovery } =
           await import('../worktree-recovery-description');
         const { finishWorktreeRecovery } =
@@ -6165,7 +6197,7 @@ describe('CAN-6478 lifecycle retention', () => {
         const { setAsideWorktreeRecovery } =
           await import('../worktree-recovery-set-aside');
         const manifestFile = join(
-          getArchivedContainerDir('a', 'one'),
+          getArchivedContainerDir('a', idOf('one')),
           'container.json',
         );
         const manifestBefore = readFileSync(manifestFile);
@@ -6233,7 +6265,9 @@ describe('CAN-6478 lifecycle retention', () => {
         mkdirSync(unrelated, { recursive: true });
         writeFileSync(join(unrelated, 'receipt.json'), '{');
         // Both writers run this read-only gate before taking over the journal.
-        await expect(assertNoArchiveResolution('a', 'one')).rejects.toThrow();
+        await expect(
+          assertNoArchiveResolution('a', idOf('one')),
+        ).rejects.toThrow();
         const runtime = recoveryRuntime();
         const listed = await runtime
           .query(
@@ -6319,7 +6353,7 @@ describe('CAN-6478 lifecycle retention', () => {
         const { resolveWorktreeArchive } =
           await import('../worktree-archive-resolution');
         const store = archiveRecoveryStore();
-        const staged = getArchivedContainerDir('a', 'one');
+        const staged = getArchivedContainerDir('a', idOf('one'));
         const payload = join(staged, 'files', 'saved.bin');
         const contents = Buffer.alloc(128 * 1024 + 7, 0xa5);
         mkdirSync(dirname(payload), { recursive: true });
@@ -6424,7 +6458,10 @@ describe('CAN-6478 lifecycle retention', () => {
         await import('../worktree-archive-resolution');
       const { describeWorktreeDiscard } = await import('../worktree-discard');
       const store = archiveRecoveryStore();
-      const payload = join(getArchivedContainerDir('a', 'one'), 'saved.bin');
+      const payload = join(
+        getArchivedContainerDir('a', idOf('one')),
+        'saved.bin',
+      );
       mkdirSync(dirname(payload), { recursive: true });
       writeFileSync(payload, 'original');
       const operation = (
@@ -6469,7 +6506,7 @@ describe('CAN-6478 lifecycle retention', () => {
         expect(changed.entries[0]?.diagnosis?.verdict).not.toBe('release');
         writeFileSync(payload, 'replaced');
         // The dialog's Check again command inspects only this entry exactly.
-        const checked = await describeWorktreeDiscard('a', 'one', {
+        const checked = await describeWorktreeDiscard('a', idOf('one'), {
           recovery: {
             intent: 'archive',
             expectedCreatedAt: operation.record.createdAt ?? null,
@@ -6736,7 +6773,7 @@ describe('CAN-6478 lifecycle retention', () => {
         const described = await describeWorktreeRecovery(
           {
             workspaceId: 'a',
-            worktreeId: 'one',
+            worktreeId: idOf('one'),
             expectedCreatedAt: source.createdAt ?? null,
             intent: 'archive',
             operationId: source.operationId,
@@ -6801,7 +6838,9 @@ describe('CAN-6478 lifecycle retention', () => {
       ).toMatchObject({ status: 'worktree-kept' });
       const { readBlockingDestructiveRecoveries } =
         await import('../w5-destructive-recovery');
-      expect(await readBlockingDestructiveRecoveries('a', 'one')).toEqual([]);
+      expect(await readBlockingDestructiveRecoveries('a', idOf('one'))).toEqual(
+        [],
+      );
     });
 
     it("the Electron seeder's default shape offers Discard, not Set aside", async () => {
@@ -6842,17 +6881,17 @@ describe('CAN-6478 lifecycle retention', () => {
         await import('../worktree-recovery-description');
       const { setAsideWorktreeRecovery } =
         await import('../worktree-recovery-set-aside');
-      const discard = await describeWorktreeDiscard('a', 'one');
+      const discard = await describeWorktreeDiscard('a', idOf('one'));
       expect(discard.status).toBe('discardable');
       expect(await offeredActions(operationId)).toEqual(['discard']);
       const before = canonicalImages();
-      setDelegationActivity('can7014-busy', 'a/one/chat-a', 1);
+      setDelegationActivity('can7014-busy', `a/${idOf('one')}/chat-a`, 1);
       try {
         expect(await offeredActions(operationId)).toEqual(['set-aside']);
         const described = await describeWorktreeRecovery(
           {
             workspaceId: 'a',
-            worktreeId: 'one',
+            worktreeId: idOf('one'),
             expectedCreatedAt: discard.createdAt,
             intent: 'archive',
             operationId,
@@ -6867,14 +6906,14 @@ describe('CAN-6478 lifecycle retention', () => {
         expect(
           await discardWorktree({
             workspaceId: 'a',
-            worktreeId: 'one',
+            worktreeId: idOf('one'),
             confirmation: discard.confirmation,
             source: 'desktop-ui',
           }),
         ).toMatchObject({ status: 'refused', reason: 'busy' });
-        setDelegationActivity('can7014-busy', 'a/one/chat-a', 0);
+        setDelegationActivity('can7014-busy', `a/${idOf('one')}/chat-a`, 0);
         expect(await offeredActions(operationId)).toEqual(['discard']);
-        setDelegationActivity('can7014-busy', 'a/one/chat-a', 1);
+        setDelegationActivity('can7014-busy', `a/${idOf('one')}/chat-a`, 1);
         expect(await offeredActions(operationId)).toEqual(['set-aside']);
         const review = (
           await listWorktreeRecovery({ workspaceId: 'a', operationId })
@@ -6890,7 +6929,7 @@ describe('CAN-6478 lifecycle retention', () => {
         expect(canonicalImages()).toEqual(before);
         expect(existsSync(checkout())).toBe(true);
       } finally {
-        setDelegationActivity('can7014-busy', 'a/one/chat-a', 0);
+        setDelegationActivity('can7014-busy', `a/${idOf('one')}/chat-a`, 0);
       }
     });
 
@@ -7030,7 +7069,7 @@ describe('CAN-6478 lifecycle retention', () => {
         const description = await describeWorktreeRecovery(
           {
             workspaceId: 'a',
-            worktreeId: 'one',
+            worktreeId: idOf('one'),
             expectedCreatedAt: null,
             intent: 'archive',
             operationId,
@@ -7057,10 +7096,13 @@ describe('CAN-6478 lifecycle retention', () => {
       const git = (...args: string[]): string =>
         execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
       const oid = git('rev-parse', 'HEAD');
-      const ref = 'refs/app/archived-containers/a/one/__single_repo__';
+      const ref = `refs/app/archived-containers/a/${idOf('one')}/__single_repo__`;
       git('update-ref', ref, oid);
-      await commitArchivedContainer(retentionManifest('one', oid));
-      const saved = join(getArchivedContainerDir('a', 'one'), 'saved.txt');
+      await commitArchivedContainer(retentionManifest(idOf('one'), oid));
+      const saved = join(
+        getArchivedContainerDir('a', idOf('one')),
+        'saved.txt',
+      );
       writeFileSync(saved, 'saved work');
       const now = Date.parse('2100-01-01T00:00:00.000Z');
       expect(await purgeExpiredArchivedContainersForWorkspace('a', now)).toBe(
@@ -7083,7 +7125,7 @@ describe('CAN-6478 lifecycle retention', () => {
       expect(readFileSync(saved, 'utf8')).toBe('saved work');
       expect(git('rev-parse', ref)).toBe(oid);
       expect(await hasUnresolvedDestructiveRecovery('a', 'other')).toBe(false);
-      expect(await hasUnresolvedDestructiveRecovery('other', 'one')).toBe(
+      expect(await hasUnresolvedDestructiveRecovery('other', idOf('one'))).toBe(
         false,
       );
       // A damaged hold must refuse purge, not quietly lose its protection.
@@ -7109,7 +7151,9 @@ describe('CAN-6478 lifecycle retention', () => {
           join(getW5DestructiveLifecycleDir(), moved.originalName),
         );
       }
-      expect(await hasUnresolvedDestructiveRecovery('a', 'one')).toBe(true);
+      expect(await hasUnresolvedDestructiveRecovery('a', idOf('one'))).toBe(
+        true,
+      );
       expect(await purgeExpiredArchivedContainersForWorkspace('a', now)).toBe(
         0,
       );
@@ -7131,7 +7175,9 @@ describe('CAN-6478 lifecycle retention', () => {
         join(getW5QuarantinedLifecycleDir(), 'unreadable-record.json'),
         '{',
       );
-      expect(await hasUnresolvedDestructiveRecovery('a', 'one')).toBe(false);
+      expect(await hasUnresolvedDestructiveRecovery('a', idOf('one'))).toBe(
+        false,
+      );
       expect(await purgeExpiredArchivedContainersForWorkspace('a', now)).toBe(
         1,
       );
@@ -7171,14 +7217,16 @@ describe('CAN-6478 lifecycle retention', () => {
           symlinkSync(join(root, 'missing-hold'), heldPath);
         else writeFileSync(heldPath, shape === 'empty' ? '' : '{');
         expect(readdirSync(getW5QuarantinedLifecycleDir())).toEqual([heldName]);
-        expect(await hasUnresolvedDestructiveRecovery('a', 'one')).toBe(true);
+        expect(await hasUnresolvedDestructiveRecovery('a', idOf('one'))).toBe(
+          true,
+        );
         expect(await hasUnresolvedDestructiveRecovery('a')).toBe(true);
         expect(await hasUnresolvedDestructiveRecovery('a', 'other')).toBe(
           false,
         );
-        expect(await hasUnresolvedDestructiveRecovery('other', 'one')).toBe(
-          false,
-        );
+        expect(
+          await hasUnresolvedDestructiveRecovery('other', idOf('one')),
+        ).toBe(false);
         expect(await hasUnresolvedDestructiveRecovery('other')).toBe(false);
         const { purgeExpiredArchivedContainersForWorkspace } =
           await import('../archived-container-retention');
@@ -7189,13 +7237,18 @@ describe('CAN-6478 lifecycle retention', () => {
             encoding: 'utf8',
           }).trim();
         const oid = git('rev-parse', 'HEAD');
-        await commitArchivedContainer(retentionManifest('one', oid));
-        await commitArchivedContainer(retentionManifest('other', oid));
-        const saved = join(getArchivedContainerDir('a', 'one'), 'saved.txt');
+        await commitArchivedContainer(retentionManifest(idOf('one'), oid));
+        await commitArchivedContainer(
+          retentionManifest(OTHER_CONTAINER_ID, oid),
+        );
+        const saved = join(
+          getArchivedContainerDir('a', idOf('one')),
+          'saved.txt',
+        );
         writeFileSync(saved, 'saved work');
-        const heldRef = 'refs/app/archived-containers/a/one/__single_repo__';
-        const unpublishedRef = 'refs/app/archived-containers/a/one/unpublished';
-        const otherRef = 'refs/app/archived-containers/a/other/__single_repo__';
+        const heldRef = `refs/app/archived-containers/a/${idOf('one')}/__single_repo__`;
+        const unpublishedRef = `refs/app/archived-containers/a/${idOf('one')}/unpublished`;
+        const otherRef = `refs/app/archived-containers/a/${OTHER_CONTAINER_ID}/__single_repo__`;
         git('update-ref', heldRef, oid);
         git('update-ref', unpublishedRef, oid);
         git('update-ref', otherRef, oid);
@@ -7206,7 +7259,9 @@ describe('CAN-6478 lifecycle retention', () => {
           ),
         ).toBe(1);
         expect(readFileSync(saved, 'utf8')).toBe('saved work');
-        expect(existsSync(getArchivedContainerDir('a', 'other'))).toBe(false);
+        expect(
+          existsSync(getArchivedContainerDir('a', OTHER_CONTAINER_ID)),
+        ).toBe(false);
         await reconcileArchivedGitRefsForWorkspace('a');
         expect(git('for-each-ref', '--format=%(objectname)', heldRef)).toBe(
           oid,
@@ -7358,12 +7413,16 @@ describe('CAN-6478 lifecycle retention', () => {
         );
       }
       // An empty reservation is indistinguishable from a truncated held journal.
-      expect(await hasUnresolvedDestructiveRecovery('a', 'one')).toBe(true);
+      expect(await hasUnresolvedDestructiveRecovery('a', idOf('one'))).toBe(
+        true,
+      );
       expect(await hasUnresolvedDestructiveRecovery('a', 'other')).toBe(false);
       expect(await hasUnresolvedDestructiveRecovery('other')).toBe(false);
       // Simulate authorized offline removal after proving the live copy settled.
       rmSync(join(getW5QuarantinedLifecycleDir(), placeholder));
-      expect(await hasUnresolvedDestructiveRecovery('a', 'one')).toBe(false);
+      expect(await hasUnresolvedDestructiveRecovery('a', idOf('one'))).toBe(
+        false,
+      );
     });
 
     it('unknown unscoped Set aside evidence still fails retention closed', async () => {
@@ -7376,7 +7435,9 @@ describe('CAN-6478 lifecycle retention', () => {
       ]) {
         const path = join(getW5QuarantinedLifecycleDir(), name);
         writeFileSync(path, '{');
-        expect(await hasUnresolvedDestructiveRecovery('a', 'one')).toBe(true);
+        expect(await hasUnresolvedDestructiveRecovery('a', idOf('one'))).toBe(
+          true,
+        );
         expect(await hasUnresolvedDestructiveRecovery('other')).toBe(true);
         rmSync(path);
       }
@@ -7394,7 +7455,7 @@ describe('CAN-6478 lifecycle retention', () => {
       const git = (...args: string[]): string =>
         execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
       const oid = git('rev-parse', 'HEAD');
-      const ref = 'refs/app/archived-containers/a/one/__single_repo__';
+      const ref = `refs/app/archived-containers/a/${idOf('one')}/__single_repo__`;
       git('update-ref', ref, oid);
       await reconcileArchivedGitRefsForWorkspace('a');
       expect(git('for-each-ref', '--format=%(objectname)', ref)).toBe(oid);
@@ -7856,7 +7917,7 @@ describe('CAN-6478 lifecycle retention', () => {
       ).entries[0]?.diagnosis;
       if (!review) throw new Error('No diagnosis');
       expect(
-        (await readBlockingDestructiveRecoveries('a', 'one')).map(
+        (await readBlockingDestructiveRecoveries('a', idOf('one'))).map(
           (entry) => entry.operationId,
         ),
       ).toContain(operationId);
@@ -7880,7 +7941,7 @@ describe('CAN-6478 lifecycle retention', () => {
       const store = archiveRecoveryStore();
       const receipt = await store.prepare({
         workspaceId: 'a',
-        worktreeId: 'one',
+        worktreeId: idOf('one'),
         operationId,
         action: 'release',
         revision: review.revision,
@@ -7963,7 +8024,9 @@ describe('CAN-6478 lifecycle retention', () => {
           (entry) => entry.diagnosis?.operationId === operationId,
         ),
       ).toBe(false);
-      expect(await readBlockingDestructiveRecoveries('a', 'one')).toEqual([]);
+      expect(await readBlockingDestructiveRecoveries('a', idOf('one'))).toEqual(
+        [],
+      );
       // Replaying the same review finds nothing left to move.
       expect(
         await setAsideWorktreeRecovery({
@@ -7974,8 +8037,9 @@ describe('CAN-6478 lifecycle retention', () => {
       ).toEqual({ status: 'refused', operationId, check: 'revision-changed' });
     });
 
-    // These are the explicit exceptions to the every-entry invariant (q-31 a).
-    // CAN-7284 owns multi-copy Set aside, including mixed archive/delete copies.
+    // CAN-7284: these were the explicit exceptions to the every-entry
+    // invariant (q-31 a). Each now offers Set aside, which moves every copy,
+    // mixed archive/delete copies included, into one record folder.
     it.each([
       { shape: 'consistent archive copies', check: 'quarantine-unqualified' },
       {
@@ -7990,74 +8054,106 @@ describe('CAN-6478 lifecycle retention', () => {
         shape: 'settled/unfinished archive copies',
         check: 'conflicting-journal-copies',
       },
-    ])(
-      'excludes $shape: no Set aside offer or execution',
-      async ({ shape, check }) => {
-        await removeOne();
-        const { operationId, copies } = await strand({
-          steps: SET_ASIDE_STEPS,
-        });
-        const original = [...copies.values()][0];
-        if (!original) throw new Error('No original journal');
-        const contents = JSON.stringify({
-          ...journalSchema.parse(JSON.parse(original)),
-          ...(shape === 'conflicting archive copies'
-            ? { outcome: 'different' }
-            : {}),
-          ...(shape === 'mixed archive/delete copies'
-            ? { operation: 'worktree-delete' }
-            : {}),
-          ...(shape === 'settled/unfinished archive copies'
-            ? { state: 'completed', cleanupRequired: false }
-            : {}),
-        });
-        const historyName = `${operationId}.json`;
-        writeFileSync(
-          join(getW5DestructiveLifecycleDir(), historyName),
-          contents,
+    ])('offers and runs Set aside for $shape', async ({ shape, check }) => {
+      await removeOne();
+      const { operationId, copies } = await strand({
+        steps: SET_ASIDE_STEPS,
+      });
+      const original = [...copies.values()][0];
+      if (!original) throw new Error('No original journal');
+      const contents = JSON.stringify({
+        ...journalSchema.parse(JSON.parse(original)),
+        ...(shape === 'conflicting archive copies'
+          ? { outcome: 'different' }
+          : {}),
+        ...(shape === 'mixed archive/delete copies'
+          ? { operation: 'worktree-delete' }
+          : {}),
+        ...(shape === 'settled/unfinished archive copies'
+          ? { state: 'completed', cleanupRequired: false }
+          : {}),
+      });
+      const historyName = `${operationId}.json`;
+      writeFileSync(
+        join(getW5DestructiveLifecycleDir(), historyName),
+        contents,
+      );
+      copies.set(historyName, contents);
+      expect(await offeredActions(operationId)).toEqual(['set-aside']);
+      const runtime = recoveryRuntime();
+      const quarantine = await import('../w5-lifecycle-journal-quarantine');
+      const single = jest.spyOn(
+        quarantine,
+        'setAsideReadableLifecycleJournalFile',
+      );
+      try {
+        const listed = await runtime.query(
+          'core.worktree.recovery.list',
+          { workspaceId: 'a', operationId },
+          { caller: RECOVERY_USER },
         );
-        copies.set(historyName, contents);
+        const diagnosis = listed.entries[0]?.diagnosis;
+        if (!diagnosis) throw new Error('No diagnosis');
+        expect(diagnosis).toMatchObject({ copies: 2, check });
+        const result = await runtime.instruction(
+          'core.worktree.recovery.setAside',
+          { workspaceId: 'a', operationId, revision: diagnosis.revision },
+          { caller: RECOVERY_USER },
+        );
+        if (result.status !== 'set-aside')
+          throw new Error(`Not set aside: ${JSON.stringify(result)}`);
+        // The record path, never CAN-7014's single tagged-file rename.
+        expect(single).not.toHaveBeenCalled();
+        const folders = readdirSync(getW5QuarantinedLifecycleDir());
+        expect(folders).toHaveLength(1);
+        const [folder] = folders;
+        if (!folder) throw new Error('No record folder');
         expect(
-          await offeredActions(operationId, [{ copies: 2, check }]),
-        ).toEqual([]);
-        const { readArchiveJournalOperations } =
-          await import('../stranded-archive-journals');
-        const { setAsideWorktreeRecovery } =
-          await import('../worktree-recovery-set-aside');
-        const quarantine = await import('../w5-lifecycle-journal-quarantine');
-        const review = (
-          await readArchiveJournalOperations('a')
-        ).operations.find((entry) => entry.record.operationId === operationId);
-        if (!review) throw new Error('No diagnosis');
-        expect(review.copies).toBe(2);
-        expect(review.consistent).toBe(shape === 'consistent archive copies');
-        const move = jest.spyOn(
-          quarantine,
-          'setAsideReadableLifecycleJournalFile',
+          [...result.putBackCopies].sort((a, b) =>
+            a.originalName.localeCompare(b.originalName),
+          ),
+        ).toEqual(
+          [...copies.keys()].sort().map((name) => ({
+            originalName: name,
+            quarantinedName: `${folder}/${name}`,
+          })),
         );
-        try {
+        expect(result.quarantineLocationLabel).toBe(
+          '<data>/w5/quarantined-lifecycles',
+        );
+        for (const [name, bytes] of copies) {
+          expect(existsSync(join(getW5DestructiveLifecycleDir(), name))).toBe(
+            false,
+          );
           expect(
-            await setAsideWorktreeRecovery({
-              workspaceId: 'a',
-              operationId,
-              revision: review.revision,
-            }),
-          ).toEqual({
-            status: 'refused',
-            operationId,
-            check: 'not-eligible',
-          });
-          expect(move).not.toHaveBeenCalled();
-        } finally {
-          move.mockRestore();
-        }
-        for (const [name, bytes] of copies)
-          expect(
-            readFileSync(join(getW5DestructiveLifecycleDir(), name), 'utf8'),
+            readFileSync(
+              join(getW5QuarantinedLifecycleDir(), folder, name),
+              'utf8',
+            ),
           ).toBe(bytes);
-        expect(existsSync(getW5QuarantinedLifecycleDir())).toBe(false);
-      },
-    );
+        }
+      } finally {
+        single.mockRestore();
+        await runtime.shutdown();
+      }
+      const { listWorktreeRecovery } =
+        await import('../worktree-recovery-description');
+      expect(
+        (await listWorktreeRecovery({ workspaceId: 'a' })).entries.some(
+          (entry) => entry.diagnosis?.operationId === operationId,
+        ),
+      ).toBe(false);
+      const { assertNoArchiveResolution } =
+        await import('../archive-recovery-refs');
+      await expect(
+        assertNoArchiveResolution('a', idOf('one')),
+      ).resolves.toBeUndefined();
+      const { readDestructiveRecoveryProtection } =
+        await import('../w5-destructive-recovery');
+      expect(
+        (await readDestructiveRecoveryProtection('a')).protects(idOf('one')),
+      ).toBe(true);
+    });
 
     it.each([
       { when: 'before review', operation: 'worktree-archive' },
@@ -8192,6 +8288,648 @@ describe('CAN-6478 lifecycle retention', () => {
         }
       },
     );
+
+    // CAN-7284: the record path and fence. Crash cases call the executor's
+    // inner function on two seeded copies; the rest go through the entry point.
+    describe('CAN-7284 set-aside record', () => {
+      const quarantineRecords = (): string[] =>
+        existsSync(getW5QuarantinedLifecycleDir())
+          ? readdirSync(getW5QuarantinedLifecycleDir()).filter((name) =>
+              name.startsWith('set-aside-'),
+            )
+          : [];
+
+      /** The default (Keep) slot copy plus a history copy the list doesn't show. */
+      async function strandTwoCopies(shape: 'settled' | 'delete'): Promise<{
+        operationId: string;
+        copies: Map<string, string>;
+        slotName: string;
+        historyName: string;
+      }> {
+        const { operationId, copies } = await strand();
+        const [slotName, original] = [...copies][0] ?? [];
+        if (!slotName || !original) throw new Error('No original journal');
+        const historyName = `${operationId}.json`;
+        const contents = JSON.stringify({
+          ...journalSchema.parse(JSON.parse(original)),
+          ...(shape === 'delete'
+            ? { operation: 'worktree-delete' }
+            : { state: 'completed', cleanupRequired: false }),
+        });
+        writeFileSync(
+          join(getW5DestructiveLifecycleDir(), historyName),
+          contents,
+        );
+        copies.set(historyName, contents);
+        return { operationId, copies, slotName, historyName };
+      }
+
+      async function review(
+        operationId: string,
+      ): Promise<ArchiveJournalOperation> {
+        const { readArchiveJournalOperations } =
+          await import('../stranded-archive-journals');
+        const operation = (
+          await readArchiveJournalOperations('a')
+        ).operations.find((entry) => entry.record.operationId === operationId);
+        if (!operation) throw new Error('No reviewed operation');
+        return operation;
+      }
+
+      async function listedEntry(
+        operationId: string,
+      ): Promise<WorktreeRecoveryDescription | undefined> {
+        const { listWorktreeRecovery } =
+          await import('../worktree-recovery-description');
+        return (await listWorktreeRecovery({ workspaceId: 'a' })).entries.find(
+          (entry) => entry.diagnosis?.operationId === operationId,
+        );
+      }
+
+      /** Fails the journal rename of one copy into its record folder. */
+      function failCopyMove(
+        name: string,
+        keepPlaceholder: boolean,
+      ): () => void {
+        const rename = fsPromises.rename;
+        const unlink = fsPromises.unlink;
+        let placeholder: string | undefined;
+        const renameSpy = jest
+          .spyOn(fsPromises, 'rename')
+          .mockImplementation(async (source, destination) => {
+            if (
+              source === join(getW5DestructiveLifecycleDir(), name) &&
+              typeof destination === 'string' &&
+              dirname(dirname(destination)) === getW5QuarantinedLifecycleDir()
+            ) {
+              placeholder = destination;
+              throw Object.assign(new Error('Injected crash'), { code: 'EIO' });
+            }
+            return rename(source, destination);
+          });
+        const unlinkSpy = jest
+          .spyOn(fsPromises, 'unlink')
+          .mockImplementation(async (path) => {
+            if (keepPlaceholder && path === placeholder)
+              throw Object.assign(new Error('Injected crash'), { code: 'EIO' });
+            return unlink(path);
+          });
+        return () => {
+          renameSpy.mockRestore();
+          unlinkSpy.mockRestore();
+        };
+      }
+
+      it.each(
+        (['settled', 'delete'] as const).flatMap((shape) =>
+          (['between copies', 'between placeholder and rename'] as const).map(
+            (crash) => ({ shape, crash }),
+          ),
+        ),
+      )(
+        'a crash $crash ($shape history copy) fences the worktree until Set aside finishes into the same folder',
+        async ({ shape, crash }) => {
+          const { operationId, copies, slotName, historyName } =
+            await strandTwoCopies(shape);
+          const { setAsideReviewedJournalCopies, setAsideWorktreeRecovery } =
+            await import('../worktree-recovery-set-aside');
+          const { assertNoArchiveResolution } =
+            await import('../archive-recovery-refs');
+          const {
+            assertNoDestructiveRecovery,
+            readDestructiveRecoveryProtection,
+            readUnfinishedSetAsideRecords,
+          } = await import('../w5-destructive-recovery');
+          const restore = failCopyMove(
+            slotName,
+            crash === 'between placeholder and rename',
+          );
+          const progress = { renamed: false };
+          try {
+            await expect(
+              setAsideReviewedJournalCopies(
+                'a',
+                await review(operationId),
+                progress,
+              ),
+            ).rejects.toThrow();
+          } finally {
+            restore();
+          }
+          expect(progress.renamed).toBe(true);
+          // The copy that keeps the entry listed moves last.
+          const [folder] = quarantineRecords();
+          if (!folder) throw new Error('No record folder');
+          expect(quarantineRecords()).toHaveLength(1);
+          const folderPath = join(getW5QuarantinedLifecycleDir(), folder);
+          expect(readdirSync(folderPath).sort()).toEqual(
+            [
+              'set-aside.json',
+              historyName,
+              ...(crash === 'between placeholder and rename' ? [slotName] : []),
+            ].sort(),
+          );
+          expect(readFileSync(join(folderPath, historyName), 'utf8')).toBe(
+            copies.get(historyName),
+          );
+          expect(
+            readFileSync(
+              join(getW5DestructiveLifecycleDir(), slotName),
+              'utf8',
+            ),
+          ).toBe(copies.get(slotName));
+          expect(
+            (await readUnfinishedSetAsideRecords('a', idOf('one'))).map(
+              (entry) => entry.folderName,
+            ),
+          ).toEqual([folder]);
+
+          // Without the record, the leftover copy alone would offer Keep.
+          const aside = join(root, 'record-aside');
+          renameSync(folderPath, aside);
+          expect(await offeredActions(operationId)).toContain('keep-worktree');
+          renameSync(aside, folderPath);
+
+          const entry = await listedEntry(operationId);
+          expect(entry?.diagnosis?.check).toBe('set-aside-unfinished');
+          expect(await offeredActions(operationId)).toEqual(['set-aside']);
+          // Every worktree-scoped removal refuses; project deletion doesn't.
+          await expect(
+            assertNoArchiveResolution('a', idOf('one')),
+          ).rejects.toThrow(operationId);
+          await expect(
+            assertNoDestructiveRecovery('a', idOf('one')),
+          ).rejects.toThrow(operationId);
+          await expect(
+            assertNoArchiveResolution('a', idOf('one'), 'workspace-delete'),
+          ).resolves.toBeUndefined();
+          await expect(assertNoArchiveResolution('a')).resolves.toBeUndefined();
+          await expect(
+            assertNoArchiveResolution('a', 'sibling'),
+          ).resolves.toBeUndefined();
+          const { resolveWorktreeArchive } =
+            await import('../worktree-archive-resolution');
+          if (!entry?.diagnosis) throw new Error('No diagnosis');
+          expect(
+            await resolveWorktreeArchive({
+              workspaceId: 'a',
+              operationId,
+              action: 'keep-worktree',
+              revision: entry.diagnosis.revision,
+            }),
+          ).toMatchObject({ status: 'refused' });
+
+          const result = await setAsideWorktreeRecovery({
+            workspaceId: 'a',
+            operationId,
+            revision: entry.diagnosis.revision,
+          });
+          if (result.status !== 'set-aside')
+            throw new Error(`Not set aside: ${JSON.stringify(result)}`);
+          expect(result.quarantineLocationLabel).toBe(
+            '<data>/w5/quarantined-lifecycles',
+          );
+          expect(
+            [...result.putBackCopies].sort((a, b) =>
+              a.originalName.localeCompare(b.originalName),
+            ),
+          ).toEqual(
+            [...copies.keys()].sort().map((name) => ({
+              originalName: name,
+              quarantinedName: `${folder}/${name}`,
+            })),
+          );
+          expect(result.quarantinedNames).toEqual(
+            result.putBackCopies.map((copy) => copy.quarantinedName),
+          );
+          expect(quarantineRecords()).toEqual([folder]);
+          expect(readdirSync(folderPath).sort()).toEqual(
+            ['set-aside.json', ...copies.keys()].sort(),
+          );
+          for (const [name, contents] of copies) {
+            expect(existsSync(join(getW5DestructiveLifecycleDir(), name))).toBe(
+              false,
+            );
+            const path = join(folderPath, name);
+            expect(readFileSync(path, 'utf8')).toBe(contents);
+            expect(lstatSync(path).nlink).toBe(1);
+          }
+          // Finished: no fence and no entry; the folder still holds retention.
+          expect(await readUnfinishedSetAsideRecords('a', idOf('one'))).toEqual(
+            [],
+          );
+          await expect(
+            assertNoArchiveResolution('a', idOf('one')),
+          ).resolves.toBeUndefined();
+          expect(await listedEntry(operationId)).toBeUndefined();
+          expect(
+            (await readDestructiveRecoveryProtection('a')).protects(
+              idOf('one'),
+            ),
+          ).toBe(true);
+        },
+      );
+
+      it('a crash after the last move leaves no fence, keeps the hold and reports the unconfirmed move', async () => {
+        const { operationId, copies, slotName } =
+          await strandTwoCopies('settled');
+        const { setAsideReviewedJournalCopies } =
+          await import('../worktree-recovery-set-aside');
+        const {
+          readDestructiveRecoveryProtection,
+          readUnfinishedSetAsideRecords,
+        } = await import('../w5-destructive-recovery');
+        const open = fsPromises.open;
+        let journalSyncs = 0;
+        const openSpy = jest
+          .spyOn(fsPromises, 'open')
+          .mockImplementation(async (...args) => {
+            if (
+              args[0] === getW5DestructiveLifecycleDir() &&
+              (journalSyncs += 1) === 2
+            )
+              throw Object.assign(new Error('Injected sync failure'), {
+                code: 'EIO',
+              });
+            return open(...args);
+          });
+        const progress: LifecycleJournalMoveProgress = { renamed: false };
+        try {
+          await expect(
+            setAsideReviewedJournalCopies(
+              'a',
+              await review(operationId),
+              progress,
+            ),
+          ).rejects.toThrow('Injected sync failure');
+        } finally {
+          openSpy.mockRestore();
+        }
+        const [folder] = quarantineRecords();
+        if (!folder) throw new Error('No record folder');
+        expect(progress).toEqual({
+          renamed: true,
+          moved: {
+            originalName: slotName,
+            quarantinedName: `${folder}/${slotName}`,
+          },
+        });
+        for (const [name, contents] of copies)
+          expect(
+            readFileSync(
+              join(getW5QuarantinedLifecycleDir(), folder, name),
+              'utf8',
+            ),
+          ).toBe(contents);
+        expect(await readUnfinishedSetAsideRecords('a', idOf('one'))).toEqual(
+          [],
+        );
+        expect(await listedEntry(operationId)).toBeUndefined();
+        expect(
+          (await readDestructiveRecoveryProtection('a')).protects(idOf('one')),
+        ).toBe(true);
+      });
+
+      it('a crash before the record folder exists leaves no record, hold or fence', async () => {
+        const { operationId, copies } = await strandTwoCopies('delete');
+        const { setAsideReviewedJournalCopies } =
+          await import('../worktree-recovery-set-aside');
+        const {
+          inspectSetAsideRecordFolders,
+          readUnfinishedSetAsideRecords,
+          SET_ASIDE_RECORD_FILE,
+        } = await import('../w5-destructive-recovery');
+        const rename = fsPromises.rename;
+        const renameSpy = jest
+          .spyOn(fsPromises, 'rename')
+          .mockImplementation(async (source, destination) => {
+            if (String(source).includes('.set-aside-staging-'))
+              throw Object.assign(new Error('Injected crash'), { code: 'EIO' });
+            return rename(source, destination);
+          });
+        const progress = { renamed: false };
+        try {
+          await expect(
+            setAsideReviewedJournalCopies(
+              'a',
+              await review(operationId),
+              progress,
+            ),
+          ).rejects.toThrow('Injected crash');
+        } finally {
+          renameSpy.mockRestore();
+        }
+        expect(progress.renamed).toBe(false);
+        // The attempt removes only its own staging folder.
+        expect(readdirSync(getW5QuarantinedLifecycleDir())).toEqual([]);
+        for (const [name, contents] of copies)
+          expect(
+            readFileSync(join(getW5DestructiveLifecycleDir(), name), 'utf8'),
+          ).toBe(contents);
+        // A staging folder a real crash leaves behind is neither a record nor a hold.
+        const staging = join(
+          getW5QuarantinedLifecycleDir(),
+          `.set-aside-staging-${operationId}-left`,
+        );
+        mkdirSync(staging);
+        writeFileSync(join(staging, SET_ASIDE_RECORD_FILE), '{}');
+        expect(await inspectSetAsideRecordFolders('a', idOf('one'))).toEqual({
+          folders: [],
+          unreadable: [],
+        });
+        expect(await readUnfinishedSetAsideRecords('a')).toEqual([]);
+      });
+
+      it('a manual put-back fences again until the folder is deleted, then restores the original entry', async () => {
+        const { operationId, copies } = await strandTwoCopies('settled');
+        const original = await review(operationId);
+        const { setAsideReviewedJournalCopies } =
+          await import('../worktree-recovery-set-aside');
+        expect(
+          await setAsideReviewedJournalCopies('a', original, {
+            renamed: false,
+          }),
+        ).toMatchObject({ status: 'set-aside', operationId });
+        const [folder] = quarantineRecords();
+        if (!folder) throw new Error('No record folder');
+        const folderPath = join(getW5QuarantinedLifecycleDir(), folder);
+        for (const name of copies.keys())
+          renameSync(
+            join(folderPath, name),
+            join(getW5DestructiveLifecycleDir(), name),
+          );
+        expect((await listedEntry(operationId))?.diagnosis?.check).toBe(
+          'set-aside-unfinished',
+        );
+        rmSync(folderPath, { recursive: true });
+        expect((await listedEntry(operationId))?.diagnosis).toMatchObject({
+          revision: original.revision,
+          copies: 2,
+          check: 'conflicting-journal-copies',
+        });
+        const { assertNoArchiveResolution } =
+          await import('../archive-recovery-refs');
+        await expect(
+          assertNoArchiveResolution('a', idOf('one')),
+        ).resolves.toBeUndefined();
+      });
+
+      it('a copy rewritten after an interrupted Set aside goes to a new record instead of refusing', async () => {
+        const { operationId, copies, slotName, historyName } =
+          await strandTwoCopies('delete');
+        const { setAsideWorktreeRecovery } =
+          await import('../worktree-recovery-set-aside');
+        const {
+          readDestructiveRecoveryProtection,
+          readUnfinishedSetAsideRecords,
+          SET_ASIDE_RECORD_FILE,
+        } = await import('../w5-destructive-recovery');
+        // Mixed archive/delete copies with the same id are admitted.
+        expect(await offeredActions(operationId)).toEqual(['set-aside']);
+        const reviewed = await listedEntry(operationId);
+        if (!reviewed?.diagnosis) throw new Error('No diagnosis');
+        const restore = failCopyMove(slotName, false);
+        try {
+          // The record exists and one copy moved: interrupted, not refused.
+          expect(
+            await setAsideWorktreeRecovery({
+              workspaceId: 'a',
+              operationId,
+              revision: reviewed.diagnosis.revision,
+            }),
+          ).toEqual({
+            status: 'interrupted',
+            operationId,
+            check: 'unconfirmed',
+          });
+        } finally {
+          restore();
+        }
+        const [older] = quarantineRecords();
+        if (!older) throw new Error('No record folder');
+        // A writer outside the fence puts a different copy under the moved name.
+        const original = copies.get(historyName);
+        if (!original) throw new Error('No history copy');
+        const rewritten = JSON.stringify({
+          ...journalSchema.parse(JSON.parse(original)),
+          outcome: 'rewritten',
+        });
+        writeFileSync(
+          join(getW5DestructiveLifecycleDir(), historyName),
+          rewritten,
+        );
+        const fenced = await listedEntry(operationId);
+        expect(fenced?.diagnosis?.check).toBe('set-aside-unfinished');
+        expect(await offeredActions(operationId)).toEqual(['set-aside']);
+        if (!fenced?.diagnosis) throw new Error('No diagnosis');
+        const result = await setAsideWorktreeRecovery({
+          workspaceId: 'a',
+          operationId,
+          revision: fenced.diagnosis.revision,
+        });
+        if (result.status !== 'set-aside')
+          throw new Error(`Not set aside: ${JSON.stringify(result)}`);
+        const folders = quarantineRecords();
+        expect(folders).toHaveLength(2);
+        const newer = folders.find((name) => name !== older);
+        if (!newer) throw new Error('No new record folder');
+        expect(
+          [...result.putBackCopies].sort((a, b) =>
+            a.quarantinedName.localeCompare(b.quarantinedName),
+          ),
+        ).toEqual(
+          [
+            {
+              originalName: historyName,
+              quarantinedName: `${older}/${historyName}`,
+            },
+            { originalName: slotName, quarantinedName: `${older}/${slotName}` },
+            {
+              originalName: historyName,
+              quarantinedName: `${newer}/${historyName}`,
+            },
+          ].sort((a, b) => a.quarantinedName.localeCompare(b.quarantinedName)),
+        );
+        const quarantine = getW5QuarantinedLifecycleDir();
+        expect(readFileSync(join(quarantine, older, historyName), 'utf8')).toBe(
+          original,
+        );
+        expect(readFileSync(join(quarantine, older, slotName), 'utf8')).toBe(
+          copies.get(slotName),
+        );
+        expect(readFileSync(join(quarantine, newer, historyName), 'utf8')).toBe(
+          rewritten,
+        );
+        expect(readdirSync(join(quarantine, newer)).sort()).toEqual(
+          [SET_ASIDE_RECORD_FILE, historyName].sort(),
+        );
+        for (const name of copies.keys())
+          expect(existsSync(join(getW5DestructiveLifecycleDir(), name))).toBe(
+            false,
+          );
+        expect(await readUnfinishedSetAsideRecords('a', idOf('one'))).toEqual(
+          [],
+        );
+        expect(await listedEntry(operationId)).toBeUndefined();
+        expect(
+          (await readDestructiveRecoveryProtection('a')).protects(idOf('one')),
+        ).toBe(true);
+      });
+
+      it('two unfinished records for one operation finish together', async () => {
+        const { operationId, copies, slotName, historyName } =
+          await strandTwoCopies('settled');
+        const { setAsideReviewedJournalCopies, setAsideWorktreeRecovery } =
+          await import('../worktree-recovery-set-aside');
+        const { readUnfinishedSetAsideRecords, SET_ASIDE_RECORD_FILE } =
+          await import('../w5-destructive-recovery');
+        // The first attempt stops after writing its record, before any move.
+        let restore = failCopyMove(historyName, false);
+        try {
+          await expect(
+            setAsideReviewedJournalCopies('a', await review(operationId), {
+              renamed: false,
+            }),
+          ).rejects.toThrow('Injected crash');
+        } finally {
+          restore();
+        }
+        const [older] = quarantineRecords();
+        if (!older) throw new Error('No record folder');
+        const quarantine = getW5QuarantinedLifecycleDir();
+        const olderRecord = join(quarantine, older, SET_ASIDE_RECORD_FILE);
+        const aside = join(root, 'record-file-aside');
+        // While that record can't be read (Q1 fails open), a second attempt
+        // writes another record and stops after moving the history copy.
+        renameSync(olderRecord, aside);
+        restore = failCopyMove(slotName, false);
+        try {
+          await expect(
+            setAsideReviewedJournalCopies('a', await review(operationId), {
+              renamed: false,
+            }),
+          ).rejects.toThrow('Injected crash');
+        } finally {
+          restore();
+          renameSync(aside, olderRecord);
+        }
+        const folders = quarantineRecords().sort();
+        expect(folders).toHaveLength(2);
+        const newer = folders.find((name) => name !== older);
+        if (!newer) throw new Error('No second record folder');
+        expect(
+          (await readUnfinishedSetAsideRecords('a', idOf('one')))
+            .map((folder) => folder.folderName)
+            .sort(),
+        ).toEqual(folders);
+        const fenced = await listedEntry(operationId);
+        expect(fenced?.diagnosis?.check).toBe('set-aside-unfinished');
+        expect(await offeredActions(operationId)).toEqual(['set-aside']);
+        if (!fenced?.diagnosis) throw new Error('No diagnosis');
+        const result = await setAsideWorktreeRecovery({
+          workspaceId: 'a',
+          operationId,
+          revision: fenced.diagnosis.revision,
+        });
+        if (result.status !== 'set-aside')
+          throw new Error(`Not set aside: ${JSON.stringify(result)}`);
+        // The newest record by name that lists the copy takes it.
+        const owner = folders[folders.length - 1];
+        expect(
+          [...result.putBackCopies].sort((a, b) =>
+            a.originalName.localeCompare(b.originalName),
+          ),
+        ).toEqual(
+          [
+            {
+              originalName: historyName,
+              quarantinedName: `${newer}/${historyName}`,
+            },
+            { originalName: slotName, quarantinedName: `${owner}/${slotName}` },
+          ].sort((a, b) => a.originalName.localeCompare(b.originalName)),
+        );
+        expect(readFileSync(join(quarantine, newer, historyName), 'utf8')).toBe(
+          copies.get(historyName),
+        );
+        expect(
+          readFileSync(join(quarantine, `${owner}`, slotName), 'utf8'),
+        ).toBe(copies.get(slotName));
+        for (const name of copies.keys())
+          expect(existsSync(join(getW5DestructiveLifecycleDir(), name))).toBe(
+            false,
+          );
+        expect(await readUnfinishedSetAsideRecords('a', idOf('one'))).toEqual(
+          [],
+        );
+        expect(await listedEntry(operationId)).toBeUndefined();
+      });
+
+      it('an unreadable record folder keeps retention and fails the fence and the single-copy Set aside open', async () => {
+        const { operationId, copies } = await strand();
+        const {
+          readDestructiveRecoveryProtection,
+          setAsideRecordFolderName,
+          SET_ASIDE_RECORD_FILE,
+        } = await import('../w5-destructive-recovery');
+        const folderName = setAsideRecordFolderName({
+          workspaceId: 'a',
+          worktreeId: idOf('one'),
+          operationId,
+        });
+        const folder = join(getW5QuarantinedLifecycleDir(), folderName);
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(join(folder, SET_ASIDE_RECORD_FILE), '{');
+        expect(await offeredActions(operationId)).toContain('keep-worktree');
+        const { assertNoArchiveResolution } =
+          await import('../archive-recovery-refs');
+        await expect(
+          assertNoArchiveResolution('a', idOf('one')),
+        ).resolves.toBeUndefined();
+        // The folder name alone holds retention.
+        const aside = join(root, 'copies-aside');
+        mkdirSync(aside);
+        for (const name of copies.keys())
+          renameSync(
+            join(getW5DestructiveLifecycleDir(), name),
+            join(aside, name),
+          );
+        expect(
+          (await readDestructiveRecoveryProtection('a')).protects(idOf('one')),
+        ).toBe(true);
+        for (const name of copies.keys())
+          renameSync(
+            join(aside, name),
+            join(getW5DestructiveLifecycleDir(), name),
+          );
+        // CAN-7014's single rename runs unchanged and leaves the folder alone.
+        const { setAsideReviewedJournalCopies } =
+          await import('../worktree-recovery-set-aside');
+        const result = await setAsideReviewedJournalCopies(
+          'a',
+          await review(operationId),
+          { renamed: false },
+        );
+        if (result.status !== 'set-aside')
+          throw new Error(`Not set aside: ${JSON.stringify(result)}`);
+        expect(result.putBackCopies).toHaveLength(1);
+        const [moved] = result.putBackCopies;
+        if (!moved) throw new Error('No moved copy');
+        expect(moved.quarantinedName).not.toContain('/');
+        expect(moved.quarantinedName).not.toBe(folderName);
+        expect(
+          readFileSync(
+            join(getW5QuarantinedLifecycleDir(), moved.quarantinedName),
+            'utf8',
+          ),
+        ).toBe(copies.get(moved.originalName));
+        expect(readdirSync(folder)).toEqual([SET_ASIDE_RECORD_FILE]);
+        rmSync(join(getW5QuarantinedLifecycleDir(), moved.quarantinedName));
+        rmSync(folder, { recursive: true });
+        expect(
+          (await readDestructiveRecoveryProtection('a')).protects(idOf('one')),
+        ).toBe(false);
+      });
+    });
   });
 });
 
@@ -8246,7 +8984,7 @@ describe('CAN-6776 Git snapshot refusals', () => {
     const { archiveSingleRepoWorktree } = await import('../worktree-service');
     return archiveSingleRepoWorktree({
       workspaceId: 'a',
-      worktreeId: 'one',
+      worktreeId: idOf('one'),
       repoPath: repo,
     });
   }
@@ -8255,7 +8993,7 @@ describe('CAN-6776 Git snapshot refusals', () => {
       await import('@canopy/desktop-shared/lib/archived-container-contracts');
     const value: unknown = JSON.parse(
       readFileSync(
-        join(getArchivedContainerDir('a', 'one'), 'container.json'),
+        join(getArchivedContainerDir('a', idOf('one')), 'container.json'),
         'utf8',
       ),
     );
@@ -8266,20 +9004,25 @@ describe('CAN-6776 Git snapshot refusals', () => {
   async function restore(): Promise<{ path: string; warnings: string[] }> {
     const { restoreArchivedContainer } =
       await import('../archived-container-restore');
-    const restored = await restoreArchivedContainer('a', 'one');
+    const restored = await restoreArchivedContainer('a', idOf('one'));
     if (!restored.restoredWorktreeId)
       throw new Error('Restore created no worktree');
+    // The checkout is named by the restored row's display name, not its ID.
+    const row = (await workspacePersistence.readWorkspaceWorktrees('a')).find(
+      (entry) => entry.uuid === restored.restoredWorktreeId,
+    );
+    if (!row) throw new Error('Restore listed no worktree');
     return {
-      path: join(root, 'a', 'worktrees', restored.restoredWorktreeId),
+      path: join(root, 'a', 'worktrees', row.displayName),
       warnings: restored.warnings,
     };
   }
   async function journal(): Promise<DestructiveRecoveryRecord | null> {
-    return readDestructiveRecovery('a', 'one');
+    return readDestructiveRecovery('a', idOf('one'));
   }
   /** The saved completion record, which a missing journal never satisfies. */
   async function completedArchive(): Promise<DestructiveRecoveryRecord> {
-    const completed = await findCompletedDestructiveArchive('a', 'one');
+    const completed = await findCompletedDestructiveArchive('a', idOf('one'));
     if (!completed) throw new Error('No completed archive record');
     return completed;
   }
@@ -8426,7 +9169,9 @@ describe('CAN-6776 Git snapshot refusals', () => {
       });
     const { readWorkspaceWorktrees } = await import('../workspace-persistence');
     const rows = async (): Promise<string[]> =>
-      (await readWorkspaceWorktrees('a')).map((entry) => entry.id).sort();
+      (await readWorkspaceWorktrees('a'))
+        .map((entry) => entry.displayName)
+        .sort();
     const tracked = await rows();
     const worktrees = readdirSync(join(root, 'a', 'worktrees')).sort();
     const registered = git(repo, 'worktree', 'list', '--porcelain');
@@ -8472,7 +9217,9 @@ describe('CAN-6776 Git snapshot refusals', () => {
     failLfsFilters();
     const { readWorkspaceWorktrees } = await import('../workspace-persistence');
     const rows = async (): Promise<string[]> =>
-      (await readWorkspaceWorktrees('a')).map((entry) => entry.id).sort();
+      (await readWorkspaceWorktrees('a'))
+        .map((entry) => entry.displayName)
+        .sort();
     const tracked = await rows();
     const worktrees = readdirSync(join(root, 'a', 'worktrees')).sort();
     const registered = git(repo, 'worktree', 'list', '--porcelain');
@@ -8506,10 +9253,14 @@ describe('CAN-6776 Git snapshot refusals', () => {
     git(repo, 'worktree', 'remove', '--force', other);
     const elsewhere = git(repo, 'rev-parse', 'refs/heads/elsewhere');
     git(repo, 'branch', elsewhere, 'main');
-    await workspacePersistence.updateWorkspaceWorktree('a', 'one', (row) => ({
-      ...row,
-      trackedBaseBranch: elsewhere,
-    }));
+    await workspacePersistence.updateWorkspaceWorktree(
+      'a',
+      idOf('one'),
+      (row) => ({
+        ...row,
+        trackedBaseBranch: elsewhere,
+      }),
+    );
     await archive();
     const archived = await readManifest();
     if (archived.version !== 2) throw new Error('Expected a Git archive');
@@ -8530,7 +9281,7 @@ describe('CAN-6776 Git snapshot refusals', () => {
     const restored = await restore();
     expect(files(restored.path)).toEqual(before);
     const row = (await workspacePersistence.readWorkspaceWorktrees('a')).find(
-      (entry) => restored.path.endsWith(entry.id),
+      (entry) => restored.path.endsWith(entry.displayName),
     );
     expect(row?.trackedBaseBranch).toBe(elsewhere);
   });
@@ -8850,7 +9601,9 @@ describe('CAN-6776 Git snapshot refusals', () => {
     // A raw failure is never taken as a refusal: nothing was archived.
     expect(files(checkout())).toEqual(before);
     expect(
-      existsSync(join(getArchivedContainerDir('a', 'one'), 'container.json')),
+      existsSync(
+        join(getArchivedContainerDir('a', idOf('one')), 'container.json'),
+      ),
     ).toBe(false);
     if (!stuck) throw new Error('Missing journal');
     const { listWorktreeRecovery } =
@@ -8864,7 +9617,7 @@ describe('CAN-6776 Git snapshot refusals', () => {
     expect(entry?.actions.retry).toEqual({ eligible: true });
     // A capture that keeps failing keeps its discard escape hatch.
     const { describeWorktreeDiscard } = await import('../worktree-discard');
-    expect((await describeWorktreeDiscard('a', 'one')).status).toBe(
+    expect((await describeWorktreeDiscard('a', idOf('one'))).status).toBe(
       'discardable',
     );
 
@@ -8962,7 +9715,7 @@ describe('CAN-6776 Git snapshot refusals', () => {
     await expect(
       archiveSingleRepoWorktree({
         workspaceId: 'a',
-        worktreeId: 'one',
+        worktreeId: idOf('one'),
         repoPath: repo,
         retainAsArchivedContainer: false,
       }),
@@ -8994,7 +9747,7 @@ describe('CAN-6776 Git snapshot refusals', () => {
       .parse(
         JSON.parse(
           readFileSync(
-            getArchivedContainerGitStateStagedPath('a', 'one'),
+            getArchivedContainerGitStateStagedPath('a', idOf('one')),
             'utf8',
           ),
         ),
@@ -9036,7 +9789,9 @@ describe('CAN-6776 Git snapshot refusals', () => {
     await expect(archive()).rejects.toThrow();
     expect(files(checkout())).toEqual(before);
     expect(
-      existsSync(join(getArchivedContainerDir('a', 'one'), 'container.json')),
+      existsSync(
+        join(getArchivedContainerDir('a', idOf('one')), 'container.json'),
+      ),
     ).toBe(false);
   });
 });

@@ -86,7 +86,7 @@ jest.mock('../resource-lanes', () => ({
   skillResourceContextEnabled: (): boolean => false,
 }));
 jest.mock('../skill-service', () => ({
-  writeSkillRemoteMetadata: (): void => undefined,
+  writeSkillRemoteMetadata: (): Promise<void> => Promise.resolve(),
 }));
 const mockWarnings: string[] = [];
 jest.mock('../../lib/main-process-logging', () => ({

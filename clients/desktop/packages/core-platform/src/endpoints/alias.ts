@@ -134,3 +134,14 @@ export async function ensureSocketAlias(
   }
   await verifyLink(alias, uid);
 }
+
+/** Checks an existing alias without creating it or changing its permissions. */
+export async function verifySocketAlias(
+  alias: PlatformSocketAlias,
+  uid: number,
+): Promise<void> {
+  const stat = await lstat(alias.directory);
+  if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o777) !== 0o700)
+    throw new EndpointAliasError('Endpoint alias directory is not private.');
+  await verifyLink(alias, uid);
+}

@@ -8,6 +8,7 @@ import {
   type CanopyJsonValue,
 } from '@canopy/protocol/canopy-core';
 import { OperationCancelRefusedError } from '@canopy/core-runtime/node/operations';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type {
   HookQueueHost,
   HookQueueSavedEntry,
@@ -57,7 +58,11 @@ import {
 } from './approval-mode-resolution';
 import { readWorkspaceApprovals } from './approvals-persistence';
 import { readWorkspaceApprovalsManifest } from './workspace-approvals-manifest';
-import { resolveOptionalLaneAwareDefaultSelection } from '../lib/default-model-lane-resolver';
+import {
+  approvalCompatibleDefaultProvider,
+  resolveOptionalLaneAwareDefaultSelection,
+} from '../lib/default-model-lane-resolver';
+import { requireSavedLocalDefaultKept } from '../lib/saved-local-default';
 import {
   assertAgentRouteModel,
   formatInheritedAgentRoute,
@@ -802,16 +807,30 @@ async function prepareHookChatLaunch(args: {
     explicitModel && isInheritingAgentModel(explicitModel)
       ? explicitModel
       : undefined;
+  // A hook's chat sends its prompt with nobody seeing the model first, so a
+  // saved local (Ollama) default that cannot run refuses it; it never takes
+  // the hosted model the default resolves to instead.
+  const keepSavedLocalDefault =
+    explicitModel && !inheritingAgent
+      ? undefined
+      : await requireSavedLocalDefaultKept('worktree', prefs);
+  // Automatic hooks use a fallback that supports Canopy write approval.
   const worktreeDefault =
     explicitModel && !inheritingAgent
       ? undefined
-      : await resolveOptionalLaneAwareDefaultSelection(prefs, 'worktree', {
-          // Parity with the spawn: this launch dispatches a worktree chat turn
-          // for `args.projectId`, so a Canopy Environments credential assigned to
-          // that workspace must be visible to the selection too.
-          workspaceId: args.projectId,
-        });
+      : await resolveOptionalLaneAwareDefaultSelection(
+          prefs,
+          'worktree',
+          {
+            // Parity with the spawn: this launch dispatches a worktree chat turn
+            // for `args.projectId`, so a Canopy Environments credential assigned to
+            // that workspace must be visible to the selection too.
+            workspaceId: args.projectId,
+          },
+          approvalCompatibleDefaultProvider(prefs, 'worktree'),
+        );
   const defaultModel = worktreeDefault?.requireModel().model;
+  if (worktreeDefault) keepSavedLocalDefault?.(defaultModel);
   // The hook chat keeps the route an inheriting Agent resolved here.
   const requestedModel = inheritingAgent
     ? defaultModel && formatInheritedAgentRoute(inheritingAgent, defaultModel)
@@ -2003,7 +2022,15 @@ export function registerHookChatQueueHost(
         };
       const entry: QueuedHookChatEntry = {
         queueId: ref.queueId,
-        prepared: { ...payload, getWindow },
+        prepared: {
+          ...payload,
+          // Saved before the UUID switch, it names the worktree by its old ID.
+          worktreeId: worktreeIdForSavedReference(
+            payload.projectId,
+            payload.worktreeId,
+          ),
+          getWindow,
+        },
         operationId: ref.operationId,
         admission: Promise.resolve(),
         recovering: true,

@@ -1,4 +1,5 @@
 import { logMainProcessError } from '../lib/main-process-logging';
+import { setModelGatewayEgressOrigins } from '../local-only/gateway-egress-origin';
 import { saveGitHubPat } from '../lib/github-pat-save';
 import { createAppError } from '@canopy/protocol/app-errors';
 import { reportMainAppError } from '@canopy/desktop-instrumentation/electron/main';
@@ -1474,6 +1475,10 @@ export async function disconnectCanopyCloudAccount(): Promise<CanopyCloudAccount
 }
 
 async function applyLocalCloudIdentityTeardown(reason: string): Promise<void> {
+  // Self-host egress: sign-out blocks the account's gateway origins even when
+  // the gateway applier below throws before it records the signed-out
+  // account (for example, an unreadable device gateway).
+  setModelGatewayEgressOrigins([]);
   invalidateMobileActivationCache();
   refreshFeatureFlagContextAfterSettingsChange(reason);
   await applyEnforcedSettings(toPublicCanopyCloudAccountState(null));

@@ -1,9 +1,11 @@
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import { describeFiveFieldCron } from '@canopy/ui-shared/lib';
 import {
   formatOneTimeTrigger,
   type WorkflowDesignerActionKind,
+  type WorkflowHistoryRowActor,
 } from '@canopy/ui-app/workflows';
 import type { FormState } from '../../automations/form/automationFormState';
 import type { PipelineEditDeepLink } from '@/stores/navigationStore';
@@ -171,4 +173,32 @@ export function automationTriggerTitle(
   ).getTime();
   const text = formatOneTimeTrigger(runAt, locale);
   return text === '' ? 'Choose a time' : `Once, ${text}`;
+}
+
+/**
+ * Who added a schedule that runs no local user workflow, for its page's
+ * "Added by" line (CAN-7409), worded as a workflow's Trigger tab words it.
+ * Only the built-in Bot is named; another Bot reads as "a Bot", as in the
+ * Library. `undefined` when main sent no `addedBy`.
+ */
+export function automationAddedBy(
+  activity: ScheduledActivity | null,
+  projects: readonly Project[],
+): Exclude<WorkflowHistoryRowActor, { kind: 'none' }> | undefined {
+  const addedBy = activity?.addedBy;
+  if (addedBy === undefined) return undefined;
+  if (addedBy.kind === 'person') return { kind: 'you' };
+  if (addedBy.kind === 'bot')
+    return {
+      kind: 'bot',
+      name: addedBy.botId === APP_ADVISOR_BOT_ID ? ORCHESTRATOR_LABEL : 'a Bot',
+      deleted: false,
+    };
+  const project =
+    addedBy.projectId === undefined
+      ? undefined
+      : projects.find((entry) => entry.id === addedBy.projectId);
+  return project === undefined
+    ? { kind: 'agent' }
+    : { kind: 'agent', projectName: getWorkspaceDisplayName(project) };
 }

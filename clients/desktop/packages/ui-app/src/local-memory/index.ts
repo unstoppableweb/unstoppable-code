@@ -9,6 +9,18 @@ export type { MemorySyncPanelUiState } from './MemorySyncPanelParts';
 export {
   MemorySyncSettings,
   type MemorySyncReviewUiState,
+  type MemorySyncSettingsPlacement,
   type MemorySyncSettingsProps,
   type MemorySyncSettingsUiState,
 } from './MemorySyncSettings';
+export {
+  MemoryScopePicker,
+  useMemoryScopeBots,
+  type MemoryScopePickerProps,
+} from './MemoryScopePicker';
+export {
+  chosenMemoryScope,
+  memoryScopeChoices,
+  type MemoryScopeChoice,
+  type MemoryScopeChoices,
+} from './memory-scope-choices';

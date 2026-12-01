@@ -56,12 +56,14 @@ import {
   settle,
 } from './hostedController.mjs';
 import { connectTasksAgent } from './mcpAgent.mjs';
+import { seededWorktreeIdentity } from '../seededWorktreeIdentity.mjs';
 
 test.describe.configure({ mode: 'serial' });
 
 const PROJECT_NAME = 'TypeScript pnpm Vite';
 const WORKSPACE_ID = 'demo-ts-pnpm-vite';
-const WORKTREE_ID = 'demo-main';
+/** The demo worktree's name and branch; seeded files are stored under it. */
+const WORKTREE_NAME = 'demo-main';
 const SEEDED_CHAT = { id: 'hosted-seed', title: 'Hosted agents seed' };
 /** A chat whose agent asked for a credential: only the person may answer. */
 const SECRET_CHAT = {
@@ -183,6 +185,24 @@ function workspaceRoot(workspaceId) {
 
 function chatMessages(workspaceId, scopeId, chatId) {
   return readChatStorageMessages(workspaceRoot(workspaceId), scopeId, chatId);
+}
+
+/** The demo worktree's UUID, the ID a controller names it by. */
+function demoWorktreeId() {
+  return seededWorktreeIdentity(
+    desktop.userDataDir,
+    WORKSPACE_ID,
+    WORKTREE_NAME,
+  ).id;
+}
+
+/** Where the demo worktree's chats are stored: its name, as seeded. */
+function demoStorageKey() {
+  return seededWorktreeIdentity(
+    desktop.userDataDir,
+    WORKSPACE_ID,
+    WORKTREE_NAME,
+  ).storageKey;
 }
 
 function demoWorktreePath() {
@@ -441,7 +461,7 @@ test.beforeAll(async ({ remoteControlServerManager }) => {
       seedWorktreeChat({
         userDataDir,
         workspaceId: WORKSPACE_ID,
-        worktreeId: WORKTREE_ID,
+        worktreeId: WORKTREE_NAME,
         providerType: 'claude',
         activeTabId: SEEDED_CHAT.id,
         tabs: [
@@ -492,12 +512,12 @@ test.beforeAll(async ({ remoteControlServerManager }) => {
       seedTrackedPlans({
         userDataDir,
         workspaceId: WORKSPACE_ID,
-        worktreeId: WORKTREE_ID,
+        worktreeId: WORKTREE_NAME,
         plans: [
           buildTrackedPlan({
             id: PLAN.id,
             projectId: WORKSPACE_ID,
-            worktreeId: WORKTREE_ID,
+            worktreeId: WORKTREE_NAME,
             title: PLAN.title,
             content: `# ${PLAN.title}\n\nSeeded for hosted agents.`,
           }),
@@ -692,7 +712,7 @@ test('host_list reports the paired computer online; task_chat_send and task_chat
     limit: 50,
   });
   const worktreeTask = tasks.items.find(
-    (item) => item.kind === 'worktree' && item.branch === WORKTREE_ID,
+    (item) => item.kind === 'worktree' && item.branch === WORKTREE_NAME,
   );
   expect(worktreeTask, JSON.stringify(tasks)).toBeTruthy();
   target.taskId = worktreeTask.taskId;
@@ -721,7 +741,7 @@ test('host_list reports the paired computer online; task_chat_send and task_chat
   const chat = await startHostedChat({
     taskId: target.taskId,
     projectId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: demoWorktreeId(),
   });
   try {
     const sent = await sendToChat(chat, `[${marker}] Summarize the README.`);
@@ -804,20 +824,22 @@ test('host_list reports the paired computer online; task_chat_send and task_chat
     // message, derived from the session.
     const tab = readChatStorageTabs(
       workspaceRoot(WORKSPACE_ID),
-      WORKTREE_ID,
+      demoStorageKey(),
     ).tabs.find((candidate) => candidate.id === chat.tabId);
     expect(tab?.model, JSON.stringify(tab)).toMatch(/\S/);
     expect(tab.defaultStampModel).toBe(tab.model);
     const [root] = await hostedControllers();
-    const userMessage = chatMessages(WORKSPACE_ID, WORKTREE_ID, tab.id).find(
-      (message) => message.role === 'user',
-    );
+    const userMessage = chatMessages(
+      WORKSPACE_ID,
+      demoStorageKey(),
+      tab.id,
+    ).find((message) => message.role === 'user');
     expect(userMessage?.agentSent, JSON.stringify(userMessage)).toMatchObject({
       kind: 'external_agent',
       clientName: root.name,
       verified: false,
     });
-    await desktop.app.selectWorktree(WORKTREE_ID);
+    await desktop.app.selectWorktree(WORKTREE_NAME);
     await desktop.window.getByTestId(`panel-tab-panel-chat-${tab.id}`).click();
     const sentBy = desktop.window.getByTestId('agent-sent-marker').first();
     await expect(sentBy.getByTestId('agent-sent-marker-name')).toHaveText(
@@ -928,7 +950,7 @@ test('task_chat_cancel stops only the named running turn; an older turn answers 
   const chat = await startHostedChat({
     taskId: target.taskId,
     projectId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: demoWorktreeId(),
   });
   const session = await openHostedSession();
   try {
@@ -980,7 +1002,7 @@ test('task_chat_cancel stops only the named running turn; an older turn answers 
     const plainStop = await settle(
       session.transport.invoke('chat:cancel', {
         projectId: WORKSPACE_ID,
-        worktreeId: WORKTREE_ID,
+        worktreeId: demoWorktreeId(),
         chatId: chat.tabId,
       }),
     );
@@ -1046,7 +1068,7 @@ test('task_chat_respond answers an ordinary question and the turn continues; sec
   const chat = await startHostedChat({
     taskId: target.taskId,
     projectId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: demoWorktreeId(),
   });
   await sendToChat(chat, `[${marker}] Pick a banner color.`);
   const asking = await waitForChat(
@@ -1090,7 +1112,7 @@ test('task_chat_respond answers an ordinary question and the turn continues; sec
   expect(done.chat.pendingQuestion).toBeNull();
   // The agent received the answer and finished its turn with it.
   const transcript = JSON.stringify(
-    chatMessages(WORKSPACE_ID, WORKTREE_ID, chat.tabId),
+    chatMessages(WORKSPACE_ID, demoStorageKey(), chat.tabId),
   );
   expect(transcript).toContain('Blue');
   expect(transcript).toContain('Using the chosen color.');
@@ -1121,7 +1143,7 @@ test('task_chat_respond answers an ordinary question and the turn continues; sec
   try {
     const secret = await settle(
       session.transport.invoke('chat:command', {
-        ...chatEnvelope(WORKSPACE_ID, WORKTREE_ID),
+        ...chatEnvelope(WORKSPACE_ID, demoWorktreeId()),
         command: {
           type: 'chat.answer_question',
           chatId: SECRET_CHAT.id,
@@ -1143,7 +1165,7 @@ test('task_chat_respond answers an ordinary question and the turn continues; sec
       session.transport.invoke('approval:respond', {
         requestId: randomUUID(),
         projectId: WORKSPACE_ID,
-        worktreeId: WORKTREE_ID,
+        worktreeId: demoWorktreeId(),
         chatId: SECRET_CHAT.id,
         decision: 'allow',
       }),
@@ -1495,7 +1517,7 @@ test('pipeline_list and pipeline_run_get return a seeded pipeline and the run it
         eventName: 'dispatch',
       });
     },
-    { id: PIPELINE.id, projectId: WORKSPACE_ID, worktreeId: WORKTREE_ID },
+    { id: PIPELINE.id, projectId: WORKSPACE_ID, worktreeId: demoWorktreeId() },
   );
   expect(started?.success, JSON.stringify(started)).toBe(true);
 
@@ -1627,7 +1649,7 @@ test('the desktop refuses forbidden effects from a valid delegated hosted sessio
   });
   const tabsBefore = readChatStorageTabs(
     path.join(desktop.userDataDir, 'workspaces', WORKSPACE_ID),
-    WORKTREE_ID,
+    demoStorageKey(),
   )
     .tabs.map((tab) => tab.id)
     .sort();
@@ -1652,7 +1674,7 @@ test('the desktop refuses forbidden effects from a valid delegated hosted sessio
       schemaVersion: 1,
       commandId: randomUUID(),
       projectId: WORKSPACE_ID,
-      worktreeId: WORKTREE_ID,
+      worktreeId: demoWorktreeId(),
     };
     const archive = await settle(
       session.transport.invoke('chat:command', {
@@ -1688,7 +1710,7 @@ test('the desktop refuses forbidden effects from a valid delegated hosted sessio
     expect(after.ok, after.message).toBe(true);
     const tabs = readChatStorageTabs(
       path.join(desktop.userDataDir, 'workspaces', WORKSPACE_ID),
-      WORKTREE_ID,
+      demoStorageKey(),
     ).tabs;
     expect(tabs.map((tab) => tab.id).sort()).toEqual(tabsBefore);
     expect(
@@ -1774,7 +1796,7 @@ async function callConfirmed(name, args) {
 
 test('task_chat_archive and task_delete archive chats and tasks on the computer as locked, keeping the branch; a delete is refused (CAN-7446)', async () => {
   test.setTimeout(360_000);
-  const before = new Set((await demoWorktrees()).map((row) => row.id));
+  const before = new Set((await demoWorktrees()).map((row) => row.uuid));
   const marker = `Canopy-CHOSTEDARCHIVE${randomBytes(4).toString('hex')}`;
   await registerScenario(DEFAULT_MOCK_BASE_URL, marker, {
     llm: {
@@ -1795,15 +1817,17 @@ test('task_chat_archive and task_delete archive chats and tasks on the computer 
     taskId: created.taskId,
     idempotencyKey: randomUUID(),
   });
-  const worktree = (await demoWorktrees()).find((row) => !before.has(row.id));
+  const worktree = (await demoWorktrees()).find((row) => !before.has(row.uuid));
   expect(worktree, 'the created task has a worktree').toBeTruthy();
   const scope = workspaceRoot(WORKSPACE_ID);
+  // A new worktree's chats are stored under its UUID.
+  const storageKey = worktree.storageKey ?? worktree.uuid;
   const archivedTabIds = () =>
-    readChatStorageIndexes(scope, worktree.id).archive.archived.map(
+    readChatStorageIndexes(scope, storageKey).archive.archived.map(
       (entry) => entry.tab.id,
     );
   const liveTabIds = () =>
-    readChatStorageTabs(scope, worktree.id).tabs.map((tab) => tab.id);
+    readChatStorageTabs(scope, storageKey).tabs.map((tab) => tab.id);
   await expect
     .poll(() => chatIdsOf(created.taskId), TOOL_POLL)
     .toEqual(expect.arrayContaining([created.chatId, added.chatId]));
@@ -1857,11 +1881,13 @@ test('task_chat_archive and task_delete archive chats and tasks on the computer 
   expect(emptyState, JSON.stringify(emptyState)).toHaveLength(1);
   expect(emptyState[0]).toMatchObject({ title: 'New Chat', lastTurn: null });
   expect(archivedTabIds()).toEqual(expect.arrayContaining(liveBefore));
-  const [freshTab, ...otherTabs] = readChatStorageTabs(scope, worktree.id).tabs;
+  const [freshTab, ...otherTabs] = readChatStorageTabs(scope, storageKey).tabs;
   expect(otherTabs).toEqual([]);
   expect(liveBefore).not.toContain(freshTab.id);
   expect(freshTab.messages ?? []).toEqual([]);
-  expect((await demoWorktrees()).map((row) => row.id)).toContain(worktree.id);
+  expect((await demoWorktrees()).map((row) => row.uuid)).toContain(
+    worktree.uuid,
+  );
 
   // A delete is refused before it asks or writes; the task is unchanged.
   expectToolError(
@@ -1873,7 +1899,9 @@ test('task_chat_archive and task_delete archive chats and tasks on the computer 
     }),
     'host_unsupported',
   );
-  expect((await demoWorktrees()).map((row) => row.id)).toContain(worktree.id);
+  expect((await demoWorktrees()).map((row) => row.uuid)).toContain(
+    worktree.uuid,
+  );
 
   // The task archives as locked, and its branch stays.
   const archivedTask = await callConfirmed('task_delete', {
@@ -1892,13 +1920,14 @@ test('task_chat_archive and task_delete archive chats and tasks on the computer 
   });
   await expect
     .poll(
-      async () => (await demoWorktrees()).some((row) => row.id === worktree.id),
+      async () =>
+        (await demoWorktrees()).some((row) => row.uuid === worktree.uuid),
       POLL,
     )
     .toBe(false);
   const container = await expectLockedArchive(
     WORKSPACE_ID,
-    (row) => row.kind === 'worktree' && row.id === worktree.id,
+    (row) => row.kind === 'worktree' && row.id === worktree.uuid,
   );
   // The branch the archive recorded (the checkout's own, which a turn may
   // have renamed) is still in the repository.

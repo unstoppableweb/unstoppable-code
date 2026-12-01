@@ -5,6 +5,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import type { WorktreeChatState } from '@/stores/chatStore';
 import type { WorktreePipelineEntry } from '@/stores/pipelineRunsStore';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
   selectInProgressChatCards,
   selectInProgressPipelineCards,
@@ -162,7 +163,8 @@ export function projectDesktopOverview(
     project.type === 'cowork'
       ? []
       : project.worktrees.map((worktree) => ({
-          localId: worktree.id,
+          localId: worktree.uuid,
+          displayName: worktreeNameOf(worktree),
           workspaceLocalId: project.id,
           branch: worktree.branchName,
           label: worktree.label,

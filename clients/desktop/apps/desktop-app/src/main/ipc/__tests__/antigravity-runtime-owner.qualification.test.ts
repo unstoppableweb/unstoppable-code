@@ -102,7 +102,7 @@ jest.mock('@canopy/desktop-shared/node/antigravity/runtime-resolution', () => ({
   resolveAntigravityExecutable: (): Promise<string> => {
     mockResolutions += 1;
     return Promise.reject(
-      new Error('Install Antigravity CLI 1.5.14, then refresh Google models.'),
+      new Error('Install Antigravity CLI 1.5.17, then refresh Google models.'),
     );
   },
 }));
@@ -310,7 +310,7 @@ afterEach(async () => {
 
 describe('Antigravity managed runtime owner', () => {
   it('installs the managed runtime and reports installed managed', async () => {
-    const served = await archive('#!/bin/sh\necho agy 1.5.14\n');
+    const served = await archive('#!/bin/sh\necho agy 1.5.17\n');
     pin(served);
     body = (): BodyInit => served.bytes;
 
@@ -322,7 +322,7 @@ describe('Antigravity managed runtime owner', () => {
       supported: true,
       installed: false,
       managed: false,
-      version: '1.5.14',
+      version: '1.5.17',
       phase: 'idle',
     });
 
@@ -335,10 +335,10 @@ describe('Antigravity managed runtime owner', () => {
       supported: true,
       installed: true,
       managed: true,
-      version: '1.5.14',
+      version: '1.5.17',
       phase: 'installed',
     });
-    expect(status.executable?.endsWith('/1.5.14/antigravity')).toBe(true);
+    expect(status.executable?.endsWith('/1.5.17/antigravity')).toBe(true);
     expect(phases()).toEqual(['downloading', 'verifying', 'installed']);
     expect(downloads).toBe(1);
 
@@ -374,7 +374,7 @@ describe('Antigravity managed runtime owner', () => {
 
     // No half-installed version directory or staging left behind, and the
     // first copy is untouched.
-    expect(readdirSync(mockRoot)).toEqual(['1.5.14']);
+    expect(readdirSync(mockRoot)).toEqual(['1.5.17']);
     await expect(
       verifyManagedExecutable(
         executable,
@@ -674,7 +674,7 @@ describe('Antigravity managed runtime owner', () => {
   });
 
   it('host support answers from the manifest without resolving or hashing the CLI', async () => {
-    const served = await archive('#!/bin/sh\necho agy 1.5.14\n');
+    const served = await archive('#!/bin/sh\necho agy 1.5.17\n');
     pin(served);
     body = (): BodyInit => served.bytes;
     await invoke(IPC_CHANNELS.antigravityRuntimeInstall, main, 'op-1');

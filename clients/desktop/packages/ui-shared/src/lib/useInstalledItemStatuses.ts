@@ -1,8 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   InstalledItemMutationResult,
+  InstalledItemSnapshot,
   InstalledItemStatus,
   InstalledItemTarget,
   InstalledItemUninstallTarget,
@@ -18,8 +19,14 @@ import {
 } from './installed-item-status';
 
 const READ_FAILED = 'Status could not be loaded. Refresh to try again.';
+const LOADING: InstalledItemSnapshotState = { kind: 'loading' };
+const NO_PENDING_KEYS: ReadonlySet<string> = new Set();
 const MUTATION_UNCONFIRMED =
   'The change is not confirmed. Refresh the status or try again.';
+const RETIRED_PICKER_OUTCOME: InstalledItemMutationOutcome = {
+  ok: false,
+  notices: [],
+};
 
 function mutationOutcome(
   result: InstalledItemMutationResult,
@@ -62,9 +69,18 @@ export function useInstalledItemStatuses(
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  // The source whose read `state` and `pendingKeys` describe. The reset for a
+  // new source lands in an effect, so the render that swaps sources (another
+  // scope, computer or connection) would otherwise still show the old rows.
+  const [stateSource, setStateSource] = useState(source);
   const currentRead = useRef<{
-    readonly outcome: Promise<boolean>;
-    readonly finish: (result: boolean | PromiseLike<boolean>) => void;
+    readonly outcome: Promise<InstalledItemSnapshot | null>;
+    readonly finish: (
+      result:
+        | InstalledItemSnapshot
+        | null
+        | PromiseLike<InstalledItemSnapshot | null>,
+    ) => void;
   } | null>(null);
   const sourceGenerationRef = useRef(0);
   const pendingRef = useRef(new Set<string>());
@@ -73,9 +89,9 @@ export function useInstalledItemStatuses(
   const startRead = useCallback(() => {
     if (!source || activeSource.current !== source) return null;
 
-    let finish: (result: boolean | PromiseLike<boolean>) => void = (): void =>
+    let finish: NonNullable<typeof currentRead.current>['finish'] = () =>
       undefined;
-    const outcome = new Promise<boolean>((resolve) => {
+    const outcome = new Promise<InstalledItemSnapshot | null>((resolve) => {
       finish = resolve;
     });
     const read = { outcome, finish };
@@ -90,11 +106,16 @@ export function useInstalledItemStatuses(
         const snapshot = await source.listStatus();
         if (currentRead.current !== read) return;
         setState({ kind: 'ready', snapshot });
-        finish(true);
-      } catch {
+        finish(snapshot);
+      } catch (error) {
         if (currentRead.current !== read) return;
-        setState({ kind: 'error', message: READ_FAILED });
-        finish(false);
+        const reason = source.unsupportedReason?.(error) ?? null;
+        setState(
+          reason === null
+            ? { kind: 'error', message: READ_FAILED }
+            : { kind: 'unsupported', reason },
+        );
+        finish(null);
       }
     })();
     return read;
@@ -103,8 +124,8 @@ export function useInstalledItemStatuses(
     const generation = sourceGenerationRef.current;
     const read = startRead();
     if (read === null) return false;
-    const succeeded = await read.outcome;
-    return generation === sourceGenerationRef.current && succeeded;
+    const snapshot = await read.outcome;
+    return generation === sourceGenerationRef.current && snapshot !== null;
   }, [startRead]);
   const refresh = useCallback((): void => {
     startRead();
@@ -114,6 +135,7 @@ export function useInstalledItemStatuses(
     sourceGenerationRef.current += 1;
     pendingRef.current = new Set();
     setPendingKeys(new Set());
+    setStateSource(source);
     if (!source) {
       setState({ kind: 'unsupported', reason: unsupportedReason });
       return undefined;
@@ -128,7 +150,7 @@ export function useInstalledItemStatuses(
       const read = currentRead.current;
       currentRead.current = null;
       sourceGenerationRef.current += 1;
-      read?.finish(false);
+      read?.finish(null);
       unsubscribe?.();
     };
   }, [source, unsupportedReason, refresh, refreshAndReport]);
@@ -139,6 +161,7 @@ export function useInstalledItemStatuses(
       mutate: (
         current: InstalledItemStatusSource,
       ) => Promise<InstalledItemMutationResult>,
+      confirmStatus = false,
     ): Promise<InstalledItemMutationOutcome> => {
       if (!source)
         return { ok: false, message: unsupportedReason, notices: [] };
@@ -151,13 +174,20 @@ export function useInstalledItemStatuses(
       setPendingKeys(new Set(pendingRef.current));
       try {
         const result = await mutate(source);
-        // A replaced source or an unmounted consumer must not refetch, but the
-        // host did complete this mutation; report its real outcome so callers
-        // such as Uninstall can still leave a detail whose item is gone.
-        if (generation === sourceGenerationRef.current) refresh();
-        return mutationOutcome(result, target);
+        const outcome = mutationOutcome(result, target);
+        if (generation !== sourceGenerationRef.current)
+          return confirmStatus ? RETIRED_PICKER_OUTCOME : outcome;
+        const read = startRead();
+        if (!confirmStatus || !outcome.ok || read === null) return outcome;
+        const snapshot = await read.outcome;
+        if (generation !== sourceGenerationRef.current)
+          return RETIRED_PICKER_OUTCOME;
+        const effectiveStatus =
+          snapshot && findInstalledItem(snapshot, target)?.status;
+        return effectiveStatus ? { ...outcome, effectiveStatus } : outcome;
       } catch (error) {
-        if (generation === sourceGenerationRef.current) refresh();
+        if (generation === sourceGenerationRef.current) startRead();
+        else if (confirmStatus) return RETIRED_PICKER_OUTCOME;
         // Fixed copy: a caught message can quote paths. The caught error
         // stays on a non-enumerable `cause` for local debugging.
         const outcome: InstalledItemMutationOutcome = {
@@ -177,12 +207,12 @@ export function useInstalledItemStatuses(
         }
       }
     },
-    [source, unsupportedReason, refresh],
+    [source, unsupportedReason, startRead],
   );
 
   const setStatus = useCallback(
     (target: InstalledItemTarget, status: InstalledItemStatus) =>
-      run(target, (current) => current.setStatus({ target, status })),
+      run(target, (current) => current.setStatus({ target, status }), true),
     [run],
   );
   const uninstall = useCallback(
@@ -191,9 +221,14 @@ export function useInstalledItemStatuses(
     [run],
   );
 
+  const unsupported = useMemo<InstalledItemSnapshotState>(
+    () => ({ kind: 'unsupported', reason: unsupportedReason }),
+    [unsupportedReason],
+  );
+  const current = stateSource === source;
   return {
-    state,
-    pendingKeys,
+    state: current ? state : source ? LOADING : unsupported,
+    pendingKeys: current ? pendingKeys : NO_PENDING_KEYS,
     refresh,
     refreshAndReport,
     setStatus,

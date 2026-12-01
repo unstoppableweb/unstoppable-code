@@ -5,6 +5,10 @@ import type {
   WorktreeData,
 } from '@canopy/desktop-shared/types';
 import type { WorktreePrStatus } from '@canopy/desktop-shared/types/github';
+import {
+  isSavedReferenceOfWorktreeRow,
+  savedReferencesOfWorktreeRow,
+} from '@canopy/desktop-shared/lib/worktree-saved-references';
 import type { ChatTab } from '@/stores/chat/types';
 import { workspaceReadinessIssueKey } from '@/lib/workspaceReadinessIssueKey';
 import { shouldShowWorktreeMergedState } from '@/lib/worktreeMergedState';
@@ -184,7 +188,13 @@ export function launchedReadinessFixesForTarget(
   records: LaunchedReadinessFixes,
   workspaceId: string,
   baseWorktreeId: string | undefined,
+  resolver?: WorkspaceReadinessLaunchResolver,
 ): LaunchedReadinessFix[] {
+  if (resolver) {
+    return resolver
+      .forTarget(records, workspaceId, baseWorktreeId)
+      .map((launch) => launch.saved.record);
+  }
   return Object.values(records).filter(
     (record) =>
       record.workspaceId === workspaceId &&
@@ -219,14 +229,187 @@ export interface WorkspaceReadinessLaunchInventory {
   prStatuses: Readonly<Record<string, WorktreePrStatus | null>>;
 }
 
+export interface SavedReadinessLaunchIdentity {
+  /** The existing storage key; it is never rebuilt from a current row ID. */
+  key: string;
+  /** The persisted record exactly as saved. */
+  record: LaunchedReadinessFix;
+}
+
+export interface CurrentReadinessLaunchRoute {
+  workspaceId: string;
+  /** Current base row ID when the saved base row is still present. */
+  baseWorktreeId?: string;
+  /** Current launched-worktree row ID. */
+  worktreeId: string;
+  worktree: WorktreeData;
+}
+
+export type WorkspaceReadinessLaunchResolution =
+  | {
+      kind: 'live';
+      saved: SavedReadinessLaunchIdentity;
+      current: CurrentReadinessLaunchRoute;
+    }
+  | { kind: 'not-live'; saved: SavedReadinessLaunchIdentity };
+
+/**
+ * One inventory's saved-reference index. Construct once for a component or
+ * selector pass, then use it to resolve records and base-target keys without
+ * scanning every worktree per launch.
+ */
+export interface WorkspaceReadinessLaunchResolver {
+  findWorktree(
+    workspaceId: string,
+    savedWorktreeId: string,
+  ): WorktreeData | undefined;
+  resolve(
+    record: LaunchedReadinessFix,
+    storeKey?: string,
+  ): WorkspaceReadinessLaunchResolution;
+  findForTarget(
+    records: LaunchedReadinessFixes,
+    workspaceId: string,
+    baseWorktreeId: string | undefined,
+    issueKey: string,
+  ): WorkspaceReadinessLaunchResolution | undefined;
+  forTarget(
+    records: LaunchedReadinessFixes,
+    workspaceId: string,
+    baseWorktreeId: string | undefined,
+  ): readonly WorkspaceReadinessLaunchResolution[];
+}
+
+/**
+ * Indexes both current IDs and the browser-safe IDs saved by records. The
+ * stored record/key remain untouched; only the returned route uses live row
+ * IDs.
+ */
+export function createWorkspaceReadinessLaunchResolver(
+  projects: readonly SidebarItem[],
+): WorkspaceReadinessLaunchResolver {
+  const worktreesBySavedReference = new Map<
+    string,
+    Map<string, WorktreeData>
+  >();
+  const worktreesByCurrentId = new Map<string, Map<string, WorktreeData>>();
+
+  for (const project of projects) {
+    if (project.type === 'cowork') continue;
+    const savedRows = new Map<string, WorktreeData>();
+    const currentRows = new Map<string, WorktreeData>();
+    for (const worktree of project.worktrees) {
+      currentRows.set(worktree.uuid, worktree);
+      for (const savedReference of savedReferencesOfWorktreeRow(worktree)) {
+        savedRows.set(savedReference, worktree);
+      }
+    }
+    worktreesBySavedReference.set(project.id, savedRows);
+    worktreesByCurrentId.set(project.id, currentRows);
+  }
+
+  const findWorktree = (
+    workspaceId: string,
+    savedWorktreeId: string,
+  ): WorktreeData | undefined => {
+    const worktree = worktreesBySavedReference
+      .get(workspaceId)
+      ?.get(savedWorktreeId);
+    return worktree && isSavedReferenceOfWorktreeRow(worktree, savedWorktreeId)
+      ? worktree
+      : undefined;
+  };
+
+  const baseReferences = (
+    workspaceId: string,
+    baseWorktreeId: string | undefined,
+  ): readonly (string | undefined)[] => {
+    if (baseWorktreeId === undefined) return [undefined];
+    const baseWorktree =
+      worktreesByCurrentId.get(workspaceId)?.get(baseWorktreeId) ??
+      findWorktree(workspaceId, baseWorktreeId);
+    return baseWorktree
+      ? savedReferencesOfWorktreeRow(baseWorktree)
+      : [baseWorktreeId];
+  };
+
+  const resolve = (
+    record: LaunchedReadinessFix,
+    storeKey = launchedReadinessFixKey(record),
+  ): WorkspaceReadinessLaunchResolution => {
+    const saved: SavedReadinessLaunchIdentity = { key: storeKey, record };
+    const worktree = findWorktree(record.workspaceId, record.worktreeId);
+    if (!worktree) return { kind: 'not-live', saved };
+
+    const baseWorktree =
+      record.baseWorktreeId === undefined
+        ? undefined
+        : findWorktree(record.workspaceId, record.baseWorktreeId);
+    return {
+      kind: 'live',
+      saved,
+      current: {
+        workspaceId: record.workspaceId,
+        ...(baseWorktree ? { baseWorktreeId: baseWorktree.uuid } : {}),
+        worktreeId: worktree.uuid,
+        worktree,
+      },
+    };
+  };
+
+  return {
+    findWorktree,
+    resolve,
+    findForTarget: (records, workspaceId, baseWorktreeId, issueKey) => {
+      for (const savedBaseId of baseReferences(workspaceId, baseWorktreeId)) {
+        const key = workspaceReadinessLaunchKey(
+          workspaceId,
+          savedBaseId,
+          issueKey,
+        );
+        const record = records[key];
+        if (record) return resolve(record, key);
+      }
+      return undefined;
+    },
+    forTarget: (records, workspaceId, baseWorktreeId) => {
+      const launches: WorkspaceReadinessLaunchResolution[] = [];
+      const savedBaseIds = new Set(baseReferences(workspaceId, baseWorktreeId));
+      for (const [key, record] of Object.entries(records)) {
+        if (
+          record.workspaceId === workspaceId &&
+          savedBaseIds.has(record.baseWorktreeId)
+        ) {
+          launches.push(resolve(record, key));
+        }
+      }
+      return launches;
+    },
+  };
+}
+
+/** Where a launch routes: its current row when listed, else its saved destination. */
+export function readinessLaunchRoute(
+  launch: WorkspaceReadinessLaunchResolution,
+): { workspaceId: string; worktreeId: string } {
+  return launch.kind === 'live'
+    ? {
+        workspaceId: launch.current.workspaceId,
+        worktreeId: launch.current.worktreeId,
+      }
+    : {
+        workspaceId: launch.saved.record.workspaceId,
+        worktreeId: launch.saved.record.worktreeId,
+      };
+}
+
 export function findLaunchWorktree(
   projects: readonly SidebarItem[],
   workspaceId: string,
   worktreeId: string,
 ): WorktreeData | undefined {
-  const workspace = projects.find((project) => project.id === workspaceId);
-  if (!workspace || workspace.type === 'cowork') return undefined;
-  return workspace.worktrees.find((worktree) => worktree.id === worktreeId);
+  const resolver = createWorkspaceReadinessLaunchResolver(projects);
+  return resolver.findWorktree(workspaceId, worktreeId);
 }
 
 /**
@@ -237,32 +420,34 @@ export function findLaunchWorktree(
 export function isLaunchedReadinessFixObsolete(
   record: LaunchedReadinessFix,
   inventory: WorkspaceReadinessLaunchInventory,
+  resolver?: WorkspaceReadinessLaunchResolver,
+  completeResolver?: WorkspaceReadinessLaunchResolver,
 ): boolean {
-  const workspace = inventory.projects.find(
-    (project) => project.id === record.workspaceId,
-  );
-  const listed =
-    workspace && workspace.type !== 'cowork'
-      ? workspace.worktrees.find((entry) => entry.id === record.worktreeId)
-      : undefined;
-  if (listed) {
-    const live = inventory.prStatuses[`${record.workspaceId}/${listed.id}`];
+  const currentResolver =
+    resolver ?? createWorkspaceReadinessLaunchResolver(inventory.projects);
+  const resolution = currentResolver.resolve(record);
+  if (resolution.kind === 'live') {
+    const { worktree } = resolution.current;
+    const live = inventory.prStatuses[`${record.workspaceId}/${worktree.uuid}`];
     return shouldShowWorktreeMergedState(
-      listed.status,
-      live === undefined ? listed.lastKnownPrStatus : live,
+      worktree.status,
+      live === undefined ? worktree.lastKnownPrStatus : live,
     );
   }
-  return (
-    inventory.complete &&
-    !inventory.failedWorkspaceIds.has(record.workspaceId) &&
-    (inventory.readStartedAt === undefined ||
-      inventory.readStartedAt > Date.parse(record.launchedAt)) &&
-    findLaunchWorktree(
+  if (
+    !inventory.complete ||
+    inventory.failedWorkspaceIds.has(record.workspaceId) ||
+    (inventory.readStartedAt !== undefined &&
+      inventory.readStartedAt <= Date.parse(record.launchedAt))
+  ) {
+    return false;
+  }
+  const authoritativeResolver =
+    completeResolver ??
+    createWorkspaceReadinessLaunchResolver(
       inventory.completeProjects ?? inventory.projects,
-      record.workspaceId,
-      record.worktreeId,
-    ) === undefined
-  );
+    );
+  return authoritativeResolver.resolve(record).kind === 'not-live';
 }
 
 export type LaunchedReadinessFixStatus =

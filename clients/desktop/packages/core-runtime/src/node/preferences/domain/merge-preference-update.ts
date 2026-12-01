@@ -19,8 +19,10 @@ import {
   SUGGESTION_IDS,
 } from '@canopy/protocol/suggestions';
 import { DEFAULT_PREFERENCES } from './defaults';
+import { mirrorOrchestratorChoiceIntoDefaultBot } from './default-bot-model';
 import { nextTerminalSettingsRevision } from './terminal-settings';
 import {
+  isLocalModelChoice,
   normalizeDefaultProvider,
   normalizePersistableModelSelection,
 } from './model-normalizers';
@@ -31,6 +33,7 @@ import {
 } from './normalize-preferences';
 import type { DomainPreferencesData } from '../domain-preferences';
 import { preferencesNormalizationEnvironment } from './normalization-environment';
+import { taskModelChoicesAfterPatch } from './task-model-choices';
 
 export interface PreferenceMergeContext {
   /** The load error at the start of this merge; blocks plan-mode-hint and GitHub-star-prompt patches. */
@@ -75,6 +78,19 @@ function changedModelStatus(sent: unknown): PreferencesModelStatus {
   return model === null
     ? 'unavailable'
     : preferencesNormalizationEnvironment().status(model);
+}
+
+/**
+ * Whether a changed choice is a local (Ollama) model the core cannot run
+ * right now. Such a choice is kept as sent. Revalidating it would replace it
+ * with the hosted model the validation falls back to, and store that over
+ * the person's local choice: for the default model, on every surface, where
+ * a scheduled prompt that names no model would take it. Kept, it is what any
+ * saved local model becomes once Ollama stops: new chats show the model they
+ * start on, and a send nobody sees refuses to run.
+ */
+function keepsUnavailableLocalChoice(sent: unknown): boolean {
+  return isLocalModelChoice(sent) && changedModelStatus(sent) === 'unavailable';
 }
 
 /**
@@ -211,6 +227,9 @@ export function mergePreferenceUpdate(
     // the renderer has triggered a separate migration write.
     merged.osNotificationOfferAnsweredAt = context.migrationTimestamp();
   }
+  // Settings, Models: a direct write of a per-task model key chooses that
+  // row's model, so the projection below keeps it (task-model-choices.ts).
+  merged.taskModels = taskModelChoicesAfterPatch(existing, patch);
   for (const modelKey of ['summaryModel', 'localMemoryModel'] as const) {
     const flagKey = USER_SELECTED_MODEL_FLAGS[modelKey];
     // Writing a model is choosing it, unless the writer states otherwise
@@ -259,6 +278,7 @@ export function mergePreferenceUpdate(
           'Choose an available conversation handoff model in Settings.',
         );
       }
+      if (keepsUnavailableLocalChoice(patch[key])) continue;
       Object.assign(normalized, { [key]: validateChanges()[key] });
       if (key === 'summaryModel' || key === 'localMemoryModel') {
         const flagKey = USER_SELECTED_MODEL_FLAGS[key];
@@ -267,22 +287,29 @@ export function mergePreferenceUpdate(
     }
   }
 
-  for (const key of [
-    'defaultChatModelByProvider',
-    'defaultWorktreeModelByProvider',
+  for (const [key, providerKey] of [
+    ['defaultChatModelByProvider', 'defaultChatProvider'],
+    ['defaultWorktreeModelByProvider', 'defaultWorktreeProvider'],
   ] as const) {
     if (!(key in patch)) continue;
     for (const provider of [
       'claude',
       'codex',
       'ollama',
+      'antigravity',
       'aiCredits',
     ] as const) {
       const selection = patch[key]?.[provider];
       if (
         normalizePersistableModelSelection(selection?.model) !==
           (existing[key][provider]?.model ?? null) &&
-        changedModelStatus(selection?.model) !== 'unknown'
+        changedModelStatus(selection?.model) !== 'unknown' &&
+        // The entry the save makes the default; another provider's entry is
+        // revalidated as before.
+        !(
+          merged[providerKey] === provider &&
+          keepsUnavailableLocalChoice(selection?.model)
+        )
       ) {
         Object.assign(normalized[key], {
           [provider]: validateChanges()[key][provider],
@@ -290,16 +317,20 @@ export function mergePreferenceUpdate(
       }
     }
   }
-  normalized.defaultChatProvider = normalizeDefaultProvider(
-    merged.defaultChatProvider,
-    normalized.defaultChatModelByProvider,
-    DEFAULT_PREFERENCES.defaultChatProvider,
-  );
   normalized.defaultWorktreeProvider = normalizeDefaultProvider(
     merged.defaultWorktreeProvider,
     normalized.defaultWorktreeModelByProvider,
     DEFAULT_PREFERENCES.defaultWorktreeProvider,
   );
+  // One default for new chats on every surface (Settings, Models): the
+  // cowork default is the code default, as the normalized projection has it.
+  // A patch that names only the chat default therefore changes nothing; the
+  // host serving the save refuses that edit from an older paired computer.
+  normalized.defaultChatProvider = normalized.defaultWorktreeProvider;
+  normalized.defaultChatModelByProvider = structuredClone(
+    normalized.defaultWorktreeModelByProvider,
+  );
+  mirrorOrchestratorChoiceIntoDefaultBot(existing, normalized);
   // Terminal shells and presets carry their own revision (CAN-4148): it moves
   // exactly when either committed value changes, whoever writes.
   normalized.terminalSettingsRevision = nextTerminalSettingsRevision(

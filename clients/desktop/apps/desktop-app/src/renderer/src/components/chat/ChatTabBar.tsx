@@ -1086,6 +1086,7 @@ export const ChatTabBar = memo(function ChatTabBar({
           onClose={share.close}
           onShare={share.submit}
           checkEligibility={share.checkEligibility}
+          onUnshare={share.unshare}
           onShared={share.onShared}
         />
       )}

@@ -4,7 +4,9 @@ import { basename, dirname, extname, join } from 'node:path';
 import {
   assertMemoryPathContained,
   assertMemoryScopeLockHeld,
+  assertMemoryWriteAdmitted,
   writeMemoryFileAtomically,
+  assertMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
 import { redactMemoryContent } from '@canopy/memory-consolidation/redaction';
 
@@ -73,6 +75,8 @@ export async function stageImportedMemory(options: {
     const previous = join(options.scopeDir, options.previousStagedAs);
     await assertMemoryPathContained(options.scopeDir, dirname(previous));
     await assertMemoryScopeLockHeld();
+    await assertMemoryAccessContained(options.scopeDir, previous);
+    await assertMemoryWriteAdmitted();
     await unlink(previous).catch((error: unknown) => {
       if (!isNodeError(error, 'ENOENT')) {
         throw error;

@@ -8,6 +8,17 @@ import {
   recordRemoteControlOption,
   remoteControlConfig,
 } from './remote-control-connected/options.mjs';
+/**
+ * What `shared-artifact-publish` publishes (CAN-8294): the ~40 KiB HTML file,
+ * or a PDF, a PNG or a 50-page site at the 8 MiB publish limit.
+ */
+export const SHARED_ARTIFACT_PAYLOADS = Object.freeze([
+  'html',
+  'pdf',
+  'image',
+  'site',
+]);
+
 export const RESPONSIVENESS_THRESHOLDS = Object.freeze({
   rendererFrameDelayMaxMs: 100,
   rendererKeyToPaintConfirmationP95Ms: 100,
@@ -54,6 +65,8 @@ const WORKLOAD_PROFILES = Object.freeze({
     fileExplorerMutationBurst: 40,
     menuSurfacesIterations: 3,
     frameSmoothnessIterations: 3,
+    streamTypingReplyMs: 30_000,
+    streamTypingSteps: 60,
     frameSmoothnessSidebarEntries: 40,
     startupSettleMs: 8_000,
     startupTypingIntervalMs: 250,
@@ -186,6 +199,12 @@ const WORKLOAD_PROFILES = Object.freeze({
     ownedAutomations: 770,
     ownedAutomationListSamples: 3,
     ownedAutomationWrites: 2,
+    sharedArtifactPublishSamples: 3,
+    // No added latency: timings are the app's own work (CAN-8238).
+    sharedArtifactLatencyMs: 0,
+    sharedArtifactPayload: 'html',
+    // Turns of the shared turn card chat (CAN-8249); see the scenario.
+    turnCardsSharingTurns: 12,
     pipelineDefinitions: 50,
     pipelineDefinitionSamples: 5,
     delegationCyclesDelegates: 3,
@@ -240,6 +259,8 @@ const WORKLOAD_PROFILES = Object.freeze({
     fileExplorerMutationBurst: 200,
     menuSurfacesIterations: 20,
     frameSmoothnessIterations: 6,
+    streamTypingReplyMs: 90_000,
+    streamTypingSteps: 180,
     frameSmoothnessSidebarEntries: 80,
     startupSettleMs: 15_000,
     startupTypingIntervalMs: 250,
@@ -372,6 +393,11 @@ const WORKLOAD_PROFILES = Object.freeze({
     ownedAutomations: 770,
     ownedAutomationListSamples: 10,
     ownedAutomationWrites: 5,
+    sharedArtifactPublishSamples: 8,
+    // No added latency: timings are the app's own work (CAN-8238).
+    sharedArtifactLatencyMs: 0,
+    sharedArtifactPayload: 'html',
+    turnCardsSharingTurns: 40,
     pipelineDefinitions: 400,
     pipelineDefinitionSamples: 20,
     delegationCyclesDelegates: 4,
@@ -426,6 +452,8 @@ const WORKLOAD_PROFILES = Object.freeze({
     fileExplorerMutationBurst: 500,
     menuSurfacesIterations: 30,
     frameSmoothnessIterations: 10,
+    streamTypingReplyMs: 180_000,
+    streamTypingSteps: 360,
     frameSmoothnessSidebarEntries: 160,
     startupSettleMs: 30_000,
     startupTypingIntervalMs: 250,
@@ -558,6 +586,11 @@ const WORKLOAD_PROFILES = Object.freeze({
     ownedAutomations: 770,
     ownedAutomationListSamples: 20,
     ownedAutomationWrites: 10,
+    sharedArtifactPublishSamples: 16,
+    // No added latency: timings are the app's own work (CAN-8238).
+    sharedArtifactLatencyMs: 0,
+    sharedArtifactPayload: 'html',
+    turnCardsSharingTurns: 60,
     pipelineDefinitions: 1500,
     pipelineDefinitionSamples: 40,
     delegationCyclesDelegates: 6,
@@ -576,6 +609,15 @@ const WORKLOAD_PROFILES = Object.freeze({
     sampleIntervalMs: 150,
   }),
 });
+
+/**
+ * One chat streams while its own composer is typed into, in a local chat and
+ * in a chat on a paired computer (CAN-7934); they share their sizing.
+ */
+export const STREAM_TYPING_SCENARIOS = Object.freeze([
+  'chat-stream-typing',
+  'paired-chat-stream-typing',
+]);
 
 const MULTI_CHAT_STREAMING_SCENARIOS = Object.freeze([
   'multi-chat-streaming',
@@ -663,6 +705,10 @@ export const SCENARIO_SCOPED_CONFIG_KEYS = Object.freeze({
   ownedAutomations: Object.freeze(['owned-automations-list']),
   ownedAutomationListSamples: Object.freeze(['owned-automations-list']),
   ownedAutomationWrites: Object.freeze(['owned-automations-list']),
+  sharedArtifactPublishSamples: Object.freeze(['shared-artifact-publish']),
+  sharedArtifactLatencyMs: Object.freeze(['shared-artifact-publish']),
+  sharedArtifactPayload: Object.freeze(['shared-artifact-publish']),
+  turnCardsSharingTurns: Object.freeze(['turn-cards-sharing']),
   pipelineDefinitions: Object.freeze(['pipeline-definitions']),
   pipelineDefinitionSamples: Object.freeze(['pipeline-definitions']),
   delegationCyclesDelegates: DELEGATION_RESTART_CYCLES_SCENARIOS,
@@ -685,6 +731,8 @@ export const SCENARIO_SCOPED_CONFIG_KEYS = Object.freeze({
   menuSurfacesIterations: Object.freeze(['menu-surfaces']),
   frameSmoothnessIterations: Object.freeze(['frame-smoothness']),
   frameSmoothnessSidebarEntries: Object.freeze(['frame-smoothness']),
+  streamTypingReplyMs: STREAM_TYPING_SCENARIOS,
+  streamTypingSteps: STREAM_TYPING_SCENARIOS,
   ledgerScopeEntries: Object.freeze(['ledger-panel', 'ledger-feed-overview']),
   ledgerOtherScopes: Object.freeze(['ledger-panel', 'ledger-feed-overview']),
   ledgerOtherScopeEntries: Object.freeze([
@@ -730,6 +778,8 @@ export const SCENARIO_SCOPED_OPTIONS = Object.freeze({
   '--code-graph-queued-refreshes': 'codeGraphQueuedRefreshes',
   '--w5-store-workspaces': 'w5StoreWorkspaces',
   '--retained-active-watchers': 'retainedActiveChatWatchers',
+  '--shared-artifact-latency-ms': 'sharedArtifactLatencyMs',
+  '--shared-artifact-payload': 'sharedArtifactPayload',
 });
 
 /** Opt-in switches only some scenarios read; no profile sizes them. */
@@ -745,6 +795,8 @@ export const SCENARIO_SCOPED_SWITCHES = Object.freeze({
 export const OPT_IN_SCENARIO_NAMES = Object.freeze([
   'sidebar-reorder',
   'cloud-cowork-first-open',
+  'shared-artifact-publish',
+  'turn-cards-sharing',
   'projects-retention',
   'browser-actions',
   'browser-agent-actions',
@@ -757,6 +809,7 @@ export const OPT_IN_SCENARIO_NAMES = Object.freeze([
   'claude-graph-orientation',
   'linear-reference-transcripts',
   'frame-smoothness',
+  ...STREAM_TYPING_SCENARIOS,
   'menu-surfaces',
   'cost-index-first-build',
   'skill-suggestions-backfill',
@@ -811,6 +864,8 @@ export const PERFORMANCE_PROFILES = Object.freeze({
 export const SCENARIO_NAMES = Object.freeze([
   'sidebar-reorder',
   'cloud-cowork-first-open',
+  'shared-artifact-publish',
+  'turn-cards-sharing',
   'projects-retention',
   'startup-settle',
   'startup-realistic',
@@ -833,6 +888,7 @@ export const SCENARIO_NAMES = Object.freeze([
   'math-transcripts',
   'linear-reference-transcripts',
   'frame-smoothness',
+  ...STREAM_TYPING_SCENARIOS,
   'chat-search-indexing',
   'plugin-picker',
   'menu-surfaces',
@@ -1005,6 +1061,14 @@ export function parsePerformanceArgs(argv) {
         );
       }
       options.warmLaunches = value;
+    } else if (option === '--shared-artifact-payload') {
+      const result = readOptionValue(argv, index, option);
+      index = result.nextIndex;
+      if (!SHARED_ARTIFACT_PAYLOADS.includes(result.value))
+        throw new Error(
+          `--shared-artifact-payload expects one of ${SHARED_ARTIFACT_PAYLOADS.join(', ')}`,
+        );
+      options.overrides.sharedArtifactPayload = result.value;
     } else if (option === '--release-like') {
       options.releaseLike = true;
     } else if (isRemoteControlOption(option)) {
@@ -1078,6 +1142,7 @@ export function parsePerformanceArgs(argv) {
       option === '--chat-switch-hover-ms' ||
       option === '--w5-store-workspaces' ||
       option === '--retained-active-watchers' ||
+      option === '--shared-artifact-latency-ms' ||
       option === '--sample-interval-ms' ||
       option === '--repeat'
     ) {
@@ -1163,6 +1228,9 @@ export function parsePerformanceArgs(argv) {
       }
       if (option === '--retained-active-watchers') {
         options.overrides.retainedActiveChatWatchers = value;
+      }
+      if (option === '--shared-artifact-latency-ms') {
+        options.overrides.sharedArtifactLatencyMs = value;
       }
       if (option === '--sample-interval-ms') {
         options.overrides.sampleIntervalMs = value;
@@ -1416,7 +1484,7 @@ export function performanceUsage() {
 
 Options:
   --profile <smoke|baseline|stress|counters> Workload size (default baseline); counters runs the smoke-sized work-counter ratchet
-  --scenarios <csv>                  sidebar-reorder,cloud-cowork-first-open,projects-retention,startup-settle,startup-realistic,power-user-idle,power-user-active,loaded-ui,pipeline-history,large-transcripts,stress-transcript,transcript-streaming-tail,transcript-streaming-history,transcript-active-turn,transcript-active-turn-stop,transcript-active-turn-tools,transcript-retention-cycle,math-transcripts,linear-reference-transcripts,frame-smoothness,chat-search-indexing,plugin-picker,menu-surfaces,file-explorer,browser-panels,browser-actions,browser-agent-actions,inner-panels-collapse,plan-open,chats,mixed-provider-agent-concurrency,managed-delegation-concurrency,delegation-restart-cycles,multi-chat-streaming,multi-chat-streaming-sequential,background-streaming,chat-switch-catch-up,pipelines,scripts,worktrees,worktree-concurrency,large-transcript-concurrency,code-graph-concurrency,code-graph-background-concurrency,code-graph-new-worktree,code-graph-small-edit,claude-graph-orientation,ledger-panel,ledger-feed-overview,ledger-disabled-idle,cost-index-first-build,skill-suggestions-backfill,lab-transcript-onscreen,lab-transcript-offscreen,lab-transcript-checkpoint,many-chat-residency,many-worktree-file-index,scope-residency,projects-reload-retention,owned-automations-list,attachments-list-scroll,code-review-registry-cleanup,code-review-registry-cleanup-trace,w5-store-startup,w5-store-reload,w5-store-writes
+  --scenarios <csv>                  sidebar-reorder,cloud-cowork-first-open,shared-artifact-publish,turn-cards-sharing,projects-retention,startup-settle,startup-realistic,power-user-idle,power-user-active,loaded-ui,pipeline-history,large-transcripts,stress-transcript,transcript-streaming-tail,transcript-streaming-history,transcript-active-turn,transcript-active-turn-stop,transcript-active-turn-tools,transcript-retention-cycle,math-transcripts,linear-reference-transcripts,frame-smoothness,chat-search-indexing,plugin-picker,menu-surfaces,file-explorer,browser-panels,browser-actions,browser-agent-actions,inner-panels-collapse,plan-open,chats,mixed-provider-agent-concurrency,managed-delegation-concurrency,delegation-restart-cycles,multi-chat-streaming,multi-chat-streaming-sequential,background-streaming,chat-switch-catch-up,pipelines,scripts,worktrees,worktree-concurrency,large-transcript-concurrency,code-graph-concurrency,code-graph-background-concurrency,code-graph-new-worktree,code-graph-small-edit,claude-graph-orientation,ledger-panel,ledger-feed-overview,ledger-disabled-idle,cost-index-first-build,skill-suggestions-backfill,lab-transcript-onscreen,lab-transcript-offscreen,lab-transcript-checkpoint,many-chat-residency,many-worktree-file-index,scope-residency,projects-reload-retention,owned-automations-list,attachments-list-scroll,code-review-registry-cleanup,code-review-registry-cleanup-trace,w5-store-startup,w5-store-reload,w5-store-writes
   --output <path>                    JSON result path
   --label <text>                     Human-readable run label
   --repeat <n>                       Run every scenario n times, each a fresh launch, and keep every sample (default 1)
@@ -1444,6 +1512,8 @@ Options:
   --code-graph-files <count>         Override generated source files per graph worktree
   --code-graph-queued-refreshes <n>  Override refreshes queued ahead of code-graph-new-worktree (minimum 2)
   --multi-chat-streaming-ms <ms>     Override the multi-chat-streaming event script length
+  --shared-artifact-latency-ms <ms>  Add latency to every shared-artifact-publish mock request (default 0)
+  --shared-artifact-payload <kind>   shared-artifact-publish payload: html (~40 KiB, default), or pdf, image or site at the 8 MiB limit
   --sample-interval-ms <ms>          IPC/resource sampling interval
   --study-window-mode headless       Strict hidden native 1400x900 browser-panels study
   --headless                         Keep the E2E BrowserWindow hidden (default)

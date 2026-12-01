@@ -1,10 +1,41 @@
 import type { CanopyCapabilities } from '@canopy/app-core';
 
-export interface PairedComputerScopeOptions {
-  /** Whether the paired computer announced the `composer` one-window capability. */
-  readonly composer?: boolean;
-  /** Whether the paired computer announced the `send` one-window capability. */
-  readonly send?: boolean;
+/**
+ * The one-window capabilities a paired computer announces that open
+ * composer controls here (CAN-8345). The one place the composer's paired
+ * gate reads them: a capability that opens another control joins this list
+ * and maps to its flags in `buildPairedComputerScopeCapabilities`.
+ *
+ * - `composer`: the paired model list and approval mode, read-only
+ * - `send`: text-only send and exact Stop
+ * - `settings`: the model picker and Auto
+ */
+export const PAIRED_COMPOSER_CAPABILITIES = [
+  'composer',
+  'send',
+  'settings',
+] as const;
+
+export type PairedComposerCapability =
+  (typeof PAIRED_COMPOSER_CAPABILITIES)[number];
+
+/** Which composer capabilities the paired computer announced. */
+export type PairedComputerScopeOptions = Readonly<
+  Partial<Record<PairedComposerCapability, boolean>>
+>;
+
+/**
+ * The scope options a paired computer announced, read through `announced`
+ * (whether it announced one capability) for each in
+ * {@link PAIRED_COMPOSER_CAPABILITIES}.
+ */
+export function announcedPairedComputerScopeOptions(
+  announced: (capability: PairedComposerCapability) => boolean,
+): PairedComputerScopeOptions {
+  const options: Partial<Record<PairedComposerCapability, boolean>> = {};
+  for (const capability of PAIRED_COMPOSER_CAPABILITIES)
+    options[capability] = announced(capability);
+  return options;
 }
 
 /**
@@ -18,12 +49,14 @@ export interface PairedComputerScopeOptions {
  * Supported in CAN-7767:
  * - Transcript read & live streaming, text-only send, exact Stop
  * - Read-only paired model list and read-only approval mode (`composer`)
+ * - The model picker and Auto (`settings`, CAN-8345)
  * - Read-only pending approval requests and ask-user prompts
  *
  * Deferred (explicitly `false` so UI hides them rather than calling local IPC):
  * - New Chat / tab lifecycle / rename (`CAN-7907`)
  * - Queue edit, steer, Run now, reorder, cancel (`CAN-7877`)
- * - Model / thinking / fast-mode / approval-mode / plugin settings (`CAN-7868`)
+ * - Thinking / fast-mode / approval-mode settings (`CAN-8142`) and plugin
+ *   selections (`CAN-8345` B2)
  * - Answering approvals & questions (`CAN-7865`)
  * - Mark read / unread (`CAN-7866`)
  * - Plan mode, attachments, file mentions, files, terminal, browser, etc.
@@ -57,7 +90,7 @@ function buildPairedComputerScopeCapabilities(
     chatApprovalMode: false,
     ...(options.composer === true ? { chatApprovalModeReadOnly: true } : {}),
     chatApprovalRespond: false,
-    chatModelChange: false,
+    chatModelChange: options.settings === true,
     chatSend: options.send === true,
     chatTabCreation: false,
     chatThinkingLevel: false,
@@ -97,7 +130,9 @@ export function pairedComputerScopeCapabilities(
   host: CanopyCapabilities,
   options: PairedComputerScopeOptions = {},
 ): CanopyCapabilities {
-  const key = `${options.composer === true}:${options.send === true}`;
+  const key = PAIRED_COMPOSER_CAPABILITIES.map((capability) =>
+    options[capability] === true ? '1' : '0',
+  ).join('');
   let byKey = cache.get(host);
   if (!byKey) {
     byKey = new Map();

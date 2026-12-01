@@ -1,3 +1,4 @@
+import { activeChatSelection } from '../active-chat-selection';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   canReceiveWorktreeChatActivity,
@@ -32,6 +33,7 @@ import type { StateCreator } from 'zustand';
 import type { ChatState, ChatQuestionsSlice } from '../state';
 import type { PendingQuestion } from '../types';
 import { localChatBackend } from '../backend';
+import { CHAT_QUESTION_DISMISS_FAILED_TITLE } from '../revisioned-copy';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isWebCoreScope } from '@/lib/chat-authority';
 
@@ -335,11 +337,20 @@ export const createQuestionsSlice: StateCreator<
         projectId: pending.projectId,
         worktreeId: pending.worktreeId,
       };
-      const result = await get().dispatchChatCommand(target, {
-        type: 'chat.dismiss_question',
-        chatId: pending.chatId,
-        questionId: requestId,
-      });
+      const result = await get().dispatchChatCommand(
+        target,
+        {
+          type: 'chat.dismiss_question',
+          chatId: pending.chatId,
+          questionId: requestId,
+        },
+        {
+          failureNotice: {
+            title: CHAT_QUESTION_DISMISS_FAILED_TITLE,
+            scope: 'chat',
+          },
+        },
+      );
       if (result !== 'accepted')
         throw new Error('Question dismissal was not accepted');
       return target;
@@ -385,7 +396,7 @@ export const createQuestionsSlice: StateCreator<
         const currentWc = state.worktreeChats[key];
         let nextWorktreeChats = state.worktreeChats;
         let nextUnread = state.unreadWorktreeKeys;
-        const visibleKey = getVisibleWorktreeKey(state.selectedWorktree);
+        const visibleKey = getVisibleWorktreeKey(activeChatSelection(state));
         const isBotTarget = isBotProjectId(event.projectId);
         const shouldMarkUnread = isBotTarget
           ? !isAppAdvisorWindowFocused()

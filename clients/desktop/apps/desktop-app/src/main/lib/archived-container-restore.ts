@@ -1,6 +1,14 @@
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { chatClaudeConfigDir } from './chat-claude-config-dir';
 import { randomUUID } from 'node:crypto';
+import {
+  captureNewWorktreeKeys,
+  captureWorktreeKeys,
+  runWithCapturedWorktreeKeys,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { constants as fsConstants } from 'node:fs';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
+import { worktreeNameFromId } from '@canopy/protocol/worktree-branch-names';
 import { z } from 'zod';
 import type { W5CommitOptions } from './w5-commit-scope';
 import type { W5KeyedAttempt } from './w5-keyed-operation';
@@ -15,6 +23,8 @@ import {
   admitW5Composition,
   checkW5CompositionRevisions,
   decodeW5CompositionOutcome,
+  commitW5BoundaryStep,
+  w5CompositionLocks,
 } from './w5-composition-operation';
 
 interface RestoreExecution {
@@ -45,6 +55,7 @@ import {
   type ArchivedContainerManifest,
   type ArchivedContainerRestoreResponse,
   type PersistedChatTab,
+  type WorktreeData,
 } from '@canopy/desktop-shared/types';
 import { withWorktreeRelocationInstruction } from '@canopy/desktop-shared/lib/pending-system-instructions';
 import { withChatAddressChangedInstruction } from '@canopy/desktop-shared/lib/chat-address-prompt';
@@ -57,6 +68,7 @@ import {
 } from './claude-project-paths';
 import {
   getArchivedContainerAttachmentsDir,
+  getArchivedContainerDir,
   getArchivedContainerExecutionsDir,
   getArchivedContainerProviderSessionsDir,
   getArchivedContainerRecoveryEvidenceDir,
@@ -76,6 +88,8 @@ import {
   removeArchivedContainerPayloadsAfterPartialRestore,
   restoreArchivedContainerWorkspaceRootFiles,
   commitArchivedContainer,
+  listArchivedContainerManifests,
+  readArchivedContainerManifestIncludingExpired,
   withArchivedContainerOperationLock,
 } from './archived-containers';
 import { installRestoredTrackedPlans } from './plan-persistence';
@@ -95,6 +109,7 @@ import {
   archiveMultiRepoWorktree,
   archiveSingleRepoWorktree,
   retryDeferredTemporaryWorkspaceDeletion,
+  reserveRestoredWorktreeMetadataDir,
 } from './worktree-service';
 import {
   readWorkspaceConfig,
@@ -118,7 +133,13 @@ import {
   resolveExactRefSha,
   resolveLocalDefaultStartPoint,
 } from './git';
-import { resolveWorktreeCwd } from './resolve-worktree';
+import {
+  resolveChatArchivesFilePath,
+  resolveChatJournalFilePath,
+  resolveChatTabsFilePath,
+  resolveWorktreeCwd,
+} from './resolve-worktree';
+import { ChatStorageV2 } from './chat-storage-v2';
 import { relocateExecutionCheckout } from '../pipelines/execution-checkout-location';
 import {
   findCodexRolloutFiles,
@@ -161,6 +182,11 @@ import {
   settleAll,
   trackDetachedWork,
 } from '@canopy/desktop-shared/node/lib/detached-work';
+import {
+  guardBotEntry,
+  guardBotEntryPaths,
+  isCustomBotProject,
+} from '../bots/bot-entry-guard';
 
 function makeReadOnly(tab: PersistedChatTab): PersistedChatTab {
   // Strip every session-resumption field the renderer's `toPersistedTab`
@@ -611,6 +637,33 @@ export async function installChatPayloads(args: {
   warnings: string[];
   portableWarnings?: boolean;
 }): Promise<void> {
+  const summaryDestination = getWorktreeSummaryFilePath(
+    args.manifest.projectId,
+    args.destinationId,
+  );
+  const attachmentsDestination = getWorktreeAttachmentsDir(
+    args.manifest.projectId,
+    args.destinationId,
+  );
+  const projectId = args.manifest.projectId;
+  const summarySource = getArchivedContainerSummaryPath(
+    projectId,
+    args.manifest.id,
+  );
+  if (isCustomBotProject(projectId)) {
+    const storage = ChatStorageV2.fromLegacyPaths({
+      tabs: resolveChatTabsFilePath(projectId, args.destinationId),
+      archives: resolveChatArchivesFilePath(projectId, args.destinationId),
+      journal: resolveChatJournalFilePath(projectId, args.destinationId),
+    });
+    await guardBotEntryPaths(projectId, [
+      summarySource,
+      summaryDestination,
+      attachmentsDestination,
+      storage.directory,
+      storage.manifestPath,
+    ]);
+  }
   const now = Date.now();
   const [chats, archives] = await settleAll([
     restoreTabs(args),
@@ -653,14 +706,6 @@ export async function installChatPayloads(args: {
     chats,
     relocatedArchives,
   );
-  const summarySource = getArchivedContainerSummaryPath(
-    args.manifest.projectId,
-    args.manifest.id,
-  );
-  const summaryDestination = getWorktreeSummaryFilePath(
-    args.manifest.projectId,
-    args.destinationId,
-  );
   await mkdir(dirname(summaryDestination), { recursive: true });
   await copyFile(summarySource, summaryDestination).catch((error: unknown) => {
     if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
@@ -679,7 +724,7 @@ export async function installChatPayloads(args: {
       args.manifest.projectId,
       args.manifest.id,
     ),
-    getWorktreeAttachmentsDir(args.manifest.projectId, args.destinationId),
+    attachmentsDestination,
     { recursive: true, force: true },
   ).catch((error: unknown) => {
     if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
@@ -786,7 +831,7 @@ async function resolveRestoreBranch(
     (worktree) => worktree.branchName === preferredBranch,
   );
   if (tracked) {
-    reuseBlockedReason = `it is already assigned to tracked worktree "${tracked.id}"`;
+    reuseBlockedReason = `it is already assigned to tracked worktree "${worktreeNameOf(tracked)}"`;
   }
 
   if (!reuseBlockedReason && manifest.version === 2) {
@@ -925,6 +970,7 @@ async function createRestoredWorktree(
   attempt?: W5KeyedAttempt,
 ): Promise<{
   id: string;
+  displayName: string;
   branchName: string;
   createdAt: string;
   reuseExistingBranch: boolean;
@@ -944,67 +990,121 @@ async function createRestoredWorktree(
     }
     const { id, createdAt } = restoreStaging;
     validateId(id, 'restoreStaging.id');
-    const destination = getWorkspaceWorktreeDir(manifest.projectId, id);
     // Recovery is deliberately independent of the missing source repository.
     const branchName = manifest.originalWorktree.branchName;
     warnings.push(
       'Restored the remaining files. Git history and staging are not restored automatically; saved Git metadata is kept separately.',
     );
-    const existing = (
-      await readWorkspaceWorktrees(
-        manifest.projectId,
-        commit.expectedRevisions || commit.beforeDecision
-          ? { persistRemovalCleanup: false }
-          : undefined,
-      )
-    ).find((worktree) => worktree.id === id);
-    if (existing) {
-      if (existing.createdAt !== createdAt) {
-        throw new Error(
-          `Staged recovery worktree ${id} no longer matches its destination identity; the archived container was preserved.`,
-        );
-      }
-      return { id, branchName, createdAt, reuseExistingBranch: false };
+    const currentWorktrees = await readWorkspaceWorktrees(manifest.projectId, {
+      persistRemovalCleanup: false,
+    });
+    const existing = currentWorktrees.find(
+      (worktree) => worktree.restoredFromFilesOnlyArchiveId === manifest.id,
+    );
+    if (existing && existing.createdAt !== createdAt) {
+      throw new Error(
+        `Staged recovery worktree ${worktreeNameOf(existing)} no longer matches its destination identity; the archived container was preserved.`,
+      );
     }
+    attempt?.beforeEffects();
+    const reservation = existing
+      ? undefined
+      : await reserveRestoredWorktreeMetadataDir(
+          manifest.projectId,
+          manifest.originalWorktree.uuid,
+        );
+    const destinationId = existing?.uuid ?? reservation?.id;
+    const displayName = existing?.displayName ?? reservation?.displayName;
+    if (!destinationId || !displayName) {
+      if (reservation)
+        await rm(reservation.metadataDir, { recursive: true, force: true });
+      throw new Error('Could not reserve a files-only restore destination.');
+    }
+    const captured = existing
+      ? captureWorktreeKeys(manifest.projectId, existing)
+      : captureNewWorktreeKeys(manifest.projectId, destinationId, displayName);
+    const destination = runWithCapturedWorktreeKeys(captured, () =>
+      getWorkspaceWorktreeDir(manifest.projectId, destinationId),
+    );
+    if (!existing && (await pathExists(destination))) {
+      if (reservation)
+        await rm(reservation.metadataDir, { recursive: true, force: true });
+      throw new Error(
+        `Checkout path for restored worktree ${displayName} is already in use.`,
+      );
+    }
+    const worktree = {
+      stagingId: id,
+      uuid: destinationId,
+      displayName,
+      branchName,
+      createdAt,
+      label: manifest.name,
+      ...(manifest.originalWorktree.includedRepoIds === undefined
+        ? {}
+        : { includedRepoIds: manifest.originalWorktree.includedRepoIds }),
+    };
+    let recorded = existing !== undefined;
     try {
-      attempt?.beforeEffects();
-      await rm(destination, { recursive: true, force: true });
-      await restoreArchivedRecoveryFiles(manifest, destination);
-      // A concurrent restore of this archive that recorded the same staged
-      // incarnation first is the same destination (`already-recorded`); the
-      // record refuses any other row with this id.
-      await recordRestoredWorktree(
-        {
-          source: 'archived_container_restore',
-          workspaceId: manifest.projectId,
-          archiveId: manifest.id,
-          worktree: {
-            id,
-            branchName,
-            createdAt,
-            label: manifest.name,
-            ...(manifest.originalWorktree.includedRepoIds === undefined
-              ? {}
-              : { includedRepoIds: manifest.originalWorktree.includedRepoIds }),
-          },
-        },
+      await commitW5BoundaryStep(
         commit,
+        w5CompositionLocks({ lists: [manifest.projectId] }),
+        () =>
+          recordRestoredWorktree({
+            source: 'archived_container_restore',
+            workspaceId: manifest.projectId,
+            archiveId: manifest.id,
+            worktree,
+          }),
+      );
+      recorded = true;
+      // An existing row is only from this restore, so replace an interrupted
+      // files-only install before retrying its deterministic destination.
+      if (existing) await rm(destination, { recursive: true, force: true });
+      const recoveryEvidenceKeys = captureWorktreeKeys(manifest.projectId, {
+        uuid: basename(destination),
+        displayName: basename(destination),
+        storageKey: destinationId,
+      });
+      await runWithCapturedWorktreeKeys(recoveryEvidenceKeys, () =>
+        restoreArchivedRecoveryFiles(manifest, destination),
       );
     } catch (error) {
+      // A listed row must not outlive its files: remove it, then its storage.
+      if (recorded) {
+        await rollbackRestoredWorktree(manifest, destinationId, createdAt);
+        throw error;
+      }
       await settleAll([
         rm(destination, { recursive: true, force: true }),
         rm(
           getArchivedContainerRecoveryEvidenceDir(
             manifest.projectId,
-            id,
+            destinationId,
             manifest.id,
           ),
           { recursive: true, force: true },
         ),
       ]);
+      if (reservation) {
+        const current = await readWorkspaceWorktrees(manifest.projectId, {
+          persistRemovalCleanup: false,
+        }).catch(() => []);
+        if (!current.some((row) => row.uuid === destinationId))
+          await rm(reservation.metadataDir, {
+            recursive: true,
+            force: true,
+          });
+      }
       throw error;
     }
-    return { id, branchName, createdAt, reuseExistingBranch: false };
+    return {
+      id: destinationId,
+      displayName,
+      branchName,
+      createdAt,
+      reuseExistingBranch: false,
+    };
   }
   const branch = await resolveRestoreBranch(
     manifest,
@@ -1047,6 +1147,7 @@ async function createRestoredWorktree(
     const baseRef = restoreBases.baseRefsByRepo.get(onlyRepoId);
     const defaultStartPoint = defaultStartPointsByRepo.get(onlyRepoId);
     return createSingleRepoWorktree({
+      restoreWorktreeUuid: manifest.originalWorktree?.uuid,
       w5BoundaryCommit: commit,
       w5BoundaryAttempt: attempt,
       workspaceId: manifest.projectId,
@@ -1071,6 +1172,7 @@ async function createRestoredWorktree(
     }));
   }
   const created = await createMultiRepoWorktree({
+    restoreWorktreeUuid: manifest.originalWorktree?.uuid,
     w5BoundaryCommit: commit,
     w5BoundaryAttempt: attempt,
     workspaceId: manifest.projectId,
@@ -1120,27 +1222,38 @@ async function createRestoredWorktree(
   };
 }
 
+/** The partial restore's destination row, by its current ID. */
 async function assertRestoredWorktreeDestination(
   manifest: ArchivedContainerManifest,
   readOnly = false,
-): Promise<void> {
+): Promise<string | undefined> {
   const restoredTo = manifest.restoredTo;
-  if (!restoredTo || restoredTo.kind !== 'worktree') return;
+  if (!restoredTo || restoredTo.kind !== 'worktree') return undefined;
+  // A restore started before UUID IDs recorded the destination's old ID.
   const destination = (
     await readWorkspaceWorktrees(
       manifest.projectId,
       readOnly ? { persistRemovalCleanup: false } : undefined,
     )
-  ).find((worktree) => worktree.id === restoredTo.id);
+  ).find((worktree) => isSavedReferenceOfWorktreeRow(worktree, restoredTo.id));
+  const worktreeName = destination
+    ? worktreeNameOf(destination)
+    : manifest.label?.trim() ||
+      manifest.originalWorktree?.label?.trim() ||
+      manifest.originalWorktree?.displayName ||
+      manifest.originalWorktree?.branchName ||
+      manifest.branchName ||
+      worktreeNameFromId(restoredTo.id);
   if (
     !destination ||
     !restoredTo.createdAt ||
     destination.createdAt !== restoredTo.createdAt
   ) {
     throw new Error(
-      `Restored worktree ${restoredTo.id} no longer matches the partial restore destination; the archived container was preserved.`,
+      `Restored worktree ${worktreeName} no longer matches the partial restore destination; the archived container was preserved.`,
     );
   }
+  return destination.uuid;
 }
 
 async function assertRestoredWorkEntryDestination(
@@ -1221,6 +1334,20 @@ async function rollbackRestoredWorktree(
 ): Promise<void> {
   if (manifest.version === 3) {
     try {
+      const destinationRow = (
+        await readWorkspaceWorktrees(manifest.projectId, {
+          persistRemovalCleanup: false,
+        })
+      ).find((worktree) => worktree.uuid === destinationId);
+      // Capture the destination before rollback removes its row.
+      const captured = destinationRow
+        ? captureWorktreeKeys(manifest.projectId, destinationRow)
+        : {
+            workspaceId: manifest.projectId,
+            worktreeId: destinationId,
+            storageKey: destinationId,
+            checkoutName: destinationId,
+          };
       const { status } = await removeRestoredWorktreeRecord({
         source: 'archived_container_restore',
         workspaceId: manifest.projectId,
@@ -1230,23 +1357,25 @@ async function rollbackRestoredWorktree(
       // Preserve destinations whose durable identity no longer matches the
       // staged recovery, and their files.
       if (status !== 'removed') return;
-      await settleAll([
-        cleanupPersistedWorktreeData(manifest.projectId, destinationId).catch(
-          () => undefined,
-        ),
-        rm(getWorkspaceWorktreeDir(manifest.projectId, destinationId), {
-          recursive: true,
-          force: true,
-        }).catch(() => undefined),
-        rm(
-          getArchivedContainerRecoveryEvidenceDir(
-            manifest.projectId,
-            destinationId,
-            manifest.id,
-          ),
-          { recursive: true, force: true },
-        ).catch(() => undefined),
-      ]);
+      await runWithCapturedWorktreeKeys(captured, () =>
+        settleAll([
+          cleanupPersistedWorktreeData(manifest.projectId, destinationId, {
+            captured,
+          }).catch(() => undefined),
+          rm(getWorkspaceWorktreeDir(manifest.projectId, destinationId), {
+            recursive: true,
+            force: true,
+          }).catch(() => undefined),
+          rm(
+            getArchivedContainerRecoveryEvidenceDir(
+              manifest.projectId,
+              destinationId,
+              manifest.id,
+            ),
+            { recursive: true, force: true },
+          ).catch(() => undefined),
+        ]),
+      );
     } catch {
       // A list that cannot be read or written keeps the destination too. A
       // later retry or the user remains authoritative.
@@ -1567,14 +1696,21 @@ async function finishRestore(args: {
   restoredCreatedAt: string | undefined;
   response: ArchivedContainerRestoreResponse;
 }): Promise<ArchivedContainerRestoreResponse> {
-  if (args.manifest.version === 3 && args.manifest.recovery.gitCleanupPending) {
-    await finishArchivedContainerRecovery(args.manifest);
-    await commitArchivedContainer(args.manifest);
-    if (args.manifest.recovery.gitCleanupPending) {
+  const { manifest } = args;
+  if (manifest.version === 3 && manifest.recovery.gitCleanupPending) {
+    const captured = captureWorktreeKeys(
+      manifest.projectId,
+      manifest.originalWorktree,
+    );
+    await runWithCapturedWorktreeKeys(captured, () =>
+      finishArchivedContainerRecovery(manifest),
+    );
+    await commitArchivedContainer(manifest);
+    if (manifest.recovery.gitCleanupPending) {
       args.response.warnings.push(
         'Files were restored. The archive retains its pending Git cleanup record until the source repository is available.',
       );
-      broadcastArchivedContainersChanged(args.manifest.projectId);
+      broadcastArchivedContainersChanged(manifest.projectId);
       return args.response;
     }
   }
@@ -1618,6 +1754,172 @@ async function finishRestore(args: {
   return args.response;
 }
 
+async function resumeRestoredWorktreeFinish(
+  manifest: ArchivedContainerManifest,
+  options: {
+    readOnly: boolean;
+    attempt?: W5KeyedAttempt;
+    expectedDestination?: WorktreeData;
+  },
+): Promise<ArchivedContainerRestoreResponse> {
+  const restoredTo = manifest.restoredTo;
+  if (!restoredTo) {
+    throw new Error('Cannot resume a worktree restore without a destination.');
+  }
+  const destinationId =
+    (await assertRestoredWorktreeDestination(manifest, options.readOnly)) ??
+    restoredTo.id;
+  if (
+    options.expectedDestination &&
+    (destinationId !== options.expectedDestination.uuid ||
+      restoredTo.createdAt !== options.expectedDestination.createdAt)
+  ) {
+    throw new Error(
+      'The pending restore no longer matches the live worktree incarnation.',
+    );
+  }
+  const executionIds = await listArchivedExecutionIds(manifest);
+  const warnings: string[] = [];
+  options.attempt?.beforeEffects();
+  const failed = await restoreExecutions({
+    manifest,
+    destinationId,
+    executionIds,
+  });
+  await rebindLegacyPlanChats(manifest, destinationId);
+  if (failed.length > 0) {
+    await commitArchivedContainer({
+      ...manifest,
+      executionRestorePending: true,
+    });
+    warnings.push(
+      `Workflow executions still awaiting restore: ${failed.join(', ')}.`,
+    );
+    return {
+      kind: 'worktree',
+      restoredWorktreeId: destinationId,
+      warnings,
+    };
+  }
+  const {
+    executionRestorePending: _executionRestorePending,
+    ...executionRestoredManifest
+  } = manifest;
+  void _executionRestorePending;
+  return finishRestore({
+    manifest: executionRestoredManifest,
+    destinationId,
+    restoredCreatedAt: manifest.restoredTo?.createdAt,
+    response: {
+      kind: 'worktree',
+      restoredWorktreeId: destinationId,
+      warnings,
+    },
+  });
+}
+
+async function readArchivedManifestIfPresent(
+  projectId: string,
+  containerId: string,
+): Promise<ArchivedContainerManifest | null> {
+  try {
+    return await readArchivedContainerManifestIncludingExpired(
+      projectId,
+      containerId,
+    );
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+async function archivedContainerDirectoryRemains(
+  projectId: string,
+  containerId: string,
+): Promise<boolean> {
+  try {
+    const manifest = await readArchivedManifestIfPresent(
+      projectId,
+      containerId,
+    );
+    if (manifest) return true;
+  } catch {
+    // An unreadable retained manifest cannot be treated as an absent archive.
+    return true;
+  }
+  try {
+    await lstat(getArchivedContainerDir(projectId, containerId));
+    return true;
+  } catch (error) {
+    return !isErrnoException(error) || error.code !== 'ENOENT';
+  }
+}
+
+function isRestoredToWorktree(
+  manifest: ArchivedContainerManifest,
+  destination: WorktreeData,
+): boolean {
+  const restoredTo = manifest.restoredTo;
+  return (
+    manifest.kind === 'worktree' &&
+    restoredTo?.kind === 'worktree' &&
+    restoredTo.createdAt === destination.createdAt &&
+    isSavedReferenceOfWorktreeRow(destination, restoredTo.id)
+  );
+}
+
+/**
+ * Called by archive admission while it owns the workspace operation lock.
+ * The public restore boundary takes this same lock before its container lock,
+ * so resume and archive cannot interleave their execution or manifest writes.
+ * Returns true when any matched retained manifest still exists after a finish
+ * attempt; the caller must then refuse archive before teardown.
+ */
+export async function resumePendingRestoredWorktreeFinishesForArchive(
+  projectId: string,
+  destination: WorktreeData,
+  expectedCreatedAt?: string,
+): Promise<boolean> {
+  if (
+    expectedCreatedAt !== undefined &&
+    destination.createdAt !== expectedCreatedAt
+  ) {
+    return false;
+  }
+
+  // The ordinary listing includes expired manifests. Unlike the strict
+  // deletion inventory, it skips unrelated manifest-less capture directories.
+  const discovered = await listArchivedContainerManifests(projectId);
+  let finishPending = false;
+  for (const candidate of discovered) {
+    if (!isRestoredToWorktree(candidate, destination)) continue;
+    const remains = await withArchivedContainerOperationLock(
+      projectId,
+      candidate.id,
+      async () => {
+        try {
+          const current = await readArchivedManifestIfPresent(
+            projectId,
+            candidate.id,
+          );
+          if (current && isRestoredToWorktree(current, destination)) {
+            await resumeRestoredWorktreeFinish(current, {
+              readOnly: true,
+              expectedDestination: destination,
+            });
+          }
+        } catch {
+          // The retained container's presence below determines whether this
+          // restore finish must block archive; a post-purge error is harmless.
+        }
+        return archivedContainerDirectoryRemains(projectId, candidate.id);
+      },
+    );
+    finishPending = finishPending || remains;
+  }
+  return finishPending;
+}
+
 async function restoreWorktree(
   manifest: ArchivedContainerManifest,
   execution: RestoreExecution,
@@ -1630,49 +1932,13 @@ async function restoreWorktree(
     attributeSources =
       await resolveArchivedGitRestoreAttributeSources(manifest);
   }
-  const executionIds = await listArchivedExecutionIds(manifest);
   if (manifest.restoredTo) {
-    await assertRestoredWorktreeDestination(
-      manifest,
-      !!execution.commit.expectedRevisions || !!execution.attempt,
-    );
-    execution.attempt?.beforeEffects();
-    const failed = await restoreExecutions({
-      manifest,
-      destinationId: manifest.restoredTo.id,
-      executionIds,
-    });
-    await rebindLegacyPlanChats(manifest, manifest.restoredTo.id);
-    if (failed.length > 0) {
-      await commitArchivedContainer({
-        ...manifest,
-        executionRestorePending: true,
-      });
-      warnings.push(
-        `Workflow executions still awaiting restore: ${failed.join(', ')}.`,
-      );
-      return {
-        kind: 'worktree',
-        restoredWorktreeId: manifest.restoredTo.id,
-        warnings,
-      };
-    }
-    const {
-      executionRestorePending: _executionRestorePending,
-      ...executionRestoredManifest
-    } = manifest;
-    void _executionRestorePending;
-    return finishRestore({
-      manifest: executionRestoredManifest,
-      destinationId: manifest.restoredTo.id,
-      restoredCreatedAt: manifest.restoredTo.createdAt,
-      response: {
-        kind: 'worktree',
-        restoredWorktreeId: manifest.restoredTo.id,
-        warnings,
-      },
+    return resumeRestoredWorktreeFinish(manifest, {
+      readOnly: !!execution.commit.expectedRevisions || !!execution.attempt,
+      attempt: execution.attempt,
     });
   }
+  const executionIds = await listArchivedExecutionIds(manifest);
 
   // The destination's own checkout must already read attributes the way the
   // snapshot was captured, or it can run a smudge filter the archive avoided.
@@ -1910,6 +2176,7 @@ export async function restoreArchivedContainer(
       await checkW5CompositionRevisions(commit);
       return admitW5Composition(attempt, () =>
         withArchivedContainerOperationLock(projectId, containerId, async () => {
+          await guardBotEntry(projectId);
           const manifest = await readArchivedContainerManifest(
             projectId,
             containerId,

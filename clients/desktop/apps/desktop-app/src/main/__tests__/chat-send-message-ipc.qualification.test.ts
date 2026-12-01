@@ -13,9 +13,11 @@ jest.mock('../cursor/connection', () => ({
 /* eslint-disable @typescript-eslint/explicit-function-return-type */
 import type * as SessionManagerModule from '../agents/session-manager';
 import type * as AgentDefaultModelModule from '../agents/agent-default-model';
+import type * as SplitLockServiceModule from '../services/split-lock-service';
 import type * as DesktopSharedTypesModule from '@canopy/desktop-shared/types';
 import type * as WorktreeChatTurnModule from '../lib/worktree-chat-turn';
 import type * as ChatDispatchAuthorizationModule from '../services/chat-dispatch-authorization';
+import type { AuthorizedChatDispatch } from '../services/chat-dispatch-authorization';
 import type * as WorkOwnerModule from '../agents/work-owner';
 import type * as ChatTabDispatchUtilsModule from '../lib/chat-tab-dispatch-utils';
 import type * as DeliveryTrackerModule from '../memory/delivery-tracker';
@@ -111,7 +113,10 @@ jest.mock('../copilot/runtime-availability', () => ({
 
 const mockCursorFlagEnabled = jest.fn(() => true);
 jest.mock('../feature-flags', () => ({
-  getFeatureFlagService: () => ({ isEnabled: mockCursorFlagEnabled }),
+  getFeatureFlagService: () => ({
+    isEnabled: mockCursorFlagEnabled,
+    onSnapshotChanged: () => (): void => undefined,
+  }),
 }));
 jest.mock('../ipc/register', () => ({
   registerIpcHandler: jest.fn(),
@@ -556,8 +561,19 @@ jest.mock('../lib/preferences-store', () => ({
 // The bridges this test marks as a one-window session's (CAN-7854), each
 // with whether its pairing still holds.
 const mockOneWindowSenders = new Map<number, () => boolean>();
+// Another device's bridges, for calls that only ask whether a caller is
+// remote (CAN-7868), each with whether its pairing still holds.
+const mockRemoteSenders = new Map<number, () => boolean>();
+// Another device's bridges whose controller reads `refusedSend` (CAN-8169).
+const mockSendRefusalReaders = new Set<number>();
 jest.mock('../remote-control/host/bridge-window', () => ({
   ...jest.requireActual<object>('../remote-control/host/bridge-window'),
+  resolveRemoteBridgeSender: (sender?: { id?: number }): string | null =>
+    typeof sender?.id === 'number' && mockRemoteSenders.has(sender.id)
+      ? 'controller-device'
+      : null,
+  remoteBridgeReadsSendRefusal: (sender?: { id?: number }): boolean =>
+    typeof sender?.id === 'number' && mockSendRefusalReaders.has(sender.id),
   remoteBridgeIsOneWindow: (sender?: { id?: number }): boolean =>
     typeof sender?.id === 'number' && mockOneWindowSenders.has(sender.id),
   remoteBridgeCommitGuard: (sender?: {
@@ -565,6 +581,8 @@ jest.mock('../remote-control/host/bridge-window', () => ({
   }): (() => boolean) | undefined => {
     if (typeof sender?.id !== 'number') return undefined;
     const senderId = sender.id;
+    const remote = mockRemoteSenders.get(senderId);
+    if (remote) return remote;
     const record = mockOneWindowSenders.get(senderId);
     if (!record) return undefined;
     return () => mockOneWindowSenders.get(senderId) === record && record();
@@ -743,6 +761,7 @@ const mockHoldLocalSendForWorktreeSetup = jest.fn(
 const mockAnswerPendingQuestion = jest.fn().mockResolvedValue(false);
 const mockEnsureChatForTrustedSend = jest.fn().mockResolvedValue(undefined);
 const mockCommitAutomationStartBanner = jest.fn().mockResolvedValue(undefined);
+const mockRepairAcceptedUserPrompt = jest.fn().mockResolvedValue(undefined);
 const mockRunWithScopeActivity = jest.fn(
   async (
     _scope: { projectId: string; worktreeId: string },
@@ -905,6 +924,9 @@ jest.mock('../services/chat-state-service', () => ({
     get commitAutomationStartBanner() {
       return mockCommitAutomationStartBanner;
     },
+    get repairAcceptedUserPrompt() {
+      return mockRepairAcceptedUserPrompt;
+    },
     get editRetainedTerminalAgentInput() {
       return mockEditRetainedTerminalAgentInput;
     },
@@ -1036,15 +1058,23 @@ import type {
   ProviderEventInput,
 } from '../services/chat-state-service';
 import {
+  CANOPY_ACCEPTED_CLAIMS_CHAT_START_FIELD,
+  CANOPY_ACCEPTED_STAGED_PROMPT_FIELD,
+  CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
   DEFAULT_HIDE_ANTHROPIC_NAV,
   IPC_CHANNELS,
+  initAgentModels,
+  initAiGatewayModels,
   initClaudeModels,
   initCodexModels,
   initOllamaModels,
+  PIPELINE_EDITOR_PROJECT_ID,
+  PIPELINE_EDITOR_WORKTREE_ID,
 } from '@canopy/desktop-shared/types';
 import { registerIpcHandler } from '../ipc/register';
 import {
   getOrCreateSession,
+  isProviderChangeAllowed,
   sessionHasActiveTurnOrNativeWork,
   chatHasNativeBackgroundWork,
   shouldRecreateSessionOnNextTurn,
@@ -1060,10 +1090,30 @@ import { clearUsageLimitedChat } from '../lib/usage-limited-chats-registry';
 import { sendToWindow, sendToWindowDetailed } from '../lib/window-send';
 import { readPersistedChatDispatchMetadata } from '../lib/chat-tabs-reader';
 import { getChatQueueService } from '../services/chat-queue-service';
+import { toIpcRejection } from '../ipc/app-error-rejection';
+import { AgentModelSelectionError } from '@canopy/execution-engine/lib/agent-model-selection';
+import {
+  REMOTE_AUTO_PROVIDER_REFUSAL,
+  REMOTE_SEND_PROVIDER_REFUSAL,
+  REMOTE_SEND_READ_REFUSAL,
+} from '../lib/remote-chat-settings';
 import type * as AuthPreflightModule from '../lib/auth-preflight';
 import { registerChatHandlers } from '../ipc/chat';
+import { approvePlanExit, denyPlanExit } from '../mcp/plan-pending-requests';
+import {
+  getDesktopChatWaits,
+  resetDesktopChatWaitsForTest,
+} from '../chat-waits/desktop-chat-waits';
+import { setChatStateCommandPort } from '../ipc/chat-state';
+import { CHAT_ANSWER_AUTHORIZATION_REVOKED_MESSAGE } from '../services/chat-dispatch-authorization';
+import { SplitLockError } from '../services/split-lock-service';
 import { backgroundHelperQueueTestExports } from '../lib/background-helper-queue';
 import { getStoppedTurnResumeService } from '../services/stopped-turn-resume-service';
+import {
+  chatDriver,
+  resetChatDriversForTests,
+} from '../remote-control/host/chat-drivers';
+import { cancelTransientRetryForChat } from '../lib/transient-error-retry-service';
 
 const mockedRegisterIpcHandler = jest.mocked(registerIpcHandler);
 const mockedGetOrCreateSession = jest.mocked(getOrCreateSession);
@@ -1331,6 +1381,7 @@ function makeWindowAccessors(
     getMainWindow,
     getAppAdvisorWindow: () => null,
     openAppAdvisorApprovalsSettings: jest.fn().mockResolvedValue(undefined),
+    openAppAdvisorWorkflowDraft: jest.fn().mockResolvedValue(undefined),
     openAppAdvisorWindow: openAppAdvisorWindowMock,
     ensureAppAdvisorWindow: ensureAppAdvisorWindowMock,
     closeAppAdvisorWindow: closeAppAdvisorWindowMock,
@@ -1488,6 +1539,862 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     expect(mockHoldLocalSendForWorktreeSetup).not.toHaveBeenCalled();
     expect(submit).not.toHaveBeenCalled();
     expect(mockedGetOrCreateSession).not.toHaveBeenCalled();
+  });
+
+  // CAN-8169: an older Remote Control window's send carries its own model
+  // and Auto. On a started chat it never moves the chat to another provider:
+  // it is refused with its draft handed back, before anything is saved or
+  // queued, including the Auto the host refused that window a moment before.
+  it("another device's send can't move a started chat to another provider (CAN-8169)", async () => {
+    mockReadChatTabsFile.mockResolvedValue({
+      version: 1,
+      activeTabId: 'chat',
+      tabs: [
+        {
+          id: 'chat',
+          title: 'Chat',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          kind: 'chat',
+          model: 'claude-sonnet-4-6',
+          providerType: 'cursor',
+          executionHarness: 'cursor',
+          messages: [
+            {
+              id: 'message-1',
+              role: 'user',
+              timestamp: 1,
+              blocks: [{ type: 'text', text: 'Hello' }],
+            },
+          ],
+        },
+      ],
+    });
+    const submit = jest.spyOn(getChatQueueService(), 'submit');
+    const sendMessage = getHandler(IPC_CHANNELS.chatSendMessage);
+    mockRemoteSenders.set(8, () => true);
+    mockSendRefusalReaders.add(8);
+    mockRemoteSenders.set(9, () => true);
+    try {
+      for (const [request, message] of [
+        [
+          { ...send, modelSelectionMode: 'auto' as const },
+          REMOTE_AUTO_PROVIDER_REFUSAL,
+        ],
+        [
+          { ...send, model: 'gpt-5.5', providerType: 'codex' as const },
+          REMOTE_SEND_PROVIDER_REFUSAL,
+        ],
+        [{ ...send, model: 'gpt-5.5' }, REMOTE_SEND_PROVIDER_REFUSAL],
+        // Claiming the saved provider and harness doesn't hide a model
+        // that runs elsewhere.
+        [
+          {
+            ...send,
+            model: 'gpt-5.5',
+            providerType: 'cursor' as const,
+            executionHarness: 'cursor' as const,
+          },
+          REMOTE_SEND_PROVIDER_REFUSAL,
+        ],
+      ] as const) {
+        await expect(
+          sendMessage({ sender: { id: 8 } }, request),
+        ).resolves.toEqual({
+          refusedSend: { code: 'remote_provider_move_refused', message },
+        });
+      }
+      expect(mockHoldLocalSendForWorktreeSetup).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
+      // A controller that doesn't read refusedSend (mobile, a browser, an
+      // older desktop) would take it for an accepted send and drop the
+      // draft: it gets a failed call instead, and nothing is held or queued.
+      const mobileRefusal: unknown = await Promise.resolve(
+        sendMessage(
+          { sender: { id: 9 } },
+          { ...send, userMessageId: 'mobile-send', model: 'gpt-5.5' },
+        ),
+      ).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      // What the controller receives once the IPC layer converts it: the
+      // refusal's own code, whose fixed copy says how to recover.
+      const converted: unknown = JSON.parse(
+        toIpcRejection(IPC_CHANNELS.chatSendMessage, mobileRefusal).message,
+      );
+      expect(converted).toHaveProperty(
+        'appError.code',
+        'input.remote_provider_move_refused',
+      );
+      expect(JSON.stringify(converted)).toContain(
+        'Change the model or Auto on that computer, or start a new chat.',
+      );
+      expect(mockHoldLocalSendForWorktreeSetup).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
+      // A chat that can't be read refuses the send (fails closed) rather
+      // than reading as a missing chat, and a controller that reads
+      // refusedSend gets its draft back (CAN-8210).
+      mockReadChatTabsFile.mockRejectedValueOnce(new Error('disk read failed'));
+      await expect(
+        sendMessage(
+          { sender: { id: 8 } },
+          { ...send, userMessageId: 'unreadable', model: 'gpt-5.5' },
+        ),
+      ).resolves.toEqual({
+        refusedSend: {
+          code: 'remote_provider_move_refused',
+          message: REMOTE_SEND_READ_REFUSAL,
+        },
+      });
+      expect(mockHoldLocalSendForWorktreeSetup).not.toHaveBeenCalled();
+
+      // The provider is judged as dispatch derives it: a gateway model whose
+      // own provider is Codex, sent with the saved Claude harness and no
+      // provider, reads as Claude by its harness but would run on Codex.
+      initAiGatewayModels(
+        [
+          {
+            id: 'gateway-gpt',
+            label: 'Gateway GPT',
+            recommendedHarness: 'codex',
+            contextWindow: 128_000,
+            supportsPromptCaching: false,
+            supportedThinkingLevels: ['medium'],
+            toolSchemaProfile: 'standard',
+          },
+        ],
+        [
+          {
+            modelId: 'gateway-gpt',
+            gatewayId: 'openai/gateway-gpt',
+            family: 'openai',
+            recommendedHarness: 'codex',
+            gatewayOnly: true,
+            contextWindow: 128_000,
+            supportsPromptCaching: false,
+            supportedThinkingLevels: ['medium'],
+            toolSchemaProfile: 'standard',
+          },
+        ],
+      );
+      mockReadChatTabsFile.mockResolvedValue({
+        version: 1,
+        activeTabId: 'chat',
+        tabs: [
+          {
+            id: 'chat',
+            title: 'Chat',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            kind: 'chat',
+            model: 'claude-sonnet-4-6',
+            providerType: 'claude',
+            executionHarness: 'claude',
+            messages: [
+              {
+                id: 'message-1',
+                role: 'user',
+                timestamp: 1,
+                blocks: [{ type: 'text', text: 'Hello' }],
+              },
+            ],
+          },
+        ],
+      });
+      await expect(
+        sendMessage(
+          { sender: { id: 8 } },
+          {
+            ...send,
+            userMessageId: 'claude-harness-codex-model',
+            model: 'gateway-gpt',
+            executionHarness: 'claude' as const,
+          },
+        ),
+      ).resolves.toEqual({
+        refusedSend: {
+          code: 'remote_provider_move_refused',
+          message: REMOTE_SEND_PROVIDER_REFUSAL,
+        },
+      });
+      initAiGatewayModels([], []);
+      // An Auto send that also names a model runs that model when Auto
+      // picks nothing, so a Codex chat refuses one naming a Claude model.
+      mockReadChatTabsFile.mockResolvedValue({
+        version: 1,
+        activeTabId: 'chat',
+        tabs: [
+          {
+            id: 'chat',
+            title: 'Chat',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            kind: 'chat',
+            model: 'gpt-5.5',
+            providerType: 'codex',
+            executionHarness: 'codex',
+            messages: [
+              {
+                id: 'message-1',
+                role: 'user',
+                timestamp: 1,
+                blocks: [{ type: 'text', text: 'Hello' }],
+              },
+            ],
+          },
+        ],
+      });
+      await expect(
+        sendMessage(
+          { sender: { id: 8 } },
+          {
+            ...send,
+            userMessageId: 'auto-named-claude',
+            modelSelectionMode: 'auto' as const,
+            model: 'claude-sonnet-4-6',
+          },
+        ),
+      ).resolves.toEqual({
+        refusedSend: {
+          code: 'remote_provider_move_refused',
+          message: REMOTE_SEND_PROVIDER_REFUSAL,
+        },
+      });
+      expect(mockHoldLocalSendForWorktreeSetup).not.toHaveBeenCalled();
+
+      // On a started Claude chat, which Auto keeps on its provider, the
+      // saved model and Auto still send from another device, and Auto from
+      // this computer's own window: each reaches the host queue as sent.
+      mockReadChatTabsFile.mockResolvedValue({
+        version: 1,
+        activeTabId: 'chat',
+        tabs: [
+          {
+            id: 'chat',
+            title: 'Chat',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            kind: 'chat',
+            model: 'claude-sonnet-4-6',
+            providerType: 'claude',
+            executionHarness: 'claude',
+            messages: [
+              {
+                id: 'message-1',
+                role: 'user',
+                timestamp: 1,
+                blocks: [{ type: 'text', text: 'Hello' }],
+              },
+            ],
+          },
+        ],
+      });
+      for (const [event, request] of [
+        [
+          { sender: { id: 8 } },
+          {
+            ...send,
+            userMessageId: 'remote-saved-model',
+            model: 'claude-sonnet-4-6',
+            providerType: 'claude' as const,
+            executionHarness: 'claude' as const,
+          },
+        ],
+        [
+          { sender: { id: 8 } },
+          {
+            ...send,
+            userMessageId: 'remote-auto',
+            modelSelectionMode: 'auto' as const,
+          },
+        ],
+        [
+          undefined,
+          {
+            ...send,
+            userMessageId: 'local-auto',
+            modelSelectionMode: 'auto' as const,
+          },
+        ],
+      ] as const) {
+        submit.mockClear();
+        await expect(sendMessage(event, request)).resolves.not.toHaveProperty(
+          'refusedSend',
+        );
+        expect(submit).toHaveBeenCalledTimes(1);
+        expect(submit.mock.calls[0]?.[0]).toMatchObject(request);
+      }
+
+      // A bare Agent the chat is pinned to keeps that pin, so naming it
+      // again isn't a move.
+      initAgentModels([
+        {
+          id: 'agent_model_reviewer',
+          name: 'Reviewer',
+          baseModel: 'default',
+          instructions: '',
+          pluginSelections: {
+            collectionIds: [],
+            skillRefs: [],
+            pluginRefs: [],
+            mcpServerRefs: [],
+          },
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          available: true,
+        },
+      ]);
+      mockReadChatTabsFile.mockResolvedValue({
+        version: 1,
+        activeTabId: 'chat',
+        tabs: [
+          {
+            id: 'chat',
+            title: 'Chat',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            kind: 'chat',
+            model: 'agent_model_reviewer@gpt-5.5',
+            providerType: 'codex',
+            executionHarness: 'codex',
+            messages: [
+              {
+                id: 'message-1',
+                role: 'user',
+                timestamp: 1,
+                blocks: [{ type: 'text', text: 'Hello' }],
+              },
+            ],
+          },
+        ],
+      });
+      // A local Agent outside organization projects, which this suite's
+      // flag stand-in would otherwise turn on for every flag.
+      mockCursorFlagEnabled.mockReturnValue(false);
+      // The settings check lets the send through to its own Agent admission,
+      // which runs after it and refuses this fixture's Agent (the suite has
+      // no Agent definitions). A settings refusal answers refusedSend instead.
+      const agentSend: unknown = await Promise.resolve(
+        sendMessage(
+          { sender: { id: 8 } },
+          {
+            ...send,
+            userMessageId: 'remote-agent',
+            model: 'agent_model_reviewer',
+            providerType: 'codex' as const,
+          },
+        ),
+      ).catch((error: unknown) => error);
+      expect(agentSend).not.toHaveProperty('refusedSend');
+      expect(agentSend).toBeInstanceOf(AgentModelSelectionError);
+
+      // A bare Agent the chat isn't pinned to is refused whatever the saved
+      // harness, even OpenCode's, which would otherwise read it as OpenCode.
+      mockReadChatTabsFile.mockResolvedValue({
+        version: 1,
+        activeTabId: 'chat',
+        tabs: [
+          {
+            id: 'chat',
+            title: 'Chat',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            kind: 'chat',
+            model: 'gpt-5.5',
+            providerType: 'opencode',
+            executionHarness: 'opencode',
+            messages: [
+              {
+                id: 'message-1',
+                role: 'user',
+                timestamp: 1,
+                blocks: [{ type: 'text', text: 'Hello' }],
+              },
+            ],
+          },
+        ],
+      });
+      await expect(
+        sendMessage(
+          { sender: { id: 8 } },
+          {
+            ...send,
+            userMessageId: 'remote-other-agent',
+            model: 'agent_model_reviewer',
+          },
+        ),
+      ).resolves.toEqual({
+        refusedSend: {
+          code: 'remote_provider_move_refused',
+          message: REMOTE_SEND_PROVIDER_REFUSAL,
+        },
+      });
+    } finally {
+      mockCursorFlagEnabled.mockReturnValue(true);
+      initAiGatewayModels([], []);
+      initAgentModels([]);
+      mockReadChatTabsFile.mockReset();
+      mockRemoteSenders.delete(8);
+      mockRemoteSenders.delete(9);
+      mockSendRefusalReaders.delete(8);
+    }
+  });
+
+  // CAN-8210: another device's send is decided once, before it changes
+  // anything else. The decision reads the chat under the model-change lock
+  // and writes nothing; every effect then runs in its usual order.
+  it("refuses another device's Pipeline Editor send before it changes anything (CAN-7877 part 1b-5b-1)", async () => {
+    const sendMessage = getHandler(IPC_CHANNELS.chatSendMessage);
+    const cancelRetry = jest.mocked(cancelTransientRetryForChat);
+    const resume = getStoppedTurnResumeService();
+    const invalidate = jest.spyOn(resume, 'invalidateForNewTurn');
+    const editorSend = {
+      ...send,
+      projectId: PIPELINE_EDITOR_PROJECT_ID,
+      worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+      userMessageId: 'remote-editor-send',
+    };
+    mockRemoteSenders.set(8, () => true);
+    resetChatDriversForTests();
+    mockDispatchPipelineEditorChatMessage.mockClear();
+    cancelRetry.mockClear();
+    try {
+      // Refused before the workspace-root check: a degraded root still
+      // answers with this refusal, and the root is never read.
+      mockAssertCoworkChatRootPresent.mockClear();
+      mockAssertCoworkChatRootPresent.mockRejectedValueOnce(
+        new Error('The workspace settings are missing.'),
+      );
+      const refusal: unknown = await Promise.resolve(
+        sendMessage({ sender: { id: 8 } }, editorSend),
+      ).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(mockAssertCoworkChatRootPresent).not.toHaveBeenCalled();
+      // What the controller receives once the IPC layer converts it: the
+      // refusal's own code and its fixed copy.
+      const converted: unknown = JSON.parse(
+        toIpcRejection(IPC_CHANNELS.chatSendMessage, refusal).message,
+      );
+      expect(converted).toHaveProperty(
+        'appError.code',
+        'input.remote_pipeline_editor_refused',
+      );
+      expect(JSON.stringify(converted)).toContain(
+        'The Pipeline Editor takes messages only on this computer.',
+      );
+      mockAssertCoworkChatRootPresent.mockReset();
+      mockAssertCoworkChatRootPresent.mockResolvedValue(undefined);
+      // Either sentinel id alone names it.
+      await expect(
+        sendMessage(
+          { sender: { id: 8 } },
+          { ...editorSend, projectId: send.projectId },
+        ),
+      ).rejects.toThrow(
+        'The Pipeline Editor takes messages only on this computer.',
+      );
+      expect(mockDispatchPipelineEditorChatMessage).not.toHaveBeenCalled();
+      expect(cancelRetry).not.toHaveBeenCalled();
+      expect(invalidate).not.toHaveBeenCalled();
+      expect(chatDriver(editorSend.chatId)).toBeNull();
+
+      // This computer's own Pipeline Editor send is unchanged.
+      await expect(
+        sendMessage(
+          { sender: { id: 1 } },
+          { ...editorSend, userMessageId: 'local-editor-send' },
+        ),
+      ).resolves.toEqual({ disposition: 'dispatched' });
+      expect(mockDispatchPipelineEditorChatMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      invalidate.mockRestore();
+      resetChatDriversForTests();
+      mockRemoteSenders.delete(8);
+    }
+  });
+
+  it("decides another device's send once, before anything else (CAN-8210)", async () => {
+    const startedTab = (
+      model: string,
+      providerType: 'claude' | 'codex',
+    ): ChatTabsFile => ({
+      version: 1,
+      activeTabId: 'chat',
+      tabs: [
+        {
+          id: 'chat',
+          title: 'Chat',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          kind: 'chat',
+          model,
+          providerType,
+          executionHarness: providerType,
+          messages: [
+            {
+              id: 'message-1',
+              role: 'user',
+              timestamp: 1,
+              blocks: [{ type: 'text', text: 'Hello' }],
+            },
+          ],
+        },
+      ],
+    });
+    const sendMessage = getHandler(IPC_CHANNELS.chatSendMessage);
+    const submit = jest.spyOn(getChatQueueService(), 'submit');
+    const cancelRetry = jest.mocked(cancelTransientRetryForChat);
+    mockRemoteSenders.set(8, () => true);
+    mockSendRefusalReaders.add(8);
+    mockRemoteSenders.set(9, () => true);
+    resetChatDriversForTests();
+    const resume = getStoppedTurnResumeService();
+    const target = {
+      projectId: send.projectId,
+      worktreeId: send.worktreeId,
+      chatId: send.chatId,
+    };
+    try {
+      // A send within the saved provider is let through.
+      mockReadChatTabsFile.mockResolvedValue(
+        startedTab('claude-sonnet-4-6', 'claude'),
+      );
+      await expect(
+        sendMessage(
+          { sender: { id: 8 } },
+          {
+            ...send,
+            model: 'claude-haiku-4-5-20251001',
+            providerType: 'claude' as const,
+          },
+        ),
+      ).resolves.toEqual({ disposition: 'dispatched' });
+      expect(mockHoldLocalSendForWorktreeSetup).toHaveBeenCalledTimes(1);
+
+      // A refused send changes nothing first: the earlier turn's retry is
+      // cancelled before the decision (a worktree send's first step, as on
+      // develop), and the chat keeps its driver and Resume offer.
+      mockReadChatTabsFile.mockReset();
+      mockHoldLocalSendForWorktreeSetup.mockClear();
+      submit.mockClear();
+      cancelRetry.mockClear();
+      resetChatDriversForTests();
+      const offer = resume.beginOffer(target, 'stopped-turn');
+      resume.completeOffer(target, offer);
+      const order: string[] = [];
+      cancelRetry.mockImplementationOnce(() => {
+        order.push('retry-cancelled');
+        return false;
+      });
+      mockReadChatTabsFile.mockImplementation(() => {
+        order.push('decision-read');
+        return Promise.resolve(startedTab('claude-sonnet-4-6', 'claude'));
+      });
+      await expect(
+        sendMessage(
+          { sender: { id: 8 } },
+          {
+            ...send,
+            userMessageId: 'moves-provider',
+            model: 'gpt-5.5',
+            providerType: 'codex' as const,
+          },
+        ),
+      ).resolves.toEqual({
+        refusedSend: {
+          code: 'remote_provider_move_refused',
+          message: REMOTE_SEND_PROVIDER_REFUSAL,
+        },
+      });
+      expect(order).toEqual(['retry-cancelled', 'decision-read']);
+      expect(mockHoldLocalSendForWorktreeSetup).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
+      expect(chatDriver(send.chatId)).toBeNull();
+      expect(resume.completeOffer(target, offer)).toBe(true);
+
+      // A chat that can't be read refuses the send: refusedSend to a
+      // controller that reads it, a failed call to the rest.
+      mockReadChatTabsFile.mockReset();
+      mockReadChatTabsFile.mockRejectedValue(new Error('disk read failed'));
+      await expect(
+        sendMessage(
+          { sender: { id: 8 } },
+          { ...send, userMessageId: 'unreadable-capable', model: 'gpt-5.5' },
+        ),
+      ).resolves.toEqual({
+        refusedSend: {
+          code: 'remote_provider_move_refused',
+          message: REMOTE_SEND_READ_REFUSAL,
+        },
+      });
+      const failedCall: unknown = await Promise.resolve(
+        sendMessage(
+          { sender: { id: 9 } },
+          { ...send, userMessageId: 'unreadable-older', model: 'gpt-5.5' },
+        ),
+      ).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      // Its own error, not the provider-move copy, which would tell the
+      // person to change the model.
+      expect(failedCall).toEqual(new Error('disk read failed'));
+      expect(mockHoldLocalSendForWorktreeSetup).not.toHaveBeenCalled();
+
+      // A send the decision passes but a later check of the send body
+      // refuses (an active Claude terminal) has changed nothing: the decision
+      // writes nothing, and the pin runs after the body's checks. Nothing is
+      // written, held or queued.
+      mockReadChatTabsFile.mockReset();
+      mockReadChatTabsFile.mockResolvedValue(
+        startedTab('claude-sonnet-4-6', 'claude'),
+      );
+      mockHoldLocalSendForWorktreeSetup.mockClear();
+      submit.mockClear();
+      mockChatStateCommand.mockClear();
+      mockWriteChatTabsFile.mockClear();
+      mockClaudeTerminalGetState.mockReturnValue({ turnState: 'running' });
+      await expect(
+        sendMessage(
+          { sender: { id: 8 } },
+          {
+            ...send,
+            userMessageId: 'terminal-busy',
+            model: 'claude-haiku-4-5-20251001',
+            providerType: 'claude' as const,
+          },
+        ),
+      ).rejects.toThrow('Claude Code terminal mode is currently active');
+      mockClaudeTerminalGetState.mockReturnValue(undefined);
+      expect(mockChatStateCommand).not.toHaveBeenCalled();
+      expect(mockWriteChatTabsFile).not.toHaveBeenCalled();
+      expect(mockHoldLocalSendForWorktreeSetup).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
+
+      // A send that names no model and no Auto isn't decided, as CAN-8169
+      // leaves it, so it runs even when the chat can't be read.
+      mockReadChatTabsFile.mockReset();
+      mockReadChatTabsFile
+        .mockRejectedValueOnce(new Error('disk read failed'))
+        .mockResolvedValue(startedTab('claude-sonnet-4-6', 'claude'));
+      await expect(
+        sendMessage(
+          { sender: { id: 8 } },
+          { ...send, userMessageId: 'model-less' },
+        ),
+      ).resolves.not.toHaveProperty('refusedSend');
+      expect(mockHoldLocalSendForWorktreeSetup).toHaveBeenCalledTimes(1);
+
+      // Nor is a Pipeline Editor send: another device's is refused before
+      // any decision (CAN-7877 part 1b-5b-1).
+      mockReadChatTabsFile.mockReset();
+      mockReadChatTabsFile.mockResolvedValue(startedTab('gpt-5.5', 'codex'));
+      await expect(
+        sendMessage(
+          { sender: { id: 8 } },
+          {
+            ...send,
+            projectId: PIPELINE_EDITOR_PROJECT_ID,
+            worktreeId: PIPELINE_EDITOR_WORKTREE_ID,
+            userMessageId: 'pipeline-editor-send',
+            model: 'claude-haiku-4-5-20251001',
+            providerType: 'claude' as const,
+          },
+        ),
+      ).rejects.toThrow(
+        'The Pipeline Editor takes messages only on this computer.',
+      );
+    } finally {
+      resetChatDriversForTests();
+      mockReadChatTabsFile.mockReset();
+      mockRemoteSenders.delete(8);
+      mockRemoteSenders.delete(9);
+      mockSendRefusalReaders.delete(8);
+    }
+  });
+
+  // CAN-8210: every remote send's IDs are checked before it changes
+  // anything: a model-less send with a bad message ID leaves the Resume offer
+  // and the driver alone, and a decided send with a bad repo ID leaves the
+  // earlier turn's retry scheduled.
+  it("checks another device's send IDs before it changes anything (CAN-8210)", async () => {
+    const sendMessage = getHandler(IPC_CHANNELS.chatSendMessage);
+    const cancelRetry = jest.mocked(cancelTransientRetryForChat);
+    const resume = getStoppedTurnResumeService();
+    const target = {
+      projectId: send.projectId,
+      worktreeId: send.worktreeId,
+      chatId: send.chatId,
+    };
+    // This suite stubs the validators; here they refuse the bad IDs.
+    const validation = jest.requireMock<{
+      validateId: jest.Mock;
+      validateOptionalRepoId: jest.Mock;
+    }>('../lib/validation');
+    const refuse = (value: unknown, label: unknown): void => {
+      if (typeof value === 'string' && value.startsWith('../'))
+        throw new Error(`Invalid ${String(label)}`);
+    };
+    validation.validateId.mockImplementation(refuse);
+    validation.validateOptionalRepoId.mockImplementation(refuse);
+    mockRemoteSenders.set(8, () => true);
+    mockSendRefusalReaders.add(8);
+    resetChatDriversForTests();
+    try {
+      const offer = resume.beginOffer(target, 'stopped-turn');
+      resume.completeOffer(target, offer);
+      await expect(
+        sendMessage(
+          { sender: { id: 8 } },
+          { ...send, userMessageId: '../bad-id' },
+        ),
+      ).rejects.toThrow('Invalid userMessageId');
+      expect(chatDriver(send.chatId)).toBeNull();
+      expect(resume.completeOffer(target, offer)).toBe(true);
+
+      cancelRetry.mockClear();
+      await expect(
+        sendMessage(
+          { sender: { id: 8 } },
+          {
+            ...send,
+            userMessageId: 'bad-repo',
+            selectedRepoId: '../bad-repo',
+            model: 'claude-haiku-4-5-20251001',
+            providerType: 'claude' as const,
+          },
+        ),
+      ).rejects.toThrow('Invalid selectedRepoId');
+      expect(cancelRetry).not.toHaveBeenCalled();
+    } finally {
+      validation.validateId.mockReset();
+      validation.validateOptionalRepoId.mockReset();
+      resetChatDriversForTests();
+      mockRemoteSenders.delete(8);
+      mockSendRefusalReaders.delete(8);
+    }
+  });
+
+  // CAN-8210: another device's send pins its model in the send body, after
+  // the body's checks, as a remote model change: only while the device's
+  // pairing holds, and its write carries the provider it read, so a chat that
+  // moved or started since refuses it before the pin's other effects.
+  it("pins another device's send as a remote model change, after the send body's checks (CAN-8210)", async () => {
+    const sendMessage = getHandler(IPC_CHANNELS.chatSendMessage);
+    const emptyTab: ChatTabsFile = {
+      version: 1,
+      activeTabId: 'chat',
+      tabs: [
+        {
+          id: 'chat',
+          title: 'Chat',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          kind: 'chat',
+          model: 'gpt-5.5',
+          providerType: 'codex',
+          executionHarness: 'codex',
+          messages: [],
+        },
+      ],
+    };
+    // The pin resolver returns a route only for a bare inheriting Agent;
+    // this suite can't admit one, so it hands the pin that route directly.
+    const pin = jest
+      .spyOn(
+        jest.requireMock<typeof AgentDefaultModelModule>(
+          '../agents/agent-default-model',
+        ),
+        'resolveSendModelPin',
+      )
+      .mockResolvedValue('claude-haiku-4-5-20251001');
+    let paired = true;
+    mockRemoteSenders.set(8, () => paired);
+    mockSendRefusalReaders.add(8);
+    const agentSend = {
+      ...send,
+      userMessageId: 'remote-agent-pin',
+      model: 'agent_model_reviewer',
+      providerType: 'claude' as const,
+    };
+    try {
+      // Paired, the pin's write carries the pairing and the provider it was
+      // decided on, and refuses a move of a chat that started meanwhile.
+      mockReadChatTabsFile.mockResolvedValue(emptyTab);
+      mockChatStateCommand.mockClear();
+      await Promise.resolve(
+        sendMessage({ sender: { id: 8 } }, agentSend),
+      ).catch(() => undefined);
+      const [written, writeOptions] = mockChatStateCommand.mock.calls[0] ?? [];
+      expect(written).toMatchObject({ command: { type: 'chat.set_model' } });
+      expect(writeOptions?.canCommitSettings).toBeDefined();
+      expect(writeOptions).toMatchObject({
+        expectedProviderType: 'codex',
+        requireProviderSwitchConfirmation: true,
+      });
+
+      // That write refused as it publishes (the chat started or moved, or
+      // the pairing went): the pin stops there. No queued hook is rerouted,
+      // and nothing is held or queued.
+      mockChatStateCommand.mockClear();
+      updateQueuedHookChatModelMock.mockClear();
+      mockHoldLocalSendForWorktreeSetup.mockClear();
+      mockChatStateCommand.mockResolvedValueOnce({
+        commandId: 'refused',
+        revision: 1,
+        outcome: 'rejected',
+        reason: 'The chat changed.',
+      });
+      await expect(
+        sendMessage({ sender: { id: 8 } }, agentSend),
+      ).rejects.toThrow("Couldn't start");
+      expect(mockChatStateCommand).toHaveBeenCalledTimes(1);
+      expect(updateQueuedHookChatModelMock).not.toHaveBeenCalled();
+      expect(mockHoldLocalSendForWorktreeSetup).not.toHaveBeenCalled();
+
+      // The pairing goes after the decision, as the pin reads the chat: the
+      // pin writes nothing, and the send is refused as unpaired.
+      mockChatStateCommand.mockClear();
+      mockReadChatTabsFile.mockReset();
+      mockReadChatTabsFile
+        .mockResolvedValueOnce(emptyTab)
+        .mockImplementation(() => {
+          paired = false;
+          return Promise.resolve(emptyTab);
+        });
+      await expect(
+        sendMessage({ sender: { id: 8 } }, agentSend),
+      ).rejects.toThrow(/no longer authorizes/i);
+      expect(mockChatStateCommand).not.toHaveBeenCalled();
+
+      // A split worktree refuses the send before the pin.
+      paired = true;
+      mockReadChatTabsFile.mockReset();
+      mockReadChatTabsFile.mockResolvedValue(emptyTab);
+      mockChatStateCommand.mockClear();
+      const splitLock = jest
+        .spyOn(
+          jest.requireActual<typeof SplitLockServiceModule>(
+            '../services/split-lock-service',
+          ),
+          'assertNotSplitLocked',
+        )
+        .mockImplementation((workspaceId, worktreeId, operation) => {
+          throw new SplitLockError('locked', {
+            workspaceId,
+            worktreeId,
+            operation,
+          });
+        });
+      try {
+        await expect(
+          sendMessage({ sender: { id: 8 } }, agentSend),
+        ).rejects.toBeInstanceOf(SplitLockError);
+      } finally {
+        splitLock.mockRestore();
+      }
+      expect(mockChatStateCommand).not.toHaveBeenCalled();
+    } finally {
+      pin.mockRestore();
+      mockReadChatTabsFile.mockReset();
+      mockRemoteSenders.delete(8);
+      mockSendRefusalReaders.delete(8);
+    }
   });
 
   it('refuses a remote chat:send-message once its pairing is revoked before dispatch (CAN-7877)', async () => {
@@ -1827,7 +2734,7 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     }
   });
 
-  it('defers notifyCanonicalChatStarted on guarded native sends until after provider handoff (CAN-7877)', async () => {
+  it('fires notifyCanonicalChatStarted on guarded native sends only after the acceptance write claims the chat start (CAN-7877)', async () => {
     mockNotifyCanonicalChatStarted.mockReset().mockResolvedValue(undefined);
     let paired = true;
     let sessionCreated = false;
@@ -1866,18 +2773,58 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       expect(sendMessage).not.toHaveBeenCalled();
       expect(mockNotifyCanonicalChatStarted).not.toHaveBeenCalled();
 
-      // When pairing stays valid through provider handoff, notifyCanonicalChatStarted
-      // fires after session.sendMessage succeeds.
+      // When pairing stays valid through provider handoff, the acceptance
+      // write claims the chat start, and only then does the watcher fire.
       paired = true;
       mockAssertCoworkChatRootPresent.mockResolvedValue(undefined);
       const order: string[] = [];
       const acceptedSendMessage = jest.fn(() => {
         order.push('sendMessage');
       });
+      mockIngestProviderEventWithResult.mockImplementation(async (input) => {
+        if (
+          isRecord(input.data) &&
+          input.data[CANOPY_ACCEPTED_CLAIMS_CHAT_START_FIELD] === true
+        ) {
+          order.push('accepted-claims-start');
+          return {
+            outcome: 'applied',
+            newChatStartedAt: '2026-11-26T00:00:00.000Z',
+          };
+        }
+        return ingestResultFromOutcome(input);
+      });
       mockNotifyCanonicalChatStarted.mockImplementation(() => {
         order.push('notifyCanonicalChatStarted');
         return Promise.resolve();
       });
+      // A prompt sent into a disposed session never runs, so its acceptance
+      // does not claim the chat start.
+      let disposed = false;
+      mockedGetOrCreateSession.mockResolvedValueOnce({
+        ...makeMockSession(),
+        sendMessage: jest.fn(() => {
+          order.push('sendMessage');
+          disposed = true;
+        }),
+        isDisposed: () => disposed,
+      });
+      await getHandler(IPC_CHANNELS.chatSendMessage)(
+        { sender: { id: 81 } },
+        {
+          ...send,
+          userMessageId: 'native-disposed-handoff',
+          startsNewTrackedChat: true,
+        },
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(order).toContain('sendMessage');
+      expect(order).not.toContain('accepted-claims-start');
+      expect(order).not.toContain('notifyCanonicalChatStarted');
+      order.length = 0;
+      // No provider ends the disposed session's turn here; free the chat.
+      getChatQueueService().resetForTests();
+
       mockedGetOrCreateSession.mockResolvedValueOnce({
         ...makeMockSession(),
         sendMessage: acceptedSendMessage,
@@ -1890,15 +2837,22 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
           startsNewTrackedChat: true,
         },
       );
-      expect(order).toEqual(['sendMessage', 'notifyCanonicalChatStarted']);
+      expect(order).toEqual([
+        'sendMessage',
+        'accepted-claims-start',
+        'notifyCanonicalChatStarted',
+      ]);
     } finally {
+      mockIngestProviderEventWithResult.mockImplementation(
+        ingestResultFromOutcome,
+      );
       mockAssertCoworkChatRootPresent.mockResolvedValue(undefined);
       mockNotifyCanonicalChatStarted.mockReset().mockResolvedValue(undefined);
       mockOneWindowSenders.delete(81);
     }
   });
 
-  it('keeps :accepted, blocks replay, and retries a failed deferred prompt commit across local, portal, and cowork guarded sends (CAN-7877)', async () => {
+  it('writes a guarded prompt only with :accepted, retries the whole acceptance before output, and repairs a replayed accepted send across local, portal, and cowork (CAN-7877)', async () => {
     const resolveWorktree = await import('../lib/resolve-worktree');
     const { sendWorktreeChatMessage } =
       await import('../services/chat-service');
@@ -1926,9 +2880,59 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       Promise.resolve(committedMutations.has(mutationId)),
     );
     mockOneWindowSenders.set(82, () => true);
+    // The first acceptance write fails: nothing is durable, not even :accepted.
+    const failFirstAcceptance = (
+      userMessageId: string,
+      order: string[],
+    ): { attempts: () => number; stagedPrompts: unknown[] } => {
+      let attempts = 0;
+      const stagedPrompts: unknown[] = [];
+      mockIngestProviderEvent.mockImplementation((input) => {
+        if (input.mutationId === `${send.chatId}:${userMessageId}:accepted`) {
+          attempts += 1;
+          order.push(`accepted-${attempts}`);
+          stagedPrompts.push(
+            isRecord(input.data)
+              ? input.data[CANOPY_ACCEPTED_STAGED_PROMPT_FIELD]
+              : undefined,
+          );
+          if (attempts === 1)
+            return Promise.reject(new Error('transient sqlite busy'));
+        } else if (input.mutationId?.includes(':provider:')) {
+          order.push('provider-event');
+        }
+        if (input.mutationId) committedMutations.add(input.mutationId);
+        return Promise.resolve(true);
+      });
+      return { attempts: () => attempts, stagedPrompts };
+    };
+    const expectStagedPrompt = (
+      stagedPrompts: unknown[],
+      userMessageId: string,
+    ): void => {
+      expect(stagedPrompts).toHaveLength(2);
+      for (const prompt of stagedPrompts)
+        expect(prompt).toMatchObject({
+          type: 'canopy_user_prompt',
+          canopy_turn_user_message_id: userMessageId,
+        });
+      expect(
+        mockIngestProviderEvent.mock.calls.some(
+          ([input]) =>
+            input.mutationId === `${send.chatId}:${userMessageId}:user-prompt`,
+        ),
+      ).toBe(false);
+    };
+    const assistant = {
+      type: 'assistant',
+      message: {
+        id: 'assistant-after-retry',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Delivered after retry' }],
+      },
+    };
     try {
-      // 1. Guarded local send: first prompt commit fails transiently, :accepted still commits,
-      //    replay returns already_accepted without calling sendMessage again, and the next provider event retries the prompt.
+      // 1. Guarded local send.
       let localOnEvent: ((data: unknown) => void | Promise<void>) | undefined;
       const localSendMessage = jest.fn();
       mockedGetOrCreateSession.mockImplementationOnce((_opts, onEvent) => {
@@ -1938,32 +2942,27 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
           sendMessage: localSendMessage,
         });
       });
-      let localPromptAttempts = 0;
-      mockIngestProviderEvent.mockImplementation((input) => {
-        if (
-          input.mutationId === `${send.chatId}:local-staged-retry:user-prompt`
-        ) {
-          localPromptAttempts += 1;
-          if (localPromptAttempts === 1) {
-            return Promise.reject(new Error('transient sqlite busy'));
-          }
-        }
-        if (input.mutationId) committedMutations.add(input.mutationId);
-        return Promise.resolve(true);
-      });
-      mockIngestProviderEventWithResult.mockClear();
+      const localOrder: string[] = [];
+      const local = failFirstAcceptance('local-staged-retry', localOrder);
+      mockIngestProviderEvent.mockClear();
       await getHandler(IPC_CHANNELS.chatSendMessage)(
         { sender: { id: 82 } },
         { ...send, userMessageId: 'local-staged-retry' },
       );
       expect(localSendMessage).toHaveBeenCalledTimes(1);
-      expect(localPromptAttempts).toBe(1);
+      expect(local.attempts()).toBe(1);
       expect(
         committedMutations.has(`${send.chatId}:local-staged-retry:accepted`),
-      ).toBe(true);
-      expect(
-        committedMutations.has(`${send.chatId}:local-staged-retry:user-prompt`),
       ).toBe(false);
+      await localOnEvent?.(assistant);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(localOrder).toEqual([
+        'accepted-1',
+        'accepted-2',
+        'provider-event',
+      ]);
+      expectStagedPrompt(local.stagedPrompts, 'local-staged-retry');
+      mockRepairAcceptedUserPrompt.mockClear();
       await expect(
         getHandler(IPC_CHANNELS.chatSendMessage)(
           { sender: { id: 82 } },
@@ -1971,23 +2970,13 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         ),
       ).resolves.toEqual({ disposition: 'already_accepted' });
       expect(localSendMessage).toHaveBeenCalledTimes(1);
-      expect(localOnEvent).toBeDefined();
-      await localOnEvent?.({
-        type: 'assistant',
-        message: {
-          id: 'local-assistant-1',
-          role: 'assistant',
-          content: [{ type: 'text', text: 'Delivered after retry' }],
-        },
-      });
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(localPromptAttempts).toBe(2);
-      expect(
-        committedMutations.has(`${send.chatId}:local-staged-retry:user-prompt`),
-      ).toBe(true);
-      expect(mockIngestProviderEventWithResult).toHaveBeenCalled();
+      expect(mockRepairAcceptedUserPrompt).toHaveBeenCalledWith(
+        expect.objectContaining({ userMessageId: 'local-staged-retry' }),
+        expect.objectContaining({ type: 'canopy_user_prompt' }),
+        expect.any(Function),
+      );
 
-      // 2. Guarded portal send: same guarantee for :accepted, replay dedupe, and prompt retry.
+      // 2. Guarded portal send.
       getChatQueueService().resetForTests();
       let portalOnEvent: ((data: unknown) => void | Promise<void>) | undefined;
       const portalSendMessage = jest.fn();
@@ -1998,71 +2987,48 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
           sendMessage: portalSendMessage,
         });
       });
-      let portalPromptAttempts = 0;
-      mockIngestProviderEvent.mockImplementation((input) => {
-        if (
-          input.mutationId === `${send.chatId}:portal-staged-retry:user-prompt`
-        ) {
-          portalPromptAttempts += 1;
-          if (portalPromptAttempts === 1) {
-            return Promise.reject(new Error('transient portal sqlite busy'));
-          }
-        }
-        if (input.mutationId) committedMutations.add(input.mutationId);
-        return Promise.resolve(true);
+      const portalOrder: string[] = [];
+      const portal = failFirstAcceptance('portal-staged-retry', portalOrder);
+      mockIngestProviderEvent.mockClear();
+      const portalSend = {
+        ...send,
+        userMessageId: 'portal-staged-retry',
+        text: 'Portal retry test',
+      };
+      await sendWorktreeChatMessage(portalSend, {
+        getWindow: () => null,
+        canCommit: () => true,
       });
-      mockIngestProviderEventWithResult.mockClear();
-      await sendWorktreeChatMessage(
-        {
-          ...send,
-          userMessageId: 'portal-staged-retry',
-          text: 'Portal retry test',
-        },
-        { getWindow: () => null, canCommit: () => true },
-      );
       expect(portalSendMessage).toHaveBeenCalledTimes(1);
-      expect(portalPromptAttempts).toBe(1);
+      expect(portal.attempts()).toBe(1);
       expect(
         committedMutations.has(`${send.chatId}:portal-staged-retry:accepted`),
-      ).toBe(true);
-      expect(
-        committedMutations.has(
-          `${send.chatId}:portal-staged-retry:user-prompt`,
-        ),
       ).toBe(false);
+      await portalOnEvent?.(assistant);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(portalOrder).toEqual([
+        'accepted-1',
+        'accepted-2',
+        'provider-event',
+      ]);
+      expectStagedPrompt(portal.stagedPrompts, 'portal-staged-retry');
       getChatQueueService().resetForTests();
+      mockRepairAcceptedUserPrompt.mockClear();
       await expect(
-        sendWorktreeChatMessage(
-          {
-            ...send,
-            userMessageId: 'portal-staged-retry',
-            text: 'Portal retry test',
-          },
-          { getWindow: () => null, canCommit: () => true },
-        ),
+        sendWorktreeChatMessage(portalSend, {
+          getWindow: () => null,
+          canCommit: () => true,
+        }),
       ).resolves.toEqual({ ok: true, chatId: send.chatId });
       expect(portalSendMessage).toHaveBeenCalledTimes(1);
-      expect(portalOnEvent).toBeDefined();
-      await portalOnEvent?.({
-        type: 'assistant',
-        message: {
-          id: 'portal-assistant-1',
-          role: 'assistant',
-          content: [{ type: 'text', text: 'Portal delivered after retry' }],
-        },
-      });
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(portalPromptAttempts).toBe(2);
-      expect(
-        committedMutations.has(
-          `${send.chatId}:portal-staged-retry:user-prompt`,
-        ),
-      ).toBe(true);
-      expect(mockIngestProviderEventWithResult).toHaveBeenCalled();
+      expect(mockRepairAcceptedUserPrompt).toHaveBeenCalledWith(
+        expect.objectContaining({ userMessageId: 'portal-staged-retry' }),
+        expect.objectContaining({ type: 'canopy_user_prompt' }),
+        expect.any(Function),
+      );
 
-      // 3. Guarded cowork/native send in ipc/chat.ts: failed deferred prompt write after
-      //    turnRun.accepted() does not fail the IPC or ack org memory as send_failed, still
-      //    commits :accepted, blocks replay, and retries on the next provider event.
+      // 3. Guarded cowork/native send in ipc/chat.ts: the failed acceptance
+      //    does not fail the IPC or ack org memory as send_failed.
       getChatQueueService().resetForTests();
       mockMemoryAckDelivered.mockClear();
       mockMemoryAckDropped.mockClear();
@@ -2092,20 +3058,9 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
           sendMessage: coworkSendMessage,
         });
       });
-      let coworkPromptAttempts = 0;
-      mockIngestProviderEvent.mockImplementation((input) => {
-        if (
-          input.mutationId === `${send.chatId}:cowork-staged-retry:user-prompt`
-        ) {
-          coworkPromptAttempts += 1;
-          if (coworkPromptAttempts === 1) {
-            return Promise.reject(new Error('transient cowork sqlite busy'));
-          }
-        }
-        if (input.mutationId) committedMutations.add(input.mutationId);
-        return Promise.resolve(true);
-      });
-      mockIngestProviderEventWithResult.mockClear();
+      const coworkOrder: string[] = [];
+      const cowork = failFirstAcceptance('cowork-staged-retry', coworkOrder);
+      mockIngestProviderEvent.mockClear();
       const coworkSend = {
         ...send,
         projectId: 'cowork-default',
@@ -2119,17 +3074,37 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         ),
       ).resolves.toEqual({ disposition: 'dispatched' });
       expect(coworkSendMessage).toHaveBeenCalledTimes(1);
-      expect(coworkPromptAttempts).toBe(1);
+      expect(coworkSendMessage).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ userInitiatedTurn: true }),
+      );
+      expect(cowork.attempts()).toBe(1);
       expect(mockMemoryAckDropped).not.toHaveBeenCalled();
       expect(mockMemoryAckDelivered).toHaveBeenCalledWith('org-1', 'search-1');
       expect(
         committedMutations.has(`${send.chatId}:cowork-staged-retry:accepted`),
-      ).toBe(true);
-      expect(
-        committedMutations.has(
-          `${send.chatId}:cowork-staged-retry:user-prompt`,
-        ),
       ).toBe(false);
+      // The renderer hears of the acceptance only once it is durable, and
+      // only once, from the retry that commits it.
+      const coworkAcceptedPushes = (): number =>
+        mockedSendToWindow.mock.calls.filter(
+          ([, , payload]) =>
+            isRecord(payload) &&
+            isRecord(payload.data) &&
+            payload.data.type === CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE &&
+            payload.data.canopy_turn_user_message_id === 'cowork-staged-retry',
+        ).length;
+      expect(coworkAcceptedPushes()).toBe(0);
+      await coworkOnEvent?.(assistant);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(coworkAcceptedPushes()).toBe(1);
+      expect(coworkOrder).toEqual([
+        'accepted-1',
+        'accepted-2',
+        'provider-event',
+      ]);
+      expectStagedPrompt(cowork.stagedPrompts, 'cowork-staged-retry');
+      mockRepairAcceptedUserPrompt.mockClear();
       await expect(
         getHandler(IPC_CHANNELS.chatSendMessage)(
           { sender: { id: 82 } },
@@ -2137,23 +3112,11 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         ),
       ).resolves.toEqual({ disposition: 'already_accepted' });
       expect(coworkSendMessage).toHaveBeenCalledTimes(1);
-      expect(coworkOnEvent).toBeDefined();
-      await coworkOnEvent?.({
-        type: 'assistant',
-        message: {
-          id: 'cowork-assistant-1',
-          role: 'assistant',
-          content: [{ type: 'text', text: 'Cowork delivered after retry' }],
-        },
-      });
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(coworkPromptAttempts).toBe(2);
-      expect(
-        committedMutations.has(
-          `${send.chatId}:cowork-staged-retry:user-prompt`,
-        ),
-      ).toBe(true);
-      expect(mockIngestProviderEventWithResult).toHaveBeenCalled();
+      expect(mockRepairAcceptedUserPrompt).toHaveBeenCalledWith(
+        expect.objectContaining({ userMessageId: 'cowork-staged-retry' }),
+        expect.objectContaining({ type: 'canopy_user_prompt' }),
+        expect.any(Function),
+      );
     } finally {
       mockPrepareOrgMemory.mockResolvedValue(null);
       mockHasMutation.mockResolvedValue(false);
@@ -2277,7 +3240,7 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     }
   });
 
-  it('commits the deferred local user prompt before provider output that arrives during post-handoff bookkeeping awaits (CAN-7877)', async () => {
+  it('commits the guarded local acceptance, with its prompt, before provider output that arrives during post-handoff bookkeeping awaits (CAN-7877)', async () => {
     const rootMigrationNotice =
       await import('../lib/root-migration-chat-notice');
     let releaseDelivered: (() => void) | undefined;
@@ -2308,9 +3271,14 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     });
     const order: string[] = [];
     mockIngestProviderEvent.mockImplementation((input) => {
-      if (input.mutationId === `${send.chatId}:staged-order-race:user-prompt`) {
+      if (input.mutationId === `${send.chatId}:staged-order-race:user-prompt`)
         order.push('user-prompt');
-      }
+      if (
+        input.mutationId === `${send.chatId}:staged-order-race:accepted` &&
+        isRecord(input.data) &&
+        isRecord(input.data[CANOPY_ACCEPTED_STAGED_PROMPT_FIELD])
+      )
+        order.push('accepted-with-prompt');
       return Promise.resolve(true);
     });
     mockIngestProviderEventWithResult.mockImplementation((input) => {
@@ -2341,7 +3309,7 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         },
       });
       await new Promise((resolve) => setImmediate(resolve));
-      expect(order).toEqual(['user-prompt', 'provider-event']);
+      expect(order).toEqual(['accepted-with-prompt', 'provider-event']);
       releaseDelivered?.();
       await expect(sendPromise).resolves.toEqual({ disposition: 'dispatched' });
     } finally {
@@ -2352,6 +3320,72 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         ingestResultFromOutcome,
       );
       mockOneWindowSenders.delete(84);
+    }
+  });
+
+  it('announces a guarded queued prompt once when its funded credit retry finds :accepted already durable (CAN-7877)', async () => {
+    const { dispatchHostQueuedWorktreeChatMessage } =
+      await import('../services/chat-service');
+    const userMessageId = 'credit-retry-announce';
+    const durable = new Set<string>();
+    mockHasMutation.mockImplementation((_scope, mutationId) =>
+      Promise.resolve(durable.has(mutationId)),
+    );
+    // A repeated mutation id is deduplicated: nothing is written again.
+    mockIngestProviderEvent.mockImplementation((input) => {
+      if (input.mutationId === undefined) return Promise.resolve(true);
+      if (durable.has(input.mutationId)) return Promise.resolve(false);
+      durable.add(input.mutationId);
+      return Promise.resolve(true);
+    });
+    const authorization = (): AuthorizedChatDispatch => ({
+      authorizationToken: Symbol('authorization'),
+      scope: {
+        projectId: send.projectId,
+        worktreeId: send.worktreeId,
+        chatId: send.chatId,
+      },
+      dispatchOwner: Symbol('dispatch-owner'),
+      userMessageId,
+      operationEpoch: 0,
+      kind: 'ordinary',
+      canDispatch: () => true,
+    });
+    const promptAnnouncements = (): number =>
+      mockedSendToWindow.mock.calls.filter(
+        ([, , payload]) =>
+          isRecord(payload) &&
+          isRecord(payload.data) &&
+          payload.data.type === 'canopy_user_prompt' &&
+          payload.data.canopy_turn_user_message_id === userMessageId,
+      ).length;
+    const request = { ...send, userMessageId, text: 'Credit-held prompt' };
+    try {
+      await dispatchHostQueuedWorktreeChatMessage(
+        request,
+        'desktop',
+        true,
+        authorization(),
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(durable.has(`${send.chatId}:${userMessageId}:accepted`)).toBe(
+        true,
+      );
+      expect(promptAnnouncements()).toBe(1);
+      // The funded retry reuses the refused prompt's identity.
+      await dispatchHostQueuedWorktreeChatMessage(
+        request,
+        'desktop',
+        true,
+        authorization(),
+        { creditRetryAttemptId: 'funded-retry-1' },
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(mockedGetOrCreateSession).toHaveBeenCalledTimes(2);
+      expect(promptAnnouncements()).toBe(1);
+    } finally {
+      mockIngestProviderEvent.mockResolvedValue(true);
+      mockHasMutation.mockResolvedValue(false);
     }
   });
 
@@ -2880,7 +3914,8 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         ),
       ).toHaveLength(0);
 
-      // 4. Authorized guarded send writes banner after handoff, right before prompt ingest.
+      // 4. Authorized guarded send writes banner after handoff, right before
+      //    the acceptance that carries its prompt.
       const order: string[] = [];
       const sendMessageAllowed = jest.fn(() => {
         order.push('provider-handoff');
@@ -2890,11 +3925,14 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         return Promise.resolve();
       });
       mockIngestProviderEvent.mockImplementation((input) => {
-        if (
-          input.mutationId === `${send.chatId}:auto-worktree-ok:user-prompt`
-        ) {
+        if (input.mutationId === `${send.chatId}:auto-worktree-ok:user-prompt`)
           order.push('user-prompt');
-        }
+        if (
+          input.mutationId === `${send.chatId}:auto-worktree-ok:accepted` &&
+          isRecord(input.data) &&
+          isRecord(input.data[CANOPY_ACCEPTED_STAGED_PROMPT_FIELD])
+        )
+          order.push('accepted-with-prompt');
         return Promise.resolve(true);
       });
       mockedGetOrCreateSession.mockResolvedValueOnce({
@@ -2918,7 +3956,7 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         expect(order).toEqual([
           'provider-handoff',
           'automation-banner',
-          'user-prompt',
+          'accepted-with-prompt',
         ]);
       } finally {
         mockIngestProviderEvent.mockResolvedValue(true);
@@ -2964,6 +4002,287 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     },
   );
 
+  // CAN-7868: another device's model change never names the harness lock.
+  // The saved chat decides it, so a started chat stays on its harness even
+  // when no session is live to check, unless the move is confirmed, an
+  // in-place switch that seeds the new provider with the transcript (Cursor
+  // to Codex, CAN-6445) included; and one unpaired while the change waited
+  // changes nothing.
+  it('a remote model change keeps a started chat on its saved harness unless the switch is confirmed (CAN-7868)', async () => {
+    const providerChange = jest.mocked(isProviderChangeAllowed);
+    // As the host checks it: a lock refuses any other harness.
+    providerChange.mockImplementation(
+      (_projectId, _worktreeId, _chatId, _model, locked, requested) =>
+        locked === undefined || locked === requested,
+    );
+    mockReadChatTabsFile.mockResolvedValue({
+      version: 1,
+      activeTabId: 'chat',
+      tabs: [
+        {
+          id: 'chat',
+          title: 'Chat',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          kind: 'chat',
+          model: 'claude-sonnet-4-6',
+          providerType: 'cursor',
+          executionHarness: 'cursor',
+          messages: [
+            {
+              id: 'message-1',
+              role: 'user',
+              timestamp: 1,
+              blocks: [{ type: 'text', text: 'Hello' }],
+            },
+          ],
+        },
+      ],
+    });
+    const change = {
+      projectId: 'proj',
+      worktreeId: 'worktree',
+      chatId: 'chat',
+      model: 'gpt-5.5',
+    };
+    const lockOf = (): unknown => providerChange.mock.lastCall?.[4];
+    const modelChange = getHandler(IPC_CHANNELS.chatModelChange);
+    let paired = true;
+    mockRemoteSenders.set(8, () => paired);
+    try {
+      // No lock in the request, or one naming the new harness: the saved
+      // chat's harness locks it, and the change is refused.
+      for (const request of [change, { ...change, lockedHarness: 'codex' }]) {
+        providerChange.mockClear();
+        mockChatStateCommand.mockClear();
+        await expect(modelChange({ sender: { id: 8 } }, request)).resolves.toBe(
+          false,
+        );
+        // Refused before the harness check: the provider changes.
+        expect(providerChange).not.toHaveBeenCalled();
+        expect(mockChatStateCommand).not.toHaveBeenCalled();
+      }
+      // A confirmed move lifts the lock, as the person's own confirm does,
+      // until the pairing is gone.
+      providerChange.mockClear();
+      paired = false;
+      await expect(
+        modelChange(
+          { sender: { id: 8 } },
+          { ...change, providerSwitchConfirmed: true },
+        ),
+      ).resolves.toBe(false);
+      expect(lockOf()).toBeUndefined();
+      expect(mockChatStateCommand).not.toHaveBeenCalled();
+      // Paired and confirmed, the move commits, carrying the pairing and the
+      // provider it was decided on into the write.
+      paired = true;
+      providerChange.mockClear();
+      mockChatStateCommand.mockClear();
+      await expect(
+        modelChange(
+          { sender: { id: 8 } },
+          { ...change, providerSwitchConfirmed: true },
+        ),
+      ).resolves.toBe(true);
+      expect(providerChange).toHaveBeenCalled();
+      expect(lockOf()).toBeUndefined();
+      const [written, writeOptions] = mockChatStateCommand.mock.calls[0] ?? [];
+      expect(written).toMatchObject({
+        command: { type: 'chat.set_model', model: 'gpt-5.5' },
+      });
+      expect(writeOptions).toMatchObject({ expectedProviderType: 'cursor' });
+      expect(writeOptions?.canCommitSettings).toBeDefined();
+      expect(writeOptions?.requireProviderSwitchConfirmation).toBeUndefined();
+      // A refusal as the write publishes answers false, not an error.
+      mockChatStateCommand.mockResolvedValueOnce({
+        commandId: 'refused',
+        revision: 1,
+        outcome: 'rejected',
+        reason: 'The paired session no longer authorizes this change.',
+      });
+      await expect(
+        modelChange(
+          { sender: { id: 8 } },
+          { ...change, providerSwitchConfirmed: true },
+        ),
+      ).resolves.toBe(false);
+      // A chat removed before the write commits saved nothing: that answers
+      // false too, not success.
+      mockChatStateCommand.mockResolvedValueOnce({
+        commandId: 'removed',
+        revision: 1,
+        outcome: 'already_applied',
+      });
+      await expect(
+        modelChange(
+          { sender: { id: 8 } },
+          { ...change, providerSwitchConfirmed: true },
+        ),
+      ).resolves.toBe(false);
+      paired = false;
+      // This computer's own window still names its lock, or leaves it out
+      // once the person confirmed.
+      providerChange.mockClear();
+      await modelChange({ sender: { id: 1 } }, change);
+      expect(lockOf()).toBeUndefined();
+
+      // A started Claude chat moving to Codex switches in place, seeding
+      // Codex with the transcript: another device needs the confirmation
+      // for that move too.
+      paired = true;
+      mockReadChatTabsFile.mockResolvedValue({
+        version: 1,
+        activeTabId: 'chat',
+        tabs: [
+          {
+            id: 'chat',
+            title: 'Chat',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            kind: 'chat',
+            model: 'claude-sonnet-4-6',
+            providerType: 'claude',
+            executionHarness: 'claude',
+            messages: [
+              {
+                id: 'message-1',
+                role: 'user',
+                timestamp: 1,
+                blocks: [{ type: 'text', text: 'Hello' }],
+              },
+            ],
+          },
+        ],
+      });
+      providerChange.mockClear();
+      mockChatStateCommand.mockClear();
+      await expect(modelChange({ sender: { id: 8 } }, change)).resolves.toBe(
+        false,
+      );
+      expect(providerChange).not.toHaveBeenCalled();
+      expect(mockChatStateCommand).not.toHaveBeenCalled();
+
+      // A started Ollama chat runs on Codex's harness, so moving it to a
+      // Codex model changes the provider without changing the harness: that
+      // move takes the confirmation too.
+      mockReadChatTabsFile.mockResolvedValue({
+        version: 1,
+        activeTabId: 'chat',
+        tabs: [
+          {
+            id: 'chat',
+            title: 'Chat',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            kind: 'chat',
+            model: 'ollama-qwen3-coder',
+            providerType: 'ollama',
+            executionHarness: 'codex',
+            messages: [
+              {
+                id: 'message-1',
+                role: 'user',
+                timestamp: 1,
+                blocks: [{ type: 'text', text: 'Hello' }],
+              },
+            ],
+          },
+        ],
+      });
+      mockChatStateCommand.mockClear();
+      await expect(modelChange({ sender: { id: 8 } }, change)).resolves.toBe(
+        false,
+      );
+      expect(mockChatStateCommand).not.toHaveBeenCalled();
+
+      // The confirmation lifts the lock only for a move to another
+      // provider: an Ollama model chosen again keeps a chat started on
+      // Claude's harness there, even when the request leaves the harness out
+      // and the model's own harness is Codex's.
+      mockReadChatTabsFile.mockResolvedValue({
+        version: 1,
+        activeTabId: 'chat',
+        tabs: [
+          {
+            id: 'chat',
+            title: 'Chat',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            kind: 'chat',
+            model: 'ollama-qwen3-coder',
+            providerType: 'ollama',
+            executionHarness: 'claude',
+            messages: [
+              {
+                id: 'message-1',
+                role: 'user',
+                timestamp: 1,
+                blocks: [{ type: 'text', text: 'Hello' }],
+              },
+            ],
+          },
+        ],
+      });
+      providerChange.mockClear();
+      mockChatStateCommand.mockClear();
+      await expect(
+        modelChange(
+          { sender: { id: 8 } },
+          {
+            ...change,
+            model: 'ollama-qwen3-coder',
+            providerSwitchConfirmed: true,
+          },
+        ),
+      ).resolves.toBe(false);
+      expect(lockOf()).toBe('claude');
+      expect(mockChatStateCommand).not.toHaveBeenCalled();
+
+      // A confirmed move to another provider waits for a turn the chat's
+      // managed terminal runs, which the chat runtime doesn't record.
+      mockReadChatTabsFile.mockResolvedValue({
+        version: 1,
+        activeTabId: 'chat',
+        tabs: [
+          {
+            id: 'chat',
+            title: 'Chat',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            kind: 'chat',
+            model: 'claude-sonnet-4-6',
+            providerType: 'claude',
+            executionHarness: 'claude',
+            messages: [
+              {
+                id: 'message-1',
+                role: 'user',
+                timestamp: 1,
+                blocks: [{ type: 'text', text: 'Hello' }],
+              },
+            ],
+          },
+        ],
+      });
+      mockClaudeTerminalGetState.mockReturnValue({ turnState: 'running' });
+      mockChatStateCommand.mockClear();
+      await expect(
+        modelChange(
+          { sender: { id: 8 } },
+          { ...change, providerSwitchConfirmed: true },
+        ),
+      ).resolves.toBe(false);
+      expect(mockChatStateCommand).not.toHaveBeenCalled();
+      mockClaudeTerminalGetState.mockReturnValue(undefined);
+      await expect(
+        modelChange(
+          { sender: { id: 8 } },
+          { ...change, providerSwitchConfirmed: true },
+        ),
+      ).resolves.toBe(true);
+    } finally {
+      mockRemoteSenders.delete(8);
+      mockClaudeTerminalGetState.mockReturnValue(undefined);
+      providerChange.mockReset().mockReturnValue(true);
+    }
+  });
+
   // CAN-7854: a Work Entry's exact Stop loads its chat state before it
   // checks the turn. A one-window Stop of a turn that is not running, as for
   // a deleted Work Entry, answers from live state and opens no storage.
@@ -3007,6 +4326,98 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       expect(mockReadChatTabsFile).not.toHaveBeenCalled();
     } finally {
       mockOneWindowSenders.delete(7);
+    }
+  });
+
+  // CAN-7877: the older answer, dismissal and plan-exit calls settle a
+  // waiting turn only while the controller's pairing holds.
+  it.each([
+    [IPC_CHANNELS.mcpAnswerUser, { requestId: 'q-remote', answers: [] }],
+    [IPC_CHANNELS.mcpDismissUser, { requestId: 'q-remote' }],
+    [IPC_CHANNELS.planExitApprove, { requestId: 'plan-exit-remote' }],
+    [IPC_CHANNELS.planExitDeny, { requestId: 'plan-exit-remote' }],
+  ])(
+    'refuses %s from an unpaired controller without settling its wait',
+    async (channel, request) => {
+      const cancel = jest.spyOn(getDesktopChatWaits(), 'cancel');
+      mockOneWindowSenders.set(93, () => false);
+      try {
+        await expect(
+          Promise.resolve().then(() =>
+            getHandler(channel)({ sender: { id: 93 } }, request),
+          ),
+        ).rejects.toThrow('The paired session no longer authorizes this send.');
+        expect(approvePlanExit).not.toHaveBeenCalled();
+        expect(denyPlanExit).not.toHaveBeenCalled();
+        expect(cancel).not.toHaveBeenCalled();
+      } finally {
+        mockOneWindowSenders.delete(93);
+        cancel.mockRestore();
+      }
+    },
+  );
+
+  it('keeps the wait of a legacy dismissal its controller was unpaired during', async () => {
+    resetDesktopChatWaitsForTest({ noClientMode: 'wait' });
+    const waits = getDesktopChatWaits();
+    void waits.open({
+      waitId: 'q-in-flight',
+      kind: 'question',
+      scope: { workspaceId: 'proj', worktreeId: 'worktree', chatId: 'chat' },
+      sessionKey: 'session',
+    }).settled;
+    let paired = true;
+    mockOneWindowSenders.set(94, () => paired);
+    const command = jest.fn<
+      Promise<DesktopSharedTypesModule.ChatCommandResult>,
+      [
+        DesktopSharedTypesModule.ChatCommandRequest,
+        DesktopSharedTypesModule.ChatCommandExecutionOptions?,
+      ]
+    >((): Promise<DesktopSharedTypesModule.ChatCommandResult> => {
+      // Unpaired while the dismissal was in flight; the service refused it.
+      paired = false;
+      return Promise.resolve({
+        commandId: 'dismiss',
+        revision: 1,
+        outcome: 'rejected',
+        reason: CHAT_ANSWER_AUTHORIZATION_REVOKED_MESSAGE,
+      });
+    });
+    setChatStateCommandPort({
+      getState: () =>
+        Promise.resolve({
+          tabsFile: {
+            pendingQuestions: [
+              {
+                requestId: 'q-in-flight',
+                chatId: 'chat',
+                questions: [{ question: 'Pick', options: ['A'] }],
+              },
+            ],
+          },
+        }),
+      command,
+    } as unknown as DesktopSharedTypesModule.ChatStateCommandPort);
+    try {
+      await getHandler(IPC_CHANNELS.mcpDismissUser)(
+        { sender: { id: 94 } },
+        { requestId: 'q-in-flight' },
+      );
+      expect(command).toHaveBeenCalledTimes(1);
+      const [dismissal, options] = command.mock.calls[0] ?? [];
+      expect(dismissal?.command).toEqual({
+        type: 'chat.dismiss_question',
+        chatId: 'chat',
+        questionId: 'q-in-flight',
+      });
+      expect(typeof options?.canCommitSend).toBe('function');
+      expect(waits.isOpen('q-in-flight')).toBe(true);
+    } finally {
+      setChatStateCommandPort(null);
+      mockOneWindowSenders.delete(94);
+      waits.cancel('q-in-flight', { reason: 'cancelled' });
+      resetDesktopChatWaitsForTest();
     }
   });
 });

@@ -48,6 +48,8 @@ interface BridgeRecord {
   isAuthorized: () => boolean;
   /** Whether the bridge serves a one-window session (CAN-7854). */
   oneWindow: boolean;
+  /** Whether its controller reads `refusedSend` (CAN-8169). */
+  readsSendRefusal: boolean;
   onReady: () => void;
   onResult: (message: unknown) => void;
 }
@@ -78,6 +80,14 @@ const bridgeWindows = new Set<BrowserWindow>();
  */
 export function remoteBridgeWindows(): BrowserWindow[] {
   return Array.from(bridgeWindows);
+}
+
+/**
+ * Whether a call comes from a remote controller's bridge, of any kind,
+ * rather than one of this computer's own windows (CAN-7865).
+ */
+export function isRemoteBridgeSender(sender: { id: number }): boolean {
+  return bridgesByWebContentsId.has(sender.id);
 }
 
 /** Controller device behind a bridge sender, for IPC caller attribution. */
@@ -113,6 +123,15 @@ export function remoteBridgeIsOneWindow(sender: { id: number }): boolean {
 }
 
 /**
+ * Whether a bridge's controller reads `refusedSend` in a send's result and
+ * hands the draft back (CAN-8169). A controller that doesn't would take the
+ * refusal for an accepted send, so it is told by a failed call instead.
+ */
+export function remoteBridgeReadsSendRefusal(sender: { id: number }): boolean {
+  return bridgesByWebContentsId.get(sender.id)?.readsSendRefusal === true;
+}
+
+/**
  * Local windows and bridges whose desktop or browser controller negotiated
  * the exact mode use the exact catalogue.
  */
@@ -145,6 +164,8 @@ export async function createBridgeWindow(options: {
   isAuthorized: () => boolean;
   /** Whether the owning session is a one-window session. */
   oneWindow: boolean;
+  /** Whether the owning session's controller reads `refusedSend`. */
+  readsSendRefusal: boolean;
 }): Promise<HostBridge> {
   installIpcListeners();
   const window = new BrowserWindow({
@@ -198,6 +219,7 @@ export async function createBridgeWindow(options: {
     exactWorktreeBaseBranch: options.exactWorktreeBaseBranch,
     isAuthorized: options.isAuthorized,
     oneWindow: options.oneWindow,
+    readsSendRefusal: options.readsSendRefusal,
     onReady: () => markReady(),
     onResult: (message) => {
       if (!isRecord(message) || typeof message.id !== 'number') return;

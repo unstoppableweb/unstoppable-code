@@ -13,17 +13,33 @@
 // service itself now opens no window: none before the send, none after it,
 // and a refused send leaves the window alone. Everything else here is
 // unchanged from the capture.
+//
+// #10559 adds the model of a scheduled Cowork prompt that names none: the
+// same real service runs a native `standalone_prompt`. For those tests only,
+// the preferences file is replaced by the real normalization of a stored
+// profile, and the lane resolution, the Cowork folder guard and the run's
+// owner check are replaced at their boundaries; every other test here reads
+// through the real modules.
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
   AutomationAction,
+  PreferencesData,
   ScheduledActivity,
   ScheduledActivityRun,
 } from '@canopy/desktop-shared/types';
+import type * as Types from '@canopy/desktop-shared/types';
+import type * as CatalogFacts from '@canopy/desktop-shared/node/preferences/catalog-model-facts';
+import type * as NormalizationEnvironment from '@canopy/desktop-shared/node/preferences/normalization-environment';
+import type * as NormalizePreferences from '@canopy/desktop-shared/node/preferences/normalize-preferences';
+import type * as CoworkGuard from '../../lib/cowork-folder-guard';
 import type * as WorkEntries from '../../lib/cowork-work-entries';
+import type * as LaneResolver from '../../lib/default-model-lane-resolver';
 import type * as Paths from '../../lib/paths';
+import type * as PreferencesStore from '../../lib/preferences-store';
 import type * as ResourceContext from '../../lib/resource-context';
+import type * as BackgroundContext from '../../services/background-execution-context';
 import type * as AutomationSend from '../automation-send';
 import type * as NativeChatDispatch from '../native-chat-dispatch';
 import type { AutomationsService } from '../service';
@@ -36,11 +52,137 @@ const mockPort: { refuse?: Error; workEntryIds: string[] } = {
 };
 const mockWindow: { selectionFails: boolean } = { selectionFails: false };
 
+// A scheduled Cowork prompt's model (#10559). Unset, every module below is
+// the real one.
+const mockModel: {
+  /** The stored preferences, normalized as the preferences file is. */
+  stored?: Record<string, unknown>;
+  /** The local models Ollama can run right now. */
+  ollama: string[];
+  /** What the lane resolution answers, as the resolver would. */
+  lane?: string;
+  /** The scopes whose default lane was resolved. */
+  laneCalls: string[];
+} = { ollama: [], laneCalls: [] };
+
+function mockPreferencesView(view: 'persisted' | 'runtime'): PreferencesData {
+  const types = jest.requireActual<typeof Types>(
+    '@canopy/desktop-shared/types',
+  );
+  types.initClaudeModels([
+    { id: 'opus[1m]', label: 'Opus' },
+    { id: 'sonnet', label: 'Sonnet' },
+  ]);
+  types.initCodexModels([{ id: 'gpt-6.1-sol', label: 'Codex default' }]);
+  types.initOllamaModels(
+    mockModel.ollama.map((id) => ({
+      id,
+      rawModelId: id.replace('ollama-', ''),
+      label: id,
+      show: { capabilities: ['completion', 'tools'] },
+    })),
+  );
+  jest
+    .requireActual<
+      typeof NormalizationEnvironment
+    >('@canopy/desktop-shared/node/preferences/normalization-environment')
+    .installPreferencesNormalizationEnvironment(
+      jest
+        .requireActual<
+          typeof CatalogFacts
+        >('@canopy/desktop-shared/node/preferences/catalog-model-facts')
+        .createCatalogPreferencesModelFacts({
+          status: (model) =>
+            types.resolveKnownModel(model) ? 'available' : 'unavailable',
+          ollamaEnabled: () => true,
+          shortcutPlatform: () => 'darwin',
+        }),
+    );
+  return jest
+    .requireActual<
+      typeof NormalizePreferences
+    >('@canopy/desktop-shared/node/preferences/normalize-preferences')
+    .normalizePreferences(mockModel.stored, view);
+}
+
 jest.mock('../../lib/paths', () => ({
   ...jest.requireActual<typeof Paths>('../../lib/paths'),
   getAutomationsFilePath: (): string => join(mockDirectory, 'automations.json'),
+  getChatProjectsFilePath: (): string =>
+    join(mockDirectory, 'chat-projects.json'),
   getDataDir: (): string => mockDirectory,
 }));
+jest.mock('../../lib/preferences-store', () => {
+  const actual = jest.requireActual<typeof PreferencesStore>(
+    '../../lib/preferences-store',
+  );
+  return {
+    ...actual,
+    readPreferencesFile: (): Promise<PreferencesData> =>
+      mockModel.stored === undefined
+        ? actual.readPreferencesFile()
+        : Promise.resolve(mockPreferencesView('runtime')),
+    readPersistedPreferencesFile: (): Promise<PreferencesData> =>
+      mockModel.stored === undefined
+        ? actual.readPersistedPreferencesFile()
+        : Promise.resolve(mockPreferencesView('persisted')),
+  };
+});
+jest.mock('../../lib/default-model-lane-resolver', () => {
+  const actual = jest.requireActual<typeof LaneResolver>(
+    '../../lib/default-model-lane-resolver',
+  );
+  return {
+    ...actual,
+    resolveOptionalLaneAwareDefaultSelection: (
+      ...args: Parameters<
+        typeof actual.resolveOptionalLaneAwareDefaultSelection
+      >
+    ): ReturnType<typeof actual.resolveOptionalLaneAwareDefaultSelection> => {
+      if (mockModel.stored === undefined)
+        return actual.resolveOptionalLaneAwareDefaultSelection(...args);
+      mockModel.laneCalls.push(args[1]);
+      const selection =
+        mockModel.lane === undefined
+          ? undefined
+          : { model: mockModel.lane, thinkingLevel: 'high' as const };
+      return Promise.resolve({
+        selection,
+        requireModel: () => {
+          if (!selection)
+            throw new actual.NoDispatchableModelError('billing-lane');
+          return selection;
+        },
+      });
+    },
+  };
+});
+jest.mock('../../lib/cowork-folder-guard', () => {
+  const actual = jest.requireActual<typeof CoworkGuard>(
+    '../../lib/cowork-folder-guard',
+  );
+  return {
+    ...actual,
+    assertCoworkWorkspaceRootPresent: (projectId: string): Promise<void> =>
+      mockModel.stored === undefined
+        ? actual.assertCoworkWorkspaceRootPresent(projectId)
+        : Promise.resolve(),
+  };
+});
+jest.mock('../../services/background-execution-context', () => {
+  const actual = jest.requireActual<typeof BackgroundContext>(
+    '../../services/background-execution-context',
+  );
+  return {
+    ...actual,
+    authorizeBackgroundExecution: (
+      ...args: Parameters<typeof actual.authorizeBackgroundExecution>
+    ): ReturnType<typeof actual.authorizeBackgroundExecution> =>
+      mockModel.stored === undefined
+        ? actual.authorizeBackgroundExecution(...args)
+        : Promise.resolve({ allow: true }),
+  };
+});
 jest.mock('../../lib/resource-context', () => ({
   ...jest.requireActual<typeof ResourceContext>('../../lib/resource-context'),
   resourceContextEnabled: (): boolean => false,
@@ -174,6 +316,10 @@ beforeEach(async () => {
   mockPort.workEntryIds = [];
   mockWindow.selectionFails = false;
   mockGate.open = true;
+  delete mockModel.stored;
+  delete mockModel.lane;
+  mockModel.ollama = [];
+  mockModel.laneCalls.length = 0;
   mockDirectory = await mkdtemp(join(tmpdir(), 'advisor-automation-golden-'));
   const { AutomationsService: Service } = await import('../service');
   service = new Service();
@@ -322,5 +468,136 @@ describe('App Advisor automation runs and the App Advisor window (CAN-4174 captu
     expect(mockSends).toEqual([]);
     expect(run).toMatchObject({ status: 'failure' });
     expect(run.error).toContain('not configured');
+  });
+});
+
+// Settings, Models (#10559): one default model for new chats, so a scheduled
+// Cowork prompt that names no model takes the code default. Nobody sees its
+// model before the prompt is sent. When the saved default is a local (Ollama)
+// model that cannot run, the runtime preferences and the default lane fall
+// back to a hosted model, which a new chat shows in its composer; the run is
+// refused instead, as a billing dead end is.
+describe('a scheduled Cowork prompt that names no model, on a saved local default (#10559)', () => {
+  const COWORK_LOCAL = 'ollama-qwen3-coder';
+  const CODE_LOCAL = 'ollama-codellama';
+  const HOSTED = {
+    claude: { model: 'opus[1m]', thinkingLevel: 'high' },
+    codex: { model: 'gpt-6.1-sol', thinkingLevel: 'high' },
+    aiCredits: null,
+  };
+  /** As an earlier release stored it: both defaults local, on two models. */
+  const BOTH_LOCAL = {
+    defaultChatProvider: 'ollama',
+    defaultChatModelByProvider: {
+      ...HOSTED,
+      ollama: { model: COWORK_LOCAL, thinkingLevel: 'low' },
+    },
+    defaultWorktreeProvider: 'ollama',
+    defaultWorktreeModelByProvider: {
+      ...HOSTED,
+      ollama: { model: CODE_LOCAL, thinkingLevel: 'off' },
+    },
+  };
+  const REFUSAL =
+    'No dispatchable model is available (local-model-unavailable).';
+
+  async function runSchedule(model?: string): Promise<ScheduledActivityRun> {
+    await seed({
+      ...advisorActivity(),
+      name: 'Nightly notes',
+      action: {
+        type: 'standalone_prompt',
+        chatProjectId: 'cowork-project',
+        prompt: 'Summarize my notes',
+        ...(model === undefined ? {} : { model }),
+      },
+    });
+    // The schedule's Cowork project, as the legacy index lists it.
+    await writeFile(
+      join(mockDirectory, 'chat-projects.json'),
+      JSON.stringify({
+        version: 1,
+        projects: [{ id: 'cowork-project', name: 'Notes', createdAt: NOW }],
+      }),
+    );
+    configure();
+    return runToEnd();
+  }
+
+  const sentModels = (): unknown[] =>
+    mockSends.map(({ options }) => {
+      const { newChatSeed } = options;
+      return typeof newChatSeed === 'object' &&
+        newChatSeed !== null &&
+        'model' in newChatSeed
+        ? newChatSeed.model
+        : undefined;
+    });
+
+  it('refuses the run when the code default cannot run while the Cowork model can: nothing is sent and no lane is resolved', async () => {
+    mockModel.stored = BOTH_LOCAL;
+    mockModel.ollama = [COWORK_LOCAL];
+    // What the default lane would answer.
+    mockModel.lane = 'opus[1m]';
+    // Both local: the one default is the code default, saved as local. The
+    // runtime view no longer holds it.
+    expect(mockPreferencesView('persisted')).toMatchObject({
+      defaultChatProvider: 'ollama',
+      defaultChatModelByProvider: { ollama: { model: CODE_LOCAL } },
+    });
+    expect(mockPreferencesView('runtime').defaultChatProvider).toBe('claude');
+
+    const run = await runSchedule();
+
+    expect(run).toMatchObject({ status: 'failure', error: REFUSAL });
+    expect(mockSends).toEqual([]);
+    expect(mockModel.laneCalls).toEqual([]);
+  });
+
+  it('refuses it when the default lane moves past a local default the catalog still lists', async () => {
+    mockModel.stored = BOTH_LOCAL;
+    mockModel.ollama = [COWORK_LOCAL, CODE_LOCAL];
+    // Ollama stopped: the lane answers the hosted model.
+    mockModel.lane = 'opus[1m]';
+
+    const run = await runSchedule();
+
+    expect(run).toMatchObject({ status: 'failure', error: REFUSAL });
+    expect(mockSends).toEqual([]);
+    expect(mockModel.laneCalls).toEqual(['chat']);
+  });
+
+  it('sends on the local default when it can run', async () => {
+    mockModel.stored = BOTH_LOCAL;
+    mockModel.ollama = [COWORK_LOCAL, CODE_LOCAL];
+    mockModel.lane = CODE_LOCAL;
+
+    await runSchedule();
+
+    expect(sentModels()).toEqual([CODE_LOCAL]);
+  });
+
+  it('leaves a schedule that names its model as it was: no default is consulted', async () => {
+    mockModel.stored = BOTH_LOCAL;
+    mockModel.ollama = [COWORK_LOCAL];
+
+    await runSchedule('sonnet');
+
+    expect(sentModels()).toEqual(['sonnet']);
+    expect(mockModel.laneCalls).toEqual([]);
+  });
+
+  it('leaves a hosted saved default as it was', async () => {
+    mockModel.stored = {
+      ...BOTH_LOCAL,
+      defaultChatProvider: 'claude',
+      defaultWorktreeProvider: 'claude',
+    };
+    mockModel.lane = 'opus[1m]';
+
+    await runSchedule();
+
+    expect(sentModels()).toEqual(['opus[1m]']);
+    expect(mockModel.laneCalls).toEqual(['chat']);
   });
 });

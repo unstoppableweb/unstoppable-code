@@ -5,6 +5,7 @@ import {
   worktreeSummary,
 } from '@canopy/desktop-shared/lib/app-advisor-worktree-summaries';
 import { isRetiredTemporaryWorkspace } from '@canopy/desktop-shared/lib/workspace-visibility';
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import type {
   AppAdvisorAction,
   AppAdvisorActionError,
@@ -166,8 +167,8 @@ function findGitWorktree(
         message: `Project ${projectId} is a cowork project and has no git worktrees.`,
       },
     };
-  const worktree = workspace.worktrees.find(
-    (candidate) => candidate.id === worktreeId,
+  const worktree = workspace.worktrees.find((candidate) =>
+    isSavedReferenceOfWorktreeRow(candidate, worktreeId),
   );
   if (!worktree)
     return {
@@ -199,7 +200,10 @@ async function getSettings(
       workspace: workspaceSummary(target.workspace),
       worktree: worktreeSummary(target.worktree),
       effectiveOverrides: jsonValue(
-        await host.readWorktreeEffective(action.projectId, action.worktreeId),
+        await host.readWorktreeEffective(
+          action.projectId,
+          target.worktree.uuid,
+        ),
       ),
     },
   };

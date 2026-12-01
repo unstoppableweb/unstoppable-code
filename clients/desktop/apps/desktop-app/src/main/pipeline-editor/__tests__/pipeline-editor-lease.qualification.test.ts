@@ -52,6 +52,7 @@ import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   interfaceToolDescriptor,
   INTERFACE_TOOL_NAMES,
+  PIPELINE_EDITOR_TOOL_INPUT_MAX_BYTES,
   type InterfaceToolName,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -320,6 +321,101 @@ describe('pipeline editor tools through the interface lease (CAN-5822)', () => {
     expect(lease.calls[1]?.input).toMatchObject({ snapshotId: 'snap-yaml' });
     expect(result.ok).toBe(true);
     expect(result.isDirty).toBe(false);
+  });
+
+  it('SetPipelineYaml, GetCurrentPipeline and SavePipeline handle large workflows up to the 1 MiB document limit', async () => {
+    // The saved row core returns carries the large draft's metadata.
+    const largeDescription = 'd'.repeat(400_000);
+    const saved = definition(6) as { definition: Record<string, unknown> };
+    mockInstruction.mockResolvedValue({
+      definition: { ...saved.definition, description: largeDescription },
+    });
+    const largeRun = 'a'.repeat(700_000);
+    const largeDraft = {
+      ...draft,
+      jobs: { build: { steps: [{ run: largeRun }] } },
+    } as unknown as Pipeline;
+    const largeYaml = `pipeline:\n  name: Nightly\n  on: dispatch\n  jobs:\n    build:\n      steps:\n        - run: ${largeRun}\n`;
+    const largeSaveReply = {
+      ok: true,
+      originChatId: CHAT_ID,
+      pipelineYaml: largeYaml,
+      isDirty: true,
+      validation: [],
+      readonly: false,
+      snapshot: {
+        id: 'snap-large',
+        target: { persistedId: 'pipe-1', source: 'user', revision: 5 },
+        pipeline: largeDraft,
+      },
+    };
+    const lease = mainWindowLease((call) => {
+      if (call.toolName === 'ui.pipeline_editor.get_current') {
+        return {
+          ok: true,
+          originChatId: CHAT_ID,
+          pipelineYaml: largeYaml,
+          isDirty: false,
+          validation: [],
+          readonly: false,
+        };
+      }
+      if (
+        call.toolName === 'ui.pipeline_editor.set_yaml' ||
+        call.toolName === 'ui.pipeline_editor.prepare_save'
+      ) {
+        return largeSaveReply;
+      }
+      return { ok: true };
+    });
+
+    const current = await runtime().requestEditorState('r-large-get');
+    expect(current.ok).toBe(true);
+    expect(current.pipelineYaml).toBe(largeYaml);
+
+    const setResult = await runtime().dispatchEditorAction(
+      { type: 'pipeline.set_yaml', yaml: largeYaml },
+      'r-large-set',
+    );
+    expect(setResult.ok).toBe(true);
+    expect(setResult.isDirty).toBe(false);
+
+    const saveResult = await runtime().dispatchEditorAction(
+      { type: 'pipeline.save' },
+      'r-large-save',
+    );
+    expect(saveResult.ok).toBe(true);
+    expect(saveResult.isDirty).toBe(false);
+    // Both saves reach the window's adopt_saved with the large saved row.
+    const adopted = lease.calls.filter(
+      (call) => call.toolName === 'ui.pipeline_editor.adopt_saved',
+    );
+    expect(adopted).toHaveLength(2);
+    for (const call of adopted)
+      expect(call.input).toMatchObject({
+        saved: {
+          kind: 'stored',
+          info: { revision: 6, description: largeDescription },
+        },
+      });
+
+    const oversized = await runtime().dispatchEditorAction(
+      {
+        type: 'pipeline.set_yaml',
+        yaml: 'x'.repeat(PIPELINE_EDITOR_TOOL_INPUT_MAX_BYTES + 1),
+      },
+      'r-oversized',
+    );
+    expect(oversized).toEqual({
+      requestId: 'r-oversized',
+      ok: false,
+      error: 'The request is too large to send to the Pipeline Editor.',
+    });
+    expect(
+      lease.calls.filter(
+        (call) => call.toolName === 'ui.pipeline_editor.set_yaml',
+      ),
+    ).toHaveLength(1);
   });
 
   it('an agent save of a shared pipeline runs the pipelines:shared-update body with the draft YAML', async () => {

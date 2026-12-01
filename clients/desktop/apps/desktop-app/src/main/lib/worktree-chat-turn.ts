@@ -1,3 +1,5 @@
+import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind';
+import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
 import { turnAccountResolution } from '../agents/turn-account-resolution';
 import { assertAntigravityHarnessEnabled } from '../antigravity/feature-flag';
 import { prepareRootMigrationChatNotice } from './root-migration-chat-notice';
@@ -124,6 +126,7 @@ import {
   getSessionCodeGraphToolsAdvertised,
   getSessionGlobalInstructionsSnapshot,
   getSessionRecreateReasons,
+  getSessionSystemPromptAppend,
   chatHasNativeBackgroundWork,
   setSessionTurnSettings,
   getSessionProviderType,
@@ -241,7 +244,6 @@ import {
 import { resolveAgentModelRuntime } from '../agents/agent-model-runtime';
 import {
   captureCanonicalChatProducerContext,
-  notifyCanonicalChatStarted,
   notifyCanonicalChatTerminal,
 } from '../services/active-chat-input';
 import { readWorkspaceConfig } from './workspace-persistence';
@@ -294,6 +296,7 @@ import {
   TurnDispatchTiming,
   type TurnDispatchSlowDiagnostic,
 } from './turn-dispatch-timing';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 const activeTurnUserMessageIds = new Map<string, string>();
 
@@ -323,6 +326,18 @@ async function getChatQueueServiceForTurnLifecycle(): Promise<ChatQueueService> 
  * second-active-turn guard below. The stale terminal event is still filtered
  * by the userMessageId mismatch check in the terminal handler.
  */
+/**
+ * The provider a turn that names its model runs on: the request's provider,
+ * else the model's own. Dispatch and another device's send check (CAN-8169)
+ * both use it, so the check judges the provider the turn will run on.
+ */
+export function namedModelTurnProvider(
+  model: ChatModel,
+  providerType: AgentProviderType | undefined,
+): AgentProviderType {
+  return providerType ?? requireProviderForModel(model);
+}
+
 export function clearActiveTurnUserMessageId(
   projectId: string,
   worktreeId: string,
@@ -972,9 +987,25 @@ export function scheduleBranchNaming(
         },
       });
 
-      const branchResult = await doesBranchMatchWorktreeId(
+      try {
+        await guardBotEntry(options.projectId);
+      } catch (error) {
+        // A refused Bot must not reach the queue's branch-prompt writeback.
+        observabilityService.finalizeObservedTask(
+          branchTaskKey,
+          'failure',
+          error instanceof Error ? error.message : String(error),
+        );
+        return;
+      }
+      const persistedBranch = await readPersistedWorktreeBranch(
         options.projectId,
         options.worktreeId,
+      ).catch(() => null);
+      const worktreeName = persistedBranch?.worktreeName ?? options.worktreeId;
+      const branchResult = await doesBranchMatchWorktreeId(
+        options.projectId,
+        worktreeName,
         options.cwd,
       );
       if (!branchResult.matches) {
@@ -982,10 +1013,9 @@ export function scheduleBranchNaming(
         return;
       }
 
-      const alreadySent = await isBranchPromptSent(
-        options.projectId,
-        options.worktreeId,
-      );
+      const alreadySent =
+        persistedBranch?.branchPromptSent ??
+        (await isBranchPromptSent(options.projectId, options.worktreeId));
       if (!alreadySent) {
         await recordWorktreeDiscovery({
           kind: 'branch-prompt',
@@ -998,6 +1028,7 @@ export function scheduleBranchNaming(
       const branchUsage = await generateAndRenameBranch({
         projectId: options.projectId,
         worktreeId: options.worktreeId,
+        worktreeName,
         cwd: options.cwd,
         userMessage: options.text,
         branchResult,
@@ -1054,6 +1085,8 @@ export interface DispatchWorktreeChatTurnOptions<
   requiredAccountProxyConnectionId?: string;
   countsTowardSkillUsage?: boolean;
   managedDelegationDeliveryId?: string;
+  watcherFired?: ChatSendMessageRequest['watcherFired'];
+  asyncQuestionId?: ChatSendMessageRequest['asyncQuestionId'];
   internalRow?: ChatSendMessageRequest['internalRow'];
   projectId: string;
   worktreeId: string;
@@ -1182,7 +1215,8 @@ export interface DispatchWorktreeChatTurnOptions<
     onCommitQueued?: () => void;
   }) => Promise<TBeforeResult>;
   /** Runs synchronously after the provider session accepts the user message. */
-  onTurnAccepted?: () => void;
+  /** `sessionDisposed`: the prompt went into a session no provider will drain. */
+  onTurnAccepted?: (accepted?: { sessionDisposed: boolean }) => void;
   /** Trusted host cancellation checked immediately before provider acceptance. */
   admissionSignal?: AbortSignal;
   skipBranchNaming?: boolean;
@@ -1445,12 +1479,15 @@ export async function prepareOrgMemory(options: {
         ).catch(() => null),
   ]);
 
+  const queryBranchName = persistedBranch
+    ? getMemoryQueryBranchName(
+        persistedBranch.worktreeName,
+        persistedBranch.branchName,
+      )
+    : undefined;
   const queryText = buildMemoryQuery(
     options.userText,
-    getMemoryQueryBranchName(
-      persistedBranch?.worktreeId ?? options.worktreeId,
-      persistedBranch?.branchName ?? null,
-    ),
+    queryBranchName,
     usageScope.repoLabel,
     queryContext,
   );
@@ -1557,6 +1594,7 @@ export async function prepareWorktreeTurnSession<
   const isLegacyStandalone = options.projectId === STANDALONE_CHAT_PROJECT_ID;
   const isPlanExplore = options.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID;
   const isCodeReview = options.projectId === CODE_REVIEW_CHAT_PROJECT_ID;
+  await guardBotEntry(options.projectId);
   const cwd = resolveWorktreeCwd(
     options.projectId,
     options.worktreeId,
@@ -1623,12 +1661,10 @@ export async function prepareWorktreeTurnSession<
   // the Codex lane was not the one that resolved.
   const effectiveProviderType =
     laneSubstitutedProviderType ??
-    options.providerType ??
     (options.model !== undefined
-      ? requireProviderForModel(options.model)
-      : selectedModel
-        ? requireProviderForModel(selectedModel)
-        : 'claude');
+      ? namedModelTurnProvider(options.model, options.providerType)
+      : (options.providerType ??
+        (selectedModel ? requireProviderForModel(selectedModel) : 'claude')));
   const deferredToolsAllowed =
     options.deferredToolsAllowed ??
     persistedDispatchMetadata.deferredToolsAllowed ??
@@ -1831,11 +1867,27 @@ export async function prepareWorktreeTurnSession<
       },
       preferences?.providerModelConfigDefaults,
     );
+    // A live-settings turn keeps the live session's instructions while its
+    // native background work runs: an app-side change (such as a code graph
+    // finishing) must not restart it. The new ones apply to the next session.
+    const liveInstructions =
+      options.useLiveSessionSettings &&
+      chatHasNativeBackgroundWork(
+        options.projectId,
+        options.worktreeId,
+        options.chatId,
+      )
+        ? getSessionSystemPromptAppend(
+            options.projectId,
+            options.worktreeId,
+            options.chatId,
+          )
+        : undefined;
     return {
       codeGraphToolsAdvertised,
       systemPromptAppend: composedSystemPromptAppend,
       sessionSystemPromptAppend:
-        runtime?.systemPromptAppend ?? systemPromptAppend,
+        liveInstructions ?? runtime?.systemPromptAppend ?? systemPromptAppend,
       globalInstructionsBlock,
       runtime,
       runtimeProviderType,
@@ -1967,8 +2019,9 @@ export async function prepareWorktreeTurnSession<
     providerType: sessionConfiguration.runtimeProviderType,
     executionHarness: effectiveExecutionHarness,
     codeGraphToolsAdvertised: sessionConfiguration.codeGraphToolsAdvertised,
-    codexAppServerIdleTimeoutMinutes:
-      sessionConfiguration.codexPreferences?.codexAppServerIdleTimeoutMinutes,
+    codexAppServerIdleTimeoutMinutes: sessionConfiguration.codexPreferences
+      ? agentProcessIdleTimeoutMinutes(sessionConfiguration.codexPreferences)
+      : undefined,
     codexMaxConcurrentSubagents:
       sessionConfiguration.codexPreferences?.codexMaxConcurrentSubagents,
     codexMultiAgentEnabled: isCoworkChat
@@ -3964,7 +4017,7 @@ async function dispatchHeldWorktreeChatTurn<
       }
       if (codexPreferences && session.setCodexAppServerIdleTimeoutMinutes) {
         await session.setCodexAppServerIdleTimeoutMinutes(
-          codexPreferences.codexAppServerIdleTimeoutMinutes,
+          agentProcessIdleTimeoutMinutes(codexPreferences),
         );
       }
       await applyAgentSessionCodexSpeed(session, effectiveModelConfig.speed);
@@ -4039,19 +4092,6 @@ async function dispatchHeldWorktreeChatTurn<
       // late terminal is filtered by the userMessageId mismatch check above.
       activeTurnUserMessageIds.set(sessionKey, options.userMessageId);
     }
-    if (
-      !pairingGuard &&
-      options.startsNewTrackedChat &&
-      !options.hiddenDeferredContinuation &&
-      !isBotProjectId(options.projectId)
-    ) {
-      await notifyCanonicalChatStarted(
-        options,
-        options.userMessageId,
-        watcherAcceptedAt,
-        watcherContext,
-      ).catch(() => undefined);
-    }
     if (isCodeReview) {
       // Open the active-turn gate so a review regeneration triggered by real
       // worktree activity defers until this turn settles. `options.worktreeId`
@@ -4097,6 +4137,11 @@ async function dispatchHeldWorktreeChatTurn<
       turnDispatchTiming.measureSync('enqueue', () =>
         turnRun.executeSync(() =>
           session.sendMessage(submittedText, {
+            userInitiatedTurn:
+              isDirectChatTurn(
+                options,
+                options.turnTrigger ?? options.initiationSource,
+              ) && !options.hiddenDeferredContinuation,
             userMessageId: options.userMessageId,
             ...(effectiveExecutionHarness === 'antigravity' &&
             providerSwitchSeed
@@ -4179,25 +4224,13 @@ async function dispatchHeldWorktreeChatTurn<
     }
     turnRun.accepted();
     activeTurnAccepted = true;
-    options.onTurnAccepted?.();
+    options.onTurnAccepted?.({
+      sessionDisposed: session.isDisposed?.() === true,
+    });
     if (session.isDisposed?.() !== true) {
       await migrationNotice?.delivered();
       if (effectiveExecutionHarness !== 'antigravity')
         await providerSwitchSeed?.delivered();
-    }
-    if (
-      pairingGuard &&
-      options.startsNewTrackedChat &&
-      !options.hiddenDeferredContinuation &&
-      !isBotProjectId(options.projectId) &&
-      session.isDisposed?.() !== true
-    ) {
-      await notifyCanonicalChatStarted(
-        options,
-        options.userMessageId,
-        watcherAcceptedAt,
-        watcherContext,
-      ).catch(() => undefined);
     }
     // `sendMessage` enqueues without inspecting session state, so a session
     // destroyed between dispatch and send still accepts the composed turn into

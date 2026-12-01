@@ -9,6 +9,7 @@
  * delivery once later phases filter, while a hidden chat declared focused
  * only costs what every window costs today.
  */
+import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import type {
   ChatInterestChatRef,
   NavigationPage,
@@ -19,6 +20,9 @@ import {
   PIPELINE_EDITOR_WORKTREE_ID,
 } from '@canopy/desktop-shared/types';
 import type { PanelLayoutViewModel } from '@canopy/ui-shared/panels';
+import { layoutFocusedChatIds } from './layout-focused-chats';
+
+export { layoutFocusedChatIds };
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { isWorkflowsTabId } from '@/lib/navigation/workflows-target';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
@@ -75,34 +79,6 @@ function parseScopeKey(
     projectId: scopeKey.slice(0, separator),
     worktreeId: scopeKey.slice(separator + 1),
   };
-}
-
-/**
- * The chat panels a layout shows: each visible group's active tab when it is
- * a chat panel. A maximized group hides every other group; a collapsed group
- * shows an icon bar, not its content.
- */
-export function layoutFocusedChatIds(
-  viewModel: PanelLayoutViewModel,
-): string[] {
-  const maximized =
-    viewModel.maximizedGroupId === null
-      ? []
-      : viewModel.groups.filter(
-          (group) => group.groupId === viewModel.maximizedGroupId,
-        );
-  const groups = maximized.length > 0 ? maximized : viewModel.groups;
-  const chatIds: string[] = [];
-  for (const group of groups) {
-    if (group.collapsed !== undefined) continue;
-    const tab = group.tabs.find(
-      (candidate) => candidate.panelId === group.activePanelId,
-    );
-    const chatTabId =
-      tab?.kind === 'chat' ? tab.instance?.chatTabId : undefined;
-    if (chatTabId) chatIds.push(chatTabId);
-  }
-  return chatIds;
 }
 
 /** This window's focused chats, in a stable order, without duplicates. */
@@ -190,7 +166,8 @@ export function readChatInterestSources(
     surface,
     activePage: navigation.activePage,
     settingsOpen: navigation.settingsOpen,
-    selectedWorktree: chat.selectedWorktree,
+    // A paired computer's task open here is on screen as a selected one is.
+    selectedWorktree: activeChatSelection(chat),
     workEntry: {
       projectId: standalone.activeChatProjectId,
       workEntryId: standalone.activeWorkEntryId,

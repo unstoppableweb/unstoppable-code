@@ -89,7 +89,8 @@ import { useWorktreeChatSelection } from '@/components/chat/useWorktreeChatSurfa
 import { ThinkingSpinner } from '@/components/shared/loading/spinners/ThinkingSpinner';
 import { FileTypeIcon } from '@canopy/ui-shared/icons';
 import { resolveChatTabProvider } from '@/lib/providerUi';
-import { ModelProviderIcon } from '@canopy/ui-shared/components';
+import { BotGlyph, ModelProviderIcon } from '@canopy/ui-shared/components';
+import { useActiveCustomBot } from '@/components/bots/useBotWorkspace';
 import { usePanelWorktreeSelection } from '@/lib/panels/panel-worktree-context';
 import {
   getActivitySectionIcon,
@@ -99,6 +100,17 @@ import {
 import { currentEarlyAccessTitle } from '@/lib/earlyAccessTitles';
 import { automationsPanelTabTitle } from '@/lib/panels/automations-variants';
 import { chatTabStripLabel } from '@/lib/chatTabLabel';
+import {
+  earlierPrimaryLabel,
+  earlierPrimaryProvider,
+} from '@/lib/bots/bot-history';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import type { AgentProviderType } from '@canopy/desktop-shared/types';
+import {
+  isLabsExperimentEnabled,
+  useLabsExperimentEnabled,
+  useLabsExperimentsStore,
+} from '@/stores/labsExperimentsStore';
 import { useRemoteImagesAllowed } from '@/lib/remote-image';
 import type { WorktreeSelection } from '@canopy/desktop-shared/types';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
@@ -168,8 +180,16 @@ export function panelTabDisplayTitle(
       bound,
     );
     if (chatTab !== undefined) {
+      const earlier = isLabsExperimentEnabled(
+        useLabsExperimentsStore.getState().snapshot,
+        BOTS_EXPERIMENT_ID,
+      )
+        ? earlierPrimaryProvider(useChatStore.getState().worktreeChats, bound)
+        : null;
       const live =
-        tab.kind === 'file-diff' ? chatTab.title : chatTabStripLabel(chatTab);
+        tab.kind === 'file-diff'
+          ? chatTab.title
+          : chatTabDisplayLabel(chatTab, earlier);
       if (live !== undefined && live !== '') {
         return live;
       }
@@ -452,6 +472,14 @@ function ChatPanelTabLeadingContent({
   const awaitingToolApproval = useAwaitingToolApproval(tab);
   const awaitingQuestion = useAwaitingQuestion(chatTabId);
   const defaultWorktreeModel = useDefaultWorktreeModel();
+  // A custom Bot's Primary tab shows the Bot's glyph (BOTS-09,
+  // 02-product-and-ux.md › Bot workspace). Only the Bot renderer shows a
+  // custom Bot, so the main window never reads one here.
+  const customBot = useActiveCustomBot();
+  const primaryGlyph =
+    customBot !== null && tab !== undefined && tab.role === 'primary'
+      ? customBot.glyph
+      : null;
   // A `fill` tab bar (early access) shows the states on the tab's right.
   // Read from the bar itself: a collapsed group's icon strip has no right
   // side, so it keeps the classic icon states.
@@ -555,6 +583,17 @@ function ChatPanelTabLeadingContent({
         {...unreadProps}
       >
         <Dot tone="attention" />
+      </span>
+    );
+  }
+  if (primaryGlyph !== null) {
+    return (
+      <span
+        className="inline-flex shrink-0 items-center"
+        data-testid={`panel-tab-bot-primary-${chatTabId}`}
+        {...unreadProps}
+      >
+        <BotGlyph value={primaryGlyph} size="xs" />
       </span>
     );
   }
@@ -825,6 +864,27 @@ export function renderPanelTabTooltip(tab: PanelTabModel): ReactNode | null {
 // Label components
 // ---------------------------------------------------------------------------
 
+/**
+ * A chat tab's strip label. A former Primary of a Bot without a custom name
+ * reads "Earlier Primary · <harness>" (07-primary-chat.md › Handoff).
+ */
+function chatTabDisplayLabel(
+  tab: Parameters<typeof chatTabStripLabel>[0],
+  earlierPrimary: AgentProviderType | null,
+): string {
+  return earlierPrimary !== null && !tab.customTitle?.trim()
+    ? earlierPrimaryLabel(earlierPrimary)
+    : chatTabStripLabel(tab);
+}
+
+/** The harness a Bot's former Primary ran on, while Bots is on. */
+function useEarlierPrimaryProvider(tabId: string): AgentProviderType | null {
+  const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  return useChatStore((state) =>
+    botsEnabled ? earlierPrimaryProvider(state.worktreeChats, tabId) : null,
+  );
+}
+
 function BoundChatTabLabel({
   tabId,
   isFileTab,
@@ -835,6 +895,7 @@ function BoundChatTabLabel({
   fallbackTitle: string;
 }): JSX.Element {
   const tab = useBoundChatTab(tabId);
+  const earlierPrimary = useEarlierPrimaryProvider(tabId);
   const unreadOnGlyph = useUnreadOnBackgroundGlyph(tabId);
   // ChatTabBar parity: chats prefer a custom name, then the generated
   // description; file tabs always show their (uniquely suffixed) title.
@@ -843,7 +904,7 @@ function BoundChatTabLabel({
       ? fallbackTitle
       : isFileTab
         ? tab.title
-        : chatTabStripLabel(tab);
+        : chatTabDisplayLabel(tab, earlierPrimary);
   // A chat's title is user-authored, so session replay masks it.
   return isFileTab ? (
     <>{label}</>

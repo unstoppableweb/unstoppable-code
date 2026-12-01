@@ -149,6 +149,7 @@ import {
   TrashIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { CHAT_UNIT_LABEL_PLURAL } from '@canopy/protocol';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { useSplitPrReadiness } from '@/hooks/useSplitPrReadiness';
 import { useSharedContainerEntryPointVisible } from '@/hooks/useSharedContainerEntryPointVisible';
 import { subscribeToSharedContainerInviteRequests } from '@/lib/sharedContainerInviteEvents';
@@ -507,7 +508,7 @@ interface WorktreeItemContentProps extends WorktreeItemProps {
 }
 
 function SortableWorktreeItem(props: WorktreeItemProps): JSX.Element {
-  const sortable = useSortable({ id: props.worktree.id });
+  const sortable = useSortable({ id: props.worktree.uuid });
   return <WorktreeItemContent {...props} sortable={sortable} />;
 }
 
@@ -576,6 +577,7 @@ function WorktreeItemContent({
   pinnedSurface,
   sortable,
 }: WorktreeItemContentProps): JSX.Element {
+  const worktreeName = worktreeNameOf(worktree);
   const automationId = (base: string): string =>
     pinnedSurface ? `${base}-${pinnedSurface}` : base;
   const sortableDisabled = sortable === null;
@@ -590,7 +592,7 @@ function WorktreeItemContent({
   );
 
   const prStatus = useGitHubStore(
-    (state) => state.prStatuses[`${projectId}/${worktree.id}`],
+    (state) => state.prStatuses[`${projectId}/${worktree.uuid}`],
   );
   const isDone = worktree.status === 'done';
   const effectivePrStatus =
@@ -640,7 +642,7 @@ function WorktreeItemContent({
   // `canSplitPr` (threshold/toggle/open-PR/single-repo) is already true.
   const splitPrReadiness = useSplitPrReadiness(
     projectId,
-    worktree.id,
+    worktree.uuid,
     isMultiRepo === false,
   );
   // Mirrored split lock for this row (from main via `splitLockedWorktrees`).
@@ -650,7 +652,7 @@ function WorktreeItemContent({
   // `assertNotSplitLocked` archive guard is the authority, this just mirrors it
   // in the UI).
   const splitLocked = useGitHubStore((state) =>
-    state.splitLockedWorktrees.has(worktreeKey(projectId, worktree.id)),
+    state.splitLockedWorktrees.has(worktreeKey(projectId, worktree.uuid)),
   );
   // The renderer presentation session outlives the main-process lock: it stays
   // open after a completed split settles so the finished page can render. The
@@ -659,21 +661,21 @@ function WorktreeItemContent({
   // → active (pulsing blue); a proposed plan awaiting approval → review, or a
   // completed map → done (both the unread amber "needs attention" color).
   const splitWorkflowSessionOpen = useGitHubStore((state) =>
-    state.splitWorkflowSessions.has(worktreeKey(projectId, worktree.id)),
+    state.splitWorkflowSessions.has(worktreeKey(projectId, worktree.uuid)),
   );
   const isPlanningSplit = useGitHubStore((state) =>
-    state.planningSplitPr.has(worktreeKey(projectId, worktree.id)),
+    state.planningSplitPr.has(worktreeKey(projectId, worktree.uuid)),
   );
   const isSplitting = useGitHubStore((state) =>
-    state.splittingPr.has(worktreeKey(projectId, worktree.id)),
+    state.splittingPr.has(worktreeKey(projectId, worktree.uuid)),
   );
   const splitPlanPresent = useGitHubStore(
     (state) =>
-      state.splitPrPlans[worktreeKey(projectId, worktree.id)] !== undefined,
+      state.splitPrPlans[worktreeKey(projectId, worktree.uuid)] !== undefined,
   );
   const splitCompleted = useGitHubStore(
     (state) =>
-      state.splitPrResults[worktreeKey(projectId, worktree.id)]?.status ===
+      state.splitPrResults[worktreeKey(projectId, worktree.uuid)]?.status ===
       'completed',
   );
   // The most recent in-flight phase label ("Carving child branch (2/4)") for
@@ -681,7 +683,7 @@ function WorktreeItemContent({
   // event array) keeps the row from re-rendering on same-phase updates.
   const splitRunningLine = useGitHubStore((state) =>
     buildSplitRunningStatusLine(
-      state.splitPrProgress[worktreeKey(projectId, worktree.id)] ?? [],
+      state.splitPrProgress[worktreeKey(projectId, worktree.uuid)] ?? [],
     ),
   );
   const isPendingGitSetup = worktree.setupPhase === 'git-pending';
@@ -697,7 +699,7 @@ function WorktreeItemContent({
   // Scalar selector: a boolean, never a fresh object, so a long sidebar list
   // does not re-render on unrelated shared-container store updates.
   const isSharedWithTeammates = useSharedContainersStore((s) =>
-    Boolean(s.sharedWorktrees[sharedWorktreeKey(projectId, worktree.id)]),
+    Boolean(s.sharedWorktrees[sharedWorktreeKey(projectId, worktree.uuid)]),
   );
   useEffect(() => {
     if (pinnedCopy || !sharedContainerInviteVisible) return;
@@ -707,7 +709,7 @@ function WorktreeItemContent({
       containerType: string;
     }): boolean =>
       request.projectId === projectId &&
-      request.worktreeId === worktree.id &&
+      request.worktreeId === worktree.uuid &&
       request.containerType === 'CODE_WORKTREE';
     return subscribeToSharedContainerInviteRequests(
       (request) => {
@@ -719,7 +721,7 @@ function WorktreeItemContent({
         if (!matchesThisRow(request)) setShowInviteTeammateModal(false);
       },
     );
-  }, [pinnedCopy, projectId, sharedContainerInviteVisible, worktree.id]);
+  }, [pinnedCopy, projectId, sharedContainerInviteVisible, worktree.uuid]);
   const [pendingBranchInfoRename, setPendingBranchInfoRename] =
     useState<WorktreeBranchInfoDialogPendingRename | null>(null);
   const [pendingBranchInfoLabelEdit, setPendingBranchInfoLabelEdit] =
@@ -729,7 +731,7 @@ function WorktreeItemContent({
   const [pipelineHoverRect, setPipelineHoverRect] = useState<DOMRect | null>(
     null,
   );
-  const wtKey = `${projectId}/${worktree.id}`;
+  const wtKey = `${projectId}/${worktree.uuid}`;
 
   // Plan-explore chats finishing while their modal is closed mark a dedicated
   // plan-scoped tab unread. Surface that on this worktree's unread indicator by
@@ -753,7 +755,7 @@ function WorktreeItemContent({
       state.watchers.filter(
         (watcher) =>
           watcher.destination.projectId === projectId &&
-          watcher.destination.worktreeId === worktree.id &&
+          watcher.destination.worktreeId === worktree.uuid &&
           watcher.status === 'active',
       ),
     ),
@@ -761,7 +763,7 @@ function WorktreeItemContent({
   const hasIdleWatcherChats = useChatSidebarStore((state) =>
     hasIdleWatcherChat({
       projectId,
-      worktreeId: worktree.id,
+      worktreeId: worktree.uuid,
       tabs: state.worktrees[wtKey]?.tabs,
       watchers: worktreeWatchers,
     }),
@@ -773,9 +775,9 @@ function WorktreeItemContent({
       getScheduledMessagesForWorktree({
         activities: automationActivities,
         workspaceId: projectId,
-        worktreeId: worktree.id,
+        worktreeId: worktree.uuid,
       }),
-    [automationActivities, projectId, worktree.id],
+    [automationActivities, projectId, worktree.uuid],
   );
   const hasScheduledMessages = scheduledMessages.length > 0;
   const scheduledMessageRows = useMemo<ChatPreviewRow[]>(
@@ -792,7 +794,7 @@ function WorktreeItemContent({
     launchScriptKey,
     isLaunchStopping,
     stopLaunch: handleStopLaunch,
-  } = useWorktreeLaunchStop(projectId, worktree.id);
+  } = useWorktreeLaunchStop(projectId, worktree.uuid);
   // Script (rocket) popover hover state. Shows whichever setup/launch/teardown/
   // run scripts are currently active for this worktree, mirroring the terminal
   // and pipeline badges.
@@ -1177,11 +1179,11 @@ function WorktreeItemContent({
   const showToolApprovalPopover = useCallback(
     (element: HTMLElement): void => {
       setToolApprovalRows(
-        buildToolApprovalPreviewRows(wtKey, projectId, worktree.id),
+        buildToolApprovalPreviewRows(wtKey, projectId, worktree.uuid),
       );
       setToolApprovalHoverRect(element.getBoundingClientRect());
     },
-    [projectId, worktree.id, wtKey],
+    [projectId, worktree.uuid, wtKey],
   );
   const hideToolApprovalPopover = useCallback((): void => {
     setToolApprovalHoverRect(null);
@@ -1253,14 +1255,14 @@ function WorktreeItemContent({
       setWatcherRows(
         buildIdleWatcherChatRows({
           projectId,
-          worktreeId: worktree.id,
+          worktreeId: worktree.uuid,
           tabs: useChatStore.getState().worktreeChats[wtKey]?.tabs,
           watchers: useAppAdvisorWatchersStore.getState().watchers,
         }),
       );
       setWatcherHoverRect(element.getBoundingClientRect());
     },
-    [projectId, worktree.id, wtKey],
+    [projectId, worktree.uuid, wtKey],
   );
   const hideWatcherPopover = useCallback((): void => {
     setWatcherHoverRect(null);
@@ -1331,7 +1333,7 @@ function WorktreeItemContent({
     if (
       branchRenameRequest &&
       branchRenameRequest.projectId === projectId &&
-      branchRenameRequest.worktreeId === worktree.id
+      branchRenameRequest.worktreeId === worktree.uuid
     ) {
       clearBranchRenameRequest();
       setShowBranchesModal(true);
@@ -1354,7 +1356,7 @@ function WorktreeItemContent({
     branchRenameRequest,
     clearBranchRenameRequest,
     projectId,
-    worktree.id,
+    worktree.uuid,
     worktree.branchName,
     isMultiRepo,
     pinnedCopy,
@@ -1372,7 +1374,7 @@ function WorktreeItemContent({
     if (
       branchInfoRequest &&
       branchInfoRequest.projectId === projectId &&
-      branchInfoRequest.worktreeId === worktree.id
+      branchInfoRequest.worktreeId === worktree.uuid
     ) {
       clearBranchInfoRequest();
       setShowBranchesModal(true);
@@ -1382,7 +1384,7 @@ function WorktreeItemContent({
     clearBranchInfoRequest,
     pinnedCopy,
     projectId,
-    worktree.id,
+    worktree.uuid,
   ]);
 
   const uniqueBranches =
@@ -1406,7 +1408,7 @@ function WorktreeItemContent({
   const displayBranch = useMemo((): string => {
     return getWorktreeBranchDisplayName({
       rawBranch,
-      worktreeId: worktree.id,
+      worktreeName,
       hasMultipleBranches,
       getBranchDisplayName: getDisplayName,
       defaultDisplayName: NEW_WORKTREE_DISPLAY_NAME,
@@ -1414,7 +1416,7 @@ function WorktreeItemContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- mappingsVersion invalidates cache
   }, [
     rawBranch,
-    worktree.id,
+    worktreeName,
     hasMultipleBranches,
     getDisplayName,
     mappingsVersion,
@@ -1445,7 +1447,7 @@ function WorktreeItemContent({
     () => ({
       workspaceId: projectId,
       workspaceName,
-      worktreeId: worktree.id,
+      worktreeId: worktree.uuid,
       worktreeName: primaryLabel,
       worktreeCreatedAt: worktree.createdAt,
       branchName: worktree.branchName,
@@ -1456,7 +1458,7 @@ function WorktreeItemContent({
       workspaceName,
       worktree.branchName,
       worktree.createdAt,
-      worktree.id,
+      worktree.uuid,
     ],
   );
   const archiveTargetMatchesCurrentIdentity =
@@ -1470,12 +1472,12 @@ function WorktreeItemContent({
 
   // PR badge data — read directly from github store
   const isCreatingPr = useGitHubStore((state) =>
-    state.creatingPr.has(`${projectId}/${worktree.id}`),
+    state.creatingPr.has(`${projectId}/${worktree.uuid}`),
   );
   // True while the user's "Merge" click is being processed for this worktree's
   // PR. Drives the purple merge spinner shown next to the `PR #123` badge.
   const isMergingPr = useGitHubStore((state) =>
-    state.mergingPr.has(`${projectId}/${worktree.id}`),
+    state.mergingPr.has(`${projectId}/${worktree.uuid}`),
   );
   const lastKnownPrStatus = useMemo<WorktreeRowPrStatus | undefined>(
     () => deriveDesktopPrBadgeStatus(prStatus, isMultiRepo === true),
@@ -1605,7 +1607,7 @@ function WorktreeItemContent({
         // single worktree removal path. Delete lands the retained container
         // in the retention countdown. Archive is a durable state choice, so it
         // still confirms even when Delete is safe to perform immediately.
-        onArchive(worktree.id, { deleteWithoutRetentionIfMissing: true });
+        onArchive(worktree.uuid, { deleteWithoutRetentionIfMissing: true });
         return;
       }
       setArchiveConfirmationTarget(currentArchiveTarget);
@@ -1617,7 +1619,7 @@ function WorktreeItemContent({
       deleteAction,
       isArchiveInProgress,
       onArchive,
-      worktree.id,
+      worktree.uuid,
     ],
   );
   const performDelete = useCallback((): void => {
@@ -1638,7 +1640,7 @@ function WorktreeItemContent({
       }
       setShowConfirm(false);
       setArchiveConfirmationTarget(null);
-      onArchive(worktree.id, {
+      onArchive(worktree.uuid, {
         deleteBranch,
         expectedBranchName: confirmationTarget.branchName,
         ...(removalMode === 'archive' ? { lockAfterArchive: true } : {}),
@@ -1655,7 +1657,7 @@ function WorktreeItemContent({
       onArchive,
       removalMode,
       splitLocked,
-      worktree.id,
+      worktree.uuid,
     ],
   );
   const handleDeleteClick = (e: MouseEvent<HTMLButtonElement>): void => {
@@ -1691,7 +1693,7 @@ function WorktreeItemContent({
         onSelect: (): void => {
           void setWorktreePinned(
             projectId,
-            worktree.id,
+            worktree.uuid,
             worktree.pinned !== true,
           );
         },
@@ -1747,7 +1749,7 @@ function WorktreeItemContent({
         key: 'dispatch-pipeline',
         label: 'Dispatch workflow',
         icon: <PipelineIcon />,
-        onSelect: (): void => onDispatchPipeline(worktree.id),
+        onSelect: (): void => onDispatchPipeline(worktree.uuid),
         testId: automationId('worktree-actions-menu-dispatch-pipeline'),
       });
     }
@@ -1772,10 +1774,10 @@ function WorktreeItemContent({
           // shared pre-flight modal — every split-PR launch surface routes
           // through it instead of calling `planSplitPr` directly (see
           // `SplitPreflightModalHost`).
-          onSelect(projectId, worktree.id);
+          onSelect(projectId, worktree.uuid);
           useActivityStore
             .getState()
-            .openSplitPreflight(projectId, worktree.id);
+            .openSplitPreflight(projectId, worktree.uuid);
         },
         testId: automationId('worktree-actions-menu-split-pr'),
       });
@@ -1785,7 +1787,7 @@ function WorktreeItemContent({
         key: 'create-branch',
         label: 'Branch from',
         icon: <BranchIcon size="md" />,
-        onSelect: (): void => onCreateBranchWorktree(worktree.id),
+        onSelect: (): void => onCreateBranchWorktree(worktree.uuid),
         testId: automationId('worktree-actions-menu-create-branch'),
       });
     }
@@ -1808,7 +1810,7 @@ function WorktreeItemContent({
           isPendingGitSetup,
           isRunningSetup,
           onAddRepoToWorktreeAdhoc: (): void =>
-            onAddRepoToWorktreeAdhoc(worktree.id),
+            onAddRepoToWorktreeAdhoc(worktree.uuid),
         }),
       );
     }
@@ -1821,7 +1823,7 @@ function WorktreeItemContent({
           isDone,
           isPendingGitSetup,
           isRunningSetup,
-          onSplitWorkspace: (): void => onSplitWorkspace(worktree.id),
+          onSplitWorkspace: (): void => onSplitWorkspace(worktree.uuid),
         }),
       );
     }
@@ -1830,7 +1832,7 @@ function WorktreeItemContent({
         key: 'toggle-hidden',
         label: worktree.hidden ? 'Show' : 'Hide',
         icon: worktree.hidden ? <EyeIcon /> : <EyeOffIcon />,
-        onSelect: (): void => onToggleHidden(worktree.id, !worktree.hidden),
+        onSelect: (): void => onToggleHidden(worktree.uuid, !worktree.hidden),
         separatorBefore: true,
         testId: automationId('worktree-actions-menu-toggle-hidden'),
       });
@@ -1970,13 +1972,13 @@ function WorktreeItemContent({
 
   const worktreeIdSlot = showInlineLaunchStop ? (
     <WorktreeIdStopLaunchButton
-      worktreeId={worktree.id}
+      worktreeName={worktreeName}
       isLaunchStopping={isLaunchStopping}
       onStop={handleStopLaunch}
       testId={automationId('worktree-row-stop-launch')}
     />
   ) : (
-    <span>{worktree.id}</span>
+    <span>{worktreeName}</span>
   );
 
   // While a PR is being created, the right rail shows one loader. The subtitle
@@ -1984,7 +1986,7 @@ function WorktreeItemContent({
   const prCreatingSlot = isCreatingPr ? (
     <WorktreePrCreatingIndicator
       projectId={projectId}
-      worktreeId={worktree.id}
+      worktreeId={worktree.uuid}
       testId={automationId('worktree-row-pr-creating')}
     />
   ) : undefined;
@@ -1993,7 +1995,7 @@ function WorktreeItemContent({
   const prMergingSlot = isMergingPr ? (
     <WorktreePrMergingIndicator
       projectId={projectId}
-      worktreeId={worktree.id}
+      worktreeId={worktree.uuid}
       testId={automationId('worktree-row-pr-merging')}
     />
   ) : undefined;
@@ -2115,7 +2117,7 @@ function WorktreeItemContent({
             coarsePointerTarget
             onClick={(e) => {
               e.stopPropagation();
-              onToggleHidden(worktree.id, false);
+              onToggleHidden(worktree.uuid, false);
             }}
             data-testid={automationId('worktree-show-button')}
             aria-label="Show"
@@ -2139,7 +2141,7 @@ function WorktreeItemContent({
               e.stopPropagation();
               void setWorktreePinned(
                 projectId,
-                worktree.id,
+                worktree.uuid,
                 worktree.pinned !== true,
               );
             }}
@@ -2385,7 +2387,7 @@ function WorktreeItemContent({
         isDragging={isDragging}
         nonSortableInteraction={sortableDisabled}
         isTearingDownVisual={isTearingDown}
-        onClick={() => onSelect(projectId, worktree.id)}
+        onClick={() => onSelect(projectId, worktree.uuid)}
         onContextMenu={(event) => {
           // Right-click opens the same actions menu the ••• button opens,
           // anchored at the pointer position.
@@ -2465,7 +2467,8 @@ function WorktreeItemContent({
         // automation, the pending-scroll consumer, and dnd tooling all query
         // `[data-project-id][data-worktree-id]`, and a (usually hidden) copy
         // earlier in the DOM would shadow the real row.
-        dataWorktreeId={pinnedCopy ? undefined : worktree.id}
+        dataWorktreeId={pinnedCopy ? undefined : worktree.uuid}
+        dataWorktreeName={pinnedCopy ? undefined : worktreeName}
         dataProjectId={pinnedCopy ? undefined : projectId}
       />
 
@@ -2495,7 +2498,7 @@ function WorktreeItemContent({
       {showInviteTeammateModal && (
         <InviteTeammateModal
           projectId={projectId}
-          worktreeId={worktree.id}
+          worktreeId={worktree.uuid}
           containerType="CODE_WORKTREE"
           containerName={displayBranch}
           onClose={() => {

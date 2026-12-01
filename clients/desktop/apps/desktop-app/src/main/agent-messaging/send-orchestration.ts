@@ -38,8 +38,17 @@ import type { ProjectDiscoveryCaller } from '../project-discovery';
 import { DiscoveryError } from '../project-discovery/errors';
 import {
   ensureBotRegistryLoaded,
+  requireBot,
   requireBotWorkspace,
+  requireBotWorkspaceReady,
 } from '../project-discovery/bots/registry';
+import {
+  admitBotEffect,
+  captureBotEffectAdmission,
+  resolveBotEffectTarget,
+  runResolvedBotEffect,
+  type BotEffectAdmission,
+} from '../bots/bot-effect-admission';
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import {
@@ -72,6 +81,12 @@ import type {
 import type { AppAdvisorToolRuntimeSurfaces } from '../app-advisor/runtime';
 import type { AgentSenderRuntimeSource } from './sender-context';
 import { BackgroundExecutionRefusedError } from '../services/background-execution-refusal';
+import { WatcherRegistrationRollbackError } from '../app-advisor/watcher-registration-errors';
+import {
+  isBotPrimaryScopeTask,
+  NO_PRIMARY_CHAT_MESSAGE,
+  resolveBotPrimaryAddress,
+} from '../bots/primary-chat';
 
 /** The calling session, resolved only from a trusted main-process runtime. */
 export type TrustedSendCaller =
@@ -79,28 +94,68 @@ export type TrustedSendCaller =
   | { kind: 'app_advisor'; source: AgentSenderRuntimeSource }
   | { kind: 'pipeline'; source: PipelineSenderSource };
 
-async function requireBotWorkspaceForProjectId(
-  projectId: string,
-): Promise<void> {
-  const botId = botIdForProjectId(projectId);
-  if (botId) {
-    await ensureBotRegistryLoaded?.();
-    requireBotWorkspace(botId);
-  }
+export async function authorizeAgentChatBots(
+  target: { botId: string } | { projectId: string },
+  trusted: TrustedSendCaller,
+  caller: ProjectDiscoveryCaller,
+  unknownTargetBot: 'typed' | 'hidden' = 'hidden',
+): Promise<BotEffectAdmission | undefined> {
+  if ('projectId' in target && isBotProjectId(target.projectId))
+    throw new AgentChatSendError(
+      'not_found',
+      'The target chat is not available.',
+    );
+  const targetBotId = 'botId' in target ? target.botId : null;
+  const sourceProjectId =
+    trusted.kind === 'pipeline'
+      ? trusted.source.agentOrigin?.projectId
+      : trusted.source.projectId;
+  const sourceBotId = sourceProjectId
+    ? botIdForProjectId(sourceProjectId)
+    : null;
+  if (!targetBotId && !sourceBotId) return;
+  const capture = await captureBotEffectAdmission({ caller });
+  await ensureBotRegistryLoaded();
+  // Preferences can change while the registry loads (CAN-7375).
+  const { requireBotAccess } = await import('../project-discovery/bots/target');
+  await requireBotAccess(caller);
+  return admitBotEffect(capture, () => {
+    if (targetBotId) {
+      try {
+        requireBot(targetBotId);
+      } catch (error) {
+        // An explicit send reports an unavailable Bot as such (CAN-7375);
+        // source lookups keep their hidden not_found mapping.
+        if (
+          unknownTargetBot === 'typed' &&
+          error instanceof DiscoveryError &&
+          error.code === 'unknown_bot'
+        )
+          throw new AgentChatSendError(error.code, error.message);
+        throw error;
+      }
+    }
+    if (sourceBotId) requireBot(sourceBotId);
+    return capture.withBot(targetBotId ?? sourceBotId ?? undefined);
+  });
 }
 
-async function requireSendBotWorkspaces(
-  action: ChatSendAction,
-  caller: TrustedSendCaller,
-): Promise<void> {
-  if (action.type === 'projects.send_message')
-    await requireBotWorkspaceForProjectId(action.projectId);
-
-  const sourceProjectId =
-    caller.kind === 'pipeline'
-      ? caller.source.agentOrigin?.projectId
-      : caller.source.projectId;
-  if (sourceProjectId) await requireBotWorkspaceForProjectId(sourceProjectId);
+export async function requireReadyBotForAgent(
+  botId: string,
+  caller: ProjectDiscoveryCaller,
+): Promise<ReturnType<typeof requireBot>> {
+  const admission = await captureBotEffectAdmission({ caller });
+  try {
+    await admitBotEffect(admission, () =>
+      requireBotWorkspaceReady(botId, admission),
+    );
+  } catch (error) {
+    await admitBotEffect(admission, () => undefined);
+    throw error;
+  }
+  return admitBotEffect(admission.withBot(botId), () =>
+    requireBotWorkspace(botId),
+  );
 }
 
 /**
@@ -323,7 +378,6 @@ async function send(
     throw new AgentChatSendError('validation_failed', parsed.message);
   const action = parsed.action;
   const trusted = context.caller;
-  await requireSendBotWorkspaces(action, trusted);
   const pipeline = trusted.kind === 'pipeline' ? trusted.source : undefined;
   let source: AgentSenderRuntimeSource | undefined;
   let caller: ProjectDiscoveryCaller;
@@ -345,6 +399,36 @@ async function send(
       trusted.kind === 'app_advisor'
         ? { kind: 'app_advisor', chatId: source.chatId }
         : { kind: 'project_agent', ...source };
+  }
+  const effectTarget = resolveBotEffectTarget(action);
+  // An explicit Bot send checks access first and reports an ID that names no
+  // Bot as unknown_bot (CAN-7375), so its admission runs before this refusal.
+  if (effectTarget.kind === 'unresolved' && action.type !== 'bots.send_message')
+    throw new AgentChatSendError(
+      'not_found',
+      'The target chat is not available.',
+    );
+  const botAdmission = await authorizeAgentChatBots(
+    action,
+    trusted,
+    caller,
+    'typed',
+  );
+  if (effectTarget.kind === 'unresolved')
+    throw new AgentChatSendError(
+      'not_found',
+      'The target chat is not available.',
+    );
+  if (action.type === 'bots.send_message') {
+    await runResolvedBotEffect(effectTarget, botAdmission, () => {
+      if (requireBot(action.botId).kind === 'custom') {
+        // The provider dispatcher cannot run custom Bots on this base. Support for custom Bots in the provider dispatcher is a separate change.
+        throw new AgentChatSendError(
+          'unsupported_action',
+          'This Bot cannot run yet.',
+        );
+      }
+    });
   }
   const override = context.turnOverride;
   // D11: an agent-originated run never changes the target's authority.
@@ -404,7 +488,7 @@ async function send(
           },
           caller,
         )
-      : await resolveBotTarget(action, caller);
+      : await resolveBotTarget(action, caller, botAdmission);
   // Matches discovery: an expired session is read-only (canSend: false).
   if (
     target.tab.readOnly ||
@@ -464,7 +548,9 @@ async function send(
         'validation_failed',
         'The replayed command belongs to another message.',
       );
-    return acceptedReceipt(target.address, replayed, []);
+    return await runResolvedBotEffect(effectTarget, botAdmission, () =>
+      acceptedReceipt(target.address, replayed, []),
+    );
   }
   const admission =
     action.type === 'projects.send_message' &&
@@ -561,15 +647,17 @@ async function send(
       ReturnType<typeof watchers.reserveInlineChatWatchers>
     >;
     try {
-      reserved = await watchers.reserveInlineChatWatchers({
-        destination,
-        recipient: { kind: 'root' },
-        createdByToolUseId: context.toolUseId,
-        target: target.address,
-        entries: action.watchers ?? [],
-        acceptedInputId: userMessageId,
-        commandId,
-      });
+      reserved = await runResolvedBotEffect(effectTarget, botAdmission, () =>
+        watchers.reserveInlineChatWatchers({
+          destination,
+          recipient: { kind: 'root' },
+          createdByToolUseId: context.toolUseId,
+          target: target.address,
+          entries: action.watchers ?? [],
+          acceptedInputId: userMessageId,
+          commandId,
+        }),
+      );
     } catch (error) {
       // Watchers are reserved before the send, so a refused one stops it
       // (CAN-6900): the caller is told it wasn't sent, and why.
@@ -637,32 +725,42 @@ async function send(
         request.worktreeId,
         request.chatId,
       );
-      await withLegacyChatMessageCommand(
-        envelope,
-        () =>
-          sendWorktreeChatMessage(
-            // The retained Advisor path skips the command-to-request mapping,
-            // so the override's turn settings and automation facts apply here.
-            {
-              ...request,
-              ...settings,
-              ...botTurnSettings(override, settings, automationBotSettings),
-              ...automationDispatchRequestFields(automationDispatch),
-            },
-            {
-              getWindow: surfaces?.getMainWindow,
-              appAdvisorSurfaces: surfaces,
-              ...(automationDispatch?.executionContext !== undefined
-                ? { executionContext: automationDispatch.executionContext }
-                : {}),
-              // A user's Run now comes forward, as the native send did.
-              preserveActiveTab: automationDispatch
-                ? automationDispatch.presentation === 'background'
-                : true,
-            },
-          ),
-        undefined,
-        executionOptions,
+      try {
+        await runResolvedBotEffect(effectTarget, botAdmission, () => undefined);
+      } catch (error) {
+        definitelyRefused = true;
+        throw error;
+      }
+      await runResolvedBotEffect(effectTarget, botAdmission, (canCommitSend) =>
+        withLegacyChatMessageCommand(
+          envelope,
+          () =>
+            runResolvedBotEffect(effectTarget, botAdmission, () =>
+              sendWorktreeChatMessage(
+                // The retained Advisor path skips the command-to-request mapping,
+                // so the override's turn settings and automation facts apply here.
+                {
+                  ...request,
+                  ...settings,
+                  ...botTurnSettings(override, settings, automationBotSettings),
+                  ...automationDispatchRequestFields(automationDispatch),
+                },
+                {
+                  getWindow: surfaces?.getMainWindow,
+                  appAdvisorSurfaces: surfaces,
+                  ...(automationDispatch?.executionContext !== undefined
+                    ? { executionContext: automationDispatch.executionContext }
+                    : {}),
+                  // A user's Run now comes forward, as the native send did.
+                  preserveActiveTab: automationDispatch
+                    ? automationDispatch.presentation === 'background'
+                    : true,
+                },
+              ),
+            ),
+          undefined,
+          { ...executionOptions, ...(botAdmission ? { canCommitSend } : {}) },
+        ),
       );
     }
     if (!acceptance)
@@ -715,12 +813,23 @@ async function send(
     await activateAutomationTarget(port, request);
   const watcherReceipts =
     reservation && watchers
-      ? await watchers.confirmInlineChatWatchers(
-          reservation.reservationId,
-          acceptance,
-        )
+      ? await watchers
+          .confirmInlineChatWatchers(reservation.reservationId, acceptance)
+          .catch((error: unknown) => {
+            if (error instanceof WatcherRegistrationRollbackError) throw error;
+            logMainProcessWarn(
+              '[agent-send] Watcher confirmation failed after input acceptance:',
+              error,
+            );
+            return [];
+          })
       : [];
-  return acceptedReceipt(target.address, acceptance, watcherReceipts);
+  const accepted = acceptance;
+  return await runResolvedBotEffect(
+    effectTarget,
+    action.type === 'bots.send_message' ? botAdmission : undefined,
+    () => acceptedReceipt(target.address, accepted, watcherReceipts),
+  );
 }
 
 /**
@@ -914,54 +1023,62 @@ export async function canonicalSource(
 async function resolveBotTarget(
   action: Extract<ChatSendAction, { type: 'bots.send_message' }>,
   caller: ProjectDiscoveryCaller,
+  carriedAdmission: BotEffectAdmission | undefined,
 ): Promise<{
   address: BotChatAddress;
   projectType: 'cowork';
   scope: ChatReadScope;
   tab: PersistedChatTab;
+  primaryRevision?: number;
 }> {
-  const { requireBotAccess, readBotEntries } =
-    await import('../project-discovery/bots/target');
-  await requireBotAccess(caller);
-  await ensureBotRegistryLoaded();
-  // Preferences can change while the registry loads.
-  await requireBotAccess(caller);
-  let bot: ReturnType<typeof requireBotWorkspace>;
-  try {
-    bot = requireBotWorkspace(action.botId);
-  } catch (error) {
-    if (error instanceof DiscoveryError && error.code === 'unknown_bot')
-      throw new AgentChatSendError(error.code, error.message);
-    throw error;
-  }
-  if (
-    !(await readBotEntries(bot.botId)).some(
-      (entry) => entry.id === action.taskId,
-    )
-  )
+  const { readBotEntries } = await import('../project-discovery/bots/target');
+  const admission =
+    carriedAdmission ??
+    (await captureBotEffectAdmission({ caller, botId: action.botId }));
+  const bot = await requireReadyBotForAgent(action.botId, caller);
+  const resolved = resolveBotPrimaryAddress(action);
+  if (resolved.kind === 'no_primary')
+    throw new AgentChatSendError('not_found', NO_PRIMARY_CHAT_MESSAGE);
+  const address = resolved.address;
+  // The alias resolves with any taskId, so the caller's own taskId must still
+  // name the Bot's Primary scope or one of its Tasks (canopy#22).
+  const taskIds = new Set(
+    (await readBotEntries(bot.botId)).map((entry) => entry.id),
+  );
+  const targetAdmission = admission.withBot(
+    bot.botId,
+    resolved.kind === 'primary' ? resolved.primary : undefined,
+  );
+  await admitBotEffect(targetAdmission, () => undefined);
+  const knownTask = (taskId: string): boolean =>
+    isBotPrimaryScopeTask(bot.botId, taskId) || taskIds.has(taskId);
+  if (!knownTask(action.taskId) || !knownTask(address.taskId))
     throw new AgentChatSendError(
       'not_found',
       'The target chat is not available.',
     );
   const { readTaskRuntimeSnapshot } =
     await import('../project-discovery/runtime-state');
-  const snapshot = await readTaskRuntimeSnapshot(bot.projectId, action.taskId);
+  const snapshot = await readTaskRuntimeSnapshot(bot.projectId, address.taskId);
   const tab = snapshot.tabsFile.tabs.find(
-    (candidate) => candidate.id === action.chatId && candidate.kind !== 'file',
+    (candidate) => candidate.id === address.chatId && candidate.kind !== 'file',
   );
   if (!tab)
     throw new AgentChatSendError(
       'not_found',
       'The target chat is not available.',
     );
-  return {
-    address: { botId: bot.botId, taskId: action.taskId, chatId: tab.id },
-    projectType: 'cowork',
+  return admitBotEffect(targetAdmission, () => ({
+    address: { botId: bot.botId, taskId: address.taskId, chatId: tab.id },
+    projectType: 'cowork' as const,
     scope: {
       workspaceId: bot.projectId,
-      worktreeId: action.taskId,
+      worktreeId: address.taskId,
       chatId: tab.id,
     },
     tab,
-  };
+    ...(resolved.kind === 'primary'
+      ? { primaryRevision: resolved.primary.revision }
+      : {}),
+  }));
 }

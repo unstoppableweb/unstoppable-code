@@ -1,10 +1,14 @@
 import { getAttentionTracker } from '../services/attention-tracker';
 import { isAgentSecretRequestsEnabled } from '../agent-secrets/feature-gate';
-import { unattendedPluginOptions } from './turn-account-resolution';
+import {
+  artifactRepublishRuntimeFields,
+  unattendedPluginOptions,
+} from './turn-account-resolution';
 import {
   PIPELINE_EDITOR_TOOL_REGISTRY,
   type PipelineEditorToolKey,
 } from '@canopy/desktop-shared/lib/pipeline-editor-tools';
+import { approvalCheckForClaudeTool } from './claude-approval-adapter';
 import { CURSOR_PLAN_MODE_STEERING } from '@canopy/desktop-shared/node/cursor/headless-policy';
 import { prepareCursorProfileDirectory } from '@canopy/desktop-shared/node/cursor/profile-directory';
 import { extractProposedPlan } from '@canopy/execution-engine/codex-plan-mode';
@@ -59,7 +63,12 @@ import {
   type ApprovalMode,
   type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
-import type { AgentProvider, AgentSession, AgentSessionOptions } from './types';
+import type {
+  AgentProvider,
+  AgentSession,
+  AgentSessionOptions,
+  AgentSessionSendOptions,
+} from './types';
 import { CursorEventBuffer } from './cursor-event-buffer';
 import {
   createApprovalSession,
@@ -322,8 +331,9 @@ export class CursorProvider implements AgentProvider {
       text: string,
       abort: AbortController,
       visualLedger: TurnVisualLedger,
-      userMessageId?: string,
+      sendOptions?: AgentSessionSendOptions,
     ): Promise<Record<string, unknown>> {
+      const userMessageId = sendOptions?.userMessageId;
       const startedInPlanMode = planMode;
       const previewToolIds = new Set<string>();
       const previewTracker = createPreviewVisualTracker();
@@ -561,7 +571,9 @@ export class CursorProvider implements AgentProvider {
           cursorProcessForWorkerRun('CursorSession.run');
         await verifyCursorVersion(providerProcess, launch, env, abort.signal);
         abort.signal.throwIfAborted();
+        let isContinuation = false;
         const currentApproval = createApprovalSession({
+          isContinuation: () => isContinuation,
           sessionKey: key,
           getTurnUserMessageId: () => userMessageId,
           projectId: opts.projectId,
@@ -784,10 +796,32 @@ export class CursorProvider implements AgentProvider {
             // A relocated Windows profile must resume its saved native state;
             // a load failure must not silently replace it with an empty chat.
             requireExistingSession: Boolean(confirmResume),
+            resumeInterruptedChat: sendOptions?.userInitiatedTurn === true,
             signal: abort.signal,
           },
           {
             clientName: 'canopy-cursor-chat',
+            onContinuation: () => {
+              isContinuation = true;
+            },
+            async allowsNativeLintPaths(paths) {
+              const policyKey = currentApproval.policyContextKey?.();
+              if (policyKey === undefined) return false;
+              for (const path of paths) {
+                const read = approvalCheckForClaudeTool(
+                  'Read',
+                  { file_path: path },
+                  opts.cwd,
+                );
+                if (
+                  read.check.kind !== 'tool' ||
+                  !read.check.readPath ||
+                  (await currentApproval.evaluate?.(read.check)) !== 'allow'
+                )
+                  return false;
+              }
+              return currentApproval.policyContextKey?.() === policyKey;
+            },
             planMode,
             onToolInvocation: (invocation): void => {
               const rawInput = invocation.rawInput;
@@ -887,6 +921,8 @@ export class CursorProvider implements AgentProvider {
                   projectId: opts.projectId,
                   worktreeId: opts.worktreeId,
                   chatId: opts.chatId,
+                  // CAN-8019: the automation turn's republish context.
+                  ...artifactRepublishRuntimeFields(opts),
                   interfaceTools: opts.interfaceTools ?? [],
                   assistantMode,
                   ...(opts.projectId === CODE_REVIEW_CHAT_PROJECT_ID
@@ -1130,7 +1166,8 @@ export class CursorProvider implements AgentProvider {
                     call.tool,
                     call.args,
                   );
-                  if (gates.consumeAllowance(identity)) return true;
+                  if (gates.consumeAllowance(identity, call.mayHaveDispatched))
+                    return true;
                   const decision = await authorizeCursorMcpTool(
                     { server, tool: call.tool, args: call.args },
                     {
@@ -1145,7 +1182,11 @@ export class CursorProvider implements AgentProvider {
                     },
                   );
                   if (decision.stopTurn) gates.abort();
-                  gates.recordGateDecision(identity, decision.decision);
+                  gates.recordGateDecision(
+                    identity,
+                    decision.decision,
+                    call.mayHaveDispatched,
+                  );
                   return decision.decision === 'allow';
                 },
               );
@@ -1156,6 +1197,13 @@ export class CursorProvider implements AgentProvider {
                     name !== serverNames.main && name !== serverNames.ui,
                 );
               return {
+                observesHttpDispatch: (url: string): boolean =>
+                  url === canopy?.mainUrl ||
+                  url === canopy?.uiUrl ||
+                  proxy.isSessionProxyUrl(key, url),
+                hasPendingHttpRequests: () =>
+                  proxy.hasPendingSessionPosts(key) ||
+                  proxy.hasUnconfirmedSessionPost(key),
                 servers: mcpServers,
                 notes: built.notes,
                 notices: [...cursorLimitNotices, ...built.warnings],
@@ -1275,10 +1323,10 @@ export class CursorProvider implements AgentProvider {
                   ? buildLedgerPlanModeInstruction('cursor')
                   : undefined,
                 mcp.appToolsAvailable
-                  ? `This local Cursor chat supports native Read, Grep, Glob, List, ReadLints, Write, Delete, Shell, Fetch, WebFetch, and WebSearch, plus the MCP tools on the ${serverNames.main} and ${serverNames.ui} servers${pluginServerSteering}; call them directly when they fit the task.${capabilitySteering} Native Cursor subagents are unavailable.${managedDelegation ? ' Use the supplied managed delegation tools for delegated tasks.' : ''} Do not work around a denied operation.`
+                  ? `This local Cursor chat supports native Read, Grep, Glob, List, ReadLints (zero files means no lint coverage), Write, Delete, Shell, Fetch, WebFetch, and WebSearch, plus the MCP tools on the ${serverNames.main} and ${serverNames.ui} servers${pluginServerSteering}; call them directly when they fit the task.${capabilitySteering} Native Cursor subagents are unavailable.${managedDelegation ? ' Use the supplied managed delegation tools for delegated tasks.' : ''} Do not work around a denied operation.`
                   : mcp.pluginServerNames.length > 0
-                    ? `This local Cursor chat supports native Read, Grep, Glob, List, ReadLints, Write, Delete, Shell, Fetch, WebFetch, and WebSearch, plus the MCP tools on the ${mcp.pluginServerNames.join(', ')} MCP ${mcp.pluginServerNames.length === 1 ? 'server' : 'servers'}.${capabilitySteering} The app's own tools and subagents are unavailable. Do not work around a denied operation.`
-                    : `This local Cursor chat supports native Read, Grep, Glob, List, ReadLints, Write, Delete, Shell, Fetch, WebFetch, and WebSearch.${capabilitySteering} Other tools, plugins, MCP, and subagents are unavailable. Do not work around a denied operation.`,
+                    ? `This local Cursor chat supports native Read, Grep, Glob, List, ReadLints (zero files means no lint coverage), Write, Delete, Shell, Fetch, WebFetch, and WebSearch, plus the MCP tools on the ${mcp.pluginServerNames.join(', ')} MCP ${mcp.pluginServerNames.length === 1 ? 'server' : 'servers'}.${capabilitySteering} The app's own tools and subagents are unavailable. Do not work around a denied operation.`
+                    : `This local Cursor chat supports native Read, Grep, Glob, List, ReadLints (zero files means no lint coverage), Write, Delete, Shell, Fetch, WebFetch, and WebSearch.${capabilitySteering} Other tools, plugins, MCP, and subagents are unavailable. Do not work around a denied operation.`,
                 // Last, so it sits next to the text of the turn it opens.
                 ledgerHint,
               ]
@@ -1358,7 +1406,9 @@ export class CursorProvider implements AgentProvider {
           !outcome.cancelled &&
           !outcome.integrityFailure &&
           outcome.stopReason === 'end_turn'
-            ? extractProposedPlan(outcome.responseText)
+            ? extractProposedPlan(
+                outcome.planResponseText ?? outcome.responseText,
+              )
             : undefined;
         if (proposedPlan) {
           const event: PlanExitRequestEvent = {
@@ -1486,7 +1536,7 @@ export class CursorProvider implements AgentProvider {
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
         });
-        const done = run(text, abort, visualLedger, sendOptions?.userMessageId)
+        const done = run(text, abort, visualLedger, sendOptions)
           .finally(async () => {
             try {
               await turnOutput.flush();

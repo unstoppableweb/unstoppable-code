@@ -63,7 +63,7 @@ export function collectRefreshableWorktrees(projects: SidebarItem[]): {
       ? []
       : item.worktrees.map((wt) => ({
           projectId: item.id,
-          worktreeId: wt.id,
+          worktreeId: wt.uuid,
           setupPhase: wt.setupPhase,
         })),
   );
@@ -466,7 +466,7 @@ export function detectProjectMetadataChanges(
     }
 
     for (const wt of project.worktrees) {
-      const key = createDiffStatsKey(project.id, wt.id);
+      const key = createDiffStatsKey(project.id, wt.uuid);
       const newBranch = branchUpdates.get(key);
       if (newBranch && newBranch !== wt.branchName) {
         hasBranchChange = true;
@@ -505,7 +505,7 @@ export function applyProjectMetadataChanges(
     return {
       ...project,
       worktrees: project.worktrees.map((wt) => {
-        const key = createDiffStatsKey(project.id, wt.id);
+        const key = createDiffStatsKey(project.id, wt.uuid);
         const newBranch = branchUpdates.get(key);
         let next = wt;
         if (newBranch && newBranch !== wt.branchName) {

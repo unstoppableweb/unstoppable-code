@@ -10,6 +10,7 @@ import {
   pluginCopyProtectionIdentity as protectionIdentity,
   pluginCopyReferenceCollector as referenceCollector,
   isObservedPluginCopy,
+  isPluginCopyReadElsewhere,
 } from '@canopy/execution-engine/node/plugins/plugin-copy-references';
 import { getDataDir, getPluginCacheDir } from '../lib/paths';
 import { publishPluginCachePair } from './plugin-catalog-store';
@@ -194,17 +195,21 @@ export async function sweepRetiredPluginCopies(
       // Admission, rechecked before each deletion: every evidence file read above
       // keeps its read-time stamp (absent stays absent, same damaged preimages) and an
       // absent Codex is still absent; any change or error ends this cycle's deletions.
-      // A copy that process history names is kept. A complete Codex listing is
-      // a provider answer, judged once per refresh. Unseen by design: a same-size
-      // rewrite within one timestamp tick, and a writer that names the copy after
-      // this check or during removal; it works from older state, which the grace
-      // period and earlier-lifetime rule bound (CAN-7843).
+      // A copy that this or any other live process's history names is kept
+      // (reader leases, CAN-7843), read after the evidence recheck so only
+      // synchronous checks separate them from removal. A complete Codex
+      // listing is a provider answer, judged once per refresh. Unseen by
+      // design: a same-size rewrite
+      // within one timestamp tick, a writer that names the copy after this check
+      // or during removal, and a process too old to publish a lease; they work
+      // from older state, which the grace period and earlier-lifetime rule bound.
       if (
         !(await reconfirmsPluginCopyEvidence(
           stamps,
           async () =>
             (await damagedPreimageNames()).join('\n') === preimages.join('\n'),
         )) ||
+        (await isPluginCopyReadElsewhere(candidate, managedRoot)) ||
         !admitsPluginCopySweep() ||
         isObservedPluginCopy(candidate)
       )

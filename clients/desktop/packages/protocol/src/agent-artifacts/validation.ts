@@ -1642,19 +1642,175 @@ function serializeCapabilityReferenceReceipt(
   };
 }
 
-/** Canonical success envelopes only; legacy input inference stays desktop-only. */
-export function extractCanonicalAgentArtifacts(
+const MAX_ACTION_OUTPUT_UNWRAP_DEPTH = 6;
+
+function unwrapActionSuccessResult(
+  value: unknown,
+  depth: number,
+): Record<string, unknown> | undefined {
+  if (depth > MAX_ACTION_OUTPUT_UNWRAP_DEPTH) return undefined;
+  if (typeof value === 'string') {
+    if (value.length > MAX_AGENT_ARTIFACT_OUTPUT_CHARS) return undefined;
+    try {
+      return unwrapActionSuccessResult(JSON.parse(value), depth + 1);
+    } catch {
+      return undefined;
+    }
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (!isRecord(item)) continue;
+      if (item.type === 'text' && typeof item.text === 'string') {
+        const result = unwrapActionSuccessResult(item.text, depth + 1);
+        if (result) return result;
+      } else if (item.type === 'content' && isRecord(item.content)) {
+        const result = unwrapActionSuccessResult(item.content, depth + 1);
+        if (result) return result;
+      }
+    }
+    return undefined;
+  }
+  if (!isRecord(value)) return undefined;
+  if (value.ok === false || value.isError === true) return undefined;
+  if (value.ok === true && isRecord(value.result)) return value.result;
+  if (value.type === 'text' && typeof value.text === 'string') {
+    return unwrapActionSuccessResult(value.text, depth + 1);
+  }
+  if (value.type === 'content' && isRecord(value.content)) {
+    return unwrapActionSuccessResult(value.content, depth + 1);
+  }
+  if (Array.isArray(value.content)) {
+    const result = unwrapActionSuccessResult(value.content, depth + 1);
+    if (result) return result;
+  }
+  if (
+    typeof value.output === 'string' ||
+    isRecord(value.output) ||
+    Array.isArray(value.output)
+  ) {
+    const result = unwrapActionSuccessResult(value.output, depth + 1);
+    if (result) return result;
+  }
+  if (isRecord(value.result) && Array.isArray(value.result.content)) {
+    return unwrapActionSuccessResult(value.result.content, depth + 1);
+  }
+  return undefined;
+}
+
+/**
+ * Extract the result object from a successful `{ ok: true, result }` action
+ * envelope, unwrapping JSON-string, MCP content, and ACP ToolCallContent
+ * envelopes emitted by ACP providers.
+ */
+export function parseActionSuccessResult(
   output: string,
-): AgentArtifactReceiptV1[] {
-  if (output.length > MAX_AGENT_ARTIFACT_OUTPUT_CHARS) return [];
+): Record<string, unknown> | undefined {
+  if (output.length > MAX_AGENT_ARTIFACT_OUTPUT_CHARS) return undefined;
+  return unwrapActionSuccessResult(output, 0);
+}
+
+export const KNOWN_APP_TOOL_NAMESPACES = [
+  'canopy',
+  'unstoppable-code',
+] as const;
+
+const APP_DISPATCH_TOOL_SPECS = [
+  { displayName: 'DispatchAction', codexSuffix: 'dispatch_action' },
+  { displayName: 'ShowCapabilities', codexSuffix: 'show_capabilities' },
+] as const;
+
+const PIPELINE_EDITOR_ARTIFACT_TOOL_SPECS = [
+  { displayName: 'GetAutomation', codexSuffix: 'automation_get' },
+  { displayName: 'CreateAutomation', codexSuffix: 'automation_create' },
+  { displayName: 'UpdateAutomation', codexSuffix: 'automation_update' },
+] as const;
+
+function addAcpToolAliases(
+  names: Set<string>,
+  server: string,
+  displayName: string,
+): void {
+  names.add(`mcp_${server}_${displayName}`);
+  names.add(`Run mcp_${server}_${displayName}`);
+  names.add(`${server}_${displayName}`);
+  names.add(`${server}: ${displayName}`);
+}
+
+/**
+ * Exact raw tool names owned by the app action-dispatch, capability, and
+ * workflow-editor servers for the given brand namespaces.
+ */
+export function buildTrustedArtifactDispatchToolNames(
+  namespaces: readonly string[] = KNOWN_APP_TOOL_NAMESPACES,
+): ReadonlySet<string> {
+  const names = new Set<string>([
+    'DispatchAction',
+    'ShowCapabilities',
+    'app_advisor_dispatch_action',
+    'app_advisor_show_capabilities',
+  ]);
+  for (const namespace of namespaces) {
+    if (!namespace) continue;
+    for (const { displayName, codexSuffix } of APP_DISPATCH_TOOL_SPECS) {
+      names.add(`mcp__${namespace}__${displayName}`);
+      names.add(`${namespace}_${codexSuffix}`);
+      addAcpToolAliases(names, namespace, displayName);
+
+      const advisorServer = `${namespace}_app_advisor`;
+      names.add(`mcp__${advisorServer}__${displayName}`);
+      names.add(`${advisorServer}_${codexSuffix}`);
+      addAcpToolAliases(names, advisorServer, displayName);
+    }
+    const pipelineEditorServer = `${namespace}_pipeline_editor`;
+    for (const {
+      displayName,
+      codexSuffix,
+    } of PIPELINE_EDITOR_ARTIFACT_TOOL_SPECS) {
+      names.add(`mcp__${pipelineEditorServer}__${displayName}`);
+      names.add(`${pipelineEditorServer}_${codexSuffix}`);
+      addAcpToolAliases(names, pipelineEditorServer, displayName);
+    }
+  }
+  return names;
+}
+
+const DEFAULT_TRUSTED_ARTIFACT_DISPATCH_TOOL_NAMES =
+  buildTrustedArtifactDispatchToolNames();
+
+export function isTrustedArtifactDispatchTool(toolName: string): boolean {
+  return DEFAULT_TRUSTED_ARTIFACT_DISPATCH_TOOL_NAMES.has(toolName);
+}
+
+function parseDirectActionSuccessResult(
+  output: string,
+): Record<string, unknown> | undefined {
+  if (output.length > MAX_AGENT_ARTIFACT_OUTPUT_CHARS) return undefined;
   try {
     const value: unknown = JSON.parse(output);
     return isRecord(value) && value.ok === true && isRecord(value.result)
-      ? serializeAgentArtifactReceipts(value.result.agentArtifacts)
-      : [];
+      ? value.result
+      : undefined;
   } catch {
-    return [];
+    return undefined;
   }
+}
+
+/**
+ * Canonical success envelopes only; legacy input inference stays desktop-only.
+ * Wrapped MCP/ACP envelopes are only unwrapped when `toolName` identifies a
+ * trusted app-owned dispatch tool; untrusted non-empty tool names yield none.
+ */
+export function extractCanonicalAgentArtifacts(
+  output: string,
+  toolName?: string,
+): AgentArtifactReceiptV1[] {
+  if (typeof toolName === 'string' && toolName.length > 0) {
+    if (!isTrustedArtifactDispatchTool(toolName)) return [];
+    const result = parseActionSuccessResult(output);
+    return result ? serializeAgentArtifactReceipts(result.agentArtifacts) : [];
+  }
+  const result = parseDirectActionSuccessResult(output);
+  return result ? serializeAgentArtifactReceipts(result.agentArtifacts) : [];
 }
 
 function navigationString(

@@ -45,7 +45,7 @@ export interface DesktopWorkspaceCreateTypes extends DesktopW5LifecycleTypes {
   readonly repos: WorkspaceConfigFile['repos'];
 }
 
-export type WorktreeIncarnation = CoreWorktreeIncarnation<WorktreeData, 'id'>;
+export type WorktreeIncarnation = CoreWorktreeIncarnation<WorktreeData, 'uuid'>;
 
 export type WorkspaceAdditionDecision =
   CoreWorkspaceAdditionDecision<DesktopW5LifecycleTypes>;

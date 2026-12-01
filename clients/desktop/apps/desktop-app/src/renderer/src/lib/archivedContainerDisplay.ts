@@ -16,7 +16,7 @@ import { getWorktreeBranchDisplayName } from '@/lib/worktreeDisplayName';
 export function getArchivedContainerDisplayName(
   summary: Pick<
     ArchivedContainerSummary,
-    'id' | 'kind' | 'name' | 'label' | 'branchName'
+    'id' | 'kind' | 'name' | 'label' | 'branchName' | 'worktreeName'
   >,
   getBranchDisplayName: (branchName: string) => string,
 ): string {
@@ -35,7 +35,7 @@ export function getArchivedContainerDisplayName(
   }
   return getWorktreeBranchDisplayName({
     rawBranch: summary.branchName ?? summary.name,
-    worktreeId: summary.id,
+    worktreeName: summary.worktreeName ?? summary.id,
     hasMultipleBranches: false,
     getBranchDisplayName,
   });

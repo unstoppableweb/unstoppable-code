@@ -39,6 +39,10 @@ import { shouldRecordUnknownEnforcementOwner } from '../agents/work-owner';
 import { modelGatewayAccountFields } from '@canopy/desktop-shared/lib/org-enforced-parsing';
 import { readLocalModelGateway } from './local-model-gateway-store';
 import { readModelGatewayDeviceOptOuts } from './model-gateway-device-use';
+import {
+  resetModelGatewayEgressOriginsForTests,
+  setModelGatewayEgressOrigins,
+} from '../local-only/gateway-egress-origin';
 
 interface ModelGatewayMarkerFile {
   version: 1;
@@ -351,17 +355,41 @@ function catalogGateways(
   return gateways;
 }
 
+type ModelGatewayAccountInput = Pick<
+  CanopyCloudAccountPublicState,
+  | 'account'
+  | 'enforcedSettings'
+  | 'modelGatewayEnforcementUnavailable'
+  | 'organizations'
+  | 'personalOrganizationId'
+  | 'personalModelGateway'
+  | 'personalModelGatewayEnforcementUnavailable'
+>;
+
+/**
+ * The gateway base URLs the account record itself names: every organization
+ * `model-gateway` policy across all memberships, and the Personal gateway
+ * while it is on. Reads the account argument only, never the resolved index,
+ * so the device gateway and `localGateway` are excluded. A policy the parser
+ * marked unavailable carries no policy entry and contributes nothing.
+ */
+function accountModelGatewayBaseUrls(
+  account: ModelGatewayAccountInput | null,
+): string[] {
+  if (account === null) return [];
+  const baseUrls: string[] = [];
+  for (const settings of account.enforcedSettings ?? []) {
+    for (const policy of settings.policies) {
+      if (policy.kind === 'model-gateway') baseUrls.push(policy.baseUrl);
+    }
+  }
+  const personal = account.personalModelGateway?.baseUrl;
+  if (personal !== undefined) baseUrls.push(personal);
+  return baseUrls;
+}
+
 export function setCurrentModelGatewayAccount(
-  account: Pick<
-    CanopyCloudAccountPublicState,
-    | 'account'
-    | 'enforcedSettings'
-    | 'modelGatewayEnforcementUnavailable'
-    | 'organizations'
-    | 'personalOrganizationId'
-    | 'personalModelGateway'
-    | 'personalModelGatewayEnforcementUnavailable'
-  > | null,
+  account: ModelGatewayAccountInput | null,
   localGateway: PersonalModelGatewayProjection | null = null,
   deviceOptOuts?: ModelGatewayDeviceOptOuts,
 ): ModelGatewayAccountUpdate {
@@ -408,6 +436,9 @@ export function setCurrentModelGatewayAccount(
     currentIndex.accountUnavailable !== next.accountUnavailable ||
     currentIndex.personalUnavailable !== next.personalUnavailable;
   currentIndex = next;
+  // Self-host egress: the origins this account record names (a no-op in
+  // other builds). Replaces the list, so a signed-out or null account clears.
+  setModelGatewayEgressOrigins(accountModelGatewayBaseUrls(account));
   writeMarker(markerForAccount(account, next));
   if (accountChanged || catalogChanged) {
     updateOrgGatewayModelCatalog(catalogGateways(next));
@@ -635,6 +666,7 @@ export async function resolveHelperModelForEnforcedGateway(
 
 export function resetModelGatewayStateForTests(): void {
   currentIndex = resolveModelGatewayIndex(null);
+  resetModelGatewayEgressOriginsForTests();
   markerCache = null;
   personalKeyEndpoint = undefined;
   personalKeyRefresh = 0;

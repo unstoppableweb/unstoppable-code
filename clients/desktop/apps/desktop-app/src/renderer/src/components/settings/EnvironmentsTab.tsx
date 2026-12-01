@@ -12,6 +12,8 @@ import type {
   EnvironmentDefinitionView,
   EnvironmentRuntime,
   EnvironmentRuntimeAssignments,
+  EnvironmentValue,
+  ResolvedEnvironment,
   UserEnvironmentEntryView,
   UserEnvironmentUiMode,
 } from '@canopy/desktop-shared/types';
@@ -20,16 +22,14 @@ import {
   resolveEnvironmentVariables,
   validateEnvironmentConfig,
 } from '@canopy/desktop-shared/lib/user-environment';
+import type { SecureStorageFailure } from '@canopy/execution-engine/types/secure-storage';
 import { SecureStorageNotice } from '@/components/auth/SecureStorageNotice';
 import {
   Badge,
   Button,
   ConfirmDialog,
-  EmptyStateRow,
-  ErrorState,
   CopyDetailsButton,
   Notice,
-  SearchField,
   SettingsButtonRow,
   SettingsSaveBar,
   FormField,
@@ -40,12 +40,12 @@ import { Tooltip } from '@canopy/ui-shared';
 import {
   environmentEditorBaseline,
   useEnvironmentsStore,
+  type EnvironmentsStoreStatus,
 } from '@/stores/environmentsStore';
 import { unknownSecureStorageFailure } from '@/lib/secureStorageNotice';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
-import { brandText } from '@/lib/brand';
 import {
   EnvironmentEncryptionStatusText,
   EnvironmentEncryptionUnavailableNotice,
@@ -75,9 +75,7 @@ import {
 import {
   SettingsGroup,
   SettingsPage,
-  SettingsLoading,
   SettingsRow,
-  SettingsSection,
   SettingsTextField,
 } from './SettingsLayout';
 
@@ -90,12 +88,64 @@ interface EditorValidation {
   readonly message: string;
 }
 
+type EnvironmentsSaveStatus = 'idle' | 'saving' | 'saved' | 'error';
+
 /**
- * Settings → Environments (CAN-4269): the list of environments, and a
- * drill-in detail for one. The config saves as a whole, so one save bar
- * serves both views and edits survive moving between them.
+ * Everything the environments list, its detail page, its save bar and its
+ * dialogs read and change. The config saves as a whole, so one save bar
+ * serves the list and the detail and edits survive moving between them.
  */
-export function EnvironmentsTab(): JSX.Element {
+export interface EnvironmentsSettings {
+  readonly data: EnvironmentConfigView | null;
+  readonly status: EnvironmentsStoreStatus;
+  readonly error: string | null;
+  readonly secureStorageFailure: SecureStorageFailure | null;
+  readonly storageNoticeFailure: SecureStorageFailure | null;
+  readonly encryptionAvailable: boolean;
+  readonly sortedEnvironments: readonly EnvironmentDefinitionView[];
+  readonly openEnvironment: EnvironmentDefinitionView | undefined;
+  readonly cycleBlockedIds: ReadonlySet<string>;
+  readonly resolvedPreview: ResolvedEnvironment<EnvironmentValue> | null;
+  readonly resolvedSources: ReadonlyMap<string, string>;
+  readonly dirty: boolean;
+  readonly validationMessage: string | null;
+  readonly saveStatus: EnvironmentsSaveStatus;
+  readonly saveError: string | null;
+  /** The raw save failure, offered through Copy details and never shown. */
+  readonly saveErrorDetails: string | null;
+  readonly pendingDeleteId: string | null;
+  readonly globalDefaultsOpen: boolean;
+  readonly deleteBlockedReason: string | null;
+  readonly workspaceList: readonly EnvironmentUsageWorkspace[];
+  readonly setPendingDeleteId: (id: string | null) => void;
+  readonly setGlobalDefaultsOpen: (open: boolean) => void;
+  readonly openDetail: (id: string) => void;
+  readonly backToList: () => void;
+  readonly handleCreate: () => void;
+  readonly handleNameChange: (event: ChangeEvent<HTMLInputElement>) => void;
+  readonly handleParentChange: (nextParentId: string | null) => void;
+  readonly handleVariablesChange: (entries: UserEnvironmentEntryView[]) => void;
+  readonly handleUiModeChange: (mode: UserEnvironmentUiMode) => void;
+  readonly handleValidationChange: (message: string | null) => void;
+  readonly handleGlobalRuntimeChange: (
+    runtime: EnvironmentRuntime,
+    nextId: string | null,
+  ) => void;
+  readonly handleSave: () => Promise<void>;
+  readonly handleRetry: () => void;
+  readonly handleRetryStorage: () => void;
+  readonly confirmDelete: () => void;
+  readonly handleOpenWorkspaceSettings: (workspaceId: string) => void;
+}
+
+/**
+ * Settings environments (CAN-4269), now on the Terminal tab: the list of
+ * environments, whose first entry is the global runtime defaults, and a
+ * drill-in detail for one. The state lives here so the Terminal tab can
+ * place the list among its rows and swap the whole page for the detail.
+ */
+// eslint-disable-next-line react-refresh/only-export-components -- the hook belongs with the rows it places
+export function useEnvironmentsSettings(): EnvironmentsSettings {
   const data = useEnvironmentsStore((s) => s.data);
   const status = useEnvironmentsStore((s) => s.status);
   const error = useEnvironmentsStore((s) => s.error);
@@ -130,7 +180,6 @@ export function EnvironmentsTab(): JSX.Element {
   const [openEnvironmentId, setOpenEnvironmentId] = useState<string | null>(
     null,
   );
-  const [searchQuery, setSearchQuery] = useState('');
   const [saveStatus, setSaveStatus] = useState<
     'idle' | 'saving' | 'saved' | 'error'
   >('idle');
@@ -154,6 +203,10 @@ export function EnvironmentsTab(): JSX.Element {
     () => (): void => {
       if (savedTimerRef.current !== null) {
         window.clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = null;
+        // A hidden Settings page keeps its state: end "Saved." now, as the
+        // timer would have.
+        setSaveStatus((current) => (current === 'saved' ? 'idle' : current));
       }
     },
     [],
@@ -188,14 +241,6 @@ export function EnvironmentsTab(): JSX.Element {
     () => (data ? sortEnvironments(data.environments) : []),
     [data],
   );
-
-  const filteredEnvironments = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-    if (query.length === 0) return sortedEnvironments;
-    return sortedEnvironments.filter((environment) =>
-      environment.name.toLowerCase().includes(query),
-    );
-  }, [searchQuery, sortedEnvironments]);
 
   // Derived on every render, so a reload, retry, or delete that removes the
   // open environment falls back to the list.
@@ -485,45 +530,101 @@ export function EnvironmentsTab(): JSX.Element {
     [openWorkspaceSettings],
   );
 
-  const storageNotice = (
+  const handleRetryStorage = useCallback((): void => {
+    setSaveStatus('idle');
+    setSaveError(null);
+    setSaveErrorDetails(null);
+    void retryStorageFailure().catch((err: unknown) => {
+      setSaveStatus('error');
+      setSaveErrorDetails(err instanceof Error ? err.message : null);
+    });
+  }, [retryStorageFailure]);
+
+  return {
+    data,
+    status,
+    error,
+    secureStorageFailure,
+    storageNoticeFailure,
+    encryptionAvailable,
+    sortedEnvironments,
+    openEnvironment,
+    cycleBlockedIds,
+    resolvedPreview,
+    resolvedSources,
+    dirty,
+    validationMessage,
+    saveStatus,
+    saveError,
+    saveErrorDetails,
+    pendingDeleteId,
+    globalDefaultsOpen,
+    deleteBlockedReason,
+    workspaceList,
+    setPendingDeleteId,
+    setGlobalDefaultsOpen,
+    openDetail,
+    backToList,
+    handleCreate,
+    handleNameChange,
+    handleParentChange,
+    handleVariablesChange,
+    handleUiModeChange,
+    handleValidationChange,
+    handleGlobalRuntimeChange,
+    handleSave,
+    handleRetry,
+    handleRetryStorage,
+    confirmDelete,
+    handleOpenWorkspaceSettings,
+  };
+}
+
+interface EnvironmentsPartProps {
+  readonly settings: EnvironmentsSettings;
+}
+
+/** The secure storage notice for a failed read or write of secret values. */
+export function EnvironmentsStorageNotice({
+  settings,
+}: EnvironmentsPartProps): JSX.Element {
+  return (
     <SecureStorageNotice
-      failure={storageNoticeFailure}
-      retrying={status === 'saving' || status === 'loading'}
-      onRetry={(): void => {
-        setSaveStatus('idle');
-        setSaveError(null);
-        setSaveErrorDetails(null);
-        void retryStorageFailure().catch((err: unknown) => {
-          setSaveStatus('error');
-          setSaveErrorDetails(err instanceof Error ? err.message : null);
-        });
-      }}
+      failure={settings.storageNoticeFailure}
+      retrying={settings.status === 'saving' || settings.status === 'loading'}
+      onRetry={settings.handleRetryStorage}
     />
   );
+}
 
-  if (!data) {
-    return (
-      <SettingsPage title={PAGE_TITLE} dataTestId={PAGE_TEST_ID}>
-        {secureStorageFailure ? (
-          storageNotice
-        ) : status === 'error' ? (
-          <ErrorState
-            message={
-              <span data-testid="environments-error">
-                Couldn't load environments.{error ? ` ${error}` : ''}
-              </span>
-            }
-            onRetry={handleRetry}
-            retryTestId="environments-retry"
-          />
-        ) : (
-          <SettingsLoading dataTestId="environments-loading" />
-        )}
-      </SettingsPage>
-    );
+/**
+ * The save bar. On the detail page it always shows; on the list (`whenNeeded`)
+ * only while there is something to save or say.
+ */
+export function EnvironmentsSaveBar({
+  settings,
+  whenNeeded = false,
+}: EnvironmentsPartProps & {
+  readonly whenNeeded?: boolean;
+}): JSX.Element | null {
+  const {
+    dirty,
+    validationMessage,
+    saveStatus,
+    saveError,
+    saveErrorDetails,
+    storageNoticeFailure,
+    status,
+  } = settings;
+  if (
+    whenNeeded &&
+    !dirty &&
+    validationMessage === null &&
+    saveStatus === 'idle'
+  ) {
+    return null;
   }
-
-  const saveBar = (
+  return (
     <SettingsSaveBar
       dataTestId="environments-save-bar"
       status={
@@ -573,7 +674,7 @@ export function EnvironmentsTab(): JSX.Element {
             size="compact"
             variant="primary"
             onClick={() => {
-              void handleSave();
+              void settings.handleSave();
             }}
             disabled={
               saveStatus === 'saving' ||
@@ -588,13 +689,20 @@ export function EnvironmentsTab(): JSX.Element {
       }
     />
   );
+}
 
-  const modals = (
+/** The global runtime defaults dialog and the delete confirmation. */
+export function EnvironmentsDialogs({
+  settings,
+}: EnvironmentsPartProps): JSX.Element | null {
+  const { data, openEnvironment, pendingDeleteId } = settings;
+  if (!data) return null;
+  return (
     <>
-      {globalDefaultsOpen && (
+      {settings.globalDefaultsOpen && (
         <DialogModal
-          onClose={() => setGlobalDefaultsOpen(false)}
-          title="Global runtime defaults"
+          onClose={() => settings.setGlobalDefaultsOpen(false)}
+          title="Global defaults"
           subtitle="Used when a project does not assign its own environment."
           maxWidth="md"
           dataTestId="environments-global-defaults-modal"
@@ -602,7 +710,7 @@ export function EnvironmentsTab(): JSX.Element {
             <Button
               size="compact"
               variant="secondary"
-              onClick={() => setGlobalDefaultsOpen(false)}
+              onClick={() => settings.setGlobalDefaultsOpen(false)}
               data-testid="environments-global-defaults-close"
             >
               Done
@@ -620,9 +728,11 @@ export function EnvironmentsTab(): JSX.Element {
               >
                 <EnvironmentRuntimeSelect
                   variant="settings"
-                  environments={sortedEnvironments}
+                  environments={settings.sortedEnvironments}
                   value={data.globalRuntimes[runtime]}
-                  onChange={(next) => handleGlobalRuntimeChange(runtime, next)}
+                  onChange={(next) =>
+                    settings.handleGlobalRuntimeChange(runtime, next)
+                  }
                   testId={`environments-global-runtime-${runtime}`}
                   ariaLabel={`${ENVIRONMENT_RUNTIME_LABEL[runtime]} global default`}
                 />
@@ -637,210 +747,336 @@ export function EnvironmentsTab(): JSX.Element {
           message="This cannot be undone."
           confirmLabel="Delete environment"
           destructive
-          onConfirm={confirmDelete}
-          onCancel={() => setPendingDeleteId(null)}
+          onConfirm={settings.confirmDelete}
+          onCancel={() => settings.setPendingDeleteId(null)}
           confirmTestId="environments-delete-confirm"
           cancelTestId="environments-delete-cancel"
         />
       )}
     </>
   );
+}
 
-  if (openEnvironment) {
-    return (
-      <SettingsPage
-        title={openEnvironment.name}
-        back={{ label: PAGE_TITLE, onClick: backToList }}
-        dataTestId={PAGE_TEST_ID}
-      >
-        {storageNotice}
-        <SettingsGroup dataTestId="environments-detail">
-          <SettingsRow
-            label="Name"
-            htmlFor="environments-name"
-            control={
-              <SettingsTextField
-                id="environments-name"
-                width="md"
-                value={openEnvironment.name}
-                onChange={handleNameChange}
-                data-testid="environments-name-input"
-              />
-            }
-          />
-          <SettingsRow
-            label="Inherits from"
-            htmlFor="environments-parent"
-            control={
-              <ParentSelect
-                id="environments-parent"
-                environments={data.environments}
-                blockedIds={cycleBlockedIds}
-                currentId={openEnvironment.id}
-                value={openEnvironment.parentId}
-                onChange={handleParentChange}
-              />
-            }
-          />
-        </SettingsGroup>
+function environmentCountLabel(count: number): string {
+  if (count === 0) return 'No environments yet.';
+  return `${String(count)} environment${count === 1 ? '' : 's'}.`;
+}
 
-        <SettingsSection
-          title="Environment variables"
-          description={
-            !secureStorageFailure && encryptionAvailable ? (
-              <EnvironmentEncryptionStatusText />
-            ) : undefined
+/** The runtimes the global defaults name, as one quiet line. */
+function globalDefaultsSummary(
+  data: EnvironmentConfigView,
+): string | undefined {
+  const names = ENVIRONMENT_RUNTIMES.map((runtime) => {
+    const id = data.globalRuntimes[runtime];
+    return data.environments.find((environment) => environment.id === id)?.name;
+  }).filter((name): name is string => name !== undefined);
+  const unique = Array.from(new Set(names));
+  return unique.length === 0 ? undefined : unique.join(', ');
+}
+
+/**
+ * The Environments rows of a settings group: the row that names the list and
+ * starts a new environment, then the global defaults, then every environment.
+ * Each environment opens its detail page.
+ */
+export function EnvironmentsRows({
+  settings,
+}: EnvironmentsPartProps): JSX.Element {
+  const { data, status, error, sortedEnvironments } = settings;
+  return (
+    <>
+      <SettingsRow
+        label="Environments"
+        description={
+          data
+            ? environmentCountLabel(data.environments.length)
+            : status === 'error'
+              ? `Couldn't load environments.${error ? ` ${error}` : ''}`
+              : undefined
+        }
+        dataTestId="environments-list"
+        control={
+          status === 'error' && !data ? (
+            <Button
+              size="compact"
+              variant="secondary"
+              onClick={settings.handleRetry}
+              data-testid="environments-retry"
+            >
+              Try again
+            </Button>
+          ) : (
+            <Button
+              size="compact"
+              variant="secondary"
+              onClick={settings.handleCreate}
+              disabled={!data}
+              data-testid="environments-new-environment"
+            >
+              New environment
+            </Button>
+          )
+        }
+      />
+      {data && (
+        <SettingsButtonRow
+          trailing="open"
+          onClick={() => settings.setGlobalDefaultsOpen(true)}
+          data-testid="environments-open-global-defaults"
+          label="Global defaults"
+          description="Used when a project does not assign its own environment."
+          meta={
+            <span className="max-w-48 truncate text-xs fg-secondary">
+              {globalDefaultsSummary(data)}
+            </span>
           }
-        >
-          {!secureStorageFailure && !encryptionAvailable ? (
-            <EnvironmentEncryptionUnavailableNotice />
-          ) : null}
-          {/* The editor sits in the section's settings group, like the
-              Name and Inherits from rows above; its status line is the
-              section description, outside the card. */}
-          <SettingsGroup dataTestId="environments-variables-group">
-            <EnvironmentVariableEditor
-              encryptionStatus="host"
-              key={openEnvironment.id}
-              variables={openEnvironment.variables}
-              uiMode={openEnvironment.uiMode}
-              encryptionAvailable={encryptionAvailable}
-              storageFailure={secureStorageFailure}
-              onVariablesChange={handleVariablesChange}
-              onUiModeChange={handleUiModeChange}
-              onValidationChange={handleValidationChange}
-              testId="environments-variable-editor"
-            />
-          </SettingsGroup>
-        </SettingsSection>
-
-        <SettingsSection
-          title="Resolved variables"
-          description="Inherited values are applied first. This environment overrides matching keys."
-        >
-          <ResolvedVariablesList
-            resolved={resolvedPreview}
-            sources={resolvedSources}
-          />
-        </SettingsSection>
-
-        <SettingsSection title="Usage">
-          <EnvironmentUsageList
-            environmentId={openEnvironment.id}
+        />
+      )}
+      {data &&
+        sortedEnvironments.map((environment) => (
+          <EnvironmentListRow
+            key={environment.id}
+            environment={environment}
             config={data}
-            workspaces={workspaceList}
-            onSelectEnvironment={openDetail}
-            onOpenGlobalDefaults={() => setGlobalDefaultsOpen(true)}
-            onOpenWorkspaceSettings={handleOpenWorkspaceSettings}
+            workspaces={settings.workspaceList}
+            onOpen={settings.openDetail}
           />
-        </SettingsSection>
+        ))}
+    </>
+  );
+}
 
-        <SettingsGroup>
-          <SettingsRow
-            label="Delete environment"
-            description={
-              deleteBlockedReason !== null ? (
-                <span data-testid="environments-delete-blocked-reason">
-                  {deleteBlockedReason}
-                </span>
-              ) : (
-                'Removes the environment and its variables.'
-              )
-            }
-            control={
+/**
+ * One environment, in a dialog over the list that named it: its name and
+ * parent, its variables, and where it is used (Daniil, 2026-11-26; it was a
+ * page that replaced the list). Parts that have nothing to say are left out:
+ * the values after inheritance show only while a parent adds a variable this
+ * environment does not set (otherwise they are the list above), and Delete
+ * shows only for an environment that can ever be deleted.
+ *
+ * The config saves as a whole, so the footer's Save changes saves every
+ * pending edit. Done closes the dialog and keeps unsaved edits pending; the
+ * list's own save bar then offers them.
+ */
+export function EnvironmentDetailDialog({
+  settings,
+}: EnvironmentsPartProps): JSX.Element | null {
+  const {
+    data,
+    openEnvironment,
+    secureStorageFailure,
+    encryptionAvailable,
+    deleteBlockedReason,
+    validationMessage,
+    saveStatus,
+    saveError,
+    saveErrorDetails,
+    storageNoticeFailure,
+  } = settings;
+  if (!data || !openEnvironment) return null;
+  const ownKeys = new Set(
+    openEnvironment.variables.map((variable) => variable.key),
+  );
+  const inheritsVariables =
+    settings.resolvedPreview !== null &&
+    Object.keys(settings.resolvedPreview.applied).some(
+      (key) => !ownKeys.has(key),
+    );
+  // A default environment is never deletable, so it has no Delete to offer.
+  const builtIn =
+    DEFAULT_ENVIRONMENT_ID_SET.has(openEnvironment.id) ||
+    openEnvironment.isDefault;
+  return (
+    <DialogModal
+      title={openEnvironment.name}
+      subtitle="A named set of environment variables, given to what this app runs."
+      maxWidth="xl"
+      onClose={settings.backToList}
+      dataTestId={PAGE_TEST_ID}
+      footer={
+        <>
+          {builtIn ? null : (
+            <div className="mr-auto">
               <Tooltip
                 label={deleteBlockedReason}
                 suppressed={deleteBlockedReason === null}
               >
                 <Button
                   size="compact"
-                  variant="destructive"
-                  onClick={() => setPendingDeleteId(openEnvironment.id)}
+                  variant="ghost-destructive"
+                  onClick={() =>
+                    settings.setPendingDeleteId(openEnvironment.id)
+                  }
                   disabled={deleteBlockedReason !== null}
                   data-testid="environments-delete"
                 >
                   Delete
                 </Button>
               </Tooltip>
-            }
-          />
-        </SettingsGroup>
-
-        {saveBar}
-        {modals}
-      </SettingsPage>
-    );
-  }
-
-  return (
-    <SettingsPage
-      title={PAGE_TITLE}
-      description={
-        <>
-          Manage environment variables and assign them to {brandText.shortName},
-          Agent, and Workflow runtimes.
-        </>
-      }
-      dataTestId={PAGE_TEST_ID}
-      headerTrailing={
-        <>
+            </div>
+          )}
+          {validationMessage !== null && (
+            <FieldError
+              id="environments-validation"
+              data-testid="environments-validation"
+            >
+              {validationMessage}
+            </FieldError>
+          )}
+          {saveStatus === 'saved' && (
+            <span
+              className="text-xs fg-secondary"
+              data-testid="environments-save-status"
+            >
+              Saved.
+            </span>
+          )}
           <Button
             size="compact"
             variant="secondary"
-            onClick={() => setGlobalDefaultsOpen(true)}
-            data-testid="environments-open-global-defaults"
+            onClick={settings.backToList}
+            data-testid="environments-detail-done"
           >
-            Global runtime defaults
+            Done
           </Button>
           <Button
             size="compact"
             variant="primary"
-            onClick={handleCreate}
-            data-testid="environments-new-environment"
+            onClick={() => {
+              void settings.handleSave();
+            }}
+            disabled={
+              !settings.dirty ||
+              saveStatus === 'saving' ||
+              validationMessage !== null ||
+              settings.status === 'loading'
+            }
+            data-testid="environments-save"
           >
-            New environment
+            {saveStatus === 'saving' ? 'Saving…' : 'Save changes'}
           </Button>
         </>
       }
     >
-      {storageNotice}
-      <SettingsSection>
-        {/* A settings list's search: the 28px field, filling the column. */}
-        <SearchField
-          value={searchQuery}
-          onValueChange={setSearchQuery}
-          placeholder="Search environments"
-          aria-label="Search environments"
-          data-testid="environments-search"
-          className="w-full"
-        />
-        <SettingsGroup dataTestId="environments-list">
-          {data.environments.length === 0 ? (
-            <EmptyStateRow
-              testId="environments-list-empty"
-              title="No environments yet"
-            />
-          ) : filteredEnvironments.length === 0 ? (
-            <EmptyStateRow
-              testId="environments-list-no-matches"
-              title="No environments match your search."
-            />
-          ) : (
-            filteredEnvironments.map((environment) => (
-              <EnvironmentListRow
-                key={environment.id}
-                environment={environment}
-                config={data}
-                workspaces={workspaceList}
-                onOpen={openDetail}
+      <div className="flex flex-col gap-5" data-testid="environments-detail">
+        <EnvironmentsStorageNotice settings={settings} />
+        {saveStatus === 'error' && !storageNoticeFailure && (
+          <Notice
+            intent="attention"
+            data-testid="environments-save-error"
+            {...(saveErrorDetails === null
+              ? {}
+              : {
+                  actions: (
+                    <CopyDetailsButton
+                      details={saveErrorDetails}
+                      data-testid="environments-save-error-copy-details"
+                    />
+                  ),
+                })}
+          >
+            {saveError ?? "Couldn't save environment changes."}
+          </Notice>
+        )}
+        <FormField label="Name" id="environments-name">
+          <SettingsTextField
+            id="environments-name"
+            width="full"
+            value={openEnvironment.name}
+            onChange={settings.handleNameChange}
+            data-testid="environments-name-input"
+          />
+        </FormField>
+        <FormField
+          label="Inherits from"
+          description="Starts with that environment's variables. This one's replace matching keys."
+          id="environments-parent"
+        >
+          <ParentSelect
+            id="environments-parent"
+            environments={data.environments}
+            blockedIds={settings.cycleBlockedIds}
+            currentId={openEnvironment.id}
+            value={openEnvironment.parentId}
+            onChange={settings.handleParentChange}
+          />
+        </FormField>
+        <FormField
+          label="Variables"
+          description={
+            !secureStorageFailure && encryptionAvailable ? (
+              <EnvironmentEncryptionStatusText />
+            ) : undefined
+          }
+        >
+          <div className="flex w-full min-w-0 flex-col gap-2">
+            {!secureStorageFailure && !encryptionAvailable ? (
+              <EnvironmentEncryptionUnavailableNotice />
+            ) : null}
+            <SettingsGroup dataTestId="environments-variables-group">
+              <EnvironmentVariableEditor
+                encryptionStatus="host"
+                key={openEnvironment.id}
+                variables={openEnvironment.variables}
+                uiMode={openEnvironment.uiMode}
+                encryptionAvailable={encryptionAvailable}
+                storageFailure={secureStorageFailure}
+                onVariablesChange={settings.handleVariablesChange}
+                onUiModeChange={settings.handleUiModeChange}
+                onValidationChange={settings.handleValidationChange}
+                testId="environments-variable-editor"
               />
-            ))
-          )}
-        </SettingsGroup>
-      </SettingsSection>
+            </SettingsGroup>
+          </div>
+        </FormField>
+        {inheritsVariables ? (
+          <FormField
+            label="With inherited variables"
+            description="What a process gets: inherited values first, then this environment's."
+          >
+            <div className="flex w-full min-w-0 flex-col">
+              <ResolvedVariablesList
+                resolved={settings.resolvedPreview}
+                sources={settings.resolvedSources}
+              />
+            </div>
+          </FormField>
+        ) : null}
+        <FormField label="Used by">
+          <div className="flex w-full min-w-0 flex-col">
+            <EnvironmentUsageList
+              environmentId={openEnvironment.id}
+              config={data}
+              workspaces={settings.workspaceList}
+              onSelectEnvironment={settings.openDetail}
+              onOpenGlobalDefaults={() => settings.setGlobalDefaultsOpen(true)}
+              onOpenWorkspaceSettings={settings.handleOpenWorkspaceSettings}
+            />
+          </div>
+        </FormField>
+      </div>
+    </DialogModal>
+  );
+}
 
-      {saveBar}
-      {modals}
+/**
+ * The former Environments page, kept for its old mount: Settings now opens
+ * the Terminal tab for the `environment` section, where the same list sits.
+ */
+export function EnvironmentsTab(): JSX.Element {
+  const settings = useEnvironmentsSettings();
+  return (
+    <SettingsPage title={PAGE_TITLE} dataTestId="settings-tab-environments">
+      <EnvironmentsStorageNotice settings={settings} />
+      <SettingsGroup>
+        <EnvironmentsRows settings={settings} />
+      </SettingsGroup>
+      {/* The open environment's dialog has its own Save changes. */}
+      {settings.openEnvironment ? null : (
+        <EnvironmentsSaveBar settings={settings} whenNeeded />
+      )}
+      <EnvironmentDetailDialog settings={settings} />
+      <EnvironmentsDialogs settings={settings} />
     </SettingsPage>
   );
 }

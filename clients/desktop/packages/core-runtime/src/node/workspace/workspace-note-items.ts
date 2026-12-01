@@ -100,6 +100,14 @@ export interface CoreWorkspaceTextItemsHost {
     kind: CoreWorkspaceTextItemKind,
     name: string,
   ): Promise<void>;
+  /**
+   * Admits a write before the store is read for it; throws to refuse. The
+   * desktop host checks storage ownership here (CAN-4735).
+   */
+  admitWrite?(
+    scope: CoreWorkspaceItemAdmittedScope,
+    kind: CoreWorkspaceTextItemKind,
+  ): void;
 }
 
 // The item schema's `title` and `content` bounds.
@@ -361,6 +369,7 @@ export function createWorkspaceTextItemProviders(
       },
       upsert(scope, ref, expectedRevision, write, signal, commit) {
         return lockedWrite(scope, signal, async (beginWrite) => {
+          host.admitWrite?.(scope, kind);
           const existing =
             ref === null || expectedRevision === null
               ? null
@@ -380,6 +389,7 @@ export function createWorkspaceTextItemProviders(
       },
       delete(ref, scope, expectedRevision, signal) {
         return lockedWrite(scope, signal, async (beginWrite) => {
+          host.admitWrite?.(scope, kind);
           const existing = await current(ref, scope, expectedRevision);
           beginWrite();
           await host.delete(scope, kind, existing.name);

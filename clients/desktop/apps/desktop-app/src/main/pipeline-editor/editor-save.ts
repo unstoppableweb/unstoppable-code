@@ -4,6 +4,8 @@ import type {
   PipelineEditorSaveSnapshot,
 } from '@canopy/desktop-shared/types';
 import type { SharedPipelineDetail } from '@canopy/execution-engine/types/pipeline';
+import type { WorkflowProvenanceChat } from '@canopy/protocol/pipelines';
+import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
 
 /** The window gets a share's metadata, never its document again. */
 function withoutDocument(
@@ -27,6 +29,7 @@ export type PipelineEditorSaveOutcome =
  */
 export async function savePipelineEditorSnapshot(
   snapshot: PipelineEditorSaveSnapshot,
+  chat?: WorkflowProvenanceChat,
 ): Promise<PipelineEditorSaveOutcome> {
   const { target, pipeline } = snapshot;
   // Deferred: the pipeline handlers pull in the whole pipeline service graph.
@@ -58,6 +61,7 @@ export async function savePipelineEditorSnapshot(
       content: pipeline,
     },
     'agent',
+    chat && workflowAuthorForAgentChat(chat),
   );
   if (!result.success)
     return {

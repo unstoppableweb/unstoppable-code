@@ -27,6 +27,13 @@ import {
   IconAgent,
   IconAgents,
   IconApple,
+  IconCardAmericanExpress,
+  IconCardDinersClub,
+  IconCardDiscover,
+  IconCardJcb,
+  IconCardMastercard,
+  IconCardVisa,
+  IconCardStack,
   IconLinux,
   IconAllModels,
   IconAllModelsFilled,
@@ -267,6 +274,7 @@ import { ClaudeLogo } from './ClaudeLogo';
 import { CodexLogo } from './CodexLogo';
 import { CursorLogo } from './CursorLogo';
 import { LinearLogo } from './LinearLogo';
+import { SlackColorLogo } from './SlackColorLogo';
 import { SlackLogo } from './SlackLogo';
 import { LinkedInLogo } from './LinkedInLogo';
 import { OllamaLogo } from './OllamaLogo';
@@ -441,6 +449,23 @@ export const AppAdvisorWatcherIcon =
   /* @__PURE__ */ createAppIcon(IconBroadcast);
 export const ApplePlatformIcon = /* @__PURE__ */ createAppIcon(IconApple);
 export const ArchiveIcon = /* @__PURE__ */ createAppIcon(IconArchive);
+/**
+ * Card network marks (Simple Icons), one color, in the row's ink. Drawn
+ * through `CardBrandIcon`, which gives each its own size: the marks differ
+ * too much in shape (a wordmark, two circles, a square) to share one.
+ */
+export const CardAmericanExpressIcon = /* @__PURE__ */ createAppIcon(
+  IconCardAmericanExpress,
+);
+export const CardDinersClubIcon =
+  /* @__PURE__ */ createAppIcon(IconCardDinersClub);
+export const CardDiscoverIcon = /* @__PURE__ */ createAppIcon(IconCardDiscover);
+export const CardJcbIcon = /* @__PURE__ */ createAppIcon(IconCardJcb);
+export const CardMastercardIcon =
+  /* @__PURE__ */ createAppIcon(IconCardMastercard);
+export const CardVisaIcon = /* @__PURE__ */ createAppIcon(IconCardVisa);
+/** A card with two more stacked behind it: a collection of work. */
+export const CardStackIcon = /* @__PURE__ */ createAppIcon(IconCardStack);
 export const ArchiveBoxIcon = /* @__PURE__ */ createAppIcon(IconArchive1);
 export const ArticleShortcutIcon = /* @__PURE__ */ createAppIcon(IconShortcut);
 export const AssignmentIcon = /* @__PURE__ */ createAppIcon(IconClipboard);
@@ -593,6 +618,11 @@ export const LinkIcon = /* @__PURE__ */ createAppIcon(IconLink);
 export const BoardIcon = /* @__PURE__ */ createAppIcon(IconBoard);
 export const LinearIcon = /* @__PURE__ */ adaptLogo(LinearLogo, 'LinearLogo');
 export const SlackIcon = /* @__PURE__ */ adaptLogo(SlackLogo, 'SlackLogo');
+/** Slack's mark in Slack's own colors, for the row that connects Slack. */
+export const SlackColorIcon = /* @__PURE__ */ adaptLogo(
+  SlackColorLogo,
+  'SlackColorLogo',
+);
 // Community identity marks. Distinct from the Lucide close `X` and the
 // existing profile-platform marks, which keep their own contracts.
 export const XSocialIcon = /* @__PURE__ */ createAppIcon(IconXSocial);
@@ -695,6 +725,12 @@ export const BottombarHiddenBottomWideIcon = /* @__PURE__ */ createAppIcon(
 export const SingleRepoWorkspaceIcon =
   /* @__PURE__ */ createAppIcon(IconFolderFilled);
 export const SkillIcon = /* @__PURE__ */ createAppIcon(IconApps);
+/**
+ * Settings › Providers: the AI accounts agents run on, as blocks to build
+ * with. The same drawing as {@link SkillIcon}, which no Settings rail row
+ * uses (Daniil, 2026-11-27).
+ */
+export const ProvidersIcon = /* @__PURE__ */ createAppIcon(IconApps);
 export const SnoozeIcon = /* @__PURE__ */ createAppIcon(IconClockSnooze);
 export const TimeslotIcon = /* @__PURE__ */ createAppIcon(IconClockTimeslot);
 export const SplitPrIcon = /* @__PURE__ */ createAppIcon(IconArrowSplitUp);

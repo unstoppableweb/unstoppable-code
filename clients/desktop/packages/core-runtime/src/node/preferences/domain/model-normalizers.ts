@@ -1,4 +1,7 @@
-import { isSyntacticallyValidModelId } from '@canopy/protocol/models';
+import {
+  isAntigravityModel,
+  isSyntacticallyValidModelId,
+} from '@canopy/protocol/models';
 import {
   isBillingLane,
   normalizeStringArray,
@@ -107,12 +110,16 @@ function normalizeProviderSelection(
   return { model, thinkingLevel };
 }
 
-function normalizeNullableOllamaSelection(
+function normalizeNullableProviderSelection(
   value: unknown,
+  provider: 'ollama' | 'antigravity',
   validation: ModelSelectionValidation,
 ): ProviderModelSelection | null {
   if (!isRecord(value)) return null;
-  const model = normalizeProviderModel(value.model, 'ollama', validation);
+  const model =
+    provider === 'antigravity' && !isAntigravityModel(value.model)
+      ? null
+      : normalizeProviderModel(value.model, provider, validation);
   if (!model) return null;
   const thinkingLevel = normalizeThinkingLevel(value.thinkingLevel, 'high');
   return { model, thinkingLevel };
@@ -157,8 +164,73 @@ function normalizeModelDefaultsByProvider(
       fallback.codex,
       validation,
     ),
-    ollama: normalizeNullableOllamaSelection(value.ollama, validation),
+    ollama: normalizeNullableProviderSelection(
+      value.ollama,
+      'ollama',
+      validation,
+    ),
+    ...(value.antigravity !== undefined
+      ? {
+          antigravity: normalizeNullableProviderSelection(
+            value.antigravity,
+            'antigravity',
+            validation,
+          ),
+        }
+      : {}),
     aiCredits: normalizeNullableAiCreditsSelection(value.aiCredits, validation),
+  };
+}
+
+const BOT_ONLY_PROVIDERS = ['cursor', 'copilot', 'opencode'] as const;
+const BOT_PROVIDERS: readonly AgentProviderType[] = [
+  'claude',
+  'codex',
+  'ollama',
+  'antigravity',
+  ...BOT_ONLY_PROVIDERS,
+];
+
+/**
+ * The Default Bot model map (BOTS-03): the chat map's shape, plus the
+ * Cursor, Copilot and OpenCode entries the Orchestrator model can name, so a
+ * seeded Orchestrator choice on those providers is kept. Absent stays
+ * absent: an unseeded map is never filled in here.
+ */
+export function normalizeDefaultBotModel(
+  data: PreferencesInput,
+  chatDefaults: ModelDefaultsByProvider,
+  validation: ModelSelectionValidation,
+): Pick<PreferencesData, 'defaultBotProvider' | 'defaultBotModelByProvider'> {
+  const value = data?.defaultBotModelByProvider;
+  if (value === undefined) return {};
+  const byProvider = normalizeModelDefaultsByProvider(
+    value,
+    chatDefaults,
+    validation,
+  );
+  if (isRecord(value))
+    for (const provider of BOT_ONLY_PROVIDERS) {
+      const entry: unknown = value[provider];
+      if (entry === undefined) continue;
+      const model = isRecord(entry)
+        ? normalizeProviderModel(entry.model, provider, validation)
+        : null;
+      byProvider[provider] =
+        model && isRecord(entry)
+          ? {
+              model,
+              thinkingLevel: normalizeThinkingLevel(entry.thinkingLevel),
+            }
+          : null;
+    }
+  const provider = BOT_PROVIDERS.find(
+    (candidate) =>
+      candidate === data?.defaultBotProvider && byProvider[candidate],
+  );
+  return {
+    defaultBotProvider: provider ?? 'claude',
+    defaultBotModelByProvider: byProvider,
   };
 }
 
@@ -248,10 +320,16 @@ export function normalizeDefaultProvider(
   fallback: AgentProviderType,
 ): AgentProviderType {
   const candidate =
-    value === 'claude' || value === 'codex' || value === 'ollama'
+    value === 'claude' ||
+    value === 'codex' ||
+    value === 'ollama' ||
+    value === 'antigravity'
       ? value
       : fallback;
-  if (candidate === 'ollama' && byProvider.ollama === null) {
+  if (
+    (candidate === 'ollama' || candidate === 'antigravity') &&
+    !byProvider[candidate]
+  ) {
     return 'claude';
   }
   return candidate;
@@ -385,6 +463,35 @@ export function normalizePersistableModelSelectionOrDefault(
     (validation === 'persisted'
       ? normalizePersistableModelSelection(model)
       : resolveAvailableModel(model)) ?? fallback
+  );
+}
+
+/** Whether a stored model names a local (Ollama) model, available or not. */
+export function isLocalModelChoice(model: unknown): boolean {
+  const stored = normalizePersistableModelSelection(model);
+  return (
+    stored !== null &&
+    preferencesNormalizationEnvironment().isOllamaModel(stored)
+  );
+}
+
+/**
+ * A task model that can be local (Settings, Models): summaries, plan
+ * diagrams, Git writing, the Orchestrator. A local (Ollama) choice that is
+ * unavailable right now (Ollama not running, the model removed) is kept at
+ * runtime: the task's run refuses it rather than send chat text, diffs or
+ * plans to the hosted default. Any other unavailable model falls back to the
+ * default.
+ */
+export function normalizeTaskModelSelectionOrDefault(
+  model: unknown,
+  fallback: string,
+  validation: ModelSelectionValidation,
+): string {
+  return normalizePersistableModelSelectionOrDefault(
+    model,
+    fallback,
+    isLocalModelChoice(model) ? 'persisted' : validation,
   );
 }
 

@@ -5,6 +5,35 @@ import type {
   ResumeQueueSnapshot,
   ResumeQueueControl,
 } from '@canopy/desktop-shared/types';
+import {
+  APP_ADVISOR_PROJECT_ID,
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  COWORK_HOME_WORKTREE_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+  STANDALONE_CHAT_PROJECT_ID,
+} from '@canopy/desktop-shared/types';
+import {
+  worktreeIdForSavedReference,
+  worktreeSavedReferences,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+
+const NON_WORKTREE_CHAT_PROJECT_IDS = new Set<string>([
+  APP_ADVISOR_PROJECT_ID,
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+  STANDALONE_CHAT_PROJECT_ID,
+]);
+
+function hasWorktreeChatIdentity(
+  target: Extract<ResumeQueueItem['target'], { kind: 'chat' }>,
+): boolean {
+  return (
+    !NON_WORKTREE_CHAT_PROJECT_IDS.has(target.projectId) &&
+    target.worktreeId !== COWORK_HOME_WORKTREE_ID
+  );
+}
 
 export interface ResumeQueueDependencies {
   /** Canonical interrupted work bounds Stop tombstones by live intent, not age. */
@@ -22,10 +51,82 @@ export interface ResumeQueueDependencies {
   changed: (snapshot: ResumeQueueSnapshot) => void;
 }
 
-export function resumeTargetKey(target: ResumeQueueItem['target']): string {
+function currentTarget(
+  target: ResumeQueueItem['target'],
+): ResumeQueueItem['target'] {
+  if (target.kind !== 'chat' || !hasWorktreeChatIdentity(target)) return target;
+  return {
+    ...target,
+    worktreeId: worktreeIdForSavedReference(
+      target.projectId,
+      target.worktreeId,
+    ),
+  };
+}
+
+/** Project only the dispatch view; durable queue entries keep their saved ID. */
+export function currentResumeQueueEntry(
+  entry: ResumeQueueEntry,
+): ResumeQueueEntry {
+  return { ...entry, target: currentTarget(entry.target) };
+}
+
+function rawResumeTargetKey(target: ResumeQueueItem['target']): string {
   return target.kind === 'chat'
     ? `chat:${target.projectId}/${target.worktreeId}/${target.chatId}`
     : `pipeline:${target.executionId}`;
+}
+
+export function resumeTargetKey(target: ResumeQueueItem['target']): string {
+  return rawResumeTargetKey(currentTarget(target));
+}
+
+function resumeTargetKeyReferences(
+  target: ResumeQueueItem['target'],
+): string[] {
+  const current = currentTarget(target);
+  if (current.kind !== 'chat' || !hasWorktreeChatIdentity(current))
+    return [rawResumeTargetKey(current)];
+  return worktreeSavedReferences(current.projectId, current.worktreeId).map(
+    (worktreeId) => rawResumeTargetKey({ ...current, worktreeId }),
+  );
+}
+
+function sameResumeTarget(
+  left: ResumeQueueItem['target'],
+  right: ResumeQueueItem['target'],
+): boolean {
+  if (left.kind !== right.kind) return false;
+  if (left.kind === 'pipeline' && right.kind === 'pipeline')
+    return left.executionId === right.executionId;
+  if (left.kind !== 'chat' || right.kind !== 'chat') return false;
+  const currentLeft = currentTarget(left);
+  const currentRight = currentTarget(right);
+  return (
+    left.projectId === right.projectId &&
+    left.chatId === right.chatId &&
+    currentLeft.kind === 'chat' &&
+    currentRight.kind === 'chat' &&
+    currentLeft.worktreeId === currentRight.worktreeId
+  );
+}
+
+function targetFromChatKey(key: string): ResumeQueueItem['target'] | undefined {
+  if (!key.startsWith('chat:')) return undefined;
+  const parts = key.slice('chat:'.length).split('/');
+  if (parts.length !== 3 || parts.some((part) => !part)) return undefined;
+  const [projectId, worktreeId, chatId] = parts;
+  if (!projectId || !worktreeId || !chatId) return undefined;
+  return { kind: 'chat', projectId, worktreeId, chatId };
+}
+
+function suppressionIsLive(
+  entry: NonNullable<ResumeQueueSnapshot['suppressedAutomaticResumes']>[number],
+  liveKeys: ReadonlySet<string>,
+): boolean {
+  const target = targetFromChatKey(entry.targetKey);
+  const keys = target ? resumeTargetKeyReferences(target) : [entry.targetKey];
+  return keys.some((key) => liveKeys.has(`${key}:${entry.interruptionId}`));
 }
 
 const pending = (entry: ResumeQueueEntry): boolean =>
@@ -64,11 +165,13 @@ export class ResumeQueueService {
       let changed = false;
       for (const entry of recovered.entries) {
         if (entry.status !== 'resuming') continue;
-        const result = await this.deps.reconcile(entry).catch(() => ({
-          status: 'failed' as const,
-          error:
-            'Could not verify the interrupted resume. Check the session before trying again.',
-        }));
+        const result = await this.deps
+          .reconcile(currentResumeQueueEntry(entry))
+          .catch(() => ({
+            status: 'failed' as const,
+            error:
+              'Could not verify the interrupted resume. Check the session before trying again.',
+          }));
         Object.assign(entry, result);
         changed = true;
       }
@@ -134,35 +237,40 @@ export class ResumeQueueService {
             ...next.entries
               .filter((entry) => !pending(entry))
               .flatMap((entry) => {
-                const key = resumeTargetKey(entry.target);
+                const keys = resumeTargetKeyReferences(entry.target);
                 return [
                   entry.interruptionId,
                   ...(entry.target.kind === 'pipeline'
                     ? entry.target.statusReasonIds
                     : []),
-                ].map((id) => `${key}:${id}`);
+                ].flatMap((id) => keys.map((key) => `${key}:${id}`));
               }),
           ])
         : undefined;
       const additions: ResumeQueueEntry[] = [];
       for (const item of items) {
-        const key = resumeTargetKey(item.target);
+        const normalizedItem = { ...item, target: currentTarget(item.target) };
+        const referenceKeys = resumeTargetKeyReferences(normalizedItem.target);
+        const isSuppressed = (id: string): boolean =>
+          referenceKeys.some((key) => suppressed?.has(`${key}:${id}`));
         if (
           suppressed &&
           [
-            item.interruptionId,
-            ...(item.target.kind === 'pipeline'
-              ? item.target.statusReasonIds
+            normalizedItem.interruptionId,
+            ...(normalizedItem.target.kind === 'pipeline'
+              ? normalizedItem.target.statusReasonIds
               : []),
-          ].some((id) => suppressed.has(`${key}:${id}`))
+          ].some(isSuppressed)
         )
           continue;
         const matchingPending = [...next.entries, ...additions].filter(
-          (entry) => resumeTargetKey(entry.target) === key && pending(entry),
+          (entry) =>
+            sameResumeTarget(entry.target, normalizedItem.target) &&
+            pending(entry),
         );
         if (
           matchingPending.some(
-            (entry) => entry.interruptionId === item.interruptionId,
+            (entry) => entry.interruptionId === normalizedItem.interruptionId,
           )
         )
           continue;
@@ -179,14 +287,14 @@ export class ResumeQueueService {
         if (
           next.entries.some(
             (entry) =>
-              resumeTargetKey(entry.target) === key &&
-              entry.interruptionId === item.interruptionId &&
+              sameResumeTarget(entry.target, normalizedItem.target) &&
+              entry.interruptionId === normalizedItem.interruptionId &&
               entry.status === 'resumed',
           )
         )
           continue;
         additions.push({
-          ...item,
+          ...normalizedItem,
           id: randomUUID(),
           status: 'waiting',
           createdAt: this.deps.now(),
@@ -241,6 +349,10 @@ export class ResumeQueueService {
               ? [entry.interruptionId, ...entry.target.statusReasonIds]
               : [entry.interruptionId];
           for (const interruptionId of interruptions) {
+            const existing = resumeTargetKeyReferences(entry.target)
+              .map((key) => suppressed.get(`${key}:${interruptionId}`))
+              .find((suppression) => suppression !== undefined);
+            if (existing) continue;
             suppressed.set(`${targetKey}:${interruptionId}`, {
               targetKey,
               interruptionId,
@@ -253,11 +365,7 @@ export class ResumeQueueService {
           );
         next.suppressedAutomaticResumes = Array.from(
           suppressed.values(),
-        ).filter(
-          (entry) =>
-            !liveKeys ||
-            liveKeys.has(`${entry.targetKey}:${entry.interruptionId}`),
-        );
+        ).filter((entry) => !liveKeys || suppressionIsLive(entry, liveKeys));
         next.entries = [];
         next.paused = false;
       } else throw new Error('Invalid resume queue action.');
@@ -278,7 +386,7 @@ export class ResumeQueueService {
         await this.deps.readLiveAutomaticResumeInterruptionKeys?.(previous);
       if (!liveKeys) return;
       const retained = previous.filter((entry) =>
-        liveKeys.has(`${entry.targetKey}:${entry.interruptionId}`),
+        suppressionIsLive(entry, liveKeys),
       );
       if (previous.length === retained.length) return;
       next.suppressedAutomaticResumes = retained;
@@ -312,9 +420,10 @@ export class ResumeQueueService {
         let selectedId: string | undefined;
         for (const candidate of this.state.entries) {
           if (candidate.status !== 'waiting') continue;
+          const projectedCandidate = currentResumeQueueEntry(candidate);
           const ready =
             typeof canDispatch === 'function'
-              ? await canDispatch(candidate)
+              ? await canDispatch(projectedCandidate)
               : canDispatch;
           if (this.stopped || this.admissionBlocked || this.state.paused)
             return undefined;
@@ -332,7 +441,7 @@ export class ResumeQueueService {
         selected.status = 'resuming';
         await this.commit(next);
         this.dispatchingId = selected.id;
-        return selected;
+        return currentResumeQueueEntry(selected);
       });
       if (!entry) return;
       // A pause/quit can arrive during the durable claim; do not start in that case.

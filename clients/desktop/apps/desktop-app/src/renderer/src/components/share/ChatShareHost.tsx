@@ -8,11 +8,16 @@ import {
   useState,
   type JSX,
 } from 'react';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   refreshChatShareData,
   useChatShareData,
 } from '@/hooks/useChatShareData';
 import { useShareAction } from '@/hooks/useShareAction';
+import {
+  SharedArtifactSourceShareDialog,
+  useSharedArtifactsHost,
+} from '@canopy/ui-app/shared-artifacts';
 import { resolveShareTarget } from '@/lib/invocableShareTarget';
 import { openAccountSettingsFromRemoteControl } from '@/lib/navigation/remote-control-dialog';
 import { trackShareDialogOpen } from '@/lib/shareDialogTelemetry';
@@ -20,7 +25,9 @@ import {
   loadPipelineShareTargetDocument,
   type AutomationPipelineDocumentResult,
 } from '@/lib/pipelineDocument';
+import { workspaceOwnerContext } from '@/lib/automationContextScope';
 import { useGitHubStore } from '@/stores/githubStore';
+import { useProjectsStore } from '@/stores/projectsStore';
 import {
   notifyShareCompleted,
   reportSkillShareNudgeResolution,
@@ -118,13 +125,39 @@ function ShareRequestGate({
  */
 export function ChatShareHost(): JSX.Element {
   const request = useShareRequestStore((state) => state.request);
-  const data = useChatShareData(request !== null);
+  // An artifact source resolves in main, not against the installed inventory.
+  const data = useChatShareData(
+    request !== null && request.target.kind !== 'artifact',
+  );
+  const sharedArtifactsHost = useSharedArtifactsHost();
+  // An artifact's work owner (CAN-8225): an org project's public link
+  // belongs to its organization.
+  const artifactProjectId =
+    request?.target.kind === 'artifact'
+      ? request.target.source.projectId
+      : null;
+  const artifactProject = useProjectsStore((state) =>
+    artifactProjectId === null
+      ? undefined
+      : state.projects.find((project) => project.id === artifactProjectId),
+  );
   /** The request whose sign-in gate let it through. */
   const [gatePassedId, setGatePassedId] = useState<string | null>(null);
   /** Bumped when the originating window goes away, to re-pick the document. */
   const [, setDocumentEpoch] = useState(0);
   const openedTelemetryId = useRef<string | null>(null);
   const mounted = useRef(false);
+  /** Artifact requests whose share the person changed (CAN-8230). */
+  const changedArtifactRequests = useRef(new Set<string>());
+  /** Artifact requests closed, whose change is reported after the close. */
+  const settlingArtifactRequests = useRef(new Set<string>());
+  // The Share button that asked, for share panel v2 to anchor to. One ref
+  // per button, so the panel isn't re-placed on every render.
+  const requestAnchor = request?.anchor ?? null;
+  const anchorRef = useMemo(
+    () => ({ current: requestAnchor }),
+    [requestAnchor],
+  );
 
   useEffect(() => {
     mounted.current = true;
@@ -137,6 +170,15 @@ export function ChatShareHost(): JSX.Element {
 
   const requestId = request?.id ?? null;
   const requestKind = request?.target.kind ?? null;
+
+  // A replaced request's panel goes away without closing, so its change is
+  // never reported: forget it (CAN-8241). One that just closed is reported
+  // by `finishArtifact` first.
+  useEffect(() => {
+    for (const id of Array.from(changedArtifactRequests.current))
+      if (id !== requestId && !settlingArtifactRequests.current.has(id))
+        changedArtifactRequests.current.delete(id);
+  }, [requestId]);
 
   const gatePassed = requestId !== null && gatePassedId === requestId;
 
@@ -178,7 +220,10 @@ export function ChatShareHost(): JSX.Element {
 
   const resolution = useMemo(
     () =>
-      request && gatePassed && request.target.kind !== 'pipeline'
+      request &&
+      gatePassed &&
+      request.target.kind !== 'pipeline' &&
+      request.target.kind !== 'artifact'
         ? resolveShareTarget(
             request.target,
             data.skillsSettled ? data.installedSkills : null,
@@ -216,6 +261,22 @@ export function ChatShareHost(): JSX.Element {
       });
   }, [requestId, unresolvable]);
 
+  // An artifact request needs this window's shared artifact host
+  // (CAN-8018). The host is mounted with the main window, so a missing one
+  // only happens in a window with no dialog to confirm in: release the
+  // request there. A host with creation off opens the shared dialog, which
+  // says sharing isn't available.
+  const artifactHostMissing =
+    request !== null &&
+    gatePassed &&
+    request.target.kind === 'artifact' &&
+    sharedArtifactsHost === null;
+  useEffect(() => {
+    if (!artifactHostMissing || requestId === null) return;
+    if (useShareRequestStore.getState().request?.id !== requestId) return;
+    useShareRequestStore.getState().clearRequest(requestId);
+  }, [artifactHostMissing, requestId]);
+
   // Fall back to the main window if the pop-out closes, including while the
   // dialog chunk or the inventory is still loading.
   const requestDocument = request?.ownerDocument;
@@ -252,8 +313,47 @@ export function ChatShareHost(): JSX.Element {
     trackShareDialogOpen(current.target.kind, current.source);
   }, []);
 
+  // An agent's artifact share (CAN-8230): once the person changed it and
+  // closed the panel, ask main to post the outcome and link to the chat.
+  // Stopping sharing reports its change right after the close, in the same
+  // call, so the report waits for that call to finish.
+  const finishArtifact = useCallback(
+    (current: ShareRequest): void => {
+      finish(current);
+      const agentShareId =
+        current.target.kind === 'artifact'
+          ? current.target.agentShareId
+          : undefined;
+      settlingArtifactRequests.current.add(current.id);
+      queueMicrotask((): void => {
+        settlingArtifactRequests.current.delete(current.id);
+        const changed = changedArtifactRequests.current.delete(current.id);
+        if (!changed || agentShareId === undefined) return;
+        // The chat isn't told when this fails; the person already has the
+        // link in the panel, so the failure is recorded, not shown.
+        void window.api.sharedArtifacts
+          .agentShareSettled({ agentShareId })
+          .then((result) => {
+            if (!result.ok)
+              reportClientAppError(
+                new Error(`Agent share outcome not posted (${result.kind}).`),
+              );
+          })
+          .catch((error: unknown) => {
+            reportClientAppError(error);
+          });
+      });
+    },
+    [finish],
+  );
+
   const resolveCompletedNudge = useCallback((current: ShareRequest): void => {
-    if (!current.origin || current.target.kind === 'pipeline') return;
+    if (
+      !current.origin ||
+      current.target.kind === 'pipeline' ||
+      current.target.kind === 'artifact'
+    )
+      return;
     reportSkillShareNudgeResolution({
       ...current.origin,
       target: current.target,
@@ -297,6 +397,46 @@ export function ChatShareHost(): JSX.Element {
           }}
         />
       </Suspense>
+    );
+  } else if (
+    request &&
+    gatePassed &&
+    request.target.kind === 'artifact' &&
+    sharedArtifactsHost !== null
+  ) {
+    const target = liveDocument(request.ownerDocument);
+    const ownerDocument = target === document ? undefined : target;
+    // A button gone, or in another window than the dialog, anchors nothing.
+    const anchored =
+      anchorRef.current?.isConnected === true &&
+      anchorRef.current.ownerDocument === target;
+    const requestId = request.id;
+    // Looks up the source's earlier artifact, then opens the shared dialog on
+    // it or on a draft. Nothing is published until the user confirms there.
+    dialog = (
+      <SharedArtifactSourceShareDialog
+        key={`dialog-${request.id}`}
+        host={sharedArtifactsHost}
+        source={request.target.source}
+        title={request.target.title}
+        titleSuggested={request.target.titleSuggested === true}
+        {...(artifactProject === undefined
+          ? {}
+          : { workContext: workspaceOwnerContext(artifactProject) })}
+        onClose={() => finishArtifact(request)}
+        onOpened={() => handleOpened(request)}
+        onShareChanged={() => {
+          // Only the current request, or one whose close is being settled:
+          // a late change from a replaced panel is never reported.
+          if (
+            useShareRequestStore.getState().request?.id === requestId ||
+            settlingArtifactRequests.current.has(requestId)
+          )
+            changedArtifactRequests.current.add(requestId);
+        }}
+        {...(anchored ? { anchorRef } : {})}
+        {...(ownerDocument ? { ownerDocument } : {})}
+      />
     );
   } else if (request && resolution?.status === 'resolved') {
     const resolved = resolution.resolved;

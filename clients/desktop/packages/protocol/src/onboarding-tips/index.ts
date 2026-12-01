@@ -23,6 +23,9 @@ export const ONBOARDING_TIP_IDS = [
   // Not a slot tip yet: the one-time tip that a send while a turn runs steers
   // it (CAN-7349). Shown only behind the Steer by default Labs experiment.
   'steer-by-default',
+  // Not a slot tip: the three-step tip on the first artifact Share button a
+  // person sees (CAN-8230). It keeps its "shown once" record here.
+  'share-artifact',
 ] as const;
 
 export type OnboardingTipId = (typeof ONBOARDING_TIP_IDS)[number];

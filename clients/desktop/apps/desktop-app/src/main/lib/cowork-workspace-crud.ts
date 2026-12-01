@@ -312,19 +312,20 @@ export async function ensureDefaultCoworkWorkspace(
 }
 
 /**
- * Lists every cowork workspace as a `ChatProjectData` entry, guaranteeing the
- * always-present {@link DEFAULT_COWORK_WORKSPACE_ID} home workspace exists
- * (creating it on first call if absent) — the successor to the old
- * `DEFAULT_CHAT_PROJECT_ID` guarantee. The default/home workspace always
- * sorts first; the rest sort by name. A session snapshot can supply its
+ * Lists projectable Cowork workspaces as `ChatProjectData`, provisioning the
+ * Personal Chats default only when the index proves it is absent. The default
+ * sorts first when projected; the rest sort by name. A session snapshot can supply its
  * discovery evidence; provisioning still runs outside that snapshot's view.
  */
 export async function listCoworkWorkspacesAsChatProjects(
   sidebarSnapshot?: SidebarItemsSnapshot,
   options: { provisionDefaults?: boolean } = {},
 ): Promise<ChatProjectData[]> {
-  const { file: sidebarItems, indexAuthority } =
-    sidebarSnapshot ?? (await readAllSidebarItemsSnapshot());
+  const {
+    file: sidebarItems,
+    indexAuthority,
+    indexedWorkspaceIds,
+  } = sidebarSnapshot ?? (await readAllSidebarItemsSnapshot());
   // Read only after the index read settled the startup handoff: while it
   // failed, every W5 write is refused for the process's life, so provisioning
   // would only leave a scaffold behind and fail the list (CAN-7316).
@@ -355,6 +356,7 @@ export async function listCoworkWorkspacesAsChatProjects(
   if (
     provisionDefaults &&
     indexProvesDefaultMissing &&
+    !indexedWorkspaceIds.includes(DEFAULT_COWORK_WORKSPACE_ID) &&
     !coworkItems.some((item) => item.id === DEFAULT_COWORK_WORKSPACE_ID)
   ) {
     coworkItems.push(

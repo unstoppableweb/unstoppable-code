@@ -68,8 +68,15 @@ import { personalGatewayRouteFor } from '@/stores/chat/defaults';
  *   switch dialog (and, for Claude and Codex, the continue-in-a-new-chat
  *   fork). Rows that can never switch (Ollama in either direction) become
  *   case H instead.
+ * - `'continue-new-chat'`: only the Claude and Codex rows are selectable, to
+ *   continue in a new chat; every other row is gated as under `'disabled'`. A
+ *   custom Bot's Primary uses it: its continue is the handoff (CAN-7402), and
+ *   it never switches in place.
  */
-export type LockedProviderBehavior = 'disabled' | 'continue';
+export type LockedProviderBehavior =
+  | 'disabled'
+  | 'continue'
+  | 'continue-new-chat';
 
 /** How a recoverable row gets un-gated. Drives which modal branch opens. */
 export type ModelRecovery =
@@ -568,7 +575,9 @@ export function resolveModelRowGate(input: ModelRowGateInput): ModelRowGate {
     // captured harness answers the same question.
     const continuablePair = isSwitchablePair(lockedOtherProvider, provider);
     const continuable =
-      lockedProviderBehavior === 'continue' && continuablePair;
+      (lockedProviderBehavior === 'continue' && continuablePair) ||
+      (lockedProviderBehavior === 'continue-new-chat' &&
+        isContinuableHarnessPair(lockedOtherProvider, provider));
     if (!continuable) {
       // Case H — the pair can NEVER be continued (Ollama in either direction),
       // so there is no transient state to wait out. The only way to this model

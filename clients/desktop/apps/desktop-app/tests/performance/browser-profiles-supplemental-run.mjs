@@ -45,6 +45,7 @@ import {
 } from './monitor.mjs';
 import { assessResponsiveness } from './responsiveness.mjs';
 import { RESPONSIVENESS_THRESHOLDS } from './profiles.mjs';
+import { DEMO_WORKTREE_ID } from './seeded-worktree-ids.mjs';
 import {
   beginProductionHeadlessEvidence,
   endProductionHeadlessEvidence,
@@ -88,7 +89,11 @@ const samples = Number(values.samples),
 assert(Number.isInteger(samples) && samples >= 1 && samples <= 100);
 assert(warmups === 0 || warmups === 1);
 const output = path.resolve(root, values.output);
-const codeOwner = { projectId: 'demo-ts-pnpm-vite', worktreeId: 'demo-main' };
+const codeOwner = {
+  projectId: 'demo-ts-pnpm-vite',
+  worktreeId: DEMO_WORKTREE_ID,
+  worktreeStorageKey: 'demo-main',
+};
 function command(file, args) {
   try {
     return execFileSync(file, args, { encoding: 'utf8' }).trim();
@@ -214,7 +219,7 @@ async function seed(userDataDir) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: codeOwner.projectId,
-    worktreeId: codeOwner.worktreeId,
+    worktreeId: codeOwner.worktreeStorageKey,
     providerType: 'claude',
     tabs: [{ id: 'seed-chat', title: 'Chat' }],
   });
@@ -285,7 +290,7 @@ async function seed(userDataDir) {
       'workspaces',
       owner.projectId,
       'worktree-data',
-      owner.worktreeId,
+      owner.worktreeStorageKey,
     );
     await mkdir(directory, { recursive: true });
     await writeFile(

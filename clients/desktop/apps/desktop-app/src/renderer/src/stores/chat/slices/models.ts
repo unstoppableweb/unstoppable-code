@@ -53,6 +53,8 @@ import {
 } from '@/lib/chatProviderLock';
 import { hasPendingQuestionForChat } from '@/stores/chat/pending-questions';
 import {
+  antigravityDefaultScope,
+  canDiscoverAntigravityDefault,
   resolveFallbackModelForDeletedOllama,
   resolvePersistedDefaultChatInterfaceMode,
   resolveProviderDefaults,
@@ -79,6 +81,22 @@ import type {
 } from '../state';
 import { isScopeRevisionedLive, waitForChatScopeLive } from './revisioned';
 import {
+  CHAT_MODEL_FAILED_TITLE,
+  CHAT_STATE_COMMAND_FAILED_NOTICE,
+} from '../revisioned-copy';
+import { withCommandFailedNotice } from '../chat-state-notices';
+import { chatScopeKey } from '../revisioned-sync';
+import {
+  changePairedComputerChatModel,
+  setPairedComputerChatModelSelectionMode,
+  waitForPairedAccountConfirmation,
+} from '../paired-computer';
+import {
+  isPairedAccountUnconfirmed,
+  type PairedFenceToken,
+} from '../paired-computer/account-generation';
+import { mintFenceTokenFor } from '../paired-computer/dispatch-fence';
+import {
   loadingKeys,
   waitForWorktreeHydration,
   pendingEagerChatCreation,
@@ -90,6 +108,9 @@ import {
   reportUnlessUnavailable,
 } from '../backend';
 import { isWebCoreScope } from '@/lib/chat-authority';
+import { isChatTabInScopingContext } from '@/lib/contextScope';
+import { isRendererModelPolicyReadAvailable } from '@/stores/modelPolicyRuntime';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { ChatCommandDisposition } from '../revisioned-commands';
 import {
   useWebCoreModelCatalogStore,
@@ -170,6 +191,57 @@ const cloudModelWrites = new Map<string, Promise<void>>();
  */
 const cloudPickOwners = new Map<string, string>();
 
+/** A model or context pick the user made: a refusal names it under the chat. */
+const MODEL_FAILURE_NOTICE = {
+  title: CHAT_MODEL_FAILED_TITLE,
+  scope: 'chat',
+} as const;
+
+/**
+ * A paired computer's refusal of a model or Auto pick, under the chat
+ * (CAN-8345): its own reason when it gave one, such as Auto moving a
+ * started chat to another provider.
+ */
+function pairedModelFailure(
+  state: Pick<ChatState, 'chatStateNotices'>,
+  target: { projectId: string; worktreeId: string; chatId: string },
+  reason: string | undefined,
+): Partial<ChatState> {
+  return withCommandFailedNotice(
+    state.chatStateNotices,
+    chatScopeKey(target.projectId, target.worktreeId),
+    {
+      kind: 'command_failed',
+      message: reason ?? CHAT_STATE_COMMAND_FAILED_NOTICE,
+      title: CHAT_MODEL_FAILED_TITLE,
+      chatId: target.chatId,
+    },
+  );
+}
+
+/**
+ * Writes a paired refusal only for the account that made the pick
+ * (CAN-8345). While this window confirms the account, it waits for the
+ * check and drops the notice if the check doesn't settle; then the pick's
+ * fence must still hold, so a refusal for another account's or an unpaired
+ * computer's pick writes nothing. CAN-8363 converges this with the paired
+ * backend's fenced invoke.
+ */
+async function publishPairedModelFailure(
+  set: (update: (state: ChatState) => Partial<ChatState>) => void,
+  fence: PairedFenceToken,
+  target: { projectId: string; worktreeId: string; chatId: string },
+  reason: string | undefined,
+): Promise<void> {
+  if (
+    isPairedAccountUnconfirmed() &&
+    !(await waitForPairedAccountConfirmation())
+  )
+    return;
+  if (!fence.isCurrent()) return;
+  set((state) => pairedModelFailure(state, target, reason));
+}
+
 export const createModelsSlice: StateCreator<
   ChatState,
   [],
@@ -177,6 +249,7 @@ export const createModelsSlice: StateCreator<
   ChatModelsSlice
 > = (set, get) => ({
   pendingModelChanges: {},
+  pendingModelSelectionModes: {},
   modelDefaults: null,
 
   loadModelDefaults: async (): Promise<void> => {
@@ -218,6 +291,35 @@ export const createModelsSlice: StateCreator<
       }
     }
     return modelDefaults;
+  },
+
+  settleAntigravityDefault: async (projectId): Promise<boolean | null> => {
+    const defaults = await get().ensureModelDefaultsLoaded();
+    if (!canDiscoverAntigravityDefault(projectId, defaults)) return false;
+    const scope = antigravityDefaultScope(projectId, defaults);
+    if (!scope) return false;
+
+    try {
+      if (!isChatTabInScopingContext(projectId, undefined, false)) return null;
+      await window.api.loadPreferences({ awaitAntigravityDefault: scope });
+      const { useModelCatalogStore } =
+        await import('@/stores/modelCatalogStore');
+      const catalog = useModelCatalogStore.getState();
+      const [snapshot] = await Promise.all([
+        window.api.getModelRegistry(),
+        catalog.refreshPolicy(),
+      ]);
+      if (
+        !isRendererModelPolicyReadAvailable() ||
+        !isChatTabInScopingContext(projectId, undefined, false)
+      )
+        return null;
+      catalog.hydrate(snapshot);
+      return true;
+    } catch (error: unknown) {
+      reportClientAppError(error, { source: 'chat_model.antigravity_default' });
+      return null;
+    }
   },
 
   setModel: (model: ChatModel, target): void => {
@@ -321,6 +423,9 @@ export const createModelsSlice: StateCreator<
     if (options?.isStillWanted?.() === false) return false;
     const pendingContext = getWorktreeChatContext(get(), target);
     if (!pendingContext) return false;
+    // A paired computer's chat changes under the fence of this pick, minted
+    // before anything below waits (CAN-8345).
+    const pairedFence = mintFenceTokenFor(pendingContext.selection.projectId);
     const capturedTarget = {
       ...pendingContext.selection,
       chatId: pendingContext.chatId,
@@ -417,12 +522,17 @@ export const createModelsSlice: StateCreator<
           await previous;
           let outcome: ChatCommandDisposition | null = null;
           if (ownsPick()) {
-            outcome = await get().dispatchChatCommand(sel, {
-              type: 'chat.set_model',
-              tabId: chatId,
-              model: requestedModel,
-              providerType,
-            });
+            // A refused pick rolls the shown model back below.
+            outcome = await get().dispatchChatCommand(
+              sel,
+              {
+                type: 'chat.set_model',
+                tabId: chatId,
+                model: requestedModel,
+                providerType,
+              },
+              { callerReportsFailure: true },
+            );
             if (outcome === 'accepted')
               confirmedCloudModels.set(requestKey, {
                 model: requestedModel,
@@ -450,6 +560,35 @@ export const createModelsSlice: StateCreator<
             pickWebCoreTabModel({ ...sel, chatId }, null);
           }
         }
+      }
+      // A paired computer's chat runs that computer's catalog, which it
+      // resolves and checks: this sends only the pick, never a harness lock
+      // or a transcript line, and a move to another provider only as the
+      // person confirmed it here (CAN-8345).
+      if (pairedFence !== undefined) {
+        if (options?.isStillWanted?.(requestId) === false) return false;
+        let accepted: boolean;
+        try {
+          accepted = await changePairedComputerChatModel(pairedFence, {
+            projectId: sel.projectId,
+            worktreeId: sel.worktreeId,
+            chatId,
+            model: requestedModel,
+            ...(executionHarness ? { executionHarness } : {}),
+            providerSwitchConfirmed: options?.switchesProvider === true,
+          });
+        } catch (error) {
+          reportClientAppError(error, { source: 'chat_model.paired_change' });
+          accepted = false;
+        }
+        if (!accepted && isCurrentRequest())
+          await publishPairedModelFailure(
+            set,
+            pairedFence,
+            { ...sel, chatId },
+            undefined,
+          );
+        return accepted && isCurrentRequest();
       }
       const model = pinInheritingAgentModel(
         requestedModel,
@@ -512,8 +651,10 @@ export const createModelsSlice: StateCreator<
           worktreeId: sel.worktreeId,
           chatId,
           model,
+          // A confirmed switch says so: a host this window controls
+          // remotely keeps a started chat on its harness otherwise (CAN-7868).
           ...(options?.switchesProvider === true
-            ? {}
+            ? { providerSwitchConfirmed: true }
             : { lockedHarness: getLockedHarness(currentTab) }),
           ...(executionHarness ? { executionHarness } : {}),
           ...(options?.notice ? { notice: options.notice } : {}),
@@ -761,6 +902,7 @@ export const createModelsSlice: StateCreator<
               acceptNotFound: !currentTabHasContent,
               // The pick itself already applied: this only syncs its copy.
               quietIfUnavailable: true,
+              failureNotice: MODEL_FAILURE_NOTICE,
             } as const;
             let disposition = await get().dispatchChatCommand(
               sel,
@@ -781,7 +923,11 @@ export const createModelsSlice: StateCreator<
               );
             }
             if (disposition === 'accepted') {
-              get().dismissChatStateNotice(sel.projectId, sel.worktreeId);
+              get().dismissChatStateNotice(
+                sel.projectId,
+                sel.worktreeId,
+                chatId,
+              );
             } else if (billingFramework) {
               return false;
             }
@@ -1352,6 +1498,58 @@ export const createModelsSlice: StateCreator<
     const { activeTab } = context;
     if (!activeTab || activeTab.kind === 'file') return;
     if ((activeTab.modelSelectionMode === 'auto') === (mode === 'auto')) return;
+    const pairedFence = mintFenceTokenFor(context.selection.projectId);
+    // A paired computer turns Auto off itself whenever it takes a model, so
+    // this window never sends a separate Auto-off write: on a paired chat,
+    // leaving Auto is picking a model, and a refused pick leaves Auto on
+    // (CAN-8345).
+    if (pairedFence !== undefined && mode === 'manual') return;
+
+    // A paired computer's chat takes Auto through that computer's settings
+    // patch, which refuses an Auto that would move a started chat to
+    // another provider (CAN-8345). The chip shows only the paired
+    // computer's value: while the patch is out the picker shows it pending,
+    // and the paired computer's push shows the result. A refusal shows its
+    // reason.
+    if (pairedFence !== undefined) {
+      const target = { ...context.selection, chatId: context.chatId };
+      const pendingKey = `${context.key}/${context.chatId}`;
+      const pending = { requestId: nextMsgId() };
+      set((state) => ({
+        pendingModelSelectionModes: {
+          ...state.pendingModelSelectionModes,
+          [pendingKey]: pending,
+        },
+      }));
+      let reason: string | undefined;
+      let taken = false;
+      try {
+        const result = await setPairedComputerChatModelSelectionMode(
+          pairedFence,
+          { ...target, mode },
+        );
+        taken =
+          result.outcome === 'applied' || result.outcome === 'already_applied';
+        // The paired computer's words, only as text: anything else is
+        // dropped for the fixed notice.
+        if (typeof result.reason === 'string') reason = result.reason;
+      } catch (error) {
+        reportClientAppError(error, { source: 'chat_model.paired_auto' });
+      } finally {
+        set((state) => {
+          if (state.pendingModelSelectionModes[pendingKey] !== pending)
+            return {};
+          const pendingModelSelectionModes = {
+            ...state.pendingModelSelectionModes,
+          };
+          delete pendingModelSelectionModes[pendingKey];
+          return { pendingModelSelectionModes };
+        });
+      }
+      if (!taken)
+        await publishPairedModelFailure(set, pairedFence, target, reason);
+      return;
+    }
 
     set((state) =>
       updateCapturedChatTab(state, context, (tab) => {
@@ -1371,11 +1569,15 @@ export const createModelsSlice: StateCreator<
       // `null` is the canonical "return to manual" signal on
       // `ChatTabSettingsPatch.modelSelectionMode`; omitting the key would mean
       // "unchanged" and leave a stale Auto chat routing after a durable loss.
-      await get().dispatchChatCommand(context.selection, {
-        type: 'chat.patch_tab_settings',
-        tabId: context.chatId,
-        patch: { modelSelectionMode: mode === 'auto' ? 'auto' : null },
-      });
+      await get().dispatchChatCommand(
+        context.selection,
+        {
+          type: 'chat.patch_tab_settings',
+          tabId: context.chatId,
+          patch: { modelSelectionMode: mode === 'auto' ? 'auto' : null },
+        },
+        { failureNotice: MODEL_FAILURE_NOTICE },
+      );
     }
   },
 
@@ -1470,7 +1672,7 @@ export const createModelsSlice: StateCreator<
         tabId: context.chatId,
         patch: { modelConfig: { contextWindow } },
       },
-      { rollback: () => show(previous) },
+      { rollback: () => show(previous), failureNotice: MODEL_FAILURE_NOTICE },
     );
   },
 
@@ -1557,6 +1759,7 @@ export const createModelsSlice: StateCreator<
       updateCapturedChatTab(state, context, (t) => ({
         ...t,
         thinkingLevel: next,
+        thinkingLevelExplicit: true,
         modelConfig: { ...t.modelConfig, thinkingLevel: next },
       })),
     );
@@ -1603,6 +1806,7 @@ export const createModelsSlice: StateCreator<
       updateCapturedChatTab(state, context, (t) => ({
         ...t,
         thinkingLevel: next,
+        thinkingLevelExplicit: true,
         modelConfig: { ...t.modelConfig, thinkingLevel: next },
       })),
     );

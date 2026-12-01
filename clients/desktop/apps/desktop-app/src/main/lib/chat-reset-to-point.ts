@@ -23,6 +23,7 @@ import {
   setGitTreeSnapshotRuntime,
 } from './git-tree-snapshot';
 import { getResolvedGitExecutableForSpawn } from './git-executable';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 setGitTreeSnapshotRuntime({
   resolveExecutable: () => getResolvedGitExecutableForSpawn(process.env),
@@ -53,6 +54,7 @@ async function resolveRepoTargets(
   worktreeId: string,
   treeRefs: TurnDiffTreeRef[],
 ): Promise<ResolvedRepoTarget[]> {
+  await guardBotEntry(projectId);
   const worktreePath = resolveWorktreeCwd(projectId, worktreeId);
   if (!isMultiRepoWorkspace(projectId)) {
     if (treeRefs.length === 0) {
@@ -153,6 +155,7 @@ async function writeRevertAttachment(
   const dir = getWorktreeAttachmentsDir(projectId, worktreeId);
   const filename = `revert-${new Date(timestamp).toISOString().replace(/[:.]/g, '-')}.md`;
   const fullPath = join(dir, filename);
+  await guardBotEntry(projectId, [fullPath]);
   await mkdir(dirname(fullPath), { recursive: true });
   await writeFile(fullPath, body, 'utf8');
   return fullPath;

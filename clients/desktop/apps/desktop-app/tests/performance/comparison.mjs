@@ -7,9 +7,11 @@ import {
   assertHeadlessWindowEvidence,
 } from './browser-profiles-evidence.mjs';
 import {
+  COMPARABLE_SAMPLE_STATUSES,
   collectedWorkScopes,
   isRepeatedResult,
   sampleIsComparable,
+  scenarioWorkloadVersion,
   workMetricScope,
 } from './results.mjs';
 import { refreshRateMismatch } from './monitor.mjs';
@@ -41,6 +43,54 @@ function runWorkScopes(result) {
   );
 }
 
+/** A scenario-wide counter, as opposed to one summed over a task kind. */
+function isWindowWorkCounter(key) {
+  const [scenario] = key.split('.');
+  return (
+    key.startsWith(`${scenario}.work.`) &&
+    !key.startsWith(`${scenario}.work.task.`)
+  );
+}
+
+/** Both runs' wall time for a counter's scenario, which carries its routes. */
+function scenarioWallTimes(baseline, current, key) {
+  const wallKey = `${key.split('.')[0]}.wall_ms`;
+  return [baseline.metrics?.[wallKey], current.metrics?.[wallKey]];
+}
+
+/**
+ * A scenario that changed what it measures records a `workloadVersion`: in
+ * its counters when it completes, and on the record itself when it stops at
+ * a paint timeout. A comparable sample without one comes from before
+ * versions existed and measured version 1, even one that timed out before
+ * recording any task or counter. Runs of the same scenario at different
+ * versions measured different work under the same keys: not comparable.
+ * Returns the scenarios whose versions differ.
+ */
+function workloadVersionMismatches(baseline, current) {
+  const versions = (result) => {
+    const byScenario = new Map();
+    for (const scenario of result.scenarios ?? []) {
+      if (!COMPARABLE_SAMPLE_STATUSES.includes(scenario.status)) continue;
+      const version = scenarioWorkloadVersion(scenario);
+      const seen = byScenario.get(scenario.name) ?? new Set();
+      seen.add(version);
+      byScenario.set(scenario.name, seen);
+    }
+    return byScenario;
+  };
+  const baselineVersions = versions(baseline);
+  const currentVersions = versions(current);
+  const mismatched = new Set();
+  for (const [name, baselineSeen] of baselineVersions) {
+    const currentSeen = currentVersions.get(name);
+    if (currentSeen === undefined) continue;
+    if (new Set([...baselineSeen, ...currentSeen]).size > 1)
+      mismatched.add(name);
+  }
+  return mismatched;
+}
+
 /**
  * Work counters are compared exactly and reported, never judged by the
  * timing thresholds: until a counter is admitted, its verdict belongs to the
@@ -48,7 +98,13 @@ function runWorkScopes(result) {
  * where both runs collected its scope in full: its source's window, or every
  * task of its kind. Other scopes are unavailable.
  */
-function compareWorkCounters(baseline, current, baselineCounts, currentCounts) {
+function compareWorkCounters(
+  baseline,
+  current,
+  baselineCounts,
+  currentCounts,
+  workloadMismatches = new Set(),
+) {
   const baselineScopes = runWorkScopes(baseline);
   const currentScopes = runWorkScopes(current);
   const comparisons = [];
@@ -62,6 +118,22 @@ function compareWorkCounters(baseline, current, baselineCounts, currentCounts) {
     const baselineMetric = baselineCounts[key];
     const currentMetric = currentCounts[key];
     const scope = workMetricScope(key);
+    // A scenario recorded at another workload version did different work:
+    // its counters, like its timings, are not compared.
+    if (workloadMismatches.has(key.split('.')[0])) {
+      unavailable.add(`${key.split('.')[0]}.work (different workload)`);
+      continue;
+    }
+    // A whole-window counter spans the route-specific probes too, like the
+    // scenario's wall time: across runs that took different routes it
+    // compares different work, so it is unavailable.
+    if (
+      isWindowWorkCounter(key) &&
+      !sameRoutes(...scenarioWallTimes(baseline, current, key))
+    ) {
+      unavailable.add(`${key.split('.')[0]}.work (different routes)`);
+      continue;
+    }
     if (!scope) {
       if (!baselineMetric || !currentMetric) {
         mismatch = true;
@@ -313,6 +385,21 @@ function normalizeLegacyLongTaskMetrics(metrics) {
   return normalized;
 }
 
+/**
+ * A timing that spans route-specific probes, such as a scenario's wall time
+ * (see results.mjs), is judged only between runs that took the same routes.
+ */
+function sameRoutes(baselineEntry, candidateEntry) {
+  // Repeats that took different routes leave the aggregate mixed (see
+  // aggregateSampleMetrics), which matches nothing.
+  if (
+    baselineEntry?.routesMixed === true ||
+    candidateEntry?.routesMixed === true
+  )
+    return false;
+  return (baselineEntry?.routes ?? '') === (candidateEntry?.routes ?? '');
+}
+
 export function comparePerformanceResults(
   baseline,
   current,
@@ -344,6 +431,11 @@ export function comparePerformanceResults(
       passed: false,
     };
   const comparisons = [];
+  // A scenario recorded at another workload version measured different work
+  // under the same keys: its timings are not scored, only the incompatibility
+  // is reported.
+  const workloadMismatches = workloadVersionMismatches(baseline, current);
+  const scoredScenario = (key) => !workloadMismatches.has(key.split('.')[0]);
   const regressions = [];
   const baselineMetrics = normalizeLegacyLongTaskMetrics(
     baseline.metrics ?? {},
@@ -361,16 +453,25 @@ export function comparePerformanceResults(
     ),
   );
   // Timings keep the strict key-set rule; work counters may appear or vanish
-  // with the work itself and are compared separately below.
+  // with the work itself and are compared separately below. A diagnostic
+  // timing (a path only some builds take, see results.mjs) is compared when
+  // both runs have it and is otherwise left out of the key set.
   const baselineTimings = metricsOfKind(baselineMetrics, 'time');
   const currentTimings = metricsOfKind(currentMetrics, 'time');
-  const baselineMetricKeys = Object.keys(baselineTimings).sort();
-  const currentMetricKeys = Object.keys(currentTimings).sort();
-  if (JSON.stringify(baselineMetricKeys) !== JSON.stringify(currentMetricKeys))
-    metricMismatch = true;
+  // A timing one run lacks is allowed only when the run that has it marks it
+  // diagnostic; a timing both runs have is compared whatever its flag, since
+  // runs from different harness revisions may flag it differently.
+  for (const [key, currentMetric] of Object.entries(currentTimings)) {
+    if (!scoredScenario(key)) continue;
+    if (!baselineTimings[key] && currentMetric.diagnostic !== true)
+      metricMismatch = true;
+  }
 
   for (const [key, baselineMetric] of Object.entries(baselineTimings)) {
+    if (!scoredScenario(key)) continue;
     const currentMetric = currentTimings[key];
+    if (!currentMetric && baselineMetric.diagnostic === true) continue;
+    if (currentMetric && !sameRoutes(baselineMetric, currentMetric)) continue;
     if (!currentMetric || baselineMetric.unit !== currentMetric.unit) {
       metricMismatch = true;
       continue;
@@ -409,9 +510,11 @@ export function comparePerformanceResults(
     current,
     metricsOfKind(baselineMetrics, 'count'),
     metricsOfKind(currentMetrics, 'count'),
+    workloadMismatches,
   );
   if (work.mismatch) metricMismatch = true;
   if (metricMismatch) incompatibilities.push('metrics');
+  if (workloadMismatches.size > 0) incompatibilities.push('workload');
 
   return {
     ...studyMetadata,
@@ -527,7 +630,8 @@ export function compareRepeatedPerformanceResults(
     candidate.metrics ?? {},
   );
   // A metric that changes kind or unit, or has an unknown kind, cannot be
-  // compared. A metric one side lacks is judged inconclusive instead.
+  // compared. A shared timing one side lacks is missing evidence for its own
+  // scenario, judged below, so the other scenarios are still reported.
   const metricMismatch = [baselineMetrics, candidateMetrics].some((metrics) =>
     Object.entries(metrics).some(([key, entry]) => {
       const other =
@@ -544,13 +648,16 @@ export function compareRepeatedPerformanceResults(
   );
   const baselineTimings = metricsOfKind(baselineMetrics, 'time');
   const candidateTimings = metricsOfKind(candidateMetrics, 'time');
+  const workloadMismatches = workloadVersionMismatches(baseline, candidate);
   const work = compareWorkCounters(
     baseline,
     candidate,
     metricsOfKind(baselineMetrics, 'count'),
     metricsOfKind(candidateMetrics, 'count'),
+    workloadMismatches,
   );
   if (metricMismatch || work.mismatch) incompatibilities.push('metrics');
+  if (workloadMismatches.size > 0) incompatibilities.push('workload');
   const compatible = incompatibilities.length === 0;
 
   const scenarios = [];
@@ -560,7 +667,23 @@ export function compareRepeatedPerformanceResults(
         ...Object.keys(baselineTimings),
         ...Object.keys(candidateTimings),
       ]),
-    ].filter((key) => key.split('.')[0] === name);
+    ].filter(
+      (key) =>
+        key.split('.')[0] === name &&
+        // A diagnostic timing (a path only some builds take, see
+        // results.mjs) is judged when both runs have it. One run alone is no
+        // missing evidence: it stays in the artifacts and the report.
+        !(
+          (baselineTimings[key] === undefined ||
+            candidateTimings[key] === undefined) &&
+          (baselineTimings[key] ?? candidateTimings[key])?.diagnostic === true
+        ) &&
+        // Routes are compared only when both runs have the timing: a shared
+        // timing one run lacks stays in so it counts as missing evidence.
+        (baselineTimings[key] === undefined ||
+          candidateTimings[key] === undefined ||
+          sameRoutes(baselineTimings[key], candidateTimings[key])),
+    );
     const inputs = keys.map((key) => {
       const baselineEntry = baselineTimings[key];
       const candidateEntry = candidateTimings[key];
@@ -591,6 +714,15 @@ export function compareRepeatedPerformanceResults(
         candidate: excludedSampleCount(sampleStatuses.candidate),
       },
     };
+    // A shared timing one build lacks (a diagnostic one is filtered out
+    // above) leaves this scenario without evidence: it fails the comparison
+    // and its guidance names the missing timings. A regression another
+    // timing confirmed still stands; any other verdict reads inconclusive.
+    scenario.missingEvidence = scenario.metrics.some((record) =>
+      ['missing-baseline', 'missing-candidate'].includes(record.reason),
+    );
+    if (scenario.missingEvidence && scenario.verdict !== 'regressed')
+      scenario.verdict = 'inconclusive';
     scenario.guidance = scenarioRerunGuidance(scenario, options);
     scenarios.push(scenario);
   }
@@ -650,6 +782,10 @@ export function compareRepeatedPerformanceResults(
       result.verdict = 'inconclusive';
     }
   }
+  result.missingEvidenceScenarios = scenarios
+    .filter((scenario) => scenario.missingEvidence)
+    .map((scenario) => scenario.name);
+  if (result.missingEvidenceScenarios.length > 0) result.passed = false;
   return result;
 }
 

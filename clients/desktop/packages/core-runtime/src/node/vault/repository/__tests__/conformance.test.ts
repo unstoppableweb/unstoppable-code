@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createFakeSecretProtection } from '../../../../platform/testing/fake-secret-protection';
 import { openVaultReadRepository } from '../read-repository';
 import { VAULT_STORE_FILE } from '../store';
-import { storeFolder } from './store-fixtures';
+import { storeFixtureClock, storeFolder } from './store-fixtures';
 import { createDaemonVault } from '../../daemon-vault';
 import { runVaultRepositoryConformance } from '../../../../vault/testing';
 import { createDurableVaultSubject } from './durable-subject';
@@ -25,6 +25,7 @@ describe('native startup durable refusal', () => {
           store,
           slots: kit.port,
           signal: new AbortController().signal,
+          clock: storeFixtureClock,
         });
         if (opened.kind !== 'opened') throw new Error('Initialization refused');
         opened.vault.dispose();
@@ -94,6 +95,7 @@ describe('native startup durable refusal', () => {
         store,
         slots: sourceKit.port,
         signal: new AbortController().signal,
+        clock: storeFixtureClock,
       });
       if (opened.kind !== 'opened') throw new Error('Initialization refused');
       const header = store.header;
@@ -111,6 +113,7 @@ describe('native startup durable refusal', () => {
           store: copied,
           slots: targetKit.port,
           signal: new AbortController().signal,
+          clock: storeFixtureClock,
         });
         if (read.kind !== 'opened') throw new Error('Metadata open refused');
         expect(read.vault.repository.status().protection.state).toBe(

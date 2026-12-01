@@ -50,16 +50,39 @@ export interface CanopyDaemonCapabilityInput {
     readonly status: 'pass' | 'warn' | 'fail';
     readonly [extension: string]: unknown;
   }[];
+  /**
+   * Operations worth waiting for once `required` is accepted, as `required`
+   * is matched; a daemon without them is accepted after the wait.
+   */
+  readonly awaited?: Readonly<Record<string, { readonly version: number }>>;
 }
 
 export type CanopyDaemonCapability =
   | { readonly kind: 'accept' }
-  /** Serves none of them; wait until it is gone, then refuse `peer_held`. */
-  | { readonly kind: 'wait' }
+  /**
+   * Serves none of `required`: wait until it is gone, then refuse
+   * `peer_held`. With `afterWait`, it serves `required` but not `awaited`:
+   * wait the same, then accept it.
+   */
+  | { readonly kind: 'wait'; readonly afterWait?: 'accept' }
   | {
       readonly kind: 'refuse';
       readonly refusal: 'writer_held' | 'version_skew';
     };
+
+/** Whether every operation in `wanted` is advertised and listed at its version. */
+function servesAll(
+  input: CanopyDaemonCapabilityInput,
+  wanted: readonly (readonly [string, { readonly version: number }])[],
+): boolean {
+  return wanted.every(
+    ([name, { version }]) =>
+      input.manifest.has('operations', name) &&
+      input.operations.some(
+        (op) => op.name === name && op.available && op.version === version,
+      ),
+  );
+}
 
 /**
  * Pure. Decides on the operations served, never on `runtime.state`: a W5
@@ -91,12 +114,105 @@ export function classifyCanopyDaemonCapability(
     refusal: 'version_skew',
   };
   if (served.length < required.length) return skew;
-  const matches = required.every(([name, { version }]) =>
-    input.operations.some(
-      (op) => op.name === name && op.available && op.version === version,
-    ),
+  if (!servesAll(input, required)) return skew;
+  return servesAll(input, Object.entries(input.awaited ?? {}))
+    ? { kind: 'accept' }
+    : { kind: 'wait', afterWait: 'accept' };
+}
+
+/**
+ * Pure. Whether a daemon stamped `daemonBuildVersion` is another build than
+ * the host stamped `appBuildVersion` (CAN-8121). Same-version ops can still
+ * differ in what they return or admit, so a host never routes to another
+ * build. An unknown or blank host build never counts as another.
+ */
+export function isAnotherCanopyBuild(
+  daemonBuildVersion: string,
+  appBuildVersion: string | undefined,
+): boolean {
+  if (appBuildVersion === undefined || appBuildVersion.trim() === '')
+    return false;
+  // shortcut: builds with the same CANOPY_VERSION (dev worktrees sharing a data root) still match; compare a build id once CANOPY_BUILD_ID is set and carried in the handshake
+  return daemonBuildVersion !== appBuildVersion;
+}
+
+interface ParsedBuild {
+  readonly core: readonly [bigint, bigint, bigint];
+  readonly prerelease: readonly string[];
+}
+
+const BUILD_PATTERN =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const NUMERIC = /^\d+$/;
+
+/** A stamped semver build; `0.0.0` is an unstamped artifact's, so none. */
+function parseBuild(version: string): ParsedBuild | undefined {
+  const match = BUILD_PATTERN.exec(version);
+  if (!match) return undefined;
+  const [, major = '', minor = '', patch = '', prerelease] = match;
+  const core: ParsedBuild['core'] = [
+    BigInt(major),
+    BigInt(minor),
+    BigInt(patch),
+  ];
+  if (core.every((part) => part === 0n)) return undefined;
+  return {
+    core,
+    prerelease: prerelease === undefined ? [] : prerelease.split('.'),
+  };
+}
+
+const order = <T extends bigint | number | string>(a: T, b: T): number =>
+  a < b ? -1 : a > b ? 1 : 0;
+
+/** Semver 2.0.0 precedence of two prerelease identifiers. */
+function compareIdentifier(a: string, b: string): number {
+  const aNumeric = NUMERIC.test(a);
+  const bNumeric = NUMERIC.test(b);
+  if (aNumeric && bNumeric) return order(BigInt(a), BigInt(b));
+  if (aNumeric !== bNumeric) return aNumeric ? -1 : 1;
+  return order(a, b);
+}
+
+/** Semver 2.0.0 precedence; build metadata is ignored. */
+function compareBuilds(a: ParsedBuild, b: ParsedBuild): number {
+  for (let i = 0; i < 3; i += 1) {
+    const byCore = order(a.core[i] ?? 0n, b.core[i] ?? 0n);
+    if (byCore !== 0) return byCore;
+  }
+  // A release outranks its prereleases.
+  if (a.prerelease.length === 0 || b.prerelease.length === 0)
+    return order(b.prerelease.length, a.prerelease.length);
+  const shared = Math.min(a.prerelease.length, b.prerelease.length);
+  for (let i = 0; i < shared; i += 1) {
+    const byIdentifier = compareIdentifier(
+      a.prerelease[i] ?? '',
+      b.prerelease[i] ?? '',
+    );
+    if (byIdentifier !== 0) return byIdentifier;
+  }
+  return order(a.prerelease.length, b.prerelease.length);
+}
+
+/**
+ * Pure. Whether a daemon stamped `daemonBuildVersion` is a strictly older
+ * release than the host stamped `appBuildVersion`, by semver precedence, as
+ * after an in-app update (CAN-8314). Internal builds order by run number
+ * (`9999.0.0-internal.<run>`). An unknown, unparseable or unstamped
+ * (`0.0.0`) build on either side is never older.
+ */
+export function isOlderCanopyBuild(
+  daemonBuildVersion: string,
+  appBuildVersion: string | undefined,
+): boolean {
+  if (appBuildVersion === undefined) return false;
+  const daemon = parseBuild(daemonBuildVersion);
+  const host = parseBuild(appBuildVersion);
+  return (
+    daemon !== undefined &&
+    host !== undefined &&
+    compareBuilds(daemon, host) < 0
   );
-  return matches ? { kind: 'accept' } : skew;
 }
 
 interface DiscoveryPorts {
@@ -107,7 +223,7 @@ interface DiscoveryPorts {
 export type CanopyDaemonProbe<T> =
   | Extract<CanopyDescriptorState, { kind: 'absent' | 'stale' }>
   | {
-      /** `unreachable`: live but refused the connection, as while stopping. */
+      /** `unreachable`: live but refused the connection or lost its token, as while stopping. */
       readonly kind: 'incompatible' | 'unreachable';
       readonly descriptor: CanopyRuntimeDescriptor;
     }
@@ -187,6 +303,10 @@ export async function probeCanopyDaemon<T>(
       (signal) => source.readToken(descriptor.tokenRef, signal),
       fixed('Core token read failed.', canopyLaunchStepDetails('read_token')),
     );
+    // A stopping daemon unlinks its token before its descriptor; callers wait
+    // or re-probe as for a refused connection. Keep that order: reversing it
+    // leaks the token (CAN-3934), and older daemons publish this way regardless.
+    if (secret === null) return { kind: 'unreachable', descriptor };
     const { kind, path } = descriptor.endpoint;
     const auth = { secret, dataRootHash: options.dataRootHash };
     try {

@@ -13,6 +13,7 @@
  * `reply.md` (the full reply behind `reply_file`) live under the execution's
  * host artifacts folder, never in a checkout. Message text is never logged.
  */
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { mkdir, readFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { BotChatAddress } from '@canopy/desktop-shared/lib/bot-discovery';
@@ -339,7 +340,17 @@ export async function runWaitForAgentReplyHostAction(
 ): Promise<PipelineHostActionResult> {
   if (!controls)
     throw new Error('wait-for-agent-reply needs execution controls');
-  const { chat } = inputs;
+  // A pipeline saved before UUID IDs names a project task by its old ID.
+  const chat: HostChatAddress =
+    inputs.chat.kind === 'project'
+      ? {
+          ...inputs.chat,
+          taskId: worktreeIdForSavedReference(
+            inputs.chat.projectId,
+            inputs.chat.taskId,
+          ),
+        }
+      : inputs.chat;
   const outputs = emptyWaitForAgentReplyOutputs();
   // Registered before the first await. It wins over a settled state when the
   // final read never completed, keeping the turn bound so far.

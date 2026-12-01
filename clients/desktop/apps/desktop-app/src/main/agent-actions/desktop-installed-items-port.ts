@@ -1,8 +1,70 @@
 import {
   AgentPortError,
+  type AgentActionCall,
   type AgentInstalledItemsPort,
 } from '@canopy/agent-actions';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
+import {
+  installedItemMutationAdmission,
+  withVerifiedInstalledItemScope,
+} from '../installed-items/installed-item-admission';
+import type { InstalledItemMutationAdmission } from '../installed-items/installed-item-status-service';
+import {
+  isSameProjectOwner,
+  resolveProjectSavedOwner,
+} from '../lib/project-owner';
+
+type InstalledItemCall = AgentActionCall<CanopyInjectedToolRuntime>;
+
+async function resolveTrustedInstalledItemScope(
+  call: InstalledItemCall,
+): Promise<WorkspaceContext> {
+  if (!call.scope)
+    throw new AgentPortError(
+      'owner_context_unavailable',
+      'The calling project owner could not be verified.',
+    );
+  const owner = await resolveProjectSavedOwner({
+    projectId: call.scope.workspaceId,
+    worktreeId: call.scope.worktreeId,
+  });
+  if (owner.kind === 'none' || owner.kind === 'unknown')
+    throw new AgentPortError(
+      'owner_context_unavailable',
+      'The calling project owner could not be verified.',
+    );
+  return owner;
+}
+
+async function assertTrustedInstalledItemScope(
+  call: InstalledItemCall,
+  expected: WorkspaceContext,
+): Promise<void> {
+  const current = await resolveTrustedInstalledItemScope(call);
+  if (!isSameProjectOwner(current, expected))
+    throw new AgentPortError(
+      'authorization_conflict',
+      'The calling project owner changed during the installed-item operation.',
+    );
+}
+
+async function trustedInstalledItemAdmission(call: InstalledItemCall): Promise<{
+  context: WorkspaceContext;
+  admission: InstalledItemMutationAdmission;
+}> {
+  const context = await resolveTrustedInstalledItemScope(call);
+  const base = await installedItemMutationAdmission(context);
+  const admission: InstalledItemMutationAdmission = {
+    requestedScope: context,
+    async validateCurrent(): Promise<void> {
+      await base.validateCurrent();
+      await assertTrustedInstalledItemScope(call, context);
+    },
+  };
+  await admission.validateCurrent();
+  return { context, admission };
+}
 
 export const desktopInstalledItemsPort: AgentInstalledItemsPort<CanopyInjectedToolRuntime> =
   {
@@ -96,17 +158,30 @@ export const desktopInstalledItemsPort: AgentInstalledItemsPort<CanopyInjectedTo
         approval.dispose();
       }
     },
-    async listStatus() {
-      const { installedItemService } =
-        await import('../installed-items/installed-item-service');
-      return installedItemService.listStatus();
+    async listStatus(call) {
+      const context = await resolveTrustedInstalledItemScope(call);
+      return withVerifiedInstalledItemScope(
+        context,
+        undefined,
+        undefined,
+        async () => {
+          await assertTrustedInstalledItemScope(call, context);
+          const { installedItemService } =
+            await import('../installed-items/installed-item-service');
+          const result = await installedItemService.listStatus(context);
+          await assertTrustedInstalledItemScope(call, context);
+          return result;
+        },
+      );
     },
-    async setStatus(request) {
+    async setStatus(request, call) {
+      const { context, admission } = await trustedInstalledItemAdmission(call);
       const { installedItemService } =
         await import('../installed-items/installed-item-service');
-      return installedItemService.setStatus(request);
+      return installedItemService.setStatus({ ...request, context }, admission);
     },
     async uninstall(request, call) {
+      const { context, admission } = await trustedInstalledItemAdmission(call);
       if (call.host.authorizeInstalledItemUninstall) {
         const allowed = await call.host.authorizeInstalledItemUninstall(
           request,
@@ -117,9 +192,13 @@ export const desktopInstalledItemsPort: AgentInstalledItemsPort<CanopyInjectedTo
             'authorization_conflict',
             'Uninstall was not approved.',
           );
+        await admission.validateCurrent();
         const { installedItemService } =
           await import('../installed-items/installed-item-service');
-        return installedItemService.uninstall(request);
+        return installedItemService.uninstall(
+          { ...request, context },
+          admission,
+        );
       }
       const runtime = call.host.worktreeActionRuntime;
       if (!runtime || !call.scope || call.signal?.aborted)
@@ -171,9 +250,13 @@ export const desktopInstalledItemsPort: AgentInstalledItemsPort<CanopyInjectedTo
             'authorization_conflict',
             'Uninstall was not approved.',
           );
+        await admission.validateCurrent();
         const { installedItemService } =
           await import('../installed-items/installed-item-service');
-        return installedItemService.uninstall(request);
+        return installedItemService.uninstall(
+          { ...request, context },
+          admission,
+        );
       } finally {
         call.signal?.removeEventListener('abort', cancel);
         approval.dispose();

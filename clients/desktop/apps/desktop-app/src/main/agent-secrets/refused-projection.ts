@@ -4,6 +4,7 @@ import type {
 } from '../agents/claude-sdk-message-types';
 import { readClaudeConnectorAvailability } from '@canopy/protocol/remote-control/shell';
 import { CHILD_TOOL_LIVENESS_STAMP } from '@canopy/agent-transcript';
+import { BOT_SILENT_TURN_STAMP } from '@canopy/agent-transcript/lib/bot-silence';
 import type {
   AiCreditsNoBillingSourceEventData,
   AiCreditsRoutingStatusEventData,
@@ -175,6 +176,11 @@ const CANOPY_STAMPS = {
     kind: 'token',
     liveParentToolUseIds: 'id',
     hasUncorrelatedLiveTask: 'boolean',
+  },
+  // A silent Bot turn's reply id and what started the turn; no text.
+  [BOT_SILENT_TURN_STAMP]: {
+    messageId: 'id',
+    input: 'token',
   },
   canopy_session_recovery: {
     kind: 'token',

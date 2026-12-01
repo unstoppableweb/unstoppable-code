@@ -11,6 +11,7 @@ import {
   type SidebarItemGroup,
   type SidebarItemGroupInventory,
 } from '@canopy/protocol/sidebar';
+import { worktreeSavedReferences } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 export { sidebarGroupStackUnits } from '@canopy/desktop-shared/lib/worktree-grouping';
 import { getSidebarItemGroupsFilePath } from './paths';
 import { writeFileAtomically } from './atomic-file';
@@ -40,7 +41,7 @@ export async function restoreSidebarItemGroupsEnvelope(
 ): Promise<void> {
   const path = getSidebarItemGroupsFilePath(workspaceId);
   // External writers may have installed newer data since the prewrite.
-  await readSidebarItemGroups(workspaceId, { liveItemIds: [] });
+  await readSidebarItemGroups(workspaceId, sidebarGroupInventory([]));
   if (envelope === undefined) await rm(path, { force: true });
   else
     await writeFileAtomically(path, JSON.stringify(envelope, null, 2), {
@@ -123,22 +124,35 @@ export async function readSidebarItemGroupsEnvelope(
 
 export async function readSidebarItemGroups(
   workspaceId: string,
-  inventory: SidebarItemGroupInventory,
+  inventory: SidebarGroupInventory,
   options?: SidebarItemGroupsReadOptions,
 ): Promise<SidebarItemGroup[]> {
+  return (await readSidebarItemGroupsViews(workspaceId, inventory, options))
+    .groups;
+}
+
+export async function readSidebarItemGroupsViews(
+  workspaceId: string,
+  inventory: SidebarGroupInventory,
+  options?: SidebarItemGroupsReadOptions,
+): Promise<SidebarItemGroupViews> {
   const parsed = parseSidebarItemGroupsFile(
     await readSidebarItemGroupsEnvelope(workspaceId, options),
-    inventory,
+    sidebarGroupSavedReferenceInventory(inventory),
   );
   if (parsed.status === 'unsupported-version')
     throw new SidebarItemGroupsVersionError(parsed.version);
-  return parsed.status === 'ok' ? parsed.value.groups : [];
+  const savedGroups = parsed.status === 'ok' ? parsed.value.groups : [];
+  return {
+    savedGroups,
+    groups: currentSidebarItemGroupViews(savedGroups, inventory),
+  };
 }
 
 export async function writeSidebarItemGroups(
   workspaceId: string,
   groups: readonly SidebarItemGroup[],
-  inventory: SidebarItemGroupInventory,
+  inventory: SidebarGroupInventory,
 ): Promise<void> {
   // Refuse to overwrite future data, including data installed externally since
   // the preceding read. Transient I/O failures also abort the mutation.
@@ -146,7 +160,10 @@ export async function writeSidebarItemGroups(
   const path = getSidebarItemGroupsFilePath(workspaceId);
   const value = {
     version: 1,
-    groups: normalizeSidebarItemGroups(groups, inventory),
+    groups: normalizeSidebarItemGroups(
+      groups,
+      sidebarGroupSavedReferenceInventory(inventory),
+    ),
   };
   const text = JSON.stringify(value, null, 2);
   await mkdir(dirname(path), { recursive: true });
@@ -194,29 +211,162 @@ export interface SidebarGroupRegistryItem {
   hidden?: boolean;
 }
 
+export interface SidebarGroupInventory extends SidebarItemGroupInventory {
+  /** Saved owner IDs mapped to the live worktree ID they name. */
+  savedReferenceToCurrentId: ReadonlyMap<string, string>;
+}
+
 export function sidebarGroupInventory(
   items: readonly SidebarGroupRegistryItem[],
   childIds: readonly string[] = [],
-): SidebarItemGroupInventory {
+  workspaceId?: string,
+  additionalLiveItemIds: readonly string[] = [],
+): SidebarGroupInventory {
+  const savedReferenceToCurrentId = new Map<string, string>();
+  if (workspaceId !== undefined) {
+    const itemIds = new Set([
+      ...items.map((item) => item.id),
+      ...additionalLiveItemIds,
+    ]);
+    for (const itemId of itemIds) {
+      for (const savedId of worktreeSavedReferences(workspaceId, itemId))
+        savedReferenceToCurrentId.set(savedId, itemId);
+    }
+  }
   return {
-    liveItemIds: items.map((item) => item.id),
+    liveItemIds: [...items.map((item) => item.id), ...additionalLiveItemIds],
     ineligibleItemIds: [
       ...childIds,
       ...items
         .filter((item) => item.pinned || item.hidden)
         .map((item) => item.id),
     ],
+    savedReferenceToCurrentId,
   };
+}
+
+/** Expand the live/ineligible inventory only for saved-form protocol parsing. */
+export function sidebarGroupSavedReferenceInventory(
+  inventory: SidebarGroupInventory,
+  additionalLiveItemIds: readonly string[] = [],
+): SidebarItemGroupInventory {
+  const liveItemIds = new Set([
+    ...inventory.liveItemIds,
+    ...additionalLiveItemIds,
+  ]);
+  const ineligibleItemIds = new Set(inventory.ineligibleItemIds);
+  for (const [savedId, currentId] of inventory.savedReferenceToCurrentId) {
+    if (!liveItemIds.has(currentId)) continue;
+    liveItemIds.add(savedId);
+    if (ineligibleItemIds.has(currentId)) ineligibleItemIds.add(savedId);
+  }
+  return {
+    liveItemIds: Array.from(liveItemIds),
+    ineligibleItemIds: Array.from(ineligibleItemIds),
+  };
+}
+
+/** Project parsed saved references without changing their durable source form. */
+export function currentSidebarItemGroupViews(
+  savedGroups: readonly SidebarItemGroup[],
+  inventory: SidebarGroupInventory,
+  additionalLiveItemIds: readonly string[] = [],
+): SidebarItemGroup[] {
+  const currentInventory =
+    additionalLiveItemIds.length === 0
+      ? inventory
+      : {
+          ...inventory,
+          liveItemIds: [
+            ...new Set([...inventory.liveItemIds, ...additionalLiveItemIds]),
+          ],
+        };
+  const projected = savedGroups.map((group) => {
+    const memberIds: string[] = [];
+    const seen = new Set<string>();
+    for (const savedId of group.memberIds) {
+      const currentId =
+        inventory.savedReferenceToCurrentId.get(savedId) ?? savedId;
+      if (seen.has(currentId)) continue;
+      seen.add(currentId);
+      memberIds.push(currentId);
+    }
+    const emptyAnchorId =
+      group.emptyAnchorId === undefined
+        ? undefined
+        : (inventory.savedReferenceToCurrentId.get(group.emptyAnchorId) ??
+          group.emptyAnchorId);
+    return {
+      ...group,
+      ...(emptyAnchorId === undefined ? {} : { emptyAnchorId }),
+      memberIds,
+    };
+  });
+  return normalizeSidebarItemGroups(projected, currentInventory);
+}
+
+/** Keep an unchanged group's saved owner form; new/moved memberships stay current. */
+export function preserveSidebarItemGroupSavedReferences(
+  currentGroups: readonly SidebarItemGroup[],
+  savedGroups: readonly SidebarItemGroup[],
+  inventory: SidebarGroupInventory,
+): SidebarItemGroup[] {
+  const savedGroupsById = new Map(
+    savedGroups.map((group) => [group.id, group]),
+  );
+  return currentGroups.map((group) => {
+    const savedGroup = savedGroupsById.get(group.id);
+    const savedMemberByCurrentId = new Map<string, string>();
+    for (const savedId of savedGroup?.memberIds ?? []) {
+      const currentId =
+        inventory.savedReferenceToCurrentId.get(savedId) ?? savedId;
+      if (!savedMemberByCurrentId.has(currentId))
+        savedMemberByCurrentId.set(currentId, savedId);
+    }
+    const memberIds = group.memberIds.map(
+      (currentId) => savedMemberByCurrentId.get(currentId) ?? currentId,
+    );
+    const savedAnchorId = savedGroup?.emptyAnchorId;
+    const currentAnchorId = group.emptyAnchorId;
+    const emptyAnchorId =
+      savedAnchorId !== undefined &&
+      (inventory.savedReferenceToCurrentId.get(savedAnchorId) ??
+        savedAnchorId) === currentAnchorId
+        ? savedAnchorId
+        : currentAnchorId;
+    return {
+      ...group,
+      ...(emptyAnchorId === undefined ? {} : { emptyAnchorId }),
+      memberIds,
+    };
+  });
+}
+
+export interface SidebarItemGroupViews {
+  /** Normalized groups in the representation parsed from disk. */
+  savedGroups: SidebarItemGroup[];
+  /** The same groups projected through saved worktree references. */
+  groups: SidebarItemGroup[];
 }
 
 /** Called inside the existing registry lock, before visibility or ACK. */
 export async function reconcileSidebarItemGroups(
   workspaceId: string,
-  inventory: SidebarItemGroupInventory,
+  inventory: SidebarGroupInventory,
 ): Promise<void> {
   const envelope = await readSidebarItemGroupsEnvelope(workspaceId);
-  const parsed = parseSidebarItemGroupsFile(envelope, inventory);
+  const parsed = parseSidebarItemGroupsFile(
+    envelope,
+    sidebarGroupSavedReferenceInventory(inventory),
+  );
   if (parsed.status !== 'ok') return; // preserve unsupported future versions
-  if (JSON.stringify(envelope) !== JSON.stringify(parsed.value))
-    await writeSidebarItemGroups(workspaceId, parsed.value.groups, inventory);
+  const groups = currentSidebarItemGroupViews(parsed.value.groups, inventory);
+  const savedGroups = preserveSidebarItemGroupSavedReferences(
+    groups,
+    parsed.value.groups,
+    inventory,
+  );
+  const value = { version: 1, groups: savedGroups };
+  if (JSON.stringify(envelope) !== JSON.stringify(value))
+    await writeSidebarItemGroups(workspaceId, savedGroups, inventory);
 }

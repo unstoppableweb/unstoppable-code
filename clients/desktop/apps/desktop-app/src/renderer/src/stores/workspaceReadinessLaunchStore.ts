@@ -8,9 +8,10 @@ import {
   parseLaunchedReadinessFixes,
   resolvedLaunchedReadinessFixes,
   serializeLaunchedReadinessFixes,
-  workspaceReadinessLaunchKey,
   type LaunchedReadinessFix,
   type LaunchedReadinessFixes,
+  type WorkspaceReadinessLaunchResolution,
+  type WorkspaceReadinessLaunchResolver,
 } from '@/lib/workspaceReadinessLaunches';
 
 function readLaunches(
@@ -136,11 +137,13 @@ export const useWorkspaceReadinessLaunchStore =
 export function snapshotWorkspaceReadinessLaunches(
   workspaceId: string,
   baseWorktreeId: string | undefined,
+  resolver?: WorkspaceReadinessLaunchResolver,
 ): LaunchedReadinessFix[] {
   return launchedReadinessFixesForTarget(
     useWorkspaceReadinessLaunchStore.getState().records,
     workspaceId,
     baseWorktreeId,
+    resolver,
   );
 }
 
@@ -167,8 +170,12 @@ export function selectWorkspaceReadinessLaunch(
   workspaceId: string,
   baseWorktreeId: string | undefined,
   issueKey: string,
-): LaunchedReadinessFix | undefined {
-  return state.records[
-    workspaceReadinessLaunchKey(workspaceId, baseWorktreeId, issueKey)
-  ];
+  resolver: WorkspaceReadinessLaunchResolver,
+): WorkspaceReadinessLaunchResolution | undefined {
+  return resolver.findForTarget(
+    state.records,
+    workspaceId,
+    baseWorktreeId,
+    issueKey,
+  );
 }

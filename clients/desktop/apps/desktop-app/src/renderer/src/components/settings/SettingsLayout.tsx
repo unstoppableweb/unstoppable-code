@@ -1,4 +1,8 @@
-import { ControlButton } from '@canopy/ui-shared/components';
+import {
+  ControlButton,
+  SETTINGS_CONTROL_WIDTH_CLASS,
+  type SettingsControlWidth,
+} from '@canopy/ui-shared/components';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { replayBlockClassFor } from '@canopy/desktop-instrumentation/posthog-replay-surfaces';
 import {
@@ -6,6 +10,7 @@ import {
   DelayedLoadingPlaceholder,
   ChoiceList,
   ChoiceField,
+  Heading,
   SettingsBackButton,
   SettingsRowsGroup,
   SettingsRowsRow,
@@ -57,6 +62,12 @@ import { SettingsReplayPrivacyContext } from './settings-replay-privacy';
 
 interface SettingsPageProps {
   readonly title: string;
+  /**
+   * Keep the title for assistive technology only: the page is one centered
+   * state whose own line names it (Remote control, signed out), so the state
+   * sits where the Account page's sign-in does.
+   */
+  readonly titleHidden?: boolean;
   /** One line that says what the page controls. */
   readonly description?: ReactNode;
   /** A page-level control aligned with the title, such as a primary action. */
@@ -83,6 +94,7 @@ interface SettingsPageProps {
 
 export function SettingsPage({
   title,
+  titleHidden = false,
   description,
   headerTrailing,
   back,
@@ -115,23 +127,29 @@ export function SettingsPage({
         {/* The title and the section headings share the group boxes' outer
             left edge; only the rows' text is inset inside a box. The column
             already insets the top, so the header adds none. */}
-        <div className="flex flex-col gap-2">
-          {back ? (
-            <SettingsBackButton
-              label={back.label}
-              onClick={back.onClick}
-              dataTestId="settings-page-back"
+        {titleHidden ? (
+          <Heading level={1} variant="page" className="sr-only">
+            {title}
+          </Heading>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {back ? (
+              <SettingsBackButton
+                label={back.label}
+                onClick={back.onClick}
+                dataTestId="settings-page-back"
+              />
+            ) : null}
+            <PageHeader
+              inset="none"
+              headingLevel="h1"
+              reserveActions
+              title={title}
+              description={description}
+              actions={headerTrailing ? headerTrailing : undefined}
             />
-          ) : null}
-          <PageHeader
-            inset="none"
-            headingLevel="h1"
-            reserveActions
-            title={title}
-            description={description}
-            actions={headerTrailing ? headerTrailing : undefined}
-          />
-        </div>
+          </div>
+        )}
         <div
           className={
             replayBlockClass
@@ -286,7 +304,13 @@ export const SettingsSection = SettingsRowsSection;
 
 interface SettingsGroupProps extends Pick<
   SettingsRowsGroupProps,
-  'children' | 'dataTestId' | 'ariaLabel' | 'disabled' | 'fill' | 'surface'
+  | 'children'
+  | 'dataTestId'
+  | 'ariaLabel'
+  | 'disabled'
+  | 'fill'
+  | 'surface'
+  | 'rowEnterMotion'
 > {
   /**
    * Block the box's rows from session replay, for rows that render user
@@ -331,12 +355,15 @@ export const SettingsRow = SettingsRowsRow;
  */
 export const SettingsSubRow = SettingsRowsSubRow;
 
-type SettingsFieldWidth = 'xs' | 'sm' | 'md' | 'full';
+/**
+ * The Settings control widths (`SETTINGS_CONTROL_WIDTH_CLASS`): `compact`
+ * (144px) for a number or a short code, `wide` (288px, the default) for a
+ * name, a path or a token. `full` fills a column the caller sizes.
+ */
+type SettingsFieldWidth = SettingsControlWidth | 'full';
 
 const FIELD_WIDTH_CLASS_NAMES: Record<SettingsFieldWidth, string> = {
-  xs: 'w-20',
-  sm: 'w-52',
-  md: 'w-52',
+  ...SETTINGS_CONTROL_WIDTH_CLASS,
   full: 'w-full',
 };
 
@@ -344,7 +371,7 @@ export interface SettingsTextFieldProps extends Omit<
   InputHTMLAttributes<HTMLInputElement>,
   'className' | 'size'
 > {
-  /** Sized to the value it holds: a number, a name, a path. */
+  /** Sized to the value it holds: `compact` for a number, `wide` otherwise. */
   readonly width?: SettingsFieldWidth;
   /** Monospace, for code the user types: a glob, a command, a pattern. */
   readonly mono?: boolean;
@@ -355,7 +382,7 @@ export const SettingsTextField = forwardRef<
   HTMLInputElement,
   SettingsTextFieldProps
 >(function SettingsTextField(
-  { width = 'sm', mono = false, ...props },
+  { width = 'wide', mono = false, ...props },
   ref,
 ): JSX.Element {
   return (

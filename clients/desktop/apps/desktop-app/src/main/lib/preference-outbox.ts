@@ -1,5 +1,5 @@
 import { readFile, rename, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { CanopyClientError, toCanopyClientError } from '@canopy/core-client';
 import { CanopyOutcomeUnknownError } from '@canopy/core-client/outcome';
 import {
@@ -18,6 +18,7 @@ import {
 } from '@canopy/protocol/canopy-core/core';
 import { stableStringify } from '@canopy/protocol/plans';
 import { readPreferencesEnvelopeRecord } from '@canopy/protocol/preferences';
+import { isReachedDaemonPreferencesRefusal } from '../canopy-runtime/daemon-preferences-route';
 import type { ElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type {
   DaemonForeignCommit,
@@ -37,8 +38,9 @@ import { isRecord } from './type-guards';
  * (`main/terminal/record-outbox.ts`). It wraps the daemon client: a save the
  * client could not deliver is kept here, durably and in order, and applied
  * at once to what main reads; the next save or a reconnect drains it through
- * the client. Not selected, like the client: `selectDomainPreferences` still
- * answers in process.
+ * the client. The preference store selects it around the client only under a
+ * daemon-owned preferences row (CAN-5722 F1c1); today's rows keep the
+ * in-process port. One port per file in a process (T37).
  *
  * Entries are blind keyed patches, each replayed on its save's route.
  * A caller's patch is kept as the save rules would write it live, so its
@@ -156,12 +158,35 @@ export type PreferenceOutboxRead =
   /** Set aside as a damaged copy: what it held is unknown. */
   | { readonly kind: 'damaged' };
 
+/** Outbox files a port in this process holds (T37): one writer per file. */
+const claimedOutboxPaths = new Set<string>();
+
+/** A second outbox on a file another port in this process holds. */
+export class PreferenceOutboxInUseError extends Error {
+  readonly code = 'PREFERENCE_OUTBOX_IN_USE';
+  constructor() {
+    super('Another preference outbox already holds this file.');
+  }
+}
+
 /** One file in main's data root; main is its only writer. */
 export class PreferenceOutboxStore {
   public constructor(private readonly root: () => string) {}
 
   private path(): string {
     return join(this.root(), PREFERENCE_OUTBOX_FILE_NAME);
+  }
+
+  /** Holds the file for one port; throws while another holds it. */
+  public claim(): () => void {
+    const path = resolve(this.path());
+    if (claimedOutboxPaths.has(path)) throw new PreferenceOutboxInUseError();
+    claimedOutboxPaths.add(path);
+    let held = true;
+    return () => {
+      if (held) claimedOutboxPaths.delete(path);
+      held = false;
+    };
   }
 
   public async read(): Promise<PreferenceOutboxRead> {
@@ -495,13 +520,18 @@ function isPreferencesDaemonUnavailable(error: unknown): boolean {
 }
 
 /**
- * The `warn` the flip wires: CAN-5541's notice, once it enables the
- * `preferences` consumer with the daemon client.
+ * The `warn` the store wires: CAN-5541's notice. Health ignores it until the
+ * store enables the `preferences` consumer, after the first attach attempt.
+ * A reached daemon's refusal (another build, no owner session, its write
+ * latch) never latches.
  */
 export function warnThroughDaemonHealth(
   health: Pick<ElectronDaemonHealth, 'noteFallback'>,
-): () => void {
-  return () => health.noteFallback('preferences', 'host_unavailable');
+): (cause?: unknown) => void {
+  return (cause) => {
+    if (isReachedDaemonPreferencesRefusal(cause)) return;
+    health.noteFallback('preferences', 'host_unavailable');
+  };
 }
 
 export interface PreferenceOutboxClientSeam<T extends object> {
@@ -532,8 +562,17 @@ export interface PreferenceOutboxPortOptions<T extends object> {
   readonly usageDataKeys: readonly string[];
   /** The in-memory deny (T15), before anything is written. */
   readonly denyUsageData?: (flows: readonly string[]) => void;
-  /** CAN-5541's notice: a save was kept, or a read served from disk. */
-  readonly warn: () => void;
+  /**
+   * CAN-5541's notice: a save was kept, or a read served from disk. `cause`
+   * is the latest unavailable failure the client answered.
+   */
+  readonly warn: (cause?: unknown) => void;
+  /**
+   * Whether anything is kept for the daemon, each time that changes: after
+   * the first load finds an earlier run's saves, a save is kept, or the last
+   * entry drains (CAN-8237). Never called while nothing changed.
+   */
+  readonly onHeldChanged?: (held: boolean) => void;
   /** Calls `listener` once the daemon is reachable again; returns the unsubscribe. */
   readonly onReconnect?: (listener: () => void) => () => void;
   readonly maxEntries?: number;
@@ -588,12 +627,35 @@ export function createPreferenceOutboxPort<T extends object>(
   const maxEntries = options.maxEntries ?? PREFERENCE_OUTBOX_MAX_ENTRIES;
   const noop = (): void => undefined;
 
+  // Before anything else: a second port on this file throws here.
+  const release = store.claim();
+
   let state: PreferenceOutboxFile = EMPTY;
   let loading: Promise<void> | null = null;
   let draining = false;
+  /** The latest failure that held a save or served a read from disk. */
+  let unavailableCause: unknown;
+  const isUnavailable = (error: unknown): boolean => {
+    if (!isPreferencesDaemonUnavailable(error)) return false;
+    unavailableCause = error;
+    return true;
+  };
+  const warn = (): void => options.warn(unavailableCause);
 
   const queued = (): boolean =>
     state.revocations.length > 0 || state.entries.length > 0;
+  /** Every change of `state`, so `onHeldChanged` sees each transition. */
+  function setState(next: PreferenceOutboxFile): void {
+    const held = queued();
+    state = next;
+    if (queued() === held) return;
+    try {
+      options.onHeldChanged?.(!held);
+    } catch (error) {
+      // The file already holds the change; a notice can't undo it.
+      log.error('The held settings notice could not be updated.', error);
+    }
+  }
   const queuesUsageData = (): boolean =>
     state.revocations.length > 0 ||
     state.entries.some((entry) => hasKey(entry.patch, USAGE_DATA));
@@ -631,7 +693,18 @@ export function createPreferenceOutboxPort<T extends object>(
   // drain settles it once: an entry's own commit would undo those after it,
   // and confirm authority while a later one is still queued.
   const applyForeignCommit = options.applyForeignCommit;
-  const client = options.createClient({
+  const createClient = (
+    seam: PreferenceOutboxClientSeam<T>,
+  ): DaemonPreferencesClient<T> => {
+    try {
+      return options.createClient(seam);
+    } catch (error) {
+      // No port came of it: the file is free again.
+      release();
+      throw error;
+    }
+  };
+  const client = createClient({
     hooks: {
       ...hooks,
       onSaveDurable: (change) => {
@@ -675,9 +748,9 @@ export function createPreferenceOutboxPort<T extends object>(
     try {
       return { source: 'daemon', value: await client.read('persisted') };
     } catch (error) {
-      if (!isPreferencesDaemonUnavailable(error)) throw error;
+      if (!isUnavailable(error)) throw error;
     }
-    options.warn();
+    warn();
     return { source: 'disk', projection: await options.readProjection() };
   }
 
@@ -696,10 +769,10 @@ export function createPreferenceOutboxPort<T extends object>(
     // that may hold saves is never overwritten.
     const read = await store.read();
     if (read.kind === 'read') {
-      state = read.file;
+      setState(read.file);
     } else {
       // It may have held a revocation, which is never dropped.
-      state = { ...EMPTY, revocations: options.usageDataKeys };
+      setState({ ...EMPTY, revocations: options.usageDataKeys });
       await store.write(state).catch((error: unknown) => {
         log.error('The preference outbox could not be replaced.', error);
       });
@@ -722,7 +795,7 @@ export function createPreferenceOutboxPort<T extends object>(
 
   async function persist(next: PreferenceOutboxFile): Promise<void> {
     await store.write(next);
-    state = next;
+    setState(next);
   }
 
   /** Inside a serial task only. Stops, keeping the rest, at the first failure. */
@@ -732,7 +805,7 @@ export function createPreferenceOutboxPort<T extends object>(
     try {
       before = await client.read('persisted');
     } catch (error) {
-      if (!isPreferencesDaemonUnavailable(error))
+      if (!isUnavailable(error))
         log.error('Queued preference saves could not be sent.', error);
       return;
     }
@@ -782,7 +855,7 @@ export function createPreferenceOutboxPort<T extends object>(
         sent = true;
       }
     } catch (error) {
-      if (!isPreferencesDaemonUnavailable(error))
+      if (!isUnavailable(error))
         log.error('Queued preference saves could not be sent.', error);
     } finally {
       draining = false;
@@ -836,7 +909,7 @@ export function createPreferenceOutboxPort<T extends object>(
       if (revoked.length > 0) {
         options.denyUsageData?.(revoked);
         await persist(keepRevocations(state, revoked));
-        options.warn();
+        warn();
       }
       throw new PreferenceOutboxRecoveryRequiredError();
     }
@@ -865,7 +938,7 @@ export function createPreferenceOutboxPort<T extends object>(
     await hooks.beforeSave?.(change);
     // As a failed preferences write in process: the save fails.
     await persist(result.file);
-    options.warn();
+    warn();
     if (!result.queued) throw outboxFull();
     // Approval authority stays at its confirmed value, so a narrowing
     // applies at once and a widening only once it drains (T31).
@@ -884,6 +957,7 @@ export function createPreferenceOutboxPort<T extends object>(
 
   const drain = (): Promise<void> =>
     serial(async () => {
+      unavailableCause = undefined;
       await loaded();
       await drainNow();
     }).catch((error: unknown) =>
@@ -895,6 +969,8 @@ export function createPreferenceOutboxPort<T extends object>(
   return {
     update: (updater, onCommitted, updateOptions) =>
       serial(async () => {
+        // This save's own failures decide its notice.
+        unavailableCause = undefined;
         await loaded();
         await drainNow();
         if (!queued()) {
@@ -902,7 +978,7 @@ export function createPreferenceOutboxPort<T extends object>(
             // As the client answered it, `unread` included.
             return await client.update(updater, onCommitted, updateOptions);
           } catch (error) {
-            if (!isPreferencesDaemonUnavailable(error)) throw error;
+            if (!isUnavailable(error)) throw error;
           }
         }
         return enqueue(updater, onCommitted, updateOptions);
@@ -964,7 +1040,7 @@ export function createPreferenceOutboxPort<T extends object>(
     migrationTimestamp: () => client.migrationTimestamp(),
     resetForTests: () => {
       client.resetForTests();
-      state = EMPTY;
+      setState(EMPTY);
       loading = null;
     },
     readLegacyClientLocal: () => client.readLegacyClientLocal(),
@@ -986,6 +1062,7 @@ export function createPreferenceOutboxPort<T extends object>(
       state.entries.length + (state.revocations.length > 0 ? 1 : 0),
     dispose: () => {
       unsubscribe();
+      release();
       client.dispose();
     },
   };

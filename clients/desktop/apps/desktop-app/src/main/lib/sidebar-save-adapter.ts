@@ -190,7 +190,7 @@ export async function recordSidebarPipelineResultsSeen(
     request.workspaceId,
     {
       kind: 'pipelineResults.markSeen',
-      worktree: { id: request.worktreeId, createdAt: request.createdAt },
+      worktree: { uuid: request.worktreeId, createdAt: request.createdAt },
       seen: request.change.seen,
       unseen: request.change.unseen,
     },
@@ -293,14 +293,15 @@ export async function saveSidebarItems(
         for (const worktree of incoming.worktrees) {
           const stored = list?.worktrees.find(
             (row) =>
-              row.id === worktree.id && row.createdAt === worktree.createdAt,
+              row.uuid === worktree.uuid &&
+              row.createdAt === worktree.createdAt,
           );
           if (!stored) continue;
           const previous =
             delivered && delivered.type !== 'cowork'
               ? delivered.worktrees.find(
                   (row) =>
-                    row.id === worktree.id &&
+                    row.uuid === worktree.uuid &&
                     row.createdAt === worktree.createdAt,
                 )
               : undefined;
@@ -309,7 +310,7 @@ export async function saveSidebarItems(
             if (Object.keys(patch).length)
               await (request.updateWorktree ?? updateWorktree)({
                 workspaceId: incoming.id,
-                worktreeId: worktree.id,
+                worktreeId: worktree.uuid,
                 expectedCreatedAt: worktree.createdAt,
                 patch,
               });
@@ -323,7 +324,7 @@ export async function saveSidebarItems(
             await recordSidebarPipelineResultsSeen({
               source: 'projects_save',
               workspaceId: incoming.id,
-              worktreeId: worktree.id,
+              worktreeId: worktree.uuid,
               createdAt: worktree.createdAt,
               change,
             });

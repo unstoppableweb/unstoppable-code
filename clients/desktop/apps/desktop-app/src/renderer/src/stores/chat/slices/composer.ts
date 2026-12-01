@@ -1,4 +1,5 @@
 import { type Descendant } from 'slate';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { appendSelectionToList } from '@/lib/editorSelectionContext';
 import {
@@ -6,11 +7,13 @@ import {
   updateActiveTabInWorktree,
   updateCapturedChatTab,
 } from '../context';
+import { activeChatSelection } from '../active-chat-selection';
 import { worktreeKey } from '../utils';
 import { appendUniquePendingAttachments } from '../attachments';
 import type { StateCreator } from 'zustand';
 import type { ChatState, ChatComposerSlice } from '../state';
 import { isScopeRevisionedLive } from './revisioned';
+import { CHAT_SCHEDULE_FAILED_TITLE } from '../revisioned-copy';
 import { saveTryItDraft, clearTryItDraft } from '@/lib/tryItDraftStorage';
 import {
   cancelChatDraftWrite,
@@ -30,6 +33,19 @@ function reportDraftSaveFailure(set: ComposerSet, tabId: string): void {
   if (claimChatDraftSaveFailureReport()) set({ tabDraftSaveFailure: tabId });
 }
 
+/**
+ * A paired computer's chat this window no longer holds (CAN-8042): after a
+ * sign-out, an account change or unpairing, a composer closing on it saves
+ * no draft, so the next account never finds the text.
+ */
+function isReleasedPairedTab(state: ChatState, tabId: string): boolean {
+  return (
+    isPairedComputerId(tabId) &&
+    !Object.values(state.worktreeChats).some((chats) =>
+      chats.tabs.some((tab) => tab.id === tabId),
+    )
+  );
+}
 export const createComposerSlice: StateCreator<
   ChatState,
   [],
@@ -77,6 +93,7 @@ export const createComposerSlice: StateCreator<
 
   saveTabDraft: (tabId, content): void => {
     cancelChatDraftWrite(tabId);
+    if (isReleasedPairedTab(get(), tabId)) return;
     let stagedTryIt = true;
     try {
       stagedTryIt = saveTryItDraft(tabId, content);
@@ -95,6 +112,7 @@ export const createComposerSlice: StateCreator<
   },
 
   scheduleTabDraftWrite: (tabId, content): void => {
+    if (isReleasedPairedTab(get(), tabId)) return;
     scheduleChatDraftWrite(tabId, content, () =>
       reportDraftSaveFailure(set, tabId),
     );
@@ -225,11 +243,15 @@ export const createComposerSlice: StateCreator<
         context.selection.worktreeId,
       )
     ) {
-      await get().dispatchChatCommand(context.selection, {
-        type: 'chat.set_scheduled_send_draft',
-        chatId: context.chatId,
-        draft: draft ?? null,
-      });
+      await get().dispatchChatCommand(
+        context.selection,
+        {
+          type: 'chat.set_scheduled_send_draft',
+          chatId: context.chatId,
+          draft: draft ?? null,
+        },
+        { failureNotice: { title: CHAT_SCHEDULE_FAILED_TITLE, scope: 'chat' } },
+      );
     }
   },
 
@@ -267,7 +289,7 @@ export const createComposerSlice: StateCreator<
   addPendingAttachments: (attachments, target): void => {
     const sel = target
       ? { projectId: target.projectId, worktreeId: target.worktreeId }
-      : get().selectedWorktree;
+      : activeChatSelection(get());
     if (!sel) return;
     const key = worktreeKey(sel);
     set((state) => {
@@ -307,7 +329,7 @@ export const createComposerSlice: StateCreator<
   removePendingAttachment: (absolutePath, target): void => {
     const sel = target
       ? { projectId: target.projectId, worktreeId: target.worktreeId }
-      : get().selectedWorktree;
+      : activeChatSelection(get());
     if (!sel) return;
     const key = worktreeKey(sel);
     set((state) => {
@@ -343,7 +365,7 @@ export const createComposerSlice: StateCreator<
   },
 
   clearPendingAttachments: (): void => {
-    const sel = get().selectedWorktree;
+    const sel = activeChatSelection(get());
     if (!sel) return;
     const key = worktreeKey(sel);
     set((state) =>

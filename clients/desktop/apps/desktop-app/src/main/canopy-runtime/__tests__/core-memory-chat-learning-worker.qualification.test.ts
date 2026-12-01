@@ -114,6 +114,7 @@ test('shipping flag-off scheduler takes one flag read without importing or await
     await expect(
       localMemoryConsolidationSchedulerTestExports.attemptScopeConsolidation({
         scopeDir: root,
+        request: { scope: 'user' },
       }),
     ).resolves.toBeUndefined();
     expect(flagRead).toHaveBeenCalledTimes(1);
@@ -143,14 +144,14 @@ test('the benchmark pass refuses production and malformed scopes; E2E still has 
     ).rejects.toThrow();
     startLocalMemoryConsolidationScheduler();
     await localMemoryConsolidationSchedulerTestExports.attemptScopeConsolidation(
-      { scopeDir: root },
+      { scopeDir: root, request: { scope: 'user' } },
     );
     expect(flagRead).not.toHaveBeenCalled();
     await runChatLearningPassForE2e({ scope: 'user' });
     expect(flagRead).toHaveBeenCalledTimes(1);
     // The one-shot admission must not leave the scheduler enabled afterward.
     await localMemoryConsolidationSchedulerTestExports.attemptScopeConsolidation(
-      { scopeDir: root },
+      { scopeDir: root, request: { scope: 'user' } },
     );
     expect(flagRead).toHaveBeenCalledTimes(1);
     expect(recordConsolidationRun).not.toHaveBeenCalled();

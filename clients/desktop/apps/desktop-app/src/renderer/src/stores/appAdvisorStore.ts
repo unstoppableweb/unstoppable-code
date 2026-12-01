@@ -17,6 +17,11 @@
 import { create } from 'zustand';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
+import {
   APP_ADVISOR_FLOATING_DEFAULT_SIZE,
   APP_ADVISOR_PROJECT_ID,
   DEFAULT_APP_ADVISOR_MODEL,
@@ -34,6 +39,7 @@ import {
   type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
+import { activeBotProjectId } from '@/lib/bots/active-bot';
 import { getLabsFeatureEnabled } from '@/stores/labsExperimentsStore';
 import { ORCHESTRATOR_PAGE_EXPERIMENT_ID } from '@/lib/orchestratorPageExperiment';
 import { useChatStore } from '@/stores/chatStore';
@@ -121,8 +127,26 @@ export interface AppAdvisorStore {
   openDocked: (
     request?: Pick<
       AppAdvisorWindowOpenRequest,
-      'workEntryId' | 'newWorkEntry' | 'openSettings' | 'archivedOverview'
+      | 'botId'
+      | 'contextProjectId'
+      | 'workEntryId'
+      | 'newWorkEntry'
+      | 'openSettings'
+      | 'archivedOverview'
     >,
+  ) => void;
+  /**
+   * Opens a Bot in the one Bot renderer (BOTS-09): the Orchestrator page
+   * when `docked`, otherwise the window as it is placed. A custom Bot opens
+   * on its Primary chat; main refuses one that is not available.
+   */
+  openBot: (
+    botId: string,
+    options: {
+      readonly docked: boolean;
+      /** A project the composer offers as a removable context chip. */
+      readonly contextProjectId?: string;
+    },
   ) => void;
   /** Turns the floating chat into the Orchestrator page in the main window. */
   expandDialog: () => void;
@@ -140,6 +164,8 @@ export interface AppAdvisorStore {
     requestId: string,
     question: AppAdvisorAskUserQuestion,
     chatId?: string,
+    /** Project of the asking Bot; the default Bot's when absent (BOTS-09). */
+    originProjectId?: string,
   ) => Promise<AppAdvisorAskUserAnswer | null>;
   answerQuestion: (requestId: string, answer: AppAdvisorAskUserAnswer) => void;
   dismissQuestion: (requestId: string) => void;
@@ -384,6 +410,7 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
     requestId,
     question,
     chatId,
+    originProjectId,
   ): Promise<AppAdvisorAskUserAnswer | null> => {
     // Re-asks for an already-answered requestId resolve immediately with
     // the cached answer so tool handlers stay idempotent across retries
@@ -393,9 +420,23 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
     }
     // Ensure the App Advisor window is visible so the question is
     // actually reachable for the user. Hidden-create is insufficient
-    // here: ask-user is an explicit prompt for human input.
+    // here: ask-user is an explicit prompt for human input. The card shows
+    // in the asking chat, so the window opens on the asking Bot (BOTS-09).
+    const askingBotId =
+      (originProjectId !== undefined && isBotProjectId(originProjectId)
+        ? botIdForProjectId(originProjectId)
+        : null) ?? APP_ADVISOR_BOT_ID;
+    // Naming a custom Bot opens it on its Primary chat. When that Bot is
+    // already shown, the window keeps it as it is, so a question asked from
+    // the Task on screen stays on that Task.
+    const keepsShownBot =
+      askingBotId !== APP_ADVISOR_BOT_ID &&
+      originProjectId === activeBotProjectId();
     void window.api.appAdvisor
-      .openWindow({ focus: true })
+      .openWindow({
+        ...(keepsShownBot ? {} : { botId: askingBotId }),
+        focus: true,
+      })
       .catch(() => undefined);
     return new Promise((resolve) => {
       const existingResolvers = pendingQuestionResolvers.get(requestId);
@@ -463,13 +504,36 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
     return useCurrentUiStateStore.getState().getEnvelope();
   },
   openDocked: (request): void => {
+    // Opening a Bot alone focuses its composer, as a bare open does.
+    const opensBotOnly =
+      request === undefined ||
+      (request.workEntryId === undefined &&
+        request.newWorkEntry === undefined &&
+        request.openSettings === undefined &&
+        request.archivedOverview === undefined);
     void window.api.appAdvisor
       .openWindow({
         ...request,
         layout: 'docked',
         focus: true,
-        focusComposer: request === undefined,
+        focusComposer: opensBotOnly,
       })
+      .then((state) => get().syncWindowState(state))
+      .catch((error: unknown) => {
+        reportClientAppError(error);
+      });
+  },
+  openBot: (botId, options): void => {
+    const context =
+      options.contextProjectId === undefined
+        ? {}
+        : { contextProjectId: options.contextProjectId };
+    if (options.docked) {
+      get().openDocked({ botId, ...context });
+      return;
+    }
+    void window.api.appAdvisor
+      .openWindow({ botId, ...context, focus: true, focusComposer: true })
       .then((state) => get().syncWindowState(state))
       .catch((error: unknown) => {
         reportClientAppError(error);

@@ -70,6 +70,7 @@ import {
   SPLIT_PLAN_JSON_SCHEMA,
   type SplitPlannerRepoContext,
 } from './pr-split-planner-prompt';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 export interface PlanPrSplitOptions {
   projectId: string;
@@ -410,6 +411,7 @@ async function gatherPlanningInputs(
       'Split PR is not supported for multi-repo projects yet. Open the PR from a single-repo worktree to split it.',
     );
   }
+  await guardBotEntry(projectId);
   const repoPath = resolveWorktreeCwd(projectId, worktreeId);
 
   // Step 2 — locate the open PR for the current branch and detect its base.

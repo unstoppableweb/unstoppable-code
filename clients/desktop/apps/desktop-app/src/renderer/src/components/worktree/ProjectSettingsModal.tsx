@@ -157,6 +157,8 @@ import { useCodeGraphExperimentEnabled } from '@/hooks/useCodeGraphExperimentEna
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { WorkspaceReadinessRecommendations } from './WorkspaceReadinessRecommendations';
 import { resolveWorkspaceReadinessWorktreeId } from '@/lib/workspaceReadinessLauncher';
+import { worktreeNameForId } from '@/lib/worktreeNameForId';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { useCanopyDesktopStartPageEnabled } from '@/hooks/useCanopyDesktopStartPageEnabled';
 import { CodeStartPageSettings } from '../settings/start-page/CodeStartPageSettings';
 import type { StartPageSettingsIntent } from '@/stores/navigationStore';
@@ -827,7 +829,7 @@ export function ProjectSettingsModal({
 
   const hasActiveWorktrees = useChatSidebarStore((state) =>
     project.worktrees.some((wt) => {
-      const wc = state.worktrees[`${project.id}/${wt.id}`];
+      const wc = state.worktrees[`${project.id}/${wt.uuid}`];
       return wc?.tabs.some((tab) => tab.status === 'streaming') ?? false;
     }),
   );
@@ -1414,6 +1416,24 @@ export function ProjectSettingsModal({
         handleApplied();
       },
     );
+    const targetWorktree =
+      target.mode === 'existing'
+        ? project.worktrees.find(
+            (worktree) => worktree.uuid === target.worktreeId,
+          )
+        : undefined;
+    const targetLabel =
+      target.mode === 'existing'
+        ? `worktree ${
+            targetWorktree
+              ? worktreeNameOf(targetWorktree)
+              : worktreeNameForId({
+                  projects: useProjectsStore.getState().projects,
+                  projectId: project.id,
+                  worktreeId: target.worktreeId,
+                })
+          }`
+        : 'new worktree';
 
     setIsApplyingToWorktree(true);
     setError('');
@@ -1421,10 +1441,7 @@ export function ProjectSettingsModal({
     setWorktreeDropdownOpen(false);
     setAddToWorktreeFeedback({
       phase: 'applying',
-      targetLabel:
-        target.mode === 'existing'
-          ? `worktree ${target.worktreeId}`
-          : 'new worktree',
+      targetLabel,
     });
     try {
       const response = await window.api.applyProjectSourceChanges({
@@ -1435,8 +1452,8 @@ export function ProjectSettingsModal({
             ? { mode: 'existing', worktreeId: target.worktreeId }
             : {
                 mode: 'new',
-                existingWorktreeIds: project.worktrees.map(
-                  (worktree) => worktree.id,
+                existingWorktreeIds: project.worktrees.map((worktree) =>
+                  worktreeNameOf(worktree),
                 ),
               },
         scripts: toScriptInputMap(sourceScripts),
@@ -1584,7 +1601,7 @@ export function ProjectSettingsModal({
       const worktrees = liveProject?.worktrees ?? [];
       const removalReason = await recheckWorkspaceRemovalBlockedReason(
         project.id,
-        worktrees.map((worktree) => worktree.id),
+        worktrees.map((worktree) => worktree.uuid),
         'single-repo',
       );
       if (removalReason !== undefined) {
@@ -1595,7 +1612,7 @@ export function ProjectSettingsModal({
 
       for (const wt of worktrees) {
         try {
-          await archiveWorktree(project.id, wt.id);
+          await archiveWorktree(project.id, wt.uuid);
         } catch (err) {
           if (err instanceof TeardownFailedError) {
             setTeardownError(err);
@@ -1715,7 +1732,7 @@ export function ProjectSettingsModal({
 
   const customScripts = getEditableCustomScripts(activeScriptsForTab);
   const driftWorktree = driftWorktreeId
-    ? project.worktrees.find((worktree) => worktree.id === driftWorktreeId)
+    ? project.worktrees.find((worktree) => worktree.uuid === driftWorktreeId)
     : undefined;
 
   const handleAddCustomScript = (): void => {
@@ -1761,17 +1778,25 @@ export function ProjectSettingsModal({
     healthData,
   );
   const addToWorktreeButtonLabel =
-    addToWorktreeFeedback.phase === 'applying'
-      ? `Adding to ${addToWorktreeFeedback.targetLabel}...`
-      : workspaceSettingsLoadError
-        ? 'Failed to load source scripts'
-        : !canAddToWorktree
-          ? 'Loading source scripts…'
-          : !isSourceDirty && hasSourceDraft
-            ? 'Apply to another worktree'
-            : sourceInspectWorktreeId
-              ? 'Add to worktree'
-              : 'Add to new worktree';
+    addToWorktreeFeedback.phase === 'applying' ? (
+      <>
+        Adding to{' '}
+        <span className={POSTHOG_REPLAY_MASK_CLASS}>
+          {addToWorktreeFeedback.targetLabel}
+        </span>
+        ...
+      </>
+    ) : workspaceSettingsLoadError ? (
+      'Failed to load source scripts'
+    ) : !canAddToWorktree ? (
+      'Loading source scripts…'
+    ) : !isSourceDirty && hasSourceDraft ? (
+      'Apply to another worktree'
+    ) : sourceInspectWorktreeId ? (
+      'Add to worktree'
+    ) : (
+      'Add to new worktree'
+    );
   const addToWorktreeControls = (
     <AddToWorktreeActionControls
       show
@@ -1919,7 +1944,7 @@ export function ProjectSettingsModal({
               the evaluated <code>canopy.json</code>.
               {driftWorktree ? (
                 <span className="block">
-                  Worktree {driftWorktree.id} · Branch{' '}
+                  Worktree {worktreeNameOf(driftWorktree)} · Branch{' '}
                   {driftWorktree.branchName}
                 </span>
               ) : null}
@@ -2103,7 +2128,7 @@ export function ProjectSettingsModal({
                 <SettingsTextField
                   id="project-settings-retention-days"
                   type="number"
-                  width="xs"
+                  width="compact"
                   value={pendingRetention.days}
                   min={1}
                   max={MAX_ARCHIVE_RETENTION_DAYS}
@@ -2151,7 +2176,7 @@ export function ProjectSettingsModal({
                       <SettingsTextField
                         id="project-settings-auto-archive-days"
                         type="number"
-                        width="xs"
+                        width="compact"
                         value={pendingAutoArchiveDays}
                         min={1}
                         max={MAX_ARCHIVE_RETENTION_DAYS}

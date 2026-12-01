@@ -1,5 +1,5 @@
 import {
-  extractCanonicalAgentArtifacts,
+  parseActionSuccessResult,
   serializeAgentArtifactReceipts,
 } from '@canopy/protocol/agent-artifacts';
 import { isArtifactDispatchTool } from '@canopy/desktop-shared/lib/agent-artifact-projection';
@@ -29,7 +29,7 @@ import { collectTurnFiles } from '@canopy/desktop-shared/lib/turn-files';
 import { isTurnFileRecord } from '@canopy/protocol/turn-files';
 
 export interface IndexedTurn extends Omit<TranscriptTurnSummary, 'before'> {
-  /** Required in persisted version-10 projections, including all-zero turns. */
+  /** Required in persisted version-11 projections, including all-zero turns. */
   outcomes: TurnOutcomeCounts;
   /** Internal receipt correlation, including calls still in the active overlay. */
   deniedToolUseIds: string[];
@@ -40,7 +40,7 @@ export interface IndexedTurn extends Omit<TranscriptTurnSummary, 'before'> {
 }
 
 export interface TranscriptTurnIndex {
-  version: 10;
+  version: 11;
   committedByteLength: number;
   committedMessageCount: number;
   /** Ended-turn projections use exactly the same display helpers as the UI. */
@@ -128,18 +128,34 @@ function projectTurn(
       retainedIds.add(row.id);
   // A collapsed turn keeps its visuals, so keep the rows that render one: the
   // owning result and the call it answers.
-  const visualToolUseIds = new Set(
+  const recognizedDispatchToolUseIds = new Set(
     rows.flatMap((row) =>
       row.blocks.flatMap((block) =>
-        block.type === 'tool_result' &&
-        !block.isError &&
-        (block.visualRef ||
-          (isArtifactDispatchTool(block.toolName) &&
-            (serializeAgentArtifactReceipts(block.agentArtifacts).length > 0 ||
-              extractCanonicalAgentArtifacts(block.output).length > 0)))
+        block.type === 'tool_use' && isArtifactDispatchTool(block.toolName)
           ? [block.toolUseId]
           : [],
       ),
+    ),
+  );
+  const visualToolUseIds = new Set(
+    rows.flatMap((row) =>
+      row.blocks.flatMap((block) => {
+        if (block.type !== 'tool_result' || block.isError) return [];
+        if (block.visualRef) return [block.toolUseId];
+        const trustedTool =
+          block.toolName.length > 0
+            ? isArtifactDispatchTool(block.toolName)
+            : recognizedDispatchToolUseIds.has(block.toolUseId);
+        if (!trustedTool) return [];
+        if (serializeAgentArtifactReceipts(block.agentArtifacts).length > 0) {
+          return [block.toolUseId];
+        }
+        const parsed = parseActionSuccessResult(block.output);
+        return parsed &&
+          serializeAgentArtifactReceipts(parsed.agentArtifacts).length > 0
+          ? [block.toolUseId]
+          : [];
+      }),
     ),
   );
   if (visualToolUseIds.size > 0)
@@ -352,7 +368,7 @@ export function isTranscriptTurnIndex(
 ): value is TranscriptTurnIndex {
   if (
     !isRecord(value) ||
-    value.version !== 10 ||
+    value.version !== 11 ||
     !Number.isSafeInteger(value.committedByteLength) ||
     !Number.isSafeInteger(value.committedMessageCount) ||
     !Array.isArray(value.turns)

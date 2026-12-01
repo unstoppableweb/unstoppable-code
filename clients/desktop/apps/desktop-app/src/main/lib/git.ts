@@ -41,6 +41,7 @@ import {
 } from 'node:path';
 import { promisify } from 'node:util';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type {
   ChangedFileInfo,
@@ -554,7 +555,7 @@ async function invalidateFetchOriginFreshness(
 }
 
 function buildTurnDiffRefPrefix(projectId: string, worktreeId: string): string {
-  return `${TURN_DIFF_REF_NAMESPACE}/${projectId}/${worktreeId}`;
+  return `${TURN_DIFF_REF_NAMESPACE}/${projectId}/${worktreeStorageKey(projectId, worktreeId)}`;
 }
 
 function buildTurnDiffRefName(
@@ -3164,6 +3165,14 @@ function safeBranchName(repoPath: string, branchName: string): Promise<string> {
   return selectAvailableGitBranchName(gitBranchNameReads(repoPath), branchName);
 }
 
+/** Read-only Git for the shared worktree name probe, with the selected executable. */
+export function runWorktreeNameProbeGit(
+  args: string[],
+  cwd: string,
+): Promise<string> {
+  return runGit(args, cwd);
+}
+
 export async function listRegisteredWorktreePaths(
   repoPath: string,
 ): Promise<Set<string>> {
@@ -4295,14 +4304,18 @@ export function buildCommittedFilesList(
  * Host reads for the `worker.git.diff.get` change-set engine, with the
  * environment and executable every desktop Git command uses (D8). Output is
  * untrimmed; the legacy listing's 8 MiB limit is applied when its outputs are
- * rebuilt, so these reads allow more.
+ * rebuilt, so these reads allow more. `signal` kills a running read.
  */
-export function gitChangeSetReads(repoPath: string): GitChangeSetReader {
+export function gitChangeSetReads(
+  repoPath: string,
+  signal?: AbortSignal,
+): GitChangeSetReader {
   return {
     read: (read) =>
       runGit(gitChangeSetReadArgs(read), repoPath, {
         preserveWhitespace: true,
         maxBuffer: 32 * 1024 * 1024,
+        signal,
       }),
     estimateUntracked: (paths) => estimateUntrackedChanges(repoPath, paths),
   };

@@ -11,6 +11,7 @@ import {
   type LedgerBindGlobalScopeInput,
   type LedgerBindScopeInput,
   type LedgerBindScopeResult,
+  type LedgerFindContainerScopesInput,
   type LedgerFindGlobalScopeInput,
   type LedgerFindScopeInput,
   type LedgerHandBackEntryInput,
@@ -318,10 +319,10 @@ export class InProcessLedgerStoreClient implements LedgerStorageClient {
   }
 
   findContainerScopes(
-    container: LedgerContainer,
+    input: LedgerFindContainerScopesInput,
   ): Promise<LedgerScopeRecord[]> {
     return this.run('findContainerScopes', () =>
-      this.repository.findContainerScopes(container),
+      this.repository.findContainerScopes(input),
     );
   }
 

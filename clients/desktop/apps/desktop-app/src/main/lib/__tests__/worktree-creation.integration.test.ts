@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { isArchivedContainerManifest } from '@canopy/desktop-shared/lib/archived-container-contracts';
 import { deleteRoutedCliWorktree } from '@canopy/desktop-shared/node/w5-routed-writes/worktree-delete';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
@@ -106,6 +107,7 @@ import {
   type WorkspaceConfigFile,
   type WorkspaceReadinessIssue,
 } from '@canopy/desktop-shared/types';
+import { worktreeRowFor } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   getSidebarItemGroupsFilePath,
   getArchivedContainerManifestPath,
@@ -116,6 +118,8 @@ import {
   getWorkspaceWorktreesFilePath,
   getWorktreeDir,
   getWorktreeDataDir,
+  getWorktreeDataRootDir,
+  installDesktopWorktreeRowSource,
 } from '../paths';
 import {
   readWorkspaceConfig,
@@ -142,10 +146,33 @@ import {
   projectWorktreeCreationRecord,
   type WorktreeCreationRecord,
 } from '../worktree-creation';
+import { archiveMultiRepoWorktree } from '../worktree-service';
+import { validateWorktreeHealth } from '../worktree-health';
+import {
+  flushPreferencesWrites,
+  writePreferencesFile,
+} from '../preferences-store';
 
 const TEST_TIMEOUT_MS = 60_000;
 const SINGLE = 'single';
 const MULTI = 'multi';
+const WORKTREE_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/**
+ * The metadata directories of new worktrees in `workspaceId`: each is keyed by
+ * the worktree's UUID, never by its (claimed) name.
+ */
+async function uuidMetadataDirs(workspaceId: string): Promise<string[]> {
+  const entries = await readdir(getWorktreeDataRootDir(workspaceId)).catch(
+    (error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT')
+        return [];
+      throw error;
+    },
+  );
+  return entries.filter((entry) => WORKTREE_UUID_PATTERN.test(entry));
+}
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -187,12 +214,18 @@ async function writeJson(filePath: string, value: unknown): Promise<void> {
   await writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+/** Saves the preference and waits for its last-good backup to land. */
+async function setDeleteBranchOnArchive(value: boolean): Promise<void> {
+  await writePreferencesFile({ deleteBranchOnArchive: value });
+  await flushPreferencesWrites();
+}
+
 async function persistedRow(
   workspaceId: string,
   worktreeId: string,
 ): Promise<WorktreeData> {
   const rows = await readWorkspaceWorktrees(workspaceId);
-  const row = rows.find((entry) => entry.id === worktreeId);
+  const row = rows.find((entry) => entry.uuid === worktreeId);
   if (!row) throw new Error(`No persisted row for ${worktreeId}`);
   return row;
 }
@@ -201,11 +234,37 @@ async function expectRecordPersisted(
   workspaceId: string,
   record: WorktreeCreationRecord,
 ): Promise<void> {
-  expect(
-    projectWorktreeCreationRecord(
-      await persistedRow(workspaceId, record.worktreeId),
-    ),
-  ).toEqual(record);
+  const persisted = await persistedRow(workspaceId, record.worktreeId);
+  expect(record.worktreeId).toMatch(WORKTREE_UUID_PATTERN);
+  expect(persisted.displayName).toMatch(/^[a-z-]+$/);
+  expect(persisted.storageKey).toBeUndefined();
+  expect(projectWorktreeCreationRecord(persisted)).toEqual(record);
+  // The row on disk carries its identity: later phases key storage by it, so
+  // a create that leaves it to readers would orphan the worktree's data.
+  const file: unknown = JSON.parse(
+    await readFile(getWorkspaceWorktreesFilePath(workspaceId), 'utf8'),
+  );
+  const row: unknown = expect.objectContaining({
+    uuid: record.worktreeId,
+    displayName: persisted.displayName,
+  });
+  const worktrees: unknown = expect.arrayContaining([row]);
+  expect(file).toMatchObject({ version: 2, worktrees });
+  // Jest's asymmetric matchers are typed as any; expose only their values.
+  const present: unknown = expect.anything();
+  const rowsWithId: unknown = expect.arrayContaining([
+    expect.objectContaining({ id: present }),
+  ]);
+  const rowsWithStorageKey: unknown = expect.arrayContaining([
+    expect.objectContaining({ storageKey: present }),
+  ]);
+  expect(file).not.toMatchObject({ worktrees: rowsWithId });
+  expect(file).not.toMatchObject({ worktrees: rowsWithStorageKey });
+  // Main's row source sees the committed row on the next lookup, so the key
+  // seams resolve a new worktree from its row as soon as it exists.
+  expect(worktreeRowFor(workspaceId, record.worktreeId)?.uuid).toBe(
+    record.worktreeId,
+  );
 }
 
 describe('worktree creation boundary round trips (real git and fs)', () => {
@@ -214,8 +273,11 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
   let singleRepo: string;
   let apiRepo: string;
   let webRepo: string;
+  let uninstallRowSource: () => void;
 
   beforeAll(async () => {
+    // As at main startup: the key seams read rows through this source.
+    uninstallRowSource = installDesktopWorktreeRowSource();
     root = await mkdtemp(path.join(os.tmpdir(), 'canopy-worktree-create-'));
     const repos = path.join(root, 'repos');
     await mkdir(repos, { recursive: true });
@@ -225,6 +287,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
   }, TEST_TIMEOUT_MS);
 
   afterAll(async () => {
+    uninstallRowSource();
     await rm(root, { recursive: true, force: true });
   });
 
@@ -421,7 +484,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
           isArchivedContainerManifest({
             version: 2,
             kind: 'worktree',
-            id: row.id,
+            id: row.uuid,
             projectId: SINGLE,
             workspaceType: 'single-repo',
             name: 'Archived worktree',
@@ -567,7 +630,8 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
         case 'listed':
           await writeWorkspaceWorktrees(SINGLE, [
             {
-              id: 'startup-repair',
+              uuid: '0b6f2c1e-4d1a-4c6e-9f3a-2b7d8e5a1c40',
+              displayName: 'startup-repair',
               branchName: recovery.branchName,
               createdAt: new Date().toISOString(),
             },
@@ -1130,7 +1194,11 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
   );
 
   it.each([false, true])(
-    'releases a failed keyed create on a missing registered checkout before an unrelated routed delete; replaced symlink parent=%s',
+    // Trial-merge decision (CAN-7153): a claimed name whose checkout path is
+    // registered falls back to the next free name, as phase 07b frees names;
+    // develop (CAN-7251) refused the create. Either way nothing at the
+    // registered path is touched and the keyed reservation is released.
+    'places a keyed create beside a missing registered checkout, untouched, before an unrelated routed delete; replaced symlink parent=%s',
     async (replacedParent) => {
       // Keep delete's existing alias guard out of the availability assertion.
       const otherWorkspace = replacedParent ? MULTI : SINGLE;
@@ -1141,9 +1209,12 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
         base: { kind: 'repository-default' },
       });
       if (other.status !== 'created') throw new Error('Expected a create');
+      // The id is a UUID; the checkout is named by the row's display name.
+      const otherName = (
+        await persistedRow(otherWorkspace, other.record.worktreeId)
+      ).displayName;
       const availableName = ANIMAL_NAMES.find(
-        (name) =>
-          `${getWorktreeIdClaimPrefix()}${name}` !== other.record.worktreeId,
+        (name) => `${getWorktreeIdClaimPrefix()}${name}` !== otherName,
       );
       if (!availableName) throw new Error('No independent checkout name');
       const claimed = `${getWorktreeIdClaimPrefix()}${availableName}`;
@@ -1188,8 +1259,12 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
         claimedWorktreeId: claimed,
         idempotencyKey: 'failed-create',
       } satisfies Parameters<typeof createWorktreeFromSelection>[0];
-      await expect(createWorktreeFromSelection(request)).rejects.toThrow(
-        'already in use',
+      const placed = await createWorktreeFromSelection(request);
+      if (placed.status !== 'created') throw new Error('Expected a create');
+      const placedRow = await persistedRow(SINGLE, placed.record.worktreeId);
+      expect(placedRow.displayName).not.toBe(claimed);
+      expect(getWorktreeDir(SINGLE, placed.record.worktreeId)).not.toBe(
+        checkout,
       );
       expect(await routedStore.readReservations()).toEqual([]);
       await expect(
@@ -1202,8 +1277,11 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
         foreignBranch,
       );
       expect(
-        git(singleRepo, ['branch', '--list', `attempt-${foreignBranch}`]),
-      ).toBe('');
+        git(getWorktreeDir(SINGLE, placed.record.worktreeId), [
+          'branch',
+          '--show-current',
+        ]),
+      ).toBe(`attempt-${foreignBranch}`);
       await expect(
         deleteRoutedCliWorktree(
           { workspaceId: otherWorkspace, worktreeId: other.record.worktreeId },
@@ -1214,8 +1292,12 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
           },
         ),
       ).resolves.toMatchObject({ success: true });
-      expect(await readWorkspaceWorktrees(otherWorkspace)).toEqual([]);
-      expect(await readWorkspaceWorktrees(SINGLE)).toEqual([]);
+      // The unrelated worktree is gone; only the placed one remains.
+      if (replacedParent)
+        expect(await readWorkspaceWorktrees(otherWorkspace)).toEqual([]);
+      expect(
+        (await readWorkspaceWorktrees(SINGLE)).map((row) => row.uuid),
+      ).toEqual([placed.record.worktreeId]);
       if (replacedParent)
         expect((await lstat(path.dirname(checkout))).isSymbolicLink()).toBe(
           true,
@@ -1249,12 +1331,23 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
           state: 'recovery-required',
           diagnostics: { workspaceId: SINGLE, ownedPaths: [] },
         });
-        expect(await readdir(getWorktreeDataDir(SINGLE, claimed))).toEqual([]);
+        // The reservation keeps its metadata directory under the new UUID.
+        const [reservedMetadata, ...extra] = await uuidMetadataDirs(SINGLE);
+        expect(extra).toEqual([]);
+        expect(
+          await readdir(
+            path.join(getWorktreeDataRootDir(SINGLE), reservedMetadata ?? ''),
+          ),
+        ).toEqual([]);
+        await expect(
+          readdir(getWorktreeDataDir(SINGLE, claimed)),
+        ).rejects.toMatchObject({ code: 'ENOENT' });
         const rows = await readWorkspaceWorktrees(SINGLE);
         if (afterDispatch) {
           expect(rows).toHaveLength(1);
           expect(rows[0]).toMatchObject({
-            id: claimed,
+            uuid: reservedMetadata,
+            displayName: claimed,
             setupPhase: 'git-pending',
             creation: { operationId: reservations[0]?.reservationId },
           });
@@ -1365,7 +1458,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
         const rows = await readWorkspaceWorktrees(SINGLE);
         expect(rows).toHaveLength(1);
         expect(rows[0]).toMatchObject({
-          id: created.record.worktreeId,
+          uuid: created.record.worktreeId,
           setupPhase: 'git-ready',
         });
         expect(await routedStore.readReservations()).toEqual([]);
@@ -1403,11 +1496,16 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
       'retains foreign metadata after a probe failure while unrelated writes succeed',
       async () => {
         const claimed = `${getWorktreeIdClaimPrefix()}${ANIMAL_NAMES[1]}`;
-        const metadata = getWorktreeDataDir(SINGLE, claimed);
+        // The reservation's metadata directory is keyed by its new UUID.
+        let metadata = '';
         const original = new Error('Read-only registration probe failed');
         const probe = jest
           .spyOn(worktreeGit, 'isRegisteredWorktreePath')
           .mockImplementationOnce(async () => {
+            const [reserved, ...extra] = await uuidMetadataDirs(SINGLE);
+            if (reserved === undefined || extra.length > 0)
+              throw new Error('Expected one reserved metadata directory');
+            metadata = path.join(getWorktreeDataRootDir(SINGLE), reserved);
             await writeFile(path.join(metadata, 'foreign.txt'), 'keep');
             throw original;
           });
@@ -1460,9 +1558,13 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
       TEST_TIMEOUT_MS,
     );
 
-    describe('client-claimed worktree id', () => {
+    // The claim (CAN-6957) names the checkout: its display name. The id is
+    // always a new UUID, which `expectRecordPersisted` checks.
+    describe('client-claimed worktree name', () => {
       const claim = (name: string): string =>
         `${getWorktreeIdClaimPrefix()}${name}`;
+      const nameOf = async (record: WorktreeCreationRecord): Promise<string> =>
+        (await persistedRow(SINGLE, record.worktreeId)).displayName;
 
       it(
         'honors a free claim and falls back when it is taken or misshapen',
@@ -1475,7 +1577,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
             base: { kind: 'repository-default' },
             claimedWorktreeId: claimed,
           });
-          expect(honored.record.worktreeId).toBe(claimed);
+          expect(await nameOf(honored.record)).toBe(claimed);
           await expectRecordPersisted(SINGLE, honored.record);
 
           const taken = await createWorktreeFromSelection({
@@ -1485,7 +1587,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
             base: { kind: 'repository-default' },
             claimedWorktreeId: claimed,
           });
-          expect(taken.record.worktreeId).not.toBe(claimed);
+          expect(await nameOf(taken.record)).not.toBe(claimed);
           await expectRecordPersisted(SINGLE, taken.record);
 
           // Well-formed but not the generator's shape for this host's mode.
@@ -1501,8 +1603,38 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
               base: { kind: 'repository-default' },
               claimedWorktreeId: misshapen,
             });
-            expect(fallback.record.worktreeId).not.toBe(misshapen);
+            expect(await nameOf(fallback.record)).not.toBe(misshapen);
           }
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      it(
+        'keeps a claimed UUID as the id, beside a claimed name, unless a row holds it',
+        async () => {
+          const claimedUuid = randomUUID();
+          const claimedName = claim(ANIMAL_NAMES[6]);
+          const honored = await createWorktreeFromSelection({
+            workspaceId: SINGLE,
+            workspaceKind: 'single-repo',
+            branch: { kind: 'default' },
+            base: { kind: 'repository-default' },
+            claimedWorktreeId: claimedUuid,
+            claimedWorktreeName: claimedName,
+          });
+          expect(honored.record.worktreeId).toBe(claimedUuid);
+          expect(await nameOf(honored.record)).toBe(claimedName);
+          await expectRecordPersisted(SINGLE, honored.record);
+
+          const held = await createWorktreeFromSelection({
+            workspaceId: SINGLE,
+            workspaceKind: 'single-repo',
+            branch: { kind: 'default' },
+            base: { kind: 'repository-default' },
+            claimedWorktreeId: claimedUuid,
+          });
+          expect(held.record.worktreeId).not.toBe(claimedUuid);
+          await expectRecordPersisted(SINGLE, held.record);
         },
         TEST_TIMEOUT_MS,
       );
@@ -1546,7 +1678,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
             claimedWorktreeId: claimed,
             idempotencyKey: 'claim-replay',
           });
-          expect(first.record.worktreeId).not.toBe(claimed);
+          expect(await nameOf(first.record)).not.toBe(claimed);
           const replay = await createWorktreeFromSelection({
             workspaceId: SINGLE,
             workspaceKind: 'single-repo',
@@ -1584,10 +1716,16 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
         });
 
         const { record } = outcome;
-        expect(record.worktreeId).toMatch(/^[a-z-]+$/);
-        // The default branch is `<worktree id>-<epoch ms>`.
+        const persisted = await persistedRow(SINGLE, record.worktreeId);
+        expect(record.worktreeId).toMatch(WORKTREE_UUID_PATTERN);
+        expect(persisted.displayName).toMatch(/^[a-z-]+$/);
+        expect(outcome.response).toMatchObject({
+          id: record.worktreeId,
+          displayName: persisted.displayName,
+        });
+        // The default branch is `<display name>-<epoch ms>`.
         expect(record.branchName).toMatch(
-          new RegExp(`^${record.worktreeId}-\\d+$`),
+          new RegExp(`^${persisted.displayName}-\\d+$`),
         );
         expect(record).toEqual({
           worktreeId: record.worktreeId,
@@ -2026,7 +2164,7 @@ exec git "$@"
         await expectRecordPersisted(SINGLE, record);
         const rows = await readWorkspaceWorktrees(SINGLE);
         // New worktrees lead the manual order.
-        expect(rows.map((row) => row.id)).toEqual([
+        expect(rows.map((row) => row.uuid)).toEqual([
           record.worktreeId,
           base.record.worktreeId,
         ]);
@@ -2289,6 +2427,253 @@ exec git "$@"
       },
       TEST_TIMEOUT_MS,
     );
+
+    describe('members sharing one repository', () => {
+      // `api-alias` names api's repository in other text; `api` owns it.
+      beforeEach(async () => {
+        await writeJson(getWorkspaceConfigPath(MULTI), {
+          version: 1,
+          type: 'multi-repo',
+          repos: [
+            { id: 'api', name: 'api', repoPath: apiRepo },
+            { id: 'api-alias', name: 'api alias', repoPath: `${apiRepo}/` },
+            { id: 'web', name: 'web', repoPath: webRepo },
+          ],
+        });
+      });
+
+      it(
+        'creates one checkout per repository, checks healthy and archives it',
+        async () => {
+          const outcome = await createWorktreeFromSelection({
+            workspaceId: MULTI,
+            workspaceKind: 'multi-repo',
+            branch: { kind: 'new', branchName: 'feature/shared' },
+            base: { kind: 'branch', baseBranch: 'develop' },
+          });
+
+          if (outcome.status !== 'created')
+            throw new Error('Expected a create');
+          const { worktreeId } = outcome.record;
+          expect(outcome.record.trackedRepoBaseBranches).toEqual({
+            api: 'develop',
+            'api-alias': 'develop',
+            web: 'develop',
+          });
+          await expectRecordPersisted(MULTI, outcome.record);
+          const checkout = (repoId: string): string =>
+            getWorkspaceWorktreeRepoDir(MULTI, worktreeId, repoId);
+          // One checkout per repository, recorded with its owner's path text.
+          expect(
+            (await persistedRow(MULTI, worktreeId)).creation?.checkouts,
+          ).toEqual([
+            { repositoryPath: apiRepo, checkoutPath: checkout('api') },
+            { repositoryPath: webRepo, checkoutPath: checkout('web') },
+          ]);
+          expect(await readdir(path.dirname(checkout('api')))).toEqual([
+            'api',
+            'web',
+          ]);
+          expect(git(checkout('api'), ['branch', '--show-current'])).toBe(
+            'feature/shared',
+          );
+          expect(await validateWorktreeHealth(MULTI, worktreeId)).toBeNull();
+
+          await archiveMultiRepoWorktree({
+            workspaceId: MULTI,
+            worktreeId,
+            retainAsArchivedContainer: false,
+          });
+          expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
+          for (const [repo, repoId] of [
+            [apiRepo, 'api'],
+            [webRepo, 'web'],
+          ])
+            expect(await registeredWorktrees(repo)).not.toContain(
+              await canonicalizePossiblyMissingPath(checkout(repoId)),
+            );
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      it(
+        "places an included alias's checkout at its owner's folder",
+        async () => {
+          const outcome = await createWorktreeFromSelection({
+            workspaceId: MULTI,
+            workspaceKind: 'multi-repo',
+            branch: { kind: 'default' },
+            base: {
+              kind: 'per-repository',
+              baseBranches: { 'api-alias': 'develop' },
+            },
+            includedRepoIds: ['api-alias'],
+          });
+
+          if (outcome.status !== 'created')
+            throw new Error('Expected a create');
+          const { worktreeId } = outcome.record;
+          expect(outcome.record).toMatchObject({
+            includedRepoIds: ['api-alias'],
+            trackedRepoBaseBranches: { 'api-alias': 'develop' },
+          });
+          await expectRecordPersisted(MULTI, outcome.record);
+          const checkout = getWorkspaceWorktreeRepoDir(
+            MULTI,
+            worktreeId,
+            'api',
+          );
+          expect(await readdir(path.dirname(checkout))).toEqual(['api']);
+          expect(git(checkout, ['rev-parse', 'HEAD'])).toBe(
+            git(apiRepo, ['rev-parse', 'develop']),
+          );
+          expect(await validateWorktreeHealth(MULTI, worktreeId)).toBeNull();
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      describe('archived while its deferred create is pending', () => {
+        // Cancelled setup deletes the created branch only under this
+        // preference. The store caches preferences across data directories,
+        // so afterEach resets it even when the case fails or times out.
+        beforeEach(() => setDeleteBranchOnArchive(true));
+        afterEach(() => setDeleteBranchOnArchive(false));
+
+        it(
+          'cancels the create, leaving nothing behind',
+          async () => {
+            const branchName = 'feature/archived-while-pending';
+            const createWorktree = worktreeGit.createWorktree;
+            const added: string[] = [];
+            let bothHeld: () => void = () => {};
+            const held = new Promise<void>((resolve) => {
+              bothHeld = resolve;
+            });
+            let release: () => void = () => {};
+            const gate = new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            // Holds each `git worktree add` before it runs.
+            const addSpy = jest
+              .spyOn(worktreeGit, 'createWorktree')
+              .mockImplementation(async (...args) => {
+                added.push(args[1]);
+                if (added.length === 2) bothHeld();
+                await gate;
+                return createWorktree(...args);
+              });
+            const withRemovalLock = worktreeGit.withWorktreeRemovalLock;
+            const removed: Array<[string, string]> = [];
+            const removalSpy = jest
+              .spyOn(worktreeGit, 'withWorktreeRemovalLock')
+              .mockImplementation((repoPath, operation) =>
+                withRemovalLock(repoPath, (remove) =>
+                  operation(async (worktreePath) => {
+                    removed.push([repoPath, worktreePath]);
+                    await remove(worktreePath);
+                  }),
+                ),
+              );
+            const deleteBranch = worktreeGit.deleteBranch;
+            const deleted: Array<[string, string]> = [];
+            const deleteSpy = jest
+              .spyOn(worktreeGit, 'deleteBranch')
+              .mockImplementation((repoPath, name, ...rest) => {
+                deleted.push([path.resolve(repoPath), name]);
+                return deleteBranch(repoPath, name, ...rest);
+              });
+            let settle: (outcome: string) => void = () => {};
+            const settled = new Promise<string>((resolve) => {
+              settle = resolve;
+            });
+            try {
+              const outcome = await createWorktreeFromSelection({
+                workspaceId: MULTI,
+                workspaceKind: 'multi-repo',
+                branch: { kind: 'new', branchName },
+                base: { kind: 'repository-default' },
+                deferGitSetup: true,
+                onGitSetupSettled: (event) => settle(event.outcome),
+              });
+              if (outcome.status !== 'created')
+                throw new Error('Expected a create');
+              const { worktreeId } = outcome.record;
+              await held;
+              // Named while the row exists; the archive removes it.
+              const owner = getWorkspaceWorktreeRepoDir(
+                MULTI,
+                worktreeId,
+                'api',
+              );
+              const alias = getWorkspaceWorktreeRepoDir(
+                MULTI,
+                worktreeId,
+                'api-alias',
+              );
+              const web = getWorkspaceWorktreeRepoDir(MULTI, worktreeId, 'web');
+              const metadataDir = getWorktreeDataDir(MULTI, worktreeId);
+              // One add per repository, at the owner's folder for both api
+              // members: the alias's folder is never a target or created.
+              expect([...added].sort()).toEqual([owner, web].sort());
+              await expect(lstat(alias)).rejects.toMatchObject({
+                code: 'ENOENT',
+              });
+
+              await archiveMultiRepoWorktree({
+                workspaceId: MULTI,
+                worktreeId,
+                retainAsArchivedContainer: false,
+              });
+              expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
+              // Count only what the cancelled setup does from here.
+              removed.length = 0;
+              deleted.length = 0;
+              release();
+
+              await expect(settled).resolves.toBe('cancelled');
+              // The cancelled setup removes each checkout it added, once,
+              // at the folder it added it: the row naming it is gone.
+              expect([...removed].sort()).toEqual(
+                [
+                  [apiRepo, owner],
+                  [webRepo, web],
+                ].sort(),
+              );
+              // Members sharing a repository share its branch: deleted once.
+              expect([...deleted].sort()).toEqual(
+                [
+                  [path.resolve(apiRepo), branchName],
+                  [path.resolve(webRepo), branchName],
+                ].sort(),
+              );
+              expect(added).toHaveLength(2);
+              expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
+              for (const [repo, checkout] of [
+                [apiRepo, owner],
+                [webRepo, web],
+              ]) {
+                expect(await registeredWorktrees(repo)).not.toContain(
+                  await canonicalizePossiblyMissingPath(checkout),
+                );
+                expect(git(repo, ['branch', '--list', branchName])).toBe('');
+              }
+              await expect(
+                lstat(path.dirname(path.dirname(owner))),
+              ).rejects.toMatchObject({ code: 'ENOENT' });
+              await expect(lstat(metadataDir)).rejects.toMatchObject({
+                code: 'ENOENT',
+              });
+            } finally {
+              release();
+              addSpy.mockRestore();
+              removalSpy.mockRestore();
+              deleteSpy.mockRestore();
+            }
+          },
+          TEST_TIMEOUT_MS,
+        );
+      });
+    });
 
     it('refuses an unknown included repository before reserving', async () => {
       await expect(

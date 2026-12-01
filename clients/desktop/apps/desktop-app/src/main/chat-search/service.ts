@@ -36,7 +36,11 @@ import {
   type WorkspaceOwnerBinding,
   type WorktreeSummaryData,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  isBotProjectId,
+  projectIdForBotId,
+} from '@canopy/protocol/chat-targets';
 import { workspaceOwnerMatchesContext } from '@canopy/execution-engine/lib/workspace-owner';
 import {
   getAppManagedChatWorkspaceDir,
@@ -82,6 +86,7 @@ import {
   readArchivedContainerChatArchives,
   getArchivedContainerChatStorage,
   readArchivedContainerChats,
+  readArchivedContainerManifest,
   readArchivedContainerManifestIncludingExpired,
   readArchivedContainerTrackedPlans,
 } from '../lib/archived-containers';
@@ -93,12 +98,14 @@ import {
   mapChatSearchCatalogRow,
   normalizeQueryRequest,
   queryChatSearchDatabase,
+  withoutBotMemorySearchMatches,
 } from './query';
 import { ChatSearchQueryRunner } from './query-runner';
 import { ActiveTurnSearchText } from './active-turn-text';
 import type { ActiveTurnDelta } from '../lib/chat-delta-journal/active-turn';
 import { sendToWebContents } from '../lib/web-contents-send';
 import { readWorkspaceConfigDetailed } from '../lib/workspace-persistence';
+import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 
 const DEFAULT_CATALOG_LIMIT = 2_000;
 const DEFAULT_BROADCAST_DEBOUNCE_MS = 50;
@@ -203,6 +210,11 @@ interface LiveFingerprintFence {
  */
 const LIVE_FINGERPRINT_FENCE_METADATA_KEY = 'live_fingerprint_fence';
 
+/** Refreshes archived entity rows without invalidating their chat scopes. */
+const ARCHIVED_CONTAINER_ENTITY_DOC_VERSION_KEY =
+  'archived_container_entity_doc_version';
+const ARCHIVED_CONTAINER_ENTITY_DOC_VERSION = '1';
+
 /** An archive or restore reported outside a commit has no revision to check. */
 const UNVERIFIED_SNAPSHOT = (): boolean => false;
 
@@ -270,6 +282,33 @@ export interface ChatSearchServiceOptions {
   largeQueryBodyThresholdBytes?: number;
   /** Injectable authoritative owner lookup for context-scoping tests. */
   resolveWorkspaceOwner?: ResolveWorkspaceOwner;
+  /** Injectable list of the custom Bot projects a full scan covers. */
+  customBotProjectIds?: () => Promise<readonly string[]>;
+}
+
+/**
+ * The custom Bots a full scan indexes, so a Bot's history search finds its
+ * earlier chats after a restart (CAN-7402): only while Bots is on, and only
+ * Bots the registry holds and has not deleted. Anything unreadable indexes
+ * none, as before.
+ */
+async function registeredCustomBotProjectIds(): Promise<readonly string[]> {
+  try {
+    const { isBotsExperimentEnabled } = await import('../bots/gate');
+    if (!isBotsExperimentEnabled()) return [];
+    const { getBotRegistryStore } = await import('../bots/registry-store');
+    const store = getBotRegistryStore();
+    await store.loadForRead();
+    return store
+      .snapshot()
+      .filter(
+        (record) =>
+          record.deletedAt === null && record.botId !== APP_ADVISOR_BOT_ID,
+      )
+      .map((record) => projectIdForBotId(record.botId));
+  } catch {
+    return [];
+  }
 }
 
 async function resolvePersistedWorkspaceOwner(
@@ -568,11 +607,13 @@ export class ChatSearchService {
   private queryRunner: ChatSearchQueryRunner | null = null;
   private workerDatabasePath: string | null = null;
   /** In-flight row text of live delta-journal chats (`active-turn-text.ts`). */
-  private readonly activeTurnText = new ActiveTurnSearchText((message) =>
-    extractChatSearchBody([message]),
+  private readonly activeTurnText = new ActiveTurnSearchText((message, key) =>
+    // A key starts with the chat's project ID (`project/worktree/chat/live`).
+    extractChatSearchBody([message], key.slice(0, key.indexOf('/'))),
   );
   private readonly largeQueryBodyThresholdBytes: number;
   private readonly resolveWorkspaceOwner: ResolveWorkspaceOwner;
+  private readonly customBotProjectIds: () => Promise<readonly string[]>;
 
   constructor(options: ChatSearchServiceOptions = {}) {
     this.indexerFactory = options.indexerFactory;
@@ -583,6 +624,8 @@ export class ChatSearchService {
       options.largeQueryBodyThresholdBytes ?? LARGE_QUERY_BODY_THRESHOLD_BYTES;
     this.resolveWorkspaceOwner =
       options.resolveWorkspaceOwner ?? resolvePersistedWorkspaceOwner;
+    this.customBotProjectIds =
+      options.customBotProjectIds ?? registeredCustomBotProjectIds;
     this.debounceMs = options.debounceMs ?? 500;
     this.childSearchWindowMs =
       options.childSearchWindowMs ??
@@ -736,6 +779,28 @@ export class ChatSearchService {
     const pageRequest = { ...request, limit: normalized.limit };
     return this.collectVisiblePage(normalized.limit, (offset) =>
       queryChatSearchDatabase(database, pageRequest, now, offset),
+    );
+  }
+
+  /**
+   * Paired chat search results without Bot memory matches or excerpts
+   * (CAN-8201). A closed or unreadable index drops every Bot chat hit.
+   */
+  withoutBotMemoryMatches(response: unknown, query: unknown): unknown {
+    return withoutBotMemorySearchMatches(
+      (docId) => {
+        if (this.closed) throw new Error('Chat search is closed.');
+        const rows: unknown[] = this.getDatabase()
+          .prepare('SELECT body FROM chat_fts WHERE doc_id = ?')
+          .all(docId);
+        return rows.map((row) => {
+          const body = requireSqliteRow(row).body;
+          if (typeof body !== 'string') throw new Error('Unreadable body.');
+          return body;
+        });
+      },
+      response,
+      query,
     );
   }
 
@@ -2047,7 +2112,7 @@ export class ChatSearchService {
       const text: string[] = [];
       for await (const message of rows) {
         assertCurrent();
-        const body = extractChatSearchBody([message]);
+        const body = extractChatSearchBody([message], projectId);
         if (body) text.push(body);
       }
       return text.join('\n\n');
@@ -2135,7 +2200,7 @@ export class ChatSearchService {
             : descriptor.committedMessageCount;
           for await (const message of messages) {
             assertCurrent();
-            const text = extractChatSearchBody([message]);
+            const text = extractChatSearchBody([message], projectId);
             const committed = position < descriptor.committedMessageCount;
             if (!committed) activeRows.push({ id: message.id, text });
             if (text) (committed ? committedText : activeText).push(text);
@@ -2818,6 +2883,10 @@ export class ChatSearchService {
         (await this.getIndexer().getMetadata(
           LIVE_FINGERPRINT_FENCE_METADATA_KEY,
         )) === '1';
+      const archivedEntityDocNeedsRefresh =
+        (await this.getIndexer().getMetadata(
+          ARCHIVED_CONTAINER_ENTITY_DOC_VERSION_KEY,
+        )) !== ARCHIVED_CONTAINER_ENTITY_DOC_VERSION;
       for (const descriptor of descriptors) {
         if (this.closed) return;
         if (descriptor.kind === 'live' && !liveFingerprintsFenced) {
@@ -2831,11 +2900,27 @@ export class ChatSearchService {
         const previous = await this.getIndexer().getSourceFingerprint(
           descriptor.fileKey,
         );
-        if (
+        const sourceFingerprintUnchanged =
           previous?.mtimeMs === descriptor.fingerprint.mtimeMs &&
-          previous.sizeBytes === descriptor.fingerprint.sizeBytes &&
-          // A live update since enumeration may have indexed only its chats.
-          (descriptor.kind !== 'live' ||
+          previous.sizeBytes === descriptor.fingerprint.sizeBytes;
+        if (sourceFingerprintUnchanged) {
+          if (
+            descriptor.kind === 'archived-container' &&
+            archivedEntityDocNeedsRefresh
+          ) {
+            // An unreadable archive keeps its old row, as an unchanged
+            // source did before, rather than failing the whole scan.
+            if (
+              await this.refreshArchivedContainerEntityDoc(descriptor).catch(
+                () => true,
+              )
+            ) {
+              await yieldToMainLoop();
+              continue;
+            }
+          } else if (
+            // A live update since enumeration may have indexed only its chats.
+            descriptor.kind !== 'live' ||
             this.syncedLiveScopes.has(
               this.liveUpdateKey(descriptor.projectId, descriptor.worktreeId),
             ) ||
@@ -2843,22 +2928,23 @@ export class ChatSearchService {
               descriptor.projectId,
               descriptor.worktreeId,
               descriptor.liveContentEpoch ?? 0,
-            ))
-        ) {
-          if (
-            descriptor.kind === 'live' &&
-            this.isWorktreeGenerationCurrent(
-              descriptor.projectId,
-              descriptor.worktreeId,
-              descriptor.worktreeGeneration,
             )
           ) {
-            this.syncedLiveScopes.add(
-              this.liveUpdateKey(descriptor.projectId, descriptor.worktreeId),
-            );
+            if (
+              descriptor.kind === 'live' &&
+              this.isWorktreeGenerationCurrent(
+                descriptor.projectId,
+                descriptor.worktreeId,
+                descriptor.worktreeGeneration,
+              )
+            ) {
+              this.syncedLiveScopes.add(
+                this.liveUpdateKey(descriptor.projectId, descriptor.worktreeId),
+              );
+            }
+            await yieldToMainLoop();
+            continue;
           }
-          await yieldToMainLoop();
-          continue;
         }
         if (!(await this.indexSource(descriptor, skippedSources))) {
           skippedSources += 1;
@@ -2881,6 +2967,12 @@ export class ChatSearchService {
         await this.getIndexer().setMetadata(
           LIVE_FINGERPRINT_FENCE_METADATA_KEY,
           '1',
+        );
+      }
+      if (archivedEntityDocNeedsRefresh) {
+        await this.getIndexer().setMetadata(
+          ARCHIVED_CONTAINER_ENTITY_DOC_VERSION_KEY,
+          ARCHIVED_CONTAINER_ENTITY_DOC_VERSION,
         );
       }
       await this.getIndexer().setMetadata(
@@ -2948,24 +3040,25 @@ export class ChatSearchService {
       await this.enumerateArchivedContainers(descriptors, projectId);
     }
 
-    // Default Bot only: the only Bot until the Bot registry lists the rest.
-    await this.enumerateFlatJsonSources(
-      descriptors,
-      dirname(
-        getWorkspaceChatTabsFilePath(APP_ADVISOR_PROJECT_ID, 'placeholder'),
-      ),
-      'live',
+    // The default Bot, and the custom Bots the registry lists (CAN-7402).
+    for (const projectId of [
       APP_ADVISOR_PROJECT_ID,
-    );
-    await this.enumerateFlatJsonSources(
-      descriptors,
-      dirname(
-        getWorkspaceChatArchivesFilePath(APP_ADVISOR_PROJECT_ID, 'placeholder'),
-      ),
-      'worktree-archive',
-      APP_ADVISOR_PROJECT_ID,
-    );
-    await this.enumerateArchivedContainers(descriptors, APP_ADVISOR_PROJECT_ID);
+      ...(await this.customBotProjectIds()),
+    ]) {
+      await this.enumerateFlatJsonSources(
+        descriptors,
+        dirname(getWorkspaceChatTabsFilePath(projectId, 'placeholder')),
+        'live',
+        projectId,
+      );
+      await this.enumerateFlatJsonSources(
+        descriptors,
+        dirname(getWorkspaceChatArchivesFilePath(projectId, 'placeholder')),
+        'worktree-archive',
+        projectId,
+      );
+      await this.enumerateArchivedContainers(descriptors, projectId);
+    }
     return descriptors;
   }
 
@@ -3026,8 +3119,10 @@ export class ChatSearchService {
           ids.add(basename(entry.name, '.json'));
       }
     }
-    for (const worktreeId of Array.from(ids)) {
-      const fileKey = join(directory, `${worktreeId}.json`);
+    for (const storageKey of Array.from(ids)) {
+      const fileKey = join(directory, `${storageKey}.json`);
+      // The file name is the storage key; the scope is the worktree ID.
+      const worktreeId = worktreeIdForStorageKey(projectId, storageKey);
       const worktreeGeneration = this.worktreeGeneration(projectId, worktreeId);
       const archiveContentEpoch =
         kind === 'worktree-archive'
@@ -3105,6 +3200,73 @@ export class ChatSearchService {
       }
       return false;
     }
+  }
+
+  private async refreshArchivedContainerEntityDoc(
+    descriptor: SourceDescriptor,
+  ): Promise<boolean> {
+    const { projectId, worktreeId, worktreeGeneration } = descriptor;
+    const manifest = await readArchivedContainerManifest(projectId, worktreeId);
+    if (manifest.restoredTo) return false;
+    if (
+      this.closed ||
+      !this.isWorktreeGenerationCurrent(
+        projectId,
+        worktreeId,
+        worktreeGeneration,
+      )
+    ) {
+      return true;
+    }
+    const summary = await readArchivedSummaryForIndex(projectId, worktreeId);
+    if (
+      this.closed ||
+      !this.isWorktreeGenerationCurrent(
+        projectId,
+        worktreeId,
+        worktreeGeneration,
+      )
+    ) {
+      return true;
+    }
+    const indexer = this.getIndexer();
+    if ('ready' in indexer) await indexer.ready;
+    if (
+      this.closed ||
+      !this.isWorktreeGenerationCurrent(
+        projectId,
+        worktreeId,
+        worktreeGeneration,
+      )
+    ) {
+      return true;
+    }
+    const docId = `${projectId}/${worktreeId}/__container__/archived-container`;
+    const entityResult: unknown = this.getDatabase()
+      .prepare(
+        `SELECT message_count AS messageCount
+         FROM chat_docs
+         WHERE doc_id = ? AND source = ? AND document_kind = ?`,
+      )
+      .get(docId, 'archived-container', 'archived-container');
+    if (entityResult === undefined) return false;
+    const entity = requireSqliteRow(entityResult);
+    if (
+      typeof entity.messageCount !== 'number' ||
+      !Number.isFinite(entity.messageCount) ||
+      entity.messageCount < 0
+    ) {
+      return false;
+    }
+    await indexer.upsertDoc(
+      buildArchivedContainerEntityDoc(
+        manifest,
+        summary,
+        entity.messageCount,
+        manifest.lockedAt ? undefined : manifest.expiresAt,
+      ),
+    );
+    return true;
   }
 
   private async indexCurrentSource(
@@ -3540,9 +3702,10 @@ export class ChatSearchService {
     const archive =
       fileKey === this.worktreeArchiveFilePath(projectId, worktreeId);
     if (live || archive) {
+      // The canonical store is keyed by the file's storage name.
       const store = new ChatStorageV2(
         dirname(dirname(this.liveFilePath(projectId, worktreeId))),
-        worktreeId,
+        basename(fileKey, '.json'),
         undefined,
         { maxManifestVersion: 4 },
       );

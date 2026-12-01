@@ -14,7 +14,8 @@ export type ShareActionKind =
   | 'automation'
   | 'agent'
   | 'collection'
-  | 'plugin';
+  | 'plugin'
+  | 'artifact';
 
 /**
  * The sign-in prompt each gated kind shows. `null` marks a kind whose Share
@@ -28,6 +29,11 @@ const GATE_CONTEXT: Record<ShareActionKind, ShareGateContext | null> = {
   plugin: SHARE_PLUGIN_GATE_CONTEXT,
   automation: null,
   agent: null,
+  // Shared artifacts (CAN-8018): the Share control renders only while an
+  // account is signed in, and the dialog carries its own account state. Any
+  // signed-in member may share with their team or organization, so no
+  // publisher gate applies.
+  artifact: null,
 };
 
 export interface ShareAction {

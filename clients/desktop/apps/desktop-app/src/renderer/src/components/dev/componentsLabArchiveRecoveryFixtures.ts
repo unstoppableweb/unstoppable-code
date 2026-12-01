@@ -159,6 +159,18 @@ export function setAsideRecovery(index = 1): WorktreeRecoveryDescription {
   return recovery;
 }
 
+/** CAN-7284: a multi-copy entry, or one whose Set aside stopped partway. */
+export function multiCopySetAsideRecovery(
+  check: 'conflicting-journal-copies' | 'set-aside-unfinished',
+): WorktreeRecoveryDescription {
+  const recovery = setAsideRecovery();
+  if (recovery.diagnosis) {
+    recovery.diagnosis.copies = 2;
+    recovery.diagnosis.check = check;
+  }
+  return recovery;
+}
+
 export function cleanupRecovery(eligible = true): WorktreeRecoveryDescription {
   const recovery = archiveRecovery('finish');
   // Describe marks only eligible cleanup; a refused one keeps the generic check.

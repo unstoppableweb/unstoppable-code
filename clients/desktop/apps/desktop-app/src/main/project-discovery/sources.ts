@@ -255,7 +255,7 @@ export async function readProjectWorktree(
 ): Promise<WorktreeData | undefined> {
   const findInList = async (): Promise<WorktreeData | undefined> =>
     (await readProjectWorktrees(projectId)).find(
-      (candidate) => candidate.id === worktreeId,
+      (candidate) => candidate.uuid === worktreeId,
     );
   if (projectWorktreeReadMemo.getStore()?.open) return findInList();
   const response = await getActiveDesktopRuntime()

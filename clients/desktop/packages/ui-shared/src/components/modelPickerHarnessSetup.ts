@@ -59,7 +59,7 @@ export function modelPickerHarnessSetupReason(
       return `Sign in to ${label}${there}.`;
     case 'unavailable':
       return harness === 'antigravity'
-        ? `Connect your personal Google account${there}.`
+        ? `Check Antigravity in Settings${there} and refresh models.`
         : `Connect ${label}${there} to use it here.`;
   }
 }

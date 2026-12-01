@@ -44,9 +44,13 @@ import {
   type RouteHarness,
   type RouteHarnessOptions,
 } from './daemon-files-route-harness';
+import {
+  legacyWorktreeUuid,
+  WORKTREE_IDS,
+} from '../../../../../core-daemon/src/__tests__/filesystem-fixtures';
 
-const SINGLE = { workspaceId: 'single', worktreeId: 'task' };
-const MULTI = { workspaceId: 'multi', worktreeId: 'task' };
+const SINGLE = { workspaceId: 'single', worktreeId: WORKTREE_IDS.single };
+const MULTI = { workspaceId: 'multi', worktreeId: WORKTREE_IDS.multi };
 const COWORK_HOME = { workspaceId: 'cowork', worktreeId: 'home' };
 
 const DIRECTORIES: ReadonlyArray<
@@ -66,10 +70,14 @@ const ROOTS: readonly CanopyWorkspaceScope[] = [
   SINGLE,
   MULTI,
   COWORK_HOME,
+  // No persisted worktree row exists to resolve this deliberately unknown scope.
   { workspaceId: 'never-seen', worktreeId: 'task' },
   // Ineligible on every platform: a foreign selector and an excluded scope.
   { ...SINGLE, repoId: 'single' },
-  { workspaceId: APP_ADVISOR_PROJECT_ID, worktreeId: 'task' },
+  {
+    workspaceId: APP_ADVISOR_PROJECT_ID,
+    worktreeId: legacyWorktreeUuid(APP_ADVISOR_PROJECT_ID),
+  },
 ];
 
 let h: RouteHarness | undefined;
@@ -449,7 +457,7 @@ async function captureProductionBackends(
   );
   expect(file.canonicalResult).not.toBeNull();
   await h.runtime.queryFileIndexForLegacyIpc(
-    { projectId: 'single', worktreeId: 'task' },
+    { projectId: 'single', worktreeId: WORKTREE_IDS.single },
     { caller },
     request,
   );

@@ -1,3 +1,5 @@
+import { isWorktreeUuid } from '@canopy/protocol/uuid';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import type { WorktreeData } from '@canopy/desktop-shared/types';
 import {
   applyArchiveRestoreRecordDecision,
@@ -45,8 +47,10 @@ const SOURCES: ReadonlySet<string> = new Set<ArchiveRestoreRecordSource>([
 
 /** The row a files-only restore stages for its destination. */
 export interface RestoredWorktreeRow {
-  id: string;
-  /** The staged incarnation; the destination identity with `id`. */
+  /** Opaque restore operation token; never used as the row identity. */
+  stagingId: string;
+  uuid: string;
+  displayName: string;
   createdAt: string;
   branchName: string;
   label: string;
@@ -125,10 +129,14 @@ function admitRecord(record: RestoredWorktreeRecord): void {
   admitSource(record.source);
   admitIds([
     [record.workspaceId, 'workspaceId'],
-    [record.worktree.id, 'restoreStaging.id'],
+    [record.worktree.stagingId, 'restoreStaging.id'],
+    [record.worktree.uuid, 'worktreeId'],
   ]);
-  const { createdAt, branchName, label, includedRepoIds } = record.worktree;
+  const { createdAt, branchName, label, displayName, includedRepoIds, uuid } =
+    record.worktree;
   if (
+    !isWorktreeUuid(uuid) ||
+    !isNonBlank(displayName) ||
     !isNonBlank(record.archiveId) ||
     !isNonBlank(createdAt) ||
     !isNonBlank(branchName) ||
@@ -142,9 +150,11 @@ function admitRecord(record: RestoredWorktreeRecord): void {
 }
 
 function toRow(record: RestoredWorktreeRecord): WorktreeData {
-  const { id, branchName, createdAt, label, includedRepoIds } = record.worktree;
+  const { uuid, displayName, branchName, createdAt, label, includedRepoIds } =
+    record.worktree;
   return {
-    id,
+    uuid,
+    displayName,
     branchName,
     createdAt,
     label,
@@ -172,7 +182,8 @@ async function stageRestoredWorktree(
     kind: 'archive.container.restore.record',
     worktree: toRow(record),
   };
-  const { id, createdAt } = decision.worktree;
+  const { uuid, createdAt } = decision.worktree;
+  const worktreeName = worktreeNameOf(decision.worktree);
   let applied: ArchiveRestoreRecordOutcome;
   try {
     applied = await applyArchiveRestoreRecordDecision(
@@ -185,8 +196,8 @@ async function stageRestoredWorktree(
       throw refuse(
         'worktrees-unavailable',
         named
-          ? `${named.message} Staged recovery worktree ${id} was not recorded; the archived container was preserved.`
-          : `The worktree list could not be fully read, so staged recovery worktree ${id} was not recorded; the archived container was preserved.`,
+          ? `${named.message} Staged recovery worktree ${worktreeName} was not recorded; the archived container was preserved.`
+          : `The worktree list could not be fully read, so staged recovery worktree ${worktreeName} was not recorded; the archived container was preserved.`,
       );
     }
     throw error;
@@ -195,16 +206,16 @@ async function stageRestoredWorktree(
   if (decided?.status === 'identity-changed') {
     throw refuse(
       'identity-changed',
-      `Staged recovery worktree ${id} no longer matches its destination identity; the archived container was preserved.`,
+      `Staged recovery worktree ${worktreeName} no longer matches its destination identity; the archived container was preserved.`,
     );
   }
   const committed = applied.worktrees.find(
-    (worktree) => worktree.id === id && worktree.createdAt === createdAt,
+    (worktree) => worktree.uuid === uuid && worktree.createdAt === createdAt,
   );
   if (!decided || !committed) {
     throw refuse(
       'destination-removed',
-      `Staged recovery worktree ${id} was removed before it could be recorded; the archived container was preserved.`,
+      `Staged recovery worktree ${worktreeName} was removed before it could be recorded; the archived container was preserved.`,
     );
   }
   return { status: decided.status, worktree: decided.worktree };
@@ -257,6 +268,6 @@ export async function removeRestoredWorktreeRecord(
   }
   return applyArchiveRestoreRemovalDecision(removal.workspaceId, {
     kind: 'archive.container.restore.remove',
-    worktree: { id: removal.worktreeId, createdAt: removal.createdAt },
+    worktree: { uuid: removal.worktreeId, createdAt: removal.createdAt },
   });
 }

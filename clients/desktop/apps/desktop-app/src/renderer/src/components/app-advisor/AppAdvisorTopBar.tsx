@@ -24,6 +24,7 @@
  * titlebar) and no PrStatusBar/git chrome.
  */
 import { OrchestratorTopBar } from '@canopy/ui-app/orchestrator/OrchestratorTopBar';
+import { BotGlyph } from '@canopy/ui-shared/components';
 import { memo, type JSX } from 'react';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { OpenDropdown } from '@/components/worktree/OpenDropdown';
@@ -32,6 +33,7 @@ import { SaveLayoutDefaultControl } from '@/components/panels/SaveLayoutDefaultC
 import { shouldReserveSidebarTrafficLightRegion } from '../sidebar-layout';
 import { appAdvisorTitlebarCornerWidthCss } from '@/components/app-advisor/AppAdvisorTitlebarCorner';
 import { localPlatform } from '@/lib/local-platform';
+import { useActiveCustomBot } from '@/components/bots/useBotWorkspace';
 
 export interface AppAdvisorTopBarProps {
   /** Whether the App Advisor nav is collapsed (zero-width). */
@@ -43,6 +45,8 @@ export const AppAdvisorTopBar = memo(function AppAdvisorTopBar({
 }: AppAdvisorTopBarProps): JSX.Element | null {
   const workspaceId = useStandaloneChatStore((s) => s.activeChatProjectId);
   const activeWorkEntryId = useStandaloneChatStore((s) => s.activeWorkEntryId);
+  // A custom Bot's own glyph and name replace the Orchestrator's (BOTS-09).
+  const customBot = useActiveCustomBot();
 
   // The workspace surface only mounts this bar once an entry is active;
   // this is a defensive guard for the transition frames around switches.
@@ -62,6 +66,14 @@ export const AppAdvisorTopBar = memo(function AppAdvisorTopBar({
       presentation="window"
       testIdPrefix="app-advisor"
       cornerWidth={cornerWidth}
+      {...(customBot === null
+        ? {}
+        : {
+            identity: {
+              name: customBot.name,
+              glyph: <BotGlyph value={customBot.glyph} size="xs" />,
+            },
+          })}
       actions={
         <>
           <ArchivedChatsControl

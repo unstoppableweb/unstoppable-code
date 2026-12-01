@@ -47,7 +47,7 @@ import type {
   TranscriptConsumeOptions,
 } from './chat-state-v2-backend';
 import { createHash, randomUUID } from 'node:crypto';
-import { readdir, rm } from 'node:fs/promises';
+import { readdir, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   capturedStreamIdentity,
@@ -81,7 +81,24 @@ import {
   type ChatDeltaJournalWriterOptions,
 } from '../lib/chat-delta-journal/writer';
 import { getDataDir } from '../lib/paths';
+import { getWorkspaceType } from '../lib/workspace-registry';
+import { isWorkspaceTargetRemovalPending } from '../lib/workspace-target-exclusion';
+import {
+  isWorkspaceWorktreeRecentlyRemoved,
+  readWorkspaceWorktreesDetailed,
+} from '../lib/workspace-persistence';
+import {
+  worktreeIdForStorageKey,
+  worktreeRowFor,
+  worktreeStorageKeyOfRow,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { isErrnoException } from '../lib/type-guards';
+import {
+  isRegistryPrimaryChat,
+  isTombstonedBotPrimaryScope,
+  PrimaryChatProtectedError,
+} from '../bots/primary-chat';
+import { guardBotStorage, isCustomBotProject } from '../bots/bot-entry-guard';
 import { VisualStagingStoreImpl } from '../lib/visual-staging';
 import { ChatVisualStagingSweep } from '../lib/chat-visual-staging-sweep';
 import {
@@ -151,6 +168,10 @@ import {
 } from './chat-state-contracts';
 import type { ChatWaitOperation } from '../observability/chat-wait-diagnostics';
 import type { ChatFormat4Outcome } from './chat-format4-telemetry';
+import {
+  hasSetAsideFiles,
+  setAsideLostRecords,
+} from '../lib/legacy-chat-quarantine';
 import type { ChatStorageFailure } from './chat-storage-failure-telemetry';
 
 /** Code Review namespace guardrail: reports, never refuses (q-34). */
@@ -164,6 +185,10 @@ function noteReviewNamespaceEffect(
 
 /** Options of one repository transaction. */
 export type ChatStateTransactionOptions = V2MutationOptions & {
+  /** Only trusted Primary-role helpers may set or clear the mirror role. */
+  trustedPrimaryRoleChange?: true;
+  /** Only whole-scope deletion may remove protected Primary chats. */
+  allowPrimaryScopeDeletion?: true;
   /**
    * Called synchronously once the transaction holds its place in the scope's
    * commit order (its turn of the scope lease is queued). A producer that
@@ -172,6 +197,104 @@ export type ChatStateTransactionOptions = V2MutationOptions & {
    */
   onQueued?: () => void;
 };
+
+function isPrimaryProtectedTab(
+  scope: ChatScopeKey,
+  tab: Pick<PersistedChatTab, 'id' | 'role'>,
+): boolean {
+  return (
+    tab.role === 'primary' ||
+    isRegistryPrimaryChat(scope.projectId, scope.worktreeId, tab.id)
+  );
+}
+
+function mutationRemovesTab(
+  mutations: readonly ChatCoreMutation[],
+  tabId: string,
+): boolean {
+  return mutations.some(
+    (mutation) =>
+      (mutation.type === 'tab.removed' && mutation.tabId === tabId) ||
+      (mutation.type === 'archive.removed' &&
+        (mutation.chatId === tabId || mutation.archiveEntryId === tabId)),
+  );
+}
+
+function isWholeScopeRemoval(
+  current: CanonicalChatState,
+  mutations: readonly ChatCoreMutation[],
+): boolean {
+  if (
+    mutations.some(
+      (mutation) =>
+        mutation.type === 'tab.created' || mutation.type === 'archive.upserted',
+    )
+  )
+    return false;
+  return (
+    current.tabsFile.tabs.every((tab) =>
+      mutations.some(
+        (mutation) =>
+          mutation.type === 'tab.removed' && mutation.tabId === tab.id,
+      ),
+    ) &&
+    current.archivesFile.archived.every((entry) =>
+      mutationRemovesTab(mutations, entry.tab.id),
+    )
+  );
+}
+
+function withoutPrimaryRole(tab: PersistedChatTab): PersistedChatTab {
+  const copy = { ...tab };
+  delete copy.role;
+  return copy;
+}
+
+function preparePrimaryRoleMutations(
+  current: CanonicalChatState,
+  mutations: readonly ChatCoreMutation[],
+  trustedPrimaryRoleChange: true | undefined,
+): ChatCoreMutation[] {
+  return mutations.map((mutation) => {
+    if (mutation.type === 'tab.created') {
+      const alreadyExists = current.tabsFile.tabs.some(
+        (tab) => tab.id === mutation.tab.id,
+      );
+      if (trustedPrimaryRoleChange === true && !alreadyExists) {
+        if (
+          Object.prototype.hasOwnProperty.call(mutation.tab, 'role') &&
+          mutation.tab.role !== 'primary'
+        )
+          throw new Error('A trusted Primary tab must use the primary role');
+        return mutation;
+      }
+      if (!Object.prototype.hasOwnProperty.call(mutation.tab, 'role'))
+        return mutation;
+      return { ...mutation, tab: withoutPrimaryRole(mutation.tab) };
+    }
+    if (mutation.type === 'archive.upserted')
+      return {
+        ...mutation,
+        entry: {
+          ...mutation.entry,
+          tab: withoutPrimaryRole(mutation.entry.tab),
+        },
+      };
+    if (
+      mutation.type === 'tab.metadata_patched' &&
+      Object.prototype.hasOwnProperty.call(mutation.patch, 'role')
+    ) {
+      if (trustedPrimaryRoleChange !== true)
+        throw new Error(
+          'Chat tab role can only change through a trusted Primary operation',
+        );
+      const role: unknown = Reflect.get(mutation.patch, 'role');
+      if (role !== 'primary' && role !== null)
+        throw new Error('A trusted Primary role patch must set or clear role');
+    }
+    return mutation;
+  });
+}
 
 export interface ChatStateV2RepositoryOptions extends Omit<
   ChatStateRepositoryOptions,
@@ -246,6 +369,18 @@ function scopeDrainingError(): Error {
   );
 }
 
+async function anyPathExists(paths: readonly string[]): Promise<boolean> {
+  for (const path of paths) {
+    try {
+      await stat(path);
+      return true;
+    } catch (error) {
+      if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
+    }
+  }
+  return false;
+}
+
 function isOperatingSystemFailure(error: unknown): boolean {
   let current: unknown = error;
   for (let depth = 0; depth < 8 && current instanceof Error; depth += 1) {
@@ -315,6 +450,8 @@ interface ScopeEntry {
   backend: ChatStateV2Backend;
   /** True once this backend has loaded canonical state or a checkpoint-only read. */
   backendResident: boolean;
+  /** Rechecked on every load; a later reservation may admit this UUID. */
+  absent?: boolean;
   visualStaging?: VisualStagingStore;
   lifecycle: ChatScopeLifecycle;
   loading?: Promise<void>;
@@ -361,6 +498,8 @@ interface ScopeEntry {
   legacyCleanupSettled?: boolean;
   /** The background sweep is loading or promoting this scope (CAN-7178). */
   sweepLoading?: boolean;
+  /** This residency reported the scope's set-aside legacy files (CAN-8009). */
+  setAsideReported?: boolean;
 }
 
 function hasVisualOwner(
@@ -913,11 +1052,30 @@ export class ChatStateV2Repository {
 
   /**
    * Remove a format 4 scope's legacy files once this residency has read its
-   * copy back. Failure only leaves them for the next load to try again.
+   * copy back. Failure only leaves them for the next load to try again. A
+   * scope whose unreadable legacy files were set aside is reported first,
+   * with the journal records its migration skipped (CAN-8009): the legacy
+   * files still on disk are what says it hasn't been, whether the sweep or an
+   * open promoted it, at the first attempt or a retry.
    */
   private async completeLegacyCleanup(entry: ScopeEntry): Promise<void> {
     if (entry.legacyCleanupSettled) return;
     try {
+      if (
+        !entry.setAsideReported &&
+        (await hasSetAsideFiles(entry.paths)) &&
+        (await entry.store.format()) === 'v4'
+      ) {
+        const lostRecords = await setAsideLostRecords(entry.paths);
+        if (lostRecords !== undefined) {
+          entry.setAsideReported = true;
+          this.sendFormat4Telemetry({
+            event: 'sweep_scope_quarantined',
+            lostRecords,
+            trigger: entry.sweepLoading === true ? 'sweep' : 'load',
+          });
+        }
+      }
       const { format4, refused } = await entry.store.completeLegacyCleanup();
       if (format4) entry.legacyCleanupSettled = refused === 0;
     } catch {
@@ -1381,6 +1539,14 @@ export class ChatStateV2Repository {
     const format4Promotion = this.options.format4Promotion;
     return new ChatStateV2Backend(store, {
       enableFormat4: this.options.enableFormat4,
+      assertImportKeepsPrimary: (entries, incomingIds, merge): void => {
+        const protectedTab = entries.find(
+          (tab) =>
+            isPrimaryProtectedTab(scope, tab) &&
+            (!merge || incomingIds.has(tab.id)),
+        );
+        if (protectedTab) throw new PrimaryChatProtectedError('delete');
+      },
       onFormat4Outcome: (outcome): void =>
         this.recordFormat4Outcome(store.directory, scope, outcome),
       ...(format4Promotion
@@ -1789,10 +1955,57 @@ export class ChatStateV2Repository {
         Array.from(entry.maintenanceDirtyChats),
       );
   }
-  private async load(scope: ChatScopeKey, entry: ScopeEntry): Promise<void> {
+  /**
+   * A custom Bot's chat state lives in its folder (CAN-7448): before a cold
+   * load (or the format 4 sweep) reads or writes it, the Bot must exist with
+   * the bots experiment on and no path of the store (its directory, its
+   * authority manifest, the legacy files) may reach through a link. A refusal leaves the scope
+   * unloaded, so it is not a sticky load error. Decided synchronously, so
+   * every other scope's load keeps its timing: no extra await.
+   */
+  private botScopeNeedsGuard(scope: ChatScopeKey, entry: ScopeEntry): boolean {
+    return (
+      isCustomBotProject(scope.projectId) &&
+      entry.lifecycle !== 'ready' &&
+      !entry.loading
+    );
+  }
+
+  private async guardBotScope(
+    scope: ChatScopeKey,
+    entry: ScopeEntry,
+  ): Promise<void> {
+    await guardBotStorage(scope.projectId, [
+      entry.store.directory,
+      entry.store.manifestPath,
+      entry.paths.tabs,
+      entry.paths.archives,
+      entry.paths.journal,
+    ]);
+  }
+
+  private async load(
+    scope: ChatScopeKey,
+    entry: ScopeEntry,
+    /** Archive capture keeps its store even when the row is already gone. */
+    initializeAbsent = false,
+  ): Promise<void> {
+    if (this.botScopeNeedsGuard(scope, entry))
+      await this.guardBotScope(scope, entry);
     if (entry.lifecycle === 'disposed' || entry.lifecycle === 'draining')
       throw scopeDrainingError();
     if (entry.lifecycle === 'ready') return;
+    if (!initializeAbsent && !(await this.canInitialize(entry))) {
+      entry.backend = new ChatStateV2Backend(entry.store, {
+        readOnlyEmpty: true,
+      });
+      entry.absent = true;
+      return;
+    }
+    if (entry.absent) {
+      entry.backend = this.createBackend(entry.store, scope);
+      entry.absent = false;
+    }
     // A failed recovery is sticky: re-running migration on every access would
     // repeat the same expensive, failing work. releaseScope is the retry.
     if (entry.loadError) throw entry.loadError;
@@ -2034,6 +2247,58 @@ export class ChatStateV2Repository {
     entry.pendingPublications -= 1;
     if (entry.pendingPublications === 0) this.restartIdleUnloadTimer(entry);
   }
+  private async canInitialize(entry: ScopeEntry): Promise<boolean> {
+    const type = getWorkspaceType(entry.scope.projectId);
+    if (type !== 'single-repo' && type !== 'multi-repo') return true;
+    if (await anyPathExists([entry.store.manifestPath, entry.store.directory]))
+      return true;
+    const { projectId, worktreeId } = entry.scope;
+    // A removal deletes the scope's storage before it removes the row, so a
+    // read in between must not recreate the store. Legacy files are still
+    // storage: the removal migrates them to delete their chats.
+    if (
+      (isWorkspaceTargetRemovalPending(projectId, worktreeId) ||
+        isWorkspaceTargetRemovalPending(
+          projectId,
+          worktreeIdForStorageKey(projectId, worktreeId),
+        )) &&
+      !(await anyPathExists([
+        entry.paths.tabs,
+        entry.paths.archives,
+        entry.paths.journal,
+      ]))
+    )
+      return false;
+    // The cached row answers a present worktree without a full list capture:
+    // the startup badge backfill loads every legacy scope (CAN-7148).
+    const cached =
+      worktreeRowFor(projectId, worktreeId) ??
+      worktreeRowFor(projectId, worktreeIdForStorageKey(projectId, worktreeId));
+    if (
+      cached &&
+      !isWorkspaceWorktreeRecentlyRemoved(
+        projectId,
+        cached.uuid,
+        cached.createdAt,
+      )
+    )
+      return true;
+    const read = await readWorkspaceWorktreesDetailed(projectId, {
+      persistRemovalCleanup: false,
+    });
+    if (
+      read.worktrees.some(
+        (row) =>
+          row.uuid === worktreeId ||
+          worktreeStorageKeyOfRow(row) === worktreeId,
+      )
+    )
+      return true;
+    if (read.authority === 'unreadable' || read.authority === 'partial')
+      throw new Error('Unable to verify chat worktree scope');
+    return false;
+  }
+
   private assertWritable(
     entry: ScopeEntry,
     allowDuringScopeDeletion = false,
@@ -2047,6 +2312,11 @@ export class ChatStateV2Repository {
       throw new Error('Chat state repository is draining');
     if (entry.deleting && !allowDuringScopeDeletion)
       throw new Error('Chat scope is being deleted');
+  }
+
+  /** After load(): a scope whose worktree row is gone stays read-only. */
+  private assertPresent(entry: ScopeEntry): void {
+    if (entry.absent) throw new Error('Chat scope is being deleted');
   }
 
   /** `startWait` times each commit from its publication reservation. */
@@ -2066,6 +2336,10 @@ export class ChatStateV2Repository {
       await this.load(scope, entry);
       return entry.backend.state(selection);
     });
+  }
+  /** Whether the last load found no storage and no worktree row for the scope. */
+  public isAbsentScope(scope: ChatScopeKey): boolean {
+    return this.entry(scope, false).absent === true;
   }
   public async getRevision(scope: ChatScopeKey): Promise<number> {
     const entry = this.entry(scope);
@@ -2112,6 +2386,7 @@ export class ChatStateV2Repository {
     return this.serialized(entry, async () => {
       this.assertWritable(entry);
       await this.load(scope, entry);
+      this.assertPresent(entry);
       const actual = (await entry.backend.load()).live.revision;
       if (expected !== undefined && expected !== actual)
         throw new ChatStateRevisionConflictError(expected, actual);
@@ -2178,6 +2453,7 @@ export class ChatStateV2Repository {
     return this.serialized(entry, async () => {
       this.assertWritable(entry);
       await this.load(scope, entry);
+      this.assertPresent(entry);
       const staging = entry.visualStaging;
       if (!staging) throw new Error('Visual staging is not initialized');
       const indexes = await entry.backend.load();
@@ -2231,19 +2507,119 @@ export class ChatStateV2Repository {
     options: ChatStateTransactionOptions,
     visualAdmission?: { resolveToolKey: VisualToolIdentityResolver },
   ): Promise<ChatStateCommit> {
-    const { onQueued, ...mutationOptions } = options;
+    const {
+      onQueued,
+      trustedPrimaryRoleChange,
+      allowPrimaryScopeDeletion,
+      ...mutationOptions
+    } = options;
     const entry = this.entry(scope);
     this.assertWritable(entry, options.allowDuringScopeDeletion);
     const tracked: typeof build = (current, revision, context) => {
-      const built = build(current, revision, context);
-      if (Array.isArray(built)) {
-        noteApprovalStateChanges(scope, current, built);
-        return built;
-      }
-      return built.then((mutations) => {
+      const admit = (built: ChatCoreMutation[]): ChatCoreMutation[] => {
+        const mutations = preparePrimaryRoleMutations(
+          current,
+          built,
+          trustedPrimaryRoleChange,
+        );
+        const containsRemoval = mutations.some(
+          (mutation) =>
+            mutation.type === 'tab.removed' ||
+            mutation.type === 'archive.removed',
+        );
+        const wholeScopeDeletion =
+          containsRemoval &&
+          allowPrimaryScopeDeletion === true &&
+          isWholeScopeRemoval(current, mutations) &&
+          isTombstonedBotPrimaryScope(scope.projectId, scope.worktreeId);
+        if (containsRemoval && !wholeScopeDeletion) {
+          const protectedLive = current.tabsFile.tabs.find(
+            (tab) =>
+              mutationRemovesTab(mutations, tab.id) &&
+              isPrimaryProtectedTab(scope, tab),
+          );
+          const protectedArchived = current.archivesFile.archived.find(
+            (entry) =>
+              mutationRemovesTab(mutations, entry.tab.id) &&
+              isPrimaryProtectedTab(scope, entry.tab),
+          );
+          if (protectedLive || protectedArchived)
+            throw new PrimaryChatProtectedError('delete');
+        }
+        // A replacement that turns a protected chat into a file tab removes
+        // the chat as surely as a tab.removed does.
+        if (
+          mutations.some(
+            (mutation) =>
+              mutation.type === 'tab.created' &&
+              mutation.tab.kind === 'file' &&
+              current.tabsFile.tabs.some(
+                (tab) =>
+                  tab.id === mutation.tab.id &&
+                  (tab.kind ?? 'chat') === 'chat' &&
+                  isPrimaryProtectedTab(scope, tab),
+              ),
+          )
+        )
+          throw new PrimaryChatProtectedError('delete');
+        if (
+          mutations.some(
+            (mutation) =>
+              (mutation.type === 'tab.created' &&
+                mutation.tab.autoArchive === true) ||
+              (mutation.type === 'tab.metadata_patched' &&
+                Object.prototype.hasOwnProperty.call(
+                  mutation.patch,
+                  'autoArchive',
+                ) &&
+                Reflect.get(mutation.patch, 'autoArchive') === true),
+          )
+        ) {
+          for (const mutation of mutations) {
+            if (
+              mutation.type === 'tab.created' &&
+              mutation.tab.autoArchive === true
+            ) {
+              const existing = current.tabsFile.tabs.find(
+                (tab) => tab.id === mutation.tab.id,
+              );
+              if (existing?.autoArchive === true) continue;
+              const protectedTarget = existing
+                ? isPrimaryProtectedTab(scope, existing)
+                : mutation.tab.role === 'primary' ||
+                  isRegistryPrimaryChat(
+                    scope.projectId,
+                    scope.worktreeId,
+                    mutation.tab.id,
+                  );
+              if (protectedTarget)
+                throw new PrimaryChatProtectedError('auto_archive');
+            }
+            if (
+              mutation.type === 'tab.metadata_patched' &&
+              Object.prototype.hasOwnProperty.call(
+                mutation.patch,
+                'autoArchive',
+              ) &&
+              Reflect.get(mutation.patch, 'autoArchive') === true
+            ) {
+              const existing = current.tabsFile.tabs.find(
+                (tab) => tab.id === mutation.tabId,
+              );
+              if (
+                existing &&
+                existing.autoArchive !== true &&
+                isPrimaryProtectedTab(scope, existing)
+              )
+                throw new PrimaryChatProtectedError('auto_archive');
+            }
+          }
+        }
         noteApprovalStateChanges(scope, current, mutations);
         return mutations;
-      });
+      };
+      const built = build(current, revision, context);
+      return Array.isArray(built) ? admit(built) : built.then(admit);
     };
     const turn = async (): Promise<{
       commit: ChatStateCommit;
@@ -2254,6 +2630,7 @@ export class ChatStateV2Repository {
     }> => {
       this.assertWritable(entry, options.allowDuringScopeDeletion);
       await this.load(scope, entry);
+      this.assertPresent(entry);
       const indexes = await entry.backend.load();
       if (
         options.expectedRevision !== undefined &&
@@ -2686,6 +3063,7 @@ export class ChatStateV2Repository {
           const entry = this.entry(scope);
           this.assertWritable(entry);
           await this.load(scope, entry);
+          this.assertPresent(entry);
           await noteBase();
           this.assertWritable(entry);
           return entry.backend.registerGeneration(...args);
@@ -2738,6 +3116,7 @@ export class ChatStateV2Repository {
       this.assertWritable(entry);
       // Replay must remain read-only even when no journal exists.
       await this.loadChildReadScope(scope, entry);
+      this.assertPresent(entry);
       this.assertWritable(entry);
       const baseRevision = await entry.backend.revision();
       const result = await entry.backend.appendDelegationReceipt(...args);
@@ -2769,6 +3148,7 @@ export class ChatStateV2Repository {
       }
       // Only a genuinely new settlement takes the existing load/promotion path.
       await this.load(scope, entry);
+      this.assertPresent(entry);
       this.assertWritable(entry);
       const revision = await entry.backend.revision();
       const result = await entry.backend.settleDelegationResult(input);
@@ -2790,6 +3170,7 @@ export class ChatStateV2Repository {
     const admitted = await this.serialized(entry, async () => {
       this.assertWritable(entry);
       await this.loadChildReadScope(scope, entry);
+      this.assertPresent(entry);
       const baseRevision = await entry.backend.revision();
       const result = await operation();
       const advance =
@@ -2821,6 +3202,8 @@ export class ChatStateV2Repository {
     scope: ChatScopeKey,
     entry: ScopeEntry,
   ): Promise<void> {
+    if (this.botScopeNeedsGuard(scope, entry))
+      await this.guardBotScope(scope, entry);
     if (await this.checkpointOnlyChildScope(entry)) {
       this.assertWritable(entry);
       if (entry.loadError) throw entry.loadError;
@@ -2936,6 +3319,7 @@ export class ChatStateV2Repository {
           if (existing !== undefined) return existing;
         }
         await this.load(scope, entry);
+        this.assertPresent(entry);
         await noteBase();
         this.assertWritable(entry);
         const current = await entry.backend.childStreamDescriptor(validated);
@@ -3104,6 +3488,7 @@ export class ChatStateV2Repository {
           return { committed: false, prepared };
         this.assertWritable(entry);
         await this.load(scope, entry);
+        this.assertPresent(entry);
         await noteBase();
         this.assertWritable(entry);
         await entry.backend.childStreamDescriptor(validated);
@@ -3321,6 +3706,7 @@ export class ChatStateV2Repository {
     const listed = await this.serialized(entry, async () => {
       this.assertWritable(entry);
       await this.load(scope, entry);
+      this.assertPresent(entry);
       const exists = await entry.backend.listsDelegationChat(chatId);
       if (exists) {
         this.clearIdleUnloadTimer(entry);
@@ -3424,6 +3810,27 @@ export class ChatStateV2Repository {
     return this.serialized(entry, async () => {
       await this.load(scope, entry);
       return entry.backend.search(request, signal);
+    });
+  }
+
+  public async visualReference(
+    scope: ChatScopeKey,
+    chatId: string,
+    match:
+      | { readonly messageId: string; readonly toolUseId: string }
+      | { readonly visualId: string },
+  ): Promise<
+    | {
+        messageId: string;
+        toolUseId: string;
+        reference: PersistedVisualReference;
+      }
+    | undefined
+  > {
+    const entry = this.entry(scope);
+    return this.serialized(entry, async () => {
+      await this.load(scope, entry);
+      return entry.backend.visualReference(chatId, match);
     });
   }
 
@@ -3604,7 +4011,7 @@ export class ChatStateV2Repository {
         return;
       }
       this.assertWritable(entry, allowDuringScopeDeletion);
-      await this.load(scope, entry);
+      await this.load(scope, entry, true);
       await entry.backend.flush();
       const current = await entry.backend.load();
       if (
@@ -3629,7 +4036,26 @@ export class ChatStateV2Repository {
     const { commit, published } = await this.serialized(entry, async () => {
       this.assertWritable(entry);
       await this.load(scope, entry);
+      this.assertPresent(entry);
       const journaled = entry.backend.isDeltaJournal();
+      const current = await entry.backend.load();
+      if (!current.recovery.mutationIds.includes(options.mutationId ?? '')) {
+        const incomingIds = new Set(
+          [
+            ...metadata.tabsFile.tabs,
+            ...metadata.archivesFile.archived.map((archive) => archive.tab),
+          ].map((tab) => tab.id),
+        );
+        const protectedTab = [
+          ...current.live.tabs,
+          ...current.archive.archived.map((archive) => archive.tab),
+        ].find(
+          (tab) =>
+            isPrimaryProtectedTab(scope, tab) &&
+            (!options.merge || incomingIds.has(tab.id)),
+        );
+        if (protectedTab) throw new PrimaryChatProtectedError('delete');
+      }
       markImportedApprovalState(scope, metadata);
       const result = await entry.backend.importScope(source, metadata, options);
       if (result.applied) await this.requestArtifactMaintenance(entry);
@@ -3660,6 +4086,7 @@ export class ChatStateV2Repository {
     throughMessageIds?: ChatStorageImportOptions['throughMessageIds'],
     beforePublish?: ChatStorageImportOptions['beforePublish'],
     preparePublish?: ChatStorageImportOptions['preparePublish'],
+    purpose: 'fork' | 'move' = 'move',
   ): Promise<void> {
     const source = this.entry(sourceScope);
     const destination = this.entry(destinationScope);
@@ -3674,6 +4101,38 @@ export class ChatStateV2Repository {
         this.assertWritable(source);
         await this.load(sourceScope, source);
         await this.load(destinationScope, destination);
+        const sourceIndexes = await source.backend.load();
+        const targetIds = new Set(
+          [
+            ...metadata.tabsFile.tabs,
+            ...metadata.archivesFile.archived.map((archive) => archive.tab),
+          ].map((tab) => tab.id),
+        );
+        const requestedSourceIds = new Set(
+          [
+            ...metadata.tabsFile.tabs,
+            ...metadata.archivesFile.archived.map((archive) => archive.tab),
+          ].map((tab) => sourceChatIds?.[tab.id] ?? tab.id),
+        );
+        const protectedSource = [
+          ...sourceIndexes.live.tabs,
+          ...sourceIndexes.archive.archived.map((archive) => archive.tab),
+        ].find(
+          (tab) =>
+            requestedSourceIds.has(tab.id) &&
+            isPrimaryProtectedTab(sourceScope, tab),
+        );
+        if (protectedSource) throw new PrimaryChatProtectedError(purpose);
+        const destinationIndexes = await destination.backend.load();
+        const protectedDestination = [
+          ...destinationIndexes.live.tabs,
+          ...destinationIndexes.archive.archived.map((archive) => archive.tab),
+        ].find(
+          (tab) =>
+            targetIds.has(tab.id) &&
+            isPrimaryProtectedTab(destinationScope, tab),
+        );
+        if (protectedDestination) throw new PrimaryChatProtectedError('delete');
         const journaled = destination.backend.isDeltaJournal();
         await source.backend.flush();
         const indexes = await source.backend.load();
@@ -3798,6 +4257,13 @@ export class ChatStateV2Repository {
         const changed = options.changedTabIds
           ? new Set(options.changedTabIds)
           : undefined;
+        const protectedReplacement = current.tabsFile.tabs.find((tab) => {
+          if (!isPrimaryProtectedTab(scope, tab)) return false;
+          if (authoritative || options.removedTabIds?.includes(tab.id) === true)
+            return true;
+          return false;
+        });
+        if (protectedReplacement) throw new PrimaryChatProtectedError('delete');
         const remaining = new Set(current.tabsFile.tabs.map((tab) => tab.id));
         for (const incomingTab of incoming.tabs) {
           remaining.delete(incomingTab.id);
@@ -3956,6 +4422,8 @@ export class ChatStateV2Repository {
     await this.serialized(entry, async () => {
       this.assertWritable(entry, options.allowDuringScopeDeletion);
       await this.load(scope, entry);
+      // An absent scope has nothing to flush; creating storage is not a flush.
+      if (entry.absent) return;
       await entry.backend.flush();
       if (entry.backend.pendingJournalRecords() === 0)
         this.clearJournalIdleTimer(entry);
@@ -4188,7 +4656,7 @@ export class ChatStateV2Repository {
       ) => Promise<string | undefined>;
     } = {},
   ): Promise<
-    | { readonly outcome: 'promoted'; readonly quarantined?: true }
+    | { readonly outcome: 'promoted' }
     | { readonly outcome: 'already_format4' }
     | { readonly outcome: 'held' }
     | { readonly outcome: 'withheld' }
@@ -4248,16 +4716,17 @@ export class ChatStateV2Repository {
         return held;
       let before: Awaited<ReturnType<ChatStorageV2['format']>>;
       try {
+        // The format read below opens the manifest before any load guard.
+        if (this.botScopeNeedsGuard(scope, entry))
+          await this.guardBotScope(scope, entry);
         before = await entry.store.format();
       } catch (cause) {
         return { outcome: 'failed', cause } as const;
       }
       if (before === 'v4') return { outcome: 'already_format4' } as const;
       if (entry.inFlightTurns !== 1 || admit?.() === false) return held;
-      const quarantined =
-        before === 'v1' &&
-        beforeLegacyLoad !== undefined &&
-        (await beforeLegacyLoad(entry.paths).catch(() => false));
+      if (before === 'v1' && beforeLegacyLoad !== undefined)
+        await beforeLegacyLoad(entry.paths).catch(() => false);
       loadedHere = true;
       entry.sweepLoading = true;
       try {
@@ -4281,10 +4750,7 @@ export class ChatStateV2Repository {
       } catch (cause) {
         return { outcome: 'failed', cause } as const;
       }
-      if (after === 'v4')
-        return quarantined
-          ? ({ outcome: 'promoted', quarantined: true } as const)
-          : ({ outcome: 'promoted' } as const);
+      if (after === 'v4') return { outcome: 'promoted' } as const;
       return entry.backend.allowsFormat4Promotion()
         ? ({ outcome: 'failed' } as const)
         : ({ outcome: 'withheld' } as const);

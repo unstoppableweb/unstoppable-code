@@ -216,31 +216,46 @@ function addMetric(target, key, entry) {
   if (entry) target[key] = entry;
 }
 
+/**
+ * A task a scenario marks `diagnostic: true` times a path only some builds
+ * take (one build's control or page rather than another's). Its timings are
+ * reported and compared when both runs have them, but they are not part of
+ * the timing-key set two runs must share to be comparable.
+ */
+function diagnosticMetric(entry) {
+  return entry ? { ...entry, diagnostic: true } : entry;
+}
+
 function taskMetrics(scenario, metrics) {
   const byKind = new Map();
+  const diagnosticKinds = new Set();
   for (const task of scenario.tasks ?? []) {
     if (task.status !== 'ok') continue;
     const existing = byKind.get(task.kind) ?? [];
     existing.push(task.durationMs);
     byKind.set(task.kind, existing);
+    if (task.diagnostic === true) diagnosticKinds.add(task.kind);
   }
   for (const [kind, durations] of byKind) {
     const summary = summarize(durations);
     const prefix = `${scenario.name}.task.${kind}`;
+    const mark = diagnosticKinds.has(kind)
+      ? diagnosticMetric
+      : (entry) => entry;
     addMetric(
       metrics,
       `${prefix}.p50_ms`,
-      metric(summary.p50, 'ms', `${kind} median duration`),
+      mark(metric(summary.p50, 'ms', `${kind} median duration`)),
     );
     addMetric(
       metrics,
       `${prefix}.p95_ms`,
-      metric(summary.p95, 'ms', `${kind} p95 duration`),
+      mark(metric(summary.p95, 'ms', `${kind} p95 duration`)),
     );
     addMetric(
       metrics,
       `${prefix}.max_ms`,
-      metric(summary.max, 'ms', `${kind} maximum duration`),
+      mark(metric(summary.max, 'ms', `${kind} maximum duration`)),
     );
   }
 
@@ -315,13 +330,38 @@ function timingMetrics(scenario, metrics) {
   }
 }
 
+/**
+ * The route-specific (diagnostic) task kinds a scenario record ran, sorted and
+ * comma-joined; empty when it ran none. Builds that reach the same screen by
+ * different routes record different ones.
+ */
+export function scenarioRoutes(scenario) {
+  return [
+    ...new Set(
+      (scenario.tasks ?? [])
+        .filter((task) => task.diagnostic === true)
+        .map((task) => task.kind),
+    ),
+  ]
+    .sort()
+    .join(',');
+}
+
 export function buildScenarioMetrics(scenario) {
   const metrics = {};
   const prefix = scenario.name;
+  // Wall time, quit time and the monitor summary span every probe the
+  // scenario ran, the route-specific (diagnostic) ones included. Stamp them
+  // with those routes so a comparison judges them only between runs that
+  // took the same ones. Launch metrics precede every probe, and task
+  // timings are already per route.
+  const routes = scenarioRoutes(scenario);
+  const routed = (entry) =>
+    entry && routes !== '' ? { ...entry, routes } : entry;
   addMetric(
     metrics,
     `${prefix}.wall_ms`,
-    metric(scenario.durationMs, 'ms', 'Complete scenario wall time'),
+    routed(metric(scenario.durationMs, 'ms', 'Complete scenario wall time')),
   );
   addMetric(
     metrics,
@@ -381,10 +421,12 @@ export function buildScenarioMetrics(scenario) {
   addMetric(
     metrics,
     `${prefix}.quit.exit_ms`,
-    metric(
-      scenario.quit?.exitMs,
-      'ms',
-      'App quit request to Electron main process exit',
+    routed(
+      metric(
+        scenario.quit?.exitMs,
+        'ms',
+        'App quit request to Electron main process exit',
+      ),
     ),
   );
   taskMetrics(scenario, metrics);
@@ -543,10 +585,14 @@ export function buildScenarioMetrics(scenario) {
     description,
     minRegressionAbsolute,
   ] of summaryMetrics) {
+    // Keystroke timings come only from the typing probe, which every build
+    // runs the same way (chats inside the cap), so they compare across
+    // routes; the rest of the summary spans the whole window.
+    const entry = metric(value, unit, description, minRegressionAbsolute);
     addMetric(
       metrics,
       `${prefix}.${suffix}`,
-      metric(value, unit, description, minRegressionAbsolute),
+      suffix.startsWith('renderer.key_') ? entry : routed(entry),
     );
   }
   return metrics;
@@ -571,6 +617,29 @@ export function performanceRunSucceeded(result) {
  * (`unresponsive`) launch still measured real timings; a failed one did not.
  */
 export const COMPARABLE_SAMPLE_STATUSES = Object.freeze(['ok', 'unresponsive']);
+
+/**
+ * The workload a scenario record measured. A scenario that changed what it
+ * measures states a `workloadVersion`: in its counters when it completes, and
+ * on the record when it stops at a paint timeout. A record without one comes
+ * from before versions existed, or from a scenario that never changed, and
+ * measured version 1.
+ */
+export function scenarioWorkloadVersion(scenario) {
+  return scenario.workloadVersion ?? scenario.counters?.workloadVersion ?? 1;
+}
+
+/**
+ * The work a scenario record measured, for comparing its counts: the
+ * workload version, then the routes it took when it took any
+ * (`v2+open_cowork_work_entry_from_more,scroll_cowork_more_page`). Two
+ * records with different identities counted different work under the same
+ * keys.
+ */
+export function scenarioWorkloadIdentity(scenario) {
+  const routes = scenarioRoutes(scenario);
+  return `v${scenarioWorkloadVersion(scenario)}${routes === '' ? '' : `+${routes}`}`;
+}
 
 /** Whether an artifact holds more than one sample of each scenario. */
 export function isRepeatedResult(result) {
@@ -623,8 +692,26 @@ export function aggregateSampleMetrics(result, sampleMetrics) {
         value !== null && sampleIsComparable(result, scenarioName, index),
     );
     if (samples.every((value) => value === null)) continue;
+    // A route-stamped metric (see buildScenarioMetrics) takes its routes from
+    // the samples its median uses, not from whichever sample came first.
+    // Samples that took different routes leave it mixed: never comparable.
+    const comparableEntries = entries.filter(
+      (entry, index) =>
+        Number.isFinite(entry?.value) &&
+        sampleIsComparable(result, scenarioName, index),
+    );
+    const { routes: firstRoutes, ...template } = entries.find(Boolean);
+    const routeSet = new Set(
+      comparableEntries.map((entry) => entry.routes ?? ''),
+    );
+    const routes = routeSet.size === 1 ? [...routeSet][0] : (firstRoutes ?? '');
     aggregated[key] = {
-      ...entries.find(Boolean),
+      ...template,
+      ...(routeSet.size > 1
+        ? { routesMixed: true }
+        : routes !== ''
+          ? { routes }
+          : {}),
       value:
         comparable.length > 0 ? roundMetric(percentile(comparable, 0.5)) : null,
       samples,

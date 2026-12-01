@@ -86,6 +86,12 @@ export interface AgentSessionOptions {
    * session's capability signature.
    */
   sharedConnectionWrites?: Readonly<Record<string, readonly string[]>>;
+  /**
+   * CAN-8019: the automation whose standing republish grant this turn holds
+   * (its own send only). Host state, read by the `shared_artifact.republish`
+   * port; part of the session's capability signature.
+   */
+  artifactRepublishAutomationId?: string;
   /** Host-private snapshot of this turn's successfully materialized home content. */
   inheritedCapabilityOverlay?: MaterializedCapabilityOverlay;
   /**
@@ -130,6 +136,13 @@ export interface AgentSessionOptions {
    */
   interfaceTools?: readonly InterfaceToolName[];
   appAdvisorRuntime?: AppAdvisorToolRuntime;
+  /**
+   * BOTS-25 phase 02c: a Bot chat session that started while the `bots`
+   * experiment was on gets SaveMemory, SearchMemory and ReadMemory. Set by
+   * the App Advisor chat service from its start-time record, never by other
+   * callers; absent means none.
+   */
+  appAdvisorMemoryTools?: boolean;
   pipelineEditorRuntime?: PipelineEditorToolRuntime;
   /**
    * Per-session AI Credits fallback routing decision (CAN-838). When
@@ -158,6 +171,8 @@ export interface AgentSessionOptions {
 }
 
 export interface AgentSessionSendOptions {
+  /** The dispatcher identified this particular send as direct interactive input. */
+  userInitiatedTurn?: boolean;
   /** Explicit selection plus the canonical host-owned attachment directory. */
   attachments?: { baseDir: string; paths: readonly string[] };
   /** Explicit user-authored sends only; continuations/automation default to false. */

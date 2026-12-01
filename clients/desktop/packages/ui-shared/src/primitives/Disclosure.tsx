@@ -446,7 +446,6 @@ export function DisclosureChevron({
  * - `section-chats`, `section-workspaces`: a sidebar section header, lit by
  *   the header around it.
  * - `sidebar-group`: a sidebar item group's header.
- * - `sidebar-row`: a row at the foot of a sidebar list.
  * - `tree`: the 16px chevron column of a tree row. It stays 16px on a touch
  *   screen, so foldable rows keep the height and indent of their siblings;
  *   an overlay grows the hit area to 44px wide instead. It reaches 22px
@@ -470,7 +469,6 @@ export type DisclosureToggleVariant =
   | 'section-chats'
   | 'section-workspaces'
   | 'sidebar-group'
-  | 'sidebar-row'
   | 'tree'
   | 'tree-icon'
   | 'row'
@@ -494,8 +492,6 @@ const DISCLOSURE_TOGGLE_CLASS: Readonly<
   'section-workspaces': `${SECTION_TOGGLE_CLASS} group-hover/workspaces:fg-secondary group-focus-within/workspaces:fg-secondary`,
   'sidebar-group':
     'focus-ring flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded text-left text-s font-normal fg-quaternary hover:fg-secondary group-focus-within/sidebar-item:fg-secondary pointer-coarse:h-11',
-  'sidebar-row':
-    'focus-ring flex h-7 w-full items-center gap-1.5 rounded-row px-1.5 text-left text-s font-normal fg-tertiary hover:bg-subtle hover:fg-primary pointer-coarse:h-11',
   tree: "focus-ring pointer-coarse:relative pointer-coarse:before:absolute pointer-coarse:before:-inset-y-3.5 pointer-coarse:before:-left-5.5 pointer-coarse:before:-right-1.5 pointer-coarse:before:content-[''] inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-sm fg-secondary hover:fg-primary",
   'tree-icon':
     'focus-ring pointer-coarse:min-h-11 pointer-coarse:min-w-11 flex rounded-sm fg-tertiary hover:fg-primary',

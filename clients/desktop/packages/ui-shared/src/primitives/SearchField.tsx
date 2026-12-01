@@ -35,9 +35,13 @@ import { Tooltip } from './Tooltip';
  * settings lists; `md` is the 32px field of a page search row, on the
  * subtle fill inside a hairline and filling its row (see
  * `PageSearchRow`); `lg` is the 44px
- * borderless header of a palette or picker.
+ * borderless header of a palette or picker. `rail` is the field at the head
+ * of a sidebar, over its rows: a sidebar row's 32px height and its type
+ * (`text-s`, 14px on a 20px line, regular), with the glyph and the text on
+ * the rows' own columns, so the field reads as one of the list (Daniil,
+ * 2026-11-27).
  */
-export type SearchFieldSize = 'sm' | 'md' | 'lg';
+export type SearchFieldSize = 'sm' | 'md' | 'lg' | 'rail';
 
 /**
  * The field's height, insets and type. A search field is a field, so it is
@@ -58,6 +62,10 @@ const FIELD_SIZE_CLASS: Record<SearchFieldSize, string> = {
   // The header of a surface that is itself the focus (a palette): no edge
   // and no focus ring of its own; the host draws the hairline under it.
   lg: 'h-11 gap-2.5 pl-4 pr-2 text-s',
+  // A sidebar row's geometry (`SIDEBAR_LIST_ITEM_CLASSNAME`: 32px, 8px
+  // inset, a 16px icon slot, 8px gap): the 14px glyph sits 9px in, where a
+  // row's 14px glyph sits in its slot, and the text starts at 32px.
+  rail: `h-8 gap-2.25 rounded-row pl-2.25 pr-1 text-s pointer-coarse:h-11 pointer-coarse:pr-1.5 ${FIELD_EDGE_CLASS} ${FIELD_FOCUS_WITHIN_CLASS}`,
 };
 
 /**
@@ -69,6 +77,7 @@ const FIELD_FILL_CLASS: Record<SearchFieldSize, string> = {
   sm: 'bg-transparent',
   md: 'bg-subtle',
   lg: 'bg-transparent',
+  rail: 'bg-transparent',
 };
 
 /** Clear's glyph: 12px in a page search row's field, 14px elsewhere. */
@@ -76,6 +85,7 @@ const CLEAR_ICON_SIZE: Record<SearchFieldSize, number> = {
   sm: 14,
   md: 12,
   lg: 14,
+  rail: 14,
 };
 
 /**
@@ -87,6 +97,7 @@ const BUTTON_NEST: Record<SearchFieldSize, FieldButtonNest> = {
   sm: 'field',
   md: 'field-md',
   lg: 'header',
+  rail: 'field-md',
 };
 
 /**
@@ -97,6 +108,7 @@ const SHORTCUT_NEST: Record<SearchFieldSize, KbdNest | undefined> = {
   sm: 'field',
   md: 'field-md',
   lg: undefined,
+  rail: 'field-md',
 };
 
 /**
@@ -109,6 +121,7 @@ const SHORTCUT_INSET_CLASS: Record<SearchFieldSize, string> = {
   sm: 'pr-0.75 pointer-coarse:pr-1.75',
   md: 'pr-0.75 pointer-coarse:pr-1.75',
   lg: 'pr-1.25',
+  rail: 'pr-0.75 pointer-coarse:pr-1.75',
 };
 
 export interface SearchFieldProps extends Omit<

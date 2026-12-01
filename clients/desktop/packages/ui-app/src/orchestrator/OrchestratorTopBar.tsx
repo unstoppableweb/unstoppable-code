@@ -4,6 +4,17 @@ import type { JSX, ReactNode } from 'react';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { MobileTopBarButton, Surface } from '@canopy/ui-shared/components';
 import { AppAdvisorIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+
+/**
+ * A custom Bot's own glyph and name in place of the Orchestrator's (BOTS-09,
+ * 02-product-and-ux.md › Bot workspace). The name is user text, so session
+ * replay masks it.
+ */
+export interface OrchestratorTopBarIdentity {
+  readonly name: string;
+  readonly glyph: ReactNode;
+}
 
 export interface OrchestratorTopBarProps {
   /** Window chrome reserves a native corner; content chrome sits in a pane. */
@@ -14,6 +25,8 @@ export interface OrchestratorTopBarProps {
   readonly mobile?: boolean;
   readonly onClose?: () => void;
   readonly testIdPrefix: string;
+  /** Omitted for the Orchestrator itself. */
+  readonly identity?: OrchestratorTopBarIdentity;
 }
 
 /** One title bar for the Orchestrator; native actions are injected by its host. */
@@ -25,7 +38,13 @@ export function OrchestratorTopBar({
   mobile = false,
   onClose,
   testIdPrefix: prefix,
+  identity,
 }: OrchestratorTopBarProps): JSX.Element {
+  const icon = identity?.glyph ?? (
+    <AppAdvisorIcon size="sm" className="shrink-0 fg-secondary" />
+  );
+  const title = identity?.name ?? ORCHESTRATOR_LABEL;
+  const titleMask = identity === undefined ? '' : ` ${REPLAY_MASK_CLASS}`;
   if (presentation === 'window') {
     return (
       <div className="flex min-h-10.75 shrink-0">
@@ -42,9 +61,12 @@ export function OrchestratorTopBar({
             data-testid={`${prefix}-top-bar-corner`}
           />
           <div className="electron-drag flex min-w-0 flex-1 items-center gap-1.5 px-3">
-            <AppAdvisorIcon size="sm" className="shrink-0 fg-secondary" />
-            <span className="select-none truncate text-xs font-medium fg-secondary">
-              {ORCHESTRATOR_LABEL}
+            {icon}
+            <span
+              className={`select-none truncate text-xs font-medium fg-secondary${titleMask}`}
+              data-testid={`${prefix}-top-bar-title`}
+            >
+              {title}
             </span>
           </div>
           <div className="electron-drag flex shrink-0 items-center gap-2 pr-2.25">
@@ -68,14 +90,16 @@ export function OrchestratorTopBar({
         className="min-w-0 flex-1 items-center"
       >
         {!mobile && controls}
-        <AppAdvisorIcon size="sm" className="shrink-0 fg-secondary" />
-        <span className="min-w-0 flex-1 truncate text-s font-medium fg-primary/80">
-          {ORCHESTRATOR_LABEL}
+        {icon}
+        <span
+          className={`min-w-0 flex-1 truncate text-s font-medium fg-primary/80${titleMask}`}
+        >
+          {title}
         </span>
         {mobile && (
           <MobileTopBarButton
             onClick={onClose}
-            aria-label={`Close ${ORCHESTRATOR_LABEL}`}
+            aria-label={`Close ${title}`}
             data-testid={`${prefix}-close`}
           >
             <span aria-hidden="true">✕</span>

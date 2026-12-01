@@ -15,6 +15,18 @@ import {
   botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
+import {
+  isBotPrimaryAlias,
+  resolveBotPrimaryAddress,
+} from '../bots/primary-chat';
+import {
+  captureBotEffectAdmission,
+  combineBotEffectAdmissions,
+  resolveBotEffectTarget,
+  runResolvedBotEffect,
+  type BotAdmissionCapture,
+  type BotEffectAdmission,
+} from '../bots/bot-effect-admission';
 import { isRetiredPlanChatScope } from '@canopy/desktop-shared/lib/retired-chat-scopes';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import {
@@ -71,8 +83,10 @@ export type ChatWatcherAccessDecision =
       accountEpoch: number;
       sourceOwner: ProjectOwnerContext | null;
       resourceIncarnation: string;
+      primaryAlias?: { alias: true; primaryRevision: number };
       /** Main-only, authorized scope for TranscriptReader's bound turn query. */
       context?: AuthorizedWatcherChatIdentity;
+      botAdmission?: BotEffectAdmission;
     }
   | { allowed: false; reason: ChatWatcherAvailability };
 
@@ -129,6 +143,7 @@ function sameOwner(
 }
 
 class AccountChangedDuringRead extends Error {}
+class PrimaryChangedDuringRead extends Error {}
 
 /** Every await drains already queued account transitions before using its result. */
 async function coherentRead<T>(
@@ -176,13 +191,72 @@ async function requireBotWorkspaceForProjectId(
   }
 }
 
-async function requireWatcherBotWorkspace(
+function assertBotLiveScope(
+  bot: { projectId: string; kind: string },
+  taskId?: string,
+): void {
+  if (taskId === COWORK_HOME_WORKTREE_ID) {
+    if (bot.kind !== 'custom')
+      throw new ChatWatcherAccessError('runtime_unavailable');
+    assertLiveScope(bot.projectId);
+    return;
+  }
+  assertLiveScope(bot.projectId, taskId);
+}
+
+type ResourceTargetSample = {
+  target: ResolvedChatWatcherTarget;
+  primaryRevision?: number;
+  taskMembershipId?: string;
+};
+
+function resolvePrimaryAliasTarget(
   target: ResolvedChatWatcherTarget,
-): Promise<void> {
-  if (target.kind === 'bot') {
-    await ensureBotRegistryLoaded?.();
-    requireBotWorkspace(target.address.botId);
-  } else await requireBotWorkspaceForProjectId(target.address.projectId);
+): ResourceTargetSample {
+  if (
+    target.kind !== 'bot' ||
+    !('chatId' in target.address) ||
+    !isBotPrimaryAlias(target.address.chatId)
+  )
+    return { target };
+
+  const resolution = resolveBotPrimaryAddress(target.address);
+  if (resolution.kind !== 'primary')
+    throw new ChatWatcherAccessError('runtime_unavailable');
+  return {
+    target: { kind: 'bot', address: resolution.address },
+    primaryRevision: resolution.primary.revision,
+    ...(target.address.taskId !== COWORK_HOME_WORKTREE_ID
+      ? { taskMembershipId: target.address.taskId }
+      : {}),
+  };
+}
+
+async function prepareResourceTarget(
+  target: ResolvedChatWatcherTarget,
+): Promise<ResourceTargetSample> {
+  if (target.kind === 'bot') await ensureBotRegistryLoaded?.();
+  const sample = resolvePrimaryAliasTarget(target);
+  if (sample.target.kind === 'bot')
+    requireBotWorkspace(sample.target.address.botId);
+  else await requireBotWorkspaceForProjectId(sample.target.address.projectId);
+  return sample;
+}
+
+function primaryTargetChanged(
+  first: ResourceTargetSample,
+  latest: ResourceTargetSample,
+): boolean {
+  if (
+    first.primaryRevision === undefined &&
+    latest.primaryRevision === undefined
+  )
+    return false;
+  return (
+    first.primaryRevision !== latest.primaryRevision ||
+    JSON.stringify(first.target.address) !==
+      JSON.stringify(latest.target.address)
+  );
 }
 
 type ResourceSnapshot = {
@@ -228,24 +302,29 @@ export function normalizeChatWatcherResourceIncarnation(
 
 /** Advisor bypasses caller owner policy, never canonical resource eligibility. */
 async function inspectResource(
-  target: ResolvedChatWatcherTarget,
+  sample: ResourceTargetSample,
   epoch: number,
 ): Promise<ResourceSnapshot> {
   recordWatcherInspectResource();
-  await requireWatcherBotWorkspace(target);
+  const { target } = sample;
   const { address } = target;
   if (target.kind === 'bot' && 'botId' in address) {
     const bot = requireBot(address.botId);
-    assertLiveScope(bot.projectId, address.taskId);
+    assertBotLiveScope(bot, address.taskId);
+    if (sample.taskMembershipId !== undefined)
+      assertLiveScope(bot.projectId, sample.taskMembershipId);
     await coherentRead(epoch, () => requireBotAccess(resourceCaller));
     let taskCreatedAt: string | undefined;
-    if (address.taskId !== undefined) {
+    const membershipTaskId =
+      sample.taskMembershipId ??
+      (address.taskId !== COWORK_HOME_WORKTREE_ID ? address.taskId : undefined);
+    if (membershipTaskId !== undefined) {
       const entries = await coherentRead(epoch, () => {
         recordWatcherAccessRead('registry.botEntries');
         return readBotEntries(bot.botId);
       });
       const entry = entries.find(
-        (candidate) => candidate.id === address.taskId,
+        (candidate) => candidate.id === membershipTaskId,
       );
       if (!entry || !isBotTaskEligible(entry))
         throw new ChatWatcherAccessError('runtime_unavailable');
@@ -272,7 +351,9 @@ async function inspectResource(
         snapshot,
       };
     }
-    assertLiveScope(bot.projectId, address.taskId);
+    if (sample.taskMembershipId !== undefined)
+      assertLiveScope(bot.projectId, sample.taskMembershipId);
+    assertBotLiveScope(bot, address.taskId);
     return {
       target,
       sourceOwner: null,
@@ -281,8 +362,11 @@ async function inspectResource(
         bot.botId,
         bot.projectId,
         address.taskId ?? null,
+        membershipTaskId ?? null,
         taskCreatedAt ?? null,
+        'chatId' in address ? address.chatId : null,
         context?.tab.createdAt ?? null,
+        sample.primaryRevision ?? null,
       ]),
       ...(context ? { context } : {}),
     };
@@ -301,9 +385,10 @@ async function inspectResource(
     throw new ChatWatcherAccessError('runtime_unavailable');
   if (project.type !== target.projectType)
     throw new ChatWatcherAccessError('migration_required');
-  let task: { id: string; createdAt?: string } | undefined;
-  const taskId = address.taskId;
-  if (taskId !== undefined) {
+  let taskCreatedAt: string | undefined;
+  const requestedTaskId = address.taskId;
+  if (requestedTaskId !== undefined) {
+    let task: { createdAt?: string } | undefined;
     if (project.type === 'cowork')
       task = (
         await coherentRead(epoch, () => {
@@ -312,30 +397,34 @@ async function inspectResource(
         })
       ).entries.find(
         (candidate) =>
-          candidate.id === taskId && isDiscoverableWorkEntry(candidate),
+          candidate.id === requestedTaskId &&
+          isDiscoverableWorkEntry(candidate),
       );
     else {
       const worktree = await coherentRead(epoch, () => {
         recordWatcherAccessRead('registry.worktrees');
-        return readProjectWorktree(address.projectId, taskId);
+        return readProjectWorktree(address.projectId, requestedTaskId);
       });
       task =
         worktree && isDiscoverableWorktree(worktree) ? worktree : undefined;
     }
     if (!task) throw new ChatWatcherAccessError('runtime_unavailable');
+    taskCreatedAt = task.createdAt;
   }
   let context: AuthorizedWatcherChatIdentity | undefined;
-  const authorizedTask = task;
-  if ('chatId' in address && address.taskId !== undefined && authorizedTask) {
+  const taskId = address.taskId;
+  if ('chatId' in address && taskId !== undefined) {
     const chatAddress = {
       projectId: address.projectId,
-      taskId: address.taskId,
+      taskId,
       chatId: address.chatId,
     };
     context = await coherentRead(epoch, () => {
       // Its one committed task snapshot read.
       recordWatcherAccessRead('taskSnapshot');
-      return resolveAuthorizedWatcherChat(chatAddress, project, authorizedTask);
+      return resolveAuthorizedWatcherChat(chatAddress, project, {
+        id: taskId,
+      });
     });
   }
   assertLiveScope(address.projectId, address.taskId);
@@ -349,7 +438,7 @@ async function inspectResource(
     binding: JSON.stringify([
       incarnation,
       address.taskId ?? null,
-      task?.createdAt ?? null,
+      taskCreatedAt ?? null,
       context?.tab.createdAt ?? null,
     ]),
     ...(context ? { context } : {}),
@@ -369,6 +458,26 @@ function failureReason(error: unknown): ChatWatcherAvailability {
   return 'runtime_unavailable';
 }
 
+export async function requireChatWatcherBotAccess(
+  recipient: TrustedChatWatcherRecipient,
+): Promise<void> {
+  try {
+    await requireBotAccess(callerFor(recipient));
+  } catch (error) {
+    throw new ChatWatcherAccessError(failureReason(error));
+  }
+}
+
+export async function captureChatWatcherBotAdmission(
+  recipient: TrustedChatWatcherRecipient,
+): Promise<BotAdmissionCapture> {
+  try {
+    return await captureBotEffectAdmission({ caller: callerFor(recipient) });
+  } catch (error) {
+    throw new ChatWatcherAccessError(failureReason(error));
+  }
+}
+
 /**
  * Current eligibility is sampled twice around caller policy. Comparing stable
  * resource facts catches owner/parent recreation without an account event;
@@ -380,31 +489,39 @@ export async function decideChatWatcherAccess(
   target: ResolvedChatWatcherTarget,
   evidence?: ChatWatcherEvidence,
 ): Promise<ChatWatcherAccessDecision> {
-  try {
-    await requireWatcherBotWorkspace(target);
-  } catch (error) {
-    return { allowed: false, reason: failureReason(error) };
-  }
-  // A routine account refresh invalidates the sample, not the durable event.
+  const effectTarget = resolveBotEffectTarget(target.address);
+  if (effectTarget.kind === 'unresolved')
+    return { allowed: false, reason: 'runtime_unavailable' };
+  const botScoped =
+    target.kind === 'bot' ||
+    isBotProjectId(target.address.projectId) ||
+    isBotProjectId(recipient.destination.projectId);
+  // Account refreshes and Primary handoffs invalidate one sample, not the
+  // durable event. A handoff retries against the new alias target.
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       const caller = callerFor(recipient);
-      const accountEpoch = await beginRead();
-      if (target.kind === 'bot')
-        await coherentRead(accountEpoch, () => requireBotAccess(caller));
-      const first = await inspectResource(target, accountEpoch);
+      const capture = botScoped
+        ? await captureChatWatcherBotAdmission(recipient)
+        : undefined;
+      const accountEpoch = capture?.access.accountEpoch ?? (await beginRead());
+      const firstSample = await prepareResourceTarget(target);
+      const first = await inspectResource(firstSample, accountEpoch);
       const owner = await coherentRead(accountEpoch, () =>
         getCallerOwner(caller),
       );
       if (
-        target.kind === 'project' &&
+        first.target.kind === 'project' &&
         caller.kind !== 'app_advisor' &&
         !sameOwner(owner, first.sourceOwner)
       )
         throw new ChatWatcherAccessError('owner_boundary');
-      if (target.kind === 'bot')
+      const latestSample = await prepareResourceTarget(target);
+      if (botScoped)
         await coherentRead(accountEpoch, () => requireBotAccess(caller));
-      const latest = await inspectResource(target, accountEpoch);
+      const latest = await inspectResource(latestSample, accountEpoch);
+      if (primaryTargetChanged(firstSample, latestSample))
+        throw new PrimaryChangedDuringRead();
       const latestOwner = await coherentRead(accountEpoch, () =>
         getCallerOwner(caller),
       );
@@ -414,9 +531,6 @@ export async function decideChatWatcherAccess(
         first.binding !== latest.binding
       )
         throw new ChatWatcherAccessError('runtime_unavailable');
-      // Recheck setting after resource awaits, so a revoked gate never enriches.
-      if (target.kind === 'bot')
-        await coherentRead(accountEpoch, () => requireBotAccess(caller));
       if (evidence) {
         if (!sameOwner(evidence.sourceOwner, latest.sourceOwner))
           throw new ChatWatcherAccessError('owner_boundary');
@@ -428,23 +542,81 @@ export async function decideChatWatcherAccess(
         )
           throw new ChatWatcherAccessError('migration_required');
       }
-      if (target.kind === 'bot')
+      const finalSample = await prepareResourceTarget(target);
+      if (primaryTargetChanged(latestSample, finalSample))
+        throw new PrimaryChangedDuringRead();
+      if (botScoped) await requireBotAccess(caller);
+      if (getWorkspaceContextService().accountEpoch() !== accountEpoch)
+        throw new AccountChangedDuringRead();
+      if (
+        finalSample.primaryRevision !== undefined &&
+        primaryTargetChanged(finalSample, resolvePrimaryAliasTarget(target))
+      )
+        throw new PrimaryChangedDuringRead();
+      if (finalSample.target.kind === 'bot') {
+        const bot = requireBot(finalSample.target.address.botId);
+        assertBotLiveScope(bot, finalSample.target.address.taskId);
+      } else
         assertLiveScope(
-          requireBot(target.address.botId).projectId,
-          target.address.taskId,
+          finalSample.target.address.projectId,
+          finalSample.target.address.taskId,
         );
-      else assertLiveScope(target.address.projectId, target.address.taskId);
-      return {
+      const admissions: BotEffectAdmission[] = [];
+      const destinationBotId = botIdForProjectId(
+        recipient.destination.projectId,
+      );
+      if (destinationBotId && capture) {
+        const destination = resolveBotPrimaryAddress({
+          botId: destinationBotId,
+          taskId: recipient.destination.worktreeId,
+          chatId: recipient.destination.chatId,
+        });
+        admissions.push(
+          capture.withBot(
+            destinationBotId,
+            destination.kind === 'primary' ? destination.primary : undefined,
+          ),
+        );
+      }
+      const address = finalSample.target.address;
+      if (capture && 'botId' in address) {
+        const primary =
+          'chatId' in address ? resolveBotPrimaryAddress(address) : undefined;
+        admissions.push(
+          capture.withBot(
+            address.botId,
+            primary?.kind === 'primary' ? primary.primary : undefined,
+          ),
+        );
+      } else if (capture && 'projectId' in address) {
+        const botId = botIdForProjectId(address.projectId);
+        if (botId) admissions.push(capture.withBot(botId));
+      }
+      const botAdmission = combineBotEffectAdmissions(admissions) ?? capture;
+      return await runResolvedBotEffect(effectTarget, botAdmission, () => ({
         allowed: true,
-        target: latest.target,
+        target: finalSample.target,
         sourceOwner: latest.sourceOwner,
         resourceIncarnation: latest.resourceIncarnation,
+        ...(finalSample.primaryRevision !== undefined
+          ? {
+              primaryAlias: {
+                alias: true,
+                primaryRevision: finalSample.primaryRevision,
+              },
+            }
+          : {}),
         ...(latest.context ? { context: latest.context } : {}),
         caller,
         accountEpoch,
-      };
+        ...(botAdmission ? { botAdmission } : {}),
+      }));
     } catch (error) {
-      if (error instanceof AccountChangedDuringRead) continue;
+      if (
+        error instanceof AccountChangedDuringRead ||
+        error instanceof PrimaryChangedDuringRead
+      )
+        continue;
       return { allowed: false, reason: failureReason(error) };
     }
   }
@@ -454,40 +626,73 @@ export async function decideChatWatcherAccess(
 /** Resolves main-owned project type and verifies the complete live parent chain. */
 export async function resolveChatWatcherTarget(
   entry: CanonicalChatWatcherEntry,
+  recipient?: TrustedChatWatcherRecipient,
 ): Promise<ResolvedChatWatcherTarget> {
-  try {
-    const entryTarget = entry.target;
-    if ('botId' in entryTarget) {
-      await ensureBotRegistryLoaded?.();
-      requireBotWorkspace(entryTarget.botId);
-    } else await requireBotWorkspaceForProjectId(entryTarget.projectId);
-    const epoch = await beginRead();
-    let target: ResolvedChatWatcherTarget;
-    if ('projectId' in entryTarget) {
-      const project = await coherentRead(epoch, () => {
-        recordWatcherAccessRead('identity');
-        return requireAuthorizedProjectIdentity(
-          entryTarget.projectId,
-          resourceCaller,
-        );
-      });
-      target = {
-        kind: 'project',
-        projectType: project.type,
-        address: entryTarget,
-      };
-    } else target = { kind: 'bot', address: entryTarget };
-    const first = await inspectResource(target, epoch);
-    const latest = await inspectResource(target, epoch);
-    if (
-      first.binding !== latest.binding ||
-      !sameOwner(first.sourceOwner, latest.sourceOwner)
-    )
-      throw new ChatWatcherAccessError('runtime_unavailable');
-    return target;
-  } catch (error) {
-    throw new ChatWatcherAccessError(failureReason(error));
+  const entryTarget = entry.target;
+  const botScoped =
+    'botId' in entryTarget || isBotProjectId(entryTarget.projectId);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      if (botScoped && recipient) await requireChatWatcherBotAccess(recipient);
+      const epoch = await beginRead();
+      let target: ResolvedChatWatcherTarget;
+      if ('projectId' in entryTarget) {
+        const project = await coherentRead(epoch, () => {
+          recordWatcherAccessRead('identity');
+          return requireAuthorizedProjectIdentity(
+            entryTarget.projectId,
+            resourceCaller,
+          );
+        });
+        target = {
+          kind: 'project',
+          projectType: project.type,
+          address: entryTarget,
+        };
+      } else target = { kind: 'bot', address: entryTarget };
+      const firstSample = await prepareResourceTarget(target);
+      const first = await inspectResource(firstSample, epoch);
+      const latestSample = await prepareResourceTarget(target);
+      const latest = await inspectResource(latestSample, epoch);
+      if (primaryTargetChanged(firstSample, latestSample))
+        throw new PrimaryChangedDuringRead();
+      if (
+        first.binding !== latest.binding ||
+        !sameOwner(first.sourceOwner, latest.sourceOwner)
+      )
+        throw new ChatWatcherAccessError('runtime_unavailable');
+      const finalSample = await prepareResourceTarget(target);
+      if (primaryTargetChanged(latestSample, finalSample))
+        throw new PrimaryChangedDuringRead();
+      if (botScoped && recipient) {
+        await requireChatWatcherBotAccess(recipient);
+        if (getWorkspaceContextService().accountEpoch() !== epoch)
+          throw new AccountChangedDuringRead();
+        if (
+          primaryTargetChanged(finalSample, resolvePrimaryAliasTarget(target))
+        )
+          throw new PrimaryChangedDuringRead();
+      }
+      return target;
+    } catch (error) {
+      if (
+        error instanceof PrimaryChangedDuringRead ||
+        error instanceof AccountChangedDuringRead
+      )
+        continue;
+      if (
+        botScoped &&
+        recipient &&
+        !(
+          error instanceof ChatWatcherAccessError &&
+          error.reason === 'advisor_access_disabled'
+        )
+      )
+        await requireChatWatcherBotAccess(recipient);
+      throw new ChatWatcherAccessError(failureReason(error));
+    }
   }
+  throw new ChatWatcherAccessError('runtime_unavailable');
 }
 
 /**

@@ -110,14 +110,14 @@ function readObserverConfig(workspaceId: string): Promise<WorkspaceConfigFile> {
 async function collectWorktreeCheckouts(
   workspaceId: string,
   workspaceKind: 'single-repo' | 'multi-repo',
-  worktree: Pick<WorktreeData, 'id' | 'branchName'>,
+  worktree: Pick<WorktreeData, 'uuid' | 'branchName'>,
 ): Promise<DesktopBranchCheckout[]> {
-  const worktreePath = getWorkspaceWorktreeDir(workspaceId, worktree.id);
+  const worktreePath = getWorkspaceWorktreeDir(workspaceId, worktree.uuid);
   if (workspaceKind === 'single-repo') {
     return [
       {
         workspaceId,
-        worktreeId: worktree.id,
+        worktreeId: worktree.uuid,
         fileRootId: workspaceId,
         repoPath: worktreePath,
         persistedBranchName: worktree.branchName,
@@ -131,7 +131,7 @@ async function collectWorktreeCheckouts(
     readObserverConfig,
   ).catch((error: unknown) => {
     logMainProcessWarn('Worktree branch watcher repos unavailable', {
-      key: `${workspaceId}/${worktree.id}`,
+      key: `${workspaceId}/${worktree.uuid}`,
       error: describeError(error),
     });
     return [];
@@ -139,7 +139,7 @@ async function collectWorktreeCheckouts(
   // Child repos of a multi-repo worktree keep no branch of their own.
   return repoEntries.map((repo) => ({
     workspaceId,
-    worktreeId: worktree.id,
+    worktreeId: worktree.uuid,
     repoId: repo.repoId,
     fileRootId: repo.repoId,
     repoPath: repo.repoPath,
@@ -195,7 +195,7 @@ async function listCheckouts(
       if (worktree.setupPhase === 'git-pending') {
         pendingWorktrees.push({
           workspaceId: item.id,
-          worktreeId: worktree.id,
+          worktreeId: worktree.uuid,
         });
         continue;
       }
@@ -235,7 +235,7 @@ function createDesktopPorts(
     listCheckouts: () => listCheckouts(dispatcher),
     listReadyWorktreeCheckouts: (target: BranchReadyWorktree) =>
       collectWorktreeCheckouts(target.workspaceId, target.workspaceKind, {
-        id: target.worktreeId,
+        uuid: target.worktreeId,
         branchName: target.branchName,
       }),
     readStartBranch: async (checkout) =>

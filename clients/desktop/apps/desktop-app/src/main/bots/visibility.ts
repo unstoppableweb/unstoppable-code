@@ -46,7 +46,8 @@ export function createBotVisibility(dependencies: BotVisibilityDependencies): {
   }
 
   async function readVisibleBots(): Promise<BotRecord[]> {
-    await dependencies.store.load();
+    // A read never changes the disk; a writer load does the recovery.
+    await dependencies.store.loadForRead();
     const enabled = dependencies.isEnabled();
     const records = dependencies.store
       .snapshot()
@@ -96,4 +97,21 @@ export async function readVisibleBot(botId: string): Promise<BotRecord> {
 
 export function projectVisible(record: BotRecord): Promise<BotRecord> {
   return mainBotVisibility().projectVisible(record);
+}
+
+/**
+ * The calling Bot's pinned project ids, in pin order, for its own
+ * `projects.list` (BOTS-05 P3). None with the `bots` experiment off, for a
+ * Bot no longer visible, or when the registry cannot be read: the listing
+ * then keeps its plain order.
+ */
+export async function readBotPinnedProjectIds(
+  botId: string,
+): Promise<string[]> {
+  if (!isBotsExperimentEnabled()) return [];
+  try {
+    return (await readVisibleBot(botId)).pins.map((pin) => pin.projectId);
+  } catch {
+    return [];
+  }
 }

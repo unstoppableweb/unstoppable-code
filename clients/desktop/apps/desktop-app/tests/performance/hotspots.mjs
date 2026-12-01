@@ -1,6 +1,6 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { TraceMap, originalPositionFor } from '@jridgewell/trace-mapping';
 
 const IGNORED_FUNCTIONS = new Set([
@@ -23,8 +23,55 @@ const ATTRIBUTED_RUNTIME_FUNCTIONS = new Set([
 ]);
 const MAX_ATTRIBUTED_APPLICATION_DEPTH = 6;
 
-function generatedFilePath(url) {
+function insideRoot(root, candidate) {
+  const relative = path.relative(root, candidate);
+  return (
+    relative !== '' &&
+    relative !== '..' &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
+}
+
+function insideCanonicalRoot(root, candidate) {
   try {
+    return insideRoot(realpathSync(root), realpathSync(candidate));
+  } catch {
+    return false;
+  }
+}
+
+function generatedFilePath(url, generatedOutputRoot) {
+  try {
+    if (url.toLowerCase().startsWith('app-renderer:')) {
+      if (!generatedOutputRoot) return null;
+      const origin = 'app-renderer://bundle';
+      if (!url.toLowerCase().startsWith(`${origin}/`)) return null;
+      const parsed = new URL(url);
+      if (
+        parsed.protocol !== 'app-renderer:' ||
+        parsed.hostname !== 'bundle' ||
+        parsed.port ||
+        parsed.username ||
+        parsed.password
+      )
+        return null;
+      const rawPath = url.slice(origin.length).split(/[?#]/)[0];
+      if (parsed.pathname !== rawPath) return null;
+      const segments = rawPath.slice(1).split('/').map(decodeURIComponent);
+      if (
+        segments.length > 16 ||
+        segments.some(
+          (segment) => !/^[A-Za-z0-9_][A-Za-z0-9._~@+-]*$/.test(segment),
+        )
+      )
+        return null;
+      const outputRoot = realpathSync(generatedOutputRoot);
+      const rendererRoot = realpathSync(path.join(outputRoot, 'renderer'));
+      if (!insideRoot(outputRoot, rendererRoot)) return null;
+      const generatedPath = realpathSync(path.join(rendererRoot, ...segments));
+      return insideRoot(rendererRoot, generatedPath) ? generatedPath : null;
+    }
     if (url.startsWith('file:')) return fileURLToPath(url.split(/[?#]/)[0]);
   } catch {
     return null;
@@ -32,11 +79,43 @@ function generatedFilePath(url) {
   return path.isAbsolute(url) ? url : null;
 }
 
-function createSourceMapper() {
+function isRejectedGeneratedFrame(url, generatedOutputRoot) {
+  const generatedPath = generatedFilePath(url, generatedOutputRoot);
+  if (url.toLowerCase().startsWith('app-renderer:')) {
+    return generatedPath === null;
+  }
+  if (!generatedOutputRoot || !generatedPath) return false;
+
+  const outputRoot = path.resolve(generatedOutputRoot);
+  const candidate = path.resolve(generatedPath);
+  const inNamespace = (root, target) =>
+    target === root || insideRoot(root, target);
+  let generatedCandidate = inNamespace(outputRoot, candidate);
+  let canonicalRoot;
+  try {
+    canonicalRoot = realpathSync(outputRoot);
+  } catch {
+    return generatedCandidate;
+  }
+  generatedCandidate ||= inNamespace(canonicalRoot, candidate);
+  let canonicalCandidate;
+  try {
+    canonicalCandidate = realpathSync(candidate);
+  } catch {
+    return generatedCandidate;
+  }
+  generatedCandidate ||= inNamespace(canonicalRoot, canonicalCandidate);
+  return generatedCandidate && !insideRoot(canonicalRoot, canonicalCandidate);
+}
+
+function createSourceMapper(mapFiles, generatedOutputRoot) {
   const cache = new Map();
   return (frame) => {
-    const generatedPath = generatedFilePath(frame.url ?? '');
-    if (!generatedPath) return null;
+    const generatedPath = generatedFilePath(
+      frame.url ?? '',
+      generatedOutputRoot,
+    );
+    if (!generatedPath || generatedPath.endsWith('.jsc')) return null;
     const directMapPath = `${generatedPath}.map`;
     const mapPath = existsSync(directMapPath)
       ? directMapPath
@@ -44,39 +123,77 @@ function createSourceMapper() {
           path.dirname(generatedPath),
           `${path.basename(generatedPath).replace(/^_/, '')}.map`,
         );
+    if (frame.url.toLowerCase().startsWith('app-renderer:')) {
+      try {
+        if (
+          !insideRoot(
+            realpathSync(path.join(generatedOutputRoot, 'renderer')),
+            realpathSync(mapPath),
+          )
+        )
+          return null;
+      } catch {
+        if (!mapFiles.has(mapPath)) {
+          mapFiles.set(mapPath, existsSync(mapPath) ? 'unreadable' : 'missing');
+        }
+        return null;
+      }
+    }
     if (!cache.has(mapPath)) {
       if (!existsSync(mapPath)) {
         cache.set(mapPath, null);
+        mapFiles.set(mapPath, 'missing');
       } else {
         try {
           cache.set(
             mapPath,
-            new TraceMap(JSON.parse(readFileSync(mapPath, 'utf8'))),
+            new TraceMap(
+              JSON.parse(readFileSync(mapPath, 'utf8')),
+              pathToFileURL(mapPath).href,
+            ),
           );
+          mapFiles.set(mapPath, 'available');
         } catch {
           cache.set(mapPath, null);
+          mapFiles.set(mapPath, 'unreadable');
         }
       }
     }
     const map = cache.get(mapPath);
     if (!map) return null;
-    const original = originalPositionFor(map, {
-      line: Math.max(1, (frame.lineNumber ?? 0) + 1),
-      column: Math.max(0, frame.columnNumber ?? 0),
-    });
-    if (!original.source) return null;
+    let original;
+    let source;
+    try {
+      original = originalPositionFor(map, {
+        line: Math.max(1, (frame.lineNumber ?? 0) + 1),
+        column: Math.max(0, frame.columnNumber ?? 0),
+      });
+      source = original.source?.startsWith('file:')
+        ? fileURLToPath(original.source)
+        : original.source;
+    } catch {
+      cache.set(mapPath, null);
+      mapFiles.set(mapPath, 'unreadable');
+      return null;
+    }
+    if (!source) return null;
     return {
       functionName: original.name || frame.functionName || '(anonymous)',
-      url: original.source,
+      url: source,
       line: original.line,
       column: original.column === null ? null : original.column + 1,
       mapped: true,
+      sourceMapPath: mapPath,
     };
   };
 }
 
-function normalizeFrame(frame, sourceMapper) {
-  const mapped = sourceMapper(frame);
+function normalizeFrame(frame, sourceMapper, generatedOutputRoot) {
+  const rejectedGenerated = isRejectedGeneratedFrame(
+    frame.url ?? '',
+    generatedOutputRoot,
+  );
+  const mapped = rejectedGenerated ? null : sourceMapper?.(frame);
   if (mapped) return mapped;
   return {
     functionName: frame.functionName || '(anonymous)',
@@ -86,30 +203,34 @@ function normalizeFrame(frame, sourceMapper) {
       ? frame.columnNumber + 1
       : null,
     mapped: false,
+    rejectedGenerated,
   };
 }
 
-function classifyFrame(frame) {
+function classifyFrame(frame, generatedOutputRoot) {
   const location = frame.url.replaceAll('\\', '/');
-  if (
-    location.includes('/apps/') ||
-    location.includes('/packages/') ||
-    location.includes('/.cache/brand/')
-  ) {
-    return 'application';
-  }
   if (
     location.includes('/node_modules/') ||
     /\/vendor-[^/]+\.js/.test(location)
   ) {
     return 'dependency';
   }
+  if (frame.rejectedGenerated) return 'runtime';
+  const generatedPath = generatedFilePath(frame.url, generatedOutputRoot);
   if (
     !frame.mapped &&
-    location.includes('/out-e2e/') &&
-    !/\/vendor-[^/]+\.js/.test(location)
+    (generatedOutputRoot
+      ? generatedPath && insideCanonicalRoot(generatedOutputRoot, generatedPath)
+      : location.includes('/out-e2e/'))
   ) {
     return 'application-unmapped';
+  }
+  if (
+    location.includes('/apps/') ||
+    location.includes('/packages/') ||
+    location.includes('/.cache/brand/')
+  ) {
+    return 'application';
   }
   return 'runtime';
 }
@@ -120,6 +241,8 @@ function hotspotKey(frame) {
     frame.url,
     frame.line ?? '',
     frame.column ?? '',
+    frame.category,
+    frame.mapped,
   ].join('\u0000');
 }
 
@@ -219,15 +342,35 @@ function summarizeRuntimeCallerPaths({
 
 export function summarizeCpuProfile(
   profile,
-  { processName, limit = 20, samplingIntervalUs = null },
+  {
+    processName,
+    limit = 20,
+    samplingIntervalUs = null,
+    generatedOutputRoot = null,
+  },
 ) {
-  const sourceMapper = createSourceMapper();
+  const mapFiles = new Map();
+  const sourceMapper = createSourceMapper(mapFiles, generatedOutputRoot);
   const normalizedNodes = new Map(
-    (profile.nodes ?? []).map((node) => {
-      const frame = normalizeFrame(node.callFrame, sourceMapper);
-      return [node.id, { ...frame, category: classifyFrame(frame) }];
-    }),
+    (profile.nodes ?? []).map((node) => [
+      node.id,
+      normalizeFrame(node.callFrame, sourceMapper, generatedOutputRoot),
+    ]),
   );
+  // A later lookup can invalidate a map used by an earlier node. Settle all
+  // map states before any frame contributes attribution or caller ancestry.
+  for (const node of profile.nodes ?? []) {
+    const tentative = normalizedNodes.get(node.id);
+    const frame =
+      tentative.sourceMapPath &&
+      mapFiles.get(tentative.sourceMapPath) === 'unreadable'
+        ? normalizeFrame(node.callFrame, null, generatedOutputRoot)
+        : tentative;
+    normalizedNodes.set(node.id, {
+      ...frame,
+      category: classifyFrame(frame, generatedOutputRoot),
+    });
+  }
   const samples = profile.samples ?? [];
   const deltas = profile.timeDeltas ?? [];
   const byFrame = new Map();
@@ -273,9 +416,18 @@ export function summarizeCpuProfile(
     (total, entry) => total + entry.selfUs,
     0,
   );
+  const generatedUs = generated.reduce(
+    (total, entry) => total + entry.selfUs,
+    0,
+  );
+  const negativeDeltas = deltas.filter((delta) => delta < 0);
 
   return {
     process: processName,
+    sampleCount: samples.length,
+    negativeDeltaCount: negativeDeltas.length,
+    negativeDeltaTotalMs:
+      negativeDeltas.reduce((total, delta) => total + delta, 0) / 1_000,
     samplingIntervalUs,
     durationMs:
       Number.isFinite(profile.endTime) && Number.isFinite(profile.startTime)
@@ -286,6 +438,16 @@ export function summarizeCpuProfile(
     applicationSelfPercent:
       sampledUs === 0 ? 0 : (applicationUs / sampledUs) * 100,
     sourceMappedFrames: ranked.filter((entry) => entry.mapped).length,
+    sourceMapFiles: Object.fromEntries(
+      ['available', 'missing', 'unreadable'].map((status) => [
+        status,
+        [...mapFiles.values()].filter((value) => value === status).length,
+      ]),
+    ),
+    generatedUnmappedFrames: generated.length,
+    generatedUnmappedSelfMs: generatedUs / 1_000,
+    generatedUnmappedSelfPercent:
+      sampledUs === 0 ? 0 : (generatedUs / sampledUs) * 100,
     topApplication: application.slice(0, limit).map(toPublic),
     topGenerated: generated.slice(0, limit).map(toPublic),
     topOverall: ranked.slice(0, limit).map(toPublic),
@@ -382,6 +544,7 @@ export function renderHotspotMarkdown({
   scenarioName,
   summaries,
   benchmarkContext,
+  cpuProfiles,
 }) {
   const sections = [
     `# Performance triage: ${scenarioName}`,
@@ -389,12 +552,36 @@ export function renderHotspotMarkdown({
     'This is a diagnostic replay. Profiler overhead means its timings must not replace the clean benchmark result.',
     ...renderBenchmarkSignal(benchmarkContext),
   ];
+  if (cpuProfiles) {
+    for (const [processName, capture] of Object.entries(cpuProfiles)) {
+      sections.push(
+        '',
+        `${processName}: profiler started ${capture.profilerStarted}, profile received ${capture.profileReceived}, ${capture.sampleCount ?? 'unavailable'} samples.`,
+      );
+    }
+  }
   for (const summary of summaries) {
     sections.push(
       '',
       `## ${summary.process}`,
       '',
-      `Profiled ${summary.sampledMs.toFixed(1)} ms at ${summary.samplingIntervalUs ?? 'unknown'} µs intervals; application self samples account for ${summary.applicationSelfPercent.toFixed(1)}% of profiled time.`,
+      `The received profile contains ${summary.sampleCount} samples at ${summary.samplingIntervalUs ?? 'unknown'} µs intervals.`,
+      '',
+      `Shares use ${summary.sampledMs.toFixed(1)} ms of positive-clamped sampled time. These shares are not CPU utilization.`,
+      '',
+      `Negative time deltas: ${summary.negativeDeltaCount}, totaling ${summary.negativeDeltaTotalMs.toFixed(3)} ms.`,
+      '',
+      `Source-mapped sampled frames: ${summary.sourceMappedFrames}. Application source-path self time: ${summary.applicationSelfMs.toFixed(1)} ms (${summary.applicationSelfPercent.toFixed(1)}%).`,
+      '',
+      `Generated-unmapped application frames: ${summary.generatedUnmappedFrames}, with ${summary.generatedUnmappedSelfMs.toFixed(1)} ms self time (${summary.generatedUnmappedSelfPercent.toFixed(1)}%).`,
+      '',
+      `Matching source map files: ${summary.sourceMapFiles.available} available, ${summary.sourceMapFiles.missing} missing, ${summary.sourceMapFiles.unreadable} unreadable.`,
+      ...(summary.sourceMapFiles.available === 0
+        ? [
+            '',
+            'No matching source maps are available. Unmapped application work can still consume sampled time.',
+          ]
+        : []),
       '',
       '### Application hot paths',
       '',

@@ -11,6 +11,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { isCustomBotWriteAdmitted } from './bot-write-admission';
 import { isOneWindowEnabled } from '../oneWindowStore';
 import { withRequiredPipelineEditorSkill } from '@canopy/desktop-shared/lib/pipeline-editor-tools';
 import { canNavigateToWorktreeFromSidebarItems } from '@/lib/worktreeNavigation';
@@ -108,9 +109,11 @@ export function withRequiredPluginSelectionsForTarget(
  * Returns true when this renderer is allowed to persist/mutate the
  * canonical chat state for `(projectId, worktreeId)`. For non-Bot targets
  * this is always true; for Bot targets only the Bot renderer
- * (`__chatStoreSurface === 'app-advisor'`) may write. The main renderer falls
- * through to in-memory-only nav-status
- * derivation when this returns false.
+ * (`__chatStoreSurface === 'app-advisor'`), which hosts every Bot, may
+ * write. It writes for the default Bot always, and for a custom Bot only
+ * while that Bot is active and the Bots Labs experiment is on (BOTS-09): an
+ * unknown, archived or deleted Bot fails closed. The main renderer falls
+ * through to in-memory-only nav-status derivation when this returns false.
  */
 export function isSentinelWriteAllowed(
   projectId: string,
@@ -118,7 +121,9 @@ export function isSentinelWriteAllowed(
   worktreeId: string,
 ): boolean {
   if (!isBotProjectId(projectId)) return true;
-  return __chatStoreSurface === 'app-advisor';
+  if (__chatStoreSurface !== 'app-advisor') return false;
+  if (projectId === APP_ADVISOR_PROJECT_ID) return true;
+  return isCustomBotWriteAdmitted(projectId);
 }
 
 export function isReadOnlyAppAdvisorMirrorTarget(

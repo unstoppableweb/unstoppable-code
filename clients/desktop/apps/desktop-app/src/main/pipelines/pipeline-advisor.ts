@@ -34,6 +34,7 @@ import {
   runHelperThroughWorker,
   linkHelperAbort,
 } from '../helper-runs/helper-runs';
+import { thinkingLevelForChosenModel } from '@canopy/desktop-shared/lib/model-thinking-preference';
 import { sendToWindow } from '../lib/window-send';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { isModelBlockedByStoredPolicy } from '../lib/model-policy-state';
@@ -395,9 +396,11 @@ export class PipelineAdvisorService {
         pipelineStartedAt: active.getState().started_at,
         provider: resolvedHarness,
         model,
-        thinkingLevel: normalizeThinkingForProvider(
+        // Settings no longer offers this level, so the saved value is the
+        // default; clamp it here to what the chosen model supports.
+        thinkingLevel: thinkingLevelForChosenModel(
+          model,
           preferences.pipelineAdvisorThinkingLevel,
-          resolvedHarness,
         ),
         lastUpdatedAt: new Date().toISOString(),
       };

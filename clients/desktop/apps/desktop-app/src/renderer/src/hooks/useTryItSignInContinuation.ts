@@ -1,3 +1,4 @@
+import { saveChatPluginSelections } from '@/lib/chatPluginSelectionSave';
 import {
   useCallback,
   useEffect,
@@ -23,6 +24,7 @@ import type {
   ChatTabPluginSelections,
 } from '@canopy/desktop-shared/types';
 import { isConclusiveAccountRead } from '@canopy/desktop-shared/lib/canopy-cloud-account-read';
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import {
   tryItAccountKey,
   useTryItAccount,
@@ -49,6 +51,7 @@ import {
   type CloudConnectGateContext,
 } from '@/stores/cloudConnectGateStore';
 import { useChatStore } from '@/stores/chatStore';
+import { useProjectsStore } from '@/stores/projectsStore';
 import {
   queueDesktopTryItSelectionUpdate,
   runDesktopTryItContinuation,
@@ -122,6 +125,24 @@ export function findGuestTryItLaunch(
   return findAccountTryItLaunch(target, capabilities, 'guest', read);
 }
 
+/** Whether a saved worktree ID names the target's current worktree row. */
+function namesTargetWorktree(
+  target: DesktopTryItTarget,
+  savedWorktreeId: string,
+): boolean {
+  if (savedWorktreeId === target.worktreeId) return true;
+  const project = useProjectsStore
+    .getState()
+    .projects.find((candidate) => candidate.id === target.projectId);
+  const row =
+    project && project.type !== 'cowork'
+      ? project.worktrees.find((entry) => entry.uuid === target.worktreeId)
+      : undefined;
+  return (
+    row !== undefined && isSavedReferenceOfWorktreeRow(row, savedWorktreeId)
+  );
+}
+
 function findAccountTryItLaunch(
   target: DesktopTryItTarget,
   capabilities: readonly TryItCapability[],
@@ -134,7 +155,7 @@ function findAccountTryItLaunch(
     if (
       launch?.chatId === target.chatId &&
       launch.location?.projectId === target.projectId &&
-      launch.location.worktreeId === target.worktreeId
+      namesTargetWorktree(target, launch.location.worktreeId)
     )
       return launch;
   }
@@ -163,7 +184,7 @@ export async function bindTryItContinuation(
   if (
     record?.requestId !== requestId ||
     record.host?.projectId !== target.projectId ||
-    record.host.worktreeId !== target.worktreeId
+    !namesTargetWorktree(target, record.host.worktreeId)
   )
     return;
   const selections = (): ChatTabPluginSelections | null => {
@@ -190,7 +211,7 @@ export async function bindTryItContinuation(
           const before = selections();
           if (!before) return;
           const pluginSelections = resolve(before);
-          await window.api.chat.updatePlugins({ ...target, pluginSelections });
+          await saveChatPluginSelections({ ...target, pluginSelections });
           if (!(await canContinue())) return;
           const latest = selections();
           if (!latest) return;

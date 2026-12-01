@@ -7,6 +7,7 @@ import {
   type CoreItemStoreRelocateRequest,
   type CoreItemStoreRelocationDestination,
 } from '@canopy/core-runtime/node/worktree/item-store';
+import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { removePersistedWorktreeDataDirectory } from '@canopy/desktop-shared/node/lib/worktree-data-cleanup';
 import type { installChatPayloads } from './archived-container-restore';
 import { getWorktreeDataRootDir } from './paths';
@@ -150,7 +151,12 @@ const electronItemStoreHost: CoreItemStoreHost<ElectronItemStorePlan> = {
       );
     if (target.scope === 'worktree') {
       const root = getWorktreeDataRootDir(target.workspaceId);
-      const directory = join(root, target.worktreeId);
+      // Resolved once here, inside the caller's captured keys, so the
+      // verification, the lifecycle adoption and the removal share one path.
+      const directory = join(
+        root,
+        worktreeStorageKey(target.workspaceId, target.worktreeId),
+      );
       // App-managed chat workspaces live under app-workspaces/, not
       // workspaces/ — the resolved root keeps their metadata reclaimable.
       await withLinuxWorktreeRemovalVerification(directory, () =>
@@ -159,6 +165,7 @@ const electronItemStoreHost: CoreItemStoreHost<ElectronItemStorePlan> = {
           target.worktreeId,
           {
             worktreeDataRootDir: root,
+            worktreeDataTargetPath: directory,
             removeTree: lifecycleTreeRemoval(directory, removeTreeWithoutAsar),
           },
         ),

@@ -23,6 +23,14 @@
  * unit-testable without rendering the overlay.
  */
 
+/**
+ * Marks content Settings keeps in the document without showing it: a page
+ * left behind, a page still arriving, and the picture of the page being left
+ * (`SettledPageSwap`). A page kept that way can hold the same `data-testid`
+ * as the page on screen, so a target is never taken from inside it.
+ */
+export const SETTINGS_OFFSCREEN_ATTRIBUTE = 'data-settings-offscreen';
+
 export interface BeginSettingsScrollTargetOptions {
   /** Fired once, at hold release or retry give-up. */
   onConsume: () => void;
@@ -81,9 +89,13 @@ export function beginSettingsScrollTarget(
   };
 
   const findTarget = (): HTMLElement | null =>
-    document.querySelector<HTMLElement>(
-      `[data-testid="${escapeAttributeValue(testId)}"]`,
-    );
+    Array.from(
+      document.querySelectorAll<HTMLElement>(
+        `[data-testid="${escapeAttributeValue(testId)}"]`,
+      ),
+    ).find(
+      (match) => match.closest(`[${SETTINGS_OFFSCREEN_ATTRIBUTE}]`) === null,
+    ) ?? null;
 
   const holdCentered = (found: HTMLElement): void => {
     let target = found;

@@ -1,3 +1,4 @@
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { withOptionalCodex } from '../codex/codex-executable-availability';
 import { z } from 'zod';
@@ -23,9 +24,11 @@ import {
   type InstalledItemRecord,
   type ParkedCodexPlugin,
 } from './installed-item-status-service';
+import { scopePluginSelections } from './scope-plugin-selections';
 import { pruneInstalledItemRefs } from './installed-item-ref-prune';
 import { notifyInstalledItemsChanged } from './installed-item-events';
 import { logMainProcessError } from '../lib/main-process-logging';
+import { getWorkspaceScopingContext } from '../lib/workspace-context-service';
 import {
   readPreferencesFile,
   updatePreferencesFile,
@@ -56,12 +59,20 @@ import {
 } from '../plugins/codex-marketplace-service';
 import { loadSkills, removeSkillForContext } from '../skills/skill-service';
 import { isBuiltinSourceId } from '../skills/paths';
-import { filterStoredSkillContexts } from '../skills/skill-install-context';
+import {
+  assertStoredSkillContext,
+  filterStoredSkillContexts,
+} from '../skills/skill-install-context';
 import {
   readCollectionIndex,
+  readCollectionIndexForContext,
   readCollectionConfig,
+  readCollectionConfigForContext,
+  readLocalCollectionSnapshot,
   saveCollectionConfig,
+  saveCollectionConfigForContext,
   deleteCollectionConfig,
+  deleteCollectionConfigForContext,
 } from '../collections/collection-store';
 import { accountMcpConnectionsEnabled } from '../mcp/account-catalog';
 import {
@@ -130,6 +141,7 @@ async function accountConnections(): Promise<
 
 async function records(
   pluginMutationTarget?: InstalledItemRef,
+  context?: WorkspaceContext | null,
 ): Promise<InstalledItemRecord[]> {
   const cache = await catalog();
   canonicalMarketplaces = cache.marketplaces;
@@ -269,7 +281,7 @@ async function records(
   const skills = loadSkills();
   if (!skills.success || !skills.data)
     throw new Error(skills.error ?? 'Installed skills are unavailable.');
-  for (const skill of await filterStoredSkillContexts(skills.data)) {
+  for (const skill of await filterStoredSkillContexts(skills.data, context)) {
     const ref = {
       kind: 'skill',
       sourceId: skill.sourceId,
@@ -285,7 +297,8 @@ async function records(
         : {}),
     });
   }
-  for (const collection of (await readCollectionIndex()).collections) {
+  for (const collection of (await readCollectionIndexForContext(context))
+    .collections) {
     const ref = { kind: 'collection', collectionId: collection.id } as const;
     result.set(installedItemKey(ref), { ref, enabled: true, removable: true });
   }
@@ -323,6 +336,7 @@ async function records(
           serverId: connection.serverKey,
           configId: connection.configId,
         },
+        accountConnection: connection,
         enabled: connection.enabled !== false,
         removable: editable,
         ...(!editable
@@ -334,7 +348,10 @@ async function records(
   return Array.from(result.values());
 }
 
-async function restoreCodex(record: ParkedCodexPlugin): Promise<void> {
+async function restoreCodex(
+  record: ParkedCodexPlugin,
+  validateCurrent?: () => Promise<void>,
+): Promise<void> {
   // Re-read and compare the exact provider identity and version before installing.
   const listed = await listCodexPlugins();
   const marketplace = listed.marketplaces.find((entry) =>
@@ -362,11 +379,14 @@ async function restoreCodex(record: ParkedCodexPlugin): Promise<void> {
       'The saved Codex source or version is unavailable. The plugin remains Disabled.',
     );
   if (!plugin.installed)
-    await installCodexPlugin({
-      pluginName: record.pluginName,
-      marketplacePath: record.marketplacePath,
-      remoteMarketplaceName: record.remoteMarketplaceName,
-    });
+    await installCodexPlugin(
+      {
+        pluginName: record.pluginName,
+        marketplacePath: record.marketplacePath,
+        remoteMarketplaceName: record.remoteMarketplaceName,
+      },
+      validateCurrent,
+    );
   const actual = await listCodexPlugins();
   if (
     !actual.marketplaces.some((entry) =>
@@ -381,8 +401,25 @@ async function restoreCodex(record: ParkedCodexPlugin): Promise<void> {
     throw new Error('Codex has not restored the saved plugin.');
 }
 
+/** Companion installs only need identity, including a pending plugin removal. */
+export async function listInstalledPluginRefs(): Promise<
+  Extract<InstalledItemRef, { kind: 'plugin' }>[]
+> {
+  const installed = await records();
+  const pending =
+    (await readPreferencesFile()).pendingInstalledItemUninstalls ?? [];
+  return [
+    ...installed.flatMap(({ ref }) => (ref.kind === 'plugin' ? [ref] : [])),
+    ...pending.flatMap(({ target }) =>
+      target.kind === 'plugin' ? [target] : [],
+    ),
+  ];
+}
+
 export const installedItemService = createInstalledItemStatusService({
+  hostScope: () => getWorkspaceScopingContext() ?? null,
   readPreferences: readPreferencesFile,
+  scopeSelections: scopePluginSelections,
   updatePreferences: updatePreferencesFile,
   list: records,
   deviceServerIds: () => deviceServerIds,
@@ -393,12 +430,13 @@ export const installedItemService = createInstalledItemStatusService({
   parkCodex: uninstallCodexPlugin,
   restoreCodex,
   logError: logMainProcessError,
-  async setMcpEnabled(ref, enabled) {
+  async setMcpEnabled(ref, enabled, validateCurrent) {
     if (ref.kind === 'mcp-config') {
       await setRemoteControlMcpConfigEnabled(
         ref.serverId,
         ref.configId,
         enabled,
+        validateCurrent,
       );
       return;
     }
@@ -408,23 +446,27 @@ export const installedItemService = createInstalledItemStatusService({
       !(await accountMcpConnectionsEditable())
     )
       throw new Error('Account connection editing is unavailable.');
-    const connection = await updateAccountMcpConnection(ref.connectionId, {
-      enabled,
-    });
+    const connection = await updateAccountMcpConnection(
+      ref.connectionId,
+      { enabled },
+      validateCurrent,
+    );
     if ((connection.enabled !== false) !== enabled)
       throw new Error(
         'The account connection did not apply the enabled state.',
       );
   },
-  async remove(record) {
+  async remove(record, context, validateCurrent) {
     const ref = record.ref;
     switch (ref.kind) {
       case 'plugin': {
         // Attempt every owned facet. Retain cache and references until every provider succeeds.
         const outcomes = await Promise.allSettled([
-          ...(record.claudeIds ?? []).map(uninstallClaudeInstalledItem),
+          ...(record.claudeIds ?? []).map((id) =>
+            uninstallClaudeInstalledItem(id, validateCurrent),
+          ),
           ...(record.codex
-            ? [uninstallCodexPlugin(record.codex.pluginId)]
+            ? [uninstallCodexPlugin(record.codex.pluginId, validateCurrent)]
             : []),
         ]);
         const failures = outcomes.filter(
@@ -434,24 +476,45 @@ export const installedItemService = createInstalledItemStatusService({
           throw new Error(
             'Some provider installations remain. Retry Uninstall to remove them.',
           );
-        await removeInstalledPluginCache(ref.marketplaceId, ref.pluginName);
+        await removeInstalledPluginCache(
+          ref.marketplaceId,
+          ref.pluginName,
+          validateCurrent,
+        );
         return;
       }
       case 'skill': {
         const outcome = await removeSkillForContext(
           ref.sourceId,
           ref.skillName,
+          context ?? undefined,
+          validateCurrent,
         );
         if (!outcome.success) throw new Error(outcome.error);
         return;
       }
       case 'collection':
-        await deleteCollectionConfig(ref.collectionId);
+        if (context)
+          await deleteCollectionConfigForContext(
+            ref.collectionId,
+            context,
+            validateCurrent,
+          );
+        else
+          await deleteCollectionConfig(
+            ref.collectionId,
+            undefined,
+            validateCurrent,
+          );
         return;
       case 'account-mcp': {
         if (!(await accountMcpConnectionsEditable()))
           throw new Error('Account connection removal is unavailable.');
-        const outcome = await removeAccountMcpConnection(ref.connectionId);
+        const outcome = await removeAccountMcpConnection(
+          ref.connectionId,
+          {},
+          validateCurrent,
+        );
         if (!outcome.removed)
           throw new Error('The account connection could not be removed.');
         return;
@@ -462,24 +525,29 @@ export const installedItemService = createInstalledItemStatusService({
         );
     }
   },
-  async removeDeviceServer(serverId) {
+  async removeDeviceServer(serverId, options) {
     const { uninstallInstalledDeviceMcpServer } =
       await import('../ipc/mcp-servers');
-    await uninstallInstalledDeviceMcpServer(serverId);
+    await uninstallInstalledDeviceMcpServer(serverId, options);
   },
   async confirmDeviceServerAbsent(serverId) {
     const { confirmInstalledDeviceMcpServerAbsent } =
       await import('../ipc/mcp-servers');
     return confirmInstalledDeviceMcpServerAbsent(serverId);
   },
-  async resumeDeviceRemoval(serverId, recovery) {
-    const { forceMcpRemovalThroughCore } =
-      await import('../canopy-runtime/mcp-removal-dispatch');
-    return forceMcpRemovalThroughCore({
+  async reconcileAbsentDeviceServer(serverId, validateCurrent) {
+    const { reconcileInstalledDeviceMcpServerAbsent } =
+      await import('../ipc/mcp-servers');
+    return reconcileInstalledDeviceMcpServerAbsent(serverId, validateCurrent);
+  },
+  async resumeDeviceRemoval(serverId, recovery, validateCurrent) {
+    const { resumeInstalledDeviceMcpServerRemoval } =
+      await import('../ipc/mcp-servers');
+    return resumeInstalledDeviceMcpServerRemoval(
       serverId,
-      mode: 'preserve-evidence',
-      recoveryId: recovery.recoveryId,
-    });
+      recovery.recoveryId,
+      validateCurrent,
+    );
   },
   async reconcileDeviceRemoval(serverId, recovery, reconcile) {
     const { mcpConfigRepository } = await import('../mcp/config-store');
@@ -489,8 +557,15 @@ export const installedItemService = createInstalledItemStatusService({
       reconcile,
     );
   },
-  async assertAbsent(ref) {
+  async assertAbsent(ref, context) {
     if (ref.kind === 'skill') {
+      if (context)
+        await assertStoredSkillContext(
+          `${ref.sourceId}/${ref.skillName}`,
+          undefined,
+          undefined,
+          context,
+        );
       const installed = loadSkills();
       if (
         !installed.success ||
@@ -507,6 +582,16 @@ export const installedItemService = createInstalledItemStatusService({
     if (ref.kind === 'collection') {
       if (!/^[a-f0-9-]+$/.test(ref.collectionId))
         throw new Error('Invalid collection id.');
+      if (context) {
+        if (
+          (await readLocalCollectionSnapshot(ref.collectionId, context)) !==
+          null
+        )
+          throw new Error(
+            'Installed item is unavailable in the current account context.',
+          );
+        return;
+      }
       const exists = await stat(getCollectionConfigFilePath(ref.collectionId))
         .then(() => true)
         .catch((error: unknown) => {
@@ -524,7 +609,7 @@ export const installedItemService = createInstalledItemStatusService({
         );
     }
   },
-  async prune(refs, target) {
+  async prune(refs, target, validateCurrent, context) {
     const expandedRefs = refs.flatMap<InstalledItemRef>((ref) => {
       if (ref.kind !== 'plugin') return [ref];
       const marketplace = canonicalMarketplaces.find(
@@ -551,20 +636,40 @@ export const installedItemService = createInstalledItemStatusService({
       ];
     });
     for (const ref of expandedRefs) {
-      await updatePreferencesFile((current) => {
+      await updatePreferencesFile(async (current) => {
         const next = structuredClone(current);
         pruneInstalledItemRefs(next, ref);
+        await validateCurrent?.();
         // Keep curated seeding receipts: an explicit uninstall is not first-run setup.
         return next;
       });
       await pruneSelectionRefsForInstalledItem(ref, {
         strictWorkspaceDiscovery: target.kind === 'mcp-server',
+        validateCurrent,
       });
       if (ref.kind !== 'collection')
-        for (const row of (await readCollectionIndex()).collections) {
-          const file = await readCollectionConfig(row.id);
+        for (const row of (context
+          ? await readCollectionIndexForContext(context)
+          : await readCollectionIndex()
+        ).collections) {
+          const file = context
+            ? await readCollectionConfigForContext(row.id, context)
+            : await readCollectionConfig(row.id);
           if (file && pruneInstalledItemRefs(file.collection, ref))
-            await saveCollectionConfig(file.collection);
+            await (context
+              ? saveCollectionConfigForContext(
+                  file.collection,
+                  context,
+                  undefined,
+                  {
+                    expectedRevision: file.collection.revision,
+                    assertCurrent: validateCurrent,
+                  },
+                )
+              : saveCollectionConfig(file.collection, undefined, {
+                  expectedRevision: file.collection.revision,
+                  assertCurrent: validateCurrent,
+                }));
         }
     }
     // One Add for every harness (CAN-6816): an uninstalled plugin or skill
@@ -574,8 +679,10 @@ export const installedItemService = createInstalledItemStatusService({
     const { forgetItemHarnessInstalls } =
       await import('../plugins/harness-install-runtime');
     for (const ref of refs)
-      if (ref.kind === 'plugin' || ref.kind === 'skill')
+      if (ref.kind === 'plugin' || ref.kind === 'skill') {
+        await validateCurrent?.();
         await forgetItemHarnessInstalls(ref);
+      }
   },
   async publish(target) {
     try {

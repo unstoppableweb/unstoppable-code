@@ -6,16 +6,15 @@ import {
 } from './edit-coordination';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  lstat,
   mkdir,
-  open,
   readdir,
   realpath,
   rename,
+  stat,
   unlink,
   writeFile,
 } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type {
   LocalMemoryDocument,
   LocalMemoryFileSummary,
@@ -25,6 +24,12 @@ import {
   assertMemoryScopeLockHeld,
   isMemoryMarkdownFileName,
   isMemoryPathContained,
+  openContainedMemoryFile,
+  assertMemoryAccessContained,
+  assertMemoryPathContained,
+  isBotMemoryScopeDir,
+  isMemoryAccessContained,
+  MemoryPathNotContainedError,
 } from '@canopy/memory-store/memory-files';
 import { redactMemoryContent } from '@canopy/memory-consolidation/redaction';
 import {
@@ -55,16 +60,6 @@ function revision(content: string): string {
   return createHash('sha256').update(content).digest('hex');
 }
 
-function inside(root: string, path: string): boolean {
-  const rel = relative(root, path);
-  return (
-    rel !== '' &&
-    rel !== '..' &&
-    !rel.startsWith(`..${sep}`) &&
-    !isAbsolute(rel)
-  );
-}
-
 class ExcludedMemoryFileError extends Error {}
 
 async function safePath(scopeDir: string, fileKey: string): Promise<string> {
@@ -76,22 +71,27 @@ async function safePath(scopeDir: string, fileKey: string): Promise<string> {
     )
   )
     throw new ExcludedMemoryFileError('Invalid memory file.');
-  const root = await realpath(scopeDir);
   const lexical = resolve(scopeDir, fileKey);
-  const actual = await realpath(lexical);
-  if (
-    !inside(root, actual) ||
-    (await lstat(lexical)).isSymbolicLink() ||
-    (await realpath(
-      join(scopeDir, fileKey === 'MEMORY.md' ? '.' : fileKey.split('/')[0]),
-    )) !== resolve(root, fileKey === 'MEMORY.md' ? '.' : fileKey.split('/')[0])
-  )
-    throw new ExcludedMemoryFileError('Memory links cannot be edited.');
-  return actual;
+  try {
+    // The Explorer never follows a link, in any scope: a linked file, a
+    // relinked `topics` or `inbox` folder, or a path that leads outside the
+    // folder. A Bot scope's own storage checks run inside this one.
+    await assertMemoryPathContained(scopeDir, lexical);
+  } catch (error) {
+    if (error instanceof MemoryPathNotContainedError) {
+      if (isBotMemoryScopeDir(scopeDir)) throw error;
+      // As before the Bot scope, a link that leads nowhere fails as the
+      // missing file (or link loop) it is; a link that resolves is refused.
+      await realpath(lexical);
+      throw new ExcludedMemoryFileError('Memory links cannot be edited.');
+    }
+    throw error;
+  }
+  return lexical;
 }
 
-async function readBounded(path: string): Promise<string> {
-  const handle = await open(path, 'r');
+async function readBounded(scopeDir: string, path: string): Promise<string> {
+  const handle = await openContainedMemoryFile(scopeDir, path);
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > MAX_FILE_BYTES)
@@ -179,8 +179,8 @@ export function deviceLabelFromProbeHead(
 }
 
 /** Reads at most the first 4 KiB of a memory file. */
-async function readProbeHead(path: string): Promise<string> {
-  const handle = await open(path, 'r');
+async function readProbeHead(scopeDir: string, path: string): Promise<string> {
+  const handle = await openContainedMemoryFile(scopeDir, path);
   try {
     const buffer = Buffer.alloc(MEMORY_SUMMARY_PROBE_BYTES);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
@@ -202,6 +202,7 @@ function hasErrorCode(error: unknown, code: string): boolean {
 export async function listLocalMemoryFiles(
   scopeDir: string,
 ): Promise<LocalMemoryFileSummary[]> {
+  await assertMemoryAccessContained(scopeDir, scopeDir);
   const folders: string[] = [];
   for (const folder of ['topics', 'inbox']) {
     if (await isMemoryPathContained(scopeDir, join(scopeDir, folder)))
@@ -211,6 +212,7 @@ export async function listLocalMemoryFiles(
   const candidates = ['MEMORY.md'];
   for (const folder of folders) {
     try {
+      await assertMemoryAccessContained(scopeDir, join(scopeDir, folder));
       const entries = await readdir(join(scopeDir, folder), {
         withFileTypes: true,
       });
@@ -231,9 +233,9 @@ export async function listLocalMemoryFiles(
   for (const fileKey of candidates.sort()) {
     try {
       const path = await safePath(scopeDir, fileKey);
-      const stat = await lstat(path);
-      if (!stat.isFile()) continue;
-      const head = await readProbeHead(path);
+      const info = await stat(path);
+      if (!info.isFile()) continue;
+      const head = await readProbeHead(scopeDir, path);
       const inbox = fileKey.startsWith('inbox/');
       const title = titleFromProbeHead(head, { inbox });
       const excerpt = excerptFromProbeHead(head, {
@@ -249,8 +251,8 @@ export async function listLocalMemoryFiles(
             : fileKey.startsWith('topics/')
               ? 'topic'
               : 'inbox',
-        modifiedAt: stat.mtime.toISOString(),
-        sizeBytes: stat.size,
+        modifiedAt: info.mtime.toISOString(),
+        sizeBytes: info.size,
         ...(title === undefined ? {} : { title }),
         ...(excerpt === undefined ? {} : { excerpt }),
         ...(source === undefined ? {} : { source }),
@@ -281,7 +283,10 @@ export async function readLocalMemoryDocument(
 ): Promise<LocalMemoryDocument> {
   await safePath(scopeDir, fileKey);
   await backfillMemoryScopeBeforeRead(scopeDir);
-  const content = await readBounded(await safePath(scopeDir, fileKey));
+  const content = await readBounded(
+    scopeDir,
+    await safePath(scopeDir, fileKey),
+  );
   return {
     ...(await parseMemoryDocumentInWorker(fileKey, content)),
     markdown: bodyMarkdown(content),
@@ -296,7 +301,14 @@ export async function readLocalMemoryDocument(
 export type LocalMemoryWriteTarget = Pick<
   ResolvedLocalMemoryScope,
   'dir' | 'accountId'
->;
+> & {
+  /**
+   * Runs under the scope's write lock right before the write commits; a
+   * rejection leaves the file as it was. A Bot scope checks its admission
+   * here (CAN-8146).
+   */
+  beforeCommit?: () => Promise<void>;
+};
 
 function writeTarget(
   target: string | LocalMemoryWriteTarget,
@@ -317,7 +329,7 @@ export function mutateLocalMemoryItem(
   const scopeDir = target.dir;
   return withMemoryWriteLock(scopeDir, async () => {
     const path = await safePath(scopeDir, request.fileKey);
-    const content = await readBounded(path);
+    const content = await readBounded(scopeDir, path);
     if (revision(content) !== request.revision)
       throw new Error(CHANGED_SINCE_OPENED);
     const find = (items: LocalMemoryItem[]): LocalMemoryItem | undefined => {
@@ -414,7 +426,9 @@ async function replaceAtRevision(
     if (change !== undefined) {
       await localMemoryReplicaHooks()?.settleNoteChanges(scopeDir);
     }
+    await assertMemoryAccessContained(scopeDir, dirname(temporaryPath));
     await mkdir(dirname(temporaryPath), { recursive: true, mode: 0o700 });
+    await assertMemoryAccessContained(scopeDir, temporaryPath);
     await writeFile(temporaryPath, result, {
       encoding: 'utf8',
       mode: 0o600,
@@ -422,10 +436,11 @@ async function replaceAtRevision(
     });
     if (
       (await safePath(scopeDir, request.fileKey)) !== path ||
-      revision(await readBounded(path)) !== request.revision
+      revision(await readBounded(scopeDir, path)) !== request.revision
     )
       throw new Error(CHANGED_SINCE_OPENED);
     assertReplicaStillSyncing(target);
+    await target.beforeCommit?.();
     // Queued first: a synced note's edit sync cannot carry is refused
     // before anything changes.
     if (change !== undefined) {
@@ -436,9 +451,13 @@ async function replaceAtRevision(
     await recordMemoryEdit(scopeDir);
     await assertMemoryScopeLockHeld();
     if (change === undefined) assertReplicaStillSyncing(target);
+    await assertMemoryAccessContained(scopeDir, temporaryPath);
+    await assertMemoryAccessContained(scopeDir, path);
     await rename(temporaryPath, path);
   } finally {
-    await unlink(temporaryPath).catch(() => undefined);
+    if (await isMemoryAccessContained(scopeDir, temporaryPath)) {
+      await unlink(temporaryPath).catch(() => undefined);
+    }
   }
 }
 
@@ -491,7 +510,7 @@ export async function updateLocalMemoryFile(
   const scopeDir = target.dir;
   return withMemoryWriteLock(scopeDir, async () => {
     const path = await safePath(scopeDir, request.fileKey);
-    const content = await readBounded(path);
+    const content = await readBounded(scopeDir, path);
     if (revision(content) !== request.revision)
       throw new Error(CHANGED_SINCE_OPENED);
     const normalize = (text: string): string =>
@@ -561,12 +580,13 @@ export async function deleteLocalMemoryFile(
     const path = await safePath(scopeDir, request.fileKey);
     const synced = syncedNoteFields(scopeDir, request.fileKey) !== null;
     if (synced) await localMemoryReplicaHooks()?.settleNoteChanges(scopeDir);
-    const content = await readBounded(path);
+    const content = await readBounded(scopeDir, path);
     if (revision(content) !== request.revision)
       throw new Error(
         'Memory changed since you opened it. Refresh before deleting.',
       );
     assertReplicaStillSyncing(target);
+    await target.beforeCommit?.();
     if (synced) {
       await localMemoryReplicaHooks()?.queueNoteChange(scopeDir, {
         kind: 'tombstone',
@@ -578,6 +598,7 @@ export async function deleteLocalMemoryFile(
     try {
       await assertMemoryScopeLockHeld();
       if (!synced) assertReplicaStillSyncing(target);
+      await assertMemoryAccessContained(scopeDir, path);
       await unlink(path);
     } finally {
       notifySyncedChange(scopeDir);

@@ -23,7 +23,8 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { normalizeCloudAttachmentFilenameStem } from '@canopy/protocol/cloud-attachments';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { getAppAdvisorHomeDir, getCoworkWorkspaceRootDir } from './paths';
+import { guardBotEntry } from '../bots/bot-entry-guard';
+import { getBotHomeDirForProjectId, getCoworkWorkspaceRootDir } from './paths';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { isPathInside } from './path-safety';
@@ -33,14 +34,31 @@ import { replaceSharedContainerScopeItemId } from '../shared-containers/file-sco
 /**
  * Resolves the legacy chat-project id (`projectId`) to the migrated cowork
  * workspace's working directory (its managed home, or an attached external
- * folder — see {@link getCoworkWorkspaceRootDir}).
+ * folder — see {@link getCoworkWorkspaceRootDir}). A Bot uses its home: a
+ * custom Bot its own (CAN-7410), the default Bot the Orchestrator home.
  * Notes/prompts/attachments live under the brand-managed subdir.
  */
 function getProjectHomeDir(projectId: string): string {
   if (isBotProjectId(projectId)) {
-    return getAppAdvisorHomeDir();
+    return getBotHomeDirForProjectId(projectId);
   }
   return getCoworkWorkspaceRootDir(resolveCoworkWorkspaceId(projectId));
+}
+
+/**
+ * A notes, prompts or attachments folder of the project's home. For a
+ * custom Bot every read and write runs the Bot entry guard on the folder
+ * first (CAN-7448): nothing is read or written for a Bot that is gone,
+ * archived or hidden by Labs, or through a link in its folder. Every other
+ * project returns the folder at once.
+ */
+async function projectItemsDir(
+  projectId: string,
+  kind: 'notes' | 'prompts' | 'attachments',
+): Promise<string> {
+  const dir = getCoworkManagedSubdir(getProjectHomeDir(projectId), kind);
+  await guardBotEntry(projectId, [dir]);
+  return dir;
 }
 
 function inferTitleFromMarkdown(id: string, content: string): string {
@@ -272,7 +290,7 @@ function resolveWorkspacePath(baseDir: string, relativePath: string): string {
 export async function listNotes(
   projectId: string,
 ): Promise<StandaloneNoteMeta[]> {
-  const dir = getCoworkManagedSubdir(getProjectHomeDir(projectId), 'notes');
+  const dir = await projectItemsDir(projectId, 'notes');
   const ids = await listMarkdownIds(dir);
 
   return Promise.all(
@@ -297,7 +315,7 @@ export async function readNote(
   noteId: string,
 ): Promise<StandaloneReadNoteResponse> {
   const absolutePath = resolveWorkspacePath(
-    getCoworkManagedSubdir(getProjectHomeDir(projectId), 'notes'),
+    await projectItemsDir(projectId, 'notes'),
     `${noteId}.md`,
   );
   const [content, info] = await Promise.all([
@@ -322,7 +340,7 @@ async function saveNoteUnchecked(
   noteId?: string,
   options?: { preserveId?: boolean },
 ): Promise<StandaloneNoteMeta> {
-  const dir = getCoworkManagedSubdir(getProjectHomeDir(projectId), 'notes');
+  const dir = await projectItemsDir(projectId, 'notes');
   await ensureDir(dir);
 
   const existingAbsolutePath = noteId ? join(dir, `${noteId}.md`) : undefined;
@@ -368,7 +386,7 @@ async function saveNoteUnchecked(
 export async function listPrompts(
   projectId: string,
 ): Promise<StandalonePromptSnippetMeta[]> {
-  const dir = getCoworkManagedSubdir(getProjectHomeDir(projectId), 'prompts');
+  const dir = await projectItemsDir(projectId, 'prompts');
   const ids = await listMarkdownIds(dir);
 
   return Promise.all(
@@ -397,7 +415,7 @@ export async function readPrompt(
   promptId: string,
 ): Promise<StandaloneReadPromptResponse> {
   const absolutePath = resolveWorkspacePath(
-    getCoworkManagedSubdir(getProjectHomeDir(projectId), 'prompts'),
+    await projectItemsDir(projectId, 'prompts'),
     `${promptId}.md`,
   );
   const [raw, info] = await Promise.all([
@@ -426,7 +444,7 @@ async function savePromptUnchecked(
   promptId?: string,
   options?: { preserveId?: boolean },
 ): Promise<StandalonePromptSnippetMeta> {
-  const dir = getCoworkManagedSubdir(getProjectHomeDir(projectId), 'prompts');
+  const dir = await projectItemsDir(projectId, 'prompts');
   await ensureDir(dir);
   const existingAbsolutePath = promptId
     ? join(dir, `${promptId}.md`)
@@ -474,10 +492,7 @@ async function savePromptUnchecked(
 export async function listAttachments(
   projectId: string,
 ): Promise<StandaloneAttachmentMeta[]> {
-  const dir = getCoworkManagedSubdir(
-    getProjectHomeDir(projectId),
-    'attachments',
-  );
+  const dir = await projectItemsDir(projectId, 'attachments');
   try {
     const entries = await readdir(dir, { withFileTypes: true });
     const files = entries
@@ -507,10 +522,7 @@ async function importAttachmentUnchecked(
   projectId: string,
   sourcePath: string,
 ): Promise<StandaloneAttachmentMeta> {
-  const dir = getCoworkManagedSubdir(
-    getProjectHomeDir(projectId),
-    'attachments',
-  );
+  const dir = await projectItemsDir(projectId, 'attachments');
   const copied = await copyAttachmentFileToDir(dir, sourcePath);
   return {
     id: copied.filename,
@@ -525,10 +537,7 @@ async function importClipboardAttachmentUnchecked(
   projectId: string,
   item: ClipboardAttachmentData,
 ): Promise<StandaloneAttachmentMeta> {
-  const dir = getCoworkManagedSubdir(
-    getProjectHomeDir(projectId),
-    'attachments',
-  );
+  const dir = await projectItemsDir(projectId, 'attachments');
   const copied = await writeClipboardAttachmentToDir(dir, item);
   return {
     id: copied.filename,
@@ -543,10 +552,7 @@ export async function deleteAttachment(
   projectId: string,
   relativePath: string,
 ): Promise<void> {
-  const attachmentsDir = getCoworkManagedSubdir(
-    getProjectHomeDir(projectId),
-    'attachments',
-  );
+  const attachmentsDir = await projectItemsDir(projectId, 'attachments');
   if (relativePath.trim().length === 0) {
     throw new Error('Invalid attachment filename');
   }
@@ -557,11 +563,25 @@ export async function deleteAttachment(
   await rm(absolutePath, { force: true });
 }
 
+/**
+ * A Bot's notes, prompts and attachments live in its home (CAN-7410). A
+ * custom Bot's write runs the Bot entry guard first (CAN-7448), and again on
+ * the item folder before the write, so nothing is written for a Bot that is
+ * gone, archived or hidden by Labs, or whose folder holds a link.
+ */
+async function withBotWrite<T>(
+  projectId: string,
+  write: () => Promise<T>,
+): Promise<T> {
+  await guardBotEntry(projectId);
+  return write();
+}
+
 export async function saveNote(
   ...args: Parameters<typeof saveNoteUnchecked>
 ): ReturnType<typeof saveNoteUnchecked> {
   return isBotProjectId(args[0])
-    ? saveNoteUnchecked(...args)
+    ? withBotWrite(args[0], () => saveNoteUnchecked(...args))
     : withCoworkWrite(args[0], () => saveNoteUnchecked(...args));
 }
 
@@ -569,7 +589,7 @@ export async function savePrompt(
   ...args: Parameters<typeof savePromptUnchecked>
 ): ReturnType<typeof savePromptUnchecked> {
   return isBotProjectId(args[0])
-    ? savePromptUnchecked(...args)
+    ? withBotWrite(args[0], () => savePromptUnchecked(...args))
     : withCoworkWrite(args[0], () => savePromptUnchecked(...args));
 }
 
@@ -577,7 +597,7 @@ export async function importAttachment(
   ...args: Parameters<typeof importAttachmentUnchecked>
 ): ReturnType<typeof importAttachmentUnchecked> {
   return isBotProjectId(args[0])
-    ? importAttachmentUnchecked(...args)
+    ? withBotWrite(args[0], () => importAttachmentUnchecked(...args))
     : withCoworkWrite(args[0], () => importAttachmentUnchecked(...args));
 }
 
@@ -585,7 +605,7 @@ export async function importClipboardAttachment(
   ...args: Parameters<typeof importClipboardAttachmentUnchecked>
 ): ReturnType<typeof importClipboardAttachmentUnchecked> {
   return isBotProjectId(args[0])
-    ? importClipboardAttachmentUnchecked(...args)
+    ? withBotWrite(args[0], () => importClipboardAttachmentUnchecked(...args))
     : withCoworkWrite(args[0], () =>
         importClipboardAttachmentUnchecked(...args),
       );

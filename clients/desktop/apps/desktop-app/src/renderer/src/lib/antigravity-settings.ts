@@ -1,8 +1,51 @@
+import type { HarnessSetupClient } from '@canopy/app-core';
+import type { HarnessAntigravityRuntimeStatus } from '@canopy/protocol/remote-control/harness-setup';
+import { create } from 'zustand';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { isChannelUnavailableRejection } from '@canopy/protocol/remote-control';
 import { useEffect, useState } from 'react';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import type { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import type { ModelRegistrySnapshot } from '@canopy/desktop-shared/types';
+
+/** Runtime status shared by the Providers page and its rows across group changes. */
+export const useAntigravityRuntimeStatus = create<{
+  status: HarnessAntigravityRuntimeStatus | null | undefined;
+}>(() => ({ status: undefined }));
+
+let runtimeRevision = 0;
+
+export function recordAntigravityInstall(
+  status: HarnessAntigravityRuntimeStatus,
+): void {
+  runtimeRevision++;
+  useAntigravityRuntimeStatus.setState({ status });
+}
+
+export async function readAntigravityRuntimeStatus(
+  client: HarnessSetupClient['antigravity'] | undefined,
+): Promise<void> {
+  const revision = ++runtimeRevision;
+  let status: HarnessAntigravityRuntimeStatus | null = null;
+  try {
+    status = (await client?.status()) ?? null;
+  } catch (cause) {
+    reportClientAppError(cause);
+  }
+  // An install or a later status request supersedes this read.
+  if (revision === runtimeRevision)
+    useAntigravityRuntimeStatus.setState({ status });
+}
+
+export function antigravitySignInState(
+  snapshot: ModelRegistrySnapshot | null,
+): NonNullable<ModelRegistrySnapshot['antigravitySignIn']> {
+  // Older paired hosts supply only models. Only a positive result is conclusive.
+  return (
+    snapshot?.antigravitySignIn ??
+    (snapshot?.antigravity?.length ? 'connected' : 'unknown')
+  );
+}
 
 type FlagReader = Pick<
   ReturnType<typeof useFeatureFlagsStore.getState>,
@@ -94,10 +137,4 @@ export function useAntigravityHostSupport(
 /** useAntigravityHostSupport, false until main answers. */
 export function useAntigravityHostSupported(enabled: boolean): boolean {
   return useAntigravityHostSupport(enabled) === true;
-}
-
-export function getAntigravitySettingsSection(): 'account' | 'experiments' {
-  return isAntigravityHarnessReleased(useFeatureFlagsStore.getState())
-    ? 'account'
-    : 'experiments';
 }

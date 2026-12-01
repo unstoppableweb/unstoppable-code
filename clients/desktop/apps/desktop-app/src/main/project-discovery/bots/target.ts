@@ -8,7 +8,20 @@ import {
   COWORK_HOME_WORKTREE_ID,
   type CoworkWorkEntryData,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  BOT_PRIMARY_SCOPE_ID,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
+import {
+  isBotPrimaryScopeTask,
+  NO_PRIMARY_CHAT_MESSAGE,
+  resolveBotPrimaryAddress,
+} from '../../bots/primary-chat';
+import {
+  admitBotEffect,
+  captureBotEffectAdmission,
+  type BotEffectAdmission,
+} from '../../bots/bot-effect-admission';
 import {
   ADVISOR_ACCESS_DISABLED,
   ADVISOR_ACCESS_DISABLED_MESSAGE,
@@ -127,64 +140,116 @@ export async function readBotEntries(
 export async function resolveBotReadBinding(
   action: BotReadAction,
   caller: ProjectDiscoveryCaller,
-): Promise<{ binding: string; context: BotChatReadContext }> {
-  const access = await requireBotAccess(caller);
-  await ensureBotRegistryLoaded();
-  const bot = requireBot(action.botId);
-  const entry = (await readBotEntries(bot.botId)).find(
-    (candidate) => candidate.id === action.taskId,
+): Promise<{
+  admission: BotEffectAdmission;
+  binding: string;
+  context: BotChatReadContext;
+}> {
+  const admission = await captureBotEffectAdmission({ caller });
+  try {
+    return await bindBotRead(action, admission);
+  } catch (error) {
+    if (!(error instanceof DiscoveryError)) throw error;
+    // An existence answer must not outlive the caller's access: a caller
+    // revoked during the read gets the same refusal as at the first check.
+    await admitBotEffect(admission, () => undefined);
+    throw error;
+  }
+}
+
+async function bindBotRead(
+  action: BotReadAction,
+  capture: Awaited<ReturnType<typeof captureBotEffectAdmission>>,
+): Promise<{
+  admission: BotEffectAdmission;
+  binding: string;
+  context: BotChatReadContext;
+}> {
+  await admitBotEffect(capture, () => ensureBotRegistryLoaded());
+  const { bot, resolution } = await admitBotEffect(capture, () => ({
+    bot: requireBot(action.botId),
+    resolution: resolveBotPrimaryAddress(action),
+  }));
+  if (resolution.kind === 'no_primary')
+    throw new DiscoveryError('not_found', NO_PRIMARY_CHAT_MESSAGE);
+  const address = resolution.address;
+  const admission = capture.withBot(
+    bot.botId,
+    resolution.kind === 'primary' ? resolution.primary : undefined,
   );
-  if (!entry) throw new DiscoveryError('not_found', 'Task was not found.');
-  const snapshot = await readTaskRuntimeSnapshot(bot.projectId, entry.id);
-  const tab = snapshot.tabsFile.tabs.find(
-    (candidate) => candidate.id === action.chatId && candidate.kind !== 'file',
-  );
-  if (!tab) throw new DiscoveryError('not_found', 'Chat was not found.');
-  const row = botChatRow(bot.botId, entry.id, tab, snapshot);
-  const context: BotChatReadContext = {
-    kind: 'bot',
-    address: { botId: bot.botId, taskId: entry.id, chatId: tab.id },
-    projectType: 'cowork',
-    scope: { workspaceId: bot.projectId, worktreeId: entry.id, chatId: tab.id },
-    tab,
-    snapshot,
-    row,
-  };
-  const latest = await requireBotAccess(caller);
-  if (JSON.stringify(access) !== JSON.stringify(latest))
-    throw new DiscoveryError(
-      'cursor_context_changed',
-      'This bot context changed. Restart the request.',
+  try {
+    const primaryScope = isBotPrimaryScopeTask(bot.botId, action.taskId);
+    const entry =
+      primaryScope || action.taskId === BOT_PRIMARY_SCOPE_ID
+        ? undefined
+        : (await readBotEntries(bot.botId)).find(
+            (candidate) => candidate.id === action.taskId,
+          );
+    if (
+      (action.taskId === BOT_PRIMARY_SCOPE_ID && !primaryScope) ||
+      (action.taskId !== BOT_PRIMARY_SCOPE_ID && !entry)
+    )
+      throw new DiscoveryError('not_found', 'Task was not found.');
+    const snapshot = await readTaskRuntimeSnapshot(
+      bot.projectId,
+      address.taskId,
     );
-  return {
-    context,
-    binding: JSON.stringify({
-      access,
-      address: context.address,
-      scope: context.scope,
-      task: {
-        id: entry.id,
-        createdAt: entry.createdAt,
-        title: entry.title,
-        status: entry.status,
-        pinned: entry.pinned,
+    const tab = snapshot.tabsFile.tabs.find(
+      (candidate) =>
+        candidate.id === address.chatId && candidate.kind !== 'file',
+    );
+    if (!tab) throw new DiscoveryError('not_found', 'Chat was not found.');
+    const row = botChatRow(bot.botId, address.taskId, tab, snapshot);
+    const context: BotChatReadContext = {
+      kind: 'bot',
+      address,
+      projectType: 'cowork',
+      scope: {
+        workspaceId: bot.projectId,
+        worktreeId: address.taskId,
+        chatId: tab.id,
       },
-      chat: {
-        createdAt: row.createdAt,
-        title: row.title,
-        retentionState: row.retentionState,
-        providerType: row.providerType,
-        executionHarness: row.executionHarness,
-      },
-      type: action.type,
-      filters:
-        action.type === 'bots.read_history'
-          ? {
-              query: action.query?.toLowerCase(),
-              roles: action.roles ? [...action.roles].sort() : undefined,
-              order: action.order,
-            }
-          : undefined,
-    }),
-  };
+      tab,
+      snapshot,
+      row,
+    };
+    return await admitBotEffect(admission, () => ({
+      admission,
+      context,
+      binding: JSON.stringify({
+        access: capture.access,
+        address: context.address,
+        scope: context.scope,
+        task:
+          entry === undefined
+            ? { id: BOT_PRIMARY_SCOPE_ID }
+            : {
+                id: entry.id,
+                createdAt: entry.createdAt,
+                title: entry.title,
+                status: entry.status,
+                pinned: entry.pinned,
+              },
+        chat: {
+          createdAt: row.createdAt,
+          title: row.title,
+          retentionState: row.retentionState,
+          providerType: row.providerType,
+          executionHarness: row.executionHarness,
+        },
+        type: action.type,
+        filters:
+          action.type === 'bots.read_history'
+            ? {
+                query: action.query?.toLowerCase(),
+                roles: action.roles ? [...action.roles].sort() : undefined,
+                order: action.order,
+              }
+            : undefined,
+      }),
+    }));
+  } catch (error) {
+    await admitBotEffect(admission, () => undefined);
+    throw error;
+  }
 }

@@ -2,6 +2,7 @@ import {
   readAutoArchiveBranches,
   type AutoArchiveBranchPin,
 } from './auto-archive-branches';
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { lstat } from 'node:fs/promises';
 import { getWorkspaceWorktreeDir } from './paths';
 import { isErrnoException } from './type-guards';
@@ -38,6 +39,10 @@ import {
 import { withArchivedWorkspaceOperationLock } from './archived-containers';
 import { readWorkspaceWorktreesDetailed } from './workspace-persistence';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import {
+  BOT_PRIMARY_SCOPE_ID,
+  botIdForProjectId,
+} from '@canopy/protocol/chat-targets';
 import {
   APP_ADVISOR_PROJECT_ID,
   APP_ADVISOR_WORKTREE_ID,
@@ -232,6 +237,11 @@ export async function collectAutoArchiveCandidates(
       if (inactivityDays === null) continue;
       const entries = await deps.readWorkEntries(item.id);
       for (const entry of entries.entries) {
+        if (
+          entry.id === BOT_PRIMARY_SCOPE_ID &&
+          botIdForProjectId(item.id)?.startsWith('bot_')
+        )
+          continue;
         candidates.push({
           surface: 'cowork',
           workspaceId: item.id,
@@ -255,11 +265,16 @@ export async function collectAutoArchiveCandidates(
     );
     if (inactivityDays === null) continue;
     for (const worktree of item.worktrees) {
+      if (
+        worktree.uuid === BOT_PRIMARY_SCOPE_ID &&
+        botIdForProjectId(item.id)?.startsWith('bot_')
+      )
+        continue;
       candidates.push({
         surface: item.type,
         workspaceId: item.id,
         workspaceName: item.name,
-        targetId: worktree.id,
+        targetId: worktree.uuid,
         targetName: worktree.label?.trim() || worktree.branchName,
         createdAt: worktree.createdAt,
         ...(worktree.lastTouchedAt
@@ -305,7 +320,9 @@ export async function collectAutoArchiveCandidates(
     if (
       !item ||
       item.type === 'cowork' ||
-      item.worktrees.some((row) => row.id === attention.worktreeId)
+      item.worktrees.some((row) =>
+        isSavedReferenceOfWorktreeRow(row, attention.worktreeId),
+      )
     )
       continue;
     const inactivityDays = resolveAutoArchiveDays(
@@ -502,7 +519,8 @@ async function runtimeBusyReasons(
   const worktree =
     candidate.worktree ??
     ({
-      id: candidate.targetId,
+      uuid: candidate.targetId,
+      displayName: candidate.targetName,
       branchName: candidate.targetName,
       createdAt: candidate.createdAt,
     } satisfies WorktreeData);
@@ -624,8 +642,8 @@ async function inspectAutoDeleteTransition(
       throw (
         inventory.unserved ?? new Error('Worktree identity could not be read.')
       );
-    const current = inventory.worktrees.find(
-      (row) => row.id === candidate.targetId,
+    const current = inventory.worktrees.find((row) =>
+      isSavedReferenceOfWorktreeRow(row, candidate.targetId),
     );
     if (current) {
       if (

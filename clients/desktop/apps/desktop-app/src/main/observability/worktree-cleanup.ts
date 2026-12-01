@@ -13,6 +13,7 @@ import type {
   AgentAuditTranscriptRequest,
 } from '@canopy/desktop-shared/types';
 import { parseAgentAuditEventType } from '@canopy/desktop-shared/types';
+import { isSavedWorktreeReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   getAgentObservabilityAuditDayFilePath,
   getAgentObservabilityAuditDir,
@@ -98,9 +99,13 @@ function persistedValueMatchesWorktree(
   projectId: string,
   worktreeId: string,
 ): boolean {
-  return (
-    readString(value, 'projectId') === projectId &&
-    readString(value, 'worktreeId') === worktreeId
+  return entryMatchesWorktree(
+    {
+      projectId: readString(value, 'projectId'),
+      worktreeId: readString(value, 'worktreeId'),
+    },
+    projectId,
+    worktreeId,
   );
 }
 
@@ -158,7 +163,12 @@ function entryMatchesWorktree(
   projectId: string,
   worktreeId: string,
 ): boolean {
-  return entry.projectId === projectId && entry.worktreeId === worktreeId;
+  // A record saved under the worktree's older ID is the worktree's too.
+  return (
+    entry.projectId === projectId &&
+    entry.worktreeId !== undefined &&
+    isSavedWorktreeReference(projectId, worktreeId, entry.worktreeId)
+  );
 }
 
 function buildTranscriptRequest(

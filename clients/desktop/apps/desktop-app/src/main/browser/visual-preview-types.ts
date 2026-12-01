@@ -97,10 +97,40 @@ export interface VisualMeasureResult {
   readonly heights: ReadonlyArray<readonly [number, number]>;
 }
 
-/** Both methods settle with a status; neither rejects. */
+/**
+ * A still of a document's first screen (CAN-8231, an artifact's poster):
+ * rendered at `viewport` in the same sandbox as a preview, captured without
+ * measuring or growing the frame, then encoded as PNG within the first of
+ * `sizes` that fits `maxBytes`.
+ */
+export interface VisualFirstScreenRequest {
+  readonly html: string;
+  readonly viewport: { readonly width: number; readonly height: number };
+  readonly appearance: VisualAppearance;
+  /** Encoded sizes in pixels, tried largest first. */
+  readonly sizes: ReadonlyArray<{
+    readonly width: number;
+    readonly height: number;
+  }>;
+  readonly maxBytes: number;
+  /** Absolute budget, including any wait for a free slot. */
+  readonly deadlineMs: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface VisualFirstScreenResult {
+  readonly status: VisualPreviewStatus;
+  /** Null unless `status` is `ok`, and when no size fits `maxBytes`. */
+  readonly png: Uint8Array | null;
+}
+
+/** Every method settles with a status; none rejects. */
 export interface VisualPreviewService {
   preview(request: VisualPreviewRequest): Promise<VisualPreviewResult>;
   measure(request: VisualMeasureRequest): Promise<VisualMeasureResult>;
+  firstScreen(
+    request: VisualFirstScreenRequest,
+  ): Promise<VisualFirstScreenResult>;
 }
 
 export const VISUAL_PREVIEW_LIMITS = {

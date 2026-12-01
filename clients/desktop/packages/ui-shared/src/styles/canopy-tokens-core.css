@@ -97,12 +97,15 @@
   --font-weight-black: 500;
 
   /* Compact product typography. The product scale uses xs/s/m for 13/14/16px,
-   * plus two dense sizes below xs. All are rem-based so desktop UI scaling
+   * plus caption (12px) and two dense sizes below xs. All are rem-based so desktop UI scaling
    * applies consistently. */
   --text-3xs: 0.625rem;
   --text-3xs--line-height: 0.875rem;
   --text-2xs: 0.6875rem;
   --text-2xs--line-height: 0.9375rem;
+  /* 12px for the line under a Settings row's title (2026-11-25). */
+  --text-caption: 0.75rem;
+  --text-caption--line-height: 1rem;
   --text-xs: 0.8125rem;
   --text-xs--line-height: 1.125rem;
   --text-s: 0.875rem;
@@ -390,6 +393,17 @@
   }
 }
 
+/* Sidebar text is medium weight (Daniil, 2026-11-25): the main sidebar and
+ * the Settings rail are both `.app-sidebar-material`, and their rows, section
+ * and group labels, second lines and banners all read at the product medium.
+ * Rows ask for `font-normal`; this outranks it. The size stays the product
+ * `text-s` (14px): 13px was tried and reverted the same day. */
+.app-sidebar-material,
+.app-sidebar-material .text-s,
+.app-sidebar-material .font-normal {
+  font-weight: var(--font-weight-medium);
+}
+
 /* Sidebar disclosures are intentionally immediate. Keep children in normal
  * flow and avoid motion on this frequently used navigation interaction. */
 .sidebar-fade-presence {
@@ -476,6 +490,61 @@
 
 @utility tab-accent-line {
   border-bottom-color: var(--line-accent);
+}
+
+/* The hairline between rows of a settings box starts where the row's text
+ * starts and runs to the box's right edge (Daniil, 2026-11-25). The rows span
+ * the box edge to edge, so the line is each row's own bottom border with its
+ * leading part left clear: 16px for a plain row, and the 16px mark column plus
+ * its 16px gap more for a row that leads with a mark. Between two rows whose
+ * text starts at different edges the line starts at the nearer one, so it
+ * always reaches over the text of both (Daniil, 2026-11-26). */
+@utility settings-row-dividers {
+  & > * {
+    border-image: linear-gradient(
+        to right,
+        transparent var(--settings-divider-inset, 1rem),
+        var(--line-base) var(--settings-divider-inset, 1rem)
+      )
+      1;
+  }
+
+  /* Both rows lead with a mark: the line starts at their shared text edge.
+   * A marked row above a plain one keeps the plain 16px start. (`:has()`
+   * cannot nest, so the rule names the pair that moves the line instead of
+   * the pair that does not.) */
+  & > *:has([data-settings-row-mark]):has(+ * [data-settings-row-mark]) {
+    --settings-divider-inset: 3rem;
+  }
+
+  /* A wide mark (a card network's) has a 32px column. */
+  &
+    > *:has([data-settings-row-mark='wide']):has(
+      + * [data-settings-row-mark='wide']
+    ) {
+    --settings-divider-inset: 4rem;
+  }
+
+  /* A row that is one button fills edge to edge on hover, so the lines at its
+   * top (the row before it draws that one) and bottom run edge to edge too. */
+  & > *:has([data-settings-control='row']:hover),
+  & > *:has(+ * [data-settings-control='row']:hover) {
+    --settings-divider-inset: 0px;
+  }
+}
+
+/* A sub-row's hairline starts where its text starts too. The sub-row begins
+ * at the row's text edge already, so only a sub-row that leads with a mark
+ * leaves the mark column and its gap clear. */
+@utility settings-sub-row-divider {
+  &:has([data-settings-row-mark]) {
+    border-image: linear-gradient(
+        to right,
+        transparent 2rem,
+        var(--line-base) 2rem
+      )
+      1;
+  }
 }
 
 /* A `fill` settings box (`SettingsRowsGroup fill`) grows into its section so
@@ -594,7 +663,16 @@
 /* Compatibility aliases for established app role names. Canonical generated
  * roles (`bg-*`, `fg-*`, `line-*`, shadows, effects, and so on) are declared
  * directly in generated-theme-tokens.css and bind to generated primitives. */
-:root {
+/*
+ * A part of the page that shows a color mode of its own carries
+ * `data-color-scope="light"` or `"dark"` (the System color mode preview in
+ * Settings, Appearance, which draws both side by side). The generated theme
+ * tokens select it; the blocks below that derive tokens from those, or that
+ * differ by mode, list it beside `:root` so the derived values are worked out
+ * again inside it instead of inherited from the document's mode.
+ */
+:root,
+[data-color-scope] {
   /* Generic hue roles backed by the generated UI Kit primitives. */
   --fg-blue: var(--primitive-blue-600);
   --fg-purple: var(--fg-special);
@@ -634,7 +712,8 @@
   --shadow-bubble-edge: 0 0 0 var(--border-hairline) var(--line-base);
 }
 
-:root.dark {
+:root.dark,
+[data-color-scope='dark'] {
   /* On a near-black page the `shadow-sm` layers vanish, so the inset hairline
    * alone draws the edge. */
   --shadow-bubble-edge:
@@ -656,7 +735,8 @@
    identical values, so desktop is unaffected) — but web only imports this shared
    file, so without these the portal fast-mode chip's active style resolved to
    nothing. */
-:root {
+:root,
+[data-color-scope] {
   --codex-fast-mode-foreground: var(--fg-info);
   --codex-fast-mode-background: color-mix(
     in srgb,
@@ -964,6 +1044,26 @@ body {
   input[type='search']::-webkit-search-decoration {
     -webkit-appearance: none;
     appearance: none;
+  }
+}
+
+/*
+ * A number field never draws the browser's own spin buttons (Chromium's
+ * boxed arrows, white on a dark page). `TextInput` draws the app's two
+ * chevrons at the field's end instead and marks its input with
+ * `data-number-field`; arrow keys step the value as before. Layered, so a
+ * field's own utilities still apply.
+ */
+@layer base {
+  input[data-number-field] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+  input[data-number-field]::-webkit-inner-spin-button,
+  input[data-number-field]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    appearance: none;
+    margin: 0;
   }
 }
 
@@ -2164,7 +2264,8 @@ body {
  * backgrounds, borders and icons, as that gradient fill did, and sit beneath
  * the element's content, where it painted, so a code badge's tint still
  * falls on the glyphs. */
-:root {
+:root,
+[data-color-scope] {
   --canopy-shimmer-strong-band: linear-gradient(
     90deg,
     transparent 0%,
@@ -2235,7 +2336,8 @@ body {
   );
 }
 
-:root.dark {
+:root.dark,
+[data-color-scope='dark'] {
   --canopy-shimmer-strong-band: linear-gradient(
     90deg,
     transparent 0%,
@@ -2511,12 +2613,40 @@ body {
   transform: translateX(-50%);
 }
 
-/* Fade scrolling settings rows beneath the fixed Back control by masking the
- * moving viewport itself. The material remains visible through the mask, and
- * the custom scrollbar stays fully opaque as the viewport's sibling. */
+/* Fade scrolling settings rows beneath the fixed Back control (and the
+ * search field pinned under it) by masking the moving viewport itself. The
+ * material remains visible through the mask, and the custom scrollbar stays
+ * fully opaque as the viewport's sibling. The fade grows with the first
+ * 0.75rem of scroll, so at rest nothing at the top of the list (the scope
+ * picker) is dimmed; where scroll-driven animation is unsupported there is
+ * no fade at all. */
+@property --settings-nav-scroll-fade {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+@keyframes settings-nav-scroll-fade {
+  from {
+    --settings-nav-scroll-fade: 0px;
+  }
+  to {
+    --settings-nav-scroll-fade: 0.75rem;
+  }
+}
 .settings-nav-scroll-mask {
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 0.75rem);
-  mask-image: linear-gradient(to bottom, transparent 0, black 0.75rem);
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    black var(--settings-nav-scroll-fade)
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    black var(--settings-nav-scroll-fade)
+  );
+  animation: settings-nav-scroll-fade linear both;
+  animation-timeline: scroll(self);
+  animation-range: 0 0.75rem;
 }
 
 /* Visibility and document lifecycle. Keep the resting glyph and
@@ -2720,7 +2850,14 @@ body {
   --bg-quaternary: rgb(255 255 255 / 0.14);
   --line-base: rgb(255 255 255 / 0.16);
   --line-secondary: rgb(255 255 255 / 0.14);
-  /* Opaque: at 94% the app's own text still read through around a picture. */
-  background-color: rgb(0 0 0);
+  /* The secondary surface's hairline ring and its shadow's inset highlight
+   * read as a white outline on the black ground, where no shadow shows; the
+   * fill alone separates the control, so both go. */
+  --border-hairline: 0px;
+  --shadow-surface-sm: 0 0 #0000;
+  /* Opaque: at 94% the app's own text still read through around a picture.
+   * Named so the strip's current-thumbnail ring can cut its gap in it. */
+  --media-ground: rgb(0 0 0);
+  background-color: var(--media-ground);
   color: var(--fg-primary);
 }

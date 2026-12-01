@@ -2,24 +2,28 @@ import type { JSX } from 'react';
 import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { OpenCodeConnectionRow } from '@canopy/ui-app/harness-setup';
+import type { HarnessOpenCodeStatus } from '@canopy/protocol/remote-control/harness-setup';
 import { DesktopHarnessSetupHost } from './DesktopHarnessSetupHost';
-import { SettingsGroup, SettingsSection } from './SettingsLayout';
+import { LabsBadge } from '@canopy/ui-shared/components';
 
 interface OpenCodeConnectionProps {
+  /** OpenCode is still a Labs feature: its name takes the Labs badge. */
+  readonly preview?: boolean;
   /**
-   * `row`: one provider row inside the caller's group, as on Accounts beside
-   * Claude and Codex. `section` (default): its own untitled section and box,
-   * as on Labs.
+   * The status the Providers page read to place this row. The row starts on
+   * it, so it never opens empty and then fills in (Daniil, 2026-11-26).
    */
-  readonly placement?: 'row' | 'section';
+  readonly hostStatus?: HarnessOpenCodeStatus;
 }
 
 /**
- * The shared OpenCode row (`@canopy/ui-app/harness-setup`). Closing its
- * provider sign-in reloads OpenCode's models on this computer.
+ * The shared OpenCode row (`@canopy/ui-app/harness-setup`), one provider row
+ * inside the caller's group on Settings, Providers. Closing its provider
+ * sign-in reloads OpenCode's models on this computer.
  */
 export function OpenCodeConnection({
-  placement = 'section',
+  preview = false,
+  hostStatus,
 }: OpenCodeConnectionProps = {}): JSX.Element | null {
   const client = useOptionalCanopyClient()?.harnessSetup?.opencode;
   if (!client) return null;
@@ -27,6 +31,7 @@ export function OpenCodeConnection({
     <DesktopHarnessSetupHost>
       <OpenCodeConnectionRow
         client={client}
+        {...(hostStatus ? { hostStatus } : {})}
         onSignInClosed={(): void => {
           void window.api.opencodeConnection
             ?.listModels()
@@ -34,17 +39,13 @@ export function OpenCodeConnection({
               reportClientAppError(reason);
             });
         }}
-        {...(placement === 'row'
-          ? {}
-          : {
-              frame: (row: JSX.Element): JSX.Element => (
-                // Untitled: the row itself names OpenCode, so a heading would
-                // repeat it.
-                <SettingsSection>
-                  <SettingsGroup>{row}</SettingsGroup>
-                </SettingsSection>
+        {...(preview
+          ? {
+              titleBadge: (
+                <LabsBadge data-testid="settings-provider-labs-badge" />
               ),
-            })}
+            }
+          : {})}
       />
     </DesktopHarnessSetupHost>
   );

@@ -12,9 +12,13 @@ import {
   EmptyState,
   SidebarAiCreditsMenuItem,
   UsageRow,
+  ProgressBar,
 } from '@canopy/ui-shared/components';
-import { formatCredits } from '@canopy/ui-shared/lib';
-import { CreditsUsedThisPeriod } from '../settings/billing/credits-used-this-period';
+import { formatCredits, formatMonthDay } from '@canopy/ui-shared/lib';
+import {
+  CreditsUsedThisPeriod,
+  creditsUsedThisPeriodLabel,
+} from '../settings/billing/credits-used-this-period';
 import { useCreditsPurchase } from './CreditsPurchaseProvider';
 
 /**
@@ -28,10 +32,13 @@ import { useCreditsPurchase } from './CreditsPurchaseProvider';
  *   source is ready, and otherwise offers the purchase to a viewer who can
  *   buy. In a list (`frame: 'list'`) it is the Usage page's row,
  *   with the host's balance line and Manage.
+ *   In Settings (`frame: 'settings'`) it is the personal Billing page's AI
+ *   Credits balance, on the page: the figure with the purchase control, and
+ *   the period's usage as a bar.
  * - `card`: the wallet's headline balance with its purchase control, the
  *   credits used this period, then the automatic top-up and activity the
- *   host places under it. The account wallet and organization pool cards on
- *   the billing pages render it.
+ *   host places under it. The organization pool card on the organization
+ *   Billing page renders it.
  *
  * The host reads the balance and owns where selecting or Manage goes. On a
  * card the host places its purchase control, which starts through the shared
@@ -75,6 +82,30 @@ export interface BalanceSurfaceListRowProps {
   readonly manageTestId?: string;
 }
 
+/** A Settings row: the personal Billing page's AI Credits row. */
+export interface BalanceSurfaceSettingsRowProps {
+  readonly density: 'row';
+  readonly frame: 'settings';
+  /** The wallet, or `null` while it loads or after its read failed. */
+  readonly summary: CreditsSummary | null;
+  readonly owner: BalanceSurfaceOwner;
+  /**
+   * The wallet's purchase control. Shown only once the wallet is known and
+   * the viewer may buy for it.
+   */
+  readonly purchase: ReactNode;
+  /**
+   * A quiet control before the purchase that opens the wallet's history.
+   * Shown once the wallet is known, to anyone who sees the balance.
+   */
+  readonly history?: ReactNode;
+  /** The state line while `summary` is `null`, such as a loading bar. */
+  readonly pending?: ReactNode;
+  readonly testId?: string;
+  /** Under the row, such as the read's failure with Try again. */
+  readonly children?: ReactNode;
+}
+
 /** Whose wallet a card shows. */
 export type BalanceSurfaceOwner =
   | { readonly kind: 'personal' }
@@ -109,6 +140,7 @@ export interface BalanceSurfaceCardProps {
 export type BalanceSurfaceProps =
   | BalanceSurfaceMenuRowProps
   | BalanceSurfaceListRowProps
+  | BalanceSurfaceSettingsRowProps
   | BalanceSurfaceCardProps;
 
 export function BalanceSurface(props: BalanceSurfaceProps): JSX.Element | null {
@@ -116,6 +148,7 @@ export function BalanceSurface(props: BalanceSurfaceProps): JSX.Element | null {
     case 'card':
       return <BalanceCard {...props} />;
     case 'row':
+      if (props.frame === 'settings') return <BalanceSettingsRow {...props} />;
       return props.frame === 'list' ? (
         <BalanceListRow {...props} />
       ) : (
@@ -156,11 +189,108 @@ function BalanceListRow({
   );
 }
 
+/**
+ * The Billing page's balance, on the page itself at the head of the AI
+ * Credits section (Daniil, 2026-11-25): the figure at the leading edge with
+ * History and the purchase at the trailing one, then the period's usage as a bar across
+ * the page against the period's included credits, with the usage in words
+ * under it and when the next monthly credits arrive. A plan that includes no
+ * credits has no bar, only the usage sentence.
+ */
+function BalanceSettingsRow({
+  summary,
+  owner,
+  purchase,
+  history,
+  pending,
+  testId,
+  children,
+}: BalanceSurfaceSettingsRowProps): JSX.Element {
+  const canBuy = useCanBuy(owner);
+  if (summary === null) {
+    return (
+      <div className="flex flex-col gap-3 pb-2" data-testid={testId}>
+        <span className="text-caption fg-secondary">
+          {pending ?? 'Your balance, and what you used in the last 30 days.'}
+        </span>
+        {children}
+      </div>
+    );
+  }
+  const included = summary.allotmentTotalCredits;
+  const used = Math.max(0, summary.usedThisCycleCredits);
+  const usedLabel = creditsUsedThisPeriodLabel(summary);
+  const usedText =
+    included > 0
+      ? `${formatCredits(used)} of ${formatCredits(included)} used this period`
+      : usedLabel;
+  const arrives =
+    summary.nextAllotmentAt === null
+      ? null
+      : `Monthly credits arrive ${formatMonthDay(summary.nextAllotmentAt)}`;
+  return (
+    // The bottom padding sets the settings box well clear of the balance.
+    <div className="flex flex-col gap-3 pb-5" data-testid={testId}>
+      <div className="flex items-end justify-between gap-4">
+        <span
+          className="flex items-baseline gap-2"
+          data-testid="billing-ai-credits-balance"
+        >
+          <span className="text-3xl font-medium fg-primary">
+            {formatCredits(summary.balanceCredits)}
+          </span>
+          {/* The gap draws the space; this one is for the text itself, so it
+              reads "100 credits left" to a screen reader and when copied. */}{' '}
+          <span className="text-s fg-secondary">credits left</span>
+        </span>
+        <span className="flex shrink-0 items-center gap-2">
+          {history}
+          {canBuy ? purchase : null}
+        </span>
+      </div>
+      {included > 0 ? (
+        <ProgressBar
+          label="Used this period"
+          hideLabel
+          value={(used / included) * 100}
+          valueText={`${formatCredits(used)} of ${formatCredits(included)}`}
+          dataTestId="billing-ai-credits-usage"
+        />
+      ) : null}
+      {usedText !== null || arrives !== null ? (
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-caption fg-secondary">
+          {usedText !== null ? <span>{usedText}</span> : null}
+          {arrives !== null ? <span>{arrives}</span> : null}
+        </div>
+      ) : null}
+      {children}
+    </div>
+  );
+}
+
 function promptOwner(owner: BalanceSurfaceOwner): CreditsPromptOwner {
   return owner.kind === 'personal'
     ? owner
     : // A pool is what the card shows, so the organization has one.
       { kind: 'organization', canFund: owner.canFund, creditPool: true };
+}
+
+/**
+ * Whether the viewer may buy for this wallet. Billing pages render only
+ * while billing is on, for a signed-in viewer. A hand-off still being
+ * checked, or unavailable, keeps its disabled control.
+ */
+function useCanBuy(owner: BalanceSurfaceOwner): boolean {
+  const { mode } = useCreditsPurchase(null);
+  const prompt = resolveCreditsPrompt({
+    billingEnabled: true,
+    viewer: 'signed-in',
+    owner: promptOwner(owner),
+    condition: 'top_up',
+    purchaseMode: mode === 'inline' ? 'inline' : 'handoff',
+    pending: false,
+  });
+  return prompt.primary === 'buy';
 }
 
 function BalanceCard({
@@ -172,19 +302,7 @@ function BalanceCard({
   autoTopUp,
   children,
 }: BalanceSurfaceCardProps): JSX.Element {
-  const { mode } = useCreditsPurchase(null);
-  // Billing pages render only while billing is on, for a signed-in viewer.
-  // A hand-off still being checked, or unavailable, keeps its disabled
-  // control: the payment area's notice says why.
-  const prompt = resolveCreditsPrompt({
-    billingEnabled: true,
-    viewer: 'signed-in',
-    owner: promptOwner(owner),
-    condition: 'top_up',
-    purchaseMode: mode === 'inline' ? 'inline' : 'handoff',
-    pending: false,
-  });
-  const action = prompt.primary === 'buy' ? purchase : null;
+  const action = useCanBuy(owner) ? purchase : null;
   if (empty !== undefined) {
     return (
       <EmptyState

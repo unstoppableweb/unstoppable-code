@@ -101,6 +101,11 @@ export interface PanelGridHostProps {
   renderTabTrailing?: (tab: PanelTabModel) => ReactNode;
   /** Forwarded to each {@link PanelGroup}; omitted means every tab is closable. */
   canCloseTab?: (tab: PanelTabModel) => boolean;
+  /**
+   * Whether a tab may be dragged. Omitted, every tab may be, as `draggable`
+   * allows. A Bot's Primary tab stays first (BOTS-09).
+   */
+  canDragTab?: (tab: PanelTabModel) => boolean;
   /** How every group's tab bar lays out its tabs. */
   tabStyle?: PanelTabStyle;
   /** Per-group pop-out gate (e.g. every tab's definition `canPopOut`). */
@@ -200,6 +205,7 @@ export function PanelGridHost({
   renderTabHoverCard,
   renderTabTrailing,
   canCloseTab,
+  canDragTab,
   tabStyle,
   canPopOutGroup,
   fixedTopology = false,
@@ -591,6 +597,7 @@ export function PanelGridHost({
               renderTabTrailing={renderTabTrailing}
               renderTabAttention={renderTabAttention}
               canCloseTab={canCloseTab}
+              canDragTab={canDragTab}
               tabStyle={tabStyle}
               addTab={parts?.addTab}
               tabStripAccessory={parts?.tabStripAccessory}

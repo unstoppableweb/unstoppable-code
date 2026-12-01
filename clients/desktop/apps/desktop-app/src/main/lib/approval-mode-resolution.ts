@@ -120,14 +120,6 @@ const pendingApprovalDefaultWrites = new Map<
   keyof ApprovalDefaults,
   Set<Promise<void>>
 >();
-const approvalDefaultIntentGenerations = new Map<
-  keyof ApprovalDefaults,
-  number
->();
-const committedApprovalDefaultIntentGenerations = new Map<
-  keyof ApprovalDefaults,
-  number
->();
 
 /**
  * Registers a surface-default write before it waits for the serialized
@@ -159,43 +151,6 @@ export function beginPendingApprovalDefaultWrite(
     }
     resolveWrite?.();
   };
-}
-
-/**
- * Orders user choices that target the same persisted surface default, even
- * when their per-chat runtime transitions complete out of order.
- */
-export function beginApprovalDefaultIntent(
-  surface: keyof ApprovalDefaults,
-): number {
-  const generation = (approvalDefaultIntentGenerations.get(surface) ?? 0) + 1;
-  approvalDefaultIntentGenerations.set(surface, generation);
-  return generation;
-}
-
-/**
- * Publishes a fully committed choice as the newest authoritative intent for
- * its surface. Failed newer requests never reach this point, so they cannot
- * suppress an older transition that eventually succeeds.
- */
-export function commitApprovalDefaultIntent(
-  surface: keyof ApprovalDefaults,
-  generation: number,
-): void {
-  const committedGeneration =
-    committedApprovalDefaultIntentGenerations.get(surface) ?? 0;
-  if (generation > committedGeneration) {
-    committedApprovalDefaultIntentGenerations.set(surface, generation);
-  }
-}
-
-export function isApprovalDefaultIntentCurrent(
-  surface: keyof ApprovalDefaults,
-  generation: number,
-): boolean {
-  return (
-    (committedApprovalDefaultIntentGenerations.get(surface) ?? 0) <= generation
-  );
 }
 
 export interface ApprovalPreferencesRead {
@@ -262,9 +217,9 @@ function leastPermissiveDefaults(
 }
 
 /**
- * Maps an `ApprovalSurface` onto its `ApprovalDefaults` property name. Exported
- * so the in-chat sticky-default write-back persists to the same key that
- * {@link resolveApprovalMode} reads back.
+ * Maps an `ApprovalSurface` onto its `ApprovalDefaults` property name, the key
+ * {@link resolveApprovalMode} reads back. Every key holds the one default
+ * permission mode (Settings, Permissions, 2026-11-23).
  */
 export function defaultsKeyForSurface(
   surface: ApprovalSurface,
@@ -355,8 +310,8 @@ export function lessPermissiveApprovalMode(
  * sentinel cannot be resolved, so callers fail closed rather than writing or
  * reading approval state against a sentinel id.
  *
- * Shared by the `approval:resolved-default` IPC handler and the in-chat
- * sticky-default write-back so both classify a surface identically.
+ * Used by the `approval:resolved-default` IPC handler and every reader that
+ * classifies a chat's surface.
  */
 export function resolveApprovalProjectId(
   projectId: string,
@@ -369,36 +324,6 @@ export function resolveApprovalProjectId(
     return undefined;
   }
   return resolveWorktreeTargetIds(projectId, worktreeId)?.projectId;
-}
-
-/**
- * Whether a chat project id is an ephemeral, Canopy-owned scratch surface
- * rather than a surface the user thinks of as "their chats".
- *
- * Code-review and plan-explore chats resolve to their OWNING worktree's
- * projectId, so they classify as `'worktree'`. That is right for *reading* a
- * default, but wrong for *writing* one: changing the mode inside a throwaway
- * side chat would silently repoint the default for every worktree chat the
- * user has — a surface they think of as "my project chats".
- *
- * Two ids are deliberately NOT in this set, both for the same reason — they
- * write back to a surface that is genuinely their own, not a borrowed one:
- *
- * - `STANDALONE_CHAT_PROJECT_ID` (legacy cowork) maps to a real cowork
- *   workspace the user owns.
- * - `PIPELINE_EDITOR_PROJECT_ID` maps to `'app-advisor'`, which is the shared
- *   surface for Canopy's own assistant chats. Settings exposes exactly one
- *   App Advisor default covering both, so a change made in the Pipeline Editor
- *   updating that default is the intended behavior, not leakage into the
- *   user's project chats. Reviewed and kept deliberately (CAN-3055); if the
- *   two ever need independent defaults, split the surface rather than adding
- *   Pipeline Editor here.
- */
-export function isEphemeralApprovalSurface(projectId: string): boolean {
-  return (
-    projectId === CODE_REVIEW_CHAT_PROJECT_ID ||
-    projectId === PLAN_EXPLORE_CHAT_PROJECT_ID
-  );
 }
 
 /**

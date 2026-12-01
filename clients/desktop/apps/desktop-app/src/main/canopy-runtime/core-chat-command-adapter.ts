@@ -65,6 +65,8 @@ interface ChatCommandCapture {
   fileRef?: ChatFileRef;
   portResult?: Promise<ChatCommandResult>;
   releaseAdmission?: () => void;
+  /** Run a plan, thinking or speed patch through the settings host. */
+  throughSettingsHost?: boolean;
 }
 
 const commandCapture = new AsyncLocalStorage<ChatCommandCapture>();
@@ -386,6 +388,13 @@ export const CHAT_COMMAND_ROUTES: Partial<
 export interface DispatchChatCommandOptions {
   port: ChatStateCommandPort;
   executionOptions?: ChatCommandExecutionOptions;
+  /**
+   * Another computer's thinking or speed patch (CAN-8142): run it
+   * through the installed settings host, as this computer's own setters
+   * are, so it takes the chat's settings lock, commits with
+   * `executionOptions`, and reaches the live session.
+   */
+  throughSettingsHost?: boolean;
   caller: CanopyCallerDescriptor;
   isShuttingDown?: () => boolean;
   instruction: (
@@ -575,6 +584,9 @@ async function dispatchAdmittedChatCommand(
     fileRef,
     releaseAdmission,
     executionOptions: options.executionOptions,
+    ...(options.throughSettingsHost === true
+      ? { throughSettingsHost: true }
+      : {}),
   };
   try {
     return await commandCapture.run(capture, async () => {
@@ -649,6 +661,11 @@ export interface CoreChatSettingsChange extends CoreChatSettingsCommand {
   planMode?: boolean;
   thinkingLevel?: ThinkingLevel;
   speed?: CodexSpeed;
+  /**
+   * Another computer's change (CAN-8142): it commits with the caller's
+   * guards and reaches the live session only in the call that applied it.
+   */
+  remote?: { executionOptions: ChatCommandExecutionOptions };
 }
 
 /** A model change from a core client (CAN-4110 D5). */
@@ -860,7 +877,9 @@ export function createCoreChatCommandAdapter(
       params,
     );
     try {
-      return await executeClaimed(params);
+      const result = await executeClaimed(params);
+      if (result.outcome === 'conflict') release();
+      return result;
     } catch (error) {
       release();
       throw error;
@@ -888,9 +907,45 @@ export function createCoreChatCommandAdapter(
         ),
       )
     ) {
-      const result = capture?.executionOptions
-        ? port.command(captured, capture.executionOptions)
-        : port.command(captured);
+      const remoteSettings =
+        capture?.throughSettingsHost === true
+          ? classifyClientSettingsAction(captured.command)
+          : null;
+      const settingsHost = remoteSettings ? getSettingsHost() : null;
+      const result =
+        remoteSettings?.kind === 'settings' && settingsHost
+          ? settingsHost.applySettings(
+              {
+                commandId: captured.commandId,
+                target: {
+                  projectId: captured.projectId,
+                  worktreeId: captured.worktreeId,
+                  chatId: remoteSettings.tabId,
+                },
+                ...(remoteSettings.planMode === undefined
+                  ? {}
+                  : { planMode: remoteSettings.planMode }),
+                ...(remoteSettings.thinkingLevel === undefined
+                  ? {}
+                  : { thinkingLevel: remoteSettings.thinkingLevel }),
+                ...(remoteSettings.speed === undefined
+                  ? {}
+                  : { speed: remoteSettings.speed }),
+                remote: { executionOptions: capture?.executionOptions ?? {} },
+              },
+              port,
+            )
+          : capture?.throughSettingsHost === true
+            ? // Never commit these past the settings host.
+              Promise.resolve<ChatCommandResult>({
+                commandId: captured.commandId,
+                revision: 0,
+                outcome: 'rejected',
+                reason: 'Chat settings are unavailable.',
+              })
+            : capture?.executionOptions
+              ? port.command(captured, capture.executionOptions)
+              : port.command(captured);
       if (capture) {
         capture.portResult = result;
         capture.releaseAdmission?.();
@@ -1029,22 +1084,21 @@ export function createCoreChatCommandAdapter(
         execute('core.chat.delete', CoreChatDeleteParamsSchema.parse(params)),
       'core.chat.fork': async (params: unknown) => {
         const fork = CoreChatForkParamsSchema.parse(params);
-        // A cloud chat's in-place continue; a desktop chat resumes its own.
-        if (
-          fork.action.cloneMode === 'in-place' ||
-          fork.action.fastMode !== undefined
-        )
+        // A cloud chat's in-place continue, and the web core's revision 2
+        // (CAN-6924); a desktop chat resumes its own and advertises none.
+        const unserved =
+          fork.revision !== undefined
+            ? 'revision'
+            : fork.action.cloneMode === 'in-place'
+              ? 'action.cloneMode'
+              : fork.action.fastMode !== undefined
+                ? 'action.fastMode'
+                : null;
+        if (unserved !== null)
           throw new CanopyOperationError({
             kind: 'capability_unavailable',
             message: 'Desktop chats do not serve these fields.',
-            details: {
-              unsupported: [
-                fork.action.cloneMode === 'in-place'
-                  ? 'action.cloneMode'
-                  : 'action.fastMode',
-              ],
-              reason: 'unserved',
-            },
+            details: { unsupported: [unserved], reason: 'unserved' },
             retry: {
               kind: 'after_refresh',
               resource: 'core.runtime.manifest.get',

@@ -165,9 +165,14 @@ export function BranchPicker({
 
   // Focus new branch input when create view opens
   useEffect(() => {
-    if (view === 'create') {
-      setTimeout(() => newBranchInputRef.current?.focus(), 0);
-    }
+    if (view !== 'create') return;
+    const timer = setTimeout(() => {
+      // The list's focused control unmounts on entry, leaving focus on body.
+      // Do not steal focus if the person has already moved it elsewhere.
+      if (document.activeElement !== document.body) return;
+      newBranchInputRef.current?.focus();
+    }, 0);
+    return (): void => clearTimeout(timer);
   }, [view]);
 
   // Filter branches: hide remote entries when a same-name local exists

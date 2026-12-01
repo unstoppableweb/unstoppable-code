@@ -174,4 +174,107 @@ test.describe('composer paste guard', () => {
       rmSync(userDataDir, { recursive: true, force: true });
     }
   });
+
+  // CAN-4181 F5: the renderer shows core's copy of the guard flag while core
+  // is fresh. When IPC has the guard on and core, fresh, still has it off,
+  // the guard must scan the paste anyway.
+  test("holds a pasted secret when IPC turns the guard on while core's copy still has it off", async () => {
+    test.setTimeout(180_000);
+    const userDataDir = mkdtempSync(
+      path.join(os.tmpdir(), 'canopy-agent-pasted-secret-lag-'),
+    );
+    seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
+    seedWorktreeChat({
+      userDataDir,
+      workspaceId: WORKSPACE_ID,
+      worktreeId: WORKTREE_ID,
+      providerType: 'claude',
+      tabs: [{ id: 't1', title: 'Chat' }],
+    });
+    // Off in the flag service, so core reads it off.
+    const { electronApp } = await withBundledBinaryOverridesScrubbed(() =>
+      launchCanopy({
+        userDataDir,
+        env: {
+          CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
+            'canopy-shared-agent-secret-requests': false,
+          }),
+        },
+      }),
+    );
+    try {
+      const window = await electronApp.firstWindow();
+      const app = new CanopyAppDriver(window);
+      await app.waitForShell({ timeout: 30_000 });
+      await app.openMainPage();
+      await app.selectWorktree(WORKTREE_BRANCH);
+      await expect(window.getByTestId('panel-content-chat')).toBeVisible();
+      const composer = window.getByRole('textbox').first();
+      await composer.click();
+
+      // Main's feature-flags:snapshot-changed broadcast turns the guard on.
+      // That drops core's values, and the flag service, still off, gives
+      // core's stream nothing to send, so core reads its snapshot again at
+      // the next relay read deadline (up to 30 s) and comes back fresh with
+      // the guard off.
+      const snapshot = await window.evaluate(() =>
+        window.api.featureFlags.getSnapshot(),
+      );
+      expect(snapshot.values['canopy-shared-agent-secret-requests']).toBe(
+        false,
+      );
+      await electronApp.evaluate(
+        ({ BrowserWindow }, next) => {
+          for (const win of BrowserWindow.getAllWindows())
+            win.webContents.send('feature-flags:snapshot-changed', next);
+        },
+        {
+          ...snapshot,
+          values: {
+            ...snapshot.values,
+            'canopy-shared-agent-secret-requests': true,
+          },
+        },
+      );
+      // Waits on the store, not a clock: core fresh with off, IPC on. The
+      // 60 s cap (two relay read deadlines) only bounds a core that never
+      // comes back, so the failure names the flag state and cleanup runs.
+      const lag = await window.evaluate(
+        (key) =>
+          new Promise((resolve, reject) => {
+            const api = window.__canopyFeatureFlagsTestApi;
+            const timer = setTimeout(() => {
+              stop();
+              reject(
+                new Error(
+                  `core never lagged: ${JSON.stringify(api.read(key))}`,
+                ),
+              );
+            }, 60_000);
+            const check = () => {
+              const flag = api.read(key);
+              if (flag.core !== false || flag.ipc !== true) return;
+              clearTimeout(timer);
+              stop();
+              resolve(flag);
+            };
+            const stop = api.subscribe(check);
+            check();
+          }),
+        'canopy-shared-agent-secret-requests',
+      );
+      // The renderer shows core's off: only the guard's IPC term is on.
+      expect(lag).toEqual({ core: false, ipc: true, enabled: false });
+
+      await paste(composer, CANARY);
+      // Unguarded, the canary lands in the editor: that is the failure.
+      await expect(composer).not.toContainText(CANARY);
+      const notice = window.getByTestId('chat-pasted-secret-notice');
+      await expect(notice).toBeVisible();
+      await expect(notice).not.toContainText(CANARY);
+    } finally {
+      await closeCanopy(electronApp, userDataDir);
+      rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
 });

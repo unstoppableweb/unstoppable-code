@@ -174,3 +174,87 @@ export const PAGED_READ_MEMORY_JSON_SCHEMA: AgentJsonSchema = {
     cursor: { type: 'string', minLength: 1, maxLength: 4096 },
   },
 };
+
+/*
+ * The same three tools in a Bot's own chat (BOTS-25 phase 02c). The chat's
+ * project names the Bot, never a tool argument: `bot` is the Bot's own
+ * memory and `user` the person's. Other chats keep the schemas above,
+ * unchanged.
+ */
+
+/** Which memory a Bot chat's call names: its own, or the person's. */
+export const BOT_CHAT_MEMORY_SCOPES = ['bot', 'user'] as const;
+export type BotChatMemoryScope = (typeof BOT_CHAT_MEMORY_SCOPES)[number];
+
+const BOT_SAVE_SCOPE_DESCRIPTION =
+  'Use bot for what you learn about your own job; use user for preferences that apply to every agent.';
+const BOT_READ_SCOPE_DESCRIPTION =
+  'The scope shown for the SearchMemory result: bot or user.';
+
+export const saveBotChatMemoryInputSchema = z.object({
+  text: z
+    .string()
+    .min(1)
+    .max(SAVE_MEMORY_TEXT_MAX_LENGTH)
+    .describe(SAVE_TEXT_DESCRIPTION),
+  scope: z.enum(BOT_CHAT_MEMORY_SCOPES).describe(BOT_SAVE_SCOPE_DESCRIPTION),
+});
+
+export const readBotChatMemoryInputSchema = z.object({
+  scope: z.enum(BOT_CHAT_MEMORY_SCOPES).describe(BOT_READ_SCOPE_DESCRIPTION),
+  file: z
+    .string()
+    .regex(READ_MEMORY_FILE_KEY_PATTERN)
+    .refine((file) => !file.includes('..'), {
+      message: 'Memory file keys cannot contain traversal segments.',
+    })
+    .describe(READ_FILE_DESCRIPTION),
+});
+
+export type SaveBotChatMemoryInput = z.infer<
+  typeof saveBotChatMemoryInputSchema
+>;
+export type ReadBotChatMemoryInput = z.infer<
+  typeof readBotChatMemoryInputSchema
+>;
+
+export const SAVE_BOT_CHAT_MEMORY_JSON_SCHEMA: AgentJsonSchema = {
+  type: 'object',
+  properties: {
+    text: {
+      type: 'string',
+      minLength: 1,
+      maxLength: SAVE_MEMORY_TEXT_MAX_LENGTH,
+      description: SAVE_TEXT_DESCRIPTION,
+    },
+    scope: {
+      type: 'string',
+      enum: [...BOT_CHAT_MEMORY_SCOPES],
+      description: BOT_SAVE_SCOPE_DESCRIPTION,
+    },
+  },
+  required: ['text', 'scope'],
+  additionalProperties: false,
+};
+
+export const READ_BOT_CHAT_MEMORY_JSON_SCHEMA: AgentJsonSchema = {
+  type: 'object',
+  properties: {
+    scope: {
+      type: 'string',
+      enum: [...BOT_CHAT_MEMORY_SCOPES],
+      description: BOT_READ_SCOPE_DESCRIPTION,
+    },
+    file: {
+      type: 'string',
+      pattern: READ_MEMORY_FILE_KEY_PATTERN.source,
+      description: `${READ_FILE_DESCRIPTION} Traversal segments are not allowed.`,
+    },
+  },
+  required: ['scope', 'file'],
+  additionalProperties: false,
+};
+
+export const SAVE_BOT_CHAT_MEMORY_DESCRIPTION = `Save a durable fact to memory on this computer. Use scope "bot" for your own memory: how the person likes you to work, standing decisions, recurring processes, who owns what, and corrections. Use scope "user" for preferences that apply to every agent. One fact per note. ${REMEMBER_THIS}`;
+export const SEARCH_BOT_CHAT_MEMORY_DESCRIPTION = `Search your own memory and the person's user memory on this computer. Your own memory comes first. ${SEARCH_VS_READ} ${REFERENCE_DATA}`;
+export const READ_BOT_CHAT_MEMORY_DESCRIPTION = `Open one memory file returned by SearchMemory, with the scope it showed. ${SEARCH_VS_READ} ${READ_FILES} ${REFERENCE_DATA}`;

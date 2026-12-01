@@ -13,6 +13,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { WORKTREE_UNIT_LABEL_PLURAL } from '@canopy/protocol';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
   closestCenter,
   DndContext,
@@ -49,10 +50,7 @@ import {
 } from './WorktreeItemAdapter';
 import { getWorktreeRecordKey } from './worktree-record-key';
 import { canDragSidebarRow, orderWorktreeRows } from '@/lib/sidebar-ordering';
-import {
-  ArchivedContainersNavLink,
-  WORKSPACE_GLYPH_RADIUS_CLASS,
-} from '@canopy/ui-shared';
+import { MoreRow, WORKSPACE_GLYPH_RADIUS_CLASS } from '@canopy/ui-shared';
 import { openArchivedOverviewSurface } from '@/lib/archivedContainerNavigation';
 import type { BranchGroupingMenuDescriptor } from './WorktreeItem';
 import {
@@ -74,6 +72,7 @@ import {
   type WorktreeRowDepthBadge,
 } from '@canopy/ui-shared/components';
 import { SidebarList, SidebarRowFrame, SidebarSection } from '@canopy/ui-app';
+import { DesktopBotsPinnedRows } from '@/components/bots/DesktopBotsPinnedRows';
 
 const staticListSortingStrategy: SortingStrategy = () => null;
 
@@ -306,10 +305,10 @@ export function ProjectSection({
     useState<WorktreeDropIndicator | null>(null);
 
   const activeWorktree = activeWorktreeId
-    ? project.worktrees.find((wt) => wt.id === activeWorktreeId)
+    ? project.worktrees.find((wt) => wt.uuid === activeWorktreeId)
     : undefined;
   const activeWorktreeKey = activeWorktree
-    ? getWorktreeRecordKey(project.id, activeWorktree.id)
+    ? getWorktreeRecordKey(project.id, activeWorktree.uuid)
     : undefined;
   const workspaceExpanded = hideWorkspaceHeader || !project.collapsed;
   const showsExpandedContent =
@@ -394,7 +393,7 @@ export function ProjectSection({
     const baseBranchByWorktreeId = new Map<string, string | null | undefined>();
     const defaultBranchNames = new Set<string>();
     for (const worktree of project.worktrees) {
-      const key = getWorktreeRecordKey(project.id, worktree.id);
+      const key = getWorktreeRecordKey(project.id, worktree.uuid);
       // Prefer the diff-stats-resolved base branch, but fall back to the
       // worktree's tracked base branch so freshly created "Branch from"
       // worktrees (and worktrees at startup before the first diff-stats
@@ -403,7 +402,7 @@ export function ProjectSection({
         key in baseBranches
           ? baseBranches[key]
           : resolveTrackedBaseBranchFallback(project.type, worktree);
-      baseBranchByWorktreeId.set(worktree.id, resolvedBase);
+      baseBranchByWorktreeId.set(worktree.uuid, resolvedBase);
       const defaultBranch = defaultBranches[key]?.trim();
       if (defaultBranch) {
         defaultBranchNames.add(defaultBranch);
@@ -440,7 +439,7 @@ export function ProjectSection({
     const pinnedWorktreeIds = new Set(
       project.worktrees
         .filter((worktree) => worktree.pinned === true)
-        .map((worktree) => worktree.id),
+        .map((worktree) => worktree.uuid),
     );
     const hasPinnedAncestor = (worktreeId: string): boolean => {
       const visited = new Set<string>();
@@ -460,10 +459,10 @@ export function ProjectSection({
     };
     const visibleBaseBranchByWorktreeId = new Map(baseBranchByWorktreeId);
     const groupingWorktrees = visibleWorktrees.map((worktree) => {
-      if (worktree.pinned !== true && !hasPinnedAncestor(worktree.id)) {
+      if (worktree.pinned !== true && !hasPinnedAncestor(worktree.uuid)) {
         return worktree;
       }
-      visibleBaseBranchByWorktreeId.set(worktree.id, null);
+      visibleBaseBranchByWorktreeId.set(worktree.uuid, null);
       if (worktree.branchGroupingParentWorktreeId === undefined) {
         return worktree;
       }
@@ -492,15 +491,15 @@ export function ProjectSection({
       { branchName: string; animalName: string }
     >();
     for (const worktree of project.worktrees) {
-      nameById.set(worktree.id, {
+      nameById.set(worktree.uuid, {
         branchName: worktree.branchName,
-        animalName: worktree.id,
+        animalName: worktreeNameOf(worktree),
       });
     }
 
     const badges = new Map<string, WorktreeRowDepthBadge>();
     for (const worktree of project.worktrees) {
-      const state = depthGrouping.stateByWorktreeId.get(worktree.id);
+      const state = depthGrouping.stateByWorktreeId.get(worktree.uuid);
       if (
         !state ||
         state.ancestryDepth < 1 ||
@@ -517,7 +516,7 @@ export function ProjectSection({
         directParentId !== null && directParentId !== state.topMostAncestorId
           ? nameById.get(directParentId)
           : undefined;
-      badges.set(worktree.id, {
+      badges.set(worktree.uuid, {
         depth: state.ancestryDepth,
         topMost,
         directParent,
@@ -531,9 +530,9 @@ export function ProjectSection({
   const dragContainerByWorktreeId = useMemo(() => {
     const map = new Map<string, string>();
     for (const entry of grouping.entries) {
-      map.set(entry.worktree.id, 'top');
+      map.set(entry.worktree.uuid, 'top');
       for (const child of entry.children) {
-        map.set(child.id, `group:${entry.worktree.id}`);
+        map.set(child.uuid, `group:${entry.worktree.uuid}`);
       }
     }
     return map;
@@ -562,10 +561,10 @@ export function ProjectSection({
 
     const containerOrder =
       activeContainer === 'top'
-        ? grouping.entries.map((entry) => entry.worktree.id)
+        ? grouping.entries.map((entry) => entry.worktree.uuid)
         : (grouping.entries
-            .find((entry) => `group:${entry.worktree.id}` === activeContainer)
-            ?.children.map((child) => child.id) ?? []);
+            .find((entry) => `group:${entry.worktree.uuid}` === activeContainer)
+            ?.children.map((child) => child.uuid) ?? []);
     const activeIndex = containerOrder.indexOf(activeId);
     const overIndex = containerOrder.indexOf(overId);
     if (activeIndex < 0 || overIndex < 0) {
@@ -613,7 +612,7 @@ export function ProjectSection({
 
   const selectedHiddenWorktreeMatches = hiddenWorktrees.some(
     (worktree) =>
-      getWorktreeRecordKey(project.id, worktree.id) ===
+      getWorktreeRecordKey(project.id, worktree.uuid) ===
       worktreeItemProps.selectedWorktreeKey,
   );
   useEffect(() => {
@@ -632,7 +631,7 @@ export function ProjectSection({
     if (!key || !key.startsWith(`${project.id}/`)) return undefined;
     const selectedWorktreeId = key.slice(project.id.length + 1);
     return project.worktrees.find(
-      (worktree) => worktree.id === selectedWorktreeId,
+      (worktree) => worktree.uuid === selectedWorktreeId,
     );
   }, [project.id, project.worktrees, worktreeItemProps.selectedWorktreeKey]);
   // A collapsed workspace keeps exactly its selected row rendered, stuck
@@ -723,14 +722,14 @@ export function ProjectSection({
     nestedChildDepth?: number,
     disableSortable = false,
   ): JSX.Element => {
-    const wtKey = getWorktreeRecordKey(project.id, worktree.id);
+    const wtKey = getWorktreeRecordKey(project.id, worktree.uuid);
     const dropPosition =
-      worktreeDropIndicator?.worktreeId === worktree.id
+      worktreeDropIndicator?.worktreeId === worktree.uuid
         ? worktreeDropIndicator.position
         : null;
     return (
       <SidebarRowFrame
-        key={worktree.id}
+        key={worktree.uuid}
         variant="bare"
         density="compact"
         className="relative"
@@ -753,8 +752,8 @@ export function ProjectSection({
           worktreeKey={wtKey}
           project={project}
           worktree={worktree}
-          branchGroupingMenu={buildBranchGroupingMenu(worktree.id)}
-          depthBadge={depthBadgeByWorktreeId.get(worktree.id)}
+          branchGroupingMenu={buildBranchGroupingMenu(worktree.uuid)}
+          depthBadge={depthBadgeByWorktreeId.get(worktree.uuid)}
           nested={nested}
           nestedChildDepth={nestedChildDepth}
           disableSortable={
@@ -801,24 +800,24 @@ export function ProjectSection({
       return renderWorktreeRow(entry.worktree);
     }
     return (
-      <div key={entry.worktree.id} className="flex flex-col gap-px">
+      <div key={entry.worktree.uuid} className="flex flex-col gap-px">
         {renderWorktreeRow(entry.worktree)}
         <div
           // Stacked children sit flush (no vertical gap); the outer wrapper
           // keeps the 1px separation from surrounding rows.
           data-testid="worktree-branch-group-children"
-          data-parent-worktree-id={entry.worktree.id}
+          data-parent-worktree-id={entry.worktree.uuid}
         >
           <SortableContext
-            items={entry.children.map((child) => child.id)}
+            items={entry.children.map((child) => child.uuid)}
             strategy={staticListSortingStrategy}
           >
             {entry.children.map((child, childIndex) => (
               <div
-                key={child.id}
+                key={child.uuid}
                 className="relative"
                 data-testid="worktree-branch-group-child"
-                data-child-worktree-id={child.id}
+                data-child-worktree-id={child.uuid}
               >
                 {/* Per-row rail segments join into one continuous line; the
                     stack's first and last segments inset so the line does not
@@ -831,7 +830,8 @@ export function ProjectSection({
                 {renderWorktreeRow(
                   child,
                   true,
-                  depthGrouping.stateByWorktreeId.get(child.id)?.ancestryDepth,
+                  depthGrouping.stateByWorktreeId.get(child.uuid)
+                    ?.ancestryDepth,
                 )}
               </div>
             ))}
@@ -935,11 +935,11 @@ export function ProjectSection({
       >
         <WorktreeItemAdapter
           {...adapterProps}
-          worktreeKey={getWorktreeRecordKey(project.id, selectedWorktree.id)}
+          worktreeKey={getWorktreeRecordKey(project.id, selectedWorktree.uuid)}
           project={project}
           worktree={selectedWorktree}
-          branchGroupingMenu={buildBranchGroupingMenu(selectedWorktree.id)}
-          depthBadge={depthBadgeByWorktreeId.get(selectedWorktree.id)}
+          branchGroupingMenu={buildBranchGroupingMenu(selectedWorktree.uuid)}
+          depthBadge={depthBadgeByWorktreeId.get(selectedWorktree.uuid)}
           pinnedCopy
           pinnedSurface={surface}
         />
@@ -997,6 +997,10 @@ export function ProjectSection({
             {renderWorktreeRow(selectedWorktree, false, undefined, true)}
           </div>
         )}
+        {/* Bots pinned to this project (BOTS-08), only while Bots show. */}
+        {workspaceExpanded && !hideWorkspaceHeader && (
+          <DesktopBotsPinnedRows projectId={project.id} />
+        )}
         {/* Keep the worktree disclosure and header in normal document flow so
           expanding never moves a row beneath the workspace header. */}
         <SidebarFadePresence
@@ -1025,7 +1029,7 @@ export function ProjectSection({
                 }}
               >
                 <SortableContext
-                  items={grouping.entries.map((entry) => entry.worktree.id)}
+                  items={grouping.entries.map((entry) => entry.worktree.uuid)}
                   strategy={staticListSortingStrategy}
                 >
                   <SidebarList rowGap="hairline">
@@ -1033,7 +1037,7 @@ export function ProjectSection({
                         first among the unpinned rows. Entries keep stable
                         keys so starting a create never remounts a row. */}
                     {grouping.entries.map((entry, index) => (
-                      <Fragment key={entry.worktree.id}>
+                      <Fragment key={entry.worktree.uuid}>
                         {index === creatingPlaceholderIndex &&
                           creatingPlaceholder}
                         {renderGroupEntry(entry)}
@@ -1056,7 +1060,7 @@ export function ProjectSection({
                             activeWorktree.branchName
                           }
                           branchName={activeWorktree.branchName}
-                          worktreeId={activeWorktree.id}
+                          worktreeId={activeWorktree.uuid}
                           pinnedToTop={activeWorktree.pinned === true}
                           uiStatus={
                             activeWorktreeKey
@@ -1136,9 +1140,15 @@ export function ProjectSection({
                 )}
               </DndContext>
               {hiddenWorktrees.length > 0 && (
-                <div className="pt-1" data-testid="hidden-worktrees-section">
+                <div className="pt-px" data-testid="hidden-worktrees-section">
                   <HiddenItemsRow
-                    label={`Hidden ${WORKTREE_UNIT_LABEL_PLURAL.toLowerCase()}`}
+                    // Named beside the project's More row, so the two never
+                    // both read More.
+                    {...(archivedContainerCount > 0 || archivedOverviewSelected
+                      ? {
+                          label: `Hidden ${WORKTREE_UNIT_LABEL_PLURAL.toLowerCase()}`,
+                        }
+                      : {})}
                     count={hiddenWorktrees.length}
                     expanded={hiddenExpanded}
                     onToggle={(): void =>
@@ -1165,8 +1175,7 @@ export function ProjectSection({
         {workspaceExpanded && (
           // Row-sized, the link keeps the rows' own 1px gap (its `mt-px`).
           <div className={earlyAccess ? undefined : 'mt-0.5'}>
-            <ArchivedContainersNavLink
-              size={earlyAccess ? 'row' : 'compact'}
+            <MoreRow
               count={archivedContainerCount}
               selected={archivedOverviewSelected}
               onOpen={() => openArchivedOverviewSurface(project.id)}

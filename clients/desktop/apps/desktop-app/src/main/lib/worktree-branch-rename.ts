@@ -1,4 +1,7 @@
-import { decodeW5WorktreeBranchRenameOutcome } from '@canopy/core-runtime/node/w5/worktree-outcome';
+import {
+  decodeW5WorktreeBranchRenameOutcome,
+  type W5WorktreeBranchRenameOutcome,
+} from '@canopy/core-runtime/node/w5/worktree-outcome';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
   checkW5ExpectedRevision,
@@ -21,6 +24,10 @@ import { resolveWorktreeCwd } from './resolve-worktree';
 import { validateId } from './validation';
 import { WORKTREE_LIST_STORAGE, withStorageAdmission } from './w5-storage';
 import { applyWorktreeBranchRenameDecision } from './worktree-branch-rename-decision-port';
+import {
+  returnedWorktreeRow,
+  w5WorktreeOutcomeFromRow,
+} from './worktree-update';
 import { w5LifecycleReceiptCaller, type W5WireCall } from './w5-wire-call';
 import type { WorktreeBranchRenameDecision } from './worktree-record-decisions';
 
@@ -137,7 +144,8 @@ export async function renameWorktreeBranch(
 
     const { expectedRevision, idempotencyKey, wireCall, ...parameters } =
       request;
-    return runW5BoundaryOperation(
+    let live: WorktreeData | undefined;
+    const outcome = await runW5BoundaryOperation(
       {
         operation: 'core.worktree.branch.rename',
         caller: w5LifecycleReceiptCaller(request.source, wireCall),
@@ -180,7 +188,7 @@ export async function renameWorktreeBranch(
           },
           newBranchName,
         );
-        async function stageRenamedWorktree(): Promise<WorktreeBranchRenameOutcome> {
+        async function stageRenamedWorktree(): Promise<W5WorktreeBranchRenameOutcome> {
           const decision: WorktreeBranchRenameDecision = {
             kind: 'worktree.branch.rename',
             branchName: newBranchName,
@@ -191,13 +199,17 @@ export async function renameWorktreeBranch(
             { workspaceId, worktreeId },
             decision,
           );
-          if (recorded.status === 'not-found') {
+          if (recorded.status === 'not-found' || recorded.worktree === null) {
             refuse(
               'not-found',
               `Worktree metadata not found for ${workspaceId}/${worktreeId}`,
             );
           }
-          return { branchName: newBranchName, worktree: recorded.worktree };
+          live = recorded.worktree;
+          return {
+            branchName: newBranchName,
+            worktree: w5WorktreeOutcomeFromRow(recorded.worktree),
+          };
         }
         try {
           const outcome = await withW5Commit(
@@ -229,5 +241,17 @@ export async function renameWorktreeBranch(
         }
       },
     );
+    return {
+      ...outcome,
+      worktree:
+        outcome.worktree === null
+          ? null
+          : returnedWorktreeRow(
+              workspaceId,
+              outcome.worktree,
+              live,
+              idempotencyKey,
+            ),
+    };
   });
 }

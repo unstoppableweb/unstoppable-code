@@ -527,6 +527,14 @@ export async function cancelChatTurn(
 /** Queued Interrupt preserves Claude's query and waits for its real result. */
 export async function interruptChatTurnForQueuedMessage(
   req: ChatCancelRequest,
+  options?: {
+    /**
+     * Runs before Stop takes the delivery ledger and again, with no await,
+     * right before the provider is interrupted. A throw leaves the turn
+     * running (a remote Run now's pairing check, CAN-7877).
+     */
+    readonly beforeInterrupt?: () => void;
+  },
 ): Promise<void> {
   const context = captureChatTurnStop(req);
   const { session } = context;
@@ -538,43 +546,63 @@ export async function interruptChatTurnForQueuedMessage(
     await import('../services/chat-state-service');
   const state = getChatStateService();
   if (!isChatTurnStopCurrent(context)) return;
+  // Commit point (CAN-7877): `beforeInterrupt` runs before Stop takes the
+  // ledger and as the ledger update's `beforePublish`. Once that ledger check
+  // passes, this Stop has committed: a refusal arriving during the ledger
+  // write comes after it, so the interrupt still runs and matches the
+  // ledger. Only a Stop whose ledger update published nothing checks again
+  // right before the provider is interrupted. The flag belongs to this call.
+  options?.beforeInterrupt?.();
+  let ledgerCheckPassed = false;
+  const beforeInterrupt = options?.beforeInterrupt;
+  const ledgerCheck = beforeInterrupt
+    ? (): void => {
+        beforeInterrupt();
+        ledgerCheckPassed = true;
+      }
+    : undefined;
   try {
-    await state.inputDelivery.stop(req, async () => {
-      if (!isChatTurnStopCurrent(context)) return;
-      const provider = getSessionProviderType(
-        req.projectId,
-        req.worktreeId,
-        req.chatId,
-      );
-      if (provider === 'claude') {
-        const nativeStop = await interruptClaudeSessionForStop(
-          session,
-          context.fence,
+    await state.inputDelivery.stop(
+      req,
+      async () => {
+        if (!isChatTurnStopCurrent(context)) return;
+        if (!ledgerCheckPassed) beforeInterrupt?.();
+        const provider = getSessionProviderType(
+          req.projectId,
+          req.worktreeId,
+          req.chatId,
         );
-        if (nativeStop.outcome === 'interrupted') return;
-        if (nativeStop.outcome === 'fallback-aborted') {
-          markStopRecreationIfStillOwned(context);
-          return;
-        }
-      }
-      if (
-        session.interruptWithPendingSweep &&
-        session.getSteeringCapabilities?.()?.interrupt === true
-      ) {
-        await session.interruptWithPendingSweep();
-      } else {
-        if (session.hasPendingSteeringInput?.())
-          throw new Error(
-            'Pending input could not be withdrawn; the replacement remains queued.',
+        if (provider === 'claude') {
+          const nativeStop = await interruptClaudeSessionForStop(
+            session,
+            context.fence,
           );
-        if (provider === 'claude' || provider === 'ollama')
-          markStopRecreationIfStillOwned(context);
-        // Before receipt negotiation (or on an older runtime) retain the
-        // established cancel/recreate fallback without invalidating this
-        // queued replacement's operation epoch as a composer Stop would.
-        await session.cancel();
-      }
-    });
+          if (nativeStop.outcome === 'interrupted') return;
+          if (nativeStop.outcome === 'fallback-aborted') {
+            markStopRecreationIfStillOwned(context);
+            return;
+          }
+        }
+        if (
+          session.interruptWithPendingSweep &&
+          session.getSteeringCapabilities?.()?.interrupt === true
+        ) {
+          await session.interruptWithPendingSweep();
+        } else {
+          if (session.hasPendingSteeringInput?.())
+            throw new Error(
+              'Pending input could not be withdrawn; the replacement remains queued.',
+            );
+          if (provider === 'claude' || provider === 'ollama')
+            markStopRecreationIfStillOwned(context);
+          // Before receipt negotiation (or on an older runtime) retain the
+          // established cancel/recreate fallback without invalidating this
+          // queued replacement's operation epoch as a composer Stop would.
+          await session.cancel();
+        }
+      },
+      ledgerCheck,
+    );
   } finally {
     // The real terminal may have been admitted by a native interrupt that
     // returned above; commit it before the queue releases its replacement.

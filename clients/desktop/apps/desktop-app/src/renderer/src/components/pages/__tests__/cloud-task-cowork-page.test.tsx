@@ -2788,6 +2788,48 @@ describe('a cloud task in the cowork page (CAN-6175 R2)', () => {
     expect(useNavigationStore.getState().activePage).toBe('chat');
   });
 
+  it('marks a chat that finished behind Settings read once Settings closes over it (CAN-8042)', async () => {
+    renderPage();
+    act(() => {
+      openCoworkWorkEntryFromSidebar('web-core:ws-1', 'web-core:wt-1');
+    });
+    await settle();
+    const key = 'web-core:ws-1/web-core:wt-1';
+    const activeTab = (): ChatTab | undefined => {
+      const scope = useChatStore.getState().worktreeChats[key];
+      return scope?.tabs.find((tab) => tab.id === scope.activeTabId);
+    };
+    expect(activeTab()).toBeDefined();
+    act(() => {
+      useNavigationStore.setState({ settingsOpen: true });
+    });
+    // A reply finishes while Settings covers the chat: it is unseen.
+    act(() => {
+      useChatStore.setState((state) => {
+        const scope = state.worktreeChats[key];
+        if (!scope) return state;
+        return {
+          worktreeChats: {
+            ...state.worktreeChats,
+            [key]: {
+              ...scope,
+              tabs: scope.tabs.map((tab) =>
+                tab.id === scope.activeTabId ? { ...tab, unread: true } : tab,
+              ),
+            },
+          },
+        };
+      });
+    });
+    await settle();
+    expect(activeTab()?.unread).toBe(true);
+    act(() => {
+      useNavigationStore.setState({ settingsOpen: false });
+    });
+    await settle();
+    expect(activeTab()?.unread).toBe(false);
+  });
+
   it('opens like a local task and sends main no cloud id', async () => {
     renderPage();
     act(() => {
@@ -4264,6 +4306,7 @@ describe('a cloud task in the cowork page (CAN-6175 R2)', () => {
         patch: {
           providerType: 'claude',
           modelExplicitlyChosen: true,
+          thinkingLevelExplicit: true,
           interfaceMode: null,
           globalInstructionsSnapshot: 'Be brief.',
           selectedRepoId: null,
@@ -4321,6 +4364,7 @@ describe('a cloud task in the cowork page (CAN-6175 R2)', () => {
       'providerType',
       'modelExplicitlyChosen',
       'thinkingLevel',
+      'thinkingLevelExplicit',
       'codexFastModeEnabled',
       'modelConfig',
       'billingExplicitlyChosen',

@@ -77,7 +77,7 @@ export async function applyWorktreeCreationReservation(
           ? (): boolean => pass.status !== 'collision'
           : undefined,
       sidebarItemGroupId: decision.sidebarItemGroupId,
-      newItemId: decision.worktree.id,
+      newItemId: decision.worktree.uuid,
       w5Commit: {
         operation: 'core.worktree.create',
         expectedRevisions:
@@ -107,7 +107,7 @@ export async function applyReservedWorktreeRecord(
     (rows) => {
       const next = applyReservedWorktreeRecordTo(
         rows,
-        { id: target.worktreeId, createdAt: target.createdAt },
+        { uuid: target.worktreeId, createdAt: target.createdAt },
         decision,
       );
       if ('refusal' in next) refuse(next.refusal);
@@ -135,7 +135,7 @@ export async function applyReservedWorktreeRemoval(
   target: ReservedWorktreeTarget,
   decision: WorktreeCreationReservationRemovalDecision,
 ): Promise<boolean> {
-  const reserved = { id: target.worktreeId, createdAt: target.createdAt };
+  const reserved = { uuid: target.worktreeId, createdAt: target.createdAt };
   const shouldRemove = (row: WorktreeData): boolean =>
     removesReservedWorktree(row, reserved);
   const removed = decision.remainingWorktreeOrder

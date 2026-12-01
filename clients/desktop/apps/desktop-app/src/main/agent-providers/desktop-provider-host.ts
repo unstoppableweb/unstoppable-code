@@ -138,12 +138,27 @@ const productionSources = {
         );
       }
       case 'antigravity': {
-        const google = await import('../antigravity/models');
-        return availabilityAuthState(
-          probe
-            ? await google.refreshAntigravityModels()
-            : google.peekAntigravityAvailability(),
-        );
+        let signIn: ModelRegistrySnapshot['antigravitySignIn'];
+        if (probe) {
+          const capture = registryCapture.getStore();
+          const { checkAntigravityModels } =
+            await import('../antigravity/models');
+          const result = await checkAntigravityModels({
+            recheck: capture?.recheck === true,
+          });
+          if (capture)
+            capture.isCurrentGoogleRejection = result.isCurrentRejection;
+          signIn =
+            result.signIn === 'required' && !result.isCurrentRejection?.()
+              ? 'unknown'
+              : result.signIn;
+        } else {
+          const { peekAntigravitySignIn } =
+            await import('../antigravity/account');
+          signIn = peekAntigravitySignIn();
+        }
+        if (signIn === 'connected') return 'ready';
+        return signIn === 'required' ? 'missing' : 'error';
       }
       case 'copilot': {
         const copilot = await import('../copilot/runtime-availability');
@@ -201,19 +216,50 @@ const productionSources = {
 
 export const desktopProviderSources: DesktopProviderSources = productionSources;
 
-const registryCapture = new AsyncLocalStorage<{
+interface RegistryCapture {
   snapshot: ModelRegistrySnapshot | undefined;
-}>();
+  recheck: boolean;
+  afterProbe?: () => Promise<void>;
+  lateGoogleRejection?: () => Promise<ModelRegistrySnapshot | undefined>;
+  isCurrentGoogleRejection?: () => boolean;
+}
+
+const registryCapture = new AsyncLocalStorage<RegistryCapture>();
 
 /** Run `fn` with a capture slot; the host stores the registry snapshot it built there. */
 export async function runWithModelRegistryCapture<T>(
   fn: () => Promise<T>,
+  recheck = false,
+  afterProbe?: () => Promise<void>,
+  onLateGoogleRejection?: (snapshot: ModelRegistrySnapshot) => void,
 ): Promise<{ value: T; snapshot: ModelRegistrySnapshot | undefined }> {
-  const slot: { snapshot: ModelRegistrySnapshot | undefined } = {
+  const slot: RegistryCapture = {
     snapshot: undefined,
+    recheck,
+    afterProbe,
   };
   const value = await registryCapture.run(slot, fn);
-  return { value, snapshot: slot.snapshot };
+  if (onLateGoogleRejection && slot.lateGoogleRejection) {
+    void slot
+      .lateGoogleRejection()
+      .then((snapshot) => {
+        if (snapshot && slot.isCurrentGoogleRejection?.() !== false)
+          onLateGoogleRejection(snapshot);
+      })
+      .catch((error: unknown) => {
+        logMainProcessWarn(
+          '[agent-providers] late Google connection check failed',
+          { error: errorName(error) },
+        );
+      });
+  }
+  const snapshot = slot.snapshot;
+  if (
+    snapshot?.antigravitySignIn === 'required' &&
+    slot.isCurrentGoogleRejection?.() === false
+  )
+    return { value, snapshot: { ...snapshot, antigravitySignIn: 'unknown' } };
+  return { value, snapshot };
 }
 
 function withDeadline<T>(read: Promise<T>, deadlineMs: number): Promise<T> {
@@ -250,12 +296,21 @@ export function createDesktopProviderHost(
       const authStates: Partial<
         Record<WorkerAgentProviderId, WorkerAgentProviderAuthState>
       > = {};
+      let completedGoogleRead: WorkerAgentProviderAuthState | undefined;
+      let googleRead: Promise<WorkerAgentProviderAuthState> | undefined;
       const authReads = WORKER_AGENT_PROVIDER_IDS.filter(
         (provider) => supported[provider],
       ).map(async (provider) => {
         try {
+          const read = sources.readAuthState(provider, probe, scope);
+          if (provider === 'antigravity' && probe) googleRead = read;
           authStates[provider] = await withDeadline(
-            sources.readAuthState(provider, probe, scope),
+            provider === 'antigravity' && probe
+              ? read.then((state) => {
+                  completedGoogleRead = state;
+                  return state;
+                })
+              : read,
             PROVIDER_STATUS_DEADLINE_MS,
           );
         } catch (error) {
@@ -292,9 +347,44 @@ export function createDesktopProviderHost(
         ...authReads,
       ]);
 
-      const registry = await sources.buildRegistry();
       const capture = registryCapture.getStore();
-      if (capture) capture.snapshot = registry;
+      // Setup facts can change while the controller waits. Build the reply
+      // after its notifications, outside the capture scope for any nested read.
+      if (probe && capture?.afterProbe)
+        await registryCapture.exit(capture.afterProbe);
+      const registry = await sources.buildRegistry();
+      if (capture) {
+        // A Connect request can return before its native session finishes.
+        // Only the rejection from that read may continue that user's action.
+        if (
+          capture.recheck &&
+          googleRead &&
+          completedGoogleRead === undefined
+        ) {
+          const pending = googleRead;
+          capture.lateGoogleRejection = async (): Promise<
+            ModelRegistrySnapshot | undefined
+          > => {
+            if ((await pending) !== 'missing') return undefined;
+            const latest = await sources.buildRegistry();
+            return latest.antigravitySignIn === 'required' ? latest : undefined;
+          };
+        }
+        // The status deadline can expire before discovery even starts. A
+        // cached rejection cannot authorize a sign-in prompt for this probe.
+        const snapshot: ModelRegistrySnapshot =
+          probe &&
+          registry.antigravitySignIn === 'required' &&
+          completedGoogleRead !== 'missing'
+            ? { ...registry, antigravitySignIn: 'unknown' }
+            : registry;
+        capture.snapshot =
+          capture.recheck &&
+          authStates.antigravity === 'error' &&
+          completedGoogleRead === undefined
+            ? { ...snapshot, antigravityDiscovery: 'inconclusive' }
+            : snapshot;
+      }
 
       const checkedAt = sources.now().toISOString();
       const project = (

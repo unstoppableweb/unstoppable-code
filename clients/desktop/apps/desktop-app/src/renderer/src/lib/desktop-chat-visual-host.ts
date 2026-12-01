@@ -7,6 +7,9 @@ import type { ChatVisualHost, ChatVisualOwner } from '@canopy/ui-app';
 import { readVisualRanges } from '@canopy/ui-app';
 import { desktopChatVisualsKey } from './desktop-chat-visuals-key';
 import { expandDesktopChatVisual } from './panels/chat-visuals-panel-open';
+import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
+import { requestShare } from '@/stores/shareRequestStore';
+import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
 
 export { desktopChatVisualsKey };
 
@@ -87,10 +90,48 @@ export function createDesktopChatVisualHost(
   openExternal: (url: string) => void = (url) => {
     window.open(url, '_blank', 'noopener,noreferrer');
   },
-  options?: { readonly expandInPanel?: boolean },
+  options?: {
+    readonly expandInPanel?: boolean;
+    /**
+     * Offer Share as artifact (CAN-8018): only for a live chat in a window
+     * with a share dialog host. Archived and history views have no stored
+     * chat to resolve the visual in, and another person's shared folder is
+     * not this person's to publish.
+     */
+    readonly share?: boolean;
+  },
 ): ChatVisualHost {
+  const shareable =
+    options?.share === true &&
+    scope.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID &&
+    !scope.archivedContainerId &&
+    scope.standaloneHistory !== true;
+  const shareSource = (owner: ChatVisualOwner): SharedArtifactSource => ({
+    type: 'chatVisual',
+    projectId: scope.projectId,
+    worktreeId: scope.worktreeId,
+    chatId: scope.chatId,
+    messageId: owner.messageId,
+    toolUseId: owner.toolUseId,
+  });
+  const share = shareable
+    ? (owner: ChatVisualOwner, anchor?: HTMLElement | null): void => {
+        requestShare(
+          {
+            kind: 'artifact',
+            source: shareSource(owner),
+            title: owner.reference.title,
+          },
+          {
+            source: 'chat_visual',
+            ...(anchor?.isConnected ? { anchor } : {}),
+          },
+        );
+      }
+    : undefined;
   return {
     ...(options?.expandInPanel ? { expand: createPanelExpand(scope) } : {}),
+    ...(share === undefined ? {} : { share, shareSource }),
     read: (owner, signal) =>
       readVisualRanges(
         async (offset, limit, readSignal) => {

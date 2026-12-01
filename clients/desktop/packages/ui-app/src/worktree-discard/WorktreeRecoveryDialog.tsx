@@ -385,8 +385,10 @@ export function WorktreeRecoveryDialog({
           className="text-pretty text-s fg-secondary"
           data-testid="worktree-recovery-set-aside-help"
         >
-          This archive can't continue from here. Set its record aside so it
-          stops blocking this worktree. Nothing else is moved or deleted.
+          {/* CAN-7284: the button beside it finishes the move, so this names only the consequence. */}
+          {recovery.diagnosis?.check === 'set-aside-unfinished'
+            ? 'Setting this record aside stopped partway. Other actions wait until it finishes. Nothing else is moved or deleted.'
+            : "This archive can't continue from here. Set its record aside so it stops blocking this worktree. Nothing else is moved or deleted."}
         </p>
       ) : null}
       {!outcome ? (

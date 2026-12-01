@@ -1,6 +1,8 @@
 'use client';
 
 import type { ComponentType, JSX, ReactNode } from 'react';
+import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
   Button,
   DataTableBody,
@@ -39,6 +41,7 @@ import {
   InputIcon,
   MessageIcon,
   PencilIcon,
+  PersonIcon,
   PipelineIcon,
   PlansIcon,
   PlayIcon,
@@ -58,6 +61,8 @@ import {
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   WORKFLOW_LIBRARY_ACTION_LABELS,
+  WORKFLOW_LIBRARY_MAKER_FILTERS,
+  WORKFLOW_LIBRARY_MAKER_LABELS,
   WORKFLOW_LIBRARY_NO_WORKTREE_SCOPE,
   WORKFLOW_LIBRARY_SORTS,
   WORKFLOW_LIBRARY_SORT_LABELS,
@@ -77,9 +82,12 @@ import {
   type WorkflowLibraryAction,
   type WorkflowLibraryFacetCounts,
   type WorkflowLibraryFilters,
+  type WorkflowLibraryMaker,
+  type WorkflowLibraryMakerFilter,
   type WorkflowLibraryPage,
   type WorkflowLibraryProjectScope,
   type WorkflowLibraryRow,
+  type WorkflowLibraryRunsIn,
   type WorkflowLibrarySort,
   type WorkflowLibrarySource,
   type WorkflowLibraryStatusFilter,
@@ -231,6 +239,12 @@ export interface WorkflowsLibraryTableProps {
    * table never scrolls sideways.
    */
   readonly compact?: boolean;
+  /**
+   * Show the Runs in column (CAN-8107). The host sets it when the table has
+   * room for the column, measured the same way as `compact`, so the column
+   * and the Next run fold never disagree. Independent of `compact`.
+   */
+  readonly runsIn?: boolean;
 }
 
 /**
@@ -247,6 +261,7 @@ export function WorkflowsLibraryTable({
   busyKeys,
   highlightKey,
   compact = false,
+  runsIn = false,
 }: WorkflowsLibraryTableProps): JSX.Element {
   return (
     <DataTableFrame
@@ -254,7 +269,7 @@ export function WorkflowsLibraryTable({
       caption="Workflows"
       testId="workflows-library-table"
     >
-      <WorkflowsLibraryTableHead compact={compact} />
+      <WorkflowsLibraryTableHead compact={compact} runsIn={runsIn} />
       <DataTableBody>
         {rows.map((row) => (
           <WorkflowsLibraryTableRow
@@ -263,6 +278,7 @@ export function WorkflowsLibraryTable({
             now={now}
             locale={locale}
             compact={compact}
+            runsIn={runsIn}
             busy={busyKeys?.has(row.key) === true}
             highlighted={highlightKey === row.key}
             onOpen={onOpen}
@@ -274,11 +290,93 @@ export function WorkflowsLibraryTable({
   );
 }
 
+/**
+ * The Runs in cell (CAN-8107): the built-in Bot's label, a project's name,
+ * `Several` across schedules that disagree, or a dash. A custom Bot's
+ * name is not known to the Library yet, so it reads as a dash too rather
+ * than its id.
+ */
+function WorkflowRunsInText({
+  runsIn,
+}: {
+  readonly runsIn: WorkflowLibraryRunsIn | undefined;
+}): JSX.Element {
+  const dash = <span className="fg-quaternary">—</span>;
+  if (runsIn === undefined || runsIn.kind === 'none') return dash;
+  if (runsIn.kind === 'several')
+    return <span className="fg-secondary">Several</span>;
+  if (runsIn.kind === 'bot') {
+    const name =
+      runsIn.name ??
+      (runsIn.botId === APP_ADVISOR_BOT_ID ? ORCHESTRATOR_LABEL : undefined);
+    return name === undefined ? (
+      dash
+    ) : (
+      <span className="fg-secondary">{name}</span>
+    );
+  }
+  // A project's title is user-authored, so session replay masks it.
+  return runsIn.name === undefined ? (
+    dash
+  ) : (
+    <span className={`fg-secondary ${REPLAY_MASK_CLASS}`}>{runsIn.name}</span>
+  );
+}
+
+const MAKER_LINES = {
+  made: { label: 'Made by', testId: 'workflows-library-made-by' },
+  changed: { label: 'Changed by', testId: 'workflows-library-changed-by' },
+  added: { label: 'Added by', testId: 'workflows-library-added-by' },
+} as const;
+
 /** The Library table's column heads. */
+/**
+ * The "Made by" line under a workflow's name (BOTS-17): "Made by you", "Made
+ * by an agent in storefront", "Made by Orchestrator". Only the built-in Bot
+ * is named here; a custom Bot reads as "a Bot" until Bot names reach the
+ * Library. With `line: 'changed'`, the quiet note under it (D14): "Changed
+ * by Orchestrator", "Changed by an agent in storefront". With `line:
+ * 'added'`, a schedule's "Added by" line (CAN-7409), worded as on a
+ * workflow's Trigger tab.
+ */
+function WorkflowMadeByLine({
+  maker,
+  line = 'made',
+}: {
+  readonly maker: WorkflowLibraryMaker;
+  readonly line?: 'made' | 'changed' | 'added';
+}): JSX.Element {
+  let who: ReactNode;
+  if (maker.kind === 'you') who = 'you';
+  else if (maker.kind === 'bot')
+    who =
+      maker.name ??
+      (maker.botId === APP_ADVISOR_BOT_ID ? ORCHESTRATOR_LABEL : 'a Bot');
+  else if (maker.projectName === undefined) who = 'an agent';
+  else
+    // A project's title is user-authored, so session replay masks it.
+    who = (
+      <>
+        an agent in{' '}
+        <span className={REPLAY_MASK_CLASS}>{maker.projectName}</span>
+      </>
+    );
+  return (
+    <span
+      className="truncate text-xs fg-tertiary"
+      data-testid={MAKER_LINES[line].testId}
+    >
+      {MAKER_LINES[line].label} {who}
+    </span>
+  );
+}
+
 function WorkflowsLibraryTableHead({
   compact,
+  runsIn,
 }: {
   readonly compact: boolean;
+  readonly runsIn: boolean;
 }): JSX.Element {
   return (
     <DataTableHead>
@@ -288,6 +386,12 @@ function WorkflowsLibraryTableHead({
       <DataTableHeaderCell width={compact ? '11rem' : '13rem'} showFrom="sm">
         Trigger
       </DataTableHeaderCell>
+      {/* Where it runs (CAN-8107): the built-in Bot or a project. The host
+          shows it when the table has room, measured like the Next run
+          fold; a narrower table keeps the run columns. */}
+      {runsIn ? (
+        <DataTableHeaderCell width="11rem">Runs in</DataTableHeaderCell>
+      ) : null}
       <DataTableHeaderCell width="12rem" showFrom="md">
         Last run
       </DataTableHeaderCell>
@@ -306,6 +410,8 @@ export interface WorkflowsLibraryTableSkeletonProps {
   readonly rows?: number;
   /** Match the table's narrow layout, without the Next run column. */
   readonly compact?: boolean;
+  /** Match the table with the Runs in column. */
+  readonly runsIn?: boolean;
 }
 
 /** A fixed clock, so the samples' Next run never depends on the real one. */
@@ -411,6 +517,7 @@ const noop = (): void => undefined;
 export function WorkflowsLibraryTableSkeleton({
   rows = SAMPLE_WORKFLOWS.length,
   compact = false,
+  runsIn = false,
 }: WorkflowsLibraryTableSkeletonProps): JSX.Element {
   const shown = SAMPLE_WORKFLOWS.slice(
     0,
@@ -429,6 +536,7 @@ export function WorkflowsLibraryTableSkeleton({
         onOpen={noop}
         onAction={noop}
         compact={compact}
+        runsIn={runsIn}
       />
     </Skeleton>
   );
@@ -439,6 +547,7 @@ interface WorkflowsLibraryTableRowProps {
   readonly now: number;
   readonly locale?: string;
   readonly compact: boolean;
+  readonly runsIn?: boolean;
   readonly busy: boolean;
   readonly highlighted: boolean;
   readonly onOpen: (row: WorkflowLibraryRow) => void;
@@ -454,6 +563,7 @@ export function WorkflowsLibraryTableRow({
   now,
   locale,
   compact,
+  runsIn = false,
   busy,
   highlighted,
   onOpen,
@@ -510,6 +620,13 @@ export function WorkflowsLibraryTableRow({
               ) : null}
             </span>
           </span>
+          {row.madeBy ? <WorkflowMadeByLine maker={row.madeBy} /> : null}
+          {row.changedBy ? (
+            <WorkflowMadeByLine maker={row.changedBy} line="changed" />
+          ) : null}
+          {row.addedBy ? (
+            <WorkflowMadeByLine maker={row.addedBy} line="added" />
+          ) : null}
           <span
             className="truncate text-xs fg-tertiary sm:hidden"
             data-testid="workflows-library-trigger-folded"
@@ -542,6 +659,14 @@ export function WorkflowsLibraryTableRow({
           ) : null}
         </div>
       </DataTableCell>
+      {runsIn ? (
+        <DataTableCell
+          data-testid="workflows-library-runs-in"
+          overflow="truncate"
+        >
+          <WorkflowRunsInText runsIn={row.runsIn} />
+        </DataTableCell>
+      ) : null}
       <DataTableCell data-testid="workflows-library-last-run" showFrom="md">
         <WorkflowLastRunText lastRun={row.lastRun} />
       </DataTableCell>
@@ -648,6 +773,11 @@ export interface WorkflowsLibraryToolbarProps {
    * than showing a 0 that reads as "nothing is shared".
    */
   readonly sharedCountUnknown?: boolean;
+  /**
+   * Offer the Made by filter. Only a host that knows who made its
+   * workflows sets it; elsewhere every value would match nothing.
+   */
+  readonly madeByFilter?: boolean;
   /** Rows in the unfiltered set and after filtering, for the result line. */
   readonly total: number;
   readonly matched: number;
@@ -668,6 +798,7 @@ export function WorkflowsLibraryToolbar({
   triggers,
   projects,
   sharedCountUnknown = false,
+  madeByFilter = false,
   total,
   matched,
 }: WorkflowsLibraryToolbarProps): JSX.Element {
@@ -763,6 +894,29 @@ export function WorkflowsLibraryToolbar({
       onClear: (): void => onFiltersChange({ ...filters, source: null }),
       testId: 'workflows-library-filter-source',
     }),
+    ...(madeByFilter
+      ? [
+          pageFilter<WorkflowLibraryMakerFilter>({
+            key: 'made-by',
+            title: 'Made by',
+            groupIcon: <PersonIcon />,
+            anyLabel: 'Anyone',
+            options: WORKFLOW_LIBRARY_MAKER_FILTERS.map((maker) => ({
+              value: maker,
+              label: WORKFLOW_LIBRARY_MAKER_LABELS[maker],
+              count: counts.makers[maker],
+            })),
+            selected: filters.madeBy === null ? [] : [filters.madeBy],
+            onToggle: (maker): void =>
+              onFiltersChange({
+                ...filters,
+                madeBy: filters.madeBy === maker ? null : maker,
+              }),
+            onClear: (): void => onFiltersChange({ ...filters, madeBy: null }),
+            testId: 'workflows-library-filter-made-by',
+          }),
+        ]
+      : []),
   ];
   return (
     <PageSearchRow testId="workflows-library-toolbar">
@@ -783,6 +937,7 @@ export function WorkflowsLibraryToolbar({
               status: null,
               project: null,
               source: null,
+              madeBy: null,
             })
           }
           testId="workflows-library-filter"

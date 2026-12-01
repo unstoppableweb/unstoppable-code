@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import type { AppAdvisorWatcher } from '@canopy/desktop-shared/types';
 import {
   LOCAL_WATCHER_LIMITS,
   type LocalWatcherEvent,
 } from '@canopy/desktop-shared/types/local-watchers';
 import type { runWatcherCommand } from './local-watcher-command';
+import { watcherResultPath } from './local-watcher-paths';
+import { getWorktreeAttachmentsDir } from '../lib/paths';
+import { guardBotEntry, guardBotEntryPaths } from '../bots/bot-entry-guard';
 
 interface Dependencies {
   list(): Promise<AppAdvisorWatcher[]>;
@@ -191,15 +195,34 @@ export class LocalWatcherScheduler {
           });
           return;
         }
+        const cwd = row.target.cwd;
+        const guardedOutputPath = async (attempt: number): Promise<string> => {
+          const { projectId, worktreeId } = row.destination;
+          // The output dependency creates this directory before it returns.
+          const directory = join(
+            getWorktreeAttachmentsDir(projectId, worktreeId),
+            'watcher-output',
+            row.id,
+          );
+          // BOTS-49: a custom Bot watcher runs only for an active Bot, its
+          // stored cwd stays in its own folder (never the Orchestrator home),
+          // and its output paths never reach through a link.
+          await guardBotEntry(projectId, [cwd]);
+          await guardBotEntryPaths(projectId, [directory]);
+          const outputPath = await this.deps.outputPath(row, attempt);
+          await guardBotEntryPaths(projectId, [
+            outputPath,
+            watcherResultPath(outputPath),
+          ]);
+          return outputPath;
+        };
         let recovered:
           | Awaited<ReturnType<typeof runWatcherCommand>>
           | undefined;
         try {
           recovered =
             state.running && this.deps.recover
-              ? await this.deps.recover(
-                  await this.deps.outputPath(row, state.attempts),
-                )
+              ? await this.deps.recover(await guardedOutputPath(state.attempts))
               : undefined;
         } catch (error) {
           if (!live()) return;
@@ -241,7 +264,7 @@ export class LocalWatcherScheduler {
           state = started.runtimeState;
           let result: Awaited<ReturnType<typeof runWatcherCommand>>;
           try {
-            const outputPath = await this.deps.outputPath(row, state.attempts);
+            const outputPath = await guardedOutputPath(state.attempts);
             if (!live()) return;
             result =
               recovered ??
@@ -281,7 +304,7 @@ export class LocalWatcherScheduler {
             });
             if (this.deps.discardOutput && live())
               await this.deps
-                .discardOutput(await this.deps.outputPath(row, state.attempts))
+                .discardOutput(await guardedOutputPath(state.attempts))
                 .catch(() => undefined);
             return;
           }

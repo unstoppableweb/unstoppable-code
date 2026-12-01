@@ -71,7 +71,7 @@ describe('App Advisor action dispositions (CAN-4133)', () => {
       legacyReads: count((d) => d.kind === 'legacy' && d.access === 'read'),
     }).toEqual({
       coreWrites: 180,
-      coreReads: 122,
+      coreReads: 124,
       hostPresentation: 5,
       presentation: 87,
       legacyWrites: 36,

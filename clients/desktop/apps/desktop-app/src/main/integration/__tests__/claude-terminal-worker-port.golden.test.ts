@@ -394,6 +394,30 @@ jest.mock('../../lib/preferences-store', () => ({
   get readPreferencesFile(): typeof mockReadPreferencesFile {
     return mockReadPreferencesFile;
   },
+  readLocalMemoryEnabledPreference: (): Promise<boolean> =>
+    Promise.resolve(mockBotMemory.localMemoryOn),
+}));
+
+// Bot memory in terminal mode (CAN-7385): the `bots` experiment and the
+// Bot's memory block are the only seams; the session and admission rules are
+// the real ones.
+const mockBotMemory = { experimentOn: false, localMemoryOn: true };
+jest.mock('../../bots/gate', () => ({
+  ...jest.requireActual<object>('../../bots/gate'),
+  isBotsExperimentEnabled: (): boolean => mockBotMemory.experimentOn,
+}));
+const mockPrepareBotMemoryContext = jest.fn<
+  Promise<{ renderedBlock: string } | null>,
+  [{ userText: string; projectId: string; worktreeId: string }]
+>();
+jest.mock('../../memory/local/prepare', () => ({
+  ...jest.requireActual<object>('../../memory/local/prepare'),
+  prepareBotMemoryContext: (options: {
+    userText: string;
+    projectId: string;
+    worktreeId: string;
+  }): Promise<{ renderedBlock: string } | null> =>
+    mockPrepareBotMemoryContext(options),
 }));
 
 jest.mock('../../lib/approvals-persistence', () => ({
@@ -577,6 +601,19 @@ jest.mock('../../terminal/daemon-terminal-route', () => ({
 import { getBundledClaudeBinaryPath } from '../../pipelines/config-paths';
 import { DefaultClaudeTerminalSessionService } from '../../integration/claude-terminal-session-service';
 import { getRegisteredResumeHandler } from '../../deferred-tools/reload-coordinator';
+import {
+  APP_ADVISOR_BOT_ID,
+  APP_ADVISOR_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
+import { chatAddressPrompt } from '@canopy/desktop-shared/lib/chat-address-prompt';
+import { terminalPresentationPrompt } from '@canopy/desktop-shared/lib/terminal-presentation';
+import { APP_ADVISOR_SYSTEM_PROMPT } from '../../app-advisor/system-prompt';
+import {
+  BOT_MEMORY_OFF_PROMPT,
+  BOT_MEMORY_PROMPT,
+} from '../../bots/memory-prompt';
+import * as botMemorySessions from '../../bots/memory-session';
+import { listCanopyRouteTools } from '../../mcp/canopy-route-tools';
 
 const mockEngine = jest.requireMock<{ mockEngine: RecordingTerminalEngine }>(
   '../../terminal/worker-terminal',
@@ -670,6 +707,130 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
         authToken: token,
       }),
     );
+  });
+
+  it("an interrupt ends the turn's tool calls on its route until the next turn starts (CAN-4169)", async () => {
+    const service = createService();
+    const response = await service.launch(LAUNCH);
+    const route = mockRegisterCanopyWorktreeSessionRoute.mock.calls.at(-1)?.[0];
+    await service.markHookState({
+      sessionKey: response.sessionKey,
+      hookEventName: 'UserPromptSubmit',
+      hookPayload: { prompt: 'post a comment' },
+    });
+    // The signal the proxy merges into each of this turn's tool calls.
+    const during = route?.turnSignal;
+    expect(during?.aborted).toBe(false);
+
+    await service.interrupt({
+      projectId: LAUNCH.projectId,
+      worktreeId: LAUNCH.worktreeId,
+      chatId: LAUNCH.chatId,
+    });
+    expect(during?.aborted).toBe(true);
+    expect(route?.turnSignal?.aborted).toBe(true);
+
+    await service.markHookState({
+      sessionKey: response.sessionKey,
+      hookEventName: 'UserPromptSubmit',
+      hookPayload: { prompt: 'next turn' },
+    });
+    expect(route?.turnSignal?.aborted).toBe(false);
+    await service.shutdown();
+  });
+
+  it('the next prompt ends the calls of a turn that finished normally (CAN-4169)', async () => {
+    const service = createService();
+    const response = await service.launch(LAUNCH);
+    const route = mockRegisterCanopyWorktreeSessionRoute.mock.calls.at(-1)?.[0];
+    const submit = (prompt: string): Promise<void> =>
+      service.markHookState({
+        sessionKey: response.sessionKey,
+        hookEventName: 'UserPromptSubmit',
+        hookPayload: { prompt },
+      });
+    await submit('first turn');
+    const first = route?.turnSignal;
+    expect(first?.aborted).toBe(false);
+    await service.markHookState({
+      sessionKey: response.sessionKey,
+      hookEventName: 'Stop',
+      hookPayload: {},
+    });
+
+    await submit('next turn');
+    expect(first?.aborted).toBe(true);
+    const next = route?.turnSignal;
+    expect(next?.aborted).toBe(false);
+
+    // A prompt typed while that turn runs joins it, so its calls stay live.
+    await submit('typed mid-turn');
+    expect(route?.turnSignal).toBe(next);
+    expect(next?.aborted).toBe(false);
+    await service.shutdown();
+  });
+
+  it("closing the chat or the terminal exiting ends the turn's tool calls (CAN-4169)", async () => {
+    const startTurn = async (
+      service: DefaultClaudeTerminalSessionService,
+    ): Promise<AbortSignal | undefined> => {
+      const response = await service.launch(LAUNCH);
+      const route =
+        mockRegisterCanopyWorktreeSessionRoute.mock.calls.at(-1)?.[0];
+      await service.markHookState({
+        sessionKey: response.sessionKey,
+        hookEventName: 'UserPromptSubmit',
+        hookPayload: { prompt: 'post a comment' },
+      });
+      const during = route?.turnSignal;
+      expect(during?.aborted).toBe(false);
+      return during;
+    };
+
+    const closed = createService();
+    const closing = await startTurn(closed);
+    await closed.cleanup({ ...TARGET, reason: 'chat-closed' });
+    expect(closing?.aborted).toBe(true);
+
+    const exited = createService();
+    const exiting = await startTurn(exited);
+    mockEngine.emitEvent({
+      type: 'exit',
+      payload: {
+        projectId: 'p',
+        worktreeId: 'w',
+        terminalId: 'terminal-2',
+        kind: 'claude-code',
+        exitCode: 1,
+        signal: null,
+      },
+    });
+    await flushTerminalEventTasks();
+    expect(exited.getState('p', 'w', 'chat-1')).toBeUndefined();
+    expect(exiting?.aborted).toBe(true);
+  });
+
+  it('interruptTurn stops only the running turn it names (CAN-4169)', async () => {
+    const service = createService();
+    const response = await service.launch(LAUNCH);
+    const route = mockRegisterCanopyWorktreeSessionRoute.mock.calls.at(-1)?.[0];
+    await service.markHookState({
+      sessionKey: response.sessionKey,
+      hookEventName: 'UserPromptSubmit',
+      hookPayload: { prompt: 'post a comment' },
+    });
+    const turn = service.runningTurnUserMessageId('p', 'w', 'chat-1');
+    expect(turn).toEqual(expect.any(String));
+
+    // A stale or other turn's id never reaches the terminal.
+    await service.interruptTurn({ ...TARGET, userMessageId: 'older-turn' });
+    expect(mockEngine.writes).not.toContainEqual(['terminal-1', '\u001b']);
+    expect(route?.turnSignal?.aborted).toBe(false);
+
+    await service.interruptTurn({ ...TARGET, userMessageId: turn ?? '' });
+    expect(mockEngine.writes).toContainEqual(['terminal-1', '\u001b']);
+    expect(route?.turnSignal?.aborted).toBe(true);
+    await service.shutdown();
   });
 
   it('interrupt writes Escape and cleanup kills through the port', async () => {
@@ -872,6 +1033,24 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
     await busy.restartForSettingsChange(TARGET);
     expect(mockEngine.kills).toEqual([]);
   });
+  describe("a live terminal and another computer's modes (CAN-8142)", () => {
+    const AUTO = { ...LAUNCH, interfaceMode: 'auto' as const };
+    it.each([
+      ['a visible', LAUNCH],
+      ['an auto-mode', AUTO],
+    ] as const)(
+      'reports %s terminal live while its process runs, so another computer is refused its modes',
+      async (_kind, launch) => {
+        const service = createService();
+        expect(service.runsLiveTerminal('p', 'w', 'chat-1')).toBe(false);
+        await service.launch(launch);
+        expect(service.runsLiveTerminal('p', 'w', 'chat-1')).toBe(true);
+        await service.cleanup({ ...TARGET, reason: 'chat-closed' });
+        expect(service.runsLiveTerminal('p', 'w', 'chat-1')).toBe(false);
+      },
+    );
+  });
+
   it('a relaunch takes the thinking level the core committed (review fix)', async () => {
     // core.chat.update commits thinking to modelConfig only (CAN-4110).
     mockReadChatTabsFile.mockResolvedValue({
@@ -906,5 +1085,405 @@ describe('Claude Code terminal mode on the worker.terminal port (CAN-5097)', () 
         ([request]) => request.fromRemoteBridge,
       ),
     ).toEqual([true, true]);
+  });
+});
+
+describe('Bot memory in Orchestrator terminal mode (CAN-7385)', () => {
+  const services = new Set<DefaultClaudeTerminalSessionService>();
+  const BOT = {
+    projectId: APP_ADVISOR_PROJECT_ID,
+    worktreeId: APP_ADVISOR_PROJECT_ID,
+  };
+  const BLOCK = '<local_memory>\nBot notes\n</local_memory>';
+  const MEMORY_TOOLS = ['SaveMemory', 'SearchMemory', 'ReadMemory'];
+  let chatCount = 0;
+  let chatId = '';
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockEngine.reset();
+    // A fresh chat per case: the session records live in Electron main.
+    chatCount += 1;
+    chatId = `bot-chat-${chatCount}`;
+    mockBotMemory.experimentOn = true;
+    mockBotMemory.localMemoryOn = true;
+    mockPrepareBotMemoryContext.mockResolvedValue({ renderedBlock: BLOCK });
+    mockResolveSessionWorkOwner.mockResolvedValue({ kind: 'personal' });
+    mockResolveCanonicalChatAddress.mockImplementation((target) =>
+      Promise.resolve({
+        projectId: target.projectId,
+        taskId: target.worktreeId,
+        chatId: target.chatId,
+      }),
+    );
+    mockReadChatTabsFile.mockImplementation(() =>
+      Promise.resolve({ tabs: [{ id: chatId }] }),
+    );
+    mockSyncClaudeTerminalTranscript.mockImplementation(() =>
+      Promise.resolve({
+        ...BOT,
+        chatId,
+        importedEventCount: 0,
+        importedMessages: [],
+        transcriptPath: '/runtime/allowed.jsonl',
+        compactionAppended: false,
+      }),
+    );
+    mockBuildClaudeTerminalLaunchConfig.mockImplementation((input) =>
+      Promise.resolve({
+        executable: getBundledClaudeBinaryPath(),
+        args: [],
+        env: { [DESKTOP_INTEGRATION_TOKEN_ENV_VAR]: String(input.authToken) },
+      }),
+    );
+  });
+
+  afterEach(async () => {
+    try {
+      await shutdownServices(services);
+    } finally {
+      services.clear();
+    }
+  });
+
+  async function launchBotChat(
+    options: {
+      initialPrompt?: string;
+      fromLocalPersonWindow?: boolean;
+    } = {},
+  ): Promise<{
+    service: DefaultClaudeTerminalSessionService;
+    route: CanopyWorktreeSessionRoute;
+    systemPrompt: unknown;
+  }> {
+    const service = new DefaultClaudeTerminalSessionService();
+    services.add(service);
+    await service.launch(
+      {
+        ...BOT,
+        chatId,
+        cols: 80,
+        rows: 24,
+        assistantMode: 'app-advisor',
+        ...(options.initialPrompt === undefined
+          ? {}
+          : { initialPrompt: options.initialPrompt }),
+      },
+      options.fromLocalPersonWindow === undefined
+        ? {}
+        : { fromLocalPersonWindow: options.fromLocalPersonWindow },
+    );
+    const route = mockRegisterCanopyWorktreeSessionRoute.mock.calls.at(-1)?.[0];
+    if (!route) throw new Error('No route registered');
+    return {
+      service,
+      route,
+      systemPrompt:
+        mockBuildClaudeTerminalLaunchConfig.mock.calls.at(-1)?.[0]
+          .systemPromptAppend,
+    };
+  }
+
+  /** One terminal write into the chat, as the terminal IPC records it. */
+  function typed(localPersonInput: boolean): void {
+    botMemorySessions.recordBotTerminalInput({
+      projectId: BOT.projectId,
+      chatId,
+      localPersonInput,
+    });
+  }
+
+  async function hook(
+    route: CanopyWorktreeSessionRoute,
+    hookEventName: 'UserPromptSubmit' | 'Stop',
+    prompt = 'remember that I deploy on Fridays',
+  ): Promise<unknown> {
+    if (!route.hookHandler) throw new Error('No hook handler');
+    return await route.hookHandler({
+      hookEventName,
+      hookPayload: hookEventName === 'UserPromptSubmit' ? { prompt } : {},
+    });
+  }
+
+  const memoryBlockAnswer = {
+    hookSpecificOutput: {
+      hookEventName: 'UserPromptSubmit',
+      additionalContext: BLOCK,
+    },
+  };
+
+  /** The desktop memory host's answer for a memory tool call now (R8-D02). */
+  function memoryCallsAdmitted(): boolean {
+    return botMemorySessions.isLocalPersonBotMemoryTurn({
+      botId: APP_ADVISOR_BOT_ID,
+      projectId: BOT.projectId,
+      chatId,
+    });
+  }
+
+  function listedMemoryTools(route: CanopyWorktreeSessionRoute): string[] {
+    return listCanopyRouteTools(route, false)
+      .map((tool) => tool.name)
+      .filter((name) => MEMORY_TOOLS.includes(name));
+  }
+
+  it('with the Bots experiment off, an Orchestrator terminal launches and answers exactly as before', async () => {
+    mockBotMemory.experimentOn = false;
+    const { route, systemPrompt } = await launchBotChat();
+
+    expect(systemPrompt).toBe(
+      [
+        APP_ADVISOR_SYSTEM_PROMPT,
+        chatAddressPrompt({
+          botId: APP_ADVISOR_BOT_ID,
+          taskId: BOT.worktreeId,
+          chatId,
+        }),
+      ].join('\n\n'),
+    );
+    expect(route).not.toHaveProperty('appAdvisorMemoryTools');
+    expect(listedMemoryTools(route)).toEqual([]);
+
+    typed(true);
+    await expect(hook(route, 'UserPromptSubmit')).resolves.toBeUndefined();
+    expect(mockPrepareBotMemoryContext).not.toHaveBeenCalled();
+    expect(memoryCallsAdmitted()).toBe(false);
+  });
+
+  it('a session started with Bots on gets the memory paragraph and the three tools, and a turn the person typed here gets the memory block', async () => {
+    const { route, systemPrompt } = await launchBotChat();
+
+    expect(systemPrompt).toBe(
+      [
+        APP_ADVISOR_SYSTEM_PROMPT,
+        BOT_MEMORY_PROMPT,
+        chatAddressPrompt({
+          botId: APP_ADVISOR_BOT_ID,
+          taskId: BOT.worktreeId,
+          chatId,
+        }),
+      ].join('\n\n'),
+    );
+    expect(route.appAdvisorMemoryTools).toEqual({ provider: 'claude' });
+    expect(listedMemoryTools(route)).toEqual(MEMORY_TOOLS);
+
+    // The composer pastes the prompt, then presses Enter.
+    typed(true);
+    typed(true);
+    await expect(hook(route, 'UserPromptSubmit')).resolves.toEqual(
+      memoryBlockAnswer,
+    );
+    expect(mockPrepareBotMemoryContext).toHaveBeenCalledWith({
+      userText: 'remember that I deploy on Fridays',
+      ...BOT,
+    });
+    expect(memoryCallsAdmitted()).toBe(true);
+
+    await hook(route, 'Stop');
+    expect(memoryCallsAdmitted()).toBe(false);
+  });
+
+  it('memory off at session start gives the memory-off paragraph', async () => {
+    mockBotMemory.localMemoryOn = false;
+    const { route, systemPrompt } = await launchBotChat();
+
+    expect(systemPrompt).toBe(
+      [
+        APP_ADVISOR_SYSTEM_PROMPT,
+        BOT_MEMORY_OFF_PROMPT,
+        chatAddressPrompt({
+          botId: APP_ADVISOR_BOT_ID,
+          taskId: BOT.worktreeId,
+          chatId,
+        }),
+      ].join('\n\n'),
+    );
+    expect(listedMemoryTools(route)).toEqual(MEMORY_TOOLS);
+  });
+
+  it('a prompt not provably typed by the person here gets no block, and memory calls refuse', async () => {
+    const { route } = await launchBotChat();
+    const notThePerson = async (): Promise<void> => {
+      await expect(hook(route, 'UserPromptSubmit')).resolves.toBeUndefined();
+      expect(memoryCallsAdmitted()).toBe(false);
+      await hook(route, 'Stop');
+    };
+
+    // A Portal, paired-viewer or bridge write, or another window's.
+    typed(true);
+    typed(false);
+    await notThePerson();
+    // Input written after that prompt's Enter may land in the next prompt.
+    typed(true);
+    await notThePerson();
+    // The person's own prompt again.
+    typed(true);
+    await expect(hook(route, 'UserPromptSubmit')).resolves.toEqual(
+      memoryBlockAnswer,
+    );
+    expect(memoryCallsAdmitted()).toBe(true);
+    await hook(route, 'Stop');
+
+    // An agent send, automation, hook, watcher, answer or delegate input
+    // carries main's input marker, even when this window wrote it.
+    typed(true);
+    await expect(
+      hook(
+        route,
+        'UserPromptSubmit',
+        terminalPresentationPrompt('Watcher fired', 'input-1'),
+      ),
+    ).resolves.toBeUndefined();
+    expect(memoryCallsAdmitted()).toBe(false);
+    await hook(route, 'Stop');
+
+    // No recorded input at all (after a restart, or unknown).
+    await notThePerson();
+    expect(mockPrepareBotMemoryContext).toHaveBeenCalledTimes(1);
+  });
+
+  it('an initial prompt counts as the person’s only when the launch came from this computer’s own window', async () => {
+    const remote = await launchBotChat({ initialPrompt: 'hello' });
+    await expect(
+      hook(remote.route, 'UserPromptSubmit', 'hello'),
+    ).resolves.toBeUndefined();
+    expect(memoryCallsAdmitted()).toBe(false);
+    await shutdownServices([remote.service]);
+    services.delete(remote.service);
+
+    chatCount += 1;
+    chatId = `bot-chat-${chatCount}`;
+    const local = await launchBotChat({
+      initialPrompt: 'hello',
+      fromLocalPersonWindow: true,
+    });
+    await expect(
+      hook(local.route, 'UserPromptSubmit', 'hello'),
+    ).resolves.toEqual(memoryBlockAnswer);
+    expect(memoryCallsAdmitted()).toBe(true);
+  });
+
+  it('a steered input that is not the person’s withdraws the turn’s memory, and a steered input never grants it', async () => {
+    const { route } = await launchBotChat();
+    typed(true);
+    await expect(hook(route, 'UserPromptSubmit')).resolves.toEqual(
+      memoryBlockAnswer,
+    );
+    expect(memoryCallsAdmitted()).toBe(true);
+
+    // Typed into the running turn from a Portal or paired viewer.
+    typed(false);
+    await expect(
+      hook(route, 'UserPromptSubmit', 'also this'),
+    ).resolves.toBeUndefined();
+    expect(memoryCallsAdmitted()).toBe(false);
+    typed(true);
+    await hook(route, 'UserPromptSubmit', 'and this');
+    expect(memoryCallsAdmitted()).toBe(false);
+    await hook(route, 'Stop');
+
+    // A turn the person did not start stays without memory when they steer.
+    typed(false);
+    await hook(route, 'UserPromptSubmit');
+    await hook(route, 'Stop');
+    typed(false);
+    await hook(route, 'UserPromptSubmit');
+    typed(true);
+    await expect(
+      hook(route, 'UserPromptSubmit', 'steer'),
+    ).resolves.toBeUndefined();
+    expect(memoryCallsAdmitted()).toBe(false);
+  });
+
+  /**
+   * A deferred-tools reload relaunches the terminal with main's continuation
+   * prompt, which the relaunched CLI submits, then the turn ends.
+   */
+  async function reloadAndFinishTurn(): Promise<CanopyWorktreeSessionRoute> {
+    const resume = getRegisteredResumeHandler({ ...BOT, chatId });
+    if (!resume) throw new Error('No resume handler');
+    await resume({
+      scope: { ...BOT, chatId },
+      requestId: 'reload-1',
+      toolCallId: 'tool-1',
+      userMessageId: 'user-1',
+      continuationText: 'Continue.',
+      enabledResources: [],
+      signal: new AbortController().signal,
+    });
+    const route = mockRegisterCanopyWorktreeSessionRoute.mock.calls.at(-1)?.[0];
+    if (!route) throw new Error('No relaunched route');
+    await expect(
+      hook(route, 'UserPromptSubmit', 'Continue.'),
+    ).resolves.toBeUndefined();
+    return route;
+  }
+
+  it('a deferred-tools reload keeps who started the turn, so the person’s next prompt here gets the block', async () => {
+    const { route } = await launchBotChat();
+    typed(true);
+    await expect(hook(route, 'UserPromptSubmit')).resolves.toEqual(
+      memoryBlockAnswer,
+    );
+
+    const relaunched = await reloadAndFinishTurn();
+    expect(memoryCallsAdmitted()).toBe(true);
+    await hook(relaunched, 'Stop');
+    expect(memoryCallsAdmitted()).toBe(false);
+
+    typed(true);
+    await expect(
+      hook(relaunched, 'UserPromptSubmit', 'what do I deploy on Fridays'),
+    ).resolves.toEqual(memoryBlockAnswer);
+    expect(memoryCallsAdmitted()).toBe(true);
+  });
+
+  it('a deferred-tools reload after input that was not the person’s keeps that input’s protection', async () => {
+    const { route } = await launchBotChat();
+    typed(false);
+    await expect(hook(route, 'UserPromptSubmit')).resolves.toBeUndefined();
+
+    const relaunched = await reloadAndFinishTurn();
+    expect(memoryCallsAdmitted()).toBe(false);
+    await hook(relaunched, 'Stop');
+
+    // As without the reload: input written after that prompt's Enter may
+    // land in the next prompt, so the next prompt is not the person's.
+    typed(true);
+    await expect(
+      hook(relaunched, 'UserPromptSubmit', 'next'),
+    ).resolves.toBeUndefined();
+    expect(memoryCallsAdmitted()).toBe(false);
+    await hook(relaunched, 'Stop');
+
+    typed(true);
+    await expect(hook(relaunched, 'UserPromptSubmit')).resolves.toEqual(
+      memoryBlockAnswer,
+    );
+  });
+
+  it('an interrupt or the terminal exiting ends the turn’s memory', async () => {
+    const { service, route } = await launchBotChat();
+    typed(true);
+    await hook(route, 'UserPromptSubmit');
+    expect(memoryCallsAdmitted()).toBe(true);
+    await service.interrupt({ ...BOT, chatId });
+    expect(memoryCallsAdmitted()).toBe(false);
+
+    typed(true);
+    await hook(route, 'UserPromptSubmit');
+    expect(memoryCallsAdmitted()).toBe(true);
+    mockEngine.emitEvent({
+      type: 'exit',
+      payload: {
+        ...BOT,
+        terminalId: 'terminal-1',
+        kind: 'claude-code',
+        exitCode: 0,
+        signal: null,
+      },
+    });
+    await flushTerminalEventTasks();
+    expect(memoryCallsAdmitted()).toBe(false);
   });
 });

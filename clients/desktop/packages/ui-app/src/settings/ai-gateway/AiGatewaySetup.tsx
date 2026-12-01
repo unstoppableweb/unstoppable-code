@@ -186,6 +186,11 @@ export function AiGatewaySetup({
   useEffect(
     () => (): void => {
       attemptRef.current += 1;
+      // A desktop Settings page keeps this mounted while it is hidden: the
+      // connect whose answer is now stale ends here, as when the input is
+      // edited, or the form would come back still connecting.
+      connectingRef.current = false;
+      setConnecting(false);
     },
     [],
   );

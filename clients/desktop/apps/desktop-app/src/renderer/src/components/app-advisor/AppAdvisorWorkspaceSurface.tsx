@@ -6,6 +6,10 @@ import {
   useDesktopFileSessionRevision,
 } from '@/lib/file-viewer/desktop-file-session-controller';
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
+import { useActiveBotProjectId } from '@/lib/bots/active-bot';
+import { customBotIdForProject } from '@/lib/bots/bot-workspace';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 /**
  * AppAdvisorWorkspaceSurface — the App Advisor popout's equivalent of
  * `StandaloneChatPage`: a full cowork-style workspace over entry-keyed
@@ -101,13 +105,12 @@ export function AppAdvisorWorkspaceSurface({
   const initialized = useStandaloneChatStore((s) => s.initialized);
   const scopedWorkspaceId = useStandaloneChatStore((s) => s.scopedWorkspaceId);
   const activeWorkEntryId = useStandaloneChatStore((s) => s.activeWorkEntryId);
+  const botProjectId = useActiveBotProjectId();
   const refreshWorkEntries = useStandaloneChatStore(
     (s) => s.refreshWorkEntries,
   );
   const activeEntryKey =
-    activeWorkEntryId !== null
-      ? `${APP_ADVISOR_PROJECT_ID}/${activeWorkEntryId}`
-      : null;
+    activeWorkEntryId !== null ? `${botProjectId}/${activeWorkEntryId}` : null;
   const activeChatId = useWorktreeChatRenderState(
     activeEntryKey,
     (chatState) =>
@@ -131,22 +134,20 @@ export function AppAdvisorWorkspaceSurface({
   // parity — the viewer covers WorktreeTopBar there). The viewer overlay
   // itself renders its own titlebar drag spacer in the top bar's place.
   const containerViewerOpen = useArchivedContainersStore(
-    // Default Bot only: this surface displays the Orchestrator's archive viewer.
-    (s) => s.viewer !== null && s.viewer.workspaceId === APP_ADVISOR_PROJECT_ID,
+    // The shown Bot's archive viewer (BOTS-09).
+    (s) => s.viewer !== null && s.viewer.workspaceId === botProjectId,
   );
   const archivedOverviewWorkspaceId = useArchivedContainersStore((s) =>
-    // Default Bot only: this surface displays the Orchestrator's archive overview.
-    s.overview?.workspaceId === APP_ADVISOR_PROJECT_ID
-      ? s.overview.workspaceId
-      : null,
+    // The shown Bot's archive overview (BOTS-09).
+    s.overview?.workspaceId === botProjectId ? s.overview.workspaceId : null,
   );
   const emptyTrashConfirmationOpen = useArchivedContainersStore(
-    // Default Bot only: this surface manages the Orchestrator's archive.
-    (s) => s.emptyTrashConfirmationWorkspaceId === APP_ADVISOR_PROJECT_ID,
+    // The shown Bot's archive (BOTS-09).
+    (s) => s.emptyTrashConfirmationWorkspaceId === botProjectId,
   );
   const emptyTrashRunning = useArchivedContainersStore(
-    // Default Bot only: this surface manages the Orchestrator's archive.
-    (s) => s.emptyTrashRun?.workspaceId === APP_ADVISOR_PROJECT_ID,
+    // The shown Bot's archive (BOTS-09).
+    (s) => s.emptyTrashRun?.workspaceId === botProjectId,
   );
   const lastArchivedOverviewRequest = useArchivedContainersStore(
     (s) => s.lastArchivedOverviewRequest,
@@ -180,7 +181,9 @@ export function AppAdvisorWorkspaceSurface({
   // ---------------------------------------------------------------------------
   // Scoped store bootstrap
   // ---------------------------------------------------------------------------
+  // A Bot an open request selected first (BOTS-09) keeps its scope.
   useEffect(() => {
+    if (useStandaloneChatStore.getState().scopedWorkspaceId !== null) return;
     void initializeScoped(APP_ADVISOR_PROJECT_ID).catch(() => {
       // Bootstrap is retried on remount; the loading gate stays up.
     });
@@ -227,13 +230,10 @@ export function AppAdvisorWorkspaceSurface({
       void startNewChat().then(() => {
         const entryId = useStandaloneChatStore.getState().activeWorkEntryId;
         if (entryId === null) return;
-        placeActiveStandaloneChatInGroup(
-          `${APP_ADVISOR_PROJECT_ID}/${entryId}`,
-          groupId,
-        );
+        placeActiveStandaloneChatInGroup(`${botProjectId}/${entryId}`, groupId);
       });
     },
-    [startNewChat],
+    [startNewChat, botProjectId],
   );
 
   const hostState = useMemo<PanelHostState>(
@@ -256,8 +256,8 @@ export function AppAdvisorWorkspaceSurface({
   const lastEventRefreshAtRef = useRef(0);
   useEffect(() => {
     const unsubscribe = subscribeToChatEvents((event) => {
-      // Default Bot only: this surface refreshes its own entry list.
-      if (event.projectId !== APP_ADVISOR_PROJECT_ID) {
+      // The shown Bot only: this surface refreshes its own entry list.
+      if (event.projectId !== botProjectId) {
         return;
       }
       if (!isRecord(event.data)) {
@@ -274,34 +274,34 @@ export function AppAdvisorWorkspaceSurface({
         return;
       }
       lastEventRefreshAtRef.current = now;
-      void refreshWorkEntries(APP_ADVISOR_PROJECT_ID).catch(() => {
+      void refreshWorkEntries(botProjectId).catch(() => {
         // Metadata refresh failures should not break the surface.
       });
     });
     return unsubscribe;
-  }, [refreshWorkEntries]);
+  }, [refreshWorkEntries, botProjectId]);
 
   // Main-side metadata writes currently notify only the main renderer. Keep
   // this separate popout current without refreshing while it is hidden.
   useEffect(() => {
     const interval = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return;
-      void refreshWorkEntries(APP_ADVISOR_PROJECT_ID).catch(() => {
+      void refreshWorkEntries(botProjectId).catch(() => {
         // Metadata refresh failures should not break the surface.
       });
     }, WORK_ENTRY_REFRESH_INTERVAL_MS);
     return (): void => {
       window.clearInterval(interval);
     };
-  }, [refreshWorkEntries]);
+  }, [refreshWorkEntries, botProjectId]);
 
   // ---------------------------------------------------------------------------
   // Readiness
   // ---------------------------------------------------------------------------
   const ready =
     initialized &&
-    // Default Bot only: this page is mounted for the Orchestrator workspace.
-    scopedWorkspaceId === APP_ADVISOR_PROJECT_ID &&
+    // Mounted for whichever Bot the route names (BOTS-09).
+    scopedWorkspaceId === botProjectId &&
     activeWorkEntryId !== null;
 
   // ---------------------------------------------------------------------------
@@ -331,9 +331,14 @@ export function AppAdvisorWorkspaceSurface({
   const lastReportedRef = useRef<string | null>(null);
   useEffect(() => {
     if (!ready) return;
+    // Main reads these as the Orchestrator's; a custom Bot reports none.
+    const defaultBot = botProjectId === APP_ADVISOR_PROJECT_ID;
     const state: AppAdvisorWindowUiState = {
-      activeWorkEntryId,
-      activeChatId,
+      // The shown custom Bot, so the main window's sidebar row and top bar
+      // follow it (BOTS-09).
+      botId: customBotIdForProject(botProjectId),
+      activeWorkEntryId: defaultBot ? activeWorkEntryId : null,
+      activeChatId: defaultBot ? activeChatId : null,
       navCollapsed,
       groupEditorId,
       settingsModalOpen,
@@ -368,6 +373,7 @@ export function AppAdvisorWorkspaceSurface({
     };
   }, [
     ready,
+    botProjectId,
     activeWorkEntryId,
     activeChatId,
     navCollapsed,
@@ -411,6 +417,23 @@ export function AppAdvisorWorkspaceSurface({
     }
   }, [floating, archiveViewRequested, appAdvisorOpen]);
 
+  // A Bot this window does not show mounts no grid in any layout (BOTS-09),
+  // so its agent's browser would queue until it timed out. Load that Bot's
+  // entry layout for the activation bridge to land the browser in, and leave
+  // the window where it is. The shown Bot's grid loads its own layout.
+  useEffect(() => {
+    initBrowserPanelActivation();
+    return subscribeBrowserPanelActivation((target): void => {
+      if (!isBotProjectId(target.projectId)) return;
+      if (target.projectId === botProjectId) return;
+      void ensureWorktreePanelLayout(
+        makeWorktreePanelKey(target.projectId, target.worktreeId),
+      ).catch((error: unknown) => {
+        reportClientAppError(error);
+      });
+    });
+  }, [botProjectId]);
+
   // Browser panels open through the grid's activation bridge, which the
   // floating layout does not mount. Install the bridge so a request made
   // while floating queues until the full layout's grid loads its layout,
@@ -423,8 +446,8 @@ export function AppAdvisorWorkspaceSurface({
       // panel shows: an agent's background open (focus: false) or one made
       // while App Advisor is closed queues for the next time the full
       // layout opens, without popping it up or taking focus (CAN-1993).
-      // Default Bot only: this docked surface opens its browser in the singleton window.
-      if (target.projectId !== APP_ADVISOR_PROJECT_ID) return;
+      // The shown Bot only; another Bot's browser is handled above.
+      if (target.projectId !== botProjectId) return;
       if (target.focus !== false && useAppAdvisorStore.getState().open) {
         // Browser panels show in the separate window, which hosts their
         // native views.
@@ -434,14 +457,14 @@ export function AppAdvisorWorkspaceSurface({
       // Floating mounts no grid, so load the entry's panel layout for the
       // activation bridge to land the browser in, instead of timing out.
       void ensureWorktreePanelLayout(
-        makeWorktreePanelKey(APP_ADVISOR_PROJECT_ID, target.worktreeId),
+        makeWorktreePanelKey(botProjectId, target.worktreeId),
       ).catch(() => undefined);
     });
-  }, [floating]);
+  }, [floating, botProjectId]);
 
   // Docked, the grid lands a browser panel, but its native view lives in the
   // separate window: a browser the person asks to see moves App Advisor there.
-  useAppAdvisorDockedBrowserFallback(docked, activeWorkEntryId);
+  useAppAdvisorDockedBrowserFallback(docked, botProjectId, activeWorkEntryId);
 
   // A file tab the person selects in the open chat while floating expands
   // App Advisor to the full layout, where its panel shows. A file an agent
@@ -471,14 +494,14 @@ export function AppAdvisorWorkspaceSurface({
       ? useChatStore
           .getState()
           .worktreeChats[
-            `${APP_ADVISOR_PROJECT_ID}/${activeWorkEntryId}`
+            `${botProjectId}/${activeWorkEntryId}`
           ]?.tabs.find((tab) => tab.id === previous.tabId && tab.kind !== 'file')
           ?.id
       : undefined;
     const chatId = previousChatId ?? firstChatTabId;
     if (chatId !== undefined) {
       useChatStore.getState().switchTab(chatId, {
-        projectId: APP_ADVISOR_PROJECT_ID,
+        projectId: botProjectId,
         worktreeId: activeWorkEntryId,
       });
     }
@@ -488,6 +511,7 @@ export function AppAdvisorWorkspaceSurface({
     activeChatId,
     activeTabIsFile,
     firstChatTabId,
+    botProjectId,
   ]);
 
   // ---------------------------------------------------------------------------
@@ -526,7 +550,7 @@ export function AppAdvisorWorkspaceSurface({
         >
           {ready && !containerViewerOpen && (
             <WorktreeGitActionError
-              projectId={APP_ADVISOR_PROJECT_ID}
+              projectId={botProjectId}
               worktreeId={activeWorkEntryId}
             />
           )}
@@ -534,8 +558,8 @@ export function AppAdvisorWorkspaceSurface({
             {ready ? (
               <>
                 <PanelGridSurface
-                  key={`${APP_ADVISOR_PROJECT_ID}/${activeWorkEntryId}`}
-                  projectId={APP_ADVISOR_PROJECT_ID}
+                  key={`${botProjectId}/${activeWorkEntryId}`}
+                  projectId={botProjectId}
                   worktreeId={activeWorkEntryId}
                   hostState={hostState}
                   includeAuxWindowContent={true}
@@ -579,7 +603,7 @@ export function AppAdvisorWorkspaceSurface({
                 watched pull request that couldn't open), under the bar as on
                 the worktree page. */}
             <WorktreeGitActionError
-              projectId={APP_ADVISOR_PROJECT_ID}
+              projectId={botProjectId}
               worktreeId={activeWorkEntryId}
             />
           </>
@@ -588,8 +612,8 @@ export function AppAdvisorWorkspaceSurface({
           {ready ? (
             <>
               <PanelGridSurface
-                key={`${APP_ADVISOR_PROJECT_ID}/${activeWorkEntryId}`}
-                projectId={APP_ADVISOR_PROJECT_ID}
+                key={`${botProjectId}/${activeWorkEntryId}`}
+                projectId={botProjectId}
                 worktreeId={activeWorkEntryId}
                 hostState={hostState}
                 includeAuxWindowContent={true}

@@ -50,6 +50,12 @@ export function changedConfigKeys(previous: object, next: object): string[] {
 export interface ConfigCommitEventsOptions {
   /** The runtime's `daemonEpoch`. */
   readonly epoch: string;
+  /**
+   * A host journal already served on `core.events` with the `core.config`
+   * family, such as W5e's (CAN-8106); its epoch is the runtime's. Absent,
+   * the events get their own journal.
+   */
+  readonly journal?: EventJournal<CoreEventRecord>;
   readonly maxEntries?: number;
   readonly now?: () => Date;
 }
@@ -74,10 +80,12 @@ export function createConfigCommitEvents(
   options: ConfigCommitEventsOptions,
 ): ConfigCommitEvents {
   const now = options.now ?? ((): Date => new Date());
-  const journal = createEventJournal<CoreEventRecord>({
-    epoch: options.epoch,
-    maxEntries: options.maxEntries,
-  });
+  const journal =
+    options.journal ??
+    createEventJournal<CoreEventRecord>({
+      epoch: options.epoch,
+      maxEntries: options.maxEntries,
+    });
   let sequence = 0;
   const invalidated: ConfigCommitEvents['invalidated'] = (reason, commits) => {
     journal.append({

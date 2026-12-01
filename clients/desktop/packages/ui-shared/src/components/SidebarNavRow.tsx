@@ -8,10 +8,10 @@ import {
 } from 'react';
 import { OPERATIONAL_STATUS_COLORS } from '../lib/operational-status-colors';
 import {
-  SIDEBAR_ITEM_IDLE_CLASSNAME,
   SIDEBAR_ITEM_SELECTED_CLASSNAME,
   SIDEBAR_LIST_ICON_CLASSNAME,
   SIDEBAR_NAV_ITEM_CLASSNAME,
+  SIDEBAR_NAV_ITEM_IDLE_CLASSNAME,
   SIDEBAR_NAV_ROW_TRAILING_INSET_CLASSNAME,
 } from '../primitives/sidebar-item-classes';
 
@@ -62,15 +62,19 @@ export const SidebarNavRow = forwardRef<HTMLButtonElement, SidebarNavRowProps>(
     },
     ref,
   ): JSX.Element {
+    // An unselected row reads in the same secondary ink as the chat and
+    // worktree rows under it; only the selected row is primary (Daniil,
+    // 2026-11-25).
     const stateClassName =
-      tone === 'secondary'
-        ? 'fg-secondary hover:bg-subtle'
-        : selected
-          ? SIDEBAR_ITEM_SELECTED_CLASSNAME
-          : SIDEBAR_ITEM_IDLE_CLASSNAME;
+      selected && tone !== 'secondary'
+        ? SIDEBAR_ITEM_SELECTED_CLASSNAME
+        : SIDEBAR_NAV_ITEM_IDLE_CLASSNAME;
     const iconInkClassName =
       status === undefined
-        ? 'fg-secondary'
+        ? // The selected row's glyph takes the label's primary ink.
+          selected && tone !== 'secondary'
+          ? 'fg-primary'
+          : 'fg-secondary'
         : OPERATIONAL_STATUS_COLORS[status].foreground;
 
     const touchClassName =

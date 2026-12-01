@@ -1,3 +1,4 @@
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import type {
   LastActiveContext,
   SidebarItem,
@@ -72,10 +73,15 @@ export function resolveStartupResumeTarget(
   }
 
   const project = projects.find((candidate) => candidate.id === projectId);
-  const worktreeExists =
-    project !== undefined &&
-    project.type !== 'cowork' &&
-    project.worktrees.some((worktree) => worktree.id === worktreeId);
+  // A selection saved before UUID IDs names the worktree by its old ID.
+  const worktree =
+    project !== undefined && project.type !== 'cowork'
+      ? project.worktrees.find((row) =>
+          isSavedReferenceOfWorktreeRow(row, worktreeId),
+        )
+      : undefined;
 
-  return worktreeExists ? { kind: 'worktree', projectId, worktreeId } : null;
+  return worktree
+    ? { kind: 'worktree', projectId, worktreeId: worktree.uuid }
+    : null;
 }

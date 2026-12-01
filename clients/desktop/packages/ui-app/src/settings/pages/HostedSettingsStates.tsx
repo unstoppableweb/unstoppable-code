@@ -3,7 +3,18 @@
 import type { JSX, ReactNode } from 'react';
 import type { SettingsErrorCode } from '@canopy/protocol/settings';
 import { Button } from '@canopy/ui-shared/primitives/Button';
-import { ErrorBanner } from '@canopy/ui-shared/primitives/StatusBlocks';
+import {
+  EmptyState,
+  ErrorBanner,
+} from '@canopy/ui-shared/primitives/StatusBlocks';
+import {
+  BuildingIcon,
+  CautionIcon,
+  PersonIcon,
+  ProcessIcon,
+  TimeFliesIcon,
+  type AppIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
 import { TRY_AGAIN_LABEL } from '@canopy/ui-shared/primitives/useRetry';
 import { SettingsPageColumn } from '../layout/SettingsPageColumn';
 
@@ -13,9 +24,9 @@ import { SettingsPageColumn } from '../layout/SettingsPageColumn';
  * errors; these cover the frame a host draws before a page renders. While a
  * route loads, hosts show its page skeleton (`HostedSettingsRouteLoading`).
  *
- * Each state sits in the shared settings column, so its text starts where the
- * page's header will. Inside the account frame (or a page) the column adds no
- * second inset.
+ * Each state is the shared empty state (art, one line, one recovery action)
+ * centered in the shared settings column. Inside the account frame (or a
+ * page) the column adds no second inset.
  */
 
 export const HOSTED_SETTINGS_COPY = {
@@ -23,6 +34,7 @@ export const HOSTED_SETTINGS_COPY = {
   expired: 'Your session ended. Sign in again to continue.',
   offline: "Couldn't load these settings. Check your connection.",
   accessLost: 'You no longer have access to this organization.',
+  unavailable: "These settings aren't available for your account.",
   unsupported: 'These settings need a newer server.',
   uncertain: "Couldn't confirm the change. Check again before trying again.",
   signIn: 'Sign in',
@@ -33,22 +45,24 @@ export const HOSTED_SETTINGS_COPY = {
 
 function StateFrame({
   testId,
+  art,
   message,
   children,
 }: {
   testId: string;
-  message: ReactNode;
+  art: AppIcon;
+  message: string;
   children?: ReactNode;
 }): JSX.Element {
   return (
     <SettingsPageColumn>
-      <div
-        className="flex flex-col items-start gap-3"
-        data-testid={testId}
-        role="status"
-      >
-        <p className="text-s fg-secondary">{message}</p>
-        {children}
+      <div data-testid={testId} role="status">
+        <EmptyState
+          art={art}
+          title={message}
+          titleWeight="normal"
+          action={children}
+        />
       </div>
     </SettingsPageColumn>
   );
@@ -56,6 +70,13 @@ function StateFrame({
 
 export interface HostedSettingsErrorStateProps {
   readonly code: SettingsErrorCode | 'signed_out';
+  /**
+   * Whose settings failed. A page of the person's own account that the
+   * server refuses or can't find says so plainly; only an organization's
+   * page can be one the person has lost access to. Defaults to the
+   * organization wording.
+   */
+  readonly scope?: 'account' | 'organization';
   readonly onRetry?: () => void;
   /**
    * A retry of a failed load is running: the failure stays and its Try again
@@ -63,6 +84,11 @@ export interface HostedSettingsErrorStateProps {
    */
   readonly retrying?: boolean;
   readonly onSignIn?: () => void;
+  /**
+   * What signing in gives on this page, for the signed-out state: `Sign in
+   * to set up your public profile.` Defaults to the account-wide line.
+   */
+  readonly signedOutMessage?: string;
   readonly onOpenOrganizations?: () => void;
   readonly onOpenOnWeb?: () => void;
 }
@@ -70,9 +96,11 @@ export interface HostedSettingsErrorStateProps {
 /** The recovery state for a failure code, with its single recovery action. */
 export function HostedSettingsErrorState({
   code,
+  scope = 'organization',
   onRetry,
   retrying = false,
   onSignIn,
+  signedOutMessage,
   onOpenOrganizations,
   onOpenOnWeb,
 }: HostedSettingsErrorStateProps): JSX.Element {
@@ -82,7 +110,8 @@ export function HostedSettingsErrorState({
       return (
         <StateFrame
           testId="hosted-settings-signed-out"
-          message={HOSTED_SETTINGS_COPY.signedOut}
+          art={PersonIcon}
+          message={signedOutMessage ?? HOSTED_SETTINGS_COPY.signedOut}
         >
           {onSignIn ? (
             <Button variant="secondary" size="compact" onClick={onSignIn}>
@@ -95,6 +124,7 @@ export function HostedSettingsErrorState({
       return (
         <StateFrame
           testId="hosted-settings-expired"
+          art={TimeFliesIcon}
           message={HOSTED_SETTINGS_COPY.expired}
         >
           {onSignIn ? (
@@ -106,9 +136,29 @@ export function HostedSettingsErrorState({
       );
     case 'forbidden':
     case 'not_found':
+      if (scope === 'account')
+        return (
+          <StateFrame
+            testId="hosted-settings-unavailable"
+            art={CautionIcon}
+            message={HOSTED_SETTINGS_COPY.unavailable}
+          >
+            {onRetry ? (
+              <Button
+                variant="secondary"
+                size="compact"
+                disabled={retrying}
+                onClick={onRetry}
+              >
+                {HOSTED_SETTINGS_COPY.retry}
+              </Button>
+            ) : null}
+          </StateFrame>
+        );
       return (
         <StateFrame
           testId="hosted-settings-access-lost"
+          art={BuildingIcon}
           message={HOSTED_SETTINGS_COPY.accessLost}
         >
           {onOpenOrganizations ? (
@@ -126,6 +176,7 @@ export function HostedSettingsErrorState({
       return (
         <StateFrame
           testId="hosted-settings-unsupported"
+          art={ProcessIcon}
           message={HOSTED_SETTINGS_COPY.unsupported}
         >
           {onOpenOnWeb ? (
@@ -139,6 +190,7 @@ export function HostedSettingsErrorState({
       return (
         <StateFrame
           testId="hosted-settings-uncertain"
+          art={CautionIcon}
           message={HOSTED_SETTINGS_COPY.uncertain}
         >
           {onRetry ? (

@@ -20,6 +20,10 @@ import {
 } from '@canopy/protocol/cost-view';
 import { normalizeAuditEntry } from '@canopy/core-runtime/observability';
 import {
+  isSavedWorktreeReference,
+  worktreeIdForSavedReference,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
   sameAuditDayFileIdentity,
   type AuditDayFileIdentity,
 } from '../observability/audit-stream-hooks';
@@ -127,8 +131,13 @@ interface RefreshPassResult {
   readonly forceReplay: boolean;
 }
 
-function scopeId(scope: CostScopeRef): string {
-  return scope.kind === 'entry' ? scope.worktreeId : scope.containerId;
+function savedScopeIdMatches(
+  scope: CostScopeRef,
+  savedScopeId: string,
+): boolean {
+  return scope.kind === 'entry'
+    ? isSavedWorktreeReference(scope.projectId, scope.worktreeId, savedScopeId)
+    : scope.containerId === savedScopeId;
 }
 
 function recordLocationKey(location: RecordLocation): string {
@@ -179,7 +188,11 @@ function validRemovalIdentity(
   }
   return {
     entryId,
-    scope: { kind: 'entry', projectId, worktreeId },
+    scope: {
+      kind: 'entry',
+      projectId,
+      worktreeId: worktreeIdForSavedReference(projectId, worktreeId),
+    },
   };
 }
 
@@ -827,7 +840,7 @@ export class CostIndexStore {
             summary === null ||
             summary.incarnation !== location.incarnation ||
             summary.projectId !== scope.projectId ||
-            summary.scopeId !== scope.worktreeId
+            !savedScopeIdMatches(scope, summary.scopeId)
           ) {
             throw new Error('Cost scope incarnation changed before resume');
           }
@@ -1098,7 +1111,7 @@ export class CostIndexStore {
       hasMissingChat ||
       existingSummary.incarnation !== location.incarnation ||
       existingSummary.projectId !== scope.projectId ||
-      existingSummary.scopeId !== scopeId(scope);
+      !savedScopeIdMatches(scope, existingSummary.scopeId);
     const { files } = await this.listAuditFiles(
       needsReplay ? { ...checkpoint, audit: {} } : checkpoint,
     );
@@ -1420,12 +1433,11 @@ export class CostIndexStore {
   ): Promise<{ readonly state: ScopeState; readonly corrupt: boolean }> {
     const files = await readScopeFiles(location.directory);
     let summary = files.summary.value;
-    const expectedId = scopeId(location.scope);
     if (
       summary !== null &&
       (summary.incarnation !== location.incarnation ||
         summary.projectId !== location.scope.projectId ||
-        summary.scopeId !== expectedId)
+        !savedScopeIdMatches(location.scope, summary.scopeId))
     ) {
       await rm(location.directory, { recursive: true, force: true });
       return { state: this.emptyScopeState(location), corrupt: true };
@@ -1900,6 +1912,10 @@ export class CostIndexStore {
   ): Promise<CostScopeLocation[]> {
     const found = new Map<string, CostScopeLocation>();
     const references = new Map<string, CostScopeRef>();
+    const savedOwners = new Map<
+      string,
+      { readonly projectId: string; readonly worktreeId: string }
+    >();
     await this.readAuditLines(
       {
         filename: `${day}.jsonl`,
@@ -1915,7 +1931,19 @@ export class CostIndexStore {
         const entry = parseAuditLine(line);
         if (entry === null || classifyAuditEntry(entry) === null) return;
         const scope = scopeFromAudit(entry);
-        if (scope !== null) references.set(costScopeKey(scope), scope);
+        const projectId = entry.projectId;
+        const worktreeId = entry.worktreeId;
+        if (
+          scope !== null &&
+          projectId !== undefined &&
+          worktreeId !== undefined
+        ) {
+          references.set(costScopeKey(scope), scope);
+          savedOwners.set(JSON.stringify([projectId, worktreeId]), {
+            projectId,
+            worktreeId,
+          });
+        }
       },
     );
     for (const [key, scope] of Array.from(references.entries())) {
@@ -1923,13 +1951,12 @@ export class CostIndexStore {
       if (live !== null) found.set(key, live);
     }
     const retainedScopes = await this.host.listRetainedScopes();
-    for (const [, scope] of Array.from(references.entries())) {
-      if (scope.kind !== 'entry') continue;
+    for (const { projectId, worktreeId } of Array.from(savedOwners.values())) {
       const retained = retainedScopes.find(
         (location) =>
           location.scope.kind === 'retained' &&
-          location.scope.projectId === scope.projectId &&
-          location.scope.containerId === scope.worktreeId,
+          location.scope.projectId === projectId &&
+          location.scope.containerId === worktreeId,
       );
       if (retained !== undefined)
         found.set(costScopeKey(retained.scope), retained);
@@ -2014,8 +2041,14 @@ export class CostIndexStore {
           const record = classifyAuditEntry(repairedEntry);
           if (record === null) return;
           const entryScope = scopeFromAudit(entry);
-          if (entryScope === null) return;
-          const retainedLocation = byEntry.get(costScopeKey(entryScope));
+          const savedWorktreeId = entry.worktreeId;
+          if (entryScope === null || savedWorktreeId === undefined) return;
+          const savedOwnerScope: CostScopeRef = {
+            kind: 'entry',
+            projectId: entryScope.projectId,
+            worktreeId: savedWorktreeId,
+          };
+          const retainedLocation = byEntry.get(costScopeKey(savedOwnerScope));
           if (
             retainedLocation === undefined ||
             dateIsBefore(record.startedAt, retainedLocation.createdAt)
@@ -2161,7 +2194,7 @@ export class CostIndexStore {
       summary !== null &&
       (summary.incarnation !== location.incarnation ||
         summary.projectId !== location.scope.projectId ||
-        summary.scopeId !== scopeId(location.scope))
+        !savedScopeIdMatches(location.scope, summary.scopeId))
     ) {
       let discarded = false;
       await this.withWriterLock(async (): Promise<void> => {
@@ -2177,7 +2210,7 @@ export class CostIndexStore {
           latest.value !== null &&
           (latest.value.incarnation !== currentLocation.incarnation ||
             latest.value.projectId !== currentLocation.scope.projectId ||
-            latest.value.scopeId !== scopeId(currentLocation.scope))
+            !savedScopeIdMatches(currentLocation.scope, latest.value.scopeId))
         ) {
           await rm(location.directory, { recursive: true, force: true });
           discarded = true;
@@ -2329,7 +2362,7 @@ function scopeFromAudit(entry: AgentAuditEntry): CostScopeRef | null {
   return {
     kind: 'entry',
     projectId: entry.projectId,
-    worktreeId: entry.worktreeId,
+    worktreeId: worktreeIdForSavedReference(entry.projectId, entry.worktreeId),
   };
 }
 

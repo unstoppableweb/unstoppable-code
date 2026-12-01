@@ -16,6 +16,8 @@ import { CanopyAppDriver, revealRowActions } from './canopyApp.mjs';
 import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 import { seedWorktreeChat } from './seeders/index.mjs';
+import { exerciseWorktreeNameReuse } from './worktreeNameReuse.mjs';
+import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
 
 // Boundary: worktree:archive, the current core.worktree.archive compatibility path.
 // Golden: archiving a worktree removes it for good. A late chat flush cannot
@@ -42,6 +44,12 @@ test('Finish qualifies historical nonempty metadata after device renumbering', a
       path.join(os.tmpdir(), 'canopy-finish-identity-'),
     );
     seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
+    // IPC names the worktree by its ID; its metadata stays under its name.
+    const { id: worktreeId } = seededWorktreeIdentity(
+      userDataDir,
+      WORKSPACE_ID,
+      WORKTREE_BRANCH,
+    );
     const project = path.join(userDataDir, 'workspaces', WORKSPACE_ID);
     const config = JSON.parse(
       readFileSync(path.join(project, 'workspace.json'), 'utf8'),
@@ -54,7 +62,7 @@ test('Finish qualifies historical nonempty metadata after device renumbering', a
         (request) => window.api.archiveWorktree(request),
         {
           projectId: WORKSPACE_ID,
-          worktreeId: WORKTREE_BRANCH,
+          worktreeId,
           repoPath: config.repoPath,
           deleteBranch: false,
           lockAfterArchive: true,
@@ -68,7 +76,7 @@ test('Finish qualifies historical nonempty metadata after device renumbering', a
       userDataDir,
       'w5/destructive-lifecycles',
       createHash('sha256')
-        .update(JSON.stringify([WORKSPACE_ID, WORKTREE_BRANCH]))
+        .update(JSON.stringify([WORKSPACE_ID, worktreeId]))
         .digest('hex') + '.json',
     );
     const record = JSON.parse(readFileSync(journal, 'utf8'));
@@ -180,6 +188,13 @@ for (const action of ['keep', 'discard', 'aside-discard', 'retained-discard']) {
         path.join(os.tmpdir(), 'canopy-recorded-identity-'),
       );
       seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
+      // A listed worktree is named by its ID; a retained archive by the
+      // container ID it was archived under, its old name.
+      const worktreeId =
+        action === 'retained-discard'
+          ? WORKTREE_BRANCH
+          : seededWorktreeIdentity(userDataDir, WORKSPACE_ID, WORKTREE_BRANCH)
+              .id;
       const fixture = seedWorktreeRecoveryFixture({
         userDataDir,
         ...scenario,
@@ -268,7 +283,7 @@ for (const action of ['keep', 'discard', 'aside-discard', 'retained-discard']) {
             (request) => window.api.describeWorktreeDiscard(request),
             {
               projectId: WORKSPACE_ID,
-              worktreeId: WORKTREE_BRANCH,
+              worktreeId,
               retainedArchives: action === 'retained-discard',
             },
           );
@@ -287,7 +302,7 @@ for (const action of ['keep', 'discard', 'aside-discard', 'retained-discard']) {
               (request) => window.api.discardWorktree(request),
               {
                 projectId: WORKSPACE_ID,
-                worktreeId: WORKTREE_BRANCH,
+                worktreeId,
                 confirmation: description.confirmation,
                 retainedArchives: action === 'retained-discard',
               },
@@ -315,7 +330,7 @@ for (const action of ['keep', 'discard', 'aside-discard', 'retained-discard']) {
               (request) => window.api.discardWorktree(request),
               {
                 projectId: WORKSPACE_ID,
-                worktreeId: WORKTREE_BRANCH,
+                worktreeId,
                 confirmation: description.confirmation,
                 retainedArchives: action === 'retained-discard',
               },
@@ -365,15 +380,20 @@ test('shared rail stays current during continuous snapshot invalidations', async
       '[data-testid="worktree-row"][data-branch="demo-main"]',
     );
     await expect(row).toBeVisible();
+    const { id: worktreeId } = seededWorktreeIdentity(
+      userDataDir,
+      WORKSPACE_ID,
+      'demo-main',
+    );
     const setLabel = (revision) =>
       window.evaluate(
-        (label) =>
+        ({ label, worktreeId }) =>
           window.api.setWorktreeLabel({
             projectId: 'demo-ts-pnpm-vite',
-            worktreeId: 'demo-main',
+            worktreeId,
             label,
           }),
-        `Snapshot revision ${revision}`,
+        { label: `Snapshot revision ${revision}`, worktreeId },
       );
     await setLabel(0);
     await window.evaluate(() => window.api.invalidateDesktopSessionSnapshot());
@@ -458,27 +478,28 @@ test('shared rail stays current during continuous snapshot invalidations', async
  * overview is built by the same enumerator, so this is what a paired browser
  * would be shown.
  */
-async function sessionSnapshotListsWorktree(window, workspaceId, worktreeId) {
+async function sessionSnapshotListsWorktree(window, workspaceId, worktreeName) {
   return window.evaluate(
-    async ({ workspaceId, worktreeId }) => {
+    async ({ workspaceId, worktreeName }) => {
       const snapshot = await window.api.getDesktopSessionSnapshot({});
       return snapshot.worktrees.some(
         (worktree) =>
           worktree.workspaceLocalId === workspaceId &&
-          worktree.localId === worktreeId,
+          worktree.displayName === worktreeName,
       );
     },
-    { workspaceId, worktreeId },
+    { workspaceId, worktreeName },
   );
 }
 
-function persistedWorktreeIds(userDataDir, workspaceId) {
+/** The persisted rows' names: a version 2 row's displayName, a version 1 row's id. */
+function persistedWorktreeNames(userDataDir, workspaceId) {
   return JSON.parse(
     readFileSync(
       path.join(userDataDir, 'workspaces', workspaceId, 'worktrees.json'),
       'utf8',
     ),
-  ).worktrees.map((worktree) => worktree.id);
+  ).worktrees.map((worktree) => worktree.displayName ?? worktree.id);
 }
 
 test.describe('worktree archive', () => {
@@ -658,7 +679,7 @@ test.describe('worktree archive', () => {
           { timeout: 5_000 },
         )
         .toBe(false);
-      expect(persistedWorktreeIds(userDataDir, workspace.id)).toContain(
+      expect(persistedWorktreeNames(userDataDir, workspace.id)).toContain(
         'demo-main',
       );
       await window.evaluate(() =>
@@ -670,7 +691,7 @@ test.describe('worktree archive', () => {
       await expect
         .poll(
           () =>
-            persistedWorktreeIds(userDataDir, workspace.id).includes(
+            persistedWorktreeNames(userDataDir, workspace.id).includes(
               'demo-main',
             ),
           { timeout: 30_000 },
@@ -781,6 +802,21 @@ test.describe('worktree archive', () => {
       await closeCanopy(electronApp, userDataDir);
     }
   });
+
+  test('archive, reuse, and restore preserve the original UUID and conversation', async () => {
+    test.setTimeout(120_000);
+    await exerciseWorktreeNameReuse({ mode: 'archive-restore' });
+  });
+
+  test('permanent delete frees the animal name without reusing UUID storage', async () => {
+    test.setTimeout(120_000);
+    await exerciseWorktreeNameReuse({ mode: 'permanent-delete' });
+  });
+
+  test('restart keeps a reused name empty and the original archive restorable', async () => {
+    test.setTimeout(120_000);
+    await exerciseWorktreeNameReuse({ mode: 'restart' });
+  });
 });
 
 // Exercises the work-entries:delete compatibility boundary through its real
@@ -843,7 +879,9 @@ test('work-entries:delete and archived-containers:restore retain the standalone 
     await window
       .getByTestId(`sidebar-cowork-project-${projectId}-archived-link`)
       .click();
-    await window.getByTestId(`archived-overview-open-${entryId}`).click();
+    // The chat project's More page: Open is in the card's actions menu.
+    await window.getByTestId(`more-worktrees-actions-${entryId}`).click();
+    await window.getByTestId(`more-worktrees-open-action-${entryId}`).click();
     const viewer = window.getByTestId('cowork-archive-overlay');
     await expect(viewer).toBeVisible();
     await viewer.getByTestId('archived-restore').click();
@@ -967,7 +1005,7 @@ test('a stopped removal opens recovery without finalizing the worktree', async (
     await app.waitForShell();
     await app.openMainPage();
     const row = window
-      .locator('[data-testid="worktree-row"][data-worktree-id="demo-main"]')
+      .locator('[data-testid="worktree-row"][data-worktree-name="demo-main"]')
       .first();
     await expect(row).toBeVisible();
     await (

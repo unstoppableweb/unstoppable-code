@@ -43,6 +43,7 @@ import {
   SidebarList,
   SidebarRailSkeleton,
   SidebarSection,
+  UnavailableProjectRows,
   useProjectListPagination,
 } from '@canopy/ui-app';
 import {
@@ -79,6 +80,7 @@ import { SidebarSortMenuItems } from './SidebarSortMenuItems';
 import { ProjectIcon } from '../shared/ProjectIcon';
 import { SidebarProjectVisibilityMenuItems } from './SidebarProjectVisibilityMenuItems';
 import { useSidebarWorkspaces } from './useSidebarWorkspaces';
+import { useDesktopUnavailableProjects } from './desktopUnavailableProjects';
 import { hasMultipleWorkspaces } from '@/lib/workspaceChoice';
 import { usePendingWorktreeScroll } from './usePendingWorktreeScroll';
 import { SidebarCoworkWorkspaceRow } from './SidebarCoworkWorkspaceRow';
@@ -322,6 +324,10 @@ export function SidebarWorkspacesSection({
     (state) => state.viewer?.workspaceId ?? state.overview?.workspaceId,
   );
   const scopingContext = model.scopingContext;
+  const unavailableProjects = useDesktopUnavailableProjects(
+    scopingContext,
+    model.hiddenWorkspaceIds,
+  );
   // The auto-created default Cowork workspace is the catch-all for
   // project-less chats. It never renders as a workspace row: its Work Entries
   // list flat under a dedicated top-level "Chats" section pinned below every
@@ -413,6 +419,7 @@ export function SidebarWorkspacesSection({
   const showsContextEmptyState =
     scopingContext?.kind === 'organization' &&
     model.placeholderRows.length === 0 &&
+    unavailableProjects.length === 0 &&
     model.sortedProjects.every((project): boolean =>
       isDefaultCoworkWorkspaceId(project.id),
     );
@@ -458,7 +465,7 @@ export function SidebarWorkspacesSection({
           (project) =>
             project.id === projectId &&
             project.type !== 'cowork' &&
-            project.worktrees.some((wt) => wt.id === worktreeId),
+            project.worktrees.some((wt) => wt.uuid === worktreeId),
         )
       ) {
         return true;
@@ -889,8 +896,8 @@ export function SidebarWorkspacesSection({
               expanded={projectPage.expanded}
               onShowMore={projectPage.showMore}
               onShowLess={projectPage.showLess}
-              compactLabels={compactSidebar}
             />
+            <UnavailableProjectRows projects={unavailableProjects} />
             {createPortal(
               <DragOverlay dropAnimation={null}>
                 {activeProject ? (

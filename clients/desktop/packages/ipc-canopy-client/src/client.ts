@@ -38,7 +38,8 @@ import {
 import type { MarketplaceSourcesClient } from '@canopy/app-core/client';
 import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
 import type { TranscriptReadClient } from '@canopy/app-core';
-import type { HarnessSetupClient } from '@canopy/app-core';
+import type { BotsClient, HarnessSetupClient } from '@canopy/app-core';
+import { createChannelBotsClient } from './bots';
 import { createChannelHarnessSetupClient } from './harness-setup';
 import {
   extractIpcErrorMessage,
@@ -56,6 +57,10 @@ import {
   COWORK_HOME_WORKTREE_ID,
   STANDALONE_CHAT_PROJECT_ID,
 } from '@canopy/protocol/chat-targets';
+import {
+  hostWorktreeRowId,
+  hostWorktreeRowName,
+} from '@canopy/protocol/worktree-reference';
 import type {
   ClaudeModSurfacePushEvent,
   ClaudeModSurfaceUpdate,
@@ -128,6 +133,7 @@ import {
   type Decoder,
 } from './channel-client';
 import { readChatHistory } from './chat-history';
+import { isDefaultBotTarget } from './orchestrator';
 import { readChatVisual } from './chat-visual';
 import { createChannelTranscriptReadClient } from './transcript-reads';
 import { createChatEventSource, subscribeChatMessages } from './chat-messages';
@@ -273,6 +279,13 @@ async function onOutdatedHost<T>(
   }
 }
 
+/**
+ * Why a custom Bot's settings are refused: no computer serves them over
+ * Remote Control yet (CAN-7400).
+ */
+const OTHER_BOT_SETTINGS_UNAVAILABLE =
+  "This Bot's settings aren't available here. Change them on your computer.";
+
 /** Why a client without the session port can't answer a secret form. */
 const SECRET_REQUESTS_UNAVAILABLE =
   "Secrets can't be sent on this connection. Provide them on your computer.";
@@ -323,6 +336,16 @@ const isProjectsFile = reply<WireProjectsFile>(
         typeof item.type === 'string',
     ),
 );
+/** Each row's value, skipping rows `read` finds none on. */
+function presentValues<T>(
+  rows: readonly T[],
+  read: (row: T) => string | undefined,
+): string[] {
+  return rows.flatMap((row) => {
+    const value = read(row);
+    return value === undefined ? [] : [value];
+  });
+}
 const isFileTreeRoots = recordWithArray<WireFileTreeRoots>('roots');
 const isFileTreeDirectory = recordWithArray<WireFileTreeDirectory>('entries');
 const isFileIndex = recordWithArray<WireFileIndex>('repos');
@@ -425,6 +448,12 @@ class PortableIpcCanopyClient implements CanopyClient {
   readonly settings?: AccountOrganizationSettingsClient;
   readonly sharedMultiRepo: NonNullable<CanopyClient['sharedMultiRepo']>;
   readonly harnessSetup?: HarnessSetupClient;
+  /**
+   * The computer's Bot registry and Bot archive (CAN-8299), when a host
+   * gives the announcement ports. Each call reads the session's
+   * announcement first; this sets no capability.
+   */
+  readonly bots?: BotsClient;
 
   private readonly channels: ChannelClient;
   private readonly ports: IpcCanopyClientPorts;
@@ -483,6 +512,16 @@ class PortableIpcCanopyClient implements CanopyClient {
     }
     if (ports.settings) this.settings = ports.settings;
     const channels = this.channels;
+    if (ports.botsSupport !== undefined)
+      this.bots = createChannelBotsClient(channels, {
+        botsSupport: ports.botsSupport,
+        ...(ports.subscribeConnectionStatus !== undefined
+          ? { subscribeConnectionStatus: ports.subscribeConnectionStatus }
+          : {}),
+        ...(ports.botsArchiveSupport !== undefined
+          ? { botsArchiveSupport: ports.botsArchiveSupport }
+          : {}),
+      });
     // Only under the capability (gap 1 of CAN-6718): a host without it has
     // no harness setup rows to drive.
     if (ports.capabilities.harnessSetup === true)
@@ -579,6 +618,9 @@ class PortableIpcCanopyClient implements CanopyClient {
         ? { uploadFile: ports.uploadFile }
         : {}),
       ...(ports.plans !== undefined ? { plans: ports.plans } : {}),
+      ...(ports.botsSupport !== undefined
+        ? { botsSupport: ports.botsSupport }
+        : {}),
     });
     this.queryHandlers = {
       ...this.createQueryHandlers(terminal),
@@ -1241,9 +1283,18 @@ class PortableIpcCanopyClient implements CanopyClient {
           { workspaceId: args.workspaceId },
         ),
       // The settings Portal's Orchestrator settings get serves; the desktop
-      // edits them in its own modal.
-      'appAdvisor.settings.get': () =>
-        channels.invoke(C.appAdvisorSettingsView, isAppAdvisorSettings),
+      // edits them in its own modal. Only the default Bot's: the channel
+      // takes no Bot, so a custom Bot's read would answer the Orchestrator's
+      // (CAN-7400).
+      'appAdvisor.settings.get': (args) =>
+        isDefaultBotTarget(args.botId)
+          ? channels.invoke(C.appAdvisorSettingsView, isAppAdvisorSettings)
+          : Promise.reject(
+              new UnsupportedOperationError(
+                'appAdvisor.settings.get',
+                OTHER_BOT_SETTINGS_UNAVAILABLE,
+              ),
+            ),
       // Turn-level ratings (CAN-1521). The host merges server rows with
       // pending outbox entries and resolves.
       'turnFeedback.list': (args) =>
@@ -1926,7 +1977,7 @@ class PortableIpcCanopyClient implements CanopyClient {
         }
         const existingWorktreeIds =
           args.existingWorktreeIds ??
-          (item.worktrees ?? []).map((worktree) => worktree.id);
+          presentValues(item.worktrees ?? [], hostWorktreeRowName);
         const base = {
           ...(args.baseBranch === undefined
             ? {}
@@ -2023,9 +2074,10 @@ class PortableIpcCanopyClient implements CanopyClient {
             if (item.type === 'cowork' || !args.recovery.expectedCreatedAt)
               return { status: 'transport-failed' };
             const worktrees = item.worktrees ?? [];
-            const remainingWorktreeOrder = worktrees
-              .filter((row) => row.id !== args.worktreeId)
-              .map((row) => row.id);
+            const remainingWorktreeOrder = presentValues(
+              worktrees,
+              hostWorktreeRowId,
+            ).filter((id) => id !== args.worktreeId);
             const request = {
               worktreeId: args.worktreeId,
               expectedCreatedAt: args.recovery.expectedCreatedAt,
@@ -2079,14 +2131,15 @@ class PortableIpcCanopyClient implements CanopyClient {
         }
         const worktrees = item.worktrees ?? [];
         const target = worktrees.find(
-          (worktree) => worktree.id === args.worktreeId,
+          (worktree) => hostWorktreeRowId(worktree) === args.worktreeId,
         );
         if (!target) {
           throw new Error('Worktree to archive was not found.');
         }
-        const remainingWorktreeOrder = worktrees
-          .filter((worktree) => worktree.id !== args.worktreeId)
-          .map((worktree) => worktree.id);
+        const remainingWorktreeOrder = presentValues(
+          worktrees,
+          hostWorktreeRowId,
+        ).filter((id) => id !== args.worktreeId);
         const requestOrder = {
           ...(args.mode !== undefined
             ? { lockAfterArchive: args.mode === 'archive' }
@@ -2145,11 +2198,20 @@ class PortableIpcCanopyClient implements CanopyClient {
       },
       // Saved as Portal's Orchestrator settings save applies the patch; an
       // invalid patch is refused by the computer before anything is written.
-      'appAdvisor.settings.save': async (args) => {
+      // Refused for a custom Bot before the transport, as the read: the
+      // patch would write the Orchestrator's settings. The Bot never goes on
+      // the wire.
+      'appAdvisor.settings.save': async ({ botId, ...patch }) => {
+        if (!isDefaultBotTarget(botId)) {
+          throw new UnsupportedOperationError(
+            'appAdvisor.settings.save',
+            OTHER_BOT_SETTINGS_UNAVAILABLE,
+          );
+        }
         const saved = await channels.invoke(
           C.appAdvisorSettingsPatch,
           isSettingsPatchResult,
-          args,
+          patch,
         );
         if (!saved.ok) {
           if (saved.code === 'instructions_changed')

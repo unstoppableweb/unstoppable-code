@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile, stat, unlink } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import type { LocalMemoryScopeRequest } from '@canopy/desktop-shared/types';
-import { localMemoryScopeDir } from '../scope-resolver';
+import { replicaAwareLocalMemoryScopeDir } from '../scope-resolver';
 import {
   importEntryFitsBudget,
   logicalMemorySourcePath,
@@ -149,7 +149,7 @@ async function resolveWorkspaceScopeDir(options: {
     worktreeId: options.worktreeId ?? options.workspaceId,
   });
   return policy.kind === 'scoped'
-    ? localMemoryScopeDir({
+    ? replicaAwareLocalMemoryScopeDir({
         scope: 'workspace',
         workspaceId: policy.workspaceId,
       })
@@ -169,14 +169,14 @@ async function resolveTargetScopeDir(
     if (policy.privateMemory) {
       return options.userScope === true
         ? null
-        : localMemoryScopeDir({
+        : replicaAwareLocalMemoryScopeDir({
             scope: 'workspace',
             workspaceId: policy.workspaceId,
           });
     }
   }
   if (scope === 'user') {
-    return localMemoryScopeDir({ scope: 'user' });
+    return replicaAwareLocalMemoryScopeDir({ scope: 'user' });
   }
   return isWorkspaceOptions(options) ? resolveWorkspaceScopeDir(options) : null;
 }
@@ -665,17 +665,20 @@ function restageRoutingOptions(
   target: LocalMemoryScopeRequest,
   previous: ImportStateStagedEntry,
 ): ImportRoutingOptions | null {
+  if (target.scope === 'bot') return null;
   if (previous.sourceTool === 'codex') return { userScope: true };
-  if (target.scope === 'workspace') {
-    return { workspaceId: target.workspaceId, scopeFilter: 'workspace' };
+  switch (target.scope) {
+    case 'user':
+      return previous.workspaceId === undefined
+        ? null
+        : {
+            userScope: true,
+            workspaceId: previous.workspaceId,
+            scopeFilter: 'user',
+          };
+    case 'workspace':
+      return { workspaceId: target.workspaceId, scopeFilter: 'workspace' };
   }
-  return previous.workspaceId === undefined
-    ? null
-    : {
-        userScope: true,
-        workspaceId: previous.workspaceId,
-        scopeFilter: 'user',
-      };
 }
 
 /**
@@ -700,6 +703,9 @@ export async function restageImportSource(options: {
   checkedAt?: string;
 }): Promise<ImportStateStagedEntry> {
   const { scopeDir, sourcePath, previous } = options;
+  if (options.target.scope === 'bot') {
+    throw new ImportRestageRefusedError('moved', sourcePath);
+  }
   const sourceTool = previous.sourceTool ?? 'claude-code';
   const routing = restageRoutingOptions(options.target, previous);
   if (routing === null) {

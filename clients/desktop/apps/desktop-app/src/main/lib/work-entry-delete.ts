@@ -2,7 +2,11 @@ import {
   APP_ADVISOR_PROJECT_ID,
   APP_ADVISOR_WORKTREE_ID,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  BOT_PRIMARY_SCOPE_ID,
+  botIdForProjectId,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
 import { destroyWorktreeSessions } from '../agents/session-manager';
 import {
   listWorkEntries,
@@ -111,6 +115,13 @@ async function preflightWorkEntryDeletion({
 }> {
   validateId(workspaceId, 'workspaceId');
   validateId(entryId, 'entryId');
+  if (
+    entryId === BOT_PRIMARY_SCOPE_ID &&
+    botIdForProjectId(workspaceId)?.startsWith('bot_')
+  ) {
+    const { PrimaryChatProtectedError } = await import('../bots/primary-chat');
+    throw new PrimaryChatProtectedError('delete');
+  }
   if (
     // Default Bot only: protect its legacy global work-entry slot.
     workspaceId === APP_ADVISOR_PROJECT_ID &&

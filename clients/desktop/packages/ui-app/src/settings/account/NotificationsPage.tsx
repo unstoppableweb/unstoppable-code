@@ -1,17 +1,35 @@
 'use client';
 
-import type { JSX } from 'react';
-import { useSettingsSearchParams } from '../host';
-import { DigestPreferencesSection } from './digest-preferences-section';
-import { InstallUpdateEmailsSection } from './install-update-emails-section';
-import { PushPreferencesSection } from './push-preferences-section';
+import type { JSX, ReactNode } from 'react';
+import { useCanopyClient } from '@canopy/app-state';
+import {
+  SettingsRowsGroup,
+  SettingsRowsSection,
+} from '@canopy/ui-shared/components';
 import { Notice } from '@canopy/ui-shared/primitives/Notice';
+import { useSettingsSearchParams } from '../host';
+import { ACCOUNT_DIGEST_OWNER } from '../digests/digest-api';
+import { useDigestPreferences } from '../digests/digest-preferences-card';
+import { WorkDigestRows } from './digest-preferences-section';
+import { InstallUpdateEmailsRow } from './install-update-emails-section';
+import {
+  useNotificationsDeviceSlots,
+  type NotificationsDeviceParts,
+} from './notifications-device-slots';
+import { PushNotificationsRow } from './push-preferences-section';
 
 /**
- * `/account/notifications`: how the product reaches out to the viewer. Hosts
- * the work digest cadence toggles and the push notification opt-in. Both
- * cards load their own state; the digest card additionally hides itself
- * when the digests flag is off, which it learns from the API's 404.
+ * `/account/notifications`: where notifications reach the viewer, what they
+ * are about, and the emails the product sends.
+ *
+ * - "Show notifications": the device's places (desktop: in the app and on
+ *   this computer, from the host's {@link useNotificationsDeviceSlots}),
+ *   then "On your phone", the account's push switch.
+ * - The device's own sections, such as "Notify me about".
+ * - "Email": the work digest and updates to installed items.
+ *
+ * Each row loads its own value. Without a host provider (web) the page shows
+ * the account's rows only.
  */
 // `account.notifications` page data is empty, so the page takes no props
 // (it still satisfies the registry's `SettingsPageProps` component type).
@@ -24,10 +42,30 @@ export function NotificationsPage(): JSX.Element {
   const installUpdatesNotice = installUpdatesUnsubscribedNotice(
     params.get('installUpdatesUnsubscribed'),
   );
+  const deviceSlots = useNotificationsDeviceSlots();
+
+  const renderSections = (
+    device: NotificationsDeviceParts | null,
+  ): ReactNode => (
+    <>
+      <SettingsRowsSection
+        title="Show notifications"
+        headingId="notifications-show-heading"
+        dataTestId="notifications-show-section"
+      >
+        <SettingsRowsGroup>
+          {device?.showRows}
+          <PushNotificationsRow />
+        </SettingsRowsGroup>
+      </SettingsRowsSection>
+      {device?.sections}
+      <EmailNotificationsSection />
+    </>
+  );
 
   return (
     <div
-      className="flex flex-col gap-6"
+      className="flex flex-col gap-10"
       data-testid="account-notifications-page"
     >
       {unsubscribed && (
@@ -44,10 +82,41 @@ export function NotificationsPage(): JSX.Element {
           {installUpdatesNotice}
         </Notice>
       )}
-      <DigestPreferencesSection />
-      <InstallUpdateEmailsSection />
-      <PushPreferencesSection />
+      {deviceSlots === null ? (
+        renderSections(null)
+      ) : (
+        <deviceSlots.DeviceNotifications>
+          {renderSections}
+        </deviceSlots.DeviceNotifications>
+      )}
     </div>
+  );
+}
+
+/**
+ * The emails the product sends: the work digest (once its preferences load,
+ * and only while digests exist for this viewer) and updates to installed
+ * items (when the host offers them). Nothing while neither shows.
+ */
+function EmailNotificationsSection(): JSX.Element | null {
+  const digest = useDigestPreferences(ACCOUNT_DIGEST_OWNER);
+  const installUpdatesShown =
+    useCanopyClient().capabilities.installUpdateEmails === true;
+  // Nothing until the first read: with the flag off the read answers 404,
+  // and drawing the row first would flash an unreleased feature.
+  const digestShown = digest.available && !digest.loading;
+  if (!digestShown && !installUpdatesShown) return null;
+  return (
+    <SettingsRowsSection
+      title="Email"
+      headingId="notifications-email-heading"
+      dataTestId="notifications-email-section"
+    >
+      <SettingsRowsGroup>
+        {digestShown ? <WorkDigestRows digest={digest} /> : null}
+        <InstallUpdateEmailsRow />
+      </SettingsRowsGroup>
+    </SettingsRowsSection>
   );
 }
 

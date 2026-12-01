@@ -437,6 +437,30 @@ posix('desktop peer proof (CAN-7201)', () => {
     ).toBe(false);
   });
 
+  it('ignores a tag principal a client names for itself', async () => {
+    const daemon = await controlPlane(verifier());
+    const plain = await rawConnection(daemon.path);
+    const baseline = await initializeWithClient(plain, {});
+    const raw = await rawConnection(daemon.path);
+    const outcome = await initializeWithClient(raw, {
+      dispatchTagPrincipal: 'local-desktop',
+    });
+    expect(outcome).toEqual(baseline);
+    const seen = identitiesOf(daemon, raw.connectionId);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(
+      seen.every(
+        (identity) =>
+          !identity.peer &&
+          !identity.owner &&
+          !Object.prototype.hasOwnProperty.call(
+            identity,
+            'dispatchTagPrincipal',
+          ),
+      ),
+    ).toBe(true);
+  });
+
   it('keeps the proof out of the identity the host sees', async () => {
     const daemon = await controlPlane(verifier());
     const raw = await rawConnection(daemon.path);

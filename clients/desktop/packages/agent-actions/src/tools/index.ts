@@ -90,6 +90,17 @@ export {
 } from './schedule-wakeup';
 export {
   AGENT_MEMORY_SCOPES,
+  BOT_CHAT_MEMORY_SCOPES,
+  READ_BOT_CHAT_MEMORY_DESCRIPTION,
+  READ_BOT_CHAT_MEMORY_JSON_SCHEMA,
+  readBotChatMemoryInputSchema,
+  SAVE_BOT_CHAT_MEMORY_DESCRIPTION,
+  SAVE_BOT_CHAT_MEMORY_JSON_SCHEMA,
+  saveBotChatMemoryInputSchema,
+  SEARCH_BOT_CHAT_MEMORY_DESCRIPTION,
+  type BotChatMemoryScope,
+  type ReadBotChatMemoryInput,
+  type SaveBotChatMemoryInput,
   READ_MEMORY_FILE_KEY_PATTERN,
   READ_MEMORY_JSON_SCHEMA,
   readMemoryDescription,

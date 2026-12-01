@@ -10,7 +10,7 @@
 // `pnpm test apps/desktop-app/src/main/__tests__/pipeline-golden -u`
 // and review the snapshot diff as a behavior change.
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   cpSync,
   existsSync,
@@ -71,6 +71,7 @@ import {
   GOLDEN_SHARED_DISPATCH_REMOTE_ID,
   GOLDEN_WORKSPACE_ID,
   GOLDEN_WORKTREE_ID,
+  GOLDEN_WORKTREE_STORAGE_KEY,
   type GoldenWorld,
 } from './world';
 
@@ -819,6 +820,8 @@ describe('desktop shutdown', () => {
     );
     // A relaunch: fresh main-process modules, so nothing is draining.
     jest.resetModules();
+    // The relaunched main installs its worktree row source at startup.
+    (await import('../../lib/paths')).installDesktopWorktreeRowSource();
     // The relaunched main composes its own dispatcher.
     const previous = runtime;
     runtime = (
@@ -1589,4 +1592,61 @@ it('keeps recovery, archived logs and shell workflows working without Node, but 
   } finally {
     missing.mockRestore();
   }
+});
+
+// Last, so its runs reach no listing an earlier snapshot pins.
+describe('saved worktree references', () => {
+  // A caller that saved a worktree before UUID IDs names it by its old ID.
+  it("runs a pre-UUID worktree's saved ID as that worktree", async () => {
+    const savedTarget = (worktreeId: string): Record<string, unknown> => ({
+      worktreeId,
+      target: {
+        scope: 'worktree',
+        workspace_id: GOLDEN_WORKSPACE_ID,
+        worktree_id: worktreeId,
+        path: world.worktreePath,
+        created: false,
+      },
+    });
+    const saved = await start('ipc-saved-reference', () =>
+      executeIpc(
+        'success',
+        SUCCESS_YAML,
+        savedTarget(GOLDEN_WORKTREE_STORAGE_KEY),
+      ),
+    );
+    expect(saved.result).toMatchObject({ success: true });
+    const state = await waitForExecution(
+      executionsDir,
+      saved.executionId ?? '',
+    );
+    expect(state).toMatchObject({
+      status: 'success',
+      project_id: GOLDEN_WORKSPACE_ID,
+      worktree_id: GOLDEN_WORKTREE_ID,
+      target: { scope: 'worktree', worktree_id: GOLDEN_WORKTREE_ID },
+    });
+
+    // Remote Control's start, as a stored client reference sends it.
+    const { runPipeline } = await import('../../services/pipelines-service');
+    const remoteRequest = {
+      pipelineId: pipelineIds.success,
+      projectId: GOLDEN_WORKSPACE_ID,
+      worktreeId: GOLDEN_WORKTREE_STORAGE_KEY,
+    };
+    const portalCommandId = randomUUID();
+    const remote = await runPipeline(remoteRequest, { portalCommandId });
+    nameRun(remote.executionId, 'remote-saved-reference');
+    await expect(
+      waitForExecution(executionsDir, remote.executionId),
+    ).resolves.toMatchObject({
+      status: 'success',
+      worktree_id: GOLDEN_WORKTREE_ID,
+      target: { scope: 'worktree', worktree_id: GOLDEN_WORKTREE_ID },
+    });
+    // The same command sent again answers with its recorded run.
+    await expect(
+      runPipeline(remoteRequest, { portalCommandId }),
+    ).resolves.toEqual({ executionId: remote.executionId });
+  });
 });

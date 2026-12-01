@@ -13,6 +13,7 @@ import {
 } from './relocation';
 import { createWorkspaceManifestRepository } from './w5/workspace-manifest-repository';
 import { createWorktreeListRepository } from './w5/worktree-list-repository';
+import { worktreeSavedReferencesOfRow } from './w5/worktree-storage-keys';
 import type { W5Resource } from './w5/commit-log/commit-log';
 import type { W5FileStore } from './w5/file-store';
 
@@ -97,7 +98,13 @@ export async function projectInternalRootMetadata(
       if (current.authority === 'ok')
         await list.replace(
           evidence.workspaceId,
-          current.worktrees.filter((row) => !abandoned.includes(row.id)),
+          // A journal's worktree ID is a saved reference: match it by UUID or storage key.
+          current.worktrees.filter(
+            (row) =>
+              !worktreeSavedReferencesOfRow(row).some((id) =>
+                abandoned.includes(id),
+              ),
+          ),
           current,
         );
     }

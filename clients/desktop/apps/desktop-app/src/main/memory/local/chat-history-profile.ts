@@ -1,6 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { recordMemoryEdit, withMemoryWriteLock } from './edit-coordination';
 import type { LocalMemoryHelperModel } from './helper-model';
 import {
@@ -9,8 +8,8 @@ import {
 } from '@canopy/memory-consolidation/chat-history-profile';
 import { redactMemoryContent } from '@canopy/memory-consolidation/redaction';
 import {
-  assertMemoryScopeLockHeld,
-  ensureOwnerOnlyDir,
+  readMemoryText,
+  writeMemoryFileAtomically,
 } from '@canopy/memory-store/memory-files';
 
 /**
@@ -154,10 +153,6 @@ export type ChatHistoryProfileGenerator = (
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isNodeError(error: unknown, code: string): boolean {
-  return isRecord(error) && error.code === code;
 }
 
 // Built with the constructor: the main-process compile target predates the
@@ -622,34 +617,6 @@ export function renderChatHistoryProfileIndexLine(
   );
 }
 
-async function readTextIfPresent(filePath: string): Promise<string> {
-  try {
-    return await readFile(filePath, 'utf8');
-  } catch (error) {
-    // Only a missing index is empty; an unreadable one must not be replaced
-    // by a file holding nothing but the profile line.
-    if (isNodeError(error, 'ENOENT')) return '';
-    throw error;
-  }
-}
-
-async function writeOwnerOnlyFileAtomically(
-  scopeDir: string,
-  filePath: string,
-  content: string,
-): Promise<void> {
-  await ensureOwnerOnlyDir(dirname(filePath), { trustedScopeRoot: scopeDir });
-  const temporaryPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temporaryPath, content, { encoding: 'utf8', mode: 0o600 });
-    await assertMemoryScopeLockHeld();
-    await rename(temporaryPath, filePath);
-  } catch (error) {
-    await unlink(temporaryPath).catch(() => undefined);
-    throw error;
-  }
-}
-
 /**
  * Records a refresh under the scope's write lock: the profile topic and its
  * index line when there is a profile to save (as a memory edit, so a
@@ -666,7 +633,7 @@ export async function saveChatHistoryProfile(
   await withMemoryWriteLock(scopeDir, async () => {
     if (refresh.profile) {
       await recordMemoryEdit(scopeDir);
-      await writeOwnerOnlyFileAtomically(
+      await writeMemoryFileAtomically(
         scopeDir,
         join(scopeDir, CHAT_HISTORY_PROFILE_FILE_KEY),
         refresh.profile.topic,
@@ -677,16 +644,16 @@ export async function saveChatHistoryProfile(
       // without a snapshot. Consolidation compacts an over-limit index after
       // snapshotting it.
       const indexPath = join(scopeDir, 'MEMORY.md');
-      await writeOwnerOnlyFileAtomically(
+      await writeMemoryFileAtomically(
         scopeDir,
         indexPath,
         upsertChatHistoryProfileIndexLine(
-          await readTextIfPresent(indexPath),
+          (await readMemoryText(indexPath, scopeDir)) ?? '',
           refresh.profile.indexLine,
         ),
       );
     }
-    await writeOwnerOnlyFileAtomically(
+    await writeMemoryFileAtomically(
       scopeDir,
       join(scopeDir, STATE_FILENAME),
       `${JSON.stringify(refresh.state, null, 2)}\n`,
@@ -706,9 +673,9 @@ export async function readChatHistoryProfileState(
   scopeDir: string,
 ): Promise<ChatHistoryProfileState | null> {
   try {
-    const parsed: unknown = JSON.parse(
-      await readFile(join(scopeDir, STATE_FILENAME), 'utf8'),
-    );
+    const text = await readMemoryText(join(scopeDir, STATE_FILENAME), scopeDir);
+    if (text === null) return null;
+    const parsed: unknown = JSON.parse(text);
     if (
       isRecord(parsed) &&
       parsed.version === 1 &&

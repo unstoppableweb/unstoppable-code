@@ -12,6 +12,7 @@ import type {
   ArchivedPullRequestMetadata,
   ArchivedPullRequestRepositoryCapture,
 } from '../types';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -137,6 +138,7 @@ function hasValidManifestBase(value: UnknownRecord): boolean {
     (value.executionRestorePending === undefined ||
       typeof value.executionRestorePending === 'boolean') &&
     isOptionalString(value.branchName) &&
+    isOptionalString(value.worktreeName) &&
     (value.workspaceType === undefined ||
       value.workspaceType === 'single-repo' ||
       value.workspaceType === 'multi-repo') &&
@@ -336,6 +338,19 @@ function isArchivedPullRequestCapture(
   );
 }
 
+/**
+ * The archived row is the worktree the container was made from: its ID at
+ * archive time is the container ID. A row saved before UUID IDs carries that
+ * ID as `id`, and once normalized as its `storageKey`; a newer row as `uuid`.
+ */
+function isContainerWorktreeRow(
+  row: Record<string, unknown>,
+  containerId: unknown,
+): boolean {
+  if ('id' in row) return row.id === containerId;
+  return row.uuid === containerId || row.storageKey === containerId;
+}
+
 /** Runtime validator for both persisted archive-manifest versions. */
 export function isArchivedContainerManifest(
   value: unknown,
@@ -348,7 +363,7 @@ export function isArchivedContainerManifest(
       (value.workspaceType === 'single-repo' ||
         value.workspaceType === 'multi-repo') &&
       isRecord(value.originalWorktree) &&
-      value.originalWorktree.id === value.id &&
+      isContainerWorktreeRow(value.originalWorktree, value.id) &&
       isIsoDate(value.originalWorktree.createdAt) &&
       value.originalWorktree.createdAt === value.createdAt &&
       isNonEmptyString(value.originalWorktree.branchName) &&
@@ -375,7 +390,7 @@ export function isArchivedContainerManifest(
     (value.workspaceType !== 'single-repo' &&
       value.workspaceType !== 'multi-repo') ||
     !isRecord(value.originalWorktree) ||
-    value.originalWorktree.id !== value.id ||
+    !isContainerWorktreeRow(value.originalWorktree, value.id) ||
     !isNonEmptyString(value.originalWorktree.branchName) ||
     !isIsoDate(value.originalWorktree.createdAt) ||
     value.originalEntry !== undefined ||
@@ -480,6 +495,9 @@ function toSummaryBase(
       : {}),
     ...(manifest.branchName !== undefined
       ? { branchName: manifest.branchName }
+      : {}),
+    ...(manifest.originalWorktree !== undefined
+      ? { worktreeName: worktreeNameOf(manifest.originalWorktree) }
       : {}),
     ...(manifest.workspaceType !== undefined
       ? { workspaceType: manifest.workspaceType }

@@ -74,12 +74,19 @@ function nativeDisplay(
  * anything it does not know, a title that does not parse, or one more than one
  * route resolves is returned unchanged.
  */
+function extractAntigravityMcpQualifiedName(name: string): string | undefined {
+  if (name.startsWith('mcp_')) return name.slice('mcp_'.length);
+  if (name.startsWith('Run mcp_')) return name.slice('Run mcp_'.length);
+  return undefined;
+}
+
 export function antigravityToolDisplay(
   tool: { name: string; input: unknown; kind?: string },
   routes: AntigravityToolRoutes,
 ): { name: string; input: unknown } {
   const { name, input, kind } = tool;
-  if (isRecord(input) && !name.startsWith('mcp_')) {
+  const qualified = extractAntigravityMcpQualifiedName(name);
+  if (isRecord(input) && qualified === undefined) {
     const byKind = kind === undefined ? undefined : NATIVE_BY_KIND.get(kind);
     const byTitle = NATIVE_BY_TITLE.get(name);
     const display =
@@ -87,12 +94,12 @@ export function antigravityToolDisplay(
       (byTitle && nativeDisplay(byTitle, input));
     if (display) return display;
   }
-  // The native gate names MCP tools mcp_<server>_<tool>. Server and tool
+  // The native gate names MCP tools mcp_<server>_<tool>, and completed
+  // updates can retain the "Run mcp_<server>_<tool>" title. Server and tool
   // names may both contain `_`, so every split is checked against the routes;
   // when more than one resolves (`gh` and `gh_enterprise` for
   // mcp_gh_enterprise_list) the title is ambiguous and stays raw.
-  if (name.startsWith('mcp_')) {
-    const qualified = name.slice('mcp_'.length);
+  if (qualified !== undefined) {
     let match: { server: string; tool: string } | undefined;
     let matches = 0;
     for (

@@ -12,6 +12,7 @@ import {
 } from '@canopy/protocol/browser-profiles';
 import { readProfileJson, writeProfileJson } from './storage';
 import { type BrowserDataJobs } from './data-jobs';
+import { sameBrowserTaskOwner } from './scope-references';
 import type {
   BrowserClearPreview,
   BrowserDataActor,
@@ -88,8 +89,7 @@ const sameActor = (a: BrowserDataActor, b: BrowserDataActor): boolean =>
   (a.kind === 'user' ||
     (b.kind === 'agent' &&
       a.taskIncarnationId === b.taskIncarnationId &&
-      JSON.stringify(browserTaskScopeTuple(a.taskScope)) ===
-        JSON.stringify(browserTaskScopeTuple(b.taskScope))));
+      sameBrowserTaskOwner(a.taskScope, b.taskScope)));
 const scopeFingerprint = (
   usage: BrowserProfileUsage,
   scope: Pick<

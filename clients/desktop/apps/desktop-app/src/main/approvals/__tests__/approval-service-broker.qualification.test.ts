@@ -3,10 +3,14 @@ import {
   FAIL_CLOSED_MESSAGE,
   POLICY_DENIED_FALLBACK_MESSAGE,
 } from '@canopy/protocol/approvals';
-import type { ApprovalCheck } from '@canopy/desktop-shared/types';
+import type {
+  ApprovalCheck,
+  PersistedChatMessage,
+} from '@canopy/desktop-shared/types';
 import {
   createApprovalSession,
   type ApprovalSessionHandle,
+  type ApprovalSessionContext,
 } from '../approval-service';
 import {
   requestApprovalDecision,
@@ -80,6 +84,25 @@ import {
   forgetAccountMcpServerAccounts,
 } from '../../mcp/account-mcp-server-accounts';
 
+type ReceiptTab = { messages: PersistedChatMessage[] };
+let mockReceiptTab: ReceiptTab = { messages: [] };
+jest.mock('../../services/chat-state-service', (): unknown => ({
+  getChatStateService: () => ({
+    updateCompatibilityTab: (
+      _target: unknown,
+      _chat: string,
+      update: (tab: ReceiptTab) => ReceiptTab | null,
+    ): Promise<unknown> => {
+      const next = update(mockReceiptTab);
+      if (next) mockReceiptTab = next;
+      return Promise.resolve({
+        updated: next !== null,
+        tabsFile: { tabs: [mockReceiptTab] },
+      });
+    },
+  }),
+}));
+
 const mockRequestApprovalDecision = jest.mocked(requestApprovalDecision);
 const CHECK: ApprovalCheck = { kind: 'tool', toolName: 'NotebookEdit' };
 const DISPLAY = {
@@ -89,7 +112,12 @@ const DISPLAY = {
 
 let session: ApprovalSessionHandle | null = null;
 
-function openSession(): ApprovalSessionHandle {
+function openSession(
+  receiptContext: Pick<
+    ApprovalSessionContext,
+    'trackChatTurn' | 'getTurnUserMessageId' | 'isContinuation'
+  > = {},
+): ApprovalSessionHandle {
   session = createApprovalSession({
     sessionKey: 'session-1',
     projectId: 'project-1',
@@ -101,6 +129,7 @@ function openSession(): ApprovalSessionHandle {
     sessionRules: [],
     getWindow: () => null,
     trackChatTurn: false,
+    ...receiptContext,
   });
   return session;
 }
@@ -124,6 +153,37 @@ describe('approval session over the core broker', () => {
     session = null;
     mockRequestApprovalDecision.mockReset();
     mockPreferencesSave = Promise.resolve();
+  });
+
+  it('records distinct safety denials when a continuation reuses the same tool id', async () => {
+    let continuation = false;
+    mockReceiptTab = { messages: [] };
+    const handle = openSession({
+      trackChatTurn: true,
+      getTurnUserMessageId: (): string => 'user-message',
+      isContinuation: (): boolean => continuation,
+    });
+    for (const branch of ['main', 'master', 'master']) {
+      const command = 'git push --force origin ' + branch;
+      const check = { kind: 'command' as const, command, cwd: '/tmp' };
+      const result = await handle.check(check, {
+        title: 'Shell',
+        details: check,
+        toolUseId: 'same-id',
+      });
+      expect(result.message).toMatch(/force-push/);
+      continuation = true;
+    }
+    expect(mockReceiptTab.messages).toHaveLength(2);
+    expect(
+      mockReceiptTab.messages.map((message) => message.blocks[0]),
+    ).toMatchObject(
+      ['main', 'master'].map((branch) => ({
+        type: 'approval_safety_denied_info',
+        toolUseId: 'same-id',
+        command: 'git push --force origin ' + branch,
+      })),
+    );
   });
 
   it('a broker policy denial denies the check without a user-denied message', async () => {

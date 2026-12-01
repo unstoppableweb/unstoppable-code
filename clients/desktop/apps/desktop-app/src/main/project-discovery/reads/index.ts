@@ -12,7 +12,11 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { ProjectDiscoveryCaller } from '../index';
 import { DiscoveryError } from '../errors';
-import { requireBotAccess, resolveBotReadBinding } from '../bots/target';
+import { resolveBotReadBinding } from '../bots/target';
+import {
+  admitBotEffect,
+  captureBotEffectAdmission,
+} from '../../bots/bot-effect-admission';
 import { toDiscoveryJson } from '../paging';
 import { resolveReadBinding } from './binding';
 import { ReadCursorStore } from './cursor-store';
@@ -120,13 +124,16 @@ export async function dispatchBotReadAction(
   const input = parsed.action;
   const handle = input.type === 'bots.read_history' ? input.cursor : undefined;
   try {
-    await requireBotAccess(caller);
+    await captureBotEffectAdmission({ caller });
+    // The live bot gate must take precedence over every cursor state.
+    if (handle !== undefined) cursors.get(handle);
+    const { admission, binding, context } = await resolveBotReadBinding(
+      input,
+      caller,
+    );
+    const resolveLatestBinding = async (): Promise<string> =>
+      (await resolveBotReadBinding(input, caller)).binding;
     try {
-      // The live bot gate must take precedence over every cursor state.
-      if (handle !== undefined) cursors.get(handle);
-      const { binding, context } = await resolveBotReadBinding(input, caller);
-      const resolveLatestBinding = async (): Promise<string> =>
-        (await resolveBotReadBinding(input, caller)).binding;
       const result = await runResolvedRead(
         input,
         binding,
@@ -134,11 +141,10 @@ export async function dispatchBotReadAction(
         handle,
         resolveLatestBinding,
       );
-      return { ok: true, result };
-    } finally {
-      // Recheck even if binding or transcript work failed while authorization
-      // changed; a revoked bot read must never leak its earlier error or data.
-      await requireBotAccess(caller);
+      return await admitBotEffect(admission, () => ({ ok: true, result }));
+    } catch (error) {
+      await admitBotEffect(admission, () => undefined);
+      throw error;
     }
   } catch (error) {
     if (error instanceof DiscoveryError) {

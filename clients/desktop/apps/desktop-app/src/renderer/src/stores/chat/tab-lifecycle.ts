@@ -33,6 +33,7 @@ import {
   getDefaultPlugins,
   isPristineChatTab,
   resolveTabProviderType,
+  usesStampedChatDefault,
 } from './tab-utils';
 import { sanitizePluginSelectionsWithCachedSupport } from './plugin-provider-support';
 import {
@@ -41,6 +42,7 @@ import {
   scheduleEmptyTabPluginSelectionSanitization,
 } from './discovery';
 import {
+  antigravityDefaultScope,
   resolveBillingSeed,
   resolveDefaultChatInterfaceMode,
   resolveDeferredToolsAllowedDefault,
@@ -60,9 +62,16 @@ import {
   registerPendingTabCreation,
 } from './pending-tab-creation';
 import type { ChatCommandDisposition } from './revisioned-commands';
+import { CHAT_CREATE_FAILED_TITLE } from './revisioned-copy';
 import { chatBackendFor } from './backend';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { isCloudTaskDeleted } from './web-core/task-deletions';
+
+/** The user's new chat: a refusal says so in the chat on screen. */
+const CREATE_FAILURE_NOTICE = {
+  title: CHAT_CREATE_FAILED_TITLE,
+  scope: 'worktree',
+} as const;
 
 export function shouldEmitNewChatStartedWatcher(
   tab: ChatTab | undefined,
@@ -414,7 +423,10 @@ export function appendNewTab(
         title: latestTab.title,
         ...(providerType ? { providerType } : {}),
         ...(latestTab.model ? { model: latestTab.model } : {}),
-        ...(isBotProjectId(sel.projectId) && latestTab.defaultStampModel
+        ...(latestTab.defaultStampModel &&
+        (isBotProjectId(sel.projectId) ||
+          (usesStampedChatDefault(latestTab) &&
+            antigravityDefaultScope(sel.projectId, get().modelDefaults)))
           ? { defaultStampModel: latestTab.defaultStampModel }
           : {}),
         ...(latestTab.modelConfig
@@ -475,6 +487,7 @@ export function appendNewTab(
               onResult: (result): void => {
                 expectedRevision = result.revision;
               },
+              failureNotice: CREATE_FAILURE_NOTICE,
             },
           );
           if (closeDisposition !== 'accepted') {
@@ -484,6 +497,7 @@ export function appendNewTab(
       }
       return get().dispatchChatCommand(scope, createCommand, {
         ...(expectedRevision === undefined ? {} : { expectedRevision }),
+        failureNotice: CREATE_FAILURE_NOTICE,
         onResult: (result): void => {
           creationRevision = result.revision;
         },

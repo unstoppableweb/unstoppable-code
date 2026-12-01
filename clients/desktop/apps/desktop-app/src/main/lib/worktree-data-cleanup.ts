@@ -5,8 +5,12 @@ import {
 } from './directory-effect-admission';
 import { destructiveStep } from './w5-destructive-recovery';
 import { rm } from 'node:fs/promises';
+import { guardBotStorage, isCustomBotProject } from '../bots/bot-entry-guard';
 import { assertCodeReviewStorageWriter } from './code-review-storage-admission';
-import { join } from 'node:path';
+import {
+  runWithCapturedWorktreeKeys,
+  type CapturedWorktreeKeys,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { removeEntryCost } from '../cost-index/lifecycle';
 import { getCodeGraphWorktreeService } from '@canopy/desktop-shared/node/code-graph/service';
 import { cancelBuild } from '../code-graph/build-runner';
@@ -30,9 +34,10 @@ import {
 import { logMainProcessWarn } from './main-process-logging';
 import { deleteHookRunLogsForWorktree } from './hook-log-store';
 import {
+  getEntryCostDir,
   getWorktreeBrowserStateFilePath,
   getWorktreeAttachmentsDir,
-  getWorktreeDataRootDir,
+  getWorktreeDataDir,
   getWorktreeSummaryFilePath,
 } from './paths';
 import { deleteDetectedPlansForWorktree } from './detected-plan-persistence';
@@ -53,6 +58,12 @@ interface CleanupTask {
   label: string;
   /** Resolves with any non-fatal warnings the task wants surfaced. */
   run: () => Promise<void | string[]>;
+  /**
+   * The paths under the project's own app storage that `run` removes
+   * directly. For a custom Bot they sit in its folder, and the Bot storage
+   * guard checks exactly this list before any task runs (CAN-7448).
+   */
+  removes?: () => readonly string[];
 }
 
 export interface CleanupPersistedWorktreeDataOptions {
@@ -65,6 +76,12 @@ export interface CleanupPersistedWorktreeDataOptions {
     projectId: string,
     worktreeId: string,
   ) => Promise<void>;
+  /**
+   * The worktree's keys, captured from its row while the row existed. Pass it
+   * whenever cleanup may run after the row is removed, so paths resolve to
+   * the worktree's storage instead of a missed lookup's fallback.
+   */
+  captured?: CapturedWorktreeKeys;
 }
 
 interface NormalizedCleanupPersistedWorktreeDataOptions {
@@ -143,6 +160,18 @@ function buildCleanupWarning(label: string, error: unknown): string {
   return `Failed to remove ${label} for this worktree: ${detail}`;
 }
 
+function normalizeCleanupOptions(
+  options: CleanupPersistedWorktreeDataOptions | undefined,
+): NormalizedCleanupPersistedWorktreeDataOptions {
+  return {
+    observabilityMode: options?.observabilityMode ?? 'persisted-only',
+    chatSearchDisposition: options?.chatSearchDisposition ?? 'delete',
+    deferTerminalRecordRetirement:
+      options?.deferTerminalRecordRetirement ?? false,
+    purgeObservabilityData: options?.purgeObservabilityData,
+  };
+}
+
 function buildCleanupTasks(
   projectId: string,
   worktreeId: string,
@@ -172,6 +201,7 @@ function buildCleanupTasks(
     },
     {
       label: 'worktree summary',
+      removes: () => [getWorktreeSummaryFilePath(projectId, worktreeId)],
       run: (): Promise<void> =>
         rm(getWorktreeSummaryFilePath(projectId, worktreeId), {
           force: true,
@@ -179,10 +209,12 @@ function buildCleanupTasks(
     },
     {
       label: 'entry cost',
+      removes: () => [getEntryCostDir(projectId, worktreeId)],
       run: (): Promise<void> => removeEntryCost(projectId, worktreeId),
     },
     {
       label: 'attachments',
+      removes: () => [getWorktreeAttachmentsDir(projectId, worktreeId)],
       run: (): Promise<void> =>
         rm(getWorktreeAttachmentsDir(projectId, worktreeId), {
           recursive: true,
@@ -191,6 +223,7 @@ function buildCleanupTasks(
     },
     {
       label: 'browser tab state',
+      removes: () => [getWorktreeBrowserStateFilePath(projectId, worktreeId)],
       run: async (): Promise<void> => {
         // Keep browser lifecycle/session initialization out of ordinary cleanup
         // planning; load it only when this destructive task actually executes.
@@ -355,6 +388,7 @@ function buildCleanupTasks(
     },
     {
       label: 'worktree metadata',
+      removes: () => [getWorktreeDataDir(projectId, worktreeId)],
       run: async (): Promise<void> => {
         assertCodeReviewStorageWriter(
           'code_review_state',
@@ -371,9 +405,7 @@ function buildCleanupTasks(
             worktreeId,
           });
         panelLayoutPersistenceStore.cancelPendingWrite(projectId, worktreeId);
-        await drainDirectoryEffects(
-          join(getWorktreeDataRootDir(projectId), worktreeId),
-        );
+        await drainDirectoryEffects(getWorktreeDataDir(projectId, worktreeId));
         return getWorktreeItemStore().purge({
           scope: 'worktree',
           workspaceId: projectId,
@@ -425,8 +457,39 @@ export async function cleanupPersistedWorktreeData(
   worktreeId: string,
   options?: CleanupPersistedWorktreeDataOptions,
 ): Promise<string[]> {
+  const captured = options?.captured;
+  if (!captured) return cleanupWithFenceHolder(projectId, worktreeId, options);
+  if (
+    captured.workspaceId !== projectId ||
+    captured.worktreeId !== worktreeId
+  ) {
+    throw new Error('Captured worktree keys belong to another worktree');
+  }
+  return runWithCapturedWorktreeKeys(captured, () =>
+    cleanupWithFenceHolder(projectId, worktreeId, options),
+  );
+}
+
+async function cleanupWithFenceHolder(
+  projectId: string,
+  worktreeId: string,
+  options?: CleanupPersistedWorktreeDataOptions,
+): Promise<string[]> {
   validateId(worktreeId, 'worktreeId');
-  const path = join(getWorktreeDataRootDir(projectId), worktreeId);
+  // Resolved inside the captured scope: writers admit under the storage key.
+  const path = getWorktreeDataDir(projectId, worktreeId);
+  // A custom Bot's per-entry data sits in its folder (CAN-7448): nothing is
+  // removed through a link, or for a Bot that is gone or hidden by Labs. The
+  // guarded paths come from the same task list the cleanup runs.
+  if (isCustomBotProject(projectId))
+    await guardBotStorage(
+      projectId,
+      buildCleanupTasks(
+        projectId,
+        worktreeId,
+        normalizeCleanupOptions(options),
+      ).flatMap((task) => task.removes?.() ?? []),
+    );
   const directory = beginDirectoryDeletion(path);
   try {
     // Parent workspace deletion retains its wider exclusion until commit classification.
@@ -478,18 +541,10 @@ async function cleanupPersistedWorktreeDataAsHolder(
         // do not pin entries for the process lifetime (CAN-1528 L2).
         clearRemoteControlPrTracking(projectId, worktreeId);
         clearPrMergeTracking(projectId, worktreeId);
-        const normalizedOptions: NormalizedCleanupPersistedWorktreeDataOptions =
-          {
-            observabilityMode: options?.observabilityMode ?? 'persisted-only',
-            chatSearchDisposition: options?.chatSearchDisposition ?? 'delete',
-            deferTerminalRecordRetirement:
-              options?.deferTerminalRecordRetirement ?? false,
-            purgeObservabilityData: options?.purgeObservabilityData,
-          };
         const tasks = buildCleanupTasks(
           projectId,
           worktreeId,
-          normalizedOptions,
+          normalizeCleanupOptions(options),
         );
         const metadataTaskIndex = tasks.findIndex(
           (task) => task.label === 'worktree metadata',

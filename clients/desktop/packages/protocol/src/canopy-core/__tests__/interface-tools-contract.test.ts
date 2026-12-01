@@ -10,7 +10,11 @@ import {
   CoreClientToolsUnregisterParamsSchema,
   INTERFACE_SURFACES,
   INTERFACE_TOOL_CATALOG,
+  INTERFACE_TOOL_INPUT_MAX_BYTES,
   INTERFACE_TOOL_NAMES,
+  INTERFACE_TOOL_REPLY_MAX_BYTES,
+  PIPELINE_EDITOR_TOOL_INPUT_MAX_BYTES,
+  PIPELINE_EDITOR_TOOL_REPLY_MAX_BYTES,
   interfaceToolDescriptor,
 } from '..';
 
@@ -53,7 +57,33 @@ describe('interface tool contract (CAN-4131)', () => {
       for (const surface of entry.surfaces)
         expect(INTERFACE_SURFACES).toContain(surface);
       expect(entry.deadlineMs).toBe(30_000);
+      expect(entry.inputMaxBytes).toBeGreaterThanOrEqual(
+        INTERFACE_TOOL_INPUT_MAX_BYTES,
+      );
+      expect(entry.replyMaxBytes).toBeGreaterThanOrEqual(
+        INTERFACE_TOOL_REPLY_MAX_BYTES,
+      );
     }
+    expect(INTERFACE_TOOL_CATALOG['ui.pipeline_editor.set_yaml']).toMatchObject(
+      {
+        inputMaxBytes: PIPELINE_EDITOR_TOOL_INPUT_MAX_BYTES,
+        replyMaxBytes: PIPELINE_EDITOR_TOOL_REPLY_MAX_BYTES,
+      },
+    );
+    expect(
+      INTERFACE_TOOL_CATALOG['ui.pipeline_editor.get_current'].replyMaxBytes,
+    ).toBe(PIPELINE_EDITOR_TOOL_REPLY_MAX_BYTES);
+    expect(
+      INTERFACE_TOOL_CATALOG['ui.pipeline_editor.prepare_save'].replyMaxBytes,
+    ).toBe(PIPELINE_EDITOR_TOOL_REPLY_MAX_BYTES);
+    // The saved row it adopts carries a large draft's metadata.
+    expect(
+      INTERFACE_TOOL_CATALOG['ui.pipeline_editor.adopt_saved'].inputMaxBytes,
+    ).toBe(PIPELINE_EDITOR_TOOL_INPUT_MAX_BYTES);
+    expect(INTERFACE_TOOL_CATALOG['ui.show_files']).toMatchObject({
+      inputMaxBytes: INTERFACE_TOOL_INPUT_MAX_BYTES,
+      replyMaxBytes: INTERFACE_TOOL_REPLY_MAX_BYTES,
+    });
   });
 
   it('no catalog tool affects canonical state', () => {

@@ -417,6 +417,8 @@ export function createHostedChatDispatcher(
         const patch = hostedTabPatch(command.patch);
         if (patch === null)
           return refused(request, 'rejected', HOSTED_CHAT_COMMAND_REFUSAL);
+        // The computer refuses this controller's Auto for a started chat
+        // Auto would move to another provider (CAN-7868).
         return deps.dispatch(
           {
             ...request,
@@ -428,6 +430,7 @@ export function createHostedChatDispatcher(
             },
           },
           attribution,
+          { remoteController: true },
         );
       }
       case 'chat.steer_queued_message':

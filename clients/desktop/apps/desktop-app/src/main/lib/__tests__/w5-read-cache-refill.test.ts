@@ -1,3 +1,4 @@
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import type * as LegacyStorage from './fixtures/w5-legacy-storage';
 import type * as NativeFs from 'node:fs';
 import type * as AsyncFs from 'node:fs/promises';
@@ -170,6 +171,20 @@ import {
   stopWorktreesFileWatchers,
   syncWorktreesFileWatchers,
 } from '../worktrees-file-watcher';
+
+/** A list row's identity for a worktree named `name` (worktree UUID identity). */
+function fixtureWorktreeIdentity(name: string): {
+  uuid: string;
+  displayName: string;
+} {
+  return {
+    uuid: deriveWorktreeUuid('fixture', name, '2026-11-01T00:00:00.000Z'),
+    displayName: name,
+  };
+}
+
+/** The UUID readers derive for the version 1 row `wt-1` seeded in `a`. */
+const LEGACY_WT_1 = deriveWorktreeUuid('a', 'wt-1', '2026-11-01T00:00:00Z');
 
 jest.setTimeout(120_000);
 
@@ -873,7 +888,7 @@ describe('the read cache over W5e (CAN-7155)', () => {
             });
           else
             expect(expected).toMatchObject({
-              legacyResult: [expect.objectContaining({ id: row.id })],
+              legacyResult: [expect.objectContaining({ displayName: row.id })],
             });
           if (change === 'hidden-list') {
             const reloaded = await cached.queryWorkspaceListForLegacyIpc(
@@ -2967,7 +2982,11 @@ describe('the read cache over W5e (CAN-7155)', () => {
       );
     const counted = await prepare();
     await writeWorkspaceWorktrees('a', [
-      { id: 'wt-1', branchName: 'feature', createdAt: '2026-11-01T00:00:00Z' },
+      {
+        ...fixtureWorktreeIdentity('wt-1'),
+        branchName: 'feature',
+        createdAt: '2026-11-01T00:00:00Z',
+      },
     ]);
     await readCache.activate(counted);
     await attach();
@@ -2980,7 +2999,7 @@ describe('the read cache over W5e (CAN-7155)', () => {
     const resource = {
       kind: 'worktree',
       workspaceId: 'a',
-      worktreeId: 'wt-1',
+      worktreeId: fixtureWorktreeIdentity('wt-1').uuid,
     } as const;
     const narrow = projection.serve({
       files: [MANIFEST, { kind: 'worktrees', workspaceId: 'a' }],
@@ -3047,7 +3066,7 @@ describe('the read cache over W5e (CAN-7155)', () => {
       const result = await served.queryWorktreeListForLegacyIpc({}, { caller });
       expect(result).toEqual(expected);
       const row = result.canonicalResult?.items.find(
-        (item) => item.worktreeId === 'wt-1',
+        (item) => item.worktreeId === fixtureWorktreeIdentity('wt-1').uuid,
       );
       expect(row).toBeDefined();
       expect(row).not.toHaveProperty('revision');
@@ -3476,7 +3495,7 @@ describe('dispatcher reads served from the read cache (CAN-7155 Seam A)', () => 
       );
       const oldRows: WorktreeData[] = [
         {
-          id: 'old',
+          ...fixtureWorktreeIdentity('old'),
           branchName: 'old',
           createdAt: '2026-11-01T00:00:00Z',
         },
@@ -3484,7 +3503,7 @@ describe('dispatcher reads served from the read cache (CAN-7155 Seam A)', () => 
       const newRows: WorktreeData[] = change.startsWith('replace')
         ? [
             {
-              id: 'new',
+              ...fixtureWorktreeIdentity('new'),
               branchName: 'new',
               createdAt: '2026-11-02T00:00:00Z',
             },
@@ -3495,7 +3514,7 @@ describe('dispatcher reads served from the read cache (CAN-7155 Seam A)', () => 
           join(dir, 'workspaces', id, 'workspace.json'),
           JSON.stringify(CONFIG),
         );
-      writeFileSync(path, JSON.stringify({ version: 1, worktrees: oldRows }));
+      writeFileSync(path, JSON.stringify({ version: 2, worktrees: oldRows }));
       const counted = await prepare();
       await readCache.activate(counted);
       const releaseBroad = deferred();
@@ -3516,7 +3535,10 @@ describe('dispatcher reads served from the read cache (CAN-7155 Seam A)', () => 
         const identities = (
           rows: readonly WorktreeData[],
         ): { id: string; branchName: string }[] =>
-          rows.map(({ id, branchName }) => ({ id, branchName }));
+          rows.map(({ displayName, branchName }) => ({
+            id: displayName,
+            branchName,
+          }));
         expect(
           identities(
             (await runtime.readWorktreeListForLegacy('a', { caller }))
@@ -3565,7 +3587,7 @@ describe('dispatcher reads served from the read cache (CAN-7155 Seam A)', () => 
             path,
             change === 'malformed'
               ? '{'
-              : JSON.stringify({ version: 1, worktrees: newRows }),
+              : JSON.stringify({ version: 2, worktrees: newRows }),
           );
         // Start the reload in the dispatch itself: invalidation cannot wait
         // for reconciliation, a timer or the refill's capture to finish.
@@ -3652,7 +3674,7 @@ describe('dispatcher reads served from the read cache (CAN-7155 Seam A)', () => 
           // Recreating the original bytes is a change from the observed absence.
           writeFileSync(
             path,
-            JSON.stringify({ version: 1, worktrees: oldRows }),
+            JSON.stringify({ version: 2, worktrees: oldRows }),
           );
           const recreated = nextReload();
           const scheduled = jest.spyOn(globalThis, 'setTimeout');
@@ -3766,7 +3788,7 @@ describe('dispatcher reads served from the read cache (CAN-7155 Seam A)', () => 
       await writeWorkspaceConfig('a', config, { ownership: 'replace' });
       const oldRows: WorktreeData[] = [
         {
-          id: 'wt-1',
+          ...fixtureWorktreeIdentity('wt-1'),
           branchName: 'before',
           createdAt: '2026-11-01T00:00:00Z',
         },
@@ -3845,7 +3867,7 @@ describe('dispatcher reads served from the read cache (CAN-7155 Seam A)', () => 
       const resource = {
         kind: 'worktree',
         workspaceId: 'a',
-        worktreeId: 'wt-1',
+        worktreeId: fixtureWorktreeIdentity('wt-1').uuid,
       } as const;
       expect(
         classifyW5RevisionEligibility(pending.capture, resource, 'complete'),
@@ -3894,7 +3916,7 @@ describe('dispatcher reads served from the read cache (CAN-7155 Seam A)', () => 
       });
       const today = createDesktopRuntime();
       const params = {
-        worktreeId: 'wt-1',
+        worktreeId: fixtureWorktreeIdentity('wt-1').uuid,
         scope: {
           workspaceId: 'a',
           ...(affected === 'selected' ? { organizationId } : {}),
@@ -4020,11 +4042,11 @@ describe('dispatcher reads served from the read cache (CAN-7155 Seam A)', () => 
             { caller },
           ),
           await runtime.queryWorktreeGetForLegacyIpc(
-            { worktreeId: 'wt-1', scope: { workspaceId: 'a' } },
+            { worktreeId: LEGACY_WT_1, scope: { workspaceId: 'a' } },
             { caller },
           ),
           await runtime.queryWorktreeGetForLegacyIpc(
-            { worktreeId: 'wt-1' },
+            { worktreeId: LEGACY_WT_1 },
             { caller },
           ),
         ];
@@ -4127,7 +4149,7 @@ describe('dispatcher reads served from the read cache (CAN-7155 Seam A)', () => 
           repoPath: '/poison',
         });
         const row = await served.queryWorktreeGetForLegacyIpc(
-          { worktreeId: 'wt-1' },
+          { worktreeId: LEGACY_WT_1 },
           { caller },
         );
         if (!row.legacyResult) throw new Error('Expected the seeded row');
@@ -4228,13 +4250,14 @@ describe('dispatcher reads served from the read cache (CAN-7155 Seam A)', () => 
         return [
           ...rows,
           {
-            id: 'wt-2',
+            ...fixtureWorktreeIdentity('wt-2'),
             branchName: 'second',
             createdAt: '2026-11-02T00:00:00Z',
             includedRepoIds: ['repo-a'],
           },
         ];
       });
+      const secondWorktreeId = fixtureWorktreeIdentity('wt-2').uuid;
       await entered.promise;
       const racingReads = (
         runtime: DesktopCanopyDispatcher,
@@ -4244,11 +4267,11 @@ describe('dispatcher reads served from the read cache (CAN-7155 Seam A)', () => 
         runtime.readWorktreeListForLegacy('a', { caller }),
         runtime.queryWorkspaceGetForLegacyIpc({ workspaceId: 'a' }, { caller }),
         runtime.queryWorktreeGetForLegacyIpc(
-          { worktreeId: 'wt-2', scope: { workspaceId: 'a' } },
+          { worktreeId: secondWorktreeId, scope: { workspaceId: 'a' } },
           { caller },
         ),
         runtime.queryWorktreeGetForLegacyIpc(
-          { worktreeId: 'wt-2' },
+          { worktreeId: secondWorktreeId },
           { caller },
         ),
       ];

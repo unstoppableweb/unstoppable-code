@@ -6,14 +6,16 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { deriveLocalAuthorityIdentity } from '@canopy/core-platform';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
-import type { WorktreeData } from '@canopy/desktop-shared/types';
 import type { CanopyRuntimeDescriptor } from '@canopy/protocol/canopy-core';
 import {
   startCanopyDaemon,
   type RunningCanopyDaemon,
 } from '../../../../../../core-daemon/src/daemon';
 import { createDaemonW5Host } from '../../../../../../core-daemon/src/w5-host';
-import { createW5BoundaryFixture } from '../../../lib/__tests__/fixtures/w5-boundary-fixture';
+import {
+  createW5BoundaryFixture,
+  type LegacyWorktreeRow,
+} from '../../../lib/__tests__/fixtures/w5-boundary-fixture';
 import { __resetSidebarItemsStateForTests } from '../../../lib/sidebar-items';
 import { __setDesktopW5FileStoreForTests } from '../../../lib/w5-commit-log-file-store';
 import { nodeW5FileStore } from '../../../lib/w5-file-store';
@@ -54,7 +56,7 @@ let originalDataDir: string | undefined;
 export async function setUpW5TestDataRoot(options: {
   /** `mkdtemp` prefix; keep it short. */
   readonly prefix: string;
-  readonly worktrees: (createdAt: string) => readonly WorktreeData[];
+  readonly worktrees: (createdAt: string) => readonly LegacyWorktreeRow[];
   readonly additionalWorkspaceIds?: readonly string[];
 }): Promise<void> {
   ({ dir } = createW5BoundaryFixture(

@@ -7,15 +7,26 @@ import { stableStringify } from '@canopy/protocol/plans';
 import type {
   CanopyInstructionHandlerMap,
   CanopyQueryHandlerMap,
+  BotArchiveParams,
+  BotArchiveProgressParams,
+  BotArchiveProgressResult,
+  BotArchiveResult,
   BotCreateParams,
   BotDeleteParams,
   BotGetParams,
   BotListResult,
+  BotPlacementPinsSetParams,
+  BotPlacementUpdateParams,
   BotRecord,
   BotResult,
   BotSetPinsParams,
+  BotUnarchiveParams,
   BotUpdateParams,
 } from '@canopy/protocol/canopy-core';
+import {
+  BotArchiveIncompleteError,
+  type BotArchiveService,
+} from '../bots/archive';
 import {
   BotRegistryError,
   getBotRegistryStore,
@@ -33,7 +44,7 @@ import {
 
 export type CoreBotsQueryHandlers = Pick<
   CanopyQueryHandlerMap<CanopyHandlerContext>,
-  'core.bots.list' | 'core.bots.get'
+  'core.bots.list' | 'core.bots.get' | 'core.bots.archive.progress'
 >;
 
 export type CoreBotsInstructionHandlers = Pick<
@@ -41,16 +52,26 @@ export type CoreBotsInstructionHandlers = Pick<
   | 'core.bots.create'
   | 'core.bots.update'
   | 'core.bots.pins.set'
+  | 'core.bots.placement.update'
+  | 'core.bots.placement.pins.set'
   | 'core.bots.delete'
+  | 'core.bots.archive'
+  | 'core.bots.unarchive'
 >;
 
 export interface CoreBotsHost {
-  store: Pick<BotRegistryStore, 'create' | 'update' | 'setPins' | 'delete'>;
+  store: Pick<
+    BotRegistryStore,
+    'create' | 'update' | 'setPins' | 'delete' | 'snapshot'
+  >;
   visibility: {
     readVisibleBots(): Promise<BotRecord[]>;
     readVisibleBot(botId: string): Promise<BotRecord>;
     projectVisible(record: BotRecord): Promise<BotRecord>;
   };
+  postCreate: readonly ((bot: BotRecord) => Promise<void>)[];
+  /** BOTS-56; defaults to the main archive service on first use. */
+  archive?: Pick<BotArchiveService, 'archive' | 'unarchive' | 'progress'>;
 }
 
 export interface CoreBotsAdapter {
@@ -75,7 +96,8 @@ interface BotOperationErrorMapping {
     | 'core.bots.unknownProject'
     | 'core.bots.defaultBotProtected'
     | 'core.bots.unavailable'
-    | 'core.bots.storageFailed';
+    | 'core.bots.storageFailed'
+    | 'core.bots.archiveInProgress';
   readonly message: string;
   readonly retry: { readonly kind: 'never' };
 }
@@ -137,11 +159,20 @@ const BOT_OPERATION_ERRORS: Record<
     message: 'This idempotency key was used with other parameters.',
     retry: { kind: 'never' },
   },
+  archive_in_progress: {
+    kind: 'conflict',
+    code: 'core.bots.archiveInProgress',
+    message: 'This Bot is being archived. Try again when it finishes.',
+    retry: { kind: 'never' },
+  },
 };
 
-const desktopBotsHost = (): CoreBotsHost => ({
+const desktopBotsHost = (
+  postCreate: CoreBotsHost['postCreate'],
+): CoreBotsHost => ({
   store: getBotRegistryStore(),
   visibility: { readVisibleBots, readVisibleBot, projectVisible },
+  postCreate,
 });
 
 function botErrorReason(error: unknown): BotRegistryFailure {
@@ -156,6 +187,15 @@ function botErrorReason(error: unknown): BotRegistryFailure {
 
 function toBotOperationError(error: unknown): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
+  if (error instanceof BotArchiveIncompleteError) {
+    return new CanopyOperationError({
+      kind: 'failed_precondition',
+      code: 'core.bots.archiveIncomplete',
+      message: error.message,
+      details: { reason: 'archive_incomplete', steps: [...error.steps] },
+      retry: { kind: 'never' },
+    });
+  }
   const reason = botErrorReason(error);
   if (reason === 'key_reused') {
     return new CanopyOperationError({
@@ -175,6 +215,14 @@ function toBotOperationError(error: unknown): CanopyOperationError {
     details: { reason },
     retry: outcomeUnknown ? { kind: 'same_idempotency_key' } : mapping.retry,
   });
+}
+
+function toPostCreateOperationError(error: unknown): CanopyOperationError {
+  const mapped = toBotOperationError(error);
+  return new CanopyOperationError(
+    { ...mapped.payload, retry: { kind: 'same_idempotency_key' } },
+    error,
+  );
 }
 
 async function withBotErrors<Value>(
@@ -197,24 +245,43 @@ function replayed(params: { readonly _meta: unknown }): unknown {
   return rest;
 }
 
+/**
+ * The registry receipt for a keyed write. A placement operation scopes the
+ * key to itself, so one key never replays across operations; the generic
+ * operations keep their unscoped receipts so stored replays still match.
+ */
 function botReceipt(
   context: CanopyHandlerContext,
   params: { readonly _meta: unknown },
+  operation?: 'core.bots.placement.update' | 'core.bots.placement.pins.set',
 ): BotRegistryReceipt | undefined {
   const idempotencyKey = context.metadata.idempotencyKey;
   if (idempotencyKey === undefined) return undefined;
+  const key =
+    operation === undefined
+      ? idempotencyKey
+      : `${operation}\0${idempotencyKey}`;
   return {
-    scope: hash(`${context.caller.principalId}\0${idempotencyKey}`),
+    scope: hash(`${context.caller.principalId}\0${key}`),
     fingerprint: hash(stableStringify(replayed(params)) ?? 'null'),
   };
 }
 
 /** Desktop's in-process owner for the local Bot registry. */
-export function createCoreBotsAdapter(host?: CoreBotsHost): CoreBotsAdapter {
+export function createCoreBotsAdapter(
+  host?: CoreBotsHost,
+  desktopPostCreate: CoreBotsHost['postCreate'] = [],
+): CoreBotsAdapter {
   // Resolved on first use: building the runtime must not open the registry
   // or read its path (tests and early startup compose the runtime first).
   let resolvedHost = host;
-  const currentHost = (): CoreBotsHost => (resolvedHost ??= desktopBotsHost());
+  const currentHost = (): CoreBotsHost =>
+    (resolvedHost ??= desktopBotsHost(desktopPostCreate));
+  const archiveService = async (): Promise<
+    NonNullable<CoreBotsHost['archive']>
+  > =>
+    currentHost().archive ??
+    (await import('../bots/archive-host')).getBotArchiveService();
   return {
     queries: {
       'core.bots.list': async (): Promise<BotListResult> =>
@@ -224,6 +291,12 @@ export function createCoreBotsAdapter(host?: CoreBotsHost): CoreBotsAdapter {
       'core.bots.get': async (params: BotGetParams): Promise<BotResult> =>
         withBotErrors(async () => ({
           bot: await currentHost().visibility.readVisibleBot(params.botId),
+        })),
+      'core.bots.archive.progress': async (
+        params: BotArchiveProgressParams,
+      ): Promise<BotArchiveProgressResult> =>
+        withBotErrors(async () => ({
+          steps: (await archiveService()).progress(params.botId),
         })),
     },
     instructions: {
@@ -241,9 +314,24 @@ export function createCoreBotsAdapter(host?: CoreBotsHost): CoreBotsAdapter {
             input.showInSidebar = params.showInSidebar;
           if (params.pinnedToTop !== undefined)
             input.pinnedToTop = params.pinnedToTop;
-          const { store, visibility } = currentHost();
-          const record = await store.create(input, botReceipt(context, params));
-          return { bot: await visibility.projectVisible(record) };
+          const botHost = currentHost();
+          const record = await botHost.store.create(
+            input,
+            botReceipt(context, params),
+          );
+          try {
+            const tombstoned = botHost.store
+              .snapshot()
+              .some(
+                (stored) =>
+                  stored.botId === record.botId && stored.deletedAt !== null,
+              );
+            if (!tombstoned)
+              for (const step of botHost.postCreate) await step(record);
+          } catch (error) {
+            throw toPostCreateOperationError(error);
+          }
+          return { bot: await botHost.visibility.projectVisible(record) };
         }),
       'core.bots.update': (
         params: BotUpdateParams,
@@ -274,6 +362,37 @@ export function createCoreBotsAdapter(host?: CoreBotsHost): CoreBotsAdapter {
           );
           return { bot: await visibility.projectVisible(record) };
         }),
+      // The person's sidebar placement (core.bots.placement.write, BOTS-08):
+      // the same registry writer, with a patch that cannot name identity.
+      'core.bots.placement.update': (
+        params: BotPlacementUpdateParams,
+        context: CanopyHandlerContext,
+      ): Promise<BotResult> =>
+        withBotErrors(async () => {
+          const patch: BotUpdatePatch = params.patch;
+          const { store, visibility } = currentHost();
+          const record = await store.update(
+            params.botId,
+            params.expectedRevision,
+            patch,
+            botReceipt(context, params, 'core.bots.placement.update'),
+          );
+          return { bot: await visibility.projectVisible(record) };
+        }),
+      'core.bots.placement.pins.set': (
+        params: BotPlacementPinsSetParams,
+        context: CanopyHandlerContext,
+      ): Promise<BotResult> =>
+        withBotErrors(async () => {
+          const { store, visibility } = currentHost();
+          const record = await store.setPins(
+            params.botId,
+            params.expectedRevision,
+            params.projectIds,
+            botReceipt(context, params, 'core.bots.placement.pins.set'),
+          );
+          return { bot: await visibility.projectVisible(record) };
+        }),
       'core.bots.delete': (
         params: BotDeleteParams,
         context: CanopyHandlerContext,
@@ -283,6 +402,23 @@ export function createCoreBotsAdapter(host?: CoreBotsHost): CoreBotsAdapter {
             params.botId,
             params.expectedRevision,
             botReceipt(context, params),
+          ),
+        })),
+      // BOTS-56: stops everything the Bot is doing first; see bots/archive.
+      'core.bots.archive': (
+        params: BotArchiveParams,
+      ): Promise<BotArchiveResult> =>
+        withBotErrors(async () => {
+          const outcome = await (await archiveService()).archive(params.botId);
+          return {
+            bot: await currentHost().visibility.projectVisible(outcome.bot),
+            steps: outcome.steps,
+          };
+        }),
+      'core.bots.unarchive': (params: BotUnarchiveParams): Promise<BotResult> =>
+        withBotErrors(async () => ({
+          bot: await currentHost().visibility.projectVisible(
+            await (await archiveService()).unarchive(params.botId),
           ),
         })),
     },

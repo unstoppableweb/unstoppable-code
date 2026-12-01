@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isRecord } from '../lib/type-guards';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { canonicalizeLedgerInstant } from '@canopy/desktop-shared/node/ledger/time';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type {
   LedgerActorKind,
   LedgerActorRef,
@@ -16,6 +17,7 @@ import type {
 import type { LedgerLifecycleIntentFile } from './lifecycle-intents';
 import { notifyLedgerEntryChanged } from './change-events';
 import type { LedgerStoreClient } from './ledger-store-client';
+import { worktreeSavedReferencesForContainer } from './scope-bindings';
 import { LedgerStorageHostError } from './storage-host';
 import {
   readLedgerChatArchived,
@@ -69,6 +71,8 @@ export interface LedgerSessionEndSweepOptions {
 function transitionIdentity(transition: LedgerSessionEndTransition): string {
   return JSON.stringify([
     transition.target.projectId,
+    // The saved ID, not the current one: journals store this identity and
+    // command keys hash it, so a recomputed one must match what was saved.
     transition.target.worktreeId,
     transition.actor.kind,
     transition.actor.originKey,
@@ -288,7 +292,14 @@ function liveRecipient(
         !followed.has(other.identity) &&
         other.reason === 'chat_archived' &&
         other.target.projectId === intent.target.projectId &&
-        other.target.worktreeId === intent.target.worktreeId &&
+        worktreeIdForSavedReference(
+          other.target.projectId,
+          other.target.worktreeId,
+        ) ===
+          worktreeIdForSavedReference(
+            intent.target.projectId,
+            intent.target.worktreeId,
+          ) &&
         actorOriginKey(other.actor) === key,
     );
     if (archived === undefined) break;
@@ -571,7 +582,10 @@ export class LedgerSessionEndSweep {
     const scopesById = new Map<string, LedgerScopeRecord>();
     for (const container of targetContainers(intent.target)) {
       checkNotAborted(signal);
-      const scopes = await store.findContainerScopes(container);
+      const scopes = await store.findContainerScopes({
+        container,
+        worktreeSavedReferences: worktreeSavedReferencesForContainer(container),
+      });
       checkNotAborted(signal);
       for (const scope of scopes) {
         // An archived scope takes no entries, here or in its mirror.
@@ -672,7 +686,11 @@ export class LedgerSessionEndSweep {
       const store = this.options.store();
       const ledgerIds: string[] = [];
       for (const container of targetContainers(target)) {
-        for (const scope of await store.findContainerScopes(container)) {
+        for (const scope of await store.findContainerScopes({
+          container,
+          worktreeSavedReferences:
+            worktreeSavedReferencesForContainer(container),
+        })) {
           if (scope.lifecycleState !== 'retirement_pending') {
             ledgerIds.push(scope.scope.ledgerId);
           }

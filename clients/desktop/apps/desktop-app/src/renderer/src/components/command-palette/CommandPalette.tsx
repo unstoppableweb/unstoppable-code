@@ -14,6 +14,7 @@ import type {
   ChatSearchCatalogEntry,
   ChatSearchResult,
 } from '@canopy/desktop-shared/types';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   SearchPalette,
@@ -76,10 +77,18 @@ import {
 } from './paletteProviders';
 import type { PaletteItem } from './paletteItems';
 import { usePaletteAccountFacts } from './usePaletteAccountFacts';
+import { shownTaskProjectId } from '@/lib/panels/paired-computer-support';
 import { useContextScopedWorkspaces } from '@/hooks/useContextScopedWorkspaces';
+import { BOT_HISTORY_SEARCH_PLACEHOLDER } from '@/lib/bots/bot-history';
 
 interface CommandPaletteProps {
   initialQuery: string;
+  /**
+   * A Bot's history search (CAN-7402): only that Bot project's chats,
+   * archives and plans, with the text query narrowed to it before ranking.
+   * The project is the one the person searched from.
+   */
+  historyProjectId?: string | null;
   onClose: () => void;
 }
 
@@ -90,6 +99,7 @@ const TIER2_MIN_QUERY_LENGTH = 2;
 
 export function CommandPalette({
   initialQuery,
+  historyProjectId = null,
   onClose,
 }: CommandPaletteProps): JSX.Element {
   const [query, setQuery] = useState(initialQuery);
@@ -117,8 +127,15 @@ export function CommandPalette({
   const {
     workspaces: projects,
     linkedPersonalWorkspaceIds,
-    isInContext,
+    isInContext: isInWorkspaceContext,
   } = useContextScopedWorkspaces();
+  const isInContext = useCallback(
+    (workspaceId: string): boolean =>
+      historyProjectId === null
+        ? isInWorkspaceContext(workspaceId)
+        : workspaceId === historyProjectId,
+    [historyProjectId, isInWorkspaceContext],
+  );
   const linkedPersonalWorkspaceKey = linkedPersonalWorkspaceIds.join('\n');
   const repoBranches = useProjectsStore((state) => state.repoBranches);
   const allWorktreeChats = useChatStore((state) => state.worktreeChats);
@@ -140,6 +157,9 @@ export function CommandPalette({
     [contentResults, isInContext],
   );
   const selectedWorktree = useChatStore((state) => state.selectedWorktree);
+  // A task on another computer shown here hides its unsupported commands
+  // (CAN-7769), so the list rebuilds when the shown task changes.
+  const shownProjectId = useChatStore(shownTaskProjectId);
   const allActivities = useAutomationsStore((state) => state.activities);
   const allWatchers = useAppAdvisorWatchersStore((state) => state.watchers);
   // Automations and watchers follow the selected context, like the
@@ -289,7 +309,7 @@ export function CommandPalette({
   // Page availability is subscribed above, so the command list rebuilds when
   // a page is switched on or off while the palette is open.
   const commands = useMemo(() => {
-    const baseCommands = buildBaseCommands(selectedWorktree);
+    const baseCommands = buildBaseCommands(selectedWorktree, shownProjectId);
     const projectCommands = buildProjectCommands(projects);
     const panelCommands = buildPanelCommands(selectedWorktree, panelViewModel);
     const contextCommands = buildContextSwitchCommands(
@@ -319,6 +339,7 @@ export function CommandPalette({
     statisticsPageAvailable,
     projects,
     selectedWorktree,
+    shownProjectId,
     panelViewModel,
     orgProjectsEnabled,
     workspaceContext,
@@ -381,7 +402,8 @@ export function CommandPalette({
       if (worktree.label?.trim()) {
         return worktree.label.trim();
       }
-      const worktreeRepoBranches = repoBranches[`${project.id}/${worktree.id}`];
+      const worktreeRepoBranches =
+        repoBranches[`${project.id}/${worktree.uuid}`];
       const uniqueBranches =
         worktreeRepoBranches && worktreeRepoBranches.length > 0
           ? new Set(worktreeRepoBranches.map((repoBranch) => repoBranch.branch))
@@ -398,7 +420,7 @@ export function CommandPalette({
           : worktree.branchName;
       return getWorktreeBranchDisplayName({
         rawBranch,
-        worktreeId: worktree.id,
+        worktreeName: worktreeNameOf(worktree),
         hasMultipleBranches,
         getBranchDisplayName,
       });
@@ -424,22 +446,35 @@ export function CommandPalette({
   );
 
   const items = useMemo<PaletteItem[]>(
-    () => [
-      ...buildChatItems(worktreeChats, scopedCatalogEntries, labelIndex),
-      ...buildWorktreeItems(projects, worktreeSummaries, resolveWorktreeLabel),
-      ...buildArchivedContainerItems(scopedCatalogEntries, labelIndex),
-      ...buildPlanItems(scopedCatalogEntries, labelIndex),
-      ...buildPipelineItems(pipelines),
-      ...buildAutomationItems(activities),
-      ...buildWatcherItems(watchers),
-      ...(agentsAvailable ? buildAgentItems(agents) : []),
-      ...buildPluginItems(plugins),
-      ...buildSkillItems(skills),
-      ...buildSettingItems(settingSections),
-      ...buildAccountOrganizationPageItems(accountPageEntries),
-      ...buildCommandItems(commands),
-    ],
+    () =>
+      historyProjectId !== null
+        ? // A Bot's history lists only its chats, archives and plans.
+          [
+            ...buildChatItems(worktreeChats, scopedCatalogEntries, labelIndex),
+            ...buildArchivedContainerItems(scopedCatalogEntries, labelIndex),
+            ...buildPlanItems(scopedCatalogEntries, labelIndex),
+          ]
+        : [
+            ...buildChatItems(worktreeChats, scopedCatalogEntries, labelIndex),
+            ...buildWorktreeItems(
+              projects,
+              worktreeSummaries,
+              resolveWorktreeLabel,
+            ),
+            ...buildArchivedContainerItems(scopedCatalogEntries, labelIndex),
+            ...buildPlanItems(scopedCatalogEntries, labelIndex),
+            ...buildPipelineItems(pipelines),
+            ...buildAutomationItems(activities),
+            ...buildWatcherItems(watchers),
+            ...(agentsAvailable ? buildAgentItems(agents) : []),
+            ...buildPluginItems(plugins),
+            ...buildSkillItems(skills),
+            ...buildSettingItems(settingSections),
+            ...buildAccountOrganizationPageItems(accountPageEntries),
+            ...buildCommandItems(commands),
+          ],
     [
+      historyProjectId,
       worktreeChats,
       scopedCatalogEntries,
       labelIndex,
@@ -475,6 +510,7 @@ export function CommandPalette({
       void window.api.chatSearch
         .query({
           query: parsed,
+          ...(historyProjectId === null ? {} : { projectId: historyProjectId }),
           ...(linkedPersonalWorkspaceIds.length > 0
             ? {
                 linkedPersonalWorkspaceIds: [...linkedPersonalWorkspaceIds],
@@ -500,6 +536,7 @@ export function CommandPalette({
     workspaceContextKey,
     linkedPersonalWorkspaceKey,
     linkedPersonalWorkspaceIds,
+    historyProjectId,
   ]);
 
   useEffect(() => {
@@ -513,6 +550,7 @@ export function CommandPalette({
     void window.api.chatSearch
       .query({
         query: parsed,
+        ...(historyProjectId === null ? {} : { projectId: historyProjectId }),
         ...(linkedPersonalWorkspaceIds.length > 0
           ? { linkedPersonalWorkspaceIds: [...linkedPersonalWorkspaceIds] }
           : {}),
@@ -534,6 +572,7 @@ export function CommandPalette({
     workspaceContextKey,
     linkedPersonalWorkspaceKey,
     linkedPersonalWorkspaceIds,
+    historyProjectId,
   ]);
 
   useEffect(() => {
@@ -568,6 +607,9 @@ export function CommandPalette({
       onClose={onClose}
       renderProjectBadge={renderProjectBadge}
       rowTestId={rowTestId}
+      {...(historyProjectId === null
+        ? {}
+        : { placeholder: BOT_HISTORY_SEARCH_PLACEHOLDER })}
     />
   );
 }

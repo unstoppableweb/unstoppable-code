@@ -1,5 +1,5 @@
 {
-  "protocolVersion": 28,
+  "protocolVersion": 29,
   "tunneledChannels": [
     "account-proxy:changed",
     "account-proxy:connect",
@@ -135,6 +135,7 @@
     "automations:delete",
     "automations:generate-cron",
     "automations:generate-if-command",
+    "automations:install-shared",
     "automations:list",
     "automations:list-runs",
     "automations:public-share:publish",
@@ -149,6 +150,10 @@
     "automations:shared:list",
     "automations:shared:update",
     "automations:update",
+    "bots:archive",
+    "bots:archive-progress",
+    "bots:list",
+    "bots:unarchive",
     "bundles:delete-bundle",
     "bundles:load-bundle",
     "bundles:load-index",
@@ -904,6 +909,7 @@
     "telemetry-sync:get-status",
     "telemetry-sync:record-activity",
     "telemetry-sync:status-event",
+    "telemetry-sync:sync-now",
     "terminal:attach",
     "terminal:exit",
     "terminal:get-settings",

@@ -1,10 +1,18 @@
 import { relative } from 'node:path';
 import type { WorkspaceManifestRepository } from '../w5/workspace-manifest-repository';
-import type { WorktreeListRepository } from '../w5/worktree-list-repository';
+import type {
+  W5WorktreeListRow,
+  WorktreeListRepository,
+} from '../w5/worktree-list-repository';
 import { parseWorktreeReplica } from '../w5/worktree-replica-codec';
 import type { WorktreeReplicaState } from '@canopy/protocol/worktree-replica';
 import { isJsonObject } from '../w5/file-store';
-import { isWorkspaceWorktreeReadRow } from '../workspace/read-formats';
+import { normalizeWorktreeRows } from '../w5/worktree-identity';
+import { worktreeSavedReferencesOfRow } from '../w5/worktree-storage-keys';
+import {
+  isWorkspaceWorktreeReadRow,
+  worktreeListVersion,
+} from '../workspace/read-formats';
 import {
   movedOwnedPath,
   RelocationRefusedError,
@@ -143,15 +151,19 @@ function worktreePaths(
 /** Enumerate exactly the list owner's named path fields, not arbitrary JSON strings. */
 export function relocationWorktreeOwnedPaths(
   raw: string | null,
+  workspaceId: string,
   options: { readonly checkoutsOnly?: boolean } = {},
 ): readonly string[] {
   if (raw === null) return [];
   const document: unknown = JSON.parse(raw);
   if (!isJsonObject(document) || !Array.isArray(document.worktrees))
     throw new RelocationRefusedError('invalid-worktree-path-records');
+  const version = worktreeListVersion(document);
+  if (version === null)
+    throw new RelocationRefusedError('invalid-worktree-path-records');
   const paths = new Set<string>();
   for (const row of document.worktrees) {
-    if (!isWorkspaceWorktreeReadRow(row))
+    if (!isWorkspaceWorktreeReadRow(row, workspaceId, version))
       throw new RelocationRefusedError('invalid-worktree-path-record');
     worktreePaths(row, (path, field) => {
       if (typeof path !== 'string')
@@ -288,28 +300,52 @@ export async function repairRelocatedWorkspace(
       throw new RelocationRefusedError('unproven-worktree-path');
     return moved;
   };
-  const rows =
-    previousList.authority === 'ok'
-      ? previousList.worktrees.map((row, index) => {
-          // Host projections may omit optional fields; inspect the frozen owner document.
-          const raw: unknown = Array.isArray(previousList.document.worktrees)
-            ? previousList.document.worktrees[index]
-            : undefined;
-          if (!isWorkspaceWorktreeReadRow(raw) || raw.id !== row.id)
-            throw new RelocationRefusedError('metadata-evidence-mismatch');
-          return {
-            ...worktreePaths(raw, projectWorktreePath),
-            id: raw.id,
-            branchName: raw.branchName,
-            createdAt: raw.createdAt,
-            replica: localReplica(
-              parseWorktreeReplica(raw.replica, evidence.workspaceId, raw.id),
-              transition,
-              evidence.targetId,
-            ),
-          };
-        })
-      : undefined;
+  let rows: W5WorktreeListRow[] | undefined;
+  if (previousList.authority === 'ok') {
+    // Host projections may omit optional fields; inspect the frozen owner document.
+    const rawRows: unknown[] = Array.isArray(previousList.document.worktrees)
+      ? previousList.document.worktrees
+      : [];
+    // The owner's rows normalized to version 2, matched by identity, never position alone.
+    const normalized = normalizeWorktreeRows(
+      evidence.workspaceId,
+      previousList.version,
+      rawRows,
+    );
+    rows = previousList.worktrees.map((row, index) => {
+      const raw = normalized[index];
+      if (
+        !isWorkspaceWorktreeReadRow(
+          rawRows[index],
+          evidence.workspaceId,
+          previousList.version,
+        ) ||
+        !raw ||
+        raw.uuid !== row.uuid ||
+        typeof raw.branchName !== 'string' ||
+        typeof raw.createdAt !== 'string'
+      )
+        throw new RelocationRefusedError('metadata-evidence-mismatch');
+      return {
+        ...worktreePaths(raw, projectWorktreePath),
+        uuid: raw.uuid,
+        displayName: raw.displayName,
+        ...(raw.storageKey === undefined ? {} : { storageKey: raw.storageKey }),
+        branchName: raw.branchName,
+        createdAt: raw.createdAt,
+        replica: localReplica(
+          parseWorktreeReplica(
+            raw.replica,
+            evidence.workspaceId,
+            raw.uuid,
+            worktreeSavedReferencesOfRow(raw),
+          ),
+          transition,
+          evidence.targetId,
+        ),
+      };
+    });
+  }
   await manifest.replaceDocument(evidence.workspaceId, next, previous);
   if (rows) await list.replace(evidence.workspaceId, rows, previousList);
 }

@@ -7,8 +7,12 @@ import type {
   ExecutionSummary,
   PipelineInfo,
 } from '@canopy/execution-engine/types/pipeline';
+import type { WorkflowTarget } from '@canopy/pipeline-interop/workflow-target';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
-import { pipelineSharePath } from '@canopy/protocol/pipelines';
+import {
+  pipelineSharePath,
+  type WorkflowChangedByRow,
+} from '@canopy/protocol/pipelines';
 import { authorShareRemoteIds } from '@canopy/protocol/sharing';
 import {
   describeFiveFieldCron,
@@ -22,13 +26,20 @@ import {
   formatOneTimeTrigger,
   pipelineTriggerKinds,
   type WorkflowLibraryAction,
+  type WorkflowLibraryChanger,
+  type WorkflowLibraryMaker,
   type WorkflowLibraryRow,
+  type WorkflowLibraryRunsIn,
   type WorkflowLibrarySource,
   type WorkflowStepGlyph,
   type WorkflowTriggerKind,
   WORKFLOW_NO_PROJECT,
   withoutAutomationOwnedPipelines,
 } from '@canopy/ui-app/workflows';
+import {
+  WORKFLOW_SCHEDULE_STOP_TEXT,
+  workflowScheduleStop,
+} from '@canopy/desktop-shared/lib/workflow-schedule-destination';
 import { canDuplicateAutomation } from './automation-duplicate';
 import { automationLibraryKey } from './run-feed';
 import { activityProjectId } from './schedule-filter';
@@ -109,6 +120,11 @@ export interface LibraryProjectionInput {
   /** `getAutomationNextRun`: the renderer-authoritative next occurrence. */
   readonly nextRun: (activity: ScheduledActivity, now: Date) => Date | null;
   readonly projectName: (projectId: string) => string | undefined;
+  /**
+   * When the person last had a user workflow open on this device, in epoch
+   * milliseconds; `undefined` when never. Absent shows no "Changed by" note.
+   */
+  readonly lastOpenedAt?: (pipelineId: string) => number | undefined;
   readonly chatTitle: (
     projectId: string,
     worktreeId: string,
@@ -129,6 +145,106 @@ export interface LibraryProjectionInput {
   readonly targetUnavailable?: (
     activity: ScheduledActivity,
   ) => string | undefined;
+  /**
+   * Where an automation runs (CAN-8107), as main derived it from its steps
+   * (`automations.list` with `includeWorkflowTargets`). `undefined` leaves
+   * the row's Runs in cell a dash.
+   */
+  readonly workflowTarget?: (
+    activity: ScheduledActivity,
+  ) => WorkflowTarget | undefined;
+}
+
+/** The Runs in cell of an automation row: its derived target, named. */
+function automationRunsIn(
+  activity: ScheduledActivity,
+  input: LibraryProjectionInput,
+): WorkflowLibraryRunsIn | undefined {
+  const target = input.workflowTarget?.(activity);
+  if (target === undefined) return undefined;
+  if (target.kind === 'project') {
+    const name = input.projectName(target.projectId);
+    return {
+      kind: 'project',
+      projectId: target.projectId,
+      ...(name === undefined ? {} : { name }),
+    };
+  }
+  if (target.kind === 'bot') return { kind: 'bot', botId: target.botId };
+  return { kind: target.kind };
+}
+
+/**
+ * The Runs in cell of a workflow with several schedules (CAN-5782): the one
+ * target they share, `several` when they differ, and `undefined` when any
+ * schedule's target is unknown.
+ */
+function sharedRunsIn(
+  cells: readonly (WorkflowLibraryRunsIn | undefined)[],
+): WorkflowLibraryRunsIn | undefined {
+  const [first, ...rest] = cells;
+  if (first === undefined) return undefined;
+  const sameAs = (cell: WorkflowLibraryRunsIn | undefined): boolean =>
+    cell !== undefined &&
+    cell.kind === first.kind &&
+    (cell.kind !== 'bot' ||
+      first.kind !== 'bot' ||
+      cell.botId === first.botId) &&
+    (cell.kind !== 'project' ||
+      first.kind !== 'project' ||
+      cell.projectId === first.projectId);
+  if (rest.some((cell) => cell === undefined)) return undefined;
+  return rest.every(sameAs) ? first : { kind: 'several' };
+}
+
+/**
+ * The "Made by" line of a user workflow (CAN-7409), from the maker main read
+ * from its log. A Workflow Assistant or web MCP client reads as an agent; an
+ * install or conversion, and a workflow with no known maker, show no line.
+ */
+function pipelineMaker(
+  pipeline: PipelineInfo,
+  input: LibraryProjectionInput,
+): WorkflowLibraryMaker | undefined {
+  const maker = pipeline.madeBy;
+  if (maker === undefined || maker.kind === 'system') return undefined;
+  if (maker.kind === 'person') return { kind: 'you' };
+  return libraryAgent(maker, input);
+}
+
+function libraryAgent(
+  actor: WorkflowChangedByRow['by'],
+  input: LibraryProjectionInput,
+): WorkflowLibraryChanger {
+  if (actor.kind === 'bot') return { kind: 'bot', botId: actor.botId };
+  if (actor.kind === 'web_mcp') return { kind: 'agent' };
+  const projectId = actor.chat?.projectId;
+  if (projectId === undefined) return { kind: 'agent' };
+  const projectName = input.projectName(projectId);
+  return {
+    kind: 'agent',
+    projectId,
+    ...(projectName === undefined ? {} : { projectName }),
+  };
+}
+
+/**
+ * The "Changed by" note of a user workflow (BOTS-17 D14): its latest change,
+ * when an agent or Bot made it after the person last opened the workflow on
+ * this device. A workflow never opened here shows no note: there is no
+ * baseline to be "since", and opening it records one.
+ */
+function pipelineChanger(
+  pipeline: PipelineInfo,
+  input: LibraryProjectionInput,
+): WorkflowLibraryChanger | undefined {
+  const change = pipeline.changedBy;
+  if (change === undefined || pipeline.source !== 'user') return undefined;
+  const opened = input.lastOpenedAt?.(pipeline.id);
+  if (opened === undefined) return undefined;
+  const changedAt = Date.parse(change.at);
+  if (!Number.isFinite(changedAt) || changedAt <= opened) return undefined;
+  return libraryAgent(change.by, input);
 }
 
 export function pipelineLibraryKey(pipeline: PipelineInfo): string {
@@ -325,7 +441,21 @@ function projectPipelineRow(
     ...(manual
       ? {}
       : { runUnavailableLabel: describeRunUnavailable(triggers) }),
+    ...madeByField(pipelineMaker(pipeline, input)),
+    ...changedByField(pipelineChanger(pipeline, input)),
   };
+}
+
+function madeByField(madeBy: WorkflowLibraryMaker | undefined): {
+  readonly madeBy?: WorkflowLibraryMaker;
+} {
+  return madeBy === undefined ? {} : { madeBy };
+}
+
+function changedByField(changedBy: WorkflowLibraryChanger | undefined): {
+  readonly changedBy?: WorkflowLibraryChanger;
+} {
+  return changedBy === undefined ? {} : { changedBy };
 }
 
 interface AutomationChain {
@@ -422,6 +552,9 @@ function automationAttention(
     return 'Review needed: the shared workflow changed';
   }
   if (chain.missingPipeline) return 'The workflow it runs is missing';
+  // CAN-8150: its fires are skipped until the workflow's trigger is back.
+  const stop = workflowScheduleStop(activity);
+  if (stop !== undefined) return WORKFLOW_SCHEDULE_STOP_TEXT[stop].attention;
   const unavailable = input.targetUnavailable?.(activity);
   if (unavailable) return unavailable;
   if (activity.failureCount === 1) return 'The last run failed';
@@ -517,6 +650,7 @@ function projectAutomationRow(
   const next = input.nextRun(activity, new Date(input.now));
   const projectId = activityProjectId(activity);
   const projectName = projectId ? input.projectName(projectId) : undefined;
+  const runsIn = automationRunsIn(activity, input);
   const lastRun: WorkflowLibraryRow['lastRun'] = runningActivityIds.has(
     activity.id,
   )
@@ -552,7 +686,34 @@ function projectAutomationRow(
     enabled: activity.enabled,
     ...(projectId ? { projectId } : {}),
     ...(projectName ? { projectName } : {}),
+    ...(runsIn ? { runsIn } : {}),
     actions: automationActions(activity, runs !== undefined),
+    ...addedByField(activity.addedBy, input),
+  };
+}
+
+/**
+ * The "Added by" line of a schedule that runs no local user workflow
+ * (CAN-7409), from who main read added it. A workflow's schedules carry no
+ * `addedBy`: their row is the workflow, which shows "Made by".
+ */
+function addedByField(
+  addedBy: ScheduledActivity['addedBy'],
+  input: LibraryProjectionInput,
+): { readonly addedBy?: WorkflowLibraryMaker } {
+  if (addedBy === undefined) return {};
+  if (addedBy.kind === 'person') return { addedBy: { kind: 'you' } };
+  if (addedBy.kind === 'bot')
+    return { addedBy: { kind: 'bot', botId: addedBy.botId } };
+  const { projectId } = addedBy;
+  const projectName =
+    projectId === undefined ? undefined : input.projectName(projectId);
+  return {
+    addedBy: {
+      kind: 'agent',
+      ...(projectId === undefined ? {} : { projectId }),
+      ...(projectName === undefined ? {} : { projectName }),
+    },
   };
 }
 
@@ -688,11 +849,19 @@ function projectWorkflowPageRow(
         : [],
     )
     .sort((a, b) => (b.at ?? 0) - (a.at ?? 0))[0];
-  const { nextRunAt: _nextRunAt, lastRun: _lastRun, ...rest } = row;
+  const runsIn = sharedRunsIn(scheduleRows.map((entry) => entry.runsIn));
+  const {
+    nextRunAt: _nextRunAt,
+    lastRun: _lastRun,
+    runsIn: _runsIn,
+    ...rest
+  } = row;
   void _nextRunAt;
   void _lastRun;
+  void _runsIn;
   return {
     ...rest,
+    ...(runsIn ? { runsIn } : {}),
     triggers: [...new Set([row, ...scheduleRows].flatMap((e) => e.triggers))],
     triggerText: `${String(schedules.length)} schedules`,
     ...(attention ? { attention } : {}),
@@ -856,20 +1025,28 @@ export function projectLibraryRows(
   const pages = workflowPageSchedules(input.activities);
   const folded = new Set<string>();
   const pageRows: WorkflowLibraryRow[] = [];
-  for (const schedules of pages.values()) {
+  for (const [pipelineId, schedules] of pages) {
     const rowActivity = workflowPageRowActivity(schedules);
     if (rowActivity === undefined) continue;
     for (const activity of schedules) folded.add(activity.id);
-    pageRows.push(
-      schedules.length === 1
+    // The row is the workflow, so it shows who made the workflow.
+    const pipeline = input.pipelines.find(
+      (candidate) => candidate.source === 'user' && candidate.id === pipelineId,
+    );
+    pageRows.push({
+      ...(schedules.length === 1
         ? projectAutomationRow(rowActivity, runningActivityIds, input)
         : projectWorkflowPageRow(
             schedules,
             rowActivity,
             runningActivityIds,
             input,
-          ),
-    );
+          )),
+      ...madeByField(pipeline ? pipelineMaker(pipeline, input) : undefined),
+      ...changedByField(
+        pipeline ? pipelineChanger(pipeline, input) : undefined,
+      ),
+    });
   }
   const hiddenPipelineIds = new Set([
     ...(input.ownedPipelineIds ?? []),

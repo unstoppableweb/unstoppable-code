@@ -5,7 +5,11 @@ import type { inlineTurnRunsModule } from '../../__tests__/helpers/inline-agent-
 import { cancelChatTurnPreparations } from '../chat-turn-preparation';
 import { deferredToolsReloadCoordinator } from '../../deferred-tools/reload-coordinator';
 import { dispatchWorktreeChatTurn } from '../worktree-chat-turn';
-import { registerWorkspaceTypes } from '../workspace-registry';
+import {
+  beginWorkspaceRegistryRead,
+  publishWorkspaceRegistry,
+} from '../workspace-registry';
+import { getWorkspacesRootDir } from '../paths';
 import { DelegationHostMessages } from '@canopy/desktop-shared/node/delegation/parent';
 import { installDelegationLifecycle } from '../../agents/delegation/lifecycle';
 import type { DeferredToolsResumeHandler } from '../../deferred-tools/reload-coordinator';
@@ -18,6 +22,7 @@ interface FakeProvider {
   contexts: Array<ReturnType<typeof currentAgentWorkerContext>>;
   sent: number;
   sentTexts: string[];
+  interactiveTurns: boolean[];
   onAcquire: (() => void) | undefined;
   onRemoved: (() => void) | undefined;
   disposed: boolean;
@@ -28,6 +33,7 @@ const provider: FakeProvider = {
   contexts: [],
   sent: 0,
   sentTexts: [],
+  interactiveTurns: [],
   onAcquire: undefined,
   onRemoved: undefined,
   disposed: false,
@@ -60,7 +66,8 @@ jest.mock('../../agents/session-event-router', () => ({
     provider.onAcquire?.();
     const methods: Partial<AgentSession> = {
       isDisposed: () => provider.disposed,
-      sendMessage: (text: string) => {
+      sendMessage: (text, sendOptions) => {
+        provider.interactiveTurns.push(sendOptions?.userInitiatedTurn === true);
         provider.sent += 1;
         provider.sentTexts.push(text);
         provider.contexts.push(currentAgentWorkerContext());
@@ -162,12 +169,99 @@ beforeEach(() => {
   provider.contexts = [];
   provider.sent = 0;
   provider.sentTexts = [];
+  provider.interactiveTurns = [];
   seedOwed = false;
   consumeProviderSwitchSeed.mockClear();
   provider.onAcquire = undefined;
   provider.onRemoved = undefined;
   provider.disposed = false;
 });
+
+it.each([
+  ['direct input', {}, true],
+  [
+    'portal input in a tab with saved automation context',
+    { initiationSource: 'portal', executionContext: 'personal' },
+    true,
+  ],
+  [
+    'automation in the same tab',
+    { initiationSource: 'automation', executionContext: 'personal' },
+    false,
+  ],
+  [
+    'generated turn with user dispatch source',
+    { turnTrigger: 'automation', executionContext: 'personal' },
+    false,
+  ],
+  [
+    'file and tracked-plan comments',
+    {
+      hiddenContext: {
+        kind: 'file-comment-instructions',
+        text: 'submitted comments',
+      },
+    },
+    true,
+  ],
+  [
+    'plan comments',
+    {
+      hiddenContext: {
+        kind: 'plan-explore-comment-instructions',
+        text: 'submitted comments',
+      },
+    },
+    true,
+  ],
+  [
+    'review comments',
+    {
+      hiddenContext: {
+        kind: 'code-review-comment-instructions',
+        text: 'submitted comments',
+      },
+    },
+    true,
+  ],
+  [
+    'watcher context',
+    {
+      hiddenContext: { kind: 'canopy-watcher-event', text: 'watcher details' },
+    },
+    false,
+  ],
+  ['legacy watcher', { watcherFired: { kind: 'Build' } }, false],
+  [
+    'watcher with comment context',
+    {
+      watcherFired: { kind: 'Build' },
+      hiddenContext: {
+        kind: 'file-comment-instructions',
+        text: 'submitted comments',
+      },
+    },
+    false,
+  ],
+] as const)(
+  'sets interactive recovery eligibility for %s',
+  async (_label, markers, eligible) => {
+    await dispatchWorktreeChatTurn({
+      ...scope,
+      userMessageId: 'message',
+      text: 'hello',
+      planMode: false,
+      model: 'claude-sonnet-4-6',
+      providerType: 'claude',
+      initiationSource: 'user',
+      ...markers,
+      getWindow: () => null,
+      onBeforeChatEvent: () => Promise.resolve(),
+    });
+    await waitFor(() => provider.sent === 1);
+    expect(provider.interactiveTurns).toEqual([eligible]);
+  },
+);
 
 it('an owed provider-switch seed rides the turn even when a session id was recorded first (CAN-6519)', async () => {
   seedOwed = true;
@@ -300,8 +394,17 @@ it('a session removed before the send takes the disposed-at-send path', async ()
   });
 });
 
+function registerManagedCoworkFixture(): void {
+  publishWorkspaceRegistry(
+    beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+    new Map([['wt', 'cowork']]),
+    new Map([['wt', null]]),
+    { completeIndex: true },
+  );
+}
+
 it('a removed Cowork session settles its accepted run', async () => {
-  registerWorkspaceTypes(new Map([['wt', 'cowork']]));
+  registerManagedCoworkFixture();
   await dispatchWorktreeChatTurn({
     projectId: STANDALONE_CHAT_PROJECT_ID,
     worktreeId: 'wt',
@@ -322,7 +425,7 @@ it('a removed Cowork session settles its accepted run', async () => {
 });
 
 it('a removed Cowork session during a tool reload settles its run completed', async () => {
-  registerWorkspaceTypes(new Map([['wt', 'cowork']]));
+  registerManagedCoworkFixture();
   await dispatchWorktreeChatTurn({
     projectId: STANDALONE_CHAT_PROJECT_ID,
     worktreeId: 'wt',

@@ -15,6 +15,10 @@ import { openSettingsPathOrWeb } from '@/lib/navigation/settings-destinations';
 import { resolveAiCreditsCoverage } from '@/lib/openBillingPage';
 import { getModelCatalogProviderLabel } from '@canopy/ui-shared';
 import {
+  ComposerNoticeClaimed,
+  useComposerNoticeRankedSlot,
+} from '@canopy/ui-shared/components';
+import {
   AI_CREDITS_GUEST_PURCHASE_LABEL,
   AI_CREDITS_PURCHASE_LABEL,
   AI_CREDITS_REOPEN_BILLING_LABEL,
@@ -962,6 +966,18 @@ export function NoBillingSourceBanner({
     </span>
   );
 
+  // The banner holds its place in the composer's one-notice slot itself,
+  // so its recovery view, like its notice, is recorded only while it
+  // shows: a banner waiting behind a usage limit records nothing.
+  // One condition for the slot and the render below, so the banner never
+  // holds the slot while drawing nothing.
+  const showDeadEnd = visible && !standDown && !awaitingCard;
+  const composerSlot = useComposerNoticeRankedSlot(
+    billable && (showArrival || showDeadEnd),
+    { label: 'chat-input-no-billing-source-banner' },
+  );
+  const slotShown = composerSlot === 'shown';
+
   if (!billable || (!visible && !loginOpen && !showArrival)) {
     // Eligibility and the credits card can recover before the CTA's probe.
     // Keep its retained completion mounted without showing a second notice.
@@ -1070,8 +1086,10 @@ export function NoBillingSourceBanner({
       : 'preflight';
 
   return (
-    <>
-      {visible &&
+    // The slot is held above, so the notices below don't register again.
+    <ComposerNoticeClaimed>
+      {slotShown &&
+        visible &&
         !policyOnlyDeadEnd &&
         !standDown &&
         !showArrival &&
@@ -1082,7 +1100,7 @@ export function NoBillingSourceBanner({
             dedupeKey={target ? chatBannerKey(target) : 'composer'}
           />
         )}
-      {showArrival ? (
+      {!slotShown ? null : showArrival ? (
         // Only the title and body: Check again belongs to the dead end.
         <CreditsNotice
           condition={condition}
@@ -1105,7 +1123,7 @@ export function NoBillingSourceBanner({
         >
           Send your message now.
         </CreditsNotice>
-      ) : visible && !standDown && !awaitingCard ? (
+      ) : showDeadEnd ? (
         <CreditsNotice
           condition={condition}
           // This banner's coverage read feeds the prompt: a member whose
@@ -1194,6 +1212,6 @@ export function NoBillingSourceBanner({
         choice={providerChoice}
         renderCreditsAction={renderCreditsRowAction}
       />
-    </>
+    </ComposerNoticeClaimed>
   );
 }

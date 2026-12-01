@@ -4,17 +4,25 @@ import {
   normalizeInstalledAt,
   parseInstalledAt,
 } from '@canopy/protocol/installed-items';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   resourceContextEnabled,
+  resourceAccountSnapshot,
+  assertResourceAccountSnapshot,
   resourceContextSnapshot,
   assertResourceContextSnapshot,
+  assertResourceContextForContext,
 } from '../lib/resource-context';
 import {
   assertInstalledResourceContext,
   assertLocalCollectionManagementContext,
+  classifyInstalledResourceBinding,
   recordResourceInstall,
 } from '../lib/resource-install-context';
-import { getSharedCollection } from './canopy-server-client';
+import {
+  getSharedCollection,
+  getSharedCollectionForContext,
+} from './canopy-server-client';
 import {
   recordSharedItemInstall,
   recordSharedItemUninstall,
@@ -57,29 +65,44 @@ import {
 let collectionStoreTail: Promise<unknown> = Promise.resolve();
 const mutationContext = new AsyncLocalStorage<{
   snapshot?: string;
+  accountSnapshot?: number;
   active: boolean;
 }>();
 
 async function assertMutationContext(): Promise<void> {
   const snapshot = mutationContext.getStore()?.snapshot;
   if (snapshot !== undefined) await assertResourceContextSnapshot(snapshot);
+  const accountSnapshot = mutationContext.getStore()?.accountSnapshot;
+  if (accountSnapshot !== undefined)
+    await assertResourceAccountSnapshot(accountSnapshot);
 }
 
-async function withCollectionStoreLock<T>(work: () => Promise<T>): Promise<T> {
+async function withCollectionStoreLock<T>(
+  work: () => Promise<T>,
+  context?: WorkspaceContext,
+): Promise<T> {
   if (mutationContext.getStore()?.active) return work();
-  const snapshot = resourceContextEnabled()
-    ? await resourceContextSnapshot()
-    : undefined;
+  const snapshot =
+    resourceContextEnabled() && context === undefined
+      ? await resourceContextSnapshot()
+      : undefined;
+  const accountSnapshot =
+    resourceContextEnabled() && context !== undefined
+      ? await resourceAccountSnapshot()
+      : undefined;
   const result = collectionStoreTail.then(() =>
-    mutationContext.run({ snapshot, active: true }, async () => {
-      const lease = mutationContext.getStore();
-      try {
-        await assertMutationContext();
-        return await work();
-      } finally {
-        if (lease) lease.active = false;
-      }
-    }),
+    mutationContext.run(
+      { snapshot, accountSnapshot, active: true },
+      async () => {
+        const lease = mutationContext.getStore();
+        try {
+          await assertMutationContext();
+          return await work();
+        } finally {
+          if (lease) lease.active = false;
+        }
+      },
+    ),
   );
   collectionStoreTail = result.catch(() => undefined);
   return result;
@@ -692,10 +715,57 @@ export async function readCollectionConfigForBackgroundAuthorization(
   return readCollectionConfigWithRecovery(id);
 }
 
+/**
+ * Read one Collection for an explicit installed-item status scope. Unlike the
+ * foreground reader, this never derives authorization from the selected
+ * sidebar context.
+ */
+export async function readCollectionConfigForContext(
+  id: string,
+  context: WorkspaceContext | null,
+): Promise<CollectionConfigFile | null> {
+  if (!resourceContextEnabled() || context === null)
+    return readCollectionConfigWithRecovery(id);
+  const snapshot = await resourceAccountSnapshot();
+  const file = await readCollectionConfigWithRecovery(id);
+  const binding = await classifyInstalledResourceBinding('collections', id);
+  if (binding === 'local' && file?.collection.sharedSource)
+    await assertCollectionSourceContext(file.collection.sharedSource, context);
+  else
+    await assertInstalledResourceContext(
+      'collections',
+      id,
+      (remoteId): ReturnType<typeof getSharedCollectionForContext> =>
+        getSharedCollectionForContext(remoteId, context),
+      context,
+    );
+  await assertResourceAccountSnapshot(snapshot);
+  return file;
+}
+
+async function assertCollectionSourceContext(
+  source: NonNullable<CollectionConfig['sharedSource']>,
+  context: WorkspaceContext,
+): Promise<void> {
+  if (source.fromPublicShare) {
+    const { getPublicCollectionShareSnapshot } =
+      await import('../canopy-cloud/public-share-client');
+    await getPublicCollectionShareSnapshot(source.remoteId);
+    await assertResourceContextForContext(
+      { owner: { shareScope: 'private' } },
+      context,
+    );
+    return;
+  }
+  await getSharedCollectionForContext(source.remoteId, context);
+}
+
 async function authorizeCollectionSource(
   id: string,
   source: NonNullable<CollectionConfig['sharedSource']>,
   verifyHash = false,
+  context?: WorkspaceContext,
+  validateCurrent?: () => Promise<void>,
 ): Promise<void> {
   if (source.fromPublicShare) {
     const { getPublicCollectionShareSnapshot } =
@@ -718,16 +788,27 @@ async function authorizeCollectionSource(
       },
       [id],
       'public-share',
+      context,
+      validateCurrent,
     );
   } else {
-    const detail = await getSharedCollection(source.remoteId);
+    const detail = context
+      ? await getSharedCollectionForContext(source.remoteId, context)
+      : await getSharedCollection(source.remoteId);
     if (
       verifyHash &&
       source.contentHash &&
       detail.contentHash !== source.contentHash
     )
       throw new Error('The shared collection changed. Open it again.');
-    await recordResourceInstall('collections', detail, [id]);
+    await recordResourceInstall(
+      'collections',
+      detail,
+      [id],
+      undefined,
+      context,
+      validateCurrent,
+    );
   }
 }
 
@@ -790,20 +871,39 @@ export async function readCollectionConfig(
 /** Complete local snapshot for editing, duplication and removal; no network fetch. */
 export async function readLocalCollectionSnapshot(
   id: string,
+  context?: WorkspaceContext,
 ): Promise<CollectionConfigFile | null> {
-  const snapshot = resourceContextEnabled()
-    ? await resourceContextSnapshot()
-    : undefined;
-  await assertLocalCollectionManagementContext(id);
+  const contextSnapshot =
+    resourceContextEnabled() && context === undefined
+      ? await resourceContextSnapshot()
+      : undefined;
+  const accountSnapshot =
+    resourceContextEnabled() && context !== undefined
+      ? await resourceAccountSnapshot()
+      : undefined;
   const file = await readCollectionConfigWithRecovery(id);
+  const binding = await classifyInstalledResourceBinding('collections', id);
+  if (binding === 'installed' || !file?.collection.sharedSource)
+    await assertLocalCollectionManagementContext(id, context);
   // A source without a receipt cannot silently become local ownership when
-  // context enforcement is active. Live authorization repairs its receipt.
-  if (resourceContextEnabled() && file?.collection.sharedSource) {
-    const origin = await classifyInstalledResourceOrigin('collections', id);
-    if (origin === 'local')
+  // context enforcement is active. Foreground management repairs its receipt;
+  // explicit inventory reads authorize without mutating the selected context.
+  if (
+    resourceContextEnabled() &&
+    binding === 'local' &&
+    file?.collection.sharedSource
+  )
+    if (context === undefined)
       await authorizeCollectionSource(id, file.collection.sharedSource);
-  }
-  if (snapshot !== undefined) await assertResourceContextSnapshot(snapshot);
+    else
+      await assertCollectionSourceContext(
+        file.collection.sharedSource,
+        context,
+      );
+  if (contextSnapshot !== undefined)
+    await assertResourceContextSnapshot(contextSnapshot);
+  if (accountSnapshot !== undefined)
+    await assertResourceAccountSnapshot(accountSnapshot);
   return file;
 }
 
@@ -831,7 +931,19 @@ export async function readCollectionIndex(): Promise<CollectionIndexFile> {
 export async function readPersonalCollectionConfig(
   id: string,
 ): Promise<CollectionConfigFile | null> {
-  const file = await readCollectionConfigWithRecovery(id);
+  let file: CollectionConfigFile | null;
+  try {
+    file = await readCollectionConfigWithRecovery(id);
+  } catch (error) {
+    if (
+      error instanceof SyntaxError ||
+      (isErrnoException(error) && error.code === 'ENOENT') ||
+      (error instanceof Error &&
+        error.message.startsWith('Invalid Collection config'))
+    )
+      return null;
+    throw error;
+  }
   if (!file) return null;
   const origin = await classifyInstalledResourceOrigin('collections', id);
   if (origin === 'excluded') return null;
@@ -859,10 +971,35 @@ export async function readPersonalCollectionIndex(): Promise<CollectionIndexFile
   };
 }
 
+/** Collection inventory for a caller-selected status scope. */
+export async function readCollectionIndexForContext(
+  context?: WorkspaceContext | null,
+): Promise<CollectionIndexFile> {
+  if (context === undefined || context === null || !resourceContextEnabled())
+    return readCollectionIndex();
+  const snapshot = await resourceAccountSnapshot();
+  const index = await readListedCollectionIndex();
+  const allowed = await Promise.all(
+    index.collections.map(async (entry): Promise<boolean> => {
+      try {
+        return (await readLocalCollectionSnapshot(entry.id, context)) !== null;
+      } catch {
+        return false;
+      }
+    }),
+  );
+  await assertResourceAccountSnapshot(snapshot);
+  return {
+    ...index,
+    collections: index.collections.filter((_entry, index) => allowed[index]),
+  };
+}
+
 async function saveCollectionConfigUnlocked(
   input: Partial<CollectionConfig> & { name: string },
   onPrepared?: (collection: CollectionConfig) => void,
   guard?: CollectionSaveGuard,
+  context?: WorkspaceContext,
 ): Promise<CollectionConfig> {
   // Complete desktop snapshots also carry their read revision. Legacy callers
   // that omit it retain their compatibility API; new editors must echo it.
@@ -951,18 +1088,37 @@ async function saveCollectionConfigUnlocked(
   mutationGuard?.validatePrepared?.(collection);
   onPrepared?.(collection);
   if (resourceContextEnabled()) {
-    const snapshot = await resourceContextSnapshot();
-    if (input.id) await readCollectionConfig(input.id);
+    const snapshot =
+      context === undefined ? await resourceContextSnapshot() : undefined;
+    const accountSnapshot =
+      context === undefined ? undefined : await resourceAccountSnapshot();
+    if (input.id)
+      if (context === undefined) await readCollectionConfig(input.id);
+      else await readCollectionConfigForContext(input.id, context);
     else
       await assertInstalledResourceContext(
         'collections',
         id,
-        getSharedCollection,
+        context === undefined
+          ? getSharedCollection
+          : (remoteId): ReturnType<typeof getSharedCollectionForContext> =>
+              getSharedCollectionForContext(remoteId, context),
+        context,
       );
     if (sharedSource) {
-      await authorizeCollectionSource(id, sharedSource, !existing);
+      if (context !== undefined)
+        await assertCollectionSourceContext(sharedSource, context);
+      await authorizeCollectionSource(
+        id,
+        sharedSource,
+        !existing,
+        context,
+        mutationGuard?.assertCurrent,
+      );
     }
-    await assertResourceContextSnapshot(snapshot);
+    if (snapshot !== undefined) await assertResourceContextSnapshot(snapshot);
+    if (accountSnapshot !== undefined)
+      await assertResourceAccountSnapshot(accountSnapshot);
   }
 
   const index = await readCollectionIndexUnfiltered();
@@ -976,6 +1132,9 @@ async function saveCollectionConfigUnlocked(
     nextEntries.push(toIndexEntry(collection, true));
   let writeStarted = false;
   try {
+    // The guard's last check runs just before the config write. Not again
+    // after it: an update's guard rereads this Collection and would reject
+    // its own new revision.
     await writeCollectionConfigFile(
       collection,
       mutationGuard?.assertCurrent,
@@ -1127,12 +1286,16 @@ async function clearCollectionRemoteMetadataByRemoteIdUnlocked(
   return count;
 }
 
-async function deleteCollectionConfigUnlocked(id: string): Promise<void> {
+async function deleteCollectionConfigUnlocked(
+  id: string,
+  context?: WorkspaceContext,
+  validateCurrent?: () => Promise<void>,
+): Promise<void> {
   if (!id || !SAFE_ID_RE.test(id)) {
     throw new Error(`Invalid Collection id: ${id}`);
   }
 
-  if (resourceContextEnabled()) await readLocalCollectionSnapshot(id);
+  if (resourceContextEnabled()) await readLocalCollectionSnapshot(id, context);
   // Read before the file goes: it is the only record of the install source.
   // An unreadable file never blocks the delete.
   const sharedSource = await readCollectionConfigUnfiltered(id, false).then(
@@ -1142,7 +1305,10 @@ async function deleteCollectionConfigUnlocked(id: string): Promise<void> {
 
   // An unreadable index refuses the delete before the config goes.
   const index = await readCollectionIndexUnfiltered();
+  if (resourceContextEnabled() && context !== undefined)
+    await readLocalCollectionSnapshot(id, context);
   await assertMutationContext();
+  await validateCurrent?.();
   try {
     await unlink(getCollectionConfigFilePath(id));
   } catch (error) {
@@ -1214,6 +1380,19 @@ export function saveCollectionConfig(
   );
 }
 
+/** Save through an explicit admitted workspace scope, independent of the sidebar. */
+export function saveCollectionConfigForContext(
+  input: Partial<CollectionConfig> & { name: string },
+  context: WorkspaceContext,
+  onPrepared?: (collection: CollectionConfig) => void,
+  guard?: CollectionSaveGuard,
+): Promise<CollectionConfig> {
+  return withCollectionStoreLock(
+    () => saveCollectionConfigUnlocked(input, onPrepared, guard, context),
+    context,
+  );
+}
+
 export function writeCollectionRemoteMetadata(
   id: string,
   remote: ShareRemoteMetadata,
@@ -1234,6 +1413,7 @@ export function clearCollectionRemoteMetadataByRemoteId(
 export function deleteCollectionConfig(
   id: string,
   guard?: Pick<CollectionSaveGuard, 'expectedRevision'>,
+  validateCurrent?: () => Promise<void>,
 ): Promise<void> {
   if (guard)
     return withCollectionStoreLock(async () => {
@@ -1248,9 +1428,23 @@ export function deleteCollectionConfig(
           'conflict',
           'Collection changed. Reload it before deleting.',
         );
-      return deleteCollectionConfigUnlocked(id);
+      return deleteCollectionConfigUnlocked(id, undefined, validateCurrent);
     });
-  return withCollectionStoreLock(() => deleteCollectionConfigUnlocked(id));
+  return withCollectionStoreLock(() =>
+    deleteCollectionConfigUnlocked(id, undefined, validateCurrent),
+  );
+}
+
+/** Delete through an explicit admitted workspace scope, independent of the sidebar. */
+export function deleteCollectionConfigForContext(
+  id: string,
+  context: WorkspaceContext,
+  validateCurrent?: () => Promise<void>,
+): Promise<void> {
+  return withCollectionStoreLock(
+    () => deleteCollectionConfigUnlocked(id, context, validateCurrent),
+    context,
+  );
 }
 
 export type CollectionStoredBytesState =

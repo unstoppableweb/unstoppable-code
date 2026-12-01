@@ -59,6 +59,7 @@ import type {
 } from '../pipelines/cloud-pipeline-runs';
 import { CLOUD_PIPELINE_RUN_TARGET_ID } from '@canopy/protocol/canopy-core/core/pipeline/cloud-runs';
 import { inlineWatcherSetupJson } from './desktop-legacy-family';
+import { readDesktopPipelineHistory } from './desktop-pipeline-history';
 import { worktreeWatcherDestination } from './desktop-watcher-port';
 
 type Host = CanopyInjectedToolRuntime;
@@ -855,4 +856,5 @@ async function runDesktopPipeline(
  */
 export const desktopPipelinesPort: AgentPipelinesPort<Host> = {
   run: (action, call) => runDesktopPipeline(action, call.host, call),
+  history: (action, call) => readDesktopPipelineHistory(action, call),
 };

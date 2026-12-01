@@ -21,7 +21,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { basename, dirname, relative, resolve } from 'node:path';
+import { dirname, relative, resolve } from 'node:path';
 import {
   WORKSPACE_ROOT_REPO_ID,
   type AdhocMultiRepoCombineResponse,
@@ -53,7 +53,7 @@ import type {
   ExecutionSummary,
 } from '@canopy/execution-engine/node/pipelines/executor/types';
 import { getDefaultWorkspaceClaudeMd } from '@canopy/desktop-shared/constants/workspace-templates';
-import { listArchivedContainerManifests } from './archived-containers';
+import { collectReservedWorktreeNames } from '@canopy/desktop-shared/node/lib/worktree-name-reservations';
 import {
   createWorktree,
   getCurrentBranch,
@@ -88,6 +88,7 @@ import {
   listWorkspaceItems,
 } from './workspace-service';
 import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
+import { isAllowedWorktreeName } from '@canopy/core-runtime/node/w5/worktree-identity';
 
 export type RepoIdentity =
   | { kind: 'remote'; remoteUrl: string; repoPath: string }
@@ -122,7 +123,10 @@ const WORKTREE_FIELD_EXHAUSTIVENESS: Record<keyof WorktreeData, true> = {
   replica: true,
   // A destination never inherits a source creation operation or its checkout paths.
   creation: true,
-  id: true,
+  // A destination is a new row; its list writer derives its own identity.
+  uuid: true,
+  displayName: true,
+  storageKey: true,
   branchName: true,
   createdAt: true,
   restoredFromFilesOnlyArchiveId: true,
@@ -648,66 +652,27 @@ export async function mapCandidatesToDestinationRepos(
   });
 }
 
-export async function listCompatibilitySymlinkReservedWorktreeIds(
-  workspaceId: string,
-  options?: { persistRemovalCleanup?: false },
-): Promise<Set<string>> {
-  const rootDir = getWorkspaceWorktreesRootDir(workspaceId);
-  const reserved = new Set<string>();
-  const worktrees = await readWorkspaceWorktrees(workspaceId, options).catch(
-    () => [],
-  );
-  for (const worktree of worktrees) {
-    for (const link of worktree.compatibilitySymlinks ?? []) {
-      if (dirname(link.path) === rootDir) {
-        reserved.add(basename(link.path));
-      }
-    }
-  }
-  return reserved;
-}
-
-export async function allocateAdhocDestinationWorktreeId(
+export async function allocateAdhocDestinationWorktreeName(
   destinationWorkspaceId: string,
-  preferredId: string,
-  additionalReservedIds: ReadonlySet<string> = new Set<string>(),
+  /** The source worktree's generated name, used as the destination preference. */
+  preferredName: string,
+  additionalReservedNames: ReadonlySet<string> = new Set<string>(),
 ): Promise<string> {
-  const reserved = new Set(additionalReservedIds);
-  const compatibilityReserved =
-    await listCompatibilitySymlinkReservedWorktreeIds(destinationWorkspaceId);
-  compatibilityReserved.forEach((id) => reserved.add(id));
+  const reservedNames = new Set(additionalReservedNames);
   const worktrees = await readWorkspaceWorktrees(destinationWorkspaceId);
-  for (const worktree of worktrees) {
-    reserved.add(worktree.id);
-  }
-  const archivedContainers = await listArchivedContainerManifests(
+  const checkoutRoot = getWorkspaceWorktreesRootDir(destinationWorkspaceId);
+  const durableReservations = await collectReservedWorktreeNames(
     destinationWorkspaceId,
+    checkoutRoot,
+    worktrees,
   );
-  for (const manifest of archivedContainers) {
-    reserved.add(manifest.id);
+  durableReservations.forEach((name) => reservedNames.add(name));
+  if (!isAllowedWorktreeName(preferredName)) reservedNames.add(preferredName);
+  const candidate = uniqueId(preferredName, reservedNames);
+  if (!isAllowedWorktreeName(candidate)) {
+    throw new Error('Unable to allocate an allowed worktree name.');
   }
-  try {
-    const entries = await readdir(
-      getWorkspaceWorktreesRootDir(destinationWorkspaceId),
-      {
-        withFileTypes: true,
-      },
-    );
-    for (const entry of entries) {
-      reserved.add(entry.name);
-    }
-  } catch (error) {
-    if (
-      typeof error !== 'object' ||
-      error === null ||
-      !('code' in error) ||
-      error.code !== 'ENOENT'
-    ) {
-      throw error;
-    }
-    // No worktree root yet.
-  }
-  return uniqueId(preferredId, reserved);
+  return candidate;
 }
 
 export async function replacePathWithCompatibilitySymlink(
@@ -912,7 +877,19 @@ export async function restorePipelineSnapshots(
 /** A worktree row and the workspace whose `worktrees.json` holds it. */
 export interface PersistedWorktreeRow {
   workspaceId: string;
-  worktree: Pick<WorktreeData, 'id' | 'createdAt'>;
+  worktree: { uuid: string; storageKey?: string; createdAt: string };
+}
+
+export function worktreeLedgerReference(
+  worktree: Pick<WorktreeData, 'uuid' | 'storageKey' | 'createdAt'>,
+): PersistedWorktreeRow['worktree'] {
+  return {
+    uuid: worktree.uuid,
+    ...(worktree.storageKey === undefined
+      ? {}
+      : { storageKey: worktree.storageKey }),
+    createdAt: worktree.createdAt,
+  };
 }
 
 /** A worktree's line of work moving to another row, for the Ledger. */
@@ -1072,7 +1049,7 @@ export function buildExistingDestinationMigrationPayload(existingDestination: {
         oldWorktreePath: resolve(link.path, 'repos', sourceRepoId),
         newWorktreePath: getWorkspaceWorktreeRepoDir(
           existingDestination.workspace.id,
-          existingDestination.worktree.id,
+          existingDestination.worktree.uuid,
           repo.id,
         ),
       });
@@ -1202,7 +1179,7 @@ export async function buildUpdatedSourceWorkspaceResponse(params: {
   }
   const destinationWorktree =
     destinationWorkspace.worktrees.find(
-      (worktree) => worktree.id === params.sourceWorktreeId,
+      (worktree) => worktree.uuid === params.sourceWorktreeId,
     ) ?? params.fallbackWorktree;
   const mapped = await mapCandidatesToDestinationRepos(
     params.finalCandidates,

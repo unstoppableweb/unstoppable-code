@@ -12,6 +12,8 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { BoundaryClip } from '@canopy/memory-consolidation/boundary-truncation';
 import type { ManualConsolidationOutcome } from './manual-consolidation-trigger';
+import type { LocalMemoryWriteTarget } from './explorer';
+import { assertBotMemoryScopePathContained } from '@canopy/memory-store/memory-files';
 import type { LocalMemoryNoteOrigin } from './replica-hooks';
 import {
   localMemoryScopeDir,
@@ -160,6 +162,70 @@ function dir(scope: LocalMemoryScopeRequest): string {
   return localMemoryScopeDir(scope);
 }
 
+type BotMemoryScopeRequest = Extract<LocalMemoryScopeRequest, { scope: 'bot' }>;
+
+async function resolveContainedBotScope(
+  scope: BotMemoryScopeRequest,
+): Promise<ResolvedLocalMemoryScope> {
+  const target = resolveLocalMemoryScope(scope);
+  await assertBotMemoryScopePathContained(target.dir);
+  return target;
+}
+
+/** Rejects unless the memory policy still admits the Bot (CAN-8146). */
+async function assertBotAdmitted(scope: BotMemoryScopeRequest): Promise<void> {
+  const { assertBotMemoryAdmitted } = await import('./policy');
+  await assertBotMemoryAdmitted(scope.botId);
+}
+
+/** A Bot read's result, only while the policy still admits the Bot. */
+async function admittedBotRead<T>(
+  scope: BotMemoryScopeRequest,
+  read: Promise<T>,
+): Promise<T> {
+  const result = await read;
+  await assertBotAdmitted(scope);
+  return result;
+}
+
+/**
+ * A Bot note save that checks admission again under the scope's write lock,
+ * right before the note is written (CAN-8146). A refusal rejects with
+ * {@link BotMemoryUnavailableError} and writes no note.
+ */
+async function admittedBotSave(
+  scope: BotMemoryScopeRequest,
+  save: (maySave: () => Promise<boolean>) => Promise<string>,
+  maySave?: () => boolean | Promise<boolean>,
+): Promise<string> {
+  let refused = false;
+  const fileKey = await save(async () => {
+    const { isBotMemoryAdmitted } = await import('./policy');
+    if (!(await isBotMemoryAdmitted(scope.botId))) {
+      refused = true;
+      return false;
+    }
+    return maySave ? maySave() : true;
+  });
+  if (refused) {
+    const { BotMemoryUnavailableError } = await import('./policy');
+    throw new BotMemoryUnavailableError();
+  }
+  return fileKey;
+}
+
+/** A Bot explorer write target that checks admission before it commits. */
+async function admittedBotWriteTarget(
+  scope: BotMemoryScopeRequest,
+): Promise<LocalMemoryWriteTarget> {
+  const target = await resolveContainedBotScope(scope);
+  return {
+    dir: target.dir,
+    accountId: target.accountId,
+    beforeCommit: () => assertBotAdmitted(scope),
+  };
+}
+
 /**
  * The scope's files with each one's usage count. Usage is advisory: while
  * tracking is unknown for the scope, or reading it fails, files carry none.
@@ -185,40 +251,144 @@ async function listWithUsage(
 // replica it resolved while it waits for the scope's lock.
 export const localMemoryStore: LocalMemoryStore = {
   resolve: resolveLocalMemoryScope,
-  saveNote: (scope, note, maySave) =>
-    saveInboxNote(() => resolveLocalMemoryScope(scope), note, maySave),
-  savePreparedNote: (scope, note, maySave) =>
-    savePreparedInboxNote(() => resolveLocalMemoryScope(scope), note, maySave),
-  search: (scopes, query) =>
-    searchMemory(
-      scopes.map((scope) => ({ scope: scope.scope, dir: dir(scope) })),
-      query,
-    ),
-  readFile: (scope, fileKey) => readMemoryFile(dir(scope), fileKey),
-  readIndex: (scope) => readMemoryIndex(dir(scope)),
-  readRecentNotes: (scope, budget) =>
-    readRecentInboxNoteEntries(dir(scope), budget),
-  listDocuments: (scope) => listWithUsage(dir(scope)),
+  saveNote: async (scope, note, maySave) => {
+    if (scope.scope === 'bot') {
+      const target = await resolveContainedBotScope(scope);
+      return admittedBotSave(
+        scope,
+        (admitted) => saveInboxNote(() => target, note, admitted),
+        maySave,
+      );
+    }
+    return saveInboxNote(() => resolveLocalMemoryScope(scope), note, maySave);
+  },
+  savePreparedNote: async (scope, note, maySave) => {
+    if (scope.scope === 'bot') {
+      const target = await resolveContainedBotScope(scope);
+      return admittedBotSave(
+        scope,
+        (admitted) => savePreparedInboxNote(() => target, note, admitted),
+        maySave,
+      );
+    }
+    return savePreparedInboxNote(
+      () => resolveLocalMemoryScope(scope),
+      note,
+      maySave,
+    );
+  },
+  search: (scopes, query) => {
+    if (!scopes.some((scope) => scope.scope === 'bot')) {
+      return searchMemory(
+        scopes.map((scope) => ({ scope: scope.scope, dir: dir(scope) })),
+        query,
+      );
+    }
+    const targets = scopes.map((scope) => ({
+      scope,
+      target: resolveLocalMemoryScope(scope),
+    }));
+    const botScopes = scopes.filter(
+      (scope): scope is BotMemoryScopeRequest => scope.scope === 'bot',
+    );
+    return Promise.all(
+      targets.map(async ({ scope, target }) => {
+        if (scope.scope === 'bot') {
+          await assertBotMemoryScopePathContained(target.dir);
+        }
+        return { scope: target.scope.scope, dir: target.dir };
+      }),
+    )
+      .then((resolvedScopes) => searchMemory(resolvedScopes, query))
+      .then(async (hits) => {
+        // Bot hits are returned only while each Bot is still admitted.
+        for (const scope of botScopes) await assertBotAdmitted(scope);
+        return hits;
+      });
+  },
+  readFile: async (scope, fileKey) => {
+    if (scope.scope === 'bot') {
+      const target = await resolveContainedBotScope(scope);
+      return admittedBotRead(scope, readMemoryFile(target.dir, fileKey));
+    }
+    return readMemoryFile(dir(scope), fileKey);
+  },
+  readIndex: async (scope) => {
+    if (scope.scope === 'bot') {
+      const target = await resolveContainedBotScope(scope);
+      return admittedBotRead(scope, readMemoryIndex(target.dir));
+    }
+    return readMemoryIndex(dir(scope));
+  },
+  readRecentNotes: async (scope, budget) => {
+    if (scope.scope === 'bot') {
+      const target = await resolveContainedBotScope(scope);
+      return admittedBotRead(
+        scope,
+        readRecentInboxNoteEntries(target.dir, budget),
+      );
+    }
+    return readRecentInboxNoteEntries(dir(scope), budget);
+  },
+  listDocuments: async (scope) => {
+    if (scope.scope === 'bot') {
+      const target = await resolveContainedBotScope(scope);
+      return admittedBotRead(scope, listWithUsage(target.dir));
+    }
+    return listWithUsage(dir(scope));
+  },
   readDocument: async (scope, fileKey) => {
+    if (scope.scope === 'bot') {
+      const target = await resolveContainedBotScope(scope);
+      const { readLocalMemoryDocument } = await import('./explorer');
+      return admittedBotRead(
+        scope,
+        readLocalMemoryDocument(target.dir, fileKey),
+      );
+    }
     const { readLocalMemoryDocument } = await import('./explorer');
     return readLocalMemoryDocument(dir(scope), fileKey);
   },
   writeDocument: async (scope, request) => {
+    if (scope.scope === 'bot') {
+      const target = await admittedBotWriteTarget(scope);
+      const { updateLocalMemoryFile } = await import('./explorer');
+      return updateLocalMemoryFile(target, request);
+    }
     const target = resolveLocalMemoryScope(scope);
     const { updateLocalMemoryFile } = await import('./explorer');
     return updateLocalMemoryFile(target, request);
   },
   deleteDocument: async (scope, request) => {
+    if (scope.scope === 'bot') {
+      const target = await admittedBotWriteTarget(scope);
+      const { deleteLocalMemoryFile } = await import('./explorer');
+      return deleteLocalMemoryFile(target, request);
+    }
     const target = resolveLocalMemoryScope(scope);
     const { deleteLocalMemoryFile } = await import('./explorer');
     return deleteLocalMemoryFile(target, request);
   },
   mutateItem: async (scope, request) => {
+    if (scope.scope === 'bot') {
+      const target = await admittedBotWriteTarget(scope);
+      const { mutateLocalMemoryItem } = await import('./explorer');
+      return mutateLocalMemoryItem(target, request);
+    }
     const target = resolveLocalMemoryScope(scope);
     const { mutateLocalMemoryItem } = await import('./explorer');
     return mutateLocalMemoryItem(target, request);
   },
   consolidationStatus: async (scope) => {
+    if (scope.scope === 'bot') {
+      const target = await resolveContainedBotScope(scope);
+      const { readLocalMemoryConsolidationStatus } =
+        await import('./consolidation-status');
+      return admittedBotRead(
+        scope,
+        readLocalMemoryConsolidationStatus(target.dir),
+      );
+    }
     const { readLocalMemoryConsolidationStatus } =
       await import('./consolidation-status');
     return readLocalMemoryConsolidationStatus(dir(scope));
@@ -234,6 +404,11 @@ export const localMemoryStore: LocalMemoryStore = {
     return runManualLocalMemoryRebuild(scope, precondition);
   },
   listSnapshots: async (scope) => {
+    if (scope.scope === 'bot') {
+      const target = await resolveContainedBotScope(scope);
+      const { listLocalMemorySnapshots } = await import('./snapshots');
+      return admittedBotRead(scope, listLocalMemorySnapshots(target.dir));
+    }
     const { listLocalMemorySnapshots } = await import('./snapshots');
     return listLocalMemorySnapshots(dir(scope));
   },
@@ -242,9 +417,21 @@ export const localMemoryStore: LocalMemoryStore = {
       await import('./manual-consolidation-trigger');
     return restoreManualLocalMemorySnapshot(scope, snapshotId, precondition);
   },
-  recordUsage: (scope, fileKeys) => recordUsage(dir(scope), fileKeys),
+  recordUsage: async (scope, fileKeys) => {
+    if (scope.scope === 'bot') {
+      const target = await resolveContainedBotScope(scope);
+      return recordUsage(target.dir, fileKeys);
+    }
+    return recordUsage(dir(scope), fileKeys);
+  },
   recordUsageSoon: (scope, fileKeys, deferredKeys) => {
     recordUsageSoon(dir(scope), fileKeys, deferredKeys);
   },
-  seedUsage: (scope, fileKey) => seedEntry(dir(scope), fileKey),
+  seedUsage: async (scope, fileKey) => {
+    if (scope.scope === 'bot') {
+      const target = await resolveContainedBotScope(scope);
+      return seedEntry(target.dir, fileKey);
+    }
+    return seedEntry(dir(scope), fileKey);
+  },
 };

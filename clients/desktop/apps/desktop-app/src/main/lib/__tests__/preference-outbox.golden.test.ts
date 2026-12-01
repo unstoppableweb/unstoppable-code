@@ -5,6 +5,7 @@
 // the connection only, so the daemon can be made unreachable.
 import { randomUUID } from 'node:crypto';
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -55,6 +56,7 @@ import {
   readPreferencesApprovalAuthority,
   trackPreferencesAuthoritySave,
 } from '../../approvals/rule-revisions';
+import { DAEMON_PREFERENCES_ANOTHER_BUILD_CODE } from '../../canopy-runtime/daemon-preferences-route';
 import { createElectronDaemonHealth } from '../../canopy-runtime/electron-daemon-health';
 import {
   createDaemonPreferencesClient,
@@ -66,6 +68,7 @@ import {
 import {
   createPreferenceOutboxPort,
   PREFERENCE_OUTBOX_FILE_NAME,
+  PreferenceOutboxInUseError,
   PreferenceOutboxStore,
   readPreferencesProjection,
   warnThroughDaemonHealth,
@@ -200,13 +203,15 @@ async function foreignWrite(
 
 /**
  * The connection to `daemon`; `down` makes every call fail before sending,
- * and `writesUntilDown` sets it after that many more writes. `refuse` has
+ * with `downWith` when set, and `writesUntilDown` sets it after that many
+ * more writes. `refuse` has
  * the daemon refuse a patch; `emit` sends the client a document event.
  */
 interface Connection {
   readonly route: PreferencesDocumentRoute;
   readonly calls: string[];
   down: boolean;
+  downWith: CanopyClientError | null;
   loseNextWrite: boolean;
   writesUntilDown: number | null;
   refuse: ((patch: Record<string, unknown>) => boolean) | null;
@@ -227,7 +232,7 @@ function connect(daemon: Daemon): Connection {
       if (connection.writesUntilDown === 0) connection.down = true;
       else connection.writesUntilDown -= 1;
     }
-    if (connection.down) throw unavailable();
+    if (connection.down) throw connection.downWith ?? unavailable();
     let result: R;
     try {
       result = await work();
@@ -294,6 +299,7 @@ function connect(daemon: Daemon): Connection {
     route,
     calls: [],
     down: false,
+    downWith: null,
     loseNextWrite: false,
     writesUntilDown: null,
     refuse: null,
@@ -1040,6 +1046,80 @@ describe('the preference outbox while the daemon is unavailable (CAN-7993)', () 
   });
 });
 
+describe('the preference outbox in the app (CAN-8235)', () => {
+  it('refuses a second outbox on one file until the first is disposed (T37)', () => {
+    const daemon = startDaemon();
+    const first = openPort(daemon);
+    expect(() => openPort(daemon, { outboxRoot: first.outboxRoot })).toThrow(
+      PreferenceOutboxInUseError,
+    );
+    // The same file, spelled another way.
+    expect(() =>
+      openPort(daemon, { outboxRoot: join(first.outboxRoot, '.', 'x', '..') }),
+    ).toThrow(PreferenceOutboxInUseError);
+    // Another file is its own.
+    openPort(daemon).port.dispose();
+    first.port.dispose();
+    openPort(daemon, { outboxRoot: first.outboxRoot }).port.dispose();
+  });
+
+  it('latches health on no read before the first attach attempt, and holds an older daemon’s refusal from disk without a latch', async () => {
+    const health = createElectronDaemonHealth({
+      warn: jest.fn(),
+      info: jest.fn(),
+    });
+    const daemon = startDaemon();
+    await foreignWrite(daemon, { language: 'fr' });
+    const harness = openPort(daemon, { warn: warnThroughDaemonHealth(health) });
+    const { port, connection } = harness;
+    connection.down = true;
+
+    // Preferences are read before the daemon attaches: served from disk and
+    // held, with nothing shown or latched.
+    await expect(port.read('persisted')).resolves.toMatchObject({
+      language: 'fr',
+    });
+    await save(port, { fileAutoSave: true });
+    expect(harness.warn).toHaveBeenCalled();
+    expect(health.isLatched()).toBe(false);
+    expect(health.getStatus().state).toBe('ok');
+
+    // After the first attach attempt, an older build refusing the document
+    // still reached a daemon: held, read back from disk, never latched.
+    health.setConsumerEnabled('preferences', true);
+    connection.downWith = new CanopyClientError({
+      kind: 'unavailable',
+      code: DAEMON_PREFERENCES_ANOTHER_BUILD_CODE,
+      message: 'Another build.',
+      retry: { kind: 'same_request' },
+    });
+    await save(port, { language: 'de' });
+    expect(port.pending()).toBe(2);
+    await expect(port.read('persisted')).resolves.toMatchObject({
+      language: 'de',
+      fileAutoSave: true,
+    });
+    expect(health.isLatched()).toBe(false);
+    expect(health.getStatus().state).toBe('ok');
+
+    // A daemon that can't be reached does latch, once the consumer is on.
+    connection.downWith = null;
+    await port.read('persisted');
+    expect(health.isLatched()).toBe(true);
+    expect(health.getStatus()).toMatchObject({
+      state: 'unavailable',
+      reason: 'host_unavailable',
+    });
+
+    await harness.reconnect();
+    expect(port.pending()).toBe(0);
+    await expect(stored(daemon)).resolves.toMatchObject({
+      language: 'de',
+      fileAutoSave: true,
+    });
+  });
+});
+
 describe('the preference outbox over the stored record (CAN-8045)', () => {
   const recordOf = (value: object): Record<string, unknown> => ({ ...value });
   /** The desktop codec over the daemon module's opaque records. */
@@ -1077,9 +1157,12 @@ describe('the preference outbox over the stored record (CAN-8045)', () => {
   };
   const OPUS = { model: 'opus[1m]', thinkingLevel: 'high' };
   const OLLAMA = { model: 'ollama-qwen3-coder', thinkingLevel: 'high' };
+  // One default for new chats on every surface (Settings › Models,
+  // 2026-11-23): the default is stored and saved through the worktree keys,
+  // and the chat keys are its projection.
   const SAVED = {
-    defaultChatProvider: 'ollama',
-    defaultChatModelByProvider: {
+    defaultWorktreeProvider: 'ollama',
+    defaultWorktreeModelByProvider: {
       claude: { model: 'sonnet', thinkingLevel: 'high' },
       codex: { model: 'gpt-6.1-sol', thinkingLevel: 'high' },
       ollama: OLLAMA,
@@ -1104,21 +1187,27 @@ describe('the preference outbox over the stored record (CAN-8045)', () => {
   });
   afterEach(() => initOllamaModels([QWEN]));
   const byProviderOf = (value: Stored): Record<string, unknown> =>
-    isObject(value.defaultChatModelByProvider)
-      ? value.defaultChatModelByProvider
+    isObject(value.defaultWorktreeModelByProvider)
+      ? value.defaultWorktreeModelByProvider
       : {};
 
   /** Persisted reads keep the queued save over the stored Ollama default; runtime reads project it. */
   async function expectViews(
     port: PreferenceOutboxPort<Stored>,
   ): Promise<void> {
-    expect(byProviderOf(await port.read('persisted'))).toMatchObject({
+    const persisted = await port.read('persisted');
+    expect(byProviderOf(persisted)).toMatchObject({
       claude: OPUS,
       ollama: OLLAMA,
     });
+    expect(persisted.defaultChatModelByProvider).toEqual(
+      byProviderOf(persisted),
+    );
     const runtime = await port.read('runtime');
+    expect(runtime.defaultWorktreeProvider).toBe('claude');
     expect(runtime.defaultChatProvider).toBe('claude');
     expect(byProviderOf(runtime)).toMatchObject({ claude: OPUS, ollama: null });
+    expect(runtime.defaultChatModelByProvider).toEqual(byProviderOf(runtime));
     const authority = await port.readAuthority();
     expect(authority.authority).toBe('ok');
     expect(authority.preferences).toEqual(runtime);
@@ -1140,12 +1229,21 @@ describe('the preference outbox over the stored record (CAN-8045)', () => {
 
     // As ChatTab saves one provider's default over Settings' persisted read.
     await save(port, {
-      defaultChatModelByProvider: { ...byProviderOf(settings), claude: OPUS },
+      defaultWorktreeModelByProvider: {
+        ...byProviderOf(settings),
+        claude: OPUS,
+      },
     });
     expect(port.pending()).toBe(1);
     // Over the client's cached record, then over the disk projection.
     await expectViews(port);
-    const cold = openPort(daemon, { outboxRoot: harness.outboxRoot });
+    // A cold start on the queued file: a copy, as one file has one port (T37).
+    const coldRoot = freshRoot();
+    copyFileSync(
+      outboxPath(harness),
+      join(coldRoot, PREFERENCE_OUTBOX_FILE_NAME),
+    );
+    const cold = openPort(daemon, { outboxRoot: coldRoot });
     cold.connection.down = true;
     await expectViews(cold.port);
     cold.port.dispose();
@@ -1157,14 +1255,20 @@ describe('the preference outbox over the stored record (CAN-8045)', () => {
     );
     expect(file).toMatchObject({
       preferences: {
+        defaultWorktreeProvider: 'ollama',
+        defaultWorktreeModelByProvider: { claude: OPUS, ollama: OLLAMA },
         defaultChatProvider: 'ollama',
         defaultChatModelByProvider: { claude: OPUS, ollama: OLLAMA },
       },
     });
     initOllamaModels([QWEN]);
     const discovered = await port.read('runtime');
+    expect(discovered.defaultWorktreeProvider).toBe('ollama');
     expect(discovered.defaultChatProvider).toBe('ollama');
     expect(byProviderOf(discovered).ollama).toEqual(OLLAMA);
+    expect(discovered.defaultChatModelByProvider).toEqual(
+      byProviderOf(discovered),
+    );
     port.dispose();
   });
 });

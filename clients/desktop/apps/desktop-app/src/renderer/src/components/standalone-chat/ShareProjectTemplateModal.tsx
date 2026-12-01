@@ -1,4 +1,4 @@
-import { type JSX, useCallback, useMemo } from 'react';
+import { type JSX, useCallback, useEffect, useMemo, useState } from 'react';
 import { unwrapShareOperationResult } from '@/lib/sharing/share-operation-result';
 import type {
   ChatProjectTemplateDocumentResult,
@@ -7,8 +7,11 @@ import type {
 import type { PipelinePackageRef } from '@canopy/protocol/pipelines';
 import { WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER } from '@canopy/protocol';
 import {
+  SHARE_PANEL_COPY,
   type CapabilityPackageSharePort,
+  type ShareDialogLink,
   type ShareResourceExistingShare,
+  type ShareStopSharing,
   type ShareResourceOutcome,
   type ShareResourceScope,
   type ShareResourceShareInput,
@@ -18,6 +21,7 @@ import {
   createShareLinkResolver,
   resolveSharedSkillUrl,
 } from '@/lib/share-links';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 
 const SHARE_SCOPES: readonly ShareResourceScope[] = [
@@ -47,7 +51,7 @@ function scopeFor(
   return 'public';
 }
 
-/** Common three-audience share flow for a desktop project-template draft. */
+/** The share panel for a desktop project-template draft. */
 export function ShareProjectTemplateModal({
   projectId,
   built,
@@ -132,6 +136,50 @@ export function ShareProjectTemplateModal({
     await window.api.chatProject.revokeTemplateShare({ projectId });
     onRevoked();
   }, [onRevoked, projectId]);
+  // Stop sharing takes the template down; the project stays as it is.
+  const stopSharing = useMemo(
+    (): ShareStopSharing => ({
+      body: SHARE_PANEL_COPY.stopSharingBody(
+        WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER,
+      ),
+      onStop: revoke,
+    }),
+    [revoke],
+  );
+
+  const [existingLink, setExistingLink] = useState<ShareDialogLink | null>(
+    null,
+  );
+  const existingAudience = existing ? scopeFor(existing.audience) : null;
+  const existingExternalId = existing?.externalId;
+  const existingSharePath = existing?.sharePath;
+  useEffect(() => {
+    let cancelled = false;
+    setExistingLink(null);
+    if (existingAudience === null || existingExternalId === undefined)
+      return undefined;
+    void templateLinks
+      .resolveLink(
+        existingAudience === 'public' && existingSharePath !== undefined
+          ? { kind: 'public', sharePath: existingSharePath }
+          : { kind: 'scoped', id: existingExternalId },
+      )
+      .then(
+        (link) => {
+          // Without the cloud base URL the resolver answers a path; reopening
+          // never offers a path-only Copy link.
+          if (!cancelled && /^https?:\/\//.test(link.url))
+            setExistingLink(link);
+        },
+        (error: unknown) => {
+          // No link to show: the panel keeps Copy link disabled.
+          reportClientAppError(error);
+        },
+      );
+    return (): void => {
+      cancelled = true;
+    };
+  }, [existingAudience, existingExternalId, existingSharePath]);
 
   const existingShare = useMemo((): ShareResourceExistingShare | undefined => {
     if (!existing) return undefined;
@@ -155,11 +203,11 @@ export function ShareProjectTemplateModal({
             targetAudience: audience,
           }
         : {}),
-      ...(audience === 'public' && !existing.upToDate
-        ? { publicLinkStale: true }
-        : {}),
+      // The shared copy is pinned to the draft it was published from.
+      unpublishedChanges: !existing.upToDate,
+      ...(existingLink === null ? {} : { link: existingLink }),
     };
-  }, [existing]);
+  }, [existing, existingLink]);
 
   return (
     <DesktopShareResourceDialog
@@ -173,11 +221,8 @@ export function ShareProjectTemplateModal({
         port: packagePort,
         bindingLabelFor: (): null => null,
       }}
-      {...(existingShare ? { existingShare } : {})}
+      {...(existingShare ? { existingShare, stopSharing } : {})}
       share={share}
-      {...(existingShare?.audience === 'public'
-        ? { revokePublicLink: revoke }
-        : {})}
       onClose={onClose}
     />
   );

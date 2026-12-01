@@ -73,6 +73,21 @@ export const CLIENT_FEATURE_FLAGS = {
     ownership: 'both',
     description: 'Personal and organization AI gateway setup.',
   },
+  // On by default (2026-11-29): first run is the split-step dialog. A
+  // LaunchDarkly value still decides once it arrives.
+  canopyDesktopSplitStepOnboarding: {
+    key: 'canopy-desktop-split-step-onboarding',
+    launchDarklyDisabledDefaultValue: true,
+    launchDarklyEnabledUnavailableValue: true,
+    // Off: its agents step offers the cloud account and AI Credits, which a
+    // local-only build has none of; that build keeps the consent screen and
+    // the first-run page.
+    localOnlyDefaultValue: false,
+    // Only the renderer reads it: the dialog is presentation.
+    ownership: 'interface',
+    description:
+      'The split-step first-run onboarding dialog and the macOS Git dialog.',
+  },
   canopyDesktopLabsEarlyAccess: {
     key: 'canopy-desktop-labs-early-access',
     launchDarklyDisabledDefaultValue: 'offered',
@@ -81,11 +96,13 @@ export const CLIENT_FEATURE_FLAGS = {
     ownership: 'both',
     description: 'Availability of the account Early access experiment.',
   },
+  // Compact is the default sidebar style (2026-11-25): `on` turns it on for
+  // everyone without a saved choice; choosing Advanced saves false.
   canopyDesktopLabsSidebar: {
     key: 'canopy-desktop-labs-sidebar',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
+    launchDarklyDisabledDefaultValue: 'on',
+    launchDarklyEnabledUnavailableValue: 'on',
+    localOnlyDefaultValue: 'on',
     ownership: 'core',
     description: 'Availability of the Sidebar experiment.',
   },
@@ -232,8 +249,11 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopLabsBots: {
     key: 'canopy-desktop-labs-bots',
-    // Hidden in both modes until LaunchDarkly serves it.
-    launchDarklyDisabledDefaultValue: 'hidden',
+    // Offered without LaunchDarkly, so development builds and tests list the
+    // Labs row (off until switched on), as canopySharedArtifacts does; hidden
+    // when LaunchDarkly is configured but unavailable, and in local-only
+    // builds, until LaunchDarkly serves it (BOTS-28).
+    launchDarklyDisabledDefaultValue: 'offered',
     launchDarklyEnabledUnavailableValue: 'hidden',
     localOnlyDefaultValue: 'hidden',
     ownership: 'core',
@@ -488,7 +508,7 @@ export const CLIENT_FEATURE_FLAGS = {
     localOnlyDefaultValue: false,
     ownership: 'interface',
     description:
-      'Promotes Cursor out of Labs into Accounts and harness discovery when the Cursor harness gate is also enabled.',
+      'Releases Cursor from Labs: drops the Labs badge on Settings, Providers and adds it to harness discovery when the Cursor harness gate is also enabled.',
   },
   canopyDesktopAntigravityHarness: {
     key: 'canopy-desktop-antigravity-harness',
@@ -506,7 +526,7 @@ export const CLIENT_FEATURE_FLAGS = {
     localOnlyDefaultValue: false,
     ownership: 'interface',
     description:
-      'Promotes Antigravity setup from Labs to Providers when the Antigravity harness gate is also enabled.',
+      'Releases Antigravity from Labs: drops the Labs badge on Settings, Providers when the Antigravity harness gate is also enabled.',
   },
   canopyDesktopCopilotHarness: {
     key: 'canopy-desktop-copilot-harness',
@@ -524,7 +544,7 @@ export const CLIENT_FEATURE_FLAGS = {
     localOnlyDefaultValue: false,
     ownership: 'interface',
     description:
-      'Promotes GitHub Copilot setup out of Labs into Accounts when the Copilot harness gate is also enabled.',
+      'Releases GitHub Copilot from Labs: drops the Labs badge on Settings, Providers when the Copilot harness gate is also enabled.',
   },
   canopyDesktopOpenCodeHarness: {
     key: 'canopy-desktop-opencode-harness',
@@ -542,7 +562,7 @@ export const CLIENT_FEATURE_FLAGS = {
     localOnlyDefaultValue: false,
     ownership: 'interface',
     description:
-      'Promotes OpenCode setup out of Labs into Accounts when the OpenCode harness gate is also enabled.',
+      'Releases OpenCode from Labs: drops the Labs badge on Settings, Providers when the OpenCode harness gate is also enabled.',
   },
   canopyDesktopClaudeTuiWorkers: {
     key: 'canopy-desktop-claude-tui-workers',
@@ -966,6 +986,7 @@ export function isCoreFeatureFlagKey(key: string): key is CoreFeatureFlagKey {
  */
 export type ClientFeatureFlagValues = {
   [CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled.key]: boolean;
+  [CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopLabsEarlyAccess
     .key]: LabsExperimentAvailability;
   [CLIENT_FEATURE_FLAGS.canopyDesktopLabsSidebar
@@ -1191,6 +1212,9 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled
+        .launchDarklyDisabledDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled
@@ -1446,6 +1470,9 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled
         .launchDarklyEnabledUnavailableValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding
+        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled
         .launchDarklyEnabledUnavailableValue,
@@ -1614,6 +1641,9 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
   {
     [CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled.key]:
       CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled.localOnlyDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding
+        .localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsEarlyAccess.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsEarlyAccess.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsSidebar.key]:

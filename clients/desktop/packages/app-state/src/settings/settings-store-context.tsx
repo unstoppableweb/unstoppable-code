@@ -16,6 +16,7 @@ import type {
 } from '@canopy/app-core/settings';
 import type {
   SettingsBootstrap,
+  SettingsPageData,
   SettingsRoute,
 } from '@canopy/protocol/settings';
 import { CLIENT_STORE_DISPOSE } from '../client-store-lifecycle';
@@ -56,6 +57,11 @@ export interface SettingsStoreProviderProps {
    * (`''` for none). Read only when a store is created.
    */
   readonly initialBootstraps?: Readonly<Record<string, SettingsBootstrap>>;
+  /**
+   * Page data the account loaded before, keyed by route key. Read only when a
+   * store is created.
+   */
+  readonly initialPages?: Readonly<Record<string, SettingsPageData>>;
   /** The route Settings opens on. Read only when a store is created. */
   readonly initialRoute?: SettingsRoute | null;
   readonly children: ReactNode;
@@ -71,6 +77,7 @@ export function SettingsStoreProvider({
   accountId,
   storage,
   initialBootstraps,
+  initialPages,
   initialRoute,
   children,
 }: SettingsStoreProviderProps): JSX.Element {
@@ -80,6 +87,7 @@ export function SettingsStoreProvider({
         accountId,
         storage,
         initialBootstraps,
+        initialPages,
         initialRoute,
       }),
     // The initial values seed a new store; changing them alone must not

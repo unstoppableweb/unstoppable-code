@@ -4,9 +4,10 @@
 // Runs in this repository only, against the E2E build (`out-e2e/`) with the
 // seam CANOPY_E2E_SELF_HOST=1, which turns the self-host profile on: the cloud
 // stays on, pointed at CANOPY_E2E_CLOUD_BASE_URL, PostHog, LaunchDarkly and
-// update checks are off, and the egress guard is installed with two origin
-// allowances, the server and the relay origin the server hands out. It is not
-// part of the public export.
+// update checks are off, and the egress guard is installed with three origin
+// allowances: the server, the relay origin the server hands out, and the
+// model-gateway origins the signed-in account record names (CAN-8053). It is
+// not part of the public export.
 //
 // No feature flag override is set for sign-in or Remote Control, so the
 // flags serve what a self-host build serves without LaunchDarkly.
@@ -42,6 +43,11 @@ const RELAY_URL = `wss://${RELAY_HOST}:9443`;
 // show up in the egress log as a host of its own.
 const PLAIN_RELAY_HOST = 'relay-plain.self-host-smoke.invalid';
 const PLAIN_RELAY_URL = `ws://${PLAIN_RELAY_HOST}`;
+// An organization gateway the account record names. Its host does not
+// resolve, so the renderer probe proves a block only through the egress log.
+const GATEWAY_HOST = 'gateway.self-host-smoke.invalid';
+const GATEWAY_URL = `https://${GATEWAY_HOST}:8443/base`;
+const GATEWAY_ORGANIZATION_ID = '8e0b6c1e-4f43-4c5f-9f1b-5c2d7d0a8053';
 const SERVER_HOST = 'server.self-host-smoke.invalid';
 const SERVER_ORIGIN = `https://${SERVER_HOST}:8443`;
 const API_KEY = 'csk_self_host_smoke';
@@ -109,7 +115,12 @@ function probeRenderer(window, url) {
   );
 }
 
-function relayScenario(relayUrl) {
+/**
+ * The relay the server hands out, plus one organization whose `model-gateway`
+ * policy names GATEWAY_URL. The policy must parse as valid
+ * (`org-enforced-parsing.ts`): a rejected one loses its `baseUrl`.
+ */
+function selfHostScenario(relayUrl) {
   return {
     cloud: {
       deviceRelay: {
@@ -117,6 +128,38 @@ function relayScenario(relayUrl) {
         secret: 'self-host-smoke-relay-secret-not-a-real-one',
         userId: 'self-host-smoke-user',
       },
+      organizations: [
+        {
+          id: GATEWAY_ORGANIZATION_ID,
+          name: 'Self-host smoke',
+          role: 'MEMBER',
+        },
+      ],
+      enforcedSettings: [
+        {
+          organizationId: GATEWAY_ORGANIZATION_ID,
+          organizationName: 'Self-host smoke',
+          policies: [
+            {
+              kind: 'model-gateway',
+              baseUrl: GATEWAY_URL,
+              enforced: false,
+              promptCachePassthrough: true,
+              models: [
+                {
+                  id: 'self-host-smoke-model',
+                  gatewayId: 'smoke/model',
+                  label: 'Self-host smoke model',
+                  harness: 'claude',
+                  contextWindow: 200000,
+                  supportedThinkingLevels: [],
+                  toolSchemaProfile: 'standard',
+                },
+              ],
+            },
+          ],
+        },
+      ],
     },
   };
 }
@@ -132,7 +175,7 @@ async function attachEgressLog(testInfo, dataDir) {
   });
 }
 
-test('a self-host build signs in to its server and reaches only the server and the relay it hands out', async ({}, testInfo) => {
+test('a self-host build signs in to its server and reaches only the server, the relay and the gateway it names', async ({}, testInfo) => {
   test.setTimeout(180_000);
   const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'self-host-smoke-'));
   let electronApp;
@@ -140,7 +183,7 @@ test('a self-host build signs in to its server and reaches only the server and t
     await registerScenario(
       DEFAULT_MOCK_BASE_URL,
       API_KEY,
-      relayScenario(RELAY_URL),
+      selfHostScenario(RELAY_URL),
     );
     ({ electronApp } = await launchCanopy({
       userDataDir,
@@ -202,6 +245,10 @@ test('a self-host build signs in to its server and reaches only the server and t
     expect(await probeMain(electronApp, `https://${RELAY_HOST}:9443/`)).toBe(
       'blocked',
     );
+    // 9a. Before sign-in, the organization gateway is not allowed.
+    expect(await probeMain(electronApp, `https://${GATEWAY_HOST}:8443/`)).toBe(
+      'blocked',
+    );
 
     // 3. Sign-in is offered, and succeeds against the server (the mock). The
     // browser half of sign-in runs in the system browser, outside the guard;
@@ -212,6 +259,21 @@ test('a self-host build signs in to its server and reaches only the server and t
     ).toBeVisible();
     await window.keyboard.press('Escape');
     await connectMockCloudAccount(window, API_KEY);
+
+    // 9b. The account record names the organization gateway: its origin is
+    // allowed from main, on its port only, and not over plain http from the
+    // renderer (the log line at the end proves that block).
+    await expect
+      .poll(() => probeMain(electronApp, `https://${GATEWAY_HOST}:8443/`), {
+        timeout: 30_000,
+      })
+      .toBe('not-blocked');
+    expect(await probeMain(electronApp, `https://${GATEWAY_HOST}:8444/`)).toBe(
+      'blocked',
+    );
+    expect(await probeRenderer(window, `http://${GATEWAY_HOST}:8443/`)).toBe(
+      'failed',
+    );
 
     // 6b. Remote Control on: the relay client fetches a token naming the
     // relay origin, and from then on that origin is allowed, on its port only.
@@ -234,7 +296,7 @@ test('a self-host build signs in to its server and reaches only the server and t
     await registerScenario(
       DEFAULT_MOCK_BASE_URL,
       API_KEY,
-      relayScenario(PLAIN_RELAY_URL),
+      selfHostScenario(PLAIN_RELAY_URL),
     );
     await window.evaluate(() =>
       window.api.remoteControl.setAllowIncoming(false),
@@ -257,19 +319,33 @@ test('a self-host build signs in to its server and reaches only the server and t
     await window.evaluate(() =>
       window.api.remoteControl.setAllowIncoming(false),
     );
+
+    // 9c. Sign-out applies a signed-out account: the gateway origin is
+    // blocked again.
+    await window.evaluate(() => window.api.disconnectCanopyCloudAccount());
+    await expect
+      .poll(() => probeMain(electronApp, `https://${GATEWAY_HOST}:8443/`), {
+        timeout: 30_000,
+      })
+      .toBe('blocked');
     await window.waitForTimeout(STARTUP_TASK_SETTLE_MS);
     await closeCanopy(electronApp, userDataDir, { keepUserData: true });
     electronApp = undefined;
 
     // 8. Only the hosts this spec asked for. Nothing tried PostHog,
-    // LaunchDarkly, the releases host or the rejected relay.
+    // LaunchDarkly, the releases host or the rejected relay. The log keeps one
+    // line per host and source, so `node ${GATEWAY_HOST}` is already written by
+    // the 9a probe; the 9c block after sign-out is proven only by its probe
+    // result. `renderer ${GATEWAY_HOST}` is the plain-http probe of 9b.
     expect(
       egressLines(userDataDir),
-      'Electron tried to reach a host other than the canaries and the relay probe; see the attached egress log.',
+      'Electron tried to reach a host other than the canaries and the relay and gateway probes; see the attached egress log.',
     ).toEqual(
       [
+        `node ${GATEWAY_HOST}`,
         `node ${MAIN_CANARY_HOST}`,
         `node ${RELAY_HOST}`,
+        `renderer ${GATEWAY_HOST}`,
         `renderer ${RENDERER_CANARY_HOST}`,
       ].sort(),
     );

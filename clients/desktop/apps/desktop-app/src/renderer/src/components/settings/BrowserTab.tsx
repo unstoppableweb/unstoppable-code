@@ -2,13 +2,8 @@ import { useCallback, useEffect, useState, type JSX } from 'react';
 import { Notice, ToggleSwitch } from '@canopy/ui-shared';
 import type { DefaultBrowserRegistrationStatus } from '@canopy/desktop-shared/types';
 import { BrowserProfilesSettings } from './BrowserProfilesSettings';
-import { BrowserSearchEngineSettings } from './BrowserSearchEngineSettings';
-import {
-  SettingsGroup,
-  SettingsPage,
-  SettingsRow,
-  SettingsSection,
-} from './SettingsLayout';
+import { BrowserSearchEngineRows } from './BrowserSearchEngineSettings';
+import { SettingsPage, SettingsRow } from './SettingsLayout';
 import { useBrowserStore } from '@/stores/browserStore';
 import { brandText } from '@/lib/brand';
 
@@ -159,76 +154,67 @@ export function BrowserTab(): JSX.Element {
     registration === null ? null : registrationGuidance(registration);
 
   return (
-    <SettingsPage
-      title="Browser"
-      description="Choose where links open, which sites the built-in browser can load, and how it searches."
-      dataTestId="settings-tab-browser"
-    >
-      <SettingsSection title="Built-in browser">
-        <SettingsGroup>
-          <SettingsRow
-            label="Open links in the built-in browser"
-            description={`Links you click in ${brandText.appName} open here instead of in another browser. Pull requests always open in another browser.`}
-            htmlFor="settings-browser-open-app-links"
-            control={
-              <ToggleSwitch
-                id="settings-browser-open-app-links"
-                checked={openAppLinks}
-                label="Open links in the built-in browser"
-                dataTestId="settings-browser-open-app-links-in-built-in-browser"
-                disabled={savingAppLinks}
-                onChange={handleToggleAppLinks}
-              />
-            }
-          />
-          <SettingsRow
-            label={`Make ${brandText.appName} your default browser`}
-            description={`Links from other apps, like email, open in ${brandText.appName}.`}
-            htmlFor="settings-browser-use-as-default"
-            control={
-              <ToggleSwitch
-                id="settings-browser-use-as-default"
-                checked={useAsDefault}
-                label={`Make ${brandText.appName} your default browser`}
-                dataTestId="settings-browser-use-as-system-default"
-                disabled={savingDefault}
-                onChange={handleToggleDefault}
-              />
-            }
-          >
-            {/* Under its own switch, like the launch-at-login approval
-                notice: the OS answers after the toggle, and a notice above
-                the group would push the switch the user just used. */}
-            {guidance !== null && (
-              <Notice
-                intent="attention"
-                data-testid="settings-browser-default-guidance"
-              >
-                {guidance}
-              </Notice>
-            )}
-          </SettingsRow>
-          <SettingsRow
-            label="Only allow local sites"
-            description="The built-in browser only loads sites running on this computer."
-            htmlFor="settings-browser-local-servers-only"
-            control={
-              <ToggleSwitch
-                id="settings-browser-local-servers-only"
-                checked={localServersOnly}
-                label="Only allow local sites"
-                dataTestId="settings-browser-local-servers-only"
-                disabled={saving}
-                onChange={handleToggle}
-              />
-            }
-          />
-        </SettingsGroup>
-      </SettingsSection>
-
-      <BrowserSearchEngineSettings />
-
-      <BrowserProfilesSettings />
+    <SettingsPage title="Browser" dataTestId="settings-tab-browser">
+      <BrowserProfilesSettings>
+        <SettingsRow
+          label="Open links in the built-in browser"
+          description={`Links you click in ${brandText.appName} open here instead of in another browser. Pull requests always open in another browser.`}
+          htmlFor="settings-browser-open-app-links"
+          control={
+            <ToggleSwitch
+              id="settings-browser-open-app-links"
+              checked={openAppLinks}
+              label="Open links in the built-in browser"
+              dataTestId="settings-browser-open-app-links-in-built-in-browser"
+              disabled={savingAppLinks}
+              onChange={handleToggleAppLinks}
+            />
+          }
+        />
+        <SettingsRow
+          label={`Make ${brandText.appName} your default browser`}
+          description={`Links from other apps, like email, open in ${brandText.appName}.`}
+          htmlFor="settings-browser-use-as-default"
+          control={
+            <ToggleSwitch
+              id="settings-browser-use-as-default"
+              checked={useAsDefault}
+              label={`Make ${brandText.appName} your default browser`}
+              dataTestId="settings-browser-use-as-system-default"
+              disabled={savingDefault}
+              onChange={handleToggleDefault}
+            />
+          }
+        >
+          {/* Under its own switch, like the launch-at-login approval
+              notice: the OS answers after the toggle, and a notice above
+              the group would push the switch the user just used. */}
+          {guidance !== null && (
+            <Notice
+              intent="attention"
+              data-testid="settings-browser-default-guidance"
+            >
+              {guidance}
+            </Notice>
+          )}
+        </SettingsRow>
+        <SettingsRow
+          label="Only allow local sites"
+          description="The built-in browser only loads sites running on this computer."
+          htmlFor="settings-browser-local-servers-only"
+          control={
+            <ToggleSwitch
+              id="settings-browser-local-servers-only"
+              checked={localServersOnly}
+              label="Only allow local sites"
+              dataTestId="settings-browser-local-servers-only"
+              disabled={saving}
+              onChange={handleToggle}
+            />
+          }
+        />
+        <BrowserSearchEngineRows />
+      </BrowserProfilesSettings>
     </SettingsPage>
   );
 }

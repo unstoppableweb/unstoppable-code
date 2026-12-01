@@ -14,9 +14,11 @@ import {
   KanbanIcon,
   LayoutDashboardIcon,
   RemoteControlIcon,
+  ShareIcon,
   WorkflowsIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { ClaudeLogo } from '@canopy/ui-shared/icons';
+import { ARTIFACTS_PAGE_TITLE } from '../../shared-artifacts/page-labels';
 
 /**
  * Re-exported so hosts get the key union from one import alongside the
@@ -98,6 +100,11 @@ export function getSidebarNavItemDefs(
       key: 'audit',
       label: 'Audit trail',
       icon: <HistoryIcon size={iconSize} />,
+    },
+    'shared-artifacts': {
+      key: 'shared-artifacts',
+      label: ARTIFACTS_PAGE_TITLE,
+      icon: <ShareIcon size={iconSize} />,
     },
     workers: {
       key: 'workers',

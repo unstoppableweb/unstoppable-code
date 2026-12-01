@@ -17,7 +17,10 @@ import {
 } from '@canopy/pipeline-interop/workflow-designer';
 import {
   readWorkflowSplit,
+  readWorkflowRouterInput,
   routerLacksInput,
+  setWorkflowRouterInput,
+  workflowRouterReadsFile,
 } from '@canopy/pipeline-interop/workflow-designer-split';
 import { LoadingSpinner } from '../shared/loading/spinners/LoadingSpinner';
 import { createJobId, type ValidationIssue } from '../../lib/pipelineEditor';
@@ -31,13 +34,39 @@ import {
 } from '@canopy/ui-shared/components';
 import { PipelineReadDetail } from '@canopy/ui-app';
 import {
+  discardSetupDrafts,
+  dropStaleTriggerAsksForDrafts,
+  hasShownPendingWorkflowFields,
   mayRunBuiltinAction,
+  moveSetupDrafts,
+  parkedPendingWorkflowFieldKeys,
+  releaseParkedWorkflowFields,
+  subscribeRevealPendingWorkflowFields,
   SharedPipelineNotice,
+  SplitSetup,
+  TriggerAsksFor,
   WorkflowDesigner,
+  WorkflowDetailsPanel,
   WorkflowTriggerPanel,
+  workflowDesignerStepHeader,
+  type TriggerAsksForModel,
+  type WorkflowDetailsTab,
   type WorkflowTriggerSchedule,
 } from '@canopy/ui-app/workflows';
-import { PipelineDetailPanelShell } from './steps/PipelinePanelPrimitives';
+import type { Pipeline } from '@canopy/execution-engine/types/pipeline';
+import { PipelineIcon, PlayIcon } from '@canopy/ui-shared/icons/AppIcons';
+
+/** Where a step object sits in the workflow, or null when it's gone. */
+function findStepByObject(
+  pipeline: Pipeline,
+  step: object,
+): { readonly jobId: string; readonly stepIndex: number } | null {
+  for (const [jobId, job] of Object.entries(pipeline.jobs)) {
+    const stepIndex = job.steps.findIndex((candidate) => candidate === step);
+    if (stepIndex !== -1) return { jobId, stepIndex };
+  }
+  return null;
+}
 import { useDesignerTrigger } from './useDesignerTrigger';
 import {
   PipelineSettingsPanel,
@@ -51,15 +80,44 @@ import type {
 } from '@/stores/navigationStore';
 import { JobList } from './steps/JobList';
 import { JobDetailPanel } from './steps/JobDetailPanel';
-import { StepDetailPanel, type StepSendAsField } from './steps/StepDetailPanel';
-import { SplitDetailPanel } from './steps/SplitDetailPanel';
+import {
+  StepDetailPanel,
+  type StepDetailSection,
+  type StepSendAsField,
+} from './steps/StepDetailPanel';
+import { routerModelProblem } from '@/lib/designerAgentHarness';
+import { DesignerModelChoice } from './DesignerModelChoice';
+import { DesignerStepSettings } from './DesignerStepSettings';
+import { DesignerStepSetup } from './DesignerStepSetup';
+
+/** Why a router the Designer doesn't draw as paths stays read-only. */
+const ROUTER_LOCK =
+  'Other jobs follow this step’s routes, so change it in YAML.';
 import { PipelineFlowDiagram } from '@/components/pipeline/flow/PipelineFlowDiagram';
 import type { PipelineEditorSession } from './usePipelineEditorSession';
 import { useDesignerEdits } from './useDesignerEdits';
 import type { Selection } from '../../hooks/usePipelineEditor';
 import { workflowJobStructure } from '@canopy/pipeline-interop/workflow-designer-job-edits';
+import {
+  designerCardLines,
+  pipelineRunsWorkflow,
+} from '@/lib/designerCardLines';
+import {
+  runWorkflowCardNames,
+  useReturnCount,
+  useRunnableWorkflows,
+} from '@/lib/runnableWorkflows';
+import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 
 const DEFAULT_DETAIL_WIDTH = 320;
+/**
+ * The Designer's details panel opens wider, as the design has it (CAN-7836),
+ * when the stack keeps room for a whole card beside it; otherwise it opens
+ * at List and Map's width, never narrower than before.
+ */
+const DEFAULT_DESIGNER_DETAIL_WIDTH = 384;
+const MIN_DESIGNER_CANVAS_WIDTH = 352;
 const MIN_DETAIL_WIDTH = 240;
 const MAX_DETAIL_WIDTH = 600;
 
@@ -332,6 +390,16 @@ export interface DesignerTriggerHost {
    * can't tell that nothing needs Run.
    */
   readonly startersKnown: boolean;
+  /**
+   * The page schedule edited in the trigger's panel (CAN-7836 phase 07):
+   * its Setup over the page's draft, saved with the page.
+   */
+  readonly editingSchedule?: {
+    readonly key: string;
+    readonly setup: ReactNode;
+    readonly onDone: () => void;
+    readonly onMore?: () => void;
+  };
 }
 
 /**
@@ -357,26 +425,149 @@ export function PipelineEditorBody({
     editor.setActivePanel('steps');
   }, [editor]);
   const trigger = useDesignerTrigger(editor, designerTrigger, openTrigger);
-  const [detailPanelWidth, setDetailPanelWidth] =
-    useState(DEFAULT_DETAIL_WIDTH);
+  // Each view keeps its own width: the Designer's panel opens at 384 px,
+  // List and Map keep 320 px, and a resize applies to the view it was made in.
+  // A width is null until the person resizes the panel in that view.
+  const [detailPanelWidths, setDetailPanelWidths] = useState<{
+    readonly designer: number | null;
+    readonly other: number | null;
+  }>({ designer: null, other: null });
+  const widthView = editor.mainView === 'designer' ? 'designer' : 'other';
   const [isResizing, setIsResizing] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  // The container mounts only once the draft has loaded, so its width is
+  // observed from the element itself, not from the first render.
+  const [container, setContainer] = useState<HTMLDivElement | null>(null);
+  const attachContainer = useCallback(
+    (element: HTMLDivElement | null): void => {
+      containerRef.current = element;
+      setContainer(element);
+    },
+    [],
+  );
+  const [containerWidth, setContainerWidth] = useState<number | null>(null);
+  useEffect((): (() => void) | undefined => {
+    if (!container || typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver((entries): void => {
+      const width = entries[0]?.contentRect.width;
+      if (width !== undefined) setContainerWidth(Math.round(width));
+    });
+    observer.observe(container);
+    return (): void => observer.disconnect();
+  }, [container]);
+  const designerDefaultWidth =
+    containerWidth === null ||
+    containerWidth - DEFAULT_DESIGNER_DETAIL_WIDTH >= MIN_DESIGNER_CANVAS_WIDTH
+      ? DEFAULT_DESIGNER_DETAIL_WIDTH
+      : DEFAULT_DETAIL_WIDTH;
+  const detailPanelWidth =
+    detailPanelWidths[widthView] ??
+    (widthView === 'designer' ? designerDefaultWidth : DEFAULT_DETAIL_WIDTH);
   const latestWidthRef = useRef(DEFAULT_DETAIL_WIDTH);
+  // The Designer panel's open tab (CAN-7836). The host keeps it, so an edit
+  // that remounts the panel keeps the tab, and moving between cards keeps
+  // it too. It starts on Setup each time the panel opens.
+  const [designerTab, setDesignerTab] = useState<WorkflowDetailsTab>('setup');
+  // A Setup draft left on another card (CAN-7836) holds a save and leaving
+  // the editor while its step is still in the workflow. A save it holds
+  // opens that card on Setup, where the draft shows.
+  const parkedEditorRef = useRef(editor);
+  parkedEditorRef.current = editor;
+  // The trigger's Setup drafts (Asks for rows) are kept under this, for as
+  // long as the editor is open: the trigger is never removed.
+  const [triggerDraftKey] = useState(() => ({}));
+  const openTriggerRef = useRef(trigger.card?.onSelect);
+  openTriggerRef.current = trigger.card?.onSelect;
+  // The trigger's Asks for, as the workflow has it now: none without a
+  // workflow or trigger, as the step drafts above are dropped then too.
+  const asksForModel: TriggerAsksForModel = trigger.asksFor?.model ?? {
+    kind: 'held',
+    reason: '',
+  };
+  const asksForModelRef = useRef(asksForModel);
+  asksForModelRef.current = asksForModel;
+  useEffect(() => {
+    const pipeline = editor.pipeline;
+    // A step that's gone takes its drafts with it, so undo brings it back
+    // without the edit that was left behind.
+    for (const key of parkedPendingWorkflowFieldKeys())
+      if (
+        key !== triggerDraftKey &&
+        (pipeline === null || findStepByObject(pipeline, key) === null)
+      )
+        discardSetupDrafts(key);
+    // The trigger stays, but an Asks for draft typed over a list that has
+    // changed since (undo) goes, with the save it held.
+    dropStaleTriggerAsksForDrafts(triggerDraftKey, asksForModelRef.current);
+  }, [editor.pipeline, triggerDraftKey]);
+  // Closing the editor releases them all: after the open card's Setup has
+  // parked its own draft, which happens in the same unmount.
+  useEffect(
+    () => (): void =>
+      queueMicrotask(() => releaseParkedWorkflowFields(() => false)),
+    [],
+  );
+  useEffect(
+    () =>
+      subscribeRevealPendingWorkflowFields(() => {
+        if (hasShownPendingWorkflowFields()) return;
+        const current = parkedEditorRef.current;
+        const pipeline = current.pipeline;
+        if (pipeline === null) return;
+        for (const key of parkedPendingWorkflowFieldKeys()) {
+          // The trigger's own draft opens the trigger's panel.
+          if (key === triggerDraftKey) {
+            window.setTimeout(() => {
+              current.setMainView('designer');
+              current.setActivePanel('steps');
+              openTriggerRef.current?.();
+              setDesignerTab('setup');
+            }, 0);
+            return;
+          }
+          const at = findStepByObject(pipeline, key);
+          if (at === null) continue;
+          // After the open panel's own reveal, so its tab choice can't
+          // override this one.
+          window.setTimeout(() => {
+            current.setMainView('designer');
+            // Workflow settings hide the steps' panel: back to steps.
+            current.setActivePanel('steps');
+            current.setSelection({ type: 'step', ...at });
+            setDesignerTab('setup');
+          }, 0);
+          return;
+        }
+      }),
+    [triggerDraftKey],
+  );
+  const designerPanelOpen =
+    editor.mainView === 'designer' &&
+    (editor.selection.type !== 'none' || trigger.open);
+  useEffect(() => {
+    if (!designerPanelOpen) setDesignerTab('setup');
+  }, [designerPanelOpen]);
   const [settingsPanelWidth, setSettingsPanelWidth] = useState(
     DEFAULT_SETTINGS_WIDTH,
   );
   const [isResizingSettings, setIsResizingSettings] = useState(false);
 
   // Resize logic: track mouse movement while dragging
-  const updateWidthFromPointer = useCallback((clientX: number): void => {
-    const container = containerRef.current;
-    if (!container) return;
-    const rect = container.getBoundingClientRect();
-    // Panel is on the right side, so width = right edge - mouse X
-    const newWidth = clampWidth(rect.right - clientX);
-    latestWidthRef.current = newWidth;
-    setDetailPanelWidth(newWidth);
-  }, []);
+  const updateWidthFromPointer = useCallback(
+    (clientX: number): void => {
+      const container = containerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      // Panel is on the right side, so width = right edge - mouse X
+      const newWidth = clampWidth(rect.right - clientX);
+      latestWidthRef.current = newWidth;
+      setDetailPanelWidths((current) => ({
+        ...current,
+        [widthView]: newWidth,
+      }));
+    },
+    [widthView],
+  );
 
   const handleResizeMouseDown = useCallback(
     (e: React.MouseEvent): void => {
@@ -497,6 +688,63 @@ export function PipelineEditorBody({
         ? projectWorkflowStack(editor.pipeline)
         : null,
     [editor.pipeline, editor.mainView],
+  );
+  // A Run another workflow card names its workflow as the step's picker
+  // does, by its rules: this computer's saved and bundled workflows, listed
+  // only while the workflow has such a step, and none where the picker
+  // works by reference alone (a packaged workflow, or owners deciding).
+  const runsWorkflows = useMemo(
+    () => editor.pipeline !== null && pipelineRunsWorkflow(editor.pipeline),
+    [editor.pipeline],
+  );
+  // As the step's Setup is told (`packaged` on `DesignerStepSetup`).
+  const packagedWorkflow =
+    triggerFacts?.packageInstalled === true ||
+    editor.pipelineInfo?.distributionMode === 'package';
+  const ownersDecide = useFeatureFlagsStore((state) =>
+    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
+  );
+  const workflowReturns = useReturnCount();
+  const runnableWorkflows = useRunnableWorkflows(
+    workflowReturns,
+    runsWorkflows && !packagedWorkflow && !ownersDecide,
+  );
+  const workflowLabel = useMemo(
+    () =>
+      runWorkflowCardNames(runnableWorkflows, {
+        packaged: packagedWorkflow,
+        ownersDecide,
+      }),
+    [runnableWorkflows, packagedWorkflow, ownersDecide],
+  );
+  // Each card's detail and warning lines (CAN-7836 phase 08): the draft's
+  // validation, as it is now, so they follow each edit. A read-only workflow
+  // shows no warnings.
+  const designerLines = useMemo(
+    () =>
+      editor.pipeline && editor.mainView === 'designer'
+        ? designerCardLines(
+            editor.pipeline,
+            session.readOnly || editor.readonly ? [] : editor.validation,
+            workflowLabel,
+          )
+        : undefined,
+    [
+      editor.pipeline,
+      editor.mainView,
+      editor.validation,
+      editor.readonly,
+      session.readOnly,
+      workflowLabel,
+    ],
+  );
+  // The saved workflow's read view shows the lines, without warnings.
+  const readDesignerLines = useMemo(
+    () =>
+      editor.pipeline && session.readDetailView === 'designer'
+        ? designerCardLines(editor.pipeline, [], workflowLabel)
+        : undefined,
+    [editor.pipeline, session.readDetailView, workflowLabel],
   );
   // In the Designer, only cards it shows as editable open the details panel:
   // a job it shows read-only (a matrix, say) stays out of reach (CAN-4224).
@@ -633,6 +881,7 @@ export function PipelineEditorBody({
             stack={designerStack}
             selection={{ type: 'none' }}
             onClearSelection={(): void => undefined}
+            {...(readDesignerLines ? { cardLines: readDesignerLines } : {})}
             // No card has a panel to open: they show, disabled.
             {...(trigger.card
               ? {
@@ -644,6 +893,9 @@ export function PipelineEditorBody({
                     selected: false,
                     onDismiss: trigger.card.onDismiss,
                     stepEntries: trigger.card.stepEntries,
+                    ...(trigger.card.stepFilters
+                      ? { stepFilters: trigger.card.stepFilters }
+                      : {}),
                   },
                 }
               : {})}
@@ -679,9 +931,283 @@ export function PipelineEditorBody({
     triggerInPanel;
   const showSettingsDrawer = editor.activePanel === 'settings';
 
+  // The panels' bodies, shared by List and Map (each framed in its own
+  // header) and by the Designer's details panel (CAN-7836), which frames
+  // them in its own header and splits a step's fields into its tabs.
+  const inDesigner = editor.mainView === 'designer';
+  const stepPanel = (section?: StepDetailSection): JSX.Element | null =>
+    editor.selection.type === 'step' && !splitInPanel && editor.pipeline ? (
+      <StepDetailPanel
+        framed={!inDesigner}
+        {...(section ? { section } : {})}
+        // One panel per selected step, so nothing typed for
+        // one step carries to the next.
+        key={`${editor.selection.jobId}:${String(editor.selection.stepIndex)}:${editRevision}`}
+        step={
+          editor.pipeline.jobs[editor.selection.jobId]?.steps[
+            editor.selection.stepIndex
+          ]
+        }
+        stepIndex={editor.selection.stepIndex}
+        jobId={editor.selection.jobId}
+        onChange={(step) =>
+          editor.updateStep(
+            editor.selection.type === 'step' ? editor.selection.jobId : '',
+            editor.selection.type === 'step' ? editor.selection.stepIndex : 0,
+            step,
+          )
+        }
+        onClose={() => editor.setSelection({ type: 'none' })}
+        {...(inputValues ? { inputValues } : {})}
+        {...(stepSendAs
+          ? {
+              sendAs: stepSendAs(
+                editor.selection.jobId,
+                editor.selection.stepIndex,
+              ),
+            }
+          : {})}
+        readonly={editor.readonly}
+        {...(editor.mainView === 'designer'
+          ? {
+              onRenameId: (id: string | undefined) =>
+                editor.selection.type === 'step'
+                  ? designerEdits.renameStep(
+                      editor.selection.jobId,
+                      editor.selection.stepIndex,
+                      id,
+                    )
+                  : null,
+            }
+          : {})}
+        {...(selectedRouterInDesigner
+          ? {
+              lockedReason: ROUTER_LOCK,
+            }
+          : {})}
+      />
+    ) : null;
+  const jobPanel = (): JSX.Element | null =>
+    editor.selection.type === 'job' && editor.pipeline ? (
+      <JobDetailPanel
+        framed={!inDesigner}
+        // Undo and redo restore the job under the panel: its
+        // fields start again from what they restored.
+        key={`${editor.selection.jobId}:${String(editor.historyRevision)}`}
+        jobId={editor.selection.jobId}
+        job={editor.pipeline.jobs[editor.selection.jobId]}
+        allJobIds={Object.keys(editor.pipeline.jobs)}
+        onChange={editor.updateJob}
+        onRenameJob={editor.renameJob}
+        onRemove={editor.removeJob}
+        onClose={() => editor.setSelection({ type: 'none' })}
+        readonly={editor.readonly}
+        {...(selectedJobStructure ? { structure: selectedJobStructure } : {})}
+        {...(designerStack !== null &&
+        workflowStackPathJobs(designerStack).has(editor.selection.jobId)
+          ? {
+              conditionLockedReason:
+                'Set by the split this path belongs to. Rename the path in the split’s step.',
+            }
+          : {})}
+      />
+    ) : null;
+  const splitPanel = (): JSX.Element | null => {
+    if (editor.selection.type !== 'step' || !splitInPanel || !editor.pipeline)
+      return null;
+    const routerStep =
+      editor.pipeline.jobs[splitInPanel.jobId]?.steps[
+        splitInPanel.routerStepIndex
+      ];
+    if (routerStep === undefined) return null;
+    const pipeline = editor.pipeline;
+    return (
+      <SplitSetup
+        key={`${editor.selection.jobId}:${String(editor.selection.stepIndex)}:${editRevision}`}
+        fields={{
+          text: readWorkflowRouterInput(routerStep, 'text'),
+          criteria: readWorkflowRouterInput(routerStep, 'criteria'),
+          model: readWorkflowRouterInput(routerStep, 'model'),
+          system_prompt: readWorkflowRouterInput(routerStep, 'system_prompt'),
+        }}
+        fromFile={workflowRouterReadsFile(routerStep)}
+        draftKey={routerStep}
+        paths={splitInPanel.paths}
+        readonly={editor.readonly}
+        missingInput={routerLacksInput(routerStep)}
+        onFieldChange={(key, value) => {
+          // Only that input, and nothing when it reads the same.
+          const step = setWorkflowRouterInput(routerStep, key, value);
+          if (step === routerStep) return;
+          moveSetupDrafts(routerStep, step);
+          editor.updateStep(
+            splitInPanel.jobId,
+            splitInPanel.routerStepIndex,
+            step,
+          );
+        }}
+        onRenamePath={(pathJobId, label) =>
+          designerEdits.renamePath(splitInPanel.jobId, pathJobId, label)
+        }
+        onAddPath={() => {
+          designerEdits.addPath(splitInPanel.jobId);
+        }}
+        onRemovePath={(pathJobId) =>
+          designerEdits.removePath(splitInPanel.jobId, pathJobId)
+        }
+        modelProblem={(model) =>
+          routerModelProblem(pipeline, routerStep.with, model)
+        }
+        renderModelPicker={({ model, select, defaultLabel, disabled }) => (
+          <DesignerModelChoice
+            pipeline={pipeline}
+            model={model}
+            select={select}
+            defaultLabel={defaultLabel}
+            tooltip="Model the split decides with"
+            disabled={disabled}
+          />
+        )}
+      />
+    );
+  };
+  const closeDesignerPanel = (): void => {
+    trigger.close();
+    editor.setSelection({ type: 'none' });
+  };
+  const designerDetails = ((): JSX.Element | null => {
+    if (!inDesigner) return null;
+    if (triggerInPanel && trigger.panel)
+      return (
+        <WorkflowDetailsPanel
+          label="Trigger"
+          eyebrow="Trigger"
+          title={trigger.card?.title ?? 'Trigger'}
+          icon={<PlayIcon size="sm" aria-hidden="true" />}
+          setup={
+            <WorkflowTriggerPanel
+              {...trigger.panel}
+              {...(trigger.asksFor
+                ? {
+                    asksFor: (
+                      <TriggerAsksFor
+                        model={trigger.asksFor.model}
+                        onChange={trigger.asksFor.onChange}
+                        readonly={trigger.asksFor.readonly}
+                        draftKey={triggerDraftKey}
+                        onEditInYaml={() => session.setMainView('raw')}
+                        resolveModelChoice={trigger.asksFor.resolveModelChoice}
+                      />
+                    ),
+                  }
+                : {})}
+            />
+          }
+          tab={designerTab}
+          onTabChange={setDesignerTab}
+          onClose={trigger.close}
+        />
+      );
+    if (editor.selection.type === 'step') {
+      // Named as its card names it: by number, task and title.
+      const header = designerStack
+        ? workflowDesignerStepHeader(
+            designerStack,
+            editor.selection.jobId,
+            editor.selection.stepIndex,
+            {
+              ...(designerEdits.editing
+                ? { editing: designerEdits.editing }
+                : {}),
+              onSelectJob: (jobId: string) =>
+                selectInDesigner({ type: 'job', jobId }),
+            },
+          )
+        : null;
+      const number = header?.number ?? editor.selection.stepIndex + 1;
+      const label = `Step ${String(number)}`;
+      const frame = {
+        label,
+        cardKey: `step:${editor.selection.jobId}:${String(editor.selection.stepIndex)}`,
+        eyebrow: header ? `${String(number)}. ${header.task}` : label,
+        title: header?.title ?? label,
+        icon: header?.icon ?? <PipelineIcon size="sm" aria-hidden="true" />,
+        menuItems: header?.menuItems ?? [],
+        tab: designerTab,
+        onTabChange: setDesignerTab,
+        onClose: closeDesignerPanel,
+      };
+      // A split's routes, action and ID change only through its paths, so
+      // it has no Settings tab with a Step ID (CAN-4224 phase 03).
+      if (splitInPanel)
+        return <WorkflowDetailsPanel {...frame} setup={splitPanel()} />;
+      return (
+        <WorkflowDetailsPanel
+          {...frame}
+          setup={
+            <DesignerStepSetup
+              // One per selected step, as the step panel is.
+              key={`${editor.selection.jobId}:${String(editor.selection.stepIndex)}:${editRevision}`}
+              editor={editor}
+              jobId={editor.selection.jobId}
+              stepIndex={editor.selection.stepIndex}
+              readonly={editor.readonly || selectedRouterInDesigner}
+              fallback={stepPanel('setup')}
+              action={stepPanel('action')}
+              // As the settings panel reads it: the row's package install,
+              // or a schedule's own.
+              packaged={
+                triggerFacts?.packageInstalled === true ||
+                editor.pipelineInfo?.distributionMode === 'package'
+              }
+            />
+          }
+          settings={
+            <>
+              {selectedRouterInDesigner ? (
+                <Notice intent="attention" role="none">
+                  {ROUTER_LOCK}
+                </Notice>
+              ) : null}
+              <DesignerStepSettings
+                // One per selected step, so a draft or refusal never follows
+                // to the next: an insert, move or remove can put another step
+                // at the same position, and undo and redo restore it. A Step
+                // ID or condition edit doesn't count, so typing keeps focus.
+                key={`${editor.selection.jobId}:${String(editor.selection.stepIndex)}:${editRevision}`}
+                editor={editor}
+                designerEdits={designerEdits}
+                jobId={editor.selection.jobId}
+                stepIndex={editor.selection.stepIndex}
+                readonly={editor.readonly || selectedRouterInDesigner}
+              />
+            </>
+          }
+        />
+      );
+    }
+    if (editor.selection.type === 'job') {
+      const job = editor.pipeline?.jobs[editor.selection.jobId];
+      return (
+        <WorkflowDetailsPanel
+          label="Job"
+          cardKey={`job:${editor.selection.jobId}`}
+          eyebrow="Job settings"
+          title={job?.name || editor.selection.jobId}
+          icon={<PipelineIcon size="sm" aria-hidden="true" />}
+          settings={jobPanel()}
+          tab={designerTab}
+          onTabChange={setDesignerTab}
+          onClose={closeDesignerPanel}
+        />
+      );
+    }
+    return null;
+  })();
+
   return (
     // Main content area
-    <div ref={containerRef} className="flex-1 flex overflow-hidden">
+    <div ref={attachContainer} className="flex-1 flex overflow-hidden">
       {/* Primary editor column (jobs/flow/raw + detail panel). Always
           rendered so settings can open as a right-side drawer without
           unmounting the main content. */}
@@ -711,6 +1237,7 @@ export function PipelineEditorBody({
                     editor.setSelection({ type: 'none' });
                   }}
                   onEditInYaml={() => session.setMainView('raw')}
+                  {...(designerLines ? { cardLines: designerLines } : {})}
                   {...(trigger.card
                     ? { trigger: { ...trigger.card, selected: triggerInPanel } }
                     : {})}
@@ -806,135 +1333,13 @@ export function PipelineEditorBody({
                       : undefined
                   }
                 >
-                  {triggerInPanel && trigger.panel ? (
-                    <PipelineDetailPanelShell
-                      title="Trigger"
-                      onClose={trigger.close}
-                    >
-                      <WorkflowTriggerPanel {...trigger.panel} />
-                    </PipelineDetailPanelShell>
-                  ) : null}
-                  {editor.selection.type === 'step' && splitInPanel ? (
-                    <SplitDetailPanel
-                      key={`${editor.selection.jobId}:${String(editor.selection.stepIndex)}:${editRevision}`}
-                      step={
-                        editor.pipeline.jobs[splitInPanel.jobId]?.steps[
-                          splitInPanel.routerStepIndex
-                        ] ?? {}
-                      }
-                      paths={splitInPanel.paths}
-                      readonly={editor.readonly}
-                      missingInput={routerLacksInput(
-                        editor.pipeline.jobs[splitInPanel.jobId]?.steps[
-                          splitInPanel.routerStepIndex
-                        ] ?? {},
-                      )}
-                      onChange={(step) =>
-                        editor.updateStep(
-                          splitInPanel.jobId,
-                          splitInPanel.routerStepIndex,
-                          step,
-                        )
-                      }
-                      onRenamePath={(pathJobId, label) =>
-                        designerEdits.renamePath(
-                          splitInPanel.jobId,
-                          pathJobId,
-                          label,
-                        )
-                      }
-                      onAddPath={() =>
-                        designerEdits.editing?.onAddPath(splitInPanel.jobId)
-                      }
-                      onRemovePath={(pathJobId) =>
-                        designerEdits.editing?.onRemovePath(
-                          splitInPanel.jobId,
-                          pathJobId,
-                        )
-                      }
-                      onClose={() => editor.setSelection({ type: 'none' })}
-                    />
-                  ) : null}
-                  {editor.selection.type === 'step' && !splitInPanel && (
-                    <StepDetailPanel
-                      // One panel per selected step, so nothing typed for
-                      // one step carries to the next.
-                      key={`${editor.selection.jobId}:${String(editor.selection.stepIndex)}:${editRevision}`}
-                      step={
-                        editor.pipeline.jobs[editor.selection.jobId]?.steps[
-                          editor.selection.stepIndex
-                        ]
-                      }
-                      stepIndex={editor.selection.stepIndex}
-                      jobId={editor.selection.jobId}
-                      onChange={(step) =>
-                        editor.updateStep(
-                          editor.selection.type === 'step'
-                            ? editor.selection.jobId
-                            : '',
-                          editor.selection.type === 'step'
-                            ? editor.selection.stepIndex
-                            : 0,
-                          step,
-                        )
-                      }
-                      onClose={() => editor.setSelection({ type: 'none' })}
-                      {...(inputValues ? { inputValues } : {})}
-                      {...(stepSendAs
-                        ? {
-                            sendAs: stepSendAs(
-                              editor.selection.jobId,
-                              editor.selection.stepIndex,
-                            ),
-                          }
-                        : {})}
-                      readonly={editor.readonly}
-                      {...(editor.mainView === 'designer'
-                        ? {
-                            onRenameId: (id: string | undefined) =>
-                              editor.selection.type === 'step'
-                                ? designerEdits.renameStep(
-                                    editor.selection.jobId,
-                                    editor.selection.stepIndex,
-                                    id,
-                                  )
-                                : null,
-                          }
-                        : {})}
-                      {...(selectedRouterInDesigner
-                        ? {
-                            lockedReason:
-                              'Other jobs follow this step’s routes, so change it in YAML.',
-                          }
-                        : {})}
-                    />
-                  )}
-                  {editor.selection.type === 'job' && (
-                    <JobDetailPanel
-                      // Undo and redo restore the job under the panel: its
-                      // fields start again from what they restored.
-                      key={`${editor.selection.jobId}:${String(editor.historyRevision)}`}
-                      jobId={editor.selection.jobId}
-                      job={editor.pipeline.jobs[editor.selection.jobId]}
-                      allJobIds={Object.keys(editor.pipeline.jobs)}
-                      onChange={editor.updateJob}
-                      onRenameJob={editor.renameJob}
-                      onRemove={editor.removeJob}
-                      onClose={() => editor.setSelection({ type: 'none' })}
-                      readonly={editor.readonly}
-                      {...(selectedJobStructure
-                        ? { structure: selectedJobStructure }
-                        : {})}
-                      {...(designerStack !== null &&
-                      workflowStackPathJobs(designerStack).has(
-                        editor.selection.jobId,
-                      )
-                        ? {
-                            conditionLockedReason:
-                              'Set by the split this path belongs to. Rename the path in the split’s step.',
-                          }
-                        : {})}
-                    />
+                  {inDesigner ? (
+                    designerDetails
+                  ) : (
+                    <>
+                      {stepPanel()}
+                      {jobPanel()}
+                    </>
                   )}
                 </Surface>
               </>

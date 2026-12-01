@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, type JSX } from 'react';
+import { useRef, useState, type JSX } from 'react';
 import {
   Button,
   DialogModal,
@@ -148,14 +148,7 @@ export function TeamProjectsCreateDialog({
   const [results, setResults] = useState<CreateOrgProjectOutcome[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<RequestFailure | null>(null);
-  const alive = useRef(true);
   const submitting = useRef(false);
-  useEffect(() => {
-    alive.current = true;
-    return (): void => {
-      alive.current = false;
-    };
-  }, []);
   const submit = async (): Promise<void> => {
     if (submitting.current || growthDisabled || selected.length === 0) return;
     submitting.current = true;
@@ -178,7 +171,10 @@ export function TeamProjectsCreateDialog({
         grants,
         ...(privateMemory ? { privateMemory: true } : {}),
       });
-      if (!alive.current) return;
+      // Applied whether or not the dialog's page is on screen: a desktop
+      // Settings page keeps it mounted while hidden and shows it again, and a
+      // dialog left on Create would invite a second run for the same
+      // repositories.
       setResults(response.results);
       onCreated(
         response.results.flatMap((result) =>
@@ -189,19 +185,18 @@ export function TeamProjectsCreateDialog({
       );
       setStep('outcomes');
     } catch (err) {
-      if (alive.current)
-        setError(
-          requestFailure(
-            err,
-            errorCopy.actionFailure(err, {
-              action: 'create projects',
-              known: GITHUB_PICKER_KNOWN_ERRORS,
-            }),
-          ),
-        );
+      setError(
+        requestFailure(
+          err,
+          errorCopy.actionFailure(err, {
+            action: 'create projects',
+            known: GITHUB_PICKER_KNOWN_ERRORS,
+          }),
+        ),
+      );
     } finally {
       submitting.current = false;
-      if (alive.current) setBusy(false);
+      setBusy(false);
     }
   };
   return (

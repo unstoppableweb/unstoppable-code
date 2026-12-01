@@ -13,6 +13,7 @@ import {
 import {
   CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
   CORE_MUTATION_FENCE_PUBLISH_SCHEMA_REVISION,
+  CORE_MUTATION_FENCE_SCHEMA_REVISIONS,
   CORE_MUTATION_FENCE_STREAM_DEFINITIONS,
   CanopyWorkspaceScopeSchema,
   MUTATION_FENCE_RESERVED_WORKSPACE_IDS,
@@ -754,5 +755,7 @@ export function createMutationFenceModule(
         },
       },
     },
+    // Advertised on the owner's manifest and handshake (protocol rule 5).
+    schemaRevisions: CORE_MUTATION_FENCE_SCHEMA_REVISIONS,
   });
 }

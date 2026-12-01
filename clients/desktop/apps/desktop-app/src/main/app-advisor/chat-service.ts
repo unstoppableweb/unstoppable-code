@@ -1,3 +1,5 @@
+import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind';
+import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
 import { assertOpenCodeSelectionAvailable } from '../opencode/selection';
 import {
   recordPresentationTurn,
@@ -57,7 +59,6 @@ import {
 import { validateId } from '../lib/validation';
 import { buildSubmittedMessageText } from '../lib/chat-submitted-message';
 import { recordChatEventDropped } from '../lib/chat-event-drop-diagnostics';
-import { getAppAdvisorHomeDir } from '../lib/paths';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { isCursorRuntimeAvailable } from '../cursor/runtime-availability';
 import { resolveLaneSubstitutedProviderType } from '../lib/lane-substituted-provider';
@@ -89,18 +90,40 @@ import type { AppAdvisorToolRuntimeSurfaces } from './runtime';
 import { slackTurnGuidanceFor } from './slack-turn-guidance';
 import { APP_ADVISOR_SYSTEM_PROMPT } from './system-prompt';
 import { chatAddressPrompt } from '@canopy/desktop-shared/lib/chat-address-prompt';
-import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
-import { APP_ADVISOR_TOOL_REGISTRY } from '@canopy/desktop-shared/lib/app-advisor-tools';
+import { isBotProjectId, type BotId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_TOOL_REGISTRY,
+  isAppAdvisorMemoryToolKey,
+} from '@canopy/desktop-shared/lib/app-advisor-tools';
+import { isBotsExperimentEnabled } from '../bots/gate';
+import { botMemoryPromptFor } from '../bots/memory-prompt';
+import {
+  bindBotChatMemorySession,
+  botChatTurnGetsMemoryBlock,
+  endBotChatTurn,
+  prepareBotChatMemorySession,
+  recordBotChatDispatchOrigin,
+} from '../bots/memory-session';
+import { composeSubmittedText } from '../memory/memory-context';
 import { stableHash } from '@canopy/desktop-shared/lib/stable-hash';
 import { resolveAgentModelRuntime } from '../agents/agent-model-runtime';
 import { deferredToolsReloadCoordinator } from '../deferred-tools/reload-coordinator';
-import {
-  listWorkEntryIds,
-  resolveWorkEntryForChat,
-} from '../lib/cowork-work-entries';
+import { resolveWorkEntryForChat } from '../lib/cowork-work-entries';
 import { isTerminalRuntimeChatEvent } from '../services/chat-transcript-projector';
 import { resolveAgentAttachmentsDir } from '../lib/agent-attachments';
-import { ensureAppAdvisorHomeScaffold } from '../lib/app-advisor-workspace';
+import { guardBotEntry } from '../bots/bot-entry-guard';
+import {
+  assertBotTurnHomeAvailable,
+  ensureBotTurnHome,
+} from '../bots/bot-home';
+import { readBotTurnPluginSelections } from '../bots/bot-settings';
+import { resolveBotChatStartSelection } from '../agents/agent-default-model';
+import { assertBotChatScope } from '../bots/bot-chat-scope';
+import {
+  resolveBotTurnIdentity,
+  withBotIdentityTurnBlock,
+} from '../bots/identity-block';
+import { stampBotSilentTurn } from '../bots/silent-turn';
 import { getChatStateService } from '../services/chat-state-service';
 import type {
   CanonicalChatAddress,
@@ -245,15 +268,16 @@ function sendAppAdvisorChatEvent(
   }
 }
 
-async function resolveAppAdvisorCwd(): Promise<string> {
+async function resolveAppAdvisorCwd(botId: BotId): Promise<string> {
   // App Advisor is a global assistant that operates the app through tools and
   // actions (each scoped by explicit projectId/worktreeId), not through its
   // process cwd. Pointing the agent's cwd at whatever worktree happens to be
   // selected in the main window leaked that worktree's files/CLAUDE.md/git
   // context into every global session and made sessions non-deterministic.
-  // Always run from the dedicated App Advisor home directory.
-  await ensureAppAdvisorHomeScaffold();
-  return getAppAdvisorHomeDir();
+  // Always run from the Bot's own home, whose AGENTS.md / CLAUDE.md pair is
+  // the instructions every harness reads (BOTS-03): the Orchestrator home
+  // for the default Bot.
+  return ensureBotTurnHome(botId);
 }
 
 type DeferredToolsReloadMetadata = NonNullable<
@@ -306,6 +330,9 @@ function buildPersistedAppAdvisorUserMessage(
       ? { userMessageSource: 'agent' as const }
       : {}),
     ...(request.agentSent ? { agentSent: request.agentSent } : {}),
+    ...(request.contextProjectId === undefined
+      ? {}
+      : { contextProjectId: request.contextProjectId }),
   };
 }
 
@@ -322,10 +349,14 @@ export async function dispatchAppAdvisorChatMessage(
     admissionSignal?: AbortSignal;
   },
 ): Promise<ChatSendMessageDisposition> {
-  // Default Bot only: dispatch through the Orchestrator's singleton chat runtime.
-  if (request.projectId !== APP_ADVISOR_PROJECT_ID) {
-    throw new Error('App Advisor chat must use the App Advisor project id.');
+  // Every Bot dispatches through the Orchestrator chat runtime. A custom Bot
+  // must be active with the `bots` experiment on and a link-free folder
+  // before any turn read; its home is scaffolded (a write) only after the
+  // dispatch is validated and authorized.
+  if (!isBotProjectId(request.projectId)) {
+    throw new Error('App Advisor chat must use a Bot project id.');
   }
+  const turnBotId = await assertBotTurnHomeAvailable(request.projectId);
   if (request.worktreeId === APP_ADVISOR_WORKTREE_ID) {
     throw new Error('App Advisor legacy global chats are read-only.');
   }
@@ -333,6 +364,13 @@ export async function dispatchAppAdvisorChatMessage(
   validateId(request.worktreeId, 'worktreeId');
   validateId(request.chatId, 'chatId');
   validateId(request.userMessageId, 'userMessageId');
+  if (request.contextProjectId !== undefined) {
+    validateId(request.contextProjectId, 'contextProjectId');
+    if (isBotProjectId(request.contextProjectId))
+      throw new Error(
+        'A message project context must be a project, not a Bot.',
+      );
+  }
 
   const presentationOrigin = {
     projectId: request.projectId,
@@ -346,10 +384,9 @@ export async function dispatchAppAdvisorChatMessage(
       ? continuingTurn.source
       : undefined
     : resolvePresentationSource(request, 'user');
-  const entryIds = await listWorkEntryIds(APP_ADVISOR_PROJECT_ID);
-  if (!entryIds.includes(request.worktreeId)) {
-    throw new Error(`Unknown App Advisor Work Entry ${request.worktreeId}.`);
-  }
+  // A Work Entry of this Bot, or a custom Bot's Primary scope naming its
+  // current Primary chat (CAN-7400 F2); never another scope.
+  await assertBotChatScope(request, 'send');
   // A Stop or newer dispatch since admission makes this attempt stale.
   consumeDispatchAuthorization(options.authorization, {
     projectId: request.projectId,
@@ -357,6 +394,12 @@ export async function dispatchAppAdvisorChatMessage(
     chatId: request.chatId,
     userMessageId: request.userMessageId,
   });
+  // The turn's origin for Bot memory admission (R8-D02): only a message the
+  // chat IPC marked as typed in this computer's own window counts as the
+  // person's. Each new turn records its own; a deferred-tools reload
+  // continues the same turn and keeps its origin.
+  if (!request.deferredToolsReloadRequestId)
+    recordBotChatDispatchOrigin(request);
   const resourceGuard =
     await getResourceMonitorService().reserveChatTurnStart();
   let advisorTurnRun: ChatTurnRunHandle | undefined;
@@ -378,8 +421,20 @@ export async function dispatchAppAdvisorChatMessage(
       persistedDispatchMetadata.model !== undefined
         ? persistedDispatchMetadata.model
         : undefined;
+    // A chat that names no model starts on the Default Bot model with the
+    // `bots` experiment on (BOTS-03); with it off, on the Orchestrator's
+    // model exactly as before.
+    const botStart =
+      request.model === undefined &&
+      persistedModel === undefined &&
+      isBotsExperimentEnabled()
+        ? await resolveBotChatStartSelection(preferences, request.projectId)
+        : undefined;
     const selectedModel =
-      request.model ?? persistedModel ?? preferences.appAdvisorModel;
+      request.model ??
+      persistedModel ??
+      botStart?.model ??
+      preferences.appAdvisorModel;
     const laneSubstitutedProviderType = resolveLaneSubstitutedProviderType({
       explicitModel: request.model ?? persistedModel,
       requestedProviderType: request.providerType,
@@ -399,9 +454,13 @@ export async function dispatchAppAdvisorChatMessage(
       (persistedModel !== undefined
         ? persistedDispatchMetadata.thinkingLevel
         : undefined) ??
+      botStart?.thinkingLevel ??
       preferences.appAdvisorThinkingLevel;
+    // A custom Bot's own plugins (its `settings.json`); the default Bot's
+    // stay `appAdvisorPluginSelections`.
     const selectedPluginSelections =
-      request.pluginSelections ?? preferences.appAdvisorPluginSelections;
+      request.pluginSelections ??
+      (await readBotTurnPluginSelections(turnBotId, preferences));
     let activeSession = getActiveSessionInfos(
       request.projectId,
       request.worktreeId,
@@ -442,7 +501,7 @@ export async function dispatchAppAdvisorChatMessage(
       () =>
         resolveAiCreditsScopeOwner({
           kind: 'work',
-          projectId: APP_ADVISOR_PROJECT_ID,
+          projectId: request.projectId,
           worktreeId: request.worktreeId,
           chatId: request.chatId,
         }),
@@ -501,17 +560,52 @@ export async function dispatchAppAdvisorChatMessage(
       request.worktreeId,
       request.chatId,
     );
+    // BOTS-25 phase 02c: a session keeps the memory tools and prompt it
+    // started with. A new provider session captures the `bots` experiment
+    // now; a live one keeps its record, and the same session resumed after
+    // an app restart gets its stored record back while the experiment is on
+    // (R7-D02). A harness without the memory tools (Copilot, OpenCode,
+    // Cursor, Google) gets none of them.
+    const startsNewProviderSession =
+      (request.sdkSessionId === undefined ||
+        laneSubstitutedProviderType !== undefined ||
+        switchesActiveSessionProvider) &&
+      !request.deferredToolsReloadRequestId;
+    const botMemorySession = await prepareBotChatMemorySession({
+      projectId: request.projectId,
+      chatId: request.chatId,
+      startsNewSession: startsNewProviderSession,
+      sdkSessionId: request.sdkSessionId,
+      experimentOn: isBotsExperimentEnabled(),
+      memoryOn: preferences.localMemoryEnabled,
+      // Only the Claude and Codex harnesses register the memory tools; the
+      // paragraph, the block and the tools all follow this one record.
+      executionHarness: authoritativeExecutionHarness,
+    });
+    const botMemoryPrompt = botMemoryPromptFor(botMemorySession);
+    // With the `bots` experiment on, every Bot (the default one included)
+    // gets the shared Bot rules after the base prompt and a generated
+    // identity block at the start of each turn's message (BOTS-05). Off, the
+    // prompt and the message are exactly as before (N1).
+    const botIdentity = await resolveBotTurnIdentity(
+      turnBotId,
+      request.contextProjectId === undefined
+        ? {}
+        : { contextProjectId: request.contextProjectId },
+    );
     const appAdvisorSystemPrompt = [
       APP_ADVISOR_SYSTEM_PROMPT,
+      ...(botIdentity === null ? [] : [botIdentity.systemPrompt]),
       ...(slackTurnGuidance === null ? [] : [slackTurnGuidance]),
+      ...(botMemoryPrompt === null ? [] : [botMemoryPrompt]),
       chatAddressPrompt({
-        botId: APP_ADVISOR_BOT_ID,
+        botId: turnBotId,
         taskId: request.worktreeId,
         chatId: request.chatId,
       }),
     ].join('\n\n');
     const runtime = await resolveAgentModelRuntime({
-      projectId: APP_ADVISOR_PROJECT_ID,
+      projectId: request.projectId,
       model: selectedModel,
       systemPromptAppend: appAdvisorSystemPrompt,
       pluginSelections: selectedPluginSelections,
@@ -560,11 +654,13 @@ export async function dispatchAppAdvisorChatMessage(
         globalInstructionsBlock,
       ) ?? appAdvisorSystemPrompt;
     const observedSystemPromptAppend = systemPromptAppend;
-    const cwd = await resolveAppAdvisorCwd();
+    const cwd = await resolveAppAdvisorCwd(turnBotId);
     const attachmentBaseDir = resolveAgentAttachmentsDir(
       request.projectId,
       request.worktreeId,
     );
+    // A custom Bot's attachments sit in its own home (CAN-7410).
+    await guardBotEntry(request.projectId, [attachmentBaseDir]);
     const visibleSubmittedText = buildSubmittedMessageText({
       text: request.text,
       fileReferences: request.fileReferences,
@@ -575,9 +671,40 @@ export async function dispatchAppAdvisorChatMessage(
       inputMode: request.inputMode,
       pendingSystemInstructions: request.pendingSystemInstructions,
     });
-    const providerSubmittedText = request.hiddenContext?.text
-      ? [request.hiddenContext.text, '', visibleSubmittedText].join('\n')
-      : visibleSubmittedText;
+    // The Bot-first memory block, only in a session that started with the
+    // memory tools and only on a turn the person at this computer started,
+    // the same rule as the tools (R8-D02); resolved once at turn admission
+    // (BOTS-25 phase 02c).
+    const botMemory =
+      botMemorySession.tools &&
+      botChatTurnGetsMemoryBlock({
+        projectId: request.projectId,
+        chatId: request.chatId,
+      })
+        ? await import('../memory/local/prepare')
+            .then(({ prepareBotMemoryContext }) =>
+              prepareBotMemoryContext({
+                userText: request.text,
+                projectId: request.projectId,
+                worktreeId: request.worktreeId,
+              }),
+            )
+            .catch(() => null)
+        : null;
+    // The Bot identity block leads the turn's message (BOTS-05); the hidden
+    // context and the memory block follow it, then the person's text.
+    const providerSubmittedText = withBotIdentityTurnBlock(
+      botMemory
+        ? composeSubmittedText(
+            visibleSubmittedText,
+            request.hiddenContext?.text,
+            botMemory.renderedBlock,
+          )
+        : request.hiddenContext?.text
+          ? [request.hiddenContext.text, '', visibleSubmittedText].join('\n')
+          : visibleSubmittedText,
+      botIdentity,
+    );
 
     if (
       shouldRecreateSessionOnNextTurn(
@@ -610,7 +737,7 @@ export async function dispatchAppAdvisorChatMessage(
     const appAdvisorRuntime = createAppAdvisorToolRuntime(
       options.toolSurfaces,
       {
-        projectId: APP_ADVISOR_PROJECT_ID,
+        projectId: request.projectId,
         worktreeId: request.worktreeId,
         chatId: request.chatId,
       },
@@ -626,11 +753,16 @@ export async function dispatchAppAdvisorChatMessage(
       deferredToolsAllowed,
       codexMultiAgentEnabled: preferences.codexMultiAgentAppAdvisorEnabled,
       codexMaxConcurrentSubagents: preferences.codexMaxConcurrentSubagents,
-      tools: Object.values(APP_ADVISOR_TOOL_REGISTRY).map((tool) => ({
-        key: tool.canonicalKey,
-        claude: tool.claudeToolName,
-        codex: tool.codexToolName,
-      })),
+      // The memory tools are left out so every session's hash is the same
+      // as before BOTS-25 phase 02c; a session's memory tools come from its
+      // start-time record instead.
+      tools: Object.values(APP_ADVISOR_TOOL_REGISTRY)
+        .filter((tool) => !isAppAdvisorMemoryToolKey(tool.canonicalKey))
+        .map((tool) => ({
+          key: tool.canonicalKey,
+          claude: tool.claudeToolName,
+          codex: tool.codexToolName,
+        })),
     });
     const modelConfig = resolveProviderModelConfig(
       executionHarness,
@@ -804,7 +936,7 @@ export async function dispatchAppAdvisorChatMessage(
           providerType,
           executionHarness,
           codexAppServerIdleTimeoutMinutes:
-            preferences.codexAppServerIdleTimeoutMinutes,
+            agentProcessIdleTimeoutMinutes(preferences),
           codexMultiAgentEnabled: preferences.codexMultiAgentAppAdvisorEnabled,
           codexMaxConcurrentSubagents: preferences.codexMaxConcurrentSubagents,
           // Claude and Cursor both rewrite shell commands through the bundled
@@ -819,6 +951,7 @@ export async function dispatchAppAdvisorChatMessage(
           assistantMode: 'app-advisor',
           toolProfileHash,
           appAdvisorRuntime,
+          ...(botMemorySession.tools ? { appAdvisorMemoryTools: true } : {}),
         },
         turnRun.observe(
           (
@@ -835,8 +968,21 @@ export async function dispatchAppAdvisorChatMessage(
             // A deferred-tools continuation clone below cannot carry that metadata.
             const turnRootAcceptance = getTurnRootAcceptance(data);
             if (!isLateAtReceipt) {
-              codexRootThreadId =
-                readCodexRootThreadId(data) ?? codexRootThreadId;
+              const initSessionId = readCodexRootThreadId(data);
+              codexRootThreadId = initSessionId ?? codexRootThreadId;
+              // The provider session's root `system/init` names it (a Claude
+              // session or a Codex thread): a Bot chat session with memory
+              // is stored under it, to keep its memory across a restart.
+              if (
+                initSessionId !== undefined &&
+                isRecord(data) &&
+                typeof data.parent_tool_use_id !== 'string'
+              )
+                void bindBotChatMemorySession({
+                  projectId: request.projectId,
+                  chatId: request.chatId,
+                  providerSessionId: initSessionId,
+                });
             }
             const occurredAt = new Date(Date.now()).toISOString();
             let pickupObservation:
@@ -895,6 +1041,17 @@ export async function dispatchAppAdvisorChatMessage(
             ) {
               continuationSettled = true;
             }
+            // The turn ended: its Bot memory admission ends with it (R8-D02).
+            // A deferred-tools reload continues the same turn and keeps it.
+            if (
+              !isLateAtReceipt &&
+              isRootTerminalChatEventData(data, codexRootThreadId) &&
+              !preserveRemoteControlTimerForDeferredReload
+            )
+              endBotChatTurn({
+                projectId: request.projectId,
+                chatId: request.chatId,
+              });
             const eventData = isRecord(providerEvent) ? providerEvent : null;
             const isStartingPickup = Boolean(
               eventData &&
@@ -990,17 +1147,44 @@ export async function dispatchAppAdvisorChatMessage(
                   return;
                 }
 
+                // A Bot turn's end is checked for `[SILENCE]` on the turn's
+                // committed messages (BOTS-05). A stamped copy keeps the
+                // event's provider-run provenance. Off, the event is unchanged.
+                const turnEvent =
+                  botIdentity !== null &&
+                  eventData !== null &&
+                  isRootTerminalChatEventData(eventData, codexRootThreadId)
+                    ? copyProviderRunProvenance(
+                        eventData,
+                        await stampBotSilentTurn(
+                          eventData,
+                          {
+                            projectId: request.projectId,
+                            worktreeId: request.worktreeId,
+                            chatId: request.chatId,
+                            userMessageId: executionUserMessageId,
+                          },
+                          (target) =>
+                            chatStateService.turnOpeningAndReplies(target),
+                        ),
+                      )
+                    : providerEvent;
                 const ingestResult =
                   await chatStateService.ingestProviderEventWithResult({
                     projectId: request.projectId,
                     worktreeId: request.worktreeId,
                     chatId: request.chatId,
-                    data: providerEvent,
+                    data: turnEvent,
                     mutationId: request.deferredToolsReloadRequestId
                       ? `${request.chatId}:${request.userMessageId}:deferred-reload:${request.deferredToolsReloadRequestId}:provider:${sequence}`
                       : `${request.chatId}:${request.userMessageId}:provider:${sequence}`,
                     providerType,
                     turnUserMessageId: executionUserMessageId,
+                    // A Bot turn's `[SILENCE]` reply is marked in its own
+                    // write, before the turn's end can show it (BOTS-05).
+                    ...(botIdentity !== null
+                      ? { botTurnOpeningMessageId: executionUserMessageId }
+                      : {}),
                   });
                 markPersistenceSettled?.();
                 if (
@@ -1074,7 +1258,7 @@ export async function dispatchAppAdvisorChatMessage(
                   request.projectId,
                   request.worktreeId,
                   request.chatId,
-                  providerEvent,
+                  turnEvent,
                 );
                 sendAppAdvisorChatEvent(
                   options.getMainWindow,
@@ -1082,7 +1266,7 @@ export async function dispatchAppAdvisorChatMessage(
                   request.projectId,
                   request.worktreeId,
                   request.chatId,
-                  providerEvent,
+                  turnEvent,
                   {
                     providerType,
                     model,
@@ -1389,7 +1573,7 @@ export async function dispatchAppAdvisorChatMessage(
     }
     if (session.setCodexAppServerIdleTimeoutMinutes) {
       await session.setCodexAppServerIdleTimeoutMinutes(
-        preferences.codexAppServerIdleTimeoutMinutes,
+        agentProcessIdleTimeoutMinutes(preferences),
       );
     }
     // The last check comes before the Portal frames and the accepted record:
@@ -1509,6 +1693,7 @@ export async function dispatchAppAdvisorChatMessage(
     try {
       turnRun.executeSync(() => {
         session.sendMessage(providerSubmittedText, {
+          userInitiatedTurn: isDirectChatTurn(request, presentationSource),
           userMessageId: request.userMessageId,
           ...(executionHarness === 'opencode' && request.attachmentPaths?.length
             ? {
@@ -1544,6 +1729,8 @@ export async function dispatchAppAdvisorChatMessage(
     return 'dispatched';
   } catch (error) {
     advisorTurnRun?.abandon(error);
+    // A turn that failed to start keeps no Bot memory admission.
+    endBotChatTurn({ projectId: request.projectId, chatId: request.chatId });
     throw error;
   } finally {
     resourceGuard.release();
@@ -1561,6 +1748,8 @@ export interface AppAdvisorSyntheticResultOptions {
   readonly userMessageId?: string;
   /** Caller's session check, for a newer send or wake that projected nothing yet. */
   readonly isCurrent?: () => boolean;
+  /** The stopped chat's Bot project; the default Bot's when absent. */
+  readonly projectId?: string;
 }
 
 /**
@@ -1590,10 +1779,11 @@ export async function emitAppAdvisorSyntheticResultEvent(
   options?: AppAdvisorSyntheticResultOptions,
 ): Promise<void> {
   const fence = options?.fence ?? captureAppAdvisorSyntheticResultFence(chatId);
-  const { entryId } = await resolveWorkEntryForChat(
-    APP_ADVISOR_PROJECT_ID,
-    chatId,
-  );
+  // Emitted for the stopped chat's own Bot, so a custom Bot's view closes it.
+  const projectId = options?.projectId ?? APP_ADVISOR_PROJECT_ID;
+  if (!isBotProjectId(projectId))
+    throw new Error('App Advisor chat must use a Bot project id.');
+  const { entryId } = await resolveWorkEntryForChat(projectId, chatId);
   if (!entryId) {
     return;
   }
@@ -1606,7 +1796,7 @@ export async function emitAppAdvisorSyntheticResultEvent(
   sendAppAdvisorChatEvent(
     surfaces.getMainWindow,
     surfaces.getAppAdvisorWindow,
-    APP_ADVISOR_PROJECT_ID,
+    projectId,
     entryId,
     chatId,
     {

@@ -21,6 +21,30 @@ export interface BrowserProfileBadgeProps {
 }
 
 /**
+ * A profile's color dot on its own, for a Settings row that leads with it:
+ * pass it as the row's `SettingsMarkLabel` mark, so the dot sits centered in
+ * the 16px mark column, in line with the icons of the rows around it, and
+ * the name starts where their labels start. `BrowserProfileBadge` draws the
+ * same dot beside the name everywhere else.
+ */
+export function BrowserProfileDot({
+  color,
+}: {
+  readonly color?: string;
+}): JSX.Element {
+  const dotStyle: CSSProperties | undefined = color
+    ? { backgroundColor: color }
+    : undefined;
+  return (
+    <span
+      aria-hidden="true"
+      className="h-2 w-2 shrink-0 rounded-full bg-accent"
+      style={dotStyle}
+    />
+  );
+}
+
+/**
  * Profile identity mark: a color dot plus the profile name.
  *
  * The dot is the one place a user-chosen color reaches the interface. It is a
@@ -35,9 +59,6 @@ export function BrowserProfileBadge({
   className = '',
   titleSuppressed = false,
 }: BrowserProfileBadgeProps): JSX.Element {
-  const dotStyle: CSSProperties | undefined = color
-    ? { backgroundColor: color }
-    : undefined;
   // The label truncates wherever it is placed, so the full text has to stay
   // reachable on hover. It titles what is actually shown: an unavailable
   // profile reads "Unavailable profile" deliberately, and the tooltip must
@@ -48,11 +69,7 @@ export function BrowserProfileBadge({
       className={`inline-flex min-w-0 items-center gap-1.5 ${className}`}
       title={titleSuppressed ? undefined : label}
     >
-      <span
-        aria-hidden="true"
-        className="h-2 w-2 shrink-0 rounded-full bg-accent"
-        style={dotStyle}
-      />
+      <BrowserProfileDot {...(color ? { color } : {})} />
       <span className="min-w-0 truncate">{label}</span>
     </span>
   );
@@ -75,25 +92,25 @@ export function BrowserProfilePermissions({
   onEnableChange,
   onClearChange,
 }: BrowserProfilePermissionsProps): JSX.Element {
-  // Two rows of the host's settings group: each permission is its own row.
+  // Rows of the host's settings group: each permission is its own row. A
+  // task profile is always open to its task's agents, so that row is left
+  // out instead of shown as a switch nobody can turn.
   return (
     <>
+      {task ? null : (
+        <Permission
+          label="Agents can use this profile"
+          value={allowEnable}
+          disabled={disabled}
+          description="Agents can open new tabs with it. Tabs already open keep working when this is off."
+          onChange={onEnableChange}
+        />
+      )}
       <Permission
-        label="Allow agent to enable this profile"
-        value={task || allowEnable}
-        disabled={disabled || task}
-        description={
-          task
-            ? 'Always enabled for Task profiles.'
-            : 'Agents may open new tabs with this profile. Existing tabs remain usable when this is off.'
-        }
-        onChange={onEnableChange}
-      />
-      <Permission
-        label="Allow agents to clear this profile"
+        label="Agents can clear this profile"
         value={allowClear}
         disabled={disabled}
-        description="Agents may clear browser cache or site data and reset this profile. This is independent of opening tabs."
+        description="Agents can clear its cache and site data, or reset it."
         onChange={onClearChange}
       />
     </>

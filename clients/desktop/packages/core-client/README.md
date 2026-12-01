@@ -283,7 +283,14 @@ turns it on yet.
   runtime is `degraded`. It refuses `version_skew` when only some are served
   or a version differs. When none is served, it refuses `writer_held` if the
   `core.daemon.w5-commit-log` check reports `writer_unavailable`, and otherwise
-  returns `wait`.
+  returns `wait`. An optional `awaited` set, matched the same way, is checked
+  only once every needed operation is accepted: a daemon missing one returns
+  `wait` with `afterWait: 'accept'`, for the host to wait out and then accept.
+- `isAnotherCanopyBuild` is pure. It compares a daemon's `buildVersion` from
+  `client.identity` with the host's own build stamp, the value the host's
+  bundled daemon is stamped with. Same-version operations can still differ
+  between builds, so a host never routes to another build's daemon (CAN-8121).
+  An unknown or blank host build never counts as another.
 - `waitForCanopyDaemonRelease` re-reads only the descriptor until the refused
   PID and start identity stop publishing. It returns whatever replaced them,
   for the caller to probe again. At its bound (default 45 s: a 30 s idle grace,

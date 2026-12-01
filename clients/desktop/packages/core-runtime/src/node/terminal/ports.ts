@@ -245,13 +245,42 @@ export interface TerminalAttachment {
   session: TerminalSession;
 }
 
-export type WorkerTerminalEvent =
+/** A terminal's output position, without its bytes (CAN-8071). */
+export type TerminalOutputProgress = Omit<TerminalOutputEvent, 'data'>;
+
+/** The terminal a status hint names. */
+export type TerminalStatusTarget = Pick<
+  TerminalOutputEvent,
+  'projectId' | 'worktreeId' | 'terminalId'
+>;
+
+/** The events every interface's renderer receives on its own channel. */
+export type WorkerTerminalRendererEvent =
   | { type: 'spawned'; payload: TerminalSession }
   | { type: 'output'; payload: TerminalOutputEvent }
   | { type: 'exit'; payload: TerminalExitEvent }
   | { type: 'runningChanged'; payload: TerminalRunningChangedEvent };
 
+/**
+ * Byte-free status a client reads instead of output (CAN-8071): the first
+ * live output of a terminal's lifetime, a Claude terminal's
+ * user-interrupted status line (Q-D), and, for daemon terminals only,
+ * output progress. In-process terminals derive them from their own output;
+ * daemon terminals from `worker.terminal.events`.
+ */
+export type WorkerTerminalStatusEvent =
+  | { type: 'firstOutput'; payload: TerminalStatusTarget }
+  | { type: 'interruptHint'; payload: TerminalStatusTarget }
+  | { type: 'outputProgress'; payload: TerminalOutputProgress };
+
+export type WorkerTerminalEvent =
+  | WorkerTerminalRendererEvent
+  | WorkerTerminalStatusEvent;
+
 export type WorkerTerminalEventType = WorkerTerminalEvent['type'];
+
+export type WorkerTerminalRendererEventType =
+  WorkerTerminalRendererEvent['type'];
 
 export type WorkerTerminalEventListener = (event: WorkerTerminalEvent) => void;
 

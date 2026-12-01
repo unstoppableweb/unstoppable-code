@@ -100,8 +100,10 @@ export function resolveShareTarget(
   marketplaces: readonly MarketplaceInfo[] | null,
 ): ShareTargetResolution {
   // Saved pipeline locators resolve asynchronously through pipelineDocument;
-  // installed inventory is never authoritative for them.
-  if (target.kind === 'pipeline') return { status: 'unknown' };
+  // installed inventory is never authoritative for them. Artifact sources
+  // (CAN-8018) resolve in main.
+  if (target.kind === 'pipeline' || target.kind === 'artifact')
+    return { status: 'unknown' };
   if (target.kind === 'skill') {
     if (installedSkills === null) return { status: 'unknown' };
     const skill = findInstalledSkill(
@@ -212,8 +214,10 @@ export function shareAudienceForTarget(
   target: ShareTarget,
   inputs: ShareAudienceInputs,
 ): ShareAudienceState {
-  // The pipeline dialog's account-scoped preflight loads its actual audience.
-  if (target.kind === 'pipeline') return { status: 'unknown' };
+  // The pipeline dialog's account-scoped preflight loads its actual audience;
+  // an artifact source's state comes from main's source index (CAN-8018).
+  if (target.kind === 'pipeline' || target.kind === 'artifact')
+    return { status: 'unknown' };
   if (target.kind === 'skill') {
     if (
       inputs.installedSkills === null ||

@@ -5,6 +5,10 @@ import type {
   PreferencesData,
 } from '@canopy/desktop-shared/types';
 import {
+  holdsStoredPreferences,
+  type PreferenceMarkers,
+} from './stored-preference-reads';
+import {
   BUILTIN_INDEX_GLOBS,
   BUILTIN_INDEX_GLOB_IDS,
   type BuiltinIndexGlob,
@@ -20,7 +24,8 @@ type FilesTabPreferencesSnapshot = Pick<
   PreferencesData,
   'fileAutoSave' | 'fileIndexing'
 > &
-  Partial<Pick<PreferencesData, 'fileLabels'>>;
+  Partial<Pick<PreferencesData, 'fileLabels'>> &
+  PreferenceMarkers;
 
 /**
  * Source-of-truth API the tab depends on. Real callers pass the full
@@ -125,6 +130,10 @@ export async function loadFilesTabState(
 ): Promise<FilesTabErrorState | FilesTabReadyState> {
   try {
     const prefs = await api.loadPreferences();
+    // Stand-ins are no answer: the index globs and the labels are each
+    // written whole, and a save built on a stand-in would erase the stored
+    // ones.
+    if (!holdsStoredPreferences(prefs)) return { status: 'error' };
     const fileIndexing = normalizeFileIndexing(prefs.fileIndexing);
     return {
       status: 'ready',

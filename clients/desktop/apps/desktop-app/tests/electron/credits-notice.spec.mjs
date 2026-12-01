@@ -174,7 +174,7 @@ async function openChat({
     await clearScenario(DEFAULT_MOCK_BASE_URL, authKey);
     await externalOpen.close();
   };
-  return { window, app, externalOpen, close };
+  return { window, app, externalOpen, authKey, close };
 }
 
 /** Sign in with a cloud key and announce it, as the account flow does. */
@@ -742,7 +742,7 @@ test.describe('Credits notice', () => {
     }
   });
 
-  test('a signed-out chat at zero credits shows no credits card and keeps the draft on send', async () => {
+  test('a signed-out chat at zero credits keeps its draft through Claude sign-in reconciliation and sends once', async () => {
     test.setTimeout(180_000);
     const cloudKey = `csk_credits_notice_zero_${randomUUID()}`;
     await registerScenario(DEFAULT_MOCK_BASE_URL, cloudKey, {
@@ -775,10 +775,12 @@ test.describe('Credits notice', () => {
       const panel = await showWorktree(window, app);
       const notice = panel.getByTestId('chat-input-no-billing-source-banner');
       const card = panel.getByTestId('chat-input-ai-credits-active');
+      const modelChip = panel.getByTestId('chat-model-picker');
 
       // A settled zero balance can't pay: the notice, never the card.
       await expect(notice).toBeVisible({ timeout: 30_000 });
       await expect(card).toHaveCount(0);
+      await expect(modelChip).toHaveAttribute('data-unavailable', 'true');
 
       // Send keeps the draft and opens the provider list; nothing reaches a
       // provider or the gateway.
@@ -786,16 +788,69 @@ test.describe('Credits notice', () => {
         llm: { steps: [{ text: 'Should never run.', stopReason: 'end_turn' }] },
       });
       const composer = panel.getByRole('textbox').first();
+      const draft = `[${blockedMarker}] Keep going.`;
       await composer.click();
-      await composer.fill(`[${blockedMarker}] Keep going.`);
+      await composer.fill(draft);
       await window.getByRole('button', { name: 'Send message' }).click();
       await expect(window.getByRole('dialog')).toBeVisible({
         timeout: 15_000,
       });
-      await expect(composer).toContainText(blockedMarker);
+      await expect(composer).toHaveText(draft);
       expect(await llmActivity(blockedMarker, 'llmModel:')).toBe(0);
       expect(await llmActivity(blockedMarker, 'llmProxy:')).toBe(0);
       await expect(card).toHaveCount(0);
+
+      // CAN-8108: Connect hands the sign-in to the window, so the list
+      // closes and the sign-in stays open while its status polls re-read
+      // Claude's auth and the notice re-renders behind it.
+      const list = window.getByRole('dialog');
+      await list.getByTestId('provider-choice-action-claude').click();
+      const signInModal = window.getByTestId('auth-login-modal');
+      await expect(signInModal).toBeVisible({ timeout: 15_000 });
+      await expect(window.getByTestId('switch-provider-dialog')).toHaveCount(0);
+      await expect
+        .poll(() =>
+          window
+            .getByRole('dialog', { name: 'Connect Claude' })
+            .evaluate((dialog) => dialog.contains(document.activeElement)),
+        )
+        .toBe(true);
+      // The sign-in's first status read settles; the notice it re-checked
+      // renders again behind it, and the sign-in is still the one open.
+      await expect(
+        signInModal.getByTestId('auth-login-status'),
+      ).not.toContainText('Checking your', { timeout: 15_000 });
+      await expect(notice).toBeVisible({ timeout: 15_000 });
+      await expect(signInModal).toHaveCount(1);
+
+      // Mock signed-in status before dismissal to exercise close-time
+      // reconciliation without completing a real browser sign-in.
+      await registerScenario(DEFAULT_MOCK_BASE_URL, fixture.authKey, {
+        authUsage: { scenario: 'authed-low-usage' },
+      });
+      await window.keyboard.press('Escape');
+      await expect(signInModal).toHaveCount(0);
+      // A sign-in that started and was closed is no launch failure: the
+      // list stays closed.
+      await expect(window.getByTestId('switch-provider-dialog')).toHaveCount(0);
+      await expect(notice).toHaveCount(0, { timeout: 30_000 });
+      await expect(modelChip).not.toHaveAttribute('data-unavailable', 'true');
+      await expect(composer).toHaveText(draft);
+      const nativeBeforeSend = await llmActivity(blockedMarker, 'llmModel:');
+      const proxyBeforeSend = await llmActivity(blockedMarker, 'llmProxy:');
+      expect(nativeBeforeSend).toBe(0);
+      expect(proxyBeforeSend).toBe(0);
+
+      // One explicit Send runs on Claude, not the gateway.
+      await window.getByRole('button', { name: 'Send message' }).click();
+      await expect
+        .poll(async () => llmActivity(blockedMarker, 'llmModel:'), {
+          timeout: 60_000,
+        })
+        .toBe(nativeBeforeSend + 1);
+      expect(await llmActivity(blockedMarker, 'llmProxy:')).toBe(
+        proxyBeforeSend,
+      );
     } finally {
       await fixture.close();
       await clearScenario(DEFAULT_MOCK_BASE_URL, cloudKey);

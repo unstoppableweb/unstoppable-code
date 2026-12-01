@@ -461,7 +461,7 @@ test('first run names T3 Code and OpenCode, and their chats import as history', 
     await app.skipFirstRunImport();
 
     await app.openSettings();
-    await app.openSettingsSection('canopy');
+    await app.openSettingsSection('performance');
     await window.getByTestId('settings-canopy-import-projects-open').click();
     const modal = window.getByTestId('import-projects-modal');
     const list = modal.getByTestId('import-projects-list');

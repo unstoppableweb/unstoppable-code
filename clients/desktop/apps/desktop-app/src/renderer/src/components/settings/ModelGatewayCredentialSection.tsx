@@ -1,12 +1,18 @@
 import { useState, type JSX } from 'react';
 import { Network } from '@canopy/ui-shared/icons/AppIcons';
-import { ProviderStatusDot } from '@canopy/ui-shared/components';
+import { SettingsMarkLabel } from '@canopy/ui-shared/components';
 import type { OrgModelGateway } from '@/hooks/useOrgModelGateway';
+import { modelGatewayCredentialTarget } from '@/lib/model-gateway-credential-target';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { DesktopAiGatewayConnectionKey } from './hosted/DesktopAiGatewayConnectionKey';
 import { SettingsRow } from './SettingsLayout';
 
-/** A member's own connection key, using the same presentation as gateway settings. */
+/**
+ * A member's own connection key for one AI gateway, as a Settings, Providers
+ * row: the gateway's mark in its own column, its name over its state in
+ * words, and the key field. One row per gateway (your own first, then each
+ * organization's), so a key is always for one gateway.
+ */
 export function ModelGatewayCredentialSection({
   gateway,
   personal = false,
@@ -19,27 +25,27 @@ export function ModelGatewayCredentialSection({
   const title = /\bgateway$/i.test(gateway.organizationName.trim())
     ? gateway.organizationName
     : `${gateway.organizationName} gateway`;
+  const models = `${gateway.modelIds.length} ${gateway.modelIds.length === 1 ? 'model' : 'models'}`;
   return (
     <div
-      data-testid="settings-model-gateway-credential"
+      data-testid={modelGatewayCredentialTarget(gateway.organizationId)}
       data-organization-id={gateway.organizationId}
     >
       <SettingsRow
         label={
-          <span className="inline-flex items-center gap-2">
-            <Network size="sm" aria-hidden className="shrink-0 fg-primary" />
-            <span className={REPLAY_MASK_CLASS}>{title}</span>
-            <ProviderStatusDot
-              tone={ready ? 'connected' : 'pending'}
-              label={ready ? 'Connected' : 'Add your API key'}
-              data-testid="model-gateway-key-status"
-            />
-          </span>
-        }
-        description={
-          personal && !ready
-            ? `Add your key to use ${gateway.organizationName} on this computer.`
-            : `${gateway.modelIds.length} ${gateway.modelIds.length === 1 ? 'model' : 'models'}`
+          <SettingsMarkLabel
+            mark={<Network size="md" className="shrink-0 fg-primary" />}
+            title={<span className={REPLAY_MASK_CLASS}>{title}</span>}
+            subtitle={
+              <span data-testid="model-gateway-key-status">
+                {ready
+                  ? models
+                  : personal
+                    ? `Add your key to use ${gateway.organizationName} on this computer.`
+                    : `${models}. Add your API key to use them.`}
+              </span>
+            }
+          />
         }
         control={
           <DesktopAiGatewayConnectionKey

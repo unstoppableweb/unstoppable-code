@@ -434,3 +434,52 @@ describe('CAN-4152 note and prompt IPC deliberate changes', () => {
     },
   );
 });
+
+describe('CAN-4735 durable note and prompt install', () => {
+  it.each(KINDS)(
+    'renames a code $kind onto a 240-character name, leaving only the renamed file',
+    async (channels) => {
+      const seeded = await ipc(channels.save, {
+        projectId: 'code-ws',
+        title: 'Short',
+        content: 'short',
+      });
+      expect(seeded).toMatchObject({ result: { id: 'short' } });
+      const store = join(dataDir, 'workspaces', 'code-ws', channels.folder);
+      expect(existsSync(join(store, 'short.md'))).toBe(true);
+      const long = 'c'.repeat(240);
+      const renamed = await ipc(channels.save, {
+        projectId: 'code-ws',
+        [channels.idKey]: 'short',
+        title: long,
+        content: 'renamed',
+      });
+      expect(renamed).toMatchObject({ result: { id: long } });
+      expect(readdirSync(store).sort()).toEqual(
+        [`${long}.md`, 'index.json'].sort(),
+      );
+    },
+  );
+
+  it.each(KINDS)(
+    'fails a code $kind title over the file name limit at the rename, leaving no file',
+    async (channels) => {
+      const failed = await ipc(channels.save, {
+        projectId: 'code-ws',
+        title: 'a'.repeat(300),
+        content: 'long',
+      });
+      const store = join(dataDir, 'workspaces', 'code-ws', channels.folder);
+      expect(Object.keys(failed)).toEqual(['error']);
+      expect(failed).toHaveProperty(
+        'error.message',
+        expect.stringMatching(
+          new RegExp(
+            `^ENAMETOOLONG: name too long, rename '<root>/data/workspaces/code-ws/${channels.folder}/\\.[0-9a-f-]{36}\\.write-tmp' -> '<root>/data/workspaces/code-ws/${channels.folder}/a{300}\\.md'$`,
+          ),
+        ),
+      );
+      expect(readdirSync(store)).toEqual([]);
+    },
+  );
+});

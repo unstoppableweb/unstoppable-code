@@ -5,6 +5,14 @@ import {
 } from '@canopy/core-runtime/node/code-graph';
 import type { WorkerCodeGraphQueryResult } from '@canopy/protocol/canopy-core';
 import { onDaemonCodeGraphRoute } from '../code-graph/daemon-code-graph-route-context';
+import { guardBotEntry } from '../bots/bot-entry-guard';
+
+/** BOTS-49: a custom Bot's code graph is read only after its entry guard. */
+async function guardCodeGraphScope(scope: {
+  workspaceId: string;
+}): Promise<void> {
+  await guardBotEntry(scope.workspaceId);
+}
 
 /*
  * Registers the worker's code-graph reads (CAN-4150) on the desktop
@@ -34,8 +42,9 @@ export function createWorkerCodeGraphReadAdapter(
   return {
     queries: {
       // A selected agent status read may take the daemon route (CAN-5093).
-      'worker.codeGraph.status.get': (params, context) =>
-        onDaemonCodeGraphRoute(
+      'worker.codeGraph.status.get': async (params, context) => {
+        await guardCodeGraphScope(params.scope);
+        return onDaemonCodeGraphRoute(
           (daemon) =>
             daemon.readCodeGraphScopeInDaemon(
               'worker.codeGraph.status.get',
@@ -43,9 +52,11 @@ export function createWorkerCodeGraphReadAdapter(
             ),
           async () =>
             handlers.queries['worker.codeGraph.status.get'](params, context),
-        ),
+        );
+      },
       // A renderer worktree summary may take the daemon route (CAN-5089).
-      'worker.codeGraph.query': (params, context) => {
+      'worker.codeGraph.query': async (params, context) => {
+        await guardCodeGraphScope(params.scope);
         const inProcess = async (): Promise<WorkerCodeGraphQueryResult> =>
           handlers.queries['worker.codeGraph.query'](params, context);
         return 'kind' in params.scope
@@ -55,11 +66,17 @@ export function createWorkerCodeGraphReadAdapter(
               inProcess,
             );
       },
-      'worker.codeGraph.snapshot.export':
-        handlers.queries['worker.codeGraph.snapshot.export'],
+      'worker.codeGraph.snapshot.export': async (params, context) => {
+        await guardCodeGraphScope(params.scope);
+        return handlers.queries['worker.codeGraph.snapshot.export'](
+          params,
+          context,
+        );
+      },
       // A selected steering language check may take the daemon route (CAN-5093).
-      'worker.codeGraph.languages.validate': (params, context) =>
-        onDaemonCodeGraphRoute(
+      'worker.codeGraph.languages.validate': async (params, context) => {
+        await guardCodeGraphScope(params.scope);
+        return onDaemonCodeGraphRoute(
           (daemon) =>
             daemon.readCodeGraphScopeInDaemon(
               'worker.codeGraph.languages.validate',
@@ -70,11 +87,17 @@ export function createWorkerCodeGraphReadAdapter(
               params,
               context,
             ),
-        ),
+        );
+      },
     },
     instructions: {
-      'worker.codeGraph.snapshot.import':
-        handlers.instructions['worker.codeGraph.snapshot.import'],
+      'worker.codeGraph.snapshot.import': async (params, context) => {
+        await guardCodeGraphScope(params.scope);
+        return handlers.instructions['worker.codeGraph.snapshot.import'](
+          params,
+          context,
+        );
+      },
     },
   };
 }

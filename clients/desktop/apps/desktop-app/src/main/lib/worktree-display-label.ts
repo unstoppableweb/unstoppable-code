@@ -6,6 +6,7 @@ import {
   type GeneratedWorktreeLabelCandidate,
 } from '@canopy/protocol/worktree-display-labels';
 import { isDefaultWorktreeBranchName } from '@canopy/desktop-shared/lib/default-worktree-branch';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { sendToAllWindows } from './window-send';
 import { readWorkspaceWorktrees } from './workspace-persistence';
@@ -25,7 +26,10 @@ export interface WorktreeDisplayLabelContext {
 }
 
 function describeWorktree(worktree: WorktreeData): string {
-  const lines = isDefaultWorktreeBranchName(worktree.branchName, worktree.id)
+  const lines = isDefaultWorktreeBranchName(
+    worktree.branchName,
+    worktreeNameOf(worktree),
+  )
     ? []
     : [`Branch: ${worktree.branchName}`];
   for (const repo of worktree.lastKnownPrStatus?.repos ?? []) {
@@ -49,7 +53,7 @@ export async function readWorktreeDisplayLabelContext(
   const worktrees = await readWorkspaceWorktrees(projectId).catch(
     (): WorktreeData[] => [],
   );
-  const worktree = worktrees.find((row) => row.id === worktreeId);
+  const worktree = worktrees.find((row) => row.uuid === worktreeId);
   if (!worktree) return {};
   const worktreeContext = describeWorktree(worktree);
   const context: WorktreeDisplayLabelContext = worktreeContext

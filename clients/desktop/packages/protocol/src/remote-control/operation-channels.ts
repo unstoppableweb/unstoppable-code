@@ -206,6 +206,10 @@ export const REMOTE_QUERY_CHANNELS = {
     invoke: [C.workEntriesList],
     branches: [
       { when: 'each Orchestrator Work Entry', invoke: [C.chatGetState] },
+      {
+        when: 'a custom Bot on a host that announces Bots: the visible Bots, then its Primary scope',
+        invoke: [C.botsList, C.chatGetState],
+      },
     ],
   },
   'turnFeedback.list': {
@@ -311,7 +315,8 @@ export const REMOTE_QUERY_CHANNELS = {
   },
   // The computer's Add project clones, in memory (CAN-7433).
   'cloneJobs.list': { requires: ['cloneJobs'], invoke: [C.cloneJobsList] },
-  // The installed-item status snapshot; the host takes no argument (CAN-7442).
+  // The installed-item status snapshot (CAN-7442). No argument reads the
+  // host's scope; a single `{ context }` reads that scope (CAN-7860).
   'installedItems.listStatus': {
     requires: ['installedItemStatus'],
     invoke: [C.installedItemsListStatus],
@@ -996,6 +1001,21 @@ export const REMOTE_MEMBER_CHANNELS = {
         when: 'a bounded block page of a delegate row',
         requires: ['delegationBlockReads'],
         invoke: [C.chatReadDelegationBlocks],
+      },
+    ],
+  },
+  /**
+   * The computer's Bot registry (CAN-8299): the visible Bots, and Archive,
+   * Unarchive and the running archive's steps of a custom Bot. Gated at call
+   * time by the host's hello (`features.bots`, `features.botsArchive`), not
+   * by a capability: the client is created before its session opens.
+   */
+  bots: {
+    invoke: [C.botsList],
+    branches: [
+      {
+        when: 'a host that announces Bot archive: Archive, Unarchive and the running archive',
+        invoke: [C.botsArchive, C.botsUnarchive, C.botsArchiveProgress],
       },
     ],
   },

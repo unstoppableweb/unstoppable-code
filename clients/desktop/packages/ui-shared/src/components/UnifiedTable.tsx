@@ -497,8 +497,10 @@ const UnifiedTableRowView = memo(function UnifiedTableRowView({
                     )}
                   </span>
                   {row.description && (
+                    // A block, so the ellipsis cuts it at the cell's edge;
+                    // inline, it ran on over the Source column.
                     <span
-                      className="min-w-0 truncate text-xs fg-secondary pointer-coarse:line-clamp-2 pointer-coarse:whitespace-normal"
+                      className="block min-w-0 truncate text-xs fg-secondary pointer-coarse:line-clamp-2 pointer-coarse:whitespace-normal"
                       title={row.description}
                     >
                       {row.description}

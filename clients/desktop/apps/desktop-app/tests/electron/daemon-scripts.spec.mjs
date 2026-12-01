@@ -36,6 +36,7 @@ import {
   seedDemoWorkspaces,
 } from './demoWorkspaces.mjs';
 import { closeCanopy, launchCanopyApp } from './launchCanopy.mjs';
+import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
 
 test.skip(
   process.platform !== 'darwin',
@@ -72,19 +73,20 @@ function processTable() {
     }));
 }
 
-function scriptRunDir(userDataDir, workspaceId, worktreeId) {
+// Run logs sit under the worktree's storage key, not its ID.
+function scriptRunDir(userDataDir, workspaceId, storageKey) {
   return path.join(
     userDataDir,
     'workspaces',
     workspaceId,
     'script-runs',
-    worktreeId,
+    storageKey,
   );
 }
 
 // Project scripts are keyed `project:<name>` (createScriptKey).
-function runLogMeta(userDataDir, workspaceId, worktreeId, scriptName) {
-  const dir = scriptRunDir(userDataDir, workspaceId, worktreeId);
+function runLogMeta(userDataDir, workspaceId, storageKey, scriptName) {
+  const dir = scriptRunDir(userDataDir, workspaceId, storageKey);
   const stem = createHash('sha256')
     .update(`project:${scriptName}`)
     .digest('hex')
@@ -113,27 +115,12 @@ function runsUnder(args, ancestor) {
   });
 }
 
-// The seed summary carries the worktree's path but not its id; the id is the
-// worktrees.json entry the seeder created at that path.
-function seededWorktreeId(userDataDir, workspace) {
-  const { worktrees } = JSON.parse(
-    readFileSync(
-      path.join(userDataDir, 'workspaces', workspace.id, 'worktrees.json'),
-      'utf8',
-    ),
-  );
-  const id = worktrees.find(
-    (entry) => entry.id === path.basename(workspace.worktreePath),
-  )?.id;
-  if (!id) throw new Error(`No seeded worktree for ${workspace.id}.`);
-  return id;
-}
-
 test.describe('daemon scripts (CAN-5087)', () => {
   let launched;
   let seeded;
   let workspace;
   let worktreeId;
+  let storageKey;
   let owner;
 
   test.beforeEach(async () => {
@@ -146,7 +133,13 @@ test.describe('daemon scripts (CAN-5087)', () => {
       (entry) => entry.type === 'single-repo' && entry.worktreePath,
     );
     if (!workspace) throw new Error('No single-repo demo workspace.');
-    worktreeId = seededWorktreeId(userDataDir, workspace);
+    // The seed summary carries the worktree's path; its row is named after
+    // the checkout folder.
+    ({ id: worktreeId, storageKey } = seededWorktreeIdentity(
+      userDataDir,
+      workspace.id,
+      path.basename(workspace.worktreePath),
+    ));
     const manifestPath = path.join(workspace.worktreePath, 'canopy.json');
     const manifest = existsSync(manifestPath)
       ? JSON.parse(readFileSync(manifestPath, 'utf8'))
@@ -225,7 +218,7 @@ test.describe('daemon scripts (CAN-5087)', () => {
     const meta = runLogMeta(
       userDataDir,
       workspace.id,
-      worktreeId,
+      storageKey,
       'daemon-echo',
     );
     expect(meta?.writer?.pid).toBe(daemonPid(userDataDir));
@@ -248,7 +241,7 @@ test.describe('daemon scripts (CAN-5087)', () => {
     await expect
       .poll(
         () =>
-          runLogMeta(userDataDir, workspace.id, worktreeId, 'daemon-sleep')
+          runLogMeta(userDataDir, workspace.id, storageKey, 'daemon-sleep')
             ?.status,
       )
       .toBe('running');
@@ -256,7 +249,7 @@ test.describe('daemon scripts (CAN-5087)', () => {
     const meta = runLogMeta(
       userDataDir,
       workspace.id,
-      worktreeId,
+      storageKey,
       'daemon-sleep',
     );
     expect(meta?.script?.scriptKey).toBe('project:daemon-sleep');
@@ -284,7 +277,7 @@ test.describe('daemon scripts (CAN-5087)', () => {
     ).toBe(true);
     const daemon = daemonPid(userDataDir);
     expect(
-      runLogMeta(userDataDir, workspace.id, worktreeId, 'daemon-echo')?.writer
+      runLogMeta(userDataDir, workspace.id, storageKey, 'daemon-echo')?.writer
         ?.pid,
     ).toBe(daemon);
     expect(
@@ -298,13 +291,13 @@ test.describe('daemon scripts (CAN-5087)', () => {
     const meta = runLogMeta(
       userDataDir,
       workspace.id,
-      worktreeId,
+      storageKey,
       'daemon-ask',
     );
     expect(meta?.status).toBe('success');
     expect(meta?.writer?.pid).not.toBe(daemon);
     expect(
-      readdirSync(scriptRunDir(userDataDir, workspace.id, worktreeId)).some(
+      readdirSync(scriptRunDir(userDataDir, workspace.id, storageKey)).some(
         (name) => name.includes('.unreadable-'),
       ),
     ).toBe(false);

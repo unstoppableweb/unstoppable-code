@@ -23,6 +23,7 @@ import {
 } from '@canopy/ui-shared/components';
 import {
   AgentSentTitle,
+  useAgentSentBotTint,
   useAgentSentReceivingContext,
   type AgentSentReceivingContext,
 } from '@canopy/ui-shared';
@@ -115,6 +116,7 @@ export const UserBubble = memo(function UserBubble({
   // text, so text-derived presentation never applies to it: its trusted
   // sender marker always shows.
   const agentSent = message.agentSent;
+  const botTint = useAgentSentBotTint(agentSent);
   const steeringRequest = useMemo(() => {
     const textBlockIndex = message.blocks.findIndex(
       (block) => block.type === 'text',
@@ -278,10 +280,13 @@ export const UserBubble = memo(function UserBubble({
             ? 'transcript-row'
             : message.watcherFired || steeringRequest?.variant === 'info'
               ? 'info'
-              : mutedBubble || isAutoResume
-                ? 'muted'
-                : 'default'
+              : botTint
+                ? 'bot'
+                : mutedBubble || isAutoResume
+                  ? 'muted'
+                  : 'default'
         }
+        botColor={botTint}
         header={
           // Plain messages keep an undefined header so the bubble can skip.
           // An agent-sent message has no text-derived presentation, so its

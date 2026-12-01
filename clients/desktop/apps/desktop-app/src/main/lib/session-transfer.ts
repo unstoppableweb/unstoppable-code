@@ -35,8 +35,10 @@ import {
   sep,
 } from 'node:path';
 import { resolveAgentAttachmentsDir } from './agent-attachments';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 import { app, type BrowserWindow } from 'electron';
 import type { SessionExportUploadMetadata } from '@canopy/protocol/session-exports';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { CHAT_CUSTOM_TITLE_MAX_LENGTH } from '@canopy/protocol';
 import { CANOPY_CLOUD_DISPLAY_NAME } from '@canopy/desktop-shared/constants/canopy-cloud';
 import { getResolvedGitExecutableForSpawn } from './git-executable';
@@ -211,6 +213,9 @@ export const SESSION_TRANSFER_FIELD_EXHAUSTIVENESS: Record<
   fileViewMode: true,
   fileDiffContext: true,
   pinned: true,
+  // Stripped: a Primary role is the exporting Bot's instance state; an
+  // imported chat is always ordinary (BOTS-04).
+  role: true,
   planMode: true,
   // Stripped: approval mode/rules are safety-sensitive local state. An
   // exported/imported session should fall back to the destination
@@ -228,6 +233,7 @@ export const SESSION_TRANSFER_FIELD_EXHAUSTIVENESS: Record<
   model: true,
   modelExplicitlyChosen: true,
   billingExplicitlyChosen: true,
+  thinkingLevelExplicit: true,
   defaultStampModel: true,
   providerType: true,
   executionHarness: true,
@@ -236,6 +242,8 @@ export const SESSION_TRANSFER_FIELD_EXHAUSTIVENESS: Record<
   executionHarnessExplicitlyChosen: true,
   pendingPlanExit: true,
   pendingPlanExitRequestId: true,
+  // Stripped: a refused remote approval's restore marker is local bookkeeping.
+  planReviewAdmissionId: true,
   // Stripped with trackedPlanId: plan identity belongs to the source workspace.
   trackedPlanImplementation: true,
   trackedPlanId: true,
@@ -306,6 +314,9 @@ export const SESSION_TRANSFER_FIELD_EXHAUSTIVENESS: Record<
   unread: true,
   // Kept: qualifies `unread` and travels with it.
   unreadMarkedManually: true,
+  // Stripped: counts this computer's marker raises; an imported chat counts
+  // its own.
+  markerRevision: true,
   selectedRepoId: true,
   interfaceMode: true,
   claudeTerminal: true,
@@ -1065,6 +1076,8 @@ export async function exportChatSession(
         request.projectId,
         request.worktreeId,
       );
+      // A custom Bot's attachments sit in its own home (CAN-7410).
+      await guardBotEntry(request.projectId, [attachmentsDir]);
       const paths = Array.from(
         new Set(
           tab.inputDelivery.rows.flatMap(
@@ -1988,8 +2001,8 @@ async function createImportWorktree(args: {
 }): Promise<{ id: string }> {
   const options = {
     workspaceId: args.workspace.id,
-    existingWorktreeIds: args.workspace.worktrees.map(
-      (worktree) => worktree.id,
+    existingWorktreeIds: args.workspace.worktrees.map((worktree) =>
+      worktreeNameOf(worktree),
     ),
     ...(args.existingBranch ? { existingBranch: args.existingBranch } : {}),
   };
@@ -2330,6 +2343,8 @@ async function finalizeImportedSession(args: {
       inspected.workspace.id,
       worktree.id,
     );
+    // A custom Bot's attachments sit in its own home (CAN-7410).
+    await guardBotEntry(inspected.workspace.id, [attachmentsDir]);
     const destinationPath = (sourcePath: string): string => {
       const copied = copiedPaths.get(sourcePath);
       if (copied) return copied;

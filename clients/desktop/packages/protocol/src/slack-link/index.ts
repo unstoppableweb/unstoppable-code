@@ -80,6 +80,11 @@ export const SLACK_DESKTOP_CONNECT_REQUEST_REFUSALS = [
   'invalid_request',
   /** The relay device or install isn't this account's (404). */
   'device_not_found',
+  /**
+   * Too many failed attempts with this key or from this client, refused
+   * before the key lookup (429, CAN-8220). Retry after `Retry-After`.
+   */
+  'rate_limited',
 ] as const;
 
 /** Hosted admission refusals, as `/api/v1/mcp/remotes/pair` answers them. */

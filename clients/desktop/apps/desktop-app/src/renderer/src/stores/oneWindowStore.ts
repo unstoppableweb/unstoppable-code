@@ -7,7 +7,12 @@ import type {
   PreferencesLoadResult,
 } from '@canopy/desktop-shared/types';
 import { subscribePreferencesUpdated } from '@/lib/preferences-events';
-import { readRemoteControlContext } from './remoteControlStore';
+import { isPairedAccountUnconfirmed } from '@/stores/chat/paired-computer/account-generation';
+import {
+  pairedComputerAddress,
+  readRemoteControlContext,
+  useRemoteControlStore,
+} from './remoteControlStore';
 
 /**
  * The window's read of the one-window switch (CAN-7755), Settings → Labs →
@@ -126,6 +131,30 @@ export function refreshOneWindowSwitch(): Promise<void> {
 export function isOneWindowEnabled(): boolean {
   followOneWindowSwitch();
   return useOneWindowStore.getState().enabled;
+}
+
+/**
+ * Whether a paired computer's task may open in this window (CAN-8042): the
+ * switch is on, this computer is signed in, and the computer is paired with
+ * it now. After a sign-out, or for a computer unpaired since, nothing opens
+ * it again, from history or a link. While the signed-in account can't be
+ * confirmed, nothing paired opens either.
+ */
+export function canOpenPairedComputerTask(projectId: string): boolean {
+  return (
+    !isPairedAccountUnconfirmed() && isPairedComputerTaskReachable(projectId)
+  );
+}
+
+/**
+ * The same, leaving the account check aside: whether only an unconfirmed
+ * account stands between the task and opening.
+ */
+export function isPairedComputerTaskReachable(projectId: string): boolean {
+  const deviceId = pairedComputerAddress(projectId)?.deviceId;
+  if (deviceId === undefined || !isOneWindowEnabled()) return false;
+  const { signedIn, hosts } = useRemoteControlStore.getState().state;
+  return signedIn && hosts.some((host) => host.deviceId === deviceId);
 }
 
 /** Subscribes to changes in the one-window switch outside React. */

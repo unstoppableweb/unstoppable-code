@@ -5,6 +5,9 @@
  * creation (7c) will.
  */
 import { isDeepStrictEqual } from 'node:util';
+import type { WorkflowProvenanceAuthor } from '@canopy/protocol/pipelines';
+import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
+import { CONVERSION_SCHEDULE_AUTHOR } from './schedule-provenance';
 import {
   PIPELINE_GRANTS,
   type CanopyCallerDescriptor,
@@ -47,7 +50,6 @@ import { isCoworkWorkspace } from '../lib/workspace-registry';
 import {
   readPipelineLocalMetadata,
   recordUserPipelineOwner,
-  setUserPipelineAgentAuthorIfCurrent,
   withCurrentUserPipelineRevision,
   setUserPipelineChatPluginDefaults,
   setUserPipelineNativeGrant,
@@ -215,6 +217,7 @@ export interface OwnedPipelineReplacement {
 export interface OwnedPipelineInPlace {
   pipelineId: string;
   previous: PipelineData;
+  provenance?: WorkflowProvenanceAuthor;
   /**
    * CAN-5782: a person's revision of a schedule an agent wrote, which keeps
    * the agent author: no grant is minted, so a person's revision never
@@ -440,9 +443,15 @@ async function saveOwnedChatPipelineUnguarded(
         : { owner: { owner, agentAuthor: activity.agentAuthor ?? null } }),
     },
     AUTOMATION_PIPELINE_CALLER,
-    inPlace || activity.agentAuthor
-      ? { author: activity.agentAuthor ?? null, owner }
-      : undefined,
+    {
+      author: activity.agentAuthor ?? null,
+      owner,
+      provenance:
+        inPlace?.provenance ??
+        (activity.agentAuthor
+          ? workflowAuthorForAgentChat(activity.agentAuthor.chat)
+          : CONVERSION_SCHEDULE_AUTHOR),
+    },
   );
   if (!saved.success || !saved.data)
     throw new OwnedChatConversionError(
@@ -475,15 +484,12 @@ async function saveOwnedChatPipelineUnguarded(
         rawContent,
       },
       AUTOMATION_PIPELINE_CALLER,
-      previousAuthor || previousMetadata?.markerWritePending
-        ? {
-            author: previousAuthor ?? null,
-            owner: previousMetadata?.owner,
-            ...(previousMetadata?.markerWritePending && {
-              preservePending: true,
-            }),
-          }
-        : undefined,
+      {
+        author: previousAuthor ?? null,
+        owner: previousMetadata?.owner,
+        preservePending: previousMetadata?.markerWritePending,
+        restoreProvenance: { log: previousMetadata?.workflowProvenance },
+      },
     );
     if (restored.revisionRefused) return;
     if (!restored.success || !restored.data)
@@ -495,17 +501,6 @@ async function saveOwnedChatPipelineUnguarded(
       pipelineId,
       revision,
       () => {
-        if (
-          previousAuthor === undefined &&
-          !previousMetadata?.markerWritePending
-        ) {
-          const cleared = setUserPipelineAgentAuthorIfCurrent(
-            pipelineId,
-            null,
-            { revision },
-          );
-          if (cleared !== 'written' && cleared !== 'unchanged') return false;
-        }
         if (previousMetadata?.owner !== undefined)
           recordUserPipelineOwner(pipelineId, previousMetadata.owner);
         setUserPipelineNativeGrant(
@@ -573,14 +568,6 @@ async function saveOwnedChatPipelineUnguarded(
       pipelineId,
       savedRevision,
       () => {
-        if (!inPlace && activity.agentAuthor === undefined) {
-          const cleared = setUserPipelineAgentAuthorIfCurrent(
-            pipelineId,
-            null,
-            { revision: savedRevision },
-          );
-          if (cleared !== 'written' && cleared !== 'unchanged') return false;
-        }
         recordUserPipelineOwner(pipelineId, owner);
         setUserPipelineOwnerAutomation(pipelineId, activity.id);
         setUserPipelineNativeGrant(pipelineId, grant);

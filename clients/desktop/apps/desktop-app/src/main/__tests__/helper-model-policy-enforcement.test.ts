@@ -134,6 +134,7 @@ it('a policy-blocked Git or pull request text helper never starts a helper run',
   const branchOptions: Parameters<typeof generateAndRenameBranch>[0] = {
     projectId: 'project',
     worktreeId: 'worktree',
+    worktreeName: 'worktree',
     cwd: '/repo',
     userMessage: 'Name the feature',
     branchResult: { matches: true },

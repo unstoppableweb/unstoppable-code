@@ -2,6 +2,7 @@ import { createW5RecordImageReaders } from '@canopy/core-runtime/node/w5/record-
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { StoredDelegation } from '@canopy/desktop-shared/node/delegation/broker';
+import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { FileDelegationStorage } from '@canopy/desktop-shared/node/delegation/storage';
 import {
   APP_ADVISOR_WORKTREE_ID,
@@ -184,7 +185,11 @@ function hasWorkspace(
 }
 
 function indexedScopeDirectory(projectId: string, worktreeId: string): string {
-  return path.join(getWorkspaceDir(projectId), 'worktree-data', worktreeId);
+  return path.join(
+    getWorkspaceDir(projectId),
+    'worktree-data',
+    worktreeStorageKey(projectId, worktreeId),
+  );
 }
 
 function appManagedScopeDirectory(
@@ -229,7 +234,9 @@ async function revalidateIndexedScope(
     persistRemovalCleanup: false,
   });
   if (worktrees.authority !== 'ok') return false;
-  const current = worktrees.worktrees.find((entry) => entry.id === worktreeId);
+  const current = worktrees.worktrees.find(
+    (entry) => entry.uuid === worktreeId,
+  );
   if (!current || current.createdAt !== createdAt) return false;
   try {
     const [scopeInfo, runsInfo] = await Promise.all([
@@ -608,11 +615,11 @@ async function indexedScopeCandidates(
       continue;
     }
     for (const worktree of read.worktrees) {
-      if (!isValidScopeId(worktree.id)) {
+      if (!isValidScopeId(worktree.uuid)) {
         reportFailure();
         continue;
       }
-      const scopeDirectory = indexedScopeDirectory(projectId, worktree.id);
+      const scopeDirectory = indexedScopeDirectory(projectId, worktree.uuid);
       const runsDirectory = path.join(scopeDirectory, 'delegation', 'runs');
       const [scopeRead, runsRead] = await Promise.all([
         readDirectoryIdentity(scopeDirectory),
@@ -630,13 +637,13 @@ async function indexedScopeCandidates(
         runsDirectory,
         scope: {
           projectId,
-          worktreeId: worktree.id,
+          worktreeId: worktree.uuid,
           identity,
           runsDirectory,
           revalidateScope: (): Promise<boolean> =>
             revalidateIndexedScope(
               projectId,
-              worktree.id,
+              worktree.uuid,
               worktree.createdAt,
               workspaceType,
               scopeDirectory,

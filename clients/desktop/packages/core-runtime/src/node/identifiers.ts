@@ -10,12 +10,17 @@ export class IdentifierValidationError extends Error {
 
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 
+/** Whether `value` uses the workspace, worktree and repository id charset. */
+export function isValidId(value: unknown): value is string {
+  return typeof value === 'string' && SAFE_ID_RE.test(value);
+}
+
 /** The workspace, worktree and repository id charset. */
 export function validateId(
   value: unknown,
   label: string,
 ): asserts value is string {
-  if (typeof value !== 'string' || !value || !SAFE_ID_RE.test(value)) {
+  if (!isValidId(value)) {
     throw new IdentifierValidationError(
       `Invalid ${label}: must be lowercase alphanumeric with hyphens`,
     );

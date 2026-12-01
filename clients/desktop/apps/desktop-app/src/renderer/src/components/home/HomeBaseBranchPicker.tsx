@@ -74,8 +74,10 @@ export function HomeBaseBranchPicker(): JSX.Element | null {
     (): BaseBranchPickerWorktree[] =>
       project?.type === 'single-repo'
         ? project.worktrees.map((worktree) => ({
-            id: worktree.id,
+            id: worktree.uuid,
             branchName: worktree.branchName,
+            // A row without a branch shows its name, never its UUID.
+            ...(worktree.branchName ? {} : { label: worktree.displayName }),
           }))
         : [],
     [project],

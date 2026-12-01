@@ -15,7 +15,10 @@ import {
   STANDALONE_CHAT_PROJECT_ID,
   isTerminalBackedInterfaceMode,
 } from '@canopy/desktop-shared/types';
-import { botIdForProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+} from '@canopy/protocol/chat-targets';
 import { isInputLedger } from '@canopy/desktop-shared/chat-input-delivery';
 import { serializeVisibleReadMessage } from '@canopy/desktop-shared/lib/chat-history-serialization';
 import { isUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
@@ -24,6 +27,24 @@ import {
   requireBotWorkspace,
 } from '../project-discovery/bots/registry';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
+import {
+  isBotPrimaryScopeTask,
+  NO_PRIMARY_CHAT_MESSAGE,
+  resolveBotPrimaryAddress,
+} from '../bots/primary-chat';
+import { DiscoveryError } from '../project-discovery/errors';
+import type { BotChatAddress } from '@canopy/desktop-shared/lib/bot-discovery';
+
+async function resolveBotInputAddress(
+  address: BotChatAddress,
+): Promise<BotChatAddress> {
+  await ensureBotRegistryLoaded();
+  requireBotWorkspace(address.botId);
+  const resolved = resolveBotPrimaryAddress(address);
+  if (resolved.kind === 'no_primary')
+    throw new DiscoveryError('not_found', NO_PRIMARY_CHAT_MESSAGE);
+  return resolved.address;
+}
 
 export interface ChatLifecycleTarget {
   projectId: string;
@@ -54,19 +75,32 @@ export async function resolveCanonicalChatAddress(
   }
   const botId = botIdForProjectId(projectId);
   if (botId) {
-    await ensureBotRegistryLoaded?.();
-    const bot = requireBotWorkspace(botId);
-    if (
-      !(await readBotEntries(bot.botId)).some(
-        (entry) => entry.id === target.worktreeId,
-      )
-    )
-      return null;
-    return {
+    const address = await resolveBotInputAddress({
       botId,
       taskId: target.worktreeId,
       chatId: target.chatId,
-    };
+    });
+    if (
+      !isBotPrimaryScopeTask(botId, address.taskId) &&
+      !(await readBotEntries(botId)).some(
+        (entry) => entry.id === address.taskId,
+      )
+    )
+      return null;
+    if (isBotPrimaryScopeTask(botId, address.taskId)) {
+      const snapshot = await readChatWatcherSnapshot({
+        projectId,
+        worktreeId: address.taskId,
+      });
+      if (
+        !snapshot.tabsFile.tabs.some(
+          (tab) => tab.id === address.chatId && tab.kind !== 'file',
+        )
+      )
+        return null;
+    }
+    requireBotWorkspace(botId);
+    return address;
   }
   const context = await resolveAuthorizedChat(
     { projectId, taskId, chatId: target.chatId },
@@ -80,13 +114,16 @@ export async function captureChatWatcherEvidence(
   address: CanonicalChatAddress,
 ): Promise<ChatWatcherEvidence> {
   if ('botId' in address) {
-    await ensureBotRegistryLoaded?.();
-    requireBotWorkspace(address.botId);
+    address = await resolveBotInputAddress(address);
   } else {
     const botId = botIdForProjectId(address.projectId);
     if (botId) {
-      await ensureBotRegistryLoaded?.();
-      requireBotWorkspace(botId);
+      const resolved = await resolveBotInputAddress({
+        botId,
+        taskId: address.taskId,
+        chatId: address.chatId,
+      });
+      if (botId !== APP_ADVISOR_BOT_ID) address = resolved;
     }
   }
   const { requireAuthorizedProject } =
@@ -197,11 +234,14 @@ export function getActiveChatInputProvider(): ActiveChatInputProvider {
           projectId = address.projectId;
           const botId = botIdForProjectId(projectId);
           if (botId) {
-            await ensureBotRegistryLoaded?.();
-            requireBotWorkspace(botId);
+            address = await resolveBotInputAddress({
+              botId,
+              taskId: address.taskId,
+              chatId: address.chatId,
+            });
           }
         } else {
-          await ensureBotRegistryLoaded?.();
+          address = await resolveBotInputAddress(address);
           projectId = requireBotWorkspace(address.botId).projectId;
         }
         const target = {
@@ -213,7 +253,7 @@ export function getActiveChatInputProvider(): ActiveChatInputProvider {
           await import('../project-discovery/runtime-state');
         const state = await readChatWatcherSnapshot(target);
         const tab = state.tabsFile.tabs.find(
-          (candidate) => candidate.id === address.chatId,
+          (candidate) => candidate.id === target.chatId,
         );
         if (!tab) return { state: 'unknown' };
         if (isTerminalBackedInterfaceMode(tab.interfaceMode)) {
@@ -237,12 +277,12 @@ export function getActiveChatInputProvider(): ActiveChatInputProvider {
               return { state: 'unknown' };
           }
           const pending =
-            state.runtimeByChatId[address.chatId]?.queuedMessages?.[0];
+            state.runtimeByChatId[target.chatId]?.queuedMessages?.[0];
           return pending
             ? { state: 'pending', inputId: pending.request.userMessageId }
             : activity;
         }
-        const runtime = state.runtimeByChatId[address.chatId];
+        const runtime = state.runtimeByChatId[target.chatId];
         const observed = runtimeStateFromEvidence(runtime);
         if (
           runtime?.activeTurn &&

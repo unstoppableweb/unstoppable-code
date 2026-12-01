@@ -68,7 +68,7 @@ import {
   getWorktreeSummaryFilePath,
   getWorkspaceWorktreeDir,
 } from './paths';
-import { isErrnoException } from './type-guards';
+import { isErrnoException, isRecord } from './type-guards';
 import { validateId } from './validation';
 import { sendToAllWindows } from './window-send';
 import { isTrackedPlansFile } from './plan-persistence';
@@ -88,6 +88,8 @@ import { readDestructiveRecoveryProtection } from './w5-destructive-recovery';
 import { readWorkEntriesFile } from './cowork-work-entries-file';
 import { isWorkEntryWorkspace } from './workspace-registry';
 import { requestDesktopSessionSnapshotInvalidation } from '../services/desktop-session-snapshot-invalidation';
+import { readWorktreeRowIdentity } from '@canopy/core-runtime/node/w5/worktree-identity';
+import { guardBotEntryPaths, guardBotStorage } from '../bots/bot-entry-guard';
 
 const workspaceMutationLocks = new KeyedAsyncLock();
 const archivedWorkspaceOperationLocks = new KeyedAsyncLock();
@@ -113,17 +115,35 @@ export interface ArchivedContainerCaptureBase {
 function isArchivedContainerManifest(
   value: unknown,
 ): value is ArchivedContainerManifest {
+  if (!isRecord(value)) return false;
+  const originalWorktree = value.originalWorktree;
+  if (isRecord(originalWorktree)) {
+    if (typeof value.projectId !== 'string') return false;
+    const version =
+      'id' in originalWorktree
+        ? 1
+        : 'uuid' in originalWorktree && 'displayName' in originalWorktree
+          ? 2
+          : null;
+    if (version === null) return false;
+    if (
+      readWorktreeRowIdentity(value.projectId, version, originalWorktree) ===
+      null
+    )
+      return false;
+  }
   if (!isArchivedContainerManifestContract(value)) return false;
+  const manifest = value;
   try {
-    validateId(value.id, 'containerId');
-    validateId(value.projectId, 'projectId');
-    if (value.version === 2) {
+    validateId(manifest.id, 'containerId');
+    validateId(manifest.projectId, 'projectId');
+    if (manifest.version === 2) {
       assertArchivedGitStateManifestIdentity({
-        workspaceId: value.projectId,
-        containerId: value.id,
-        workspaceType: value.workspaceType,
-        gitState: value.gitState,
-        allowEmptyRepositories: value.restoreScope === 'workspace-root-only',
+        workspaceId: manifest.projectId,
+        containerId: manifest.id,
+        workspaceType: manifest.workspaceType,
+        gitState: manifest.gitState,
+        allowEmptyRepositories: manifest.restoreScope === 'workspace-root-only',
       });
     }
   } catch {
@@ -279,16 +299,25 @@ export async function beginArchivedContainerCapture(
     managedRepoIds?: readonly string[];
     allowDuringScopeDeletion?: boolean;
     expectedCreatedAt?: string;
+    /**
+     * The worktree captured, when its container is not named by its ID: an
+     * archive a build before UUID IDs began sits under the row's old name.
+     */
+    sourceWorktreeId?: string;
   },
 ): Promise<ArchivedContainerCaptureBase> {
   validateId(projectId, 'projectId');
   validateId(containerId, 'containerId');
+  const sourceWorktreeId = options?.sourceWorktreeId ?? containerId;
+  validateId(sourceWorktreeId, 'worktreeId');
+  const directory = getArchivedContainerDir(projectId, containerId);
+  await guardBotEntryPaths(projectId, [directory]);
   const expectedCreatedAt =
     options?.expectedCreatedAt ?? '1970-01-01T00:00:00.000Z';
   if (options?.expectedCreatedAt) {
     await assertArchivedContainerSourceGeneration(
       projectId,
-      containerId,
+      sourceWorktreeId,
       options.expectedCreatedAt,
     );
   }
@@ -300,19 +329,18 @@ export async function beginArchivedContainerCapture(
   try {
     await getAppAdvisorWatcherService().cancelLocalScope(
       projectId,
-      containerId,
+      sourceWorktreeId,
     );
     // Lazy to break the archived-container/chat-state initialization cycle:
     // chat-state cleanup and archive capture call back into this module.
     const { getChatStateService } =
       await import('../services/chat-state-service');
-    await prepareEntryCostArchive(projectId, containerId);
+    await prepareEntryCostArchive(projectId, sourceWorktreeId);
     costPrepared = true;
     // captureStorageScope flushes under the same lease as the copy. A separate
     // pre-flush would reject retries after source deletion, even when a durable
     // capture already holds the complete transcript.
     return await withWorkspaceMutationLock(projectId, async () => {
-      const directory = getArchivedContainerDir(projectId, containerId);
       let hasCommittedManifest = true;
       try {
         await readManifestFile(projectId, containerId);
@@ -327,7 +355,7 @@ export async function beginArchivedContainerCapture(
 
       const captured = archivedChatStorage(projectId, containerId);
       await getChatStateService().captureStorageScope(
-        { projectId, worktreeId: containerId },
+        { projectId, worktreeId: sourceWorktreeId },
         captured,
         options?.allowDuringScopeDeletion === true,
         async (source, destination) => {
@@ -348,15 +376,26 @@ export async function beginArchivedContainerCapture(
       );
       const capturedState = await new ChatStateV2Backend(captured).state();
 
-      const summarySource = getWorktreeSummaryFilePath(projectId, containerId);
+      const summarySource = getWorktreeSummaryFilePath(
+        projectId,
+        sourceWorktreeId,
+      );
       const trackedPlansSource = getTrackedPlansFilePath(
         projectId,
-        containerId,
+        sourceWorktreeId,
       );
       const attachmentsSource = getWorktreeAttachmentsDir(
         projectId,
-        containerId,
+        sourceWorktreeId,
       );
+      // BOTS-49: copying out of a custom Bot's folder needs an active Bot,
+      // and no source may reach through a link. A source outside the Bot
+      // folder (the tracked plans file) is unchanged.
+      await guardBotEntryPaths(projectId, [
+        summarySource,
+        trackedPlansSource,
+        attachmentsSource,
+      ]);
       await runArchiveIoRequest({
         version: 1,
         type: 'copy-payload',
@@ -400,7 +439,7 @@ export async function beginArchivedContainerCapture(
         },
       });
       // Cost is optional: its own request, so a failure leaves the archive whole.
-      const costSource = getEntryCostDir(projectId, containerId);
+      const costSource = getEntryCostDir(projectId, sourceWorktreeId);
       await captureEntryCostArchive(() =>
         runArchiveIoRequest({
           version: 1,
@@ -430,7 +469,7 @@ export async function beginArchivedContainerCapture(
 
       if (options?.captureWorkspaceRootFiles) {
         await captureArchivedWorkspaceRootPayload({
-          source: getWorkspaceWorktreeDir(projectId, containerId),
+          source: getWorkspaceWorktreeDir(projectId, sourceWorktreeId),
           destination: getArchivedContainerWorkspaceRootDir(
             projectId,
             containerId,
@@ -466,7 +505,7 @@ export async function beginArchivedContainerCapture(
       if (options?.expectedCreatedAt) {
         await assertArchivedContainerSourceGeneration(
           projectId,
-          containerId,
+          sourceWorktreeId,
           options.expectedCreatedAt,
         );
       }
@@ -484,11 +523,11 @@ export async function beginArchivedContainerCapture(
   } catch (error) {
     await getAppAdvisorWatcherService().releaseLocalScopeFence(
       projectId,
-      containerId,
+      sourceWorktreeId,
     );
     throw error;
   } finally {
-    if (costPrepared) await finishEntryCostArchive(projectId, containerId);
+    if (costPrepared) await finishEntryCostArchive(projectId, sourceWorktreeId);
   }
 }
 
@@ -525,6 +564,9 @@ export async function commitArchivedContainer(
       manifest.projectId,
       manifest.id,
     );
+    // A custom Bot's archives sit in its folder (CAN-7448): every manifest
+    // write (capture, lock, recovery, disk usage) runs the Bot storage guard.
+    await guardBotStorage(manifest.projectId, [filePath]);
     const tempPath = join(dirname(filePath), `.container-${randomUUID()}.tmp`);
     await mkdir(dirname(filePath), { recursive: true });
     try {
@@ -553,6 +595,21 @@ async function readManifestFile(
     parsed.id !== containerId
   ) {
     throw new Error(`Invalid archived container manifest: ${filePath}`);
+  }
+  const originalWorktree = parsed.originalWorktree;
+  if (originalWorktree !== undefined) {
+    const row: Record<string, unknown> = Object.fromEntries(
+      Object.entries(originalWorktree),
+    );
+    const version =
+      'id' in row ? 1 : 'uuid' in row && 'displayName' in row ? 2 : null;
+    if (version === null)
+      throw new Error(`Invalid archived worktree identity: ${filePath}`);
+    const identity = readWorktreeRowIdentity(projectId, version, row);
+    if (identity === null)
+      throw new Error(`Invalid archived worktree identity: ${filePath}`);
+    Object.assign(originalWorktree, identity);
+    Reflect.deleteProperty(originalWorktree, 'id');
   }
   // Archives made before the internal data-root migration still record the
   // old root; every reader sees their repository paths on the current root.
@@ -1037,6 +1094,9 @@ async function purgeArchivedContainerWithoutOperationLock(
 ): Promise<boolean> {
   const discard = options?.discard;
   const directory = getArchivedContainerDir(projectId, containerId);
+  // Nothing of a custom Bot's archive is removed through a link, or for a Bot
+  // that is gone or hidden by Labs (CAN-7448). An archived Bot passes.
+  await guardBotStorage(projectId, [directory]);
   let manifest: ArchivedContainerManifest;
   try {
     manifest = await readManifestFile(projectId, containerId);

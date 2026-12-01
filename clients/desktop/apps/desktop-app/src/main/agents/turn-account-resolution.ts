@@ -1,3 +1,4 @@
+import { SHARED_ARTIFACT_SITE_GUIDANCE } from '@canopy/protocol/shared-artifacts';
 import type { ChatSendAutomationDispatch } from '@canopy/desktop-shared/types';
 import type { AgentSessionOptions } from './types';
 
@@ -19,7 +20,12 @@ export interface AutomationTurnFacts {
  */
 export function turnAccountResolution(
   turn: AutomationTurnFacts,
-): Pick<AgentSessionOptions, 'accountResolution' | 'sharedConnectionWrites'> {
+): Pick<
+  AgentSessionOptions,
+  | 'accountResolution'
+  | 'sharedConnectionWrites'
+  | 'artifactRepublishAutomationId'
+> {
   if (
     turn.automationDispatch === undefined &&
     turn.automationName === undefined
@@ -28,9 +34,14 @@ export function turnAccountResolution(
   // Its project's shared connections answer it with a scheduled claim
   // (CAN-6252), limited to the writes its automation allowed.
   const writes = turn.automationDispatch?.sharedConnectionWrites;
+  // CAN-8019: only the automation's own send carries its republish context.
+  const republish = turn.automationDispatch?.artifactRepublishAutomationId;
   return {
     accountResolution: 'unattended',
     ...(writes === undefined ? {} : { sharedConnectionWrites: writes }),
+    ...(republish === undefined
+      ? {}
+      : { artifactRepublishAutomationId: republish }),
   };
 }
 
@@ -61,15 +72,57 @@ export function unattendedPluginOptions(
 export function accountResolutionSignature(
   opts: Pick<
     AgentSessionOptions,
-    'accountResolution' | 'sharedConnectionWrites'
+    | 'accountResolution'
+    | 'sharedConnectionWrites'
+    | 'artifactRepublishAutomationId'
   >,
 ): string {
   if (opts.accountResolution !== 'unattended') return '';
+  // CAN-8019: a session holding one automation's republish grant never
+  // serves a person's turn or another automation's.
+  const republish =
+    opts.artifactRepublishAutomationId === undefined
+      ? ''
+      : `@republish:${JSON.stringify(opts.artifactRepublishAutomationId)}`;
   // Two automations with different allowed writes never share a session.
   const writes = opts.sharedConnectionWrites;
-  if (writes === undefined) return '@unattended';
+  if (writes === undefined) return `@unattended${republish}`;
   const canonical = Object.keys(writes)
     .sort()
     .map((id) => [id, [...(writes[id] ?? [])].sort()]);
-  return `@unattended:${JSON.stringify(canonical)}`;
+  return `@unattended:${JSON.stringify(canonical)}${republish}`;
+}
+
+/**
+ * CAN-8019 (A3): the host-written note a turn holding an automation's
+ * republish grant gets, so its agent knows the action. It is constant: no
+ * artifact title (text another editor can change) or id reaches the prompt,
+ * and the session signature already separates these turns.
+ */
+export const ARTIFACT_REPUBLISH_RUN_NOTE = `This turn runs a local automation that keeps one shared artifact updated. To publish new content to it, dispatch the shared_artifact.republish action with a source: a visual you showed in this chat or a file in this workspace. The automation already chose the artifact, so omit artifactId. If nothing changed, it publishes nothing. ${SHARED_ARTIFACT_SITE_GUIDANCE}`;
+
+/** A turn's system prompt append with the republish note when it holds the grant. */
+export function withArtifactRepublishRunNote(
+  append: string | undefined,
+  opts: Pick<AgentSessionOptions, 'artifactRepublishAutomationId'>,
+): string | undefined {
+  if (opts.artifactRepublishAutomationId === undefined) return append;
+  return append
+    ? `${append}\n\n${ARTIFACT_REPUBLISH_RUN_NOTE}`
+    : ARTIFACT_REPUBLISH_RUN_NOTE;
+}
+
+/**
+ * CAN-8019: the route and tool-runtime member a turn's session hands the
+ * `shared_artifact.republish` port, from host-only session options. Every
+ * provider's main session registration spreads this, so an automation's own
+ * turn carries its automation and nothing else does; delegated children
+ * register their own routes without it.
+ */
+export function artifactRepublishRuntimeFields(
+  opts: Pick<AgentSessionOptions, 'artifactRepublishAutomationId'>,
+): { automationRun?: { readonly automationId: string } } {
+  return opts.artifactRepublishAutomationId
+    ? { automationRun: { automationId: opts.artifactRepublishAutomationId } }
+    : {};
 }

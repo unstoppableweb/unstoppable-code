@@ -282,7 +282,7 @@ export function useWorkflowRunFeed({
           const project = projectsById.get(projectId);
           if (!project || project.type === 'cowork') return undefined;
           return project.worktrees.find(
-            (worktree) => worktree.id === worktreeId,
+            (worktree) => worktree.uuid === worktreeId,
           )?.branchName;
         },
         chat: chatTitle,

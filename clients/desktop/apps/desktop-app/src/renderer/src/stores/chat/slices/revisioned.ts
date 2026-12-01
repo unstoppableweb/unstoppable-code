@@ -1,3 +1,11 @@
+import { activeChatSelection } from '../active-chat-selection';
+import {
+  isPairedAccountUnconfirmed,
+  pairedDeviceReadFence,
+  pairedReadFence,
+  subscribePairedAccountConfirmed,
+  trackPairedRead,
+} from '../paired-computer/account-generation';
 import type { ChatTab } from '../types';
 import {
   getWorktreeEntry,
@@ -46,6 +54,12 @@ import {
   type ChatCommandDisposition,
 } from '../revisioned-commands';
 import {
+  chatStateNoticeShowsInChat,
+  pruneClosedChatNotice,
+  withCommandFailedNotice,
+} from '../chat-state-notices';
+import {
+  CHAT_READ_STATE_FAILED_TITLE,
   CHAT_STATE_COMMAND_FAILED_NOTICE,
   CHAT_STATE_UNCONFIRMED_NOTICE,
   CHAT_STATE_CONFLICT_NOTICE,
@@ -103,7 +117,10 @@ import {
   keptDeletedChatTabs,
 } from '../web-core/task-deletions';
 import { isWindowLocalCommand } from '../web-core/translate';
-import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import {
+  isPairedComputerId,
+  parseAuthorityQualifiedId,
+} from '@canopy/protocol/authority-qualified-id';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { pendingApprovalModeTransitions } from './approvals';
 import { useIngestionLagStore } from '@/stores/ingestionLagStore';
@@ -350,14 +367,20 @@ export async function persistUnreadWhenScopeLive(
     enqueuePendingUnread(projectId, worktreeId, chatId, manual);
     return;
   }
-  const disposition = await api
-    .getState()
-    .dispatchChatCommand(
-      { projectId, worktreeId },
-      manual
-        ? { type: 'chat.mark_unread', chatId, manual: true }
-        : { type: 'chat.mark_unread', chatId },
-    );
+  const disposition = await api.getState().dispatchChatCommand(
+    { projectId, worktreeId },
+    manual
+      ? { type: 'chat.mark_unread', chatId, manual: true }
+      : { type: 'chat.mark_unread', chatId },
+    manual
+      ? {
+          failureNotice: {
+            title: CHAT_READ_STATE_FAILED_TITLE,
+            scope: 'worktree',
+          },
+        }
+      : undefined,
+  );
   const latestPhase = api.getState().chatStateSync[key]?.phase;
   if (
     disposition === 'transport_failed' &&
@@ -446,8 +469,17 @@ function getController(): RevisionedChatSync {
       onTrackedScopesChanged: (scopes): void => {
         declareChatStateScopes(scopes);
       },
+      // Nothing of a paired computer installs while the signed-in account
+      // is unconfirmed (CAN-8042): first loads, refreshes and reconnects
+      // all install here, and live events wait.
+      canInstall: (projectId): boolean =>
+        !(isPairedComputerId(projectId) && isPairedAccountUnconfirmed()),
     },
   );
+  const created = controller;
+  subscribePairedAccountConfirmed(() => {
+    created.resumeHeld();
+  });
   // Nothing is tracked yet: events for every scope would be ignored.
   declareChatStateScopes([]);
   return controller;
@@ -823,17 +855,15 @@ function installSnapshotIntoStore(
       runtimeByChatId,
       pendingQuestions,
       unreadWorktreeKeys,
-      ...(snapshot.recoveryError
+      chatStateNotices: snapshot.recoveryError
         ? {
-            chatStateNotices: {
-              ...current.chatStateNotices,
-              [key]: {
-                kind: 'command_failed' as const,
-                message: snapshot.recoveryError,
-              },
+            ...current.chatStateNotices,
+            [key]: {
+              kind: 'command_failed' as const,
+              message: snapshot.recoveryError,
             },
           }
-        : {}),
+        : pruneClosedChatNotice(current.chatStateNotices, key, chatState.tabs),
     };
   });
   recoverUntrackedPlanProposals(projectId, worktreeId);
@@ -997,6 +1027,11 @@ function applyCommittedEventToStore(event: ChatStateChangedEvent): void {
       runtimeByChatId: next.runtimeByChatId,
       pendingQuestions: next.pendingQuestions,
       unreadWorktreeKeys,
+      chatStateNotices: pruneClosedChatNotice(
+        current.chatStateNotices,
+        key,
+        next.chatState.tabs,
+      ),
     };
   });
   finishPublicationStage();
@@ -1062,21 +1097,49 @@ export const createRevisionedSlice: StateCreator<
       return 'installed';
     }
     if (options?.speculative) speculativeHydrationKeys.add(key);
-
-    // Defaults for empty-scope tabs come from the shared model-defaults
-    // machinery; load them before the snapshot installs synchronously.
-    try {
-      await get().ensureModelDefaultsLoaded();
-    } catch {
-      // Defaults are a display nicety; canonical state still installs.
-    }
+    // A paired computer's chat read across a notice that may have changed
+    // the signed-in account is never installed (CAN-8042). The whole load,
+    // defaults included, is one tracked attempt, so a retry after such a
+    // notice always reads afresh.
+    const paired = isPairedComputerId(projectId);
+    const readFence = pairedReadFence();
+    // Unpairing the computer fences its reads too.
+    const authority = parseAuthorityQualifiedId(projectId)?.authority;
+    const deviceId =
+      authority?.kind === 'paired-computer' ? authority.deviceId : undefined;
+    const deviceFence =
+      deviceId === undefined ? 0 : pairedDeviceReadFence(deviceId);
+    const fenced = (): boolean =>
+      paired &&
+      (pairedReadFence() !== readFence ||
+        (deviceId !== undefined &&
+          pairedDeviceReadFence(deviceId) !== deviceFence));
 
     const hydration = (async (): Promise<
       'installed' | 'unavailable' | 'failed'
     > => {
       try {
-        const result = await sync.hydrate(projectId, worktreeId);
+        // Defaults for empty-scope tabs come from the shared model-defaults
+        // machinery; load them before the snapshot installs synchronously.
+        try {
+          await get().ensureModelDefaultsLoaded();
+        } catch {
+          // Defaults are a display nicety; canonical state still installs.
+        }
+        // Fenced while defaults loaded: start no read.
+        if (fenced()) return 'failed';
+        // Nothing paired installs while the signed-in account is
+        // unconfirmed, even a read that started after the fence moved.
+        const result = await sync.hydrate(projectId, worktreeId, {
+          stillCurrent: () =>
+            !fenced() && !(paired && isPairedAccountUnconfirmed()),
+        });
         if (result === 'failed') return 'failed';
+        if (fenced()) {
+          get().releaseChatScopeRevisioned(projectId, worktreeId);
+          get().dropWorktreeQueuedState(projectId, worktreeId);
+          return 'failed';
+        }
         availability = 'available';
         hydratedKeys.add(key);
         revisionedSetupPendingKeys.add(key);
@@ -1085,6 +1148,13 @@ export const createRevisionedSlice: StateCreator<
         scheduleIdleChatUnload();
         return 'installed';
       } catch (error) {
+        // A read that fails after the fence was released with its scope:
+        // it reports nothing and leaves the scope untracked.
+        if (fenced()) {
+          get().releaseChatScopeRevisioned(projectId, worktreeId);
+          get().dropWorktreeQueuedState(projectId, worktreeId);
+          return 'failed';
+        }
         if (
           availability !== 'available' &&
           isRevisionedUnavailableError(error)
@@ -1112,6 +1182,7 @@ export const createRevisionedSlice: StateCreator<
       }
     })();
     initialHydrations.set(key, hydration);
+    if (paired) trackPairedRead(key, hydration);
     return hydration;
   },
 
@@ -1144,10 +1215,12 @@ export const createRevisionedSlice: StateCreator<
     void get()
       .hydrateChatScopeRevisioned(projectId, worktreeId)
       .then((result) => {
-        const selected = get().selectedWorktree;
+        // An open paired chat (CAN-8042) has no worktree entry to settle.
+        const selected = activeChatSelection(get());
         if (
           result === 'installed' &&
-          isCurrentWorktreeEntry(entry) &&
+          (isCurrentWorktreeEntry(entry) ||
+            get().pairedChatSelection !== null) &&
           selected?.projectId === projectId &&
           selected.worktreeId === worktreeId
         ) {
@@ -1193,10 +1266,12 @@ export const createRevisionedSlice: StateCreator<
     });
   },
 
-  dismissChatStateNotice: (projectId, worktreeId): void => {
+  dismissChatStateNotice: (projectId, worktreeId, chatId): void => {
     const key = chatScopeKey(projectId, worktreeId);
     set((state) => {
-      if (!(key in state.chatStateNotices)) return {};
+      const notice = state.chatStateNotices[key];
+      if (notice === undefined) return {};
+      if (!chatStateNoticeShowsInChat(notice, chatId)) return {};
       const chatStateNotices = { ...state.chatStateNotices };
       delete chatStateNotices[key];
       return { chatStateNotices };
@@ -1287,6 +1362,42 @@ export const createRevisionedSlice: StateCreator<
         },
       }));
     };
+    // A refused or failed change: named for the user's own change, logged
+    // and silent for a background one (its overlay rolls back or a refresh
+    // follows), and nothing when the caller reports it.
+    const reportFailure = (outcome: string): void => {
+      if (options?.callerReportsFailure === true) return;
+      const failureNotice = options?.failureNotice;
+      if (failureNotice === undefined) {
+        // eslint-disable-next-line no-console -- the record of a silent refusal
+        console.warn('Background chat change not saved', {
+          command: command.type,
+          outcome,
+        });
+        return;
+      }
+      const chatIds = commandChatIds(command);
+      const chatId =
+        failureNotice.scope === 'chat' && chatIds.length === 1
+          ? chatIds[0]
+          : undefined;
+      const recorded = withCommandFailedNotice(get().chatStateNotices, key, {
+        kind: 'command_failed',
+        message: CHAT_STATE_COMMAND_FAILED_NOTICE,
+        title: failureNotice.title,
+        ...(chatId !== undefined ? { chatId } : {}),
+      });
+      if (!('chatStateNotices' in recorded)) {
+        // eslint-disable-next-line no-console -- the record of a failure a view-wide notice kept off screen
+        console.warn('Chat change not saved under a view-wide notice', {
+          command: command.type,
+          outcome,
+          title: failureNotice.title,
+        });
+        return;
+      }
+      set(recorded);
+    };
 
     try {
       if (typeof chatBackendFor(envelope).chat.command !== 'function') {
@@ -1311,11 +1422,8 @@ export const createRevisionedSlice: StateCreator<
         // Stale destructive command: never auto-retry; refresh the view.
         setNotice('conflict', CHAT_STATE_CONFLICT_NOTICE);
         getController().forceRefresh(scope.projectId, scope.worktreeId);
-      } else if (
-        disposition === 'rejected' &&
-        options?.callerReportsFailure !== true
-      ) {
-        setNotice('command_failed', CHAT_STATE_COMMAND_FAILED_NOTICE);
+      } else if (disposition === 'rejected') {
+        reportFailure(result.outcome);
       }
       return disposition;
     } catch (error) {
@@ -1339,8 +1447,7 @@ export const createRevisionedSlice: StateCreator<
         getController().forceRefresh(scope.projectId, scope.worktreeId);
         return 'transport_failed';
       }
-      if (options?.callerReportsFailure !== true)
-        setNotice('command_failed', CHAT_STATE_COMMAND_FAILED_NOTICE);
+      reportFailure('transport_failed');
       return 'transport_failed';
     }
   },

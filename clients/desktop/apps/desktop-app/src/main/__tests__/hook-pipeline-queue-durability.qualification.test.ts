@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type * as OperationsModule from '@canopy/core-runtime/node/operations';
 import type { OperationRecord } from '@canopy/protocol/canopy-core';
 import type { PipelineData } from '@canopy/execution-engine/types/pipeline';
 import type * as HookPipelineModule from '../lib/hook-pipeline';
+import type * as PathsModule from '../lib/paths';
 import type * as RecoveryModule from '../lib/hook-recovery';
 import type * as CarryoverModule from '../services/foreign-activity-carryover-service';
 import { ForeignActivityLedger } from '../services/foreign-activity-ledger';
@@ -27,6 +28,7 @@ const mockStarts: Array<{
     executionId: string;
     inputs?: Record<string, string>;
     modelConfig?: unknown;
+    worktreeId?: string;
   };
 }> = [];
 const mockListeners = new Set<(count: number) => void>();
@@ -87,6 +89,7 @@ jest.mock('../pipelines/pipeline-handlers', () => ({
       executionId: string;
       inputs?: Record<string, string>;
       modelConfig?: unknown;
+      worktreeId?: string;
     };
   }): Promise<{ success: true }> => {
     mockReservations.delete(args.options.executionId);
@@ -155,6 +158,10 @@ function loadPipeline(): void {
   mockListeners.clear();
   mockReservations.clear();
   jest.isolateModules(() => {
+    // Fresh modules have no row source; main installs one at startup.
+    jest
+      .requireActual<typeof PathsModule>('../lib/paths')
+      .installDesktopWorktreeRowSource();
     hookPipeline = jest.requireActual<typeof HookPipelineModule>(
       '../lib/hook-pipeline',
     );
@@ -296,6 +303,50 @@ it('starts a queued hook pipeline after a restart with its execution id', async 
     status: 'completed',
     outcome: { kind: 'pipeline', executionId, result: 'started' },
   });
+});
+
+it('CAN-7153 starts a hook pipeline queued under the old name of a worktree by its UUID after a restart', async () => {
+  const identity = await runIdentity();
+  const queued = await launch(identity);
+  expect(queued.status).toBe('queued');
+  const accepted = await queueOperation(queueId(identity));
+  const executionId = accepted.scope.executionId;
+  const legacyUuid = '5b0d7c1e-3a2f-5e4d-9c8b-7a6f5e4d3c2b';
+  const dataRoot = process.env.CANOPY_DATA_DIR;
+  if (!dataRoot) throw new Error('Jest sets a private data root.');
+  // Where the row source reads the list, so saved references resolve.
+  const listPath = join(dataRoot, 'workspaces', 'p', 'worktrees.json');
+  mkdirSync(dirname(listPath), { recursive: true });
+  writeFileSync(
+    listPath,
+    JSON.stringify({
+      version: 2,
+      worktrees: [
+        {
+          uuid: legacyUuid,
+          displayName: 'renamed',
+          storageKey: 'w',
+          branchName: 'feature',
+          createdAt: '2026-11-05T10:00:00Z',
+        },
+      ],
+    }),
+  );
+  try {
+    await restart();
+    clearActivity();
+    await until(
+      async () =>
+        (await queueOperation(queueId(identity))).status === 'completed',
+    );
+    expect(mockStarts).toHaveLength(1);
+    expect(mockStarts[0]?.options).toMatchObject({
+      executionId,
+      worktreeId: legacyUuid,
+    });
+  } finally {
+    rmSync(listPath, { force: true });
+  }
 });
 
 it('drains recovered hook pipelines in their accepted order before new ones', async () => {

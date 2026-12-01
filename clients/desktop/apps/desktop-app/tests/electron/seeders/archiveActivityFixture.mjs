@@ -543,8 +543,9 @@ export async function deleteArchiveActivityWorktree({
   workspace,
   buildKind,
 }) {
+  const worktreeName = original.displayName ?? original.id;
   const archiveRow = window.locator(
-    `[data-testid="worktree-row"][data-worktree-id="${original.id}"]${workspace ? `[data-project-id="${workspace.id}"]` : ''}`,
+    `[data-testid="worktree-row"][data-worktree-name="${worktreeName}"]${workspace ? `[data-project-id="${workspace.id}"]` : ''}`,
   );
   await archiveRow.hover();
   await archiveRow.getByTestId('worktree-actions-menu-button').click();

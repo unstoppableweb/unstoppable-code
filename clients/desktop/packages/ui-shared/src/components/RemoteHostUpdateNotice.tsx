@@ -1,7 +1,7 @@
-import { useState, type JSX, type ReactNode } from 'react';
+import { Fragment, useState, type JSX, type ReactNode } from 'react';
 import type { RemoteHostUpdateStatus } from '@canopy/protocol/remote-control';
 import { REMOTE_CONTROL_LABEL } from '@canopy/protocol/ui-labels';
-import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
+import { REPLAY_BLOCK_CLASS, REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { Notice, NoticeButton, type NoticeIntent } from '../primitives/Notice';
 import { CopyDetailsButton } from '../primitives/CopyDetailsButton';
 
@@ -197,6 +197,38 @@ export function describeRemoteHostUpdate(
   }
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&');
+}
+
+/**
+ * `text` with every mention of a computer's name masked for session replay:
+ * a computer's name is often its owner's, such as "Sam's MacBook". `names`
+ * are the computers it can mention, such as the one updating and the one
+ * that asked it to.
+ */
+function withMaskedNames(
+  text: string,
+  names: readonly (string | null)[],
+): ReactNode {
+  const mentioned = names
+    .filter((name): name is string => !!name && text.includes(name))
+    // The longer name first, so one that contains the other masks whole.
+    .sort((a, b) => b.length - a.length);
+  if (mentioned.length === 0) return text;
+  const pattern = new RegExp(`(${mentioned.map(escapeRegExp).join('|')})`);
+  // Splitting on a capture group puts each name at an odd index.
+  return text.split(pattern).map((part, index) =>
+    index % 2 === 1 ? (
+      <span key={index} className={REPLAY_MASK_CLASS}>
+        {part}
+      </span>
+    ) : (
+      <Fragment key={index}>{part}</Fragment>
+    ),
+  );
+}
+
 export interface RemoteHostUpdateNoticeProps {
   /** The other computer's name. */
   readonly computerName: string;
@@ -230,6 +262,8 @@ export function RemoteHostUpdateNotice({
   className,
   'data-testid': dataTestId,
 }: RemoteHostUpdateNoticeProps): JSX.Element {
+  // Its own name, and the computer that asked it to update when it says so.
+  const names = [computerName, update.requestedBy];
   const [confirmingRestart, setConfirmingRestart] = useState(false);
   const copy = describeRemoteHostUpdate(computerName, update);
   const host = update.target === 'host';
@@ -269,7 +303,9 @@ export function RemoteHostUpdateNotice({
             onClick={onUpdate}
             data-testid="remote-host-update-start"
           >
-            {host ? `Update ${computerName}` : 'Update this computer'}
+            {/* The title names the computer; a button's text reaches click
+                analytics, so it never carries the name. */}
+            {host ? 'Update' : 'Update this computer'}
           </NoticeButton>
         );
         break;
@@ -336,7 +372,7 @@ export function RemoteHostUpdateNotice({
                   onClick={() => setConfirmingRestart(true)}
                   data-testid="remote-host-update-restart-now"
                 >
-                  {`Restart ${computerName} now`}
+                  Restart now
                 </NoticeButton>
               ) : null}
             </>
@@ -368,8 +404,8 @@ export function RemoteHostUpdateNotice({
     <Notice
       intent={copy.intent}
       icon={icon}
-      title={copy.title}
-      detail={error ?? undefined}
+      title={withMaskedNames(copy.title, names)}
+      detail={error === null ? undefined : withMaskedNames(error, names)}
       actions={actions ?? undefined}
       className={className}
       data-testid={dataTestId}
@@ -377,10 +413,13 @@ export function RemoteHostUpdateNotice({
       data-target={update.target}
     >
       {confirming ? (
-        `Chats running on ${computerName} stop when it restarts.`
+        withMaskedNames(
+          `Chats running on ${computerName} stop when it restarts.`,
+          names,
+        )
       ) : (
         <>
-          {copy.body}
+          {withMaskedNames(copy.body, names)}
           {copy.hostText ? (
             <>
               {' '}

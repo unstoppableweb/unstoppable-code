@@ -200,21 +200,4 @@ export const uiText = {
       };
     },
   },
-  notifications: {
-    permissionHelper: {
-      darwin:
-        'macOS will prompt for permission the first time a notification fires. Manage it later in System Settings → Notifications.',
-      win32:
-        'Windows will prompt or show notifications according to your system notification settings. Manage it later in Windows Settings → System → Notifications.',
-      default: 'Your system controls notification permission and delivery.',
-    } satisfies UiTextEntry,
-    failure: {
-      darwin:
-        'Could not send notification. Check System Settings → Notifications.',
-      win32:
-        'Could not send notification. Check Windows Settings → System → Notifications.',
-      default:
-        'Could not send notification. Check your system notification settings.',
-    } satisfies UiTextEntry,
-  },
 } as const;

@@ -3,6 +3,7 @@ import {
   isUniqueAnimalNameShape,
   pickUniqueAnimalName,
 } from '@canopy/protocol/worktree-branch-names';
+import { isAllowedWorktreeName } from '@canopy/core-runtime/node/w5/worktree-identity';
 
 export { ANIMAL_NAMES } from '@canopy/protocol/worktree-branch-names';
 
@@ -18,14 +19,19 @@ export function getWorktreeIdClaimPrefix(): string {
 }
 
 export function generateUniqueAnimalName(existingNames: Set<string>): string {
-  return pickUniqueAnimalName(existingNames, {
+  const name = pickUniqueAnimalName(existingNames, {
     prefix: getWorktreeIdClaimPrefix(),
   });
+  if (!isAllowedWorktreeName(name)) {
+    throw new Error('Worktree name must not be a UUID.');
+  }
+  return name;
 }
 
 /**
- * Whether a client-claimed worktree id has the shape this host's generator
- * produces in its current mode. A claim from another mode (a `dev-` claim
+ * Whether a client-claimed worktree name has the shape this host's generator
+ * produces in its current mode. The claim names the checkout folder; the
+ * worktree id stays a UUID. A claim from another mode (a `dev-` claim
  * against production) or with any other shape is not claimable.
  */
 export function isClaimableWorktreeId(id: string): boolean {

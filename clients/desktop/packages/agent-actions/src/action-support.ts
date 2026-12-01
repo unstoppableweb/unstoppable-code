@@ -44,23 +44,40 @@ const TEXT_FIELDS: ReadonlySet<string> = new Set([
 ]);
 
 /** Whether a result carries a host path outside its free-text fields. */
-export function containsHostPath(value: AgentJson): boolean {
-  if (Array.isArray(value)) return value.some(containsHostPath);
+export function containsHostPath(
+  value: AgentJson,
+  textFields: ReadonlySet<string> = TEXT_FIELDS,
+): boolean {
+  if (Array.isArray(value))
+    return value.some((item) => containsHostPath(item, textFields));
   if (value !== null && typeof value === 'object') {
     return Object.entries(value).some(
-      ([key, field]) => !TEXT_FIELDS.has(key) && containsHostPath(field),
+      ([key, field]) =>
+        !textFields.has(key) && containsHostPath(field, textFields),
     );
   }
   return hasHostAbsolutePath(value);
 }
 
-/** A successful response; results that leak host paths fail instead. */
+/**
+ * A successful response; results that leak host paths fail instead.
+ * `freeText` names a family's own person-written fields, such as a comment's
+ * body, which may start with `/` like any text.
+ */
 export function agentActionResult(
   call: AgentActionCall<unknown>,
   type: string,
   result: AgentJson,
+  freeText: readonly string[] = [],
 ): AgentActionResponse {
-  if (containsHostPath(result)) {
+  if (
+    containsHostPath(
+      result,
+      freeText.length === 0
+        ? TEXT_FIELDS
+        : new Set([...TEXT_FIELDS, ...freeText]),
+    )
+  ) {
     return agentActionError(
       call,
       'execution_failed',

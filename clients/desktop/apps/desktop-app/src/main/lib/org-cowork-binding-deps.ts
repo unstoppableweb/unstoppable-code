@@ -26,6 +26,10 @@ import { readInstallationGeneration } from './installation-generation';
 import { isOrganizationTeamsLapsed } from './org-billing-state';
 import { readAllSidebarItemsSnapshot } from './sidebar-items';
 import {
+  admitCoworkIndex,
+  CoworkWorkspaceRecordRefusedError,
+} from './worktree-record-decision-apply';
+import {
   isCoworkW5WriteRefusal,
   refuseCoworkProvisionWhileW5Degraded,
 } from './cowork-w5-write-refusal';
@@ -204,9 +208,21 @@ export async function ensureOrgDefaultCoworkWorkspace(
   try {
     // The hosted ensure runs before the local records: refuse first while W5
     // writes are refused, after an index read settles the handoff (CAN-7316).
-    await readAllSidebarItemsSnapshot();
+    const initialSnapshot = await readAllSidebarItemsSnapshot();
     refuseCoworkProvisionWhileW5Degraded();
+    admitCoworkIndex(
+      initialSnapshot.indexAuthority,
+      initialSnapshot.indexUnserved,
+    );
     const localWorkspaceId = orgDefaultCoworkWorkspaceId(organizationId);
+    if (
+      initialSnapshot.workspaceReads.get(localWorkspaceId)?.manifest ===
+      'unreadable'
+    )
+      throw new CoworkWorkspaceRecordRefusedError(
+        'configuration-unavailable',
+        'The Chats project configuration is unavailable',
+      );
     let repairedIndexedWorkspace = false;
     const ensureLocal = async (
       owner: WorkspaceOwnerBinding,

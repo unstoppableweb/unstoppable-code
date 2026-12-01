@@ -118,6 +118,12 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
 
   const saving = savingMaster || savingModelId !== null || savingReviewAll;
 
+  // The two loads share one notice. Each remembers the failure it put up, so
+  // a later read of its own that succeeds (a desktop Settings page reads
+  // again each time it is shown) ends that one and leaves the other's.
+  const configFailure = useRef<SettingsFailure | null>(null);
+  const catalogFailure = useRef<SettingsFailure | null>(null);
+
   useEffect(() => {
     let cancelled = false;
     void (async (): Promise<void> => {
@@ -126,6 +132,9 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
         if (cancelled) {
           return;
         }
+        const ended = configFailure.current;
+        configFailure.current = null;
+        if (ended) setLoadError((shown) => (shown === ended ? null : shown));
         setEnforcing(config.enforceMemberModelPolicy);
         const nextBlocked = new Set(config.blockedModelIds);
         latestBlockedRef.current = nextBlocked;
@@ -134,7 +143,10 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
         latestReviewedRef.current = nextReviewed;
         setReviewed(nextReviewed);
       } catch (err) {
-        if (!cancelled) setLoadError(loadErrorCopy(err));
+        if (cancelled) return;
+        const failure = loadErrorCopy(err);
+        configFailure.current = failure;
+        setLoadError(failure);
       }
     })();
     return (): void => {
@@ -150,9 +162,15 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
         if (!cancelled) {
           setCatalog(models);
           setCatalogReady(true);
+          const ended = catalogFailure.current;
+          catalogFailure.current = null;
+          if (ended) setLoadError((shown) => (shown === ended ? null : shown));
         }
       } catch (err) {
-        if (!cancelled) setLoadError(errorCopy.loadFailure(err));
+        if (cancelled) return;
+        const failure = errorCopy.loadFailure(err);
+        catalogFailure.current = failure;
+        setLoadError(failure);
       }
     })();
     return (): void => {

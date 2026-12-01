@@ -287,13 +287,15 @@ export const MOBILE_CONTROLLER_CHANNELS = [
  * - Marketplace on direct Remote Control (CAN-7442), offered whenever the
  *   browser is directly connected to the account's own computer:
  *   - `installed-items:list-status` reads the status snapshot of installed
- *     plugins, skills, collections and MCP servers; it takes no argument.
+ *     plugins, skills, collections and MCP servers. Zero arguments read the
+ *     host scope. A single `{ context }` reads Personal or an authorized
+ *     organization on the same computer.
  *     `installed-items:changed` is a notice to read it again. A catalog Add
  *     may carry a refresh token to the invoking browser session.
  *   - `installed-items:set-status` sets an already-installed item to active,
  *     available or disabled. It runs `claude plugin enable/disable`, parks or
  *     restores Codex installs, writes the computer's global plugin
- *     selections (new chats computer-wide see the change), and can turn on an
+ *     selections (subject to fresh-chat inheritance), and can turn on an
  *     existing stdio MCP server that later sessions spawn. It cannot create
  *     or edit a server or its command, and asks for no confirmation.
  *   - `installed-items:uninstall` removes a plugin, skill, collection,
@@ -412,6 +414,12 @@ export const MOBILE_CONTROLLER_CHANNELS = [
  *     a browser the output and exit of only the sign-ins its own bridge
  *     started, and refuses a write or stop from any other bridge.
  *   - Disconnect needs no confirmation: each reconnects with Connect.
+ * - Bots (CAN-7400): `bots:list`, the visible Bots, read only from a host
+ *   that announces `features.bots`, for an Orchestrator operation that names
+ *   a custom Bot. Archive and Unarchive of a custom Bot and the running
+ *   archive's steps (`bots:archive`, `bots:unarchive`,
+ *   `bots:archive-progress`, CAN-8299), sent only to a host that announces
+ *   `features.botsArchive`; the archive stops all of the Bot's activity first.
  * - Terminals: none. Remote Control on the web is terminal-free.
  */
 export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
@@ -432,6 +440,10 @@ export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
   'auth-terminal:start',
   'auth-terminal:stop',
   'auth-terminal:write',
+  'bots:archive',
+  'bots:archive-progress',
+  'bots:list',
+  'bots:unarchive',
   'chat:cancel',
   'chat:command',
   'chat:event',

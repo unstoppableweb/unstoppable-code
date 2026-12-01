@@ -53,7 +53,10 @@ export class CopilotVaultUnavailableError extends Error {
   }
 }
 export interface CopilotConnectionBackend {
-  copilotConnectionStatus(this: void): Promise<CopilotConnectionStatus>;
+  copilotConnectionStatus(
+    this: void,
+    options?: { allowPreferenceRecovery?: boolean },
+  ): Promise<CopilotConnectionStatus>;
   openManagedCopilotRuntime(
     this: void,
     options: ManagedCopilotRuntimeOptions,
@@ -142,8 +145,8 @@ export function createCopilotConnectionProxy(options: {
   return {
     getCopilotAccountGeneration: (): number => generation,
     assertCopilotConnectionGeneration: assert,
-    async copilotConnectionStatus() {
-      return (await backend()).copilotConnectionStatus();
+    async copilotConnectionStatus(options) {
+      return (await backend()).copilotConnectionStatus(options);
     },
     async readCopilotAccount(): Promise<CopilotAccount | null> {
       return (

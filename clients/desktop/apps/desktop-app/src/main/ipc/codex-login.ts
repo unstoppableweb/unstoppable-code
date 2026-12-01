@@ -1,6 +1,7 @@
 import type { BrowserWindow, WebContents } from 'electron';
 import {
   IPC_CHANNELS,
+  type CodexLoginCancelRequest,
   type CodexLoginStartRequest,
   type CodexLoginState,
 } from '@canopy/desktop-shared/types';
@@ -186,10 +187,23 @@ export function registerCodexLoginHandlers(
       return state;
     },
   );
-  registerIpcHandler<[], CodexLoginState>(
+  registerIpcHandler<[CodexLoginCancelRequest | undefined], CodexLoginState>(
     IPC_CHANNELS.codexLoginCancel,
-    async (event) => {
+    async (event, request) => {
+      if (
+        request !== undefined &&
+        (request === null ||
+          typeof request !== 'object' ||
+          (request.leaving !== undefined &&
+            typeof request.leaving !== 'boolean'))
+      )
+        throw new Error('Invalid Codex sign-in cancel request.');
       requireAttemptOwner(event.sender);
+      // A window leaving the attempt (onboarding's agents step closing)
+      // doesn't abandon a check under way or a failed one: its result goes
+      // on to the resume prompt as the window hands it over.
+      if (request?.leaving === true && isAppWindow(event.sender))
+        return codexLoginManager.leave();
       // A bridge's cancel abandons the attempt: the account is checked like
       // any cancel, so paused work keeps its grant, and the attempt closes
       // even when the check fails (a signed-out host), since the

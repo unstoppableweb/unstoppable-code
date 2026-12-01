@@ -14,7 +14,7 @@ import { readPreferencesFile } from '../lib/preferences-store';
 import {
   hasSuggestionsPreferences,
   isSuggestionAllowed,
-  isSkillSuggestionsChildPreferenceEnabled,
+  isSkillSuggestionsOptedIn,
   subscribeSuggestionsGate,
   suggestionsGateRevision,
 } from '../lib/suggestions-gate';
@@ -442,7 +442,7 @@ export function startSkillSuggestions(): void {
     // Unknown closes eligibility but cannot authorize deleting persisted data.
     if (!hasSuggestionsPreferences()) return;
     setSkillSuggestionsSourceAllowed(isSuggestionAllowed('skill-suggestion'));
-    applySkillSuggestionsPreference(isSkillSuggestionsChildPreferenceEnabled());
+    applySkillSuggestionsPreference(isSkillSuggestionsOptedIn());
   };
   stopFns.push(subscribeSuggestionsGate(applyGate));
   applyGate();

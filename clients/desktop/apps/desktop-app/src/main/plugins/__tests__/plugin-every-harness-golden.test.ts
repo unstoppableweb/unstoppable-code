@@ -117,20 +117,13 @@ const mutationOrder: string[] = [];
 // while the item's copies are about to install.
 let duringInstalledRead: (() => Promise<void>) | undefined;
 jest.mock('../../installed-items/installed-item-service', () => ({
+  listInstalledPluginRefs: async (): Promise<unknown[]> => {
+    const during = duringInstalledRead;
+    duringInstalledRead = undefined;
+    await during?.();
+    return installedTargets;
+  },
   installedItemService: {
-    listStatus: async (): Promise<unknown> => {
-      const during = duringInstalledRead;
-      duringInstalledRead = undefined;
-      await during?.();
-      return {
-        items: installedTargets.map((target) => ({
-          target,
-          status: 'active',
-          removable: true,
-          notices: [],
-        })),
-      };
-    },
     uninstall: (request: { target: unknown }): Promise<void> => {
       uninstalledTargets.push(request.target);
       mutationOrder.push('companion removed');

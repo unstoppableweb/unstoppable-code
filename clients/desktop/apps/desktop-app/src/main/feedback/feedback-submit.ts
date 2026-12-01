@@ -28,6 +28,7 @@ import {
   type CanopyCloudCredentialContext,
 } from '../canopy-cloud/client';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import { worktreePublishedId } from '@canopy/core-runtime/node/w5/worktree-publication';
 import {
   cleanupStaleTemporaryFeedbackBundles,
   prepareFeedbackBundle,
@@ -231,7 +232,17 @@ async function submitPreparedFeedback(
         : {}),
       ...(request.telemetry ? { telemetry: request.telemetry } : {}),
       description,
-      context: request.context,
+      context:
+        isNonEmptyString(request.context.workspaceId) &&
+        isNonEmptyString(request.context.worktreeId)
+          ? {
+              ...request.context,
+              worktreeId: worktreePublishedId(
+                request.context.workspaceId,
+                request.context.worktreeId,
+              ),
+            }
+          : request.context,
       attachDiagnostics: request.includeDiagnostics && bundlePath !== undefined,
       ...(title && title.length > 0 ? { title } : {}),
       ...(bundleSizeBytes !== undefined
@@ -391,4 +402,8 @@ function preparationFailureCategory(error: unknown): string {
     default:
       return 'unknown';
   }
+}
+
+function isNonEmptyString(value: string | undefined): value is string {
+  return typeof value === 'string' && value.length > 0;
 }

@@ -26,6 +26,11 @@ import {
   openSessionBreakdownPanel,
 } from '@/lib/cost/open-cost-panels';
 import { PANEL_COMMANDS, runPanelCommand } from '@/lib/panels/commands';
+import {
+  PAIRED_COMPUTER_COMMAND_UNAVAILABLE_MESSAGE,
+  shownTaskBlocksCommand,
+  shownTaskProjectId,
+} from '@/lib/panels/paired-computer-support';
 import { useActivityStore } from '@/stores/activityStore';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useChatStore } from '@/stores/chatStore';
@@ -69,6 +74,7 @@ const PALETTE_COMMAND_IDS: CommandId[] = [
   'navigate-pipelines',
   'navigate-automations',
   'navigate-feed',
+  'navigate-bots',
   'navigate-plugins',
   'navigate-audit',
   'navigate-statistics',
@@ -392,6 +398,8 @@ const LABS_PAGE_COMMAND_IDS: ReadonlySet<string> = new Set([
   'navigate-overview',
   'navigate-audit',
   'navigate-statistics',
+  // The Bots list (BOTS-08) follows the Bots Labs experiment.
+  'navigate-bots',
 ]);
 
 /**
@@ -400,10 +408,12 @@ const LABS_PAGE_COMMAND_IDS: ReadonlySet<string> = new Set([
  */
 export function buildBaseCommands(
   selectedWorktree: { projectId: string; worktreeId: string } | null,
+  shownProjectId: string | null = shownTaskProjectId(useChatStore.getState()),
 ): PaletteCommand[] {
   const availability = getPaletteCommandAvailability(
     selectedWorktree,
     getSelectedWorktreeKey(selectedWorktree),
+    shownProjectId,
   );
 
   const baseCommands: PaletteCommand[] = COMMAND_DEFINITIONS.filter(
@@ -446,6 +456,14 @@ export function buildBaseCommands(
       const latestActiveTabId = selectedWorktreeKey
         ? chat.worktreeChats[selectedWorktreeKey]?.activeTabId
         : undefined;
+      // The task shown may have changed to one on another computer since the
+      // list was built (CAN-7769).
+      if (shownTaskBlocksCommand(definition.id, chat)) {
+        return {
+          closePalette: false,
+          error: PAIRED_COMPUTER_COMMAND_UNAVAILABLE_MESSAGE,
+        };
+      }
 
       switch (definition.id) {
         case 'navigate-overview':
@@ -454,6 +472,7 @@ export function buildBaseCommands(
         case 'navigate-pipelines':
         case 'navigate-automations':
         case 'navigate-feed':
+        case 'navigate-bots':
         case 'navigate-plugins':
         case 'navigate-audit':
         case 'navigate-statistics':

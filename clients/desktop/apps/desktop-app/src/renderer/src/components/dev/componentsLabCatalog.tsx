@@ -1,5 +1,6 @@
 import type { JSX } from 'react';
 import { AvatarsSpecimen } from './componentsLabAvatars';
+import { OnboardingSpecimen } from './componentsLabOnboarding';
 import { ChartsSpecimen } from './componentsLabCharts';
 import { ButtonsSpecimen, ListRowSpecimen } from './componentsLabButtons';
 import { ChipSection, ContextSection } from './MarkersLabPage';
@@ -30,6 +31,7 @@ import { AgentSentSpecimen } from './componentsLabAgentSent';
 import { ComposerActionsSpecimen } from './componentsLabComposerActions';
 import { AgentAliasModelSpecimen } from './componentsLabAgentAliasModel';
 import { ModelSelectionSpecimen } from './componentsLabModelSelection';
+import { ModelReplacedSpecimen } from './componentsLabModelReplaced';
 import { DisclosuresSpecimen } from './componentsLabDisclosures';
 import { HeadingsSpecimen } from './componentsLabHeadings';
 import { LoadingSpecimen } from './componentsLabLoading';
@@ -49,6 +51,12 @@ import {
 import { CuratedWorkflowsSpecimen } from './componentsLabCurated';
 import { WorkflowDesignerSpecimen } from './componentsLabWorkflowDesigner';
 import { CreditsNoticesSpecimen } from './componentsLabCredits';
+import { BotProposalCardSpecimen } from './componentsLabBotProposalCard';
+import { BotSilentTurnNoteSpecimen } from './componentsLabBotSilentTurnNote';
+import {
+  BotContextProjectChipSpecimen,
+  BotSilentRunFoldSpecimen,
+} from './componentsLabBotComposerChat';
 import { SyncedInventoryPausedSpecimen } from './componentsLabSyncedInventory';
 import { ProviderRowsSpecimen } from './componentsLabProviderRows';
 import { ProviderKeyRowSpecimen } from './componentsLabProviderKeyRow';
@@ -246,6 +254,15 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     View: ModelSelectionSpecimen,
   },
   {
+    id: 'model-replaced-notice',
+    name: 'Model replaced notice',
+    group: 'Unified',
+    note: 'A saved model this computer replaces: checking and unavailable, an Ollama model with its start step, the automatic replacement, the composer and Remote Control wording, with and without dismiss.',
+    source: 'packages/ui-shared/src/components/ModelReplacedNotice.tsx',
+    prs: [11229],
+    View: ModelReplacedSpecimen,
+  },
+  {
     id: 'icon-scale',
     name: 'Icons',
     group: 'Unified',
@@ -413,6 +430,42 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     View: CreditsNoticesSpecimen,
   },
   {
+    id: 'bot-proposal-card',
+    name: 'Bot proposal card',
+    group: 'Unified',
+    note: 'The in-chat card that asks whether to create or change a Bot, in every state of the answer and with no buttons when the host cannot answer.',
+    source: 'packages/ui-shared/src/components/bots/BotProposalCard.tsx',
+    prs: [11106],
+    View: BotProposalCardSpecimen,
+  },
+  {
+    id: 'bot-silent-turn-note',
+    name: 'Silent Bot turn note',
+    group: 'Unified',
+    note: 'The quiet line in place of a Bot reply that was only the silence token: No reply when a person started the turn, Handled quietly when background input did.',
+    source: 'packages/ui-shared/src/components/chat/BotSilentTurnNote.tsx',
+    prs: [11262],
+    View: BotSilentTurnNoteSpecimen,
+  },
+  {
+    id: 'bot-silent-run-fold',
+    name: 'Silent Bot run fold',
+    group: 'Unified',
+    note: 'The one quiet line a run of silent background Bot turns folds into, with one turn and several, closed and open.',
+    source: 'packages/ui-shared/src/components/chat/BotSilentRunFold.tsx',
+    prs: [11312],
+    View: BotSilentRunFoldSpecimen,
+  },
+  {
+    id: 'bot-context-project-chip',
+    name: 'Bot composer project chip',
+    group: 'Unified',
+    note: 'The removable chip in a Bot composer naming the project that goes with the next message, with a short name and a long one that truncates.',
+    source: 'packages/ui-shared/src/components/chat/BotContextProjectChip.tsx',
+    prs: [11312],
+    View: BotContextProjectChipSpecimen,
+  },
+  {
     id: 'synced-inventory-paused-notice',
     name: 'Synced inventory paused notice',
     group: 'Unified',
@@ -488,9 +541,9 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'agent-sent',
     name: 'Agent-sent messages and lifetime limit',
     group: 'Unified',
-    note: 'The title row above a message another agent sent, as a block or inline, and the helper lifetime limit notice in each state.',
+    note: 'The title row above a message another agent sent, as a block or inline; a Bot sender with its glyph, name and tinted bubble while the Bots experiment is on; and the helper lifetime limit notice in each state.',
     source:
-      'packages/ui-shared/src/components/chat/{AgentSentTitle,subagents/panel/LifetimeLimitNoticeDisplay}.tsx',
+      'packages/ui-shared/src/components/{chat/AgentSentTitle,UserBubble,chat/MessageEditEntry,bots/BotIdentityDirectory,chat/subagents/panel/LifetimeLimitNoticeDisplay}.tsx',
     prs: [],
     View: AgentSentSpecimen,
   },
@@ -745,9 +798,9 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'settings-diff-agents',
     name: 'Settings pages, diff source and agent access',
     group: 'Unified',
-    note: 'SettingsBackButton, SettingsButtonRow (open and select), SettingsSaveBar, DiffSourceSelector and AgentAccessEditor, each in every state it has.',
+    note: 'SettingsBackButton, SettingsButtonRow (open, open with an action, and select), LabsBadge, SettingsSaveBar, DiffSourceSelector and AgentAccessEditor, each in every state it has.',
     source:
-      'packages/ui-shared/src/components/{settings/SettingsBackButton,settings/SettingsButtonRow,settings/SettingsSaveBar,diff/DiffSourceSelector,external-agents/AgentAccessEditor}.tsx',
+      'packages/ui-shared/src/components/{settings/SettingsBackButton,settings/SettingsButtonRow,LabsBadge,settings/SettingsSaveBar,diff/DiffSourceSelector,external-agents/AgentAccessEditor}.tsx',
     prs: [],
     View: SettingsAndAgentsSpecimen,
   },
@@ -757,7 +810,7 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     group: 'Unified',
     note: 'Disclosure, and the parts for a body that lives apart from its toggle: sidebar section headers and list rows, tree toggles, the Usage rows and the settings list button, each in every state.',
     source:
-      'packages/ui-shared/src/primitives/Disclosure.tsx, packages/ui-shared/src/components/{SidebarSectionToggle,SidebarToggleRow}.tsx',
+      'packages/ui-shared/src/primitives/Disclosure.tsx, packages/ui-shared/src/components/{SidebarSectionToggle,SidebarMoreRow}.tsx',
     prs: [],
     View: DisclosuresSpecimen,
   },
@@ -799,6 +852,23 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
       'packages/ui-shared/src/components/{composer-plan-chip,composer-workflow-chip}.tsx',
     prs: [],
     View: PlanChipSpecimen,
+  },
+  {
+    id: 'onboarding',
+    name: 'First-run onboarding',
+    group: 'Unified',
+    note: 'The split-step onboarding parts: agent rows in each connection state (an AI gateway’s inline setup form needs a live client and is not shown), the project list from searching to failed, step dots, the Git step, role bubbles and the welcome picture.',
+    source: 'packages/ui-shared/src/components/onboarding/index.ts',
+    components: [
+      'OnboardingAgentRow',
+      'OnboardingProjectList',
+      'StepDots',
+      'OnboardingGitGate',
+      'RoleBubbles',
+      'OnboardingWelcomeScene',
+    ],
+    prs: [],
+    View: OnboardingSpecimen,
   },
   {
     id: 'not-unified',

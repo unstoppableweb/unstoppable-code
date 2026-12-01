@@ -14,6 +14,7 @@ import {
   type WorkerTerminalAttachItem,
   type WorkerTerminalListResult,
   type WorkerTerminalRestoreParams,
+  WorkerTerminalRestoreParamsSchema,
 } from '@canopy/protocol/canopy-core';
 import { isSafePortableRelativePath } from '@canopy/protocol/safe-relative-path';
 import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
@@ -49,6 +50,7 @@ import {
   keepsTerminalRecords,
   noteTerminalRecordSession,
 } from './record-client';
+import { terminalOutputDemand } from './output-demand';
 import { createTerminalWindowAdmission } from './window-admission';
 import { createDesktopTerminalHost, workerTerminal } from './worker-terminal';
 
@@ -380,6 +382,17 @@ export function resetDaemonManagedTerminalSweepForTests(): void {
 }
 
 /**
+ * Whether the daemon's live terminal operations can carry this id. Imported
+ * legacy ids were never bounded; one past the bound restores in process,
+ * which takes any id, instead of a restore the daemon refuses (CAN-8025).
+ */
+export function fitsDaemonTerminalId(terminalId: string): boolean {
+  return WorkerTerminalRestoreParamsSchema.shape.terminalId.safeParse(
+    terminalId,
+  ).success;
+}
+
+/**
  * A restored terminal's directory, as the engine picks it: its persisted
  * directory while that still exists inside the root, otherwise the root.
  */
@@ -623,6 +636,52 @@ const transport: RemoteTerminalTransport = {
       },
     };
   },
+  // Main's terminal status (CAN-8071); an older daemon reports it on attach.
+  events: async (params, onFrame) => {
+    const session = await client();
+    if (!session.manifest.has('streams', 'worker.terminal.events')) return null;
+    const handle = await session.openStream('worker.terminal.events', params);
+    let ended = false;
+    const end = (): void => {
+      if (ended) return;
+      ended = true;
+      onFrame({ kind: 'end', outcome: 'error', error: null });
+    };
+    session.signal.addEventListener('abort', end, { once: true });
+    const unsubscribe = handle.onFrame((frame) => {
+      if (ended) return;
+      if (frame.kind === 'end') {
+        ended = true;
+        session.signal.removeEventListener('abort', end);
+        onFrame({ kind: 'end', outcome: frame.outcome, error: frame.error });
+        return;
+      }
+      onFrame({ kind: 'item', item: frame.item });
+    });
+    return {
+      close: () => {
+        ended = true;
+        session.signal.removeEventListener('abort', end);
+        unsubscribe();
+        handle.close();
+      },
+    };
+  },
+};
+
+/**
+ * Main reads a daemon terminal's bytes only on demand (CAN-8072): for
+ * Remote Control, or a local window main relays it to.
+ */
+export const daemonTerminalOutputDemand = {
+  wantsOutput: (terminalId: string): boolean =>
+    terminalOutputDemand.wants(terminalId, (target, id) =>
+      terminalWindowAdmission.reads(target, id),
+    ),
+  connect: (daemon: RemoteTerminals): (() => void) =>
+    terminalOutputDemand.onChange((terminalId) => {
+      daemon.outputDemandChanged(terminalId);
+    }),
 };
 
 /** Daemon terminals, composed into the routed port on first placement. */
@@ -661,7 +720,9 @@ export function getDaemonTerminals(): RemoteTerminals {
     },
     log: (message, details): void => logMainProcessWarn(message, details),
     createIdempotencyKey: randomUUID,
+    wantsOutput: daemonTerminalOutputDemand.wantsOutput,
   });
+  daemonTerminalOutputDemand.connect(daemon);
   workerTerminal.useDaemonTerminals(daemon);
   return daemon;
 }

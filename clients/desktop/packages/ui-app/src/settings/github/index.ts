@@ -26,3 +26,10 @@ export {
 } from './GitHubCloudConnectStep';
 export { GitHubCloudConnectionCard } from './GitHubCloudConnectionCard';
 export { GitHubCloudReauthNotice } from './GitHubCloudReauthNotice';
+export {
+  IntegrationsSettingsSlotsProvider,
+  useIntegrationsSettingsSlots,
+  type GitHubConnectionFrameProps,
+  type IntegrationsSettingsSlots,
+  type IntegrationsSettingsSlotsProviderProps,
+} from './integrations-settings-slots';

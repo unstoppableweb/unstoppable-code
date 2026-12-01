@@ -1,4 +1,5 @@
 import { createHash, createHmac } from 'node:crypto';
+import { worktreePublishedId } from '@canopy/core-runtime/node/w5/worktree-publication';
 import type { SpaceNotificationSource } from '@canopy/protocol/space-notifications';
 
 /**
@@ -32,9 +33,10 @@ export function spaceNotificationRef(producerId: string, id: string): string {
 export function spaceNotificationSourceRef(
   producerId: string,
   source: SpaceNotificationSource,
+  publishedSpaceId = worktreePublishedId(source.workspaceId, source.spaceId),
 ): SpaceNotificationSource {
   return {
     workspaceId: spaceNotificationRef(producerId, source.workspaceId),
-    spaceId: spaceNotificationRef(producerId, source.spaceId),
+    spaceId: spaceNotificationRef(producerId, publishedSpaceId),
   };
 }

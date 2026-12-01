@@ -2171,6 +2171,9 @@ describe('Option values stay out of session replay in masked settings menus (CAN
           Promise.resolve({
             approvalDefaults: createDefaultApprovalDefaults(),
           }),
+        // The Approvals page also holds the agent-recording row, which
+        // follows preference syncs.
+        onPreferencesSynced: () => (): void => {},
         approvals: { listRules },
       },
       async () => {

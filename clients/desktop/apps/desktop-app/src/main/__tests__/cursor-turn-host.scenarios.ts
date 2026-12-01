@@ -1,3 +1,5 @@
+import { writeToolInput } from '@canopy/desktop-shared/node/cursor/tool-input';
+import { extractProposedPlan } from '@canopy/execution-engine/codex-plan-mode';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import {
@@ -14,6 +16,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { after, test as nodeTest, type TestContext } from 'node:test';
+import { isRecord } from '../lib/type-guards';
 import type { CursorHookOutcome } from '@canopy/desktop-shared/node/cursor/hook-transport';
 import {
   getCursorProfileDirectory,
@@ -23,6 +26,7 @@ import { encodeCursorProjectDir } from '@canopy/desktop-shared/node/cursor/proje
 import { verifyCursorRuntimeVersion } from '@canopy/desktop-shared/node/cursor/runtime-process';
 import {
   runCursorTurn,
+  type CursorTurnGates,
   type CursorTurnHost,
   type CursorTurnRequest,
 } from '@canopy/desktop-shared/node/cursor/turn-driver';
@@ -83,6 +87,7 @@ function host(
 function mcpHost(
   decide: () => 'allow' | 'deny',
   calls: { permissions: number; nativeHooks: number },
+  http = false,
 ): CursorTurnHost {
   return {
     clientName: 'turn-driver-test',
@@ -98,12 +103,25 @@ function mcpHost(
     prepareMcp: () =>
       Promise.resolve({
         servers: [
-          { name: 'fixture-mcp', command: process.execPath, args: [], env: [] },
+          http
+            ? {
+                type: 'http' as const,
+                name: 'fixture-mcp',
+                url: 'http://127.0.0.1:1/',
+                headers: [],
+              }
+            : {
+                name: 'fixture-mcp',
+                command: process.execPath,
+                args: [],
+                env: [],
+              },
         ],
         notes: [],
         notices: [],
         appToolsAvailable: false,
         pluginServerNames: ['fixture-mcp'],
+        observesHttpDispatch: (): boolean => http,
       }),
     beforePrompt: () => Promise.resolve({ instructions: '' }),
     emit: (): void => {},
@@ -218,6 +236,95 @@ function scenarios(harness: OwnedProviderProcessHost): void {
     );
   });
 
+  for (const scenario of [
+    'CONFIRMED',
+    'REPEATED',
+    'THEN_SUCCESS',
+    'MISMATCH',
+    'SERVICE_ERROR',
+    'NO_DECISION',
+  ]) {
+    test(`Cursor web denial: ${scenario}`, async (t) => {
+      const directory = await directories(t);
+      const events: Record<string, unknown>[] = [];
+      const result = await runCursorTurn(
+        request(harness, directory, 'CURSOR_WEB_DENIAL_' + scenario),
+        host(() => ({ decision: 'deny' }), events),
+      );
+      if (scenario === 'CONFIRMED' || scenario === 'REPEATED') {
+        assert.equal(result.isError, false, result.message);
+        assert.equal(result.responseText, 'Continued locally.');
+        const toolErrors = events.flatMap((event) =>
+          Array.isArray(event.patches)
+            ? event.patches
+                .filter(isRecord)
+                .filter(
+                  (patch) =>
+                    isRecord(patch.block) &&
+                    patch.block.type === 'tool_result' &&
+                    patch.block.isError === true,
+                )
+            : [],
+        );
+        assert.equal(toolErrors.length, scenario === 'REPEATED' ? 4 : 2);
+      } else {
+        assert.equal(result.failureKind, 'unapproved_tool');
+      }
+    });
+  }
+
+  for (const policy of ['headless', 'empty', 'allow named', 'deny named']) {
+    test(`native lint completion with ${policy} policy`, async (t) => {
+      const directory = await directories(t);
+      const named = policy.endsWith('named');
+      const checked: string[] = [];
+      const result = await runCursorTurn(
+        request(
+          harness,
+          directory,
+          named
+            ? 'CURSOR_NATIVE_LINT_REPORT_NAMED'
+            : 'CURSOR_NATIVE_LINT_REPORT',
+        ),
+        {
+          ...host(() => ({ decision: 'deny' }), []),
+          ...(policy === 'headless'
+            ? {}
+            : {
+                async allowsNativeLintPaths(
+                  paths: readonly string[],
+                ): Promise<boolean> {
+                  await new Promise<void>((resolve) => setTimeout(resolve, 5));
+                  checked.push(...paths);
+                  return policy === 'allow named';
+                },
+              }),
+        },
+      );
+      assert.deepEqual(checked, named ? ['fixture.ts'] : []);
+      if (policy === 'empty' || policy === 'allow named') {
+        assert.equal(result.isError, false, result.message);
+        assert.equal(result.responseText, 'Continued after lint.');
+      } else {
+        assert.equal(result.failureKind, 'unapproved_tool');
+        assert.equal(result.responseText, '');
+      }
+    });
+  }
+
+  test('error-only named lint output requires approval evidence', async (t) => {
+    const directory = await directories(t);
+    const result = await runCursorTurn(
+      request(harness, directory, 'CURSOR_NATIVE_LINT_REPORT_NAMED_ERROR'),
+      {
+        ...host(() => ({ decision: 'deny' }), []),
+        allowsNativeLintPaths: () => Promise.resolve(true),
+      },
+    );
+    assert.equal(result.failureKind, 'unapproved_tool');
+    assert.equal(result.responseText, '');
+  });
+
   test('streams response text into the projection and the result', async (t) => {
     const directory = await directories(t);
     const events: Record<string, unknown>[] = [];
@@ -326,6 +433,362 @@ function scenarios(harness: OwnedProviderProcessHost): void {
     assert.equal(result.isError, false);
     assert.equal(result.integrityFailure, undefined);
   });
+
+  test('continues after approved stdio MCP invocations have completed', async (t) => {
+    const directory = await directories(t);
+    const calls = { permissions: 0, nativeHooks: 0 };
+    const result = await runCursorTurn(
+      {
+        ...request(harness, directory, 'CURSOR_CHAT_E2E_HTTP2_AFTER_STDIO'),
+        resumeInterruptedChat: true,
+      },
+      mcpHost(() => 'allow', calls),
+    );
+    assert.equal(calls.permissions, 2);
+    assert.equal(result.isError, false);
+    assert.match(result.responseText, /Finished the remaining work/);
+  });
+
+  test('asks the user to verify a failed approved stdio call before continuing', async (t) => {
+    const directory = await directories(t);
+    const calls = { permissions: 0, nativeHooks: 0 };
+    const result = await runCursorTurn(
+      {
+        ...request(harness, directory, 'CURSOR_CHAT_E2E_HTTP2_FAILED_STDIO'),
+        resumeInterruptedChat: true,
+      },
+      mcpHost(() => 'allow', calls),
+    );
+    assert.equal(calls.permissions, 1);
+    assert.equal(result.isError, true);
+    assert.match(result.message ?? '', /verify its outcome/i);
+    assert.equal(
+      await readFile(
+        path.join(directory.profileDir, 'fixture-prompt-count'),
+        'utf8',
+      ),
+      '1',
+    );
+  });
+
+  test('continues after an approved HTTP MCP call fails before using the proxy', async (t) => {
+    const directory = await directories(t);
+    const calls = { permissions: 0, nativeHooks: 0 };
+    const result = await runCursorTurn(
+      {
+        ...request(
+          harness,
+          directory,
+          'CURSOR_CHAT_E2E_HTTP2_AFTER_HTTP_FAILURE',
+        ),
+        resumeInterruptedChat: true,
+      },
+      mcpHost(() => 'allow', calls, true),
+    );
+    assert.equal(calls.permissions, 1);
+    assert.equal(result.isError, false);
+    assert.match(result.responseText, /Finished the remaining work/);
+  });
+
+  test('a continuation starts a fresh approval attempt before a reused ACP id is checked', async (t) => {
+    const directory = await directories(t);
+    const base = mcpHost(() => 'deny', { permissions: 0, nativeHooks: 0 });
+    const checks: { id: string; continued: boolean; args: unknown }[] = [];
+    let continued = false;
+    const result = await runCursorTurn(
+      {
+        ...request(
+          harness,
+          directory,
+          'CURSOR_CHAT_E2E_PROVIDER_ERROR_HTTP2_RECEIPTS',
+        ),
+        resumeInterruptedChat: true,
+      },
+      {
+        ...base,
+        onContinuation() {
+          continued = true;
+        },
+        authorizeMcp(call, context) {
+          checks.push({ id: context.toolCallId, continued, args: call.args });
+          return Promise.resolve({ decision: 'deny' });
+        },
+      },
+    );
+    assert.equal(result.isError, false);
+    assert.deepEqual(checks, [
+      { id: 'same-id', continued: false, args: { command: 'first' } },
+      { id: 'same-id', continued: true, args: { command: 'second' } },
+    ]);
+  });
+  for (const [scenario, permissions, expectedDispatches, recover] of [
+    ['OVERLAPPING_HTTP', 2, [true, true], true],
+    ['OVERLAPPING_HTTP_FAILURE', 2, [true, false], false],
+    ['LATER_PROXY_DENIAL', 2, [true, false], false],
+    ['OVERLAPPING_HTTP_DENIAL', 3, [true, true, false], false],
+    ['UNSETTLED_HTTP', 1, [true], false],
+    ['UNSETTLED_FALLBACK_max_tokens', 0, [false], false],
+    ['UNSETTLED_FALLBACK_max_turn_requests', 0, [false], false],
+    ['PENDING_PROXY', 1, [], false],
+    ['PROVIDER_HTTP_FAILURE', 1, [], false],
+    ['LOST_HTTP_REPLY_max_tokens', 1, [true], false],
+    ['LOST_HTTP_REPLY_max_turn_requests', 1, [true], false],
+    ['AMENDED_HTTP_ERROR', 1, [true], false],
+    ['AMENDED_FALLBACK_ERROR', 0, [false], false],
+    ['COMPLETED_HTTP_ERROR', 1, [true], false],
+    ['COMPLETED_FALLBACK_ERROR', 0, [false], false],
+    ['LOST_HTTP_REPLY', 1, [true], false],
+    ['LOST_FALLBACK_REPLY', 0, [false], false],
+    ['REFUSED_HTTP', 1, [true], true],
+    ['REFUSED_FALLBACK', 0, [false], true],
+    ['REJECTED_FOLLOWUP', 0, [false], false],
+  ] as const) {
+    test('HTTP/2 recovery after proxy dispatch: ' + scenario, async (t) => {
+      const directory = await directories(t);
+      const calls = { permissions: 0, nativeHooks: 0 };
+      const base = mcpHost(() => 'allow', calls, true);
+      let gate: CursorTurnGates | undefined;
+      const dispatches: boolean[] = [];
+      let sawSiblingResult = false;
+      const prompts: Partial<Record<string, string>> = {
+        REFUSED_HTTP: 'CURSOR_CHAT_E2E_HTTP2_LOST_HTTP_REPLY',
+        REFUSED_FALLBACK: 'CURSOR_CHAT_E2E_HTTP2_LOST_FALLBACK_REPLY',
+        REJECTED_FOLLOWUP:
+          'CURSOR_CHAT_E2E_PROVIDER_ERROR_HTTP2_REJECTED_FOLLOWUP',
+        PENDING_PROXY: 'CURSOR_CHAT_E2E_HTTP2_AFTER_HTTP_FAILURE',
+        PROVIDER_HTTP_FAILURE: 'CURSOR_CHAT_E2E_HTTP2_LOST_HTTP_REPLY',
+      };
+      const result = await runCursorTurn(
+        {
+          ...request(
+            harness,
+            directory,
+            prompts[scenario] ?? 'CURSOR_CHAT_E2E_HTTP2_' + scenario,
+          ),
+          resumeInterruptedChat: true,
+        },
+        {
+          ...base,
+          async prepareMcp(capabilities, gates) {
+            gate = gates;
+            return {
+              ...(await base.prepareMcp(capabilities, gates)),
+              observesHttpDispatch: (): boolean =>
+                scenario !== 'PROVIDER_HTTP_FAILURE',
+              hasPendingHttpRequests: (): boolean =>
+                scenario === 'PENDING_PROXY',
+            };
+          },
+          emit(event) {
+            if (JSON.stringify(event).includes('confirmed-sibling-result'))
+              sawSiblingResult = true;
+            // The fixture marks each simulated proxy dispatch in the ordered ACP stream.
+            if (
+              !gate ||
+              dispatches.length >= expectedDispatches.length ||
+              !JSON.stringify(event).includes(
+                'proxy-dispatch-overlap-' + (dispatches.length + 1),
+              )
+            )
+              return;
+            const identity = gate.pluginCallIdentity('fixture-mcp', 'check', {
+              value: 'same',
+            });
+            const mayHaveDispatched = (): boolean =>
+              !scenario.startsWith('REFUSED_');
+            const allowed = gate.consumeAllowance(identity, mayHaveDispatched);
+            dispatches.push(allowed);
+            if (!allowed)
+              gate.recordGateDecision(
+                identity,
+                scenario === 'OVERLAPPING_HTTP_DENIAL' ||
+                  scenario === 'LATER_PROXY_DENIAL'
+                  ? 'deny'
+                  : 'allow',
+                mayHaveDispatched,
+              );
+          },
+        },
+      );
+      assert.equal(calls.permissions, permissions);
+      assert.deepEqual(dispatches, expectedDispatches);
+      if (scenario === 'LATER_PROXY_DENIAL') {
+        assert.equal(result.integrityFailure, undefined);
+        assert.equal(sawSiblingResult, true);
+      }
+      assert.equal(result.isError, !recover);
+      if (scenario === 'REJECTED_FOLLOWUP')
+        assert.match(result.message ?? '', /couldn't finish this reply/i);
+      if (!recover) assert.match(result.message ?? '', /verify its outcome/i);
+      assert.equal(
+        result.responseText.includes('Finished the remaining work'),
+        recover,
+      );
+      assert.equal(
+        await readFile(
+          path.join(directory.profileDir, 'fixture-prompt-count'),
+          'utf8',
+        ),
+        recover || scenario === 'REJECTED_FOLLOWUP' ? '2' : '1',
+      );
+    });
+  }
+  for (const scenario of [
+    'RECOVER',
+    'RESET_TWICE',
+    'FAILED_SHELL',
+    'NONZERO_SHELL',
+    'UPDATED_SHELL',
+    'PENDING_FOLLOWUP',
+    'FOLLOWUP_SHELL',
+    'STOP',
+    'UNFINISHED',
+    'UNFINISHED_REUSED',
+    'QUOTED',
+    'LATER_OUTPUT',
+    'PLAN_SPLIT',
+    'PLAN_UNICODE',
+    'PLAN_REPLACE',
+    'PLAN_COMPLETE',
+    'ABORT',
+  ]) {
+    test(`interactive HTTP/2 recovery: ${scenario}`, async (t) => {
+      const directory = await directories(t);
+      const controller = new AbortController();
+      const failedShell = [
+        'FAILED_SHELL',
+        'NONZERO_SHELL',
+        'UPDATED_SHELL',
+      ].includes(scenario);
+      const unfinished = scenario.startsWith('UNFINISHED');
+      const isPlan = scenario.startsWith('PLAN_');
+      const expectContinuation = [
+        'RECOVER',
+        'RESET_TWICE',
+        'PENDING_FOLLOWUP',
+        'FOLLOWUP_SHELL',
+        'PLAN_SPLIT',
+        'PLAN_UNICODE',
+        'PLAN_REPLACE',
+        'PLAN_COMPLETE',
+      ].includes(scenario);
+      const recoveryHost = host(
+        (payload) => ({
+          decision:
+            ((failedShell || scenario === 'FOLLOWUP_SHELL') &&
+              isRecord(payload) &&
+              payload.tool_name === 'Shell') ||
+            (isRecord(payload) &&
+              payload.tool_name === 'Write' &&
+              isRecord(payload.tool_input) &&
+              writeToolInput(payload.tool_input))
+              ? 'allow'
+              : 'deny',
+        }),
+        [],
+      );
+      const result = await runCursorTurn(
+        {
+          ...request(
+            harness,
+            directory,
+            'CURSOR_CHAT_E2E_PROVIDER_ERROR_HTTP2_' + scenario,
+            controller.signal,
+          ),
+          resumeInterruptedChat: true,
+        },
+        {
+          ...recoveryHost,
+          planMode: isPlan,
+          emit(event) {
+            if (
+              scenario === 'ABORT' &&
+              event.role === 'system' &&
+              JSON.stringify(event).includes('Continuing in this chat')
+            )
+              controller.abort();
+            return recoveryHost.emit(event);
+          },
+        },
+      );
+      assert.equal(
+        result.cancelled,
+        scenario === 'STOP' || scenario === 'ABORT',
+      );
+      assert.equal(
+        result.isError,
+        scenario === 'RESET_TWICE' ||
+          failedShell ||
+          scenario === 'PENDING_FOLLOWUP' ||
+          unfinished,
+      );
+      if (failedShell)
+        assert.match(result.message ?? '', /verify its outcome/i);
+      if (scenario === 'PENDING_FOLLOWUP')
+        assert.match(result.message ?? '', /unfinished tool/i);
+      if (isPlan) {
+        assert.equal(
+          extractProposedPlan(result.planResponseText ?? result.responseText),
+          scenario === 'PLAN_SPLIT'
+            ? 'First part, second part.'
+            : scenario === 'PLAN_COMPLETE'
+              ? 'Old proposal'
+              : 'New proposal',
+        );
+      } else assert.match(result.responseText, /Starting the request/);
+      assert.equal(
+        Number(
+          await readFile(
+            path.join(directory.profileDir, 'fixture-prompt-count'),
+            'utf8',
+          ),
+        ),
+        expectContinuation ? 2 : 1,
+      );
+      assert.equal(
+        result.responseText.includes('Finished the remaining work.'),
+        scenario === 'RECOVER' || scenario === 'FOLLOWUP_SHELL',
+      );
+      if (scenario === 'RECOVER') {
+        assert.equal(
+          await readFile(
+            path.join(directory.cwd, 'before-interruption.txt'),
+            'utf8',
+          ),
+          'once',
+        );
+      }
+      const lastPrompt = await readFile(
+        path.join(directory.profileDir, 'fixture-prompt.txt'),
+        'utf8',
+      );
+      assert.equal(
+        lastPrompt.includes('CURSOR_CHAT_E2E_'),
+        !expectContinuation,
+      );
+    });
+  }
+
+  for (const stopped of [false, true]) {
+    test(`reports an HTTP/2 stream cancellation when the CLI returns ${stopped ? 'cancelled' : 'end_turn'}`, async (t) => {
+      const directory = await directories(t);
+      const result = await runCursorTurn(
+        request(
+          harness,
+          directory,
+          stopped
+            ? 'CURSOR_CHAT_E2E_PROVIDER_ERROR_HTTP2_STOP'
+            : 'CURSOR_CHAT_E2E_PROVIDER_ERROR_HTTP2',
+        ),
+        host(() => ({ decision: 'deny' }), []),
+      );
+      assert.equal(result.cancelled, stopped);
+      assert.equal(result.isError, !stopped);
+      assert.match(result.responseText, /Starting the request/);
+      if (stopped) assert.equal(result.message, 'Turn cancelled');
+      else assert.match(result.message, /interrupted.*try again/i);
+    });
+  }
 
   test('reports cancellation when the signal aborts mid-turn', async (t) => {
     // Aborted only once the turn is provably running: the fixture has been

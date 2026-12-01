@@ -59,6 +59,7 @@ import { loadOctokitConstructor } from '../lib/github-octokit-loader';
 import { resolveOctokitClientOptions } from '../lib/github-octokit-options';
 import {
   readPreferencesFile,
+  readPreferencesFileDetailed,
   updatePreferencesFile,
 } from '../lib/preferences-store';
 import {
@@ -350,15 +351,27 @@ async function signInExpired(): Promise<boolean> {
   );
 }
 
-export async function copilotConnectionStatus(): Promise<CopilotConnectionStatus> {
+export async function copilotConnectionStatus(options?: {
+  allowPreferenceRecovery?: boolean;
+}): Promise<CopilotConnectionStatus> {
   const epoch = observationGeneration;
   const cache = beginCopilotAvailabilityProbe();
   try {
     const artifact = runtimeArtifact();
-    const preferences = await readPreferencesFile();
     const installed = !!artifact && (await installer().isInstalled());
-    const account = artifact ? await signedInAccount(preferences) : null;
+    let preferences;
+    let unreadable = false;
+    if (options?.allowPreferenceRecovery === false) {
+      const read = await readPreferencesFileDetailed();
+      unreadable = read.authority === 'unreadable';
+      preferences = read.preferences;
+    } else {
+      preferences = await readPreferencesFile();
+    }
+    const account =
+      artifact && !unreadable ? await signedInAccount(preferences) : null;
     const enabled =
+      !unreadable &&
       epoch === observationGeneration &&
       !shutDown &&
       !activeSetup &&

@@ -125,16 +125,20 @@ export function useShareTargetSearch<T>({
 /** Adapts a team or organization summary to the shared picker row. */
 export function toShareTarget(
   target:
-    | Pick<CanopyTeamSummary, 'id' | 'name' | 'organization'>
-    | Pick<CanopyOrganizationSummary, 'id' | 'name'>,
+    | Pick<CanopyTeamSummary, 'id' | 'name' | 'organization' | 'memberCount'>
+    | Pick<CanopyOrganizationSummary, 'id' | 'name' | 'memberCount'>,
 ): ShareTarget {
+  // People with access shows the count when the cloud sends one (CAN-8242).
+  const memberCount =
+    target.memberCount === undefined ? {} : { memberCount: target.memberCount };
   if ('organization' in target) {
     return {
       id: target.id,
       name: target.name,
       organizationId: target.organization.id,
       secondaryLabel: target.organization.name,
+      ...memberCount,
     };
   }
-  return { id: target.id, name: target.name };
+  return { id: target.id, name: target.name, ...memberCount };
 }

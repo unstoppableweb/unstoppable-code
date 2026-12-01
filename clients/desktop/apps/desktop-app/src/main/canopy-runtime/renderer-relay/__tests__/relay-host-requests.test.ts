@@ -59,3 +59,87 @@ describe('renderer relay worktree lifecycle grant (CAN-7197)', () => {
     expect(RENDERER_RELAY_GRANTS).toContain('worker.git.write');
   });
 });
+
+// BOTS-10: the renderer reaches the Bot registry for display identity: the
+// interface principal is admitted to exactly the two reads, on both renderer
+// surfaces. BOTS-08: the main renderer alone also reaches the person's
+// sidebar placement writes, in authority mode, under their own narrow grant;
+// no renderer caller holds the generic Bot registry write grant. BOTS-56:
+// the main renderer alone also reaches Archive and Unarchive under their own
+// narrow grant, and the archive progress read.
+describe('renderer relay Bot registry grant (BOTS-10, BOTS-08, BOTS-56)', () => {
+  const BOT_READS = ['core.bots.get', 'core.bots.list'];
+  const MAIN_BOT_READS = [
+    'core.bots.archive.progress',
+    'core.bots.get',
+    'core.bots.list',
+  ];
+  const MAIN_BOT_WRITES = [
+    'core.bots.archive',
+    'core.bots.placement.pins.set',
+    'core.bots.placement.update',
+    'core.bots.unarchive',
+  ];
+  // Interface-admitting modes (runtime-profiles accessModes); the others admit none.
+  const INTERFACE_MODES = new Set<InterfaceRelayAccessMode>([
+    'authority',
+    'read-only',
+  ]);
+  const BOT_OPERATIONS = [
+    ...Object.keys(RELAY_DEFINITIONS.queries),
+    ...Object.keys(RELAY_DEFINITIONS.instructions),
+    ...Object.keys(RELAY_DEFINITIONS.streams),
+  ].filter((name) => name.startsWith('core.bots.'));
+  const CASES = RENDERER_RELAY_SURFACES.flatMap((surface) =>
+    MODES.flatMap((mode) =>
+      KINDS.map((kind) => ({
+        surface,
+        mode,
+        kind,
+        expected:
+          kind === 'query' && INTERFACE_MODES.has(mode)
+            ? surface === 'main'
+              ? MAIN_BOT_READS
+              : BOT_READS
+            : kind === 'instruction' &&
+                surface === 'main' &&
+                mode === 'authority'
+              ? MAIN_BOT_WRITES
+              : [],
+      })),
+    ),
+  );
+
+  it('knows every core.bots operation, including the eight writes', () => {
+    expect([...BOT_OPERATIONS].sort()).toEqual([
+      'core.bots.archive',
+      'core.bots.archive.progress',
+      'core.bots.create',
+      'core.bots.delete',
+      'core.bots.get',
+      'core.bots.list',
+      'core.bots.pins.set',
+      'core.bots.placement.pins.set',
+      'core.bots.placement.update',
+      'core.bots.unarchive',
+      'core.bots.update',
+    ]);
+  });
+
+  it.each(CASES)(
+    '$surface $mode $kind admits exactly $expected',
+    ({ surface, mode, kind, expected }) => {
+      const admitted = BOT_OPERATIONS.filter((name) =>
+        relayAllows(surface, kind, name, mode),
+      ).sort();
+      expect(admitted).toEqual(expected);
+    },
+  );
+
+  it('no renderer relay caller holds core.bots.write', () => {
+    expect(RENDERER_RELAY_GRANTS).toContain('core.bots.read');
+    expect(RENDERER_RELAY_GRANTS).toContain('core.bots.placement.write');
+    expect(RENDERER_RELAY_GRANTS).toContain('core.bots.archive.write');
+    expect(RENDERER_RELAY_GRANTS).not.toContain('core.bots.write');
+  });
+});

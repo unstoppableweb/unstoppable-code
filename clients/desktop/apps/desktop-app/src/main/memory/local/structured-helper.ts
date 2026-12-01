@@ -4,6 +4,7 @@ import {
   linkHelperAbort,
 } from '../../helper-runs/helper-runs';
 import { LOCAL_MEMORY_MODEL_BLOCKED_MESSAGE } from '@canopy/desktop-shared/types/local-memory';
+import { isOllamaModel } from '@canopy/desktop-shared/types';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import {
   getStructuredHelperQueryErrorUsage,
@@ -22,7 +23,15 @@ import {
 } from '../../integration/structured-helper-dispatch';
 import type { LocalMemoryHelperModel } from './helper-model';
 import { isLocalMemoryModelBlockedByPolicy } from './model-policy';
-import { ensureOwnerOnlyDir } from '@canopy/memory-store/memory-files';
+import { isBotMemoryScopeDir } from '../../lib/paths';
+import { isRecord } from '../../lib/type-guards';
+import {
+  assertBotMemoryScopePathContained,
+  ensureOwnerOnlyDir,
+} from '@canopy/memory-store/memory-files';
+
+export const BOT_MEMORY_MODEL_UNAVAILABLE_REASON =
+  'Bot memory requires an on-device helper model.';
 
 /**
  * Consolidation reads up to a few hundred KB of memory and rewrites the whole
@@ -85,6 +94,78 @@ function timeoutError(timeoutMs: number, cause: unknown): Error {
     : new Error(message);
 }
 
+function ollamaBaseUrl(invocation: HelperInvocation): string | undefined {
+  if (invocation.harness !== 'codex')
+    return invocation.envOverride?.ANTHROPIC_BASE_URL;
+  const { model_provider: providerId, model_providers: providers } =
+    invocation.codexConfig ?? {};
+  if (typeof providerId !== 'string' || !isRecord(providers)) return undefined;
+  const provider = providers[providerId];
+  return isRecord(provider) && typeof provider.base_url === 'string'
+    ? provider.base_url
+    : undefined;
+}
+
+async function assertOnDeviceBotHelper(
+  invocation: HelperInvocation,
+  signal: AbortSignal,
+): Promise<void> {
+  const model = invocation.sdkModel;
+  const base = ollamaBaseUrl(invocation);
+  if (
+    invocation.providerType !== 'ollama' ||
+    invocation.source !== 'ollama' ||
+    invocation.aiCreditsRouted ||
+    invocation.modelGatewayRouted ||
+    invocation.accountProxyRouted ||
+    !base ||
+    !model ||
+    /(?:-cloud|:cloud)(?::|$)/iu.test(model)
+  ) {
+    throw new Error(BOT_MEMORY_MODEL_UNAVAILABLE_REASON);
+  }
+  const endpoint = new URL('/api/show', base);
+  if (endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1') {
+    throw new Error(BOT_MEMORY_MODEL_UNAVAILABLE_REASON);
+  }
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model }),
+    redirect: 'error',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+  });
+  const metadata: unknown = response.ok ? await response.json() : null;
+  if (
+    !isRecord(metadata) ||
+    !isRecord(metadata.model_info) ||
+    'remote_host' in metadata ||
+    'remote_model' in metadata
+  ) {
+    throw new Error(BOT_MEMORY_MODEL_UNAVAILABLE_REASON);
+  }
+}
+
+export async function assertOnDeviceBotMemoryModel(
+  model: LocalMemoryHelperModel['model'],
+): Promise<void> {
+  if (!isOllamaModel(model)) {
+    throw new Error(BOT_MEMORY_MODEL_UNAVAILABLE_REASON);
+  }
+  const signal = AbortSignal.timeout(LOCAL_MEMORY_HELPER_TIMEOUT_MS);
+  const invocation = await resolveHelperInvocation(model, undefined, {
+    allowNoNativeAuthFallback: false,
+    preserveModelSelection: true,
+    personalGatewaySwap: false,
+    signal,
+  });
+  try {
+    await assertOnDeviceBotHelper(invocation, signal);
+  } finally {
+    invocation.dispose();
+  }
+}
+
 /**
  * Runs one report-only structured helper for local memory on the user's
  * local memory model: no tools, no plugins, only the structured result.
@@ -95,6 +176,7 @@ export async function runLocalMemoryStructuredHelper<T>(
   options: LocalMemoryStructuredHelperOptions<T>,
 ): Promise<StructuredHelperQueryResult<T>> {
   const { model, thinkingLevel, modelConfig } = options.helperModel;
+  const onDeviceOnly = isBotMemoryScopeDir(options.scopeDir);
   // `undefined` (including a spread one) keeps the workspace owner; `null`
   // is an explicit override.
   const ownerOverride =
@@ -113,9 +195,11 @@ export async function runLocalMemoryStructuredHelper<T>(
   // The helper process starts in the scope folder, and a spawn into a
   // missing working directory fails as ENOENT. A user who has never saved a
   // memory has no user scope folder yet.
-  await ensureOwnerOnlyDir(options.scopeDir, {
-    trustedScopeRoot: options.scopeDir,
-  });
+  if (onDeviceOnly) await assertBotMemoryScopePathContained(options.scopeDir);
+  else
+    await ensureOwnerOnlyDir(options.scopeDir, {
+      trustedScopeRoot: options.scopeDir,
+    });
   const timeoutMs = options.timeoutMs ?? LOCAL_MEMORY_HELPER_TIMEOUT_MS;
   const abortController = new AbortController();
   const unlinkCaller = options.signal
@@ -126,10 +210,11 @@ export async function runLocalMemoryStructuredHelper<T>(
   }, timeoutMs);
   deadline.unref?.();
   let invocation: HelperInvocation | undefined;
+  let routeAdmitted = !onDeviceOnly;
   try {
     invocation = await resolveHelperInvocation(model, undefined, {
       allowNoNativeAuthFallback: false,
-      preserveModelSelection: options.preserveModelSelection,
+      preserveModelSelection: onDeviceOnly || options.preserveModelSelection,
       // Memory runs only on the model chosen for it (see
       // `resolveLocalMemoryRunModel`); a skill scan may use the user's gateway.
       ...(options.kind === 'skill-suggestion-scan'
@@ -139,6 +224,10 @@ export async function runLocalMemoryStructuredHelper<T>(
       ...(ownerOverride ?? {}),
       signal: abortController.signal,
     });
+    if (onDeviceOnly) {
+      await assertOnDeviceBotHelper(invocation, abortController.signal);
+      routeAdmitted = true;
+    }
     markObservedHelperTaskAiCreditsRouted(
       options.taskKey,
       invocation.aiCreditsRouted,
@@ -157,6 +246,8 @@ export async function runLocalMemoryStructuredHelper<T>(
           const invocation = helperInvocation;
           const unlink = linkHelperAbort(workerSignal, abortController);
           try {
+            if (onDeviceOnly)
+              await assertBotMemoryScopePathContained(options.scopeDir);
             return await codexStructuredHelperRunner.run<T>({
               repoPath: options.scopeDir,
               model: invocation.sdkModel ?? model,
@@ -192,6 +283,8 @@ export async function runLocalMemoryStructuredHelper<T>(
         const invocation = helperInvocation;
         const unlink = linkHelperAbort(workerSignal, abortController);
         try {
+          if (onDeviceOnly)
+            await assertBotMemoryScopePathContained(options.scopeDir);
           return await runStructuredHelper<T>({
             kind: options.kind,
             label: options.label,
@@ -234,6 +327,9 @@ export async function runLocalMemoryStructuredHelper<T>(
         : new Error('Local memory helper cancelled');
     }
     if (abortController.signal.aborted) throw timeoutError(timeoutMs, error);
+    if (!routeAdmitted) {
+      throw new Error(BOT_MEMORY_MODEL_UNAVAILABLE_REASON);
+    }
     throw error;
   } finally {
     clearTimeout(deadline);

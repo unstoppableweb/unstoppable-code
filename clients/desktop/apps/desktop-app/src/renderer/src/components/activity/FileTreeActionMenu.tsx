@@ -4,6 +4,11 @@ import {
   type FileTreeMenuKey,
   type FileTreeMenuLabels,
 } from '@canopy/ui-app';
+import {
+  canShareFileAsArtifact,
+  sharedArtifactShareMenuOption,
+  useSharedArtifactShareControl,
+} from '@canopy/ui-app/shared-artifacts';
 import type {
   DetectedApp,
   FileTreeEntry,
@@ -81,6 +86,12 @@ export interface FileTreeActionMenuProps {
   localFiles?: boolean;
   /** The scope's composer takes file mentions (the default). */
   canMention?: boolean;
+  /**
+   * Shares a file as an artifact (CAN-8219) or a folder as a site
+   * (CAN-8079). Absent where the window has no share dialog. The row follows
+   * the shared Share control state, as the file viewer's Share button does.
+   */
+  onShareAsArtifact?: (target: FileTreeActionTarget) => void;
 }
 
 /** Desktop's current copy; the shared defaults use sentence case. */
@@ -139,7 +150,11 @@ export function FileTreeActionMenu({
   startPageState,
   localFiles = true,
   canMention = true,
+  onShareAsArtifact,
 }: FileTreeActionMenuProps): JSX.Element | null {
+  const shareControl = useSharedArtifactShareControl(
+    onShareAsArtifact !== undefined,
+  );
   const [preferredApp, setPreferredApp] = useState<DetectedApp | null>(null);
   const fileExists = target.kind !== 'file' || target.fileExists !== false;
 
@@ -210,6 +225,24 @@ export function FileTreeActionMenu({
               isStartPage: startPageState.isStartPage,
               onToggle: startPageState.toggle,
             }
+          : undefined
+      }
+      shareAsArtifact={
+        // A file the viewer's Share button offers (HTML, Markdown, an image
+        // or a PDF), or a folder below the worktree root (R4), on this
+        // computer. Whether a folder holds an index.html is main's check
+        // (`entryMissing`), since a collapsed folder's entries aren't loaded
+        // here.
+        explorer &&
+        localFiles &&
+        fileExists &&
+        onShareAsArtifact !== undefined &&
+        (target.kind === 'file'
+          ? canShareFileAsArtifact(target.node.relativePath)
+          : target.node.relativePath !== '')
+          ? sharedArtifactShareMenuOption(shareControl, (): void =>
+              onShareAsArtifact(target),
+            )
           : undefined
       }
       onCut={explorer ? run('cut') : undefined}

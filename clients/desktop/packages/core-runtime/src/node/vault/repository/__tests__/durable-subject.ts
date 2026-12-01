@@ -5,7 +5,7 @@ import type {
 } from '../../../../vault/testing';
 import { openVaultReadRepository } from '../read-repository';
 import type { VaultStore, VaultStoreFaults } from '../store';
-import { storeFolder } from './store-fixtures';
+import { storeFolder, storeFixtureClock } from './store-fixtures';
 
 /*
  * The V0 conformance subject on the durable store: a new vault through the
@@ -114,6 +114,8 @@ export async function createDurableVaultSubject(): Promise<VaultRepositoryTestSu
     signal: new AbortController().signal,
     holdPut: hold,
     holdDelete: hold,
+    // The store's own clock: retention is measured from its commit times.
+    clock: storeFixtureClock,
   });
   if (vault.kind !== 'opened')
     throw new Error(`Vault did not open: ${vault.step}`);

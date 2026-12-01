@@ -90,7 +90,7 @@ export async function getWorktreePausedHookKeys(input: {
   validateId(input.projectId, 'projectId');
   validateId(input.worktreeId, 'worktreeId');
   const worktree = (await readWorkspaceWorktrees(input.projectId)).find(
-    (candidate) => candidate.id === input.worktreeId,
+    (candidate) => candidate.uuid === input.worktreeId,
   );
   if (!worktree) {
     throw new RemoteControlServiceError(
@@ -730,7 +730,7 @@ export async function listHooks(input?: {
   if (!item) return [];
   if (item.type === 'cowork') return [];
   const worktree = item.worktrees.find(
-    (candidate) => candidate.id === worktreeLocalId,
+    (candidate) => candidate.uuid === worktreeLocalId,
   );
   const pausedHookKeys = new Set(worktree?.pausedHookKeys ?? []);
   if (item.type === 'single-repo') {

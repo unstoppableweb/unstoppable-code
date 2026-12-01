@@ -102,6 +102,7 @@ describe('browser_native_partitions R8 adapter qualification', () => {
   });
 
   test('task acquisition shares initialization and refuses a stale generation before native allocation', async () => {
+    const worktreeId = '8d45e836-8c5e-4f19-93c3-660b6ea9d780';
     await fs.mkdir(join(root, 'workspaces/project'), { recursive: true });
     await fs.writeFile(
       join(root, 'workspaces/index.json'),
@@ -113,11 +114,18 @@ describe('browser_native_partitions R8 adapter qualification', () => {
     await fs.writeFile(
       join(root, 'workspaces/project/worktrees.json'),
       JSON.stringify({
-        version: 1,
-        worktrees: [{ id: 'task', createdAt: '2026-11-16' }],
+        version: 2,
+        worktrees: [
+          {
+            uuid: worktreeId,
+            displayName: 'task',
+            branchName: 'task',
+            createdAt: '2026-11-16',
+          },
+        ],
       }),
     );
-    const resolution = await service.resolve('project', 'task');
+    const resolution = await service.resolve('project', worktreeId);
     const [first, second] = await Promise.all([
       service.acquireSession(resolution),
       service.acquireSession(resolution),

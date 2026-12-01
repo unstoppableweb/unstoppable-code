@@ -75,6 +75,7 @@ import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
 import { showAutomationCreatedToast } from '@/lib/automationToasts';
 import { ensureWorktreePanelLayout } from '@/lib/panels/persistence-bridge';
 import { useChatStore } from '@/stores/chatStore';
+import { antigravityDefaultScope } from '@/stores/chat/defaults';
 import { pressedWebCorePrincipal } from '@/stores/chat/web-core/send-binding';
 import {
   pressCloudSend,
@@ -1656,13 +1657,6 @@ async function prepareHomeModelSubmission(
   submittedAccountEpoch: number,
   submissionId: string,
 ): Promise<ReturnType<typeof resolveHomeEffectiveModelSettings> | null> {
-  const settings = resolveHomeEffectiveModelSettings(
-    draft.workspaceId,
-    draft.model,
-    draft.thinkingLevel,
-    draft.executionHarness,
-  );
-  const { model } = settings;
   const revision = draft.draftGeneration;
   const scopeKey = homeLinkScopeKey();
   useHomeComposerStore.setState({
@@ -1672,6 +1666,42 @@ async function prepareHomeModelSubmission(
     sendErrorChooseModel: null,
     sendErrorMissingFolder: null,
   });
+  if (
+    draft.workspaceId &&
+    draft.model === undefined &&
+    draft.executionHarness === undefined
+  ) {
+    const settled = await useChatStore
+      .getState()
+      .settleAntigravityDefault(draft.workspaceId);
+    if (
+      !isHomeSendAccountCurrent(submittedAccountEpoch) ||
+      activeHomeSubmissionId !== submissionId
+    )
+      return null;
+    if (
+      !isSubmittedHomeSelectionCurrent(draft) ||
+      homeLinkScopeKey() !== scopeKey ||
+      useHomeComposerStore.getState().draftGeneration !== revision
+    ) {
+      useHomeComposerStore.setState({ isSending: false });
+      return null;
+    }
+    if (settled === null) {
+      useHomeComposerStore.setState({ isSending: false });
+      useHomeComposerStore
+        .getState()
+        .setSendError("Couldn't check which models are available. Try again.");
+      return null;
+    }
+  }
+  const settings = resolveHomeEffectiveModelSettings(
+    draft.workspaceId,
+    draft.model,
+    draft.thinkingLevel,
+    draft.executionHarness,
+  );
+  const { model } = settings;
   const cursorRuntimeAvailable =
     !isCursorModel(model) || (await isCursorRuntimeAvailable());
   if (
@@ -2081,6 +2111,18 @@ async function dispatchHomeSendToTarget(
   // Only a draft that actually carries a model came from the Home model picker;
   // everything else is the resolved default, which must stay ours to re-stamp.
   const modelExplicitlyChosen = draft.model !== undefined;
+  // An unattended first send gets an approval-compatible default at fire time.
+  const inheritedAntigravity =
+    !modelExplicitlyChosen &&
+    antigravityDefaultScope(
+      workspaceId,
+      useChatStore.getState().modelDefaults,
+    ) !== undefined;
+  const scheduledModelSettings = inheritedAntigravity
+    ? draft.thinkingLevel === undefined
+      ? {}
+      : { thinking: draft.thinkingLevel }
+    : { model, thinking: thinkingLevel };
   // The exact Codex speed the composer displayed (staged choice, else the
   // provider default); `undefined` for providers without a Codex speed. It is
   // applied to the created chat through the canonical speed command.
@@ -2499,8 +2541,7 @@ async function dispatchHomeSendToTarget(
             type: 'standalone_prompt',
             chatProjectId: workspaceId,
             prompt,
-            model,
-            thinking: thinkingLevel,
+            ...scheduledModelSettings,
             ...(approvalMode ? { approvalMode } : {}),
           },
         });
@@ -2767,7 +2808,7 @@ async function dispatchHomeSendToTarget(
           const workspace = findWorkspace(workspaceId);
           const worktreeName =
             workspace && workspace.type !== 'cowork'
-              ? workspace.worktrees.find((wt) => wt.id === worktreeId)
+              ? workspace.worktrees.find((wt) => wt.uuid === worktreeId)
                   ?.branchName
               : undefined;
 
@@ -2937,12 +2978,7 @@ async function dispatchHomeSendToTarget(
           ...(createOptions?.baseBranch
             ? { baseBranch: createOptions.baseBranch }
             : {}),
-          // `model`/`thinkingLevel` are always concrete post-F1 (effective
-          // defaults resolved above), so these are unconditional now — this
-          // pins WYSIWYG at schedule time instead of silently falling back to
-          // whatever the fired action's own default resolution would pick.
-          model,
-          thinking: thinkingLevel,
+          ...scheduledModelSettings,
           ...(planMode ? { planMode: true } : {}),
           ...(approvalMode ? { approvalMode } : {}),
           purpose: 'scheduled_task',
@@ -3067,7 +3103,7 @@ async function dispatchHomeSendToTarget(
         select: false,
         onRegistered: (worktree) => {
           activationPromise = activateCreatedWorktree(
-            worktree.id,
+            worktree.uuid,
             worktree.setupPhase,
           );
         },
@@ -3101,7 +3137,7 @@ async function dispatchHomeSendToTarget(
     const reservedWorktree =
       reservedWorkspace && reservedWorkspace.type !== 'cowork'
         ? reservedWorkspace.worktrees.find(
-            (worktree) => worktree.id === created.id,
+            (worktree) => worktree.uuid === created.id,
           )
         : undefined;
     const createdSetupPhase =

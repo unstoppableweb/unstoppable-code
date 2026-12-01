@@ -7,6 +7,8 @@ import {
   WORK_METRIC_SOURCES,
   collectedWorkScopes,
   parseWorkMetricKey,
+  scenarioWorkloadIdentity,
+  scenarioWorkloadVersion,
   workMetricScope,
 } from './results.mjs';
 import { percentile, roundMetric } from './statistics.mjs';
@@ -234,6 +236,17 @@ export function validateWorkCeilings(ceilings, registry) {
     for (const field of FINGERPRINT_FIELDS) {
       if (!(field in entry)) fail(`${platform} ceilings need their ${field}`);
     }
+    if (
+      entry.workloads !== undefined &&
+      (!isObject(entry.workloads) ||
+        !Object.values(entry.workloads).every(
+          (identity) =>
+            typeof identity === 'string' &&
+            /^v[1-9][0-9]*(\+.+)?$/.test(identity),
+        ))
+    ) {
+      fail(`${platform} workloads must map scenarios to workload identities`);
+    }
     for (const [scenario, values] of Object.entries(entry.scenarios)) {
       if (!isObject(values))
         fail(`${platform} ${scenario} needs a ceiling map`);
@@ -315,6 +328,16 @@ export function evaluateWorkRatchet(result, { registry, ceilings }) {
   for (const [name, values] of Object.entries(recorded?.scenarios ?? {})) {
     const scenario = scenarios.get(name);
     const collected = collectedWorkScopes(scenario);
+    // Ceilings hold for the workload they were qualified on: a scenario run
+    // at another version, or by other routes, measured other work under the
+    // same keys. Ceilings recorded before identities were saved hold for
+    // version 1.
+    const qualifiedOn = recorded.workloads?.[name];
+    const otherWorkload =
+      scenario !== undefined &&
+      (qualifiedOn === undefined
+        ? scenarioWorkloadVersion(scenario) !== 1
+        : scenarioWorkloadIdentity(scenario) !== qualifiedOn);
     for (const [suffix, ceiling] of Object.entries(values)) {
       const key = `${name}.${suffix}`;
       const policy = registry.metrics[key];
@@ -327,7 +350,8 @@ export function evaluateWorkRatchet(result, { registry, ceilings }) {
         allowed,
         tolerancePercent: policy.tolerancePercent,
       };
-      if (incompatibilities.length > 0) entry.outcome = 'incompatible';
+      if (incompatibilities.length > 0 || otherWorkload)
+        entry.outcome = 'incompatible';
       else if (!scenario) entry.outcome = 'not-run';
       else if (
         scenario.status === 'error' ||
@@ -474,6 +498,7 @@ export function summarizeWorkDeterminism(
       .map((scenario) => scenario.name);
   const rows = [];
   const skipped = [];
+  const workloads = {};
   for (const name of selected) {
     const runs = results.map((result) =>
       (result.scenarios ?? []).find((scenario) => scenario.name === name),
@@ -483,6 +508,17 @@ export function summarizeWorkDeterminism(
         fail(`Run ${index + 1}: ${name} did not collect work`);
       }
     }
+    // Runs at different workload versions, or by different routes, measured
+    // different work under the same keys; a task one run never ran is not a
+    // measured zero.
+    const identities = [...new Set(runs.map(scenarioWorkloadIdentity))];
+    if (identities.length > 1) {
+      fail(
+        `${name} ran different workloads (${identities.join(' and ')}); qualify runs of one workload`,
+      );
+    }
+    if (identities[0] !== 'v1') workloads[name] = identities[0];
+    const collected = runs.map(collectedWorkScopes);
     for (const source of WORK_METRIC_SOURCES) {
       if (!runs.every((scenario) => scenario.work[source])) {
         skipped.push({ scenario: name, source });
@@ -497,6 +533,12 @@ export function summarizeWorkDeterminism(
         ),
       );
       for (const key of keys) {
+        // An absent counter is zero only where its scope was collected in
+        // full; a task scope a run did not collect has no count at all.
+        if (!collected.every((scopes) => scopes.has(workMetricScope(key)))) {
+          skipped.push({ scenario: name, source, key });
+          continue;
+        }
         const values = results.map((result) => result.metrics[key]?.value ?? 0);
         const min = Math.min(...values);
         const max = Math.max(...values);
@@ -532,6 +574,7 @@ export function summarizeWorkDeterminism(
     // Evidence from an uncommitted tree says so, beside the commit it built on.
     dirty: results.some((result) => result.source?.dirty === true),
     scenarios: selected,
+    workloads,
     rows,
     skipped,
   };
@@ -594,6 +637,35 @@ export function applyWorkQualification({
     fail(
       `${summary.platform} ceilings were recorded with a different ${differences.join(', ')}; re-baseline them as a reviewed change`,
     );
+  }
+  for (const name of summary.scenarios) {
+    const identity = summary.workloads?.[name] ?? 'v1';
+    const recordedIdentity = platformEntry.workloads?.[name];
+    // Ceilings recorded before identities were saved hold for version 1.
+    const differs =
+      recordedIdentity === undefined
+        ? !/^v1(\+|$)/.test(identity)
+        : recordedIdentity !== identity;
+    if (
+      differs &&
+      Object.keys(platformEntry.scenarios[name] ?? {}).length > 0
+    ) {
+      fail(
+        `${summary.platform} ${name} ceilings were recorded for workload ${recordedIdentity ?? 'v1'}; re-baseline them as a reviewed change`,
+      );
+    }
+    if (identity === 'v1') {
+      if (platformEntry.workloads) {
+        delete platformEntry.workloads[name];
+        if (Object.keys(platformEntry.workloads).length === 0)
+          delete platformEntry.workloads;
+      }
+    } else {
+      platformEntry.workloads = {
+        ...platformEntry.workloads,
+        [name]: identity,
+      };
+    }
   }
   platformEntry.qualification = id;
   const notRaised = [];
@@ -693,8 +765,10 @@ function runQualify(argv) {
       `${row.deterministic ? '' : 'NOT DETERMINISTIC '}${row.key} | ${row.min} | ${row.max} | ${row.median} | ${row.spreadPercent === null ? 'undefined (zero median)' : `${row.spreadPercent}%`}`,
     );
   }
-  for (const { scenario, source } of summary.skipped) {
-    console.log(`Skipped ${scenario} ${source}: not collected in every run`);
+  for (const { scenario, source, key } of summary.skipped) {
+    console.log(
+      `Skipped ${key ?? `${scenario} ${source}`}: not collected in every run`,
+    );
   }
   const deterministic = summary.rows.filter((row) => row.deterministic).length;
   console.log(

@@ -158,6 +158,12 @@ export function deleteRoutedCliWorktree(
             throw attempt.validationError(
               new Error('Missing deletion reservation'),
             );
+          const worktreeDataRootDir = join(
+            getCanopyDataDir(),
+            'workspaces',
+            options.workspaceId,
+            'worktree-data',
+          );
           const revisions = await store
             .readRevisions([
               { kind: 'workspace', workspaceId: options.workspaceId },
@@ -189,15 +195,11 @@ export function deleteRoutedCliWorktree(
               await assertDeleteTargetUnaliased(admitted.root);
               for (const checkout of admitted.checkouts)
                 await assertDeleteTargetUnaliased(checkout.checkoutPath);
-              await assertDeleteTargetUnaliased(
-                join(
-                  getCanopyDataDir(),
-                  'workspaces',
-                  options.workspaceId,
-                  'worktree-data',
-                  options.worktreeId,
-                ),
+              const worktreeDataTargetPath = join(
+                worktreeDataRootDir,
+                admitted.storageKey,
               );
+              await assertDeleteTargetUnaliased(worktreeDataTargetPath);
               // Diagnostics alone are safe to release, even if their reply is lost.
               await store.updateReservationDiagnostics(reservationId, {
                 ...diagnostics,
@@ -205,13 +207,7 @@ export function deleteRoutedCliWorktree(
                   ...new Set([
                     ...admitted.checkouts.map((entry) => entry.checkoutPath),
                     admitted.root,
-                    join(
-                      getCanopyDataDir(),
-                      'workspaces',
-                      options.workspaceId,
-                      'worktree-data',
-                      options.worktreeId,
-                    ),
+                    worktreeDataTargetPath,
                   ]),
                 ],
               });
@@ -293,7 +289,7 @@ export function deleteRoutedCliWorktree(
                   store,
                   options.workspaceId,
                   (rows) => ({
-                    rows: rows.filter((row) => row.id !== options.worktreeId),
+                    rows: rows.filter((row) => row.uuid !== options.worktreeId),
                     value: undefined,
                   }),
                 );
@@ -320,6 +316,13 @@ export function deleteRoutedCliWorktree(
             await removePersistedWorktreeDataDirectory(
               options.workspaceId,
               options.worktreeId,
+              {
+                worktreeDataRootDir,
+                worktreeDataTargetPath: join(
+                  worktreeDataRootDir,
+                  plan.storageKey,
+                ),
+              },
             );
           } catch (error) {
             warnings.push(

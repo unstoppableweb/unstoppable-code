@@ -187,10 +187,12 @@ test('Workflow designer core flow (CAN-4224)', async () => {
     // Choosing a chat target redraws the card as a chat.
     await shell.getByTestId('automations-form-action-type-app_advisor').click();
     await expect(action).toContainText('Start chat');
-    // The trigger card opens Trigger, where when it runs is set.
+    // The trigger card opens when it runs in its panel (CAN-7836 phase 07),
+    // over the same form the Trigger tab edits; the action's fields stay.
     await automation.getByTestId('workflow-designer-trigger').click();
+    await expect(automation.getByTestId('schedule-setup')).toBeVisible();
     await expect(
-      shell.getByTestId('workflow-edit-tab-trigger'),
+      shell.getByTestId('workflow-edit-tab-definition'),
     ).toHaveAttribute('aria-selected', 'true');
   } finally {
     await discardWorkflowEditIfOpen(electronApp);

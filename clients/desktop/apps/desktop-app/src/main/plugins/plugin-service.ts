@@ -137,6 +137,7 @@ import {
   chatStorageScopeIds,
   readChatStorageDiscoveryIndex,
 } from '../lib/chat-storage-discovery';
+import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   parseCatalogFrontmatterAndBody,
   parseFrontmatterAndBody,
@@ -532,8 +533,10 @@ async function readClaudeEnabledFlag(id: string): Promise<boolean | undefined> {
 async function setClaudeInstalledItemEnabledUnlocked(
   id: string,
   enabled: boolean,
+  validateCurrent?: () => Promise<void>,
 ): Promise<void> {
   if ((await readClaudeEnabledFlag(id)) === enabled) return;
+  await validateCurrent?.();
   try {
     await execPluginCli(
       getBundledClaudeBinaryPath(),
@@ -550,7 +553,11 @@ async function setClaudeInstalledItemEnabledUnlocked(
   }
 }
 
-async function uninstallClaudeInstalledItemUnlocked(id: string): Promise<void> {
+async function uninstallClaudeInstalledItemUnlocked(
+  id: string,
+  validateCurrent?: () => Promise<void>,
+): Promise<void> {
+  await validateCurrent?.();
   await execPluginCli(
     getBundledClaudeBinaryPath(),
     ['plugin', 'uninstall', id, '--scope', 'user', '--keep-data'],
@@ -1345,6 +1352,7 @@ export async function resolvePluginRepairIdentity(
 async function removeInstalledPluginCacheUnlocked(
   marketplaceId: string,
   pluginName: string,
+  validateCurrent?: () => Promise<void>,
 ): Promise<void> {
   await withCacheLock(async () => {
     assertCatalogHealth();
@@ -1418,6 +1426,7 @@ async function removeInstalledPluginCacheUnlocked(
     ]) {
       if (candidate) managedPaths.add(candidate);
     }
+    await validateCurrent?.();
     const hadBinding = key !== undefined && key in index.entries;
     if (key !== undefined) delete index.entries[key];
     const nextCache: PluginsCache | undefined =
@@ -5616,6 +5625,7 @@ async function addWorkspaceChatHistoryMetaTargets(
 interface CanonicalChatScopePruneTarget {
   root: string;
   projectId: string;
+  storageKey: string;
   worktreeId: string;
 }
 
@@ -5657,7 +5667,8 @@ async function addWorkspaceSelectionPruneTargets(
           chatScopes.push({
             root: workspaceRoot,
             projectId: workspaceId,
-            worktreeId: scopeId,
+            storageKey: scopeId,
+            worktreeId: worktreeIdForStorageKey(workspaceId, scopeId),
           });
         }
         const migrated = new Set(scopeIds.map((scopeId) => `${scopeId}.json`));
@@ -5813,7 +5824,7 @@ async function pruneSelectionRefsInChatScope(
   try {
     const index = await readChatStorageDiscoveryIndex(
       target.root,
-      target.worktreeId,
+      target.storageKey,
     );
     const affectedChatIds: string[] = [];
     for (const tab of index.tabs) {
@@ -5895,12 +5906,14 @@ async function pruneSelectionRefsForMarketplace(
 async function pruneInstalledItemInWorkspaceConfig(
   workspaceId: string,
   ref: InstalledItemRef,
+  validateCurrent?: () => Promise<void>,
 ): Promise<void> {
   try {
     await updateWorkspacePlugins({
       workspaceId,
       change: { kind: 'pruneInstalledItem', ref },
       source: 'marketplace_removal',
+      validateCurrent,
     });
   } catch (error) {
     if (
@@ -5915,7 +5928,10 @@ async function pruneInstalledItemInWorkspaceConfig(
 /** Reuse selection discovery and canonical metadata writers for single-item removal. */
 export async function pruneSelectionRefsForInstalledItem(
   ref: InstalledItemRef,
-  options: { strictWorkspaceDiscovery: boolean },
+  options: {
+    strictWorkspaceDiscovery: boolean;
+    validateCurrent?: () => Promise<void>;
+  },
 ): Promise<void> {
   // A failed enumeration cannot prove there were no workspace references.
   // Keep the device-removal receipt so cleanup can be retried.
@@ -5925,10 +5941,15 @@ export async function pruneSelectionRefsForInstalledItem(
   await prunePipelinePreferenceSelections(
     (entries) => pruneInstalledItemRefs(entries, ref),
     'electron_main',
+    options.validateCurrent,
   );
   for (const file of targets.files) {
     if (typeof file !== 'string') {
-      await pruneInstalledItemInWorkspaceConfig(file.workspaceId, ref);
+      await pruneInstalledItemInWorkspaceConfig(
+        file.workspaceId,
+        ref,
+        options.validateCurrent,
+      );
       continue;
     }
     const raw = await fs.promises
@@ -5944,19 +5965,21 @@ export async function pruneSelectionRefsForInstalledItem(
       });
     if (raw === null) continue;
     const value: unknown = JSON.parse(raw);
-    if (pruneInstalledItemRefs(value, ref))
+    if (pruneInstalledItemRefs(value, ref)) {
+      await options.validateCurrent?.();
       await fs.promises.writeFile(
         file,
         `${JSON.stringify(value, null, 2)}\n`,
         'utf8',
       );
+    }
   }
   const { getChatStateService } =
     await import('../services/chat-state-service');
   for (const scope of targets.chatScopes) {
     const index = await readChatStorageDiscoveryIndex(
       scope.root,
-      scope.worktreeId,
+      scope.storageKey,
     );
     for (const tab of index.tabs) {
       if (
@@ -5972,7 +5995,10 @@ export async function pruneSelectionRefsForInstalledItem(
           return pruneInstalledItemRefs(next, ref) ? next : null;
         },
         undefined,
-        { metadataOnly: true },
+        {
+          metadataOnly: true,
+          validateCurrent: options.validateCurrent,
+        },
       );
     }
   }

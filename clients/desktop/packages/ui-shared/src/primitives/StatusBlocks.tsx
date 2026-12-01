@@ -1,6 +1,8 @@
 'use client';
 
 import {
+  createContext,
+  useContext,
   useEffect,
   useMemo,
   useState,
@@ -22,7 +24,7 @@ import { AppErrorDetails } from './AppErrorDetails';
 import { CopyDetailsButton } from './CopyDetailsButton';
 import { LoadingSpinner } from './LoadingSpinner';
 import { useLoadingIndicatorStyle } from './LoadingIndicatorStyle';
-import { Notice, NoticeButton } from './Notice';
+import { Notice, NoticeButton, type NoticeShape } from './Notice';
 import { useAppErrorRecording } from './notice-error-recording';
 import { TRY_AGAIN_LABEL, TRYING_AGAIN_LABEL } from './useRetry';
 import { Button } from './Button';
@@ -43,9 +45,33 @@ const TRAILING_TRY_AGAIN = /\s*Try again\.$/;
  * the button already says (`Couldn't load this. Try again.` reads
  * `Couldn't load this.`). A message that is only that sentence stays.
  */
-function besideTryAgain(message: string): string {
+export function besideTryAgain(message: string): string {
   const trimmed = message.trim();
   return trimmed.replace(TRAILING_TRY_AGAIN, '') || trimmed;
+}
+
+/**
+ * The shape an `ErrorBanner` inside takes. A settings row sets `row` for
+ * what sits under it, so a failed load or save there is a line of the row
+ * (`NoticeShape`), not a box inside the settings box. Unset, a banner takes
+ * the shape of the notices around it.
+ */
+const ErrorBannerShapeContext = createContext<NoticeShape | undefined>(
+  undefined,
+);
+
+export function ErrorBannerShapeProvider({
+  shape,
+  children,
+}: {
+  readonly shape: NoticeShape;
+  readonly children: ReactNode;
+}): JSX.Element {
+  return (
+    <ErrorBannerShapeContext.Provider value={shape}>
+      {children}
+    </ErrorBannerShapeContext.Provider>
+  );
 }
 
 export const START_OVER_LABEL = 'Start over';
@@ -171,6 +197,7 @@ function StringErrorBanner({
   errorRecordingDisabled = false,
   displayErrorCode,
 }: ErrorBannerProps & { error: string }): JSX.Element {
+  const shape = useContext(ErrorBannerShapeContext);
   const retry = onRetry ? (
     <NoticeButton
       onClick={onRetry}
@@ -226,6 +253,7 @@ function StringErrorBanner({
         errorSource={errorSource}
         {...(displayErrorCode === undefined ? {} : { displayErrorCode })}
         errorRecordingChokePoint="banner"
+        shape={shape}
         errorRecordingDisabled={errorRecordingDisabled}
       >
         <span className={textClass}>{trimmed}</span>
@@ -244,6 +272,7 @@ function StringErrorBanner({
       errorSource={errorSource}
       {...(displayErrorCode === undefined ? {} : { displayErrorCode })}
       errorRecordingChokePoint="banner"
+      shape={shape}
       errorRecordingDisabled={errorRecordingDisabled}
     >
       <span className={textClass}>{message}</span>
@@ -449,6 +478,7 @@ function AppErrorBanner({
       </div>
     ) : undefined;
   const textClass = blockMessageFromReplay ? REPLAY_BLOCK_CLASS : '';
+  const shape = useContext(ErrorBannerShapeContext);
   const { title, description } = presentation.copy;
   const dismiss = onDismiss
     ? { onDismiss, ...(dismissLabel ? { dismissLabel } : {}), dismissTestId }
@@ -466,6 +496,7 @@ function AppErrorBanner({
       data-testid={testId}
       data-app-error-code={error.code}
       {...dismiss}
+      shape={shape}
       // The structured error records itself above; the text recorder would
       // count the same failure again without its code or reference.
       errorRecordingDisabled
@@ -736,6 +767,9 @@ export function EmptyStateText({
   return <span className={ink || undefined}>{title}</span>;
 }
 
+/** The art's line, in drawn pixels, at either art size. */
+const EMPTY_STATE_ART_STROKE_PX = 1.5;
+
 export function EmptyState({
   testId,
   icon,
@@ -792,27 +826,45 @@ export function EmptyState({
       data-testid={testId}
       className={`flex flex-col items-center justify-center text-center ${inset === 'none' ? '' : 'py-16'}`}
     >
-      <Stack gap="group" align="center">
-        <Stack gap={spacing === 'relaxed' ? 'item' : 'inline'} align="center">
+      <Stack gap="block" align="center">
+        <Stack gap={spacing === 'relaxed' ? 'group' : 'item'} align="center">
           {(icon || Art) && (
+            // The art is a quiet mark over the words, in tertiary ink with a
+            // thin line; a caller's own `icon` keeps the color it sets.
             <div
-              className={`flex items-center justify-center ${tone === 'quiet' ? 'fg-quaternary' : ''}`}
+              className={`flex items-center justify-center ${tone === 'quiet' ? 'fg-quaternary' : 'fg-tertiary'}`}
             >
-              {Art ? <Art size={artSize} exactSize aria-hidden /> : icon}
+              {Art ? (
+                <Art
+                  size={artSize}
+                  exactSize
+                  drawnStrokeWidth={EMPTY_STATE_ART_STROKE_PX}
+                  aria-hidden
+                />
+              ) : (
+                icon
+              )}
             </div>
           )}
+          {/* The words keep to a narrow measure so a sentence breaks into
+              two even lines under the art instead of running the width of
+              the page (Daniil, 2026-11-26). */}
           <Stack gap="tight" align="center">
             <h3
-              className={`text-s ${titleWeight === 'normal' ? 'font-normal' : 'font-medium'} ${tone === 'quiet' ? 'fg-quaternary' : 'fg-primary'}`}
+              className={`max-w-xs text-s text-balance ${titleWeight === 'normal' ? 'font-normal' : 'font-medium'} ${tone === 'quiet' ? 'fg-quaternary' : 'fg-primary'}`}
             >
               {title}
             </h3>
             {typeof subtitle === 'string' ? (
               subtitle ? (
-                <p className="text-xs fg-secondary">{subtitle}</p>
+                <p className="max-w-xs text-xs text-balance fg-secondary">
+                  {subtitle}
+                </p>
               ) : null
             ) : subtitle ? (
-              <div className="text-xs fg-secondary">{subtitle}</div>
+              <div className="max-w-xs text-xs text-balance fg-secondary">
+                {subtitle}
+              </div>
             ) : null}
           </Stack>
         </Stack>

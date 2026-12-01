@@ -11,13 +11,14 @@ import {
   Notice,
   SearchEmptyState,
   SearchField,
-  SegmentedControl,
+  SettingsSelect,
   SettingsRowsRow,
   SettingsRowsSubRow,
   Stack,
   ToggleSwitch,
   pageFilter,
   type FilterOption,
+  type SettingsSelectOption,
 } from '@canopy/ui-shared/components';
 import {
   initialManagedDelegationModelRoutes,
@@ -57,6 +58,12 @@ const LEGACY_POLICY: ManagedDelegationModelPolicy = {
   selectedModelIds: [],
   modelRoutes: {},
 };
+
+const ALLOWED_MODELS_OPTIONS: readonly SettingsSelectOption<ManagedDelegationModelPolicyMode>[] =
+  [
+    { value: 'all', label: 'All models' },
+    { value: 'selected', label: 'Selected models' },
+  ];
 
 /** Models per page in Selected models; selected models sort first. */
 const PAGE_SIZE = 10;
@@ -244,15 +251,13 @@ export function ManagedDelegationModelPolicyRow({
       contentGap="group"
       dataTestId="settings-managed-delegation-allowed-models"
       control={
-        <SegmentedControl<ManagedDelegationModelPolicyMode>
-          label="Allowed models"
+        <SettingsSelect<ManagedDelegationModelPolicyMode>
+          aria-label="Allowed models"
           value={current.mode}
           disabled={disabled}
-          options={[
-            { value: 'all', label: 'All models' },
-            { value: 'selected', label: 'Selected models' },
-          ]}
-          onChange={(mode): void => change({ ...current, mode })}
+          options={ALLOWED_MODELS_OPTIONS}
+          onValueChange={(mode): void => change({ ...current, mode })}
+          data-testid="settings-managed-delegation-allowed-models-mode"
         />
       }
     >

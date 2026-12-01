@@ -13,12 +13,12 @@ import {
 } from './edit-coordination';
 import { createHash } from 'node:crypto';
 import type { Dirent } from 'node:fs';
-import { access, readdir, rename, stat } from 'node:fs/promises';
+import { access, readdir, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import {
-  type AgentModelConfig,
-  type ChatModel,
-  type ThinkingLevel,
+import type {
+  AgentModelConfig,
+  ChatModel,
+  ThinkingLevel,
 } from '@canopy/desktop-shared/types';
 import { getStructuredHelperQueryErrorUsage } from '@canopy/desktop-shared/lib/structured-helper-query';
 import {
@@ -76,7 +76,11 @@ import type {
   MemoryDocumentChange,
   MemoryUsageAggregate,
 } from '@canopy/protocol/memory-sync';
-import { runLocalMemoryStructuredHelper } from './structured-helper';
+import {
+  BOT_MEMORY_MODEL_UNAVAILABLE_REASON,
+  assertOnDeviceBotMemoryModel,
+  runLocalMemoryStructuredHelper,
+} from './structured-helper';
 import {
   isHelperNoBillingSourceError,
   type HelperNoBillingSourceError,
@@ -89,12 +93,18 @@ import {
 } from './replica-hooks';
 import { memoryNoteId } from '@canopy/memory-store/note-identity';
 import {
+  assertBotMemoryScopePathContained,
   assertMemoryPathContained,
   assertMemoryScopeLockHeld,
+  assertMemoryWriteAdmitted,
   ensureOwnerOnlyMemoryDir,
+  isBotMemoryScopeDir,
   isMemoryMarkdownFileName,
   readMemoryFileBytes,
   readMemoryText,
+  renameMemoryEntry,
+  runWithMemoryWriteAdmission,
+  assertMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
 import {
   LOCAL_MEMORY_READ_ONLY_MESSAGE,
@@ -111,9 +121,15 @@ import {
   type LocalMemoryWriteGuard,
   type StagedLocalMemoryFile,
 } from './snapshots';
-import { readUsage, usageEntryFor, type MemoryUsageEntry } from './usage';
+import {
+  flushPendingMemoryUsageForScope,
+  readUsage,
+  usageEntryFor,
+  type MemoryUsageEntry,
+} from './usage';
 import { deleteStaleUsageRows } from './consolidation-usage-cleanup';
 import {
+  recoverInvalidImportState,
   stampImportsConsolidated,
   type ImportStateStagedEntry,
 } from '@canopy/memory-store/import/ledger';
@@ -155,11 +171,16 @@ export interface RunConsolidationOptions {
   leaseReason?: 'scheduled' | 'manual';
 }
 
-export type RunConsolidationResult = MemoryConsolidationResult;
+export type RunConsolidationResult =
+  | MemoryConsolidationResult
+  | (Omit<MemoryConsolidationResult, 'status'> & { status: 'skipped' });
 
-async function readTextOrEmpty(filePath: string): Promise<string> {
+async function readTextOrEmpty(
+  scopeDir: string,
+  filePath: string,
+): Promise<string> {
   // An unreadable or non-text file must abort before repair or archival.
-  return (await readMemoryText(filePath)) ?? '';
+  return (await readMemoryText(filePath, scopeDir)) ?? '';
 }
 
 function usageStatsFor(
@@ -192,7 +213,9 @@ async function readInputFile(
   importMetadata?: ConsolidationImportMetadata,
 ): Promise<ConsolidationInputFile | null> {
   try {
-    const info = await stat(join(scopeDir, fileKey));
+    const path = join(scopeDir, fileKey);
+    await assertMemoryAccessContained(scopeDir, path);
+    const info = await stat(path);
     const modifiedAt = info.mtime.toISOString();
     const fallbackCreatedAt = (
       info.birthtimeMs > 0 ? info.birthtime : info.mtime
@@ -251,7 +274,9 @@ async function inspectInputFile(
   },
 ): Promise<ConsolidationInputCandidate | null> {
   try {
-    const info = await stat(join(scopeDir, fileKey));
+    const path = join(scopeDir, fileKey);
+    await assertMemoryAccessContained(scopeDir, path);
+    const info = await stat(path);
     const fallbackCreatedAt = (
       info.birthtimeMs > 0 ? info.birthtime : info.mtime
     ).toISOString();
@@ -292,7 +317,10 @@ async function materializeInputFile(
   candidate: ConsolidationInputCandidate,
   usage: Map<string, MemoryUsageEntry>,
 ): Promise<ConsolidationInputFile | null> {
-  const content = await readTextOrEmpty(join(scopeDir, candidate.fileKey));
+  const content = await readTextOrEmpty(
+    scopeDir,
+    join(scopeDir, candidate.fileKey),
+  );
   return readInputFile(
     scopeDir,
     candidate.fileKey,
@@ -452,6 +480,7 @@ async function readTopicFiles(
   const topicsDir = join(scopeDir, 'topics');
   let names: string[];
   try {
+    await assertMemoryAccessContained(scopeDir, topicsDir);
     const entries = await readdir(topicsDir, { withFileTypes: true });
     names = entries
       .filter((entry) => entry.isFile() && isMemoryMarkdownFileName(entry.name))
@@ -630,7 +659,10 @@ export async function collectConsolidationInput(
   scopeDir: string,
   options: { consumable?: ReadonlyMap<string, LocalMemorySyncedNote> } = {},
 ): Promise<ConsolidationInput> {
-  const memoryMd = await readTextOrEmpty(join(scopeDir, 'MEMORY.md'));
+  if (isBotMemoryScopeDir(scopeDir)) {
+    await assertBotMemoryScopePathContained(scopeDir);
+  }
+  const memoryMd = await readTextOrEmpty(scopeDir, join(scopeDir, 'MEMORY.md'));
   const complete = await readLocalMemoryState(scopeDir);
   const state = await readConsolidationState(scopeDir);
   const health = inspectMemoryLinks({
@@ -644,7 +676,9 @@ export async function collectConsolidationInput(
       state?.unresolvedLinks ?? [],
     ),
   };
-  const { trackingSince, entries: usage } = await readUsage(scopeDir);
+  const { trackingSince, entries: usage } = await readUsage(scopeDir, {
+    flush: false,
+  });
   const pending = consumablePending(
     await listPendingSources(scopeDir),
     options.consumable,
@@ -811,9 +845,11 @@ function consolidationModel(
 export async function readScopeTopicInventory(
   scopeDir: string,
 ): Promise<ScopeTopicInventory> {
+  const topicsDir = join(scopeDir, 'topics');
   let entries: Dirent[];
   try {
-    entries = await readdir(join(scopeDir, 'topics'), { withFileTypes: true });
+    await assertMemoryAccessContained(scopeDir, topicsDir);
+    entries = await readdir(topicsDir, { withFileTypes: true });
   } catch (error) {
     if (isNodeError(error, 'ENOENT'))
       return { names: [], identities: new Set() };
@@ -875,6 +911,7 @@ async function moveFileToConsolidated(
         : `${prefix}${stem}-${suffix}.md`;
     const destination = join(consolidatedDir, destinationName);
     try {
+      await assertMemoryAccessContained(scopeDir, destination);
       await access(destination);
       suffix += 1;
       continue;
@@ -888,7 +925,8 @@ async function moveFileToConsolidated(
       else {
         await assertMemoryPathContained(scopeDir, consolidatedDir);
         await assertMemoryScopeLockHeld();
-        await rename(source, destination);
+        await assertMemoryWriteAdmitted();
+        await renameMemoryEntry(scopeDir, source, destination);
       }
       return destination;
     } catch (error) {
@@ -942,7 +980,10 @@ async function rollbackAppliedConsolidation(
     if (isTopicMove(move)) continue;
     try {
       await assertMemoryScopeLockHeld();
-      await rename(move.destinationPath, move.sourcePath);
+      // Both names of a restored move stay inside the scope.
+      await assertMemoryAccessContained(scopeDir, move.destinationPath);
+      await assertMemoryAccessContained(scopeDir, move.sourcePath);
+      await renameMemoryEntry(scopeDir, move.destinationPath, move.sourcePath);
     } catch (error) {
       emitRollbackWarning(error);
     }
@@ -1120,11 +1161,13 @@ async function applyConsolidationOutput(
       consolidatedAt,
     );
   } catch (error) {
-    await rollbackAppliedConsolidation(
-      scopeDir,
-      [prior, consolidationTargetState(prior, output, prunedTopics)],
-      committed,
-      archived,
+    await runWithMemoryWriteAdmission(undefined, () =>
+      rollbackAppliedConsolidation(
+        scopeDir,
+        [prior, consolidationTargetState(prior, output, prunedTopics)],
+        committed,
+        archived,
+      ),
     );
     throw error;
   }
@@ -1142,7 +1185,7 @@ async function revalidatePruneCandidates(
   if (candidates.length === 0) {
     return [];
   }
-  const current = await readUsage(scopeDir);
+  const current = await readUsage(scopeDir, { flush: false });
   // A store that became unavailable or was recreated since the snapshot no
   // longer backs the zero-usage evidence the candidates were selected on.
   if (
@@ -1155,7 +1198,9 @@ async function revalidatePruneCandidates(
   for (const file of candidates) {
     let modifiedAt: string;
     try {
-      const info = await stat(join(scopeDir, file.fileKey));
+      const path = join(scopeDir, file.fileKey);
+      await assertMemoryAccessContained(scopeDir, path);
+      const info = await stat(path);
       modifiedAt = info.mtime.toISOString();
     } catch {
       // Vanished or unreadable since the snapshot: nothing safe to move.
@@ -1178,10 +1223,21 @@ async function revalidatePruneCandidates(
  * The scope's revision, read once the scope is ready for writes; null when
  * a newer build made it read-only.
  */
-async function writableEditRevision(scopeDir: string): Promise<string | null> {
+async function writableEditRevision(
+  scopeDir: string,
+  recoverLedger: boolean,
+  shouldContinue?: RunConsolidationOptions['shouldContinue'],
+): Promise<string | null | undefined> {
   try {
-    return await withMemoryWriteLock(scopeDir, () =>
-      memoryEditRevision(scopeDir),
+    return await withMemoryWriteLock(
+      scopeDir,
+      async () => {
+        if (shouldContinue && !(await shouldContinue())) return undefined;
+        await flushPendingMemoryUsageForScope(scopeDir, shouldContinue);
+        if (recoverLedger) await recoverInvalidImportState(scopeDir);
+        return memoryEditRevision(scopeDir);
+      },
+      shouldContinue,
     );
   } catch (error) {
     if (error instanceof LocalMemoryScopeReadOnlyError) return null;
@@ -1306,7 +1362,7 @@ async function pinnedInputCurrent(
   if (note.contentHash !== null && note.contentHash !== read.contentHash) {
     return false;
   }
-  const bytes = await readMemoryFileBytes(join(scopeDir, fileKey));
+  const bytes = await readMemoryFileBytes(join(scopeDir, fileKey), scopeDir);
   return (
     bytes !== null &&
     createHash('sha256').update(bytes).digest('hex') === read.contentHash
@@ -1341,6 +1397,30 @@ function unusedAcrossDevices(
 export async function runLocalMemoryConsolidation(
   options: RunConsolidationOptions,
 ): Promise<RunConsolidationResult> {
+  if (isBotMemoryScopeDir(options.scopeDir)) {
+    await assertBotMemoryScopePathContained(options.scopeDir);
+    if (options.shouldContinue && !(await options.shouldContinue())) {
+      return { status: 'cancelled', reason: 'cancelled' };
+    }
+    try {
+      await assertOnDeviceBotMemoryModel(options.model);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message === BOT_MEMORY_MODEL_UNAVAILABLE_REASON
+      ) {
+        return {
+          status: 'skipped',
+          reason: BOT_MEMORY_MODEL_UNAVAILABLE_REASON,
+        };
+      }
+      throw error;
+    }
+    const result = await runConsolidation(options, null);
+    return result.reason === BOT_MEMORY_MODEL_UNAVAILABLE_REASON
+      ? { ...result, status: 'skipped' }
+      : result;
+  }
   // A synced replica changes its documents only through cloud commits, so
   // its run holds the scope's lease and commits instead of writing files. A
   // replica no engine keeps now (signed out, another account, sync off) is
@@ -1360,8 +1440,18 @@ export async function runLocalMemoryConsolidation(
 async function runConsolidation(
   options: RunConsolidationOptions,
   synced: LocalMemorySyncedConsolidation | null,
-): Promise<RunConsolidationResult> {
-  const editRevision = await writableEditRevision(options.scopeDir);
+): Promise<MemoryConsolidationResult> {
+  const writeAdmission = isBotMemoryScopeDir(options.scopeDir)
+    ? options.shouldContinue
+    : undefined;
+  const editRevision = await writableEditRevision(
+    options.scopeDir,
+    synced === null,
+    writeAdmission,
+  );
+  if (editRevision === undefined) {
+    return { status: 'cancelled', reason: 'cancelled' };
+  }
   if (editRevision === null) {
     return { status: 'failed', reason: LOCAL_MEMORY_READ_ONLY_MESSAGE };
   }
@@ -1437,13 +1527,17 @@ async function runConsolidation(
   };
   const apply: MemoryConsolidationPorts['apply'] = async (plan) => {
     if (synced !== null) return commitSynced(synced, plan);
-    const applied = await withMemoryWriteLock(options.scopeDir, async () => {
+    const applyUnderLock = async (): Promise<
+      Awaited<ReturnType<MemoryConsolidationPorts['apply']>>
+    > => {
       if ((await memoryEditRevision(options.scopeDir)) !== editRevision) {
         return false;
       }
       if (plan.writesDocuments) {
-        await recordMemoryEdit(options.scopeDir);
+        if (writeAdmission && !(await writeAdmission())) return false;
+        await recordMemoryEdit(options.scopeDir, writeAdmission);
         if (options.snapshotBeforeWrite !== false) {
+          if (writeAdmission && !(await writeAdmission())) return false;
           await saveLocalMemorySnapshot(
             options.scopeDir,
             priorState,
@@ -1452,6 +1546,7 @@ async function runConsolidation(
           );
         }
         try {
+          if (writeAdmission && !(await writeAdmission())) return false;
           await runVerifiedLocalMemoryWrite(
             options.scopeDir,
             [priorState],
@@ -1485,15 +1580,24 @@ async function runConsolidation(
           topicFiles: committed.topicFiles,
         },
       };
-    });
+    };
+    const applied = await withMemoryWriteLock(
+      options.scopeDir,
+      applyUnderLock,
+      writeAdmission,
+    );
     if (applied) {
       // Usage-row cleanup runs after the transactional apply: a failure here
       // fails the run but must not roll back the committed consolidation —
       // stale rows are advisory-only and swept again on the next pass.
-      const usage = await readUsage(options.scopeDir);
-      await deleteStaleUsageRows(options.scopeDir, usage.entries.keys());
+      const usage = await readUsage(options.scopeDir, { flush: false });
+      await deleteStaleUsageRows(
+        options.scopeDir,
+        usage.entries.keys(),
+        writeAdmission,
+      );
     }
-    return applied;
+    return applied ?? false;
   };
   const shouldContinue =
     synced === null

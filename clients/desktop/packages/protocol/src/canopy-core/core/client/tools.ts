@@ -35,6 +35,14 @@ export const INTERFACE_SURFACES = ['main', 'app-advisor'] as const;
 export type InterfaceSurface = (typeof INTERFACE_SURFACES)[number];
 export const INTERFACE_TOOL_INPUT_MAX_BYTES = 262_144;
 export const INTERFACE_TOOL_REPLY_MAX_BYTES = 1_048_576;
+/**
+ * Pipeline editor tools carry workflow YAML up to `PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH`
+ * (1 MiB). JSON escaping expands a 1 MiB YAML string past 1 MiB (matching the 2 MiB MCP
+ * request ceiling), and save replies carry both `pipelineYaml` and `snapshot.pipeline`.
+ * `adopt_saved` input carries the saved row, whose metadata comes from the same draft.
+ */
+export const PIPELINE_EDITOR_TOOL_INPUT_MAX_BYTES = 2 * 1024 * 1024;
+export const PIPELINE_EDITOR_TOOL_REPLY_MAX_BYTES = 4 * 1024 * 1024;
 export const INTERFACE_TOOL_DEFAULT_DEADLINE_MS = 30_000;
 
 export interface InterfaceToolCatalogEntry {
@@ -43,6 +51,10 @@ export interface InterfaceToolCatalogEntry {
   /** Interface surfaces allowed to serve the tool. */
   readonly surfaces: readonly InterfaceSurface[];
   readonly deadlineMs: number;
+  /** Maximum UTF-8 JSON bytes accepted for this tool's input payload. */
+  readonly inputMaxBytes: number;
+  /** Maximum UTF-8 JSON bytes accepted for this tool's reply payload. */
+  readonly replyMaxBytes: number;
   /** Always false: no catalog tool feeds canonical domain state. */
   readonly affectsCanonicalState: false;
   readonly description: string;
@@ -52,12 +64,20 @@ export interface InterfaceToolCatalogEntry {
  * The Pipeline Editor's draft is editor context, not canonical state: core
  * saves pipelines itself (CAN-5822), so none of these tools writes one.
  */
-function pipelineEditorTool(description: string): InterfaceToolCatalogEntry {
+function pipelineEditorTool(
+  description: string,
+  limits?: {
+    readonly inputMaxBytes?: number;
+    readonly replyMaxBytes?: number;
+  },
+): InterfaceToolCatalogEntry {
   return Object.freeze({
     version: 1,
     category: 'editor_context',
     surfaces: Object.freeze(['main'] as const),
     deadlineMs: INTERFACE_TOOL_DEFAULT_DEADLINE_MS,
+    inputMaxBytes: limits?.inputMaxBytes ?? INTERFACE_TOOL_INPUT_MAX_BYTES,
+    replyMaxBytes: limits?.replyMaxBytes ?? INTERFACE_TOOL_REPLY_MAX_BYTES,
     affectsCanonicalState: false,
     description,
   });
@@ -69,6 +89,8 @@ export const INTERFACE_TOOL_CATALOG = Object.freeze({
     category: 'presentation',
     surfaces: Object.freeze(['main'] as const),
     deadlineMs: INTERFACE_TOOL_DEFAULT_DEADLINE_MS,
+    inputMaxBytes: INTERFACE_TOOL_INPUT_MAX_BYTES,
+    replyMaxBytes: INTERFACE_TOOL_REPLY_MAX_BYTES,
     affectsCanonicalState: false,
     description:
       'Run one App Advisor navigation, panel or window action in the main window for the user.',
@@ -78,6 +100,8 @@ export const INTERFACE_TOOL_CATALOG = Object.freeze({
     category: 'presentation',
     surfaces: Object.freeze(['app-advisor'] as const),
     deadlineMs: INTERFACE_TOOL_DEFAULT_DEADLINE_MS,
+    inputMaxBytes: INTERFACE_TOOL_INPUT_MAX_BYTES,
+    replyMaxBytes: INTERFACE_TOOL_REPLY_MAX_BYTES,
     affectsCanonicalState: false,
     description:
       "Open files in the App Advisor window's file panel for the user.",
@@ -87,6 +111,8 @@ export const INTERFACE_TOOL_CATALOG = Object.freeze({
     category: 'presentation',
     surfaces: Object.freeze(['main'] as const),
     deadlineMs: INTERFACE_TOOL_DEFAULT_DEADLINE_MS,
+    inputMaxBytes: INTERFACE_TOOL_INPUT_MAX_BYTES,
+    replyMaxBytes: INTERFACE_TOOL_REPLY_MAX_BYTES,
     affectsCanonicalState: false,
     description: 'Open workspace files in the main window for the user.',
   }),
@@ -95,6 +121,8 @@ export const INTERFACE_TOOL_CATALOG = Object.freeze({
     category: 'presentation',
     surfaces: Object.freeze(['main'] as const),
     deadlineMs: INTERFACE_TOOL_DEFAULT_DEADLINE_MS,
+    inputMaxBytes: INTERFACE_TOOL_INPUT_MAX_BYTES,
+    replyMaxBytes: INTERFACE_TOOL_REPLY_MAX_BYTES,
     affectsCanonicalState: false,
     description: 'Read a snapshot of what the main window shows.',
   }),
@@ -109,18 +137,26 @@ export const INTERFACE_TOOL_CATALOG = Object.freeze({
   ),
   'ui.pipeline_editor.get_current': pipelineEditorTool(
     "Read the Pipeline Editor's current draft, dirty state and validation.",
+    { replyMaxBytes: PIPELINE_EDITOR_TOOL_REPLY_MAX_BYTES },
   ),
   'ui.pipeline_editor.set_yaml': pipelineEditorTool(
     "Replace the Pipeline Editor's draft with new YAML, without saving it.",
+    {
+      inputMaxBytes: PIPELINE_EDITOR_TOOL_INPUT_MAX_BYTES,
+      replyMaxBytes: PIPELINE_EDITOR_TOOL_REPLY_MAX_BYTES,
+    },
   ),
   'ui.pipeline_editor.to_list': pipelineEditorTool(
     'Return the Pipeline Editor to the pipeline list.',
   ),
   'ui.pipeline_editor.prepare_save': pipelineEditorTool(
     'Read the draft the Pipeline Editor would save and the revision it loaded.',
+    { replyMaxBytes: PIPELINE_EDITOR_TOOL_REPLY_MAX_BYTES },
   ),
   'ui.pipeline_editor.adopt_saved': pipelineEditorTool(
     'Show a pipeline that core saved as the saved state of the Pipeline Editor.',
+    // The saved row carries metadata (description, inputs) from a draft up to the document limit.
+    { inputMaxBytes: PIPELINE_EDITOR_TOOL_INPUT_MAX_BYTES },
   ),
 } satisfies Record<string, InterfaceToolCatalogEntry>);
 export type InterfaceToolName = keyof typeof INTERFACE_TOOL_CATALOG;

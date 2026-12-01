@@ -15,6 +15,7 @@ import {
   type AdmittedWriterTarget,
 } from './atomic-file';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
+import { guardBotStorage } from '../bots/bot-entry-guard';
 import { getChatWorkspaceRootDir } from './paths';
 import { isRecord } from './type-guards';
 import {
@@ -261,6 +262,8 @@ async function installWorkspaceApprovals(
     if (narrowsFileWriteRules(replaced?.rules, payload.rules))
       releaseNarrowing = markWorkspaceFileWriteNarrowing(workspaceId);
     const filePath = getWorkspaceApprovalsFilePath(workspaceId);
+    // A custom Bot's approvals sit in its folder (CAN-7448).
+    await guardBotStorage(workspaceId, [filePath]);
     await createDirectoryDurably(dirname(filePath), {
       dataRoot: getCanopyDataDir(),
     });

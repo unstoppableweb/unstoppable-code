@@ -151,7 +151,7 @@ export const WORKFLOW_RUN_STARTER_LABELS: Readonly<
   'task-ready': 'Task ready',
   workflow: 'Workflow',
   'app-advisor': ORCHESTRATOR_LABEL,
-  'remote-control': 'Remote Control',
+  'remote-control': 'Remote control',
   chat: 'Chat',
   hook: 'Hook',
 };

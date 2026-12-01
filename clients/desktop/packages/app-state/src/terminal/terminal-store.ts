@@ -503,6 +503,7 @@ export interface TerminalStoreController {
   store: UseBoundStore<StoreApi<TerminalState>>;
   ensureHydrated: (projectId: string, worktreeId: string) => Promise<void>;
   reset: () => void;
+  purgeWorktree: (projectId: string, worktreeId: string) => void;
   purgeWorktrees: (worktreeIds: readonly string[]) => void;
   observeHistory: (projectId: string, worktreeId: string) => () => void;
 }
@@ -1600,7 +1601,7 @@ export function createTerminalStore(
     return hydrationPromise;
   }
 
-  function purgeWorktrees(worktreeIds: readonly string[]): void {
+  function purgeMatchingWorktrees(matches: (key: string) => boolean): void {
     const state = store.getState();
     const worktrees = { ...state.worktrees };
     const terminalCustomNames = { ...state.terminalCustomNames };
@@ -1613,7 +1614,7 @@ export function createTerminalStore(
       ...Array.from(hydrationPromises.keys()),
     ]);
     for (const key of Array.from(keys)) {
-      if (!worktreeIds.some((id) => key.endsWith(`/${id}`))) continue;
+      if (!matches(key)) continue;
       worktreeGenerations.set(key, (worktreeGenerations.get(key) ?? 0) + 1);
       terminalLifecycleVersions.delete(key);
       removedTerminals.delete(key);
@@ -1644,6 +1645,17 @@ export function createTerminalStore(
     }
   }
 
+  function purgeWorktrees(worktreeIds: readonly string[]): void {
+    purgeMatchingWorktrees((key) =>
+      worktreeIds.some((id) => key.endsWith(`/${id}`)),
+    );
+  }
+
+  function purgeWorktree(projectId: string, worktreeId: string): void {
+    const key = worktreeKey(projectId, worktreeId);
+    purgeMatchingWorktrees((candidate) => candidate === key);
+  }
+
   function reset(): void {
     generation += 1;
     for (const key of Array.from(persistTimers.keys())) clearPersistTimer(key);
@@ -1664,12 +1676,20 @@ export function createTerminalStore(
       groupCustomNames: {},
     });
   }
-  return { store, ensureHydrated, reset, purgeWorktrees, observeHistory };
+  return {
+    store,
+    ensureHydrated,
+    reset,
+    purgeWorktree,
+    purgeWorktrees,
+    observeHistory,
+  };
 }
 
 const terminalStore = createTerminalStore(requireTerminalClient);
 export const useTerminalStore = terminalStore.store;
 export const ensureTerminalWorktreeHydrated = terminalStore.ensureHydrated;
+export const purgeTerminalWorktree = terminalStore.purgeWorktree;
 export const purgeTerminalWorktrees = terminalStore.purgeWorktrees;
 export const observeTerminalHistory = terminalStore.observeHistory;
 registerTerminalClientReset(terminalStore.reset);

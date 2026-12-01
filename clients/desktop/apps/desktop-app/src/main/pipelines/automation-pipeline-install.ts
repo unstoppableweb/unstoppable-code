@@ -1,3 +1,5 @@
+import type { CommittedMarkerClear } from '@canopy/core-runtime/node/pipeline/store';
+import { workflowInstallEvent } from './workflow-install-provenance';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFile } from 'node:fs/promises';
 import * as path from 'node:path';
@@ -361,18 +363,13 @@ export async function installAutomationPipelines(
     request.packageRef.digest,
   );
   try {
-    const committed: StoredPipelineInfo[] = [];
+    const committed: CommittedMarkerClear[] = [];
     const response = await installPlannedAutomationPipelines(
       intent,
       await planAutomationPipelines(request, options),
       committed,
     );
-    await intent.finish(
-      committed.map(({ id: definitionId, revision }) => ({
-        definitionId,
-        revision,
-      })),
-    );
+    await intent.finish(committed);
     return response;
   } catch (error) {
     await intent.rollBack().catch((rollbackError: unknown) => {
@@ -395,7 +392,7 @@ interface AutomationPipelineInstallSession {
   readonly resources: ReadonlyMap<string, PackagedPipelineResource>;
   /** The keys Stage A planned to rewrite in place; others are only linked. */
   readonly rewrites: ReadonlySet<string>;
-  readonly committed: StoredPipelineInfo[];
+  readonly committed: CommittedMarkerClear[];
 }
 
 const automationPipelineInstalls =
@@ -404,7 +401,7 @@ const automationPipelineInstalls =
 async function installPlannedAutomationPipelines(
   intent: PipelineInstallIntent,
   { packageDigest, packagePath, documents, plans }: PlannedAutomationPipelines,
-  committed: StoredPipelineInfo[],
+  committed: CommittedMarkerClear[],
 ): Promise<InstallAutomationPipelinesResponse> {
   const { importRemotePipeline } =
     await import('../canopy-runtime/pipeline-definition-dispatch');
@@ -528,7 +525,11 @@ export async function readPackagedPipelineRemote(
         record,
       );
       if (written) {
-        session.committed.push(written);
+        session.committed.push({
+          definitionId: written.id,
+          revision: written.revision,
+          event: workflowInstallEvent(!write.replaces, written.updatedAt),
+        });
         return written;
       }
       const stored = localPipelineService.getPipeline(localPipelineId);

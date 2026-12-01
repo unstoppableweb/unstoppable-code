@@ -3,6 +3,9 @@ import { z } from 'zod';
 import { getW5ReceiptStore, withW5Commit } from './w5-commit-log-file-store';
 import { w5RecordReadPaths } from './paths';
 import { runKeyedW5Operation } from './w5-keyed-operation';
+import { isRecord } from './type-guards';
+import { readWorktreeRowIdentity } from '@canopy/core-runtime/node/w5/worktree-identity';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type {
   CreateWorkspaceWorktreeResponse,
   CreateWorktreeResponse,
@@ -130,7 +133,7 @@ export function projectWorktreeCreationRecord(
   worktree: WorktreeData,
 ): WorktreeCreationRecord {
   return {
-    worktreeId: worktree.id,
+    worktreeId: worktree.uuid,
     branchName: worktree.branchName,
     createdAt: worktree.createdAt,
     setupPhase: worktree.setupPhase ?? 'git-ready',
@@ -142,27 +145,43 @@ export function projectWorktreeCreationRecord(
   };
 }
 
-const createdReceiptSchema = z.object({
-  status: z.literal('created'),
-  workspaceKind: z.enum(['single-repo', 'multi-repo']),
-  record: z.object({
-    worktreeId: z.string(),
-    branchName: z.string(),
-    createdAt: z.string(),
-    setupPhase: z.enum(['git-pending', 'git-ready']),
-    trackedBaseBranch: z.string().nullable(),
-    trackedRepoBaseBranches: z.record(z.string(), z.string()),
-    includedRepoIds: z.array(z.string()).nullable(),
-  }),
-  response: z.object({
-    id: z.string(),
-    branchName: z.string(),
-    createdAt: z.string(),
-    setupPhase: z.enum(['git-pending', 'git-ready']).optional(),
-    trackedBaseBranch: z.string().nullable().optional(),
-    trackedRepoBaseBranches: z.record(z.string(), z.string()).optional(),
-  }),
+const worktreeCreationRecordSchema = z.object({
+  worktreeId: z.string(),
+  branchName: z.string(),
+  createdAt: z.string(),
+  setupPhase: z.enum(['git-pending', 'git-ready']),
+  trackedBaseBranch: z.string().nullable(),
+  trackedRepoBaseBranches: z.record(z.string(), z.string()),
+  includedRepoIds: z.array(z.string()).nullable(),
 });
+const createdReceiptSchema = z.discriminatedUnion('workspaceKind', [
+  z.object({
+    status: z.literal('created'),
+    workspaceKind: z.literal('single-repo'),
+    record: worktreeCreationRecordSchema,
+    response: z.object({
+      id: z.string(),
+      displayName: z.string(),
+      branchName: z.string(),
+      createdAt: z.string(),
+      setupPhase: z.enum(['git-pending', 'git-ready']).optional(),
+      trackedBaseBranch: z.string().nullable().optional(),
+    }),
+  }),
+  z.object({
+    status: z.literal('created'),
+    workspaceKind: z.literal('multi-repo'),
+    record: worktreeCreationRecordSchema,
+    response: z.object({
+      id: z.string(),
+      displayName: z.string(),
+      branchName: z.string(),
+      createdAt: z.string(),
+      setupPhase: z.enum(['git-pending', 'git-ready']).optional(),
+      trackedRepoBaseBranches: z.record(z.string(), z.string()).optional(),
+    }),
+  }),
+]);
 
 const repairIssuesSchema = z.array(
   z.object({
@@ -188,6 +207,7 @@ const worktreeReceiptSchema = z.union([
     repairIssues: repairIssuesSchema,
     response: z.object({
       id: z.string(),
+      displayName: z.string(),
       branchName: z.string(),
       existingBranch: z.string().optional(),
       trackedRepoBaseBranches: z.record(z.string(), z.string()).optional(),
@@ -196,6 +216,38 @@ const worktreeReceiptSchema = z.union([
     }),
   }),
 ]);
+
+/**
+ * A receipt saved before UUID IDs names its worktree by its old ID and has no
+ * display name. A replay returns the worktree's current ID: the listed row's,
+ * else the UUID it had when its creation date is known.
+ */
+function projectSavedCreationReceipt(
+  workspaceId: string,
+  saved: unknown,
+): unknown {
+  if (!isRecord(saved) || !isRecord(saved.response)) return saved;
+  const { response } = saved;
+  if (response.displayName !== undefined || typeof response.id !== 'string')
+    return saved;
+  const name = response.id;
+  const listed = worktreeIdForSavedReference(workspaceId, name);
+  const id =
+    listed !== name || typeof response.createdAt !== 'string'
+      ? listed
+      : (readWorktreeRowIdentity(workspaceId, 1, {
+          id: name,
+          createdAt: response.createdAt,
+        })?.uuid ?? name);
+  return {
+    ...saved,
+    ...(isRecord(saved.record)
+      ? { record: { ...saved.record, worktreeId: id } }
+      : {}),
+    ...(typeof saved.worktreeId === 'string' ? { worktreeId: id } : {}),
+    response: { ...response, id, displayName: name },
+  };
+}
 
 function admitCreation(
   request: WorktreeCreationRequest,
@@ -211,6 +263,9 @@ function admitCreation(
   // well-formed claim that is taken or misshapen falls back in the service.
   if (lifecycle.claimedWorktreeId !== undefined) {
     validateId(lifecycle.claimedWorktreeId, 'worktreeId');
+  }
+  if (lifecycle.claimedWorktreeName !== undefined) {
+    validateId(lifecycle.claimedWorktreeName, 'worktreeName');
   }
   if (!isWritableScope(workspaceId)) {
     refuseWorktreeCreation('read-only-scope', READ_ONLY_SCOPE_ERROR);
@@ -291,6 +346,7 @@ export async function createWorktreeFromSelection(
       // A retry of one attempt resends its key and claim; a replay returns
       // the id the first call actually got, including a fallback id.
       claimedWorktreeId: options.claimedWorktreeId,
+      claimedWorktreeName: options.claimedWorktreeName,
     };
     return runKeyedW5Operation(
       {
@@ -305,7 +361,10 @@ export async function createWorktreeFromSelection(
           error instanceof IdentifierValidationError,
         onReplay: request.onKeyedReplay,
       },
-      (outcome) => worktreeReceiptSchema.parse(outcome),
+      (outcome) =>
+        worktreeReceiptSchema.parse(
+          projectSavedCreationReceipt(options.workspaceId, outcome),
+        ),
       async (binding, attempt) => {
         const keyedOptions: CreateWorktreeServiceOptions = {
           ...options,

@@ -1,56 +1,31 @@
-import {
-  isAntigravityHarnessReleased,
-  useAntigravityHostSupported,
-} from '@/lib/antigravity-settings';
-import { GoogleSubscriptionConnection } from './GoogleSubscriptionConnection';
-import { OpenCodeConnection } from './OpenCodeConnection';
-import { isCursorHarnessReleased } from '@/lib/cursor-settings';
-import { isCopilotHarnessReleased } from '@/lib/copilot-settings';
-import { isOpenCodeHarnessReleased } from '@/lib/opencode-settings';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useRemoteControlStore } from '@/stores/remoteControlStore';
 import { type JSX, useEffect, useState } from 'react';
 import type { PreferencesLoadResult } from '@canopy/desktop-shared/types';
 import { ManagedDelegationSettings } from './ManagedDelegationSettings';
-import { CopilotConnection } from './CopilotConnection';
-import { CursorConnection } from './CursorConnection';
-import { CursorApprovalCheck } from './CursorApprovalCheck';
 import { DesktopLabsSettingsSection } from './hosted/DesktopLabsSettingsSection';
 import { isDesktopSharedSidebarEnabled } from '@/components/sidebar/desktop-shared-sidebar-flag';
-import { OneWindowSection } from './OneWindowSection';
-import { RendererCodeCacheSection } from './RendererCodeCacheSection';
-import { SettingsPage, SettingsLoading } from './SettingsLayout';
+import { ActivityCardSettingsRow } from './ActivityCardSettingsRow';
+import { OneWindowRow } from './OneWindowSection';
+import { RendererCodeCacheRow } from './RendererCodeCacheSection';
+import { SettingsLoading, SettingsPage } from './SettingsLayout';
+import { holdsStoredPreferences } from './stored-preference-reads';
+
+const PAGE_TITLE = 'Labs';
 
 /**
- * Settings → Labs tab. Hosts experimental features that are still
- * being evaluated: the early access master switch, managed delegation, the
- * Cursor harness diagnostics, one window for all computers and faster
- * window opening. How much of an agent's work chats show is under Display →
- * Appearance. Code Graph has its own settings page.
+ * Settings › Labs (redesign 2026-11-23): experiments only. Each lives here
+ * until it ships, then becomes a normal setting or goes away.
+ *
+ * Experiments: the account's Labs experiments main lists, then the activity
+ * card (a Labs choice that used to sit under Appearance; the sidebar style
+ * is back there as a dropdown), the account proxy opt-in, one window for all computers (only
+ * in a window that shows this computer) and faster window opening (device
+ * preferences). Managed delegation follows, with its limits shown only while
+ * it is on. Providers still in Labs are not here: Settings, Providers lists
+ * every provider, with the Labs badge on those.
  */
 export function ExperimentsTab(): JSX.Element {
-  const opencodeHarnessEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness.key),
-  );
-  const copilotHarnessEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key),
-  );
-  const cursorHarnessEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key),
-  );
-  const antigravityEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key),
-  );
-  const antigravityReleased = useFeatureFlagsStore(
-    isAntigravityHarnessReleased,
-  );
-  const antigravityHostSupported = useAntigravityHostSupported(
-    antigravityEnabled && !antigravityReleased,
-  );
-  const cursorReleased = useFeatureFlagsStore(isCursorHarnessReleased);
-  const copilotReleased = useFeatureFlagsStore(isCopilotHarnessReleased);
-  const opencodeReleased = useFeatureFlagsStore(isOpenCodeHarnessReleased);
   // The one-window switch belongs to the computer in front of the person,
   // so a window that shows another computer leaves it out.
   const [sharedSidebarEnabled] = useState(isDesktopSharedSidebarEnabled);
@@ -69,6 +44,8 @@ export function ExperimentsTab(): JSX.Element {
     >
   >({});
   const [loaded, setLoaded] = useState(false);
+  // Counts the reads below: the delegation section takes each new one.
+  const [delegationRead, setDelegationRead] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -76,6 +53,14 @@ export function ExperimentsTab(): JSX.Element {
       .loadPreferences()
       .then((prefs) => {
         if (cancelled) {
+          return;
+        }
+        // Stand-ins are no answer: the delegation section would take a
+        // made-up mode and model policy as stored, and the policy is saved
+        // whole. It keeps what it has (off, with no policy row, when nothing
+        // was read).
+        if (!holdsStoredPreferences(prefs)) {
+          setLoaded(true);
           return;
         }
         setDelegationPreferences({
@@ -87,9 +72,11 @@ export function ExperimentsTab(): JSX.Element {
           __managedDelegationRevocationIncomplete:
             prefs.__managedDelegationRevocationIncomplete,
         });
+        setDelegationRead((read) => read + 1);
         setLoaded(true);
       })
-      .catch(() => {
+      .catch((error: unknown) => {
+        reportClientAppError(error);
         if (!cancelled) {
           setLoaded(true);
         }
@@ -101,23 +88,23 @@ export function ExperimentsTab(): JSX.Element {
 
   if (!loaded) {
     return (
-      <SettingsPage
-        title="Labs"
-        description="Try experimental features."
-        dataTestId="settings-tab-experiments"
-      >
+      <SettingsPage title={PAGE_TITLE} dataTestId="settings-tab-experiments">
         <SettingsLoading />
       </SettingsPage>
     );
   }
 
   return (
-    <SettingsPage
-      title="Labs"
-      description="Try experimental features."
-      dataTestId="settings-tab-experiments"
-    >
-      <DesktopLabsSettingsSection />
+    <SettingsPage title={PAGE_TITLE} dataTestId="settings-tab-experiments">
+      <DesktopLabsSettingsSection
+        trailingRows={
+          <>
+            <ActivityCardSettingsRow />
+            {localWindow && sharedSidebarEnabled && <OneWindowRow />}
+            <RendererCodeCacheRow />
+          </>
+        }
+      />
 
       <ManagedDelegationSettings
         initialLifetimeLimit={
@@ -132,21 +119,8 @@ export function ExperimentsTab(): JSX.Element {
         initialRevocationIncomplete={
           delegationPreferences.__managedDelegationRevocationIncomplete
         }
+        initialRead={delegationRead}
       />
-
-      {cursorHarnessEnabled && !cursorReleased && (
-        <>
-          <CursorConnection />
-          <CursorApprovalCheck />
-        </>
-      )}
-      {antigravityHostSupported &&
-        antigravityEnabled &&
-        !antigravityReleased && <GoogleSubscriptionConnection />}
-      {copilotHarnessEnabled && !copilotReleased && <CopilotConnection />}
-      {opencodeHarnessEnabled && !opencodeReleased && <OpenCodeConnection />}
-      {localWindow && sharedSidebarEnabled && <OneWindowSection />}
-      <RendererCodeCacheSection />
     </SettingsPage>
   );
 }

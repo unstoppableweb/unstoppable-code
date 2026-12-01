@@ -44,6 +44,7 @@ import {
   type AppAdvisorWindowCommand,
   type AppAdvisorWindowOpenRequest,
   type RemoteControlForgetDeviceRequest,
+  type PairedComputerUpdateAction,
   type RemoteControlHostUpdateAction,
   type RemoteControlUpdateHostRequest,
   type RemoteControlGetStateRequest,
@@ -332,7 +333,7 @@ function notifyRemoteControlStateListeners(state: RemoteControlState): void {
     try {
       listener(state);
     } catch (error) {
-      logMainProcessError('Remote Control state listener failed', error);
+      logMainProcessError('Remote control state listener failed', error);
     }
   }
 }
@@ -344,7 +345,7 @@ function notifyInventorySyncListeners(change: RemoteInventorySyncChange): void {
       listener(change);
     } catch (error) {
       logMainProcessError(
-        'Remote Control inventory sync listener failed',
+        'Remote control inventory sync listener failed',
         error,
       );
     }
@@ -539,6 +540,7 @@ export function initializeRemoteControl(options: {
       exactWorktreeBaseBranch,
       isAuthorized,
       oneWindow,
+      readsSendRefusal,
     ): Promise<HostBridge> => {
       // The first session's projections already know which providers this
       // computer can't run (CAN-6718). Waits only for the pinned-runtime
@@ -552,6 +554,7 @@ export function initializeRemoteControl(options: {
         preloadPath: join(__dirname, '../preload/remote-bridge.js'),
         isAuthorized,
         oneWindow,
+        readsSendRefusal,
       });
     },
     createAppAdvisorSurface: (session): RemoteAppAdvisorSurface =>
@@ -792,6 +795,15 @@ function registerPairedComputerIpc(
     IPC_CHANNELS.remoteControlComputerState,
     (event, deviceId: unknown) => api.state(event.sender, deviceId),
   );
+  registerIpcHandler(
+    IPC_CHANNELS.remoteControlComputerUpdate,
+    (event, deviceId: unknown, action: unknown) =>
+      api.update(
+        event.sender,
+        deviceId,
+        parsePairedComputerUpdateAction(action),
+      ),
+  );
   // This computer's own project facts (CAN-7766), for the same windows and
   // only while the switch is on: nothing reads them for anyone else.
   const projectFacts = localProjectFactsHandler<WebContents>({
@@ -862,6 +874,18 @@ function isHostUpdateAction(
   value: unknown,
 ): value is RemoteControlHostUpdateAction {
   return HOST_UPDATE_ACTIONS.some((action) => action === value);
+}
+
+function parsePairedComputerUpdateAction(
+  value: unknown,
+): PairedComputerUpdateAction {
+  if (value !== 'reconnect' && !isHostUpdateAction(value)) {
+    throw classifyError(
+      new Error('Invalid update request.'),
+      'input.not_accepted',
+    );
+  }
+  return value;
 }
 
 function parseUpdateHostRequest(

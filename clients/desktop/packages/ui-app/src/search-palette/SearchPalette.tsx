@@ -75,6 +75,11 @@ export interface SearchPaletteProps<T extends SearchPaletteItem> {
   readonly renderProjectBadge?: (item: T) => ReactNode;
   /** A row's test id, when the host pins some rows for automation. */
   readonly rowTestId?: (item: T) => string | undefined;
+  /**
+   * Replaces the scope's placeholder when the host narrowed what the field
+   * searches, for example one Bot's history.
+   */
+  readonly placeholder?: string;
 }
 
 /**
@@ -97,6 +102,7 @@ export function SearchPalette<T extends SearchPaletteItem>({
   onClose,
   renderProjectBadge,
   rowTestId,
+  placeholder,
 }: SearchPaletteProps<T>): JSX.Element {
   const { commandsOnly, query: parsedQuery } = parseSearchPaletteQuery(query);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -371,6 +377,8 @@ export function SearchPalette<T extends SearchPaletteItem>({
 
   return (
     <DialogModal
+      // Opened from the keyboard many times a day: no open or close motion.
+      motion="none"
       onClose={onClose}
       header="content"
       titleId="command-palette-title"
@@ -424,7 +432,9 @@ export function SearchPalette<T extends SearchPaletteItem>({
                   ? undefined
                   : pickerSearchOptionId(listId, activeKey)
               }
-              placeholder={searchPalettePlaceholder(scopes, scope)}
+              placeholder={
+                placeholder ?? searchPalettePlaceholder(scopes, scope)
+              }
               data-testid="command-palette-input"
               clearTestId="command-palette-clear"
             />

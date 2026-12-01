@@ -37,8 +37,17 @@ function hooks(session) {
   return ROLES[session.config.role];
 }
 
-/** Before launch; returns the attempt's session. */
-export async function prepareRemoteControl({ config, runtime, userDataDir }) {
+/**
+ * Before launch; returns the attempt's session. `chatTurn` is the turn the
+ * scripted computers' chat plays on a send (`stream-typing-turn.mjs`), when
+ * the scenario sends to one.
+ */
+export async function prepareRemoteControl({
+  config,
+  runtime,
+  userDataDir,
+  chatTurn = null,
+}) {
   const role = ROLES[config.role];
   if (!role)
     throw new Error(`Unknown --remote-control role ${String(config.role)}`);
@@ -46,7 +55,7 @@ export async function prepareRemoteControl({ config, runtime, userDataDir }) {
     throw new Error(
       `The run's Remote Control runtime serves --remote-control ${String(runtime.role)}, not ${config.role}`,
     );
-  return role.prepare({ config, runtime, userDataDir });
+  return role.prepare({ config, runtime, userDataDir, chatTurn });
 }
 
 /** After the shell is ready and before the measured window. */

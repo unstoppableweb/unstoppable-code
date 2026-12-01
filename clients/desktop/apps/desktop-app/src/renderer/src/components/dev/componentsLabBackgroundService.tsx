@@ -69,6 +69,14 @@ const backupWarning: BackgroundServiceStatus = {
   sequence: 3,
 };
 
+// Reached, settings saves held: an earlier version's service after an update.
+const settingsHeld: BackgroundServiceStatus = {
+  state: 'ok',
+  settingsHeld: true,
+  retry: 'idle',
+  sequence: 5,
+};
+
 const degradedHandoff: BackgroundServiceStatus = {
   state: 'unavailable',
   reason: 'start_failed',
@@ -132,6 +140,31 @@ const RESTART = 'background-service-notice-restart';
 const BACKUP_NOTICE = 'startup-backup-notice';
 
 const desktopCases: readonly Case[] = [
+  {
+    label:
+      'Settings changes waiting: service reached, no action needed (after 3 s)',
+    props: { service: { ...local, status: settingsHeld } },
+  },
+  {
+    label:
+      'Settings changes waiting beside a startup backup warning (after 3 s)',
+    props: {
+      service: {
+        ...local,
+        status: { ...settingsHeld, backupWarning: 'source-unreadable' },
+      },
+    },
+  },
+  {
+    label: 'Outage with settings changes kept: Try again',
+    props: { service: { ...local, status: { ...outage, settingsHeld: true } } },
+  },
+  {
+    label: 'Degraded startup with settings changes kept: Restart app',
+    props: {
+      service: { ...local, status: { ...degradedHandoff, settingsHeld: true } },
+    },
+  },
   {
     label: 'Startup backup warning alone: service available, saves enabled',
     props: { service: { ...local, status: backupWarning } },
@@ -284,6 +317,16 @@ const remote = { repairCommand: REPAIR_COMMAND };
 
 const remoteControlCases: readonly Case[] = [
   {
+    label: 'Settings changes waiting on the paired computer (after 3 s)',
+    props: { service: { ...remote, status: settingsHeld } },
+  },
+  {
+    label: 'Outage with settings changes kept on the paired computer',
+    props: {
+      service: { ...remote, status: { ...outage, settingsHeld: true } },
+    },
+  },
+  {
     label: 'Startup backup warning alone on the paired computer',
     props: { service: { ...remote, status: backupWarning } },
   },
@@ -382,6 +425,11 @@ const longTextCases: readonly Case[] = [
     },
   },
   {
+    label: 'Narrow settings changes waiting (after 3 s)',
+    narrow: true,
+    props: { service: { ...local, status: settingsHeld } },
+  },
+  {
     label: 'Narrow startup backup warning on the paired computer',
     narrow: true,
     props: { service: { ...remote, status: backupWarning } },
@@ -467,6 +515,17 @@ export function BackgroundServiceSpecimen(): JSX.Element {
             </div>
           </SpecimenCell>
         ))}
+        <SpecimenCell
+          label="reconnecting with settings changes kept: no notice"
+          wide
+        >
+          <div className="w-full">
+            <BackgroundServiceNotice
+              {...local}
+              status={{ ...settingsHeld, state: 'reconnecting' }}
+            />
+          </div>
+        </SpecimenCell>
       </SpecimenPanel>
     </div>
   );

@@ -600,6 +600,18 @@ export class McpHttpProxyService {
     this.connections.unregister(routeId);
   }
 
+  isSessionProxyUrl(sessionId: string, url: string): boolean {
+    return this.connections.isSessionProxyUrl(sessionId, url);
+  }
+
+  hasUnconfirmedSessionPost(sessionId: string): boolean {
+    return this.connections.hasUnconfirmedSessionPost(sessionId);
+  }
+
+  hasPendingSessionPosts(sessionId: string): boolean {
+    return this.connections.hasPendingSessionPosts(sessionId);
+  }
+
   /** Installs (or replaces) the session's proxied tool-call gate. */
   setSessionToolCallGate(
     sessionId: string,
@@ -996,9 +1008,23 @@ export class McpHttpProxyService {
       return;
     }
 
+    await this.connections.trackSessionPost(route.sessionKey, res, () =>
+      this.handleAuthenticatedCanopyPost(req, res, route, uiServer),
+    );
+  }
+
+  private async handleAuthenticatedCanopyPost(
+    req: IncomingMessage,
+    res: ServerResponse,
+    route: CanopyWorktreeSessionRoute,
+    uiServer: boolean,
+  ): Promise<void> {
     // Read once, before the body: a re-initialize that lands while this call
     // is still arriving or running must not re-key it.
     const fallbackNonce = this.tools.routeNonce(route);
+    // Likewise the turn: a Stop that ends it while the body arrives must not
+    // hand the call the next turn's signal (CAN-4169).
+    const admittedTurnSignal = route.turnSignal;
     let payload: unknown;
     try {
       const raw = await readRequestBody(req);
@@ -1065,6 +1091,18 @@ export class McpHttpProxyService {
       route.assistantMode !== 'pipeline-editor' &&
       (secretUseKey === 'run_with_secrets' ||
         secretUseKey === 'write_secrets_file');
+    // A shared run comment write waits on its approval card, so a client
+    // that gives up ends it (CAN-4169). It stays buffered, keeping the
+    // admission nonce and the result delivery below. Only with a turn
+    // signal: a route without one stays unsignalled, so the port refuses
+    // its write.
+    const isSharedRunCommentWrite =
+      !uiServer &&
+      admittedTurnSignal !== undefined &&
+      secretUseKey === 'dispatch_action' &&
+      (appAdvisorAction?.type === 'shared_run.comment.create' ||
+        appAdvisorAction?.type === 'shared_run.comment.reply' ||
+        appAdvisorAction?.type === 'shared_run.comment.update');
     if (
       isToolCall &&
       (uiServer ||
@@ -1072,17 +1110,36 @@ export class McpHttpProxyService {
         isDirectBaseBranchCall ||
         isDirectSecretUseCall)
     ) {
-      await this.streamCanopyMcpJsonRpc(req, res, route, payload, uiServer);
+      await this.streamCanopyMcpJsonRpc(
+        req,
+        res,
+        route,
+        payload,
+        uiServer,
+        admittedTurnSignal,
+      );
       return;
     }
 
+    const clientGone = isSharedRunCommentWrite
+      ? new AbortController()
+      : undefined;
+    // 'close' also follows a normal finish; only a client that left aborts.
+    const onClientGone = (): void => {
+      if (!res.writableFinished) clientGone?.abort();
+    };
+    if (clientGone) res.on('close', onClientGone);
     let response: Record<string, unknown> | null;
     try {
       response = await this.handleCanopyMcpJsonRpc(route, payload, uiServer, {
         fallbackNonce,
+        admittedTurnSignal,
+        ...(clientGone ? { signal: clientGone.signal } : {}),
       });
     } catch (error) {
       response = jsonRpcInternalError(getJsonRpcId(payload), error);
+    } finally {
+      res.removeListener('close', onClientGone);
     }
     if (response === null) {
       res.writeHead(204);
@@ -1164,6 +1221,7 @@ export class McpHttpProxyService {
     route: CanopyWorktreeSessionRoute,
     payload: unknown,
     uiServer: boolean,
+    admittedTurnSignal?: AbortSignal,
   ): Promise<void> {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
@@ -1216,6 +1274,7 @@ export class McpHttpProxyService {
     };
     const requestContext: CanopyMcpRequestContext = {
       signal: abortController.signal,
+      admittedTurnSignal,
       onAskUserRequestCreated: (requestId): void => {
         if (closed) {
           expirePendingAskUserRequest(requestId);
@@ -1256,12 +1315,18 @@ export class McpHttpProxyService {
     uiServer = false,
     requestContext?: CanopyMcpRequestContext,
   ): Promise<Record<string, unknown> | null> {
-    if (route.turnSignal) {
+    // Key presence, not value: a request admitted with no turn keeps none,
+    // even if a turn starts while its body arrives.
+    const turnSignal =
+      requestContext && 'admittedTurnSignal' in requestContext
+        ? requestContext.admittedTurnSignal
+        : route.turnSignal;
+    if (turnSignal) {
       requestContext = {
         ...requestContext,
         signal: requestContext?.signal
-          ? AbortSignal.any([route.turnSignal, requestContext.signal])
-          : route.turnSignal,
+          ? AbortSignal.any([turnSignal, requestContext.signal])
+          : turnSignal,
       };
     }
     if (!isRecord(payload)) {

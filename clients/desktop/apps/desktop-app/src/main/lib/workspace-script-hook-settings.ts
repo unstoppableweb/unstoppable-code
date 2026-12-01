@@ -8,7 +8,10 @@ import {
   type WorkspaceSettingsCommands,
 } from '@canopy/core-runtime/node/w5/workspace-metadata/settings';
 import type { W5WorkspaceCommandHost } from '@canopy/core-runtime/node/w5/workspace-metadata/ports';
-import { decodeW5WorktreeHooksPausedOutcome } from '@canopy/core-runtime/node/w5/worktree-outcome';
+import {
+  decodeW5WorktreeHooksPausedOutcome,
+  type W5WorktreeHooksPausedOutcome,
+} from '@canopy/core-runtime/node/w5/worktree-outcome';
 import type { WorktreeData } from '@canopy/desktop-shared/types';
 import { normalizeHookInputMap } from '@canopy/desktop-shared/types';
 import type { HookInputMap, HookOverrides } from '@canopy/desktop-shared/hooks';
@@ -34,6 +37,10 @@ import {
   withW5DecisionOnlyRetry,
   type W5WireDecisionCall,
 } from './w5-single-decision-operation';
+import {
+  worktreeDataFromW5Outcome,
+  w5WorktreeOutcomeFromRow,
+} from './worktree-update';
 import {
   desktopW5WorkspaceCommandHost,
   desktopW5WorkspaceManifestEditor,
@@ -450,7 +457,7 @@ function applyPauseChange(
  */
 export async function setWorktreeHooksPaused(
   request: WorktreeHooksSetPausedRequest,
-  wire?: W5WireDecisionCall<WorktreeHooksSetPausedOutcome>,
+  wire?: W5WireDecisionCall<W5WorktreeHooksPausedOutcome>,
 ): Promise<WorktreeHooksSetPausedOutcome> {
   const { workspaceId, worktreeId, expectedRevision } = request;
   admitScope(workspaceId);
@@ -458,7 +465,8 @@ export async function setWorktreeHooksPaused(
   const change = admitPauseChange(request.change);
   const resource: W5Resource = { kind: 'worktree', workspaceId, worktreeId };
 
-  return settingsRunner(wire)(
+  let live: WorktreeData | undefined;
+  const outcome = await settingsRunner(wire)(
     {
       operation: 'core.worktree.hooks.setPaused',
       source: request.source,
@@ -466,12 +474,12 @@ export async function setWorktreeHooksPaused(
       parameters: () => ({ workspaceId, worktreeId, change }),
     },
     () => Promise.resolve(),
-    wireW5Decode<WorktreeHooksSetPausedOutcome>(
+    wireW5Decode<W5WorktreeHooksPausedOutcome>(
       decodeW5WorktreeHooksPausedOutcome,
       wire,
     ),
     (_admitted, options, save) => {
-      async function stageWorktreeHooksPaused(): Promise<WorktreeHooksSetPausedOutcome> {
+      async function stageWorktreeHooksPaused(): Promise<W5WorktreeHooksPausedOutcome> {
         await checkW5ExpectedRevision(resource, expectedRevision);
         const result: {
           worktree?: WorktreeData;
@@ -483,7 +491,7 @@ export async function setWorktreeHooksPaused(
           result.authority = read?.authority;
           result.unserved = read?.unserved;
           const index = worktrees.findIndex(
-            (worktree) => worktree.id === worktreeId,
+            (worktree) => worktree.uuid === worktreeId,
           );
           const target = worktrees[index];
           if (!target) return worktrees;
@@ -516,8 +524,14 @@ export async function setWorktreeHooksPaused(
             `Worktree ${worktreeId} not found in project ${workspaceId}`,
           );
         }
+        live = worktree;
         return save({
-          worktree,
+          worktree: {
+            ...w5WorktreeOutcomeFromRow(worktree),
+            ...(worktree.pausedHookKeys === undefined
+              ? {}
+              : { pausedHookKeys: worktree.pausedHookKeys }),
+          },
           pausedHookKeys: normalizePausedHookKeys(
             worktree.pausedHookKeys ?? [],
           ),
@@ -536,4 +550,16 @@ export async function setWorktreeHooksPaused(
       );
     },
   );
+  return {
+    ...outcome,
+    worktree:
+      request.idempotencyKey === undefined && live !== undefined
+        ? live
+        : {
+            ...worktreeDataFromW5Outcome(workspaceId, outcome.worktree),
+            ...(outcome.worktree.pausedHookKeys === undefined
+              ? {}
+              : { pausedHookKeys: outcome.worktree.pausedHookKeys }),
+          },
+  };
 }

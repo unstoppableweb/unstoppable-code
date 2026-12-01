@@ -149,7 +149,7 @@ async function checkoutOf(workspace: CodeWorkspace): Promise<Checkout | null> {
   if (worktree === null) return null;
   const { roots } = await window.api.getFileTreeRoots({
     projectId: workspace.id,
-    worktreeId: worktree.id,
+    worktreeId: worktree.uuid,
   });
   return { worktree, roots };
 }
@@ -194,7 +194,7 @@ async function configFileOf(
           absolutePath,
           workspaceTarget: {
             projectId: workspace.id,
-            worktreeId: checkout.worktree.id,
+            worktreeId: checkout.worktree.uuid,
           },
         })
         .then(
@@ -281,7 +281,10 @@ async function openLocalConfigFile(
 ): Promise<void> {
   const checkout = await checkoutOf(workspace);
   if (checkout === null) throw new Error('No worktree to open it in');
-  const target = { projectId: workspace.id, worktreeId: checkout.worktree.id };
+  const target = {
+    projectId: workspace.id,
+    worktreeId: checkout.worktree.uuid,
+  };
   const root = rootOf(workspace, checkout, repository.key);
   const absolutePath = root
     ? joinRoot(root.absolutePath, repository.configFile)
@@ -362,7 +365,7 @@ export function createDesktopProjectLocalSetup(
               repository: files[index] ?? projectFile,
               project: projectFile,
             },
-            checkout?.worktree.id ?? null,
+            checkout?.worktree.uuid ?? null,
           ),
         ),
       );

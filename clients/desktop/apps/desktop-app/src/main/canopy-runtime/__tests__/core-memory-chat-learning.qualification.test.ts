@@ -6,6 +6,7 @@ import type { ChatExtraction } from '@canopy/memory-consolidation/transcript-ext
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isPathInside } from '@canopy/execution-engine/node/lib/path-safety';
 import type {
   PersistedChatMessage,
   PreferencesData,
@@ -236,7 +237,14 @@ beforeEach(() => {
   setLocalMemoryReplicaLocator({
     signedInAccountId: () => 'account',
     replicaDir: (_account, scope) =>
-      join(root, scope.scope === 'user' ? 'personal' : scope.workspaceId),
+      join(
+        root,
+        scope.scope === 'user'
+          ? 'personal'
+          : scope.scope === 'workspace'
+            ? scope.workspaceId
+            : scope.botId,
+      ),
   });
   transcript = [
     message('u1', 'user', 'Use pnpm for this repository.'),
@@ -265,6 +273,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   setLocalMemoryReplicaLocator(null);
+  expect(isPathInside(tmpdir(), root)).toBe(true);
   rmSync(root, { force: true, recursive: true });
 });
 

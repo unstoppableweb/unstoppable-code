@@ -378,12 +378,20 @@ export interface PanelLayoutState {
     panelId: string,
     replacement: PanelTabDescriptor,
   ): boolean;
-  /** Closes one tab, optionally keeping its empty group for a pending bind. */
+  /**
+   * Closes one tab, optionally keeping its empty group for a pending bind.
+   * With `keepMaximize`, closing a group hidden behind another group's
+   * maximize keeps that maximize in the same commit (removing a grid view
+   * ends it).
+   */
   closeTab(
     worktreeKey: string,
     groupId: string,
     panelId: string,
-    options?: { readonly keepEmptyGroup?: boolean },
+    options?: {
+      readonly keepEmptyGroup?: boolean;
+      readonly keepMaximize?: boolean;
+    },
   ): void;
   /**
    * Closes a batch of tabs within one group (reusing {@link closeTab}
@@ -3176,6 +3184,20 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         )
       ) {
         expandStaleCollapsesInWork(work);
+      }
+      const keptMaximizedView =
+        options?.keepMaximize === true &&
+        layout.maximizedGroupId !== null &&
+        !work.grid.hasMaximizedView() &&
+        work.leafViews.size >= 2
+          ? work.leafViews.get(layout.maximizedGroupId)
+          : undefined;
+      if (keptMaximizedView !== undefined) {
+        work.grid.setCollapsedViews(
+          new Set<PanelLeafView>(),
+          PANEL_COLLAPSED_BAR_SIZE,
+        );
+        work.grid.maximizeView(keptMaximizedView);
       }
       commitWork(worktreeKey, work);
     },

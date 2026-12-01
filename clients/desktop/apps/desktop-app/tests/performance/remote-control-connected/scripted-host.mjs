@@ -8,18 +8,24 @@
  * checkout by `bundleTransportEntry` (`canopy-transport/*` imports): the relay
  * client, device keys, the encrypted handshake, resume and the RPC peer, over
  * the real `apps/device-relay` the runner starts. It answers what a desktop
- * host answers for the one-window sidebar and nothing more:
+ * host answers for the one-window sidebar and one chat, and nothing more:
  *
  * - `pair.request` from any computer of the account, approved at once, as a
  *   person approving the prompt would; control sessions only from the
  *   controller that paired.
- * - `session.hello` in one-window mode, announcing the `sidebar` capability
- *   (the session snapshot and its stale push) and resume when offered.
+ * - `session.hello` in one-window mode, announcing every capability the
+ *   measured build's host announces (`ONE_WINDOW_CAPABILITIES`) and resume
+ *   when offered.
  * - `ipc.invoke` of `desktop:session-snapshot`: a session snapshot holding
  *   `tasks` tasks across a few projects.
  * - Every `statusIntervalMs`, one task's status flips and the stale push
  *   `desktop:session-snapshot-stale` goes out, as the host's own snapshot
  *   invalidation sends it.
+ * - The chat of task 1 (`scripted-chat.mjs`, CAN-7934): its state,
+ *   transcript, live pushes and send. A send plays `chatTurn` when the
+ *   configuration carries one and is refused otherwise.
+ *   `chat:set-state-scopes` and `chat:set-interest` filter each session's
+ *   chat pushes as the host's declarations do.
  *
  * The runner talks to it over newline-delimited JSON: lines it writes to
  * stdout start with `PEER_LINE_PREFIX`; it reads commands from stdin.
@@ -37,6 +43,7 @@ import {
   REMOTE_TRANSPORT_RESUME_VERSION,
   DESKTOP_ONE_WINDOW_MODE,
 } from 'canopy-transport/remote-protocol';
+import { ONE_WINDOW_CAPABILITIES } from 'canopy-transport/one-window-channels';
 import { RpcPeer } from 'canopy-transport/rpc-peer';
 import { RemoteSessionManager } from 'canopy-transport/session-manager';
 import {
@@ -44,15 +51,25 @@ import {
   SESSION_SNAPSHOT_CHANNEL,
   SESSION_SNAPSHOT_STALE_CHANNEL,
 } from './peer-protocol.mjs';
+import {
+  createScriptedChat,
+  SCRIPTED_CHAT_CHANNELS,
+} from './scripted-chat.mjs';
 
 const config = JSON.parse(process.env.CANOPY_PERF_REMOTE_CONTROL_PEER ?? '{}');
-const { mockBaseUrl, apiKey, name, tasks, statusIntervalMs } = config;
+const { mockBaseUrl, apiKey, name, tasks, statusIntervalMs, chatTurn } = config;
 if (
   typeof mockBaseUrl !== 'string' ||
   typeof apiKey !== 'string' ||
   typeof name !== 'string' ||
   !Number.isInteger(tasks) ||
-  !Number.isInteger(statusIntervalMs)
+  !Number.isInteger(statusIntervalMs) ||
+  (chatTurn !== undefined &&
+    chatTurn !== null &&
+    (!Number.isInteger(chatTurn.steps) ||
+      chatTurn.steps <= 0 ||
+      !Number.isInteger(chatTurn.stepMs) ||
+      chatTurn.stepMs <= 0))
 ) {
   throw new Error('CANOPY_PERF_REMOTE_CONTROL_PEER is missing or invalid.');
 }
@@ -107,15 +124,19 @@ const taskStates = Array.from({ length: tasks }, (_, index) => ({
 }));
 
 function sessionSnapshot({ includeChatSummaries = false } = {}) {
+  // With a scripted turn, task 1 runs while its chat's turn runs, as the
+  // host's snapshot shows it; without one it flips like every other task.
+  const running = (task) =>
+    task.index === 0 && chatTurn ? chat.turnActive() : task.running;
   const worktrees = taskStates.map((task) => ({
     localId: `perf-rc-task-${task.index + 1}`,
     workspaceLocalId: workspaces[task.index % PROJECTS].localId,
     branch: `perf/task-${task.index + 1}`,
     label: `Task ${task.index + 1}`,
     order: Math.floor(task.index / PROJECTS),
-    status: task.running ? 'running' : 'idle',
-    busy: task.running,
-    isStreaming: task.running,
+    status: running(task) ? 'running' : 'idle',
+    busy: running(task),
+    isStreaming: running(task),
     createdAt,
     lastActivityAt: task.lastActivityAt,
     diffStats: { insertions: task.insertions, deletions: task.deletions },
@@ -134,7 +155,7 @@ function sessionSnapshot({ includeChatSummaries = false } = {}) {
         createdAt,
         lastMessageAt: task.lastActivityAt,
         lastMessageRole: 'assistant',
-        turnActive: task.running,
+        turnActive: running(task),
       }));
   return {
     workspaces,
@@ -169,6 +190,11 @@ function flipStatus() {
   flips += 1;
   task.running = !task.running;
   task.lastActivityAt = new Date().toISOString();
+  sendStalePush();
+}
+
+/** Tells every controller to re-read the session snapshot. */
+function sendStalePush() {
   for (const rpc of controlPeers) {
     if (!rpc.greeted) continue;
     const sent = rpc.peer.notify(REMOTE_EVENTS.push, {
@@ -179,6 +205,89 @@ function flipStatus() {
     else stats.pushesRefused += 1;
   }
 }
+
+// --------------------------------------------------------------------- chat
+
+/** Task 1's chat, as the session snapshot lists it. */
+const CHAT_SCOPE = Object.freeze({
+  projectId: workspaces[0].localId,
+  worktreeId: 'perf-rc-task-1',
+  chatId: 'perf-rc-chat-1',
+});
+
+/**
+ * A raw chat event the host drops for a chat the session doesn't show
+ * (`shouldDropChatEvent` in the desktop's `chat-event-interest.ts`): a text
+ * or thinking delta, or a Codex `item.updated`. Every other event reaches the
+ * session whatever its interest.
+ */
+function isInterestDroppable(payload) {
+  const data = payload?.data;
+  const event = data?.event;
+  return (
+    (data?.type === 'codex' && event?.type === 'item.updated') ||
+    (data?.type === 'stream_event' &&
+      event?.type === 'content_block_delta' &&
+      (event.delta?.type === 'text_delta' ||
+        event.delta?.type === 'thinking_delta'))
+  );
+}
+
+/**
+ * Whether a session's declarations admit a push for `target`, as the host
+ * filters its own: `chat:state-changed` only for declared scopes (every
+ * scope before a declaration); a droppable `chat:event` only for chats the
+ * session shows or showed recently (every chat before a declaration), and
+ * any other `chat:event` always.
+ */
+function admits(entry, channel, payload, target) {
+  if (channel === SCRIPTED_CHAT_CHANNELS.stateChanged) {
+    const scopes = entry.stateScopes;
+    return (
+      scopes === null ||
+      scopes.kind === 'all' ||
+      scopes.scopes.some(
+        (scope) =>
+          scope.projectId === target.projectId &&
+          scope.worktreeId === target.worktreeId,
+      )
+    );
+  }
+  const interest = entry.interest;
+  return (
+    interest === null ||
+    !isInterestDroppable(payload) ||
+    [...interest.focused, ...interest.warm].some(
+      (chat) =>
+        chat.projectId === target.projectId &&
+        chat.worktreeId === target.worktreeId &&
+        chat.chatId === target.chatId,
+    )
+  );
+}
+
+/** Sends one chat push to every greeted session it admits; returns the count sent. */
+function pushChat(channel, payload, target) {
+  let sent = 0;
+  for (const entry of controlPeers) {
+    if (!entry.greeted || !admits(entry, channel, payload, target)) continue;
+    if (entry.peer.notify(REMOTE_EVENTS.push, { channel, args: [payload] }))
+      sent += 1;
+    else stats.pushesRefused += 1;
+  }
+  return sent;
+}
+
+const chat = createScriptedChat({
+  scope: CHAT_SCOPE,
+  title: 'Task 1 chat',
+  turn: chatTurn ?? null,
+  push: pushChat,
+  onTurnChange: () => {
+    taskStates[0].lastActivityAt = new Date().toISOString();
+    sendStalePush();
+  },
+});
 
 function syncStatusTimer() {
   const serving = Array.from(controlPeers).some((entry) => entry.greeted);
@@ -206,8 +315,8 @@ function helloResult() {
       pairingProof: true,
       hostedDelegation: true,
       pairRevoke: true,
-      // Only what this computer serves: the sidebar's two channels.
-      oneWindow: { capabilities: ['sidebar'] },
+      // Every capability, as a desktop host of this build announces them.
+      oneWindow: { capabilities: [...ONE_WINDOW_CAPABILITIES] },
     },
   };
 }
@@ -243,7 +352,12 @@ function handlePairing(session) {
 
 function handleControl(session) {
   stats.controlSessions += 1;
-  const entry = { peer: null, greeted: false };
+  const entry = {
+    peer: null,
+    greeted: false,
+    stateScopes: null,
+    interest: null,
+  };
   session.onStateChange((state) => {
     stats.sessionStates.push({ atMs: Date.now(), state });
     emit({ type: 'session-state', state });
@@ -288,6 +402,17 @@ function handleControl(session) {
             );
           return snapshot;
         }
+        const [request] = Array.isArray(invoke.args) ? invoke.args : [];
+        if (invoke.channel === SCRIPTED_CHAT_CHANNELS.setStateScopes) {
+          entry.stateScopes = request;
+          return undefined;
+        }
+        if (invoke.channel === SCRIPTED_CHAT_CHANNELS.setInterest) {
+          entry.interest = request;
+          return undefined;
+        }
+        const answered = chat.invoke(invoke.channel, invoke.args);
+        if (answered !== undefined) return answered.value;
         stats.refusedRequests.push(`${method}:${invoke.channel}`);
         throw new Error(`This computer does not serve ${invoke.channel}.`);
       }
@@ -367,10 +492,11 @@ function stop() {
   if (stopping) return;
   stopping = true;
   if (statusTimer !== null) clearInterval(statusTimer);
+  chat.stop();
   for (const entry of controlPeers) entry.peer.close('closed');
   manager.dispose();
   relay.stop();
-  emit({ type: 'stopped', stats });
+  emit({ type: 'stopped', stats: { ...stats, chat: { ...chat.stats } } });
   // Let stdout drain before the process ends.
   setTimeout(() => process.exit(0), 50);
 }
@@ -392,7 +518,11 @@ process.stdin.on('data', (chunk) => {
       continue;
     }
     if (command.type === 'stats')
-      emit({ type: 'stats', id: command.id, stats });
+      emit({
+        type: 'stats',
+        id: command.id,
+        stats: { ...stats, chat: { ...chat.stats } },
+      });
     else if (command.type === 'stop') stop();
   }
 });

@@ -147,11 +147,11 @@ export function CursorApprovalCheck({
           ),
         );
     } finally {
+      // Settled whether or not the page is on screen: a hidden Settings page
+      // keeps this state, and leaving it is what cancels the check.
       active.current = false;
-      if (mounted.current) {
-        setRunning(false);
-        setPending(null);
-      }
+      setRunning(false);
+      setPending(null);
     }
   }, [binaryPath]);
 
@@ -233,7 +233,9 @@ export function CursorApprovalCheck({
       if (appError && mounted.current)
         setError(inlineFailure(appError, "Couldn't save the diagnostic path."));
     } finally {
-      if (mounted.current) setSaving(false);
+      // Cleared whether or not the page is on screen: a kept page hidden
+      // during the save keeps this state and would stay busy when shown again.
+      setSaving(false);
     }
   };
 
@@ -311,7 +313,7 @@ export function CursorApprovalCheck({
         control={
           <SettingsTextField
             id={pathInputId}
-            width="md"
+            width="wide"
             value={binaryPath}
             disabled={running}
             onChange={(event): void => setBinaryPath(event.target.value)}

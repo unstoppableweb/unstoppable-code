@@ -312,10 +312,12 @@ export const DESKTOP_OPERATIONS = {
     posthogEvent: 'chat:turn_end',
     // Fixed values only: why a turn or one of its sub-agents failed, and who
     // started it (CAN-4629).
+    // `failure_code`: the runtime state a failed turn ended in (CAN-8034).
     contextKeys: [
       ...AUDIT_CONTEXT_KEYS,
       'failure_category',
       'failure_detail',
+      'failure_code',
       'sub_agent_failure_category',
       'trigger_type',
       // The selection the turn started with; `model` is the one that served
@@ -612,6 +614,7 @@ export const DESKTOP_OPERATIONS = {
       'format4_duration_bucket',
       'format4_remaining_bucket',
       'format4_pause_reason',
+      'format4_lost_records_bucket',
       'format4_trigger',
     ],
   },

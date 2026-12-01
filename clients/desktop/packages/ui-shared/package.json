@@ -193,6 +193,7 @@
     "@base-ui/react": "^1.8.0",
     "@canopy/agent-transcript": "workspace:*",
     "@canopy/protocol": "workspace:*",
+    "@ramka/react": "0.0.2",
     "@tanstack/react-virtual": "^3.14.8",
     "ansi_up": "^6.0.6",
     "dompurify": "3.4.17",

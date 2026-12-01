@@ -188,6 +188,10 @@ export function RoutingBacktestCard({
         setRange(nextRange);
         setLookup(result);
         setBacktest(result.backtest);
+        // A fresh lookup starts the polling count over: failures kept from
+        // before (a desktop Settings page keeps them while hidden) would
+        // leave a running estimate stopped, with its error.
+        setPollFailures(0);
       } catch (error: unknown) {
         if (ignore) return;
         setLookup(null);
@@ -509,6 +513,24 @@ function RoutingBacktestConfirmDialog({
       title="Estimate savings"
       maxWidth="md"
       dataTestId="routing-backtest-confirm"
+      // The dialog's actions sit in its footer, like every dialog's.
+      footer={
+        <>
+          <Button size="compact" onClick={onCancel} disabled={busy}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            size="compact"
+            onClick={() => void start()}
+            disabled={busy}
+            aria-busy={busy}
+            data-testid="routing-backtest-confirm-start"
+          >
+            {busy ? 'Starting…' : 'Start estimate'}
+          </Button>
+        </>
+      }
     >
       <div className="flex flex-col gap-4 text-s fg-secondary">
         <p>
@@ -578,21 +600,6 @@ function RoutingBacktestConfirmDialog({
             ) : null}
           </Notice>
         ) : null}
-        <div className="flex items-center justify-end gap-2">
-          <Button size="compact" onClick={onCancel} disabled={busy}>
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            size="compact"
-            onClick={() => void start()}
-            disabled={busy}
-            aria-busy={busy}
-            data-testid="routing-backtest-confirm-start"
-          >
-            {busy ? 'Starting…' : 'Start estimate'}
-          </Button>
-        </div>
       </div>
     </DialogModal>
   );

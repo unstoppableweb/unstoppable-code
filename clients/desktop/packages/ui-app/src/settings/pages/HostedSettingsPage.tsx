@@ -331,6 +331,7 @@ export function HostedSettingsPageContent({
     const failure = (
       <HostedSettingsErrorState
         code={error.code}
+        scope={route.scope === 'account' ? 'account' : 'organization'}
         onRetry={retryHere}
         retrying={retryingHere}
         {...recovery}

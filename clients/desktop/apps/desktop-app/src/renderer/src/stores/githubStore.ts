@@ -783,7 +783,7 @@ function findWorktreePrStatus(
   if (!project || project.type === 'cowork') {
     return undefined;
   }
-  return project.worktrees.find((worktree) => worktree.id === worktreeId)
+  return project.worktrees.find((worktree) => worktree.uuid === worktreeId)
     ?.lastKnownPrStatus;
 }
 
@@ -814,7 +814,9 @@ function getRepoBaseBranch(args: {
   );
   const worktree =
     project && project.type !== 'cowork'
-      ? project.worktrees.find((candidate) => candidate.id === args.worktreeId)
+      ? project.worktrees.find(
+          (candidate) => candidate.uuid === args.worktreeId,
+        )
       : undefined;
 
   return normalizeBranchName(
@@ -877,14 +879,14 @@ function collectParentBranchRefreshTargets(args: {
     }
 
     for (const worktree of project.worktrees) {
-      if (worktree.id === args.worktreeId) {
+      if (worktree.uuid === args.worktreeId) {
         continue;
       }
       if (
         !parentWorktreeUsesBranch({
           repoBranches: args.repoBranches,
           projectId: project.id,
-          worktreeId: worktree.id,
+          worktreeId: worktree.uuid,
           worktreeBranchName: worktree.branchName,
           repoId,
           baseBranch,
@@ -893,8 +895,8 @@ function collectParentBranchRefreshTargets(args: {
         continue;
       }
 
-      const key = worktreeKey(project.id, worktree.id);
-      targets.set(key, { projectId: project.id, worktreeId: worktree.id });
+      const key = worktreeKey(project.id, worktree.uuid);
+      targets.set(key, { projectId: project.id, worktreeId: worktree.uuid });
     }
   }
 
@@ -1250,7 +1252,7 @@ function gitHubRepositorySnapshot(
   );
   if (project?.type !== 'single-repo') return undefined;
   const worktree = project.worktrees.find(
-    (candidate) => candidate.id === worktreeId,
+    (candidate) => candidate.uuid === worktreeId,
   );
   if (!worktree?.branchName?.trim()) return undefined;
   return [
@@ -1415,7 +1417,7 @@ function gitHubContinuationTargetChanged(
     !project ||
     project.type === 'cowork' ||
     !project.worktrees.some(
-      (worktree) => worktree.id === continuation.worktreeId,
+      (worktree) => worktree.uuid === continuation.worktreeId,
     )
   ) {
     return true;
@@ -4105,7 +4107,7 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
       }
 
       for (const worktree of item.worktrees) {
-        prStatuses[worktreeKey(item.id, worktree.id)] =
+        prStatuses[worktreeKey(item.id, worktree.uuid)] =
           worktree.lastKnownPrStatus ?? null;
       }
     }
@@ -4151,7 +4153,7 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
       if (
         !project ||
         project.type === 'cowork' ||
-        !project.worktrees.some((row) => row.id === event.worktreeId) ||
+        !project.worktrees.some((row) => row.uuid === event.worktreeId) ||
         projectsStore.archivingWorktrees.has(key)
       )
         return;

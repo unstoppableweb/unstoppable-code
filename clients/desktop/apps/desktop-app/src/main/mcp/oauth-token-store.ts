@@ -308,6 +308,7 @@ function queueTokenStoreMutation(
   isCurrent?: () => boolean,
   requiresWrite: () => boolean = () => false,
   revocation?: McpOAuthRevocationReason,
+  validateCurrent?: () => Promise<void>,
 ): Promise<boolean> {
   const next = tokenStoreMutationQueue.then(async (): Promise<boolean> => {
     const file = await readStoredFile();
@@ -321,6 +322,7 @@ function queueTokenStoreMutation(
         ]),
       ),
     };
+    await validateCurrent?.();
     const previous = new Map(
       Object.entries(file.records).map(([key, record]) => [
         key,
@@ -332,6 +334,7 @@ function queueTokenStoreMutation(
       ]),
     );
     await mutation(file);
+    await validateCurrent?.();
     if (isCurrent && !isCurrent()) return false;
     const keys = new Set([
       ...Array.from(previous.keys()),
@@ -605,6 +608,7 @@ export async function saveMcpOAuthTokenIfCurrent(
 export async function clearMcpOAuthToken(
   serverId: string,
   configId: string,
+  validateCurrent?: () => Promise<void>,
 ): Promise<void> {
   await queueTokenStoreMutation(
     (file): void => {
@@ -613,6 +617,7 @@ export async function clearMcpOAuthToken(
     undefined,
     undefined,
     'cleared',
+    validateCurrent,
   );
 }
 
@@ -623,6 +628,7 @@ export async function clearMcpOAuthToken(
  */
 export async function clearMcpOAuthTokensForServer(
   serverId: string,
+  validateCurrent?: () => Promise<void>,
 ): Promise<{ cleared: number }> {
   if (!/^[a-f0-9-]{1,256}$/.test(serverId))
     throw new Error('Invalid device MCP server id.');
@@ -650,6 +656,7 @@ export async function clearMcpOAuthTokensForServer(
     undefined,
     undefined,
     'cleared',
+    validateCurrent,
   );
   return { cleared };
 }

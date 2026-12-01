@@ -1,3 +1,4 @@
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { randomUUID } from 'node:crypto';
 import { readFile, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -345,8 +346,8 @@ export async function retireReplacedAutoDeleteAttention(
         },
       );
       if (inventory.authority !== 'ok') return;
-      const current = inventory.worktrees.find(
-        (row) => row.id === subject.worktreeId,
+      const current = inventory.worktrees.find((row) =>
+        isSavedReferenceOfWorktreeRow(row, subject.worktreeId),
       );
       if (current)
         await resolveAutoDeleteAttention(

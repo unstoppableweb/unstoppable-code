@@ -1,8 +1,8 @@
 import {
   ONE_WINDOW_CAPABILITIES,
-  ONE_WINDOW_CAPABILITY_CHANNELS,
+  oneWindowChannelsFor,
   oneWindowControllerProfile,
-  oneWindowHostChannels,
+  oneWindowHostCapabilitySet,
   oneWindowInvocationAllowed,
   type OneWindowCapability,
 } from '@canopy/protocol/remote-control/channels';
@@ -20,12 +20,29 @@ import type { WindowlessSessionPolicy } from './paired-computer-connections';
 export function createOneWindowSessionPolicy(
   local: RemoteVersion,
 ): WindowlessSessionPolicy {
-  // Pushes are checked one by one, so each hello's channel set is built once.
+  // Pushes and invokes are checked one by one, so each hello's capability and
+  // channel sets are built once.
+  const capabilitiesByHello = new WeakMap<
+    HelloResult,
+    ReadonlySet<OneWindowCapability>
+  >();
   const channelsByHello = new WeakMap<HelloResult, ReadonlySet<string>>();
+  const capabilitiesOf = (
+    hello: HelloResult,
+  ): ReadonlySet<OneWindowCapability> => {
+    let capabilities = capabilitiesByHello.get(hello);
+    if (!capabilities) {
+      capabilities =
+        oneWindowHostCapabilitySet(hello, local) ??
+        new Set<OneWindowCapability>();
+      capabilitiesByHello.set(hello, capabilities);
+    }
+    return capabilities;
+  };
   const channelsOf = (hello: HelloResult): ReadonlySet<string> => {
     let channels = channelsByHello.get(hello);
     if (!channels) {
-      channels = oneWindowHostChannels(hello, local) ?? new Set<string>();
+      channels = oneWindowChannelsFor(Array.from(capabilitiesOf(hello)));
       channelsByHello.set(hello, channels);
     }
     return channels;
@@ -35,24 +52,24 @@ export function createOneWindowSessionPolicy(
     allowsChannel: (channel, hello) => channelsOf(hello).has(channel),
     allowsInvocation: (channel, args, hello) =>
       channelsOf(hello).has(channel) &&
-      oneWindowInvocationAllowed(channel, args),
+      oneWindowInvocationAllowed(channel, args, capabilitiesOf(hello)),
   };
 }
 
 /**
- * The one-window capabilities a computer serves to this one: each whose
- * every channel its hello allows. Sorted, as `ONE_WINDOW_CAPABILITIES`.
+ * The one-window capabilities a computer serves to this one, sorted as
+ * `ONE_WINDOW_CAPABILITIES`. Uses the host's announced capability set directly
+ * so capabilities sharing a multiplexed channel (`send` vs `createChat`) stay
+ * negotiated separately.
  */
 export function oneWindowHostCapabilities(
   hello: HelloResult,
   local: RemoteVersion,
 ): OneWindowCapability[] {
-  const channels = oneWindowHostChannels(hello, local);
-  if (!channels) return [];
+  const capabilities = oneWindowHostCapabilitySet(hello, local);
+  if (!capabilities) return [];
   return ONE_WINDOW_CAPABILITIES.filter((capability) =>
-    ONE_WINDOW_CAPABILITY_CHANNELS[capability].every((channel) =>
-      channels.has(channel),
-    ),
+    capabilities.has(capability),
   );
 }
 

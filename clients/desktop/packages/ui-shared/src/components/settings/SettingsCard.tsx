@@ -23,12 +23,21 @@ export const SETTINGS_CARD_CLASS = 'flex flex-col gap-3';
 export const SETTINGS_GROUP_SURFACE_CLASS =
   'rounded-lg bg-secondary px-4 ring-[length:var(--border-hairline)] ring-line-base';
 /**
+ * Each direct child spans the box edge to edge and takes the box's 16px side
+ * inset as its own padding, so the hairline under a row can run to the box's
+ * right edge. `settings-row-dividers` (the shared tokens stylesheet) starts
+ * that line where the row's text starts.
+ */
+export const SETTINGS_GROUP_ROW_SPAN_CLASS =
+  'settings-row-dividers *:-mx-4 *:px-4';
+/**
  * A box whose direct children are its rows: each row gets the 12px vertical
- * inset, and an inset hairline splits it from the next. Desktop's
+ * inset, and a hairline from its text to the box's right edge splits it from
+ * the next. Desktop's
  * `SettingsGroup` draws this, and so does any list of rows on an account or
  * organization page (members, teams, API keys, projects).
  */
-export const SETTINGS_GROUP_CLASS = `flex flex-col divide-y ${SETTINGS_GROUP_SURFACE_CLASS} *:py-3`;
+export const SETTINGS_GROUP_CLASS = `flex flex-col divide-y ${SETTINGS_GROUP_SURFACE_CLASS} ${SETTINGS_GROUP_ROW_SPAN_CLASS} *:py-3`;
 /**
  * {@link SETTINGS_GROUP_CLASS} laid out as one grid, for a list whose rows end
  * in controls (a role dropdown, a Remove or Leave action). The caller sets

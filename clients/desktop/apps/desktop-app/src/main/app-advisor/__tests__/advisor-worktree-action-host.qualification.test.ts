@@ -75,7 +75,10 @@ function host(): ReturnType<typeof mainAdvisorWorktreeActionHost> {
     selectWorktree: () => Promise.resolve(),
     readSourceStatus: () => mockDiffStatsRead(),
     readWorktrees: () =>
-      Promise.resolve([{ id: 'wt' }, { id: 'wt-new' }] as WorktreeData[]),
+      Promise.resolve([
+        { uuid: 'wt', displayName: 'wt' },
+        { uuid: 'wt-new', displayName: 'wt-new' },
+      ] as WorktreeData[]),
   });
 }
 
@@ -146,7 +149,13 @@ describe('App Advisor worktree action host (CAN-5997)', () => {
     // new row exists when the main window selects it.
     expect(mockSendToAllWindows).toHaveBeenCalledWith(
       'workspace:worktrees-updated',
-      { workspaceId: 'proj', worktrees: [{ id: 'wt' }, { id: 'wt-new' }] },
+      {
+        workspaceId: 'proj',
+        worktrees: [
+          { uuid: 'wt', displayName: 'wt' },
+          { uuid: 'wt-new', displayName: 'wt-new' },
+        ],
+      },
     );
   });
 

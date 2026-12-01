@@ -17,15 +17,26 @@ export interface VisualPreparationHost {
   cwd: string;
 }
 
+/**
+ * Why preparation refused a document, for callers that map refusals to typed
+ * errors (shared artifacts, CAN-8018). `error` stays the agent-facing text.
+ */
+export type VisualPreparationFailureReason =
+  | 'notText'
+  | 'tooLarge'
+  | 'tooManyImages'
+  | 'unreadableImages';
+
 export type VisualPreparationResult<T> =
   | { ok: true; value: T }
-  | { ok: false; error: string };
+  | { ok: false; error: string; reason?: VisualPreparationFailureReason };
 
 const IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 const IMAGE_REFERENCE =
   /(["'`])([^"'`]*?\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg))\1|url\(\s*([^\s"'()]+\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg))\s*\)/gi;
 
-function isText(value: string): boolean {
+/** True when `value` holds no control characters or lone surrogates. */
+export function isVisualText(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
     if (
@@ -49,7 +60,8 @@ function isText(value: string): boolean {
 const SVG_ROOT =
   /^\s*(?:<\?xml[^>]*>\s*)?(?:(?:<!--[^]*?-->|<!DOCTYPE\s+svg\b[^>[]*(?:\[[^\]]*\])?\s*>)\s*)*<svg(?:\s|>)/i;
 
-function imageMime(bytes: Buffer): string | undefined {
+/** The sniffed image media type of `bytes`, or undefined. */
+export function imageMime(bytes: Buffer): string | undefined {
   if (
     bytes.length >= 8 &&
     bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
@@ -106,10 +118,11 @@ export function validateVisualHtml(
   rawHtml: string,
 ): VisualPreparationResult<string> {
   const html = rawHtml.replace(/^\uFEFF/, '');
-  if (!isText(html))
+  if (!isVisualText(html))
     return {
       ok: false,
       error: 'The visual must be a text HTML document, not binary data.',
+      reason: 'notText',
     };
   const size = Buffer.byteLength(html, 'utf8');
   if (size < 1 || size > VISUAL_HTML_MAX_BYTES)
@@ -117,6 +130,7 @@ export function validateVisualHtml(
       ok: false,
       error:
         'The HTML document must be at most 512,000 UTF-8 bytes. Shorten it and try again.',
+      reason: 'tooLarge',
     };
   return { ok: true, value: html };
 }
@@ -126,17 +140,36 @@ export function validateVisualHtml(
  * that cannot be read fails the whole document (ShowVisual); with `'report'`
  * its reference stays exactly as written and its path is listed (preview).
  * The image count and size limits fail in both modes.
+ *
+ * `maxPreparedBytes` bounds the prepared document (default
+ * `VISUAL_PREPARED_MAX_BYTES`). `roots`, when given, replaces the visual
+ * image roots (workspace, supplemental and Codex image roots) so a caller can
+ * confine reads to exactly the roots it authorized.
  */
 export async function inlineVisualImages(
   html: string,
   host: VisualPreparationHost,
-  options: { unresolved: 'error' | 'report' },
+  options: {
+    unresolved: 'error' | 'report';
+    maxPreparedBytes?: number;
+    roots?: AuthorizedFileRoots;
+  },
 ): Promise<VisualPreparationResult<PreparedVisual>> {
-  const failure = (error: string): VisualPreparationResult<PreparedVisual> => ({
+  const maxPreparedBytes =
+    options.maxPreparedBytes ?? VISUAL_PREPARED_MAX_BYTES;
+  const preparedLimitError =
+    maxPreparedBytes === VISUAL_PREPARED_MAX_BYTES
+      ? PREPARED_LIMIT_ERROR
+      : `The document exceeds the ${Math.floor(maxPreparedBytes / (1024 * 1024))} MiB prepared-document limit. Downscale images and try again.`;
+  const failure = (
+    error: string,
+    reason: VisualPreparationFailureReason,
+  ): VisualPreparationResult<PreparedVisual> => ({
     ok: false,
     error,
+    reason,
   });
-  let roots: AuthorizedFileRoots | undefined;
+  let roots: AuthorizedFileRoots | undefined = options.roots;
   const cache = new Map<string, string>();
   const unreadable = new Set<string>();
   const encountered = new Set<string>();
@@ -180,6 +213,7 @@ export async function inlineVisualImages(
     if (encountered.size > 32)
       return failure(
         'A visual can contain at most 32 distinct local images. Remove some images and try again.',
+        'tooManyImages',
       );
     let url = cache.get(path);
     if (!url) {
@@ -198,8 +232,8 @@ export async function inlineVisualImages(
             extraRoots,
           });
         }
-        const remaining = VISUAL_PREPARED_MAX_BYTES - preparedBytes - restBytes;
-        if (remaining < 32) return failure(PREPARED_LIMIT_ERROR);
+        const remaining = maxPreparedBytes - preparedBytes - restBytes;
+        if (remaining < 32) return failure(preparedLimitError, 'tooLarge');
         // An image that could not be read is not read again for each later
         // reference to it.
         if (unreadable.has(path)) throw new Error('Image already refused');
@@ -222,16 +256,17 @@ export async function inlineVisualImages(
       }
     }
     append(match[1] ? `${match[1]}${url}${match[1]}` : `url(${url})`);
-    if (preparedBytes + (htmlBytes - walkedBytes) > VISUAL_PREPARED_MAX_BYTES)
-      return failure(PREPARED_LIMIT_ERROR);
+    if (preparedBytes + (htmlBytes - walkedBytes) > maxPreparedBytes)
+      return failure(preparedLimitError, 'tooLarge');
   }
   if (refused.size && options.unresolved === 'error')
     return failure(
       `These images could not be read: ${Array.from(refused).join(', ')}. Use paths inside the workspace, or remove them.`,
+      'unreadableImages',
     );
   append(html.slice(cursor));
-  if (preparedBytes > VISUAL_PREPARED_MAX_BYTES)
-    return failure(PREPARED_LIMIT_ERROR);
+  if (preparedBytes > maxPreparedBytes)
+    return failure(preparedLimitError, 'tooLarge');
   return {
     ok: true,
     value: {

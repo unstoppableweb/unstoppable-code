@@ -1,12 +1,16 @@
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  emptyImportState,
   isLiveImportEntry,
-  readImportState,
+  inspectImportState,
   type ImportState,
   type ImportStateStagedEntry,
 } from '@canopy/memory-store/import/ledger';
-import { isMemoryMarkdownFileName } from '@canopy/memory-store/memory-files';
+import {
+  isMemoryMarkdownFileName,
+  assertMemoryAccessContained,
+} from '@canopy/memory-store/memory-files';
 
 export interface PendingImport {
   fileKey: string;
@@ -41,8 +45,12 @@ function isNodeError(error: unknown, code: string): boolean {
 }
 
 /** Markdown files directly in `directory`, sorted; missing means none. */
-async function listMarkdownFiles(directory: string): Promise<string[]> {
+async function listMarkdownFiles(
+  scopeDir: string,
+  directory: string,
+): Promise<string[]> {
   try {
+    await assertMemoryAccessContained(scopeDir, directory);
     const entries = await readdir(directory, { withFileTypes: true });
     return entries
       .filter((entry) => entry.isFile() && isMemoryMarkdownFileName(entry.name))
@@ -62,12 +70,14 @@ async function listMarkdownFiles(directory: string): Promise<string[]> {
  * lexicographic sort is chronological (oldest first).
  */
 export function listPendingInboxNotes(scopeDir: string): Promise<string[]> {
-  return listMarkdownFiles(join(scopeDir, 'inbox'));
+  return listMarkdownFiles(scopeDir, join(scopeDir, 'inbox'));
 }
 
 async function readLedger(scopeDir: string): Promise<ImportState | null> {
   try {
-    return await readImportState(scopeDir);
+    const inspection = await inspectImportState(scopeDir);
+    if (inspection.kind === 'missing') return emptyImportState();
+    return inspection.kind === 'present' ? inspection.state : null;
   } catch {
     // A corrupt ledger must not wedge consolidation for the scope; the next
     // import run rewrites it.
@@ -80,7 +90,7 @@ export async function listPendingSources(
 ): Promise<PendingSources> {
   const [inboxFiles, stagedNames] = await Promise.all([
     listPendingInboxNotes(scopeDir),
-    listMarkdownFiles(join(scopeDir, 'imported')),
+    listMarkdownFiles(scopeDir, join(scopeDir, 'imported')),
   ]);
   if (stagedNames.length === 0) {
     return {

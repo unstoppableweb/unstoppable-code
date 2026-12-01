@@ -395,6 +395,10 @@ export function useCanopyCloudAuth({
         setApiKeyInput(nextInput);
         setCloudMode(resolveInitialCloudMode(next));
         setValidating(false);
+        // The editor starts over from another credential: a failure kept
+        // from an earlier attempt (a hidden Settings page keeps it) is not
+        // about this one, and would hold the row off "connected".
+        setErrorMessage(null);
       }
       if (deferredConnectSuccess) {
         const deferred = deferredConnectSuccess;
@@ -635,8 +639,9 @@ export function useCanopyCloudAuth({
         if (apiKeyWriteInFlightRef.current === sequence) {
           apiKeyWriteInFlightRef.current = null;
         }
+        // Whether or not the surface is on screen: a hidden Settings page
+        // keeps this state, and is shown again with it.
         if (
-          mountedRef.current &&
           sequence === apiKeySaveSequence.current &&
           latestApiKeyInputRef.current.trim().length === 0
         ) {
@@ -779,8 +784,8 @@ export function useCanopyCloudAuth({
         if (apiKeyWriteInFlightRef.current === sequence) {
           apiKeyWriteInFlightRef.current = null;
         }
+        // Whether or not the surface is on screen, as in `clearSavedApiKey`.
         if (
-          mountedRef.current &&
           sequence === apiKeySaveSequence.current &&
           latestApiKeyInputRef.current.trim() === apiKey
         ) {
@@ -814,6 +819,7 @@ export function useCanopyCloudAuth({
         }
         setValidating(true);
         apiKeySaveTimer.current = setTimeout(() => {
+          apiKeySaveTimer.current = null;
           void clearSavedApiKey(sequence);
         }, TOKEN_SAVE_DEBOUNCE_MS);
         return;
@@ -823,6 +829,7 @@ export function useCanopyCloudAuth({
       setErrorMessage(null);
       setSuccessMessage(null);
       apiKeySaveTimer.current = setTimeout(() => {
+        apiKeySaveTimer.current = null;
         void saveApiKeyCandidate(next, sequence);
       }, TOKEN_SAVE_DEBOUNCE_MS);
     },
@@ -830,21 +837,45 @@ export function useCanopyCloudAuth({
   );
 
   useEffect(() => {
+    // Settings keeps a page mounted while another is shown: this cleanup runs
+    // each time the page is hidden, the hook's state and refs outlive it, and
+    // this runs again when the page comes back.
+    mountedRef.current = true;
     return (): void => {
       mountedRef.current = false;
+      // The debounced write this cleanup takes over, if one was still waiting.
+      const debounced = apiKeySaveTimer.current !== null;
       if (apiKeySaveTimer.current) {
         clearTimeout(apiKeySaveTimer.current);
+        apiKeySaveTimer.current = null;
       }
       // Submit-only surfaces never schedule a debounced write, so there is
       // nothing to flush and firing one here would save a half-typed key.
       if (!autoSaveApiKeyRef.current) return;
+      const pendingApiKey = latestApiKeyInputRef.current.trim();
+      const sequence = apiKeySaveSequence.current;
+      const isLatest = (): boolean =>
+        sequence === apiKeySaveSequence.current &&
+        latestApiKeyInputRef.current.trim() === pendingApiKey;
+      // The debounced write owned the busy state, so however this cleanup
+      // ends it (a flush, or nothing to send), that state ends with it: a
+      // hidden page is shown again with it. A newer edit owns it instead.
+      const settle = (): void => {
+        if (debounced && isLatest()) setValidating(false);
+      };
       if (!pendingApiKeyFlushRef.current || !storageAvailableRef.current) {
+        if (debounced && !storageAvailableRef.current) {
+          storageRetryActionRef.current = 'api_key';
+        }
+        settle();
         return;
       }
 
-      const pendingApiKey = latestApiKeyInputRef.current.trim();
       const priorWrite = lastApiKeyWriteRef.current;
-      if (lastSubmittedApiKeyRef.current === pendingApiKey) return;
+      if (lastSubmittedApiKeyRef.current === pendingApiKey) {
+        settle();
+        return;
+      }
       // A skipped write of this same revision was superseded elsewhere.
       // Closing its editor must not reclaim authority over that newer intent.
       if (
@@ -854,8 +885,10 @@ export function useCanopyCloudAuth({
           ((priorWrite.outcome.state === 'queued' ||
             priorWrite.outcome.state === 'skipped') &&
             priorWrite.sequence === apiKeySaveSequence.current))
-      )
+      ) {
+        settle();
         return;
+      }
       const generation = claimCloudCredentialWrite();
       const flush = async (): Promise<void> => {
         if (generation !== cloudCredentialWriteGeneration) return;
@@ -863,21 +896,35 @@ export function useCanopyCloudAuth({
           const result = await window.api.saveCanopyCloudApiKey({
             apiKey: pendingApiKey,
           });
-          if (!describeCanopyCloudStatus(result.status, result.account)) {
+          const failure = describeCanopyCloudStatus(
+            result.status,
+            result.account,
+          );
+          if (!failure) {
             window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
+          }
+          // The write answered: the edit is no longer waiting to be sent, so
+          // a later hide does not send it again. A refused key says so when
+          // the page comes back.
+          if (isLatest()) {
+            pendingApiKeyFlushRef.current = false;
+            if (failure) setErrorMessage(failure.message);
           }
         } else if (hasApiKeyRef.current || priorWrite) {
           const next = await window.api.clearCanopyCloudApiKey();
           if (!next.secureStorageFailure) {
             window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
           }
+          if (isLatest()) pendingApiKeyFlushRef.current = false;
         }
       };
       // A newer draft must follow the submitted write, including when that
       // write fails. Never race a cleanup clear/save against its predecessor.
-      void (priorWrite ? priorWrite.settled.then(flush) : flush()).catch(() => {
-        // Best-effort flush on unmount.
-      });
+      void (priorWrite ? priorWrite.settled.then(flush) : flush())
+        .catch(() => {
+          // Best-effort flush on unmount.
+        })
+        .finally(settle);
     };
   }, []);
 
@@ -972,7 +1019,7 @@ export function useCanopyCloudAuth({
     storageRetryActionRef.current = null;
     lastApiKeyWriteRef.current = null;
     lastSubmittedApiKeyRef.current = null;
-    if (mountedRef.current && apiKeyWriteInFlightRef.current === null) {
+    if (apiKeyWriteInFlightRef.current === null) {
       setValidating(false);
     }
   }, []);
@@ -1063,12 +1110,15 @@ export function useCanopyCloudAuth({
     } finally {
       if (activeOauthAttemptRef.current === attempt) {
         activeOauthAttemptRef.current = null;
-        if (mountedRef.current) {
-          if (oauthCancelRequestedAttemptRef.current === attempt) {
-            setErrorMessage(null);
-          }
-          setOauthPending(false);
+        if (
+          mountedRef.current &&
+          oauthCancelRequestedAttemptRef.current === attempt
+        ) {
+          setErrorMessage(null);
         }
+        // The request has settled, whether or not the surface is on screen: a
+        // hidden Settings page keeps this state, and is shown again with it.
+        setOauthPending(false);
         if (oauthCancelRequestedAttemptRef.current === attempt) {
           oauthCancelRequestedAttemptRef.current = null;
         }
@@ -1093,15 +1143,16 @@ export function useCanopyCloudAuth({
     cancelPendingApiKeySave();
     try {
       const next = await window.api.disconnectCanopyCloudAccount();
+      // A later re-connect in the same mount is a fresh user-initiated
+      // connect and must be able to announce again. A hidden Settings page is
+      // the same mount when it is shown again.
+      connectAnnouncedRef.current = false;
       if (!mountedRef.current) {
         window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
         return;
       }
       pendingApiKeyFlushRef.current = false;
       hasApiKeyRef.current = next.hasApiKey;
-      // A later re-connect in the same mount is a fresh user-initiated
-      // connect and must be able to announce again.
-      connectAnnouncedRef.current = false;
       setAccount(next);
       setApiKeyInput('');
       window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
@@ -1110,7 +1161,8 @@ export function useCanopyCloudAuth({
         setErrorMessage(`Couldn't sign out of ${cloudName}.`);
       }
     } finally {
-      if (mountedRef.current) setDisconnecting(false);
+      // Whether or not the surface is on screen, as for the browser sign-in.
+      setDisconnecting(false);
     }
   }, [cloudName, disconnecting, cancelPendingApiKeySave]);
 
@@ -1132,6 +1184,9 @@ export function useCanopyCloudAuth({
     cancelPendingApiKeySave();
     try {
       const result = await window.api.resetUnreadableCanopyCloudAccount();
+      // A later sign-in in this same mount is a fresh user-initiated connect
+      // and must be able to announce again.
+      connectAnnouncedRef.current = false;
       if (!mountedRef.current) {
         window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
         return true;
@@ -1139,9 +1194,6 @@ export function useCanopyCloudAuth({
       pendingApiKeyFlushRef.current = false;
       hasApiKeyRef.current = result.account.hasApiKey;
       accountRef.current = result.account;
-      // A later sign-in in this same mount is a fresh user-initiated connect
-      // and must be able to announce again.
-      connectAnnouncedRef.current = false;
       setAccount(result.account);
       setApiKeyInput('');
       setCloudMode(resolveInitialCloudMode(result.account));
@@ -1162,7 +1214,7 @@ export function useCanopyCloudAuth({
       return false;
     } finally {
       repairingRef.current = false;
-      if (mountedRef.current) setRepairing(false);
+      setRepairing(false);
     }
   }, [cancelPendingApiKeySave]);
 

@@ -30,12 +30,25 @@ export interface PagedList<T> {
   readonly state: PagedListState<T>;
   readonly loadMore: () => void;
   readonly retry: () => void;
+  /**
+   * Re-reads the first page in the background and merges it into a ready
+   * list. Stable across renders.
+   */
+  readonly refresh: () => void;
 }
 
 /**
  * A cursor-paged list that restarts whenever `key` changes. Later pages
  * append, de-duplicated by `idOf`, and a response for an older key or
  * attempt is dropped.
+ *
+ * `refresh` re-reads the first page of a ready list without a loading state:
+ * rows it returns replace their loaded copies by id, and new rows at its head
+ * are prepended. A failed refresh changes nothing. Known limits: a row deleted
+ * elsewhere stays until the list reloads, since the first page can't prove a
+ * row is gone; if more than a page of rows was added since the last read, the
+ * rows between the fresh page and the loaded ones are missing until reload;
+ * and a row older than the first page is never updated.
  */
 export function usePagedList<T>(
   key: string,
@@ -55,10 +68,12 @@ export function usePagedList<T>(
   const stateRef = useRef(state);
   stateRef.current = state;
   const inFlight = useRef(false);
+  const refreshing = useRef(false);
 
   useEffect(() => {
     generation.current += 1;
     inFlight.current = false;
+    refreshing.current = false;
     const current = generation.current;
     setState({ status: 'loading' });
     loadRef.current(null).then(
@@ -89,7 +104,12 @@ export function usePagedList<T>(
       return;
     inFlight.current = true;
     const current = generation.current;
-    setState({ ...previous, loadingMore: true, moreFailure: null });
+    // Functional, so a refresh merge queued before this render isn't lost.
+    setState((latest) =>
+      latest.status === 'ready'
+        ? { ...latest, loadingMore: true, moreFailure: null }
+        : latest,
+    );
     loadRef.current(previous.nextCursor).then(
       (page) => {
         if (generation.current !== current) return;
@@ -130,7 +150,56 @@ export function usePagedList<T>(
     else setAttempt((value) => value + 1);
   }, [loadMore]);
 
-  return { state, loadMore, retry };
+  const refresh = useCallback((): void => {
+    if (stateRef.current.status !== 'ready' || refreshing.current) return;
+    refreshing.current = true;
+    const current = generation.current;
+    loadRef.current(null).then(
+      (page) => {
+        // A newer key or attempt already reset the guard, and a newer
+        // refresh may hold it.
+        if (generation.current !== current) return;
+        refreshing.current = false;
+        setState((latest) =>
+          latest.status === 'ready'
+            ? {
+                ...latest,
+                items: mergeFirstPage(
+                  latest.items,
+                  page.items,
+                  idOfRef.current,
+                ),
+              }
+            : latest,
+        );
+      },
+      () => {
+        if (generation.current !== current) return;
+        refreshing.current = false;
+      },
+    );
+  }, []);
+
+  return { state, loadMore, retry, refresh };
+}
+
+/**
+ * Merges a re-read first page into loaded rows: fresh rows replace their
+ * loaded copies, and only the leading run of unseen rows is prepended. An
+ * unseen row after a known one is an older row that moved onto the first
+ * page; the next page delivers it in order. When no fresh row is known, the
+ * whole page is new.
+ */
+function mergeFirstPage<T>(
+  loaded: readonly T[],
+  fresh: readonly T[],
+  idOf: (item: T) => string,
+): T[] {
+  const loadedIds = new Set(loaded.map(idOf));
+  const freshById = new Map(fresh.map((item) => [idOf(item), item]));
+  const firstKnown = fresh.findIndex((item) => loadedIds.has(idOf(item)));
+  const added = firstKnown === -1 ? fresh : fresh.slice(0, firstKnown);
+  return [...added, ...loaded.map((item) => freshById.get(idOf(item)) ?? item)];
 }
 
 /**

@@ -1,6 +1,8 @@
 import { BrowserProfileError } from '@canopy/desktop-shared/browser-profile-error';
 import type { BrowserTaskSlot } from '@canopy/protocol/browser-profiles';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { prepareBrowserTaskRetirement } from '@canopy/desktop-shared/node/browser-profiles/lifecycle';
+import { sameBrowserTaskOwner } from '@canopy/desktop-shared/node/browser-profiles/scope-references';
 import {
   browserTaskOwnerIds,
   browserTaskScopesForOwnerIds,
@@ -9,6 +11,7 @@ import {
 } from '@canopy/desktop-shared/node/browser-profiles/owners';
 import { getBrowserProfileService } from './browser-profile-service';
 import { getBrowserService } from './browser-service-registry';
+import { readWorktreeStagedGitQuarantine } from './staged-git-quarantine';
 import { lstat } from 'node:fs/promises';
 import { getWorkspaceWorktreeDir } from '../lib/paths';
 import { KeyedAsyncLock } from '../lib/keyed-async-lock';
@@ -90,12 +93,13 @@ export async function commitTaskBrowserRetirement(
   operationId?: string | null,
 ): Promise<boolean> {
   const service = getBrowserProfileService();
+  const ownerScopes = browserTaskScopesForOwnerIds(projectId, worktreeId);
   const pending = (await service.repository.getRetirements()).filter(
     (entry) => {
       const ids = browserTaskOwnerIds(entry.scope);
       return (
         ids.projectId === projectId &&
-        ids.worktreeId === worktreeId &&
+        ownerScopes.some((scope) => sameBrowserTaskOwner(entry.scope, scope)) &&
         (operationId === undefined || entry.operationId === operationId)
       );
     },
@@ -169,36 +173,41 @@ export async function settleFailedTaskBrowserRetirement(
     (entry) => entry.operationId === operationId,
   );
   if (!pending) return;
+  // Keep the saved scope as the journal identity; project IDs only for routing.
   const ids = browserTaskOwnerIds(pending.scope);
   const owner = await resolveBrowserTaskOwner(
     service.dataRoot,
     ids.projectId,
     ids.worktreeId,
   );
+  const currentIds = owner ? browserTaskOwnerIds(owner.scope) : ids;
   if (!owner || owner.createdAt !== pending.ownerCreatedAt) {
-    await commitTaskBrowserRetirement(ids.projectId, ids.worktreeId);
+    await commitTaskBrowserRetirement(
+      currentIds.projectId,
+      currentIds.worktreeId,
+    );
     return;
   }
   if (pending.scope.kind === 'worktree') {
-    // Defer the heavy Git/archive module until retirement recovery actually
-    // needs to inspect a staged worktree quarantine.
-    const { readArchivedGitStagedDescriptor } =
-      await import('../lib/archived-container-git');
-    const staged = await readArchivedGitStagedDescriptor(
-      ids.projectId,
-      ids.worktreeId,
+    const staged = await readWorktreeStagedGitQuarantine(
+      currentIds.projectId,
+      currentIds.worktreeId,
+      pending.ownerCreatedAt,
     );
+    if (staged === 'unresolved') return;
     if (staged?.teardown?.phase === 'verified') {
       await commitTaskBrowserRetirement(
-        ids.projectId,
-        ids.worktreeId,
+        currentIds.projectId,
+        currentIds.worktreeId,
         'git_quarantine',
       );
       return;
     }
     if (staged?.teardown) return; // An incomplete quarantine requires the existing Git recovery path.
     try {
-      await lstat(getWorkspaceWorktreeDir(ids.projectId, ids.worktreeId));
+      await lstat(
+        getWorkspaceWorktreeDir(currentIds.projectId, currentIds.worktreeId),
+      );
     } catch {
       return;
     } // Removal without a receipt is uncertain; keep the fence.
@@ -213,7 +222,16 @@ export async function prepareWorkspaceBrowserRetirement(
   await service.ensureReady();
   const ids = new Set(
     (await service.repository.listTaskSlots())
-      .map((slot) => browserTaskOwnerIds(slot.scope))
+      .map((slot) => {
+        const owner = browserTaskOwnerIds(slot.scope);
+        return {
+          ...owner,
+          worktreeId:
+            slot.scope.kind === 'worktree'
+              ? worktreeIdForSavedReference(owner.projectId, owner.worktreeId)
+              : owner.worktreeId,
+        };
+      })
       .filter((owner) => owner.projectId === projectId)
       .map((owner) => owner.worktreeId),
   );

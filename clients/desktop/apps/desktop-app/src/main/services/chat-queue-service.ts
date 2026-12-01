@@ -115,12 +115,15 @@ import {
 } from './chat-turn-ownership';
 import { isCurrentTurnBindingFull } from './chat-turn-binding-slots';
 import {
+  assertChatPairingAuthorized,
   ChatDispatchOutcomeError,
+  ChatSendAuthorizationRevokedError,
   getChatDispatchAuthorization,
   getChatDispatchOutcomeAction,
   type AuthorizedChatDispatch,
   type ChatDispatchAuthorizationPort,
   type ChatDispatchOutcome,
+  type ChatPairingCheck,
 } from './chat-dispatch-authorization';
 
 type ChatQueueCommandResult = NonNullable<ChatMutationOptions['commandResult']>;
@@ -131,7 +134,67 @@ export type ChatQueueDispatchOptions = Pick<
 > & {
   /** Host-only: explicit force of a confirmed funded credit hold. */
   creditRetryAttemptId?: string;
+  /**
+   * Host-only: a Run now command receipt. It commits with the send's
+   * acceptance, never with the dequeue, so a dispatch that backs off leaves
+   * no receipt and the same command id can run again.
+   */
+  acceptanceReceipt?: ChatQueueCommandResult;
+  /**
+   * Host-only: the dispatcher reports whether the provider received the
+   * prompt, `true` once it did and `false` when it ended the send first.
+   * Run now answers applied only for a send that was handed off.
+   */
+  reportHandoff?: (handedOff: boolean) => void;
 };
+
+/**
+ * A send's options at queue admission. `canCommit` is a remote sender's live
+ * pairing check (CAN-7877): it stays on the row the send queues, in memory
+ * only, and is never passed to the dispatcher.
+ */
+export type ChatQueueSubmitOptions = ChatQueueDispatchOptions & {
+  canCommit?: ChatPairingCheck;
+};
+
+function withoutPairingCheck(
+  options: ChatQueueSubmitOptions,
+): ChatQueueDispatchOptions {
+  if (!options.canCommit) return options;
+  const { canCommit: _canCommit, ...dispatchOptions } = options;
+  void _canCommit;
+  return dispatchOptions;
+}
+
+/**
+ * How one queue save takes its place in its chat's commit order (CAN-7877):
+ * every save of a chat's queue commits in the order its snapshot was taken.
+ */
+export interface ChatQueuePersistenceWrite {
+  /** Settles once the chat's previous queue save holds its commit position. */
+  readonly after: Promise<void>;
+  /** Called once this save holds its commit position. */
+  readonly onQueued: () => void;
+  /** A remote action's pairing check, run at the write boundary. */
+  readonly beforePublish?: () => void;
+}
+
+const SETTLED: Promise<void> = Promise.resolve();
+
+function pairingCheckBeforePublish(
+  canCommit: ChatPairingCheck | undefined,
+): (() => void) | undefined {
+  return canCommit
+    ? (): void => assertChatPairingAuthorized(canCommit)
+    : undefined;
+}
+
+/** What a dequeued dispatch did with its row; Run now answers from it. */
+type ChatQueueDispatchResult =
+  | 'handed-off'
+  | 'restored'
+  | 'refused'
+  | 'cancelled';
 
 function assertValidQueueDispatchOptions(
   options: ChatQueueDispatchOptions,
@@ -352,6 +415,12 @@ interface HostQueuedMessage extends PersistedHostQueuedMessage {
   creditRefused?: true;
   /** Transient: what sending this row's saved request now would restart for. */
   restartHeldChanges?: readonly SettingsHeldChange[];
+  /**
+   * Transient: the pairing check of the remote send that queued this row,
+   * unchanged by edits, moves and locks. Never saved or shown; a row restored
+   * after a restart has none (CAN-7877).
+   */
+  canCommit?: ChatPairingCheck;
 }
 
 interface QueuedWatcherPart {
@@ -425,6 +494,14 @@ interface ChatQueueEntry {
   pendingBroadcastSucceeded?: boolean;
   /** Number of canonical queue writes that have not settled yet. */
   pendingQueuePersistenceCount?: number;
+  /** Settles once the latest queue save holds its commit position. */
+  commitTail?: Promise<void>;
+  /**
+   * Settles once the latest pairing-checked save has committed or been
+   * refused. Saves asked for before then take their snapshot after it, so
+   * they never save a refused change.
+   */
+  guardedSave?: Promise<void>;
   /** Deferred automatic watcher-steering loop state. */
   steeringEligibilityRevision?: number;
   steeringPending?: boolean;
@@ -465,12 +542,14 @@ interface ChatQueueEntry {
   heldRetryTimer?: ReturnType<typeof setTimeout>;
   heldRetryDelayMs?: number;
   /** A durably restored row waiting for a user or auth retry trigger. */
-  externalRetryParked?: true;
+  externalRetryParked?: string;
+  /** Counts each time a dispatch parks the queue for an explicit retry. */
+  externalRetryParkGeneration?: number;
   /** A refused queued turn waits until owner-scoped funding is confirmed. */
   creditHold?: { funded: boolean; refresh?: Promise<void> };
   creditRetryCandidate?: HostQueuedMessage;
   /** Ephemeral native-work refusal; never restored from persisted queue state. */
-  backgroundWorkHold?: { readonly rowId: string };
+  backgroundWorkHold?: Set<string>;
   /** Latest best-effort projection of persisted chat settings onto live work. */
   restartHeldByBackgroundWork?: true;
   queueGateSource?: QueueGateSource;
@@ -533,7 +612,15 @@ export interface ChatQueueServiceDependencies {
   beginTurnPreparation?(
     target: ChatQueueTarget & { readonly userMessageId?: string },
   ): { readonly cancelled: boolean; finish(): void };
-  cancel(target: ChatQueueTarget): Promise<void>;
+  /**
+   * Interrupt the running turn. `beforeInterrupt` runs with no await before
+   * the provider is interrupted; a remote Run now passes its controller's
+   * pairing check (CAN-7877), and a throw leaves the turn running.
+   */
+  cancel(
+    target: ChatQueueTarget,
+    options?: { readonly beforeInterrupt?: () => void },
+  ): Promise<void>;
   settleCancelledTurn(
     target: ChatQueueTarget,
     turnUserMessageId?: string,
@@ -569,6 +656,7 @@ export interface ChatQueueServiceDependencies {
   /** Injectable seams for session-reuse protection and force-send projection. */
   decideTurnSessionReuse?(
     request: ChatSendMessageRequest,
+    options?: { deferRecreateMarkers?: boolean },
   ): Promise<TurnSessionReuseDecision>;
   holdsForBackgroundWork?(
     target: ChatQueueTarget,
@@ -588,6 +676,7 @@ export interface ChatQueueServiceDependencies {
     queuedMessages?: readonly PersistedHostQueuedMessage[],
     activeTurnUserMessageId?: string,
     inFlight?: PersistedHostQueuedMessage,
+    write?: ChatQueuePersistenceWrite,
   ): void | Promise<void>;
   /** Whether the provider prompt has already committed to the transcript. */
   hasCommittedMessage?(
@@ -913,7 +1002,10 @@ function mergeableWatcherParts(
         row.ordinaryOnly ||
         row.editLocked ||
         row.watcherDeliveryHeld ||
-        row.watcherConsolidationBoundary,
+        row.watcherConsolidationBoundary ||
+        // A remote send's row carries its own pairing check (CAN-7877): it
+        // never merges, so no row ever mixes input under different checks.
+        row.canCommit !== undefined,
     ) ||
     previous.origin !== next.origin ||
     previous.requiredAccountProxyConnectionId !==
@@ -1027,7 +1119,7 @@ function canSteerQueuedMessage(
     entry.dispatchInFlight ||
     entry.creditHold !== undefined ||
     entry.worktreeSetupHold !== undefined ||
-    entry.backgroundWorkHold?.rowId === message.id ||
+    entry.backgroundWorkHold?.has(message.id) === true ||
     message.ordinaryOnly === true ||
     message.editLocked ||
     message.watcherParts ||
@@ -1118,7 +1210,7 @@ function queuedMessageView(
     ...(canSteerQueuedMessage(entry, message, turnPhase)
       ? { canSteer: true }
       : {}),
-    ...(entry.backgroundWorkHold?.rowId === message.id
+    ...(entry.backgroundWorkHold?.has(message.id) === true
       ? {
           waitingReason: 'background_work',
           blockedByBackgroundWork: true,
@@ -1166,12 +1258,15 @@ export async function dispatchQueuedChatMessage(
   }
 }
 
-async function defaultCancel(target: ChatQueueTarget): Promise<void> {
+async function defaultCancel(
+  target: ChatQueueTarget,
+  options?: { readonly beforeInterrupt?: () => void },
+): Promise<void> {
   // Cancellation helpers reconcile back into this queue, so resolve them only
   // when cancellation runs to avoid the initialization cycle.
   const { interruptChatTurnForQueuedMessage } =
     await import('../lib/chat-turn-cancel');
-  await interruptChatTurnForQueuedMessage(target);
+  await interruptChatTurnForQueuedMessage(target, options);
   // The cancelled turn's terminal event may lag behind cancel() resolving;
   // clear the active-turn marker now so the force-send dispatch that follows
   // does not trip the second-active-turn guard in dispatchWorktreeChatTurn.
@@ -1201,6 +1296,7 @@ async function defaultPersistRuntime(
   queuedMessages?: readonly PersistedHostQueuedMessage[],
   activeTurnUserMessageId?: string,
   inFlight?: PersistedHostQueuedMessage,
+  write?: ChatQueuePersistenceWrite,
 ): Promise<void> {
   // Canonical state dispatches queued commands through this service; keep the
   // reverse dependency local to reconciliation.
@@ -1213,6 +1309,7 @@ async function defaultPersistRuntime(
     queuedMessages,
     activeTurnUserMessageId,
     inFlight,
+    write,
   );
 }
 
@@ -1420,8 +1517,8 @@ const DEFAULT_DEPENDENCIES: ChatQueueServiceDependencies = {
       target.worktreeId,
       target.chatId,
     ),
-  decideTurnSessionReuse: (request) =>
-    turnSessionReuse.decideTurnSessionReuse(request),
+  decideTurnSessionReuse: (request, options) =>
+    turnSessionReuse.decideTurnSessionReuse(request, options),
   holdsForBackgroundWork: (target, decision) =>
     turnSessionReuse.holdsForBackgroundWork(target, decision),
   readPersistedTabOptions: readExistingTabComposerOptions,
@@ -1495,15 +1592,33 @@ export class ChatQueueService {
     entry: ChatQueueEntry,
     rowId?: string,
   ): boolean {
-    if (
-      entry.backgroundWorkHold === undefined ||
-      (rowId !== undefined && entry.backgroundWorkHold.rowId !== rowId)
-    ) {
-      return false;
-    }
-    delete entry.backgroundWorkHold;
+    const hold = entry.backgroundWorkHold;
+    if (!hold || (rowId !== undefined && !hold.delete(rowId))) return false;
+    if (rowId === undefined || hold.size === 0) delete entry.backgroundWorkHold;
     this.clearDrainDecline(entry, 'background-work');
     return true;
+  }
+
+  private nextDispatchableRowIndex(entry: ChatQueueEntry): number {
+    return entry.queue.findIndex(
+      (message) =>
+        !message.watcherDeliveryHeld &&
+        !entry.backgroundWorkHold?.has(message.id),
+    );
+  }
+
+  private clearExternalRetryPark(entry: ChatQueueEntry, rowId: string): void {
+    if (entry.externalRetryParked === rowId) delete entry.externalRetryParked;
+  }
+
+  private isExternalRetryParkActive(entry: ChatQueueEntry): boolean {
+    if (entry.externalRetryParked === undefined) return false;
+    this.isBackgroundWorkHoldActive(entry.target, entry);
+    // A refusal on a later row cannot park an earlier row once it is eligible.
+    return (
+      entry.queue[this.nextDispatchableRowIndex(entry)]?.id ===
+      entry.externalRetryParked
+    );
   }
 
   private isBackgroundWorkHoldActive(
@@ -1512,14 +1627,18 @@ export class ChatQueueService {
   ): boolean {
     const hold = entry.backgroundWorkHold;
     if (!hold) return false;
-    if (!entry.queue.some((message) => message.id === hold.rowId)) {
-      this.clearBackgroundWorkHold(entry, hold.rowId);
+    if (!this.hasNativeBackgroundWork(target)) {
+      if (this.clearBackgroundWorkHold(entry))
+        this.broadcastBestEffort(target, entry, false);
       return false;
     }
-    if (this.hasNativeBackgroundWork(target)) return true;
-    if (this.clearBackgroundWorkHold(entry, hold.rowId))
-      this.broadcastBestEffort(target, entry, false);
-    return false;
+    for (const rowId of hold) {
+      if (!entry.queue.some((message) => message.id === rowId))
+        this.clearBackgroundWorkHold(entry, rowId);
+    }
+    // A refusal protects that row's session requirements, not the whole chat.
+    // Later input still goes through the same admission and identity checks.
+    return hold.size > 0 && this.nextDispatchableRowIndex(entry) < 0;
   }
 
   private markBackgroundWorkHold(
@@ -1533,13 +1652,15 @@ export class ChatQueueService {
     ) {
       return false;
     }
-    entry.backgroundWorkHold = { rowId };
-    delete entry.externalRetryParked;
-    if (entry.drainTimer !== undefined) {
-      clearTimeout(entry.drainTimer);
-      delete entry.drainTimer;
+    (entry.backgroundWorkHold ??= new Set()).add(rowId);
+    this.clearExternalRetryPark(entry, rowId);
+    if (this.nextDispatchableRowIndex(entry) < 0) {
+      if (entry.drainTimer !== undefined) {
+        clearTimeout(entry.drainTimer);
+        delete entry.drainTimer;
+      }
+      delete entry.drainTimerDueAtMs;
     }
-    delete entry.drainTimerDueAtMs;
     this.broadcastBestEffort(target, entry, false);
     return true;
   }
@@ -1558,6 +1679,8 @@ export class ChatQueueService {
       !entry.queue.some(
         (message) =>
           message.ordinaryOnly !== true &&
+          !entry.backgroundWorkHold?.has(message.id) &&
+          entry.externalRetryParked !== message.id &&
           isGeneratedInputRequest(message.request),
       ) ||
       entry.steeringTimer ||
@@ -1593,6 +1716,8 @@ export class ChatQueueService {
       if (
         candidate.ordinaryOnly === true ||
         candidate.watcherDeliveryHeld !== undefined ||
+        entry.backgroundWorkHold?.has(candidate.id) === true ||
+        entry.externalRetryParked === candidate.id ||
         !isGeneratedInputRequest(candidate.request)
       )
         return false;
@@ -1788,6 +1913,8 @@ export class ChatQueueService {
       entry.creditHold === undefined &&
       message.ordinaryOnly !== true &&
       message.watcherDeliveryHeld === undefined &&
+      !entry.backgroundWorkHold?.has(message.id) &&
+      entry.externalRetryParked !== message.id &&
       message.requiredAccountProxyConnectionId === undefined &&
       isGeneratedInputRequest(message.request) &&
       !message.editLocked &&
@@ -1839,6 +1966,8 @@ export class ChatQueueService {
         entry.queue[0] === message) &&
       message.ordinaryOnly !== true &&
       message.watcherDeliveryHeld === undefined &&
+      !entry.backgroundWorkHold?.has(message.id) &&
+      entry.externalRetryParked !== message.id &&
       isGeneratedInputRequest(message.request) &&
       !message.editLocked &&
       entry.dispatchInFlight !== true &&
@@ -2244,6 +2373,8 @@ export class ChatQueueService {
     entry: ChatQueueEntry,
     token: symbol,
     userMessageId: string | undefined,
+    /** A queued remote row's pairing check (CAN-7877), held to the commit. */
+    canDispatch?: ChatPairingCheck,
   ): AuthorizedChatDispatch | undefined {
     const ownership = this.ownership;
     if (!ownership?.isBound()) return undefined;
@@ -2263,7 +2394,7 @@ export class ChatQueueService {
     if (!userMessageId) return undefined;
     return (
       this.dependencies.authorization ?? getChatDispatchAuthorization()
-    ).issue(scope, { ...record, kind: 'dispatch', userMessageId });
+    ).issue(scope, { ...record, kind: 'dispatch', userMessageId }, canDispatch);
   }
 
   /**
@@ -2837,7 +2968,8 @@ export class ChatQueueService {
       return 'background-work';
     if (entry.dispatchInFlight) return 'dispatch-in-flight';
     if (entry.recoveryInFlight) return 'recovery-in-flight';
-    if (entry.queue[0]?.editLocked === true) return 'edit-locked-head';
+    if (entry.queue[this.nextDispatchableRowIndex(entry)]?.editLocked === true)
+      return 'edit-locked-head';
     return this.foregroundDrainGuard(target, entry);
   }
 
@@ -2872,7 +3004,7 @@ export class ChatQueueService {
       this.clearDrainDecline(entry, 'background-work');
     if (!this.readTurnActivity(target, entry).hasForegroundProviderWork)
       this.clearDrainDecline(entry, 'provider-foreground');
-    if (entry.queue[0]?.editLocked !== true)
+    if (entry.queue[this.nextDispatchableRowIndex(entry)]?.editLocked !== true)
       this.clearDrainDecline(entry, 'edit-locked-head');
   }
 
@@ -2911,7 +3043,7 @@ export class ChatQueueService {
   ): number | undefined {
     if (
       entry.authenticationPause !== undefined ||
-      entry.externalRetryParked === true ||
+      this.isExternalRetryParkActive(entry) ||
       entry.frozenForDeletion === true ||
       entry.discardedForDeletion === true
     ) {
@@ -3232,7 +3364,7 @@ export class ChatQueueService {
       }
       if (
         entry.queue.length > 0 &&
-        entry.externalRetryParked !== true &&
+        !this.isExternalRetryParkActive(entry) &&
         entry.drainTimer === undefined
       ) {
         void this.drain(entry.target, entry);
@@ -3334,7 +3466,7 @@ export class ChatQueueService {
       cancelledBeforeDispatch: boolean;
       startsTurn: boolean;
     }) => Promise<void>,
-    options: ChatQueueDispatchOptions = {},
+    options: ChatQueueSubmitOptions = {},
   ): Promise<void> {
     validateDelegationDelivery(request, origin);
     assertValidQueueDispatchOptions(options);
@@ -3607,7 +3739,7 @@ export class ChatQueueService {
   private async submitNormally(
     request: ChatSendMessageRequest,
     origin: ChatQueueOrigin,
-    options: ChatQueueDispatchOptions,
+    options: ChatQueueSubmitOptions,
     beforeImmediateDispatch?: (options: {
       cancelledBeforeDispatch: boolean;
       startsTurn: boolean;
@@ -3775,7 +3907,10 @@ export class ChatQueueService {
       activity.turnPhase === 'foreground' ||
       entry.dispatchInFlight ||
       entry.recoveryInFlight ||
-      entry.queue.length > 0
+      entry.queue.length > 0 ||
+      // A remote send waiting on its checked save is not in the queue yet;
+      // queue behind it (CAN-7877).
+      entry.guardedSave !== undefined
     ) {
       await this.enqueueDurably(
         request,
@@ -3946,6 +4081,15 @@ export class ChatQueueService {
     target: ChatQueueTarget,
     outcome: 'cancelled' | 'failed',
   ): Promise<ChatSendMessageRequest[]> {
+    // The ended sends become transcript messages: take them once a pending
+    // remote change has committed or been refused, so one that commits is
+    // in them (CAN-7877).
+    for (
+      let pending = this.pendingGuardedSave(target);
+      pending;
+      pending = this.pendingGuardedSave(target)
+    )
+      await pending;
     const entry = this.entries.get(chatQueueKey(target));
     if (!entry?.worktreeSetupHold || entry.queue.length === 0) return [];
     const taken = entry.queue.splice(0);
@@ -4020,7 +4164,15 @@ export class ChatQueueService {
     ) {
       delete entry.reservation;
     }
-    delete entry.externalRetryParked;
+    if (
+      turnUserMessageId === undefined ||
+      entry.queue.some(
+        (row) =>
+          row.id === entry.externalRetryParked &&
+          row.request.userMessageId === turnUserMessageId,
+      )
+    )
+      delete entry.externalRetryParked;
     this.releaseTurnGate(entry, {
       ...(turnUserMessageId !== undefined
         ? { terminalRootId: turnUserMessageId }
@@ -4245,7 +4397,15 @@ export class ChatQueueService {
     commandResult?: ChatQueueCommandResult,
     attachmentMode: 'replace' | 'preserve' = 'replace',
     guard?: ChatQueueEntryGuard,
+    /** The acting remote controller's pairing check (CAN-7877). */
+    canCommit?: ChatPairingCheck,
   ): Promise<ChatQueueMutationResult> {
+    for (
+      let pending = this.pendingGuardedSave(request);
+      pending;
+      pending = this.pendingGuardedSave(request)
+    )
+      await pending;
     const entry = this.entries.get(chatQueueKey(request));
     const message = entry?.queue.find(
       (candidate) => candidate.id === request.entryId,
@@ -4256,67 +4416,101 @@ export class ChatQueueService {
       return getChatStateService().editRetainedTerminalAgentInput(
         request,
         guard,
+        canCommit,
       );
     }
     if (entry.recoveryInFlight) return 'busy';
     if (isStaleEntry(message, guard)) return 'conflict';
-    const previousRequest = message.request;
-    const previousWatcherParts = message.watcherParts;
-    const previousWatcherConsolidationBoundary =
-      message.watcherConsolidationBoundary;
+    assertChatPairingAuthorized(canCommit);
     const restoredAsyncQuestionId = message.request.asyncQuestionId;
-    const { asyncQuestionId: _asyncQuestionId, ...editableRequest } =
-      message.request;
-    void _asyncQuestionId;
-    const previousRevision = message.revision;
-    message.revision = (message.revision ?? 1) + 1;
-    message.request = {
-      ...editableRequest,
-      text: request.text,
-      ...(attachmentMode === 'replace'
-        ? {
-            fileReferences: request.fileReferences,
-            attachmentPaths: request.attachmentPaths,
-            attachmentPromptContexts: request.attachmentPromptContexts,
-          }
-        : {}),
-      ...(request.inputMode ? { inputMode: request.inputMode } : {}),
+    const revision = (message.revision ?? 1) + 1;
+    const applyEdit = (row: HostQueuedMessage): void => {
+      const { asyncQuestionId: _asyncQuestionId, ...editableRequest } =
+        row.request;
+      void _asyncQuestionId;
+      row.revision = revision;
+      row.request = {
+        ...editableRequest,
+        text: request.text,
+        ...(attachmentMode === 'replace'
+          ? {
+              fileReferences: request.fileReferences,
+              attachmentPaths: request.attachmentPaths,
+              attachmentPromptContexts: request.attachmentPromptContexts,
+            }
+          : {}),
+        ...(request.inputMode ? { inputMode: request.inputMode } : {}),
+      };
+      delete row.watcherParts;
+      delete row.request.watcherPartSnapshots;
+      row.watcherConsolidationBoundary = true;
+      delete row.editLocked;
     };
-    delete message.watcherParts;
-    delete message.request.watcherPartSnapshots;
-    message.watcherConsolidationBoundary = true;
-    delete message.editLocked;
-    try {
-      const persistence = this.broadcast(request, entry, {
-        type: 'edit',
-        request: message.request,
-        ...(restoredAsyncQuestionId ? { restoredAsyncQuestionId } : {}),
-        ...(commandResult ? { commandResult } : {}),
-      });
+    const editMutation = (
+      edited: ChatSendMessageRequest,
+    ): ChatQueuePersistenceMutation => ({
+      type: 'edit',
+      request: edited,
+      ...(restoredAsyncQuestionId ? { restoredAsyncQuestionId } : {}),
+      ...(commandResult ? { commandResult } : {}),
+    });
+    if (canCommit) {
+      const edited: HostQueuedMessage = { ...message };
+      applyEdit(edited);
+      const persistence = this.commitGuarded(
+        request,
+        entry,
+        entry.queue.map((candidate) =>
+          candidate === message ? edited : candidate,
+        ),
+        editMutation(edited.request),
+        canCommit,
+        () => {
+          const live = entry.queue.find(
+            (candidate) => candidate.id === message.id,
+          );
+          if (live) applyEdit(live);
+        },
+      );
       if (persistence) await persistence;
-    } catch (error) {
-      message.request = previousRequest;
-      if (previousRevision === undefined) delete message.revision;
-      else message.revision = previousRevision;
-      if (previousWatcherParts) message.watcherParts = previousWatcherParts;
-      else delete message.watcherParts;
-      if (previousWatcherConsolidationBoundary) {
-        message.watcherConsolidationBoundary = true;
-      } else {
-        delete message.watcherConsolidationBoundary;
+    } else {
+      const previousRequest = message.request;
+      const previousWatcherParts = message.watcherParts;
+      const previousWatcherConsolidationBoundary =
+        message.watcherConsolidationBoundary;
+      const previousRevision = message.revision;
+      applyEdit(message);
+      try {
+        const persistence = this.broadcast(
+          request,
+          entry,
+          editMutation(message.request),
+        );
+        if (persistence) await persistence;
+      } catch (error) {
+        message.request = previousRequest;
+        if (previousRevision === undefined) delete message.revision;
+        else message.revision = previousRevision;
+        if (previousWatcherParts) message.watcherParts = previousWatcherParts;
+        else delete message.watcherParts;
+        if (previousWatcherConsolidationBoundary) {
+          message.watcherConsolidationBoundary = true;
+        } else {
+          delete message.watcherConsolidationBoundary;
+        }
+        this.broadcastBestEffort(request, entry);
+        throw error;
       }
-      this.broadcastBestEffort(request, entry);
-      throw error;
     }
     this.committedMessageFallbackRetries.delete(
       chatQueueRowKey(request, message.id),
     );
     this.clearBackgroundWorkHold(entry, message.id);
-    delete entry.externalRetryParked;
+    this.clearExternalRetryPark(entry, message.id);
     this.markSteeringEligibility(entry);
     if (
       this.getTurnPhase(request, entry) !== 'foreground' &&
-      entry.queue[0]?.id === message.id
+      entry.queue[this.nextDispatchableRowIndex(entry)]?.id === message.id
     ) {
       void this.drain(request, entry);
     }
@@ -4338,7 +4532,15 @@ export class ChatQueueService {
     beforeEntryId: string | null,
     commandResult?: ChatQueueCommandResult,
     guard?: ChatQueueEntryGuard,
+    /** The acting remote controller's pairing check (CAN-7877). */
+    canCommit?: ChatPairingCheck,
   ): Promise<ChatQueueMutationResult> {
+    for (
+      let pending = this.pendingGuardedSave(target);
+      pending;
+      pending = this.pendingGuardedSave(target)
+    )
+      await pending;
     const entry = this.entries.get(chatQueueKey(target));
     const isPublic = (message: HostQueuedMessage): boolean =>
       !message.request.managedDelegationDeliveryId;
@@ -4365,42 +4567,69 @@ export class ChatQueueService {
     )
       return 'busy';
     if (isStaleEntry(message, guard)) return 'conflict';
-    const previousOrder = entry.queue.map((candidate) => candidate.id);
-    if (anchor !== message) {
-      const reordered = entry.queue.filter(
-        (candidate) => candidate !== message,
+    assertChatPairingAuthorized(canCommit);
+    // By id, so a remote move made on commit still finds rows that were
+    // replaced (plugin approval) while its save was pending.
+    const reorder = (): void => {
+      const moving = entry.queue.find(
+        (candidate) => candidate.id === entryId && isPublic(candidate),
       );
-      const index = anchor ? reordered.indexOf(anchor) : reordered.length;
-      reordered.splice(index, 0, message);
+      const before =
+        beforeEntryId === null
+          ? undefined
+          : entry.queue.find(
+              (candidate) =>
+                candidate.id === beforeEntryId && isPublic(candidate),
+            );
+      if (!moving || (beforeEntryId !== null && !before) || before === moving)
+        return;
+      const reordered = entry.queue.filter((candidate) => candidate !== moving);
+      const index = before ? reordered.indexOf(before) : reordered.length;
+      reordered.splice(index, 0, moving);
       entry.queue = reordered;
       // A tail move must not put a visible row behind hidden deliveries.
       prioritizeQueue(entry);
-    }
+    };
+    const previousOrder = entry.queue.map((candidate) => candidate.id);
+    if (!canCommit) reorder();
     entry.recoveryInFlight = true;
     entry.reorderInFlight = true;
     const wait = this.beginRecoveryWait(entry, 'chat_queue.move');
     try {
       wait.phase('queue_persistence');
-      const persistence = this.broadcast(target, entry, {
+      const mutation: ChatQueuePersistenceMutation = {
         type: 'move',
         ...(commandResult ? { commandResult } : {}),
-      });
+      };
+      const persistence = canCommit
+        ? this.commitGuarded(
+            target,
+            entry,
+            this.proposedQueue(entry, reorder),
+            mutation,
+            canCommit,
+            reorder,
+          )
+        : this.broadcast(target, entry, mutation);
       if (persistence) await persistence;
       // A reorder is a user action on the queue, like an edit or cancel.
       delete entry.externalRetryParked;
     } catch (error) {
-      // Restore by id: rows can be replaced (plugin approval) or appended
-      // while the commit is pending. Appended rows keep their tail order.
-      const current = new Map(
-        entry.queue.map((candidate) => [candidate.id, candidate]),
-      );
-      const known = new Set(previousOrder);
-      entry.queue = [
-        ...previousOrder.flatMap((id) => current.get(id) ?? []),
-        ...entry.queue.filter((candidate) => !known.has(candidate.id)),
-      ];
-      prioritizeQueue(entry);
-      this.broadcastBestEffort(target, entry);
+      // A remote move changed nothing before its save committed.
+      if (!canCommit) {
+        // Restore by id: rows can be replaced (plugin approval) or appended
+        // while the commit is pending. Appended rows keep their tail order.
+        const current = new Map(
+          entry.queue.map((candidate) => [candidate.id, candidate]),
+        );
+        const known = new Set(previousOrder);
+        entry.queue = [
+          ...previousOrder.flatMap((id) => current.get(id) ?? []),
+          ...entry.queue.filter((candidate) => !known.has(candidate.id)),
+        ];
+        prioritizeQueue(entry);
+        this.broadcastBestEffort(target, entry);
+      }
       throw error;
     } finally {
       entry.recoveryInFlight = false;
@@ -4419,7 +4648,15 @@ export class ChatQueueService {
     entryId: string,
     commandResult?: ChatQueueCommandResult,
     guard?: ChatQueueEntryGuard,
+    /** The acting remote controller's pairing check (CAN-7877). */
+    canCommit?: ChatPairingCheck,
   ): Promise<ChatQueueMutationResult> {
+    for (
+      let pending = this.pendingGuardedSave(target);
+      pending;
+      pending = this.pendingGuardedSave(target)
+    )
+      await pending;
     const entry = this.entries.get(chatQueueKey(target));
     const index =
       entry?.queue.findIndex((message) => message.id === entryId) ?? -1;
@@ -4429,24 +4666,46 @@ export class ChatQueueService {
         target,
         entryId,
         guard,
+        canCommit,
       );
     }
     if (entry.recoveryInFlight) return 'busy';
     const queued = entry.queue[index];
     if (queued && isStaleEntry(queued, guard)) return 'conflict';
-    const [message] = entry.queue.splice(index, 1);
+    assertChatPairingAuthorized(canCommit);
+    const message = queued;
     if (!message) return 'not_found';
+    const remove = (): void => {
+      const at = entry.queue.findIndex(
+        (candidate) => candidate.id === message.id,
+      );
+      if (at >= 0) entry.queue.splice(at, 1);
+    };
+    if (!canCommit) entry.queue.splice(index, 1);
     entry.cancelsInFlight = (entry.cancelsInFlight ?? 0) + 1;
     try {
-      const persistence = this.broadcast(target, entry, {
+      const mutation: ChatQueuePersistenceMutation = {
         type: 'cancel',
         request: message.request,
         ...(commandResult ? { commandResult } : {}),
-      });
+      };
+      const persistence = canCommit
+        ? this.commitGuarded(
+            target,
+            entry,
+            this.proposedQueue(entry, remove),
+            mutation,
+            canCommit,
+            remove,
+          )
+        : this.broadcast(target, entry, mutation);
       if (persistence) await persistence;
     } catch (error) {
-      this.insertQueuedMessage(entry, message, index);
-      this.broadcastBestEffort(target, entry);
+      // A remote cancel leaves its row in the queue until its save commits.
+      if (!canCommit) {
+        this.insertQueuedMessage(entry, message, index);
+        this.broadcastBestEffort(target, entry);
+      }
       throw error;
     } finally {
       entry.cancelsInFlight = (entry.cancelsInFlight ?? 1) - 1;
@@ -4457,7 +4716,7 @@ export class ChatQueueService {
     );
     this.clearBackgroundWorkHold(entry, message.id);
     if (entry.queue.length === 0) delete entry.creditHold;
-    delete entry.externalRetryParked;
+    this.clearExternalRetryPark(entry, message.id);
     this.markSteeringEligibility(entry);
     if (this.getTurnPhase(target, entry) !== 'foreground')
       void this.drain(target, entry);
@@ -4469,7 +4728,18 @@ export class ChatQueueService {
     entryId: string,
     commandResult?: ChatQueueCommandResult,
     guard?: ChatQueueEntryGuard,
+    /** The acting remote controller's pairing check (CAN-7877). */
+    canCommit?: ChatPairingCheck,
   ): Promise<ChatQueueMutationResult> {
+    // Like the other queue actions, Run now starts from the queue a pending
+    // pairing-checked save leaves (CAN-7877).
+    for (
+      let pending = this.pendingGuardedSave(target);
+      pending;
+      pending = this.pendingGuardedSave(target)
+    )
+      await pending;
+    assertChatPairingAuthorized(canCommit);
     const entry = this.entries.get(chatQueueKey(target));
     if (!entry) return 'not_found';
     const message = entry.queue.find((candidate) => candidate.id === entryId);
@@ -4509,8 +4779,10 @@ export class ChatQueueService {
     // The awaits above can let a cancel or edit remove the row; never cancel
     // the active turn for a forced row that no longer exists.
     if (!entry.queue.includes(message)) return 'not_found';
+    // Nor for a controller unpaired during them (CAN-7877).
+    assertChatPairingAuthorized(canCommit);
     const key = chatQueueKey(target);
-    const heldAtStart = entry.backgroundWorkHold?.rowId === message.id;
+    const heldAtStart = entry.backgroundWorkHold?.has(message.id) === true;
     const creditHoldAtStart = entry.creditHold;
     const epoch = entry.operationEpoch ?? 0;
     entry.recoveryInFlight = true;
@@ -4528,8 +4800,17 @@ export class ChatQueueService {
         this.dependencies.hasPendingUserDecision?.(target) === true;
       if (activity.hasForegroundProviderWork || pausedOnUserDecision) {
         const interruptedTurnUserMessageId = entry.activeTurnUserMessageId;
+        assertChatPairingAuthorized(canCommit);
         wait.phase('cancel_provider');
-        await this.dependencies.cancel(target);
+        await this.dependencies.cancel(
+          target,
+          canCommit
+            ? {
+                beforeInterrupt: (): void =>
+                  assertChatPairingAuthorized(canCommit),
+              }
+            : undefined,
+        );
         if (
           this.entries.get(key) !== entry ||
           (entry.operationEpoch ?? 0) !== epoch ||
@@ -4586,34 +4867,82 @@ export class ChatQueueService {
       ) {
         return 'busy';
       }
+      assertChatPairingAuthorized(canCommit);
+      // A remote Run now refused before its row is sent leaves the row as it
+      // was: no live-session override, the same background-work hold and
+      // retry count (CAN-7877).
+      const rowKey = chatQueueRowKey(target, message.id);
+      const liveSessionSettingsAtStart = message.liveSessionSettings;
+      const fallbackRetriesAtStart =
+        this.committedMessageFallbackRetries.get(rowKey);
+      const undo = (): void => {
+        if (liveSessionSettingsAtStart === undefined)
+          delete message.liveSessionSettings;
+        else message.liveSessionSettings = liveSessionSettingsAtStart;
+        if (heldAtStart) {
+          entry.backgroundWorkHold ??= new Set();
+          entry.backgroundWorkHold.add(message.id);
+        }
+        if (fallbackRetriesAtStart !== undefined)
+          this.committedMessageFallbackRetries.set(
+            rowKey,
+            fallbackRetriesAtStart,
+          );
+      };
       // Run now on a held row sends it with the live session's settings. The
       // saved request keeps the user's settings for a later turn.
       if (heldAtStart && !isGeneratedInputRequest(message.request)) {
         message.liveSessionSettings = true;
       }
       this.clearBackgroundWorkHold(entry, message.id);
-      this.committedMessageFallbackRetries.delete(
-        chatQueueRowKey(target, message.id),
-      );
+      this.committedMessageFallbackRetries.delete(rowKey);
       entry.queue.splice(index, 1);
-      delete entry.externalRetryParked;
+      // A remote Run now clears its row's explicit-retry park only once its
+      // dispatch returns, so a refusal leaves the park as a newer send left
+      // it (CAN-7877).
+      const parkGenerationAtDispatch = entry.externalRetryParkGeneration;
+      if (!canCommit) this.clearExternalRetryPark(entry, message.id);
       entry.recoveryInFlight = false;
       this.finishRecoveryWait(entry, wait);
-      await this.dispatchDequeued(
-        message,
-        entry,
-        (): void => {
-          this.insertQueuedMessage(entry, message, index);
-        },
-        {
-          type: 'force',
-          request: message.request,
-          ...(commandResult ? { commandResult } : {}),
-        },
-      );
+      // Only the dispatch's own restore means nothing was sent. A row put
+      // back later (a credit refusal after handoff) was still applied.
+      let restoredByDispatch = false;
+      let controllerRefused = false;
+      let dispatched: ChatQueueDispatchResult;
+      try {
+        dispatched = await this.dispatchDequeued(
+          message,
+          entry,
+          (): void => {
+            restoredByDispatch = true;
+            this.insertQueuedMessage(entry, message, index);
+          },
+          { type: 'force', request: message.request },
+          commandResult,
+          canCommit ? { canCommit, undo } : undefined,
+        );
+      } catch (error) {
+        controllerRefused = error instanceof ChatSendAuthorizationRevokedError;
+        throw error;
+      } finally {
+        // Unless the controller refused or this dispatch parked the queue
+        // again itself; a failure for another reason must not leave it parked.
+        if (
+          canCommit &&
+          !controllerRefused &&
+          entry.externalRetryParkGeneration === parkGenerationAtDispatch
+        )
+          this.clearExternalRetryPark(entry, message.id);
+      }
       if (entry.creditHold === creditHoldAtStart) delete entry.creditHold;
       this.markSteeringEligibility(entry);
-      return 'applied';
+      // A dispatch that backed off put the row back: nothing was sent and no
+      // receipt was written, so answer busy rather than applied. A refused
+      // dispatch (a Stop that invalidated it before handoff) retired the row.
+      if (restoredByDispatch || dispatched === 'restored') return 'busy';
+      // Applied only for a confirmed handoff: a refused or cancelled dispatch
+      // retired the row without sending it.
+      return dispatched === 'handed-off' ? 'applied' : 'not_found';
     } finally {
       entry.recoveryInFlight = false;
       this.finishRecoveryWait(entry, wait);
@@ -4687,17 +5016,40 @@ export class ChatQueueService {
               this.hasNativeBackgroundWork(target) &&
               (this.dependencies.holdsForBackgroundWork?.(target, decision) ??
                 turnSessionReuse.holdsForBackgroundWork(target, decision));
-            // Mirrors dispatch: generated input runs on the live settings.
+            // Mirrors dispatch: generated input runs on the live settings,
+            // and a refused row whose Plan/proposal restrictions match the
+            // live session runs on them too, so only a still-refused row waits.
+            const decide = (
+              request: ChatSendMessageRequest,
+              options?: { deferRecreateMarkers?: boolean },
+            ): Promise<TurnSessionReuseDecision> =>
+              this.dependencies.decideTurnSessionReuse?.(request, options) ??
+              turnSessionReuse.decideTurnSessionReuse(request, options);
             for (const message of [...entryAtStart.queue]) {
               if (
                 isInternalChatRequest(message.request) ||
                 isGeneratedInputRequest(message.request)
               )
                 continue;
-              const rowDecision =
-                await (this.dependencies.decideTurnSessionReuse?.(
-                  message.request,
-                ) ?? turnSessionReuse.decideTurnSessionReuse(message.request));
+              let rowDecision = await decide(message.request);
+              if (
+                (this.dependencies.holdsForBackgroundWork?.(
+                  target,
+                  rowDecision,
+                ) ??
+                  turnSessionReuse.holdsForBackgroundWork(
+                    target,
+                    rowDecision,
+                  )) &&
+                turnSessionReuse.liveSettingsKeepRestrictions(message.request)
+              )
+                rowDecision = await decide(
+                  turnSessionReuse.applyLiveSessionSettings({
+                    ...message.request,
+                    useLiveSessionSettings: true,
+                  }),
+                  { deferRecreateMarkers: true },
+                );
               if (
                 this.hasNativeBackgroundWork(target) &&
                 (this.dependencies.holdsForBackgroundWork?.(
@@ -4846,7 +5198,7 @@ export class ChatQueueService {
       !canSteerQueuedMessage(entry, message, this.getTurnPhase(target, entry))
     )
       return 'busy';
-    delete entry.externalRetryParked;
+    this.clearExternalRetryPark(entry, message.id);
     const operationEpoch = entry.operationEpoch ?? 0;
     if (
       message.request.agentSendSetup &&
@@ -5028,7 +5380,6 @@ export class ChatQueueService {
     if (entry.recoveryInFlight || entry.dispatchInFlight) {
       throw new Error('Another message operation is in progress');
     }
-    const previousHeadId = entry.queue[0]?.id;
     const [message] = entry.queue.splice(index, 1);
     if (!message) return;
     entry.recoveryInFlight = true;
@@ -5046,8 +5397,7 @@ export class ChatQueueService {
         chatQueueRowKey(target, rowId),
       );
       this.clearBackgroundWorkHold(entry, rowId);
-      if (entry.queue[0]?.id !== previousHeadId)
-        delete entry.externalRetryParked;
+      this.clearExternalRetryPark(entry, rowId);
     } catch (error) {
       this.insertQueuedMessage(entry, message, index);
       throw error;
@@ -5125,7 +5475,6 @@ export class ChatQueueService {
       enqueuedAtMs: this.dependencies.now(),
       ...(options?.ordinaryOnly === true ? { ordinaryOnly: true } : {}),
     };
-    const previousHeadId = entry.queue[0]?.id;
     this.insertQueuedMessage(entry, message);
     try {
       if (request.watcherFired && request.watcherDeliveryId) {
@@ -5152,8 +5501,6 @@ export class ChatQueueService {
         ...(restoredAsyncQuestionId ? { restoredAsyncQuestionId } : {}),
         ...(receipt ? { commandResult: receipt } : {}),
       });
-      if (entry.queue[0]?.id !== previousHeadId)
-        delete entry.externalRetryParked;
     } catch (error) {
       entry.queue = entry.queue.filter((r) => r !== message);
       throw error;
@@ -5215,7 +5562,6 @@ export class ChatQueueService {
         (message) => message.request.userMessageId === request.userMessageId,
       );
     // A row recovered mid-dispatch was already the head of the queue.
-    const previousHeadId = entry.queue[0]?.id;
     this.insertQueuedMessage(
       entry,
       {
@@ -5236,9 +5582,6 @@ export class ChatQueueService {
       },
       options?.atHead ? 0 : undefined,
     );
-    if (entry.queue[0]?.id !== previousHeadId) {
-      delete entry.externalRetryParked;
-    }
     if (options?.ordinaryOnly !== true && isGeneratedInputRequest(request))
       this.markSteeringEligibility(entry);
   }
@@ -5249,7 +5592,15 @@ export class ChatQueueService {
     locked: boolean,
     acquisitionId?: string,
     guard?: ChatQueueEntryGuard,
+    /** The acting remote controller's pairing check (CAN-7877). */
+    canCommit?: ChatPairingCheck,
   ): Promise<ChatQueueMutationResult> {
+    for (
+      let pending = this.pendingGuardedSave(target);
+      pending;
+      pending = this.pendingGuardedSave(target)
+    )
+      await pending;
     const entry = this.entries.get(chatQueueKey(target));
     const message = entry?.queue.find((candidate) => candidate.id === entryId);
     if (!entry || !message) {
@@ -5284,45 +5635,79 @@ export class ChatQueueService {
       }
       throw new Error('This message is no longer available to edit.');
     }
+    assertChatPairingAuthorized(canCommit);
     const attempt = Symbol(entryId);
-    if (locked && acquisitionId !== undefined)
-      this.editLockOwners.set(message, acquisitionId);
-    else this.editLockOwners.delete(message);
-    if (locked) this.editLockAttempts.set(message, attempt);
-    else this.editLockAttempts.delete(message);
-    let undoConsolidation: (() => void) | undefined;
-    if (locked) message.editLocked = true;
-    else {
-      delete message.editLocked;
-      undoConsolidation = this.consolidateNextWatcherRow(entry, message);
-    }
+    const applyLock = (row: HostQueuedMessage): (() => void) | undefined => {
+      if (locked && acquisitionId !== undefined)
+        this.editLockOwners.set(row, acquisitionId);
+      else this.editLockOwners.delete(row);
+      if (locked) this.editLockAttempts.set(row, attempt);
+      else this.editLockAttempts.delete(row);
+      if (locked) {
+        row.editLocked = true;
+        return undefined;
+      }
+      delete row.editLocked;
+      return this.consolidateNextWatcherRow(entry, row);
+    };
+    const undoConsolidation = canCommit ? undefined : applyLock(message);
     try {
-      const persistence = this.broadcast(target, entry);
+      const persistence = canCommit
+        ? this.commitGuarded(
+            target,
+            entry,
+            // A lock saves the queue unchanged; an unlock saves the watcher
+            // row it folds in.
+            this.proposedQueue(entry, () => {
+              if (locked) return;
+              const unlocked: HostQueuedMessage = { ...message };
+              delete unlocked.editLocked;
+              entry.queue[entry.queue.indexOf(message)] = unlocked;
+              this.consolidateNextWatcherRow(entry, unlocked);
+            }),
+            undefined,
+            canCommit,
+            () => {
+              const live = entry.queue.find(
+                (candidate) => candidate.id === entryId,
+              );
+              if (live) applyLock(live);
+            },
+          )
+        : this.broadcast(target, entry);
       if (locked && persistence) this.editLockSaves.set(message, persistence);
       if (persistence) await persistence;
     } catch (error) {
-      if (locked && this.editLockAttempts.get(message) === attempt) {
-        this.editLockAttempts.delete(message);
-        this.editLockOwners.delete(message);
-        delete message.editLocked;
-        // A drain that ran while this lock was pending skipped the head.
-        if (
-          this.entries.get(chatQueueKey(target)) === entry &&
-          this.getTurnPhase(target, entry) !== 'foreground' &&
-          entry.queue[0] === message
-        )
-          this.scheduleDrain(target, entry, 0);
+      // A remote lock or unlock changes nothing until its save commits.
+      if (!canCommit) {
+        if (locked && this.editLockAttempts.get(message) === attempt) {
+          this.editLockAttempts.delete(message);
+          this.editLockOwners.delete(message);
+          delete message.editLocked;
+          // A drain that ran while this lock was pending skipped the head.
+          if (
+            this.entries.get(chatQueueKey(target)) === entry &&
+            this.getTurnPhase(target, entry) !== 'foreground' &&
+            entry.queue[this.nextDispatchableRowIndex(entry)] === message
+          )
+            this.scheduleDrain(target, entry, 0);
+        }
+        undoConsolidation?.();
+        this.broadcastBestEffort(target, entry);
       }
-      undoConsolidation?.();
-      this.broadcastBestEffort(target, entry);
       throw error;
     }
     // Persistence can finish after removal, an edit, or cancellation. A
-    // successful acquisition must still refer to a live, locked queue row.
+    // successful acquisition must still refer to a live, locked queue row. A
+    // remote lock is applied on commit to the row live then, found by id.
+    const lockedRow = canCommit
+      ? entry.queue.find((candidate) => candidate.id === entryId)
+      : message;
     if (
       locked &&
       (this.entries.get(chatQueueKey(target)) !== entry ||
-        this.editLockAttempts.get(message) !== attempt ||
+        !lockedRow ||
+        this.editLockAttempts.get(lockedRow) !== attempt ||
         !entry.queue.some(
           (candidate) => candidate.id === entryId && candidate.editLocked,
         ))
@@ -5332,7 +5717,7 @@ export class ChatQueueService {
     if (
       !locked &&
       this.getTurnPhase(target, entry) !== 'foreground' &&
-      entry.queue[0]?.id === message.id
+      entry.queue[this.nextDispatchableRowIndex(entry)]?.id === message.id
     ) {
       await this.drain(target, entry);
     }
@@ -5379,6 +5764,21 @@ export class ChatQueueService {
   ): void {
     const entry = this.entries.get(chatQueueKey(target));
     if (!entry) return;
+    // A remote change joins the queue when its checked save commits
+    // (CAN-7877): apply after that, so a row queued then gets the new
+    // selections and rows keep their identity while a remote lock saves.
+    const pending = entry.guardedSave;
+    if (pending) {
+      void pending.then(() => {
+        if (this.entries.get(chatQueueKey(target)) === entry)
+          this.updateQueuedPluginSelections(
+            target,
+            pluginSelections,
+            deferredToolsAllowed,
+          );
+      });
+      return;
+    }
     entry.queue = entry.queue.map((message) =>
       isGeneratedInputRequest(message.request)
         ? message
@@ -5398,6 +5798,35 @@ export class ChatQueueService {
     this.markSteeringEligibility(entry);
     if (this.getTurnPhase(target, entry) !== 'foreground')
       void this.drain(target, entry);
+  }
+
+  /**
+   * BOTS-56: the worktrees of `projectId` that hold a queue entry, for a
+   * caller that freezes each with {@link beginWorktreeDeletion}.
+   */
+  public worktreeIdsWithEntries(projectId: string): string[] {
+    const ids = new Set<string>();
+    this.entries.forEach((entry) => {
+      if (entry.target.projectId === projectId)
+        ids.add(entry.target.worktreeId);
+    });
+    return [...ids];
+  }
+
+  /**
+   * BOTS-56: messages still queued in `projectId` outside a deletion freeze,
+   * that is, ones that could still be sent.
+   */
+  public countUnfrozenQueuedMessages(projectId: string): number {
+    let count = 0;
+    this.entries.forEach((entry) => {
+      if (
+        entry.target.projectId === projectId &&
+        entry.frozenForDeletion !== true
+      )
+        count += entry.queue.length;
+    });
+    return count;
   }
 
   public beginWorktreeDeletion(
@@ -5739,6 +6168,7 @@ export class ChatQueueService {
     }
     // Releasing the setup hold schedules the drain again.
     if (entry.worktreeSetupHold !== undefined) return;
+    if (this.isExternalRetryParkActive(entry)) return;
     if (entry.drainInFlight === true) {
       const inFlightGuard = this.initialDrainGuard(target, entry);
       if (inFlightGuard !== undefined) {
@@ -5793,7 +6223,7 @@ export class ChatQueueService {
         return;
       }
       // A refusal committed inside the event barrier must fence this drain too.
-      if (entry.creditHold) return;
+      if (entry.creditHold || this.isExternalRetryParkActive(entry)) return;
       this.clearDrainDecline(entry, 'backlog-wait-failed');
       this.clearResolvedDrainDeclines(target, entry);
       const postBarrierGuard = this.postBarrierDrainGuard(target, entry);
@@ -5818,10 +6248,9 @@ export class ChatQueueService {
         return;
       }
       if (entry.worktreeSetupHold !== undefined) return;
-      // A watcher input held for reauthorization waits for its retry.
-      const index = entry.queue.findIndex(
-        (candidate) => !candidate.watcherDeliveryHeld,
-      );
+      // Held rows retain their order and durability without blocking input
+      // that can safely run on the live session.
+      const index = this.nextDispatchableRowIndex(entry);
       const message = entry.queue[index];
       if (!message) return;
       if (message.request.agentSendSetup) {
@@ -5836,15 +6265,39 @@ export class ChatQueueService {
         }
         if (
           entry.creditHold !== undefined ||
-          this.postBarrierDrainGuard(target, entry) !== undefined ||
-          entry.queue[index] !== message
+          this.isExternalRetryParkActive(entry) ||
+          this.postBarrierDrainGuard(target, entry) !== undefined
         )
           return;
+        if (
+          this.nextDispatchableRowIndex(entry) !== index ||
+          entry.queue[index] !== message
+        ) {
+          this.scheduleDrain(target, entry, 0);
+          return;
+        }
       }
       if (message.editLocked) return;
+      // A remote change reaches the queue only once its pairing-checked save
+      // commits (CAN-7877): dequeue after that save settles, so a row it
+      // edits, moves or cancels is not sent as it was.
+      const guarded = entry.guardedSave;
+      if (guarded) {
+        void guarded.then(() => {
+          if (this.entries.get(chatQueueKey(target)) === entry)
+            this.scheduleDrain(target, entry, 0);
+        });
+        return;
+      }
       // Passing the event barrier and dequeue guard is real queue progress; a
       // later independent blocker may now be diagnosed again.
       this.clearAllDrainDeclines(entry);
+      // Rows ahead of a row taken past a background hold can be removed while
+      // it dispatches, so a refusal restores it after the survivors of those
+      // rows rather than at its old index, which could put it behind a later row.
+      const rowIdsAhead = new Set(
+        entry.queue.slice(0, index).map((row) => row.id),
+      );
       const [dequeued] = entry.queue.splice(index, 1);
       if (!dequeued) {
         this.broadcastBestEffort(target, entry);
@@ -5852,7 +6305,11 @@ export class ChatQueueService {
       }
       try {
         await this.dispatchDequeued(dequeued, entry, (): void => {
-          this.insertQueuedMessage(entry, dequeued, index);
+          let restoreIndex = 0;
+          entry.queue.forEach((row, position) => {
+            if (rowIdsAhead.has(row.id)) restoreIndex = position + 1;
+          });
+          this.insertQueuedMessage(entry, dequeued, restoreIndex);
         });
       } catch {
         // Dispatch failures already reset turnActive in dispatchDequeued();
@@ -5917,11 +6374,38 @@ export class ChatQueueService {
     entry: ChatQueueEntry,
     restore: () => void,
     mutation?: ChatQueuePersistenceMutation,
-  ): Promise<void> {
+    acceptanceReceipt?: ChatQueueCommandResult,
+    /**
+     * A remote Run now (CAN-7877): the acting controller's pairing check, which
+     * its dequeue save and its dispatch are held to, and what puts the row's
+     * Run now changes back when that check refuses.
+     */
+    actor?: {
+      readonly canCommit: ChatPairingCheck;
+      readonly undo: () => void;
+    },
+  ): Promise<ChatQueueDispatchResult> {
     if (entry.reservation) {
       restore();
-      return;
+      return 'restored';
     }
+    // Set when the acting controller's check refuses, so the refusal puts the
+    // row back instead of retiring it: the row's own sender may still be
+    // paired. The row's check runs first, so a row whose own sender is gone
+    // is retired as in the drain.
+    let actorRefused = false;
+    const actorCheck: ChatPairingCheck | undefined = actor
+      ? (): boolean => {
+          if (actor.canCommit()) return true;
+          actorRefused = true;
+          return false;
+        }
+      : undefined;
+    const rowCheck = message.canCommit;
+    const canDispatch: ChatPairingCheck | undefined =
+      rowCheck && actorCheck
+        ? (): boolean => rowCheck() && actorCheck()
+        : (rowCheck ?? actorCheck);
     let providerDispatchStarted = false;
     let dispatchSucceeded = false;
     // Set for known pre-provider refusals below, and read by `finally` so it
@@ -5929,6 +6413,7 @@ export class ChatQueueService {
     let waitsForExternalRetryTrigger = false;
     const dispatchOwner = Symbol('chat-queue-dispatch');
     let handedOff = false;
+    let handoffReported: boolean | undefined;
     const untaggedTerminalsAtStart = entry.untaggedTerminals ?? 0;
     entry.reservation = { kind: 'dispatch', owner: dispatchOwner };
     // The reservation keeps other dispatches out while watcher authority is
@@ -5957,7 +6442,7 @@ export class ChatQueueService {
         // A held row never blocks the input behind it.
         if (entry.queue.some((queued) => !queued.watcherDeliveryHeld))
           this.scheduleDrain(message.request, entry, 0);
-        return;
+        return 'restored';
       }
       delete message.watcherDeliveryHeld;
     }
@@ -5983,7 +6468,23 @@ export class ChatQueueService {
     try {
       // Persist queue removal and active-turn acquisition together. There must
       // never be a durable idle state in which the queued row is already gone.
-      const persistence = this.broadcast(message.request, entry, mutation);
+      // A remote Run now saves it under the acting controller's check, taken
+      // once no other checked save is pending, so the snapshot keeps a row
+      // whose remote enqueue committed meanwhile (CAN-7877).
+      let persistence: void | Promise<void>;
+      if (actor && actorCheck) {
+        while (entry.guardedSave) await entry.guardedSave;
+        persistence = this.commitGuarded(
+          message.request,
+          entry,
+          [...entry.queue],
+          mutation,
+          actorCheck,
+          () => undefined,
+        );
+      } else {
+        persistence = this.broadcast(message.request, entry, mutation);
+      }
       if (persistence) await persistence;
       if (
         entry.authenticationPause !== undefined ||
@@ -5997,11 +6498,12 @@ export class ChatQueueService {
         // escape into the outer catch, whose pre-dispatch recovery would run
         // `restore()` a second time and duplicate the same queued prompt.
         this.broadcastBestEffort(message.request, entry);
-        return;
+        return 'restored';
       }
       if (entry.discardedForDeletion === true) {
         this.releaseWatcherAuthority(message.request);
-        return;
+        // The chat is being deleted: the row is gone and nothing was sent.
+        return 'refused';
       }
       // This dispatch armed the gate for its own turn above; only another
       // turn's activity sends the row back.
@@ -6034,7 +6536,7 @@ export class ChatQueueService {
         // As above, the row is back in memory: a journal failure must not
         // reach the outer catch and restore it a second time.
         this.broadcastBestEffort(message.request, entry);
-        return;
+        return 'restored';
       }
       if (
         message.request.agentSent ||
@@ -6050,6 +6552,7 @@ export class ChatQueueService {
         entry,
         dispatchOwner,
         message.request.userMessageId,
+        canDispatch,
       );
       entry.creditRetryCandidate = message;
       providerDispatchStarted = true;
@@ -6068,6 +6571,10 @@ export class ChatQueueService {
         ...(message.creditRefused === true
           ? { creditRetryAttemptId: this.dependencies.createId() }
           : {}),
+        ...(acceptanceReceipt ? { acceptanceReceipt } : {}),
+        reportHandoff: (reported: boolean): void => {
+          handoffReported = reported;
+        },
       };
       const dispatchNow = (): ReturnType<
         ChatQueueServiceDependencies['dispatch']
@@ -6106,7 +6613,7 @@ export class ChatQueueService {
       // A refusal can follow a prompt this dispatch already committed: a
       // Stop invalidated the capability mid-preparation. Settle it as below.
       const refused = Boolean(outcome && outcome.kind === 'refused');
-      if (!handedOff && !refused) return;
+      if (!handedOff && !refused) return 'restored';
       const currentEntry = this.entries.get(chatQueueKey(message.request));
       if (
         isTurnPreparationCancelled(preparation) &&
@@ -6131,13 +6638,22 @@ export class ChatQueueService {
           token: dispatchOwner,
         });
       }
-      if (refused) return;
+      // The refusal retired the row: nothing reached the provider.
+      if (refused) return 'refused';
       dispatchSucceeded = true;
       this.watcherDispatchSucceeded(message.request, entry);
-      delete entry.externalRetryParked;
+      this.clearExternalRetryPark(entry, message.id);
       this.committedMessageFallbackRetries.delete(
         chatQueueRowKey(message.request, message.id),
       );
+      // A dispatch that ended the send before the provider had it, or one a
+      // Stop cancelled during preparation without reporting a handoff, sent
+      // nothing.
+      return handoffReported === false ||
+        (handoffReported === undefined &&
+          isTurnPreparationCancelled(preparation))
+        ? 'cancelled'
+        : 'handed-off';
     } catch (error) {
       delete entry.dispatching;
       if (entry.reservation?.owner === dispatchOwner) {
@@ -6176,7 +6692,7 @@ export class ChatQueueService {
         await this.persistRestoredQueueUntilDurable(message.request, entry);
         if (entry.queue.some((queued) => !queued.watcherDeliveryHeld))
           this.scheduleDrain(message.request, entry, 0);
-        return;
+        return 'restored';
       }
       if (
         isAgentSenderContextError(error) &&
@@ -6192,7 +6708,7 @@ export class ChatQueueService {
           restore();
           await this.persistRestoredQueueUntilDurable(message.request, entry);
           this.scheduleDrain(message.request, entry, 1000);
-          return;
+          return 'restored';
         }
         // Sender/target authorization refusals are permanent. Persist cancellation
         // before releasing the next row; never restore this row to the FIFO head.
@@ -6203,7 +6719,45 @@ export class ChatQueueService {
           lastErrorMessage: error.message,
         });
         this.releaseWatcherAuthority(message.request);
-        return;
+        // A permanent sender or target refusal cancels the row unsent.
+        return 'refused';
+      }
+      // A remote Run now whose controller was unpaired before the row was
+      // sent (CAN-7877): the row is still good for its own sender, so it goes
+      // back where it was, and the refusal reaches the controller.
+      if (
+        error instanceof ChatSendAuthorizationRevokedError &&
+        actorRefused &&
+        entry.discardedForDeletion !== true
+      ) {
+        actor?.undo();
+        restore();
+        await this.persistRestoredQueueUntilDurable(message.request, entry);
+        throw error;
+      }
+      // A remote row whose sender is no longer paired can never be sent
+      // (CAN-7877): retire it rather than put it back at the head of the
+      // queue, where it would only be refused again. A credit retry's prompt
+      // was already accepted, so only its row is dropped; any other row is
+      // cancelled unsent.
+      if (
+        error instanceof ChatSendAuthorizationRevokedError &&
+        message.canCommit !== undefined &&
+        entry.discardedForDeletion !== true
+      ) {
+        await this.persistRestoredQueueUntilDurable(
+          message.request,
+          entry,
+          message.creditRefused === true
+            ? undefined
+            : {
+                type: 'cancel',
+                request: message.request,
+                lastErrorMessage: error.message,
+              },
+        );
+        this.releaseWatcherAuthority(message.request);
+        return 'refused';
       }
       const refusedByAuthPreflight = isTurnAuthPreflightRefusal(error);
       const autoModelApplyFailed = isAutoModelRoutingApplyError(error);
@@ -6321,18 +6875,22 @@ export class ChatQueueService {
           // A Run now that is still held (an account, owner or routing
           // change) goes back to waiting; the user can choose again.
           delete message.liveSessionSettings;
-          waitsForExternalRetryTrigger = this.markBackgroundWorkHold(
+          const held = this.markBackgroundWorkHold(
             message.request,
             entry,
             message.id,
           );
+          waitsForExternalRetryTrigger =
+            held && this.nextDispatchableRowIndex(entry) < 0;
         }
         if (
           restorationPersisted &&
           waitsForExternalRetryTrigger &&
           !refusedByBackgroundWork
         ) {
-          entry.externalRetryParked = true;
+          entry.externalRetryParked = message.id;
+          entry.externalRetryParkGeneration =
+            (entry.externalRetryParkGeneration ?? 0) + 1;
           if (entry.drainTimer !== undefined) {
             clearTimeout(entry.drainTimer);
             delete entry.drainTimer;
@@ -6344,9 +6902,8 @@ export class ChatQueueService {
           refusedByBackgroundWork &&
           !waitsForExternalRetryTrigger
         ) {
-          // Work ended between the dispatch adapter's guard and our catch.
-          // Do not create a stale hold or wait out a retry delay; run one fresh
-          // guarded dispatch against the now-current native-work state.
+          // Work ended during the refusal, or another row can run safely.
+          // The next guarded dispatch skips rows still held by live work.
           this.scheduleDrain(message.request, entry, 0);
         }
         // Authentication and model-application refusals wait for an external
@@ -6397,12 +6954,13 @@ export class ChatQueueService {
         this.broadcastBestEffort(message.request, entry, dispatchSucceeded);
       }
       if (
-        !waitsForExternalRetryTrigger &&
+        (!waitsForExternalRetryTrigger ||
+          !this.isExternalRetryParkActive(entry)) &&
         entry.frozenForDeletion !== true &&
         entry.discardedForDeletion !== true &&
         this.getTurnPhase(message.request, entry) !== 'foreground' &&
         !entry.recoveryInFlight &&
-        entry.queue.some((queued) => !queued.watcherDeliveryHeld) &&
+        this.nextDispatchableRowIndex(entry) >= 0 &&
         !entry.drainTimer
       ) {
         this.scheduleDrain(message.request, entry, 0);
@@ -6480,7 +7038,7 @@ export class ChatQueueService {
   ): void {
     if (
       entry.authenticationPause !== undefined ||
-      entry.externalRetryParked === true ||
+      this.isExternalRetryParkActive(entry) ||
       entry.worktreeSetupHold !== undefined ||
       entry.frozenForDeletion === true ||
       entry.discardedForDeletion === true ||
@@ -6504,7 +7062,7 @@ export class ChatQueueService {
       delete entry.drainTimerDueAtMs;
       if (
         this.entries.get(chatQueueKey(target)) !== entry ||
-        entry.externalRetryParked === true ||
+        this.isExternalRetryParkActive(entry) ||
         entry.authenticationPause !== undefined ||
         entry.worktreeSetupHold !== undefined ||
         entry.frozenForDeletion === true ||
@@ -6532,7 +7090,7 @@ export class ChatQueueService {
     origin: ChatQueueOrigin,
     entry: ChatQueueEntry,
     fromQueue: boolean,
-    options: ChatQueueDispatchOptions = {},
+    options: ChatQueueSubmitOptions = {},
     beforeImmediateDispatch?: (options: {
       cancelledBeforeDispatch: boolean;
       startsTurn: boolean;
@@ -6736,7 +7294,7 @@ export class ChatQueueService {
             origin,
             fromQueue,
             authorization,
-            options,
+            withoutPairingCheck(options),
           ),
         );
       const outcome = request.agentSenderProvenance
@@ -6774,7 +7332,14 @@ export class ChatQueueService {
       const refused = Boolean(outcome && outcome.kind === 'refused');
       if (!handedOff && !refused) return;
       if (handedOff) this.watcherDispatchSucceeded(request, entry);
-      delete entry.externalRetryParked;
+      if (
+        entry.queue.some(
+          (row) =>
+            row.id === entry.externalRetryParked &&
+            row.request.userMessageId === request.userMessageId,
+        )
+      )
+        delete entry.externalRetryParked;
       const currentEntry = this.entries.get(chatQueueKey(request));
       if (
         isTurnPreparationCancelled(preparation) &&
@@ -6922,7 +7487,7 @@ export class ChatQueueService {
         entry.discardedForDeletion !== true &&
         this.getTurnPhase(request, entry) !== 'foreground' &&
         !entry.recoveryInFlight &&
-        entry.queue.some((message) => !message.watcherDeliveryHeld) &&
+        this.nextDispatchableRowIndex(entry) >= 0 &&
         !entry.drainTimer
       ) {
         this.scheduleDrain(request, entry, 0);
@@ -7078,7 +7643,7 @@ export class ChatQueueService {
     entry: ChatQueueEntry,
     operationEpoch: number,
     recoveryOwner: symbol,
-    options: ChatQueueDispatchOptions,
+    options: ChatQueueSubmitOptions,
   ): Promise<void> {
     entry.recoveryInFlight = true;
     entry.recoveryOwner = recoveryOwner;
@@ -7163,7 +7728,7 @@ export class ChatQueueService {
     turnUserMessageId: string,
     operationEpoch: number,
     recoveryOwner: symbol,
-    options: ChatQueueDispatchOptions,
+    options: ChatQueueSubmitOptions,
   ): Promise<void> {
     if (
       !this.canRecoverCodexGate(
@@ -7383,6 +7948,15 @@ export class ChatQueueService {
     message: HostQueuedMessage,
     prepend = false,
   ): Promise<void> {
+    for (
+      let pending = this.pendingGuardedSave(target);
+      pending;
+      pending = this.pendingGuardedSave(target)
+    ) {
+      await pending;
+      if (this.entries.get(chatQueueKey(target)) !== entry)
+        throw new Error('Chat is closing');
+    }
     const previous = entry.queue[entry.queue.length - 1];
     const combinedParts =
       !prepend && previous
@@ -7409,7 +7983,13 @@ export class ChatQueueService {
       this.markSteeringEligibility(entry);
       return;
     }
-    this.insertQueuedMessage(entry, message, undefined, prepend);
+    // A remote send's row is saved only while its pairing holds, and joins
+    // the live queue only once that save commits (CAN-7877).
+    const canCommit = message.canCommit;
+    assertChatPairingAuthorized(canCommit);
+    const insert = (): void =>
+      this.insertQueuedMessage(entry, message, undefined, prepend);
+    if (!canCommit) insert();
     // A snapshot loaded before dequeue/cancel can finish hydrating afterward.
     // Remember locally accepted IDs as well as recovered IDs so that stale
     // snapshot cannot reintroduce a row this live queue already consumed.
@@ -7420,17 +8000,28 @@ export class ChatQueueService {
       message.id,
     );
     try {
-      const persistence = this.broadcast(target, entry, acceptance);
+      const persistence = canCommit
+        ? this.commitGuarded(
+            target,
+            entry,
+            this.proposedQueue(entry, insert),
+            acceptance,
+            canCommit,
+            insert,
+          )
+        : this.broadcast(target, entry, acceptance);
       if (persistence) await persistence;
       if (acceptance)
         reportAgentSendAccepted(message.request, acceptance.acceptance);
     } catch (error) {
-      const index = entry.queue.findIndex(
-        (candidate) => candidate.id === message.id,
-      );
-      if (index >= 0) entry.queue.splice(index, 1);
       entry.persistedInputIds.delete(message.id);
-      this.broadcastBestEffort(target, entry);
+      if (!canCommit) {
+        const index = entry.queue.findIndex(
+          (candidate) => candidate.id === message.id,
+        );
+        if (index >= 0) entry.queue.splice(index, 1);
+        this.broadcastBestEffort(target, entry);
+      }
       throw error;
     }
     if (
@@ -7460,11 +8051,181 @@ export class ChatQueueService {
     prioritizeQueue(entry);
   }
 
+  /**
+   * The chat's pending pairing-checked save (CAN-7877). Queue actions, local
+   * ones included, read and change the queue only once none is pending, so
+   * they start from the queue that save leaves and keep their order behind
+   * it. Callers re-read this in the same tick as their change and wait again
+   * while one is pending: when several actions wait on one save, the first
+   * to resume may start the next checked save, and the others must wait for
+   * that one too. Nothing waits when no remote action is in flight.
+   */
+  private pendingGuardedSave(
+    target: ChatQueueTarget,
+  ): Promise<void> | undefined {
+    return this.entries.get(chatQueueKey(target))?.guardedSave;
+  }
+
+  /**
+   * Save the chat's queue through its single FIFO writer, then publish it
+   * (CAN-7877). Saves commit in the order their snapshots are taken, so an
+   * older queue never overwrites a newer one. While a pairing-checked save is
+   * pending, a save asked for takes its snapshot once that one settles, so it
+   * includes the change if it committed. Saves keep their batching and count.
+   */
   private broadcast(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
     mutation?: ChatQueuePersistenceMutation,
   ): void | Promise<void> {
+    return entry.guardedSave
+      ? this.saveAfterGuardedSaves(target, entry, mutation)
+      : this.saveSnapshot(target, entry, mutation);
+  }
+
+  private async saveAfterGuardedSaves(
+    target: ChatQueueTarget,
+    entry: ChatQueueEntry,
+    mutation: ChatQueuePersistenceMutation | undefined,
+  ): Promise<void> {
+    entry.pendingQueuePersistenceCount =
+      (entry.pendingQueuePersistenceCount ?? 0) + 1;
+    try {
+      while (entry.guardedSave) await entry.guardedSave;
+      await this.saveSnapshot(target, entry, mutation);
+    } finally {
+      this.finishQueuePersistence(entry);
+    }
+  }
+
+  /**
+   * Save a remote action's change through the queue writer (CAN-7877). The
+   * save is taken from `proposed`, a copy of the queue with the change made,
+   * and checks the pairing at the write boundary. `apply` makes the change in
+   * memory only once the save commits, before it settles. A refused or failed
+   * save leaves memory as it was, so nothing ever reads a change the check
+   * refuses. Callers must not change the live queue first.
+   */
+  private commitGuarded(
+    target: ChatQueueTarget,
+    entry: ChatQueueEntry,
+    proposed: HostQueuedMessage[],
+    mutation: ChatQueuePersistenceMutation | undefined,
+    canCommit: ChatPairingCheck,
+    apply: () => void,
+  ): void | Promise<void> {
+    let settle: () => void = () => undefined;
+    const settled = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    entry.guardedSave = settled;
+    void settled.then(() => {
+      if (entry.guardedSave === settled) delete entry.guardedSave;
+    });
+    const committed = (): void => {
+      apply();
+      this.publishPhaseSnapshot(
+        target,
+        entry,
+        this.getTurnPhase(target, entry),
+      );
+    };
+    // The snapshot is taken synchronously, so no other code sees `proposed`.
+    const live = entry.queue;
+    entry.queue = proposed;
+    let save: void | Promise<void>;
+    try {
+      save = this.saveSnapshot(
+        target,
+        entry,
+        mutation,
+        pairingCheckBeforePublish(canCommit),
+        committed,
+      );
+    } catch (error) {
+      settle();
+      throw error;
+    } finally {
+      entry.queue = live;
+    }
+    if (!save) {
+      committed();
+      settle();
+      return;
+    }
+    // Registered before the caller awaits `save`, so the caller's own
+    // continuation runs before the actions waiting on this save resume.
+    void save.then(settle, settle);
+    return save;
+  }
+
+  /** The queue as `change` would leave it, built on a copy (CAN-7877). */
+  private proposedQueue(
+    entry: ChatQueueEntry,
+    change: () => void,
+  ): HostQueuedMessage[] {
+    const live = entry.queue;
+    entry.queue = [...live];
+    try {
+      change();
+      return entry.queue;
+    } finally {
+      entry.queue = live;
+    }
+  }
+
+  private saveSnapshot(
+    target: ChatQueueTarget,
+    entry: ChatQueueEntry,
+    mutation: ChatQueuePersistenceMutation | undefined,
+    beforePublish?: () => void,
+    /**
+     * Makes this a pairing-checked save of a proposed queue: it runs once the
+     * save commits, and publishes in place of the save's own publication.
+     */
+    onCommitted?: () => void,
+  ): void | Promise<void> {
+    let holdsPosition: () => void = () => undefined;
+    const position = new Promise<void>((resolve) => {
+      holdsPosition = resolve;
+    });
+    const write: ChatQueuePersistenceWrite = {
+      after: entry.commitTail ?? SETTLED,
+      onQueued: holdsPosition,
+      ...(beforePublish ? { beforePublish } : {}),
+    };
+    if (onCommitted) {
+      // A proposed queue leaves the published revision and its pending saves
+      // alone, so a refusal publishes nothing and drops no other save's
+      // publication (CAN-7877).
+      entry.commitTail = position;
+      let proposed: void | Promise<void>;
+      try {
+        proposed = this.persistSnapshot(target, entry, mutation, write);
+      } catch (error) {
+        holdsPosition();
+        throw error;
+      }
+      if (!proposed || typeof proposed.then !== 'function') {
+        holdsPosition();
+        return;
+      }
+      entry.pendingQueuePersistenceCount =
+        (entry.pendingQueuePersistenceCount ?? 0) + 1;
+      return proposed.then(
+        () => {
+          holdsPosition();
+          onCommitted();
+          this.pruneInputIdsAfterPersistence(target, entry);
+          this.finishQueuePersistence(entry);
+        },
+        (error: unknown) => {
+          holdsPosition();
+          this.finishQueuePersistence(entry);
+          throw error;
+        },
+      );
+    }
     const turnPhase = this.getTurnPhase(target, entry);
     const event = this.queueSnapshot(target, entry, turnPhase);
     const queueSignature = JSON.stringify({
@@ -7477,7 +8238,60 @@ export class ChatQueueService {
       entry.broadcastRevision = revision;
       entry.broadcastQueueSignature = queueSignature;
     }
-    const persistence = this.dependencies.persistRuntime(
+    entry.commitTail = position;
+    let persistence: void | Promise<void>;
+    try {
+      persistence = this.persistSnapshot(target, entry, mutation, write);
+    } catch (error) {
+      holdsPosition();
+      throw error;
+    }
+    if (!persistence || typeof persistence.then !== 'function') {
+      holdsPosition();
+      entry.pendingBroadcastRevision = revision;
+      entry.pendingBroadcastCount = 0;
+      entry.pendingBroadcastSucceeded = false;
+      entry.broadcastPersistencePending = false;
+      entry.pendingPhaseBroadcast = false;
+      this.dependencies.broadcast(event);
+      this.recordPublishedTurnPhase(entry, turnPhase);
+      this.pruneInputIdsAfterPersistence(target, entry);
+      return;
+    }
+    if (entry.pendingBroadcastRevision !== revision) {
+      entry.pendingBroadcastRevision = revision;
+      entry.pendingBroadcastCount = 0;
+      entry.pendingBroadcastSucceeded = false;
+    }
+    entry.pendingBroadcastCount = (entry.pendingBroadcastCount ?? 0) + 1;
+    entry.broadcastPersistencePending =
+      entry.pendingBroadcastSucceeded !== true;
+    entry.pendingQueuePersistenceCount =
+      (entry.pendingQueuePersistenceCount ?? 0) + 1;
+    return persistence.then(
+      () => {
+        holdsPosition();
+        this.pruneInputIdsAfterPersistence(target, entry);
+        this.finishBroadcastPersistence(target, entry, revision, true);
+        this.finishQueuePersistence(entry);
+      },
+      (error: unknown) => {
+        holdsPosition();
+        this.finishBroadcastPersistence(target, entry, revision, false);
+        this.finishQueuePersistence(entry);
+        throw error;
+      },
+    );
+  }
+
+  /** The durable queue snapshot: ids, rows and the in-flight row. */
+  private persistSnapshot(
+    target: ChatQueueTarget,
+    entry: ChatQueueEntry,
+    mutation: ChatQueuePersistenceMutation | undefined,
+    write: ChatQueuePersistenceWrite,
+  ): void | Promise<void> {
+    return this.dependencies.persistRuntime(
       target,
       entry.queue.map((message) => message.id),
       entry.turnActive,
@@ -7528,39 +8342,7 @@ export class ChatQueueService {
               : {}),
           }
         : undefined,
-    );
-    if (!persistence || typeof persistence.then !== 'function') {
-      entry.pendingBroadcastRevision = revision;
-      entry.pendingBroadcastCount = 0;
-      entry.pendingBroadcastSucceeded = false;
-      entry.broadcastPersistencePending = false;
-      entry.pendingPhaseBroadcast = false;
-      this.dependencies.broadcast(event);
-      this.recordPublishedTurnPhase(entry, turnPhase);
-      this.pruneInputIdsAfterPersistence(target, entry);
-      return;
-    }
-    if (entry.pendingBroadcastRevision !== revision) {
-      entry.pendingBroadcastRevision = revision;
-      entry.pendingBroadcastCount = 0;
-      entry.pendingBroadcastSucceeded = false;
-    }
-    entry.pendingBroadcastCount = (entry.pendingBroadcastCount ?? 0) + 1;
-    entry.broadcastPersistencePending =
-      entry.pendingBroadcastSucceeded !== true;
-    entry.pendingQueuePersistenceCount =
-      (entry.pendingQueuePersistenceCount ?? 0) + 1;
-    return persistence.then(
-      () => {
-        this.pruneInputIdsAfterPersistence(target, entry);
-        this.finishBroadcastPersistence(target, entry, revision, true);
-        this.finishQueuePersistence(entry);
-      },
-      (error: unknown) => {
-        this.finishBroadcastPersistence(target, entry, revision, false);
-        this.finishQueuePersistence(entry);
-        throw error;
-      },
+      write,
     );
   }
 

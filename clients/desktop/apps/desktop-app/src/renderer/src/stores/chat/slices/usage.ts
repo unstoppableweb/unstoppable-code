@@ -1,5 +1,6 @@
 import { getWorktreeChatContext, updateCapturedChatTab } from '../context';
 import { isScopeRevisionedLive, waitForChatScopeLive } from './revisioned';
+import { CHAT_BILLING_FAILED_TITLE } from '../revisioned-copy';
 import type { ChatTabSettingsPatch } from '@canopy/desktop-shared/types';
 import { type ChatTab } from '../types';
 import type { StateCreator } from 'zustand';
@@ -70,15 +71,19 @@ export const createUsageSlice: StateCreator<
         context.selection.worktreeId,
       )
     ) {
-      void get().dispatchChatCommand(context.selection, {
-        type: 'chat.patch_tab_settings',
-        tabId: context.chatId,
-        patch: {
-          billingExplicitlyChosen: true,
-          aiCreditsRouting,
-          subscriptionBillingOverride: false,
+      void get().dispatchChatCommand(
+        context.selection,
+        {
+          type: 'chat.patch_tab_settings',
+          tabId: context.chatId,
+          patch: {
+            billingExplicitlyChosen: true,
+            aiCreditsRouting,
+            subscriptionBillingOverride: false,
+          },
         },
-      });
+        { failureNotice: { title: CHAT_BILLING_FAILED_TITLE, scope: 'chat' } },
+      );
     }
     return activatedAt;
   },
@@ -243,9 +248,12 @@ export const createUsageSlice: StateCreator<
             tabId: context.chatId,
             patch: canonicalPatch,
           },
-          framework === 'subscription'
-            ? { rollback: rollbackSubscription }
-            : undefined,
+          {
+            ...(framework === 'subscription'
+              ? { rollback: rollbackSubscription }
+              : {}),
+            failureNotice: { title: CHAT_BILLING_FAILED_TITLE, scope: 'chat' },
+          },
         )
         .then((disposition) => {
           if (disposition !== 'accepted' && framework === 'subscription')
@@ -311,23 +319,33 @@ export const createUsageSlice: StateCreator<
       }),
     );
     if (isScopeRevisionedLive(get(), projectId, worktreeId)) {
-      let disposition = await get().dispatchChatCommand(context.selection, {
-        type: 'chat.patch_tab_settings',
-        tabId: chatId,
-        patch: { sharedRun: sharedRun ?? null },
-      });
+      // Every caller reports a failure: the share dialog and control say so,
+      // and a comment-count update is background. This rolls back and throws.
+      let disposition = await get().dispatchChatCommand(
+        context.selection,
+        {
+          type: 'chat.patch_tab_settings',
+          tabId: chatId,
+          patch: { sharedRun: sharedRun ?? null },
+        },
+        { callerReportsFailure: true },
+      );
       if (
         (disposition === 'transport_failed' || disposition === 'conflict') &&
         (await waitForChatScopeLive(projectId, worktreeId))
       ) {
-        disposition = await get().dispatchChatCommand(context.selection, {
-          type: 'chat.patch_tab_settings',
-          tabId: chatId,
-          patch: { sharedRun: sharedRun ?? null },
-        });
+        disposition = await get().dispatchChatCommand(
+          context.selection,
+          {
+            type: 'chat.patch_tab_settings',
+            tabId: chatId,
+            patch: { sharedRun: sharedRun ?? null },
+          },
+          { callerReportsFailure: true },
+        );
       }
       if (disposition === 'accepted') {
-        get().dismissChatStateNotice(projectId, worktreeId);
+        get().dismissChatStateNotice(projectId, worktreeId, chatId);
       }
       if (disposition !== 'accepted') {
         set((state) =>

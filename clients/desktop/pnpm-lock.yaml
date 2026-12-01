@@ -164,6 +164,7 @@ settings:
 
 patchedDependencies:
   '@posthog/core@1.55.2': b042174649f18c53c92cf4f7bb2fde6daaf2804b1fcc23361b0e7a7bcac72ddd
+  '@ramka/react@0.0.2': 5d6ee66e45870432e048b97f9d2005d9db8e528f3abc7e41b452befad499987d
   builder-util-runtime@9.5.1: 24aa7ce6b2a37dd3ac402553705ed169ff843be1b8ef3217abd0046e018900da
   electron-vite@5.0.0: 42373e3996bd93f486111b6d6871b42cba3b594916ea52466fa448a42f67a2e6
   playwright-core@1.64.1: 26fb2b68a441cf0d29b3561c0754a3956ddaed453e1512d45a216b6ef07b2f45
@@ -1048,6 +1049,9 @@ importers:
       '@canopy/protocol':
         specifier: workspace:*
         version: link:../protocol
+      '@ramka/react':
+        specifier: 0.0.2
+        version: 0.0.2(patch_hash=5d6ee66e45870432e048b97f9d2005d9db8e528f3abc7e41b452befad499987d)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
       '@tanstack/react-virtual':
         specifier: ^3.14.8
         version: 3.14.10(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
@@ -2547,6 +2551,12 @@ packages:
 
   '@posthog/types@1.413.0':
     resolution: {integrity: sha512-tYAVzNojWckuG/wxBB0fwE70sFruQQq4xbhkci7eH2ARU3mMfUTkvpN1HwBMpm0AtbxidLiH0IFvagmdJ8opPw==}
+
+  '@ramka/react@0.0.2':
+    resolution: {integrity: sha512-73x8vVlRfAEo3elHXgZ8rqvILb+UIF8WNCfIFArOuHRKiPwiSsqZjihJi1KUPQRsHTrLE0TqLftE8j5SjNBqyw==}
+    peerDependencies:
+      react: '>=18'
+      react-dom: '>=18'
 
   '@reduxjs/toolkit@2.11.2':
     resolution: {integrity: sha512-Kd6kAHTA6/nUpp8mySPqj3en3dm0tdMIgbttnQ1xFMVpufoj+ADi8pXLBsd4xzTRHQa7t/Jv8W5UnCuW4kuWMQ==}
@@ -7991,6 +8001,11 @@ snapshots:
       '@posthog/types': 1.413.0
 
   '@posthog/types@1.413.0': {}
+
+  '@ramka/react@0.0.2(patch_hash=5d6ee66e45870432e048b97f9d2005d9db8e528f3abc7e41b452befad499987d)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)':
+    dependencies:
+      react: 19.2.4
+      react-dom: 19.2.4(react@19.2.4)
 
   '@reduxjs/toolkit@2.11.2(react-redux@9.2.0(@types/react@19.2.14)(react@19.2.4)(redux@5.0.1))(react@19.2.4)':
     dependencies:

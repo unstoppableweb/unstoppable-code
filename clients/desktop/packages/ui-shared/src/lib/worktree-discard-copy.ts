@@ -315,7 +315,9 @@ export function worktreeRecoveryResultCopy(
     case 'hold-deleted':
       return 'Retained recovery material deleted.';
     case 'set-aside':
-      return WORKTREE_RECOVERY_SET_ASIDE_DONE;
+      return result.putBackCopies.some(isRecordFolderCopy)
+        ? WORKTREE_RECOVERY_SET_ASIDE_FOLDER_DONE
+        : WORKTREE_RECOVERY_SET_ASIDE_DONE;
     case 'finished':
     case 'cleanup-pending':
       if (
@@ -338,10 +340,19 @@ export function worktreeRecoveryResultCopy(
     case 'refused':
       return `Couldn't ${verb}. Check again to review the current options. No completion has been confirmed.`;
     case 'interrupted':
-      if ('moved' in result && result.moved)
+      if ('moved' in result && result.moved) {
+        // CAN-7284: Set aside itself finishes a set-aside folder; a single file needs support.
+        if (isRecordFolderCopy(result.moved))
+          return WORKTREE_RECOVERY_SET_ASIDE_PARTWAY;
         return 'The record was moved, but the move could not be confirmed as saved. Check Details for both file names and folders. Quit the app and ask support before putting it back.';
-      if ('reservation' in result && result.reservation)
+      }
+      if ('reservation' in result && result.reservation) {
+        if (isRecordFolderCopy(result.reservation))
+          return WORKTREE_RECOVERY_SET_ASIDE_PARTWAY;
         return 'The move could not be confirmed. A quarantine reservation may remain and keep saved recovery material protected. Check Details and ask support before changing it.';
+      }
+      // Only a set-aside folder move is interrupted with neither (CAN-7284).
+      if (action === 'set-aside') return WORKTREE_RECOVERY_SET_ASIDE_PARTWAY;
       return `The attempt to ${verb} was interrupted. Check again before continuing; some changes may already have been applied.`;
   }
 }
@@ -362,6 +373,25 @@ const RECOVERY_ACTION_VERBS = {
  */
 export const WORKTREE_RECOVERY_SET_ASIDE_DONE =
   "Record set aside. Other recovery records may still block archiving or deleting this worktree. Nothing else was moved or deleted. To undo, quit the app. Details lists both folders and the file's original and quarantined names. Move the file back to the journal folder using its original filename, not its quarantined filename. If the original name is occupied, leave the file in place and ask support. Never replace an existing journal.";
+
+/**
+ * CAN-7284: several copies move into a set-aside folder that holds a record of
+ * them. Putting that record into the journal folder would block recovery, so
+ * the undo moves back only the listed files and then deletes the folder. Names
+ * are checked before anything moves: a copy rewritten mid-move can be listed
+ * twice, in two folders.
+ */
+export const WORKTREE_RECOVERY_SET_ASIDE_FOLDER_DONE =
+  "Record set aside. Other recovery records may still block archiving or deleting this worktree. Nothing else was moved or deleted. To undo, quit the app. Details lists each file's original name and the set-aside folder it's in. Before moving anything, check those names. If one is listed twice or is already used in the journal folder, leave everything in place and ask support. Otherwise move only the listed files back to the journal folder under their original names, then delete their set-aside folder.";
+
+/** CAN-7284: an interrupted record-folder move is finished by the same action. */
+export const WORKTREE_RECOVERY_SET_ASIDE_PARTWAY =
+  'Setting the record aside stopped partway. Nothing else was moved or deleted. Check again, and if Set aside record is still offered, select it to finish.';
+
+/** A record-folder copy is reported as `<folder>/<name>`; CAN-7014's single file has no folder. */
+function isRecordFolderCopy(copy: { quarantinedName: string }): boolean {
+  return copy.quarantinedName.includes('/');
+}
 
 export const WORKTREE_RECOVERY_SET_ASIDE_CONFIRM =
   "This record stops blocking archiving and deleting this worktree. Its working files, saved copies and Git snapshots stay where they are and aren't cleaned up. You can move the record back later, while the app is quit.";

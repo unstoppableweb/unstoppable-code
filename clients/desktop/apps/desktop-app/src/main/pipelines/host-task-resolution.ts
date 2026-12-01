@@ -112,7 +112,7 @@ async function findWorktree(
     projectId,
     { persistRemovalCleanup: false },
   );
-  const found = worktrees.find((worktree) => worktree.id === worktreeId);
+  const found = worktrees.find((worktree) => worktree.uuid === worktreeId);
   if (found || authority === 'ok' || authority === 'absent') return found;
   throw new Error(
     `Worktrees for project \`${projectId}\` couldn't be fully read`,

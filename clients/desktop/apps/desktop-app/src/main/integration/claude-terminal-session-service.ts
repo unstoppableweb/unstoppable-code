@@ -8,6 +8,19 @@ import {
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
+import { isBotsExperimentEnabled } from '../bots/gate';
+import { botMemoryPromptFor } from '../bots/memory-prompt';
+import {
+  botChatTurnGetsMemoryBlock,
+  captureBotChatMemorySession,
+  endBotChatTurn,
+  forgetBotTerminalInput,
+  recordBotChatSteeredOrigin,
+  recordBotChatTurnOrigin,
+  recordBotTerminalInput,
+  takeBotTerminalPromptOrigin,
+} from '../bots/memory-session';
+import { readLocalMemoryEnabledPreference } from '../lib/preferences-store';
 import {
   type ActiveChatInputProvider,
   type ChatTerminalDisposition,
@@ -102,10 +115,12 @@ import {
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import {
   getAppAdvisorHomeDir,
+  getBotHomeDirForProjectId,
   getClaudeTerminalRuntimeDir,
   getWorktreeDataDir,
 } from '../lib/paths';
 import { ensureAppAdvisorHomeScaffold } from '../lib/app-advisor-workspace';
+import { guardBotEntry, isCustomBotProject } from '../bots/bot-entry-guard';
 import { buildWorktreeInjectedToolPrompt } from '../canopy-tools/prompting';
 import {
   mayExposeLedgerTools,
@@ -130,16 +145,12 @@ import {
   recordClaudeCodeGraphOrientation,
 } from '../lib/claude-code-graph-orientation';
 import { spawnPlacedManagedTerminal } from '../services/terminal-service';
-import {
-  TERMINAL_OUTPUT_INTERRUPTION_DETECTION_TAIL_CHARS,
-  terminalOutputIndicatesUserInterruptedTurn,
-  type WorkerTerminalEvent,
+import type {
+  TerminalStatusTarget,
+  WorkerTerminalEvent,
 } from '@canopy/core-runtime/node/terminal';
 import { workerTerminal } from '../terminal/worker-terminal';
-import type {
-  TerminalOutputEvent,
-  TerminalRunningChangedEvent,
-} from '@canopy/desktop-shared/types';
+import type { TerminalRunningChangedEvent } from '@canopy/desktop-shared/types';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { getDesktopIntegrationServer } from './desktop-integration-server';
 import {
@@ -269,6 +280,8 @@ interface RuntimeRecord {
   interruptSettling?: boolean;
   /** Blocks late approval hooks until the next user turn starts. */
   approvalTurnCancelled?: boolean;
+  /** Ends the turn's tool calls on interrupt, until the next turn (CAN-4169). */
+  turnCalls?: AbortController;
   resumeHandlerUnsubscribe?: () => void;
   appAdvisorRuntime?: AppAdvisorToolRuntime;
   deferredToolsReloadContinuation?: {
@@ -314,6 +327,11 @@ interface RuntimeRecord {
   inheritedPlanTurnLease?: PlanTurnLease;
   /** A Mod admission change waits for the turn to end, then relaunches. */
   relaunchWhenIdle?: boolean;
+  /**
+   * The Bot memory block for the prompt just submitted, handed to the CLI by
+   * that prompt's UserPromptSubmit hook answer (CAN-7385).
+   */
+  botMemoryContext?: string;
 }
 
 type InterruptSource =
@@ -329,6 +347,12 @@ export interface ClaudeTerminalLaunchRuntimeOptions {
   executionContext?: string;
   /** The launch came from the Remote Control bridge; its terminal stays in process (CAN-5097). */
   fromRemoteBridge?: boolean;
+  /**
+   * The launch came from this computer's own app window (the main window or
+   * the Orchestrator window), so its initial prompt is input the person at
+   * this computer typed (Bot memory, CAN-7385). Absent means it is not.
+   */
+  fromLocalPersonWindow?: boolean;
   /** Preserved only for an in-process deferred-reload continuation. */
   watcherRuntimeGeneration?: string;
   deferredToolsReloadContinuation?: {
@@ -397,6 +421,15 @@ export interface ClaudeTerminalSessionService {
     worktreeId: string,
     chatId: string,
   ): ClaudeTerminalRuntimeState | undefined;
+  /**
+   * Whether the chat's Claude terminal, visible or auto-mode, has a live
+   * process (CAN-8142).
+   */
+  runsLiveTerminal(
+    projectId: string,
+    worktreeId: string,
+    chatId: string,
+  ): boolean;
   setPlanMode(
     projectId: string,
     worktreeId: string,
@@ -429,6 +462,9 @@ export interface ClaudeTerminalSessionService {
     },
   ): void;
   interrupt(request: ClaudeTerminalInterruptRequest): Promise<void>;
+  interruptTurn(
+    request: ClaudeTerminalInterruptRequest & { userMessageId: string },
+  ): Promise<void>;
   syncTranscriptForChat(
     request: ClaudeTerminalSyncTranscriptRequest,
   ): Promise<ClaudeTerminalSyncTranscriptResponse>;
@@ -521,6 +557,12 @@ const CLEANUP_REASONS_THAT_PERSIST_EXIT_STATE =
     'settings-change',
     'manual',
   ]);
+/**
+ * The execution harness of every session this service runs: it launches the
+ * Claude Code CLI, and launchSession refuses any model whose source is not
+ * claude-managed before a session starts.
+ */
+const CLAUDE_TERMINAL_EXECUTION_HARNESS = 'claude';
 const WORKTREE_SETUP_FAILED = 'The worktree could not be set up.';
 const WORKTREE_SETUP_CANCELLED = 'Setup for this worktree was cancelled.';
 const CLAUDE_TERMINAL_HANDOFF_CHAR_LIMIT = 16_000;
@@ -681,11 +723,22 @@ function isAppAdvisorTerminalRequest(
 // the dedicated App Advisor home directory, never the worktree selected in
 // the main window — pointing it at a worktree leaked that checkout's
 // files/CLAUDE.md/git context into every global session. The directory is
-// created on demand since no workspace machinery owns it.
-async function resolveAppAdvisorTerminalCwd(): Promise<{
+// created on demand since no workspace machinery owns it. A custom Bot runs
+// from its own home (BOTS-03) after the same checks as its chat turn, so it
+// reads its own AGENTS.md / CLAUDE.md.
+async function resolveAppAdvisorTerminalCwd(projectId: string): Promise<{
   cwd: string;
   trustCwds: string[];
 }> {
+  if (isCustomBotProject(projectId)) {
+    // Lazy: the Bot home module loads the registry and the Labs gate.
+    const { assertBotTurnHomeAvailable, ensureBotTurnHome } =
+      await import('../bots/bot-home');
+    const cwd = await ensureBotTurnHome(
+      await assertBotTurnHomeAvailable(projectId),
+    );
+    return { cwd, trustCwds: [cwd] };
+  }
   await ensureAppAdvisorHomeScaffold();
   const cwd = getAppAdvisorHomeDir();
   return { cwd, trustCwds: [cwd] };
@@ -803,7 +856,6 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
   private idleTtlTimers = new Map<string, NodeJS.Timeout>();
   /** Terminal ids spawned by this service that have not produced output yet. */
   private pendingFirstOutputTerminalIds = new Set<string>();
-  private terminalOutputDetectionTails = new Map<string, string>();
   private eventSender: EventSender = () => {};
   private chatSummaryScheduler: ClaudeTerminalChatSummaryScheduler = () => {};
 
@@ -1004,6 +1056,8 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         runtimeKey(target.projectId, target.worktreeId, target.chatId),
       );
       if (record) {
+        // BOTS-49: a custom Bot's transcript sync needs an active Bot.
+        await guardBotEntry(target.projectId);
         await this.syncTranscriptForChat(target);
         return;
       }
@@ -1040,6 +1094,10 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         watcherObservations: observations,
       };
       this.reconcileAbandonedWatcherObservations(recovered);
+      // A saved transcript path skips lookup but still requires a safe home.
+      if (observations.some((item) => !item.terminalDelivered)) {
+        await guardBotEntry(target.projectId);
+      }
       if (
         observations.some(
           (item) => !item.terminalDelivered && !item.transcriptPath,
@@ -1047,7 +1105,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         tab.sdkSessionId
       ) {
         const cwd = isBotProjectId(target.projectId)
-          ? getAppAdvisorHomeDir()
+          ? getBotHomeDirForProjectId(target.projectId)
           : resolveWorktreeCwd(target.projectId, target.worktreeId);
         const transcriptPath = await resolveClaudeCodeSessionTranscriptPath(
           tab.sdkSessionId,
@@ -1146,6 +1204,19 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     )
       return;
     await this.cleanupRecord(record, 'settings-change');
+  }
+
+  public runsLiveTerminal(
+    projectId: string,
+    worktreeId: string,
+    chatId: string,
+  ): boolean {
+    const record = this.records.get(runtimeKey(projectId, worktreeId, chatId));
+    return (
+      record !== undefined &&
+      record.state.terminalId !== undefined &&
+      !['cleaning_up', 'exited', 'error'].includes(record.state.turnState)
+    );
   }
 
   public async setPlanMode(
@@ -1300,6 +1371,13 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         initialPromptSubmitted: false,
       };
     }
+
+    // A custom Bot launch is refused (Labs off, a deleted Bot, a link in its
+    // folder) before any tab or session state is written.
+    // The default Bot keeps its scaffold at the spawn below.
+    const customBotLaunchContext = isCustomBotProject(request.projectId)
+      ? await resolveAppAdvisorTerminalCwd(request.projectId)
+      : undefined;
 
     // A worktree still getting its Git checkout has no cwd to launch in.
     // Wait without claiming the setup, so the chat send that follows still
@@ -1727,9 +1805,11 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     let routeRegistered = false;
     let terminalId: string;
     try {
-      const appAdvisorLaunchContext = appAdvisorMode
-        ? await resolveAppAdvisorTerminalCwd()
-        : undefined;
+      const appAdvisorLaunchContext =
+        customBotLaunchContext ??
+        (appAdvisorMode
+          ? await resolveAppAdvisorTerminalCwd(request.projectId)
+          : undefined);
       const cwd =
         appAdvisorLaunchContext?.cwd ??
         resolveWorktreeCwd(
@@ -1846,8 +1926,34 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
                 : {}),
             })) ?? undefined)
           : undefined;
+      const canResumeExistingSession =
+        Boolean(existingSdkSessionId) &&
+        (await claudeCodeSessionTranscriptExists(sdkSessionId, cwd));
+      // BOTS-25 phase 02c in terminal mode (CAN-7385): a Bot chat's session
+      // keeps the memory tools and prompt it started with. A new CLI session
+      // captures the `bots` experiment now; a resumed one keeps its record,
+      // and one resumed after an app restart has none (fail closed).
+      const botMemoryExperimentOn =
+        isBotProjectId(request.projectId) && isBotsExperimentEnabled();
+      const botMemorySession = captureBotChatMemorySession({
+        projectId: request.projectId,
+        chatId: request.chatId,
+        startsNewSession: !canResumeExistingSession,
+        experimentOn: botMemoryExperimentOn,
+        memoryOn: botMemoryExperimentOn
+          ? await readLocalMemoryEnabledPreference()
+          : false,
+        // The CLI this terminal runs. A session record captured on another
+        // harness (a managed Codex session, say) turns memory off when the
+        // chat continues here (fail closed).
+        executionHarness: CLAUDE_TERMINAL_EXECUTION_HARNESS,
+      });
+      const botMemoryPrompt = botMemoryPromptFor(botMemorySession);
       await server.ensureStarted(preferences?.mcpProxyPort);
       await server.registerCanopyWorktreeSessionRoute({
+        get turnSignal(): AbortSignal | undefined {
+          return record.turnCalls?.signal;
+        },
         sessionKey,
         projectId: request.projectId,
         worktreeId: request.worktreeId,
@@ -1871,6 +1977,9 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         autoArchiveAvailable: true,
         ...(appAdvisorMode && options.appAdvisorRuntime
           ? { appAdvisorRuntime: options.appAdvisorRuntime }
+          : {}),
+        ...(botMemorySession.tools
+          ? { appAdvisorMemoryTools: { provider: 'claude' } }
           : {}),
       });
       routeRegistered = true;
@@ -1897,9 +2006,6 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
           );
         }
       }
-      const canResumeExistingSession =
-        Boolean(existingSdkSessionId) &&
-        (await claudeCodeSessionTranscriptExists(sdkSessionId, cwd));
       const tabMessages = Array.isArray(tab.messages) ? tab.messages : [];
       const terminalHandoffPrompt =
         !canResumeExistingSession &&
@@ -1932,6 +2038,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
                   false,
                   false,
                 ),
+            botMemoryPrompt ?? undefined,
             chatAddressPrompt(
               botId
                 ? {
@@ -2002,6 +2109,17 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
           request.initialPromptIdempotencyKey,
         );
       }
+      // The initial prompt is this launch's input; whether the person typed
+      // it decides its turn's Bot memory (CAN-7385). A deferred-tools reload
+      // continuation is main's own prompt for the running turn: it writes
+      // nobody's input, and the input record from before the reload carries
+      // on unchanged to the person's next prompt.
+      if (request.initialPrompt && !options.deferredToolsReloadContinuation)
+        recordBotTerminalInput({
+          projectId: request.projectId,
+          chatId: request.chatId,
+          localPersonInput: options.fromLocalPersonWindow === true,
+        });
       const placedTerminal = await spawnPlacedManagedTerminal(
         {
           projectId: request.projectId,
@@ -2225,6 +2343,32 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     await this.settleUserInterruptedTurn(record, 'renderer-escape');
   }
 
+  /**
+   * Stops one running turn from main, as the shutdown interrupt does: only
+   * while it is still that exact turn, so a stale request never stops a
+   * newer one (CAN-4169 Deny and stop).
+   */
+  public async interruptTurn(
+    request: ClaudeTerminalInterruptRequest & { userMessageId: string },
+  ): Promise<void> {
+    const record = this.records.get(
+      runtimeKey(request.projectId, request.worktreeId, request.chatId),
+    );
+    if (
+      !record?.state.terminalId ||
+      record.state.turnState !== 'running' ||
+      this.runningTurnUserMessageId(
+        request.projectId,
+        request.worktreeId,
+        request.chatId,
+      ) !== request.userMessageId
+    ) {
+      return;
+    }
+    workerTerminal.write(record.state.terminalId, '\u001b');
+    await this.settleUserInterruptedTurn(record, 'renderer-escape');
+  }
+
   public async syncTranscriptForChat(
     request: ClaudeTerminalSyncTranscriptRequest,
   ): Promise<ClaudeTerminalSyncTranscriptResponse> {
@@ -2297,9 +2441,9 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     record.resumeHandlerUnsubscribe = undefined;
     record.approvalSession?.dispose();
     record.approvalSession = undefined;
+    record.turnCalls?.abort();
     if (record.state.terminalId) {
       this.pendingFirstOutputTerminalIds.delete(record.state.terminalId);
-      this.terminalOutputDetectionTails.delete(record.state.terminalId);
       this.recordsByTerminalId.delete(record.state.terminalId);
     }
     let settlementFailure: { error: unknown } | undefined;
@@ -2325,6 +2469,11 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     // A deferred-tools reload detaches the running turn's lease before this
     // cleanup, so whatever lease the record still holds ends with it.
     this.endPlanTurn(record);
+    // A reload continues the same turn and its Bot memory admission.
+    if (reason !== 'deferred-tools-reload') {
+      this.endBotTerminalTurn(record);
+      forgetBotTerminalInput(record);
+    }
     record.state = { ...record.state, turnState: 'cleaning_up' };
     this.emitState(record);
     if (record.state.terminalId) {
@@ -2439,6 +2588,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
           await this.markHookStateOrdered(input, occurredAt);
         } finally {
           if (record && terminalHook && !suppressPlanTerminal) {
+            this.endBotTerminalTurn(record);
             await this.settlePlanImplementation(
               record,
               record.interruptSettling || input.hookEventName === 'SessionEnd'
@@ -2458,6 +2608,53 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       })
       .catch(() => undefined);
     return pending;
+  }
+
+  /**
+   * Bot memory for a prompt the terminal just submitted (BOTS-25 phase 02c in
+   * terminal mode, R8-D02). A prompt that starts a turn records its origin;
+   * one typed while a turn runs joins it and can only withdraw the turn's
+   * memory. Returns the memory block for a turn the person at this computer
+   * started in a session that has the memory tools; a deferred-tools reload
+   * continues the same turn and keeps its origin.
+   */
+  private async admitBotTerminalPrompt(
+    record: RuntimeRecord,
+    prompt: string | undefined,
+    carriesInputMarker: boolean,
+    startsTurn: boolean,
+  ): Promise<string | undefined> {
+    if (!isBotProjectId(record.projectId)) return undefined;
+    // The reload continuation neither takes nor changes the turn's origin or
+    // the input record that carries over to the next prompt.
+    if (record.deferredToolsReloadContinuation) return undefined;
+    const target = { projectId: record.projectId, chatId: record.chatId };
+    const localPersonInput = takeBotTerminalPromptOrigin({
+      ...target,
+      carriesInputMarker,
+    });
+    if (!startsTurn) {
+      recordBotChatSteeredOrigin({ ...target, localPersonInput });
+      return undefined;
+    }
+    recordBotChatTurnOrigin({ ...target, localPersonTurn: localPersonInput });
+    if (!botChatTurnGetsMemoryBlock(target)) return undefined;
+    const memory = await import('../memory/local/prepare')
+      .then(({ prepareBotMemoryContext }) =>
+        prepareBotMemoryContext({
+          userText: stripTerminalPresentationMarker(prompt ?? ''),
+          projectId: record.projectId,
+          worktreeId: record.worktreeId,
+        }),
+      )
+      .catch(() => null);
+    return memory?.renderedBlock || undefined;
+  }
+
+  /** The chat's Bot memory admission ends with its turn (R8-D02). */
+  private endBotTerminalTurn(record: RuntimeRecord): void {
+    record.botMemoryContext = undefined;
+    endBotChatTurn({ projectId: record.projectId, chatId: record.chatId });
   }
 
   private async markHookStateOrdered(
@@ -2533,7 +2730,25 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       ) {
         for (const id of handoffsAtSend) browserHandoffs.release(id);
       }
+      // Bot memory admission follows this prompt (CAN-7385), decided before
+      // the hook answers and so before the model can call a memory tool.
+      record.botMemoryContext = await this.admitBotTerminalPrompt(
+        record,
+        getStringField(input.hookPayload, 'prompt'),
+        submittedTurnId !== undefined,
+        !record.turnCalls ||
+          record.turnCalls.signal.aborted ||
+          record.state.turnState !== 'running',
+      );
       record.approvalTurnCancelled = false;
+      if (
+        !record.turnCalls ||
+        record.turnCalls.signal.aborted ||
+        record.state.turnState !== 'running'
+      ) {
+        record.turnCalls?.abort();
+        record.turnCalls = new AbortController();
+      }
       record.codeGraphAvailableThisTurn = Boolean(
         buildCodeGraphAvailabilityPrompt(record.projectId, record.worktreeId, {
           liveAvailable: record.codeGraphToolsAdvertised === true,
@@ -2611,9 +2826,6 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     }
     if (next === 'running' && previousTurnState !== 'running') {
       this.beginPlanTurn(record);
-      if (record.state.terminalId) {
-        this.terminalOutputDetectionTails.delete(record.state.terminalId);
-      }
       if (record.deferredToolsReloadContinuation) {
         record.auditTurnOpen = true;
         record.auditUserMessageId =
@@ -3145,7 +3357,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       chatId: record.chatId,
       provider: 'claude',
       modelSource: 'claude-managed',
-      executionHarness: 'claude',
+      executionHarness: CLAUDE_TERMINAL_EXECUTION_HARNESS,
       sdkSessionId: record.state.sdkSessionId,
       originalUserText: promptText ?? '',
       submittedText: promptText ?? '',
@@ -3854,6 +4066,21 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       hookEventName: body.hookEventName,
       hookPayload: body.hookPayload,
     });
+    // A Bot chat's memory block for the prompt just submitted (CAN-7385).
+    // Bot chats run App Advisor terminals, which never carry the Ledger hint.
+    const botMemoryContext =
+      body.hookEventName === 'UserPromptSubmit'
+        ? record?.botMemoryContext
+        : undefined;
+    if (record && botMemoryContext !== undefined) {
+      record.botMemoryContext = undefined;
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'UserPromptSubmit',
+          additionalContext: botMemoryContext,
+        },
+      };
+    }
     if (ledgerHint) {
       const hint = await ledgerHint;
       return hint
@@ -4102,10 +4329,18 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     };
   }
 
+  /**
+   * Status arrives byte-free (CAN-8071): the terminal port reports first
+   * output and the interrupt line, from the daemon's events stream or from
+   * an in-process terminal's own output, so no output reaches this service.
+   */
   private handleTerminalEvent(event: WorkerTerminalEvent): void {
-    if (event.type === 'output') {
-      this.handleFirstTerminalOutput(event.payload);
-      this.handleTerminalOutputForInterruptedTurn(event.payload);
+    if (event.type === 'firstOutput') {
+      this.noteFirstTerminalOutput(event.payload.terminalId);
+      return;
+    }
+    if (event.type === 'interruptHint') {
+      this.handleTerminalInterruptHint(event.payload);
       return;
     }
     if (event.type === 'runningChanged') {
@@ -4115,7 +4350,6 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     if (event.type !== 'exit') return;
     const payload = event.payload;
     this.pendingFirstOutputTerminalIds.delete(payload.terminalId);
-    this.terminalOutputDetectionTails.delete(payload.terminalId);
     const record = this.recordsByTerminalId.get(payload.terminalId);
     if (!record) return;
     if (
@@ -4160,6 +4394,8 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       'Claude Code terminal process exited mid-turn.',
     );
     this.endPlanTurn(record);
+    this.endBotTerminalTurn(record);
+    forgetBotTerminalInput(record);
     record.state = { ...record.state, turnState: 'exited' };
     this.recordDiagnostic(record, 'claude_terminal_process_exit', {
       turnActive: false,
@@ -4175,6 +4411,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     record.ledgerTools = undefined;
     record.approvalSession?.dispose();
     record.approvalSession = undefined;
+    record.turnCalls?.abort();
     const key = runtimeKey(record.projectId, record.worktreeId, record.chatId);
     this.clearIdleTtl(key);
     void this.removeRuntimeArtifacts(record, 'manual').catch((error) => {
@@ -4253,12 +4490,8 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       });
       return;
     }
-    if (workerTerminal.replayText(terminalId))
+    if (workerTerminal.hasOutput(terminalId))
       this.noteFirstTerminalOutput(terminalId);
-  }
-
-  private handleFirstTerminalOutput(payload: TerminalOutputEvent): void {
-    this.noteFirstTerminalOutput(payload.terminalId);
   }
 
   private noteFirstTerminalOutput(terminalId: string): void {
@@ -4308,21 +4541,14 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     });
   }
 
-  private handleTerminalOutputForInterruptedTurn(
-    payload: TerminalOutputEvent,
-  ): void {
+  /**
+   * The CLI printed its user-interrupted status line (Q-D). A hint fires
+   * once per match whatever the turn's state, so only a running turn
+   * settles.
+   */
+  private handleTerminalInterruptHint(payload: TerminalStatusTarget): void {
     const record = this.recordsByTerminalId.get(payload.terminalId);
     if (!record || record.state.turnState !== 'running') {
-      return;
-    }
-    const chunk = Buffer.from(payload.data).toString('utf8');
-    const previousTail =
-      this.terminalOutputDetectionTails.get(payload.terminalId) ?? '';
-    const nextTail = `${previousTail}${chunk}`.slice(
-      -TERMINAL_OUTPUT_INTERRUPTION_DETECTION_TAIL_CHARS,
-    );
-    this.terminalOutputDetectionTails.set(payload.terminalId, nextTail);
-    if (!terminalOutputIndicatesUserInterruptedTurn(nextTail)) {
       return;
     }
     void this.settleUserInterruptedTurn(record, 'terminal-output').catch(
@@ -4344,6 +4570,8 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     record.interruptSettling = true;
     record.approvalTurnCancelled = true;
     record.approvalSession?.invalidatePending?.();
+    record.turnCalls?.abort();
+    this.endBotTerminalTurn(record);
     try {
       const interruptedAt = Date.now();
       await this.settlePlanImplementation(record, 'cancelled');
@@ -4413,9 +4641,6 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         'interrupted',
         'Claude Code turn interrupted by user.',
       );
-      if (record.state.terminalId) {
-        this.terminalOutputDetectionTails.delete(record.state.terminalId);
-      }
       record.state = {
         ...record.state,
         turnState: 'idle',

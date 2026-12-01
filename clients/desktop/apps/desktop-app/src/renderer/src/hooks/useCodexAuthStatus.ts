@@ -40,7 +40,12 @@ export function invalidateCodexAuthStatusCache(): void {
 
 export function useCodexAuthStatus(
   refreshKey: number = 0,
+  options: {
+    /** Off: no status read is started (a fresh cached one still shows). */
+    enabled?: boolean;
+  } = {},
 ): AgentProviderAuthStatus | null {
+  const enabled = options.enabled !== false;
   const [status, setStatus] = useState<AgentProviderAuthStatus | null>(
     readFreshCachedStatus,
   );
@@ -59,6 +64,7 @@ export function useCodexAuthStatus(
   }, []);
 
   useEffect(() => {
+    if (!enabled) return undefined;
     let cancelled = false;
     const refreshKeyChanged = refreshKey !== lastRefreshKeyRef.current;
     const cacheInvalidated = observedCacheEpoch !== lastCacheEpochRef.current;
@@ -129,7 +135,7 @@ export function useCodexAuthStatus(
     return (): void => {
       cancelled = true;
     };
-  }, [observedCacheEpoch, refreshKey]);
+  }, [enabled, observedCacheEpoch, refreshKey]);
 
   return status;
 }

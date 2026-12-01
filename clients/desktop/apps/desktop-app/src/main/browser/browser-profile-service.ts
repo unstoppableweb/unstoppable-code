@@ -8,7 +8,6 @@ import { lstat, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { app, session, type Session } from 'electron';
 import {
-  browserTaskScopeTuple,
   type BrowserProfileBinding,
   isBrowserProfileSelection,
   type BrowserProfileSelection,
@@ -18,16 +17,18 @@ import {
   type BrowserTaskSlot,
 } from '@canopy/protocol/browser-profiles';
 import { BrowserProfileRepository } from '@canopy/desktop-shared/node/browser-profiles/repository';
+import { uniquelyOwnedLegacyPartition } from '@canopy/desktop-shared/node/browser-profiles/lifecycle';
 import { errorCode } from '@canopy/desktop-shared/node/browser-profiles/storage';
+import { sameBrowserTaskOwner } from '@canopy/desktop-shared/node/browser-profiles/scope-references';
 import {
   browserTaskOwnerIds,
   legacyBrowserPartition,
-  legacyBrowserPartitionOwners,
   resolveBrowserTaskOwner,
   type BrowserTaskOwner,
 } from '@canopy/desktop-shared/node/browser-profiles/owners';
 import type { BrowserSessionSnapshot } from '@canopy/execution-engine/types/browser';
 import { getDataDir, getWorkspaceWorktreeDir } from '../lib/paths';
+import { readWorktreeStagedGitQuarantine } from './staged-git-quarantine';
 
 export interface BrowserProfileOpenContext {
   selection?: BrowserProfileSelection;
@@ -155,8 +156,10 @@ export class BrowserProfileService implements BrowserProfileAuthority {
         ids.projectId,
         ids.worktreeId,
       );
+      const currentIds = owner ? browserTaskOwnerIds(owner.scope) : ids;
       if (!owner || owner.createdAt !== slot.ownerCreatedAt) {
         const operationId = slot.retirementOperationId ?? randomUUID();
+        // Preserve the slot's saved scope in the retirement journal.
         if (slot.lifecycle === 'active')
           await this.repository.prepareRetirement(
             slot.scope,
@@ -190,14 +193,12 @@ export class BrowserProfileService implements BrowserProfileAuthority {
           }
         }
         if (slot.scope.kind === 'worktree') {
-          // Defer the heavy Git/archive module until retirement recovery actually
-          // needs to inspect a staged worktree quarantine.
-          const { readArchivedGitStagedDescriptor } =
-            await import('../lib/archived-container-git');
-          const staged = await readArchivedGitStagedDescriptor(
-            ids.projectId,
-            ids.worktreeId,
+          const staged = await readWorktreeStagedGitQuarantine(
+            currentIds.projectId,
+            currentIds.worktreeId,
+            slot.ownerCreatedAt,
           );
+          if (staged === 'unresolved') continue;
           if (staged?.teardown?.phase === 'verified') {
             await this.repository.commitRetirement(slot.retirementOperationId, {
               kind: 'git_quarantine',
@@ -212,7 +213,12 @@ export class BrowserProfileService implements BrowserProfileAuthority {
           // tasks must not inherit this owner's uncertainty.
           if (staged?.teardown) continue;
           try {
-            await lstat(getWorkspaceWorktreeDir(ids.projectId, ids.worktreeId));
+            await lstat(
+              getWorkspaceWorktreeDir(
+                currentIds.projectId,
+                currentIds.worktreeId,
+              ),
+            );
           } catch {
             continue;
           }
@@ -225,20 +231,7 @@ export class BrowserProfileService implements BrowserProfileAuthority {
   async legacyPartitionForOwner(
     owner: BrowserTaskOwner,
   ): Promise<string | undefined> {
-    const partition = legacyBrowserPartition(owner.projectId, owner.worktreeId);
-    const owners = new Set(
-      (await legacyBrowserPartitionOwners(this.dataRoot, partition)).map(
-        (entry) => browserTaskScopeTuple(entry.scope),
-      ),
-    );
-    for (const slot of await this.repository.listTaskSlots()) {
-      const ids = browserTaskOwnerIds(slot.scope);
-      if (legacyBrowserPartition(ids.projectId, ids.worktreeId) === partition)
-        owners.add(browserTaskScopeTuple(slot.scope));
-    }
-    return owners.size === 1 && owners.has(browserTaskScopeTuple(owner.scope))
-      ? partition
-      : undefined;
+    return uniquelyOwnedLegacyPartition(this.repository, this.dataRoot, owner);
   }
 
   async resolve(
@@ -311,8 +304,7 @@ export class BrowserProfileService implements BrowserProfileAuthority {
       if (
         profile.owner.kind === 'task' &&
         (profile.owner.taskIncarnationId !== slot.incarnationId ||
-          browserTaskScopeTuple(profile.owner.taskScope) !==
-            browserTaskScopeTuple(owner.scope))
+          !sameBrowserTaskOwner(profile.owner.taskScope, owner.scope))
       )
         throw new BrowserProfileError(
           'scope_unresolved',
@@ -343,7 +335,10 @@ export class BrowserProfileService implements BrowserProfileAuthority {
           slot.lifecycle === 'active' &&
           slot.ownerCreatedAt === owner.createdAt)
       ) {
-        const partition = legacyBrowserPartition(projectId, worktreeId);
+        const partition = legacyBrowserPartition(
+          owner.projectId,
+          owner.worktreeId,
+        );
         try {
           const stats = await lstat(this.nativePath(partition));
           if (!stats.isDirectory() || stats.isSymbolicLink())

@@ -1,6 +1,11 @@
 import { isAbsolute } from 'node:path';
 import { isProjectStartPage } from '@canopy/protocol/start-page';
+import type {
+  W5CaptureFile,
+  W5FileImage,
+} from '../w5/commit-log/capture-contract';
 import type { W5RecordImageReaders } from '../w5/record-image-repositories';
+import type { WorkspaceIndexStoredSnapshot } from '../w5/workspace-index-repository';
 import type { WorkspaceManifestRead } from '../w5/workspace-manifest-repository';
 import { readW5ManifestView } from '../w5/workspace-metadata/manifest-edit';
 import type {
@@ -21,7 +26,7 @@ import {
 
 /*
  * The projection's read port over W5 record images alone (CAN-7239). It
- * decides what W5 data can: an unreadable manifest's fallback, a code
+ * decides what W5 data can: an unreadable manifest's direct-read fallback, a
  * workspace left out for an unreadable manifest or a single-repo without an
  * absolute `repoPath`, unreadable entries and rows. What only Electron main
  * decides stays out: RR1 tombstones, the source overlay's repositories
@@ -77,11 +82,15 @@ export function w5CoreWorkspaceManifestRead(
   };
 }
 
+/** A list row always has its display name; a stored outcome may not. */
+type CoreWorktreeListRow = CoreWorktreeRow & { readonly displayName: string };
+
 /** Optional fields of the wrong JSON type read as unset. */
-function readRow(row: W5WorktreeListReadRow): CoreWorktreeRow {
+function readRow(row: W5WorktreeListReadRow): CoreWorktreeListRow {
   const { label, healthIssue, setupPhase, trackedBaseBranch } = row;
   return {
-    id: row.id,
+    uuid: row.uuid,
+    displayName: row.displayName,
     branchName: row.branchName,
     createdAt: row.createdAt,
     ...(typeof label === 'string' && { label }),
@@ -93,7 +102,7 @@ function readRow(row: W5WorktreeListReadRow): CoreWorktreeRow {
 }
 
 function worktreeListRead(
-  read: WorktreeListRead<CoreWorktreeRow>,
+  read: WorktreeListRead<CoreWorktreeListRow>,
 ): CoreWorktreeListRead {
   return read.authority === 'ok'
     ? {
@@ -113,20 +122,91 @@ function overlaySource(
     : manifest.sourceRepoPath;
 }
 
+/** The frozen images a read view serves, so a parse of one is made once. */
+export interface CoreWorkspaceW5ReadImages {
+  /** The frozen image a read of `file` returns; undefined reads it unmemoized. */
+  image(file: W5CaptureFile): W5FileImage | undefined;
+  /** Each parse the memo could not answer. */
+  onParse?(): void;
+}
+
+type StoredIndex = WorkspaceIndexStoredSnapshot<
+  WorkspaceIndexReadEntry<string>
+>;
+
+// Keyed by frozen image: a cache-served view serves the same images again.
+// The readers' policies are fixed in this module, so the image alone keys them.
+const indexMemo = new WeakMap<W5FileImage, Promise<StoredIndex>>();
+const manifestMemo = new WeakMap<W5FileImage, Promise<WorkspaceManifestRead>>();
+const worktreesMemo = new WeakMap<
+  W5FileImage,
+  Promise<WorktreeListRead<CoreWorktreeListRow>>
+>();
+
+/** Shared parses are read-only: a projection that edits one throws. */
+function deepFreeze(value: unknown): void {
+  if (typeof value !== 'object' || value === null || Object.isFrozen(value))
+    return;
+  Object.freeze(value);
+  for (const child of Object.values(value)) deepFreeze(child);
+}
+
+async function memoized<T>(
+  memo: WeakMap<W5FileImage, Promise<T>>,
+  images: CoreWorkspaceW5ReadImages | undefined,
+  file: W5CaptureFile,
+  read: () => Promise<T>,
+): Promise<T> {
+  const image = images?.image(file);
+  if (!image || !Object.isFrozen(image)) return read();
+  let value = memo.get(image);
+  if (!value) {
+    images?.onParse?.();
+    value = read().then((result) => {
+      deepFreeze(result);
+      return result;
+    });
+    memo.set(image, value);
+    void value.catch(() => memo.delete(image));
+  }
+  return value;
+}
+
 export function createW5CoreWorkspaceProjectionReads(
   readers: W5RecordImageReaders,
+  images?: CoreWorkspaceW5ReadImages,
 ): CoreWorkspaceProjectionReads {
-  const index = readers.index(normalizeCoreWorkspaceActivitySectionOrder);
+  const indexReader = readers.index(normalizeCoreWorkspaceActivitySectionOrder);
   const manifests = readers.manifest();
-  const worktrees = readers.worktrees<CoreWorktreeRow>(readRow);
+  const worktrees = readers.worktrees<CoreWorktreeListRow>(readRow);
+  const index = {
+    readStored: (): Promise<StoredIndex> =>
+      memoized(indexMemo, images, { kind: 'index' }, () =>
+        indexReader.readStored(),
+      ),
+  };
   const readManifest = async (
     workspaceId: string,
   ): Promise<ReturnType<typeof w5CoreWorkspaceManifestRead>> =>
-    w5CoreWorkspaceManifestRead(await manifests.read(workspaceId));
+    w5CoreWorkspaceManifestRead(
+      await memoized(
+        manifestMemo,
+        images,
+        { kind: 'manifest', workspaceId },
+        () => manifests.read(workspaceId),
+      ),
+    );
   const readWorktrees = async (
     workspaceId: string,
   ): Promise<CoreWorktreeListRead> =>
-    worktreeListRead(await worktrees.read(workspaceId));
+    worktreeListRead(
+      await memoized(
+        worktreesMemo,
+        images,
+        { kind: 'worktrees', workspaceId },
+        () => worktrees.read(workspaceId),
+      ),
+    );
 
   /** Null for a workspace a listing leaves out. */
   async function sidebarWorkspace(
@@ -137,15 +217,12 @@ export function createW5CoreWorkspaceProjectionReads(
       readManifest(entry.id),
       entry.type === 'cowork' ? undefined : readWorktrees(entry.id),
     ]);
-    if (entry.type !== 'cowork') {
-      // A code workspace is never built from the default configuration.
-      if (manifest.authority === 'unreadable') return null;
-      if (
-        entry.type === 'single-repo' &&
-        (!manifest.repoPath || !isAbsolute(manifest.repoPath))
-      )
-        return null;
-    }
+    if (manifest.authority === 'unreadable') return null;
+    if (
+      entry.type === 'single-repo' &&
+      (!manifest.repoPath || !isAbsolute(manifest.repoPath))
+    )
+      return null;
     const sourceRepoPath = overlaySource(manifest);
     return {
       index: entry,

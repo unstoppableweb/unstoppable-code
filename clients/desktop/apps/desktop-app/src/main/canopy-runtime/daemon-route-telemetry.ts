@@ -23,8 +23,9 @@ export const DAEMON_ROUTE_REASONS = {
   // Eligible local window branch lists, health checks and changed files
   // (CAN-4729). Changed files only: `version_skew`, an older daemon build
   // refused the diff revision; `object_missing`, the daemon would not fetch an
-  // object, and `read_timed_out`, a daemon read hit its Git host's request
-  // deadline, so main listed in process once.
+  // object, `read_timed_out`, a daemon read hit its Git host's request
+  // deadline, and `too_large`, the answer passed the daemon's 48 MiB cap, so
+  // main listed in process once.
   git_reads: [
     'served',
     ...SELECTION_REASONS,
@@ -32,6 +33,7 @@ export const DAEMON_ROUTE_REASONS = {
     'version_skew',
     'object_missing',
     'read_timed_out',
+    'too_large',
   ],
   scripts: [
     'served',
@@ -87,6 +89,7 @@ export const DAEMON_ROUTE_REASONS = {
     'managed_kind',
     'remote_bridge',
     'not_restorable',
+    'legacy_id',
   ],
   code_graph: [
     'served',

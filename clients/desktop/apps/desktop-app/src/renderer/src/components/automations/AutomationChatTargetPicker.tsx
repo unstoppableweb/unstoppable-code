@@ -22,6 +22,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { CHAT_UNIT_LABEL, WORKTREE_UNIT_LABEL } from '@canopy/protocol';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
 import { getWorktreeBranchDisplayName } from '@/lib/worktreeDisplayName';
@@ -40,6 +41,11 @@ import {
 } from './resolveAutomationRunDestination';
 import type { WorktreeSessionTarget } from './worktreeSessionPrompt';
 import { ErrorBanner } from '@canopy/ui-shared/components';
+
+/** A positional worktree or Work Entry key (`positionalIds`). */
+const CONTAINER_KEY = 'container:';
+/** The key of a selected container that isn't listed (yet, or any more). */
+const CONTAINER_KEY_UNLISTED = 'container:selected';
 
 export const AUTOMATION_CHAT_TARGET_UNAVAILABLE_ERROR =
   'That chat is no longer available. Pick another destination.';
@@ -80,6 +86,17 @@ export interface AutomationChatTargetPickerProps {
   onChange: (next: WorktreeSessionTarget | undefined) => void;
   /** Reports whether the current selection resolves to a live, writable chat. */
   onStatusChange?: (status: AutomationChatTargetStatus) => void;
+  /** Lists the container's chats; off, only the container is picked. */
+  showChat?: boolean;
+  /** Offers "New chat" among the chats (`chatId: ''`). */
+  offerNewChat?: boolean;
+  /**
+   * Lists worktrees and Work Entries by position rather than by id: an id
+   * can carry a branch name, and the picker writes ids into the page.
+   */
+  positionalIds?: boolean;
+  /** Says what a run does with the chosen chat (the automation form's copy). */
+  showSummary?: boolean;
 }
 
 /**
@@ -117,6 +134,10 @@ export function AutomationChatTargetPicker({
   ownerDocument,
   onChange,
   onStatusChange,
+  showChat = true,
+  offerNewChat = true,
+  positionalIds = false,
+  showSummary = true,
 }: AutomationChatTargetPickerProps): JSX.Element {
   const projects = useProjectsStore((state) => state.projects);
   // Default Bot only: this picker opens chats through the singleton Bot destination.
@@ -154,10 +175,10 @@ export function AutomationChatTargetPicker({
       }
       setContainers(
         project.worktrees.map((worktree) => ({
-          id: worktree.id,
+          id: worktree.uuid,
           label: getWorktreeBranchDisplayName({
             rawBranch: worktree.branchName,
-            worktreeId: worktree.id,
+            worktreeName: worktreeNameOf(worktree),
             hasMultipleBranches: false,
             getBranchDisplayName: (branchName) => branchName,
           }),
@@ -243,8 +264,22 @@ export function AutomationChatTargetPicker({
     onStatusChange?.(status);
   }, [onStatusChange, selectedChatId, selectedContainerId, status]);
 
+  const containerKey = (id: string): string => {
+    if (!positionalIds || id === '') return id;
+    const index = (containers ?? []).findIndex((option) => option.id === id);
+    return index < 0
+      ? CONTAINER_KEY_UNLISTED
+      : `${CONTAINER_KEY}${String(index)}`;
+  };
   const handleContainerChange = useCallback(
-    (nextId: string): void => {
+    (key: string): void => {
+      const nextId = !positionalIds
+        ? key
+        : key === CONTAINER_KEY_UNLISTED
+          ? selectedContainerId
+          : key.startsWith(CONTAINER_KEY)
+            ? (containers?.[Number(key.slice(CONTAINER_KEY.length))]?.id ?? '')
+            : key;
       if (!nextId) {
         onChange(undefined);
         return;
@@ -260,7 +295,14 @@ export function AutomationChatTargetPicker({
         ...(label ? { worktreeName: label } : {}),
       });
     },
-    [containers, onChange, workspaceId, workspaceName],
+    [
+      containers,
+      onChange,
+      positionalIds,
+      selectedContainerId,
+      workspaceId,
+      workspaceName,
+    ],
   );
 
   const handleChatChange = useCallback(
@@ -298,17 +340,20 @@ export function AutomationChatTargetPicker({
           const select = (
             <SearchableSelect
               id={control.id}
-              value={selectedContainerId}
+              value={containerKey(selectedContainerId)}
               ownerDocument={ownerDocument}
+              // Worktree and Work Entry titles are user-authored.
               options={(containers ?? []).map((option) => ({
-                id: option.id,
+                id: containerKey(option.id),
                 label: option.label,
+                maskInReplay: true,
               }))}
               selectedFallback={
                 selectedContainerId
                   ? {
-                      id: selectedContainerId,
+                      id: containerKey(selectedContainerId),
                       label: value?.worktreeName || selectedContainerId,
+                      maskInReplay: true,
                     }
                   : undefined
               }
@@ -341,46 +386,53 @@ export function AutomationChatTargetPicker({
           );
         }}
       </FormField>
-      <FormField label={CHAT_UNIT_LABEL}>
-        {(control) => (
-          <SearchableSelect
-            id={control.id}
-            value={selectedChatId}
-            ownerDocument={ownerDocument}
-            options={(chats ?? []).map((option) => ({
-              id: option.id,
-              label: option.label,
-            }))}
-            selectedFallback={
-              selectedChatId
-                ? {
-                    id: selectedChatId,
-                    label: value?.chatTitle || selectedChatId,
-                  }
-                : undefined
-            }
-            onChange={handleChatChange}
-            emptyOption={
-              selectedContainerId
-                ? {
-                    id: '',
-                    label: AUTOMATION_NEW_CHAT_TARGET_LABEL,
-                    subtitle: `Start a new ${CHAT_UNIT_LABEL.toLowerCase()} each run`,
-                  }
-                : undefined
-            }
-            placeholder={
-              !selectedContainerId
-                ? `Select a ${containerLabel.toLowerCase()} first`
-                : AUTOMATION_NEW_CHAT_TARGET_LABEL
-            }
-            searchPlaceholder={`Search ${CHAT_UNIT_LABEL.toLowerCase()}s`}
-            emptyListMessage="No matches"
-            disabled={!selectedContainerId}
-            testId="automations-form-chat-target-chat"
-          />
-        )}
-      </FormField>
+      {showChat ? (
+        <FormField label={CHAT_UNIT_LABEL}>
+          {(control) => (
+            <SearchableSelect
+              id={control.id}
+              value={selectedChatId}
+              ownerDocument={ownerDocument}
+              // Chat titles are user-authored.
+              options={(chats ?? []).map((option) => ({
+                id: option.id,
+                label: option.label,
+                maskInReplay: true,
+              }))}
+              selectedFallback={
+                selectedChatId
+                  ? {
+                      id: selectedChatId,
+                      label: value?.chatTitle || selectedChatId,
+                      maskInReplay: true,
+                    }
+                  : undefined
+              }
+              onChange={handleChatChange}
+              emptyOption={
+                selectedContainerId && offerNewChat
+                  ? {
+                      id: '',
+                      label: AUTOMATION_NEW_CHAT_TARGET_LABEL,
+                      subtitle: `Start a new ${CHAT_UNIT_LABEL.toLowerCase()} each run`,
+                    }
+                  : undefined
+              }
+              placeholder={
+                !selectedContainerId
+                  ? `Select a ${containerLabel.toLowerCase()} first`
+                  : offerNewChat
+                    ? AUTOMATION_NEW_CHAT_TARGET_LABEL
+                    : `Select a ${CHAT_UNIT_LABEL.toLowerCase()}`
+              }
+              searchPlaceholder={`Search ${CHAT_UNIT_LABEL.toLowerCase()}s`}
+              emptyListMessage="No matches"
+              disabled={!selectedContainerId}
+              testId="automations-form-chat-target-chat"
+            />
+          )}
+        </FormField>
+      ) : null}
       {complete && !isNewChat && !unavailable ? (
         <div className="flex flex-col text-xs gap-1">
           <Button
@@ -429,7 +481,7 @@ export function AutomationChatTargetPicker({
           error={AUTOMATION_CHAT_TARGET_UNAVAILABLE_ERROR}
           testId="automations-form-chat-target-unavailable"
         />
-      ) : complete && isNewChat ? (
+      ) : !showSummary ? null : complete && isNewChat ? (
         <p className="text-2xs fg-secondary">
           Each run starts a new {CHAT_UNIT_LABEL.toLowerCase()} in this{' '}
           {containerLabel.toLowerCase()}.

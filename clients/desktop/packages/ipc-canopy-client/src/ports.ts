@@ -163,6 +163,20 @@ export interface IpcCanopyClientPorts {
    * Orchestrator operations are refused.
    */
   readonly appAdvisorTransport?: RemoteIpcTransport;
+  /**
+   * Whether the computer's open session announced Bot targets
+   * (`features.bots`, CAN-7400), read at call time: the client is created
+   * before its session opens. `supported` lets an Orchestrator operation
+   * name a custom Bot, routed to that Bot's project; anything else, or an
+   * absent port, keeps the default Bot only.
+   */
+  readonly botsSupport?: () => 'supported' | 'unsupported' | 'unknown';
+  /**
+   * Whether the computer's open session announced Archive and Unarchive of a
+   * custom Bot (`features.botsArchive`, CAN-8299), read at call time.
+   * Anything but `supported`, or an absent port, sends no archive request.
+   */
+  readonly botsArchiveSupport?: () => 'supported' | 'unsupported' | 'unknown';
   /** Sibling slices served by the host. Absent members stay unset. */
   readonly transcripts?: TranscriptReadClient;
   /**

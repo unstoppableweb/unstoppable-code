@@ -79,6 +79,26 @@ export function mergeChatPluginSelections(
 }
 
 /**
+ * `next` with `saved`'s MCP HTTP auth preferences when `next` leaves them
+ * out (CAN-7868). A selection that names them, even as an empty list,
+ * replaces them. A hosted or paired controller's selections can't carry
+ * them, so without this any change it made would drop this computer's
+ * per-server routes. As in the chat plugins modal, a route stays until it
+ * is changed in MCP settings, whether or not its server stays selected.
+ */
+export function withSavedMcpHttpAuthPreferences(
+  next: ChatTabPluginSelections,
+  saved: ChatTabPluginSelections | undefined,
+): ChatTabPluginSelections {
+  if (
+    next.mcpHttpAuthPreferences !== undefined ||
+    !saved?.mcpHttpAuthPreferences?.length
+  )
+    return next;
+  return { ...next, mcpHttpAuthPreferences: saved.mcpHttpAuthPreferences };
+}
+
+/**
  * Additively merge a deferred-tools reload's additions into a chat's current
  * selections (nothing is removed; MCP HTTP auth preferences come from `base`),
  * then apply the pipeline editor's required skill for that chat.

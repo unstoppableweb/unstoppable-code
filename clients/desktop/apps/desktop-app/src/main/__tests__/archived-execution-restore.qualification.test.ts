@@ -179,7 +179,8 @@ describe('archived-containers:restore execution qualification', () => {
     jest.mocked(readArchivedContainerManifest).mockResolvedValue(manifest);
     jest.mocked(readWorkspaceWorktrees).mockResolvedValue([
       {
-        id: 'restored-1',
+        uuid: 'restored-1',
+        displayName: 'restored-1',
         branchName: 'restored-branch',
         createdAt: '2026-07-22T00:00:00.000Z',
       },

@@ -166,6 +166,47 @@ export class McpConfigRepository {
   }
 
   /**
+   * Finish an ordinary removal whose server file is already gone. The server
+   * lease fences same-ID recreation while the stale index row is removed.
+   */
+  reconcileAbsent(
+    id: string,
+    finalize?: () => Promise<void>,
+    validateCurrent?: () => Promise<void>,
+  ): Promise<boolean> {
+    validateMcpRemovalId(id);
+    return this.withServerMutation(id, async () => {
+      await validateCurrent?.();
+      const absent = await this.withDiskMutation(async () => {
+        this.assertAdmission();
+        const server = requireMutableState(
+          'server',
+          classifyServerDocument(await this.readServerDocument(id), id),
+        );
+        if (server) return false;
+        const index = requireMutableState(
+          'index',
+          classifyIndexDocument(await this.readIndexDocument()),
+        );
+        if (index?.index.servers.some((row) => row.id === id)) {
+          await validateCurrent?.();
+          this.assertAdmission();
+          await this.writeText(
+            this.paths.index(),
+            filteredMcpRemovalIndex(index, id),
+          );
+        }
+        return true;
+      });
+      if (absent) {
+        await validateCurrent?.();
+        await finalize?.();
+      }
+      return absent;
+    });
+  }
+
+  /**
    * An absent index is empty only when no other server definition remains;
    * the target's own file is rewritten and indexed by this save.
    */
@@ -285,12 +326,14 @@ export class McpConfigRepository {
   removePrepared(
     plan: McpRemovalPlan,
     observe: RemoveStepObserver = unobserved,
+    validateCurrent?: () => Promise<void>,
   ): Promise<void> {
     return this.withDiskMutation(async () => {
       const latest = await this.readRemovalPlan(plan.serverId);
       assertMcpRemovalUnchanged(plan, latest);
       if (!sameMcpRemovalLeaf(plan.source, latest.source))
         throw new McpRemovalRefusedError('state_changed');
+      await validateCurrent?.();
       this.requireRemovalHost().assertAdmission();
       await observe('serverUnlink', async () => {
         try {
@@ -301,9 +344,10 @@ export class McpConfigRepository {
       });
       const indexText = latest.indexText;
       if (indexText !== null)
-        await observe('indexUpdate', () => {
+        await observe('indexUpdate', async () => {
+          await validateCurrent?.();
           this.requireRemovalHost().assertAdmission();
-          return this.writeText(this.paths.index(), indexText);
+          await this.writeText(this.paths.index(), indexText);
         });
     });
   }
@@ -450,11 +494,13 @@ export class McpConfigRepository {
   takeRemovalCustody(
     id: string,
     recoveryId: string,
+    validateCurrent?: () => Promise<void>,
   ): Promise<McpRemovalReceipt> {
     return this.withDiskMutation(() =>
       new McpConfigRemovalEvidence(this.requireRemovalHost()).takeCustody(
         id,
         recoveryId,
+        validateCurrent,
       ),
     );
   }
@@ -504,17 +550,19 @@ export class McpConfigRepository {
   confirmRemovalCredentials(
     id: string,
     recoveryId: string,
+    validateCurrent?: () => Promise<void>,
   ): Promise<McpRemovalReceipt> {
     return this.withDiskMutation(() =>
       new McpConfigRemovalEvidence(
         this.requireRemovalHost(),
-      ).confirmCredentials(id, recoveryId),
+      ).confirmCredentials(id, recoveryId, validateCurrent),
     );
   }
 
   reconcileRemovalIndex(
     id: string,
     recoveryId: string,
+    validateCurrent?: () => Promise<void>,
   ): Promise<McpRemovalReceipt> {
     return this.withDiskMutation(async () => {
       const host = this.requireRemovalHost();
@@ -527,10 +575,16 @@ export class McpConfigRepository {
       if (index.kind === 'valid') {
         const text = filteredMcpRemovalIndex(index.value, id);
         await evidence.assertRemoved(id, recoveryId);
+        await validateCurrent?.();
         host.assertAdmission();
         if (index.value.index.servers.some((row) => row.id === id))
           await this.writeText(this.paths.index(), text);
-        return evidence.confirmIndex(id, recoveryId, 'complete');
+        return evidence.confirmIndex(
+          id,
+          recoveryId,
+          'complete',
+          validateCurrent,
+        );
       }
       // Mike q-11(a): quarantine only, never reconstruct/reset a shared index.
       const complete =
@@ -540,6 +594,7 @@ export class McpConfigRepository {
         id,
         recoveryId,
         complete ? 'complete' : 'unresolved',
+        validateCurrent,
       );
     });
   }
@@ -554,6 +609,8 @@ export class McpConfigRepository {
       server: McpServerData;
       entry: McpServerIndexEntry;
     },
+    validateCurrent?: () => Promise<void>,
+    options: { indexOnly?: boolean } = {},
   ): Promise<McpServerFile> {
     return this.withDiskMutation(async () => {
       this.assertAdmission();
@@ -573,8 +630,12 @@ export class McpConfigRepository {
         id,
       );
       const indexText = serializeIndexOutput(overlayIndexEntry(index, entry));
-      this.assertAdmission();
-      await this.writeText(this.paths.server(id), output.text);
+      if (!options.indexOnly) {
+        await validateCurrent?.();
+        this.assertAdmission();
+        await this.writeText(this.paths.server(id), output.text);
+      }
+      await validateCurrent?.();
       this.assertAdmission();
       await this.writeText(this.paths.index(), indexText);
       return output.file;

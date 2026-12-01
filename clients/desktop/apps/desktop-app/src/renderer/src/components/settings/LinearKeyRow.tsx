@@ -4,7 +4,7 @@ import { unknownSecureStorageFailure } from '@/lib/secureStorageNotice';
 import {
   Button,
   Notice,
-  ProviderStatusDot,
+  SettingsMarkLabel,
   StatusLabel,
   TextLink,
 } from '@canopy/ui-shared/components';
@@ -38,9 +38,10 @@ const TOKEN_SAVE_DEBOUNCE_MS = 600;
 let linearTokenWriteQueue: Promise<void> = Promise.resolve();
 
 /**
- * The Linear API key row: the saved key, its validation status, and the
- * secure-storage notices. Returns a bare `SettingsRow`, so the caller places
- * it in a group (the legacy Accounts tab) or a card (hosted Integrations).
+ * The Linear API key row: the Linear mark and name over its state in words
+ * (no status dot), the saved key, and the secure-storage notices. Returns a
+ * bare `SettingsRow`, so the caller places it in a group (Connections, the
+ * legacy Accounts tab).
  */
 export function LinearKeyRow(): JSX.Element {
   const [linearValue, setLinearValue] = useState('');
@@ -173,15 +174,13 @@ export function LinearKeyRow(): JSX.Element {
       if (linearSaveTimer.current) {
         clearTimeout(linearSaveTimer.current);
         linearSaveTimer.current = null;
-        const token = latestLinearRef.current;
-        const queued = linearTokenWriteQueue.then(async () => {
-          const result = await window.api.saveLinearToken(token);
-          if (result.success) notifyLinearConnectionChanged();
-        });
-        linearTokenWriteQueue = queued.catch(() => undefined);
+        // The same save the timer would have made: it joins the write queue
+        // before this returns, and settles the row (which a hidden Settings
+        // page keeps) when it answers.
+        void commitLinearCredential(latestLinearRef.current);
       }
     };
-  }, []);
+  }, [commitLinearCredential]);
 
   function handleLinearChange(e: React.ChangeEvent<HTMLInputElement>): void {
     const next = e.target.value;
@@ -214,14 +213,10 @@ export function LinearKeyRow(): JSX.Element {
     ) : (
       'API key is valid.'
     );
-  } else {
+  } else if (linearStatus) {
     linearHint = (
       <>
-        {linearStatus ? (
-          <StatusLabel>{linearStatus.error || 'Invalid API key.'}</StatusLabel>
-        ) : (
-          'Optional.'
-        )}{' '}
+        <StatusLabel>{linearStatus.error || 'Invalid API key.'}</StatusLabel>{' '}
         Create a personal API key in{' '}
         <TextLink
           href="https://linear.app/settings/account/security/api-keys"
@@ -234,27 +229,26 @@ export function LinearKeyRow(): JSX.Element {
         .
       </>
     );
+  } else {
+    linearHint = 'Optional.';
   }
 
   return (
     <SettingsRow
+      dataTestId="settings-linear"
+      htmlFor={linearInputId}
       label={
-        <span className="inline-flex items-center gap-2">
-          <LinearIcon size="md" className="shrink-0 fg-primary" aria-hidden />
-          Linear
-          {!linearError && linearStatus && (
-            <ProviderStatusDot
-              tone={linearStatus.authenticated ? 'connected' : 'failed'}
-            />
-          )}
-        </span>
+        <SettingsMarkLabel
+          mark={<LinearIcon size="md" className="shrink-0" aria-hidden />}
+          title="Linear"
+          subtitle={linearHint}
+        />
       }
-      description={linearHint}
       control={
         <>
           <SettingsTextField
             id={linearInputId}
-            width="md"
+            width="wide"
             aria-label="Linear API key"
             type={linearVisible ? 'text' : 'password'}
             value={linearValue}

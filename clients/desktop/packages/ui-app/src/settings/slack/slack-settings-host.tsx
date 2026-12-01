@@ -103,6 +103,7 @@ export type SlackConnectThisComputerRefusal =
   | 'failed'
   | 'link_failed'
   | 'too_many_attempts'
+  | 'rate_limited'
   | 'browser_failed';
 
 export type SlackConnectThisComputerResult =

@@ -134,7 +134,9 @@ export function SettingsScopePicker({
             >
               {title}
             </span>
-            <span className="truncate text-xs fg-tertiary">{subtitle}</span>
+            <span className="truncate text-caption fg-tertiary">
+              {subtitle}
+            </span>
           </span>
           <ChevronsUpDown
             size={14}

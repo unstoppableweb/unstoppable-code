@@ -95,6 +95,7 @@ import {
   CoreChatQueueEntryForceParamsSchema,
   CoreChatQueueEntryUpdateParamsSchema,
 } from '../core/chat/commands-messaging';
+import { CoreWorktreeListResultSchema } from '../core/worktree/reads';
 import {
   CoreChatTranscriptPageParamsSchema,
   CoreChatTranscriptPageResultSchema,
@@ -192,6 +193,7 @@ type _QueryNamesAreExact = Expect<
     | 'core.cost.pipelineRun.get'
     | 'core.bots.list'
     | 'core.bots.get'
+    | 'core.bots.archive.progress'
     | 'core.update.status.get'
     | 'core.dictation.model.status.get'
     | 'core.search.query'
@@ -284,6 +286,7 @@ type _CoreNamesAreExact = Expect<
     | 'core.cost.pipelineRun.get'
     | 'core.bots.list'
     | 'core.bots.get'
+    | 'core.bots.archive.progress'
     | 'core.update.status.get'
     | 'core.dictation.model.status.get'
     | 'core.search.query'
@@ -1457,6 +1460,37 @@ describe('universal Canopy query registry', () => {
     ).toBe(false);
   });
 
+  it('carries a worktree row identity beside its ID', () => {
+    const item = {
+      worktreeId: 'salmon',
+      workspaceId: 'workspace-1',
+      name: 'Feature',
+      uuid: '0b8f4a52-6c1e-5d3a-9f2b-7c4d1e8a6b30',
+      displayName: 'salmon',
+      state: 'ready',
+      baseBranch: null,
+      branch: 'feature',
+      createdAt: '2026-11-04T00:00:00.000Z',
+    };
+    const page = { items: [item], nextCursor: null };
+    expect(CoreWorktreeListResultSchema.parse(page)).toEqual(page);
+    const legacy: Partial<typeof item> = { ...item };
+    delete legacy.uuid;
+    delete legacy.displayName;
+    expect(
+      CoreWorktreeListResultSchema.safeParse({ ...page, items: [legacy] })
+        .success,
+    ).toBe(true);
+    for (const invalid of [{ uuid: '' }, { displayName: '' }]) {
+      expect(
+        CoreWorktreeListResultSchema.safeParse({
+          ...page,
+          items: [{ ...item, ...invalid }],
+        }).success,
+      ).toBe(false);
+    }
+  });
+
   it('publishes closed core and worker registries with exact metadata', () => {
     expect(Object.keys(CORE_QUERY_DEFINITIONS)).toEqual([
       'core.chat.send.receipt',
@@ -1500,6 +1534,7 @@ describe('universal Canopy query registry', () => {
       'core.cost.pipelineRun.get',
       'core.bots.list',
       'core.bots.get',
+      'core.bots.archive.progress',
       // CAN-5899.
       'core.update.status.get',
       // CAN-7231.
@@ -2310,6 +2345,31 @@ describe('common request and error contracts', () => {
     ).toBe(false);
   });
 
+  it('carries a host-set dispatch tag principal only as a bounded optional field (CAN-7201)', () => {
+    const caller = {
+      principalId: 'local-user',
+      clientInstanceId: 'desktop:1',
+      authorityId: 'local-desktop',
+      interfaceKind: 'desktop',
+      grants: [],
+    };
+    expect(CanopyCallerDescriptorSchema.parse(caller)).toEqual(caller);
+    const tagged = { ...caller, dispatchTagPrincipal: 'local-desktop' };
+    expect(CanopyCallerDescriptorSchema.parse(tagged)).toEqual(tagged);
+    for (const dispatchTagPrincipal of ['', 'x'.repeat(10_000), 42, null])
+      expect(
+        CanopyCallerDescriptorSchema.safeParse({
+          ...caller,
+          dispatchTagPrincipal,
+        }).success,
+      ).toBe(false);
+    expect(
+      CanopyRequestMetadataSchema.safeParse({
+        dispatchTagPrincipal: 'local-desktop',
+      }).success,
+    ).toBe(false);
+  });
+
   it('round-trips stable errors and rejects non-JSON details', () => {
     const payload = {
       kind: 'permission_denied',
@@ -2359,6 +2419,7 @@ describe('common request and error contracts', () => {
       'core.annotation.document.get',
       'core.annotation.thread.get',
       'core.annotation.thread.list',
+      'core.bots.archive.progress',
       'core.bots.get',
       'core.bots.list',
       'core.chat.content.read',
@@ -2429,9 +2490,13 @@ describe('common request and error contracts', () => {
       'core.annotation.document.dismiss',
       'core.annotation.document.save',
       'core.annotation.thread.reply',
+      'core.bots.archive',
       'core.bots.create',
       'core.bots.delete',
       'core.bots.pins.set',
+      'core.bots.placement.pins.set',
+      'core.bots.placement.update',
+      'core.bots.unarchive',
       'core.bots.update',
       'core.chat.archive',
       'core.chat.create',

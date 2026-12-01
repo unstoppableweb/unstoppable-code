@@ -56,6 +56,32 @@ export const BROWSER_NATIVE_VIEW_COVERED_ATTRIBUTE =
   'data-browser-native-view-covered';
 
 /**
+ * The browser id on a Browser page area, beside its covered state. Not
+ * `data-browser-id`, which the whole panel around it also carries.
+ */
+export const BROWSER_PAGE_AREA_ID_ATTRIBUTE = 'data-browser-page-area-id';
+
+/**
+ * Whether an overlay (a dialog, a menu) covers this browser's page area now.
+ * Measured here rather than read from the pane's covered mark, which only
+ * updates on the pane's next frame.
+ */
+export function isBrowserPageCovered(browserId: string): boolean {
+  if (typeof document === 'undefined') return false;
+  const area = Array.from(
+    document.querySelectorAll(`[${BROWSER_PAGE_AREA_ID_ATTRIBUTE}]`),
+  ).find(
+    (element) =>
+      element.getAttribute(BROWSER_PAGE_AREA_ID_ATTRIBUTE) === browserId,
+  );
+  return (
+    area !== undefined &&
+    (area.getAttribute(BROWSER_NATIVE_VIEW_COVERED_ATTRIBUTE) === 'true' ||
+      hasBrowserNativeViewOverlay(document, area.getBoundingClientRect()))
+  );
+}
+
+/**
  * `"true"` on a Browser page area while its freeze frame stands in for the
  * live view. While a page is covered but not frozen yet, the above-browser
  * mirror draws its overlays over the live page, so the live view never cuts

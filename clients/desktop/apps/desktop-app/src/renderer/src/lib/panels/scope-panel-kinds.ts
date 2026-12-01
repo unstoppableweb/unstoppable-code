@@ -9,16 +9,24 @@ import { splitWorktreeKey } from '@/stores/chat/utils';
 import { cloudWorkspaceFilesUnavailable } from '@/cloud-chats/cloud-workspace-file-list';
 import { webCoreLocalId } from '@/lib/chat-authority';
 import { webCoreServedOperationsKnown } from '@/lib/web-core-served-operations';
+import {
+  isPairedComputerTask,
+  PAIRED_COMPUTER_HIDDEN_PANEL_KINDS,
+} from './paired-computer-support';
 
 /**
  * Panel kinds a chat scope can't serve, read from its capabilities
  * (CAN-6175 D4). A local scope reports every one of these, so its grid
- * offers all of them.
+ * offers all of them. A task on another computer also hides every kind its
+ * support table keeps off (CAN-7769), whatever its capabilities say.
  */
 export function panelKindsUnavailableFor(
   capabilities: CanopyCapabilities,
+  projectId?: string,
 ): PanelKind[] {
-  const unavailable: PanelKind[] = [];
+  const unavailable: PanelKind[] = isPairedComputerTask(projectId)
+    ? [...PAIRED_COMPUTER_HIDDEN_PANEL_KINDS]
+    : [];
   if (capabilities.terminalPty !== true) unavailable.push('terminal');
   if (capabilities.fileSystemAccess === 'none') {
     unavailable.push('file-explorer', 'file-diff');
@@ -123,16 +131,26 @@ const unavailableByCapabilities = new WeakMap<
   CanopyCapabilities,
   ReadonlySet<PanelKind>
 >();
+const unavailableForPairedByCapabilities = new WeakMap<
+  CanopyCapabilities,
+  ReadonlySet<PanelKind>
+>();
 
 /** The kinds a layout's scope can't serve, outside React. */
 function panelKindsUnavailableInLayout(
   worktreeKey: string,
 ): ReadonlySet<PanelKind> {
   const capabilities = layoutScopeCapabilities(worktreeKey);
-  let kinds = unavailableByCapabilities.get(capabilities);
+  const { projectId } = splitWorktreeKey(worktreeKey);
+  // Keyed by capabilities and by whether the task is on another computer:
+  // the same set can serve both.
+  const cache = isPairedComputerTask(projectId)
+    ? unavailableForPairedByCapabilities
+    : unavailableByCapabilities;
+  let kinds = cache.get(capabilities);
   if (kinds === undefined) {
-    kinds = new Set(panelKindsUnavailableFor(capabilities));
-    unavailableByCapabilities.set(capabilities, kinds);
+    kinds = new Set(panelKindsUnavailableFor(capabilities, projectId));
+    cache.set(capabilities, kinds);
   }
   // A cloud scope's Cost (CAN-6180) and Subagents panels (CAN-7133) wait on
   // the web core manifest. Until a read lands, their saved tabs are kept

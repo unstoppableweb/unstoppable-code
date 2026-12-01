@@ -27,6 +27,7 @@ import {
   accountProxyClientKeyVersion,
   getAccountProxyRouteTarget,
   loadAccountProxyClientKey,
+  refreshAccountProxyRouteForPreflight,
   revealAccountProxyClientKey,
   reportAccountProxyClientKeyRejected,
   type AccountProxyHarness,
@@ -92,6 +93,7 @@ type AccountProxyRouteCheck = Pick<
 async function checkAccountProxySessionRoute(
   options: AccountProxyRouteCheck,
   requireKnownAbsence = false,
+  allowRepair = true,
 ): Promise<AccountProxyRouteTarget | null> {
   // Cheap checks first: with the flag off this costs a session nothing.
   if (!isAccountProxyFlagEnabled()) return null;
@@ -102,12 +104,12 @@ async function checkAccountProxySessionRoute(
   }
   // A proxy that cannot be checked is treated like one that cannot be
   // reached: the work uses its usual billing instead of failing.
-  const target = await getAccountProxyRouteTarget(options.harness).catch(
-    (error: unknown) => {
-      if (requireKnownAbsence) throw error;
-      return null;
-    },
-  );
+  const target = await getAccountProxyRouteTarget(options.harness, {
+    allowRepair,
+  }).catch((error: unknown) => {
+    if (requireKnownAbsence) throw error;
+    return null;
+  });
   if (!target) return null;
   const gateway = await getModelGatewayRequirementForOwner(
     await options.resolveWorkOwner(),
@@ -124,16 +126,53 @@ async function checkAccountProxySessionRoute(
 export async function previewAccountProxySessionRoute(
   options: AccountProxyRouteCheck,
   requireKnownAbsence = false,
+  readOptions?: { readonly allowRepair?: boolean },
 ): Promise<boolean> {
   const target = await checkAccountProxySessionRoute(
     options,
     requireKnownAbsence,
+    readOptions?.allowRepair !== false,
   );
   return (
     target !== null &&
     (!options.requiredConnectionId ||
       target.connection.id === options.requiredConnectionId)
   );
+}
+
+/** How a read-only preflight sees the proxy's route for one harness. */
+export type AccountProxyPreflightRoute = 'not-routed' | 'ready' | 'unconfirmed';
+
+/**
+ * For a read-only preflight about to choose a default billing lane
+ * (one-window creates, CAN-7907): refreshes a stale route snapshot, then reads
+ * the proxy's route for this harness once, so lane selection and the AI
+ * Credits guard judge the same snapshot. `ready` means the proxy can take a
+ * session now. `unconfirmed` means it routes this harness but can't be
+ * confirmed, so a lane chosen without it could silently skip a working proxy.
+ * A proxy with no usable account for this harness is `not-routed`: a session
+ * there would fail, so another lane is right.
+ */
+export async function readAccountProxySessionRouteForPreflight(
+  options: Pick<AccountProxyRouteCheck, 'harness' | 'resolveWorkOwner'>,
+): Promise<AccountProxyPreflightRoute> {
+  if (!isAccountProxyFlagEnabled()) return 'not-routed';
+  // A settings read that fails can't rule the proxy out.
+  const routed = await refreshAccountProxyRouteForPreflight(
+    options.harness,
+  ).catch(() => true);
+  if (!routed) return 'not-routed';
+  // An organization that requires its own gateway never uses the proxy.
+  const gateway = await getModelGatewayRequirementForOwner(
+    await options.resolveWorkOwner(),
+    'resolveAccountProxySessionRoute',
+  );
+  if (gateway.kind !== 'unrestricted') return 'not-routed';
+  const target = await getAccountProxyRouteTarget(options.harness, {
+    allowRepair: false,
+  }).catch(() => null);
+  if (!target) return 'unconfirmed';
+  return target.noUsableAccounts === null ? 'ready' : 'not-routed';
 }
 
 /** The proxy route for one session, or null; see the check above. */

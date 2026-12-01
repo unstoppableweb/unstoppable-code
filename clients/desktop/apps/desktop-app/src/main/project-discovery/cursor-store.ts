@@ -18,6 +18,8 @@ interface Snapshot {
   offset: number;
   expiresAt: number;
   revision: string;
+  /** The first page's leading ids: later pages keep this order. */
+  leadingIds: readonly string[];
 }
 interface PageOptions {
   binding: string;
@@ -25,6 +27,13 @@ interface PageOptions {
   pageSize: number;
   order: 'asc' | 'desc';
   freezeMatches?: boolean;
+  /**
+   * Ids listed first, in this order, before the sorted rest (a Bot's pinned
+   * projects, BOTS-05 P3). Read on the first page only: a continuation keeps
+   * the first page's order, so a change to them mid-listing neither repeats
+   * nor skips a row.
+   */
+  leadingIds?: readonly string[];
 }
 
 function signature(items: SnapshotItem[], total: number): string {
@@ -60,7 +69,20 @@ export class DiscoveryCursorStore {
     this.handles.forEach((entry, token) => {
       if (entry.expiresAt <= now) this.handles.delete(token);
     });
+    const existing =
+      options.cursor === undefined
+        ? undefined
+        : this.handles.get(options.cursor);
+    const leadingIds = existing?.leadingIds ?? options.leadingIds ?? [];
+    const leadingRank = new Map(leadingIds.map((id, index) => [id, index]));
     const sorted = [...rows].sort((left, right) => {
+      const leftRank = leadingRank.get(left.id);
+      const rightRank = leadingRank.get(right.id);
+      if (leftRank !== undefined || rightRank !== undefined)
+        return (
+          (leftRank ?? Number.MAX_SAFE_INTEGER) -
+          (rightRank ?? Number.MAX_SAFE_INTEGER)
+        );
       const primary =
         left.sortKey < right.sortKey
           ? -1
@@ -78,7 +100,6 @@ export class DiscoveryCursorStore {
     const revision = signature(seeds, sorted.length);
     let snapshot: Snapshot;
     if (options.cursor !== undefined) {
-      const existing = this.handles.get(options.cursor);
       if (!existing)
         throw new DiscoveryError(
           'cursor_expired',
@@ -104,6 +125,7 @@ export class DiscoveryCursorStore {
         offset: 0,
         expiresAt: now + CURSOR_TTL_MS,
         revision,
+        leadingIds: [...leadingIds],
       };
     }
     const end = Math.min(

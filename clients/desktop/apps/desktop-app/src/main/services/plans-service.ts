@@ -10,6 +10,7 @@ import type {
   TrackedPlanListRequest,
 } from '@canopy/desktop-shared/types';
 import { type RemoteControlPlanGetPayload } from '@canopy/protocol/remote-control/shell';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   getTrackedPlan,
   listTrackedPlans,
@@ -29,6 +30,20 @@ import {
 
 export { planToRemoteControlEntity };
 
+/** A plan saved before UUID worktree IDs names its worktree by the old id. */
+function withCurrentPlanOwner(plan: TrackedPlanData): TrackedPlanData {
+  return {
+    ...plan,
+    worktreeId: worktreeIdForSavedReference(plan.projectId, plan.worktreeId),
+  };
+}
+
+function withCurrentTrackedPlanOwner(
+  plan: TrackedPlanData | null,
+): TrackedPlanData | null {
+  return plan ? withCurrentPlanOwner(plan) : null;
+}
+
 function validateWorktreeIds(request: TrackedPlanListRequest): void {
   validateId(request.projectId, 'projectId');
   validateId(request.worktreeId, 'worktreeId');
@@ -38,11 +53,12 @@ export async function listPlans(
   request: TrackedPlanListRequest,
 ): Promise<RemoteControlPlanSummary[]> {
   validateWorktreeIds(request);
-  const plans =
-    request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID
-      ? await listViewerPlans(request)
-      : await listTrackedPlans(request.projectId, request.worktreeId);
-  return plans.map(toPlanSummary);
+  if (request.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
+    return (await listViewerPlans(request)).map(toPlanSummary);
+  }
+  const plans = await listTrackedPlans(request.projectId, request.worktreeId);
+  // The summary's worktree is the row's ID, which the controller keys rows by.
+  return plans.map((plan) => toPlanSummary(withCurrentPlanOwner(plan)));
 }
 
 export async function readPlan(
@@ -69,7 +85,9 @@ export async function readPlan(
     request.worktreeId,
     request.planId,
   );
-  return plan ? toRequestedPlanDetail(plan, request.revisionNumber) : null;
+  return plan
+    ? toRequestedPlanDetail(withCurrentPlanOwner(plan), request.revisionNumber)
+    : null;
 }
 
 export function readTrackedPlanData(
@@ -92,7 +110,7 @@ export async function saveTrackedPlanCommentsData(
   validateId(request.worktreeId, 'worktreeId');
   validateId(request.planId, 'planId');
   const plan = await saveTrackedPlanComments(request);
-  return plan;
+  return withCurrentTrackedPlanOwner(plan);
 }
 
 export async function shareTrackedPlanData(
@@ -102,7 +120,7 @@ export async function shareTrackedPlanData(
   assertWritableScope(request.projectId);
   validateId(request.planId, 'planId');
   const plan = await shareTrackedPlan(request);
-  return plan;
+  return withCurrentTrackedPlanOwner(plan);
 }
 
 /** Stop sharing a tracked plan (CAN-5904); the answered plan has no `share`. */
@@ -113,5 +131,5 @@ export async function unshareTrackedPlanData(
   assertWritableScope(request.projectId);
   validateId(request.planId, 'planId');
   const plan = await unshareTrackedPlan(request);
-  return plan;
+  return withCurrentTrackedPlanOwner(plan);
 }

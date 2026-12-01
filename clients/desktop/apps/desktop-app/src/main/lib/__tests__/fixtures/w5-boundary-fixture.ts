@@ -2,12 +2,32 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { WorktreeData } from '@canopy/desktop-shared/types';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
+
+/**
+ * A row as version 1 lists hold it, from before the UUID became the ID. The
+ * fixture seeds these so the suites cover upgraded data: the row's ID is the
+ * UUID the reader derives, and its old ID keys its storage and checkout.
+ */
+export interface LegacyWorktreeRow {
+  readonly id: string;
+  readonly branchName: string;
+  readonly createdAt: string;
+  readonly [field: string]: unknown;
+}
+
+/** The ID a seeded legacy row reads as in workspace `a`. */
+export function legacyWorktreeId(
+  row: Pick<LegacyWorktreeRow, 'id' | 'createdAt'>,
+  workspaceId = 'a',
+): string {
+  return deriveWorktreeUuid(workspaceId, row.id, row.createdAt);
+}
 
 let incarnation = Date.now();
 /** Canonical files and a real source repository shared by W5 boundary suites. */
 export function createW5BoundaryFixture(
-  worktrees: (createdAt: string) => readonly WorktreeData[] = () => [],
+  worktrees: (createdAt: string) => readonly LegacyWorktreeRow[] = () => [],
   additionalWorkspaceIds: readonly string[] = [],
 ): { dir: string; root: string; repo: string } {
   const createdAt = new Date(incarnation++).toISOString();

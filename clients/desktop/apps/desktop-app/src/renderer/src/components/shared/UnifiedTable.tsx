@@ -1,5 +1,6 @@
 import { useMemo, type JSX, type ReactNode } from 'react';
 import {
+  UnifiedChoiceList as SharedUnifiedChoiceList,
   UnifiedTable as SharedUnifiedTable,
   type ProviderSupportScope,
   type SelectionTableCopy,
@@ -92,6 +93,42 @@ export function UnifiedTable({
       // Session replay records the rows as a same-size placeholder: opening a
       // picker inserts the whole list at once, which the recorder would
       // otherwise serialize and mask in one long task.
+      blockRowsFromReplay
+    />
+  );
+}
+
+export interface UnifiedChoiceListProps {
+  rows: UnifiedTableRow[];
+  selectedKeys: Set<string>;
+  onToggle: (key: string) => void;
+  loading?: boolean;
+  autoFocusSearch?: boolean;
+  selectionCopy?: SelectionTableCopy;
+}
+
+/**
+ * The shared short picker list with the desktop's MCP logos: the same rows
+ * as `UnifiedTable`, as a search and a tick list.
+ */
+export function UnifiedChoiceList({
+  rows,
+  selectedKeys,
+  onToggle,
+  loading,
+  autoFocusSearch,
+  selectionCopy,
+}: UnifiedChoiceListProps): JSX.Element {
+  return (
+    <SharedUnifiedChoiceList
+      rows={rows}
+      selectedKeys={selectedKeys}
+      onToggle={onToggle}
+      loading={loading}
+      autoFocusSearch={autoFocusSearch}
+      renderMcpLogo={renderMcpLogo}
+      selectionCopy={selectionCopy}
+      // As the table: opening a picker inserts the whole list at once.
       blockRowsFromReplay
     />
   );

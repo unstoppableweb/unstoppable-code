@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, type JSX } from 'react';
+import { useRef, useState, type JSX } from 'react';
 import {
   Button,
   ProviderStatusDot,
@@ -31,24 +31,18 @@ export function AiGatewayConnectionSlot({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const submittingRef = useRef(false);
-  const generationRef = useRef(0);
-  useEffect(
-    () => (): void => {
-      generationRef.current += 1;
-    },
-    [],
-  );
 
   const submit = async (): Promise<void> => {
     const secret = key.trim();
     if (submittingRef.current || !secret) return;
     submittingRef.current = true;
-    const generation = generationRef.current;
     setBusy(true);
     setError(null);
     try {
+      // Applied whether or not the field is on screen: a desktop Settings
+      // page keeps it mounted and hidden, and shows it again with this state.
+      // The typed key must not stay in it after the save that used it.
       const failure = await save(secret);
-      if (generation !== generationRef.current) return;
       setError(failure);
       if (failure === null) {
         setKey('');
@@ -56,7 +50,7 @@ export function AiGatewayConnectionSlot({
       }
     } finally {
       submittingRef.current = false;
-      if (generation === generationRef.current) setBusy(false);
+      setBusy(false);
     }
   };
   const editing = changing || state.kind === 'missing';

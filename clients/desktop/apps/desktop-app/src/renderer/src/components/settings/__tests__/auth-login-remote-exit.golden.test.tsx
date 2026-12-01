@@ -75,7 +75,11 @@ const CLAUDE_CLI = {
 let root: Root;
 let container: HTMLDivElement;
 let emitOutput: (event: { sessionId: string; data: string }) => void;
-let emitExit: (event: { sessionId: string; exitCode: number }) => void;
+let emitExit: (event: {
+  sessionId: string;
+  exitCode: number;
+  signal?: string;
+}) => void;
 
 async function flush(): Promise<void> {
   await act(async () => {
@@ -204,24 +208,37 @@ it.each([true, false])(
   },
 );
 
-it('an Antigravity sign-in that exits 0 with models closes', async () => {
+it.each([true, false])(
+  'a successful Antigravity sign-in closes even when model discovery returns nothing (remote: %s)',
+  async (isRemote) => {
+    remote = isRemote;
+    Object.assign(window.api, {
+      getModelRegistry: jest.fn(() => Promise.resolve({ antigravity: [] })),
+    });
+    const onClose = jest.fn();
+    await act(async () => {
+      root.render(<AuthLoginModal provider="antigravity" onClose={onClose} />);
+      await Promise.resolve();
+    });
+    await flush();
+    act(() => {
+      emitExit({ sessionId: 's1', exitCode: 0 });
+    });
+    await flush();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('keeps a sign-in closed by a signal from reporting success', async () => {
   remote = true;
-  Object.assign(window.api, {
-    getModelRegistry: jest.fn(() =>
-      Promise.resolve({ antigravity: [{ id: 'gemini-3-pro' }] }),
-    ),
-  });
   const onClose = jest.fn();
-  await act(async () => {
-    root.render(<AuthLoginModal provider="antigravity" onClose={onClose} />);
-    await Promise.resolve();
-  });
+  act(() =>
+    root.render(<AuthLoginModal provider="antigravity" onClose={onClose} />),
+  );
   await flush();
-  act(() => {
-    emitExit({ sessionId: 's1', exitCode: 0 });
-  });
+  act(() => emitExit({ sessionId: 's1', exitCode: 0, signal: 'cancelled' }));
   await flush();
-  expect(onClose).toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
 });
 
 // CAN-6718 review: a sign-in can print, and even exit, before its start

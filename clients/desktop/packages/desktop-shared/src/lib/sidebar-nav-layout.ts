@@ -23,6 +23,8 @@ export interface SidebarNavVisibilityOptions {
   workersVisible?: boolean;
   /** Whether the Agent Ledger is on; the Feed is hidden while it is off. */
   ledgerEnabled?: boolean;
+  /** Whether the Shared artifacts page is available (CAN-8018). */
+  sharedArtifactsVisible?: boolean;
   /**
    * Keys owned by Labs experiments that are off. Hidden like any other gate;
    * their stored positions are kept so turning the experiment on restores
@@ -37,7 +39,7 @@ export interface SidebarNavVisibilityOptions {
  * reports Remote Control on the account row and opens it from the account
  * menu, CAN-3659), `agents` is hidden when shared custom agents are off,
  * `workers` when Claude Workers is not available, `feed` while the Ledger is
- * off, and the
+ * off, `shared-artifacts` while its page is unavailable, and the
  * {@link SidebarNavVisibilityOptions.experimentHiddenKeys} of experiments
  * that are off.
  *
@@ -53,6 +55,7 @@ export function isSidebarNavKeyVisible(
     key !== 'remote-control' &&
     (key !== 'workers' || opts.workersVisible === true) &&
     (key !== 'feed' || opts.ledgerEnabled === true) &&
+    (key !== 'shared-artifacts' || opts.sharedArtifactsVisible === true) &&
     opts.experimentHiddenKeys?.includes(key) !== true
   );
 }

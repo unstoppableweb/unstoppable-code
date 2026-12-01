@@ -23,6 +23,12 @@ import {
 import { resolveWorkEntryForChat } from '../lib/cowork-work-entries';
 import { resolveAuthorizedChat } from '../project-discovery/chat-target';
 import { DiscoveryError } from '../project-discovery/errors';
+import type { ProjectDiscoveryCaller } from '../project-discovery';
+import {
+  canonicalProjectTaskId,
+  canonicalWorktreeFields,
+  type WorktreeFieldPair,
+} from '../project-discovery/task-reference';
 import { pageActiveWatchers } from '@canopy/desktop-shared/lib/app-advisor-watchers';
 import {
   isCanonicalChatWatcherTrigger,
@@ -83,7 +89,10 @@ import {
   type ShowFilesRendererResult,
   type ShowFilesWorkspaceTarget,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  botIdForProjectId,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
 
 import { BRAND } from '@canopy/brand/current';
 import {
@@ -145,7 +154,7 @@ import {
   boundAppAdvisorInterfaceTools,
   presentAppAdvisorAction,
 } from './presentation-tools';
-import { getAppAdvisorHomeDir } from '../lib/paths';
+import { getAppAdvisorHomeDir, getBotHomeDirForProjectId } from '../lib/paths';
 import { appAdvisorActionDisposition } from '@canopy/desktop-shared/lib/app-advisor-action-dispositions';
 import { APP_ADVISOR_ACTION_TEXTS } from './action-router';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
@@ -154,6 +163,199 @@ import {
   dispatchAdvisorChatAction,
   isAdvisorChatAction,
 } from './advisor-chat-actions';
+
+// Only explicit code-worktree fields belong here. Process handles, bot Work
+// Entries and omitted selection fallbacks retain their existing semantics.
+const ACTION_WORKTREE_FIELDS: Partial<
+  Record<AppAdvisorDispatchAction['type'], readonly WorktreeFieldPair[]>
+> = {
+  'code-graph.get_context': [['worktreeId', 'projectId']],
+  'code-graph.build': [['worktreeId', 'projectId']],
+  'code-graph.query': [['worktreeId', 'projectId']],
+  'code-graph.search': [['worktreeId', 'projectId']],
+  'code-graph.explain': [['worktreeId', 'projectId']],
+  'code-graph.impact': [['worktreeId', 'projectId']],
+  'code-graph.detect_changes': [['worktreeId', 'projectId']],
+  'code-graph.compare_changes': [['worktreeId', 'projectId']],
+  'code-graph.review': [['worktreeId', 'projectId']],
+  'navigation.open_chat_turn': [['worktreeId', 'projectId']],
+  'file-tree.set_search': [['worktreeId', 'projectId']],
+  'file-tree.create_file': [['worktreeId', 'projectId']],
+  'file-tree.create_directory': [['worktreeId', 'projectId']],
+  'file-tree.copy': [['worktreeId', 'projectId']],
+  'file-tree.move': [['worktreeId', 'projectId']],
+  'file-tree.delete': [['worktreeId', 'projectId']],
+  'workspace.list_join_options': [['sourceWorktreeId', 'sourceWorkspaceId']],
+  'workspace.list_existing_worktree_join_options': [
+    ['sourceWorktreeId', 'sourceWorkspaceId'],
+  ],
+  'worktree.select': [['worktreeId', 'projectId']],
+  'worktree.create': [['baseWorktreeId', 'workspaceId']],
+  'worktree.resolve_branch_from_confirmation': [['worktreeId', 'projectId']],
+  'worktree.set_notification_level': [['worktreeId', 'projectId']],
+  'worktree.set_base_branch': [['worktreeId', 'projectId']],
+  'worktree.add_workspace': [['sourceWorktreeId', 'sourceWorkspaceId']],
+  'worktree.add_existing_worktree': [
+    ['sourceWorktreeId', 'sourceWorkspaceId'],
+    ['joinWorktreeId', 'joinWorkspaceId'],
+  ],
+  'worktree.split_temporary_workspace': [['worktreeId', 'workspaceId']],
+  'worktree.get_settings': [['worktreeId', 'projectId']],
+  'worktree.list_scripts': [['worktreeId', 'projectId']],
+  'worktree.run_script': [['worktreeId', 'projectId']],
+  'worktree.update_settings': [['worktreeId', 'projectId']],
+  'hook.pause': [['worktreeId', 'projectId']],
+  'hook.resume': [['worktreeId', 'projectId']],
+  'worktree.list_git_actions': [['worktreeId', 'projectId']],
+  'worktree.run_git_action': [['worktreeId', 'projectId']],
+  'worktree.cancel_git_action': [['worktreeId', 'projectId']],
+  'worktree.start_merge_conflict_resolution': [['worktreeId', 'projectId']],
+  'worktree.start_pr_comment_triage': [['worktreeId', 'projectId']],
+  'worktree.start_ci_check_fix': [['worktreeId', 'projectId']],
+  'github.resolve_base_branch_alignment': [['worktreeId', 'projectId']],
+  'github.split_pr': [['worktreeId', 'projectId']],
+  'code_review.open': [['worktreeId', 'projectId']],
+  'runs.open_comments': [['worktreeId', 'projectId']],
+  'workspace.get_settings': [['worktreeId', 'workspaceId']],
+  'workspace.get_start_page': [['worktreeId', 'workspaceId']],
+  'workspace.read_readiness': [['worktreeId', 'workspaceId']],
+  'workspace.start_readiness_fix': [['worktreeId', 'workspaceId']],
+  'workspace.apply_source_edits': [['worktreeId', 'workspaceId']],
+  'worktree-chat.open_tab': [['worktreeId', 'projectId']],
+  'worktree-chat.list_tabs': [['worktreeId', 'projectId']],
+  'worktree-chat.list_background_processes': [['worktreeId', 'projectId']],
+  'worktree-chat.stop_background_process': [['worktreeId', 'projectId']],
+  'delegation.tree': [['worktreeId', 'projectId']],
+  'delegation.roots': [['worktreeId', 'projectId']],
+  'delegation.transcript': [['worktreeId', 'projectId']],
+  'delegation.worktree_summary': [['worktreeId', 'projectId']],
+  'delegation.stop': [['worktreeId', 'projectId']],
+  'delegation.stop_all': [['worktreeId', 'projectId']],
+  'delegation.read_changes': [['worktreeId', 'projectId']],
+  'worktree-chat.retry_state_refresh': [['worktreeId', 'projectId']],
+  'worktree-chat.dismiss_state_notice': [['worktreeId', 'projectId']],
+  'worktree-chat.open_archives': [['worktreeId', 'projectId']],
+  'worktree-chat.switch_tab': [['worktreeId', 'projectId']],
+  'worktree-chat.run_chat_action': [['worktreeId', 'projectId']],
+  'worktree-chat.send_message': [['worktreeId', 'projectId']],
+  'worktree-chat.steer_queued_message': [['worktreeId', 'projectId']],
+  'worktree-chat.schedule_message': [['worktreeId', 'projectId']],
+  'worktree-chat.get_last_user_message': [['worktreeId', 'projectId']],
+  'worktree-chat.get_last_agent_response': [['worktreeId', 'projectId']],
+  'worktree-chat.read_history': [['worktreeId', 'projectId']],
+  'worktree-chat.set_plan_mode': [['worktreeId', 'projectId']],
+  'worktree-chat.set_fast_mode': [['worktreeId', 'projectId']],
+  'worktree-chat.set_speed': [['worktreeId', 'projectId']],
+  'worktree-chat.set_model': [['worktreeId', 'projectId']],
+  'worktree-chat.set_thinking_level': [['worktreeId', 'projectId']],
+  'worktree-chat.list_plugins': [['worktreeId', 'projectId']],
+  'worktree-chat.update_plugin_selection': [['worktreeId', 'projectId']],
+  'worktree-chat.set_plugin_selections': [['worktreeId', 'projectId']],
+  'tracked-plan.list': [['worktreeId', 'projectId']],
+  'tracked-plan.import': [['worktreeId', 'projectId']],
+  'tracked-plan.get': [['worktreeId', 'projectId']],
+  'tracked-plan.open_explore': [['worktreeId', 'projectId']],
+  'tracked-plan.list_comment_threads': [['worktreeId', 'projectId']],
+  'tracked-plan.get_comment_thread': [['worktreeId', 'projectId']],
+  'pipeline.open_editor': [['worktreeId', 'projectId']],
+  'pipeline.duplicate': [['worktreeId', 'projectId']],
+  'pipeline.share': [['worktreeId', 'projectId']],
+  'plan.share': [['worktreeId', 'projectId']],
+  'runs.share': [['worktreeId', 'projectId']],
+  'runs.unshare': [['worktreeId', 'projectId']],
+  'shared-containers.open_invite': [['worktreeId', 'projectId']],
+  'pipeline.list': [['worktreeId', 'projectId']],
+  'pipeline.get': [['worktreeId', 'projectId']],
+  'pipeline.execution_list_for_worktree': [['worktreeId', 'projectId']],
+  'pipeline.execution_list': [['worktreeId', 'projectId']],
+  'file.open': [['worktreeId', 'projectId']],
+  'terminal.open': [['worktreeId', 'projectId']],
+  'ledger.open': [['worktreeId', 'projectId']],
+  'ledger.search': [['worktreeId', 'projectId']],
+  'ledger.add_entry': [['worktreeId', 'projectId']],
+  'browser.focus': [['worktreeId', 'projectId']],
+  'browser.wait_for': [['worktreeId', 'projectId']],
+  'browser.hover': [['worktreeId', 'projectId']],
+  'browser.scroll': [['worktreeId', 'projectId']],
+  'browser.drag': [['worktreeId', 'projectId']],
+  'browser.set_checked': [['worktreeId', 'projectId']],
+  'browser.select_option': [['worktreeId', 'projectId']],
+  'browser.upload_files': [['worktreeId', 'projectId']],
+  'browser.request_files': [['worktreeId', 'projectId']],
+  'browser.drop_files': [['worktreeId', 'projectId']],
+  'browser.type': [['worktreeId', 'projectId']],
+  'browser.profile.preview_clear': [['worktreeId', 'projectId']],
+  'browser.profile.clear': [['worktreeId', 'projectId']],
+  'browser.profile.job_get': [['worktreeId', 'projectId']],
+  'browser.profile.job_cancel': [['worktreeId', 'projectId']],
+  'browser.profile.list': [['worktreeId', 'projectId']],
+  'browser.profile.get': [['worktreeId', 'projectId']],
+  'browser.profile.switch': [['worktreeId', 'projectId']],
+  'browser.list': [['worktreeId', 'projectId']],
+  'browser.open': [['worktreeId', 'projectId']],
+  'browser.navigate': [['worktreeId', 'projectId']],
+  'browser.back': [['worktreeId', 'projectId']],
+  'browser.forward': [['worktreeId', 'projectId']],
+  'browser.reload': [['worktreeId', 'projectId']],
+  'browser.stop': [['worktreeId', 'projectId']],
+  'browser.get_dialog': [['worktreeId', 'projectId']],
+  'browser.handle_dialog': [['worktreeId', 'projectId']],
+  'browser.click': [['worktreeId', 'projectId']],
+  'browser.fill': [['worktreeId', 'projectId']],
+  'browser.press': [['worktreeId', 'projectId']],
+  'browser.screenshot': [['worktreeId', 'projectId']],
+  'browser.input_snapshot': [['worktreeId', 'projectId']],
+  'browser.inspect': [['worktreeId', 'projectId']],
+  'browser.get_console': [['worktreeId', 'projectId']],
+  'browser.get_network': [['worktreeId', 'projectId']],
+  'browser.start_recording': [['worktreeId', 'projectId']],
+  'browser.stop_recording': [['worktreeId', 'projectId']],
+  'browser.open_external': [['worktreeId', 'projectId']],
+  'browser.list_transfers': [['worktreeId', 'projectId']],
+  'browser.cancel_transfer': [['worktreeId', 'projectId']],
+  'browser.save_download': [['worktreeId', 'projectId']],
+  'browser.save_pdf': [['worktreeId', 'projectId']],
+  'projects.list_task_chats': [['taskId', 'projectId']],
+  'projects.get_last_user_message': [['taskId', 'projectId']],
+  'projects.get_last_agent_response': [['taskId', 'projectId']],
+  'projects.read_history': [['taskId', 'projectId']],
+  'projects.send_message': [['taskId', 'projectId']],
+  'projects.steer_queued_message': [['taskId', 'projectId']],
+  'projects.schedule_message': [['taskId', 'projectId']],
+  'projects.create_task_chat': [['taskId', 'projectId']],
+};
+
+// Sidebar items and anchors name worktrees in a code project's scope; a
+// group ID never matches a worktree's name or UUID, so it stays unchanged.
+const SIDEBAR_WORKTREE_FIELDS: Partial<
+  Record<AppAdvisorDispatchAction['type'], readonly string[]>
+> = {
+  'sidebar.item_groups.set_item': ['itemId'],
+  'sidebar.item_groups.create': ['itemId'],
+  'sidebar.item_groups.move_item': ['itemId', 'before', 'after'],
+  'sidebar.item_groups.move_group': ['before', 'after'],
+};
+
+async function canonicalSidebarWorktreeAction(
+  action: AppAdvisorDispatchAction,
+  caller: ProjectDiscoveryCaller,
+): Promise<AppAdvisorDispatchAction> {
+  const fields = SIDEBAR_WORKTREE_FIELDS[action.type];
+  const scope: unknown = Reflect.get(action, 'scope');
+  const projectId: unknown =
+    typeof scope === 'object' && scope !== null
+      ? Reflect.get(scope, 'workspaceLocalId')
+      : undefined;
+  if (!fields || typeof projectId !== 'string') return action;
+  let result = action;
+  for (const field of fields) {
+    const value: unknown = Reflect.get(result, field);
+    if (typeof value !== 'string') continue;
+    const canonical = await canonicalProjectTaskId(projectId, value, caller);
+    if (canonical !== value) result = { ...result, [field]: canonical };
+  }
+  return result;
+}
 
 const CODE_GRAPH_ACTION_TO_TOOL = {
   'code-graph.get_context': 'get_code_graph_context',
@@ -340,7 +542,11 @@ async function resolveWorktreeToolTarget(
     if (!projectId || !worktreeId) {
       return { error: 'projectId and worktreeId must be supplied together.' };
     }
-    target = { projectId, worktreeId };
+    target = await canonicalWorktreeFields(
+      { projectId, worktreeId },
+      [['worktreeId', 'projectId']],
+      { kind: 'app_advisor', chatId },
+    );
   } else {
     const state = getCachedAppAdvisorUiStateForChat(chatId);
     target = state ? resolveSnapshotWorktree(state) : null;
@@ -470,10 +676,25 @@ export function createAppAdvisorToolRuntime(
     canFork?: boolean;
   },
 ): AppAdvisorToolRuntime {
+  const caller: ProjectDiscoveryCaller = {
+    kind: 'app_advisor',
+    chatId: destination.chatId,
+  };
+  const providerType = context?.providerType;
   let rememberedInterfaceTools: readonly InterfaceToolName[] | undefined;
   const boundInterfaceTools = async (): Promise<readonly InterfaceToolName[]> =>
     rememberedInterfaceTools ??
     (await boundAppAdvisorInterfaceTools(destination));
+  // The calling Bot's project: a custom Bot's own, else the default Bot's.
+  const ownBotProjectId = isBotProjectId(destination.projectId)
+    ? destination.projectId
+    : APP_ADVISOR_PROJECT_ID;
+  // File tools without an explicit project target the calling Bot's own
+  // Work Entry (BOTS-09), never the Orchestrator's for a custom Bot.
+  const ownFileTarget = (): ShowFilesWorkspaceTarget => ({
+    projectId: ownBotProjectId,
+    worktreeId: destination.worktreeId,
+  });
   const runtime: AppAdvisorToolRuntime = {
     watcherDestination: destination,
     worktreeWatcherRuntime: destination,
@@ -520,7 +741,7 @@ export function createAppAdvisorToolRuntime(
                 projectId: destination.projectId,
                 worktreeId: destination.worktreeId,
                 chatId: destination.chatId,
-                cwd: getAppAdvisorHomeDir(),
+                cwd: getBotHomeDirForProjectId(destination.projectId),
                 executionScope: 'directory',
                 getWindow: surfaces.getMainWindow,
                 interfacePort: windowAgentInterfacePort(surfaces.getMainWindow),
@@ -585,6 +806,10 @@ export function createAppAdvisorToolRuntime(
                 // Chat attribution so the pending-request registry can surface
                 // this question on the owning chat's portal summary (CAN-2565).
                 chatId: destination.chatId,
+                // A custom Bot's question opens that Bot (BOTS-09).
+                ...(isBotProjectId(destination.projectId)
+                  ? { originProjectId: destination.projectId }
+                  : {}),
               },
               surfaces,
               options?.signal ? { signal: options.signal } : undefined,
@@ -653,11 +878,14 @@ export function createAppAdvisorToolRuntime(
         ...(signal ? { signal } : {}),
       }),
 
-    showFiles: (files, workspace) => {
-      const target = workspace ?? {
-        projectId: APP_ADVISOR_PROJECT_ID,
-        worktreeId: destination.worktreeId,
-      };
+    showFiles: async (files, workspace) => {
+      const target = workspace
+        ? await canonicalWorktreeFields(
+            workspace,
+            [['worktreeId', 'projectId']],
+            caller,
+          )
+        : ownFileTarget();
       return requestShowFilesThroughInterfaceTool(
         isBotProjectId(target.projectId)
           ? 'ui.app_advisor.show_files'
@@ -665,24 +893,29 @@ export function createAppAdvisorToolRuntime(
         {
           files,
           target,
+          // The calling chat, where its turn was recorded: a custom Bot's
+          // chat is in its own project (BOTS-09).
           origin: {
-            projectId: APP_ADVISOR_PROJECT_ID,
+            projectId: ownBotProjectId,
             worktreeId: destination.worktreeId,
             chatTabId: destination.chatId,
           },
-          // Default Bot only: its default directory is the Orchestrator home.
-          ...(target.projectId === APP_ADVISOR_PROJECT_ID
-            ? { cwd: getAppAdvisorHomeDir() }
+          // The calling Bot's own Work Entry resolves paths in its home.
+          ...(target.projectId === ownBotProjectId
+            ? { cwd: getBotHomeDirForProjectId(ownBotProjectId) }
             : {}),
         },
       );
     },
 
-    getScopedFileComments: ({ threadId, workspace }) => {
-      const target = workspace ?? {
-        projectId: APP_ADVISOR_PROJECT_ID,
-        worktreeId: destination.worktreeId,
-      };
+    getScopedFileComments: async ({ threadId, workspace }) => {
+      const target = workspace
+        ? await canonicalWorktreeFields(
+            workspace,
+            [['worktreeId', 'projectId']],
+            caller,
+          )
+        : ownFileTarget();
       return getFileCommentsInSession({
         ...target,
         ...(threadId !== undefined ? { threadId } : {}),
@@ -695,10 +928,13 @@ export function createAppAdvisorToolRuntime(
       resolve,
       workspace,
     }) => {
-      const target = workspace ?? {
-        projectId: APP_ADVISOR_PROJECT_ID,
-        worktreeId: destination.worktreeId,
-      };
+      const target = workspace
+        ? await canonicalWorktreeFields(
+            workspace,
+            [['worktreeId', 'projectId']],
+            caller,
+          )
+        : ownFileTarget();
       return respondToFileCommentInSession({
         ...target,
         threadId,
@@ -709,11 +945,19 @@ export function createAppAdvisorToolRuntime(
     },
 
     dispatchRendererAction: async (
-      action: AppAdvisorDispatchAction,
+      inputAction: AppAdvisorDispatchAction,
       expectedUiRevision?: number,
       requestId = randomUUID(),
       signal?: AbortSignal,
     ): Promise<AppAdvisorActionResponse> => {
+      const pairs = ACTION_WORKTREE_FIELDS[inputAction.type];
+      const targetedAction = pairs
+        ? await canonicalWorktreeFields(inputAction, pairs, caller)
+        : inputAction;
+      const action = await canonicalSidebarWorktreeAction(
+        targetedAction,
+        caller,
+      );
       if (
         action.type === 'chat.history.search' ||
         action.type === 'chat.history.excerpt'
@@ -826,7 +1070,7 @@ export function createAppAdvisorToolRuntime(
               worktreeId: destination.worktreeId,
               chatId: destination.chatId,
             },
-            cwd: getAppAdvisorHomeDir(),
+            cwd: getBotHomeDirForProjectId(destination.projectId),
             executionScope: 'directory',
             getWindow: isBotProjectId(projectId)
               ? surfaces.getAppAdvisorWindow
@@ -1193,6 +1437,7 @@ export function createAppAdvisorToolRuntime(
       }
       if (
         action.type === 'bots.list' ||
+        action.type === 'bots.get' ||
         action.type === 'bots.list_tasks' ||
         action.type === 'bots.list_task_chats' ||
         action.type === 'bots.get_last_user_message' ||
@@ -1222,6 +1467,23 @@ export function createAppAdvisorToolRuntime(
         }
         return { ...result, requestId };
       }
+      if (action.type === 'bots.propose') {
+        const { dispatchBotProposeAction } =
+          await import('../project-discovery/bots/propose');
+        const result = await dispatchBotProposeAction(
+          action,
+          { kind: 'app_advisor', chatId: destination.chatId },
+          {
+            chat: {
+              projectId: destination.projectId,
+              worktreeId: destination.worktreeId,
+              chatId: destination.chatId,
+            },
+            requestKey: requestId,
+          },
+        );
+        return { ...result, requestId };
+      }
       if (
         action.type === 'projects.get_last_user_message' ||
         action.type === 'projects.get_last_agent_response' ||
@@ -1242,10 +1504,19 @@ export function createAppAdvisorToolRuntime(
       ) {
         const { dispatchProjectDiscoveryAction } =
           await import('../project-discovery');
-        const result = await dispatchProjectDiscoveryAction(action, {
-          kind: 'app_advisor',
-          chatId: destination.chatId,
-        });
+        // The calling Bot's pinned projects lead its listing (BOTS-05 P3).
+        const callingBotId = botIdForProjectId(destination.projectId);
+        const pinnedProjectIds =
+          action.type === 'projects.list' && callingBotId !== null
+            ? await (
+                await import('../bots/visibility')
+              ).readBotPinnedProjectIds(callingBotId)
+            : [];
+        const result = await dispatchProjectDiscoveryAction(
+          action,
+          { kind: 'app_advisor', chatId: destination.chatId },
+          { pinnedProjectIds },
+        );
         return {
           ...(result.ok
             ? withAppAdvisorListUiEnvelope(
@@ -1354,7 +1625,17 @@ export function createAppAdvisorToolRuntime(
             await import('../agent-messaging/schedule-orchestration');
           const { receipt, activity } = await dispatchAgentChatSchedule(
             control,
-            context,
+            {
+              ...context,
+              // CAN-7370: the card shows where the Advisor's other cards do.
+              scheduleChangeAsk: {
+                toolUseId: requestId,
+                ...(signal ? { signal } : {}),
+                ...(providerType ? { provider: providerType } : {}),
+                approvalWindow: () =>
+                  surfaces.getAppAdvisorWindow() ?? surfaces.getMainWindow(),
+              },
+            },
           );
           return {
             requestId,
@@ -1958,9 +2239,14 @@ export function createAppAdvisorToolRuntime(
       const actionSurfaces = mainWindowOnlyToolSurfaces(surfaces.getMainWindow);
       const dispatchAutomation = async (
         resourceAction: AppAdvisorAction,
+        /** Host-only: this create's own enable after its inline watchers. */
+        approvedScheduleChange = false,
       ): Promise<AppAdvisorActionResponse> => {
-        const { dispatchAgentResourceAction, isAgentResourceAction } =
-          await import('../canopy-tools/resource-actions');
+        const {
+          appAdvisorAutomationRuntime,
+          dispatchAgentResourceAction,
+          isAgentResourceAction,
+        } = await import('../canopy-tools/resource-actions');
         if (!isAgentResourceAction(resourceAction)) {
           if (appAdvisorActionDisposition(resourceAction.type)?.kind === 'core')
             return {
@@ -1980,12 +2266,22 @@ export function createAppAdvisorToolRuntime(
           );
         }
         return dispatchAgentResourceAction(resourceAction, {
-          projectId: destination.projectId,
-          worktreeId: destination.worktreeId,
-          chatId: destination.chatId,
-          cwd: getAppAdvisorHomeDir(),
-          executionScope: 'directory',
-          getWindow: surfaces.getMainWindow,
+          ...appAdvisorAutomationRuntime(destination, surfaces.getMainWindow),
+          ...(signal ? { signal } : {}),
+          // CAN-7370: a schedule change asks where the Advisor's other
+          // cards show (CAN-7262).
+          scheduleChangeAsk: {
+            toolUseId: requestId,
+            ...(context?.providerType
+              ? { provider: context.providerType }
+              : {}),
+            getWindow: () =>
+              surfaces.getAppAdvisorWindow() ?? surfaces.getMainWindow(),
+            ...(approvedScheduleChange ? { approved: true } : {}),
+            ...(createWithInlineWatchers
+              ? { requestedEnabled: requestedCreateEnabled }
+              : {}),
+          },
         });
       };
       if (
@@ -2107,11 +2403,15 @@ export function createAppAdvisorToolRuntime(
           setup.ok &&
           requestedCreateEnabled
         ) {
-          const enableResponse = await dispatchAutomation({
-            type: 'automation.update',
-            id: target.automationId,
-            patch: { enabled: true },
-          });
+          // The person allowed this create, turned on, before it was saved.
+          const enableResponse = await dispatchAutomation(
+            {
+              type: 'automation.update',
+              id: target.automationId,
+              patch: { enabled: true },
+            },
+            true,
+          );
           if (!enableResponse.ok) {
             return {
               requestId,
@@ -2230,6 +2530,17 @@ export function createAppAdvisorToolRuntime(
       getPipelineFailureDebugContext(executionId),
 
     searchWatchers: async (input: SearchAppAdvisorWatchersInput) => {
+      if (
+        input.targetBotId === undefined &&
+        typeof input.targetProjectId === 'string' &&
+        typeof input.targetTaskId === 'string'
+      ) {
+        input = await canonicalWorktreeFields(
+          input,
+          [['targetTaskId', 'targetProjectId']],
+          caller,
+        );
+      }
       const service = getAppAdvisorWatcherService();
       const result = await service.search(input, destination);
       if (input.includeActive === false)

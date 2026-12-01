@@ -223,6 +223,9 @@ export function CodexLoginModal({
       if (next.attemptId === ownAttempt.current) receive(next);
     });
     earlyStates.current = new Map();
+    // Each run starts an attempt of its own (the dialog's page can be hidden
+    // and shown again), and each attempt can be cancelled once.
+    cancellationScheduled.current = false;
     const pending = window.api.codexLogin.start({
       confirmPause: false,
       method: initialMethod,
@@ -230,7 +233,10 @@ export function CodexLoginModal({
     startPromise.current = pending;
     void pending
       .then((next) => {
-        if (!disposed) receiveStartAnswer(next);
+        if (disposed) return;
+        // A failure kept from an attempt before the hide is not this one's.
+        setError(null);
+        receiveStartAnswer(next);
       })
       .catch((caught: unknown) => {
         earlyStates.current = null;
@@ -415,7 +421,7 @@ export function CodexLoginModal({
             </>
           ) : state.phase === 'waiting' ? (
             <>
-              <p>Finish signing in in your browser.</p>
+              <p>Finish signing in with your browser.</p>
               {state.userCode ? (
                 <Stack gap="inline">
                   <p className="fg-secondary">

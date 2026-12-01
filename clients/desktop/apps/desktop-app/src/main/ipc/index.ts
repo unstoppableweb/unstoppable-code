@@ -43,6 +43,7 @@ import { registerWorktreeDiscoveryHandlers } from './worktree-discovery';
 import { registerHomeSurfaceHandlers } from './home-surface';
 import { registerFileTreeHandlers } from './file-tree';
 import { registerLedgerHandlers } from './ledger';
+import { registerBotRegistryHandlers } from './bots-registry';
 import { registerCostHandlers } from './cost';
 import { registerWorkspaceHandlers } from './workspaces';
 import { registerLifecycleJournalHandlers } from './lifecycle-journal';
@@ -163,6 +164,7 @@ import { registerWorkspaceContextHandlers } from './workspace-context';
 import { registerSharedMultiRepoHandlers } from './org-shared-multi-repo';
 import { registerOrgProjectsHandlers } from './org-projects';
 import { registerCloudProjectsHandlers } from './cloud-projects';
+import { registerSharedArtifactsHandlers } from './shared-artifacts';
 import { registerCloudChatsHandlers } from './cloud-chats';
 import { registerCloudCopyHandlers } from './cloud-copy';
 import { registerCloudReachBackHandlers } from './cloud-reach-back';
@@ -194,6 +196,10 @@ export interface WindowAccessors {
   isOverlayLayerOpener?: OverlayLayerHandlerAccessors['isOverlayLayerOpener'];
   getAppAdvisorWindow: () => BrowserWindow | null;
   openAppAdvisorApprovalsSettings: (sender: WebContents) => Promise<void>;
+  openAppAdvisorWorkflowDraft: (
+    sender: WebContents,
+    botId: string,
+  ) => Promise<void>;
   openAppAdvisorWindow: (
     request?: AppAdvisorWindowOpenRequest,
   ) => Promise<AppAdvisorWindowState>;
@@ -362,6 +368,10 @@ export function registerAllIpcHandlers(
     canopyRuntime.resolveCaller,
   );
   registerLedgerHandlers(canopyRuntime.dispatcher, canopyRuntime.resolveCaller);
+  registerBotRegistryHandlers(
+    canopyRuntime.dispatcher,
+    canopyRuntime.resolveCaller,
+  );
   const closeScriptActions = registerScriptActionsHandlers(
     canopyRuntime.dispatcher,
     canopyRuntime.resolveCaller,
@@ -467,11 +477,13 @@ export function registerAllIpcHandlers(
   registerAuthTerminalHandlers(getMainWindow);
   registerCodexLoginHandlers(getMainWindow);
   registerCodexSpeedHandlers();
+  const isLocalAppSurface =
+    accessors.isOverlayLayerOpener ??
+    ((contents: WebContents): boolean =>
+      contents === getMainWindow()?.webContents);
   if (accessors.overlayLayerHost) {
     registerOverlayLayerHandlers({
-      isOverlayLayerOpener:
-        accessors.isOverlayLayerOpener ??
-        ((contents): boolean => contents === getMainWindow()?.webContents),
+      isOverlayLayerOpener: isLocalAppSurface,
       overlayLayerHost: accessors.overlayLayerHost,
     });
   }
@@ -506,7 +518,7 @@ export function registerAllIpcHandlers(
   registerWakeLockHandlers(getMainWindow);
   registerRecommendedPluginHandlers(canopyRuntime);
   registerInvocableInventoryHandlers();
-  registerInstalledItemHandlers();
+  const closeInstalledItems = registerInstalledItemHandlers();
   registerUsageLimitedChatsHandlers(
     getMainWindow,
     accessors.isMainWindowRendererReady,
@@ -522,6 +534,7 @@ export function registerAllIpcHandlers(
     rendererRelay.followsCloudChat,
   );
   registerCloudCopyHandlers(canopyRuntime.resolveRelaySurface);
+  registerSharedArtifactsHandlers(canopyRuntime.resolveRelaySurface);
   registerCloudReachBackHandlers(canopyRuntime.resolveRelaySurface);
   registerSharedMultiRepoHandlers(canopyRuntime);
   const closeAccountOrganizationSettings =
@@ -538,7 +551,7 @@ export function registerAllIpcHandlers(
   );
   registerExternalProjectHandlers();
   registerArchivedContainerHandlers(canopyRuntime);
-  registerLocalMemoryHandlers();
+  const closeLocalMemory = registerLocalMemoryHandlers(isLocalAppSurface);
   registerMemorySyncHandlers();
   return () => {
     rendererRelay.close();
@@ -547,11 +560,13 @@ export function registerAllIpcHandlers(
     closeSkillShareNudge();
     closeSkillSuggestions();
     closeChatStatePush();
+    closeInstalledItems();
     stopInitiatedPresentation();
     closeCostHandlers();
     void closeScriptActions();
     closeAccountOrganizationSettings();
     closeBackgroundService();
+    closeLocalMemory();
   };
 }
 

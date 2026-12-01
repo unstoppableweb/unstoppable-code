@@ -30,6 +30,7 @@ import {
 import {
   APP_ADVISOR_TOOL_REGISTRY,
   isAppAdvisorLedgerToolKey,
+  isAppAdvisorMemoryToolKey,
   type AppAdvisorToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import type { PipelineEditorToolKey } from '@canopy/desktop-shared/lib/pipeline-editor-tools';
@@ -115,6 +116,11 @@ export interface CanopyMcpRequestContext {
   signal?: AbortSignal;
   /** The route nonce when the request arrived (CAN-4169). */
   fallbackNonce?: string;
+  /**
+   * The route's turn signal when the request arrived (CAN-4169). Present but
+   * undefined when it arrived with no turn; absent when nothing was captured.
+   */
+  admittedTurnSignal?: AbortSignal;
 }
 
 export type ClaudeTerminalHookHandler = (
@@ -157,6 +163,13 @@ export interface CanopyWorktreeSessionRoute {
    */
   ledgerTools?: LedgerToolsRuntime;
   /**
+   * Host-only: set only for an Orchestrator route of a Bot chat session that
+   * started while the `bots` experiment was on (BOTS-25 phase 02c). Without
+   * it the route neither advertises nor runs SaveMemory, SearchMemory or
+   * ReadMemory. Never restored from a persisted route.
+   */
+  appAdvisorMemoryTools?: { readonly provider: string };
+  /**
    * Host-only: set only by a pipeline agent step's host after its own
    * exposure check (a `dangerous_all` Claude or Codex step in a real project,
    * CAN-7742). The route then lists SearchActions and DispatchAction
@@ -164,6 +177,12 @@ export interface CanopyWorktreeSessionRoute {
    * execution. Never restored from a persisted route.
    */
   pipelineAgentActions?: { readonly executionId: string };
+  /**
+   * CAN-8019: host-only, from the session's options: the automation whose
+   * republish grant this chat session's turn holds. Never restored from a
+   * persisted route.
+   */
+  automationRun?: { readonly automationId: string };
   appAdvisorRuntime?: AppAdvisorToolRuntime;
   pipelineEditorRuntime?: PipelineEditorToolRuntime;
   model?: ChatModel;
@@ -237,6 +256,13 @@ const KEYED_BY_TOOL_CALL: ReadonlySet<string> = new Set([
   'pipeline.execution_resume',
   // Every route, chats included: a review posted as the GitHub App (CAN-7742).
   'pull_request.review.publish',
+  // An automation run's artifact republish (CAN-8019): a retried call
+  // replays; a later run's call publishes again.
+  'shared_artifact.republish',
+  // A comment posted on the chat's shared run (CAN-4169).
+  'shared_run.comment.create',
+  'shared_run.comment.reply',
+  'shared_run.comment.update',
 ]);
 
 export interface CanopyToolRouterOptions {
@@ -490,6 +516,12 @@ export class CanopyToolRouter {
           result: toMcpToolResult(ledgerUnavailableResult('no_ledger_scope')),
         };
       }
+      // Memory calls run only for a Bot chat session that started with the
+      // memory tools; any other route refuses before any approval prompt.
+      const isMemoryCall = isAppAdvisorMemoryToolKey(canonicalKey);
+      if (isMemoryCall && route.appAdvisorMemoryTools === undefined) {
+        return jsonRpcError(id, -32602, 'Unknown Orchestrator MCP tool');
+      }
       const args = isRecord(params.arguments) ? params.arguments : {};
       try {
         // Claude and Codex are gated before they reach this seam; a Cursor
@@ -536,6 +568,14 @@ export class CanopyToolRouter {
             ? {
                 ...this.ledgerInvocationContext(nonce, id, params._meta),
                 ledgerRuntime: route.ledgerTools,
+              }
+            : {}),
+          // A memory save keys its write by the provider invocation, so a
+          // retried call writes once.
+          ...(isMemoryCall && route.appAdvisorMemoryTools
+            ? {
+                ...this.ledgerInvocationContext(nonce, id, params._meta),
+                memoryTools: route.appAdvisorMemoryTools,
               }
             : {}),
           // SetAutoArchive keys its write by the provider invocation too.
@@ -821,6 +861,11 @@ export class CanopyToolRouter {
                 canonicalKey === 'watch_command'
                   ? this.assistantToolUseId(nonce, id, params._meta)
                   : this.routeToolUseId(route, id, params._meta, nonce),
+              // Only Claude's own id survives a reconnect; a stand-in's
+              // request id carries the connection's nonce.
+              ...(keyedByToolCall && getClaudeToolUseId(params._meta)
+                ? { toolUseIdStable: true }
+                : {}),
             }
           : {}),
         ...(requestContext?.signal ? { signal: requestContext.signal } : {}),
@@ -1074,7 +1119,8 @@ export class CanopyToolRouter {
       isPipelineAgentActionToolKey(canonicalKey)
         ? {
             // A pipeline agent step may only post a review as the GitHub App,
-            // attributed to its execution, and arms no watchers. Its calls
+            // attributed to its execution, or republish its automation's
+            // artifact (CAN-8019), and arms no watchers. Its calls
             // run under no real chat on every host, a worker's route
             // included, so no chat's turn or state is looked up for them.
             worktreeActionRuntime: pipelineAgentActionRuntime({
@@ -1111,6 +1157,9 @@ export class CanopyToolRouter {
                   route.cwd ??
                   resolveWorktreeCwd(route.projectId, route.worktreeId),
                 ...(route.repoId ? { repoId: route.repoId } : {}),
+                ...(route.automationRun
+                  ? { automationRun: route.automationRun }
+                  : {}),
                 // Cowork chats run directory-scoped: pipeline listing/dispatch
                 // targets the workspace folder and worktree-only actions
                 // (tracked-plan/hook) are filtered/rejected.

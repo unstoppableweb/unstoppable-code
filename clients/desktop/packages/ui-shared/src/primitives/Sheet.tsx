@@ -2,6 +2,7 @@ import { useRef, type HTMLAttributes, type JSX, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useBackdropDismiss, useModalFocusTrap } from './DialogModal';
 import { useOverlayEscape } from './useOverlayEscape';
+import { ComposerNoticeOverlayBoundary } from './composer-notice-slot';
 
 // Pure display slide-in drawer shell. Mirrors DialogModal's scrim,
 // Escape-stack, focus, and backdrop-click conventions. No Electron, no
@@ -121,9 +122,13 @@ export function Sheet({
   // and iOS Safari's fixed-in-scroll quirk (CAN-1294) are the same class of
   // problem.
   const targetDocument = typeof document !== 'undefined' ? document : undefined;
+  // A sheet opened from a composer notice is not one of its notices.
+  const bounded = (
+    <ComposerNoticeOverlayBoundary>{overlay}</ComposerNoticeOverlayBoundary>
+  );
   return targetDocument?.body
-    ? createPortal(overlay, targetDocument.body)
-    : overlay;
+    ? createPortal(bounded, targetDocument.body)
+    : bounded;
 }
 
 /**
@@ -219,8 +224,11 @@ export function PaneSheet({
       {children}
     </div>
   );
-  if (placement !== 'window-top') return sheet;
+  const bounded = (
+    <ComposerNoticeOverlayBoundary>{sheet}</ComposerNoticeOverlayBoundary>
+  );
+  if (placement !== 'window-top') return bounded;
   const container =
     portalContainer ?? (typeof document === 'undefined' ? null : document.body);
-  return container ? createPortal(sheet, container) : sheet;
+  return container ? createPortal(bounded, container) : bounded;
 }

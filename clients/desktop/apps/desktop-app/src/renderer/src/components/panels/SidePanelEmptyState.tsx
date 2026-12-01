@@ -11,6 +11,7 @@ import {
 } from '@canopy/ui-shared/icons/AppIcons';
 import type { PanelEmptyGroupActions } from '@canopy/ui-app/panel-grid-surface';
 import { addEmptyFileTabPanelToGroup } from '@/lib/panels/addChatPanel';
+import { pairedTaskHidesPanelKind } from '@/lib/panels/paired-computer-support';
 import {
   listAddablePanels,
   type AddablePanelEntry,
@@ -70,8 +71,13 @@ export function PanelSurfacePicker({
     onOpened?.();
   };
 
+  // A task on another computer hides some kinds (CAN-7769), including the
+  // built-in File and Terminal rows below.
+  const hidden = (kind: PanelKind): boolean =>
+    excludeKinds?.includes(kind) === true ||
+    pairedTaskHidesPanelKind(worktreeKey, kind);
   const catalog = listAddablePanels(worktreeKey).filter(
-    (entry) => !excludeKinds?.includes(entry.kind),
+    (entry) => !hidden(entry.kind),
   );
   const row = (
     key: string,
@@ -106,7 +112,7 @@ export function PanelSurfacePicker({
     catalog.find((entry) => entry.group === group);
 
   const entries: PanelEmptyGroupCatalogEntry[] = [];
-  if (!excludeKinds?.includes('file-diff')) {
+  if (!hidden('file-diff')) {
     entries.push({
       key: 'file',
       label: 'File',
@@ -134,7 +140,7 @@ export function PanelSurfacePicker({
   }
   const memory = section('memory');
   if (memory !== undefined) entries.push(row('memory', memory));
-  if (!excludeKinds?.includes('terminal')) {
+  if (!hidden('terminal')) {
     entries.push({
       key: 'terminal',
       label: 'Terminal',

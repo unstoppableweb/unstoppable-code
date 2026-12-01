@@ -25,6 +25,11 @@ export const COMPOSER_SHORTCUT_COMMAND_IDS: CommandId[] = [
   'toggle-dictation',
 ];
 
+/**
+ * Page chords. Overview, Audit trail and Statistics are Labs pages, and Feed
+ * needs the Ledger, so Settings lists them only while their page is
+ * available.
+ */
 export const NAVIGATION_SHORTCUT_COMMAND_IDS: CommandId[] = [
   'app-history-back',
   'app-history-forward',
@@ -77,4 +82,17 @@ export const PANEL_SHORTCUT_COMMAND_IDS: CommandId[] = [
   'panel-even-sizes',
   'panel-select-next-tab',
   'panel-select-previous-tab',
+];
+
+/** The in-app shortcut groups, in the order Settings shows them. */
+export const SHORTCUT_SECTIONS: readonly {
+  readonly title: string;
+  readonly commandIds: readonly CommandId[];
+}[] = [
+  { title: 'Essentials', commandIds: ESSENTIAL_SHORTCUT_COMMAND_IDS },
+  { title: 'Tabs and surfaces', commandIds: SURFACE_SHORTCUT_COMMAND_IDS },
+  { title: 'Composer', commandIds: COMPOSER_SHORTCUT_COMMAND_IDS },
+  { title: 'Navigation', commandIds: NAVIGATION_SHORTCUT_COMMAND_IDS },
+  { title: 'Layout', commandIds: LAYOUT_SHORTCUT_COMMAND_IDS },
+  { title: 'Panels', commandIds: PANEL_SHORTCUT_COMMAND_IDS },
 ];

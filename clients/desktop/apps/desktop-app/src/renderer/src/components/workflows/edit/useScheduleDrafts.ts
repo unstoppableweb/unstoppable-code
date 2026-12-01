@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
-import type { UnsavedChangesSaveResult } from '@canopy/ui-app/workflows';
+import {
+  cancelFieldRequests,
+  type UnsavedChangesSaveResult,
+} from '@canopy/ui-app/workflows';
+import { sharedArtifactAutoUpdateSaveFailureCopy } from '@canopy/ui-app/shared-artifacts';
 import type { AutomationDraftSeed } from '@/lib/workflows/edit-target';
 import { storedAutomationActivity } from '@/lib/workflows/stored-automation-activity';
 import { useAutomationsStore } from '@/stores/automationsStore';
@@ -334,6 +338,9 @@ export function useScheduleDrafts(
 
   const runSave = useCallback(
     async (key: string): Promise<UnsavedChangesSaveResult> => {
+      // A generated cron or If command still being written is dropped, not
+      // applied after the form is saved: the save keeps what was typed.
+      cancelFieldRequests();
       const blocked = optionsRef.current.beforeSave?.(key) ?? null;
       if (blocked !== null) return blocked;
       // A Save started while the toggle is writing `enabled` sends the
@@ -367,8 +374,23 @@ export function useScheduleDrafts(
         setError(key, { message: response.error, section: null });
         return { ok: false, message: response.error };
       }
-      patch(key, (latest) => ({ ...latest, baseline: current }));
       const saved = response.activity;
+      // CAN-8019: the automation saved but its republish grant call failed.
+      // The baseline takes the saved binding, so the choice stays unsaved
+      // and Save tries the grant again.
+      const grantFailure = response.artifactRepublishFailure;
+      patch(key, (latest) => ({
+        ...latest,
+        baseline:
+          grantFailure !== undefined && saved
+            ? withSavedArtifactRepublish(current, saved)
+            : current,
+      }));
+      if (grantFailure !== undefined) {
+        const message = sharedArtifactAutoUpdateSaveFailureCopy(grantFailure);
+        setError(key, { message, section: 'definition' });
+        if (built.mode === 'update') return { ok: false, message };
+      }
       if (built.mode === 'create' && saved) {
         createdKeysRef.current.add(key);
         const after = read(key);
@@ -544,4 +566,21 @@ export function useScheduleDrafts(
     remove,
     setError,
   };
+}
+
+/** A form state with the binding as main saved it (CAN-8019). */
+function withSavedArtifactRepublish(
+  state: FormState,
+  saved: ScheduledActivity,
+): FormState {
+  const next: FormState = { ...state };
+  delete next.artifactRepublish;
+  delete next.artifactRepublishStored;
+  return saved.artifactRepublish
+    ? {
+        ...next,
+        artifactRepublish: { artifactId: saved.artifactRepublish.artifactId },
+        artifactRepublishStored: saved.artifactRepublish,
+      }
+    : next;
 }

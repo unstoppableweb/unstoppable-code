@@ -42,6 +42,7 @@ import { withMemoryWriteLock } from '../local/edit-coordination';
 import {
   isNodeError,
   writeMemoryFileAtomically,
+  assertMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
 import { memoryNoteIdAt } from '@canopy/memory-store/note-identity';
 import {
@@ -540,6 +541,7 @@ async function readFirstEnableSourceSettled(
   reserved = false,
 ): Promise<MemoryFirstEnableSource | null> {
   if (!reserved && isLocalMemoryConsolidationRunning(sourceDir)) return null;
+  await assertMemoryAccessContained(sourceDir, sourceDir);
   if (!(await pathExists(sourceDir))) return readFirstEnableSource(sourceDir);
   try {
     return await withMemoryScopeLock(sourceDir, () =>

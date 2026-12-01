@@ -10,6 +10,8 @@ import type {
   WorktreeDiscardRefusal,
 } from '@canopy/protocol/remote-control/shell/worktree-discard';
 import { basename, dirname, resolve } from 'node:path';
+import { isWorktreeUuid } from '@canopy/protocol/uuid';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { readArchivedContainerManifestIncludingExpired } from './archived-containers';
 import { getArchivedContainersRootDir } from './paths';
 import { isWritableScope } from './read-only-scope';
@@ -67,7 +69,7 @@ function refusedDescription(
  */
 async function readCandidates(
   workspaceId: string,
-  blocking: ReadonlySet<string>,
+  blocking: ReadonlyMap<string, string | undefined>,
   blockedArchives: ReadonlySet<string>,
 ): Promise<Candidate[] | null> {
   const list = await readWorkspaceWorktreesDetailed(workspaceId, {
@@ -75,13 +77,22 @@ async function readCandidates(
   });
   if (list.authority !== 'ok' && list.authority !== 'absent') return null;
   const candidates: Candidate[] = list.worktrees.map((worktree) => ({
-    worktreeId: worktree.id,
-    worktreeName: worktree.label?.trim() || worktree.branchName || worktree.id,
-    blocksAdmission: blocking.has(worktree.id),
+    worktreeId: worktree.uuid,
+    worktreeName:
+      worktree.label?.trim() || worktree.branchName || worktreeNameOf(worktree),
+    blocksAdmission: blocking.has(worktree.uuid),
   }));
-  for (const worktreeId of blocking)
+  // A journal names its worktree's checkout, which carries its display name.
+  // An older journal records the ID instead; a UUID is never shown as a name.
+  for (const [worktreeId, checkoutName] of blocking)
     if (!candidates.some((candidate) => candidate.worktreeId === worktreeId))
-      candidates.push({ worktreeId, blocksAdmission: true });
+      candidates.push({
+        worktreeId,
+        ...(checkoutName && !isWorktreeUuid(checkoutName)
+          ? { worktreeName: checkoutName }
+          : {}),
+        blocksAdmission: true,
+      });
   for (const worktreeId of blockedArchives) {
     const known = candidates.find(
       (candidate) => candidate.worktreeId === worktreeId,
@@ -121,8 +132,11 @@ async function isDeletableBesideItsWorktrees(
 }
 
 interface JournalFindings {
-  /** Worktrees whose unfinished journal the deletion's admission refuses. */
-  blocking: Set<string>;
+  /**
+   * Worktrees whose unfinished journal the deletion's admission refuses,
+   * with the checkout name the journal captured.
+   */
+  blocking: Map<string, string | undefined>;
   interruptedDeletion?: ProjectDeletionInterruptedDeletion;
 }
 
@@ -134,13 +148,16 @@ interface JournalFindings {
 async function readJournalFindings(
   workspaceId: string,
 ): Promise<JournalFindings | null> {
-  const findings: JournalFindings = { blocking: new Set() };
+  const findings: JournalFindings = { blocking: new Map() };
   for (const record of await readWorkspaceDestructiveRecoveries(workspaceId)) {
     if (record.state === 'completed') continue;
     if (!isDestructiveRecoveryOwnerless(record)) return null;
     if (await isAdmittedByUserProjectDeletion(record)) continue;
     if (record.worktreeId !== undefined) {
-      findings.blocking.add(record.worktreeId);
+      findings.blocking.set(
+        record.worktreeId,
+        record.capturedKeys?.checkoutName,
+      );
       continue;
     }
     if (!(await isInterruptedIndexRemovalDeletion(record))) return null;

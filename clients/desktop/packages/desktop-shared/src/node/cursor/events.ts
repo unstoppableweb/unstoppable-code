@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { SessionNotification } from '@agentclientprotocol/sdk';
 import type { PersistedChatBlock } from '../../types';
+import { extractProposedPlan } from '@canopy/execution-engine/codex-plan-mode';
 import { OverlapMatcher } from '@canopy/execution-engine/lib/overlap-matcher';
 import {
   normalizeSingleLine,
@@ -22,6 +23,11 @@ const MAX_NON_TOOL_BYTES = 8 * 1024 * 1024;
 // an identical terminal model-generated chunk is inherently indistinguishable.
 const TERMINAL_ERROR =
   /^\n\nError: (?:RetriableError|NonRetriableError|ConnectError): \[(resource_exhausted|unavailable|deadline_exceeded|internal|unauthenticated|permission_denied)\] [^\r\n]+$/;
+
+// The CLI also uses [canceled] for a transport interruption. Only this
+// complete provider envelope identifies the observed HTTP/2 failure.
+const HTTP2_STREAM_CANCEL =
+  '\n\nError: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)';
 
 /** The account change Cursor asked for when it refused a turn. */
 export type CursorTerminalAction = 'login' | 'upgrade' | 'payment' | 'config';
@@ -208,11 +214,17 @@ export class CursorEventProjection {
     string,
     { name: string; input: unknown; kind?: string }
   >();
+  private readonly unfinishedInvocations = new Set<string>();
+  private continuationOffset?: number;
   private revision = 0;
   private bytes = 0;
   private nonToolBytes = 0;
   private terminalError:
-    | { message: string; action?: CursorTerminalAction }
+    | {
+        message: string;
+        action?: CursorTerminalAction;
+        interruptedStream?: true;
+      }
     | undefined;
   private responseText = '';
   /** Response text since the last tool call or plan opened a block. */
@@ -272,7 +284,13 @@ export class CursorEventProjection {
       ) {
         const code = TERMINAL_ERROR.exec(update.content.text)?.[1];
         const action = TERMINAL_ACTIONS.get(update.content.text);
-        if (code) {
+        if (update.content.text === HTTP2_STREAM_CANCEL) {
+          this.terminalError = {
+            interruptedStream: true,
+            message:
+              "Cursor's connection was interrupted. Check the partial response and try again.",
+          };
+        } else if (code) {
           const recovery =
             code === 'unauthenticated'
               ? 'Reconnect Cursor in Settings and try again.'
@@ -361,6 +379,7 @@ export class CursorEventProjection {
           toolUseId: randomUUID(),
         };
         this.toolMessages.set(update.toolCallId, invocation);
+        this.unfinishedInvocations.add(invocation.toolUseId);
       }
       // Late completions of other tools never interrupt a streaming answer.
       message = invocation.message;
@@ -394,6 +413,7 @@ export class CursorEventProjection {
         'tool_use',
       );
       if (update.status === 'completed' || update.status === 'failed') {
+        this.unfinishedInvocations.delete(toolUseId);
         const reported = update.rawOutput ?? update.content ?? [];
         const override =
           update.status === 'failed' && isEmptyToolOutput(reported)
@@ -736,8 +756,43 @@ export class CursorEventProjection {
     return this.tools.get(id);
   }
 
+  hasUnfinishedInvocations(): boolean {
+    return this.unfinishedInvocations.size > 0;
+  }
+
+  /** A new prompt may reuse tool IDs. Keep the transcript, retire the correlations. */
+  prepareInterruptedChatContinuation(): boolean {
+    if (!this.terminalError?.interruptedStream) return false;
+    this.continuationOffset = this.responseText.length;
+    this.tools.clear();
+    this.toolMessages.clear();
+    return true;
+  }
+
+  /** Prefer the continuation's proposal. Keep an unfinished earlier block if the continuation closes it. */
+  recoveredPlanText(): string | undefined {
+    if (this.continuationOffset === undefined) return undefined;
+    const continuation = this.responseText.slice(this.continuationOffset);
+    if (extractProposedPlan(continuation)) return continuation;
+    const prior = this.responseText.slice(
+      0,
+      this.continuationOffset - HTTP2_STREAM_CANCEL.length,
+    );
+    let afterLastClose = 0;
+    for (const match of prior.matchAll(/<\/proposed_plan>/gi)) {
+      afterLastClose = match.index + match[0].length;
+    }
+    if (afterLastClose > 0) {
+      const tail = prior.slice(afterLastClose) + continuation;
+      if (extractProposedPlan(tail)) return tail;
+    }
+    return prior + continuation;
+  }
+
   /** Read only after prompt completion; later agent/tool output clears it. */
-  getTerminalError(): string | undefined {
+  getTerminalError(interruptionDetail?: string): string | undefined {
+    if (this.terminalError?.interruptedStream && interruptionDetail)
+      return 'The Cursor connection was interrupted. ' + interruptionDetail;
     return this.terminalError?.message;
   }
 

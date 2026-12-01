@@ -485,13 +485,14 @@ let pendingMutation: Promise<unknown> = Promise.resolve();
 function mutatePreferencesFile(
   writer: PipelinePreferenceWriter,
   mutate: (file: PipelinePreferencesFile) => boolean | void,
+  validateCurrent?: () => Promise<void>,
 ): Promise<void> {
   const run = async (): Promise<void> => {
     const lockDir = getPipelinePluginPreferencesLockDir();
     await ensurePrivateLockDirectory(lockDir);
     await withOwnerLockFile(
       path.join(lockDir, 'writer.lock'),
-      () => applyMutation(writer, mutate),
+      () => applyMutation(writer, mutate, validateCurrent),
       {
         maxWaitMs: LOCK_MAX_WAIT_MS,
         timeoutMessage:
@@ -507,6 +508,7 @@ function mutatePreferencesFile(
 async function applyMutation(
   writer: PipelinePreferenceWriter,
   mutate: (file: PipelinePreferencesFile) => boolean | void,
+  validateCurrent?: () => Promise<void>,
 ): Promise<void> {
   const filePath = getPipelinePluginPreferencesFilePath();
   const read = readPreferencesFile();
@@ -529,6 +531,7 @@ async function applyMutation(
     }
     await pruneDamagedCopies(filePath);
   }
+  await validateCurrent?.();
   await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
   await writeFileAtomically(filePath, serializePreferencesFile(read.file), {
     encoding: 'utf8',
@@ -842,9 +845,14 @@ export function deletePipelineModelAliasPreferences(
 export async function prunePipelinePreferenceSelections(
   prune: (entries: Record<string, unknown>) => boolean,
   writer: PipelinePreferenceWriter,
+  validateCurrent?: () => Promise<void>,
 ): Promise<void> {
   try {
-    await mutatePreferencesFile(writer, (file) => prune(file.entries));
+    await mutatePreferencesFile(
+      writer,
+      (file) => prune(file.entries),
+      validateCurrent,
+    );
   } catch (error) {
     if (
       error instanceof PipelinePreferencesWriteRefusedError &&

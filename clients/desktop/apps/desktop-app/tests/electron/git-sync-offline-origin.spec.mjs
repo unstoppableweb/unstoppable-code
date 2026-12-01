@@ -8,9 +8,10 @@ import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 import { buildPrStatusData, injectGithubPrStatus } from './seeders/index.mjs';
 import { writeLoggingGitShim } from './seeders/gitCommandLog.mjs';
+import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
 
 const WORKSPACE_ID = 'demo-ts-pnpm-vite';
-const WORKTREE_ID = 'demo-main';
+const WORKTREE_NAME = 'demo-main';
 const GIT_IDENTITY = [
   '-c',
   'user.name=E2E',
@@ -75,7 +76,13 @@ async function openWorktree({ userDataDir, branch, commandLogPath }) {
   const app = new CanopyAppDriver(window);
   await app.waitForShell({ timeout: 30_000 });
   await app.openMainPage();
-  await app.selectWorktree(WORKTREE_ID);
+  await app.selectWorktree(WORKTREE_NAME);
+  // PR status is keyed by the worktree's ID, its row UUID.
+  const { id: worktreeId } = seededWorktreeIdentity(
+    userDataDir,
+    WORKSPACE_ID,
+    WORKTREE_NAME,
+  );
   await electronApp.evaluate(
     ({ ipcMain }, target) => {
       if (
@@ -84,11 +91,11 @@ async function openWorktree({ userDataDir, branch, commandLogPath }) {
       )
         throw new Error('Failed to suspend PR-status tracking');
     },
-    { projectId: WORKSPACE_ID, worktreeId: WORKTREE_ID },
+    { projectId: WORKSPACE_ID, worktreeId },
   );
   await injectGithubPrStatus(electronApp, {
     projectId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId,
     status: {
       lastCheckedAt: new Date().toISOString(),
       repos: [

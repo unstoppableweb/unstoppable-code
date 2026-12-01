@@ -534,7 +534,7 @@ describe('desktop-shared node project service', () => {
           'utf8',
         ),
       ),
-    ).toEqual({ version: 1, worktrees: [] });
+    ).toEqual({ version: 2, worktrees: [] });
     expect((await routed.durableState()).reservations).toEqual([]);
   });
 
@@ -801,7 +801,8 @@ describe('desktop-shared node project service', () => {
     await expect(getWorkspaceItem('workspace')).resolves.toMatchObject({
       worktrees: [
         {
-          id: 'child',
+          displayName: 'child',
+          storageKey: 'child',
           label: 'Custom label',
           branchGroupingOverride: 'group',
           branchGroupingParentWorktreeId: 'merged-parent',

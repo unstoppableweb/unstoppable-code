@@ -1,6 +1,11 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { readFileSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
+import {
+  isSavedWorktreeReference,
+  worktreeIdForSavedReference,
+  worktreeSavedReferences,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { getPlanExploreRegistryFilePath } from './paths';
 import { isRecord } from './type-guards';
 
@@ -108,14 +113,24 @@ async function writeRegistry(next: PlanExploreRegistryFile): Promise<void> {
 }
 
 /**
- * Two refs identify the same real worktree scope. Used to decide whether a
- * caller is authorized to mutate or is looking at a stale/foreign row.
+ * Two refs identify the same real worktree scope. `a` is the stored target;
+ * `b` is the requested current scope. Used to validate mutations and reads.
  */
 export function isSamePlanExploreScope(
   a: PlanExploreTargetRef,
   b: PlanExploreTargetRef,
 ): boolean {
-  return a.projectId === b.projectId && a.worktreeId === b.worktreeId;
+  return (
+    a.projectId === b.projectId &&
+    isSavedWorktreeReference(b.projectId, b.worktreeId, a.worktreeId)
+  );
+}
+
+function withCurrentWorktreeId(
+  ref: PlanExploreTargetRef,
+): PlanExploreTargetRef {
+  const worktreeId = worktreeIdForSavedReference(ref.projectId, ref.worktreeId);
+  return worktreeId === ref.worktreeId ? ref : { ...ref, worktreeId };
 }
 
 /**
@@ -153,7 +168,7 @@ export async function getPlanExploreTarget(
   if (target && expected && !isSamePlanExploreScope(target, expected)) {
     return null;
   }
-  return target;
+  return target ? withCurrentWorktreeId(target) : null;
 }
 
 function ownTarget(
@@ -196,7 +211,8 @@ export function getPlanExploreTargetSync(
     }
   }
 
-  return ownTarget(cachedRegistry.file, planId);
+  const target = ownTarget(cachedRegistry.file, planId);
+  return target ? withCurrentWorktreeId(target) : null;
 }
 
 export type RemovePlanExploreTargetResult =
@@ -243,8 +259,17 @@ export async function listPlanExploreTargetIdsForScope(
   owner: PlanExploreTargetRef,
 ): Promise<string[]> {
   const file = await readRegistry();
+  // Reuse this scope's possible saved owner IDs for the full registry scan.
+  const savedWorktreeIds = worktreeSavedReferences(
+    owner.projectId,
+    owner.worktreeId,
+  );
   return Object.entries(file.targets)
-    .filter(([, ref]) => isSamePlanExploreScope(ref, owner))
+    .filter(
+      ([, ref]) =>
+        ref.projectId === owner.projectId &&
+        savedWorktreeIds.includes(ref.worktreeId),
+    )
     .map(([planId]) => planId);
 }
 

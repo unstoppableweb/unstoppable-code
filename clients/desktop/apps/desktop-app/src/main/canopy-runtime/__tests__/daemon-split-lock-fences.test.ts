@@ -54,8 +54,8 @@ interface FakeOwner {
   /**
    * How the owner answers; failNext refuses that many publishes first, and
    * busyNext refuses that many as busy. `writes` rides on each Auto Delete ack.
-   * olderDaemon answers as a daemon that predates revision 2, refusing the
-   * unknown `revision` param.
+   * The daemon advertises revision 2; olderDaemon answers as one that
+   * predates it, advertising none and refusing the unknown `revision` param.
    */
   readonly state: {
     answer: Answer;
@@ -95,6 +95,13 @@ function fakeOwner(): FakeOwner {
     (lease: unknown, client: FenceOwnerClient) => void | Promise<void>
   > = [];
   const client: FenceOwnerClient = {
+    get manifest() {
+      return {
+        schemaRevisions: new Map(
+          state.olderDaemon ? [] : [['core.mutationFence.publish', 2]],
+        ),
+      };
+    },
     instruction: (_name, params) => {
       const { revision, ...body } = params;
       sent.push(body);
@@ -852,7 +859,7 @@ describe('daemon write activity (CAN-4730 E2 2b)', () => {
     ]);
   });
 
-  it('publishes at schema revision 2 every time, so a daemon that predates it refuses the publish and nothing is deleted', async () => {
+  it('publishes at schema revision 2 every time the daemon advertises it', async () => {
     listening();
     await acquireSplitLock('project-1', 'wt-split');
     releaseSplitLock('project-1', 'wt-split');
@@ -866,15 +873,42 @@ describe('daemon write activity (CAN-4730 E2 2b)', () => {
     expect(ran).toEqual(['deleted']);
     expect(owner.sent.length).toBeGreaterThanOrEqual(5);
     expect(owner.revisions).toEqual(owner.sent.map(() => 2));
+  });
+
+  it('publishes at revision 1 to a daemon that does not advertise revision 2, keeping split locks and archives working and deleting nothing', async () => {
     owner.state.olderDaemon = true;
+    listening();
+    await settle();
+    await acquireSplitLock('project-1', 'wt-split');
+    expect(isSplitLocked('project-1', 'wt-split')).toBe(true);
+    releaseSplitLock('project-1', 'wt-split');
+    const ran: string[] = [];
+    await withWorkspaceTargetArchiveDrain(
+      'project-1',
+      'wt-archived',
+      recording(ran, 'archived'),
+    );
+    await settle();
+    owner.sent.length = 0;
+    // No ack at revision 1 names a write this app hasn't counted.
     await expect(
       withWorkspaceTargetAutoArchiveLease(
         'project-1',
-        'wt-2',
-        recording(ran, 'deleted wt-2'),
+        'wt-1',
+        recording(ran, 'deleted'),
       ),
     ).rejects.toBeInstanceOf(WorkspaceTargetAutoArchiveExcludedError);
-    expect(ran).toEqual(['deleted']);
+    await settle();
+    expect(ran).toEqual(['archived']);
+    // The refusal is this app's own: the hold is released, with no snapshot.
+    expect(bodies()).toEqual([
+      { kind: 'change', fenced: [held('wt-1', 'autoDelete')], released: [] },
+      { kind: 'change', fenced: [], released: [held('wt-1', 'autoDelete')] },
+    ]);
+    expect(owner.revisions.length).toBeGreaterThanOrEqual(7);
+    expect(owner.revisions.every((revision) => revision === undefined)).toBe(
+      true,
+    );
   });
 
   it("holds Auto Delete back while a reported write's activity fails to record, and deletes only once it is recorded", async () => {
@@ -913,6 +947,7 @@ describe('daemon write activity (CAN-4730 E2 2b)', () => {
     // As the owner session does: a stable wrapper around the client a
     // lease issue receives, never the same object.
     const wrapped: FenceOwnerClient = {
+      manifest: issued.manifest,
       instruction: (name, params) => issued.instruction(name, params),
       openStream: (name, params, options) =>
         issued.openStream(name, params, options),

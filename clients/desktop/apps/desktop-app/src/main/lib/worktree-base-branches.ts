@@ -83,7 +83,7 @@ async function readTrackedBaseBranchState(
         )
       : readWorkspaceWorktrees(projectId),
   ]);
-  const worktree = worktrees.find((candidate) => candidate.id === worktreeId);
+  const worktree = worktrees.find((candidate) => candidate.uuid === worktreeId);
 
   return {
     localConfig: config,

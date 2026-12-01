@@ -1,3 +1,5 @@
+import type { CommittedMarkerClear } from '@canopy/core-runtime/node/pipeline/store';
+import { workflowInstallEvent } from './workflow-install-provenance';
 import { nativeGrantContentHash } from '../automations/chat-automation-native-grant';
 import {
   authorizeProjectPipelineRequest,
@@ -28,10 +30,10 @@ import {
   recordSharedItemInstall,
   type SharedItemInstallRecord,
 } from '../canopy-cloud/shared-item-subscriptions';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import * as os from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
-import { access, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import {
   analyzeCapabilityPackage,
@@ -71,7 +73,6 @@ import {
 } from '@canopy/desktop-shared/node';
 import type {
   Pipeline,
-  PipelineData,
   PipelineInputDef,
   PipelineInputValue,
   PipelinePackageAnalysisSummary,
@@ -183,6 +184,7 @@ import {
   getPipelinePackagesDir,
 } from '../lib/paths';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 import { validateId, validateOptionalRepoId } from '../lib/validation';
 import { discoverProjectInvocableSources } from '../agents/project-slash-command-discovery';
 import * as localPipelineService from './pipeline-service';
@@ -823,6 +825,9 @@ async function buildRepoLocalInvocables(
     worktree.worktreeId,
     worktree.repoId,
   );
+  // The analysis keeps the files it reads for upload: a custom Bot's home
+  // passes the Bot entry guard before any file is discovered.
+  await guardBotEntry(worktree.projectId, [cwd]);
   const discovered = await discoverProjectInvocableSources(cwd);
   const sourceLabel = path.basename(cwd);
   const rootName = portableRepoRuntimeName(cwd);
@@ -3866,7 +3871,6 @@ export async function findReusableUnlinkedPipeline(
 async function findPackageUpdateTarget(originExternalId: string): Promise<
   | {
       record: PipelinePackageInstallRecordV1;
-      pipeline: PipelineData;
       rawPipeline: string;
     }
   | undefined
@@ -3896,83 +3900,18 @@ async function findPackageUpdateTarget(originExternalId: string): Promise<
         await removePackageInstall(record.localPipelineId);
         continue;
       }
-      return { record, pipeline: pipeline.data, rawPipeline: rawPipeline.data };
+      return { record, rawPipeline: rawPipeline.data };
     }
   }
   return undefined;
 }
 
-async function replaceStoredPipelineYaml(
-  localPipelineId: string,
-  rawPipeline: string,
-): Promise<void> {
-  const storedPath = localPipelineService.getPipelinePath(localPipelineId);
-  if (!storedPath.success || !storedPath.data) {
-    throw new Error(storedPath.error ?? 'Failed to resolve saved workflow');
-  }
-  const temporaryPath = `${storedPath.data}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temporaryPath, rawPipeline, {
-      encoding: 'utf8',
-      flag: 'wx',
-    });
-    await rename(temporaryPath, storedPath.data);
-  } finally {
-    await rm(temporaryPath, { force: true });
-  }
-}
-
 interface PipelineInstallTransaction {
   check: () => Promise<void>;
   onRollback: (undo: () => Promise<void>) => void;
-  onReceiptRollback: (undo: () => Promise<void>) => void;
-}
-
-async function trackPipelineInstallRollback(
-  transaction: PipelineInstallTransaction | undefined,
-  localPipelineId: string,
-  change: 'created' | 'replaced' | 'linked',
-): Promise<void> {
-  if (!transaction) return;
-  const previous =
-    change === 'replaced'
-      ? localPipelineService.getPipeline(localPipelineId)
-      : undefined;
-  const raw =
-    change === 'replaced'
-      ? localPipelineService.getPipelineText(localPipelineId)
-      : undefined;
-  const created = change === 'created';
-  const record = created
-    ? undefined
-    : (await listPackageInstalls()).find(
-        (row) => row.localPipelineId === localPipelineId,
-      );
-  transaction.onRollback(async () => {
-    if (created) {
-      const removed = localPipelineService.deletePipeline(localPipelineId);
-      if (!removed.success)
-        throw new Error(removed.error ?? 'Failed to roll back workflow');
-    } else if (previous?.success && previous.data && raw?.success && raw.data) {
-      const restored = localPipelineService.savePipeline({
-        id: localPipelineId,
-        name: previous.data.info.name,
-        description: previous.data.info.description,
-        icon: previous.data.info.icon,
-        content: previous.data.content,
-      });
-      if (!restored.success)
-        throw new Error('Failed to restore workflow install');
-      await replaceStoredPipelineYaml(localPipelineId, raw.data);
-    }
-    if (record)
-      await upsertPipelinePackageInstall(
-        getPipelinePackageInstallStorePath(),
-        record,
-      );
-    else await removePackageInstall(localPipelineId);
-  });
-  await transaction.check();
+  onOwnerRollback: (
+    undo: (restoredRevision: number | undefined) => void,
+  ) => void;
 }
 
 /** The share an install from a share link subscribes to for update emails. */
@@ -3992,7 +3931,7 @@ interface PublicShareInstallSession {
   readonly getWindow?: () => BrowserWindow | null;
   subscription?: PublicPackageShareSubscription;
   outcome?: PipelinePackageInstallResult;
-  written?: StoredPipelineInfo;
+  written?: CommittedMarkerClear;
 }
 
 /** Installs are queued one at a time, so at most one session is running. */
@@ -4011,7 +3950,7 @@ type PublicShareInstallPlan =
   | {
       kind: 'update';
       localPipelineId: string;
-      previous: { pipeline: PipelineData; rawPipeline: string };
+      previousRawPipeline: string;
     }
   | { kind: 'reuse'; localPipelineId: string }
   | { kind: 'create' };
@@ -4174,10 +4113,7 @@ export async function readPublicPipelineShareRemote(
       return {
         kind: 'update',
         localPipelineId: updateTarget.record.localPipelineId,
-        previous: {
-          pipeline: updateTarget.pipeline,
-          rawPipeline: updateTarget.rawPipeline,
-        },
+        previousRawPipeline: updateTarget.rawPipeline,
       };
     const reusable = scopedDetail
       ? undefined
@@ -4273,14 +4209,14 @@ export async function readPublicPipelineShareRemote(
     return {
       kind: 'update',
       localPipelineId,
-      previous: { pipeline: stored.data, rawPipeline: rawPipeline.data },
+      previousRawPipeline: rawPipeline.data,
     };
   };
 
   const installWith = async (
     intent: PipelineInstallIntent,
     write: PipelineDefinitionInstall,
-  ): Promise<{ info: PipelineInfo; written?: StoredPipelineInfo }> => {
+  ): Promise<{ info: PipelineInfo; written?: CommittedMarkerClear }> => {
     if (session) session.subscription = subscription;
     const localPipelineId = write.definitionId;
     const outcome = (): PipelinePackageInstallResult =>
@@ -4306,12 +4242,19 @@ export async function readPublicPipelineShareRemote(
         ? await namedReplacement(localPipelineId)
         : plan;
     if (target.kind === 'existing') {
-      if (scopedDetail)
+      if (scopedDetail) {
+        await intent.noteDefinition({
+          definitionId: localPipelineId,
+          change: 'linked',
+          contentHash: snapshot.contentHash,
+        });
         await recordSharedPipelineInstall(
           scopedDetail,
           localPipelineId,
-          transaction?.onReceiptRollback,
+          undefined,
+          (effect) => intent.noteReceipt(localPipelineId, effect),
         );
+      }
       if (session) session.outcome = outcome();
       return { info: storedPipelineInfo(localPipelineId) };
     }
@@ -4320,13 +4263,13 @@ export async function readPublicPipelineShareRemote(
     if (
       target.kind === 'update' &&
       localPipelineService.getPipelineText(localPipelineId).data !==
-        target.previous.rawPipeline
+        target.previousRawPipeline
     )
       throw new Error(
         'This workflow changed while the shared workflow was installing. Try again.',
       );
     const created = target.kind === 'create';
-    const updated = target.kind === 'update' ? target.previous : undefined;
+    const updated = target.kind === 'update';
     await transaction?.check();
     // Each write is noted first, so an exit partway is rolled back at the
     // next start instead of leaving a copy a reinstall would duplicate.
@@ -4354,95 +4297,72 @@ export async function readPublicPipelineShareRemote(
       if (saved.data.id !== localPipelineId)
         throw new Error('Pipeline create identity mismatch');
       written = saved.data;
+      await intent.noteDefinitionWritten(localPipelineId, written.revision);
     }
-    await trackPipelineInstallRollback(transaction, localPipelineId, change);
     if (scopedDetail)
       await recordSharedPipelineInstall(
         scopedDetail,
         localPipelineId,
-        transaction?.onReceiptRollback,
+        undefined,
         (effect) => intent.noteReceipt(localPipelineId, effect),
       );
     await transaction?.check();
-    try {
-      if (updated) {
-        const saved = localPipelineService.savePipeline({
-          id: localPipelineId,
-          name: write.name,
-          description: write.description,
-          icon: write.icon,
-          content: write.pipeline,
-          rawContent: write.text,
-        });
-        if (!saved.success || !saved.data) {
-          throw new Error(saved.error ?? 'Failed to update the workflow');
-        }
-        written = saved.data;
+    if (updated) {
+      const saved = localPipelineService.savePipeline({
+        id: localPipelineId,
+        name: write.name,
+        description: write.description,
+        icon: write.icon,
+        content: write.pipeline,
+        rawContent: write.text,
+      });
+      if (!saved.success || !saved.data) {
+        throw new Error(saved.error ?? 'Failed to update the workflow');
       }
-      const installedAt = new Date().toISOString();
-      const record: PipelinePackageInstallRecordV1 =
-        packageDigest === undefined
-          ? {
-              localPipelineId,
-              originExternalId: externalId,
-              pipelineContentHash: snapshot.contentHash,
-              distributionMode: 'definition_only',
-              installedAt,
-            }
-          : {
-              localPipelineId,
-              originExternalId: externalId,
-              pipelineContentHash: snapshot.contentHash,
-              distributionMode: 'package',
-              packageDigest,
-              installedAt,
-            };
-      await intent.noteInstallRecord(localPipelineId, record);
-      await upsertPipelinePackageInstall(
-        getPipelinePackageInstallStorePath(),
-        record,
-      );
-    } catch (error) {
-      if (transaction) throw error;
-      if (created) {
-        localPipelineService.deletePipeline(localPipelineId);
-      } else if (updated) {
-        try {
-          const restored = localPipelineService.savePipeline({
-            id: localPipelineId,
-            name: updated.pipeline.info.name,
-            description: updated.pipeline.info.description,
-            icon: updated.pipeline.info.icon,
-            content: updated.pipeline.content,
-          });
-          if (!restored.success) {
-            throw new Error(
-              restored.error ?? 'Failed to restore the previous workflow',
-            );
-          }
-          await replaceStoredPipelineYaml(localPipelineId, updated.rawPipeline);
-        } catch (rollbackError) {
-          const installMessage =
-            error instanceof Error ? error.message : String(error);
-          const rollbackMessage =
-            rollbackError instanceof Error
-              ? rollbackError.message
-              : String(rollbackError);
-          throw new Error(
-            distributionMode === 'package'
-              ? `Workflow package update failed (${installMessage}) and the previous workflow could not be restored (${rollbackMessage})`
-              : `Definition-only workflow update failed (${installMessage}) and the previous workflow could not be restored (${rollbackMessage})`,
-          );
-        }
-      }
-      throw error;
+      written = saved.data;
+      await intent.noteDefinitionWritten(localPipelineId, written.revision);
     }
+    const installedAt = new Date().toISOString();
+    const record: PipelinePackageInstallRecordV1 =
+      packageDigest === undefined
+        ? {
+            localPipelineId,
+            originExternalId: externalId,
+            pipelineContentHash: snapshot.contentHash,
+            distributionMode: 'definition_only',
+            installedAt,
+          }
+        : {
+            localPipelineId,
+            originExternalId: externalId,
+            pipelineContentHash: snapshot.contentHash,
+            distributionMode: 'package',
+            packageDigest,
+            installedAt,
+          };
+    await intent.noteInstallRecord(localPipelineId, record);
+    await upsertPipelinePackageInstall(
+      getPipelinePackageInstallStorePath(),
+      record,
+    );
     if (!written && change !== 'linked')
       throw new Error('The workflow write could not be confirmed.');
-    await recordInstalledPipelineOwner(localPipelineId, created, transaction);
+    await recordInstalledPipelineOwner(
+      localPipelineId,
+      created,
+      transaction,
+      written?.revision,
+    );
     if (session) session.outcome = outcome();
     return written
-      ? { info: written, written }
+      ? {
+          info: written,
+          written: {
+            definitionId: written.id,
+            revision: written.revision,
+            event: workflowInstallEvent(created, written.updatedAt),
+          },
+        }
       : { info: storedPipelineInfo(localPipelineId) };
   };
 
@@ -4517,13 +4437,13 @@ function storedPipelineInfo(localPipelineId: string): PipelineInfo {
 
 function finishPublicShareIntent(
   intent: PipelineInstallIntent,
-  written: StoredPipelineInfo | undefined,
+  written: CommittedMarkerClear | undefined,
   subscription?: PublicPackageShareSubscription,
 ): Promise<void> {
   return written
     ? intent.finish(
-        [{ definitionId: written.id, revision: written.revision }],
-        subscription && { ...subscription, localId: written.id },
+        [written],
+        subscription && { ...subscription, localId: written.definitionId },
       )
     : intent.finish();
 }
@@ -4531,16 +4451,15 @@ function finishPublicShareIntent(
 function clearInstalledPipelineMarker(written: StoredPipelineInfo): void {
   const result = setUserPipelineAgentAuthorIfCurrent(written.id, null, {
     revision: written.revision,
+    requireDurable: true,
+    committedInstallEvent: workflowInstallEvent(true, written.updatedAt),
   });
-  if (result !== 'written' && result !== 'unchanged')
-    logMainProcessWarn(
-      'Could not clear the installed workflow’s agent marker',
-      {
-        operation: 'install-marker',
-        pipelineId: written.id,
-        code: result,
-      },
-    );
+  if (
+    result !== 'written' &&
+    result !== 'unchanged' &&
+    result !== 'newer_revision'
+  )
+    throw new Error('Could not record the installed workflow’s author.');
 }
 
 /** Reinstalling a workflow keeps its previous owner. */
@@ -4548,8 +4467,10 @@ export async function recordInstalledPipelineOwner(
   localPipelineId: string,
   created: boolean,
   transaction?: PipelineInstallTransaction,
+  writtenRevision?: number,
 ): Promise<void> {
-  const revision = storedPipelineInfo(localPipelineId).revision;
+  const revision =
+    writtenRevision ?? storedPipelineInfo(localPipelineId).revision;
   const previous = readPipelineLocalMetadata({
     type: 'stored',
     source: 'user',
@@ -4563,39 +4484,36 @@ export async function recordInstalledPipelineOwner(
       withCurrentUserPipelineRevision(localPipelineId, revision, () =>
         setUserPipelinePersonApproval(localPipelineId, null),
       );
-    transaction?.onReceiptRollback(() => {
-      const restored = localPipelineService.getPipeline(localPipelineId);
-      if (created) {
-        if (!restored.success) deleteUserPipelineLocalMetadata(localPipelineId);
-      } else if (
-        restored.success &&
-        restored.data &&
-        previous.personApprovedDigest &&
-        nativeGrantContentHash(restored.data.content) ===
-          previous.personApprovedDigest.contentHash &&
-        restored.data.info.revision !== undefined
-      ) {
-        const approval = previous.personApprovedDigest;
-        const restoredRevision = restored.data.info.revision;
+    if (!created && previous.personApprovedDigest) {
+      const approval = previous.personApprovedDigest;
+      transaction?.onOwnerRollback((restoredRevision) => {
+        const expectedRevision =
+          writtenRevision === undefined ? revision : restoredRevision;
+        if (expectedRevision === undefined) return;
         withCurrentUserPipelineRevision(
           localPipelineId,
-          restoredRevision,
+          expectedRevision,
           () => {
+            const restored =
+              localPipelineService.getPipeline(localPipelineId).data;
             const current = readPipelineLocalMetadata({
               type: 'stored',
               source: 'user',
               value: localPipelineId,
             });
-            if (current.agentAuthor === undefined)
+            if (
+              restored &&
+              current.agentAuthor === undefined &&
+              nativeGrantContentHash(restored.content) === approval.contentHash
+            )
               setUserPipelinePersonApproval(localPipelineId, {
                 ...approval,
-                revision: restoredRevision,
+                revision: expectedRevision,
               });
           },
         );
-      }
-      return Promise.resolve();
-    });
+      });
+    }
   } catch (error) {
     logMainProcessWarn(
       '[pipeline-packages] could not record installed pipeline owner',
@@ -4684,6 +4602,8 @@ export async function createContainerInstalledPipeline(input: {
         lease.release();
       }
     }
+    await recordInstalledPipelineOwner(input.localPipelineId, true);
+    clearInstalledPipelineMarker(written);
   } catch (error) {
     await removeContainerInstalledPipeline(
       input.localPipelineId,
@@ -4691,8 +4611,6 @@ export async function createContainerInstalledPipeline(input: {
     ).catch(() => undefined);
     throw error;
   }
-  await recordInstalledPipelineOwner(input.localPipelineId, true);
-  clearInstalledPipelineMarker(written);
   return { localPipelineId: input.localPipelineId, contentHash };
 }
 
@@ -4742,14 +4660,16 @@ export async function installPublicPackageShare(
       if (snapshot !== undefined) await assertPipelineContextSnapshot(snapshot);
       const intent = await beginPipelineInstallIntent('package_share');
       const undos: Array<() => Promise<void>> = [];
-      const receiptUndos: Array<() => Promise<void>> = [];
+      let undoOwner:
+        | ((restoredRevision: number | undefined) => void)
+        | undefined;
       const transaction: PipelineInstallTransaction | undefined =
         snapshot === undefined
           ? undefined
           : {
               check: () => assertPipelineContextSnapshot(snapshot),
-              onReceiptRollback: (undo): void => {
-                receiptUndos.push(undo);
+              onOwnerRollback: (undo): void => {
+                undoOwner = undo;
               },
               onRollback: (undo): void => {
                 undos.push(undo);
@@ -4807,36 +4727,23 @@ export async function installPublicPackageShare(
       } catch (error) {
         if (error instanceof PipelineInstallCleanupPendingError) throw error;
         const failures: unknown[] = [];
-        for (const undo of undos.reverse()) {
-          try {
-            await undo();
-          } catch (rollbackError) {
-            failures.push(rollbackError);
-          }
-        }
-        // Never strip provenance from a definition we failed to remove/restore.
-        if (!failures.length) {
-          for (const undo of receiptUndos.reverse()) {
+        try {
+          let restoredRevision: number | undefined;
+          await intent.rollBack((revision) => {
+            restoredRevision = revision;
+          });
+          undoOwner?.(restoredRevision);
+          // A retained definition may keep its package record. Check leases
+          // and records only after the journal has settled the definition.
+          for (const undo of undos.reverse()) {
             try {
               await undo();
             } catch (rollbackError) {
               failures.push(rollbackError);
             }
           }
-        }
-        // Whatever the steps above left, or a failure without a transaction
-        // never tracked, is undone from the intent record; on failure it
-        // stays for startup recovery, and is news only when the steps above
-        // reported none.
-        try {
-          await intent.rollBack();
         } catch (rollbackError) {
-          if (failures.length)
-            logMainProcessWarn(
-              '[pipeline-packages] Install intent rollback failed',
-              rollbackError,
-            );
-          else failures.push(rollbackError);
+          failures.push(rollbackError);
         }
         if (failures.length)
           throw Object.assign(

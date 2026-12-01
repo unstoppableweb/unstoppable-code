@@ -125,6 +125,23 @@ export const AGENT_VISUAL_PING_METHOD = 'canopy/visual/ping';
 export const AGENT_VISUAL_PONG_METHOD = 'canopy/visual/pong';
 export const AGENT_VISUAL_STATUS_METHOD = 'canopy/visual/status';
 /**
+ * A trusted click on a relative link in the agent frame (CAN-8079). The frame
+ * resolves nothing itself: it hands the raw `href` to a host that opted in
+ * (`AgentVisualFrame`'s `onNavigate`), which decides whether it names another
+ * page of a shared site. A host without the handler ignores it, so relative
+ * links in chat visuals still do nothing.
+ */
+export const AGENT_VISUAL_NAVIGATE_METHOD = 'canopy/visual/navigate';
+/**
+ * The host asks the agent document to scroll to a fragment, as a click on a
+ * `#fragment` link would: after a page swap whose link carried one, or for a
+ * link to the page already shown. An empty fragment scrolls to the top.
+ */
+export const AGENT_VISUAL_SCROLL_TO_FRAGMENT_METHOD =
+  'canopy/visual/scroll-to-fragment';
+/** The longest `href` a frame forwards, and the longest fragment it takes. */
+export const AGENT_VISUAL_NAVIGATE_MAX_LENGTH = 2048;
+/**
  * The host hands the agent document to a relay that was served as a shell
  * (`buildAgentVisualShellDocument`) and asked for it with the
  * `awaiting-document` status. A relay built around its document inline never
@@ -266,11 +283,14 @@ export const AGENT_VISUAL_BRIDGE_SCRIPT = `
     hostContextChanged: AGENT_VISUAL_HOST_CONTEXT_CHANGED_METHOD,
     sizeChanged: AGENT_VISUAL_SIZE_CHANGED_METHOD,
     openLink: AGENT_VISUAL_OPEN_LINK_METHOD,
+    navigate: AGENT_VISUAL_NAVIGATE_METHOD,
+    scrollToFragment: AGENT_VISUAL_SCROLL_TO_FRAGMENT_METHOD,
     hello: AGENT_VISUAL_HELLO_METHOD,
     ping: AGENT_VISUAL_PING_METHOD,
     pong: AGENT_VISUAL_PONG_METHOD,
     fonts: AGENT_VISUAL_FONTS_METHOD,
   })};
+  const NAVIGATE_MAX_LENGTH = ${JSON.stringify(AGENT_VISUAL_NAVIGATE_MAX_LENGTH)};
   const THEME_VARIABLES = ${JSON.stringify(AGENT_VISUAL_THEME_VARIABLES)};
   const THEME_VARIABLE_SET = new Set(THEME_VARIABLES);
   const installedFonts = new Set();
@@ -319,7 +339,10 @@ export const AGENT_VISUAL_BRIDGE_SCRIPT = `
   }
 
   function scrollToFragment(rawHref){
-    const fragment = decodeFragment(rawHref.slice(1));
+    scrollToFragmentText(decodeFragment(rawHref.slice(1)));
+  }
+
+  function scrollToFragmentText(fragment){
     if (fragment.length === 0) {
       window.scrollTo(0, 0);
       return;
@@ -359,12 +382,17 @@ export const AGENT_VISUAL_BRIDGE_SCRIPT = `
       scrollToFragment(rawHref);
       return;
     }
+    let absolute = null;
+    try { absolute = new URL(rawHref); } catch {}
+    if (absolute === null) {
+      // A relative link: only a host that serves pages acts on it.
+      if (rawHref.length <= NAVIGATE_MAX_LENGTH) post(METHODS.navigate, {href:rawHref});
+      return;
+    }
+    if (absolute.protocol !== 'http:' && absolute.protocol !== 'https:') return;
     try {
       const resolved = new URL(rawHref, document.baseURI);
-      const absolute = new URL(rawHref);
-      if (absolute.protocol === 'http:' || absolute.protocol === 'https:') {
-        post(METHODS.openLink, {url:resolved.href});
-      }
+      post(METHODS.openLink, {url:resolved.href});
     } catch {}
   }
 
@@ -428,6 +456,13 @@ export const AGENT_VISUAL_BRIDGE_SCRIPT = `
       if (isRecord(params)) installFonts(params.faces);
       return;
     }
+    if (event.data.method === METHODS.scrollToFragment) {
+      const params = event.data.params;
+      if (isRecord(params) && typeof params.fragment === 'string' && params.fragment.length <= NAVIGATE_MAX_LENGTH) {
+        scrollToFragmentText(params.fragment);
+      }
+      return;
+    }
     if (event.data.method === METHODS.ping) {
       const params = event.data.params;
       if (isRecord(params) && typeof params.id === 'number' && Number.isFinite(params.id)) {
@@ -461,6 +496,8 @@ export const AGENT_VISUAL_RELAY_SCRIPT = `
     hostContextChanged: AGENT_VISUAL_HOST_CONTEXT_CHANGED_METHOD,
     sizeChanged: AGENT_VISUAL_SIZE_CHANGED_METHOD,
     openLink: AGENT_VISUAL_OPEN_LINK_METHOD,
+    navigate: AGENT_VISUAL_NAVIGATE_METHOD,
+    scrollToFragment: AGENT_VISUAL_SCROLL_TO_FRAGMENT_METHOD,
     hello: AGENT_VISUAL_HELLO_METHOD,
     ping: AGENT_VISUAL_PING_METHOD,
     pong: AGENT_VISUAL_PONG_METHOD,
@@ -471,6 +508,7 @@ export const AGENT_VISUAL_RELAY_SCRIPT = `
     load: AGENT_VISUAL_LOAD_METHOD,
   })};
   const LOAD_MAX_CHARS = ${JSON.stringify(AGENT_VISUAL_LOAD_MAX_CHARS)};
+  const NAVIGATE_MAX_LENGTH = ${JSON.stringify(AGENT_VISUAL_NAVIGATE_MAX_LENGTH)};
   const FRAME_SANDBOX = ${JSON.stringify(AGENT_VISUAL_FRAME_SANDBOX)};
   const FRAME_ALLOW = ${JSON.stringify(AGENT_VISUAL_FRAME_ALLOW)};
   const GESTURE_SAMPLE_MS = ${JSON.stringify(AGENT_VISUAL_GESTURE_SAMPLE_MS)};
@@ -652,6 +690,11 @@ export const AGENT_VISUAL_RELAY_SCRIPT = `
       if (faces.length > 0) postToAgent(METHODS.fonts, {faces:faces});
       return;
     }
+    if (validEnvelope(data, METHODS.scrollToFragment) && isRecord(data.params)) {
+      const fragment = data.params.fragment;
+      if (typeof fragment === 'string' && fragment.length <= NAVIGATE_MAX_LENGTH) postToAgent(METHODS.scrollToFragment, {fragment:fragment});
+      return;
+    }
     if (!validEnvelope(data, METHODS.hostContextChanged) || !isRecord(data.params)) return;
     const theme = cleanTheme(data.params.theme);
     if (!theme) return;
@@ -673,6 +716,12 @@ export const AGENT_VISUAL_RELAY_SCRIPT = `
       // A host activation gesture does not activate this cross-origin relay.
       // Only an actual gesture inside the agent frame propagates here.
       if (url && navigator.userActivation && navigator.userActivation.isActive) post(METHODS.openLink, {url:url});
+      return;
+    }
+    if (validEnvelope(data, METHODS.navigate) && isRecord(data.params)) {
+      const href = data.params.href;
+      // Under a gesture inside the agent frame only, as for open-link.
+      if (typeof href === 'string' && href.length <= NAVIGATE_MAX_LENGTH && navigator.userActivation && navigator.userActivation.isActive) post(METHODS.navigate, {href:href});
       return;
     }
     if (validEnvelope(data, METHODS.hello)) {
@@ -887,6 +936,19 @@ export function buildAgentVisualHostContextMessage(
   };
 }
 
+/** Ask the agent document to scroll to `fragment` (empty: the top). */
+export function buildAgentVisualScrollToFragmentMessage(fragment: string): {
+  jsonrpc: '2.0';
+  method: typeof AGENT_VISUAL_SCROLL_TO_FRAGMENT_METHOD;
+  params: { fragment: string };
+} {
+  return {
+    jsonrpc: '2.0',
+    method: AGENT_VISUAL_SCROLL_TO_FRAGMENT_METHOD,
+    params: { fragment },
+  };
+}
+
 /** Start or stop the relay's sampling of focus and activation. */
 export function buildAgentVisualGestureWatchMessage(watching: boolean): {
   jsonrpc: '2.0';
@@ -916,6 +978,8 @@ export function buildAgentVisualGestureRequest(id: number): {
 export type AgentVisualFrameMessage =
   | { kind: 'size-changed'; height: number }
   | { kind: 'open-link'; url: string }
+  /** A relative link, raw, for a host that serves pages (CAN-8079). */
+  | { kind: 'navigate'; href: string }
   | { kind: 'gesture'; id: number; gesture: AgentVisualGesture }
   | {
       kind: 'status';
@@ -974,6 +1038,13 @@ export function parseAgentVisualFrameMessage(
     if (data.method === AGENT_VISUAL_OPEN_LINK_METHOD) {
       const url = parseSafeHttpUrl(params.url);
       return url === null ? null : { kind: 'open-link', url };
+    }
+    if (data.method === AGENT_VISUAL_NAVIGATE_METHOD) {
+      const href = params.href;
+      return typeof href === 'string' &&
+        href.length <= AGENT_VISUAL_NAVIGATE_MAX_LENGTH
+        ? { kind: 'navigate', href }
+        : null;
     }
     if (data.method === AGENT_VISUAL_GESTURE_METHOD) {
       const { id, gesture } = params;

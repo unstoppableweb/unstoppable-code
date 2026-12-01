@@ -14,6 +14,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { WorkspaceType } from '@canopy/desktop-shared/types';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { registerWorkspaceTypes } from '../../lib/workspace-registry';
 
 export const POSIX = process.platform !== 'win32';
@@ -27,10 +28,47 @@ export const NO_ORIGIN_WS = 'no-origin-ws';
 export const MULTI_WS = 'multi-ws';
 export const PENDING_WS = 'pending-ws';
 export const WORKTREE = 'feature-01';
+const WORKTREE_CREATED_AT = '2026-10-31T00:00:00.000Z';
 /** In no-origin-ws: tracks a base branch that does not exist. */
 export const GONE_BASE_WORKTREE = 'feature-02';
 /** In pending-ws: a deferred reservation whose directory does not exist. */
 export const PENDING_WORKTREE = 'pending-01';
+
+const legacyWorktreeUuids = new Map<string, string>();
+for (const workspaceId of [
+  SINGLE_WS,
+  POSIX_WS,
+  MANY_WS,
+  UNBORN_WS,
+  CONFLICT_WS,
+  NO_ORIGIN_WS,
+  MULTI_WS,
+])
+  legacyWorktreeUuids.set(
+    JSON.stringify([workspaceId, WORKTREE]),
+    deriveWorktreeUuid(workspaceId, WORKTREE, WORKTREE_CREATED_AT),
+  );
+legacyWorktreeUuids.set(
+  JSON.stringify([NO_ORIGIN_WS, GONE_BASE_WORKTREE]),
+  deriveWorktreeUuid(NO_ORIGIN_WS, GONE_BASE_WORKTREE, WORKTREE_CREATED_AT),
+);
+legacyWorktreeUuids.set(
+  JSON.stringify([PENDING_WS, PENDING_WORKTREE]),
+  deriveWorktreeUuid(PENDING_WS, PENDING_WORKTREE, WORKTREE_CREATED_AT),
+);
+
+/** UUIDs derived once from each legacy row written by this fixture. */
+export function diffGoldenWorktreeUuid(
+  workspaceId: string,
+  displayName = WORKTREE,
+): string {
+  const uuid = legacyWorktreeUuids.get(
+    JSON.stringify([workspaceId, displayName]),
+  );
+  if (uuid === undefined)
+    throw new Error(`No seeded worktree ${displayName} in ${workspaceId}`);
+  return uuid;
+}
 
 export interface DiffGoldenFixture {
   readonly dir: string;
@@ -331,7 +369,7 @@ export function createDiffGoldenFixture(prefix: string): DiffGoldenFixture {
   ): object => ({
     id,
     branchName: id,
-    createdAt: '2026-10-31T00:00:00.000Z',
+    createdAt: WORKTREE_CREATED_AT,
     ...extra,
   });
   for (const [id, repoPath] of [

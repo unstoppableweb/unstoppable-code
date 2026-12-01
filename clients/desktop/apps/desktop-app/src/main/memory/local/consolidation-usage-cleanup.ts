@@ -5,6 +5,7 @@ import {
   topicIdentity,
 } from '@canopy/memory-consolidation/topic-identity';
 import { deleteUsageEntries } from './usage';
+import { assertMemoryAccessContained } from '@canopy/memory-store/memory-files';
 
 const TOPICS_PREFIX = 'topics/';
 
@@ -35,7 +36,9 @@ async function fileKeyExists(
     return false;
   }
   try {
-    await access(join(scopeDir, fileKey));
+    const path = join(scopeDir, fileKey);
+    await assertMemoryAccessContained(scopeDir, path);
+    await access(path);
     return true;
   } catch (error) {
     // Only definitive absence may delete usage history. Ambiguous failures
@@ -52,7 +55,9 @@ async function fileKeyExists(
  */
 async function topicIdentities(scopeDir: string): Promise<Set<string> | null> {
   try {
-    const names = await readdir(join(scopeDir, 'topics'));
+    const path = join(scopeDir, 'topics');
+    await assertMemoryAccessContained(scopeDir, path);
+    const names = await readdir(path);
     return new Set(names.map(topicIdentity));
   } catch (error) {
     return isDefinitiveAbsenceError(error) ? new Set() : null;
@@ -68,6 +73,7 @@ async function topicIdentities(scopeDir: string): Promise<Set<string> | null> {
 export async function deleteStaleUsageRows(
   scopeDir: string,
   fileKeys: Iterable<string>,
+  shouldContinue?: () => boolean | Promise<boolean>,
 ): Promise<void> {
   const staleKeys: string[] = [];
   let topics: Set<string> | null | undefined;
@@ -94,5 +100,6 @@ export async function deleteStaleUsageRows(
   }
   // Usage cleanup is advisory and best-effort; the store swallows
   // persistence failures and never fails consolidation.
-  await deleteUsageEntries(scopeDir, staleKeys);
+  if (shouldContinue && !(await shouldContinue())) return;
+  await deleteUsageEntries(scopeDir, staleKeys, shouldContinue);
 }

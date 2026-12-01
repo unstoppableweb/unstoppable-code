@@ -25,8 +25,9 @@ import {
   navigateToWorkspaceReadinessChat,
 } from '@/lib/workspaceReadinessLauncher';
 import {
+  createWorkspaceReadinessLaunchResolver,
   launchedReadinessFixesForTarget,
-  launchedReadinessFixKey,
+  readinessLaunchRoute,
 } from '@/lib/workspaceReadinessLaunches';
 import { useNavigationStore } from '@/stores/navigationStore';
 import {
@@ -171,6 +172,10 @@ export function WorkspaceReadinessOverview({
       projects.filter(
         (project): project is CodeWorkspace => project.type !== 'cowork',
       ),
+    [projects],
+  );
+  const launchResolver = useMemo(
+    () => createWorkspaceReadinessLaunchResolver(projects),
     [projects],
   );
   const codeMembershipKey = membershipKey(codeWorkspaces);
@@ -386,8 +391,12 @@ export function WorkspaceReadinessOverview({
     launchedChatCount: codeWorkspaces.reduce(
       (total, workspace) =>
         total +
-        launchedReadinessFixesForTarget(launchRecords, workspace.id, undefined)
-          .length,
+        launchedReadinessFixesForTarget(
+          launchRecords,
+          workspace.id,
+          undefined,
+          launchResolver,
+        ).length,
       0,
     ),
     errorVisible: launchError !== null,
@@ -531,10 +540,11 @@ export function WorkspaceReadinessOverview({
                   workspace.id,
                   undefined,
                   workspaceReadinessIssueKey(issue),
+                  launchResolver,
                 );
                 const chatMissing =
                   launched !== undefined &&
-                  missingChats.includes(launchedReadinessFixKey(launched));
+                  missingChats.includes(launched.saved.key);
                 const viewLabel = chatMissing
                   ? 'Open worktree'
                   : 'View conversation';
@@ -575,13 +585,14 @@ export function WorkspaceReadinessOverview({
                               size="sm"
                               variant="ghost"
                               aria-label={`${viewLabel} for ${issue.title} in ${workspaceName}`}
-                              onClick={() =>
+                              onClick={() => {
+                                const route = readinessLaunchRoute(launched);
                                 void navigateToWorkspaceReadinessChat(
-                                  workspace.id,
-                                  launched.worktreeId,
-                                  launched.chatId,
-                                )
-                              }
+                                  route.workspaceId,
+                                  route.worktreeId,
+                                  launched.saved.record.chatId,
+                                );
+                              }}
                             >
                               {viewLabel}
                             </Button>

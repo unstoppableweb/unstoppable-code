@@ -49,6 +49,7 @@ import {
 import { readOpenCodeProviderConfig } from '@canopy/desktop-shared/node/opencode/provider-config';
 import {
   readPreferencesFile,
+  readPreferencesFileDetailed,
   updatePreferencesFile,
   getOpenCodeEnabledRevision,
 } from '../lib/preferences-store';
@@ -136,18 +137,25 @@ function installer(): OpenCodeRuntimeInstaller {
   });
 }
 
-export async function opencodeConnectionStatus(): Promise<OpenCodeConnectionStatus> {
+export async function opencodeConnectionStatus(options?: {
+  allowPreferenceRecovery?: boolean;
+}): Promise<OpenCodeConnectionStatus> {
   const publish = beginOpenCodeAvailabilityProbe();
   const epoch = generation;
   const enabledRevision = getOpenCodeEnabledRevision();
   const pendingSetup = setupAbort;
   const selected = artifact();
-  const preferences = await readPreferencesFile();
   const installed = !!selected && (await installer().isInstalled());
-  const enabled =
-    !connecting &&
-    isOpenCodeHarnessEnabled() &&
-    preferences.opencodeEnabled === true;
+  let opencodeEnabled: boolean;
+  if (options?.allowPreferenceRecovery === false) {
+    const read = await readPreferencesFileDetailed();
+    opencodeEnabled =
+      read.authority !== 'unreadable' &&
+      read.preferences.opencodeEnabled === true;
+  } else {
+    opencodeEnabled = (await readPreferencesFile()).opencodeEnabled === true;
+  }
+  const enabled = !connecting && isOpenCodeHarnessEnabled() && opencodeEnabled;
   // Setup commits without revoking its model-discovery generation. Reads begun
   // during setup, or before a preference change, cannot replace its observations.
   const current =

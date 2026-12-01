@@ -9,6 +9,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { isSavedWorktreeReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   type BrowserLoadStatus,
   type BrowserSessionSnapshot,
@@ -118,7 +119,8 @@ function readBrowserSnapshot(
   if (
     !isNonEmptyId(value.id) ||
     value.projectId !== projectId ||
-    value.worktreeId !== worktreeId ||
+    typeof value.worktreeId !== 'string' ||
+    !isSavedWorktreeReference(projectId, worktreeId, value.worktreeId) ||
     typeof value.createdAt !== 'number' ||
     !Number.isFinite(value.createdAt) ||
     typeof value.updatedAt !== 'number' ||

@@ -15,6 +15,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { computePipelinePackageDigestSync } from '@canopy/execution-engine/node/pipelines/package-contract';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import type {
   PipelinePackageManifestV1,
   PipelinePackageResource,
@@ -28,7 +29,14 @@ import {
 } from '@canopy/execution-engine/node/pipelines/__tests__/golden-fixtures';
 
 export const GOLDEN_WORKSPACE_ID = 'golden-ws';
-export const GOLDEN_WORKTREE_ID = 'golden-wt';
+export const GOLDEN_WORKTREE_STORAGE_KEY = 'golden-wt';
+const GOLDEN_WORKTREE_NAME = GOLDEN_WORKTREE_STORAGE_KEY;
+const GOLDEN_WORKTREE_CREATED_AT = '2026-10-01T00:00:00.000Z';
+export const GOLDEN_WORKTREE_ID = deriveWorktreeUuid(
+  GOLDEN_WORKSPACE_ID,
+  GOLDEN_WORKTREE_NAME,
+  GOLDEN_WORKTREE_CREATED_AT,
+);
 export const GOLDEN_PROJECT_PIPELINE_FILE = 'golden-project.yaml';
 export const GOLDEN_PROJECT_PIPELINE_ID = `project--${GOLDEN_PROJECT_PIPELINE_FILE}`;
 export const GOLDEN_CLOUD_BASE_URL = 'https://cloud.golden.test';
@@ -683,7 +691,7 @@ export async function createPipelineGoldenWorld(): Promise<GoldenWorld> {
   git(sourceRepo, ['commit', '-q', '-m', 'init']);
 
   const workspaceDir = join(dataDir, 'workspaces', GOLDEN_WORKSPACE_ID);
-  const worktreePath = join(workspaceDir, 'worktrees', GOLDEN_WORKTREE_ID);
+  const worktreePath = join(workspaceDir, 'worktrees', GOLDEN_WORKTREE_NAME);
   mkdirSync(join(worktreePath, '..'), { recursive: true });
   git(sourceRepo, ['worktree', 'add', '-q', '-b', 'golden', worktreePath]);
   writeJson(join(dataDir, 'workspaces', 'index.json'), {
@@ -709,9 +717,9 @@ export async function createPipelineGoldenWorld(): Promise<GoldenWorld> {
     version: 1,
     worktrees: [
       {
-        id: GOLDEN_WORKTREE_ID,
+        id: GOLDEN_WORKTREE_NAME,
         branchName: 'golden',
-        createdAt: '2026-10-01T00:00:00.000Z',
+        createdAt: GOLDEN_WORKTREE_CREATED_AT,
       },
     ],
   });

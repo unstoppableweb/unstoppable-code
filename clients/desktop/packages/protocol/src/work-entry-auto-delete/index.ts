@@ -48,6 +48,8 @@ export interface WorkEntryAutoDeleteArm {
   readonly identity: {
     readonly createdAt: string;
     readonly branchName?: string;
+    /** The worktree's UUID; absent on arms saved before it was recorded. */
+    readonly uuid?: string;
   };
   /** Branches reported unmerged while `state` is awaiting confirmation. */
   readonly unmergedBranches?: readonly string[];

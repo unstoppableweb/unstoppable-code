@@ -11,6 +11,7 @@ import type {
 } from '@canopy/protocol/mcp-removal';
 import { getDesktopCanopyRuntime } from './desktop-runtime-access';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+import { withMcpRemovalAdmission } from './mcp-removal-admission';
 
 const caller: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
@@ -23,12 +24,17 @@ const caller: CanopyCallerDescriptor = {
 /** Explicit local-user repair or saved approved repair only; never ordinary-delete fallback. */
 export function forceMcpRemovalThroughCore(
   request: ForceMcpRemovalRequest,
+  validateCurrent?: () => Promise<void>,
 ): Promise<ForceMcpRemovalResult> {
-  return getDesktopCanopyRuntime().instruction(
-    'core.catalog.mcpServer.removal.force',
-    request,
-    { caller },
-  );
+  const dispatch = (): Promise<ForceMcpRemovalResult> =>
+    getDesktopCanopyRuntime().instruction(
+      'core.catalog.mcpServer.removal.force',
+      request,
+      { caller },
+    );
+  return validateCurrent
+    ? withMcpRemovalAdmission(validateCurrent, dispatch)
+    : dispatch();
 }
 
 export function inspectMcpRemovalThroughCore(

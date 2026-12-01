@@ -1,8 +1,11 @@
 import {
   Surface,
+  ComposerNoticeScope,
+  ComposerNoticeStack,
   ComposerTrayProvider,
   TranscriptPagingControls,
   ErrorBanner,
+  useComposerNoticeSlot,
 } from '@canopy/ui-shared/components';
 import { estimateTranscriptWindowBytes } from '@canopy/agent-transcript/transcript-storage';
 import {
@@ -27,6 +30,7 @@ import type {
   FileReference,
 } from '@canopy/desktop-shared/types';
 import { useChatStore, type QueuedChatMessage } from '@/stores/chatStore';
+import { canRetryChatAntigravityDefault } from '@/stores/chat/context';
 import { hasPendingApprovalForChat } from '@/stores/chat/pending-approvals';
 import { useShallow } from 'zustand/react/shallow';
 import { QueuedEditComposerSlot } from '@canopy/ui-app/chat-panel';
@@ -34,7 +38,7 @@ import { ChatInput } from './ChatInput';
 import { DesktopBillingSetupGate } from '@/components/billing/DesktopBillingSetupGate';
 import { useDesktopBillingGate } from '@/hooks/useDesktopBillingReadiness';
 import { isWebCoreScope } from '@/lib/chat-authority';
-import { ChatStateRecoveryBanner } from './ChatStateRecoveryBanner';
+import { ChatStateNotices } from './ChatStateNotices';
 import { ComposerWorkDrawerProvider } from './composer-work-drawer-context';
 import { StaleTranscriptCatchUpControls } from './StaleTranscriptCatchUpControls';
 import { LoadingSpinner } from '../shared/loading/spinners/LoadingSpinner';
@@ -181,6 +185,43 @@ interface ChatContentProps {
   findSurfaceVisible?: boolean;
 }
 
+/**
+ * The billing setup gate's place in the chat's one-notice slot: it replaces
+ * the composer and always renders, so it only registers. Notices ranked
+ * above it still show beside it; those below it wait, and a failure drops.
+ */
+function BillingGateNoticeSlot(): null {
+  useComposerNoticeSlot('billing-setup-gate');
+  return null;
+}
+
+/**
+ * The chat-state notices when no composer renders them: a read-only chat, or
+ * one the billing gate replaces the composer of. Same gutter and shape as
+ * the composer's own stack.
+ */
+function FallbackChatStateNotices({
+  projectId,
+  worktreeId,
+  chatId,
+}: {
+  projectId: string;
+  worktreeId: string;
+  chatId: string | undefined;
+}): JSX.Element {
+  return (
+    <div className="mx-auto w-full max-w-[var(--chat-composer-shell-width)] chat-width-transition shrink-0 px-4">
+      <ComposerNoticeStack data-testid="chat-content-state-notices">
+        <ChatStateNotices
+          projectId={projectId}
+          worktreeId={worktreeId}
+          {...(chatId !== undefined ? { chatId } : {})}
+        />
+      </ComposerNoticeStack>
+    </div>
+  );
+}
+
 export function ChatContent({
   transcript,
   composerTab,
@@ -229,6 +270,9 @@ export function ChatContent({
   const messageContainerRef = useRef<HTMLDivElement>(null);
   const cancelShortcutFallbackRootRef = useRef<HTMLDivElement>(null);
   const billingGateShown = useDesktopBillingGate().gate.shown;
+  const canRetryDefault = useChatStore((s) =>
+    canRetryChatAntigravityDefault(s, targetOverride),
+  );
   const searchExecutor = useMemo(
     (): SearchExecutor =>
       createDomSearchExecutor(() => messageContainerRef.current),
@@ -269,6 +313,9 @@ export function ChatContent({
   // The dock's pending approvals pause this chat's running turn timer in the
   // same render that shows the card (CAN-4996).
   const approvalChatId = targetOverride?.chatId ?? transcript?.id;
+  // One composer notice at a time, per chat: the composer's own scope reuses
+  // this one, so the fallback stack and the billing gate share its slot.
+  const noticeScopeKey = composerTab?.id ?? approvalChatId ?? 'chat-content';
   const waitingForApproval = useChatStore(
     (s): boolean =>
       recoveryScope !== null &&
@@ -562,208 +609,221 @@ export function ChatContent({
     const cloudChat =
       feedbackProjectId !== undefined && isWebCoreScope(feedbackProjectId);
     const billingGated =
-      billingGateShown && !hideComposer && !firstTurnUnderway && !cloudChat;
+      billingGateShown &&
+      !hideComposer &&
+      !firstTurnUnderway &&
+      !cloudChat &&
+      !canRetryDefault;
     return (
-      <div ref={cancelShortcutFallbackRootRef} className="contents">
-        <div
-          className={`flex min-h-0 flex-1 flex-col ${emptyStateCenter ? 'px-4 pt-6' : 'p-6'}`}
-        >
+      <ComposerNoticeScope scopeKey={noticeScopeKey}>
+        <div ref={cancelShortcutFallbackRootRef} className="contents">
+          {billingGated && <BillingGateNoticeSlot />}
           <div
-            className={`flex min-h-0 flex-1 ${emptyStateCenter ? 'overflow-y-auto' : 'items-center justify-center'}`}
+            className={`flex min-h-0 flex-1 flex-col ${emptyStateCenter ? 'px-4 pt-6' : 'p-6'}`}
           >
-            {billingGated ? (
-              <div className="mx-auto my-auto w-full max-w-[var(--chat-reading-width)] py-4">
-                <DesktopBillingSetupGate
-                  surface="chat"
-                  {...(feedbackProjectId !== undefined
-                    ? { projectId: feedbackProjectId }
-                    : {})}
-                  composerRef={cancelShortcutFallbackRootRef}
-                  onReturnFocus={(): void => {
-                    // The composer's editor is back; focus it as it was.
-                    cancelShortcutFallbackRootRef.current
-                      ?.querySelector<HTMLElement>(
-                        '[data-chat-composer-root] [contenteditable="true"]',
-                      )
-                      ?.focus();
-                  }}
-                />
-              </div>
-            ) : emptyStateCenter ? (
-              <div
-                className={`${emptyStateCenterPlacement === 'center' ? 'my-auto' : 'mt-auto'} w-full py-4`}
-              >
-                {emptyStateCenter}
-              </div>
-            ) : (
-              <div className="text-center text-s fg-secondary">
-                Send a message to start working
+            <div
+              className={`flex min-h-0 flex-1 ${emptyStateCenter ? 'overflow-y-auto' : 'items-center justify-center'}`}
+            >
+              {billingGated ? (
+                <div className="mx-auto my-auto w-full max-w-[var(--chat-reading-width)] py-4">
+                  <DesktopBillingSetupGate
+                    surface="chat"
+                    {...(feedbackProjectId !== undefined
+                      ? { projectId: feedbackProjectId }
+                      : {})}
+                    composerRef={cancelShortcutFallbackRootRef}
+                    onReturnFocus={(): void => {
+                      // The composer's editor is back; focus it as it was.
+                      cancelShortcutFallbackRootRef.current
+                        ?.querySelector<HTMLElement>(
+                          '[data-chat-composer-root] [contenteditable="true"]',
+                        )
+                        ?.focus();
+                    }}
+                  />
+                </div>
+              ) : emptyStateCenter ? (
+                <div
+                  className={`${emptyStateCenterPlacement === 'center' ? 'my-auto' : 'mt-auto'} w-full py-4`}
+                >
+                  {emptyStateCenter}
+                </div>
+              ) : (
+                <div className="text-center text-s fg-secondary">
+                  Send a message to start working
+                </div>
+              )}
+            </div>
+            {/* Suggestions anchor to the bottom of the empty transcript area,
+              directly above the composer. */}
+            {!billingGated && (
+              <div className="mx-auto w-full max-w-[var(--chat-reading-width)] chat-width-transition">
+                {emptyStateSuggestions}
               </div>
             )}
           </div>
-          {/* Suggestions anchor to the bottom of the empty transcript area,
-              directly above the composer. */}
-          {!billingGated && (
-            <div className="mx-auto w-full max-w-[var(--chat-reading-width)] chat-width-transition">
-              {emptyStateSuggestions}
-            </div>
+          {/* With a composer, its stack renders these notices; without one
+            (read-only, or the billing gate), this fallback does. */}
+          {recoveryScope && (readOnly || billingGated) && (
+            <FallbackChatStateNotices
+              projectId={recoveryScope.projectId}
+              worktreeId={recoveryScope.worktreeId}
+              chatId={approvalChatId}
+            />
+          )}
+          {!hideComposer && !billingGated && (
+            <ChatInput
+              allowCursor={allowCursor}
+              cancelShortcutTargetRootRef={cancelShortcutFallbackRootRef}
+              tab={composerTab}
+              userMessageHistory={userMessageHistory}
+              beforeComposer={beforeComposer}
+              interfaceModeControl={interfaceModeControl}
+              extraFileReferences={extraFileReferences}
+              targetOverride={targetOverride}
+              nativeSessionComposer={nativeSessionComposer}
+              hidePlanMode={hidePlanMode}
+              hideDirectoryPicker={hideDirectoryPicker}
+              disableTerminalMode={disableTerminalMode}
+              disableFileTypeahead={disableFileTypeahead}
+              lockedSkillRefs={lockedSkillRefs}
+              onSendMessage={onSendMessage}
+            />
           )}
         </div>
-        {recoveryScope && (
-          <ChatStateRecoveryBanner
-            projectId={recoveryScope.projectId}
-            worktreeId={recoveryScope.worktreeId}
-          />
-        )}
-        {!hideComposer && !billingGated && (
-          <ChatInput
-            allowCursor={allowCursor}
-            cancelShortcutTargetRootRef={cancelShortcutFallbackRootRef}
-            tab={composerTab}
-            userMessageHistory={userMessageHistory}
-            beforeComposer={beforeComposer}
-            interfaceModeControl={interfaceModeControl}
-            extraFileReferences={extraFileReferences}
-            targetOverride={targetOverride}
-            nativeSessionComposer={nativeSessionComposer}
-            hidePlanMode={hidePlanMode}
-            hideDirectoryPicker={hideDirectoryPicker}
-            disableTerminalMode={disableTerminalMode}
-            disableFileTypeahead={disableFileTypeahead}
-            lockedSkillRefs={lockedSkillRefs}
-            onSendMessage={onSendMessage}
-          />
-        )}
-      </div>
+      </ComposerNoticeScope>
     );
   }
 
   return (
-    <ComposerWorkDrawerProvider>
-      {/* A host that draws the composer owns the tray around this view. */}
-      <ComposerTrayProvider enabled={!hideComposer}>
-        <div
-          ref={cancelShortcutFallbackRootRef}
-          className="contents"
-          data-find-surface="chat"
-          data-find-scope={transcript.id}
-        >
+    <ComposerNoticeScope scopeKey={noticeScopeKey}>
+      <ComposerWorkDrawerProvider>
+        {/* A host that draws the composer owns the tray around this view. */}
+        <ComposerTrayProvider enabled={!hideComposer}>
           <div
-            ref={searchHostRef}
-            // The find bar returns focus here when it closes without an opener.
-            tabIndex={-1}
-            className="relative flex min-h-0 flex-1 flex-col outline-none"
+            ref={cancelShortcutFallbackRootRef}
+            className="contents"
+            data-find-surface="chat"
+            data-find-scope={transcript.id}
           >
-            <Suspense
-              fallback={
-                <div className="flex min-h-0 flex-1 items-center justify-center">
-                  <LoadingSpinner tone="secondary" />
-                </div>
-              }
+            <div
+              ref={searchHostRef}
+              // The find bar returns focus here when it closes without an opener.
+              tabIndex={-1}
+              className="relative flex min-h-0 flex-1 flex-col outline-none"
             >
-              <LegacyTranscriptSearchContext.Provider
-                value={searchOpen && !canonicalSearchEnabled}
+              <Suspense
+                fallback={
+                  <div className="flex min-h-0 flex-1 items-center justify-center">
+                    <LoadingSpinner tone="secondary" />
+                  </div>
+                }
               >
-                <ChatMessageList
-                  // Hosts with `hideComposer` draw the composer themselves; only
-                  // a read-only scope has none below the transcript.
-                  composerBelow={!readOnly}
-                  canonicalSearch={canonicalSearchEnabled}
-                  searchSelection={transcriptSearch.selection}
-                  pagingControls={pageControls}
-                  transcriptTurns={transcript.transcriptWindow?.turns}
-                  onLoadTurn={loadTurn}
-                  turnPageId={turnPageId}
-                  turnLoading={pageLoading}
-                  turnError={pageError}
-                  messages={transcript.messages}
-                  loadedBytesEstimate={estimateTranscriptWindowBytes(
-                    transcript.transcript ?? {
-                      committedByteLength: 0,
-                      committedMessageCount: 0,
-                    },
-                    transcript.messages.length,
-                  )}
-                  pendingTurnTimerId={transcript.pendingTurnTimerId}
-                  startingTurnUserMessageId={
-                    transcript.startingTurnUserMessageId
-                  }
-                  startingTurnPresentationKey={
-                    transcript.startingTurnPresentationKey
-                  }
-                  waitingForApproval={waitingForApproval}
-                  queuedMessages={transcript.queuedMessages}
-                  chatId={transcript.id}
-                  agentUsage={transcript.agentUsage}
-                  turnDiffs={transcript.turnDiffs}
-                  memoryByMessageId={transcript.memoryByMessageId}
-                  onClearQueuedMessage={onClearQueuedMessage}
-                  onForceQueuedMessage={onForceQueuedMessage}
-                  onEditQueuedMessage={onEditQueuedMessage}
-                  pendingQueuedMessageEditId={
-                    transcript.pendingQueuedMessageEditId
-                  }
-                  editingQueuedMessageIndex={
-                    transcript.editingQueuedMessageIndex
-                  }
-                  onResetToPoint={readOnly ? undefined : onResetToPoint}
-                  targetOverride={targetOverride}
-                  hideBranchActions={hideBranchActions}
-                  containerRef={messageContainerRef}
-                  searchActive={searchOpen}
-                  suppressAutoScroll={searchOpen && search.totalCount > 0}
-                  scheduledMessages={scheduledMessages}
-                  onEditScheduledMessage={onEditScheduledMessage}
-                  onClearScheduledMessage={onClearScheduledMessage}
-                  onInterruptScheduledMessage={onInterruptScheduledMessage}
-                  editingScheduledMessageId={editingScheduledMessageId}
-                  runningScheduledMessageId={runningScheduledMessageId}
-                  enableForkedFromLink
-                />
-              </LegacyTranscriptSearchContext.Provider>
-            </Suspense>
-            {scheduledMessageError && (
-              <Surface variant="section" boundary="top">
-                <div className="px-4 py-2">
-                  <ErrorBanner
-                    errorSource="chat-scheduled-message-error"
-                    error={scheduledMessageError}
-                    className=""
-                    testId="chat-scheduled-message-error"
+                <LegacyTranscriptSearchContext.Provider
+                  value={searchOpen && !canonicalSearchEnabled}
+                >
+                  <ChatMessageList
+                    // Hosts with `hideComposer` draw the composer themselves; only
+                    // a read-only scope has none below the transcript.
+                    composerBelow={!readOnly}
+                    canonicalSearch={canonicalSearchEnabled}
+                    searchSelection={transcriptSearch.selection}
+                    pagingControls={pageControls}
+                    transcriptTurns={transcript.transcriptWindow?.turns}
+                    onLoadTurn={loadTurn}
+                    turnPageId={turnPageId}
+                    turnLoading={pageLoading}
+                    turnError={pageError}
+                    messages={transcript.messages}
+                    loadedBytesEstimate={estimateTranscriptWindowBytes(
+                      transcript.transcript ?? {
+                        committedByteLength: 0,
+                        committedMessageCount: 0,
+                      },
+                      transcript.messages.length,
+                    )}
+                    pendingTurnTimerId={transcript.pendingTurnTimerId}
+                    startingTurnUserMessageId={
+                      transcript.startingTurnUserMessageId
+                    }
+                    startingTurnPresentationKey={
+                      transcript.startingTurnPresentationKey
+                    }
+                    waitingForApproval={waitingForApproval}
+                    queuedMessages={transcript.queuedMessages}
+                    chatId={transcript.id}
+                    agentUsage={transcript.agentUsage}
+                    turnDiffs={transcript.turnDiffs}
+                    memoryByMessageId={transcript.memoryByMessageId}
+                    onClearQueuedMessage={onClearQueuedMessage}
+                    onForceQueuedMessage={onForceQueuedMessage}
+                    onEditQueuedMessage={onEditQueuedMessage}
+                    pendingQueuedMessageEditId={
+                      transcript.pendingQueuedMessageEditId
+                    }
+                    editingQueuedMessageIndex={
+                      transcript.editingQueuedMessageIndex
+                    }
+                    onResetToPoint={readOnly ? undefined : onResetToPoint}
+                    targetOverride={targetOverride}
+                    hideBranchActions={hideBranchActions}
+                    containerRef={messageContainerRef}
+                    searchActive={searchOpen}
+                    suppressAutoScroll={searchOpen && search.totalCount > 0}
+                    scheduledMessages={scheduledMessages}
+                    onEditScheduledMessage={onEditScheduledMessage}
+                    onClearScheduledMessage={onClearScheduledMessage}
+                    onInterruptScheduledMessage={onInterruptScheduledMessage}
+                    editingScheduledMessageId={editingScheduledMessageId}
+                    runningScheduledMessageId={runningScheduledMessageId}
+                    enableForkedFromLink
                   />
-                </div>
-              </Surface>
+                </LegacyTranscriptSearchContext.Provider>
+              </Suspense>
+              {scheduledMessageError && (
+                <Surface variant="section" boundary="top">
+                  <div className="px-4 py-2">
+                    <ErrorBanner
+                      errorSource="chat-scheduled-message-error"
+                      error={scheduledMessageError}
+                      className=""
+                      testId="chat-scheduled-message-error"
+                    />
+                  </div>
+                </Surface>
+              )}
+            </div>
+            {recoveryScope && readOnly && (
+              <FallbackChatStateNotices
+                projectId={recoveryScope.projectId}
+                worktreeId={recoveryScope.worktreeId}
+                chatId={approvalChatId}
+              />
+            )}
+            {!hideComposer && (
+              <QueuedEditComposerSlot editor={queuedMessageEditor}>
+                <ChatInput
+                  allowCursor={allowCursor}
+                  cancelShortcutTargetRootRef={cancelShortcutFallbackRootRef}
+                  tab={composerTab}
+                  userMessageHistory={userMessageHistory}
+                  beforeComposer={beforeComposer}
+                  interfaceModeControl={interfaceModeControl}
+                  extraFileReferences={extraFileReferences}
+                  targetOverride={targetOverride}
+                  nativeSessionComposer={nativeSessionComposer}
+                  hidePlanMode={hidePlanMode}
+                  hideDirectoryPicker={hideDirectoryPicker}
+                  disableTerminalMode={disableTerminalMode}
+                  disableFileTypeahead={disableFileTypeahead}
+                  lockedSkillRefs={lockedSkillRefs}
+                  onSendMessage={onSendMessage}
+                />
+              </QueuedEditComposerSlot>
             )}
           </div>
-          {recoveryScope && (
-            <ChatStateRecoveryBanner
-              projectId={recoveryScope.projectId}
-              worktreeId={recoveryScope.worktreeId}
-            />
-          )}
-          {!hideComposer && (
-            <QueuedEditComposerSlot editor={queuedMessageEditor}>
-              <ChatInput
-                allowCursor={allowCursor}
-                cancelShortcutTargetRootRef={cancelShortcutFallbackRootRef}
-                tab={composerTab}
-                userMessageHistory={userMessageHistory}
-                beforeComposer={beforeComposer}
-                interfaceModeControl={interfaceModeControl}
-                extraFileReferences={extraFileReferences}
-                targetOverride={targetOverride}
-                nativeSessionComposer={nativeSessionComposer}
-                hidePlanMode={hidePlanMode}
-                hideDirectoryPicker={hideDirectoryPicker}
-                disableTerminalMode={disableTerminalMode}
-                disableFileTypeahead={disableFileTypeahead}
-                lockedSkillRefs={lockedSkillRefs}
-                onSendMessage={onSendMessage}
-              />
-            </QueuedEditComposerSlot>
-          )}
-        </div>
-      </ComposerTrayProvider>
-    </ComposerWorkDrawerProvider>
+        </ComposerTrayProvider>
+      </ComposerWorkDrawerProvider>
+    </ComposerNoticeScope>
   );
 }

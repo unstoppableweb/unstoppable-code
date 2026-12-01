@@ -6,9 +6,15 @@ import {
   DiffSourceSelector,
   ErrorBanner,
   GoogleSubscriptionRow,
+  LabsBadge,
+  QuietSecondaryButtons,
   SettingsBackButton,
   SettingsButtonRow,
+  SettingsMarkLabel,
+  SettingsRowFailureActions,
+  SettingsRowFailureText,
   SettingsRowsGroup,
+  SettingsRowsRow,
   SettingsRowsSection,
   SettingsSaveBar,
   StatusLabel,
@@ -16,7 +22,9 @@ import {
   type AgentAccessLevel,
   type AgentAccessPreset,
   type DiffSource,
+  type SettingsRowFailure,
 } from '@canopy/ui-shared/components';
+import { ExperimentIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   SpecimenCell,
   SpecimenGrid,
@@ -26,6 +34,47 @@ import {
 const noop = (): void => undefined;
 
 /** Back button and button rows: the drill-in pieces of a Settings list. */
+/** Every state of a row's own failure (`SettingsRowFailure`). */
+const ROW_FAILURE_SPECIMENS: readonly {
+  readonly label: string;
+  readonly failure: SettingsRowFailure;
+}[] = [
+  {
+    label: 'The sentence alone',
+    failure: {
+      message: "Couldn't save this.",
+      errorSource: 'components-lab-row-failure',
+    },
+  },
+  {
+    label: 'With Try again',
+    failure: {
+      message: "Couldn't load this. Try again.",
+      errorSource: 'components-lab-row-failure',
+      onRetry: noop,
+    },
+  },
+  {
+    label: 'Trying again',
+    failure: {
+      message: "Couldn't load this. Try again.",
+      errorSource: 'components-lab-row-failure',
+      onRetry: noop,
+      retrying: true,
+    },
+  },
+  {
+    label: 'With a raw reason to copy',
+    failure: {
+      message: "Couldn't load this. Try again.",
+      errorSource: 'components-lab-row-failure',
+      details: 'ECONNRESET: the server closed the connection',
+      onRetry: noop,
+      retrying: false,
+    },
+  },
+];
+
 export function SettingsPagesSpecimen(): JSX.Element {
   const [environment, setEnvironment] = useState('work');
   return (
@@ -70,6 +119,95 @@ export function SettingsPagesSpecimen(): JSX.Element {
             description="Not available while a deploy runs"
             disabled
             onClick={noop}
+          />
+        </SettingsRowsGroup>
+      </SpecimenPanel>
+      <SpecimenPanel title="SettingsButtonRow, open with an action">
+        <SettingsRowsGroup>
+          <SettingsButtonRow
+            trailing="open"
+            label="Opens its settings"
+            description="The action acts on the item without opening it"
+            action={
+              <Button size="compact" onClick={noop}>
+                Change account
+              </Button>
+            }
+            onClick={noop}
+          />
+          <SettingsButtonRow
+            trailing="open"
+            label="Signed out"
+            description="Not signed in."
+            action={
+              <Button size="compact" onClick={noop}>
+                Sign in
+              </Button>
+            }
+            onClick={noop}
+          />
+          <SettingsButtonRow
+            trailing="open"
+            label={
+              <SettingsMarkLabel
+                mark={<ExperimentIcon size="md" className="shrink-0" />}
+                title="Still in Labs"
+                badge={<LabsBadge />}
+                subtitle="The badge follows the name"
+              />
+            }
+            action={
+              <Button size="compact" onClick={noop}>
+                Connect
+              </Button>
+            }
+            onClick={noop}
+          />
+        </SettingsRowsGroup>
+      </SpecimenPanel>
+      <SpecimenPanel title="SettingsRowFailure: a row's failure in its subtitle">
+        <SettingsRowsGroup>
+          {ROW_FAILURE_SPECIMENS.map((specimen) => (
+            <SettingsRowsRow
+              key={specimen.label}
+              label={specimen.label}
+              description={
+                <SettingsRowFailureText failure={specimen.failure} />
+              }
+              control={<SettingsRowFailureActions failure={specimen.failure} />}
+            />
+          ))}
+        </SettingsRowsGroup>
+      </SpecimenPanel>
+      <SpecimenPanel title="QuietSecondaryButtons: a secondary button in a row's control">
+        <SettingsRowsGroup>
+          <SettingsRowsRow
+            label="In a row's control"
+            description="A secondary button draws as ghost, at its own size."
+            control={<Button size="compact">Manage</Button>}
+          />
+          <SettingsRowsRow
+            label="Opted out"
+            description="Wrapped in the provider with a false value, it keeps its fill."
+            control={
+              <QuietSecondaryButtons value={false}>
+                <Button size="compact">Connect</Button>
+              </QuietSecondaryButtons>
+            }
+          />
+          <SettingsRowsRow
+            label="Other looks"
+            description="Primary and destructive buttons are unchanged."
+            control={
+              <>
+                <Button size="compact" variant="destructive">
+                  Remove
+                </Button>
+                <Button size="compact" variant="primary">
+                  Save
+                </Button>
+              </>
+            }
           />
         </SettingsRowsGroup>
       </SpecimenPanel>

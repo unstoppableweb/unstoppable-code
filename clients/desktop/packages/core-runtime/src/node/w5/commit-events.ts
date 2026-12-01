@@ -27,6 +27,7 @@ import type {
 import {
   w5ResourceKey,
   type W5CommitLogHostPort,
+  type W5StoreDecision,
 } from './commit-log-file-store';
 import { W5CommitLogHostError } from './commit-log-host';
 
@@ -38,7 +39,9 @@ import { W5CommitLogHostError } from './commit-log-host';
  * whose launch recovery may have applied commits, is
  * `core.workspace.invalidated`. Recovery-required and abandoned-conflict
  * decisions invalidate too: their log-wide eligibility changed without an
- * applied file. Pre-decision refusals and replays publish nothing.
+ * applied file. Pre-decision refusals and replays publish nothing. Observers
+ * (the daemon's read model, CAN-8350) see every decision and invalidation
+ * first, in the same continuation.
  */
 
 /** A host port, with the worker lifecycle hooks the source watches. */
@@ -54,6 +57,24 @@ export interface W5CommitAttribution {
   readonly publishedBy?: string;
 }
 
+/** Why the source invalidated: the decision or worker change behind it. */
+export type W5CommitInvalidationCause =
+  | 'worker-exit'
+  | 'recovered'
+  | 'uncertain'
+  | 'conflict'
+  | 'recovery-required'
+  | 'out-of-order';
+
+/** One decision or invalidation, as a view's continuation saw it. */
+export type W5CommitObservation =
+  | {
+      readonly kind: 'decision';
+      readonly request: W5CommitRequest;
+      readonly outcome: W5StoreDecision['outcome'];
+    }
+  | { readonly kind: 'invalidated'; readonly cause: W5CommitInvalidationCause };
+
 export interface W5CommitEventSource {
   /** Serve with `createCoreEventsModule`; its epoch is the runtime's. */
   readonly journal: EventJournal<CoreEventRecord>;
@@ -62,6 +83,12 @@ export interface W5CommitEventSource {
    * shares the host's final-decision queue (`commitQueueKey`).
    */
   port(attribution?: W5CommitAttribution): W5CommitLogHostPort;
+  /**
+   * Called synchronously in each call's continuation, before its journal
+   * entry and before the queue task that made it releases (CAN-8350). A
+   * throwing listener is skipped; returns the listener's removal.
+   */
+  observe(listener: (observation: W5CommitObservation) => void): () => void;
 }
 
 export interface W5CommitEventSourceOptions {
@@ -135,15 +162,25 @@ export function createW5CommitEventSource(
   ): void => {
     journal.append({ name, scope, occurredAt: now().toISOString(), payload });
   };
+  const observers = new Set<(observation: W5CommitObservation) => void>();
+  const notify = (observation: W5CommitObservation): void => {
+    for (const observer of Array.from(observers))
+      try {
+        observer(observation);
+      } catch {
+        // An observer never fails a durable write or its publication.
+      }
+  };
   const invalidate = (
-    reason: 'uncertain' | 'recovered',
+    cause: W5CommitInvalidationCause,
     commits?: readonly string[],
   ): void => {
+    notify({ kind: 'invalidated', cause });
     append(
       CORE_WORKSPACE_INVALIDATED_EVENT,
       {},
       CoreWorkspaceInvalidatedPayloadSchema.parse({
-        reason,
+        reason: cause === 'recovered' ? 'recovered' : 'uncertain',
         ...(commits && commits.length > 0 && { commits }),
       }),
     );
@@ -151,7 +188,7 @@ export function createW5CommitEventSource(
   // A stopped worker, even one that failed before it was ready, may have
   // applied part of a commit or its launch recovery, and its refused calls
   // publish nothing; once it has exited, its effects are all on disk.
-  host.onWorkerExit?.(() => invalidate('uncertain'));
+  host.onWorkerExit?.(() => invalidate('worker-exit'));
   /**
    * Runs as every call settles, before anything it answered is published. A
    * worker is observed only once its launch recovery completed, never on a
@@ -181,7 +218,7 @@ export function createW5CommitEventSource(
     const commit = `w5:${outcome.commitId}`;
     if (outcome.commitId <= lastCommitId) {
       // Journal order must be commit order; never publish out of it.
-      invalidate('uncertain', [commit]);
+      invalidate('out-of-order', [commit]);
       return;
     }
     lastCommitId = outcome.commitId;
@@ -262,6 +299,7 @@ export function createW5CommitEventSource(
         host.commit(request).then(
           (outcome) => {
             noteWorker();
+            notify({ kind: 'decision', request, outcome });
             if (outcome.status === 'applied')
               committed(request, outcome, attribution);
             // Returned conflicts are persisted abandonments (W5CommitOutcome);
@@ -270,12 +308,18 @@ export function createW5CommitEventSource(
               outcome.status === 'recovery-required' ||
               outcome.status === 'conflict'
             )
-              invalidate('uncertain', [`w5:${outcome.commitId}`]);
+              invalidate(outcome.status, [`w5:${outcome.commitId}`]);
             return outcome;
           },
           (error: unknown) => {
             noteWorker();
-            if (!isCertainFailure(error)) invalidate('uncertain');
+            const maybeCommitted = !isCertainFailure(error);
+            notify({
+              kind: 'decision',
+              request,
+              outcome: { status: 'failed', maybeCommitted },
+            });
+            if (maybeCommitted) invalidate('uncertain');
             throw error;
           },
         ),
@@ -290,7 +334,8 @@ export function createW5CommitEventSource(
           host.markReservationRecoveryRequired(reservationId, diagnostics),
         ),
       revision: (...args) => observe(host.revision(...args)),
-      capture: (request) => observe(host.capture(request)),
+      capture: (request, signal, options) =>
+        observe(host.capture(request, signal, options)),
     };
   };
 
@@ -304,6 +349,12 @@ export function createW5CommitEventSource(
       const created = view(attribution);
       views.set(key, created);
       return created;
+    },
+    observe(listener): () => void {
+      observers.add(listener);
+      return () => {
+        observers.delete(listener);
+      };
     },
   };
 }

@@ -14,12 +14,15 @@ import {
   MAX_SHARED_ARTIFACT_AUTOMATION_ID_LENGTH,
   MAX_SHARED_ARTIFACT_AUTOMATION_LABEL_LENGTH,
   MAX_SHARED_ARTIFACT_BYTES,
+  MAX_SHARED_ARTIFACT_POSTER_BYTES,
   MAX_SHARED_ARTIFACT_REPORT_DETAIL_LENGTH,
   MAX_SHARED_ARTIFACT_RETAINED_REVISIONS,
   MAX_SHARED_ARTIFACT_TITLE_LENGTH,
   SHARED_ARTIFACT_ALL_MEDIA_TYPES,
   SHARED_ARTIFACT_KINDS,
+  MAX_SHARED_ARTIFACT_SITE_PAGES,
   SHARED_ARTIFACT_LIST_MAX_LIMIT,
+  SHARED_ARTIFACT_POSTER_MEDIA_TYPES,
   SHARED_ARTIFACT_REPORT_REASONS,
   SHARED_ARTIFACT_SHARE_SCOPES,
 } from '../../../shared-artifacts';
@@ -56,6 +59,18 @@ const revisionByteLength = z
   .int()
   .min(1)
   .max(MAX_SHARED_ARTIFACT_BYTES);
+
+/**
+ * A revision's poster (CAN-8231) as declared at `stagePoster` and described on the
+ * revision: no storage key, wrapped key or URL. The bytes come down through
+ * `sharedArtifactPosterPath`.
+ */
+export const SharedArtifactPosterSchema = z.strictObject({
+  mediaType: z.enum(SHARED_ARTIFACT_POSTER_MEDIA_TYPES),
+  byteLength: z.number().int().min(1).max(MAX_SHARED_ARTIFACT_POSTER_BYTES),
+  sha256,
+});
+export type SharedArtifactPoster = z.output<typeof SharedArtifactPosterSchema>;
 
 const keyedMeta = {
   _meta: CanopyRequestMetadataSchema.extend({
@@ -114,10 +129,26 @@ export const SharedArtifactRevisionSchema = z.strictObject({
   mediaType: SharedArtifactMediaTypeSchema,
   author: SharedArtifactActorSchema,
   createdAt: isoInstant,
+  /**
+   * The revision's poster (CAN-8231). Absent when none was captured or its
+   * upload didn't finish before the commit: clients show the kind's
+   * placeholder.
+   */
+  poster: SharedArtifactPosterSchema.optional(),
+  /** A `site` revision's page count, counted by the server at upload (CAN-8231). */
+  pageCount: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_SHARED_ARTIFACT_SITE_PAGES)
+    .optional(),
   /** Set when a republish grant produced the revision. */
   republish: z
     .strictObject({
-      /** Null once the grant row is gone. */
+      /**
+       * Null once the grant row is gone, and for a caller who cannot edit the
+       * artifact (`permissions.canEdit` false), so only managers see it.
+       */
       grantId: z.uuid().nullable(),
       /** The automation's label at publish time. */
       automationLabel: z
@@ -333,6 +364,30 @@ export type SharedArtifactStageResult = z.output<
   typeof SharedArtifactStageResultSchema
 >;
 
+/**
+ * A revision's poster (CAN-8231), staged for a content upload already staged
+ * (CAN-8238) so a client can capture it while the content uploads; `stage`
+ * itself never takes one (CAN-8247). The content's commit or republish binds
+ * it only if its bytes arrived and it fits in the quota left after the
+ * content, and publishes without one otherwise.
+ */
+export const SharedArtifactStagePosterParamsSchema = z.strictObject({
+  /** The caller's content upload, still open or uploaded. */
+  uploadId: z.uuid(),
+  poster: SharedArtifactPosterSchema,
+  ...keyedMeta,
+});
+export type SharedArtifactStagePosterParams = z.output<
+  typeof SharedArtifactStagePosterParamsSchema
+>;
+
+export const SharedArtifactStagePosterResultSchema = z.strictObject({
+  posterUpload: SharedArtifactUploadSchema,
+});
+export type SharedArtifactStagePosterResult = z.output<
+  typeof SharedArtifactStagePosterResultSchema
+>;
+
 export const SharedArtifactCommitParamsSchema = z.strictObject({
   uploadId: z.uuid(),
   mode: z.discriminatedUnion('type', [
@@ -340,6 +395,12 @@ export const SharedArtifactCommitParamsSchema = z.strictObject({
       type: z.literal('create'),
       title,
       audience: SharedArtifactAudienceInputSchema,
+      /**
+       * Create with the public link on, owned by `audience`'s owner
+       * (CAN-8225). Refused with `publicSharingDisabled`, nothing written,
+       * while that owner or the global switch disallows public links.
+       */
+      public: z.boolean().optional(),
     }),
     /** Without `title`, the title is kept. */
     z.strictObject({ type: z.literal('revise'), title: title.optional() }),
@@ -545,6 +606,18 @@ export const CORE_SHARED_ARTIFACT_INSTRUCTIONS =
         C.storageUnavailable,
       ]),
     }),
+    'core.sharedArtifact.stagePoster': defineCanopyInstruction({
+      ...BASE,
+      requiredGrants: ['core.sharedArtifact.write'],
+      idempotency: 'keyed',
+      params: SharedArtifactStagePosterParamsSchema,
+      result: SharedArtifactStagePosterResultSchema,
+      error: keyedOperationErrorSchema([
+        C.publicationDisabled,
+        C.uploadNotReady,
+        C.storageUnavailable,
+      ]),
+    }),
     'core.sharedArtifact.commit': defineCanopyInstruction({
       ...BASE,
       requiredGrants: ['core.sharedArtifact.write'],
@@ -555,6 +628,7 @@ export const CORE_SHARED_ARTIFACT_INSTRUCTIONS =
         C.tooLarge,
         C.quotaExceeded,
         C.publicationDisabled,
+        C.publicSharingDisabled,
         C.uploadNotReady,
         C.unsupportedContent,
         C.takenDown,
@@ -586,7 +660,6 @@ export const CORE_SHARED_ARTIFACT_INSTRUCTIONS =
       result: artifactResult,
       error: keyedOperationErrorSchema([
         C.quotaExceeded,
-        C.publicSharingDisabled,
         C.takenDown,
         C.storageUnavailable,
       ]),

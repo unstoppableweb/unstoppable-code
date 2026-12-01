@@ -5,15 +5,15 @@ import {
   percentOf,
   useSpeechModelStatus,
 } from '@/hooks/useSpeechModelStatus';
-import { SettingsGroup, SettingsRow, SettingsSection } from './SettingsLayout';
+import { SettingsRow } from './SettingsLayout';
 
 /**
- * The speech model the Linux dictation helper needs (CAN-7231): its size, a
- * download with progress, and "Remove speech model". Hosts whose dictation
- * uses the system's speech assets report `unsupported`, and the section
- * renders nothing.
+ * The speech model the Linux dictation helper needs (CAN-7231), as the row
+ * under the Dictation switch on the Shortcuts tab: its state, a download with
+ * progress, and "Remove speech model". Hosts whose dictation uses the
+ * system's speech assets report `unsupported`, and the row renders nothing.
  */
-export function SpeechModelSection({
+export function SpeechModelRow({
   onInstalledChange,
 }: {
   /** Called when the model becomes installed or stops being installed. */
@@ -29,8 +29,8 @@ export function SpeechModelSection({
     setManaged(status !== null && status.state !== 'unsupported');
   }, [status]);
 
-  // Tell the page when installation changes, so its Compatibility row
-  // re-checks support.
+  // Tell the Dictation row when installation changes, so it re-checks
+  // whether dictation can work.
   const installedNow = status?.state === 'installed';
   const installedBefore = useRef<boolean | null>(null);
   useEffect(() => {
@@ -172,27 +172,24 @@ export function SpeechModelSection({
   }
 
   return (
-    <SettingsSection
-      title="Speech model"
-      description={`Dictation runs on this computer with a speech model you download once (${size}, ${model.license} license). After that it works offline.`}
-    >
-      <SettingsGroup>
-        <SettingsRow
-          label={model.displayName}
-          description={
-            <span
-              className="flex flex-col gap-1"
-              data-testid="dictation-model-status"
-            >
-              {description}
-              {(readError ?? actionError) ? (
-                <StatusLabel>{readError ?? actionError}</StatusLabel>
-              ) : null}
-            </span>
-          }
-          control={control ?? undefined}
-        />
-      </SettingsGroup>
-    </SettingsSection>
+    <SettingsRow
+      label="Speech model"
+      dataTestId="settings-dictation-speech-model"
+      description={
+        <span
+          className="flex flex-col gap-1"
+          data-testid="dictation-model-status"
+        >
+          {description}
+          {(readError ?? actionError) ? (
+            <StatusLabel>{readError ?? actionError}</StatusLabel>
+          ) : null}
+          <span>
+            {model.displayName}, {size}, {model.license} license.
+          </span>
+        </span>
+      }
+      control={control ?? undefined}
+    />
   );
 }

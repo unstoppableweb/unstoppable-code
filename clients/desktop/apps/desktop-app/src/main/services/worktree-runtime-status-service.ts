@@ -644,14 +644,14 @@ export async function getWorktreeRuntimeStatuses(
   const selected = inputs.filter(
     ({ workspaceId, worktree }) =>
       (!target?.workspaceLocalId || target.workspaceLocalId === workspaceId) &&
-      (!target?.worktreeLocalId || target.worktreeLocalId === worktree.id),
+      (!target?.worktreeLocalId || target.worktreeLocalId === worktree.uuid),
   );
   // Never reads chat storage: badges come from live chat writes, else from
   // the worktrees.json mirror every chat write updates; durable activity is
   // the worktree's own lastTouchedAt, which the snapshot projection merges.
   const statuses = new Map<string, WorktreeRuntimeStatus>();
   for (const { workspaceId, worktree } of selected) {
-    const key = statusKey(workspaceId, worktree.id);
+    const key = statusKey(workspaceId, worktree.uuid);
     mirroredBadges.set(key, {
       hasUnread: (worktree.chatBadges?.unreadChats.length ?? 0) > 0,
       awaitingApproval: (worktree.chatBadges?.approvalChats.length ?? 0) > 0,

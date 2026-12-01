@@ -9,7 +9,10 @@ import {
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
-import { getAppAdvisorHomeDir, getCoworkWorkspaceRootDir } from '../lib/paths';
+import {
+  getBotHomeDirForProjectId,
+  getCoworkWorkspaceRootDir,
+} from '../lib/paths';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { isWorkEntryWorkspace } from '../lib/workspace-registry';
 import { validateId } from '../lib/validation';
@@ -86,9 +89,10 @@ async function listAllViewerItems(
   return items;
 }
 
+/** Path only: the reads below run the Bot entry guard themselves. */
 function workEntryHomeDir(projectId: string): string {
   if (isBotProjectId(projectId)) {
-    return getAppAdvisorHomeDir();
+    return getBotHomeDirForProjectId(projectId);
   }
   return getCoworkWorkspaceRootDir(resolveCoworkWorkspaceId(projectId));
 }

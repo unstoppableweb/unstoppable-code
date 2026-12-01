@@ -143,12 +143,24 @@ import type {
 import { resolveRichSelectionLines } from './resolveRichSelectionLines';
 import { isWebCoreScope, parseWebCoreFilePath } from '@/lib/chat-authority';
 import { workspaceFileSourceFor } from '@/lib/files/workspace-file-source';
+import { innermostRootOf } from '@/lib/files/path-inside-root';
 import {
   resolveFileSetupRetryPlan,
   resolveFileSetupRetryState,
   type FileSetupRetryState,
 } from './file-setup-retry';
 import { Tooltip } from '@canopy/ui-shared';
+import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
+import { ShareAsArtifactButton } from '@canopy/ui-app/shared-artifacts';
+import { useShareHostAvailable } from '@/stores/shareRequestStore';
+import {
+  usePanelPlacement,
+  useTopRowShareHosted,
+} from '@canopy/ui-app/panel-contexts';
+import {
+  fileViewerSharesFile,
+  requestFileViewerShare,
+} from '@/lib/shared-artifacts/file-viewer-share';
 import { useWorktreeEffective } from '@/hooks/useWorktreeEffective';
 
 function isSelectableDiffSource(
@@ -241,27 +253,6 @@ type FileCommentPopoverState =
   | { mode: 'thread'; anchorRect: DOMRect; threadId: string }
   | { mode: 'annotation'; anchorRect: DOMRect; annotationId: string };
 
-function pathInsideRoot(filePath: string, rootPath: string): string | null {
-  const caseInsensitive =
-    /^[a-z]:[\\/]/i.test(rootPath) ||
-    rootPath.startsWith('\\\\') ||
-    rootPath.startsWith('//');
-  const normalize = (value: string): string =>
-    (caseInsensitive ? value.replace(/\\/g, '/') : value).replace(/\/+$/, '');
-  const normalizedFilePath = normalize(filePath);
-  const root = normalize(rootPath);
-  const comparableFilePath = caseInsensitive
-    ? normalizedFilePath.toLowerCase()
-    : normalizedFilePath;
-  const comparableRoot = caseInsensitive ? root.toLowerCase() : root;
-  if (comparableFilePath === comparableRoot) return '';
-  const prefix = `${root}/`;
-  const comparablePrefix = `${comparableRoot}/`;
-  return comparableFilePath.startsWith(comparablePrefix)
-    ? normalizedFilePath.slice(prefix.length)
-    : null;
-}
-
 /** Said when saving a cloud chat's file fails; a cancelled save says nothing. */
 const CLOUD_FILE_DOWNLOAD_FAILED = "Couldn't download the file. Try again.";
 function DesktopSharedFileViewerImpl({
@@ -291,6 +282,11 @@ function DesktopSharedFileViewerImpl({
   // Read-only scopes (a shared-container recipient) get the read-only viewer:
   // no editor, no comment authoring, no Show in Finder / Open in.
   const readOnly = useWorkspaceIsReadOnly();
+  // Share as artifact needs this window's share dialog host (CAN-8018).
+  const shareHostAvailable = useShareHostAvailable();
+  const topRowShareHosted = useTopRowShareHosted(
+    usePanelPlacement()?.layoutKey ?? null,
+  );
   // A cloud chat's sandbox files resolve through the web core, and the OS
   // can't reveal, open or render them (CAN-6175 R9).
   const localFiles = workspaceFileSourceFor(worktreeId).onThisComputer;
@@ -308,7 +304,7 @@ function DesktopSharedFileViewerImpl({
   );
   const worktree =
     project && project.type !== 'cowork'
-      ? project.worktrees.find((candidate) => candidate.id === worktreeId)
+      ? project.worktrees.find((candidate) => candidate.uuid === worktreeId)
       : undefined;
   const worktreeSetupPhase = worktree?.setupPhase;
   const worktreeSetupFailed = worktree?.healthIssue?.code === 'git-error';
@@ -527,17 +523,8 @@ function DesktopSharedFileViewerImpl({
       .then(({ roots, imageSaveSupport: support }) => {
         if (cancelled) return;
         setImageSaveSupport(support);
-        const match = roots
-          .map((root) => ({
-            root,
-            relativePath: pathInsideRoot(filePath, root.absolutePath),
-          }))
-          .filter((candidate) => candidate.relativePath !== null)
-          .sort(
-            (left, right) =>
-              right.root.absolutePath.length - left.root.absolutePath.length,
-          )[0];
-        if (!match || match.relativePath === null) {
+        const match = innermostRootOf(filePath, roots);
+        if (!match) {
           setError('File is outside the available project roots.');
           return;
         }
@@ -1510,7 +1497,45 @@ function DesktopSharedFileViewerImpl({
         <DownloadIcon aria-hidden="true" />
       </HeaderActionButton>
     ) : null;
-  const headerActions = existingDiffHeaderAction;
+  // Share as artifact (CAN-8018). Where the app's top row hosts the Share
+  // for this panel's layout (CAN-8222), the header leaves it to the top row;
+  // a pop-out window, the App Advisor window and a top row whose Share tier
+  // is shed keep it here.
+  const shareArtifactHeaderAction =
+    request &&
+    !topRowShareHosted &&
+    fileViewerSharesFile({
+      onThisComputer: localFiles,
+      readOnly,
+      viewMode,
+    }) ? (
+      <ShareAsArtifactButton
+        file={request}
+        {...(shareHostAvailable
+          ? {
+              onShare: (
+                source: SharedArtifactSource,
+                title: string,
+                anchor: HTMLElement | null,
+              ): void => {
+                requestFileViewerShare(
+                  source,
+                  title,
+                  anchor,
+                  panelRootRef.current?.ownerDocument,
+                );
+              },
+            }
+          : {})}
+      />
+    ) : null;
+  const headerActions =
+    existingDiffHeaderAction || shareArtifactHeaderAction ? (
+      <>
+        {existingDiffHeaderAction}
+        {shareArtifactHeaderAction}
+      </>
+    ) : null;
   // After the viewer's source toggle, ahead of the host's panel chrome.
   const openElsewhereActions =
     openInBrowserHeaderAction ||

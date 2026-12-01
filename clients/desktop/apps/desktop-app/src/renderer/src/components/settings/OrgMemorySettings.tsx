@@ -7,7 +7,7 @@ import { findOrganizationName } from '@/lib/organizationName';
 import { useWorkspaceContext } from '@/stores/workspaceContextStore';
 import { DesktopDataSharingOptIn } from './DesktopDataSharingOptIn';
 import { resolveOrgMemoryOptInOrganization } from './dataSharingOptIn';
-import { SettingsGroup, SettingsRow, SettingsSection } from './SettingsLayout';
+import { SettingsRow } from './SettingsLayout';
 
 const TOGGLE_ID = 'settings-org-memory-enabled';
 const TOGGLE_LABEL = 'Use organization memory';
@@ -48,15 +48,20 @@ function joinNames(names: readonly string[]): string {
 
 function orgMemoryDescription(names: readonly string[]): string {
   if (names.length === 0) {
-    return 'Add relevant knowledge from past sessions to chats in organization projects';
+    return 'Add relevant knowledge from past sessions to chats in organization projects.';
   }
   if (names.length === 1) {
-    return `Add relevant knowledge from past sessions to chats in ${names[0]}'s projects`;
+    return `Add relevant knowledge from past sessions to chats in ${names[0]}'s projects.`;
   }
   return `Add relevant knowledge from past sessions to chats in projects owned by ${joinNames(names)}. Each project uses only its own organization's memory.`;
 }
 
-export function OrgMemorySettings(): JSX.Element {
+/**
+ * Personalization › Memory's organization row: the switch (unavailable
+ * without the account's memory search), with the organization's data-sharing
+ * opt-in under it when it applies.
+ */
+export function OrgMemoryRow(): JSX.Element {
   const [available, setAvailable] = useState(false);
   const [organizationNames, setOrganizationNames] = useState<string[]>([]);
   const [eligibleOrganizationIds, setEligibleOrganizationIds] = useState<
@@ -111,44 +116,39 @@ export function OrgMemorySettings(): JSX.Element {
   );
 
   return (
-    <SettingsSection
-      title="Organization memory"
+    <SettingsRow
+      label={TOGGLE_LABEL}
+      htmlFor={TOGGLE_ID}
       dataTestId="org-memory-settings"
-    >
-      <SettingsGroup>
-        <SettingsRow
+      description={
+        <>
+          <span data-testid="org-memory-organization-names">
+            {orgMemoryDescription(available ? organizationNames : [])}
+          </span>
+          {!available && (
+            <span className="block">Not available for your account.</span>
+          )}
+        </>
+      }
+      control={
+        <ToggleSwitch
+          id={TOGGLE_ID}
+          checked={enabled}
+          disabled={!available}
           label={TOGGLE_LABEL}
-          htmlFor={TOGGLE_ID}
-          description={
-            <>
-              <span data-testid="org-memory-organization-names">
-                {orgMemoryDescription(available ? organizationNames : [])}
-              </span>
-              {!available && (
-                <span className="block">Not available for your account</span>
-              )}
-            </>
-          }
-          control={
-            <ToggleSwitch
-              id={TOGGLE_ID}
-              checked={enabled}
-              disabled={!available}
-              label={TOGGLE_LABEL}
-              onChange={handleEnabledChange}
-              dataTestId="org-memory-enabled-toggle"
-            />
-          }
+          onChange={handleEnabledChange}
+          dataTestId="org-memory-enabled-toggle"
         />
-      </SettingsGroup>
+      }
+    >
       {available && optInOrganizationId !== null && (
-        <div className="pt-2 empty:hidden">
+        <div className="empty:hidden">
           <DesktopDataSharingOptIn
             feature="organization-memory"
             organizationId={optInOrganizationId}
           />
         </div>
       )}
-    </SettingsSection>
+    </SettingsRow>
   );
 }

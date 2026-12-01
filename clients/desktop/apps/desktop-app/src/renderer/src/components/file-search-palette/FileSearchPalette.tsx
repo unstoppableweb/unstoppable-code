@@ -355,6 +355,8 @@ export function FileSearchPalette({
 
   return (
     <DialogModal
+      // Opened from the keyboard many times a day: no open or close motion.
+      motion="none"
       onClose={onClose}
       title="File search"
       titleId="file-search-palette-title"

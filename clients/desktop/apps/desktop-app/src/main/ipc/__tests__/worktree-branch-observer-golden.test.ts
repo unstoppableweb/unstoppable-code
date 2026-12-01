@@ -187,6 +187,7 @@ jest.mock('../../lib/worktrees-file-watcher', () => ({
 }));
 jest.mock('../../lib/worktree-registry-reconciliation', () => ({
   reconcileExternalWorktreeSnapshot: jest.fn(() => Promise.resolve()),
+  rememberWorktreeRows: jest.fn(),
 }));
 jest.mock('../../lib/chat-badge-sync', () => ({
   backfillMissingWorktreeChatBadges: jest.fn(() => Promise.resolve()),
@@ -243,9 +244,15 @@ function singleRepo(): SidebarItem {
     collapsed: false,
     order: 0,
     worktrees: [
-      { id: 'wt-1', branchName: 'main', createdAt: '2026-10-01T00:00:00Z' },
       {
-        id: 'wt-3',
+        uuid: 'wt-1',
+        displayName: 'wt-1',
+        branchName: 'main',
+        createdAt: '2026-10-01T00:00:00Z',
+      },
+      {
+        uuid: 'wt-3',
+        displayName: 'wt-3',
         branchName: 'pending-branch',
         createdAt: '2026-10-02T00:00:00Z',
         setupPhase: 'git-pending',
@@ -265,7 +272,8 @@ function multiRepo(): SidebarItem {
     order: 1,
     worktrees: [
       {
-        id: 'wt-2',
+        uuid: 'wt-2',
+        displayName: 'wt-2',
         branchName: 'feature/b',
         createdAt: '2026-10-03T00:00:00Z',
       },
@@ -284,7 +292,8 @@ function legacyMultiRepo(): SidebarItem {
     order: 2,
     worktrees: [
       {
-        id: 'wt-4',
+        uuid: 'wt-4',
+        displayName: 'wt-4',
         branchName: 'legacy-main',
         createdAt: '2026-10-04T00:00:00Z',
       },
@@ -299,9 +308,10 @@ function readySingleRepo(): SidebarItem {
   return {
     ...item,
     worktrees: item.worktrees.map((worktree) =>
-      worktree.id === 'wt-3'
+      worktree.uuid === 'wt-3'
         ? {
-            id: 'wt-3',
+            uuid: 'wt-3',
+            displayName: 'wt-3',
             branchName: 'pending-branch',
             createdAt: '2026-10-02T00:00:00Z',
           }

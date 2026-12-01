@@ -78,7 +78,10 @@ jest.mock('../ui-zoom', () => ({
   },
 }));
 
-/** A value for every client-local key that differs from its default. */
+/**
+ * A value for every client-local key that differs from its default, except
+ * the two settings that are held at their defaults.
+ */
 const CHANGED: ClientLocalPreferences = {
   windowBounds: { x: 10, y: 20, width: 1200, height: 800 },
   windowMaximized: true,
@@ -87,8 +90,10 @@ const CHANGED: ClientLocalPreferences = {
   theme: 'ocean',
   colorMode: 'dark',
   sidebarAppearance: 'opaque',
-  scrollbarBehavior: 'always',
-  worktreeDiffStatsStyle: 'complete',
+  // The Settings redesign removed Scrollbars and Worktree diff stats: both
+  // are held at their defaults (removed-settings.ts), so they cannot differ.
+  scrollbarBehavior: 'system',
+  worktreeDiffStatsStyle: 'short',
   uiScale: 125,
   sidebarWidth: 300,
   sidebarCollapsed: true,
@@ -297,9 +302,11 @@ describe('the frozen copy and the client-local document afterwards', () => {
     await writeLegacyPreferences({ ...CHANGED });
     const store = await launch();
     await store.readPreferencesFile();
+    // A domain key saved beside the client-local one. Not `navigationMode`:
+    // the Settings redesign holds it at its default (removed-settings.ts).
     await store.updatePreferencesFile(() => ({
       theme: 'forest',
-      navigationMode: 'work',
+      archiveOnMerge: false,
     }));
     // A stale wide snapshot carrying every client-local key.
     const stale = await store.readPreferencesFile();
@@ -315,7 +322,7 @@ describe('the frozen copy and the client-local document afterwards', () => {
     const domain = await readPreferencesRecord('preferences.json');
     expect(movedKeysOf(domain)).toEqual(CHANGED);
     expect(domain).toMatchObject({
-      navigationMode: 'work',
+      archiveOnMerge: false,
       fileAutoSave: false,
     });
 
@@ -324,7 +331,7 @@ describe('the frozen copy and the client-local document afterwards', () => {
     const relaunched = await launch();
     expect(await relaunched.readPreferencesFile()).toMatchObject({
       theme: 'dusk',
-      navigationMode: 'work',
+      archiveOnMerge: false,
     });
     expect(relaunched.arePreferencesUnconfirmed()).toBe(false);
     await quit(relaunched);

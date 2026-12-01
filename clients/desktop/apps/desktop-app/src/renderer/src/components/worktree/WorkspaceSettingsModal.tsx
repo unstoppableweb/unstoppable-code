@@ -12,6 +12,7 @@ import {
   Surface,
 } from '@canopy/ui-shared/components';
 import { resolveHookComposerContext } from '@/lib/configurationComposerTargets';
+import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import {
   offerLifecycleJournalQuarantine,
   offerProjectDeletionDiscard,
@@ -72,6 +73,7 @@ import {
   type ArchiveRetentionDraft,
 } from '@/lib/archiveRetentionSettings';
 import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
   extractIpcErrorMessage,
   detailsFor,
@@ -168,6 +170,7 @@ import { useCodeGraphExperimentEnabled } from '@/hooks/useCodeGraphExperimentEna
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { WorkspaceReadinessRecommendations } from './WorkspaceReadinessRecommendations';
 import { resolveWorkspaceReadinessWorktreeId } from '@/lib/workspaceReadinessLauncher';
+import { worktreeNameForId } from '@/lib/worktreeNameForId';
 import { useCanopyDesktopStartPageEnabled } from '@/hooks/useCanopyDesktopStartPageEnabled';
 import { CodeStartPageSettings } from '../settings/start-page/CodeStartPageSettings';
 import type { StartPageSettingsIntent } from '@/stores/navigationStore';
@@ -457,7 +460,7 @@ export function WorkspaceSettingsModal({
   const resetPrivateMemory = privateMemory.reset;
   const hasActiveWorktrees = useChatSidebarStore((state) =>
     workspace.worktrees.some((wt) => {
-      const wc = state.worktrees[`${workspace.id}/${wt.id}`];
+      const wc = state.worktrees[`${workspace.id}/${wt.uuid}`];
       return wc?.tabs.some((tab) => tab.status === 'streaming') ?? false;
     }),
   );
@@ -951,7 +954,7 @@ export function WorkspaceSettingsModal({
   );
 
   const driftWorktree = driftWorktreeId
-    ? workspace.worktrees.find((worktree) => worktree.id === driftWorktreeId)
+    ? workspace.worktrees.find((worktree) => worktree.uuid === driftWorktreeId)
     : undefined;
 
   const loadInstructions = useCallback(async (): Promise<void> => {
@@ -1565,6 +1568,24 @@ export function WorkspaceSettingsModal({
         handleApplied();
       },
     );
+    const targetWorktree =
+      target.mode === 'existing'
+        ? workspace.worktrees.find(
+            (worktree) => worktree.uuid === target.worktreeId,
+          )
+        : undefined;
+    const targetLabel =
+      target.mode === 'existing'
+        ? `worktree ${
+            targetWorktree
+              ? worktreeNameOf(targetWorktree)
+              : worktreeNameForId({
+                  projects: useProjectsStore.getState().projects,
+                  projectId: workspace.id,
+                  worktreeId: target.worktreeId,
+                })
+          }`
+        : 'new worktree';
 
     setIsApplyingToWorktree(true);
     setError('');
@@ -1572,10 +1593,7 @@ export function WorkspaceSettingsModal({
     setWorktreeDropdownOpen(false);
     setAddToWorktreeFeedback({
       phase: 'applying',
-      targetLabel:
-        target.mode === 'existing'
-          ? `worktree ${target.worktreeId}`
-          : 'new worktree',
+      targetLabel,
     });
     try {
       const sourceControlledAdds = pendingAdds.filter(
@@ -1627,8 +1645,8 @@ export function WorkspaceSettingsModal({
               }
             : {
                 mode: 'new',
-                existingWorktreeIds: workspace.worktrees.map(
-                  (worktree) => worktree.id,
+                existingWorktreeIds: workspace.worktrees.map((worktree) =>
+                  worktreeNameOf(worktree),
                 ),
               },
         // An undefined claudeMd leaves the source instruction file untouched;
@@ -2040,11 +2058,19 @@ export function WorkspaceSettingsModal({
     workspace.sourceRepoPath &&
     (isSourceRepoDirty || addToWorktreeFeedback.phase !== 'idle');
   const addToWorktreeButtonLabel =
-    addToWorktreeFeedback.phase === 'applying'
-      ? `Adding to ${addToWorktreeFeedback.targetLabel}...`
-      : sourceInspectWorktreeId
-        ? 'Add to worktree'
-        : 'Add to new worktree';
+    addToWorktreeFeedback.phase === 'applying' ? (
+      <>
+        Adding to{' '}
+        <span className={POSTHOG_REPLAY_MASK_CLASS}>
+          {addToWorktreeFeedback.targetLabel}
+        </span>
+        ...
+      </>
+    ) : sourceInspectWorktreeId ? (
+      'Add to worktree'
+    ) : (
+      'Add to new worktree'
+    );
 
   // Resolve cwds for project pipeline discovery in the hook editors. The
   // workspace-root hook editor uses the selected worktree's root path (or
@@ -2151,7 +2177,7 @@ export function WorkspaceSettingsModal({
       const worktrees = liveWorkspace?.worktrees ?? [];
       const removalReason = await recheckWorkspaceRemovalBlockedReason(
         workspace.id,
-        worktrees.map((worktree) => worktree.id),
+        worktrees.map((worktree) => worktree.uuid),
         'multi-repo',
       );
       if (removalReason !== undefined) {
@@ -2162,7 +2188,7 @@ export function WorkspaceSettingsModal({
 
       for (const wt of worktrees) {
         try {
-          await archiveWorktree(workspace.id, wt.id);
+          await archiveWorktree(workspace.id, wt.uuid);
         } catch (err) {
           if (err instanceof TeardownFailedError) {
             setTeardownError(err);

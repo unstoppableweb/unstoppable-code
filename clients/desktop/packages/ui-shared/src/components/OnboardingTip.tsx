@@ -59,6 +59,11 @@ export interface OnboardingTipProps {
    * ellipsis, for copy that carries a user-supplied name.
    */
   readonly truncate?: boolean;
+  /**
+   * Where a tip of several steps is (`1 of 3`), shown beside its buttons.
+   * Inline placement only.
+   */
+  readonly progress?: string;
   /** Announce a draft-triggered tip politely without moving focus. */
   readonly announce?: boolean;
   /** Placement only (margins); the surface and type are owned here. */
@@ -87,6 +92,7 @@ export function OnboardingTip({
   dismissAriaLabel = 'Dismiss tip',
   truncate = false,
   announce = false,
+  progress,
   className = '',
   'data-testid': testId,
   ...dataAttributes
@@ -256,6 +262,14 @@ export function OnboardingTip({
           <div className="flex flex-wrap items-center gap-2">
             {gotIt}
             {verb}
+            {progress === undefined ? null : (
+              <span
+                className="ml-auto fg-tertiary"
+                data-testid={testId ? `${testId}-progress` : undefined}
+              >
+                {progress}
+              </span>
+            )}
           </div>
         ) : null}
       </div>

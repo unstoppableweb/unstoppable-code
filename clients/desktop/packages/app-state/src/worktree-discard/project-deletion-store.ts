@@ -1,5 +1,6 @@
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import type { CanopyClient } from '@canopy/app-core';
+import { worktreeNameFromId } from '@canopy/protocol/worktree-branch-names';
 import type { ProjectDeletionDiscardDescription } from '@canopy/protocol/remote-control/shell/project-deletion-discard';
 import type {
   WorktreeDiscardDescription,
@@ -120,7 +121,9 @@ const SKIPPED: ReadonlySet<WorktreeDiscardRefusal> = new Set([
 type OpenView = Extract<ProjectDeletionDiscardView, { phase: 'open' }>;
 
 function nameOf(row: ProjectDeletionDiscardRow): string {
-  return row.worktreeName ?? row.worktreeId;
+  return row.worktreeName?.trim()
+    ? row.worktreeName
+    : worktreeNameFromId(row.worktreeId);
 }
 
 function openView(

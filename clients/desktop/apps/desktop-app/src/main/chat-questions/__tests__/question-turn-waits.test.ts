@@ -28,6 +28,15 @@ import {
 } from '../../mcp/pending-requests';
 import { installApprovalTurnWaits } from '../../approvals/approval-turn-waits';
 import { installQuestionTurnWaits } from '../question-turn-waits';
+import { respondToChatQuestion } from '../respond';
+import {
+  CHAT_ANSWER_AUTHORIZATION_REVOKED_MESSAGE,
+  CHAT_ANSWER_WAIT_CLOSED_MESSAGE,
+} from '../../services/chat-dispatch-authorization';
+import type {
+  ChatCommandResult,
+  ChatStateCommandPort,
+} from '@canopy/desktop-shared/types';
 
 jest.mock('../../canopy-runtime/chat-turn-stop', () => ({
   stopChatTurnExactly: jest.fn(() => Promise.resolve(null)),
@@ -217,4 +226,109 @@ it("wait envelopes keep the run's sequence", async () => {
     'resolved:q-order:answered',
   ]);
   run.settle('completed');
+});
+
+it.each(['answer', 'dismiss'] as const)(
+  'a remote %s refused after unpairing keeps the question waiting (CAN-7877)',
+  async (kind) => {
+    const answers = createPendingRequest('q-remote', 'session', {
+      scope: questionScope,
+    });
+    let connected = true;
+    const port = {
+      getState: () =>
+        Promise.resolve({
+          tabsFile: {
+            pendingQuestions: [
+              {
+                requestId: 'q-remote',
+                chatId: 'chat',
+                questions: [{ question: 'Pick one', options: ['A'] }],
+              },
+            ],
+          },
+        }),
+    } as unknown as ChatStateCommandPort;
+    const dispatch = jest.fn((): Promise<ChatCommandResult> => {
+      // Unpaired while the command was in flight; the service refused it.
+      connected = false;
+      return Promise.resolve({
+        commandId: 'remote-command',
+        revision: 1,
+        outcome: 'rejected',
+        reason: CHAT_ANSWER_AUTHORIZATION_REVOKED_MESSAGE,
+      });
+    });
+    await expect(
+      respondToChatQuestion({
+        scope: { projectId: 'ws', worktreeId: 'wt' },
+        chatId: 'chat',
+        questionId: 'q-remote',
+        response:
+          kind === 'answer'
+            ? { kind: 'answer', answers: ANSWERS }
+            : { kind: 'dismiss' },
+        commandId: 'remote-command',
+        port,
+        dispatch,
+        executionOptions: {
+          answeredByPerson: true,
+          canCommitSend: () => connected,
+        },
+      }),
+    ).resolves.toEqual({
+      status: 'invalid',
+      message: CHAT_ANSWER_AUTHORIZATION_REVOKED_MESSAGE,
+    });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(isPendingRequestOpen('q-remote')).toBe(true);
+    expect(rejectRequest('q-remote', 'ask_user_cancelled')).toBe(true);
+    await expect(answers).rejects.toBeDefined();
+  },
+);
+
+// CAN-8168: the question's wait closed while the card's answer was in flight
+// (it expired, or its session ended), so the service saved nothing. The card
+// treats it as it treats an answer to an expired question.
+it("a card's answer whose wait closed in flight is cancelled, not unavailable (CAN-8168)", async () => {
+  const answers = createPendingRequest('q-expiring', 'session', {
+    scope: questionScope,
+  });
+  void answers.catch(() => undefined);
+  const port = {
+    getState: () =>
+      Promise.resolve({
+        tabsFile: {
+          pendingQuestions: [
+            {
+              requestId: 'q-expiring',
+              chatId: 'chat',
+              questions: [{ question: 'Pick one', options: ['A'] }],
+            },
+          ],
+        },
+      }),
+  } as unknown as ChatStateCommandPort;
+  const dispatch = jest.fn((): Promise<ChatCommandResult> => {
+    rejectRequest('q-expiring', 'session_destroyed');
+    return Promise.resolve({
+      commandId: 'card-command',
+      revision: 1,
+      outcome: 'rejected',
+      reason: CHAT_ANSWER_WAIT_CLOSED_MESSAGE,
+    });
+  });
+  await expect(
+    respondToChatQuestion({
+      scope: { projectId: 'ws', worktreeId: 'wt' },
+      chatId: 'chat',
+      questionId: 'q-expiring',
+      response: { kind: 'answer', answers: ANSWERS },
+      commandId: 'card-command',
+      port,
+      dispatch,
+      executionOptions: { answeredByPerson: true },
+    }),
+  ).resolves.toEqual({ status: 'cancelled' });
+  expect(dispatch).toHaveBeenCalledTimes(1);
 });

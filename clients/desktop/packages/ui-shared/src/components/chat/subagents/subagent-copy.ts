@@ -776,7 +776,7 @@ export function subagentComposerPlaceholder(
 
 /** A native subagent's own row cannot take messages (D26). */
 export const SUBAGENT_COMPOSER_NATIVE_NOTICE =
-  "This subagent can't take messages. Choose its parent in To to ask about it.";
+  "This subagent can't take messages. To ask about it, send to its parent.";
 
 /** Read-only notice when the host cannot deliver messages at all. */
 export const SUBAGENT_COMPOSER_READ_ONLY_NOTICE =

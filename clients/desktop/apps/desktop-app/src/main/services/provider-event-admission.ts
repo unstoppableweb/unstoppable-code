@@ -137,6 +137,8 @@ export type ProviderEventIngestResult =
       readonly admission?: ProviderEventAdmission;
       readonly pickup?: ChatPickupVerdict;
       readonly cancellation?: CommittedChatTurnCancellation;
+      /** Set when this acceptance claimed the one-time chat-start marker. */
+      readonly newChatStartedAt?: string;
     }
   | {
       readonly outcome: Exclude<ProviderEventIngestOutcome, 'applied'>;

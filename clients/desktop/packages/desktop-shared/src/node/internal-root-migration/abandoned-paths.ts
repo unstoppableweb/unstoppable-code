@@ -7,6 +7,7 @@ import {
   relocationWorktreeOwnedPaths,
 } from '@canopy/core-runtime/node/relocation';
 import type { InternalRootLifecycleJournalEvidence } from '@canopy/core-runtime/node/internal-root-repairs';
+import { isSavedReferenceOfWorktreeRow } from '../../lib/worktree-saved-references';
 import { statIfPresent } from './filesystem';
 import { inspectDestructiveJournals } from '../w5-destructive-journal';
 import { isAbandonedArchive } from './lifecycle-policy';
@@ -109,17 +110,25 @@ export async function abandonedArchivePaths(
       throw new Error(
         `Unsafe abandoned worktree membership: ${JSON.stringify(listPath)}`,
       );
-    const list = readWorktreeList({
-      state: 'present',
-      raw: await readFile(listPath, 'utf8'),
-    });
+    const list = readWorktreeList(
+      {
+        state: 'present',
+        raw: await readFile(listPath, 'utf8'),
+      },
+      workspaceId,
+    );
     if (list.authority !== 'ok' || !list.complete)
       throw new Error(
         `Unreadable abandoned worktree membership: ${JSON.stringify(listPath)}`,
       );
-    for (const row of list.worktrees.filter((row) => row.id === worktreeId))
+    // The journal holds a saved worktree reference: match by UUID or storage key.
+    for (const row of list.worktrees.filter((row) =>
+      isSavedReferenceOfWorktreeRow(row, worktreeId),
+    ))
+      // Read rows are normalized to version 2.
       for (const path of relocationWorktreeOwnedPaths(
-        JSON.stringify({ version: 1, worktrees: [row] }),
+        JSON.stringify({ version: 2, worktrees: [row] }),
+        workspaceId,
         { checkoutsOnly: true },
       )) {
         if (isWithin(path, workspace) || isWithin(path, join(source, 'w5')))

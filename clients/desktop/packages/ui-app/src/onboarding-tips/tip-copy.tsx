@@ -5,6 +5,7 @@ import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   McpServerIcon,
   ScheduleIcon,
+  ShareIcon,
   SteerIcon,
   WorkflowsIcon,
   WorktreeIcon,
@@ -89,5 +90,13 @@ export const ONBOARDING_TIP_COPY: Readonly<
     icon: <SteerIcon size={20} />,
     title: () => 'Send during a reply',
     body: () => 'Your message guides the current reply instead of waiting.',
+  },
+  // Shown by `ShareFirstRunTip` on the first artifact Share button, in three
+  // steps (CAN-8230); this copy is the first step, for a slot that lists it.
+  'share-artifact': {
+    placement: 'inline',
+    icon: <ShareIcon size={20} />,
+    title: () => 'Private until you share',
+    body: () => 'Only you can see this until you pick who can open it.',
   },
 };

@@ -121,7 +121,8 @@ const LOCAL_PROJECT: SingleRepoSidebarItem = {
   worktrees: [],
 };
 const LOCAL_WORKTREE = {
-  id: 'wt-1',
+  uuid: 'wt-1',
+  displayName: 'wt-1',
   branchName: 'feature',
   createdAt: '2026-11-17T00:00:00Z',
 };

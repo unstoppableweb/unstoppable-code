@@ -139,7 +139,7 @@ export type ExternalAgentDesktopList = z.infer<
   typeof externalAgentDesktopListSchema
 >;
 
-/** The cap on each list the computers section receives. */
+/** The cap on the computers list the computers section receives. */
 export const EXTERNAL_AGENT_COMPUTERS_MAX = 100;
 
 /**
@@ -155,13 +155,6 @@ export const externalAgentComputerSchema = z.strictObject({
   name: z.string().max(120),
   online: z.boolean(),
   agents: z.enum(['connected', 'not_connected', 'removal_pending']),
-  /**
-   * Retired with Portal (CAN-5986): always `false`. Optional on the wire so a
-   * server may stop sending it; the web still sends it because older desktops
-   * parse a strict schema that requires it. A follow-up stops sending it and
-   * drops the field once those desktops age out (CAN-7216).
-   */
-  viaPortal: z.boolean().default(false),
 });
 export type ExternalAgentComputer = z.infer<typeof externalAgentComputerSchema>;
 
@@ -169,14 +162,6 @@ export const externalAgentComputerListSchema = z.strictObject({
   computers: z
     .array(externalAgentComputerSchema)
     .max(EXTERNAL_AGENT_COMPUTERS_MAX),
-  /**
-   * Retired with Portal (CAN-5986): always empty. Optional on the wire for the
-   * same reason as `viaPortal`, with the same follow-up (CAN-7216).
-   */
-  portalOnly: z
-    .array(z.strictObject({ remoteId: z.uuid(), name: z.string().max(120) }))
-    .max(EXTERNAL_AGENT_COMPUTERS_MAX)
-    .default([]),
 });
 export type ExternalAgentComputerList = z.infer<
   typeof externalAgentComputerListSchema

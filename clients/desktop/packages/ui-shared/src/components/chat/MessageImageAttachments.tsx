@@ -8,6 +8,8 @@ import {
   type ReactNode,
 } from 'react';
 import { flushSync } from 'react-dom';
+import { useLightboxTriggerContext } from '@ramka/react';
+import * as Lightbox from '@ramka/react/lightbox';
 import { PlayIcon } from '../../icons/AppIcons';
 import { FileTypeIcon } from '../../icons/FileTypeIcon';
 import { ControlButton } from '../../primitives/Button';
@@ -33,6 +35,23 @@ export interface MessageImageAttachment {
   readonly onError?: () => void;
   /** What `onOpen` does, for the tile's accessible name. Defaults to `Open`. */
   readonly actionLabel?: 'Open' | 'Download';
+  /**
+   * The media viewer `onOpen` shows this picture in, and its place in the
+   * viewer's set: the picture grows out of the tile into the viewer and
+   * shrinks back into it on close (`createMediaViewerHandle`).
+   */
+  readonly lightbox?: {
+    readonly handle: Lightbox.LightboxHandle;
+    readonly index: number;
+    /** Unique on the page; the viewer opens from the tile with this id. */
+    readonly triggerId: string;
+    /**
+     * The viewer is up for this tile's set (opening, open or closing): the
+     * tile's tooltip stays away, so it never takes the Escape that calls a
+     * pending open off.
+     */
+    readonly viewerOpen?: boolean;
+  };
 }
 
 /** A file with no picture to show, as a tile in the same row. */
@@ -215,6 +234,7 @@ function MessageTile({
   hover,
   children,
   current = false,
+  lightbox,
   'aria-describedby': describedBy,
 }: {
   readonly onPress: (() => void) | undefined;
@@ -231,7 +251,36 @@ function MessageTile({
   readonly current?: boolean;
   /** A wrapping `Tooltip` describes the tile through this. */
   readonly 'aria-describedby'?: string;
+  /** The viewer the tile opens into, as a ramka trigger (see `lightbox`). */
+  readonly lightbox?: MessageImageAttachment['lightbox'];
 }): JSX.Element {
+  if (onPress && lightbox) {
+    // The tile is the morph's source: ramka reads its box and its picture
+    // (`TilePicture`), and the host's `onPress` opens the set.
+    return (
+      <Lightbox.Trigger
+        handle={lightbox.handle}
+        index={lightbox.index}
+        id={lightbox.triggerId}
+        render={
+          <ControlButton
+            type="button"
+            onClick={onPress}
+            aria-label={label}
+            aria-describedby={describedBy}
+            data-testid={testId}
+            data-kind={kind}
+            data-message-tile=""
+            presentation="message-attachment-tile"
+            appearance={{ kind: presentation }}
+            {...hover}
+          />
+        }
+      >
+        {children}
+      </Lightbox.Trigger>
+    );
+  }
   return onPress ? (
     <ControlButton
       type="button"
@@ -271,9 +320,9 @@ export type MediaThumbnailKind = 'image' | 'video';
  * One image or video in the media viewer's strip: a 48px square of the
  * picture (a video's first frame under a play mark) on the message tile's
  * edge and 6px corner, built on the same tile so the strip and a message's
- * row are one control. The item on screen carries `aria-current` and a ring
- * 2px outside its edge in the primary ink, which reads on the viewer's
- * black; the others dim until hovered. Pure display; the picture and name
+ * row are one control. The item on screen carries `aria-current` and a 1px
+ * ring 2px outside its edge in the secondary ink, which reads on the viewer's
+ * black without outweighing the picture; the others dim until hovered. Pure display; the picture and name
  * are blocked from session replay.
  */
 export function MediaThumbnail({
@@ -475,16 +524,10 @@ export function MessageMediaTile({
   const picture = (
     <>
       {image.src !== null ? (
-        <img
+        <TilePicture
           src={image.src}
           alt={image.alt}
-          draggable={false}
-          // A transcript can hold many full-size pictures; load each as it
-          // nears the view. The tile's fixed size keeps the layout still.
-          loading="lazy"
-          decoding="async"
-          onError={image.onError}
-          className={`${REPLAY_BLOCK_CLASS} h-full w-full object-cover`}
+          {...(image.onError ? { onError: image.onError } : {})}
         />
       ) : null}
       {image.kind === 'video' ? <MediaPlayMark /> : null}
@@ -509,6 +552,7 @@ export function MessageMediaTile({
       testId="message-image-attachment"
       kind={image.kind ?? 'image'}
       presentation="image"
+      {...(image.lightbox ? { lightbox: image.lightbox } : {})}
     >
       {picture}
     </MessageTile>
@@ -518,9 +562,40 @@ export function MessageMediaTile({
       label={image.alt}
       contentClassName="max-w-96 break-all"
       replayBlock
+      suppressed={image.lightbox?.viewerOpen === true}
     >
       {tile}
     </Tooltip>
+  );
+}
+
+/**
+ * A tile's picture. Inside a viewer's trigger it hands ramka its element, so
+ * the viewer's picture starts from these already decoded pixels.
+ */
+function TilePicture({
+  src,
+  alt,
+  onError,
+}: {
+  readonly src: string;
+  readonly alt: string;
+  readonly onError?: () => void;
+}): JSX.Element {
+  const trigger = useLightboxTriggerContext();
+  return (
+    <img
+      ref={trigger?.imageRef}
+      src={src}
+      alt={alt}
+      draggable={false}
+      // A transcript can hold many full-size pictures; load each as it
+      // nears the view. The tile's fixed size keeps the layout still.
+      loading="lazy"
+      decoding="async"
+      onError={onError}
+      className={`${REPLAY_BLOCK_CLASS} h-full w-full object-cover`}
+    />
   );
 }
 

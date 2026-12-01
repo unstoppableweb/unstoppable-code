@@ -13,6 +13,8 @@ import { desktopPipelineExecutionsPort } from './desktop-pipeline-executions-por
 import { desktopPipelinesPort } from './desktop-pipelines-port';
 import { desktopCapabilityPackagePort } from './desktop-capability-package-port';
 import { desktopPullRequestReviewPort } from './desktop-pull-request-review-port';
+import { desktopSharedArtifactsPort } from './desktop-shared-artifacts-port';
+import { desktopSharedRunCommentsPort } from './desktop-shared-run-comments-port';
 import {
   createBotActionFamily,
   createBrowserActionFamily,
@@ -29,6 +31,9 @@ import {
   createPipelineExecutionsActionFamily,
   createPipelinesActionFamily,
   createPullRequestReviewActionFamily,
+  createSharedArtifactActionFamily,
+  type AgentSharedArtifactsPort,
+  createSharedRunCommentsActionFamily,
   type AgentBrowserPort,
   type AgentCapabilityPackagePort,
   type AgentExperimentsPort,
@@ -37,6 +42,7 @@ import {
   type AgentPipelineExecutionsPort,
   type AgentPipelinesPort,
   type AgentPullRequestReviewPort,
+  type AgentSharedRunCommentsPort,
   type AgentSettingsPort,
   defineAgentActionHost,
   type AgentActionFamily,
@@ -95,6 +101,10 @@ export const DESKTOP_AGENT_ACTION_HOST = defineAgentActionHost({
     'browser',
     // Code reviews posted as the GitHub App (CAN-6989).
     'pull-request-review',
+    // An automation run's standing artifact republish (CAN-8019).
+    'shared-artifacts',
+    // The calling chat's shared run comment threads (CAN-4169).
+    'shared-run-comments',
     'desktop-legacy',
     'editor-setup',
     // History actions mount on the Orchestrator; scoped chats use the injected tools.
@@ -192,6 +202,10 @@ export interface DesktopAgentActionPorts {
   pipelineExecutions?: AgentPipelineExecutionsPort<CanopyInjectedToolRuntime>;
   /** Posts code reviews as the GitHub App over the web core. */
   pullRequestReview?: AgentPullRequestReviewPort<CanopyInjectedToolRuntime>;
+  /** Republishes an automation's bound artifact through its grant. */
+  sharedArtifacts?: AgentSharedArtifactsPort<CanopyInjectedToolRuntime>;
+  /** The calling chat's shared run comments; writes ask first. */
+  sharedRunComments?: AgentSharedRunCommentsPort<CanopyInjectedToolRuntime>;
   environment: AgentEnvironmentPort<CanopyInjectedToolRuntime>;
   transcriptRead: AgentTranscriptReadPort<CanopyInjectedToolRuntime>;
   /** Explicit-target project and bot reads through project discovery. */
@@ -229,6 +243,8 @@ export function desktopAgentActionPorts(): DesktopAgentActionPorts {
       pipelineExecutions: desktopPipelineExecutionsPort,
       browser: desktopBrowserPort,
       pullRequestReview: desktopPullRequestReviewPort,
+      sharedArtifacts: desktopSharedArtifactsPort,
+      sharedRunComments: desktopSharedRunCommentsPort,
     };
   }
   return defaultPorts;
@@ -291,6 +307,12 @@ export function desktopAgentActionFamilies(
     }),
     createPullRequestReviewActionFamily({
       port: ports.pullRequestReview ?? desktopPullRequestReviewPort,
+    }),
+    createSharedArtifactActionFamily({
+      port: ports.sharedArtifacts ?? desktopSharedArtifactsPort,
+    }),
+    createSharedRunCommentsActionFamily({
+      port: ports.sharedRunComments ?? desktopSharedRunCommentsPort,
     }),
     desktopLegacyActionFamily,
   ];

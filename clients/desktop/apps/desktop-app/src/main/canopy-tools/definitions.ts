@@ -3,9 +3,11 @@ import type {
   WorkEntryAutoDeleteUnmergedBranch,
 } from '@canopy/protocol';
 import { sharingOpenDialogSchema } from '@canopy/desktop-shared/lib/sharing-action-schema';
+import { SHARED_ARTIFACT_SITE_GUIDANCE } from '@canopy/protocol/shared-artifacts';
 import { scopedSidebarItemGroupSchemas } from './sidebar-item-group-schema';
 import { SIDEBAR_ITEM_GROUP_COLORS } from '@canopy/protocol/sidebar';
 import { isBotId } from '@canopy/protocol/chat-targets';
+import { WORKFLOW_CREATED_BY_FILTERS } from '@canopy/protocol/pipelines';
 import { z } from 'zod/v4';
 import {
   READ_MEMORY_JSON_SCHEMA,
@@ -32,6 +34,8 @@ import {
   dispatchActionDescription,
   BROWSER_ACTION_TYPES,
   browserDispatchJsonSchema,
+  SHARED_RUN_COMMENT_ACTION_TYPES,
+  sharedRunCommentDispatchJsonSchema,
   ENVIRONMENT_ACTION_TYPES,
   INSTALLED_ITEM_ACTION_TYPES,
   installedItemDispatchJsonSchema,
@@ -152,8 +156,7 @@ export const READ_PIPELINE_YAML_DESCRIPTION =
 export const SHOW_FILES_DESCRIPTION =
   'Open one or more files in a file panel beside this agent chat. Always use this tool when the user asks to see a file or a section of a file. Present requested deliverables and files the user should review, never internal workflow state, scheduling JSON, logs, caches, checkpoints, or temporary bookkeeping unless the user explicitly asks. Automation-origin requests are deferred without opening panels; other agent requests during a browser handoff open in the background. Report the returned opened, activated, and deferred outcomes accurately. Supports up to 10 files in requested tab order; foreground requests activate the first valid file. Optional annotations are non-destructive raw-line markers; an annotation comment starts a comment thread the user can reply to and submit back to an agent. line and annotation ranges are 1-based raw-file lines. view defaults to rich; unsupported line/view options for an otherwise valid file are ignored. HTML pages open rendered in the in-app browser, where their linked styles and scripts load; pass view: "raw", a line, or annotations to show the page source instead. Valid files still open when other requested files fail.';
 
-export const SHOW_VISUAL_DESCRIPTION =
-  'Show a complete HTML visual for charts, comparisons, timelines, collages, or UI mockups; prefer a mermaid fence for simple diagrams and markdown for short tables. Do not hide essentials behind hover or a click, and never move focus by script. Use a borderless, fluid reply-column layout without outer padding or a title banner; give charts fixed pixel heights. Use injected theme variables, not hardcoded colors. Inline data and workspace images; only pinned, allowlisted CDN scripts and styles may load. Fetch, XHR, WebSockets, and remote images are blocked. Aim well under 1 MiB and downscale screenshots. Links open externally rather than navigating the frame. After showing the visual, do not announce, describe, or restate it.';
+export const SHOW_VISUAL_DESCRIPTION = `Show a complete HTML visual for charts, comparisons, timelines, collages, or UI mockups; prefer a mermaid fence for simple diagrams and markdown for short tables. Do not hide essentials behind hover or a click, and never move focus by script. Use a borderless, fluid reply-column layout without outer padding or a title banner; give charts fixed pixel heights. Use injected theme variables, not hardcoded colors. Inline data and workspace images; only pinned, allowlisted CDN scripts and styles may load. Fetch, XHR, WebSockets, and remote images are blocked. Aim well under 1 MiB and downscale screenshots. Links open externally rather than navigating the frame. After showing the visual, do not announce, describe, or restate it. ${SHARED_ARTIFACT_SITE_GUIDANCE}`;
 
 export const GET_FILE_COMMENTS_DESCRIPTION =
   "Read file, diff, and Change Diagram comment threads in this chat's project, and tracked-plan comment threads. Diff anchors include comparison source, snapshot and old/new side; their coordinates are not current-file coordinates. A plan thread reports the plan, its latest revision, the comment's source (document passage, diagram node, or general note), its anchor, and whether that anchor still matches the latest revision. Provide a threadId to read that thread's file location, selected text, and full submitted comment history. Omit threadId to summarize every open file, diff, diagram, or plan thread. Staged user drafts are redacted until the user submits them.";
@@ -692,6 +695,7 @@ const scopedWorktreeActionBaseSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('pipeline.list'),
     targetBotId: z.string().min(1).refine(isBotId).optional(),
+    createdBy: z.enum(WORKFLOW_CREATED_BY_FILTERS).optional(),
     query: z.string().optional(),
     runModes: z.array(pipelineRunModeSchema).optional(),
     includeDisabled: z.boolean().optional(),
@@ -857,6 +861,7 @@ const scopedWorktreeActionBaseSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('automation.list'),
     targetBotId: z.string().min(1).refine(isBotId).optional(),
+    createdBy: z.enum(WORKFLOW_CREATED_BY_FILTERS).optional(),
     includeRuns: z.boolean().optional(),
   }),
   z.object({ type: z.literal('automation.get'), id: z.string().min(1) }),
@@ -1973,6 +1978,10 @@ function desktopDispatchActionJsonSchema(
         dispatchJsonSchema: browserDispatchJsonSchema,
       },
       {
+        types: SHARED_RUN_COMMENT_ACTION_TYPES,
+        dispatchJsonSchema: sharedRunCommentDispatchJsonSchema,
+      },
+      {
         types: DESKTOP_LEGACY_ACTION_JSON_ENUM_ORDER,
         dispatchJsonSchema: DESKTOP_LEGACY_DISPATCH_JSON_SCHEMA,
       },
@@ -1992,6 +2001,7 @@ function desktopDispatchActionJsonSchema(
       ...PIPELINES_ACTION_TYPES,
       ...PIPELINE_EXECUTIONS_ACTION_TYPES,
       ...BROWSER_ACTION_TYPES,
+      ...SHARED_RUN_COMMENT_ACTION_TYPES,
       ...DESKTOP_LEGACY_ACTION_JSON_ENUM_ORDER,
     ],
   );

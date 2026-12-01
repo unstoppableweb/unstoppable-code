@@ -1,18 +1,18 @@
 'use client';
-import { useEffect, useRef, useState, type JSX } from 'react';
+import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
-import { REMOTE_CONTROL_LABEL } from '@canopy/protocol';
 import {
   isPersonalCatalogProject,
   type PersonalCatalogProject,
 } from '@canopy/protocol/settings/personal-catalog';
 import {
-  Button,
   ErrorBanner,
-  Notice,
-  Heading,
+  SettingsRowFailureActions,
+  SettingsRowFailureText,
+  SettingsRowsRow,
+  ToggleSwitch,
+  type SettingsRowFailure,
 } from '@canopy/ui-shared/components';
-import { SettingsCard } from '@canopy/ui-shared/components/settings/SettingsCard';
 import {
   SettingsConfirmDialog,
   useSettingsBrand,
@@ -20,14 +20,19 @@ import {
   useSettingsWorkspaceContext,
 } from '../host';
 import {
+  SETTINGS_ROW_LOAD_ERROR_COPY,
   settingsActionErrorCopy,
   settingsFailure,
   type SettingsFailure,
 } from '../errors';
 
-/** One state, so a removed list can never also be loading or listed. */
-type CatalogState =
+/**
+ * One state, so a removed list can never also be loading or listed. A read
+ * that failed is `unknown`, never `hidden`: the web may hold a list.
+ */
+export type PersonalCatalogState =
   | { readonly kind: 'loading' }
+  | { readonly kind: 'unknown' }
   | { readonly kind: 'hidden' }
   | {
       readonly kind: 'ready';
@@ -57,26 +62,56 @@ async function readProjects(
   }
 }
 
-function countLabel(count: number): string {
+/** "3 projects", for the row's state line. */
+export function personalCatalogCountLabel(count: number): string {
   return count === 1 ? '1 project' : `${count} projects`;
 }
 
+/** The Personal project list a desktop shares with the web, and its removal. */
+export interface PersonalCatalog {
+  /** The organization-projects feature is on for this viewer. */
+  readonly enabled: boolean;
+  readonly state: PersonalCatalogState;
+  /**
+   * Projects the web held when the list was last read, or `null` while that
+   * is not known: the read is out, or it failed. A count of 0 is a list read
+   * as empty, and still only what that read found.
+   */
+  readonly shownCount: number | null;
+  /** Reads the list again, after a read that failed. */
+  readonly reload: () => void;
+  /** That read is out. */
+  readonly reloading: boolean;
+  /** Removes the list from the web; `false` when it failed. */
+  readonly removeFromWeb: () => Promise<boolean>;
+  readonly removing: boolean;
+  readonly removeError: SettingsFailure | null;
+  readonly clearRemoveError: () => void;
+}
+
 /**
- * Public profile card for the Personal project list a desktop shares with the
- * web. It shows only while that list is non-empty, and removal asks first:
- * the desktop Privacy toggle stays the primary control, and this card is the
- * way to clear what was already synced.
+ * Reads the Personal project list the web holds and removes it on request
+ * (`account.profile.projects.remove`). The list is private: it feeds the
+ * project picker in Remote Control, not the public profile page.
+ *
+ * `readList: false` is for a row that only removes the list and shows no
+ * count: nothing is read, and the count stays unknown.
  */
-export function PersonalCatalogCard(): JSX.Element | null {
+export function usePersonalCatalog({
+  readList = true,
+}: { readonly readList?: boolean } = {}): PersonalCatalog {
   const { enabled } = useSettingsWorkspaceContext();
-  const brand = useSettingsBrand();
   const client = useSettingsClient();
-  const [state, setState] = useState<CatalogState>({ kind: 'loading' });
-  const [confirming, setConfirming] = useState(false);
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<SettingsFailure | null>(null);
-  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const [state, setState] = useState<PersonalCatalogState>({ kind: 'loading' });
+  const [removing, setRemoving] = useState(false);
+  const [removeError, setRemoveError] = useState<SettingsFailure | null>(null);
+  // Bumped by `reload` so the list is read again.
+  const [attempt, setAttempt] = useState(0);
+  const [reloading, setReloading] = useState(false);
   const mountedRef = useRef(true);
+  // Counts the removals: a read that started before one may still hold the
+  // list, and must not put it back.
+  const removalsRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -86,37 +121,35 @@ export function PersonalCatalogCard(): JSX.Element | null {
   }, []);
 
   useEffect(() => {
-    if (!enabled) return undefined;
+    if (!enabled || !readList) return undefined;
     // The settings client takes no abort signal; a superseded read is
     // ignored instead, exactly as an aborted fetch was.
     let cancelled = false;
+    const removals = removalsRef.current;
     void readProjects(client).then((projects) => {
-      if (cancelled) return;
+      if (cancelled || removals !== removalsRef.current) return;
+      setReloading(false);
+      if (projects === null) {
+        setState({ kind: 'unknown' });
+        return;
+      }
       setState(
-        projects && projects.length > 0
-          ? { kind: 'ready', projects }
-          : { kind: 'hidden' },
+        projects.length > 0 ? { kind: 'ready', projects } : { kind: 'hidden' },
       );
     });
     return (): void => {
       cancelled = true;
     };
-  }, [client, enabled]);
+  }, [attempt, client, enabled, readList]);
 
-  if (!enabled || state.kind === 'loading' || state.kind === 'hidden')
-    return null;
+  const reload = useCallback((): void => {
+    setReloading(true);
+    setAttempt((current) => current + 1);
+  }, []);
 
-  const open = (): void => {
-    setError(null);
-    setConfirming(true);
-  };
-  const cancel = (): void => {
-    setError(null);
-    setConfirming(false);
-  };
-  const remove = async (): Promise<void> => {
-    setPending(true);
-    setError(null);
+  const removeFromWeb = useCallback(async (): Promise<boolean> => {
+    setRemoving(true);
+    setRemoveError(null);
     let failure: SettingsFailure | null = null;
     try {
       await client.write('account.profile.projects.remove', {});
@@ -126,49 +159,118 @@ export function PersonalCatalogCard(): JSX.Element | null {
         settingsActionErrorCopy(caught, { action: 'remove your projects' }),
       );
     }
-    if (!mountedRef.current) return;
-    setPending(false);
+    if (failure === null) removalsRef.current += 1;
+    if (!mountedRef.current) return failure === null;
+    setRemoving(false);
     if (failure === null) {
       setState({ kind: 'removed' });
-      setConfirming(false);
-    } else {
-      setError(failure);
+      // A read still out was dropped with the removal.
+      setReloading(false);
+      return true;
     }
+    setRemoveError(failure);
+    return false;
+  }, [client]);
+
+  const clearRemoveError = useCallback((): void => setRemoveError(null), []);
+
+  return {
+    enabled,
+    state,
+    shownCount:
+      state.kind === 'ready'
+        ? state.projects.length
+        : state.kind === 'loading' || state.kind === 'unknown'
+          ? null
+          : 0,
+    reload,
+    reloading,
+    removeFromWeb,
+    removing,
+    removeError,
+    clearRemoveError,
+  };
+}
+
+/**
+ * The Personal projects row where this device cannot share its list (the
+ * web): the switch is on while the web holds a list, and turning it off
+ * removes the list after asking. Turning it back on happens in the desktop
+ * app, which shares the list again. Nothing renders while there is no list
+ * to remove. A list that could not be read is not that: the row then says
+ * so, with Try again and no switch, since either position would claim a
+ * list nobody read.
+ */
+export function PersonalCatalogCard({
+  catalog,
+}: {
+  readonly catalog: PersonalCatalog;
+}): JSX.Element | null {
+  const brand = useSettingsBrand();
+  const [confirming, setConfirming] = useState(false);
+  const switchRef = useRef<HTMLDivElement | null>(null);
+  const { state } = catalog;
+
+  if (!catalog.enabled || state.kind === 'loading' || state.kind === 'hidden')
+    return null;
+
+  if (state.kind === 'unknown') {
+    const failure: SettingsRowFailure = {
+      message: SETTINGS_ROW_LOAD_ERROR_COPY,
+      errorSource: 'personal-catalog-load-error',
+      testId: 'personal-catalog-load-error',
+      retrying: catalog.reloading,
+      onRetry: catalog.reload,
+    };
+    return (
+      <SettingsRowsRow
+        label="Personal projects"
+        description={<SettingsRowFailureText failure={failure} />}
+        dataTestId="personal-catalog-card"
+        control={<SettingsRowFailureActions failure={failure} />}
+      />
+    );
+  }
+
+  const cancel = (): void => {
+    catalog.clearRemoveError();
+    setConfirming(false);
+  };
+  const confirm = async (): Promise<void> => {
+    if (await catalog.removeFromWeb()) setConfirming(false);
   };
 
   return (
-    <SettingsCard
-      title={
-        <Heading level={2} variant="section" ref={headingRef} tabIndex={-1}>
-          Projects shown on the web
-        </Heading>
+    <SettingsRowsRow
+      label="Personal projects"
+      description={
+        state.kind === 'removed' ? (
+          <span data-testid="personal-catalog-removed">
+            Removed from the web. Turn this on in the {brand.displayName}{' '}
+            desktop app to show them again.
+          </span>
+        ) : (
+          <span data-testid="personal-catalog-count">
+            {personalCatalogCountLabel(state.projects.length)} on the web. Only
+            you can see them.
+          </span>
+        )
       }
-      subtitle={`Your desktop shares these project names with ${brand.displayName} so you can open them from ${REMOTE_CONTROL_LABEL}.`}
-      testId="personal-catalog-card"
-    >
-      {state.kind === 'removed' ? (
-        <Notice data-testid="personal-catalog-removed">
-          Your projects were removed from the web. Turn sharing off and back on
-          in the {brand.displayName} desktop app to show them again.
-        </Notice>
-      ) : (
-        <div className="flex flex-col items-start gap-3">
-          <p
-            className="text-s fg-secondary"
-            data-testid="personal-catalog-count"
-          >
-            {countLabel(state.projects.length)}
-          </p>
-          <Button
-            variant="secondary"
-            size="compact"
-            onClick={open}
-            data-testid="personal-catalog-remove"
-          >
-            Remove from web
-          </Button>
+      dataTestId="personal-catalog-card"
+      control={
+        <div ref={switchRef} className="flex">
+          <ToggleSwitch
+            checked={state.kind === 'ready'}
+            disabled={state.kind === 'removed' || catalog.removing}
+            label="Personal projects"
+            onChange={(next) => {
+              if (!next) setConfirming(true);
+            }}
+            dataTestId="personal-catalog-remove"
+          />
         </div>
-      )}
+      }
+    >
       {confirming ? (
         <SettingsConfirmDialog
           title="Remove projects from the web?"
@@ -177,30 +279,30 @@ export function PersonalCatalogCard(): JSX.Element | null {
               <p>
                 Your project names and repository details will be removed from{' '}
                 {brand.displayName}. Nothing on your computer changes. To show
-                them again, turn sharing off and back on in the{' '}
+                them again, turn Personal projects back on in the{' '}
                 {brand.displayName} desktop app.
               </p>
               <ErrorBanner
                 errorSource="personal-catalog-remove-error"
                 className=""
-                error={error?.copy}
-                {...(error?.details === undefined
+                error={catalog.removeError?.copy}
+                {...(catalog.removeError?.details === undefined
                   ? {}
-                  : { details: error.details })}
+                  : { details: catalog.removeError.details })}
                 testId="personal-catalog-remove-error"
               />
             </div>
           }
           confirmLabel="Remove"
           busyLabel="Removing…"
-          busy={pending}
+          busy={catalog.removing}
           destructive
-          onConfirm={() => void remove()}
+          onConfirm={() => void confirm()}
           onCancel={cancel}
           dataTestId="personal-catalog-remove-confirm"
-          restoreFocusRef={headingRef}
+          restoreFocusRef={switchRef}
         />
       ) : null}
-    </SettingsCard>
+    </SettingsRowsRow>
   );
 }

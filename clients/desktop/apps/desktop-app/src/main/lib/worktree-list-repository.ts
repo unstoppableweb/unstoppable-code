@@ -22,9 +22,14 @@ export interface WorktreeListRepository extends CoreWorktreeListRepository<Workt
   /** The committed registry alone, without provider discovery enrichment. */
   readCommitted(workspaceId: string): Promise<WorktreeListRead>;
 }
-// The row keeps every stored field, as the list reader always has.
+// The list reader supplies v2 identity; spreading preserves unknown fields.
 function readRow(row: W5WorktreeListReadRow): WorktreeData {
-  return row;
+  return {
+    ...row,
+    uuid: row.uuid,
+    displayName: row.displayName,
+    ...(row.storageKey !== undefined ? { storageKey: row.storageKey } : {}),
+  };
 }
 
 export function parseWorktreeList(
@@ -44,8 +49,8 @@ export function withWorktreeDiscovery(
     cachedRead(w5RecordReadPaths.worktrees(workspaceId), () =>
       list.read(workspaceId),
     );
-  const ids = (read: WorktreeListRead): string[] =>
-    read.authority === 'ok' ? read.worktrees.map((row) => row.id) : [];
+  const rows = (read: WorktreeListRead): WorktreeData[] =>
+    read.authority === 'ok' ? read.worktrees : [];
   return {
     readCommitted,
     async read(workspaceId): Promise<WorktreeListRead> {
@@ -64,7 +69,7 @@ export function withWorktreeDiscovery(
     // The files follow the list only once its commit applies, so a refused
     // or aborted decision leaves both as they were.
     async remove(workspaceId): Promise<void> {
-      const removed = ids(await list.read(workspaceId));
+      const removed = rows(await list.read(workspaceId));
       await list.remove(workspaceId);
       await afterW5Apply(() =>
         forgetWorktreeDiscovery(workspaceId, removed, discoveryFilePath),
@@ -79,8 +84,8 @@ export function withWorktreeDiscovery(
         }),
         previous,
       );
-      const kept = new Set(worktrees.map((row) => row.id));
-      const removed = ids(previous).filter((id) => !kept.has(id));
+      const kept = new Set(worktrees.map((row) => row.uuid));
+      const removed = rows(previous).filter((row) => !kept.has(row.uuid));
       await afterW5Apply(async () => {
         await storeWorktreeDiscovery(workspaceId, worktrees, discoveryFilePath);
         // A removed row's file goes with its data directory; a reused id

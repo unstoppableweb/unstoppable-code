@@ -11,9 +11,11 @@ import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 import { BrandLogo } from '@/components/BrandLogo';
 import {
   Button,
+  EmptyState,
   ProviderStatusDot,
   StatusLabel,
 } from '@canopy/ui-shared/components';
+import { PersonIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { CanopyCloudApiKeyField } from '@/components/auth/CanopyCloudApiKeyField';
 import { CloudAccountRecoveryNotice } from '@/components/auth/CloudAccountRecoveryNotice';
 import {
@@ -24,7 +26,7 @@ import {
   didGuestMergeFail,
   showGuestMergeFailureToast,
 } from '@/components/auth/guestMergeFailure';
-import { SettingsRow } from './SettingsLayout';
+import { SettingsGroup, SettingsRow } from './SettingsLayout';
 
 export interface CanopyCloudAccountSectionProps {
   /**
@@ -36,6 +38,38 @@ export interface CanopyCloudAccountSectionProps {
    * OAuth credential exists while the user is viewing the API-key editor.
    */
   onConnectedChange?: (connected: boolean) => void;
+  /**
+   * `row` (the default) names the cloud account with its mark and status,
+   * for Accounts and Privacy. `switch-account` is the Account page's last
+   * Profile row: the email above already says who is signed in, so while
+   * connected it reads "Switch account" with Change account alone (signing
+   * out is in the account menu), and otherwise "Sign in". A guest, an ended
+   * sign-in, or a host that reports signed out (`signInNeeded`) also reads
+   * "Sign in": the page has no email to show then.
+   */
+  presentation?: 'row' | 'switch-account';
+  /**
+   * The host's account pages could not use this computer's sign-in (the
+   * server answered signed out), so the Switch account row asks to sign in.
+   */
+  signInNeeded?: boolean;
+  /**
+   * With `switch-account`, under the Account page's profile header: one
+   * "Switch account" button while signed in and idle, and the full row in a
+   * box of its own as soon as it has something to say or ask (waiting for
+   * the browser, an error, an API key, a sign-in that ended).
+   */
+  underProfile?: boolean;
+  /**
+   * With `switch-account`, where this row is the whole page (the Account
+   * page, signed out): nobody is signed in and nothing else is going on, so
+   * the sign-in is the page's centered state (art, what signing in gives,
+   * Sign in and the API key fallback) instead of a row named "Not signed
+   * in". Waiting for the browser and a failed sign-in stay in that state.
+   * Anything it has no room for (an API key, a guest, an ended sign-in,
+   * storage that needs repair) is the row, in its box.
+   */
+  standalone?: boolean;
 }
 
 /**
@@ -56,6 +90,10 @@ export interface CanopyCloudAccountSectionProps {
  */
 export function CanopyCloudAccountSection({
   onConnectedChange,
+  presentation = 'row',
+  signInNeeded = false,
+  underProfile = false,
+  standalone = false,
 }: CanopyCloudAccountSectionProps = {}): JSX.Element {
   const handleConnectSuccess = useCallback(
     (result: CanopyCloudConnectSuccess): void => {
@@ -185,23 +223,153 @@ export function CanopyCloudAccountSection({
     !errorMessage &&
     (oauthActive ? !oauthPending : apiKeyActive && !validating);
 
-  return (
+  const switchAccount = presentation === 'switch-account';
+  const connected = oauthConnected || apiKeyConnected;
+  // A guest or an ended sign-in is connected on this computer but has no
+  // account for the page to show, so the Switch account row asks to sign in.
+  const sessionEnded =
+    connected &&
+    !guestAccount &&
+    (auth.account?.sessionExpired === true || signInNeeded);
+  const signedIn = connected && !guestAccount && !sessionEnded;
+  // Switch account: the row says what it does, not who is signed in (the
+  // Email row above does), until something needs saying.
+  const switchAccountIdle =
+    switchAccount &&
+    !loading &&
+    !accountUnreadable &&
+    !oauthPending &&
+    !disconnecting &&
+    !validating &&
+    !errorMessage;
+  let switchAccountHint: ReactNode = null;
+  if (switchAccountIdle && guestAccount) {
+    // A guest credential never counts as connected (neither OAuth nor an API
+    // key), so the guest line does not wait for `connected`.
+    switchAccountHint = `You're using ${cloudName} as a guest. Sign in to keep your work.`;
+  } else if (switchAccountIdle && connected) {
+    switchAccountHint = signedIn
+      ? 'Sign in on this computer with a different account.'
+      : 'Sign in again to see your account and organizations.';
+  }
+  const label: ReactNode = switchAccount ? (
+    signedIn ? (
+      'Switch account'
+    ) : sessionEnded ? (
+      // The row's button already says Sign in: the title says what happened.
+      'Your sign-in ended'
+    ) : guestAccount ? (
+      'Guest account'
+    ) : (
+      'Not signed in'
+    )
+  ) : (
+    <span className="inline-flex items-center gap-2">
+      <BrandLogo size={16} className="shrink-0" aria-hidden />
+      {cloudName}
+      {!loading && mode && (
+        <ProviderStatusDot
+          data-testid="settings-account-canopy-cloud-status-dot"
+          tone={statusGreen ? 'connected' : 'failed'}
+        />
+      )}
+    </span>
+  );
+
+  if (underProfile && switchAccountIdle && signedIn && oauthActive) {
+    return (
+      <Button
+        size="compact"
+        ref={oauthLoginRef}
+        variant="secondary"
+        onClick={(): void => void auth.handleStartOAuthLogin()}
+        disabled={busy || !storageAvailable}
+        data-testid="settings-account-canopy-cloud-oauth-login"
+      >
+        Switch account
+      </Button>
+    );
+  }
+
+  if (
+    standalone &&
+    switchAccount &&
+    oauthActive &&
+    !connected &&
+    !guestAccount &&
+    storageAvailable &&
+    !auth.secureStorageFailure &&
+    !showSuccess
+  ) {
+    return (
+      <div data-testid="settings-account-canopy-cloud-section">
+        <EmptyState
+          testId="settings-account-signed-out"
+          art={PersonIcon}
+          title={`Sign in to ${cloudName}`}
+          subtitle={
+            oauthPending
+              ? 'Finish signing in in your browser.'
+              : 'Sync your work, share it with your team, and manage your account and organizations.'
+          }
+          action={
+            <div className="flex flex-col items-center gap-3">
+              {errorMessage && !oauthPending ? (
+                <span data-testid="settings-account-canopy-cloud-oauth">
+                  <StatusLabel>{errorMessage}</StatusLabel>
+                </span>
+              ) : null}
+              <div className="flex items-center gap-2">
+                {oauthPending ? (
+                  <Button
+                    size="compact"
+                    ref={oauthCancelRef}
+                    variant="secondary"
+                    onClick={(): void => void auth.handleCancelOAuthLogin()}
+                    data-testid="settings-account-canopy-cloud-oauth-cancel"
+                  >
+                    Cancel
+                  </Button>
+                ) : (
+                  <>
+                    {/* Signing in is all this page offers while signed out,
+                        so it is the one primary button; the API key is the
+                        secondary way in (Daniil, 2026-11-26). */}
+                    <Button
+                      size="compact"
+                      ref={oauthLoginRef}
+                      variant="primary"
+                      onClick={(): void => void auth.handleStartOAuthLogin()}
+                      disabled={busy}
+                      data-testid="settings-account-canopy-cloud-oauth-login"
+                    >
+                      Sign in
+                    </Button>
+                    <Button
+                      size="compact"
+                      variant="secondary"
+                      onClick={(): void => setMode('api_key')}
+                      disabled={busy}
+                      data-testid="settings-account-canopy-cloud-mode-api-key"
+                    >
+                      Use an API key instead
+                    </Button>
+                  </>
+                )}
+              </div>
+            </div>
+          }
+        />
+      </div>
+    );
+  }
+
+  const row = (
     <>
       <SettingsRow
         dataTestId="settings-account-canopy-cloud-section"
-        label={
-          <span className="inline-flex items-center gap-2">
-            <BrandLogo size={16} className="shrink-0" aria-hidden />
-            {cloudName}
-            {!loading && mode && (
-              <ProviderStatusDot
-                data-testid="settings-account-canopy-cloud-status-dot"
-                tone={statusGreen ? 'connected' : 'failed'}
-              />
-            )}
-          </span>
-        }
-        description={statusLine}
+        label={label}
+        description={switchAccountHint ?? statusLine}
         control={
           oauthActive ? (
             <>
@@ -209,7 +377,7 @@ export function CanopyCloudAccountSection({
                   guest-link ticket, so it cannot preserve guest work. Keep the
                   fallback hidden until that destructive transition has
                   confirmation and recovery semantics. */}
-              {!guestAccount && (
+              {!guestAccount && !(switchAccount && oauthConnected) && (
                 <Button
                   size="compact"
                   variant="secondary"
@@ -233,7 +401,7 @@ export function CanopyCloudAccountSection({
               )}
               {/* Disconnect is the quieter account action beside the main
                   "Change account". */}
-              {oauthConnected && !oauthPending && (
+              {oauthConnected && !oauthPending && !switchAccount && (
                 <Button
                   size="compact"
                   variant="secondary"
@@ -254,7 +422,7 @@ export function CanopyCloudAccountSection({
               >
                 {oauthPending
                   ? 'Waiting for browser…'
-                  : oauthConnected
+                  : oauthConnected && (!switchAccount || signedIn)
                     ? 'Change account'
                     : 'Sign in'}
               </Button>
@@ -308,4 +476,12 @@ export function CanopyCloudAccountSection({
       </SettingsRow>
     </>
   );
+  if (underProfile)
+    return (
+      <div className="w-full pt-2 text-left">
+        <SettingsGroup>{row}</SettingsGroup>
+      </div>
+    );
+  // On its own page the row is its own box; in a caller's group it is a row.
+  return standalone ? <SettingsGroup>{row}</SettingsGroup> : row;
 }

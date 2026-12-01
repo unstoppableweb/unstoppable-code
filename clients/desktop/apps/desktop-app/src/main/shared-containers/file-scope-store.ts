@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  mkdir,
+  open,
   readFile,
   readdir,
   rename,
@@ -8,6 +8,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { dirname, posix } from 'node:path';
+import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import type { SharedContainerFileScope } from '@canopy/desktop-shared/types';
 import {
   migratePanelLayout,
@@ -19,13 +20,16 @@ import {
   isSharedContainerWebPageUrl,
 } from '@canopy/protocol/shared-containers';
 import { loadWorktreeBrowserState } from '../browser/browser-persistence';
+import { createDirectoryDurably } from '../lib/atomic-file';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
+  getDataDir,
   getWorktreeDataRootDir,
   getWorktreeShareFileScopePath,
 } from '../lib/paths';
 import { isErrnoException, isRecord } from '../lib/type-guards';
 import { panelLayoutPersistenceStore } from '../panels/persistence';
+import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 
 export const MAX_SHARED_CONTAINER_APPROVED_FILE_PATHS = 200;
 export const MAX_SHARED_CONTAINER_APPROVED_FILE_PATH_LENGTH = 1024;
@@ -526,7 +530,8 @@ export function pinSharedContainerPreferredLayoutIfMissing(
  * off scope back on, not pinned). `pinCurrentLayout` then pins the
  * publisher's current layout under the same lock, replacing any earlier pin;
  * with no local layout file an earlier pin is kept. `onWritten` runs once the
- * scope write has persisted, before the pin.
+ * scope is in place, before its folder flush (which can still fail the save)
+ * and the pin.
  */
 export function writeSharedContainerFileScope(
   projectId: string,
@@ -543,18 +548,92 @@ export function writeSharedContainerFileScope(
 }
 
 /**
- * The public scope without `preferredLayout`. Writing it back keeps the
- * persisted value, so a toggle that lands after this read is not undone.
+ * Rewrites one worktree's note or prompt IDs as one step under its scope
+ * file's write lock, so a sharing save cannot land between the read and the
+ * write (CAN-8036). Every other field, the preferred layout included, is
+ * carried through. A rewrite that would push a list past the cap is refused
+ * before this scope is written, since normalization would truncate it.
  */
-async function readScopeForItemIdRewrite(
+async function rewriteScopeItemIds(
   projectId: string,
   worktreeId: string,
-): Promise<SharedContainerFileScope> {
-  const scope = {
-    ...(await readSharedContainerFileScope(projectId, worktreeId)),
-  };
-  delete scope.preferredLayout;
-  return scope;
+  kind: 'note' | 'prompt',
+  itemId: string,
+  rewrite: (ids: string[]) => string[],
+  onInstalled?: () => void,
+): Promise<void> {
+  const filePath = getWorktreeShareFileScopePath(projectId, worktreeId);
+  await withScopeFileWriteLock(filePath, async () => {
+    const persisted = await readPersistedState(projectId, worktreeId);
+    if (!persisted) return;
+    const included =
+      kind === 'note' ? persisted.includedNoteIds : persisted.includedPromptIds;
+    const excluded =
+      (kind === 'note'
+        ? persisted.excludedNoteIds
+        : persisted.excludedPromptIds) ?? [];
+    if (!included.includes(itemId) && !excluded.includes(itemId)) return;
+    const nextIncluded = rewrite(included);
+    const nextExcluded = rewrite(excluded);
+    if (
+      new Set(nextIncluded).size > MAX_SHARED_CONTAINER_SELECTED_ITEM_IDS ||
+      new Set(nextExcluded).size > MAX_SHARED_CONTAINER_SELECTED_ITEM_IDS
+    )
+      throw new Error(
+        "A sharing selection is full, so the item can't be renamed.",
+      );
+    await writePersistedState(
+      filePath,
+      {
+        ...persisted,
+        ...(kind === 'note'
+          ? { includedNoteIds: nextIncluded, excludedNoteIds: nextExcluded }
+          : {
+              includedPromptIds: nextIncluded,
+              excludedPromptIds: nextExcluded,
+            }),
+      },
+      undefined,
+      onInstalled,
+    );
+  });
+}
+
+/**
+ * Refuses, before anything is written, a rename whose new ID would push a
+ * worktree's note or prompt list past the cap, which normalization would
+ * silently truncate, dropping an exclusion (CAN-4735).
+ */
+async function assertScopeItemIdFits(
+  projectId: string,
+  kind: 'note' | 'prompt',
+  previousId: string,
+  nextId: string,
+): Promise<void> {
+  const entries = await readdir(getWorktreeDataRootDir(projectId), {
+    withFileTypes: true,
+  }).catch((error: unknown) => {
+    if (isErrnoException(error) && error.code === 'ENOENT') return [];
+    throw error;
+  });
+  for (const entry of entries.filter((candidate) => candidate.isDirectory())) {
+    const scope = await readSharedContainerFileScope(
+      projectId,
+      worktreeIdForStorageKey(projectId, entry.name),
+    );
+    const lists =
+      kind === 'note'
+        ? [scope.includedNoteIds, scope.excludedNoteIds]
+        : [scope.includedPromptIds, scope.excludedPromptIds];
+    for (const ids of lists)
+      if (
+        ids?.includes(previousId) &&
+        new Set([...ids, nextId]).size > MAX_SHARED_CONTAINER_SELECTED_ITEM_IDS
+      )
+        throw new Error(
+          "A sharing selection is full, so the item can't be renamed.",
+        );
+  }
 }
 
 export async function replaceSharedContainerScopeItemId(
@@ -562,8 +641,28 @@ export async function replaceSharedContainerScopeItemId(
   kind: 'note' | 'prompt',
   previousId: string,
   nextId: string,
+  // Also keep `previousId`, so a rename's new ID joins its selections before
+  // the rename lands (CAN-4735). `preAdd` marks that first step, the only one
+  // refused up front when a list is full. `onInstalled` runs each time a
+  // worktree's scope is in place, so a caller knows whether a failure left
+  // anything written.
+  {
+    keepPrevious = false,
+    preAdd = false,
+    onInstalled,
+  }: {
+    keepPrevious?: boolean;
+    preAdd?: boolean;
+    onInstalled?: () => void;
+  } = {},
 ): Promise<void> {
   if (previousId === nextId) return;
+  // Only the pre-add is refused up front; a failure's re-add still reaches
+  // every worktree with room, and each worktree's own check refuses the rest.
+  if (keepPrevious && preAdd)
+    await assertScopeItemIdFits(projectId, kind, previousId, nextId);
+  const rewrite = (id: string): string[] =>
+    id !== previousId ? [id] : keepPrevious ? [id, nextId] : [nextId];
   let entries;
   try {
     entries = await readdir(getWorktreeDataRootDir(projectId), {
@@ -573,43 +672,26 @@ export async function replaceSharedContainerScopeItemId(
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
-  await Promise.all(
+  // Every worktree's write finishes before a failure is reported, so a
+  // failure's re-add never races this call's own writes.
+  const results = await Promise.allSettled(
     entries
       .filter((entry) => entry.isDirectory())
-      .map(async (entry) => {
-        const scope = await readScopeForItemIdRewrite(projectId, entry.name);
-        const ids =
-          kind === 'note'
-            ? (scope.includedNoteIds ?? [])
-            : (scope.includedPromptIds ?? []);
-        const excludedIds =
-          kind === 'note'
-            ? (scope.excludedNoteIds ?? [])
-            : (scope.excludedPromptIds ?? []);
-        if (!ids.includes(previousId) && !excludedIds.includes(previousId))
-          return;
-        await writeSharedContainerFileScope(projectId, entry.name, {
-          ...scope,
-          ...(kind === 'note'
-            ? {
-                includedNoteIds: ids.map((id) =>
-                  id === previousId ? nextId : id,
-                ),
-                excludedNoteIds: excludedIds.map((id) =>
-                  id === previousId ? nextId : id,
-                ),
-              }
-            : {
-                includedPromptIds: ids.map((id) =>
-                  id === previousId ? nextId : id,
-                ),
-                excludedPromptIds: excludedIds.map((id) =>
-                  id === previousId ? nextId : id,
-                ),
-              }),
-        });
-      }),
+      .map((entry) =>
+        rewriteScopeItemIds(
+          projectId,
+          worktreeIdForStorageKey(projectId, entry.name),
+          kind,
+          previousId,
+          (ids) => ids.flatMap(rewrite),
+          onInstalled,
+        ),
+      ),
   );
+  const failure = results.find(
+    (result): result is PromiseRejectedResult => result.status === 'rejected',
+  );
+  if (failure) throw failure.reason;
 }
 
 export async function removeSharedContainerScopeItemId(
@@ -629,30 +711,15 @@ export async function removeSharedContainerScopeItemId(
   await Promise.all(
     entries
       .filter((entry) => entry.isDirectory())
-      .map(async (entry) => {
-        const scope = await readScopeForItemIdRewrite(projectId, entry.name);
-        const ids =
-          kind === 'note'
-            ? (scope.includedNoteIds ?? [])
-            : (scope.includedPromptIds ?? []);
-        const excludedIds =
-          kind === 'note'
-            ? (scope.excludedNoteIds ?? [])
-            : (scope.excludedPromptIds ?? []);
-        if (!ids.includes(itemId) && !excludedIds.includes(itemId)) return;
-        await writeSharedContainerFileScope(projectId, entry.name, {
-          ...scope,
-          ...(kind === 'note'
-            ? {
-                includedNoteIds: ids.filter((id) => id !== itemId),
-                excludedNoteIds: excludedIds.filter((id) => id !== itemId),
-              }
-            : {
-                includedPromptIds: ids.filter((id) => id !== itemId),
-                excludedPromptIds: excludedIds.filter((id) => id !== itemId),
-              }),
-        });
-      }),
+      .map((entry) =>
+        rewriteScopeItemIds(
+          projectId,
+          worktreeIdForStorageKey(projectId, entry.name),
+          kind,
+          itemId,
+          (ids) => ids.filter((id) => id !== itemId),
+        ),
+      ),
   );
 }
 
@@ -708,9 +775,9 @@ async function writeSharedContainerFileScopeFile(
           ...(preferredLayout ? { preferredLayout } : {}),
         },
         signal,
+        onWritten,
       ),
     );
-    onWritten?.();
     if (!pinCurrentLayout) return written;
     return (
       await pinPreferredLayoutLocked(projectId, worktreeId, filePath, true)
@@ -724,6 +791,8 @@ async function writePersistedState(
   filePath: string,
   state: unknown,
   signal?: AbortSignal,
+  // Runs once the scope is in place, before the flush that can still fail.
+  onInstalled?: () => void,
 ): Promise<PersistedSharedContainerFileScope | null> {
   const normalized = normalizeState(state);
   if (
@@ -740,20 +809,30 @@ async function writePersistedState(
   ) {
     if (signal?.aborted) throw new SharedContainerScopeWriteAbandonedError();
     await rm(filePath, { force: true });
+    onInstalled?.();
     return null;
   }
-  await mkdir(dirname(filePath), { recursive: true });
+  await createDirectoryDurably(dirname(filePath), { dataRoot: getDataDir() });
   // Renamed into place: the file can hold a whole layout snapshot, and the
   // public scope read does not take the write lock, so it must never see a
-  // partly written file.
+  // partly written file. Synced and flushed like a note, so a rename's
+  // exclusion is on disk before its new item file is (CAN-4735).
   const temporary = `${filePath}.${randomUUID()}.tmp`;
   try {
-    await writeFile(temporary, JSON.stringify(normalized, null, 2), 'utf8');
+    const handle = await open(temporary, 'wx');
+    try {
+      await writeFile(handle, JSON.stringify(normalized, null, 2), 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     if (signal?.aborted) throw new SharedContainerScopeWriteAbandonedError();
     await rename(temporary, filePath);
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => undefined);
     throw error;
   }
+  onInstalled?.();
+  await flushDirectory(dirname(filePath));
   return normalized;
 }

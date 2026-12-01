@@ -72,8 +72,13 @@ jest.mock('../../lib/workspace-persistence', () =>
   partialMock<typeof WorkspacePersistenceModule>(
     '../../lib/workspace-persistence',
     {
-      readWorkspaceWorktrees: (): Promise<Array<{ id: string }>> =>
-        Promise.resolve([{ id: 'worktree' }, { id: 'other-worktree' }]),
+      readWorkspaceWorktrees: (): Promise<
+        Array<{ uuid: string; displayName: string }>
+      > =>
+        Promise.resolve([
+          { uuid: 'worktree', displayName: 'worktree' },
+          { uuid: 'other-worktree', displayName: 'other-worktree' },
+        ]),
     },
   ),
 );

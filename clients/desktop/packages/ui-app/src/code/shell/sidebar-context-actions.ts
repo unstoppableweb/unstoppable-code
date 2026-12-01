@@ -11,22 +11,19 @@ import {
 } from './AccountMenuActivityItem';
 
 /**
- * Whether a host shows the top context switcher (CAN-4053, CAN-4057): the
- * org-projects flag is on and the account is signed in and not a guest. An
- * account with no organizations still gets it, on Personal with Personal's
- * actions, so every signed-in user can find the Feed, Statistics, Create a
- * team and Create an organization. Hosts decide this before mounting, so a
- * hidden switcher leaves no wrapper.
+ * Whether a host shows the top context switcher (CAN-4053, CAN-4057): while
+ * the org-projects flag is on, always, so the top of the sidebar never
+ * changes shape (decision 2026-11-25). An account with no organizations, a
+ * guest, or a signed-out user gets it on Personal; the row's actions still
+ * need a signed-in account (`authenticated` on its `orgScoped` actions).
+ * Hosts decide this before mounting, so a hidden switcher leaves no wrapper.
  */
 export function sidebarContextSwitcherAvailable({
   orgProjectsEnabled,
-  authenticated,
 }: {
   readonly orgProjectsEnabled: boolean;
-  /** Signed in with a known account; a guest's device token is not. */
-  readonly authenticated: boolean;
 }): boolean {
-  return orgProjectsEnabled && authenticated;
+  return orgProjectsEnabled;
 }
 
 /**

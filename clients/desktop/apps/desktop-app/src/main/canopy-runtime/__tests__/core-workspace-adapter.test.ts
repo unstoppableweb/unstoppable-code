@@ -33,6 +33,7 @@ import {
 } from '../core-workspace-adapter';
 import { DEFAULT_ACTIVITY_SECTION_ORDER } from '@canopy/desktop-shared/constants/activity';
 import { CORE_READ_SNAPSHOT_LIMITS } from '@canopy/core-runtime/node/workspace/core-workspace-read-snapshots';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { sanitizeRemoteUrl } from '../../lib/plan-share-repos';
 import {
   runInW5CapturedView,
@@ -125,7 +126,8 @@ const caller = {
 };
 
 const worktree: WorktreeData = {
-  id: 'wt-1',
+  uuid: 'wt-1',
+  displayName: 'wt-1',
   branchName: 'feature',
   createdAt: '2026-09-01T00:00:00Z',
   trackedBaseBranch: null,
@@ -644,7 +646,7 @@ describe('core workspace read projections', () => {
       instanceId: 'instance-1',
       bindingGeneration: 1,
     };
-    item.worktrees.push({ ...worktree, id: 'wt-2' });
+    item.worktrees.push({ ...worktree, uuid: 'wt-2' });
     const { runtime, reads } = makeRuntime(sidebar, item.worktrees);
     reads.readWorkspaceConfig.mockResolvedValue({
       version: 1,
@@ -745,7 +747,7 @@ describe('core workspace read projections', () => {
       { caller },
     );
     const scoped = await runtime.queryWorktreeGetForLegacyIpc(
-      { scope: { workspaceId: 'ws-1' }, worktreeId: historical.id },
+      { scope: { workspaceId: 'ws-1' }, worktreeId: historical.uuid },
       { caller },
     );
     expect(unscoped.canonicalResult?.items[0]?.createdAt).toBe('2026-01-01');
@@ -788,7 +790,7 @@ describe('core workspace read projections', () => {
       { caller },
     );
     const got = await runtime.queryWorktreeGetForLegacyIpc(
-      { worktreeId: row.id },
+      { worktreeId: row.uuid },
       { caller },
     );
     expect(listed).toEqual({ canonicalResult: null, legacyResult: sidebar });
@@ -819,7 +821,7 @@ describe('core workspace read projections', () => {
       const row: WorktreeData = { ...worktree, ...changes };
       const { runtime } = makeRuntime(fixture('single-repo'), [row]);
       const got = await runtime.queryWorktreeGetForLegacyIpc(
-        { scope: { workspaceId: 'ws-1' }, worktreeId: row.id },
+        { scope: { workspaceId: 'ws-1' }, worktreeId: row.uuid },
         { caller },
       );
       expect(got.canonicalResult?.state).toBe(state);
@@ -1356,7 +1358,7 @@ describe('core workspace reads over one W5 read view (CAN-5318)', () => {
     },
   };
   const notCaptured = { status: 'unverified', reason: 'not-captured' };
-  const second: WorktreeData = { ...worktree, id: 'wt-2' };
+  const second: WorktreeData = { ...worktree, uuid: 'wt-2' };
 
   function viewRuntime(
     outcome: W5ReadViewOutcome = {
@@ -1563,7 +1565,7 @@ describe('list continuation over pinned snapshots (CAN-5319)', () => {
   }
   const row = (id: string, branchName = id): WorktreeData => ({
     ...worktree,
-    id,
+    uuid: id,
     branchName,
   });
   const refused = (kind: string): { payload: { kind: string } } => ({
@@ -2225,6 +2227,10 @@ describe('cached read views answer as a fresh capture (CAN-7155 Seam A)', () => 
   const key = (file: W5CaptureFile): string =>
     'workspaceId' in file ? `${file.kind}:${file.workspaceId}` : file.kind;
 
+  /** The UUID every reader derives for the legacy (version 1) row `wt-<n>`. */
+  const legacyUuid = (n: number): string =>
+    deriveWorktreeUuid('ws-1', `wt-${n}`, worktree.createdAt);
+
   interface Spec {
     readonly file: W5CaptureFile;
     readonly contents: string | null;
@@ -2293,8 +2299,10 @@ describe('cached read views answer as a fresh capture (CAN-7155 Seam A)', () => 
             ? JSON.stringify({
                 version: 1,
                 worktrees: ids.map((_, n) => ({
-                  ...worktree,
                   id: `wt-${n + 1}`,
+                  branchName: worktree.branchName,
+                  createdAt: worktree.createdAt,
+                  trackedBaseBranch: null,
                 })),
               })
             : null,
@@ -2307,7 +2315,7 @@ describe('cached read views answer as a fresh capture (CAN-7155 Seam A)', () => 
     ids.forEach((id, i) => {
       // ws-2 has no counter row: `no-revision`.
       if (id !== 'ws-2') revisions[`workspace:${id}`] = i + 1;
-      revisions[`worktree:ws-1/wt-${i + 1}`] = 1;
+      revisions[`worktree:ws-1/${legacyUuid(i + 1)}`] = 1;
     });
     return { specs, ids, revisions };
   }
@@ -2432,7 +2440,7 @@ describe('cached read views answer as a fresh capture (CAN-7155 Seam A)', () => 
         { caller },
       ),
       runtime.queryWorktreeListForLegacyIpc(
-        { scope: { workspaceId: 'ws-1', worktreeId: 'wt-2' } },
+        { scope: { workspaceId: 'ws-1', worktreeId: legacyUuid(2) } },
         { caller },
       ),
       runtime.queryWorktreeListForLegacyIpc(
@@ -2441,23 +2449,23 @@ describe('cached read views answer as a fresh capture (CAN-7155 Seam A)', () => 
       ),
       runtime.readWorktreeListForLegacy('ws-1', { caller }),
       runtime
-        .queryWorktreeGetForLegacyIpc({ worktreeId: 'wt-1' }, { caller })
+        .queryWorktreeGetForLegacyIpc({ worktreeId: legacyUuid(1) }, { caller })
         .then((result) => {
           expect(result).toMatchObject({
-            canonicalResult: { worktreeId: 'wt-1' },
-            legacyResult: { id: 'wt-1' },
+            canonicalResult: { worktreeId: legacyUuid(1) },
+            legacyResult: { uuid: legacyUuid(1), displayName: 'wt-1' },
           });
           return result;
         }),
       runtime
         .queryWorktreeGetForLegacyIpc(
-          { worktreeId: 'wt-2', scope: { workspaceId: 'ws-1' } },
+          { worktreeId: legacyUuid(2), scope: { workspaceId: 'ws-1' } },
           { caller },
         )
         .then((result) => {
           expect(result).toMatchObject({
-            canonicalResult: { worktreeId: 'wt-2' },
-            legacyResult: { id: 'wt-2' },
+            canonicalResult: { worktreeId: legacyUuid(2) },
+            legacyResult: { uuid: legacyUuid(2), displayName: 'wt-2' },
           });
           return result;
         }),
@@ -2474,9 +2482,12 @@ describe('cached read views answer as a fresh capture (CAN-7155 Seam A)', () => 
     const workspacePage = {
       items: ids.slice(0, 100).map((workspaceId) => ({ workspaceId })),
     };
-    const worktrees = ids.map((_, i) => ({ id: `wt-${i + 1}` }));
+    const worktrees = ids.map((_, i) => ({
+      uuid: legacyUuid(i + 1),
+      displayName: `wt-${i + 1}`,
+    }));
     const worktreePage = {
-      items: worktrees.slice(0, 100).map(({ id }) => ({ worktreeId: id })),
+      items: worktrees.slice(0, 100).map(({ uuid }) => ({ worktreeId: uuid })),
     };
     const sidebar = { items: ids.map((id) => ({ id })) };
     // Unpaged reads spanning pages stop at the complete legacy capture (CAN-7181).
@@ -2502,7 +2513,7 @@ describe('cached read views answer as a fresh capture (CAN-7155 Seam A)', () => 
       },
       { canonicalResult: unpagedWorktreePage, legacyResult: worktrees },
       {
-        canonicalResult: { items: [{ worktreeId: 'wt-2' }] },
+        canonicalResult: { items: [{ worktreeId: legacyUuid(2) }] },
         legacyResult: worktrees,
       },
       { canonicalResult: unpagedWorktreePage, legacyResult: worktrees },
@@ -2564,7 +2575,7 @@ describe('cached read views answer as a fresh capture (CAN-7155 Seam A)', () => 
                 { scope, pageSize: 100, ...(cursor && { cursor }) },
                 { caller },
               ),
-            worktrees.map(({ id }) => ({ worktreeId: id })),
+            worktrees.map(({ uuid }) => ({ worktreeId: uuid })),
             'workspaceId' in scope
               ? worktrees
               : {

@@ -12,14 +12,41 @@ const documentState = z.enum([
   'unsupported',
   'unreadable',
 ]);
-/** Persisted device-uninstall pointer; the backend receipt owns stage truth. */
-export const McpRemovalRecoverySchema = z
+const removalIdentityCounter = z.string().min(1).max(64).regex(/^\d+$/);
+const removalIdentityTimestamp = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^-?\d+$/);
+export const McpRemovalSourceIdentitySchema = z
   .object({
-    version: z.literal(1),
-    recoveryId: z.string().uuid(),
+    device: removalIdentityCounter,
+    inode: removalIdentityCounter,
+    birth: removalIdentityTimestamp,
+    modified: removalIdentityTimestamp,
+    size: removalIdentityCounter,
   })
   .strict();
+
+/** Persisted device-uninstall pointer; the backend receipt owns stage truth. */
+export const McpRemovalRecoverySchema = z.discriminatedUnion('version', [
+  z
+    .object({
+      version: z.literal(1),
+      recoveryId: z.string().uuid(),
+    })
+    .strict(),
+  z
+    .object({
+      version: z.literal(2),
+      source: McpRemovalSourceIdentitySchema,
+    })
+    .strict(),
+]);
 export type McpRemovalRecovery = z.infer<typeof McpRemovalRecoverySchema>;
+export type McpRemovalSourceIdentity = z.infer<
+  typeof McpRemovalSourceIdentitySchema
+>;
 
 const recoveryStage = z
   .object({

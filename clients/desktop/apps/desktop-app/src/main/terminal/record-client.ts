@@ -1,5 +1,8 @@
 import {
+  fitsWorkerTerminalId,
+  WORKER_TERMINAL_RECORD_APPLY_SCHEMA_REVISION,
   WORKER_TERMINAL_RECORD_SCHEMA_REVISION,
+  type WorkerTerminalRecordOp,
   type WorkerTerminalRecordApplyParams,
   type WorkerTerminalRecordApplyResult,
   type WorkerTerminalRecordClient,
@@ -48,6 +51,34 @@ export function keepsTerminalRecords(
     manifest.has('operations', 'worker.terminal.record.apply') &&
     (manifest.schemaRevisions?.get('worker.terminal.create') ?? 0) >=
       WORKER_TERMINAL_RECORD_SCHEMA_REVISION
+  );
+}
+
+/**
+ * The batch as this runtime takes it (CAN-8025). A session upsert naming an
+ * imported ID past the new-ID bound goes under `record.apply` revision 2,
+ * which lets the record clear the terminal's stored exit on restore; a
+ * runtime without it would refuse the batch, so the upsert is left out and
+ * the record keeps the stored session and exit. Other batches go unchanged.
+ */
+export function recordApplyParamsFor(
+  params: WorkerTerminalRecordApplyParams,
+  storedIdUpserts: boolean,
+): WorkerTerminalRecordApplyParams {
+  const oversized = (op: WorkerTerminalRecordOp): boolean =>
+    op.op === 'session.upsert' && !fitsWorkerTerminalId(op.session.id);
+  if ('revision' in params || !params.ops.some(oversized)) return params;
+  return storedIdUpserts
+    ? { ...params, revision: WORKER_TERMINAL_RECORD_APPLY_SCHEMA_REVISION }
+    : { ...params, ops: params.ops.filter((op) => !oversized(op)) };
+}
+
+function takesStoredIdUpserts(
+  session: Pick<ElectronDaemonClient, 'manifest'>,
+): boolean {
+  return (
+    (session.manifest.schemaRevisions?.get('worker.terminal.record.apply') ??
+      0) >= WORKER_TERMINAL_RECORD_APPLY_SCHEMA_REVISION
   );
 }
 
@@ -107,8 +138,13 @@ export const daemonTerminalRecordClient: TerminalRecordClientPort = {
       'worker.terminal.record.history.read',
       params,
     ),
-  apply: async (params) =>
-    (await recordSession()).instruction('worker.terminal.record.apply', params),
+  apply: async (params) => {
+    const session = await recordSession();
+    return await session.instruction(
+      'worker.terminal.record.apply',
+      recordApplyParamsFor(params, takesStoredIdUpserts(session)),
+    );
+  },
   retire: async (params) => {
     return await (
       await recordSession()

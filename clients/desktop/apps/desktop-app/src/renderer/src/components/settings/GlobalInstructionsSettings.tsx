@@ -1,5 +1,5 @@
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
-import { type JSX, type ReactNode, useMemo } from 'react';
+import { type JSX, type ReactNode, useMemo, useState } from 'react';
 import type {
   GlobalInstructionHarness,
   GlobalInstructionMode,
@@ -19,25 +19,29 @@ import {
 import { isOllamaSupportedOnPlatform } from '@canopy/desktop-shared/platform-capabilities';
 import type { GlobalInstructionOverlapWarning } from '@canopy/execution-engine/lib/global-instructions';
 import { computeGlobalInstructionOverlapWarnings } from '@canopy/execution-engine/lib/global-instructions';
+import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import {
   Button,
   ChoiceList,
   ChoiceField,
+  FormField,
+  DialogModal,
   Notice,
+  SettingsButtonRow,
+  SettingsListItemRow,
+  SettingsRowsValue,
 } from '@canopy/ui-shared/components';
 import {
   ChevronDown,
   ChevronUp,
   PlusIcon,
-  TrashIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import {
   SettingsGroup,
-  SettingsRow,
-  SettingsSection,
   SettingsSegmentedControl,
   SettingsTextArea,
 } from './SettingsLayout';
+import { useSettingsRowDialog } from './useSettingsRowDialog';
 
 type SectionKind = 'chats' | 'pipelines';
 
@@ -135,18 +139,10 @@ function toggleValue<T>(values: readonly T[], value: T): T[] {
     : [...values, value];
 }
 
-function moveItem<T>(items: readonly T[], from: number, to: number): T[] {
-  if (to < 0 || to >= items.length) return [...items];
-  const next = [...items];
-  const [moved] = next.splice(from, 1);
-  next.splice(to, 0, moved);
-  return next;
-}
-
 const MODE_HINTS: Record<GlobalInstructionMode, string> = {
-  append: 'Added after the overall instructions when this scope matches.',
+  append: 'Added after your main instructions when the session matches.',
   replace:
-    'Replaces the global instructions when this scope matches. The first matching Replace wins.',
+    'Replaces your main instructions when the session matches. The first matching Replace wins.',
 };
 
 interface ScopeCheckboxProps {
@@ -201,177 +197,93 @@ function ScopeOptionColumn({
   );
 }
 
-interface ScopedInstructionItemProps {
+/** What a scoped instruction narrows to, in words, for its list row. */
+function scopeSummary(
+  kind: SectionKind,
+  item: ScopedGlobalInstruction,
+): string {
+  const parts: string[] = [];
+  for (const option of HARNESS_OPTIONS) {
+    if (item.harnesses.includes(option.value)) parts.push(option.label);
+  }
+  if (item.models.length === 1) {
+    parts.push(getModelDisplayName(item.models[0]));
+  } else if (item.models.length > 1) {
+    parts.push(`${item.models.length} models`);
+  }
+  for (const option of WORKSPACE_TYPE_OPTIONS) {
+    if (item.workspaceTypes.includes(option.value)) {
+      parts.push(`${option.label} chats`);
+    }
+  }
+  const scope =
+    parts.length > 0
+      ? parts.join(', ')
+      : kind === 'chats'
+        ? 'every chat'
+        : 'every workflow run';
+  return item.mode === 'append'
+    ? `Added for ${scope}`
+    : `Replaces the instructions above for ${scope}`;
+}
+
+/** The first line with text in it, or undefined when there is none. */
+function firstLine(text: string): string | undefined {
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+}
+
+/** The instruction's first line, or a stand-in while it is empty. */
+function scopedInstructionTitle(item: ScopedGlobalInstruction): string {
+  return firstLine(item.text) ?? 'New instruction';
+}
+
+interface ScopedInstructionRowProps {
   kind: SectionKind;
   index: number;
-  count: number;
   item: ScopedGlobalInstruction;
   warnings: GlobalInstructionOverlapWarning[];
-  onChange: (item: ScopedGlobalInstruction) => void;
+  onEdit: () => void;
   onDelete: () => void;
-  onMove: (direction: -1 | 1) => void;
 }
 
 /**
- * One scoped instruction as a list item of its section's group: the title,
- * mode, and order actions on one line, then the text and the scope it
- * narrows to.
+ * One scoped instruction in its kind's list: its first line over what it
+ * applies to, Edit and remove. Edit opens the instruction in a dialog.
  */
-function ScopedInstructionItem({
+function ScopedInstructionRow({
   kind,
   index,
-  count,
   item,
   warnings,
-  onChange,
+  onEdit,
   onDelete,
-  onMove,
-}: ScopedInstructionItemProps): JSX.Element {
+}: ScopedInstructionRowProps): JSX.Element {
   const idPrefix = `global-instructions-${kind}-item-${index}`;
-  const title = `Scoped instruction #${index + 1}`;
   return (
-    <SettingsRow
-      label={title}
-      description={MODE_HINTS[item.mode]}
+    <SettingsListItemRow
+      label={
+        <span className="block truncate">{scopedInstructionTitle(item)}</span>
+      }
+      description={scopeSummary(kind, item)}
       dataTestId={idPrefix}
       control={
-        <>
-          <SettingsSegmentedControl
-            label={`${title} mode`}
-            value={item.mode}
-            onChange={(mode): void => onChange({ ...item, mode })}
-            options={(
-              ['append', 'replace'] satisfies GlobalInstructionMode[]
-            ).map((mode) => ({
-              value: mode,
-              label: MODE_LABELS[mode],
-              dataTestId: `${idPrefix}-mode-${mode}`,
-            }))}
-          />
-          <div className="flex items-center gap-1">
-            <Button
-              size="compact"
-              variant="secondary"
-              iconOnly
-              // `aria-disabled` keeps the secondary surface; `disabled` would paint
-              // the shared disabled fill on the first row's arrow.
-              aria-disabled={index === 0}
-              onClick={(): void => {
-                if (index > 0) onMove(-1);
-              }}
-              data-testid={`${idPrefix}-move-up`}
-              aria-label={`Move scoped instruction ${index + 1} up`}
-            >
-              <ChevronUp size="sm" aria-hidden="true" />
-            </Button>
-            <Button
-              size="compact"
-              variant="secondary"
-              iconOnly
-              aria-disabled={index === count - 1}
-              onClick={(): void => {
-                if (index < count - 1) onMove(1);
-              }}
-              data-testid={`${idPrefix}-move-down`}
-              aria-label={`Move scoped instruction ${index + 1} down`}
-            >
-              <ChevronDown size="sm" aria-hidden="true" />
-            </Button>
-            <Button
-              size="compact"
-              variant="secondary"
-              iconOnly
-              onClick={onDelete}
-              data-testid={`${idPrefix}-delete`}
-              aria-label={`Delete scoped instruction ${index + 1}`}
-            >
-              <TrashIcon size="sm" aria-hidden="true" />
-            </Button>
-          </div>
-        </>
+        <Button
+          size="compact"
+          variant="secondary"
+          aria-haspopup="dialog"
+          onClick={onEdit}
+          data-testid={`${idPrefix}-edit`}
+        >
+          Edit
+        </Button>
       }
+      onRemove={onDelete}
+      removeLabel={`Remove scoped instruction ${index + 1}`}
+      removeTestId={`${idPrefix}-delete`}
     >
-      <SettingsTextArea
-        value={item.text}
-        onChange={(e: React.ChangeEvent<HTMLTextAreaElement>): void =>
-          onChange({ ...item, text: e.target.value })
-        }
-        placeholder="Instructions applied when this scope matches the session…"
-        aria-label={`${title} text`}
-        rows={3}
-        data-testid={`${idPrefix}-text`}
-      />
-
-      {/* Narrowing scope: one grouped multi-select; the instruction applies
-          when the session matches ANY selected option. */}
-      <div className="flex flex-col gap-2">
-        <p className="text-xs fg-secondary">
-          Applies when the session matches any selected option. Leave all empty
-          for every session.
-        </p>
-        <div className="flex flex-wrap gap-x-6 gap-y-3">
-          <ScopeOptionColumn title="Harness">
-            {visibleHarnessOptions().map((option) => (
-              <ScopeCheckbox
-                key={option.value}
-                checked={item.harnesses.includes(option.value)}
-                label={option.label}
-                testId={`${idPrefix}-harness-${option.value}`}
-                onToggle={(): void =>
-                  onChange({
-                    ...item,
-                    harnesses: toggleValue(item.harnesses, option.value),
-                  })
-                }
-              />
-            ))}
-          </ScopeOptionColumn>
-          {modelGroups().map((group) => (
-            <ScopeOptionColumn
-              key={group.label}
-              title={`${group.label} models`}
-              scrolls
-            >
-              {group.models.map((model) => (
-                <ScopeCheckbox
-                  key={model}
-                  checked={item.models.includes(model)}
-                  label={getModelDisplayName(model)}
-                  testId={`${idPrefix}-model-${model}`}
-                  onToggle={(): void =>
-                    onChange({
-                      ...item,
-                      models: toggleValue(item.models, model),
-                    })
-                  }
-                />
-              ))}
-            </ScopeOptionColumn>
-          ))}
-          {kind === 'chats' && (
-            <ScopeOptionColumn title="Project type">
-              {WORKSPACE_TYPE_OPTIONS.map((option) => (
-                <ScopeCheckbox
-                  key={option.value}
-                  checked={item.workspaceTypes.includes(option.value)}
-                  label={option.label}
-                  testId={`${idPrefix}-workspace-${option.value}`}
-                  onToggle={(): void =>
-                    onChange({
-                      ...item,
-                      workspaceTypes: toggleValue(
-                        item.workspaceTypes,
-                        option.value,
-                      ),
-                    })
-                  }
-                />
-              ))}
-            </ScopeOptionColumn>
-          )}
-        </div>
-      </div>
-
       {warnings.length > 0 && (
         <Notice
           intent="attention"
@@ -385,27 +297,253 @@ function ScopedInstructionItem({
           ))}
         </Notice>
       )}
-    </SettingsRow>
+    </SettingsListItemRow>
   );
 }
 
-interface SubSectionProps {
+/** The instruction a dialog edits: a new one, or the one at `index`. */
+interface EditedInstruction {
+  readonly item: ScopedGlobalInstruction;
+  /** Where it sits in the list; a new one starts at the end. */
+  readonly index: number;
+  readonly isNew: boolean;
+}
+
+interface ScopedInstructionDialogProps {
   kind: SectionKind;
-  title: string;
+  edited: EditedInstruction;
+  /** How many instructions the list holds with this one in it. */
+  count: number;
+  onSave: (item: ScopedGlobalInstruction, index: number) => void;
+  onClose: () => void;
+}
+
+/**
+ * A scoped instruction's text, mode, place in the order and scope, in a
+ * dialog. It edits a draft: nothing reaches the list until Save, and Cancel
+ * leaves the list as it was. The order matters because the first matching
+ * Replace wins.
+ */
+function ScopedInstructionDialog({
+  kind,
+  edited,
+  count,
+  onSave,
+  onClose,
+}: ScopedInstructionDialogProps): JSX.Element {
+  const [item, setItem] = useState(edited.item);
+  const [index, setIndex] = useState(edited.index);
+  const idPrefix = `global-instructions-${kind}-item-${edited.index}`;
+  const confirmLabel = edited.isNew ? 'Add instructions' : 'Save';
+  return (
+    <DialogModal
+      title={edited.isNew ? 'Add instructions' : 'Edit instructions'}
+      maxWidth="xl"
+      onClose={onClose}
+      dataTestId={`${idPrefix}-dialog`}
+      footer={
+        <>
+          <Button size="compact" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            size="compact"
+            variant="primary"
+            disabled={item.text.trim().length === 0}
+            onClick={(): void => {
+              onSave(item, index);
+              onClose();
+            }}
+            data-testid={`${idPrefix}-save`}
+          >
+            {confirmLabel}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-4">
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <SettingsSegmentedControl
+              label="Mode"
+              value={item.mode}
+              onChange={(mode): void => setItem({ ...item, mode })}
+              options={(
+                ['append', 'replace'] satisfies GlobalInstructionMode[]
+              ).map((mode) => ({
+                value: mode,
+                label: MODE_LABELS[mode],
+                dataTestId: `${idPrefix}-mode-${mode}`,
+              }))}
+            />
+            {count > 1 ? (
+              <div className="flex items-center gap-2">
+                <span className="text-xs fg-secondary">
+                  {index + 1} of {count}
+                </span>
+                <Button
+                  size="compact"
+                  variant="secondary"
+                  iconOnly
+                  // `aria-disabled` keeps the secondary surface; `disabled`
+                  // would paint the shared disabled fill on the first arrow.
+                  aria-disabled={index === 0}
+                  onClick={(): void => setIndex(Math.max(0, index - 1))}
+                  data-testid={`${idPrefix}-move-up`}
+                  aria-label="Move up"
+                >
+                  <ChevronUp size="sm" aria-hidden="true" />
+                </Button>
+                <Button
+                  size="compact"
+                  variant="secondary"
+                  iconOnly
+                  aria-disabled={index === count - 1}
+                  onClick={(): void => setIndex(Math.min(count - 1, index + 1))}
+                  data-testid={`${idPrefix}-move-down`}
+                  aria-label="Move down"
+                >
+                  <ChevronDown size="sm" aria-hidden="true" />
+                </Button>
+              </div>
+            ) : null}
+          </div>
+          <p className="text-xs text-pretty fg-secondary">
+            {MODE_HINTS[item.mode]}
+          </p>
+        </div>
+        <SettingsTextArea
+          value={item.text}
+          onChange={(e: React.ChangeEvent<HTMLTextAreaElement>): void =>
+            setItem({ ...item, text: e.target.value })
+          }
+          placeholder="Instructions for the sessions this applies to."
+          aria-label="Instructions"
+          rows={4}
+          data-testid={`${idPrefix}-text`}
+        />
+
+        {/* Narrowing scope: one grouped multi-select; the instruction
+            applies when the session matches ANY selected option. */}
+        <div className="flex flex-col gap-2">
+          <p className="text-xs fg-secondary">
+            Applies when the session matches any selected option. Leave all
+            empty for every session.
+          </p>
+          <div className="flex flex-wrap gap-x-6 gap-y-3">
+            <ScopeOptionColumn title="Harness">
+              {visibleHarnessOptions().map((option) => (
+                <ScopeCheckbox
+                  key={option.value}
+                  checked={item.harnesses.includes(option.value)}
+                  label={option.label}
+                  testId={`${idPrefix}-harness-${option.value}`}
+                  onToggle={(): void =>
+                    setItem({
+                      ...item,
+                      harnesses: toggleValue(item.harnesses, option.value),
+                    })
+                  }
+                />
+              ))}
+            </ScopeOptionColumn>
+            {modelGroups().map((group) => (
+              <ScopeOptionColumn
+                key={group.label}
+                title={`${group.label} models`}
+                scrolls
+              >
+                {group.models.map((model) => (
+                  <ScopeCheckbox
+                    key={model}
+                    checked={item.models.includes(model)}
+                    label={getModelDisplayName(model)}
+                    testId={`${idPrefix}-model-${model}`}
+                    onToggle={(): void =>
+                      setItem({
+                        ...item,
+                        models: toggleValue(item.models, model),
+                      })
+                    }
+                  />
+                ))}
+              </ScopeOptionColumn>
+            ))}
+            {kind === 'chats' && (
+              <ScopeOptionColumn title="Project type">
+                {WORKSPACE_TYPE_OPTIONS.map((option) => (
+                  <ScopeCheckbox
+                    key={option.value}
+                    checked={item.workspaceTypes.includes(option.value)}
+                    label={option.label}
+                    testId={`${idPrefix}-workspace-${option.value}`}
+                    onToggle={(): void =>
+                      setItem({
+                        ...item,
+                        workspaceTypes: toggleValue(
+                          item.workspaceTypes,
+                          option.value,
+                        ),
+                      })
+                    }
+                  />
+                ))}
+              </ScopeOptionColumn>
+            )}
+          </div>
+        </div>
+      </div>
+    </DialogModal>
+  );
+}
+
+interface InstructionKindRowProps {
+  kind: SectionKind;
+  /** The kind's name on its row. */
+  label: string;
+  /** What the kind's instructions are, while it has none to show. */
   description: string;
-  overallDescription: string;
+  /** The dialog's title. */
+  title: string;
+  /** Names the text every session of the kind gets, inside the dialog. */
+  everyLabel: string;
+  placeholder: string;
+  /** Names the scoped instructions, inside the dialog: "For some chats". */
+  scopedLabel: string;
+  /** What a scoped instruction is, under its list. */
+  scopedHint: string;
+  /** How the row counts the scoped instructions: "2 for some chats". */
+  scopedNoun: string;
   section: GlobalInstructionsSection;
   onChange: (section: GlobalInstructionsSection) => void;
 }
 
-function SubSection({
+/**
+ * One kind's instructions as one row of the Instructions group: its name
+ * over the first line of what every session of the kind gets (or what the
+ * instructions are for, while there are none), with how many scoped
+ * instructions it has. The row opens a dialog laid out as a dialog's form,
+ * not as Settings rows (a Settings row's highlight runs to the edges of a
+ * Settings box, and overshoots in a dialog): the text every session gets, a
+ * label over its field, then the scoped instructions added only when a
+ * session matches, each a row of a box, and the button that adds one. The
+ * text saves as it is typed, so the dialog ends with Done; a scoped
+ * instruction is added and edited in a dialog of its own.
+ */
+function InstructionKindRow({
   kind,
-  title,
+  label,
   description,
-  overallDescription,
+  title,
+  everyLabel,
+  placeholder,
+  scopedLabel,
+  scopedHint,
+  scopedNoun,
   section,
   onChange,
-}: SubSectionProps): JSX.Element {
+}: InstructionKindRowProps): JSX.Element {
+  const [edited, setEdited] = useState<EditedInstruction | null>(null);
   const warnings = useMemo(
     () => computeGlobalInstructionOverlapWarnings(section, modelsByHarness()),
     [section],
@@ -420,128 +558,188 @@ function SubSection({
     return grouped;
   }, [warnings]);
   const overallId = `global-instructions-${kind}-overall`;
+  const addId = `global-instructions-${kind}-add`;
+  const dialog = useSettingsRowDialog([overallId, addId]);
 
+  // The saved instruction takes its place in the order: a new one is put
+  // there, and an edited one is moved there from where it was.
+  const save = (item: ScopedGlobalInstruction, index: number): void => {
+    const others = section.scoped.filter(
+      (candidate) => candidate.id !== item.id,
+    );
+    onChange({
+      ...section,
+      scoped: [...others.slice(0, index), item, ...others.slice(index)],
+    });
+  };
+
+  const summary = firstLine(section.overall);
   return (
-    <SettingsSection
-      title={title}
-      description={description}
-      dataTestId={`settings-global-instructions-${kind}`}
-    >
-      {/* Blocked from session replay: the instruction text and scoped rules.
-          The section heading above stays recorded. */}
-      <SettingsGroup blockFromReplay>
-        <SettingsRow
-          label="Overall instructions"
-          description={overallDescription}
-          htmlFor={overallId}
-        >
-          <SettingsTextArea
-            id={overallId}
-            value={section.overall}
-            onChange={(e: React.ChangeEvent<HTMLTextAreaElement>): void =>
-              onChange({ ...section, overall: e.target.value })
-            }
-            placeholder="Instructions applied to every session in this section…"
-            rows={3}
-            data-testid={overallId}
-          />
-        </SettingsRow>
-
-        <SettingsRow
-          label="Scoped instructions"
-          description="Added only when a session matches."
-          control={
+    <>
+      <SettingsButtonRow
+        trailing="open"
+        aria-haspopup="dialog"
+        data-testid={`settings-global-instructions-${kind}`}
+        onClick={dialog.show}
+        label={label}
+        description={
+          summary ? (
+            <span className="block truncate">{summary}</span>
+          ) : (
+            description
+          )
+        }
+        meta={
+          section.scoped.length > 0 ? (
+            <SettingsRowsValue
+              numeric
+              dataTestId={`settings-global-instructions-${kind}-scoped-count`}
+            >
+              {section.scoped.length} {scopedNoun}
+            </SettingsRowsValue>
+          ) : undefined
+        }
+      />
+      {dialog.open ? (
+        <DialogModal
+          title={title}
+          maxWidth="xl"
+          onClose={dialog.hide}
+          dataTestId={`settings-global-instructions-${kind}-dialog`}
+          footer={
             <Button
               size="compact"
               variant="secondary"
-              aria-label="Add scoped instruction"
-              onClick={(): void =>
-                onChange({
-                  ...section,
-                  scoped: [...section.scoped, createScopedInstruction()],
-                })
-              }
-              data-testid={`global-instructions-${kind}-add`}
+              onClick={dialog.hide}
+              data-testid={`settings-global-instructions-${kind}-done`}
             >
-              <PlusIcon size="sm" aria-hidden="true" />
-              Add
+              Done
             </Button>
           }
-        />
+        >
+          {/* Blocked from session replay from mount: the instruction text
+              and the scoped rules. The dialog's title stays recorded. */}
+          <div className={`flex flex-col gap-5 ${POSTHOG_REPLAY_BLOCK_CLASS}`}>
+            <FormField label={everyLabel} id={overallId}>
+              <SettingsTextArea
+                id={overallId}
+                value={section.overall}
+                onChange={(e: React.ChangeEvent<HTMLTextAreaElement>): void =>
+                  onChange({ ...section, overall: e.target.value })
+                }
+                placeholder={placeholder}
+                rows={5}
+                data-testid={overallId}
+              />
+            </FormField>
 
-        {section.scoped.map((item, index) => (
-          <ScopedInstructionItem
-            key={item.id}
-            kind={kind}
-            index={index}
-            count={section.scoped.length}
-            item={item}
-            warnings={warningsByItemId.get(item.id) ?? []}
-            onChange={(nextItem): void =>
-              onChange({
-                ...section,
-                scoped: section.scoped.map((candidate, candidateIndex) =>
-                  candidateIndex === index ? nextItem : candidate,
-                ),
-              })
-            }
-            onDelete={(): void =>
-              onChange({
-                ...section,
-                scoped: section.scoped.filter(
-                  (_candidate, candidateIndex) => candidateIndex !== index,
-                ),
-              })
-            }
-            onMove={(direction): void =>
-              onChange({
-                ...section,
-                scoped: moveItem(section.scoped, index, index + direction),
-              })
-            }
-          />
-        ))}
-      </SettingsGroup>
-    </SettingsSection>
+            <FormField label={scopedLabel} description={scopedHint}>
+              <div className="flex w-full min-w-0 flex-col gap-2">
+                {section.scoped.length > 0 ? (
+                  <SettingsGroup>
+                    {section.scoped.map((item, index) => (
+                      <ScopedInstructionRow
+                        key={item.id}
+                        kind={kind}
+                        index={index}
+                        item={item}
+                        warnings={warningsByItemId.get(item.id) ?? []}
+                        onEdit={(): void =>
+                          setEdited({ item, index, isNew: false })
+                        }
+                        onDelete={(): void =>
+                          onChange({
+                            ...section,
+                            scoped: section.scoped.filter(
+                              (_candidate, candidateIndex) =>
+                                candidateIndex !== index,
+                            ),
+                          })
+                        }
+                      />
+                    ))}
+                  </SettingsGroup>
+                ) : null}
+                <div>
+                  <Button
+                    size="compact"
+                    variant="secondary"
+                    aria-haspopup="dialog"
+                    onClick={(): void =>
+                      setEdited({
+                        item: createScopedInstruction(),
+                        index: section.scoped.length,
+                        isNew: true,
+                      })
+                    }
+                    data-testid={addId}
+                  >
+                    <PlusIcon size="sm" aria-hidden="true" />
+                    Add instructions
+                  </Button>
+                </div>
+              </div>
+            </FormField>
+          </div>
+        </DialogModal>
+      ) : null}
+      {edited === null ? null : (
+        <ScopedInstructionDialog
+          // A dialog holds one instruction's draft.
+          key={edited.item.id}
+          kind={kind}
+          edited={edited}
+          count={section.scoped.length + (edited.isNew ? 1 : 0)}
+          onSave={save}
+          onClose={(): void => setEdited(null)}
+        />
+      )}
+    </>
   );
 }
 
-interface GlobalInstructionsSettingsProps {
+interface GlobalInstructionsRowsProps {
   config: GlobalInstructionsConfig;
   onChange: (config: GlobalInstructionsConfig) => void;
 }
 
 /**
- * The Chats and Pipelines instruction sections. The page around them states
- * when the combined instructions reach a session.
+ * The Chats and Workflows instructions, a row each in Personalization's
+ * Instructions group; each opens its instructions in a dialog. They reach a
+ * session only when it starts.
  */
-export function GlobalInstructionsSettings({
+export function GlobalInstructionsRows({
   config,
   onChange,
-}: GlobalInstructionsSettingsProps): JSX.Element {
+}: GlobalInstructionsRowsProps): JSX.Element {
   return (
-    // The same gap the grouped settings page puts between its sections.
-    <div
-      className="flex flex-col gap-10"
-      data-testid="settings-global-instructions"
-    >
-      <SubSection
+    <>
+      <InstructionKindRow
         kind="chats"
-        title="Chats"
-        description={`Chat sessions in Cowork, Code, and ${ORCHESTRATOR_LABEL}.`}
-        overallDescription="Applied to every chat session."
+        label="Chats"
+        description="Added to every new chat."
+        title="Chat instructions"
+        everyLabel="Every new chat"
+        placeholder="How you like agents to work."
+        scopedLabel="For some chats"
+        scopedHint="Added only to the chats that match."
+        scopedNoun="for some chats"
         section={config.chats}
         onChange={(chats): void => onChange({ ...config, chats })}
       />
-
-      <SubSection
+      <InstructionKindRow
         kind="pipelines"
-        title="Workflows"
-        description="Workflow agent steps: agent prompts and Codex workflow turns."
-        overallDescription="Applied to every workflow agent step."
+        label="Workflows"
+        description="Added to every workflow run."
+        title="Workflow instructions"
+        everyLabel="Every workflow run"
+        placeholder="What every workflow should know."
+        scopedLabel="For some workflows"
+        scopedHint="Added only to the workflow runs that match."
+        scopedNoun="for some workflows"
         section={config.pipelines}
         onChange={(pipelines): void => onChange({ ...config, pipelines })}
       />
-    </div>
+    </>
   );
 }

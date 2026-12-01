@@ -6,7 +6,19 @@ identity tile is needed; the picker and emoji data can be tree-shaken away.
 `BotGlyphControl` is the settings avatar and its anchored picker. Hosts own the
 value, saving, and recent emoji history. On the default orbit, color choices
 remain pending locally until an icon or emoji is explicitly selected. `BotGlyphPicker` is the same picker
-body for other host-owned overlays. No surface is mounted in the product yet.
+body for other host-owned overlays. The picker and avatar control are not
+mounted in the product yet; `BotGlyph` shows in Bot-sent message titles
+(BOTS-10), behind the `bots` Labs experiment. `BotIdentityDirectory` is the
+one display identity source (glyph, name, tint), and `BotTintLayer` paints a
+bubble's Bot tint behind its content.
+
+`BotProposalCard` shows a Bot proposal (`bots.propose`) in the chat that made
+it: what would be created or changed, its state, and Create Bot, Apply changes
+or Not now. `deriveBotProposalCardModel` derives everything shown from the
+host's view of the proposal record and the answer in flight, so a reopened
+chat shows the record's state. Without `onAnswer` the card is read-only. The
+desktop mounts it under the `bots.propose` tool call (CAN-8133); the web does
+not mount it yet.
 
 Use `deriveBotColors(color, theme)` for tile, ink, bubble, and swatch colors.
 `theme` contains resolved sRGB semantic surface/foreground/categorical tokens,

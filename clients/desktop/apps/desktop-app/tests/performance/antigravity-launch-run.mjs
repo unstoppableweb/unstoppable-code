@@ -112,6 +112,8 @@ export async function buildHost(root, outfile) {
     // The globals the bundled runtime reads; a checkout that adds one must be
     // given it here, or its bundle fails to build or run.
     define: {
+      __CANOPY_ANTIGRAVITY_CLI__:
+        JSON.stringify(packageJson['antigravity-cli']) ?? 'undefined',
       __CANOPY_CURSOR_CLI__: JSON.stringify(packageJson['cursor-cli']),
       __CANOPY_E2E__: 'false',
       __CANOPY_RELEASE_FLAVOR__: JSON.stringify('stable'),

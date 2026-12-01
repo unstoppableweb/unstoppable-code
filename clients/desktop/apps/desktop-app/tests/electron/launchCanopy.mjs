@@ -220,6 +220,10 @@ const DEFAULT_E2E_CLIENT_FEATURE_FLAGS = {
   'canopy-desktop-external-agents-menu': true,
   // Unconfigured default (CAN-7604): Slack requests to the Orchestrator.
   'canopy-desktop-slack-orchestrator-requests': true,
+  // On by default since 2026-11-29. Pinned off so specs keep the consent
+  // screen and first-run page they drive; a spec of the split-step flow
+  // turns it on through CANOPY_E2E_CLIENT_FEATURE_FLAGS.
+  'canopy-desktop-split-step-onboarding': false,
   // MUST stay pinned: this flag's LaunchDarkly-enabled-unavailable default is
   // `false` (deployed environments fail closed until a revision producer
   // exists), and this launcher always seeds from THAT map. Without the pin the

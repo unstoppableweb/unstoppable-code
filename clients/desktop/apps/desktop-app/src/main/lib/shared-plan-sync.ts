@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { worktreePublishedId } from '@canopy/core-runtime/node/w5/worktree-publication';
 import { assertShareScopeTarget } from './share-scope-target';
 import type { BrowserWindow } from 'electron';
 import { CANOPY_CLOUD_SERVER_ID } from '@canopy/desktop-shared/constants/canopy-cloud';
@@ -148,6 +150,23 @@ function planKey(ref: SyncRef): string {
   return `${ref.projectId}/${ref.worktreeId}/${ref.planId}`;
 }
 
+/** A plan's sync ref under its current worktree ID: these keys are in memory. */
+function syncRefForPlan(plan: TrackedPlanData): SyncRef {
+  return {
+    projectId: plan.projectId,
+    worktreeId: worktreeIdForSavedReference(plan.projectId, plan.worktreeId),
+    planId: plan.id,
+  };
+}
+
+function withCurrentWorktreeId(plan: TrackedPlanData): TrackedPlanData {
+  const worktreeId = worktreeIdForSavedReference(
+    plan.projectId,
+    plan.worktreeId,
+  );
+  return worktreeId === plan.worktreeId ? plan : { ...plan, worktreeId };
+}
+
 function sha256Hex(input: string): string {
   return createHash('sha256').update(input).digest('hex');
 }
@@ -177,7 +196,7 @@ async function buildPayloadParts(
 ): Promise<SharedPlanPayloadParts> {
   const repositories = await buildSharedPlanRepositoryRefs(
     plan.projectId,
-    plan.worktreeId,
+    worktreeIdForSavedReference(plan.projectId, plan.worktreeId),
   );
   return {
     repositories,
@@ -238,7 +257,7 @@ function buildCreatePayload(
   return {
     clientLocalPlanId: plan.id,
     workspaceLocalId: plan.projectId,
-    worktreeLocalId: plan.worktreeId,
+    worktreeLocalId: worktreePublishedId(plan.projectId, plan.worktreeId),
     title: plan.title,
     content: plan.content,
     source: plan.source,
@@ -275,7 +294,7 @@ function buildUpdatePayload(
   return {
     clientLocalPlanId: plan.id,
     workspaceLocalId: plan.projectId,
-    worktreeLocalId: plan.worktreeId,
+    worktreeLocalId: worktreePublishedId(plan.projectId, plan.worktreeId),
     title: plan.title,
     content: plan.content,
     source: plan.source,
@@ -328,7 +347,7 @@ export async function refreshSharedPlanFromServer(ref: {
     return null;
   }
   if (!plan.share) {
-    return plan;
+    return withCurrentWorktreeId(plan);
   }
   const remote = await getSharedPlan(plan.share.remoteId);
   const result = await applyRemoteSharedPlanComments(
@@ -340,7 +359,7 @@ export async function refreshSharedPlanFromServer(ref: {
   if (result?.changed) {
     emitPlanUpdated(result.plan);
   }
-  return result?.plan ?? plan;
+  return withCurrentWorktreeId(result?.plan ?? plan);
 }
 
 function shareFromRemote(
@@ -371,10 +390,11 @@ function shareFromRemote(
 }
 
 function emitPlanUpdated(plan: TrackedPlanData): void {
+  const currentPlan = withCurrentWorktreeId(plan);
   sendToWindow(runtime.getWindow(), IPC_CHANNELS.trackedPlansUpdated, {
-    projectId: plan.projectId,
-    worktreeId: plan.worktreeId,
-    plan,
+    projectId: currentPlan.projectId,
+    worktreeId: currentPlan.worktreeId,
+    plan: currentPlan,
   });
 }
 
@@ -487,11 +507,7 @@ async function shareTrackedPlanNow(
   }
   assertShareScopeTarget(request, 'a plan');
 
-  const ref: SyncRef = {
-    projectId: plan.projectId,
-    worktreeId: plan.worktreeId,
-    planId: plan.id,
-  };
+  const ref = syncRefForPlan(plan);
   if (plan.share) {
     await writeShareStatus(ref, 'syncing');
   }
@@ -593,11 +609,7 @@ export function queueSharedPlanSync(
     return;
   }
 
-  const ref: SyncRef = {
-    projectId: plan.projectId,
-    worktreeId: plan.worktreeId,
-    planId: plan.id,
-  };
+  const ref = syncRefForPlan(plan);
   if (unsharing.has(planKey(ref))) {
     editedWhileUnsharing.add(planKey(ref));
     return;
@@ -640,12 +652,12 @@ export async function readStartupTrackedPlanInventory(): Promise<StartupTrackedP
     }
 
     for (const worktree of item.worktrees) {
-      const plans = await listTrackedPlans(item.id, worktree.id).catch(
+      const plans = await listTrackedPlans(item.id, worktree.uuid).catch(
         () => [],
       );
       inventory.push({
         projectId: item.id,
-        worktreeId: worktree.id,
+        worktreeId: worktree.uuid,
         plans,
       });
     }
@@ -695,11 +707,7 @@ function removeTupleFromRealtimeBucket(remoteId: string, key: string): void {
  * of the debounced loop.
  */
 function reconcilePlanRealtimeSubscription(plan: TrackedPlanData): void {
-  const ref: SyncRef = {
-    projectId: plan.projectId,
-    worktreeId: plan.worktreeId,
-    planId: plan.id,
-  };
+  const ref = syncRefForPlan(plan);
   const key = planKey(ref);
   const nextRemoteId = plan.share?.remoteId;
   const prevRemoteId = remoteByTuple.get(key);

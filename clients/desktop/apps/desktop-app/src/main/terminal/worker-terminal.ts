@@ -11,7 +11,7 @@ import {
   type TerminalResourceHandle,
   type TerminalEnvironment,
   type TerminalShellHostPort,
-  type WorkerTerminalEventType,
+  type WorkerTerminalRendererEventType,
 } from '@canopy/core-runtime/node/terminal';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { ManagedTerminalCommand } from '@canopy/protocol/terminal';
@@ -43,7 +43,7 @@ export const TERMINAL_EVENT_CHANNELS = {
   output: IPC_CHANNELS.terminalOutput,
   exit: IPC_CHANNELS.terminalExit,
   runningChanged: IPC_CHANNELS.terminalRunningChanged,
-} as const satisfies Record<WorkerTerminalEventType, string>;
+} as const satisfies Record<WorkerTerminalRendererEventType, string>;
 
 const desktopShellHost: TerminalShellHostPort = {
   platform: hostOperatingSystem,

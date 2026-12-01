@@ -324,7 +324,7 @@ describe('desktop skill catalog host (CAN-4124)', () => {
     });
     /** As a publish leaves it: the link, and a consent naming the folder. */
     const publishCopy = async (): Promise<void> => {
-      skillService.writeSkillRemoteMetadata(LOCAL_ID, LINK);
+      await skillService.writeSkillRemoteMetadata(LOCAL_ID, LINK);
       consents().set(LOCAL_ID, {
         accountId: 'acct-1',
         remoteId: 'installed-copy',
@@ -426,12 +426,12 @@ describe('desktop skill catalog host (CAN-4124)', () => {
 
     it('drops the link on uninstall as before for a custom skill, and for one with no consent naming that copy', async () => {
       writeInstalled();
-      skillService.writeSkillRemoteMetadata(LOCAL_ID, LINK);
+      await skillService.writeSkillRemoteMetadata(LOCAL_ID, LINK);
       await remove('github:o:r', 'x', 'k-unconsented');
       expect(linkFile()[LOCAL_ID]).toBeUndefined();
 
       await saveCustom('c');
-      skillService.writeSkillRemoteMetadata('custom:app/c', LINK);
+      await skillService.writeSkillRemoteMetadata('custom:app/c', LINK);
       consents().set('custom:app/c', {
         accountId: 'acct-1',
         remoteId: 'installed-copy',

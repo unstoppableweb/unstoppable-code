@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { getChatPluginsRootDir, getChatSkillPluginDir } from '../lib/paths';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -39,6 +40,10 @@ export function cleanupWorktreeChatPluginDirs(
   projectId: string,
   worktreeId: string,
 ): void {
-  const dir = path.join(getChatPluginsRootDir(), projectId, worktreeId);
+  const dir = path.join(
+    getChatPluginsRootDir(),
+    projectId,
+    worktreeStorageKey(projectId, worktreeId),
+  );
   removeGeneratedPluginDir(dir);
 }

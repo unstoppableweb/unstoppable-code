@@ -29,6 +29,9 @@ import { InitiatedWorkEngine } from '@canopy/core-runtime/node/initiated-work';
 import { OperationService } from '@canopy/core-runtime/node/operations';
 import { OperationLedger } from '@canopy/core-runtime/node/operations/ledger';
 import { INITIATED_WORK_PIPELINE_TRANSIENT_RETRY_SOURCE } from '@canopy/protocol/canopy-core';
+import { createCatalogPreferencesModelFacts } from '@canopy/desktop-shared/node/preferences/catalog-model-facts';
+import { installPreferencesNormalizationEnvironment } from '@canopy/desktop-shared/node/preferences/normalization-environment';
+import { normalizePreferences } from '@canopy/desktop-shared/node/preferences/normalize-preferences';
 import type { DesktopCanopyDispatcher } from '../../canopy-runtime/desktop-runtime';
 import { setDesktopCanopyRuntime } from '../../canopy-runtime/desktop-runtime-access';
 import {
@@ -156,6 +159,18 @@ async function elapse(ms: number): Promise<void> {
 function lastShown(): PipelineTransientRetryState | undefined {
   return harness.shown.at(-1);
 }
+
+beforeAll(() => {
+  // Main installs its host facts when the preferences store loads; the saved
+  // preferences below only need a stand-in to normalize.
+  installPreferencesNormalizationEnvironment(
+    createCatalogPreferencesModelFacts({
+      status: () => 'unavailable',
+      ollamaEnabled: () => false,
+      shortcutPlatform: () => 'darwin',
+    }),
+  );
+});
 
 beforeEach(async () => {
   jest.useFakeTimers({ now: START, doNotFake: ['nextTick', 'setImmediate'] });
@@ -352,21 +367,40 @@ describe('pipeline transient retries (CAN-4175 capture)', () => {
     expect(harness.shown.filter((shown) => shown !== undefined)).toEqual([]);
   });
 
-  it('does not retry while automatic retries are off, when paused or when due', async () => {
-    harness.preferences.autoRetryTransientErrorsPipelines = false;
-    await observe(paused([reason('build', 'compile')]));
-    await elapse(60 * 60 * 1_000);
-    expect(harness.resumes).toEqual([]);
+  // Retrying is no longer a setting (Settings redesign, decided 2026-11-21):
+  // a pause is always retried. A preferences file saved while "Retry
+  // transient errors" was off reads back through the normalizer, as main
+  // reads it, with the removed choice reset to its default, so it neither
+  // stops a pause from being scheduled nor a scheduled retry from running.
+  it('retries whatever a saved preference from before said, when paused and when due', async () => {
+    const savedWithRetriesOff = (): Harness['preferences'] =>
+      normalizePreferences({ autoRetryTransientErrorsPipelines: false });
 
-    harness.preferences.autoRetryTransientErrorsPipelines = true;
-    await observe(
-      paused([reason('test', 'unit')], undefined, 'execution-turned-off'),
-    );
+    harness.preferences = savedWithRetriesOff();
+    const first = reason('build', 'compile');
+    await observe(paused([first]));
     expect(lastShown()).toMatchObject({ attempt: 1, exhausted: false });
-    harness.preferences.autoRetryTransientErrorsPipelines = false;
-    await elapse(60 * 60 * 1_000);
-    expect(harness.resumes).toEqual([]);
-    expect(lastShown()).toBeUndefined();
+    await elapse(PIPELINE_TRANSIENT_RETRY_DELAYS_MS[0]);
+    expect(harness.resumes).toEqual([
+      {
+        executionId: EXECUTION,
+        statusReasonIds: [first.id],
+        allowStaleNoop: true,
+        at: START + PIPELINE_TRANSIENT_RETRY_DELAYS_MS[0],
+      },
+    ]);
+
+    harness.preferences = { autoRetryTransientErrorsPipelines: true };
+    const second = reason('test', 'unit');
+    await observe(paused([second], undefined, 'execution-saved-off'));
+    expect(lastShown()).toMatchObject({ attempt: 1, exhausted: false });
+    harness.preferences = savedWithRetriesOff();
+    await elapse(PIPELINE_TRANSIENT_RETRY_DELAYS_MS[0]);
+    expect(harness.resumes).toHaveLength(2);
+    expect(harness.resumes[1]).toMatchObject({
+      executionId: 'execution-saved-off',
+      statusReasonIds: [second.id],
+    });
   });
 
   it.each([

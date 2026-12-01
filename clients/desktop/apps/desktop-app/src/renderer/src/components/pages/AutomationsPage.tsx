@@ -13,6 +13,7 @@ import { ControlButton } from '@canopy/ui-shared/components';
 // Workflows edit shell (CAN-4072).
 /* eslint-disable react-refresh/only-export-components */
 
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { Count } from '@canopy/ui-shared/primitives/Badge';
 import {
   useCallback,
@@ -327,7 +328,9 @@ export function AutomationsPage({
         const project = projects.find((entry) => entry.id === workspaceId);
         const worktree =
           project && project.type !== 'cowork'
-            ? project.worktrees.find((w) => w.id === worktreeId)
+            ? project.worktrees.find((w) =>
+                isSavedReferenceOfWorktreeRow(w, worktreeId),
+              )
             : undefined;
         return worktree ? getAutomationWorktreeLabel(worktree) : undefined;
       },

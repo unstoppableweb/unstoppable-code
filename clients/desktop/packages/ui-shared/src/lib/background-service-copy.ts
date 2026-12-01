@@ -17,6 +17,14 @@ export const STARTUP_BACKUP_NOTICE_MESSAGE =
   'The background service is available, and workspace saves remain enabled. Some damaged records may still fail to save; the app retries the backup next launch.';
 export const STARTUP_BACKUP_NOTICE_DISMISS_LABEL =
   'Dismiss startup backup notice';
+// CAN-8237: the outbox keeps every change durably and sends it on reconnect.
+export const SETTINGS_HELD_MESSAGE =
+  'Settings changes are kept and saved when the background service is ready.';
+export const SETTINGS_HELD_NOTICE_TITLE = 'Waiting for the background service';
+// Q3 (b): the app waits for the earlier version's service itself, so no Restart app.
+export const SETTINGS_HELD_NOTICE_MESSAGE = `${SETTINGS_HELD_MESSAGE} No action is needed.`;
+export const SETTINGS_HELD_NOTICE_DISMISS_LABEL =
+  'Dismiss settings changes notice';
 
 /** The CLI command that moves an earlier run's endpoint files aside (CAN-5957). */
 export function backgroundServiceRepairCommand(cliName: string): string {
@@ -142,6 +150,7 @@ export function backgroundServiceDiagnostics(input: {
       ...(status.backupWarning
         ? [`Startup backup warning: ${status.backupWarning}`]
         : []),
+      ...(status.settingsHeld ? ['Settings changes kept: yes'] : []),
       `Status sequence: ${status.sequence}`,
     );
   }

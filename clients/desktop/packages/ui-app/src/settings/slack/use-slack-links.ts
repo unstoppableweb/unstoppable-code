@@ -25,10 +25,11 @@ export const SLACK_CONNECT_POLL_LIMIT_MS = 3 * 60_000;
 export type SlackConnectState =
   | { readonly kind: 'idle' }
   /**
-   * Connecting runs on (desktop main, or a browser handoff). `dismissed`
-   * hides the notice; the section keeps reading until the link lands.
+   * Connecting runs on (desktop main, or a browser handoff): Slack's row
+   * says so in its one line of state, and the section keeps reading until
+   * the link lands.
    */
-  | { readonly kind: 'continue_in_browser'; readonly dismissed?: true }
+  | { readonly kind: 'continue_in_browser' }
   | {
       readonly kind: 'start_refused';
       readonly reason: Exclude<SlackLinkStartRefusal, 'intent_invalid'>;
@@ -84,7 +85,7 @@ export interface SlackLinksController {
   /** The link a Change computer is running for. */
   readonly movingLinkId: string | null;
   readonly connectState: SlackConnectState;
-  /** Hides the connect notice; a wait for the new link goes on. */
+  /** Hides a refusal's notice; a wait for a new link goes on. */
   readonly dismissConnectNotice: () => void;
   /** Counts the links that landed while a connect finished elsewhere. */
   readonly connectedCount: number;
@@ -175,13 +176,20 @@ export function useSlackLinks({
     [client, errorCopy],
   );
 
-  // A new account starts over.
+  // A new account starts over. The same account read again (the page
+  // coming back into view) keeps the links it already shows.
+  const loadedFor = useRef<string | null>(null);
   useEffect(() => {
-    setData(null);
-    setActionError(null);
-    linksBeforeConnect.current = null;
-    setConnectState({ kind: 'idle' });
-    refresh();
+    if (loadedFor.current === userId) {
+      refresh({ quiet: true });
+    } else {
+      loadedFor.current = userId;
+      setData(null);
+      setActionError(null);
+      linksBeforeConnect.current = null;
+      setConnectState({ kind: 'idle' });
+      refresh();
+    }
     return (): void => {
       readGeneration.current += 1;
       readInFlight.current = null;
@@ -410,9 +418,7 @@ export function useSlackLinks({
 
   const dismissConnectNotice = useCallback((): void => {
     setConnectState((current) =>
-      current.kind === 'continue_in_browser'
-        ? { kind: 'continue_in_browser', dismissed: true }
-        : { kind: 'idle' },
+      current.kind === 'continue_in_browser' ? current : { kind: 'idle' },
     );
   }, []);
 

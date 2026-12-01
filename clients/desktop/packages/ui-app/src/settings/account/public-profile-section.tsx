@@ -1,33 +1,47 @@
 'use client';
-import { StatusIllustration } from '@canopy/ui-shared/components';
-import { DialogActionFooter } from '@canopy/ui-shared/components';
 import {
-  Fieldset,
-  Stack,
   Button,
-  buttonClassName,
-  FormField,
-  type FormFieldControlProps,
+  ConfirmDialog,
+  DialogModal,
   ErrorBanner,
+  FieldError,
+  FormField,
+  SETTINGS_CONTROL_WIDTH_CLASS,
+  SettingsAddRow,
+  SettingsListItemRow,
+  SettingsMarkLabel,
+  SettingsRowFailureActions,
+  SettingsRowFailureText,
+  SettingsRowsGroup,
+  SettingsRowsRow,
+  SettingsRowsSection,
   SettingsSelect,
   TextArea,
   TextInput,
   ToggleSwitch,
-  Tooltip,
-  Heading,
-  FieldError,
+  type SettingsRowFailure,
 } from '@canopy/ui-shared/components';
 
-import { useEffect, useMemo, useState, type JSX } from 'react';
 import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type JSX,
+} from 'react';
+import {
+  Activity,
+  ArrowUpRight,
   Check,
-  ExternalLink,
-  Globe,
-  Pencil,
+  CoinsIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
+import { buttonClassName } from '@canopy/ui-shared/primitives/Button';
 import {
   PROFILE_PUBLIC_PATH,
   type PublicProfileSettings,
+  type UpdatePublicProfileRequest,
   type UsernameUnavailableReason,
 } from '@canopy/protocol/settings/account';
 import {
@@ -38,18 +52,22 @@ import {
   type ProfileSocialPlatform,
   type SocialLink,
 } from '@canopy/protocol/profile';
-import { SettingsCard } from '@canopy/ui-shared/components/settings/SettingsCard';
 import { usePublicProfileEditor } from './use-public-profile-editor';
 import { PublishedArtifactsManager } from './published-artifacts-manager';
 import { platformMeta } from '@canopy/ui-shared/icons';
-import { SettingsLink, useSettingsPrivacy } from '../host';
-import { withPrivacyClass } from './privacy-class';
 import {
-  AvatarEditor,
-  NameEditor,
-} from '../organization/profile/ProfileIdentityEditor';
-import { useProfileEditor } from '../organization/profile/use-profile-editor';
-import { Surface } from '@canopy/ui-shared/components';
+  SettingsLink,
+  useSettingsPrivacy,
+  useSettingsWorkspaceContext,
+} from '../host';
+import { settingsRowFailureCopy, type SettingsFailure } from '../errors';
+import { withPrivacyClass } from './privacy-class';
+import { useFollowingDraft } from './use-following-draft';
+import { useAccountDeviceSlots } from './account-device-slots';
+import {
+  PersonalCatalogCard,
+  usePersonalCatalog,
+} from './personal-catalog-card';
 
 const USERNAME_HINT: Record<UsernameUnavailableReason, string> = {
   invalid: 'Use 3–40 lowercase letters, numbers, or hyphens.',
@@ -57,440 +75,559 @@ const USERNAME_HINT: Record<UsernameUnavailableReason, string> = {
   taken: 'That username is already taken.',
 };
 
+const USERNAME_DESCRIPTION =
+  'Claim a username to publish it and share your work with anyone.';
+
 interface PublicProfileSectionProps {
   initialSettings: PublicProfileSettings | null;
-  /** Signed-in user's display name, shown on the profile header card. */
+  /**
+   * Signed-in user's display name. The name and photo are edited on the
+   * Account page; kept in the page data for shipped builds.
+   */
   displayName: string;
-  /** Signed-in user's avatar URL, or null for an initial placeholder. */
+  /** Signed-in user's avatar URL, kept for the same reason. */
   avatarUrl: string | null;
+  /**
+   * `initialSettings` is what an earlier visit read, shown until this visit's
+   * read answers. The links save as a whole list, so they cannot change from
+   * such a copy: a link added elsewhere since would be removed.
+   */
+  awaitingRead?: boolean;
 }
 
-/** Editable draft of the profile form fields, diffed against saved settings. */
-interface ProfileDraft {
+/** The rows of this page that save through the profile editor. */
+type ProfileRow = 'publish' | 'username' | 'bio' | 'links' | 'cost' | 'heatmap';
+
+/** The profile content as saved. */
+interface ContentDraft {
   bio: string;
   links: SocialLink[];
-  showCost: boolean;
-  showHeatmap: boolean;
 }
 
 function draftFromSettings(
   settings: PublicProfileSettings | null,
-): ProfileDraft {
+): ContentDraft {
   return {
     bio: settings?.bio ?? '',
     links: settings?.links ?? [],
-    showCost: settings?.showCost ?? true,
-    showHeatmap: settings?.showHeatmap ?? true,
   };
 }
 
-function linksEqual(a: SocialLink[], b: SocialLink[]): boolean {
+/**
+ * One content row's save: the bio or the links, never both, so a row never
+ * writes back a value of the other that this page read a while ago.
+ */
+type ContentPatch =
+  | { readonly bio: string | null }
+  | { readonly links: SocialLink[] };
+
+function sameSettings(
+  a: PublicProfileSettings | null,
+  b: PublicProfileSettings | null,
+): boolean {
+  if (a === null || b === null) return a === b;
   return (
-    a.length === b.length &&
-    a.every(
-      (link, i) => link.platform === b[i].platform && link.url === b[i].url,
+    a.username === b.username &&
+    a.enabled === b.enabled &&
+    a.bio === b.bio &&
+    a.showCost === b.showCost &&
+    a.showHeatmap === b.showHeatmap &&
+    a.links.length === b.links.length &&
+    a.links.every(
+      (link, index) =>
+        link.platform === b.links[index].platform &&
+        link.url === b.links[index].url,
     )
   );
 }
 
 /**
- * /account public-profile tab. Two states, keyed on whether a username has been
- * claimed:
- *
- * - **Empty state** (no username): an explainer of what a public profile is plus
- *   a single "claim a username" CTA. Claiming publishes the profile in one call
- *   (`{ username, enabled: true }`) so the CTA actually turns the profile on.
- * - **Editor state** (username claimed): a "Basic info" header card (avatar,
- *   name, handle, publish switch, view/rename), a single-save "Shared content"
- *   form (bio, links, stat visibility), and the Featured work manager.
- *
- * The per-user opt-in is the only gate — no feature flag. Initial settings are
- * server-fetched and threaded in as props.
+ * The page's settings after a save answered. The answer is the whole profile
+ * as it stood when the server applied that save, and answers can arrive out
+ * of order: one from before another row's save would put that row's older
+ * value back. So only the fields the save sent are taken from its answer.
  */
-export function PublicProfileSection({
+function withSavedFields(
+  current: PublicProfileSettings | null,
+  patch: UpdatePublicProfileRequest,
+  saved: PublicProfileSettings,
+): PublicProfileSettings {
+  // No profile on the page yet (the first claim): the answer is all of it.
+  if (current === null) return saved;
+  const next = { ...current };
+  if (patch.username !== undefined) next.username = saved.username;
+  if (patch.enabled !== undefined) next.enabled = saved.enabled;
+  if (patch.bio !== undefined) next.bio = saved.bio;
+  if (patch.links !== undefined) next.links = saved.links;
+  if (patch.showCost !== undefined) next.showCost = saved.showCost;
+  if (patch.showHeatmap !== undefined) next.showHeatmap = saved.showHeatmap;
+  return next;
+}
+
+/**
+ * The Public profile page, for the signed-in account. A host can keep this
+ * page mounted while the account changes under it, and saves go to whichever
+ * account is signed in when they are sent. So the page starts over with the
+ * account: nothing typed for one account, saved or waiting to save, carries
+ * to the next.
+ */
+export function PublicProfileSection(
+  props: PublicProfileSectionProps,
+): JSX.Element {
+  const { accountKey } = useSettingsWorkspaceContext();
+  return <PublicProfileEditor key={accountKey ?? ''} {...props} />;
+}
+
+/**
+ * One account's Public profile page: whether a public page exists and what
+ * it shows.
+ *
+ * - **Profile**: Publish profile (needs a username first), Username (claimed
+ *   in place, with the live availability check; claiming publishes in one
+ *   step), and Edit profile, with the bio, links and featured work always
+ *   shown under its row. The public page has no owner editing of its own, so the
+ *   content is edited here, in place.
+ * - **Shown on your profile**: the savings and heatmap switches, saved as
+ *   they change, and the Personal projects switch: this device's choice where
+ *   the host has one, otherwise the web's way to remove the list.
+ *
+ * A save that fails is stated by the row that tried it, in its subtitle
+ * (a link's, in its dialog), so the page draws no banner under a box.
+ *
+ * The name and photo are the Account page's rows; they are not repeated.
+ */
+function PublicProfileEditor({
   initialSettings,
-  displayName,
-  avatarUrl,
+  awaitingRead = false,
 }: PublicProfileSectionProps): JSX.Element {
   const editor = usePublicProfileEditor();
-  // Name + avatar are the global identity (shared with the Account tab and the
-  // top nav), edited through the same {@link useProfileEditor} transport. Local
-  // optimistic state reflects edits immediately; site-wide on next navigation.
-  const identityEditor = useProfileEditor();
+  const slots = useAccountDeviceSlots();
+  const catalog = usePersonalCatalog();
   const { blockClassName } = useSettingsPrivacy();
-  const [name, setName] = useState(displayName);
-  const [image, setImage] = useState<string | null>(avatarUrl);
   const [settings, setSettings] = useState<PublicProfileSettings | null>(
     initialSettings,
   );
-
-  const handlePickAvatar = (file: File): void => {
-    void identityEditor.uploadAvatar(file).then((url) => {
-      if (url) {
-        setImage(url);
-      }
-    });
-  };
-  const handleRemoveAvatar = (): void => {
-    void identityEditor.removeAvatar().then((ok) => {
-      if (ok) {
-        setImage(null);
-      }
-    });
-  };
-  const handleSaveName = (next: string): void => {
-    void identityEditor.updateName(next).then((saved) => {
-      if (saved) {
-        setName(saved);
-      }
-    });
-  };
-  // In the editor state the username claim is collapsed by default (the empty
-  // state already handled the initial claim); this reveals it to rename.
-  const [showUsernameEdit, setShowUsernameEdit] = useState(false);
-  const [draft, setDraft] = useState<ProfileDraft>(() =>
-    draftFromSettings(initialSettings),
-  );
-  const [saved, setSaved] = useState(false);
+  // The page's values read again (a change made elsewhere) replace what is
+  // shown. Compared by value: the same values in a new object must not undo
+  // what a save here answered since.
+  const [readSettings, setReadSettings] = useState(initialSettings);
+  if (!sameSettings(readSettings, initialSettings)) {
+    setReadSettings(initialSettings);
+    setSettings(initialSettings);
+  }
 
   const enabled = settings?.enabled ?? false;
   const claimedUsername = settings?.username ?? null;
 
-  const baseline = draftFromSettings(settings);
-  const dirty =
-    draft.bio !== baseline.bio ||
-    !linksEqual(draft.links, baseline.links) ||
-    draft.showCost !== baseline.showCost ||
-    draft.showHeatmap !== baseline.showHeatmap;
+  // The row whose save failed last; the editor holds why.
+  const [failedRow, setFailedRow] = useState<ProfileRow | null>(null);
+
+  // The saves of this page still out. The bio saves beside another row's
+  // save, and the editor's own flag clears when the first of the two settles:
+  // a switch, the username or a link would then start a second save of a
+  // field whose first is still out. They wait for every save instead.
+  const [savesOut, setSavesOut] = useState(0);
+  const busy = savesOut > 0;
 
   const apply = async (
-    patch: Parameters<typeof editor.save>[0],
+    patch: UpdatePublicProfileRequest,
+    row: ProfileRow,
   ): Promise<PublicProfileSettings | null> => {
-    const next = await editor.save(patch);
-    if (next) {
-      setSettings(next);
-    }
-    return next;
-  };
-
-  const saveDraft = async (): Promise<void> => {
-    setSaved(false);
-    const next = await apply({
-      bio: draft.bio || null,
-      links: draft.links,
-      showCost: draft.showCost,
-      showHeatmap: draft.showHeatmap,
-    });
-    if (next) {
-      setDraft(draftFromSettings(next));
-      setSaved(true);
+    setFailedRow(null);
+    setSavesOut((count) => count + 1);
+    try {
+      const next = await editor.save(patch);
+      if (next) {
+        setSettings((current) => withSavedFields(current, patch, next));
+      } else {
+        setFailedRow(row);
+      }
+      return next;
+    } finally {
+      setSavesOut((count) => count - 1);
     }
   };
 
-  // Empty state: nothing claimed yet. Explain the feature and offer the claim
-  // CTA, which publishes the profile on success.
-  if (!claimedUsername) {
-    return (
-      <div
-        className="flex flex-col gap-6"
-        data-testid="account-public-profile-section"
-      >
-        <Surface
-          as="section"
-          variant="raised"
-          data-testid="public-profile-empty-state"
-        >
-          <div className="flex flex-col items-center gap-6 p-8 text-center">
-            <Stack gap="item" align="center" className="w-full">
-              <Stack gap="inline" align="center" className="w-full">
-                <Stack gap="group" align="center">
-                  {/* Deliberately NOT `SETTINGS_CARD_ICON_CLASS`. This is a full-width
-              centred hero, not a card heading row: it keeps the larger 48px
-              disc it has always had, and omits `mt-0.5`/`shrink-0`, which are
-              written for a horizontal `items-start` row and would push the
-              glyph off centre here. */}
-                  <StatusIllustration variant="profile" tone="accent">
-                    <Globe size={22} aria-hidden="true" />
-                  </StatusIllustration>
-                  <Heading level={2} variant="section">
-                    Set up your public profile
-                  </Heading>
-                </Stack>
-                <p className="max-w-md text-s fg-secondary">
-                  Your public profile is a shareable page that showcases your
-                  impact, activity, and published work. Claim a username to
-                  publish it and share your work with anyone.
-                </p>
-              </Stack>
-              <ErrorBanner
-                errorSource="public-profile-section-editor"
-                className="w-full max-w-md"
-                error={editor.error?.copy}
-                details={editor.error?.details}
-              />
-            </Stack>
-            <div className="w-full max-w-md text-left">
-              <UsernameField
-                currentUsername={null}
-                busy={editor.busy}
-                check={editor.checkUsername}
-                ctaLabel="Claim username"
-                onClaim={(username) => void apply({ username, enabled: true })}
-              />
-            </div>
-          </div>
-        </Surface>
-      </div>
-    );
-  }
+  const saveFailure = failedRow === null ? null : editor.error;
+  const failureFor = (row: ProfileRow): SettingsRowFailure | null =>
+    saveFailure === null || failedRow !== row
+      ? null
+      : {
+          message: settingsRowFailureCopy(saveFailure.copy),
+          errorSource: 'public-profile-section-editor',
+          details: saveFailure.details,
+          testId: `public-profile-${row}-error`,
+        };
+  const publishFailure = failureFor('publish');
+  const costFailure = failureFor('cost');
+  const heatmapFailure = failureFor('heatmap');
+
+  const content = useProfileContentRows({
+    settings,
+    busy,
+    linksLocked: awaitingRead,
+    bioFailure: failureFor('bio'),
+    linksFailure: failedRow === 'links' ? saveFailure : null,
+    onSave: async (patch, row) => (await apply(patch, row)) !== null,
+  });
+
+  const showWebCatalogRow =
+    slots === null &&
+    catalog.enabled &&
+    (catalog.state.kind === 'ready' ||
+      catalog.state.kind === 'removed' ||
+      // The list could not be read: the row says so.
+      catalog.state.kind === 'unknown');
+  const showShownSection =
+    claimedUsername !== null ||
+    (slots !== null ? catalog.enabled : showWebCatalogRow);
 
   return (
     <div
-      className="flex flex-col gap-6"
+      className="flex flex-col gap-10"
       data-testid="account-public-profile-section"
     >
-      {/* The capsule link above the card, right-aligned. Hidden with the rest
-          of the editor while unpublished — the public page is unreachable in
-          that state. */}
-      {enabled && (
-        <div className="-mb-3 flex justify-end">
-          <SettingsLink
-            href={PROFILE_PUBLIC_PATH(claimedUsername)}
-            className={buttonClassName({ size: 'compact' })}
-            data-testid="public-profile-view-link"
-          >
-            <ExternalLink size={14} aria-hidden="true" />
-            View public profile
-          </SettingsLink>
-        </div>
-      )}
-
-      {/* Profile header card: identity summary + publish switch, the standard
-          social edit-profile header. The handle edits inline via the pencil.
-          Titled "Basic info" rather than "Public profile" — the page header above
-          already says Public profile, so repeating it here says nothing. */}
-      <SettingsCard
-        title="Basic info"
-        subtitle="Your name, picture, and handle as they appear to anyone who visits your profile."
-        testId="public-profile-header-card"
+      <SettingsRowsSection
+        title="Profile"
+        dataTestId="public-profile-header-card"
+        titleLink={
+          claimedUsername !== null && enabled ? (
+            // The page's own link out, in the ghost button's look with the
+            // arrow that says it leaves Settings.
+            <SettingsLink
+              href={PROFILE_PUBLIC_PATH(claimedUsername)}
+              className={`${buttonClassName({ variant: 'ghost', size: 'compact' })} -mr-3 gap-1.5`}
+              data-testid="public-profile-view-link"
+            >
+              View profile
+              <ArrowUpRight size="sm" aria-hidden="true" />
+            </SettingsLink>
+          ) : undefined
+        }
       >
-        <Stack gap="item">
-          <Stack gap="group">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="flex min-w-0 flex-1 items-center gap-4">
-                <AvatarEditor
-                  name={name}
-                  image={image}
-                  busy={identityEditor.busy}
-                  error={identityEditor.error}
-                  onPick={handlePickAvatar}
-                  onRemove={handleRemoveAvatar}
-                />
-                <div
-                  className={`flex min-w-0 flex-1 flex-col ${showUsernameEdit ? 'gap-1' : ''}`}
-                >
-                  <NameEditor
-                    name={name}
-                    busy={identityEditor.busy}
-                    error={identityEditor.error}
-                    onOpen={identityEditor.clearError}
-                    onSave={handleSaveName}
-                  />
-                  {showUsernameEdit ? (
-                    <div className="max-w-sm">
-                      <UsernameField
-                        currentUsername={claimedUsername}
-                        busy={editor.busy}
-                        check={editor.checkUsername}
-                        hideLabel
-                        onClaim={(username) => {
-                          void apply({ username });
-                          setShowUsernameEdit(false);
-                        }}
-                        onCancel={() => setShowUsernameEdit(false)}
-                      />
-                    </div>
-                  ) : (
-                    <p className="flex items-center gap-1.5 text-s fg-secondary">
-                      <span
-                        className={withPrivacyClass('truncate', blockClassName)}
-                      >
-                        @{claimedUsername}
-                      </span>
-                      <Tooltip label="Change username">
-                        <Button
-                          size="compact"
-                          variant="ghost"
-                          iconOnly
-                          onClick={() => setShowUsernameEdit(true)}
-                          aria-label="Change username"
-                          data-testid="public-profile-change-username"
-                        >
-                          <Pencil size={14} aria-hidden="true" />
-                        </Button>
-                      </Tooltip>
-                    </p>
-                  )}
-                </div>
-              </div>
-              <div className="flex items-center gap-3">
-                <span
-                  className={`text-s font-medium ${enabled ? 'fg-success' : 'fg-secondary'}`}
-                >
-                  {enabled ? 'Published' : 'Hidden'}
-                </span>
+        <SettingsRowsGroup>
+          <SettingsRowsRow
+            label="Publish profile"
+            description={
+              publishFailure !== null ? (
+                <SettingsRowFailureText failure={publishFailure} />
+              ) : claimedUsername === null ? (
+                'Claim a username first, then anyone with the link can see your profile.'
+              ) : enabled ? (
+                'Let anyone with the link see your profile.'
+              ) : (
+                'Hidden. Nobody can see your profile.'
+              )
+            }
+            dataTestId="public-profile-publish-row"
+            control={
+              <>
+                {publishFailure === null ? null : (
+                  <SettingsRowFailureActions failure={publishFailure} />
+                )}
                 <ToggleSwitch
                   checked={enabled}
-                  disabled={editor.busy}
+                  disabled={busy || claimedUsername === null}
                   label="Publish profile"
-                  onChange={(next) => void apply({ enabled: next })}
+                  onChange={(next) => void apply({ enabled: next }, 'publish')}
                   dataTestId="public-profile-enabled-toggle"
                 />
-              </div>
-            </div>
-
-            {!enabled && (
-              <p className="text-s fg-secondary">
-                Your profile is hidden — nobody can see it. Turn it back on to
-                edit and share it.
-              </p>
-            )}
-          </Stack>
-          <ErrorBanner
-            errorSource="public-profile-section-editor"
-            className=""
-            error={editor.error?.copy}
-            details={editor.error?.details}
+              </>
+            }
           />
-        </Stack>
-      </SettingsCard>
+          <UsernameRow
+            currentUsername={claimedUsername}
+            busy={busy}
+            check={editor.checkUsername}
+            viewHref={
+              claimedUsername !== null && enabled
+                ? PROFILE_PUBLIC_PATH(claimedUsername)
+                : null
+            }
+            privacyClassName={blockClassName}
+            failure={failureFor('username')}
+            onClaim={(username) =>
+              void apply(
+                claimedUsername === null
+                  ? { username, enabled: true }
+                  : { username },
+                'username',
+              )
+            }
+          />
+          {claimedUsername !== null ? content.bioRows : null}
+        </SettingsRowsGroup>
+      </SettingsRowsSection>
+      {claimedUsername !== null ? (
+        <SettingsRowsSection title="Links" dataTestId="public-profile-links">
+          <SettingsRowsGroup>{content.linkRows}</SettingsRowsGroup>
+        </SettingsRowsSection>
+      ) : null}
 
-      {enabled && (
-        <>
-          {/* Single-save edit form: bio, links, stat visibility. "Shared
-              content" names what the card holds; "Edit profile" restated the
-              tab. */}
-          <SettingsCard
-            title="Shared content"
-            subtitle="Your bio, links, and other content visitors can see."
-            testId="public-profile-edit-card"
-          >
-            <div className="flex flex-col gap-6">
-              <div className="flex flex-col gap-1.5">
-                <FormField id="public-profile-bio" label="Bio">
-                  {(control) => (
-                    <TextArea
-                      {...control}
-                      value={draft.bio}
-                      onChange={(e) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          bio: e.target.value.slice(
-                            0,
-                            PUBLIC_PROFILE_BIO_MAX_LENGTH,
-                          ),
-                        }))
+      {showShownSection ? (
+        <SettingsRowsSection
+          title="Shown on your profile"
+          dataTestId="public-profile-shown-section"
+        >
+          <SettingsRowsGroup>
+            {settings !== null && claimedUsername !== null ? (
+              <>
+                <SettingsRowsRow
+                  label={
+                    <SettingsMarkLabel
+                      mark={<CoinsIcon size="md" className="shrink-0" />}
+                      title="Cost & subscription savings"
+                      subtitle={
+                        costFailure === null ? (
+                          'Show cost & subscription savings.'
+                        ) : (
+                          <SettingsRowFailureText failure={costFailure} />
+                        )
                       }
-                      rows={3}
-                      placeholder="Tell people what you build."
-                      data-testid="public-profile-bio-input"
                     />
-                  )}
-                </FormField>
-                <span className="self-end text-xs fg-secondary">
-                  {draft.bio.length}/{PUBLIC_PROFILE_BIO_MAX_LENGTH}
-                </span>
-              </div>
-
-              <SocialLinksField
-                links={draft.links}
-                onChange={(links) => setDraft((prev) => ({ ...prev, links }))}
+                  }
+                  dataTestId="public-profile-show-cost-row"
+                  control={
+                    <>
+                      {costFailure === null ? null : (
+                        <SettingsRowFailureActions failure={costFailure} />
+                      )}
+                      <ToggleSwitch
+                        checked={settings.showCost}
+                        disabled={busy}
+                        label="Show cost & subscription savings"
+                        onChange={(next) =>
+                          void apply({ showCost: next }, 'cost')
+                        }
+                        dataTestId="public-profile-show-cost"
+                      />
+                    </>
+                  }
+                />
+                <SettingsRowsRow
+                  label={
+                    <SettingsMarkLabel
+                      mark={<Activity size="md" className="shrink-0" />}
+                      title="Activity heatmap"
+                      subtitle={
+                        heatmapFailure === null ? (
+                          'Show activity heatmap.'
+                        ) : (
+                          <SettingsRowFailureText failure={heatmapFailure} />
+                        )
+                      }
+                    />
+                  }
+                  dataTestId="public-profile-show-heatmap-row"
+                  control={
+                    <>
+                      {heatmapFailure === null ? null : (
+                        <SettingsRowFailureActions failure={heatmapFailure} />
+                      )}
+                      <ToggleSwitch
+                        checked={settings.showHeatmap}
+                        disabled={busy}
+                        label="Show activity heatmap"
+                        onChange={(next) =>
+                          void apply({ showHeatmap: next }, 'heatmap')
+                        }
+                        dataTestId="public-profile-show-heatmap"
+                      />
+                    </>
+                  }
+                />
+              </>
+            ) : null}
+            {slots !== null ? (
+              <slots.PersonalProjectsRow
+                shownCount={catalog.shownCount}
+                removeFromWeb={catalog.removeFromWeb}
+                removeFailure={catalog.removeError}
               />
-
-              <Fieldset
-                gap="inline"
-                legend={
-                  <span className="text-xs font-medium fg-secondary">
-                    Stats on your profile
-                  </span>
-                }
-              >
-                <Stack gap="item">
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-s fg-primary">
-                      Cost & subscription savings
-                    </span>
-                    <ToggleSwitch
-                      checked={draft.showCost}
-                      label="Show cost & subscription savings"
-                      onChange={(next) =>
-                        setDraft((prev) => ({ ...prev, showCost: next }))
-                      }
-                      dataTestId="public-profile-show-cost"
-                    />
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-s fg-primary">Activity heatmap</span>
-                    <ToggleSwitch
-                      checked={draft.showHeatmap}
-                      label="Show activity heatmap"
-                      onChange={(next) =>
-                        setDraft((prev) => ({ ...prev, showHeatmap: next }))
-                      }
-                      dataTestId="public-profile-show-heatmap"
-                    />
-                  </div>
-                </Stack>
-              </Fieldset>
-
-              <DialogActionFooter center gap="item" padding="top">
-                {saved && !dirty && (
-                  <span
-                    className="flex items-center gap-1 text-s fg-success"
-                    role="status"
-                  >
-                    <Check size={14} aria-hidden="true" />
-                    Saved
-                  </span>
-                )}
-                <Button
-                  size="compact"
-                  onClick={() => void saveDraft()}
-                  disabled={!dirty || editor.busy}
-                  data-testid="public-profile-save"
-                >
-                  {editor.busy ? 'Saving…' : 'Save changes'}
-                </Button>
-              </DialogActionFooter>
-            </div>
-          </SettingsCard>
-
-          {/* Featured work: published-only listing + search picker (scales to
-          thousands of sources — see PublishedArtifactsManager). */}
-          <SettingsCard
-            title="Featured work"
-            subtitle="Skills, runs, plans, and workflows you choose to showcase. Each is a point-in-time snapshot."
-            testId="public-profile-featured-card"
-          >
-            <PublishedArtifactsManager />
-          </SettingsCard>
-        </>
-      )}
+            ) : (
+              <PersonalCatalogCard catalog={catalog} />
+            )}
+          </SettingsRowsGroup>
+        </SettingsRowsSection>
+      ) : null}
+      {claimedUsername !== null ? (
+        <SettingsRowsSection
+          title="Featured work"
+          dataTestId="public-profile-featured-card"
+        >
+          <PublishedArtifactsManager />
+        </SettingsRowsSection>
+      ) : null}
     </div>
   );
 }
 
-interface UsernameFieldProps {
+/** How long typing in the bio rests before it saves. */
+const BIO_SAVE_DELAY_MS = 800;
+
+/**
+ * The profile's bio and links. Every change saves on its own: the bio a
+ * moment after typing stops (or when the field loses focus), a link as soon
+ * as it is added or its removal is confirmed. Returns the Bio row for the
+ * Profile box and the link rows for the Links box.
+ */
+function useProfileContentRows({
+  settings,
+  busy,
+  linksLocked,
+  bioFailure,
+  linksFailure,
+  onSave,
+}: {
+  readonly settings: PublicProfileSettings | null;
+  readonly busy: boolean;
+  /** The links shown may be out of date, so they cannot change yet. */
+  readonly linksLocked: boolean;
+  /** The bio did not save: the Bio row says so. */
+  readonly bioFailure: SettingsRowFailure | null;
+  /** A link did not save: its dialog says so. */
+  readonly linksFailure: SettingsFailure | null;
+  /** Resolves `true` once saved; `row` is the row the save is for. */
+  readonly onSave: (
+    patch: ContentPatch,
+    row: 'bio' | 'links',
+  ) => Promise<boolean>;
+}): { readonly bioRows: JSX.Element; readonly linkRows: JSX.Element } {
+  const baseline = draftFromSettings(settings);
+  // True from the bio's save going out until the field's text is saved.
+  const [bioSaving, setBioSaving] = useState(false);
+  const [bio, setBio] = useFollowingDraft(baseline.bio, bioSaving);
+  // Counts the person's edits of the bio.
+  const bioEditRef = useRef(0);
+  // The bio whose save failed last, and the edit it was tried at. Only that
+  // attempt is not sent again by itself (the pause that ends after a blur's
+  // save failed, a blur with nothing typed since). Any later edit, a save
+  // that succeeds or a changed saved bio lets the same text save.
+  const failedBioRef = useRef<{ text: string; edit: number } | null>(null);
+  // The bio a save is out for, and newer text that asked to save meanwhile.
+  const savingBioRef = useRef<string | null>(null);
+  const queuedBioRef = useRef<string | null>(null);
+  const saveRef = useRef(onSave);
+  const savedBioRef = useRef(baseline.bio);
+  const bioRef = useRef(bio);
+  useEffect(() => {
+    saveRef.current = onSave;
+    // A failed save was tried against the bio saved then.
+    if (savedBioRef.current !== baseline.bio) failedBioRef.current = null;
+    savedBioRef.current = baseline.bio;
+    bioRef.current = bio;
+  });
+  // False once the page is gone (closed, or started over for another
+  // account): a save sent later would go to whoever is signed in by then.
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return (): void => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const saveBio = useCallback((next: string): void => {
+    if (!mountedRef.current) return;
+    // One save at a time, so the last text typed is the last one saved:
+    // text newer than the bio being saved goes out when that save settles.
+    if (savingBioRef.current !== null) {
+      queuedBioRef.current = next === savingBioRef.current ? null : next;
+      return;
+    }
+    void (async (): Promise<void> => {
+      let text: string | null = next;
+      while (text !== null) {
+        if (text === savedBioRef.current) break;
+        const edit = bioEditRef.current;
+        const failed = failedBioRef.current;
+        if (failed !== null && failed.text === text && failed.edit === edit) {
+          break;
+        }
+        savingBioRef.current = text;
+        setBioSaving(true);
+        // A save that throws counts as failed, so later text still saves.
+        const saved = await saveRef
+          .current({ bio: text || null }, 'bio')
+          .catch(() => false);
+        savingBioRef.current = null;
+        // Edits made while it was out are later edits: they can save its text.
+        failedBioRef.current = saved ? null : { text, edit };
+        // Known here before the page draws the answer.
+        if (saved) savedBioRef.current = text;
+        const queued = queuedBioRef.current;
+        queuedBioRef.current = null;
+        // Text that waited behind this save is dropped with the page.
+        if (!mountedRef.current) break;
+        // Text typed since is waiting out its pause: it saves from there,
+        // and the answer just received must not replace it meanwhile.
+        if (saved && queued === null && bioRef.current !== text) return;
+        text = queued;
+      }
+      setBioSaving(false);
+    })();
+  }, []);
+
+  useEffect(() => {
+    const id = window.setTimeout(() => saveBio(bio), BIO_SAVE_DELAY_MS);
+    return (): void => window.clearTimeout(id);
+  }, [bio, saveBio]);
+
+  const bioRows = (
+    <SettingsRowsRow
+      label="Bio"
+      align="top"
+      htmlFor="public-profile-bio"
+      description={
+        bioFailure === null ? undefined : (
+          <SettingsRowFailureText failure={bioFailure} />
+        )
+      }
+      dataTestId="public-profile-bio-row"
+      control={
+        <div className={`${SETTINGS_CONTROL_WIDTH_CLASS.wide} max-w-full`}>
+          <TextArea
+            id="public-profile-bio"
+            density="settings"
+            value={bio}
+            onChange={(e) => {
+              bioEditRef.current += 1;
+              setBio(e.target.value.slice(0, PUBLIC_PROFILE_BIO_MAX_LENGTH));
+            }}
+            onBlur={() => saveBio(bio)}
+            rows={2}
+            // The whole bio shows as it is typed, instead of two lines and
+            // a scrollbar.
+            autoGrow
+            placeholder="Tell people what you build."
+            data-testid="public-profile-bio-input"
+          />
+        </div>
+      }
+    />
+  );
+  const linkRows = (
+    <SocialLinksField
+      links={baseline.links}
+      busy={busy}
+      locked={linksLocked}
+      failure={linksFailure}
+      onChange={(links) => onSave({ links }, 'links')}
+    />
+  );
+  return { bioRows, linkRows };
+}
+
+interface UsernameRowProps {
   currentUsername: string | null;
   busy: boolean;
   check: ReturnType<typeof usePublicProfileEditor>['checkUsername'];
   onClaim: (username: string) => void;
-  /** Overrides the claim/change button label (e.g. the empty-state CTA). */
-  ctaLabel?: string;
-  /** Visually hide the "Username" label (inline header editing). */
-  hideLabel?: boolean;
-  /** When set, render a Cancel action (and honor Escape) for inline editing. */
-  onCancel?: () => void;
+  /** The public page, while it is published. */
+  viewHref: string | null;
+  privacyClassName: string;
+  /** Claiming or renaming did not save. */
+  failure: SettingsRowFailure | null;
 }
 
 type RemoteResult = {
@@ -498,16 +635,21 @@ type RemoteResult = {
   status: 'available' | UsernameUnavailableReason;
 };
 
-function UsernameField({
+/**
+ * The Username row: the handle in a field, checked as you type. A free,
+ * valid handle shows Claim (or Save, to rename) beside the field; Enter
+ * does the same and Escape puts the current handle back.
+ */
+function UsernameRow({
   currentUsername,
   busy,
   check,
   onClaim,
-  ctaLabel,
-  hideLabel,
-  onCancel,
-}: UsernameFieldProps): JSX.Element {
-  const [value, setValue] = useState(currentUsername ?? '');
+  viewHref,
+  privacyClassName,
+  failure,
+}: UsernameRowProps): JSX.Element {
+  const [value, setValue] = useFollowingDraft(currentUsername ?? '');
   // Only the async network result lives in state (set inside the debounce
   // callback); everything else is derived during render so the effect never
   // calls setState synchronously.
@@ -517,7 +659,7 @@ function UsernameField({
     () => validatePublicUsername(value),
     [value],
   );
-  const isCurrent = value === currentUsername;
+  const isCurrent = value === (currentUsername ?? '');
   const isCandidate = !isCurrent && value.length > 0 && clientValidation.ok;
 
   useEffect(() => {
@@ -556,87 +698,122 @@ function UsernameField({
   const canClaim =
     !busy && !isCurrent && availability === 'available' && clientValidation.ok;
 
-  // `control` is FormField's wiring when the label shows; a hidden label
-  // names the field with `aria-label` instead.
-  const renderRow = (control: FormFieldControlProps | null): JSX.Element => (
-    <div className="flex flex-wrap items-start gap-2">
-      {/* Input and its availability message share a column so the message
-            aligns under the text box. */}
-      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-        {/* The "@" is a fixed prefix inside the field edge. */}
-        <TextInput
-          {...control}
-          id="public-profile-username"
-          aria-label={control ? undefined : 'Username'}
-          density="settings"
-          leading="@"
-          type="text"
-          value={value}
-          onChange={(e) => setValue(e.target.value.toLowerCase())}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape' && onCancel) {
-              onCancel();
-            }
-          }}
-          maxLength={40}
-          autoComplete="off"
-          spellCheck={false}
-          data-testid="public-profile-username-input"
-        />
-        {availability === 'checking' && (
-          <p className="text-xs fg-secondary">Checking availability…</p>
-        )}
-        {availability === 'available' && (
-          <p className="flex items-center gap-1 text-xs fg-success">
-            <Check size={13} aria-hidden="true" />
-            Available
-          </p>
-        )}
-        {availability !== 'checking' &&
-          availability !== 'available' &&
-          availability !== 'unknown' && (
-            <FieldError id="public-profile-username-error">
-              {USERNAME_HINT[availability]}
-            </FieldError>
-          )}
-      </div>
-      <Button
-        size="compact"
-        onClick={() => onClaim(value)}
-        disabled={!canClaim}
-        data-testid="public-profile-username-claim"
-      >
-        {ctaLabel ?? (currentUsername ? 'Change' : 'Claim')}
-      </Button>
-      {onCancel && (
-        <Button
-          size="compact"
-          onClick={onCancel}
-          data-testid="public-profile-username-cancel"
-        >
-          Cancel
-        </Button>
-      )}
-    </div>
-  );
+  const submit = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault();
+    if (canClaim) onClaim(value);
+  };
 
-  return hideLabel ? (
-    renderRow(null)
-  ) : (
-    <FormField id="public-profile-username" label="Username">
-      {(control) => renderRow(control)}
-    </FormField>
+  // A failed claim shows until the handle is edited into something the
+  // field itself has to answer for (checking, or not allowed).
+  const shownFailure =
+    failure !== null &&
+    (availability === 'unknown' || availability === 'available')
+      ? failure
+      : null;
+  const description =
+    shownFailure !== null ? (
+      <SettingsRowFailureText failure={shownFailure} />
+    ) : availability === 'checking' ? (
+      'Checking availability…'
+    ) : availability === 'available' ? (
+      <span className="flex items-center gap-1 fg-success">
+        <Check size={13} aria-hidden="true" />
+        Available
+      </span>
+    ) : availability !== 'unknown' ? (
+      <FieldError id="public-profile-username-error">
+        {USERNAME_HINT[availability]}
+      </FieldError>
+    ) : viewHref !== null ? (
+      'Your profile is at this address.'
+    ) : (
+      USERNAME_DESCRIPTION
+    );
+
+  return (
+    <SettingsRowsRow
+      label="Username"
+      htmlFor="public-profile-username"
+      description={description}
+      dataTestId="public-profile-username-row"
+      control={
+        <form className="flex items-center gap-2" onSubmit={submit}>
+          {shownFailure === null ? null : (
+            <SettingsRowFailureActions failure={shownFailure} />
+          )}
+          {canClaim ? (
+            <Button
+              type="submit"
+              size="compact"
+              data-testid="public-profile-username-claim"
+            >
+              {currentUsername === null ? 'Claim' : 'Save'}
+            </Button>
+          ) : null}
+          <div
+            className={withPrivacyClass(
+              SETTINGS_CONTROL_WIDTH_CLASS.wide,
+              privacyClassName,
+            )}
+          >
+            {/* The "@" is a fixed prefix inside the field edge. */}
+            <TextInput
+              id="public-profile-username"
+              density="settings"
+              leading="@"
+              type="text"
+              placeholder="username"
+              value={value}
+              onChange={(e) => setValue(e.target.value.toLowerCase())}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setValue(currentUsername ?? '');
+              }}
+              maxLength={40}
+              autoComplete="off"
+              spellCheck={false}
+              aria-invalid={
+                availability === 'invalid' ||
+                availability === 'reserved' ||
+                availability === 'taken'
+              }
+              {...(availability !== 'unknown' &&
+              availability !== 'checking' &&
+              availability !== 'available'
+                ? { 'aria-describedby': 'public-profile-username-error' }
+                : {})}
+              data-testid="public-profile-username-input"
+            />
+          </div>
+        </form>
+      }
+    />
   );
 }
 
 interface SocialLinksFieldProps {
   links: SocialLink[];
-  onChange: (links: SocialLink[]) => void;
+  /** A save is running: the dialogs' actions wait for it. */
+  busy: boolean;
+  /**
+   * `links` may be out of date (an earlier visit's copy). Every change saves
+   * the whole list, so none can start until the current list is shown.
+   */
+  locked: boolean;
+  /** Why the last save of the links failed, or `null`. */
+  failure: SettingsFailure | null;
+  /** Saves the new list. Resolves `true` once saved. */
+  onChange: (links: SocialLink[]) => Promise<boolean>;
 }
 
-/** Controlled links editor: add/remove update the parent form draft directly. */
+/**
+ * The link rows of the profile box: one per link, then the row that adds
+ * one. Add and remove update the parent form's draft directly.
+ */
 function SocialLinksField({
   links,
+  busy,
+  locked,
+  failure,
   onChange,
 }: SocialLinksFieldProps): JSX.Element {
   const usedPlatforms = new Set(links.map((l) => l.platform));
@@ -645,82 +822,196 @@ function SocialLinksField({
   );
   const [platform, setPlatform] = useState<ProfileSocialPlatform | ''>('');
   const [url, setUrl] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [removeAsked, setRemoveAsked] = useState<SocialLink | null>(null);
+  // The link the open Remove dialog asks about, while it is still on the
+  // profile as the dialog's row showed it. Fresh profile data can replace a
+  // site's address under an open dialog; the dialog then closes, so a
+  // confirm never removes an address the person did not see.
+  const removing =
+    removeAsked === null
+      ? null
+      : (links.find(
+          (l) =>
+            l.platform === removeAsked.platform && l.url === removeAsked.url,
+        ) ?? null);
+  // The open dialog's own attempt failed, so it shows why; a dialog opened
+  // later starts clean.
+  const [attemptFailed, setAttemptFailed] = useState(false);
+  const dialogFailure = attemptFailed ? failure : null;
+  const { blockClassName } = useSettingsPrivacy();
 
-  const addLink = (): void => {
-    if (!platform || !url || links.length >= PUBLIC_PROFILE_MAX_LINKS) {
-      return;
-    }
-    onChange([...links, { platform, url }]);
+  const closeDialog = (): void => {
+    setAdding(false);
+    setAttemptFailed(false);
     setUrl('');
     setPlatform('');
   };
 
+  const addLink = async (): Promise<void> => {
+    if (
+      locked ||
+      !platform ||
+      !url ||
+      links.length >= PUBLIC_PROFILE_MAX_LINKS
+    ) {
+      return;
+    }
+    // The dialog stays open if the save fails, with what was typed.
+    if (await onChange([...links, { platform, url }])) closeDialog();
+    else setAttemptFailed(true);
+  };
+
+  const removeLink = async (link: SocialLink): Promise<void> => {
+    // The rows cannot open this dialog while locked; a dialog left open
+    // across the lock still sends nothing.
+    if (locked) return;
+    if (await onChange(links.filter((l) => l !== link))) {
+      setAttemptFailed(false);
+      setRemoveAsked(null);
+    } else {
+      setAttemptFailed(true);
+    }
+  };
+
   return (
-    <div className="flex flex-col gap-2">
-      <span className="text-xs font-medium fg-secondary">Links</span>
-      {links.length > 0 && (
-        <ul className="flex flex-col gap-1">
-          {links.map((link) => {
-            const meta = platformMeta(link.platform);
-            const Icon = meta.icon;
-            return (
-              <li
-                key={link.platform}
-                className="flex items-center justify-between gap-2 text-s fg-primary"
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  <Icon size="sm" aria-hidden="true" />
-                  <span className="sr-only">{meta.label}</span>
-                  <span className="truncate">{link.url}</span>
-                </span>
-                <Button
-                  size="compact"
-                  onClick={() =>
-                    onChange(links.filter((l) => l.platform !== link.platform))
-                  }
-                >
-                  Remove
-                </Button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+    <>
+      {/* One row per link: the platform, its address, and Remove. */}
+      {links.map((link) => {
+        const meta = platformMeta(link.platform);
+        const Icon = meta.icon;
+        return (
+          <SettingsListItemRow
+            key={link.platform}
+            label={
+              <SettingsMarkLabel
+                mark={<Icon size="md" aria-hidden="true" />}
+                title={meta.label}
+                subtitle={
+                  // The address names the person's account on that site. A
+                  // blocked element keeps none of its attributes, so the
+                  // title is hidden with the text.
+                  <span
+                    className={withPrivacyClass(
+                      'block truncate',
+                      blockClassName,
+                    )}
+                    title={link.url}
+                  >
+                    {link.url}
+                  </span>
+                }
+              />
+            }
+            dataTestId={`public-profile-link-${link.platform}`}
+            removeLabel={`Remove ${meta.label} link`}
+            removeDisabled={locked}
+            onRemove={() => {
+              setAttemptFailed(false);
+              setRemoveAsked(link);
+            }}
+          />
+        );
+      })}
       {links.length < PUBLIC_PROFILE_MAX_LINKS &&
-        availablePlatforms.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2">
-            <SettingsSelect
-              value={platform || null}
-              placeholder="Platform…"
-              onValueChange={(next) => {
-                setPlatform(
-                  PROFILE_SOCIAL_PLATFORMS.find((p) => p === next) ?? '',
-                );
-              }}
-              aria-label="Link platform"
-              options={availablePlatforms.map((p) => ({
-                value: p,
-                label: platformMeta(p).label,
-              }))}
+      availablePlatforms.length > 0 ? (
+        <SettingsAddRow
+          label="Add link"
+          disabled={locked}
+          onClick={() => setAdding(true)}
+          data-testid="public-profile-link-add"
+        />
+      ) : null}
+      {adding ? (
+        <DialogModal
+          title="Add a link"
+          maxWidth="sm"
+          closeOnBackdrop
+          onClose={closeDialog}
+          footer={
+            <>
+              <Button size="compact" onClick={closeDialog}>
+                Cancel
+              </Button>
+              <Button
+                size="compact"
+                variant="primary"
+                onClick={() => void addLink()}
+                disabled={!platform || !url || busy || locked}
+                data-testid="public-profile-link-add-confirm"
+              >
+                Add link
+              </Button>
+            </>
+          }
+        >
+          <div className="flex flex-col gap-4">
+            <ErrorBanner
+              errorSource="public-profile-section-editor"
+              className=""
+              error={dialogFailure?.copy}
+              details={dialogFailure?.details}
             />
-            <TextInput
-              type="url"
-              density="settings"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              placeholder="https://…"
-              className="min-w-0 flex-1"
-              aria-label="Link URL"
-            />
-            <Button
-              size="compact"
-              onClick={addLink}
-              disabled={!platform || !url}
-            >
-              Add
-            </Button>
+            <FormField label="Site">
+              {(control) => (
+                <SettingsSelect
+                  {...control}
+                  width="fill"
+                  value={platform || null}
+                  placeholder="Choose a site"
+                  onValueChange={(next) => {
+                    setPlatform(
+                      PROFILE_SOCIAL_PLATFORMS.find((p) => p === next) ?? '',
+                    );
+                  }}
+                  options={availablePlatforms.map((p) => ({
+                    value: p,
+                    label: platformMeta(p).label,
+                  }))}
+                />
+              )}
+            </FormField>
+            <FormField label="Address">
+              {(control) => (
+                <TextInput
+                  {...control}
+                  density="settings"
+                  type="url"
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="https://…"
+                />
+              )}
+            </FormField>
           </div>
-        )}
-    </div>
+        </DialogModal>
+      ) : null}
+      {removing ? (
+        <ConfirmDialog
+          title={`Remove your ${platformMeta(removing.platform).label} link?`}
+          message={
+            <div className="flex flex-col gap-3">
+              <p>It comes off your public profile right away.</p>
+              <ErrorBanner
+                errorSource="public-profile-section-editor"
+                className=""
+                error={dialogFailure?.copy}
+                details={dialogFailure?.details}
+              />
+            </div>
+          }
+          confirmLabel="Remove"
+          busyLabel="Removing…"
+          busy={busy}
+          destructive
+          dataTestId="public-profile-link-remove-dialog"
+          onCancel={() => {
+            setAttemptFailed(false);
+            setRemoveAsked(null);
+          }}
+          onConfirm={() => void removeLink(removing)}
+        />
+      ) : null}
+    </>
   );
 }

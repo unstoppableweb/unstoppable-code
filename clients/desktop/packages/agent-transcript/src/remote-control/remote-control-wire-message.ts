@@ -208,7 +208,8 @@ export function persistedMessageToRemoteControlWireMessage(
         : { outputLocators: input.outputLocators }),
       includeAccountProxySwitches: true,
       includeClaudeModsSkipped: true,
-      extractAgentArtifacts: extractCanonicalAgentArtifacts,
+      extractAgentArtifacts:
+        limits?.extractAgentArtifacts ?? extractCanonicalAgentArtifacts,
     },
   );
   return shouldProjectDelegations

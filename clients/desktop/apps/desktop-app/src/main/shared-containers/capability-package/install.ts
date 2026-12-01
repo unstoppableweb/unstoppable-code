@@ -1,3 +1,4 @@
+import { HOST_WORKFLOW_INSTALL_AUTHOR } from '../../pipelines/workflow-install-provenance';
 import { toAppError } from '@canopy/protocol/app-errors';
 /**
  * Install a fork's capability package (CAN-4655, plan §6 "Fork installation
@@ -460,11 +461,14 @@ const defaultDependencies: ForkCapabilityInstallDependencies = {
   createAutomation: async (request) => {
     const { createAutomationFromForm } =
       await import('../../automations/chat-automation-save');
-    return createAutomationFromForm(request);
+    // An install is not the person's editor (CAN-8019): no `personEditor`.
+    return createAutomationFromForm(request, undefined, {
+      provenance: HOST_WORKFLOW_INSTALL_AUTHOR,
+    });
   },
   deleteAutomation: async (id) => {
     const { getAutomationsService } = await import('../../automations/service');
-    return getAutomationsService().delete({ id });
+    return getAutomationsService().delete({ id }, undefined, undefined, null);
   },
   readDestination: async (projectId) => {
     const [{ readWorkspaceConfig }, { normalizeDefaultPluginSelections }] =

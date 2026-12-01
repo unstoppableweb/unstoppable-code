@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BRAND } from '@canopy/brand/current';
 import {
@@ -13,8 +13,12 @@ import { backfillMemoryScope } from './backfill';
 import {
   ensureOwnerOnlyDir,
   isNodeError,
+  readMemoryText,
+  runWithMemoryWriteAdmission,
   sweepAbandonedMemoryWrites,
   writeMemoryFileAtomically,
+  type MemoryWriteAdmission,
+  assertMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
 
 /*
@@ -44,9 +48,12 @@ type ManifestState =
 async function readManifestState(scopeDir: string): Promise<ManifestState> {
   let raw: unknown;
   try {
-    raw = JSON.parse(
-      await readFile(join(scopeDir, MEMORY_MANIFEST_FILENAME), 'utf8'),
+    const text = await readMemoryText(
+      join(scopeDir, MEMORY_MANIFEST_FILENAME),
+      scopeDir,
     );
+    if (text === null) return { kind: 'legacy', raw: {} };
+    raw = JSON.parse(text);
   } catch (error) {
     if (isNodeError(error, 'ENOENT') || error instanceof SyntaxError) {
       return { kind: 'legacy', raw: {} };
@@ -92,6 +99,7 @@ function isWritable(state: ManifestState): boolean {
 export async function memoryScopeNeedsBackfill(
   scopeDir: string,
 ): Promise<boolean> {
+  await assertMemoryAccessContained(scopeDir, scopeDir);
   try {
     if (!(await stat(scopeDir)).isDirectory()) return false;
   } catch {
@@ -146,7 +154,13 @@ async function backfillAndWriteManifest(
  */
 export async function prepareMemoryScopeForWrite(
   scopeDir: string,
+  shouldContinue?: MemoryWriteAdmission,
 ): Promise<void> {
+  if (shouldContinue !== undefined) {
+    return runWithMemoryWriteAdmission(shouldContinue, () =>
+      prepareMemoryScopeForWrite(scopeDir),
+    );
+  }
   await ensureOwnerOnlyDir(scopeDir, { trustedScopeRoot: scopeDir });
   const state = await readManifestState(scopeDir);
   if (!isWritable(state)) throw new LocalMemoryScopeReadOnlyError();
@@ -222,7 +236,13 @@ export async function readMemoryScopeRevision(
 /** Advances the scope's document revision. Callers hold the scope lock. */
 export async function advanceMemoryScopeRevision(
   scopeDir: string,
+  shouldContinue?: MemoryWriteAdmission,
 ): Promise<void> {
+  if (shouldContinue !== undefined) {
+    return runWithMemoryWriteAdmission(shouldContinue, () =>
+      advanceMemoryScopeRevision(scopeDir),
+    );
+  }
   let state = await readManifestState(scopeDir);
   if (state.kind === 'legacy') {
     // An older build rewrote the manifest since this lock was taken.

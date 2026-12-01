@@ -40,7 +40,7 @@ import {
   useState,
   type JSX,
 } from 'react';
-import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
+import { useActiveBotProjectId } from '@/lib/bots/active-bot';
 import { resolveArchiveRetentionDays } from '@canopy/desktop-shared/lib/archive-retention';
 import {
   getSidebarProjectEntries,
@@ -93,7 +93,7 @@ import type {
 } from '@canopy/protocol/sidebar';
 import {
   AgentStateGlyph,
-  ArchivedContainersNavLink,
+  MoreRow,
   Dot,
   ThinkingSpinner,
 } from '@canopy/ui-shared';
@@ -171,13 +171,14 @@ function AppAdvisorNavEntryRow({
   onRemove,
   selectionBinding,
 }: AppAdvisorNavEntryRowProps): JSX.Element {
+  const botProjectId = useActiveBotProjectId();
   const autoDelete = useSidebarAutoDelete({
-    workspaceId: APP_ADVISOR_PROJECT_ID,
+    workspaceId: botProjectId,
     targetId: entry.id,
     name: entry.title,
   });
   const rowTestId = `${NAV_ROW_TEST_ID_PREFIX}-${entry.id}`;
-  const selectionKey = workEntryRowKey(APP_ADVISOR_PROJECT_ID, entry.id);
+  const selectionKey = workEntryRowKey(botProjectId, entry.id);
   const batchRemoving = selectionBinding?.isRemoving(selectionKey) === true;
   const multiSelect = useMemo(
     () =>
@@ -185,11 +186,11 @@ function AppAdvisorNavEntryRow({
         ? undefined
         : workEntryRowMultiSelectProps(
             selectionBinding,
-            APP_ADVISOR_PROJECT_ID,
+            botProjectId,
             selectionKey,
             !removing,
           ),
-    [selectionBinding, selectionKey, removing],
+    [selectionBinding, botProjectId, selectionKey, removing],
   );
   // The group list's drag wrapper owns the pointer sensor; the row only
   // carries the sortable attributes, as the Chats rows do.
@@ -313,6 +314,8 @@ export const AppAdvisorNav = memo(function AppAdvisorNav(
 });
 
 function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
+  // The nav lists the shown Bot's entries (BOTS-09).
+  const botProjectId = useActiveBotProjectId();
   const attention = useDesktopAutoDeleteAttention();
   const workEntries = useStandaloneChatStore((s) => s.workEntries);
   // Advisor chats key as `(app-advisor, <workEntryId>)`, so a waiting
@@ -322,8 +325,8 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
       .filter(
         (question) =>
           question.answeredAt === undefined &&
-          // Default Bot only: this nav lists the Orchestrator's own questions.
-          question.projectId === APP_ADVISOR_PROJECT_ID,
+          // The shown Bot only: this nav lists its own questions.
+          question.projectId === botProjectId,
       )
       .map((question) => question.worktreeId)
       .sort()
@@ -334,7 +337,7 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
     [questionEntryIdList],
   );
   const backgroundCounts = useBackgroundTaskCounts(
-    APP_ADVISOR_PROJECT_ID,
+    botProjectId,
     workEntries.map((entry) => entry.id),
   );
   const activeWorkEntryId = useStandaloneChatStore((s) => s.activeWorkEntryId);
@@ -357,40 +360,37 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
     (s) => s.loadLegacyArchivedChats,
   );
   const legacyArchivedLoaded = useStandaloneChatStore(
-    (s) => s.legacyArchivedByProject[APP_ADVISOR_PROJECT_ID] !== undefined,
+    (s) => s.legacyArchivedByProject[botProjectId] !== undefined,
   );
   const legacyArchivedChats = useStandaloneChatStore(
-    (s) =>
-      s.legacyArchivedByProject[APP_ADVISOR_PROJECT_ID] ??
-      EMPTY_LEGACY_ARCHIVED,
+    (s) => s.legacyArchivedByProject[botProjectId] ?? EMPTY_LEGACY_ARCHIVED,
   );
 
   // Retained ("Archived" / "Deleted") work-entry containers, counted into
   // the "Archived and deleted" nav link alongside the legacy archived chats.
   const archivedEntries = useArchivedContainersStore(
-    (s) => s.byWorkspace[APP_ADVISOR_PROJECT_ID] ?? EMPTY_ARCHIVED_CONTAINERS,
+    (s) => s.byWorkspace[botProjectId] ?? EMPTY_ARCHIVED_CONTAINERS,
   );
   // Removals still being captured count immediately so the link reacts the
   // moment the entry leaves the list, not when main finishes cleanup.
   const pendingArchivedEntries = useArchivedContainersStore(
     (s) =>
-      s.pendingByWorkspace[APP_ADVISOR_PROJECT_ID] ??
-      EMPTY_PENDING_ARCHIVED_CONTAINERS,
+      s.pendingByWorkspace[botProjectId] ?? EMPTY_PENDING_ARCHIVED_CONTAINERS,
   );
   const archivedContainersLoaded = useArchivedContainersStore(
-    (s) => s.loadedWorkspaces[APP_ADVISOR_PROJECT_ID] === true,
+    (s) => s.loadedWorkspaces[botProjectId] === true,
   );
   // The archived container currently open in the viewer for this workspace
   // (primitive selector so unrelated viewer changes don't re-render the nav).
   const openContainerId = useArchivedContainersStore((s) =>
-    // Default Bot only: this nav is scoped to the Orchestrator workspace.
-    s.viewer !== null && s.viewer.workspaceId === APP_ADVISOR_PROJECT_ID
+    // The shown Bot only: this nav is scoped to its workspace.
+    s.viewer !== null && s.viewer.workspaceId === botProjectId
       ? s.viewer.containerId
       : null,
   );
   const archivedOverviewOpen = useArchivedContainersStore(
-    // Default Bot only: this nav is scoped to the Orchestrator workspace.
-    (s) => s.overview?.workspaceId === APP_ADVISOR_PROJECT_ID,
+    // The shown Bot only: this nav is scoped to its workspace.
+    (s) => s.overview?.workspaceId === botProjectId,
   );
 
   const [groupEditorId, setGroupEditorId] = useState<string | null>(null);
@@ -546,21 +546,19 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
   // Lazily load the legacy (`global`) archived subgroup once expanded.
   useEffect(() => {
     if (!collapsed && !legacyArchivedLoaded) {
-      void loadLegacyArchivedChats(APP_ADVISOR_PROJECT_ID).catch(() => {
+      void loadLegacyArchivedChats(botProjectId).catch(() => {
         // Legacy archive loads are best-effort; the subgroup stays hidden.
       });
     }
-  }, [collapsed, legacyArchivedLoaded, loadLegacyArchivedChats]);
+  }, [collapsed, legacyArchivedLoaded, loadLegacyArchivedChats, botProjectId]);
 
   // Lazily load archived containers once expanded (best-effort; errors are
   // swallowed in the store and the subgroup shows its empty state).
   useEffect(() => {
     if (!collapsed && !archivedContainersLoaded) {
-      void useArchivedContainersStore
-        .getState()
-        .loadForWorkspace(APP_ADVISOR_PROJECT_ID);
+      void useArchivedContainersStore.getState().loadForWorkspace(botProjectId);
     }
-  }, [collapsed, archivedContainersLoaded]);
+  }, [collapsed, archivedContainersLoaded, botProjectId]);
 
   // Browser bounds contract: native WebContentsViews do not track CSS width
   // transitions, so invalidate once the nav's width transition settles.
@@ -651,7 +649,7 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
     activeKey:
       activeWorkEntryId === null
         ? undefined
-        : workEntryRowKey(APP_ADVISOR_PROJECT_ID, activeWorkEntryId),
+        : workEntryRowKey(botProjectId, activeWorkEntryId),
     retentionDaysFor: () => effectiveRetentionDays,
     dialogTestId: 'app-advisor-batch-removal-dialog',
     onStateChange: setBatchState,
@@ -684,7 +682,7 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
     ...selectionRows,
     bindings: [workEntryBulk.binding],
   });
-  const listBinding = bulk.bindingFor(APP_ADVISOR_PROJECT_ID);
+  const listBinding = bulk.bindingFor(botProjectId);
   const selectionBinding = useMemo(
     (): WorkEntryMultiSelectBinding => ({
       ...listBinding,
@@ -700,7 +698,7 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
         ? []
         : [
             {
-              key: workEntryRowKey(APP_ADVISOR_PROJECT_ID, id),
+              key: workEntryRowKey(botProjectId, id),
               kind: 'work-entry',
               selectable: !removingEntryIds.has(id),
               label: entry.title,
@@ -721,7 +719,7 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
 
   const handleSetEntryPinned = useCallback(
     (entryId: string, pinned: boolean): void => {
-      void setWorkEntryPinned(entryId, pinned, APP_ADVISOR_PROJECT_ID).catch(
+      void setWorkEntryPinned(entryId, pinned, botProjectId).catch(
         (error: unknown) => {
           useGitHubStore
             .getState()
@@ -734,12 +732,12 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
         },
       );
     },
-    [setWorkEntryPinned],
+    [setWorkEntryPinned, botProjectId],
   );
 
   const handleOpenArchivedOverview = useCallback((): void => {
-    openArchivedOverviewSurface(APP_ADVISOR_PROJECT_ID);
-  }, []);
+    openArchivedOverviewSurface(botProjectId);
+  }, [botProjectId]);
 
   return (
     <OrchestratorNavFrame
@@ -754,7 +752,7 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
       {!collapsed && (
         // Unmounted while collapsed, so a collapsed nav reports no rows.
         <SidebarSelectionRowsReporter
-          listId={APP_ADVISOR_PROJECT_ID}
+          listId={botProjectId}
           rows={navSelectionRows}
           onRowsChange={selectionBinding.onRowsChange}
         />
@@ -787,7 +785,7 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
                     selectionBinding.selection.active
                       ? (id): boolean =>
                           selectionBinding.selection.isSelected(
-                            workEntryRowKey(APP_ADVISOR_PROJECT_ID, id),
+                            workEntryRowKey(botProjectId, id),
                           )
                       : undefined
                   }
@@ -845,7 +843,7 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
                         removing={
                           removingEntryIds.has(entry.id) ||
                           bulk.isQueuedForRemoval(
-                            workEntryRowKey(APP_ADVISOR_PROJECT_ID, entry.id),
+                            workEntryRowKey(botProjectId, entry.id),
                           )
                         }
                         deleteTitle={deleteTitle}
@@ -861,7 +859,7 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
                   }}
                 />
               </div>
-              <ArchivedContainersNavLink
+              <MoreRow
                 count={
                   legacyArchivedChats.length +
                   archivedEntries.length +

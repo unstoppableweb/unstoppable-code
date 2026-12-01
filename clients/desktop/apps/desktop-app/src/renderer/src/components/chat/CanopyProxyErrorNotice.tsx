@@ -8,6 +8,7 @@ import {
   useState,
   type JSX,
 } from 'react';
+import { mintFenceTokenFor } from '@/stores/chat/paired-computer/dispatch-fence';
 import {
   computeUsageLimitResumePrompt,
   isCurrentFailureNotice,
@@ -520,6 +521,8 @@ export const CanopyProxyErrorNotice = memo(function CanopyProxyErrorNotice({
       return;
     }
     setRetrying(true);
+    // The click is the intent: a paired chat's retry carries its fence.
+    const pairedFence = mintFenceTokenFor(resolved.target.projectId);
     void (async (): Promise<void> => {
       try {
         const prompt = computeProxyRetryPrompt(resolved.messages);
@@ -531,6 +534,7 @@ export const CanopyProxyErrorNotice = memo(function CanopyProxyErrorNotice({
             resolved.target,
             prompt.inputMode ?? 'typed',
             {
+              ...(pairedFence ? { pairedFence } : {}),
               ...(prompt.attachmentPaths?.length
                 ? { attachmentPaths: prompt.attachmentPaths }
                 : {}),

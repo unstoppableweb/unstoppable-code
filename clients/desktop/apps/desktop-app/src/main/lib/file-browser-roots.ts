@@ -37,6 +37,7 @@ import { desktopW5FileStore } from './w5-commit-log-file-store';
 import { readWorkspaceConfig } from './workspace-persistence';
 import { isCoworkWorkspace, isMultiRepoWorkspace } from './workspace-registry';
 import { resolveSharedContainerViewerReadRoots } from '../shared-containers/read/viewer-root';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 export type FileBrowserRootKind = FileTreeRoot['rootKind'];
 
@@ -130,6 +131,9 @@ export async function getFileBrowserRoots(
     );
   }
   if (isBotProjectId(projectId)) {
+    // BOTS-49: a custom Bot's roots are listed only for an active Bot with
+    // a link-free folder.
+    await guardBotEntry(projectId);
     // Bot per-entry attachments are private app metadata. The file explorer
     // exposes only the shared agent cwd, including the
     // user-facing .{brand} folders nested inside it.

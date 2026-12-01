@@ -33,6 +33,7 @@ import {
   CREDITS_ROW_EMPTY_DESCRIPTION,
   ModelProviderIcon,
   PROVIDER_ROW_DESCRIPTIONS,
+  providerSignInFailedMessage,
   providerSwitchFailedMessage,
 } from '@canopy/ui-shared/components';
 import { BrandLogo } from '@/components/BrandLogo';
@@ -41,8 +42,8 @@ import {
   DesktopAiGatewayDialog,
   useDesktopAiGatewayEntry,
 } from '@/components/aiGateway/DesktopAiGatewayEntry';
-import { AuthLoginModal } from '@/components/settings/AuthLoginModal';
 import { brandText } from '@/lib/brand';
+import { openProviderSignIn } from '@/stores/providerSignInStore';
 import {
   trackCreditsRecoveryClick,
   type CreditsRecoverySurface,
@@ -52,7 +53,6 @@ import {
   type DesktopChoiceModel,
   type DesktopChoiceRow,
   type DesktopProviderChoiceContext,
-  type DesktopSubscriptionSource,
 } from './providerChoiceFacts';
 
 /** The credits purchase facts a notice adds from its own coverage read. */
@@ -121,6 +121,12 @@ export interface DesktopProviderChoice {
    */
   readonly notePurchaseStart: () => void;
   readonly choose: (row: DesktopChoiceRow) => void;
+  /**
+   * A Needs setup subscription row's Connect: hands the sign-in to the
+   * window's sign-in host, then closes the list. A sign-in that can't open
+   * keeps the list open with the row's error.
+   */
+  readonly connect: (row: DesktopChoiceRow) => void;
   readonly busy: boolean;
   /**
    * Why the last choice didn't move the chat, shown on that row. Cleared
@@ -134,6 +140,8 @@ export interface DesktopProviderChoice {
   /** The notice's button, for `CreditsNotice`'s `providerChoice`. */
   readonly notice: (testId: string) => CreditsNoticeProviderChoice;
   readonly restoreFocusRef: RefObject<HTMLElement | null>;
+  /** `false` while a sign-in started here holds focus. */
+  readonly restoreFocusWhen: () => boolean;
   readonly surface: CreditsRecoverySurface;
   readonly context: DesktopProviderChoiceContext;
 }
@@ -157,12 +165,25 @@ export function useDesktopProviderChoice({
 }): DesktopProviderChoice | null {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [rowError, setRowError] = useState<ProviderChoiceRowError | null>(null);
-  // A failure belongs to the condition it happened under; it never carries
-  // into another.
+  const [rowError, setRowError] = useState<
+    | { readonly kind: 'switch'; readonly error: ProviderChoiceRowError }
+    | {
+        readonly kind: 'sign-in';
+        readonly chatKey: DesktopProviderChoiceContext['chatKey'];
+        readonly error: ProviderChoiceRowError;
+      }
+    | null
+  >(null);
   const [errorCondition, setErrorCondition] = useState(condition);
   if (errorCondition !== condition) {
     setErrorCondition(condition);
+    if (rowError?.kind === 'switch') setRowError(null);
+  }
+  if (
+    rowError?.kind === 'sign-in' &&
+    context !== undefined &&
+    rowError.chatKey !== context.chatKey
+  ) {
     setRowError(null);
   }
   const busyRef = useRef(false);
@@ -227,6 +248,33 @@ export function useDesktopProviderChoice({
   );
   const latest = useRef(choices);
   latest.current = choices;
+  const latestContext = useRef(context);
+  latestContext.current = context;
+  const originChatKeyRef = useRef<string | undefined>(undefined);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return (): void => {
+      mountedRef.current = false;
+    };
+  }, []);
+  // The list just handed focus to a sign-in: closing it must not pull focus
+  // back to the composer behind the sign-in.
+  const signInHandoffRef = useRef(false);
+  const stillInOrigin = useCallback(
+    (): boolean =>
+      mountedRef.current &&
+      originChatKeyRef.current !== undefined &&
+      latestContext.current?.chatKey === originChatKeyRef.current,
+    [],
+  );
+  const restoreFocusWhen = useCallback(
+    (): boolean =>
+      !signInHandoffRef.current &&
+      stillInOrigin() &&
+      restoreFocusRef.current?.isConnected === true,
+    [stillInOrigin],
+  );
 
   const choose = useCallback(
     (row: DesktopChoiceRow): void => {
@@ -236,6 +284,7 @@ export function useDesktopProviderChoice({
       // A choice from the notice's Continue never opened the list, so keep
       // where focus is now for the list a failure reopens.
       if (!open) {
+        originChatKeyRef.current = context.chatKey;
         const active = document.activeElement;
         restoreFocusRef.current = active instanceof HTMLElement ? active : null;
       }
@@ -251,11 +300,14 @@ export function useDesktopProviderChoice({
       // A choice that didn't move the chat reopens the list and says so.
       const failed = (): void => {
         setRowError({
-          source: row.source,
-          message: providerSwitchFailedMessage(
-            row.source,
-            sourceName(row.source, context.gatewayName),
-          ),
+          kind: 'switch',
+          error: {
+            source: row.source,
+            message: providerSwitchFailedMessage(
+              row.source,
+              sourceName(row.source, context.gatewayName),
+            ),
+          },
         });
         setOpen(true);
       };
@@ -272,7 +324,63 @@ export function useDesktopProviderChoice({
     },
     [context, open, surface],
   );
+  const connect = useCallback(
+    (row: DesktopChoiceRow): void => {
+      const source = row.source;
+      if (context === undefined || !isDesktopSubscriptionSource(source)) {
+        return;
+      }
+      trackCreditsRecoveryClick({
+        surface,
+        action: 'provider_sign_in',
+        provider: source,
+      });
+      const chatKey = context.chatKey;
+      const returnFocus = restoreFocusRef.current;
+      const signInFailed = (): void => {
+        setRowError({
+          kind: 'sign-in',
+          chatKey,
+          error: {
+            source,
+            message: providerSignInFailedMessage(sourceName(source)),
+          },
+        });
+      };
+      // Ask the window's host first: the list closes only once the sign-in
+      // is someone else's to keep open.
+      const opened = openProviderSignIn(source, ({ startFailed }) => {
+        signInHandoffRef.current = false;
+        // Only the list that started the sign-in, still showing the same
+        // chat, takes it back; never another chat's after navigation.
+        const sameList =
+          stillInOrigin() && originChatKeyRef.current === chatKey;
+        if (!sameList) return;
+        if (startFailed) {
+          signInFailed();
+          setOpen(true);
+          return;
+        }
+        if (
+          returnFocus === restoreFocusRef.current &&
+          returnFocus?.isConnected
+        ) {
+          returnFocus.focus();
+        }
+      });
+      if (!opened.ok) {
+        signInFailed();
+        return;
+      }
+      signInHandoffRef.current = true;
+      setRowError(null);
+      setOpen(false);
+    },
+    [context, stillInOrigin, surface],
+  );
   const openDialog = useCallback((): void => {
+    signInHandoffRef.current = false;
+    originChatKeyRef.current = latestContext.current?.chatKey;
     const active = document.activeElement;
     restoreFocusRef.current = active instanceof HTMLElement ? active : null;
     trackCreditsRecoveryClick({ surface, action: 'provider_switch_open' });
@@ -298,11 +406,13 @@ export function useDesktopProviderChoice({
     closeDialog,
     notePurchaseStart,
     choose,
+    connect,
     busy,
-    rowError,
+    rowError: rowError?.error ?? null,
     condition,
     creditsBalance: credits.balance,
     restoreFocusRef,
+    restoreFocusWhen,
     surface,
     context,
     notice: (testId: string): CreditsNoticeProviderChoice => ({
@@ -330,7 +440,10 @@ export function useDesktopProviderChoice({
 
 /**
  * The desktop's Switch provider dialog. Subscription rows connect through the
- * same sign-in modal as first run, and the AI gateway row's Set up opens the
+ * same sign-in modal as first run, rendered by the window's
+ * `DesktopProviderSignInHost` so it outlives this list and its notice. After
+ * a successful sign-in the row becomes `use`; it does not act on its own
+ * (CAN-6860), and the AI gateway row's Set up opens the
  * same gateway setup as first run (`useDesktopAiGatewayEntry`); credits rows render the notice's own
  * purchase control (`renderCreditsAction`), so a purchase started here is
  * the notice's hand-off and its Check again takes over once the dialog
@@ -344,8 +457,6 @@ export function DesktopProviderChoiceDialog({
   /** The credits row's buy, sign-in or Check again control. */
   readonly renderCreditsAction: (row: DesktopChoiceRow) => ReactNode;
 }): JSX.Element | null {
-  const [loginProvider, setLoginProvider] =
-    useState<DesktopSubscriptionSource | null>(null);
   // AI gateway setup, as first run offers it. The list closes before the
   // setup dialog opens, so two modals never stack, and reopens after a save
   // so the configured gateway shows.
@@ -414,16 +525,7 @@ export function DesktopProviderChoiceDialog({
             source={row.source}
             action="connect"
             isCurrent={row.isCurrent}
-            onClick={(): void => {
-              if (!isDesktopSubscriptionSource(row.source)) return;
-              trackCreditsRecoveryClick({
-                surface: choice.surface,
-                action: 'provider_sign_in',
-                provider: row.source,
-              });
-              choice.closeDialog();
-              setLoginProvider(row.source);
-            }}
+            onClick={(): void => choice.connect(row)}
           />
         ) : null;
       case 'buy':
@@ -461,6 +563,7 @@ export function DesktopProviderChoiceDialog({
         renderAction={renderAction}
         formatResetsAt={choice.context.formatResetsAt}
         restoreFocusRef={choice.restoreFocusRef}
+        restoreFocusWhen={choice.restoreFocusWhen}
         rowError={choice.rowError}
       />
       {gateway !== null && gatewaySetupOpen && (
@@ -479,14 +582,6 @@ export function DesktopProviderChoiceDialog({
             choice.openDialog();
           }}
           testIdPrefix="provider-choice-gateway"
-        />
-      )}
-      {/* After a successful sign-in the row becomes `use`; it does not act
-          on its own. */}
-      {loginProvider !== null && (
-        <AuthLoginModal
-          provider={loginProvider}
-          onClose={(): void => setLoginProvider(null)}
         />
       )}
     </>

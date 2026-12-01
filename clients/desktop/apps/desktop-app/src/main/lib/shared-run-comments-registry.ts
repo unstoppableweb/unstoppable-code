@@ -17,8 +17,10 @@
 // ---------------------------------------------------------------------------
 
 import { createHash, randomUUID } from 'node:crypto';
+import { worktreePublishedId } from '@canopy/core-runtime/node/w5/worktree-publication';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { getSharedRunCommentsFilePath } from './paths';
 import { isRecord } from './type-guards';
 
@@ -112,7 +114,7 @@ export function sharedRunIdempotencyKey(
   worktreeId: string,
   chatId: string,
 ): string {
-  const name = `${projectId}\n${worktreeId}\n${chatId}`;
+  const name = `${projectId}\n${worktreePublishedId(projectId, worktreeId)}\n${chatId}`;
   const namespaceBytes = Buffer.from(
     SHARED_RUN_NAMESPACE_UUID.replace(/-/g, ''),
     'hex',
@@ -148,7 +150,8 @@ function normalizeEntry(value: unknown): SharedRunCommentEntry | null {
   }
   return {
     projectId,
-    worktreeId,
+    // An entry saved under the worktree's older ID is the current worktree's.
+    worktreeId: worktreeIdForSavedReference(projectId, worktreeId),
     chatId,
     externalId,
     lastSeenCommentRevision: normalizeCount(value.lastSeenCommentRevision),

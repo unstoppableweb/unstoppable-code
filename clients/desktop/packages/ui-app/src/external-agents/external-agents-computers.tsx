@@ -41,18 +41,6 @@ export type ExternalAgentsNotify = (toast: {
 const AGENT_LIMITS =
   'Agents can start and follow chats, read files and run pipelines. They can’t use terminals, answer approvals or delete work.';
 
-/**
- * UX copy for computers agents still reach through the retiring Remote
- * Control path (CAN-6039). Users know that path only as Remote Control, so
- * the copy never says Portal. Every row the relay can't see right now uses the
- * unseen sentence, whether or not its desktop has minted a relay token, so
- * the copy covers both an outdated app and Remote Control being off.
- */
-const NEEDS_CONNECTING_ONLINE =
-  'Connect this computer so agents can keep using it.';
-const NEEDS_CONNECTING_UNSEEN =
-  'Update the app on this computer and turn on Remote Control to connect it.';
-
 const EMPTY_DESCRIPTION = `Open the app on your computer and turn on ${REMOTE_CONTROL_LABEL} in Settings.`;
 
 type ConnectFailure = Exclude<
@@ -77,16 +65,13 @@ function connectFailureMessage(status: ConnectFailure, name: string): string {
     case 'capacity':
       return 'Your agents are using every connection right now. Try again in a moment.';
     case 'plan_required':
-      return "Remote Control isn't available for this account.";
+      return "Remote control isn't available for this account.";
     case 'failed':
       return `Couldn’t connect ${name}.`;
   }
 }
 
 function agentsLabel(computer: ExternalAgentComputer): string {
-  if (computer.viaPortal) {
-    return computer.online ? NEEDS_CONNECTING_ONLINE : NEEDS_CONNECTING_UNSEEN;
-  }
   switch (computer.agents) {
     case 'connected':
       return 'Connected for agents';
@@ -111,7 +96,7 @@ export function ExternalAgentComputersSection({
   /** The host can link to the download page and the visit isn't from the app. */
   readonly desktopDownloadAvailable: boolean;
 }): JSX.Element {
-  const { computers, portalOnly, problem, load, setPaused } = state;
+  const { computers, problem, load, setPaused } = state;
   const [connecting, setConnecting] = useState<ExternalAgentComputer | null>(
     null,
   );
@@ -191,9 +176,7 @@ export function ExternalAgentComputersSection({
       <SettingsGroup>
         {computers === null && !problem ? (
           <EmptyStateRow title="Loading computers…" />
-        ) : computers !== null &&
-          computers.length === 0 &&
-          portalOnly.length === 0 ? (
+        ) : computers !== null && computers.length === 0 ? (
           <SettingsRow
             testId="external-agents-computers-empty"
             label="No computers yet"
@@ -212,81 +195,53 @@ export function ExternalAgentComputersSection({
             }
           />
         ) : (
-          <>
-            {(computers ?? []).map((computer) => (
-              <SettingsRow
-                key={computer.deviceId}
-                testId={`external-agents-computer-${computer.deviceId}`}
-                label={computer.name}
-                description={
-                  <span className="flex flex-wrap items-center gap-2">
-                    <span>{agentsLabel(computer)}</span>
-                    <Badge tone={computer.online ? 'success' : 'neutral'}>
-                      {computer.online ? 'Online' : 'Offline'}
-                    </Badge>
-                    {computer.viaPortal ? (
-                      <Badge
-                        tone="warning"
-                        data-testid="external-agents-computer-needs-connecting"
-                      >
-                        Needs connecting
-                      </Badge>
-                    ) : null}
-                  </span>
-                }
-                control={
-                  computer.agents === 'not_connected' ? (
-                    <Tooltip
-                      label={`Open the app on ${computer.name} to connect it`}
-                      disabled={computer.online}
-                      showOnTouch
-                      contentClassName="max-w-sm whitespace-normal break-words"
-                    >
-                      <Button
-                        variant="secondary"
-                        size="compact"
-                        aria-disabled={!computer.online || undefined}
-                        onClick={(): void => setConnecting(computer)}
-                        data-testid="external-agents-computer-connect"
-                      >
-                        Connect
-                      </Button>
-                    </Tooltip>
-                  ) : (
+          (computers ?? []).map((computer) => (
+            <SettingsRow
+              key={computer.deviceId}
+              testId={`external-agents-computer-${computer.deviceId}`}
+              label={computer.name}
+              description={
+                <span className="flex flex-wrap items-center gap-2">
+                  <span>{agentsLabel(computer)}</span>
+                  <Badge tone={computer.online ? 'success' : 'neutral'}>
+                    {computer.online ? 'Online' : 'Offline'}
+                  </Badge>
+                </span>
+              }
+              control={
+                computer.agents === 'not_connected' ? (
+                  <Tooltip
+                    label={`Open the app on ${computer.name} to connect it`}
+                    disabled={computer.online}
+                    showOnTouch
+                    contentClassName="max-w-sm whitespace-normal break-words"
+                  >
                     <Button
                       variant="secondary"
                       size="compact"
-                      onClick={(): void => {
-                        setRemoveError(null);
-                        setRemoving(computer);
-                      }}
-                      data-testid="external-agents-computer-remove"
+                      aria-disabled={!computer.online || undefined}
+                      onClick={(): void => setConnecting(computer)}
+                      data-testid="external-agents-computer-connect"
                     >
-                      Remove
+                      Connect
                     </Button>
-                  )
-                }
-              />
-            ))}
-            {portalOnly.map((computer) => (
-              <SettingsRow
-                key={computer.remoteId}
-                testId={`external-agents-computer-portal-${computer.remoteId}`}
-                label={computer.name}
-                description={
-                  <span className="flex flex-wrap items-center gap-2">
-                    <span>{NEEDS_CONNECTING_UNSEEN}</span>
-                    <Badge
-                      tone="warning"
-                      data-testid="external-agents-computer-needs-connecting"
-                    >
-                      Needs connecting
-                    </Badge>
-                  </span>
-                }
-              />
-            ))}
-          </>
+                  </Tooltip>
+                ) : (
+                  <Button
+                    variant="secondary"
+                    size="compact"
+                    onClick={(): void => {
+                      setRemoveError(null);
+                      setRemoving(computer);
+                    }}
+                    data-testid="external-agents-computer-remove"
+                  >
+                    Remove
+                  </Button>
+                )
+              }
+            />
+          ))
         )}
       </SettingsGroup>
       <p className="text-xs text-pretty fg-secondary">{AGENT_LIMITS}</p>

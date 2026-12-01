@@ -6,6 +6,7 @@ import {
   isWorktreeReadAvailable,
   withWorktreeGitRead,
 } from './worktree-read-availability';
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { registerWorktreeGitReadyHook } from './worktree-git-ready-hooks';
 import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
@@ -2025,7 +2026,7 @@ export async function enqueueKnownPrFastRefresh(
       (await readWorkspaceWorktrees(projectId)
         .then(
           (worktrees) =>
-            worktrees.find((worktree) => worktree.id === worktreeId)
+            worktrees.find((worktree) => worktree.uuid === worktreeId)
               ?.lastKnownPrStatus,
         )
         .catch(() => undefined)) ?? null;
@@ -2100,8 +2101,8 @@ export function syncTrackedWorktrees(
     }
 
     for (const worktree of item.worktrees) {
-      const key = worktreeKey(item.id, worktree.id);
-      const entry = ensureTracked(item.id, worktree.id, worktree.createdAt);
+      const key = worktreeKey(item.id, worktree.uuid);
+      const entry = ensureTracked(item.id, worktree.uuid, worktree.createdAt);
       if (!entry) continue;
       nextKeys.add(key);
       entry.steadyHydrationGeneration += 1;
@@ -2111,7 +2112,7 @@ export function syncTrackedWorktrees(
       entry.lastPersistedStatus = worktree.lastKnownPrStatus ?? null;
       entry.lastCheckedAt = getStatusCheckedAt(entry.lastStatus);
       trackDetachedWork(() =>
-        readGitHubRefreshLedgerEntry(item.id, worktree.id, worktree.createdAt)
+        readGitHubRefreshLedgerEntry(item.id, worktree.uuid, worktree.createdAt)
           .catch(() => null)
           .then((ledgerEntry) => {
             const current = tracked.get(key);
@@ -2186,15 +2187,15 @@ export function reconcileTrackedWorkspaceWorktrees(
   worktrees: readonly WorktreeData[],
 ): TrackedWorkspaceReconciliationResult {
   const nextKeys = new Set(
-    worktrees.map((worktree) => worktreeKey(workspaceId, worktree.id)),
+    worktrees.map((worktree) => worktreeKey(workspaceId, worktree.uuid)),
   );
   const addedWorktreeIds: string[] = [];
   const removedWorktreeIds: string[] = [];
 
   for (const worktree of worktrees) {
-    const key = worktreeKey(workspaceId, worktree.id);
+    const key = worktreeKey(workspaceId, worktree.uuid);
     const isNew = !tracked.has(key);
-    const entry = ensureTracked(workspaceId, worktree.id, worktree.createdAt);
+    const entry = ensureTracked(workspaceId, worktree.uuid, worktree.createdAt);
     if (!entry) continue;
     // Reconciliation snapshots carry identity only (id/branch/createdAt), so
     // status may only be seeded for NEW entries — overwriting an existing
@@ -2203,7 +2204,7 @@ export function reconcileTrackedWorkspaceWorktrees(
       entry.lastStatus = worktree.lastKnownPrStatus ?? null;
       entry.lastPersistedStatus = worktree.lastKnownPrStatus ?? null;
       entry.lastCheckedAt = getStatusCheckedAt(entry.lastStatus);
-      addedWorktreeIds.push(worktree.id);
+      addedWorktreeIds.push(worktree.uuid);
       moveToFront(immediateQueue, key);
     }
   }
@@ -2231,9 +2232,11 @@ export function startPolling(getWindow: () => BrowserWindow | null): void {
           () => readWorkspaceWorktreesUnlocked(projectId),
         ),
       );
-      const row = list.worktrees.find((worktree) => worktree.id === worktreeId);
-      if (!row || !ensureTracked(projectId, worktreeId, row.createdAt)) return;
-      enqueueFastRefresh(projectId, worktreeId);
+      const row = list.worktrees.find((worktree) =>
+        isSavedReferenceOfWorktreeRow(worktree, worktreeId),
+      );
+      if (!row || !ensureTracked(projectId, row.uuid, row.createdAt)) return;
+      enqueueFastRefresh(projectId, row.uuid);
     },
   );
   startHookRecovery({

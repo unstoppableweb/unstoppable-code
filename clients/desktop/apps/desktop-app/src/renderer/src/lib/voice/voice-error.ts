@@ -369,7 +369,7 @@ export function speechModelMissingGuidance(): VoiceErrorGuidance {
     title: 'Download the speech model',
     steps: [
       'Dictation recognizes speech on this computer with a speech model you download once.',
-      'Open Settings → Dictation and choose Download, then click the microphone again.',
+      'Open Settings → Shortcuts and choose Download under Dictation, then click the microphone again.',
     ],
   };
 }
@@ -377,14 +377,15 @@ export function speechModelMissingGuidance(): VoiceErrorGuidance {
 /**
  * The download a composer started failed (CAN-7341). Fixed text only: the
  * store's failure message can name paths on this computer, and this modal is
- * recorded by session replay. Settings → Dictation shows the message.
+ * recorded by session replay. Settings → Shortcuts shows the message under
+ * Dictation.
  */
 export function speechModelDownloadFailedGuidance(): VoiceErrorGuidance {
   return {
     kind: 'generic',
     title: "Couldn't download the speech model",
     steps: [
-      'Settings → Dictation shows what went wrong.',
+      'Settings → Shortcuts shows what went wrong, under Dictation.',
       'Choose the microphone to try again. The download picks up where it stopped.',
     ],
   };
@@ -396,7 +397,7 @@ export function speechModelCheckFailedGuidance(): VoiceErrorGuidance {
     kind: 'generic',
     title: "Couldn't check the speech model download",
     steps: [
-      "Settings → Dictation shows the download's progress.",
+      "Settings → Shortcuts shows the download's progress, under Dictation.",
       'Choose the microphone to try again.',
     ],
   };
@@ -409,7 +410,7 @@ export function speechModelLoadFailedGuidance(): VoiceErrorGuidance {
     title: "Couldn't load the speech model",
     steps: [
       "The speech model is downloaded, but dictation couldn't load it.",
-      'Remove it in Settings → Dictation, then choose the microphone to download it again.',
+      'Remove it in Settings → Shortcuts under Dictation, then choose the microphone to download it again.',
     ],
   };
 }

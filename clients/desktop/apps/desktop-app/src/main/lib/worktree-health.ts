@@ -100,9 +100,10 @@ async function createBestEffortWorktree(
   healthIssue: WorktreeHealthIssue | null,
 ): Promise<WorktreeData> {
   const worktrees = await readWorkspaceWorktrees(projectId).catch(() => []);
-  const existing = worktrees.find((worktree) => worktree.id === worktreeId);
+  const existing = worktrees.find((worktree) => worktree.uuid === worktreeId);
   const base: WorktreeData = existing ?? {
-    id: worktreeId,
+    uuid: worktreeId,
+    displayName: worktreeId,
     branchName: worktreeId,
     createdAt: new Date().toISOString(),
   };
@@ -148,7 +149,7 @@ export function desktopWorktreeHealthSources(
         await readWorkspaceWorktrees(projectId, {
           persistRemovalCleanup: false,
         })
-      ).find((worktree) => worktree.id === worktreeId)?.includedRepoIds,
+      ).find((worktree) => worktree.uuid === worktreeId)?.includedRepoIds,
     stat: (path) => stat(path),
     lstat: (path) => lstat(path),
     readText: (path) => readFile(path, 'utf8'),
@@ -329,7 +330,7 @@ async function validateWorktreeHealthForStatsInContext(
       },
       readIncludedRepoIds: async () =>
         (await consumeW5Metadata(metadata.worktrees(projectId))).worktrees.find(
-          (row) => row.id === worktreeId,
+          (row) => row.uuid === worktreeId,
         )?.includedRepoIds,
     });
   } finally {

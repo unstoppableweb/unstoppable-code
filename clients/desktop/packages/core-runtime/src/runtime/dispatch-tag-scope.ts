@@ -18,6 +18,43 @@ export function dispatchTagPrincipal(principalId: string): string {
 }
 
 /**
+ * The tag principal a daemon gives the desktop that launched it, once that
+ * connection proves the daemon's owner secret.
+ */
+export const DESKTOP_DISPATCH_TAG_PRINCIPAL = 'local-desktop';
+
+/**
+ * Dispatch tags any other daemon tag principal may record in one worker run:
+ * half the run-wide bound, so clients that open new peers at will
+ * can't take the launching desktop's half.
+ */
+export const DAEMON_DISPATCH_TAGS_PER_PRINCIPAL_MAX = 524_288;
+
+const DESKTOP_TAG_PRINCIPAL = dispatchTagPrincipal(
+  DESKTOP_DISPATCH_TAG_PRINCIPAL,
+);
+
+/** A daemon worker's tag bound for a tag's principal: only the desktop's is unbounded. */
+export function daemonDispatchTagsForPrincipal(
+  principal: string,
+): number | undefined {
+  return principal === DESKTOP_TAG_PRINCIPAL
+    ? undefined
+    : DAEMON_DISPATCH_TAGS_PER_PRINCIPAL_MAX;
+}
+
+/**
+ * A worker's pool membership for a tag's principal: every principal but the
+ * reserved ones draws on the pool.
+ */
+export function dispatchTagPoolExcept(
+  reservedPrincipalIds: readonly string[],
+): (principal: string) => boolean {
+  const reserved = new Set(reservedPrincipalIds.map(dispatchTagPrincipal));
+  return (principal: string): boolean => !reserved.has(principal);
+}
+
+/**
  * One interface caller's dispatch tag, as the core forwards it to a worker
  * (CAN-4733): `peer:<principal digest>:<peer digest>:<tag digest>`. The
  * bundled worker sees every caller as the owning core, so the core names the
@@ -25,10 +62,14 @@ export function dispatchTagPrincipal(principalId: string): string {
  * worker bounds each peer's and each principal's tags.
  */
 export function peerScopedDispatchTag(
-  caller: Pick<CanopyCallerDescriptor, 'principalId' | 'clientInstanceId'>,
+  caller: Pick<
+    CanopyCallerDescriptor,
+    'principalId' | 'clientInstanceId' | 'dispatchTagPrincipal'
+  >,
   tag: string,
 ): string {
-  return `peer:${dispatchTagPrincipal(caller.principalId)}:${digest([caller.principalId, caller.clientInstanceId])}:${digest(tag)}`;
+  const principal = caller.dispatchTagPrincipal ?? caller.principalId;
+  return `peer:${dispatchTagPrincipal(principal)}:${digest([principal, caller.clientInstanceId])}:${digest(tag)}`;
 }
 
 /** The principal and peer a core-scoped dispatch tag belongs to. */

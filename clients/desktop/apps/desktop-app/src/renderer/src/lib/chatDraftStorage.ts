@@ -3,6 +3,8 @@ import type { Descendant } from 'slate';
 import type { CustomText, FileReferenceElement } from '@canopy/ui-rich/types';
 import { richDraftHasContent } from '@canopy/ui-rich/editor/append-draft-text';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { namesPairedComputer } from './paired-storage';
+import { registerPairedTeardown } from './paired-teardown';
 import { readTryItDraft } from './tryItDraftStorage';
 
 const PREFIX = 'canopy:chat-draft:v1:';
@@ -119,6 +121,11 @@ function isDraftContent(value: unknown): value is Descendant[] {
 
 /** Interface-local composer state; never a canonical chat/transcript write. */
 export function readChatDraft(chatId: string): StoredChatDraft {
+  // A paired computer's draft is never stored, so none is ever restored.
+  if (namesPairedComputer(chatId)) {
+    removeKeyQuietly(storageKey(chatId));
+    return NONE;
+  }
   let raw: string | null;
   try {
     raw = localStorage.getItem(storageKey(chatId));
@@ -151,6 +158,7 @@ export function readChatDraft(chatId: string): StoredChatDraft {
 
 /** A staged Try-it draft wins over the plain draft; there is one per chat. */
 export function readStoredTabDraft(chatId: string): StoredChatDraft {
+  if (namesPairedComputer(chatId)) return readChatDraft(chatId);
   const tryIt = readTryItDraft(chatId);
   if (tryIt) return { kind: 'draft', content: tryIt.content };
   return readChatDraft(chatId);
@@ -197,6 +205,12 @@ export function writeChatDraft(
   content: readonly Descendant[],
 ): ChatDraftWriteResult {
   const key = storageKey(chatId);
+  // A paired computer's draft stays in memory only (CAN-8042): a stored
+  // copy would outlive this window's account check across a restart.
+  if (namesPairedComputer(chatId)) {
+    removeKeyQuietly(key);
+    return 'saved';
+  }
   const sanitized = sanitizeChatDraft(content);
   if (!richDraftHasContent(sanitized)) {
     removeKeyQuietly(key);
@@ -273,6 +287,36 @@ export function flushPendingChatDraftWrites(): void {
 export function removeChatDraft(chatId: string): void {
   cancelChatDraftWrite(chatId);
   removeKeyQuietly(storageKey(chatId));
+}
+
+/** Removes every stored or pending draft whose chat id `matches`. */
+function removeChatDraftsWhere(matches: (chatId: string) => boolean): void {
+  for (const chatId of Array.from(pendingWrites.keys()))
+    if (matches(chatId)) cancelChatDraftWrite(chatId);
+  const keys: string[] = [];
+  try {
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index);
+      if (key?.startsWith(PREFIX) && matches(key.slice(PREFIX.length)))
+        keys.push(key);
+    }
+  } catch (error) {
+    // Storage unavailable: nothing stored to remove.
+    reportClientAppError(error);
+    return;
+  }
+  for (const key of keys) removeKeyQuietly(key);
+}
+
+// A paired computer's unsent drafts go with its access (CAN-8042), a chat
+// that unloaded earlier included.
+registerPairedTeardown('chat drafts', (drops) => {
+  removeChatDraftsWhere(drops);
+});
+
+/** Drops every stored paired computer's draft; run at startup. */
+export function purgeStoredPairedChatDrafts(): void {
+  removeChatDraftsWhere(namesPairedComputer);
 }
 
 let saveFailureReported = false;

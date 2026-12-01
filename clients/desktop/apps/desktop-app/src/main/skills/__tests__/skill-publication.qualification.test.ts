@@ -27,6 +27,7 @@ import type * as LocalAtomicFile from '../../lib/atomic-file';
 import type { PathLike as FsPathLike } from 'node:fs';
 import type * as CloudClient from '../../canopy-cloud/client';
 import type { ShareRemoteMetadata } from '@canopy/protocol/sharing';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import type {
   CloudCopyConsent,
   CloudCopyConsentStore,
@@ -378,6 +379,7 @@ afterEach(() => {
   jest.dontMock('../canopy-server-client');
   jest.dontMock('../resource-lanes');
   jest.dontMock('../../lib/canopy-cloud-account-store');
+  jest.dontMock('../../lib/resource-context');
   jest.dontMock('node:fs/promises');
   jest.dontMock('../../pipelines/canopy-server-client');
   jest.dontMock('../../lib/resource-install-receipts');
@@ -409,7 +411,7 @@ describe('skill share links', () => {
     );
     const { writeSkillRemoteMetadata } = await import('../skill-service');
 
-    writeSkillRemoteMetadata(await customId('a'), remote('r1'));
+    await writeSkillRemoteMetadata(await customId('a'), remote('r1'));
 
     const [copy] = setAside('.share-links.json');
     expect(fs.readFileSync(join(skillsDir(), copy ?? ''))).toEqual(
@@ -481,6 +483,327 @@ describe('skill share links', () => {
     await flushSharedItemSubscriptions();
   });
 
+  test('a scoped uninstall carries its admitted context to the removal boundary', async () => {
+    const dir = await seedCustomSkill('a');
+    const context: WorkspaceContext = {
+      kind: 'organization',
+      organizationId: '11111111-1111-4111-8111-111111111111',
+    };
+    const checked: Array<WorkspaceContext | undefined> = [];
+    jest.doMock('../resource-lanes', (): object => ({
+      ...jest.requireActual<object>('../resource-lanes'),
+      skillResourceContextEnabled: (): boolean => true,
+      assertSkillContext: (
+        _input: unknown,
+        _projectId: unknown,
+        actual: WorkspaceContext | undefined,
+      ): Promise<void> => {
+        checked.push(actual);
+        return Promise.resolve();
+      },
+    }));
+    const { removeSkillForContext } = await import('../skill-service');
+    const { CUSTOM_SOURCE_ID } = await import('../paths');
+
+    const result = await removeSkillForContext(CUSTOM_SOURCE_ID, 'a', context);
+    if (!result.success) throw new Error(result.error);
+    expect(checked).toEqual([context, context]);
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  test('a scope revoked at the skill removal boundary preserves the skill', async () => {
+    const dir = await seedCustomSkill('a');
+    const context: WorkspaceContext = { kind: 'personal' };
+    let checks = 0;
+    jest.doMock('../resource-lanes', (): object => ({
+      ...jest.requireActual<object>('../resource-lanes'),
+      skillResourceContextEnabled: (): boolean => true,
+      assertSkillContext: (
+        _input: unknown,
+        _projectId: unknown,
+        actual: WorkspaceContext | undefined,
+      ): Promise<void> => {
+        expect(actual).toEqual(context);
+        checks += 1;
+        return checks === 1
+          ? Promise.resolve()
+          : Promise.reject(new Error('Skill unavailable (access-removed)'));
+      },
+    }));
+    const { removeSkillForContext } = await import('../skill-service');
+    const { CUSTOM_SOURCE_ID } = await import('../paths');
+
+    await expect(
+      removeSkillForContext(CUSTOM_SOURCE_ID, 'a', context),
+    ).resolves.toMatchObject({
+      success: false,
+      error: 'Skill unavailable (access-removed)',
+    });
+    expect(checks).toBe(2);
+    expect(fs.existsSync(join(dir, 'SKILL.md'))).toBe(true);
+  });
+
+  test('a prepared uninstall records its marker without a post-delete cloud authorization', async () => {
+    const dir = await seedCustomSkill('a');
+    const localId = await customId('a');
+    const { receipts } = seedInstallReceipt(localId);
+    const context: WorkspaceContext = { kind: 'personal' };
+    let checks = 0;
+    jest.doMock('../canopy-server-client', (): object => ({
+      ...jest.requireActual<object>('../canopy-server-client'),
+      getSharedSkill: (): Promise<object> =>
+        Promise.resolve({ owner: { type: 'user', id: 'u', name: null } }),
+      getSharedSkillForContext: (): Promise<object> =>
+        Promise.resolve({ owner: { type: 'user', id: 'u', name: null } }),
+    }));
+    jest.doMock('../resource-lanes', (): object => ({
+      ...jest.requireActual<object>('../resource-lanes'),
+      skillResourceContextEnabled: (): boolean => true,
+      assertSkillContext: (): Promise<void> => {
+        checks += 1;
+        return checks <= 2
+          ? Promise.resolve()
+          : Promise.reject(new Error('Skill unavailable (access-removed)'));
+      },
+    }));
+    const { removeSkillForContext } = await import('../skill-service');
+    const { CUSTOM_SOURCE_ID } = await import('../paths');
+
+    await expect(
+      removeSkillForContext(CUSTOM_SOURCE_ID, 'a', context),
+    ).resolves.toMatchObject({ success: true });
+    expect(checks).toBe(2);
+    expect(fs.existsSync(dir)).toBe(false);
+    const { flushSharedItemSubscriptions } =
+      await import('../../canopy-cloud/shared-item-subscriptions');
+    await flushSharedItemSubscriptions();
+    const stored: unknown = JSON.parse(fs.readFileSync(receipts, 'utf8'));
+    if (
+      typeof stored !== 'object' ||
+      stored === null ||
+      !('byAccount' in stored)
+    )
+      throw new Error('Expected account-partitioned install receipts');
+    const byAccount: unknown = stored.byAccount;
+    if (
+      typeof byAccount !== 'object' ||
+      byAccount === null ||
+      !('acct' in byAccount) ||
+      !Array.isArray(byAccount.acct) ||
+      byAccount.acct.length === 0
+    )
+      throw new Error('Expected an account install receipt');
+    const receipt: unknown = byAccount.acct[byAccount.acct.length - 1];
+    if (
+      typeof receipt !== 'object' ||
+      receipt === null ||
+      !('uninstalledLocalResourceIds' in receipt)
+    )
+      throw new Error('Expected an uninstall marker');
+    expect(receipt.uninstalledLocalResourceIds).toContain(localId);
+  }, 30_000);
+
+  test('an explicit skill detail read does not authorize through the Desktop sidebar first', async () => {
+    const context: WorkspaceContext = {
+      kind: 'organization',
+      organizationId: '11111111-1111-4111-8111-111111111111',
+    };
+    const localId = await customId('a');
+    fs.mkdirSync(getDataDir(), { recursive: true });
+    fs.writeFileSync(
+      join(getDataDir(), 'resource-install-receipts.json'),
+      JSON.stringify({
+        version: 1,
+        byAccount: {
+          acct: [
+            {
+              family: 'skills',
+              remoteId: 'remote-skill',
+              localResourceIds: [localId],
+              shareScope: 'organization',
+              ownerContext: context,
+              hash: 'hash',
+              authorizedAt: '2026-11-27T00:00:00.000Z',
+            },
+          ],
+        },
+      }),
+    );
+    const checked: Array<WorkspaceContext | undefined> = [];
+    jest.doMock('../resource-lanes', (): object => ({
+      ...jest.requireActual<object>('../resource-lanes'),
+      skillResourceContextEnabled: (): boolean => true,
+      skillContextSnapshot: (): Promise<string> =>
+        Promise.resolve('desktop-personal'),
+      assertSkillContextSnapshot: (): Promise<void> => Promise.resolve(),
+      assertSkillContext: (
+        _input: unknown,
+        _projectId: unknown,
+        actual: WorkspaceContext | undefined,
+      ): Promise<void> => {
+        checked.push(actual);
+        return actual === undefined
+          ? Promise.reject(new Error('Skill unavailable (sidebar-denied)'))
+          : Promise.resolve();
+      },
+    }));
+    jest.doMock('../../lib/canopy-cloud-account-store', (): object => ({
+      ...jest.requireActual<object>('../../lib/canopy-cloud-account-store'),
+      readCanopyCloudAccountWithStatus: (): Promise<object> =>
+        Promise.resolve({ status: 'ok', entry: { account: { id: 'acct' } } }),
+    }));
+    jest.doMock('../../lib/resource-context', (): object => ({
+      ...jest.requireActual<object>('../../lib/resource-context'),
+      resourceAccountSnapshot: (): Promise<number> => Promise.resolve(1),
+      assertResourceAccountSnapshot: (): Promise<void> => Promise.resolve(),
+    }));
+    jest.doMock('../../canopy-cloud/client', (): object => ({
+      ...jest.requireActual<object>('../../canopy-cloud/client'),
+      requestCanopyCloudJson: (): Promise<object> =>
+        Promise.resolve({
+          id: 'remote-skill',
+          owner: {
+            type: 'organization',
+            id: context.organizationId,
+            name: null,
+          },
+          shareScope: 'organization',
+          rawSkill: '---\nname: remote\n---\n',
+          contentHash: 'hash',
+        }),
+    }));
+    const { assertStoredSkillContext } =
+      await import('../skill-install-context');
+
+    await expect(
+      assertStoredSkillContext(localId, undefined, undefined, context),
+    ).resolves.toBeUndefined();
+    expect(checked).toEqual([context, context]);
+    jest.dontMock('../resource-lanes');
+    jest.dontMock('../../lib/resource-context');
+    jest.resetModules();
+  });
+
+  test('a queued provenance receipt stays bound to the account epoch that selected its partition', async () => {
+    const context: WorkspaceContext = {
+      kind: 'organization',
+      organizationId: '11111111-1111-4111-8111-111111111111',
+    };
+    let epoch = 1;
+    let accountId = 'account-a';
+    let accountRead!: () => void;
+    const accountWasRead = new Promise<void>((resolve) => {
+      accountRead = resolve;
+    });
+    jest.doMock('../../lib/resource-context', (): object => ({
+      ...jest.requireActual<object>('../../lib/resource-context'),
+      resourceContextEnabled: (): boolean => true,
+      assertResourceContextForContext: (): Promise<void> => Promise.resolve(),
+      resourceAccountSnapshot: (): Promise<number> => Promise.resolve(epoch),
+      assertResourceAccountSnapshot: (snapshot: number): Promise<void> =>
+        snapshot === epoch
+          ? Promise.resolve()
+          : Promise.reject(new Error('Resource unavailable (account-changed)')),
+    }));
+    jest.doMock('../../lib/canopy-cloud-account-store', (): object => ({
+      ...jest.requireActual<object>('../../lib/canopy-cloud-account-store'),
+      readCanopyCloudAccountWithStatus: (): Promise<object> => {
+        accountRead();
+        return Promise.resolve({
+          status: 'ok',
+          entry: { account: { id: accountId } },
+        });
+      },
+    }));
+    const { createResourceInstallReceiptsStore } =
+      await import('../../lib/resource-install-receipts');
+    let release!: () => void;
+    let queueReached!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reached = new Promise<void>((resolve) => {
+      queueReached = resolve;
+    });
+    const blocker = createResourceInstallReceiptsStore('queue-owner').record(
+      {
+        family: 'collections',
+        remoteId: 'queue-blocker',
+        localResourceIds: ['queue-blocker'],
+        shareScope: 'private',
+        ownerContext: { kind: 'personal' },
+        hash: 'blocker',
+        authorizedAt: '2026-11-27T00:00:00.000Z',
+      },
+      async () => {
+        queueReached();
+        await held;
+      },
+    );
+    await reached;
+    const { recordResourceInstall } =
+      await import('../../lib/resource-install-context');
+    const recording = recordResourceInstall(
+      'collections',
+      {
+        id: 'remote-collection',
+        owner: {
+          type: 'organization',
+          id: context.organizationId,
+          name: null,
+        },
+        shareScope: 'organization',
+        contentHash: 'hash',
+      },
+      ['local-collection'],
+      undefined,
+      context,
+    );
+    await accountWasRead;
+    accountId = 'account-b';
+    epoch = 2;
+    release();
+    await blocker;
+
+    await expect(recording).rejects.toThrow(
+      'Resource unavailable (account-changed)',
+    );
+    await expect(
+      createResourceInstallReceiptsStore('account-a').find(
+        'collections',
+        'remote-collection',
+        true,
+      ),
+    ).resolves.toBeUndefined();
+    jest.dontMock('../../lib/resource-context');
+    jest.dontMock('../../lib/canopy-cloud-account-store');
+    jest.resetModules();
+  });
+
+  test('a revoked admitted request cannot delete a skill after entering the mutation queue', async () => {
+    const dir = await seedCustomSkill('a');
+    const context: WorkspaceContext = { kind: 'personal' };
+    const validateCurrent = jest.fn(() =>
+      Promise.reject(new Error('workspace authority changed')),
+    );
+    const { removeSkillForContext } = await import('../skill-service');
+    const { CUSTOM_SOURCE_ID } = await import('../paths');
+
+    await expect(
+      Reflect.apply(removeSkillForContext, undefined, [
+        CUSTOM_SOURCE_ID,
+        'a',
+        context,
+        validateCurrent,
+      ]),
+    ).resolves.toMatchObject({
+      success: false,
+      error: 'workspace authority changed',
+    });
+    expect(validateCurrent).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(join(dir, 'SKILL.md'))).toBe(true);
+  });
+
   test('a rename over a malformed store commits, moves no link and leaves the damaged file as it is', async () => {
     await seedCustomSkill('a');
     fs.writeFileSync(linksPath(), DAMAGED_BYTES);
@@ -517,12 +840,12 @@ describe('skill share links', () => {
   });
 
   test('the damaged share-link copy holds the bytes that were judged damaged', async () => {
-    fs.mkdirSync(skillsDir(), { recursive: true });
+    await seedCustomSkill('a');
     fs.writeFileSync(linksPath(), DAMAGED_BYTES);
     changeBeforeCopy(linksPath, Buffer.from('{}'));
     const { writeSkillRemoteMetadata } = await import('../skill-service');
 
-    writeSkillRemoteMetadata(await customId('a'), remote('r1'));
+    await writeSkillRemoteMetadata(await customId('a'), remote('r1'));
 
     const [copy] = setAside('.share-links.json');
     expect(fs.readFileSync(join(skillsDir(), copy ?? ''))).toEqual(
@@ -542,26 +865,344 @@ describe('skill share links', () => {
     expect(await listedRemotes()).toEqual({ a: null });
     const { writeSkillRemoteMetadata } = await import('../skill-service');
 
-    writeSkillRemoteMetadata(await customId('a'), remote('r2'));
+    await writeSkillRemoteMetadata(await customId('a'), remote('r2'));
 
     const [copy] = setAside('.share-links.json');
     expect(fs.readFileSync(join(skillsDir(), copy ?? ''))).toEqual(bytes);
   });
 
   test('share-link writes are durable', async () => {
+    await seedCustomSkill('a');
     const durable = recordDurableWrites((path) => path === linksPath());
     const { writeSkillRemoteMetadata, clearSkillRemoteMetadataByRemoteId } =
       await import('../skill-service');
 
-    writeSkillRemoteMetadata(await customId('a'), {
+    await writeSkillRemoteMetadata(await customId('a'), {
       remoteId: 'r1',
       contentHash: 'h',
       shareScope: 'private',
       sharedAt: '2026-11-01T00:00:00.000Z',
     });
-    clearSkillRemoteMetadataByRemoteId('r1');
+    await clearSkillRemoteMetadataByRemoteId('r1');
 
     expect(durable).toEqual([true, true]);
+  });
+
+  // CAN-8020: a share reads its skill by name before the cloud call, and its
+  // link write waits for the skill lock; by then the name may be gone.
+  test('a share that read a skill uninstalled and re-created since links nothing', async () => {
+    await seedCustomSkill('a');
+    const { CUSTOM_SOURCE_ID } = await import('../paths');
+    const { skillLinkGeneration } = await import('../skill-link-log');
+    const { removeSkillForContext, writeSkillRemoteMetadata } =
+      await import('../skill-service');
+    const since = skillLinkGeneration();
+    expect((await removeSkillForContext(CUSTOM_SOURCE_ID, 'a')).success).toBe(
+      true,
+    );
+    expect((await save('a')).success).toBe(true);
+
+    await writeSkillRemoteMetadata(await customId('a'), remote('r1'), since);
+
+    expect(fs.existsSync(linksPath())).toBe(false);
+    expect(await listedNames()).toEqual(['a']);
+  });
+
+  test('a share for a skill whose folder is gone links nothing', async () => {
+    const { writeSkillRemoteMetadata } = await import('../skill-service');
+
+    await writeSkillRemoteMetadata(await customId('a'), remote('r1'));
+
+    expect(fs.existsSync(linksPath())).toBe(false);
+  });
+
+  test('a share older than the renames kept in memory links nothing', async () => {
+    await seedCustomSkill('a');
+    const { logSkillLinkMove, skillLinkGeneration } =
+      await import('../skill-link-log');
+    const { writeSkillRemoteMetadata } = await import('../skill-service');
+    const since = skillLinkGeneration();
+    for (let i = 0; i < 257; i += 1)
+      logSkillLinkMove(await customId(`x${i}`), await customId(`y${i}`));
+
+    await writeSkillRemoteMetadata(await customId('a'), remote('r1'), since);
+
+    expect(fs.existsSync(linksPath())).toBe(false);
+  });
+
+  // The share may have read either skill: the renamed one, or the one that
+  // took its old name after the rename.
+  test.each([
+    ['still there', false],
+    ['uninstalled again', true],
+  ])(
+    'a share that read a skill whose old name another skill took since links nothing (%s)',
+    async (_label, uninstallAgain) => {
+      await seedCustomSkill('a');
+      const { CUSTOM_SOURCE_ID } = await import('../paths');
+      const { skillLinkGeneration } = await import('../skill-link-log');
+      const { removeSkillForContext, writeSkillRemoteMetadata } =
+        await import('../skill-service');
+      const since = skillLinkGeneration();
+      expect((await save('b', 'a')).success).toBe(true);
+      expect((await save('a')).success).toBe(true);
+      if (uninstallAgain)
+        expect(
+          (await removeSkillForContext(CUSTOM_SOURCE_ID, 'a')).success,
+        ).toBe(true);
+
+      await writeSkillRemoteMetadata(await customId('a'), remote('r1'), since);
+
+      expect(fs.existsSync(linksPath())).toBe(false);
+    },
+  );
+
+  test('a folder lookup that fails for another reason than a missing folder fails the link write', async () => {
+    await seedCustomSkill('a');
+    const dir = join(await customDir(), 'a');
+    jest.doMock('node:fs/promises', (): object => {
+      const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
+      return {
+        ...actual,
+        stat: (...args: Parameters<typeof actual.stat>): Promise<unknown> =>
+          String(args[0]) === dir
+            ? Promise.reject(
+                Object.assign(new Error('i/o error'), { code: 'EIO' }),
+              )
+            : actual.stat(...args),
+      };
+    });
+    const { writeSkillRemoteMetadata } = await import('../skill-service');
+
+    // Rejected, so the caller keeps it to write again; not dropped as absent.
+    await expect(
+      writeSkillRemoteMetadata(await customId('a'), remote('r1')),
+    ).rejects.toThrow('i/o error');
+    expect(fs.existsSync(linksPath())).toBe(false);
+  });
+
+  test('a republished link queued behind a share delete leaves the link cleared', async () => {
+    await seedCustomSkill('a');
+    const id = await customId('a');
+    fs.writeFileSync(linksPath(), JSON.stringify({ [id]: remote('ra') }));
+    const { runSkillMutation } = await import('../skill-mutations');
+    const { clearSkillRemoteMetadataByRemoteId, writeSkillRemoteMetadata } =
+      await import('../skill-service');
+    let release = (): void => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const held = runSkillMutation(() => gate);
+    // The delete takes the lock first; keep-in-step's write waits behind it.
+    const cleared = clearSkillRemoteMetadataByRemoteId('ra');
+    const written = writeSkillRemoteMetadata(
+      id,
+      {
+        ...remote('ra'),
+        contentHash: 'newer',
+        sharedAt: '2026-11-02T00:00:00.000Z',
+      },
+      undefined,
+      { replaceOnly: true },
+    );
+    release();
+    await Promise.all([held, cleared, written]);
+
+    expect(storedLinks()).toEqual({});
+  });
+
+  test('a share that followed a rename never replaces the link the new name got since', async () => {
+    await seedCustomSkill('a');
+    const { skillLinkGeneration } = await import('../skill-link-log');
+    const { writeSkillRemoteMetadata } = await import('../skill-service');
+    const since = skillLinkGeneration();
+    expect((await save('b', 'a')).success).toBe(true);
+    // The renamed skill is shared on its own first.
+    await writeSkillRemoteMetadata(await customId('b'), remote('r2'));
+
+    await writeSkillRemoteMetadata(await customId('a'), remote('r1'), since);
+
+    expect(storedLinks()).toEqual({ [await customId('b')]: remote('r2') });
+  });
+
+  test('a share that followed a rename never replaces a newer link the new name got to the same copy', async () => {
+    await seedCustomSkill('a');
+    const { skillLinkGeneration } = await import('../skill-link-log');
+    const { writeSkillRemoteMetadata } = await import('../skill-service');
+    const since = skillLinkGeneration();
+    expect((await save('b', 'a')).success).toBe(true);
+    // The renamed skill's own update of the same copy lands first.
+    const newer = {
+      ...remote('r1'),
+      contentHash: 'hash-newer',
+      sharedAt: '2026-11-02T00:00:00.000Z',
+    };
+    await writeSkillRemoteMetadata(await customId('b'), newer);
+
+    await writeSkillRemoteMetadata(await customId('a'), remote('r1'), since);
+
+    expect(storedLinks()).toEqual({ [await customId('b')]: newer });
+  });
+
+  test('a share that landed for a cloud copy uninstalled since refreshes the link the uninstall kept', async () => {
+    const source = 'local:shelf';
+    const { getSourceDir } = await import('../paths');
+    const dir = join(getSourceDir(source), 'a');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(join(dir, 'SKILL.md'), '---\nname: a\n---\n\nBody\n');
+    const id = `${source}/a`;
+    fs.writeFileSync(linksPath(), JSON.stringify({ [id]: remote('r1') }));
+    const { CloudCopyConsentStore } = await import('../cloud-copy-consents');
+    CloudCopyConsentStore.inSkillsRoot(skillsDir()).set(id, consent('r1'));
+    const { skillLinkGeneration } = await import('../skill-link-log');
+    const { removeSkill, writeSkillRemoteMetadata } =
+      await import('../skill-service');
+    const since = skillLinkGeneration();
+    expect(removeSkill(source, 'a').success).toBe(true);
+    expect(storedLinks()).toEqual({ [id]: remote('r1') });
+
+    const newer = {
+      ...remote('r1'),
+      contentHash: 'hash-newer',
+      sharedAt: '2026-11-02T00:00:00.000Z',
+    };
+    await writeSkillRemoteMetadata(id, newer, since);
+
+    // A reinstall reuses this link, so it holds the hash the cloud has.
+    expect(storedLinks()).toEqual({ [id]: newer });
+  });
+
+  test("a share that followed a rename to a name another skill took refreshes the renamed skill's link to the same copy", async () => {
+    await seedCustomSkill('a');
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [await customId('a')]: remote('r1') }),
+    );
+    const { skillLinkGeneration } = await import('../skill-link-log');
+    const { writeSkillRemoteMetadata } = await import('../skill-service');
+    const since = skillLinkGeneration();
+    expect((await save('b', 'a')).success).toBe(true);
+    await seedCustomSkill('a');
+
+    const newer = {
+      ...remote('r1'),
+      contentHash: 'hash-newer',
+      sharedAt: '2026-11-02T00:00:00.000Z',
+    };
+    await writeSkillRemoteMetadata(await customId('a'), newer, since);
+
+    expect(storedLinks()).toEqual({ [await customId('b')]: newer });
+  });
+
+  test('a share that followed renames past a name another skill took refreshes the link at the name its skill holds now', async () => {
+    await seedCustomSkill('a');
+    await seedCustomSkill('x');
+    fs.writeFileSync(
+      linksPath(),
+      JSON.stringify({ [await customId('a')]: remote('r1') }),
+    );
+    const { skillLinkGeneration } = await import('../skill-link-log');
+    const { writeSkillRemoteMetadata } = await import('../skill-service');
+    const since = skillLinkGeneration();
+    expect((await save('b', 'a')).success).toBe(true);
+    expect((await save('a', 'x')).success).toBe(true);
+    expect((await save('c', 'b')).success).toBe(true);
+    const newer = { ...remote('r1'), sharedAt: '2026-11-02T00:00:00.000Z' };
+
+    await writeSkillRemoteMetadata(await customId('a'), newer, since);
+
+    expect(storedLinks()).toEqual({ [await customId('c')]: newer });
+  });
+
+  describe('a share that followed renames ends at the name its skill holds now', () => {
+    const newer = { ...remote('r1'), sharedAt: '2026-11-02T00:00:00.000Z' };
+    async function linked(name: string): Promise<number> {
+      await seedCustomSkill(name);
+      fs.writeFileSync(
+        linksPath(),
+        JSON.stringify({ [await customId(name)]: remote('r1') }),
+      );
+      const { skillLinkGeneration } = await import('../skill-link-log');
+      return skillLinkGeneration();
+    }
+    async function land(since: number): Promise<void> {
+      const { writeSkillRemoteMetadata } = await import('../skill-service');
+      await writeSkillRemoteMetadata(await customId('a'), newer, since);
+    }
+
+    test('a share that followed two renames links the name its skill holds now', async () => {
+      const since = await linked('a');
+      expect((await save('b', 'a')).success).toBe(true);
+      expect((await save('c', 'b')).success).toBe(true);
+      await land(since);
+      expect(storedLinks()).toEqual({ [await customId('c')]: newer });
+    });
+
+    test('a share that followed a rename and back links the name it started from', async () => {
+      const since = await linked('a');
+      expect((await save('b', 'a')).success).toBe(true);
+      expect((await save('a', 'b')).success).toBe(true);
+      await land(since);
+      expect(storedLinks()).toEqual({ [await customId('a')]: newer });
+    });
+
+    test("a share that followed a rename past a name another skill took and gave up again refreshes the renamed skill's link", async () => {
+      const since = await linked('a');
+      await seedCustomSkill('x');
+      expect((await save('b', 'a')).success).toBe(true);
+      expect((await save('a', 'x')).success).toBe(true);
+      const { removeSkill } = await import('../skill-service');
+      const { CUSTOM_SOURCE_ID } = await import('../paths');
+      expect(removeSkill(CUSTOM_SOURCE_ID, 'a').success).toBe(true);
+      await land(since);
+      expect(storedLinks()).toEqual({ [await customId('b')]: newer });
+    });
+
+    test('a share older than the log that followed a rename it still holds refreshes the link at the new name', async () => {
+      const since = await linked('a');
+      const { logSkillLinkMove } = await import('../skill-link-log');
+      for (let i = 0; i < 257; i += 1)
+        logSkillLinkMove(await customId(`x${i}`), await customId(`y${i}`));
+      expect((await save('b', 'a')).success).toBe(true);
+      await land(since);
+      expect(storedLinks()).toEqual({ [await customId('b')]: newer });
+    });
+  });
+
+  test('a share that landed for a skill whose folder was deleted outside the app refreshes its kept link', async () => {
+    const dir = await seedCustomSkill('a');
+    const id = await customId('a');
+    fs.writeFileSync(linksPath(), JSON.stringify({ [id]: remote('r1') }));
+    fs.rmSync(dir, { recursive: true });
+    const { writeSkillRemoteMetadata } = await import('../skill-service');
+    const newer = {
+      ...remote('r1'),
+      contentHash: 'hash-newer',
+      sharedAt: '2026-11-02T00:00:00.000Z',
+    };
+
+    await writeSkillRemoteMetadata(id, newer);
+
+    // A reinstall at that name reuses the link, with the cloud's hash.
+    await seedCustomSkill('a');
+    expect(storedLinks()).toEqual({ [id]: newer });
+  });
+
+  test("a share older than the renames kept in memory refreshes the same copy's link at its name", async () => {
+    await seedCustomSkill('a');
+    const id = await customId('a');
+    fs.writeFileSync(linksPath(), JSON.stringify({ [id]: remote('r1') }));
+    const { logSkillLinkMove, skillLinkGeneration } =
+      await import('../skill-link-log');
+    const { writeSkillRemoteMetadata } = await import('../skill-service');
+    const since = skillLinkGeneration();
+    for (let i = 0; i < 257; i += 1)
+      logSkillLinkMove(await customId(`x${i}`), await customId(`y${i}`));
+    const newer = { ...remote('r1'), sharedAt: '2026-11-02T00:00:00.000Z' };
+
+    await writeSkillRemoteMetadata(id, newer, since);
+
+    expect(storedLinks()).toEqual({ [id]: newer });
   });
 });
 
@@ -1338,7 +1979,53 @@ describe('custom skill save', () => {
       );
   });
 
-  test('a failed rename never restores a link cleared while it ran', async () => {
+  /**
+   * A share update for the old name that arrives once the rename has moved
+   * its link. It is never awaited inside the rename, as a share outside the
+   * skill lock isn't; a writer that ran inside the lock would hang here.
+   */
+  function shareDuringRename(
+    from: string,
+    update: ShareRemoteMetadata,
+    renameFails: boolean,
+  ): { written: () => Promise<void> | undefined } {
+    let written: Promise<void> | undefined;
+    jest.doMock('node:fs/promises', (): object => {
+      const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
+      return {
+        ...actual,
+        mkdir: async (
+          ...args: Parameters<typeof actual.mkdir>
+        ): Promise<string | undefined> => {
+          if (String(args[0]).endsWith('.committed')) {
+            const service = await import('../skill-service');
+            written = service.writeSkillRemoteMetadata(from, update);
+            if (renameFails)
+              throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
+          }
+          return actual.mkdir(...args);
+        },
+      };
+    });
+    return { written: () => written };
+  }
+
+  test('a share update that arrives during a rename waits for it and links the new name', async () => {
+    await seedCustomSkill('a', 'Old');
+    const from = await customId('a');
+    fs.writeFileSync(linksPath(), JSON.stringify({ [from]: remote('ra') }));
+    const newer = { ...remote('ra'), contentHash: 'newer' };
+    const share = shareDuringRename(from, newer, false);
+
+    expect((await save('b', 'a')).success).toBe(true);
+    expect(share.written()).toBeDefined();
+    await share.written();
+
+    expect(storedLinks()).toEqual({ [await customId('b')]: newer });
+    expect(await listedNames()).toEqual(['b']);
+  });
+
+  test('a failed rename never restores a link an outside editor cleared while it ran', async () => {
     await seedCustomSkill('a', 'Old');
     fs.writeFileSync(
       linksPath(),
@@ -1352,9 +2039,9 @@ describe('custom skill save', () => {
           ...args: Parameters<typeof actual.mkdir>
         ): Promise<string | undefined> => {
           if (String(args[0]).endsWith('.committed')) {
-            // The cloud copy is deleted meanwhile, which clears its link.
-            const service = await import('../skill-service');
-            service.clearSkillRemoteMetadataByRemoteId('ra');
+            // The app's writers wait for the rename; only an outside edit
+            // changes the store meanwhile.
+            fs.writeFileSync(linksPath(), '{}');
             throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
           }
           return actual.mkdir(...args);
@@ -1367,31 +2054,19 @@ describe('custom skill save', () => {
     expect(await listedNames()).toEqual(['a']);
   });
 
-  test('a failed rename keeps a share update written to the source while it ran', async () => {
+  test('a share update that arrives during a rename that fails links the old name', async () => {
     await seedCustomSkill('a', 'Old');
     const from = await customId('a');
     fs.writeFileSync(linksPath(), JSON.stringify({ [from]: remote('ra') }));
     const newer = { ...remote('ra'), contentHash: 'newer' };
-    jest.doMock('node:fs/promises', (): object => {
-      const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
-      return {
-        ...actual,
-        mkdir: async (
-          ...args: Parameters<typeof actual.mkdir>
-        ): Promise<string | undefined> => {
-          if (String(args[0]).endsWith('.committed')) {
-            // A share update lands for the source meanwhile.
-            const service = await import('../skill-service');
-            service.writeSkillRemoteMetadata(from, newer);
-            throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
-          }
-          return actual.mkdir(...args);
-        },
-      };
-    });
+    const share = shareDuringRename(from, newer, true);
 
     expect((await save('b', 'a')).success).toBe(false);
+    expect(share.written()).toBeDefined();
+    await share.written();
+
     expect(storedLinks()).toEqual({ [from]: newer });
+    expect(await listedNames()).toEqual(['a']);
   });
 
   test.each([

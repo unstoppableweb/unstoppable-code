@@ -169,11 +169,13 @@ jest.mock('../plugins/global-plugin-overlay', () => ({
     }),
   ),
 }));
+// The routes sessions register, so a test can read the one its chat got.
+const mockRegisteredRoutes: CanopyWorktreeSessionRoute[] = [];
 jest.mock('../mcp/http-proxy-service', () => ({
   getMcpHttpProxyService: jest.fn(() => ({
     registerCanopyWorktreeSessionRoute: jest.fn(
       (route: CanopyWorktreeSessionRoute): Promise<string> => {
-        void route;
+        mockRegisteredRoutes.push(route);
         return Promise.resolve('session-route');
       },
     ),
@@ -1268,6 +1270,171 @@ describe('claude sessions on the local worker', () => {
       expect(chatTurnOutcomeOf(terminal)).toBe('cancelled');
     } finally {
       await session.destroy();
+    }
+  });
+
+  it("a Stop ends the stopped turn's tool calls, which stay ended until the next turn starts (CAN-4169)", async () => {
+    const initAdmitted = createGate();
+    const interrupted = createGate();
+    const nextTurn = createGate();
+    const finishNext = createGate();
+    scriptQuery(
+      async function* (input) {
+        const prompt = await input.next();
+        if (prompt.done) return;
+        yield initFrame('stop-calls', prompt.value);
+        await interrupted.promise;
+        yield {
+          type: 'result',
+          subtype: 'error_during_execution',
+          is_error: true,
+          terminal_reason: 'aborted_streaming',
+          user_message_uuid: readString(prompt.value, 'uuid'),
+        };
+        // The next prompt is only taken when its turn starts.
+        const next = await input.next();
+        if (next.done) return;
+        nextTurn.release();
+        await finishNext.promise;
+        yield {
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: 'done',
+          user_message_uuid: readString(next.value, 'uuid'),
+        };
+      },
+      {
+        interrupt: jest.fn(() => {
+          interrupted.release();
+          return Promise.resolve({ cancelled: [], still_queued: [] });
+        }),
+      },
+    );
+    const log = eventLog();
+    const session = await openSession('claude', 'stop-calls', (data) => {
+      log.onEvent(data);
+      if (readString(data, 'session_id') === 'stop-calls')
+        initAdmitted.release();
+    });
+    try {
+      sendInTurn(session, 'Start then stop', 'user-stop-calls');
+      await initAdmitted.promise;
+      // The route the chat's tool calls arrive on, as the proxy reads it.
+      const route = [...mockRegisteredRoutes]
+        .reverse()
+        .find((each) => each.chatId === 'stop-calls');
+      const during = route?.turnSignal;
+      expect(during?.aborted).toBe(false);
+
+      await expect(
+        interruptClaudeSessionForStop(session),
+      ).resolves.toMatchObject({ outcome: 'interrupted' });
+      await flushUntil(() => lastRootTerminal(log.events) !== undefined);
+
+      // A late request from the stopped turn still reads an ended signal.
+      expect(during?.aborted).toBe(true);
+      expect(route?.turnSignal?.aborted).toBe(true);
+
+      sendInTurn(session, 'Next turn', 'user-next-turn');
+      await nextTurn.promise;
+      expect(route?.turnSignal?.aborted).toBe(false);
+    } finally {
+      // A failed check must not leave the scripted query waiting.
+      interrupted.release();
+      finishNext.release();
+      await session.destroy();
+    }
+  });
+
+  it("the next turn's start ends the calls of a turn that finished normally (CAN-4169)", async () => {
+    const initAdmitted = createGate();
+    const finishFirst = createGate();
+    const nextTurn = createGate();
+    const finishNext = createGate();
+    scriptQuery(async function* (input) {
+      const prompt = await input.next();
+      if (prompt.done) return;
+      yield initFrame('done-calls', prompt.value);
+      await finishFirst.promise;
+      yield {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'done',
+        user_message_uuid: readString(prompt.value, 'uuid'),
+      };
+      const next = await input.next();
+      if (next.done) return;
+      nextTurn.release();
+      await finishNext.promise;
+      yield {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'done',
+        user_message_uuid: readString(next.value, 'uuid'),
+      };
+    });
+    const log = eventLog();
+    const session = await openSession('claude', 'done-calls', (data) => {
+      log.onEvent(data);
+      if (readString(data, 'session_id') === 'done-calls')
+        initAdmitted.release();
+    });
+    try {
+      sendInTurn(session, 'First turn', 'user-done-first');
+      await initAdmitted.promise;
+      const route = [...mockRegisteredRoutes]
+        .reverse()
+        .find((each) => each.chatId === 'done-calls');
+      const first = route?.turnSignal;
+      expect(first?.aborted).toBe(false);
+
+      finishFirst.release();
+      await flushUntil(() => lastRootTerminal(log.events) !== undefined);
+
+      sendInTurn(session, 'Next turn', 'user-done-next');
+      await nextTurn.promise;
+      // A call held over from the finished turn ends; the new turn's is live.
+      expect(first?.aborted).toBe(true);
+      expect(route?.turnSignal?.aborted).toBe(false);
+    } finally {
+      finishFirst.release();
+      finishNext.release();
+      await session.destroy();
+    }
+  });
+
+  it("destroying the session ends its turn's tool calls (CAN-4169)", async () => {
+    const initAdmitted = createGate();
+    const finish = createGate();
+    scriptQuery(async function* (input) {
+      const prompt = await input.next();
+      if (prompt.done) return;
+      yield initFrame('destroy-calls', prompt.value);
+      await finish.promise;
+    });
+    const session = await openSession('claude', 'destroy-calls', (data) => {
+      if (readString(data, 'session_id') === 'destroy-calls')
+        initAdmitted.release();
+    });
+    let destroying: Promise<unknown> | undefined;
+    try {
+      sendInTurn(session, 'Start then close', 'user-destroy-calls');
+      await initAdmitted.promise;
+      const route = [...mockRegisteredRoutes]
+        .reverse()
+        .find((each) => each.chatId === 'destroy-calls');
+      const during = route?.turnSignal;
+      expect(during?.aborted).toBe(false);
+
+      // Chat close and app quit both end the session here.
+      destroying = session.destroy();
+      expect(during?.aborted).toBe(true);
+    } finally {
+      finish.release();
+      await (destroying ?? session.destroy());
     }
   });
 

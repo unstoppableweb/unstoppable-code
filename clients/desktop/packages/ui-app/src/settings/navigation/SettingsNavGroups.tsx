@@ -2,11 +2,10 @@
 
 import type { JSX, MouseEvent } from 'react';
 import {
-  SIDEBAR_NAV_ICON_CLASSNAME,
+  sidebarNavIconClassName,
   sidebarNavItemClassName,
 } from '@canopy/ui-shared/components';
 import { AttentionDot } from '@canopy/ui-shared/components/settings/AttentionDot';
-import { Badge } from '@canopy/ui-shared/primitives/Badge';
 import { SidebarPageNavGroup } from '../../sidebar';
 import type { SettingsLinkComponent } from '../host';
 import type { SettingsNavGroup, SettingsNavRow } from './settings-nav-model';
@@ -15,15 +14,17 @@ const ROW_CLASSNAME_SUFFIX = 'text-left pointer-coarse:min-h-11';
 
 function RowContent({
   row,
+  selected,
   testIdPrefix,
 }: {
   readonly row: SettingsNavRow;
+  readonly selected: boolean;
   readonly testIdPrefix: string;
 }): JSX.Element {
   const Icon = row.icon;
   return (
     <>
-      <span className={SIDEBAR_NAV_ICON_CLASSNAME}>
+      <span className={sidebarNavIconClassName(selected)}>
         <Icon size={16} />
       </span>
       {row.attention ? (
@@ -38,12 +39,60 @@ function RowContent({
       ) : (
         <span className="min-w-0 truncate">{row.label}</span>
       )}
-      {row.tag === 'new' ? (
-        <Badge tone="info" data-testid={`${testIdPrefix}${row.key}-new`}>
-          New
-        </Badge>
-      ) : null}
     </>
+  );
+}
+
+export interface SettingsNavRowLinkProps {
+  readonly row: SettingsNavRow;
+  readonly selected: boolean;
+  /** The host's link: `next/link` on web, an in-overlay link on desktop. */
+  readonly LinkComponent: SettingsLinkComponent;
+  /** Runs when the row is chosen, before the link navigates. */
+  readonly onNavigate?: (row: SettingsNavRow, event: MouseEvent) => void;
+  /** Test-id prefix: the row is `<prefix><row key>`. */
+  readonly testIdPrefix: string;
+}
+
+/**
+ * One hosted settings rail row: a link, or an inert row while blocked. A
+ * host that mixes hosted rows into its own groups (desktop places account
+ * pages beside its local tabs) draws them one at a time with this.
+ */
+export function SettingsNavRowLink({
+  row,
+  selected,
+  LinkComponent,
+  onNavigate,
+  testIdPrefix,
+}: SettingsNavRowLinkProps): JSX.Element {
+  const testId = `${testIdPrefix}${row.key}`;
+  if (row.disabled) {
+    return (
+      <span
+        role="link"
+        aria-disabled="true"
+        aria-current={selected ? 'page' : undefined}
+        data-testid={testId}
+        data-disabled="true"
+        data-sidebar-nav-row=""
+        className={`${sidebarNavItemClassName(selected)} ${ROW_CLASSNAME_SUFFIX} cursor-not-allowed opacity-50`}
+      >
+        <RowContent row={row} selected={selected} testIdPrefix={testIdPrefix} />
+      </span>
+    );
+  }
+  return (
+    <LinkComponent
+      href={row.href}
+      aria-current={selected ? 'page' : undefined}
+      data-testid={testId}
+      data-sidebar-nav-row=""
+      className={`${sidebarNavItemClassName(selected)} ${ROW_CLASSNAME_SUFFIX}`}
+      onClick={(event) => onNavigate?.(row, event)}
+    >
+      <RowContent row={row} selected={selected} testIdPrefix={testIdPrefix} />
+    </LinkComponent>
   );
 }
 
@@ -85,39 +134,16 @@ export function SettingsNavGroups({
           ariaLabel={group.ariaLabel}
           testId={`${testIdPrefix}group-${group.id}`}
         >
-          {group.rows.map((row) => {
-            const selected = row.key === currentKey;
-            const testId = `${testIdPrefix}${row.key}`;
-            if (row.disabled) {
-              return (
-                <span
-                  key={row.key}
-                  role="link"
-                  aria-disabled="true"
-                  aria-current={selected ? 'page' : undefined}
-                  data-testid={testId}
-                  data-disabled="true"
-                  data-sidebar-nav-row=""
-                  className={`${sidebarNavItemClassName(selected)} ${ROW_CLASSNAME_SUFFIX} cursor-not-allowed opacity-50`}
-                >
-                  <RowContent row={row} testIdPrefix={testIdPrefix} />
-                </span>
-              );
-            }
-            return (
-              <LinkComponent
-                key={row.key}
-                href={row.href}
-                aria-current={selected ? 'page' : undefined}
-                data-testid={testId}
-                data-sidebar-nav-row=""
-                className={`${sidebarNavItemClassName(selected)} ${ROW_CLASSNAME_SUFFIX}`}
-                onClick={(event) => onNavigate?.(row, event)}
-              >
-                <RowContent row={row} testIdPrefix={testIdPrefix} />
-              </LinkComponent>
-            );
-          })}
+          {group.rows.map((row) => (
+            <SettingsNavRowLink
+              key={row.key}
+              row={row}
+              selected={row.key === currentKey}
+              LinkComponent={LinkComponent}
+              onNavigate={onNavigate}
+              testIdPrefix={testIdPrefix}
+            />
+          ))}
         </SidebarPageNavGroup>
       ))}
     </>

@@ -35,6 +35,9 @@ import {
   Notice,
   ProviderRowLabel,
   ProviderStatusDot,
+  SettingsMarkLabel,
+  SettingsSelect,
+  type SettingsSelectOption,
   Dot,
   type DotTone,
   ErrorBanner,
@@ -42,6 +45,7 @@ import {
   TextInput,
   Heading,
 } from '@canopy/ui-shared/components';
+import { QuietSecondaryButtons } from '@canopy/ui-shared/primitives/Button';
 import { ClaudeLogo, CodexLogo } from '@canopy/ui-shared/icons';
 import {
   EyeIcon,
@@ -52,7 +56,6 @@ import { brandText } from '@/lib/brand';
 import { AuthLoginModal } from '@/components/settings/AuthLoginModal';
 import { ProviderCarryoverNote } from '@/components/settings/ProviderCarryoverNote';
 import { useDesktopProviderSignIn } from './useDesktopProviderSignIn';
-import { ProviderSignInRow } from '@canopy/ui-app/harness-setup';
 import {
   SettingsRow,
   SettingsSegmentedControl,
@@ -76,8 +79,12 @@ export type AuthProviderId = 'github' | 'codex' | 'claude';
  * onboarding wizard. `row` is one settings row for a `SettingsGroup` on
  * Settings → Accounts: mark, name, and status line on the leading side, the
  * sign-in action on the trailing side, and any provider detail under it.
+ * `card` (GitHub only) is rows of the Connections GitHub card: this
+ * computer's sign-in row first, then its sign-in method and, in token mode,
+ * the token, each a row of its own, then `children` (the card's other rows:
+ * the account linked on the web).
  */
-export type ProviderAuthPanelLayout = 'panel' | 'row';
+export type ProviderAuthPanelLayout = 'panel' | 'row' | 'card';
 
 interface ProviderAuthPanelProps {
   provider: AuthProviderId;
@@ -88,8 +95,13 @@ interface ProviderAuthPanelProps {
   onStatusChange?: (authenticated: boolean) => void;
   /** Optional dense layout for embedding in narrower modal bodies. */
   compact?: boolean;
-  /** Defaults to `panel`; Settings → Accounts passes `row`. */
+  /**
+   * GitHub's layout; defaults to `panel`. Claude and Codex always draw the
+   * panel: their Settings row is `ProviderSignInRow` on Providers.
+   */
   layout?: ProviderAuthPanelLayout;
+  /** `card` layout: rows placed after this computer's GitHub sign-in rows. */
+  children?: ReactNode;
 }
 
 export function ProviderAuthPanel({
@@ -97,6 +109,7 @@ export function ProviderAuthPanel({
   onStatusChange,
   compact = false,
   layout = 'panel',
+  children,
 }: ProviderAuthPanelProps): JSX.Element {
   if (provider === 'github') {
     return (
@@ -104,7 +117,9 @@ export function ProviderAuthPanel({
         onStatusChange={onStatusChange}
         compact={compact}
         layout={layout}
-      />
+      >
+        {children}
+      </GitHubAuthPanel>
     );
   }
   if (provider === 'codex') {
@@ -113,7 +128,6 @@ export function ProviderAuthPanel({
         provider="codex"
         onStatusChange={onStatusChange}
         compact={compact}
-        layout={layout}
       />
     );
   }
@@ -122,7 +136,6 @@ export function ProviderAuthPanel({
       provider="claude"
       onStatusChange={onStatusChange}
       compact={compact}
-      layout={layout}
     />
   );
 }
@@ -161,7 +174,6 @@ interface TerminalProviderAuthPanelProps {
   provider: 'claude' | 'codex';
   onStatusChange?: (authenticated: boolean) => void;
   compact?: boolean;
-  layout: ProviderAuthPanelLayout;
 }
 
 function providerDisplayName(provider: AuthTerminalProvider): string {
@@ -172,7 +184,6 @@ function TerminalProviderAuthPanel({
   provider,
   onStatusChange,
   compact = false,
-  layout,
 }: TerminalProviderAuthPanelProps): JSX.Element {
   const {
     status,
@@ -203,27 +214,6 @@ function TerminalProviderAuthPanel({
     );
   const statusDot = status ? <StatusDot ok={status.authenticated} /> : null;
 
-  if (layout === 'row') {
-    // The shared Claude / Codex row (`@canopy/ui-app/harness-setup`).
-    return (
-      <ProviderSignInRow
-        provider={provider}
-        status={status}
-        detail={detailText}
-        onSignIn={openSignIn}
-      >
-        {/* What carries over from the provider's own setup is detail under
-            the row, so the row keeps one subtitle line. */}
-        <ProviderCarryoverNote
-          provider={provider}
-          enabled={authenticated}
-          refreshKey={refreshKey}
-        />
-        {loginModal}
-      </ProviderSignInRow>
-    );
-  }
-
   const containerSpacing = compact
     ? 'flex flex-col gap-3'
     : 'flex flex-col gap-4 pt-8 first:pt-0';
@@ -241,6 +231,7 @@ function TerminalProviderAuthPanel({
           disabled={status === null}
           data-testid={`auth-panel-${provider}-connect`}
           size="compact"
+          variant="secondary"
           className="ml-auto"
         >
           {loginLabel}
@@ -286,12 +277,41 @@ interface GitHubAuthPanelProps {
   onStatusChange?: (authenticated: boolean) => void;
   compact?: boolean;
   layout: ProviderAuthPanelLayout;
+  children?: ReactNode;
+}
+
+const GITHUB_SIGN_IN_METHOD_OPTIONS: readonly SettingsSelectOption<GitHubAuthMode>[] =
+  [
+    { value: 'oauth', label: 'CLI managed' },
+    { value: 'pat', label: 'Personal access token' },
+  ];
+
+function isGitHubAuthMode(value: string): value is GitHubAuthMode {
+  return value === 'oauth' || value === 'pat';
+}
+
+/**
+ * The required permissions the active GitHub credential lacks, named for a
+ * notice in the sign-in row. Nothing while the check runs, fails, or reads a
+ * fine-grained token whose scopes it cannot see.
+ */
+function missingRequiredPermissions(
+  permissions: GitHubPermissionsStatus | null,
+): readonly GitHubPermission[] {
+  if (permissions === null || !permissions.tokenAvailable) return [];
+  return permissions.permissions.filter(
+    (permission) =>
+      permission.required &&
+      permission.state !== 'granted' &&
+      permission.state !== 'unknown',
+  );
 }
 
 function GitHubAuthPanel({
   onStatusChange,
   compact = false,
   layout,
+  children,
 }: GitHubAuthPanelProps): JSX.Element {
   const [ghRefreshKey, setGhRefreshKey] = useState(0);
   const [loginOpen, setLoginOpen] = useState(false);
@@ -299,6 +319,7 @@ function GitHubAuthPanel({
 
   const ghStatus = useGitHubCliStatus(ghRefreshKey);
   const loading = ghStatus === null;
+  const methodSelectId = useId();
 
   // GitHub PAT state
   const [patValue, setPatValue] = useState('');
@@ -324,8 +345,10 @@ function GitHubAuthPanel({
   // toggle, cleared if they toggle back. Required so we only deferred-clear
   // the PAT after an *intentional* OAuth switch.
   const switchedFromPatToOauthRef = useRef(false);
-  // When `true`, the stored PAT will be cleared on unmount of this panel.
-  // Set once OAuth has been validated after the user toggled away from PAT mode.
+  // When `true`, the stored PAT will be cleared when this panel goes away:
+  // on unmount, or when the Settings page that keeps it is hidden. Set once
+  // OAuth has been validated after the user toggled away from PAT mode, and
+  // reset by the clear it sends.
   const [pendingClearPat, setPendingClearPat] = useState(false);
 
   // Permissions reflect the currently-selected mode only — the probe never
@@ -542,12 +565,37 @@ function GitHubAuthPanel({
       // the Canopy-injected GH_TOKEN). Clearing here also invalidates the
       // env-injection cache via the save handler so subsequent spawns no
       // longer see GH_TOKEN.
-      if (tokenToFlush !== null || pendingClearPatRef.current) {
+      const clearPat = pendingClearPatRef.current;
+      if (clearPat) {
+        // This cleanup also runs each time a kept Settings page is hidden,
+        // and the panel's state outlives the hide. The replace the person
+        // started ends with the one clear it sends: a later hide would
+        // otherwise delete a token stored since. The switch is forgotten as
+        // well, or the token still in state would arm the clear again when
+        // the page is shown.
+        pendingClearPatRef.current = false;
+        switchedFromPatToOauthRef.current = false;
+        setPendingClearPat(false);
+      }
+      if (tokenToFlush !== null || clearPat) {
         const queued = gitHubPatWriteQueue.then(async () => {
-          const result = await window.api.saveGitHubPat(
-            pendingClearPatRef.current ? '' : (tokenToFlush ?? ''),
-          );
-          if (result.success) notifyGitHubConnectionChanged();
+          try {
+            const result = await window.api.saveGitHubPat(
+              clearPat ? '' : (tokenToFlush ?? ''),
+            );
+            if (result.success) notifyGitHubConnectionChanged();
+          } finally {
+            // The flush stands in for the debounced save the edit was waiting
+            // on, so it ends that save's busy state: a hidden panel is shown
+            // again with it, and reads the stored token again then. A newer
+            // edit owns the flag instead.
+            if (
+              tokenToFlush !== null &&
+              patSaveTimer.current === null &&
+              latestPatRef.current === tokenToFlush
+            )
+              setPatSaving(false);
+          }
         });
         gitHubPatWriteQueue = queued.catch(() => undefined);
       }
@@ -580,14 +628,18 @@ function GitHubAuthPanel({
   // refuses to run).
   const connectButton =
     !loading && ghMode === 'oauth' && !ghStatus?.envOverride ? (
-      <Button
-        onClick={(): void => setLoginOpen(true)}
-        data-testid="auth-panel-github-connect"
-        size="compact"
-        className={row ? undefined : 'ml-auto'}
-      >
-        {ghStatus?.authenticated ? 'Change account' : 'Sign in'}
-      </Button>
+      // A filled capsule in the row, like Claude's and Codex's.
+      <QuietSecondaryButtons value={false}>
+        <Button
+          onClick={(): void => setLoginOpen(true)}
+          data-testid="auth-panel-github-connect"
+          size="compact"
+          variant="secondary"
+          className={layout === 'panel' ? 'ml-auto' : undefined}
+        >
+          {ghStatus?.authenticated ? 'Change account' : 'Sign in'}
+        </Button>
+      </QuietSecondaryButtons>
     ) : null;
 
   const modeControl = (
@@ -634,6 +686,157 @@ function GitHubAuthPanel({
   const loginModal = loginOpen ? (
     <AuthLoginModal provider="github" onClose={handleCloseLoginModal} />
   ) : null;
+
+  if (layout === 'card') {
+    // Session replay blocks the username, not the copy around it.
+    const username = ghStatus?.username ? (
+      <span className={POSTHOG_REPLAY_BLOCK_CLASS}>{ghStatus.username}</span>
+    ) : null;
+    let subtitle: ReactNode;
+    if (ghMode === 'pat') {
+      subtitle = patAuthenticated
+        ? 'Signed in with a personal access token.'
+        : 'Paste a personal access token to sign in.';
+    } else if (ghMode === null || loading) {
+      subtitle = 'Checking the GitHub CLI…';
+    } else if (ghStatus.envOverride) {
+      subtitle = username ? (
+        <>
+          Signed in as {username} with{' '}
+          {ghStatus.envOverrideName ?? 'GITHUB_TOKEN'}.
+        </>
+      ) : (
+        `Signed in with ${ghStatus.envOverrideName ?? 'GITHUB_TOKEN'}.`
+      );
+    } else if (ghStatus.authenticated) {
+      subtitle = username ? (
+        <>Signed in as {username} with the GitHub CLI.</>
+      ) : (
+        'Signed in with the GitHub CLI.'
+      );
+    } else {
+      subtitle = (
+        <StatusLabel>
+          {ghStatus.error || 'Not signed in to the GitHub CLI.'}
+        </StatusLabel>
+      );
+    }
+    const missing = missingRequiredPermissions(permissions);
+    return (
+      <>
+        <SettingsRow
+          dataTestId="auth-panel-github"
+          label={
+            <SettingsMarkLabel
+              mark={
+                <GitHubIcon
+                  size="md"
+                  className="shrink-0 fg-primary"
+                  aria-hidden
+                />
+              }
+              title="GitHub"
+              subtitle={subtitle}
+            />
+          }
+          control={connectButton}
+        >
+          {envOverrideNotice}
+          {missing.length > 0 ? (
+            <Notice
+              intent="attention"
+              data-testid="settings-github-permissions-missing"
+              title={`GitHub is missing ${missing.length === 1 ? 'a permission' : 'permissions'} agents need`}
+            >
+              {missing.map((permission) => permission.label).join(', ')}.{' '}
+              {ghMode === 'pat'
+                ? 'Give your token these permissions, then paste it again.'
+                : 'Sign in again and approve them.'}
+            </Notice>
+          ) : null}
+          {loginModal}
+        </SettingsRow>
+        <SettingsRow
+          label="Sign-in method"
+          htmlFor={methodSelectId}
+          dataTestId="auth-panel-github-method"
+          control={
+            <SettingsSelect
+              id={methodSelectId}
+              width="fit"
+              options={GITHUB_SIGN_IN_METHOD_OPTIONS}
+              value={ghMode}
+              placeholder="CLI managed"
+              disabled={ghMode === null}
+              onValueChange={(next): void => {
+                if (isGitHubAuthMode(next)) handleGhModeChange(next);
+              }}
+              data-testid="auth-panel-github-method-select"
+            />
+          }
+        >
+          {pendingClearNote}
+        </SettingsRow>
+        {ghMode === 'pat' && (
+          <SettingsRow
+            label="Personal access token"
+            htmlFor={patInputId}
+            dataTestId="auth-panel-github-pat"
+            control={
+              <>
+                <SettingsTextField
+                  id={patInputId}
+                  width="wide"
+                  type={patVisible ? 'text' : 'password'}
+                  value={patValue}
+                  onChange={handlePatChange}
+                  disabled={!patLoaded}
+                  placeholder="ghp_xxxxxxxxxxxxxxxxxxxx"
+                  data-testid="auth-panel-github-pat-input"
+                />
+                <TokenVisibilityButton
+                  visible={patVisible}
+                  onToggle={(): void => setPatVisible((prev) => !prev)}
+                />
+              </>
+            }
+          >
+            <SecureStorageNotice
+              failure={patStorageFailure}
+              retrying={patSaving}
+              onRetry={(): void => {
+                if (patReadFailedRef.current) void loadPatCredential();
+                else void commitPatCredential(latestPatRef.current);
+              }}
+            />
+            {patError && !patStorageFailure && (
+              <Notice intent="attention">{patError}</Notice>
+            )}
+          </SettingsRow>
+        )}
+        {/* A failed token read or write outside token mode still asks to
+            try again, in the sign-in method's place. */}
+        {ghMode !== 'pat' && (patStorageFailure || patError) ? (
+          <SettingsRow label="Personal access token">
+            <SecureStorageNotice
+              failure={patStorageFailure}
+              retrying={patSaving}
+              onRetry={(): void => {
+                if (patReadFailedRef.current) void loadPatCredential();
+                else void commitPatCredential(latestPatRef.current);
+              }}
+            />
+            {patError && !patStorageFailure && (
+              <Notice intent="attention">{patError}</Notice>
+            )}
+          </SettingsRow>
+        ) : null}
+        {/* After every row of this computer's sign-in, so its method is
+            not read as the linked account's. */}
+        {children}
+      </>
+    );
+  }
 
   if (row) {
     // Session replay blocks the username, not the copy around it.
@@ -698,7 +901,7 @@ function GitHubAuthPanel({
               <>
                 <SettingsTextField
                   id={patInputId}
-                  width="md"
+                  width="wide"
                   type={patVisible ? 'text' : 'password'}
                   value={patValue}
                   onChange={handlePatChange}

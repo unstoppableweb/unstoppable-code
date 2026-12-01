@@ -23,14 +23,21 @@ import {
   useTelemetrySharingAvailable,
 } from '@/lib/cloud-account';
 import { CanopyCloudAccountSection } from './CanopyCloudAccountSection';
-import { CloudSyncStatus } from './CloudSyncStatus';
-import { TelemetrySharingControls } from './TelemetrySharingControls';
+import { openCloudAccountSettings } from '@/lib/navigation/settings-destinations';
+import { Button, EmptyState } from '@canopy/ui-shared/components';
+import { PrivacyIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
-  SettingsGroup,
-  SettingsPage,
-  SettingsPageMessage,
-  SettingsSection,
-} from './SettingsLayout';
+  TRY_AGAIN_LABEL,
+  TRYING_AGAIN_LABEL,
+} from '@canopy/ui-shared/primitives/useRetry';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import {
+  CloudSyncStatus,
+  cloudSyncProblem,
+  type CloudSyncProblem,
+} from './CloudSyncStatus';
+import { TelemetrySharingControls } from './TelemetrySharingControls';
+import { SettingsGroup, SettingsPage, SettingsSection } from './SettingsLayout';
 import {
   DEFAULT_TELEMETRY_SHARING,
   resolveAvailableTelemetryScopes,
@@ -39,7 +46,6 @@ import {
 import { resolveTelemetryLocks } from './telemetryLocks';
 import { useHostedSettingsAvailable } from './hosted/hosted-settings-availability';
 import { UsageDataSection } from './UsageDataSection';
-import { brandText } from '@/lib/brand';
 
 const UNLINKED_SCOPES: TelemetrySharingVisibility[] =
   resolveAvailableTelemetryScopes(null);
@@ -60,13 +66,15 @@ const UNLINKED_SCOPES: TelemetrySharingVisibility[] =
  * also kicks off an on-demand server re-probe so the locks are current the
  * moment the user opens the tab, rather than up to one re-probe interval stale.
  *
- * Usage data sits above Activity sharing: its switches turn off the
- * product's own usage and diagnostic flows, and main resolves their org
- * prohibitions (see `UsageDataSection`).
+ * The page is one box (Settings redesign, 2026-11-23): the row that lists
+ * everything leaving this computer, the usage data switches (main resolves
+ * their org prohibitions, see `UsageDataSection`), and Share activity, which
+ * sets every kind of synced activity at once or, under Custom, each kind.
  *
  * With hosted account settings available, the cloud account row lives on the
  * hosted Account page and the personal-catalog choice on Public profile, so
- * this tab keeps only Usage data and Activity sharing.
+ * this tab keeps only the box. Without them (the legacy layout) both still
+ * show above it.
  */
 export function PrivacyTab(): JSX.Element {
   const [sharing, setSharing] = useState<TelemetrySharingPreferences>(
@@ -84,6 +92,26 @@ export function PrivacyTab(): JSX.Element {
   const [loaded, setLoaded] = useState(false);
   const sharingRef = useRef<TelemetrySharingPreferences>(sharing);
   const syncStatus = useTelemetrySyncStatus();
+  // Try again uploads what is waiting now. Main answers once the attempt has
+  // finished and publishes the new status itself, so the row follows it: the
+  // failure stays if the upload failed again, and goes if it went through.
+  // While the attempt runs the row keeps the failure it was retrying, with
+  // the button busy, so nothing in it moves.
+  const [retriedProblem, setRetriedProblem] = useState<CloudSyncProblem | null>(
+    null,
+  );
+  const retrySync = useCallback((problem: CloudSyncProblem): void => {
+    setRetriedProblem(problem);
+    void window.api.telemetrySync
+      .syncNow()
+      .catch((error: unknown) => {
+        // The call itself did not run (a paired computer on an older
+        // release refuses it): the row keeps its failure and Try again.
+        reportClientAppError(error);
+      })
+      .finally(() => setRetriedProblem(null));
+  }, []);
+
   // Merged into the sync status line below. `TelemetrySyncStatus` is network
   // truth only: main defers a credential-less flush WITHOUT recording an upload
   // error, so `lastSyncedAt` keeps reporting the last success while the queue
@@ -112,6 +140,13 @@ export function PrivacyTab(): JSX.Element {
     () => resolveTelemetryLocks(account, workspaceContext),
     [account, workspaceContext],
   );
+  // The sync status only means something while some activity is shared: by
+  // the person's own choice, or because an organization requires it. The
+  // second leaves the person's choices off while uploads keep running, and
+  // the sync service is what reports it.
+  const sharingOn =
+    Object.values(sharing).some((scope) => scope !== 'off') ||
+    syncStatus?.sharingActive === true;
   const scopeDescriptions = useMemo(
     () =>
       resolveTelemetryScopeDescriptions(workspaceContext, contextOrganizations),
@@ -226,13 +261,46 @@ export function PrivacyTab(): JSX.Element {
   if (!telemetrySharingAvailable) {
     return (
       <SettingsPage title="Privacy" dataTestId="settings-tab-privacy">
-        <SettingsPageMessage>
-          <span data-testid="settings-privacy-local-only">
-            Usage data, error reports, and activity sharing are off in this
-            build.
-          </span>
-        </SettingsPageMessage>
+        <EmptyState
+          testId="settings-privacy-local-only"
+          art={PrivacyIcon}
+          title="Usage data, error reports, and activity sharing are off in this build."
+          titleWeight="normal"
+        />
       </SettingsPage>
+    );
+  }
+
+  // A sync that is not getting through is the Share activity row's subtitle.
+  const syncProblem =
+    retriedProblem ??
+    (sharingOn ? cloudSyncProblem(syncStatus, cloudCredentialUsable) : null);
+  // Its fix sits beside the control. A failed upload that main discarded has
+  // none, so its message stands alone.
+  let syncProblemAction: JSX.Element | undefined;
+  if (syncProblem?.fix === 'sign-in') {
+    syncProblemAction = (
+      <Button
+        size="compact"
+        variant="secondary"
+        onClick={() => openCloudAccountSettings()}
+        data-testid="settings-cloud-sync-status-sign-in"
+      >
+        Sign in
+      </Button>
+    );
+  } else if (syncProblem?.fix === 'try-again') {
+    syncProblemAction = (
+      <Button
+        size="compact"
+        variant="secondary"
+        onClick={() => retrySync(syncProblem)}
+        loading={retriedProblem !== null}
+        loadingLabel={TRYING_AGAIN_LABEL}
+        data-testid="settings-cloud-sync-status-try-again"
+      >
+        {TRY_AGAIN_LABEL}
+      </Button>
     );
   }
 
@@ -250,26 +318,10 @@ export function PrivacyTab(): JSX.Element {
       {/* Its own section, and nothing while its flag is off. */}
       {!hostedSettingsAvailable && <PersonalCatalogSettings />}
 
-      <UsageDataSection />
-
-      {/* What sharing is for and how the data is protected is the section's
-          description. The sync status is a quiet line right-aligned under the
-          choices it reports on, and the heading holds only text. */}
-      <SettingsSection
-        title="Activity sharing"
-        dataTestId="telemetry-disclosure"
-        description={
-          <p>
-            Sync your agent activity to {brandText.appName} Cloud to search past
-            runs, pick up work across machines, and share runs with your team.{' '}
-            <span data-testid="telemetry-disclosure-protection">
-              Secrets like API keys are scrubbed before anything leaves the app,
-              and uploaded transcripts and plans are encrypted on{' '}
-              {brandText.appName} Cloud.
-            </span>
-          </p>
-        }
-      >
+      {/* One box: everything that leaves this computer, the flows the
+          product works without, and Share activity (the sync status sits
+          under its subtitle). */}
+      <UsageDataSection>
         <TelemetrySharingControls
           value={sharing}
           rawValue={sharing}
@@ -281,16 +333,21 @@ export function PrivacyTab(): JSX.Element {
           blockedTooltip={blockedTooltip}
           lockOrganizationName={organizationName}
           scopeDescriptions={scopeDescriptions}
+          status={
+            syncStatus && sharingOn && retriedProblem === null ? (
+              <CloudSyncStatus
+                status={syncStatus}
+                cloudConnected={cloudCredentialUsable}
+              />
+            ) : undefined
+          }
+          problem={
+            syncProblem === null
+              ? undefined
+              : { message: syncProblem.message, action: syncProblemAction }
+          }
         />
-        {syncStatus ? (
-          <div className="flex justify-end">
-            <CloudSyncStatus
-              status={syncStatus}
-              cloudConnected={cloudCredentialUsable}
-            />
-          </div>
-        ) : null}
-      </SettingsSection>
+      </UsageDataSection>
     </SettingsPage>
   );
 }

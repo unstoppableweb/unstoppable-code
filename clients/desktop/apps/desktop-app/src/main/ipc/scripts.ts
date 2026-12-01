@@ -38,6 +38,7 @@ import {
 } from '../canopy-runtime/workspace-metadata-dispatch';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import { rendererContentsOf } from '../lib/renderer-surface';
 import { withDaemonScriptRoute } from '../lib/daemon-script-route-context';
 import {
   selectDaemonScripts,
@@ -64,6 +65,8 @@ export function registerScriptHandlers(
       dispatcher: runtime.dispatcher,
       caller: runtime.resolveCaller(event),
     });
+  // CAN-8117: a window matches by its renderer, so the early access
+  // Orchestrator view qualifies wherever it is hosted and its shell does not.
   const routeContext = (
     event: Pick<IpcMainInvokeEvent, 'sender'> | null | undefined,
   ): DaemonScriptRouteContext => ({
@@ -74,8 +77,8 @@ export function registerScriptHandlers(
       [windows.getMainWindow(), windows.getAppAdvisorWindow()].some(
         (window) =>
           window !== null &&
-          window.webContents === event.sender &&
-          !window.isDestroyed(),
+          !window.isDestroyed() &&
+          rendererContentsOf(window.webContents) === event.sender,
       ),
   });
   registerIpcHandler(

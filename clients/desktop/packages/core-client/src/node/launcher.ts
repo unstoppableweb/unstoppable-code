@@ -132,6 +132,14 @@ const exitedBeforeReady = (
         canopyLaunchDetails({ exitCode: exit?.code, signal: exit?.signal }),
       );
 
+const readTokenDetails = canopyLaunchStepDetails('read_token');
+const tokenReadFailed = (): CanopyClientError =>
+  canopyConnectError(
+    'failed_precondition',
+    'Core token read failed.',
+    readTokenDetails(undefined),
+  );
+
 function invalid(message: string): never {
   throw canopyConnectError('invalid_argument', message);
 }
@@ -247,13 +255,21 @@ export async function attachOrStartCanopyDaemon<T>(
     return rollback;
   };
 
+  // The latest probe found a live descriptor without its token.
+  let tokenAbsent = false;
+
   const attach = async (
     descriptor: CanopyRuntimeDescriptor,
   ): Promise<CanopyDaemonLaunchResult<T> | null> => {
     const secret = await deadline.run(
       (signal) => source.readToken(descriptor.tokenRef, signal),
-      fixed('Core token read failed.', canopyLaunchStepDetails('read_token')),
+      fixed('Core token read failed.', readTokenDetails),
     );
+    tokenAbsent = secret === null;
+    // A stopping daemon unlinks its token before its descriptor, so re-probe
+    // until the descriptor goes. Keep that order: reversing it leaks the token
+    // (CAN-3934), and older daemons publish this way regardless.
+    if (secret === null) return null;
     const { kind, path } = descriptor.endpoint;
     const auth = { secret, dataRootHash: options.dataRootHash };
     const endpoint: CanopyClientEndpoint = { kind, path, auth };
@@ -326,6 +342,7 @@ export async function attachOrStartCanopyDaemon<T>(
             }),
           typed('Core discovery failed.'),
         );
+        if (state.kind !== 'live') tokenAbsent = false;
         // An exit during the read may postdate it; require a fresh classification.
         if (exited && !exitSeen) continue;
         if (state.kind === 'incompatible')
@@ -502,6 +519,15 @@ export async function attachOrStartCanopyDaemon<T>(
       if (child) observeExit(await child.exited);
       throw exitedBeforeReady(exitResult);
     }
+    // A daemon still published without a token at the deadline keeps the
+    // token read failure it reported before CAN-8192, not a bare timeout.
+    if (
+      tokenAbsent &&
+      failure !== undefined &&
+      error === failure &&
+      failure.payload.kind === 'deadline_exceeded'
+    )
+      throw tokenReadFailed();
     throw error;
   } finally {
     try {

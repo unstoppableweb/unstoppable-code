@@ -18,10 +18,14 @@ import {
 } from '@canopy/protocol/skills';
 import {
   resourceContextEnabled,
+  resourceAccountSnapshot,
+  assertResourceAccountSnapshot,
   resourceContextSnapshot,
   assertResourceContextSnapshot,
   assertResourceContext,
+  assertResourceContextForContext,
 } from '../lib/resource-context';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { createResourceLaneInventory } from '../lib/resource-inventory';
 import type {
   CreateSharedCollectionRequest,
@@ -98,6 +102,18 @@ export async function listSharedCollections(
   );
 }
 
+async function readSharedCollection(
+  collectionId: string,
+  signal?: AbortSignal,
+): Promise<SharedCollectionDetail> {
+  return withPackageVersionNegotiation((headers) =>
+    requestCanopyCloudJson<SharedCollectionDetail>(
+      `${API_PREFIX}/collections/${encodeURIComponent(collectionId)}`,
+      { headers, ...(signal ? { signal } : {}) },
+    ),
+  );
+}
+
 export async function getSharedCollection(
   collectionId: string,
   signal?: AbortSignal,
@@ -105,14 +121,21 @@ export async function getSharedCollection(
   const snapshot = resourceContextEnabled()
     ? await resourceContextSnapshot()
     : undefined;
-  const detail = await withPackageVersionNegotiation((headers) =>
-    requestCanopyCloudJson<SharedCollectionDetail>(
-      `${API_PREFIX}/collections/${encodeURIComponent(collectionId)}`,
-      { headers, ...(signal ? { signal } : {}) },
-    ),
-  );
+  const detail = await readSharedCollection(collectionId, signal);
   await assertResourceContext({ owner: detail.owner });
   if (snapshot !== undefined) await assertResourceContextSnapshot(snapshot);
+  return detail;
+}
+
+export async function getSharedCollectionForContext(
+  collectionId: string,
+  context: WorkspaceContext,
+  signal?: AbortSignal,
+): Promise<SharedCollectionDetail> {
+  const snapshot = await resourceAccountSnapshot();
+  const detail = await readSharedCollection(collectionId, signal);
+  await assertResourceContextForContext({ owner: detail.owner }, context);
+  await assertResourceAccountSnapshot(snapshot);
   return detail;
 }
 

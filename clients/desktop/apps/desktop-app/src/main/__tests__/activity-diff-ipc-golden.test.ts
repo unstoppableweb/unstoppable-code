@@ -46,6 +46,7 @@ import {
   UNBORN_WS,
   WORKTREE,
   createDiffGoldenFixture,
+  diffGoldenWorktreeUuid,
   describeError,
   git,
   type DiffGoldenFixture,
@@ -81,7 +82,10 @@ import {
   ELECTRON_DAEMON_DEFINITIONS,
   type ElectronDaemonClient,
 } from '../canopy-runtime/electron-daemon-host';
-import { resolveRepository } from '../canopy-runtime/worker-git-adapter';
+import {
+  desktopWorkerGitDiffHost,
+  resolveRepository,
+} from '../canopy-runtime/worker-git-adapter';
 import { FakeSender } from '../canopy-runtime/__tests__/daemon-files-route-harness';
 import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
 import {
@@ -233,7 +237,7 @@ describe('activity:changed-files', () => {
   it('lists uncommitted and committed files of a single-repo worktree', async () => {
     const outcome = await changedFiles({
       projectId: SINGLE_WS,
-      worktreeId: WORKTREE,
+      worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
     });
     expect(outcome).toMatchSnapshot();
     // The projection fetched origin first; the merge base keeps the upstream
@@ -244,7 +248,10 @@ describe('activity:changed-files', () => {
   });
 
   it('answers a tunneled caller with the same result', async () => {
-    const request = { projectId: SINGLE_WS, worktreeId: WORKTREE };
+    const request = {
+      projectId: SINGLE_WS,
+      worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+    };
     expect(await changedFiles(request, remoteEvent)).toEqual(
       await changedFiles(request),
     );
@@ -253,7 +260,7 @@ describe('activity:changed-files', () => {
   it('drops rename and copy line counts and the renamed binary flag (1)', async () => {
     const response = await changedFilesResult({
       projectId: SINGLE_WS,
-      worktreeId: WORKTREE,
+      worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
     });
     expect(
       response.committed.filter(
@@ -265,7 +272,7 @@ describe('activity:changed-files', () => {
   it('keeps 200 untracked files without a truncated flag (2)', async () => {
     const response = await changedFilesResult({
       projectId: MANY_WS,
-      worktreeId: WORKTREE,
+      worktreeId: diffGoldenWorktreeUuid(MANY_WS),
     });
     expect({
       keys: Object.keys(response),
@@ -282,7 +289,10 @@ describe('activity:changed-files', () => {
 
   it('reads Git failures in a checkout without a commit as empty (3)', async () => {
     expect(
-      await changedFiles({ projectId: UNBORN_WS, worktreeId: WORKTREE }),
+      await changedFiles({
+        projectId: UNBORN_WS,
+        worktreeId: diffGoldenWorktreeUuid(UNBORN_WS),
+      }),
     ).toMatchSnapshot();
   });
 
@@ -290,32 +300,44 @@ describe('activity:changed-files', () => {
     'decodes Git-quoted filename identities while retaining edge trimming (CAN-3224)',
     async () => {
       expect(
-        await changedFiles({ projectId: POSIX_WS, worktreeId: WORKTREE }),
+        await changedFiles({
+          projectId: POSIX_WS,
+          worktreeId: diffGoldenWorktreeUuid(POSIX_WS),
+        }),
       ).toMatchSnapshot();
     },
   );
 
   it('marks unmerged paths during a stopped merge (5)', async () => {
     expect(
-      await changedFiles({ projectId: CONFLICT_WS, worktreeId: WORKTREE }),
+      await changedFiles({
+        projectId: CONFLICT_WS,
+        worktreeId: diffGoldenWorktreeUuid(CONFLICT_WS),
+      }),
     ).toMatchSnapshot();
   });
 
   it('selects the local default without origin and lists nothing committed for a missing base', async () => {
     expect(
-      await changedFiles({ projectId: NO_ORIGIN_WS, worktreeId: WORKTREE }),
+      await changedFiles({
+        projectId: NO_ORIGIN_WS,
+        worktreeId: diffGoldenWorktreeUuid(NO_ORIGIN_WS),
+      }),
     ).toMatchSnapshot('local main');
     expect(
       await changedFiles({
         projectId: NO_ORIGIN_WS,
-        worktreeId: GONE_BASE_WORKTREE,
+        worktreeId: diffGoldenWorktreeUuid(NO_ORIGIN_WS, GONE_BASE_WORKTREE),
       }),
     ).toMatchSnapshot('missing tracked base');
   });
 
   it('fans out over multi-repo checkouts with repository identity', async () => {
     expect(
-      await changedFiles({ projectId: MULTI_WS, worktreeId: WORKTREE }),
+      await changedFiles({
+        projectId: MULTI_WS,
+        worktreeId: diffGoldenWorktreeUuid(MULTI_WS),
+      }),
     ).toMatchSnapshot();
   });
 
@@ -323,16 +345,16 @@ describe('activity:changed-files', () => {
     expect(
       await changedFiles({
         projectId: PENDING_WS,
-        worktreeId: PENDING_WORKTREE,
+        worktreeId: diffGoldenWorktreeUuid(PENDING_WS, PENDING_WORKTREE),
       }),
     ).toMatchSnapshot();
   });
 
   it('keeps the failures of invalid and unknown scopes', async () => {
     for (const request of [
-      { projectId: 'Bad', worktreeId: WORKTREE },
+      { projectId: 'Bad', worktreeId: diffGoldenWorktreeUuid(SINGLE_WS) },
       { projectId: SINGLE_WS, worktreeId: '' },
-      { projectId: 'ghost-ws', worktreeId: WORKTREE },
+      { projectId: 'ghost-ws', worktreeId: diffGoldenWorktreeUuid(SINGLE_WS) },
       { projectId: SINGLE_WS, worktreeId: 'ghost-01' },
     ])
       expect(await changedFiles(request)).toMatchSnapshot(
@@ -366,7 +388,7 @@ describe('activity:file-diff', () => {
         expect(
           await fileDiff({
             projectId: SINGLE_WS,
-            worktreeId: WORKTREE,
+            worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
             filePath,
             source,
           }),
@@ -384,7 +406,7 @@ describe('activity:file-diff', () => {
         expect(
           await fileDiff({
             projectId: MULTI_WS,
-            worktreeId: WORKTREE,
+            worktreeId: diffGoldenWorktreeUuid(MULTI_WS),
             ...(repoId === undefined ? {} : { repoId }),
             filePath,
             source,
@@ -397,7 +419,7 @@ describe('activity:file-diff', () => {
       expect(
         await fileDiff({
           projectId: UNBORN_WS,
-          worktreeId: WORKTREE,
+          worktreeId: diffGoldenWorktreeUuid(UNBORN_WS),
           filePath: 'staged.txt',
           source,
         }),
@@ -405,7 +427,7 @@ describe('activity:file-diff', () => {
       expect(
         await fileDiff({
           projectId: NO_ORIGIN_WS,
-          worktreeId: GONE_BASE_WORKTREE,
+          worktreeId: diffGoldenWorktreeUuid(NO_ORIGIN_WS, GONE_BASE_WORKTREE),
           filePath: 'README.md',
           source,
         }),
@@ -415,18 +437,30 @@ describe('activity:file-diff', () => {
 
   it('keeps request validation messages', async () => {
     for (const request of [
-      { projectId: SINGLE_WS, worktreeId: WORKTREE, filePath: '../x' },
-      { projectId: SINGLE_WS, worktreeId: WORKTREE, filePath: '/etc/hosts' },
-      { projectId: SINGLE_WS, worktreeId: WORKTREE, filePath: '' },
       {
         projectId: SINGLE_WS,
-        worktreeId: WORKTREE,
+        worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+        filePath: '../x',
+      },
+      {
+        projectId: SINGLE_WS,
+        worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+        filePath: '/etc/hosts',
+      },
+      {
+        projectId: SINGLE_WS,
+        worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+        filePath: '',
+      },
+      {
+        projectId: SINGLE_WS,
+        worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
         filePath: 'edit.txt',
         source: 'staged',
       },
       {
         projectId: MULTI_WS,
-        worktreeId: WORKTREE,
+        worktreeId: diffGoldenWorktreeUuid(MULTI_WS),
         repoId: 'Bad',
         filePath: 'shared.txt',
         source: 'uncommitted',
@@ -456,7 +490,7 @@ describe('activity:turn-file-diff', () => {
       expect(
         await turnFileDiff({
           projectId: SINGLE_WS,
-          worktreeId: WORKTREE,
+          worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
           filePath,
           startTree: start,
           endTree: end,
@@ -477,7 +511,7 @@ describe('activity:turn-file-diff', () => {
       expect(
         await turnFileDiff({
           projectId: SINGLE_WS,
-          worktreeId: WORKTREE,
+          worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
           ...request,
         }),
       ).toMatchSnapshot(
@@ -494,13 +528,16 @@ it('reads a healthy worktree when a peer row cannot be decoded', async () => {
   const listPath = getWorkspaceWorktreesFilePath(SINGLE_WS);
   const original = await readFile(listPath, 'utf8');
   const { worktrees } = await readWorkspaceWorktreesUnlocked(SINGLE_WS);
-  const request = { projectId: SINGLE_WS, worktreeId: WORKTREE };
+  const request = {
+    projectId: SINGLE_WS,
+    worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+  };
   const expected = await changedFilesResult(request);
   expect(expected.uncommitted.length).toBeGreaterThan(0);
   try {
     await writeFile(
       listPath,
-      JSON.stringify({ version: 1, worktrees: [...worktrees, { id: 99 }] }),
+      JSON.stringify({ version: 2, worktrees: [...worktrees, { uuid: 99 }] }),
     );
     const partial = await readWorkspaceWorktreesUnlocked(SINGLE_WS);
     expect(partial.authority).toBe('partial');
@@ -526,7 +563,10 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
     runtime.query(
       'worker.git.diff.get',
       {
-        scope: { workspaceId: SINGLE_WS, worktreeId: WORKTREE },
+        scope: {
+          workspaceId: SINGLE_WS,
+          worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+        },
         repoId: WORKSPACE_ROOT_REPO_ID,
         head: 'WORKTREE',
         ...extra,
@@ -690,8 +730,11 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
       [MULTI_WS, WORKTREE],
     ])(
       'answers %s/%s as in process, from the daemon',
-      async (projectId, worktreeId) => {
-        const request = { projectId, worktreeId };
+      async (projectId, worktreeName) => {
+        const request = {
+          projectId,
+          worktreeId: diffGoldenWorktreeUuid(projectId, worktreeName),
+        };
         const expected = await inProcess(request);
         expect(expected).toHaveProperty('result');
         const asked = jest.spyOn(connected(), 'query');
@@ -716,7 +759,10 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
       const asked = jest.spyOn(connected(), 'query');
       try {
         const pending = changedFiles(
-          { projectId: SINGLE_WS, worktreeId: WORKTREE },
+          {
+            projectId: SINGLE_WS,
+            worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+          },
           { sender },
         );
         // The handler is still in its own discovery awaits.
@@ -736,7 +782,7 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
       const asked = jest.spyOn(connected(), 'query');
       try {
         const pending = changedFiles(
-          { projectId: MULTI_WS, worktreeId: WORKTREE },
+          { projectId: MULTI_WS, worktreeId: diffGoldenWorktreeUuid(MULTI_WS) },
           { sender },
         );
         sender.emit('did-navigate');
@@ -754,7 +800,7 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
       const scope = `${SINGLE_WS}--review`;
       await registerCodeReviewTarget(scope, {
         projectId: SINGLE_WS,
-        worktreeId: WORKTREE,
+        worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
       });
       const request = {
         projectId: CODE_REVIEW_CHAT_PROJECT_ID,
@@ -779,7 +825,10 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
     // Golden 3: what the daemon would not resolve to main's checkout, and
     // what the guard keeps in process, answers as in process with no call.
     it('keeps unadmitted lists in process, with no daemon call', async () => {
-      const single = { projectId: SINGLE_WS, worktreeId: WORKTREE };
+      const single = {
+        projectId: SINGLE_WS,
+        worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+      };
       // `name` is a record file under the data root's `workspaces/`.
       const rewrite =
         (
@@ -844,7 +893,7 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
         [
           // Listed like `repos/notes`; the daemon's id rule refuses the name.
           'a member directory the daemon refuses',
-          { projectId: MULTI_WS, worktreeId: WORKTREE },
+          { projectId: MULTI_WS, worktreeId: diffGoldenWorktreeUuid(MULTI_WS) },
           async () => {
             const member = join(
               fixture.worktreePath(MULTI_WS),
@@ -960,7 +1009,10 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
       record.mockClear();
       try {
         const outcome = await changedFiles(
-          { projectId: SINGLE_WS, worktreeId: WORKTREE },
+          {
+            projectId: SINGLE_WS,
+            worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+          },
           event,
         );
         return {
@@ -974,6 +1026,103 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
         await attached.shutdown();
       }
     };
+
+    // After the daemon was tried, a navigation during main's own read stops
+    // its Git processes, not just the reply, for every fallback trigger.
+    it.each([
+      [
+        'too_large',
+        new CanopyOperationError({
+          kind: 'resource_exhausted',
+          message: 'The comparison is too large for one result.',
+          retry: { kind: 'after_refresh', resource: 'repository' },
+        }),
+      ],
+      [
+        'object_missing',
+        new CanopyOperationError({
+          kind: 'failed_precondition',
+          code: 'worker.git.diff.objectMissing',
+          message: 'A read needs an object this repository does not have.',
+          retry: { kind: 'never' },
+        }),
+      ],
+      ['host_unavailable', null],
+    ])(
+      'stops the in-process Git reads after a %s fallback when the document navigates',
+      async (reason, refusal) => {
+        const sender = new FakeSender(1);
+        const reads: Promise<string>[] = [];
+        const signals: AbortSignal[] = [];
+        const original = desktopWorkerGitDiffHost.reads.bind(
+          desktopWorkerGitDiffHost,
+        );
+        const spy = jest
+          .spyOn(desktopWorkerGitDiffHost, 'reads')
+          .mockImplementation((repoPath, context) => {
+            signals.push(context.signal);
+            const reader = original(repoPath, context);
+            return {
+              ...reader,
+              read: (read): Promise<string> => {
+                // The document leaves while main's Git is being launched.
+                sender.emit('did-navigate');
+                const running = reader.read(read);
+                reads.push(running);
+                return running;
+              },
+            };
+          });
+        const attached = registerActivityGoldenHandlers(
+          createDesktopDaemonGitRoute({
+            ...host,
+            ...(refusal === null
+              ? {
+                  hostContext: (): Promise<{ authorityId: string }> =>
+                    Promise.reject(new Error('No background service.')),
+                }
+              : {
+                  connections: (): {
+                    get: () => Promise<{ client: DaemonGitQueryClient }>;
+                  } => ({
+                    get: (): Promise<{ client: DaemonGitQueryClient }> =>
+                      Promise.resolve({
+                        client: {
+                          signal: new AbortController().signal,
+                          query: () => Promise.reject(refusal),
+                        },
+                      }),
+                  }),
+                }),
+          }),
+        );
+        record.mockClear();
+        try {
+          const outcome = await changedFiles(
+            {
+              projectId: SINGLE_WS,
+              worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+            },
+            { sender },
+          );
+          expect('error' in outcome && String(outcome.error.message)).toContain(
+            'The request was cancelled.',
+          );
+          const settled = await Promise.allSettled(reads);
+          // Telemetry is recorded after the current task.
+          await new Promise((resolve) => setImmediate(resolve));
+          expect(record.mock.calls).toContainEqual([reason]);
+          expect(settled.length).toBeGreaterThan(0);
+          expect(settled.map(({ status }) => status)).toEqual(
+            settled.map(() => 'rejected'),
+          );
+          expect(signals.every(({ aborted }) => aborted)).toBe(true);
+        } finally {
+          spy.mockRestore();
+          await attached.shutdown();
+        }
+      },
+    );
 
     it("keeps this build's daemon refusing the revision typed", async () => {
       const { outcome, queried, recorded } = await fromRefusingDaemon(
@@ -989,7 +1138,10 @@ it('refuses worker.git.diff.get revision 2 and an omitted base as capability_una
       expect(rootVersion).not.toBe(
         getDesktopInstrumentationConfig().appVersion,
       );
-      const request = { projectId: SINGLE_WS, worktreeId: WORKTREE };
+      const request = {
+        projectId: SINGLE_WS,
+        worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+      };
       const expected = await inProcess(request);
       const { outcome, queried, recorded } =
         await fromRefusingDaemon(rootVersion);

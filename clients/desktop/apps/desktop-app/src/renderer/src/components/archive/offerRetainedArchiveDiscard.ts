@@ -1,7 +1,11 @@
 import { offerWorktreeDiscard } from '@canopy/app-state';
 import type { WorktreeDiscardDescription } from '@canopy/protocol/remote-control/shell/worktree-discard';
+import { worktreeNameFromId } from '@canopy/protocol/worktree-branch-names';
 import { ipcCanopyClient } from '@/client/ipc-canopy-client';
-import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
+import {
+  archivedWorktreeNameForId,
+  readArchivedWorktreeNameSources,
+} from '@/lib/worktreeNameForId';
 
 export const ARCHIVED_ITEM_DELETE_FAILED =
   "Couldn't permanently delete this item";
@@ -33,13 +37,17 @@ export async function offerRetainedArchiveDiscard(
     !description.targets.some((target) => target.kind === 'retained-archive')
   )
     return false;
-  const summary = useArchivedContainersStore
-    .getState()
-    .byWorkspace[workspaceId]?.find((entry) => entry.id === containerId);
+  // The captured name from the loaded summary; never the container's UUID.
+  const worktreeName =
+    archivedWorktreeNameForId(
+      readArchivedWorktreeNameSources(),
+      workspaceId,
+      containerId,
+    ) ?? worktreeNameFromId(containerId);
   offerWorktreeDiscard({
     workspaceId,
     worktreeId: containerId,
-    worktreeName: summary?.label?.trim() || summary?.name || containerId,
+    worktreeName,
     message: ARCHIVED_ITEM_DELETE_FAILED,
     description,
     retainedArchives: true,

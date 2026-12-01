@@ -225,6 +225,15 @@ export interface RemoteControlRespondToPairingRequest {
  */
 export type RemoteControlHostUpdateAction = 'update' | 'restart-now' | 'cancel';
 
+/**
+ * A step on a paired computer the main window holds that needs an update
+ * (CAN-7770): an update step, or `reconnect` to read it again now, as
+ * Reconnect does in that computer's separate window.
+ */
+export type PairedComputerUpdateAction =
+  | RemoteControlHostUpdateAction
+  | 'reconnect';
+
 export interface RemoteControlUpdateHostRequest {
   deviceId: string;
   action: RemoteControlHostUpdateAction;
@@ -292,6 +301,8 @@ export const REMOTE_UPLOAD_TOO_LARGE_MESSAGE =
  * - Pairing failures: `denied`, `offline`, `host_unsupported`, `timeout`
  *   (also the 2-minute overall deadline), `failed`, `link_failed`.
  * - `too_many_attempts`: too many unfinished connects for this account.
+ * - `rate_limited`: too many failed sign-in checks with this computer's key
+ *   or from its network (CAN-8220).
  * - `browser_failed`: the signed-in Slack page could not be opened.
  *
  * A failure after Listen for Slack mentions and Allow incoming were turned
@@ -316,6 +327,7 @@ export type SlackConnectThisComputerFailure =
   | 'failed'
   | 'link_failed'
   | 'too_many_attempts'
+  | 'rate_limited'
   | 'browser_failed';
 
 export type SlackConnectThisComputerResult =
@@ -525,6 +537,12 @@ export interface PairedComputersApi {
   /** Sends on a one-window channel; dropped when main refuses it. */
   send(deviceId: string, channel: string, args: unknown[]): void;
   getState(deviceId: string): Promise<PairedComputerState>;
+  /**
+   * Runs an update step on a computer this window holds that needs an
+   * update before the two can connect (CAN-7770). Progress and the
+   * reconnect arrive through `onStateChanged` and `onUpdate`.
+   */
+  update(deviceId: string, action: PairedComputerUpdateAction): Promise<void>;
   /**
    * This computer's facts for the projects named, by project id (CAN-7766);
    * a project main can't read is left out. A local read, cached in main.

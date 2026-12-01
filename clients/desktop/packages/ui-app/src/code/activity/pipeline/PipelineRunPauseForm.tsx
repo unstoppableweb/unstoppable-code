@@ -263,7 +263,7 @@ export function PipelineRunPauseForm({
               )}
               {checkpoint.request_unavailable_reason === 'too_large' && (
                 <p className="text-xs fg-secondary">
-                  This input request is too large to answer from Remote Control.
+                  This input request is too large to answer from Remote control.
                   Resume it in the desktop app.
                 </p>
               )}
@@ -271,7 +271,7 @@ export function PipelineRunPauseForm({
                 checkpoint.request === undefined &&
                 checkpoint.request_unavailable_reason === undefined && (
                   <p className="text-xs fg-secondary">
-                    This input request is unavailable in Remote Control. Resume
+                    This input request is unavailable in Remote control. Resume
                     it in the desktop app.
                   </p>
                 )}

@@ -15,6 +15,7 @@ import { useHomeComposerStore } from '@/stores/homeComposerStore';
 import { desktopFileSessionController } from '@/lib/file-viewer/desktop-file-session-controller';
 import { openCurrentWorktreePr } from '@/components/pr-picker/openCurrentPr';
 import { isCoworkChatTarget } from '@/lib/cowork';
+import { shownTaskBlocksCommand } from '@/lib/panels/paired-computer-support';
 import {
   isAltCodeShortcutEvent,
   isDictationShortcutEvent,
@@ -25,6 +26,7 @@ import {
   isEditableTarget,
   isShortcutEvent,
   isTerminalTarget,
+  type CommandId,
   type ShortcutEventLike,
 } from '@/lib/keyboardShortcuts';
 import { runNewTabShortcut } from '@/lib/newTabShortcut';
@@ -80,6 +82,14 @@ const PAGE_SHORTCUTS: PageShortcut[] = [
   { key: '8', page: 'workflows' },
   { key: '9', page: 'statistics' },
 ];
+
+/**
+ * Whether the shortcut for `command` does nothing for the task the window
+ * shows, because that task is on another computer (CAN-7769).
+ */
+function blockedForShownTask(command: CommandId): boolean {
+  return shownTaskBlocksCommand(command, useChatStore.getState());
+}
 
 function getNormalSelectedWorktree(): {
   projectId: string;
@@ -342,6 +352,7 @@ export function handleGlobalShortcutKeyDown(
       navigation.closePrPicker();
       return;
     }
+    if (blockedForShownTask('open-current-pr')) return;
     openCurrentWorktreePr();
     return;
   }
@@ -362,6 +373,7 @@ export function handleGlobalShortcutKeyDown(
       navigation.closeFileSearchPalette();
       return;
     }
+    if (blockedForShownTask('open-file-search-palette')) return;
     // The palette works for both surfaces: code worktrees (main page) and
     // cowork work entries (chat page) — the file index and openFileTab are
     // keyed by the same (projectId, worktreeId) selection either way.
@@ -432,7 +444,10 @@ export function handleGlobalShortcutKeyDown(
     // native-page equivalent is routed by the main process
     // (`main/browser/browser-shortcuts.ts`). Everywhere else the chord keeps
     // its App Advisor binding.
-    if (isBrowserSurfaceTarget(event.target)) {
+    if (
+      isBrowserSurfaceTarget(event.target) &&
+      !blockedForShownTask('focus-browser-address-bar')
+    ) {
       const browserId = getActiveBrowserId();
       if (browserId !== null) {
         requestBrowserUrlFocus(browserId);
@@ -465,7 +480,10 @@ export function handleGlobalShortcutKeyDown(
     // must sit inside the browser surface for the browser to win.
     if (isBrowserSurfaceTarget(event.target)) {
       const browserId = getActiveBrowserId();
-      if (browserId !== null) {
+      const blocked = blockedForShownTask(
+        isBackChord ? 'browser-history-back' : 'browser-history-forward',
+      );
+      if (browserId !== null && !blocked) {
         event.preventDefault();
         const store = useBrowserStore.getState();
         void (
@@ -707,7 +725,7 @@ export function handleGlobalShortcutKeyDown(
     (event.code === 'Backquote' || (!event.code && event.key === '`'))
   ) {
     const selection = getVisibleGridSelection();
-    if (selection) {
+    if (selection && !blockedForShownTask('open-terminal')) {
       event.preventDefault();
       const layoutKey = makeWorktreePanelKey(
         selection.projectId,

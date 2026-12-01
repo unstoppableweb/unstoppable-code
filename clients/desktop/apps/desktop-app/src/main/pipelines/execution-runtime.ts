@@ -643,12 +643,12 @@ async function resolveDesktopPipelineTarget(
     target: {
       scope: 'worktree',
       workspace_id: workspaceId,
-      worktree_id: record.id,
+      worktree_id: record.uuid,
       path: record.path,
       created: false,
     },
     projectId: workspaceId,
-    worktreeId: record.id,
+    worktreeId: record.uuid,
     repoPath: record.path,
   };
 }

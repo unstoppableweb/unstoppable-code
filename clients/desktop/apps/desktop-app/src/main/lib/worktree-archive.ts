@@ -9,6 +9,7 @@ import {
   type ArchiveFailureTelemetryOptions,
 } from './archive-failure-telemetry';
 import { WorktreeArchiveRefusedError } from './worktree-archive-refusal';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
   assertNoDestructiveRecovery,
   assertNoLegacyArchiveRecovery,
@@ -123,7 +124,7 @@ function archivedThisIncarnation(
 ): boolean {
   const original = manifest.originalWorktree;
   return (
-    original?.id === worktreeId &&
+    original?.uuid === worktreeId &&
     (expectedCreatedAt === undefined ||
       original.createdAt === expectedCreatedAt)
   );
@@ -450,7 +451,7 @@ async function archiveWorktreeTransition(
   const rows = await readWorkspaceWorktrees(workspaceId, {
     persistRemovalCleanup: false,
   });
-  const current = rows.find((worktree) => worktree.id === worktreeId);
+  const current = rows.find((worktree) => worktree.uuid === worktreeId);
   const resolveAttention = async (
     createdAt: string | undefined,
   ): Promise<void> => {
@@ -512,7 +513,7 @@ async function archiveWorktreeTransition(
   ) {
     throw new WorktreeArchiveRefusedError(
       'not-found',
-      `Worktree ${worktreeId} changed after archive was requested`,
+      `Worktree ${worktreeNameOf(current)} changed after archive was requested`,
     );
   }
 
@@ -704,7 +705,7 @@ export async function assertWorkspaceWorktreesHaveNoLegacyArchiveRecovery(
   for (const worktree of await readWorkspaceWorktrees(workspaceId, {
     persistRemovalCleanup: false,
   }))
-    await assertNoLegacyArchiveRecovery(workspaceId, worktree.id, {
+    await assertNoLegacyArchiveRecovery(workspaceId, worktree.uuid, {
       admitMissingCheckoutCapture: true,
       readOnly: true,
     });
@@ -726,7 +727,7 @@ export async function archiveWorkspaceWorktrees(
       await archiveWorktree(
         {
           workspaceId,
-          worktreeId: worktree.id,
+          worktreeId: worktree.uuid,
           source: 'workspace_delete',
           expectedKind: kind,
           expectedCreatedAt: worktree.createdAt,

@@ -131,6 +131,9 @@ export function useCopyToClipboard({
       if (timeoutRef.current !== null) {
         clearTimeout(timeoutRef.current);
         timeoutRef.current = null;
+        // The confirmation ends with its timer: a host kept mounted and
+        // hidden (a desktop Settings page) is shown again with this state.
+        setCopied(false);
       }
     };
   }, []);

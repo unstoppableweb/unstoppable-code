@@ -18,7 +18,16 @@ rows, including access modes and authority-only restrictions. Regenerate with
 `node scripts/core-daemon-census/renderer-relay-allowlist.mjs`; CI checks drift.
 The main renderer receives that set intersected with installed definitions and
 the negotiated manifest. App Advisor is narrowed to health, runtime events,
-and capability registration. Initialization and client leases stay host-owned.
+capability registration and the Bot registry reads (`core.bots.get` and
+`.list`, which name a Bot sender). The main renderer also reaches the
+person's Bot sidebar placement writes (BOTS-08), `core.bots.placement.update`
+(`pinnedToTop`, `showInSidebar`) and `core.bots.placement.pins.set`, under
+their own narrow grant `core.bots.placement.write`, and the person's
+Archive and Unarchive of a custom Bot (BOTS-56), `core.bots.archive` and
+`.unarchive`, under `core.bots.archive.write`, with the read
+`core.bots.archive.progress`. The generic
+`core.bots.create`, `.update`, `.pins.set` and `.delete` stay with trusted
+callers. Initialization and client leases stay host-owned.
 
 Requests and delivered frames have a 1 MiB cap. Each renderer connection has
 32 call slots, 16 streams, one pending pull per stream, and 30-second setup,

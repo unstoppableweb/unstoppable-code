@@ -290,7 +290,7 @@ export function useTaskReadyPipelineLauncher(): UseTaskReadyPipelineLauncherResu
 
       if (target.kind === 'worktree') {
         const worktreeExists = workspace.worktrees.some(
-          (worktree) => worktree.id === target.worktreeId,
+          (worktree) => worktree.uuid === target.worktreeId,
         );
         if (!worktreeExists) return null;
         let cwd: string;

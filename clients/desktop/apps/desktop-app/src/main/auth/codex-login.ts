@@ -340,6 +340,22 @@ export class CodexLoginManager {
     });
   }
 
+  /**
+   * The owning window is leaving the attempt, not cancelling it: one already
+   * checking its account, or holding a failed check, is left as it is (the
+   * check settles, or waits for Retry), since cancelling would abandon a
+   * sign-in that may have worked. Anything earlier is cancelled.
+   */
+  async leave(): Promise<CodexLoginState> {
+    if (
+      this.session &&
+      (this.state.phase === 'verifying' ||
+        this.state.phase === 'verification-failed')
+    )
+      return this.state;
+    return this.finish('cancelled');
+  }
+
   async finish(
     outcome: 'success' | 'cancelled' | 'failed',
   ): Promise<CodexLoginState> {

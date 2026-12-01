@@ -22,12 +22,10 @@ import {
   type ChatRenderTarget,
 } from '@/stores/chatStore';
 import type { TranscriptTurnSummary } from '@canopy/agent-transcript/transcript-storage';
-import {
-  displayMessageHasVisual,
-  visualOnlyDisplayMessage,
-} from '@canopy/desktop-shared/lib/display-message-visual';
+import { displayMessageHasVisual } from '@canopy/desktop-shared/lib/display-message-visual';
 import { collectTurnFiles } from '@canopy/desktop-shared/lib/turn-files';
-import { displayMessageHasSafetyDenial } from './safety-denial-placement';
+import { useBotProposalRows } from './bot-proposal-rows';
+import { collapsedTurnMessages } from './collapsed-turn-messages';
 import {
   computeTurnOutcomes,
   computeTurnSummary,
@@ -1411,6 +1409,8 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
     [finalMessages],
   );
 
+  // Bot proposals that wait for an answer keep their row (CAN-8163).
+  const keepsOwnRow = useBotProposalRows(chatId);
   const needsCollapsedMessages =
     group.isComplete &&
     (isCollapsed ||
@@ -1439,51 +1439,12 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
         .filter((question) => question.dismissedAt === undefined)
         .map((question) => question.requestId),
     );
-    // Keep the narrow final-message path when there are neither questions,
-    // visuals, nor safety notices. The WeakMap predicate avoids rescanning
-    // hidden blocks on updates.
-    if (
-      retainedQuestionIds.size === 0 &&
-      !group.assistantMessages.some(displayMessageHasVisual) &&
-      !group.assistantMessages.some(displayMessageHasSafetyDenial)
-    ) {
-      return retainedFinalMessages;
-    }
-    const finalIds = new Set(
-      retainedFinalMessages.map((message) => message.id),
+    return collapsedTurnMessages(
+      group.assistantMessages,
+      retainedFinalMessages,
+      retainedQuestionIds,
+      keepsOwnRow,
     );
-    return group.assistantMessages.flatMap((message) => {
-      if (finalIds.has(message.id)) return [message];
-      if (displayMessageHasVisual(message)) {
-        const visual = visualOnlyDisplayMessage(message);
-        if (!displayMessageHasSafetyDenial(message)) return [visual];
-        return [
-          {
-            ...message,
-            blocks: message.blocks.filter(
-              (block) =>
-                block.type === 'approval_safety_denied_info' ||
-                visual.blocks.includes(block),
-            ),
-          },
-        ];
-      }
-      // A safety notice explains why the turn went the way it did, so it
-      // stays visible when its denied tool row collapses away.
-      const blocks = message.blocks.filter(
-        (block) =>
-          block.type === 'approval_safety_denied_info' ||
-          (block.type === 'text' &&
-            block.asyncQuestion &&
-            retainedQuestionIds.has(block.asyncQuestion.requestId)),
-      );
-      if (blocks.length === 0) return [];
-      return [
-        blocks.length === message.blocks.length
-          ? message
-          : { ...message, blocks },
-      ];
-    });
   }, [
     needsCollapsedMessages,
     group.assistantMessages,
@@ -1491,6 +1452,7 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
     chatPendingQuestions,
     hasIntermediateContent,
     hasVisibleFinalContent,
+    keepsOwnRow,
   ]);
   const visibleMessages =
     !group.isComplete || !isCollapsed
@@ -1543,8 +1505,8 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
   // what it does. "Show only recent steps" also keeps the work on one line.
   const cleanGrouping = groupToolCalls || liveStepWindowEnabled;
   const cleanSegments = useMemo(
-    () => segmentCleanSteps(renderedVisibleMessages),
-    [renderedVisibleMessages],
+    () => segmentCleanSteps(renderedVisibleMessages, keepsOwnRow),
+    [renderedVisibleMessages, keepsOwnRow],
   );
   const renderMessageItem = (msg: DisplayMessage): JSX.Element => {
     // With the live step window a row can be part of a message, or a trimmed

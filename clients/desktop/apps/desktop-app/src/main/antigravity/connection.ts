@@ -16,15 +16,20 @@ import { getAntigravityRuntimeInstaller } from './runtime-installer';
 import { readPreferencesFileDetailed } from '../lib/preferences-store';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
-/** App-local consent only. Google's credential store is never changed here. */
-export async function isAntigravityConnectionEnabled(): Promise<boolean> {
+/** Undefined when the local connection preference could not be read. */
+export async function readAntigravityConnectionEnabled(): Promise<
+  boolean | undefined
+> {
   if (!isAntigravityHarnessEnabled()) return false;
   const { authority, preferences } = await readPreferencesFileDetailed();
-  return (
-    isAntigravityHarnessEnabled() &&
-    authority !== 'unreadable' &&
-    preferences.googleSubscriptionDisconnected !== true
-  );
+  if (!isAntigravityHarnessEnabled()) return false;
+  if (authority === 'unreadable') return undefined;
+  return preferences.googleSubscriptionDisconnected !== true;
+}
+
+/** App-local consent only. Google's credential store is never changed here. */
+export async function isAntigravityConnectionEnabled(): Promise<boolean> {
+  return (await readAntigravityConnectionEnabled()) === true;
 }
 
 const INSTALL_TIMEOUT_MS = 30 * 60_000;

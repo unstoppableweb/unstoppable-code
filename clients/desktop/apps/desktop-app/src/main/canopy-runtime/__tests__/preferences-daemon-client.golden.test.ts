@@ -61,7 +61,10 @@ import {
   type ConfigDocumentUpdateResult,
   type ConfigLegacyClientLocalGetResult,
 } from '@canopy/protocol/canopy-core/core';
+import { isDaemonPreferencesWriter } from '@canopy/core-runtime/node/preferences/daemon-writer-row';
 import type * as PreferencesStoreModule from '../../lib/preferences-store';
+import { PreferenceOutboxInUseError } from '../../lib/preference-outbox';
+import { createElectronDaemonHealth } from '../electron-daemon-health';
 import { getUsageDataPolicy } from '../../lib/usage-data-policy';
 import {
   selectDomainPreferences,
@@ -866,6 +869,8 @@ interface Session {
 function session(
   daemon: { current: Daemon },
   clientInstanceId: string,
+  /** As a daemon that refuses a document operation before running it. */
+  refuse?: (name: string) => CanopyClientError | null,
 ): Session {
   const calls: string[] = [];
   const acks: number[] = [];
@@ -886,6 +891,8 @@ function session(
     params: object,
   ): Promise<ConfigDocumentGetResult | ConfigLegacyClientLocalGetResult> {
     calls.push(name);
+    const refused = refuse?.(name);
+    if (refused) return Promise.reject(refused);
     const { queries } = daemon.current.handlers;
     return name === 'core.config.document.get'
       ? queries['core.config.document.get'](params, call())
@@ -914,6 +921,8 @@ function session(
       acks.push(cursor.sequence);
       return { acknowledgedCursor: cursor };
     }
+    const refused = refuse?.(name);
+    if (refused) throw refused;
     return daemon.current.handlers.instructions['core.config.document.update'](
       ConfigDocumentUpdateParamsSchema.parse(params),
       context(clientInstanceId, options?.metadata?.idempotencyKey),
@@ -1467,6 +1476,273 @@ describe('the daemon preferences client before it is selected (CAN-7991)', () =>
   });
 });
 
+describe('the daemon preferences client in the app, inside the outbox (CAN-8235)', () => {
+  /**
+   * Main's session getters, as `electron-daemon-access` serves them: `live`
+   * is the preferences session, `attempt` settles the first attach attempt
+   * and `reach` is a session reaching the daemon.
+   */
+  interface AppSessions {
+    readonly host: PreferencesStoreModule.DaemonPreferencesHost;
+    readonly health: ReturnType<typeof createElectronDaemonHealth>;
+    readonly ids: string[];
+    live: Session | null;
+    anotherBuild: boolean;
+    attempt(): void;
+    reach(): void;
+  }
+
+  function appSessions(): AppSessions {
+    const health = createElectronDaemonHealth({
+      warn: jest.fn(),
+      info: jest.fn(),
+    });
+    const reached = new Set<() => void>();
+    let attempt: () => void = () => undefined;
+    const attempted = new Promise<void>((resolve) => {
+      attempt = resolve;
+    });
+    const app: AppSessions = {
+      host: {
+        sessions: (
+          clientInstanceId: string,
+        ): Promise<PreferencesStoreModule.DaemonPreferenceSessions> => {
+          app.ids.push(clientInstanceId);
+          return Promise.resolve({
+            client: () => app.live?.client ?? null,
+            ownerClient: () => Promise.reject(new Error('no owner session')),
+            isAnotherBuild: () => app.anotherBuild,
+            attempted,
+            onReached: (listener: () => void) => {
+              reached.add(listener);
+              return () => {
+                reached.delete(listener);
+              };
+            },
+          });
+        },
+        health: () => Promise.resolve(health),
+      },
+      health,
+      ids: [],
+      live: null,
+      anotherBuild: false,
+      attempt: () => attempt(),
+      reach: () => {
+        for (const listener of reached) listener();
+      },
+    };
+    return app;
+  }
+
+  const refusal = (
+    kind: 'capability_unavailable' | 'permission_denied',
+  ): (() => CanopyClientError) => {
+    return () =>
+      new CanopyClientError({
+        kind,
+        message: 'The daemon does not serve the document.',
+        retry: { kind: 'never' },
+      });
+  };
+
+  it('holds saves until the first attach attempt, then drains, and holds another build’s refusal without a latch', async () => {
+    // Inert: the compiled rows keep preferences in process.
+    expect(isDaemonPreferencesWriter()).toBe(false);
+    const daemon = { current: startDaemon() };
+    await foreignWrite(daemon.current, { voiceDictationEnabled: false });
+    mockPreferencesFilePath = join(daemon.current.root, 'preferences.json');
+    const store = jest.requireActual<typeof PreferencesStoreModule>(
+      '../../lib/preferences-store',
+    );
+    const app = appSessions();
+    const opened: Session[] = [];
+    const open = (
+      refuse?: (name: string) => CanopyClientError | null,
+    ): Session => {
+      const next = session(daemon, app.ids[app.ids.length - 1], refuse);
+      opened.push(next);
+      return next;
+    };
+    let port = store.createDaemonOwnedDomainPreferences(app.host);
+    try {
+      // T37: a second outbox on the same file is refused.
+      expect(() =>
+        store.createDaemonOwnedDomainPreferences(appSessions().host),
+      ).toThrow(PreferenceOutboxInUseError);
+      await settle();
+      expect(app.ids).toEqual([
+        expect.stringMatching(/^electron-main:preferences:/),
+      ]);
+
+      // Before the first attach attempt: read from disk and held, and
+      // nothing shows or latches.
+      await expect(port.read('persisted')).resolves.toMatchObject({
+        voiceDictationEnabled: false,
+      });
+      await port.update(() => ({ fileAutoSave: true }), undefined, CALLER);
+      expect(port.pending()).toBe(1);
+      expect(app.health.isLatched()).toBe(false);
+
+      // The attempt settles with a session: the queue drains through it.
+      app.live = open();
+      app.attempt();
+      await until(() => port.pending() === 0);
+      await expect(
+        daemon.current.preferences.repository.read('persisted'),
+      ).resolves.toMatchObject({
+        voiceDictationEnabled: false,
+        fileAutoSave: true,
+      });
+
+      // Now a daemon that can't be reached shows the notice and latches,
+      // and a reach drains what it held.
+      app.live = null;
+      await port.update(
+        () => ({ worktreeSummaryEnabled: false }),
+        undefined,
+        CALLER,
+      );
+      expect(port.pending()).toBe(1);
+      expect(app.health.isLatched()).toBe(true);
+      app.health.observe({ kind: 'reached' });
+      app.live = open();
+      app.reach();
+      await until(() => port.pending() === 0);
+      await expect(
+        daemon.current.preferences.repository.read('persisted'),
+      ).resolves.toMatchObject({ worktreeSummaryEnabled: false });
+
+      // This build refusing the document stays a typed refusal, never held.
+      app.live = open(refusal('permission_denied'));
+      await expect(
+        port.update(() => ({ fileAutoSave: false }), undefined, CALLER),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      expect(port.pending()).toBe(0);
+
+      // Another build's refusal, either kind, is held with no latch.
+      app.anotherBuild = true;
+      const held = {
+        permission_denied: { fileAutoSave: false },
+        capability_unavailable: { voiceDictationEnabled: true },
+      } as const;
+      for (const kind of [
+        'permission_denied',
+        'capability_unavailable',
+      ] as const) {
+        app.live = open(refusal(kind));
+        await port.update(() => held[kind], undefined, CALLER);
+      }
+      expect(port.pending()).toBe(2);
+      expect(app.health.isLatched()).toBe(false);
+      expect(app.health.getStatus().state).toBe('ok');
+
+      // Restarted against it with a cold cache: read back from disk with the
+      // queue over it, still with no latch.
+      port.dispose();
+      port = store.createDaemonOwnedDomainPreferences(app.host);
+      await settle();
+      await expect(port.read('persisted')).resolves.toMatchObject({
+        fileAutoSave: false,
+        voiceDictationEnabled: true,
+        worktreeSummaryEnabled: false,
+      });
+      expect(port.pending()).toBe(2);
+      expect(app.health.isLatched()).toBe(false);
+
+      // This build's daemon is reached again: the held save drains.
+      app.anotherBuild = false;
+      app.live = open();
+      app.reach();
+      await until(() => port.pending() === 0);
+      await expect(
+        daemon.current.preferences.repository.read('persisted'),
+      ).resolves.toMatchObject({
+        fileAutoSave: false,
+        voiceDictationEnabled: true,
+      });
+    } finally {
+      port.dispose();
+      for (const each of opened) each.end();
+    }
+  });
+
+  it('holds a save a reached daemon defers, or no owner session takes, without a latch', async () => {
+    const daemon = { current: startDaemon() };
+    mockPreferencesFilePath = join(daemon.current.root, 'preferences.json');
+    const store = jest.requireActual<typeof PreferencesStoreModule>(
+      '../../lib/preferences-store',
+    );
+    const app = appSessions();
+    const opened: Session[] = [];
+    const open = (
+      refuse?: (name: string) => CanopyClientError | null,
+    ): Session => {
+      const next = session(daemon, app.ids[0], refuse);
+      opened.push(next);
+      return next;
+    };
+    // As the daemon's write latch answers until its load opens writes (CAN-8139).
+    const writesClosed = (name: string): CanopyClientError | null =>
+      name === 'core.config.document.update'
+        ? new CanopyClientError({
+            kind: 'unavailable',
+            message: 'Preferences are still loading.',
+            retry: { kind: 'same_request' },
+          })
+        : null;
+    let port = store.createDaemonOwnedDomainPreferences(app.host);
+    try {
+      await settle();
+      app.live = open(writesClosed);
+      app.attempt();
+      await settle();
+
+      // The daemon was reached: held, served from the overlay, never latched.
+      await port.update(() => ({ fileAutoSave: true }), undefined, CALLER);
+      expect(port.pending()).toBe(1);
+      await expect(port.read('persisted')).resolves.toMatchObject({
+        fileAutoSave: true,
+      });
+      expect(app.health.isLatched()).toBe(false);
+      expect(app.health.getStatus().state).toBe('ok');
+
+      // Writes open: the next reach drains it.
+      app.live = open();
+      app.reach();
+      await until(() => port.pending() === 0);
+
+      // This app isn't the daemon's owner: an owner save is held, unlatched.
+      await port.update(
+        () => ({ copilotVaultSelection: null }),
+        undefined,
+        INTERNAL,
+      );
+      expect(port.pending()).toBe(1);
+      expect(app.health.isLatched()).toBe(false);
+      expect(app.health.getStatus().state).toBe('ok');
+
+      // The consumer is on: restarted with no session at all, a read from
+      // disk does latch. The session goes before the restart: a port that
+      // reconnects over one loads the daemon's snapshot, and its reads are
+      // then served from that, not from disk.
+      port.dispose();
+      app.live = null;
+      port = store.createDaemonOwnedDomainPreferences(app.host);
+      await settle();
+      await expect(port.read('persisted')).resolves.toMatchObject({
+        fileAutoSave: true,
+        copilotVaultSelection: null,
+      });
+      expect(port.pending()).toBe(1);
+      expect(app.health.isLatched()).toBe(true);
+    } finally {
+      port.dispose();
+      for (const each of opened) each.end();
+    }
+  });
+});
+
 describe('the daemon preferences client keeps the stored record beside its projection (CAN-8045)', () => {
   const recordOf = (value: object): Record<string, unknown> => ({ ...value });
   /** The desktop codec over the daemon module's opaque records. */
@@ -1505,9 +1781,12 @@ describe('the daemon preferences client keeps the stored record beside its proje
   const SONNET = { model: 'sonnet', thinkingLevel: 'high' };
   const OPUS = { model: 'opus[1m]', thinkingLevel: 'high' };
   const OLLAMA = { model: 'ollama-qwen3-coder', thinkingLevel: 'high' };
+  // One default for new chats on every surface (Settings › Models,
+  // 2026-11-23): the default is stored and saved through the worktree keys,
+  // and the chat keys are its projection.
   const SAVED = {
-    defaultChatProvider: 'ollama',
-    defaultChatModelByProvider: {
+    defaultWorktreeProvider: 'ollama',
+    defaultWorktreeModelByProvider: {
       claude: SONNET,
       codex: { model: 'gpt-6.1-sol', thinkingLevel: 'high' },
       ollama: OLLAMA,
@@ -1541,7 +1820,7 @@ describe('the daemon preferences client keeps the stored record beside its proje
     return root;
   };
   const byProviderOf = (value: Stored): Record<string, unknown> => {
-    const byProvider = value.defaultChatModelByProvider;
+    const byProvider = value.defaultWorktreeModelByProvider;
     return isObject(byProvider) ? byProvider : {};
   };
   const savedOn = (root: string): Record<string, unknown> => {
@@ -1568,7 +1847,10 @@ describe('the daemon preferences client keeps the stored record beside its proje
 
     // As ChatTab saves one provider's default over Settings' persisted read.
     const chatTabSave = (settings: Stored) => (): Partial<Stored> => ({
-      defaultChatModelByProvider: { ...byProviderOf(settings), claude: OPUS },
+      defaultWorktreeModelByProvider: {
+        ...byProviderOf(settings),
+        claude: OPUS,
+      },
     });
     const change = await client.update(
       chatTabSave(await client.read('persisted')),
@@ -1576,6 +1858,8 @@ describe('the daemon preferences client keeps the stored record beside its proje
       CALLER,
     );
     expect(savedOn(daemon.current.root)).toMatchObject({
+      defaultWorktreeProvider: 'ollama',
+      defaultWorktreeModelByProvider: { claude: OPUS, ollama: OLLAMA },
       defaultChatProvider: 'ollama',
       defaultChatModelByProvider: { claude: OPUS, ollama: OLLAMA },
     });
@@ -1588,15 +1872,149 @@ describe('the daemon preferences client keeps the stored record beside its proje
 
     // The runtime view is projected here, with this client's live catalog.
     const projected = await client.read('runtime');
+    expect(projected.defaultWorktreeProvider).toBe('claude');
     expect(projected.defaultChatProvider).toBe('claude');
     expect(byProviderOf(projected).ollama).toBeNull();
-    expect(
-      (await client.readAuthority()).preferences.defaultChatModelByProvider,
-    ).toEqual(byProviderOf(projected));
+    expect(projected.defaultChatModelByProvider).toEqual(
+      byProviderOf(projected),
+    );
+    const authority = (await client.readAuthority()).preferences;
+    expect(authority.defaultWorktreeModelByProvider).toEqual(
+      byProviderOf(projected),
+    );
+    expect(authority.defaultChatModelByProvider).toEqual(
+      byProviderOf(projected),
+    );
     initOllamaModels([QWEN]);
     const discovered = await client.read('runtime');
+    expect(discovered.defaultWorktreeProvider).toBe('ollama');
     expect(discovered.defaultChatProvider).toBe('ollama');
     expect(byProviderOf(discovered).ollama).toEqual(OLLAMA);
+    expect(discovered.defaultChatModelByProvider).toEqual(
+      byProviderOf(discovered),
+    );
     client.dispose();
+  });
+
+  it('lists an undiscovered Ollama default as checking, unavailable once Ollama answers and gone once discovered, with no daemon event (CAN-8110)', async () => {
+    const daemon = { current: startDaemon(seeded(), desktopRecords) };
+    const connection = connect(daemon);
+    const client = createDaemonPreferencesClient<Stored>({
+      route: connection.route,
+      codec: daemon.current.preferences.codec,
+      paths: { document: '/data/preferences.json', lastGood: '/data/lg' },
+      log: { error: jest.fn() },
+    });
+    const store = jest.requireActual<typeof PreferencesStoreModule>(
+      '../../lib/preferences-store',
+    );
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    let ollamaAnswered = false;
+    store.setOllamaDiscoveryProbe(() => ollamaAnswered);
+    try {
+      initOllamaModels([]);
+      const stored = store.normalizePreferences(
+        await client.read('persisted'),
+        'persisted',
+      );
+      const calls = connection.calls.length;
+      const switched = {
+        key: 'defaultWorktreeProvider',
+        row: 'defaultModel',
+        storedModel: OLLAMA.model,
+        inUseModel: SONNET.model,
+      };
+      const nulled = {
+        key: 'defaultWorktreeModelByProvider.ollama',
+        row: 'defaultModel',
+        storedModel: OLLAMA.model,
+        inUseModel: null,
+      };
+
+      // What preferences:load serves as __modelFallbacks.
+      expect(store.modelFallbacksForRuntime(stored)).toEqual([
+        { ...switched, status: 'checking' },
+        { ...nulled, status: 'checking' },
+      ]);
+      ollamaAnswered = true;
+      expect(store.modelFallbacksForRuntime(stored)).toEqual([
+        { ...switched, status: 'unavailable' },
+        { ...nulled, status: 'unavailable' },
+      ]);
+      // The list and the view new chats start from agree.
+      expect(store.projectPreferencesForRuntime(stored)).toMatchObject({
+        defaultWorktreeProvider: 'claude',
+        defaultWorktreeModelByProvider: { ollama: null },
+      });
+      // One warning per change of an entry, none for a recomputed repeat
+      // (a registry broadcast that changes nothing).
+      store.invalidateRendererRuntimePreferencesCache();
+      store.modelFallbacksForRuntime(stored);
+      expect(warn).toHaveBeenCalledTimes(4);
+
+      initOllamaModels([QWEN]);
+      // As the model registry broadcast that follows discovery does.
+      store.invalidateRendererRuntimePreferencesCache();
+      expect(store.modelFallbacksForRuntime(stored)).toEqual([]);
+      expect(store.projectPreferencesForRuntime(stored)).toMatchObject({
+        defaultWorktreeProvider: 'ollama',
+        defaultWorktreeModelByProvider: { ollama: OLLAMA },
+      });
+      expect(connection.calls).toHaveLength(calls);
+      expect(warn).toHaveBeenCalledTimes(4);
+    } finally {
+      store.setOllamaDiscoveryProbe(() => false);
+      warn.mockRestore();
+      client.dispose();
+    }
+  });
+
+  it('serves the list on preferences:load in both views, beside the runtime view it describes (CAN-8110)', async () => {
+    mockPreferencesFilePath = join(seeded(), 'preferences.json');
+    const store = jest.requireActual<typeof PreferencesStoreModule>(
+      '../../lib/preferences-store',
+    );
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    store.setOllamaDiscoveryProbe(() => true);
+    try {
+      initOllamaModels([]);
+      store.invalidateRendererPreferencesCache();
+      const runtime = await store.readPreferencesFileForRenderer();
+      const persisted = await store.readPreferencesFileForRenderer({
+        view: 'persisted',
+      });
+      const listed = [
+        {
+          key: 'defaultWorktreeProvider',
+          row: 'defaultModel',
+          storedModel: OLLAMA.model,
+          inUseModel: SONNET.model,
+          status: 'unavailable',
+        },
+        {
+          key: 'defaultWorktreeModelByProvider.ollama',
+          row: 'defaultModel',
+          storedModel: OLLAMA.model,
+          inUseModel: null,
+          status: 'unavailable',
+        },
+      ];
+      expect(runtime.defaultWorktreeProvider).toBe('claude');
+      expect(runtime.__modelFallbacks).toEqual(listed);
+      expect(persisted.defaultWorktreeProvider).toBe('ollama');
+      expect(persisted.__modelFallbacks).toEqual(listed);
+
+      // A registry broadcast after discovery drops the projection; the next
+      // load lists nothing, beside the view that now runs the local default.
+      initOllamaModels([QWEN]);
+      store.invalidateRendererRuntimePreferencesCache();
+      const discovered = await store.readPreferencesFileForRenderer();
+      expect(discovered.defaultWorktreeProvider).toBe('ollama');
+      expect(discovered.__modelFallbacks).toEqual([]);
+    } finally {
+      store.setOllamaDiscoveryProbe(() => false);
+      store.invalidateRendererPreferencesCache();
+      warn.mockRestore();
+    }
   });
 });

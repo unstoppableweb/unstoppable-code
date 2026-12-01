@@ -1,14 +1,16 @@
-import type {
-  RemoteTerminals,
-  TerminalAttachment,
-  TerminalAttachmentRequest,
-  TerminalCreateRequest,
-  TerminalKillAllOptions,
-  TerminalRestoreRequest,
-  TerminalWorktreeScope,
-  WorkerTerminalEvent,
-  WorkerTerminalEventListener,
-  WorkerTerminalPort,
+import {
+  TERMINAL_OUTPUT_INTERRUPTION_DETECTION_TAIL_CHARS,
+  terminalOutputIndicatesUserInterruptedTurn,
+  type RemoteTerminals,
+  type TerminalAttachment,
+  type TerminalAttachmentRequest,
+  type TerminalCreateRequest,
+  type TerminalKillAllOptions,
+  type TerminalRestoreRequest,
+  type TerminalWorktreeScope,
+  type WorkerTerminalEvent,
+  type WorkerTerminalEventListener,
+  type WorkerTerminalPort,
 } from '@canopy/core-runtime/node/terminal';
 import type {
   TerminalAttachResponse,
@@ -32,8 +34,62 @@ export class RoutedWorkerTerminal implements WorkerTerminalPort {
 
   private readonly listeners = new Set<WorkerTerminalEventListener>();
 
+  /**
+   * In-process terminals that produced output this lifetime, each with the
+   * recent output of a Claude terminal, read for its interrupt line (Q-D),
+   * or `null` for any other kind.
+   */
+  private readonly inProcessOutput = new Map<string, string | null>();
+
   public constructor(private readonly engine: WorkerTerminalPort) {
-    engine.setEventSink((event) => this.emit(event));
+    engine.setEventSink((event) => this.emitInProcess(event));
+  }
+
+  /**
+   * The engine's events, with the byte-free status daemon terminals report
+   * from `worker.terminal.events` (CAN-8071), read here from the output
+   * main already holds, so no consumer reads output bytes for status.
+   */
+  private emitInProcess(event: WorkerTerminalEvent): void {
+    this.emit(event);
+    if (event.type === 'exit') {
+      this.inProcessOutput.delete(event.payload.terminalId);
+      return;
+    }
+    if (event.type !== 'output' || event.payload.data.length === 0) return;
+    const { projectId, worktreeId, terminalId } = event.payload;
+    const target = { projectId, worktreeId, terminalId };
+    let tail = this.inProcessOutput.get(terminalId);
+    if (tail === undefined) {
+      const kind = this.engine.get(terminalId)?.kind;
+      tail = kind === 'claude-code' || kind === 'claude-worker' ? '' : null;
+      this.inProcessOutput.set(terminalId, tail);
+      this.emit({ type: 'firstOutput', payload: target });
+    }
+    // No `outputProgress`: windows read in-process output from main's relay.
+    if (tail === null) return;
+    const next =
+      `${tail}${Buffer.from(event.payload.data).toString('utf8')}`.slice(
+        -TERMINAL_OUTPUT_INTERRUPTION_DETECTION_TAIL_CHARS,
+      );
+    if (!terminalOutputIndicatesUserInterruptedTurn(next)) {
+      this.inProcessOutput.set(terminalId, next);
+      return;
+    }
+    // Once per match, as the daemon's host reports it: a repaint matches again.
+    this.inProcessOutput.set(terminalId, '');
+    this.emit({ type: 'interruptHint', payload: target });
+  }
+
+  /** Whether a live terminal has produced output, without reading it. */
+  public hasOutput(terminalId: string): boolean {
+    const daemon = this.inDaemon(terminalId);
+    if (daemon) return daemon.hasOutput(terminalId);
+    // An in-process terminal's replay window is main's own memory.
+    return (
+      this.inProcessOutput.has(terminalId) ||
+      Boolean(this.engine.replayText(terminalId))
+    );
   }
 
   /** Daemon terminals, once the route first places one. */

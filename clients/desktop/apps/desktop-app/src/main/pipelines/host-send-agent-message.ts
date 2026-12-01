@@ -478,6 +478,7 @@ async function resolveExistingChatOverride(
   target: SendTarget,
   chatId: string,
   settings: SendAgentMessageSettings,
+  unattended: boolean,
 ): Promise<ExistingChatOverride> {
   const [chatService, turn] = await Promise.all([
     import('../services/chat-service'),
@@ -505,6 +506,7 @@ async function resolveExistingChatOverride(
       { projectId: target.tabsProjectId, worktreeId: target.taskId, chatId },
       tab,
       {
+        approvalCompatibleDefault: unattended,
         ...(settings.model !== undefined ? { model: settings.model } : {}),
         ...(modelConfig ? { modelConfig } : {}),
         ...(settings.planMode !== undefined
@@ -678,6 +680,7 @@ interface NewChatModel {
 async function resolveNewChatModel(
   settings: SendAgentMessageSettings,
   target: SendTarget,
+  unattended: boolean,
 ): Promise<NewChatModel> {
   if (settings.model === undefined) return {};
   const known = resolveKnownModel(settings.model);
@@ -692,6 +695,7 @@ async function resolveNewChatModel(
       model = await pinInheritingAgentToDestination(
         known,
         target.kind === 'bot' ? target.tabsProjectId : target.id,
+        unattended ? { approvalCompatibleDefault: true } : undefined,
       );
     } catch (error) {
       throw validation(messageOf(error));
@@ -721,20 +725,32 @@ async function resolveNewChatModel(
  */
 async function resolveDefaultRuntime(
   target: SendTarget,
+  unattended: boolean,
 ): Promise<NewChatModel | undefined> {
   const [{ readPreferencesFile }, lanes] = await Promise.all([
     import('../lib/preferences-store'),
     import('../lib/default-model-lane-resolver'),
   ]);
   const preferences = await readPreferencesFile();
+  const scope =
+    target.kind === 'project' && target.workspaceType === 'cowork'
+      ? 'chat'
+      : 'worktree';
   const model =
     target.kind === 'bot'
-      ? await lanes.resolveAppAdvisorDefaultModel(preferences)
+      ? (
+          await (
+            await import('../agents/agent-default-model')
+          ).resolveBotChatStartSelection(preferences, target.tabsProjectId)
+        ).model
       : (
           await lanes.resolveOptionalLaneAwareDefaultSelection(
             preferences,
-            target.workspaceType === 'cowork' ? 'chat' : 'worktree',
+            scope,
             { workspaceId: target.id },
+            unattended
+              ? lanes.approvalCompatibleDefaultProvider(preferences, scope)
+              : undefined,
           )
         ).selection?.model;
   if (model === undefined) return undefined;
@@ -884,10 +900,16 @@ async function automationRunDispatch(
   const { initiator } = caller;
   if (initiator?.kind !== 'automation') return {};
   const packageOverlay = await automationPackageOverlay(caller, target);
-  const { ownedPipelineSendSharedConnectionWrites } =
-    await import('../automations/owned-pipeline-writes');
+  const {
+    ownedPipelineSendArtifactRepublishAutomationId,
+    ownedPipelineSendSharedConnectionWrites,
+  } = await import('../automations/owned-pipeline-writes');
   const sharedConnectionWrites =
     await ownedPipelineSendSharedConnectionWrites(caller);
+  // CAN-8019: the same conditions hand the step's turn the trusted
+  // republish context.
+  const artifactRepublishAutomationId =
+    await ownedPipelineSendArtifactRepublishAutomationId(caller);
   return {
     automationDispatch: {
       version: 1,
@@ -896,6 +918,9 @@ async function automationRunDispatch(
       executionContext: caller.executionContext ?? 'personal',
       ...(packageOverlay ? { packageOverlay } : {}),
       ...(sharedConnectionWrites ? { sharedConnectionWrites } : {}),
+      ...(artifactRepublishAutomationId
+        ? { artifactRepublishAutomationId }
+        : {}),
     },
   };
 }
@@ -948,11 +973,17 @@ async function containAttachmentPaths(
   // folders, else the worktree's.
   const { resolveAgentAttachmentsDir } =
     await import('../lib/agent-attachments');
+  const folder = resolveAgentAttachmentsDir(
+    target.tabsProjectId,
+    target.taskId,
+  );
+  // A custom Bot's folder sits in its own home (CAN-7410): its entry guard
+  // runs first.
+  const { guardBotEntry } = await import('../bots/bot-entry-guard');
+  await guardBotEntry(target.tabsProjectId, [folder]);
   let root: string;
   try {
-    root = await realpath(
-      resolveAgentAttachmentsDir(target.tabsProjectId, target.taskId),
-    );
+    root = await realpath(folder);
   } catch {
     throw validation(ATTACHMENT_PATHS_MESSAGE);
   }
@@ -1144,6 +1175,7 @@ async function resolveSend(
       target,
       target.chatId,
       settings,
+      automation,
     );
     prompt = await resolvePromptText(
       inputs,
@@ -1171,7 +1203,7 @@ async function resolveSend(
       });
     };
   } else {
-    const named = await resolveNewChatModel(settings, target);
+    const named = await resolveNewChatModel(settings, target, automation);
     // With no model, the default model decides what a plugin reference binds
     // to and, in a run an automation started, whether a Claude interface mode
     // and Ultra fast apply (CAN-5479).
@@ -1181,7 +1213,7 @@ async function resolveSend(
         (automation &&
           (settings.interfaceMode !== undefined ||
             settings.speed === 'ultrafast')))
-        ? await resolveDefaultRuntime(target)
+        ? await resolveDefaultRuntime(target, automation)
         : undefined;
     const runtime = named.providerType !== undefined ? named : defaults;
     prompt = await resolvePromptText(inputs, workspace, {

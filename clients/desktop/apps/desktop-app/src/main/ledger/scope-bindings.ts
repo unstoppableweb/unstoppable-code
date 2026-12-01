@@ -4,6 +4,12 @@ import {
   type LedgerContainer,
   type LedgerGlobalOwner,
 } from '@canopy/protocol/canopy-core';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
+import {
+  worktreeIdForSavedReference,
+  worktreeSavedReferences,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { isWorktreeUuid } from '@canopy/protocol/uuid';
 import { readWorkEntriesFile } from '../lib/cowork-work-entries-file';
 import { getWorkspaceWorktreeCreatedAt } from '../lib/workspace-persistence';
 import {
@@ -57,7 +63,13 @@ export interface LedgerScopeBindingsOptions {
 function containerIds(container: LedgerContainer): [string, string] {
   switch (container.kind) {
     case 'code_worktree':
-      return [container.workspaceId, container.worktreeId];
+      return [
+        container.workspaceId,
+        worktreeIdForSavedReference(
+          container.workspaceId,
+          container.worktreeId,
+        ),
+      ];
     case 'cowork_entry':
       return [container.workspaceId, container.entryId];
     case 'advisor_entry':
@@ -65,6 +77,44 @@ function containerIds(container: LedgerContainer): [string, string] {
     case 'global':
       return ['global', ledgerGlobalOwnerKey(container.owner)];
   }
+}
+
+/** Ordered aliases to try when a saved owner names a code worktree. */
+export function worktreeSavedReferencesForContainer(
+  container: LedgerContainer,
+): readonly string[] | undefined {
+  if (container.kind !== 'code_worktree') return undefined;
+  const worktreeId = worktreeIdForSavedReference(
+    container.workspaceId,
+    container.worktreeId,
+  );
+  return worktreeSavedReferences(container.workspaceId, worktreeId);
+}
+
+/**
+ * Ordered aliases to try for a container incarnation. A worktree created
+ * before UUID IDs is keyed by its name while no row lists it, and a scope
+ * bound since the switch is under the UUID that name derives, as its
+ * version 1 row reads.
+ */
+export function worktreeSavedReferencesForIncarnation(incarnation: {
+  readonly container: LedgerContainer;
+  readonly containerCreatedAt: string;
+}): readonly string[] | undefined {
+  const { container, containerCreatedAt } = incarnation;
+  const references = worktreeSavedReferencesForContainer(container);
+  if (
+    references === undefined ||
+    container.kind !== 'code_worktree' ||
+    isWorktreeUuid(container.worktreeId)
+  )
+    return references;
+  const derived = deriveWorktreeUuid(
+    container.workspaceId,
+    container.worktreeId,
+    containerCreatedAt,
+  );
+  return references.includes(derived) ? references : [...references, derived];
 }
 
 /**
@@ -228,9 +278,11 @@ export class LedgerScopeBindings {
     container: LedgerContainer,
     containerCreatedAt: string,
   ): Promise<LedgerBoundScope | null> {
-    const scope = await this.options
-      .store()
-      .findScope({ container, containerCreatedAt });
+    const scope = await this.options.store().findScope({
+      container,
+      containerCreatedAt,
+      worktreeSavedReferences: worktreeSavedReferencesForContainer(container),
+    });
     return scope === null ? null : toBoundScope(scope);
   }
 
@@ -246,6 +298,7 @@ export class LedgerScopeBindings {
       container,
       containerCreatedAt,
       accountId,
+      worktreeSavedReferences: worktreeSavedReferencesForContainer(container),
     });
     return toBoundScope(scope);
   }
@@ -361,9 +414,12 @@ export async function resolveArchivedLedgerContainerCreatedAt(
   container: LedgerContainer,
   store: Pick<LedgerStoreClient, 'findContainerScopes'>,
 ): Promise<string | null> {
-  const archived = (await store.findContainerScopes(container)).filter(
-    (scope) => scope.lifecycleState === 'archived',
-  );
+  const archived = (
+    await store.findContainerScopes({
+      container,
+      worktreeSavedReferences: worktreeSavedReferencesForContainer(container),
+    })
+  ).filter((scope) => scope.lifecycleState === 'archived');
   const [only] = archived;
   return archived.length === 1 && only !== undefined
     ? only.containerCreatedAt

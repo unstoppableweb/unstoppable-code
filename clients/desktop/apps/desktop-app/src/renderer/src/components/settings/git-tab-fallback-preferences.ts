@@ -2,6 +2,7 @@ import { DEFAULT_MERGE_QUEUE_AGENT_HANDLING } from '@canopy/desktop-shared/types
 import { GLOBAL_FOCUS_SHORTCUT_DEFAULT_ACCELERATOR } from '@canopy/desktop-shared/lib/global-shortcut-accelerator';
 import {
   createDefaultApprovalDefaults,
+  createDefaultTaskModelChoices,
   DEFAULT_CLAUDE_SESSION_IDLE_TIMEOUT_MINUTES,
   DEFAULT_CODEX_APP_SERVER_IDLE_TIMEOUT_MINUTES,
   DEFAULT_CODEX_MODEL,
@@ -83,6 +84,7 @@ export function createGitTabFailedLoadPreferences(): PreferencesData {
       codex: { model: DEFAULT_CODEX_MODEL, thinkingLevel: 'high' },
       ollama: null,
     },
+    taskModels: createDefaultTaskModelChoices(),
     approvalDefaults: createDefaultApprovalDefaults(),
     claudeModAdmissions: [],
     claudeModsDisabled: false,

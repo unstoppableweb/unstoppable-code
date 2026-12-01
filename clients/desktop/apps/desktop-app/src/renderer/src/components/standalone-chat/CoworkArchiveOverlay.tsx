@@ -21,6 +21,7 @@ import { useShallow } from 'zustand/react/shallow';
 import type { StandaloneChatMeta } from '@canopy/desktop-shared/types';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
+import { useActiveBotProjectId } from '@/lib/bots/active-bot';
 import {
   selectArchivedOverviewWorkspaceForSurface,
   selectArchivedViewerForSurface,
@@ -28,6 +29,7 @@ import {
 } from './coworkArchiveOverlayState';
 import { StandaloneArchiveViewer } from '@/components/standalone-chat/StandaloneArchiveViewer';
 import { ArchivedContainerView } from '@/components/archive/ArchivedContainerView';
+import { MoreWorktreesOverviewPage } from '../archive/MoreWorktreesOverviewPage';
 import { ArchivedContainersOverviewPage } from '@/components/archive/ArchivedContainersOverviewPage';
 import { CloudArchivedTasksPage } from '@/cloud-chats/CloudArchivedTasksPage';
 import { isWebCoreScope } from '@/lib/chat-authority';
@@ -66,8 +68,12 @@ export function CoworkArchiveOverlay({
   // Gate on the OWNING WORKSPACE (synchronously known), never on the loaded
   // summary: waiting for summaries delays the open, and a consumed summary
   // mid-restore would drop the overlay early and flash the underlying grid.
+  // The app-advisor surface shows the shown Bot's archive (BOTS-09).
+  const shownBotProjectId = useActiveBotProjectId();
   const archivedEntryViewer = useArchivedContainersStore(
-    useShallow((s) => selectArchivedViewerForSurface(s.viewer, surface)),
+    useShallow((s) =>
+      selectArchivedViewerForSurface(s.viewer, surface, shownBotProjectId),
+    ),
   );
   const closeArchivedViewerToOverview = useArchivedContainersStore(
     (s) => s.closeViewerToOverview,
@@ -78,7 +84,11 @@ export function CoworkArchiveOverlay({
   // Overview page for this surface's workspaces; same ownership gate as the
   // container viewer above.
   const archivedOverviewWorkspaceId = useArchivedContainersStore((s) =>
-    selectArchivedOverviewWorkspaceForSurface(s.overview, surface),
+    selectArchivedOverviewWorkspaceForSurface(
+      s.overview,
+      surface,
+      shownBotProjectId,
+    ),
   );
   const archiveOverlayChatId = useStandaloneChatStore(
     (s) => s.archiveOverlayChatId,
@@ -174,10 +184,18 @@ export function CoworkArchiveOverlay({
             projectId={archivedOverviewWorkspaceId}
             onClose={closeArchivedOverview}
           />
-        ) : (
+        ) : surface === 'app-advisor' ? (
           <ArchivedContainersOverviewPage
             workspaceId={archivedOverviewWorkspaceId}
             surface={surface}
+            onClose={closeArchivedOverview}
+          />
+        ) : (
+          // A chat project's More page is the code projects' one: its
+          // earlier, archived and deleted chats in one place.
+          <MoreWorktreesOverviewPage
+            key={archivedOverviewWorkspaceId}
+            workspaceId={archivedOverviewWorkspaceId}
             onClose={closeArchivedOverview}
           />
         )}

@@ -12,12 +12,9 @@ import {
   type WorkspaceRepoData,
 } from '@canopy/desktop-shared/types';
 import { scheduleCodeGraphBuild } from './code-graph-scheduler';
+import { resolveMemberCheckoutPath } from './member-checkout-path';
 import { getCurrentBranch } from './git';
-import {
-  getWorkspaceWorktreeDir,
-  getWorkspaceWorktreeRepoDir,
-  getWorkspaceWorktreeReposDir,
-} from './paths';
+import { getWorkspaceWorktreeDir, getWorkspaceWorktreeReposDir } from './paths';
 import { runDesktopScript } from './script-execution';
 import type { WorkerScriptContext } from '@canopy/protocol/canopy-core';
 import {
@@ -441,10 +438,11 @@ export function startWorkspaceRepoSetupAndDiscovery(params: {
           params.workspaceId,
           params.worktreeId,
         );
-        const repoPath = getWorkspaceWorktreeRepoDir(
+        const repoPath = await resolveMemberCheckoutPath(
           params.workspaceId,
           params.worktreeId,
           params.repo.id,
+          async () => (await readWorkspaceConfig(params.workspaceId)).repos,
         );
         await runRepoSetupScript(
           params.workspaceId,
@@ -557,7 +555,8 @@ export function startWorkspaceWorktreePostCreateSetup(
  * return every started script's result.
  *
  * Order: `before-setup` (its failure stops later phases), then every
- * repository's `setup` concurrently (all started repositories settle; a
+ * repository's `setup` concurrently, except that members sharing a checkout
+ * run in turn (all started repositories settle; a
  * rejected repository becomes a `failed` result with exit code 1), then
  * `after-setup`. Results are listed in that order with repositories in
  * configured order. Discovery and code-graph work still run only while the
@@ -650,43 +649,66 @@ export function runWorkspaceWorktreePostCreateSetup(
         }
 
         const startedRepoScripts = new Map<string, WorktreeSetupScriptRef>();
-        const repoOutcomes = await Promise.allSettled(
-          params.repos.map(async (repo) => {
-            const repoPath = getWorkspaceWorktreeRepoDir(
-              params.workspaceId,
-              params.worktreeId,
-              repo.id,
-            );
-            assertWorkspaceTargetRuntimeStartAllowed(
-              params.workspaceId,
-              params.worktreeId,
-            );
-            await mkdir(dirname(repoPath), { recursive: true });
-            return runRepoSetupScript(
-              params.workspaceId,
-              params.worktreeId,
-              repo,
-              workspaceRootPath,
-              repoPath,
-              defaultTimeoutSeconds,
-              params.getWindow,
-              tracker,
-              (ref) => {
-                startedRepoScripts.set(repo.id, ref);
-              },
-            );
+        let configuredRepos: Promise<readonly WorkspaceRepoData[]> | undefined;
+        const readConfiguredRepos = (): Promise<readonly WorkspaceRepoData[]> =>
+          (configuredRepos ??= readWorkspaceConfig(params.workspaceId).then(
+            (config) => config.repos,
+          ));
+        // Members sharing a repository share one checkout: their setups run in
+        // turn there, so two installs never race in one folder.
+        const reposByCheckout = new Map<string, WorkspaceRepoData[]>();
+        for (const repo of params.repos) {
+          const repoPath = await resolveMemberCheckoutPath(
+            params.workspaceId,
+            params.worktreeId,
+            repo.id,
+            readConfiguredRepos,
+          );
+          const members = reposByCheckout.get(repoPath);
+          if (members) members.push(repo);
+          else reposByCheckout.set(repoPath, [repo]);
+        }
+        const repoOutcomes = new Map<
+          WorkspaceRepoData,
+          PromiseSettledResult<WorktreeSetupScriptResult | null>
+        >();
+        await Promise.all(
+          Array.from(reposByCheckout, async ([repoPath, members]) => {
+            for (const repo of members) {
+              const [outcome] = await Promise.allSettled([
+                (async (): Promise<WorktreeSetupScriptResult | null> => {
+                  assertWorkspaceTargetRuntimeStartAllowed(
+                    params.workspaceId,
+                    params.worktreeId,
+                  );
+                  await mkdir(dirname(repoPath), { recursive: true });
+                  return runRepoSetupScript(
+                    params.workspaceId,
+                    params.worktreeId,
+                    repo,
+                    workspaceRootPath,
+                    repoPath,
+                    defaultTimeoutSeconds,
+                    params.getWindow,
+                    tracker,
+                    (ref) => {
+                      startedRepoScripts.set(repo.id, ref);
+                    },
+                  );
+                })(),
+              ]);
+              repoOutcomes.set(repo, outcome);
+            }
           }),
         );
-        repoOutcomes.forEach((outcome, index) => {
+        for (const repo of params.repos) {
+          const outcome = repoOutcomes.get(repo);
+          if (!outcome) continue;
           if (outcome.status === 'fulfilled') {
             if (outcome.value) {
               scripts.push(outcome.value);
             }
-            return;
-          }
-          const repo = params.repos[index];
-          if (!repo) {
-            return;
+            continue;
           }
           scripts.push(
             buildRejectedRepoSetupResult(
@@ -695,7 +717,7 @@ export function runWorkspaceWorktreePostCreateSetup(
               tracker,
             ),
           );
-        });
+        }
 
         const afterSetupScripts = await resolveWorkspaceRootScripts(
           params.workspaceId,

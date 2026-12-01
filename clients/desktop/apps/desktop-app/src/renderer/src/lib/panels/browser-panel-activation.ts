@@ -7,9 +7,14 @@
  * - an already-bound panel for that id anywhere in the worktree's layout
  *   family is selected and focused for user requests, or left in place for
  *   background agent requests;
- * - otherwise a bound Browser panel is added adjacent to the origin chat
- *   (existing side group holding files/browsers, else a right split of the
- *   origin chat's group), else in the active group. A `'content-panel'`
+ * - otherwise a bound Browser panel is added for the chat that owns it: the
+ *   origin chat, or for a popup or new tab the chat of the page that opened
+ *   it, beside that page. It goes in Minimal mode's Side Panel, or adjacent
+ *   to the owning chat (existing side group holding files/browsers, else a
+ *   right split of that chat's group). Background agent requests never fall
+ *   back to a group that holds chat tabs, which would show the page in every
+ *   chat; the active group is the last resort only when nothing else can
+ *   hold it. A `'content-panel'`
  *   request (a script's dev-server `Open`) instead lands where a pipeline run
  *   opened from the Activity list does: the most recently used chat group,
  *   never the group of the control that was clicked, and the panel is then
@@ -33,13 +38,21 @@
  */
 import { subscribeBrowserPanelActivation } from '@/lib/browserPanelActivation';
 import { isInAppBrowserAvailable } from '@/lib/remote-control/in-app-browser-availability';
+import { isBrowserPageCovered } from '@/lib/browserNativeOverlay';
 import type { BrowserPanelActivationTarget } from '@/lib/browserPanelActivation';
+import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
+import { isMainContentCoveredByAppAdvisorDock } from '@/stores/appAdvisorDockCover';
+import { useNavigationStore } from '@/stores/navigationStore';
+import { useSidebarPageHandoffStore } from '@/stores/sidebarPageHandoffStore';
 import { selectBrowserHandoff, useBrowserStore } from '@/stores/browserStore';
 import {
   findPanelByInstanceKey,
   getPanelInstanceKey,
+  isAuxPanelLayoutKey,
   makeWorktreePanelKey,
   usePanelLayoutStore,
+  type PanelInstanceLocation,
+  type WorktreePanelLayout,
 } from '@/stores/panelLayoutStore';
 import { browserPanelIdFor } from './browser-panel-identity';
 import { revealPanel } from './panel-reveal';
@@ -191,6 +204,105 @@ function selectActiveBrowser(
     .setActiveBrowser(projectId, worktreeId, browserId);
 }
 
+/** Layouts a mounted panel grid shows, counted by grid. */
+const shownLayouts = new Map<string, number>();
+
+/**
+ * Marks `layoutKey` as shown while a panel grid renders it on screen.
+ * Returns the function that unmarks it when the grid is covered or unmounts.
+ */
+export function registerShownPanelLayout(layoutKey: string): () => void {
+  shownLayouts.set(layoutKey, (shownLayouts.get(layoutKey) ?? 0) + 1);
+  let released = false;
+  return (): void => {
+    if (released) return;
+    released = true;
+    const count = shownLayouts.get(layoutKey) ?? 0;
+    if (count <= 1) shownLayouts.delete(layoutKey);
+    else shownLayouts.set(layoutKey, count - 1);
+  };
+}
+
+/** The chat that owns the tab at `location` (see `panel-chat-scope`). */
+function panelChatScope(
+  location: PanelInstanceLocation | null,
+): string | undefined {
+  if (location === null) return undefined;
+  const layout = usePanelLayoutStore.getState().layouts[location.layoutKey];
+  return layout?.groups[location.groupId]?.tabs.find(
+    (tab) => tab.panelId === location.panelId,
+  )?.chatScope;
+}
+
+/**
+ * Whether the panel at `location` is on screen: its group's tab, in a layout
+ * a mounted panel grid shows (the worktree, chat page, Orchestrator or shared
+ * container the person is looking at), in a group that is neither collapsed
+ * nor behind another group's maximize or a dialog. While Settings or another page
+ * covers the main shell (Project Settings), no grid is on screen; while the docked Orchestrator
+ * covers the main content, only its own grid is.
+ */
+function isShownPanel(location: PanelInstanceLocation): boolean {
+  if (!shownLayouts.has(location.layoutKey)) return false;
+  if (
+    useNavigationStore.getState().settingsOpen ||
+    useSidebarPageHandoffStore.getState().coversMainShell
+  ) {
+    return false;
+  }
+  if (
+    isMainContentCoveredByAppAdvisorDock() &&
+    !location.layoutKey.startsWith(`${APP_ADVISOR_PROJECT_ID}/`)
+  ) {
+    return false;
+  }
+  const layout = usePanelLayoutStore.getState().layouts[location.layoutKey];
+  const group = layout?.groups[location.groupId];
+  const browserId = group?.tabs.find((tab) => tab.panelId === location.panelId)
+    ?.instance?.browserId;
+  return (
+    layout !== undefined &&
+    group?.activePanelId === location.panelId &&
+    (browserId === undefined || !isBrowserPageCovered(browserId)) &&
+    group.collapsed === undefined &&
+    (layout.maximizedGroupId === null ||
+      layout.maximizedGroupId === location.groupId)
+  );
+}
+
+/** Whether this browser's tab is on screen (see {@link isShownPanel}). */
+export function isBrowserPanelShown(
+  projectId: string,
+  worktreeId: string,
+  browserId: string,
+): boolean {
+  const location = findPanelByInstanceKey(
+    makeWorktreePanelKey(projectId, worktreeId),
+    getPanelInstanceKey({ kind: 'browser', instance: { browserId } }),
+  );
+  return location !== null && isShownPanel(location);
+}
+
+/**
+ * The most recently used group with tabs, none of them a chat. An empty
+ * group is never used: a page that fails to open would take it with it.
+ */
+function pickChatFreeGroupId(layout: WorktreePanelLayout): string | null {
+  for (const groupId of new Set([
+    ...layout.mruGroupIds,
+    ...Object.keys(layout.groups),
+  ])) {
+    const group = layout.groups[groupId];
+    if (
+      group !== undefined &&
+      group.tabs.length > 0 &&
+      !group.tabs.some((tab) => tab.kind === 'chat')
+    )
+      return groupId;
+  }
+  return null;
+}
+
 function activateTarget(
   target: BrowserPanelActivationTarget,
 ): 'unavailable' | 'activated' | 'failed' {
@@ -198,7 +310,23 @@ function activateTarget(
     return 'failed';
   }
   const { projectId, worktreeId, browserId, originChatTabId } = target;
-  const shouldFocus = target.focus !== false;
+  const worktreeKey = makeWorktreePanelKey(projectId, worktreeId);
+  // A page opened from another page belongs to the opener's chat and opens
+  // beside it, never in whichever chat happens to be selected.
+  const opener =
+    target.openerBrowserId === undefined
+      ? null
+      : findPanelByInstanceKey(
+          worktreeKey,
+          getPanelInstanceKey({
+            kind: 'browser',
+            instance: { browserId: target.openerBrowserId },
+          }),
+        );
+  // A popup takes focus only from the page on screen. One from a page out of
+  // view (another chat's, or behind a chat) opens in the background.
+  const shouldFocus =
+    target.focus !== false && (opener === null || isShownPanel(opener));
   const preserveSelection =
     target.preserveSelection === true ||
     (!shouldFocus &&
@@ -209,13 +337,11 @@ function activateTarget(
       ) !== null);
   const contentPlacement = target.placement === 'content-panel';
   const focusedElement =
-    !shouldFocus &&
     typeof document !== 'undefined' &&
     typeof HTMLElement !== 'undefined' &&
     document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null;
-  const worktreeKey = makeWorktreePanelKey(projectId, worktreeId);
   const store = usePanelLayoutStore.getState();
   if (store.layouts[worktreeKey] === undefined) {
     return 'unavailable'; // Layout not available yet — caller queues.
@@ -227,22 +353,46 @@ function activateTarget(
   });
   const existing = findPanelByInstanceKey(worktreeKey, instanceKey);
   if (existing !== null) {
-    if (shouldFocus && contentPlacement) {
-      // Never moved: shown where it is, like an already-open pipeline run.
+    if (shouldFocus) {
+      // Never moved: shown where it is, like an already-open pipeline run,
+      // out from behind another group's maximize.
       revealPanel(existing);
-    } else if (shouldFocus) {
-      store.ensureGroupExpanded(existing.layoutKey, existing.groupId);
-      store.selectTab(existing.layoutKey, existing.groupId, existing.panelId);
-      store.focusGroup(existing.layoutKey, existing.groupId);
     }
     selectActiveBrowser(projectId, worktreeId, browserId, shouldFocus);
     return 'activated';
   }
 
-  // Retain the origin even when its chat is popped out. The main layout
+  const requestedOwner = originChatTabId ?? panelChatScope(opener);
+  const origin =
+    requestedOwner === undefined
+      ? null
+      : findPanelByInstanceKey(worktreeKey, `chat:${requestedOwner}`);
+  // A person opening a link for a chat no window shows (an archived chat's
+  // transcript) gets it in the selected chat, where they can see it. An
+  // agent's page, and a page opened by another page, stays with its chat.
+  const selectedChatTabId =
+    store.layouts[worktreeKey]?.chatScope?.activeChatTabId;
+  // A link the person opens from a chat that isn't selected (popped out
+  // included) opens where they are, as a page of the selected chat, as before
+  // chat ownership.
+  const linkForAnotherChat =
+    shouldFocus &&
+    opener === null &&
+    origin !== null &&
+    requestedOwner !== selectedChatTabId;
+  const ownerChatTabId =
+    (origin === null && shouldFocus && opener === null) || linkForAnotherChat
+      ? undefined
+      : requestedOwner;
+  // Retain the owner even when its chat is popped out. The main layout
   // shows its content while that chat cannot be selected in this window.
+  // A popup from a page of no chat belongs to no chat either.
   const chatScope =
-    originChatTabId === undefined ? {} : { chatScope: originChatTabId };
+    ownerChatTabId !== undefined
+      ? { chatScope: ownerChatTabId }
+      : opener !== null
+        ? { chatScope: null }
+        : {};
   const addTo = (layoutKey: string, groupId: string): string | null =>
     usePanelLayoutStore.getState().addTab(layoutKey, groupId, 'browser', {
       panelId: browserPanelIdFor(browserId),
@@ -255,61 +405,85 @@ function activateTarget(
       ...(shouldFocus ? {} : { activate: false }),
       ...chatScope,
     });
-
-  let added: string | null = null;
-  let addedLayoutKey = worktreeKey;
-  let addedGroupId: string | null = null;
-  if (getWorkspaceLayoutMode(worktreeKey) === 'minimal') {
+  // Browser pages can't be hosted in a popped-out chat's window, so they
+  // stay in this one.
+  const chatHere =
+    origin !== null &&
+    ownerChatTabId !== undefined &&
+    !isAuxPanelLayoutKey(origin.layoutKey)
+      ? origin
+      : null;
+  const placeIn = (
+    layoutKey: string,
+    groupId: string,
+  ): PanelInstanceLocation | null => {
+    const panelId = addTo(layoutKey, groupId);
+    return panelId === null ? null : { layoutKey, groupId, panelId };
+  };
+  /** Places the tab in a new group right of `anchorGroupId`, keeping focus. */
+  const placeInSplitRightOf = (
+    layoutKey: string,
+    anchorGroupId: string,
+  ): PanelInstanceLocation | null => {
+    const layout = usePanelLayoutStore.getState().layouts[layoutKey];
+    const created = createChatSiblingGroupToRight(layoutKey, anchorGroupId, {
+      activate: shouldFocus,
+    });
+    if (layout === undefined || created === null) return null;
+    const placed = placeIn(layoutKey, created.groupId);
+    if (placed === null) {
+      rollbackCreatedChatSiblingGroup(layoutKey, created);
+      return null;
+    }
+    if (!shouldFocus && layout.activeGroupId !== null) {
+      usePanelLayoutStore
+        .getState()
+        .focusGroup(layoutKey, layout.activeGroupId);
+      if (focusedElement?.isConnected)
+        focusedElement.focus({ preventScroll: true });
+    }
+    return placed;
+  };
+  const placeInMinimalSidePanel = (): PanelInstanceLocation | null => {
     const extrasGroupId = ensureMinimalDestination(worktreeKey, 'browser');
-    if (extrasGroupId !== null) {
-      added = addTo(worktreeKey, extrasGroupId);
-      addedGroupId = extrasGroupId;
-      if (added !== null) removeMinimalDestinationProbe(worktreeKey, 'side');
-    }
-  }
-  if (added === null && originChatTabId !== undefined) {
-    const origin = findPanelByInstanceKey(
-      worktreeKey,
-      `chat:${originChatTabId}`,
-    );
-    if (origin !== null) {
-      const layout = usePanelLayoutStore.getState().layouts[origin.layoutKey];
-      if (layout) {
-        // Reuse the existing non-chat file/browser sibling before splitting.
-        const sideGroupId = pickReusableChatSiblingGroupId(
-          layout,
-          origin.groupId,
-        );
-        if (sideGroupId !== null) {
-          added = addTo(origin.layoutKey, sideGroupId);
-          addedLayoutKey = origin.layoutKey;
-          addedGroupId = sideGroupId;
-        }
-        if (added === null && !preserveSelection) {
-          const created = createChatSiblingGroupToRight(
-            origin.layoutKey,
-            origin.groupId,
-          );
-          if (created !== null) {
-            added = addTo(origin.layoutKey, created.groupId);
-            addedLayoutKey = origin.layoutKey;
-            addedGroupId = created.groupId;
-            if (added === null) {
-              rollbackCreatedChatSiblingGroup(origin.layoutKey, created);
-            } else if (!shouldFocus && layout.activeGroupId !== null) {
-              usePanelLayoutStore
-                .getState()
-                .focusGroup(origin.layoutKey, layout.activeGroupId);
-              if (focusedElement?.isConnected)
-                focusedElement.focus({ preventScroll: true });
-            }
-          }
-        }
-      }
-    }
-  }
-
-  if (added === null) {
+    if (extrasGroupId === null) return null;
+    const placed = placeIn(worktreeKey, extrasGroupId);
+    if (placed !== null) removeMinimalDestinationProbe(worktreeKey, 'side');
+    return placed;
+  };
+  const placeBesideChat = (
+    chat: PanelInstanceLocation,
+  ): PanelInstanceLocation | null => {
+    const layout = usePanelLayoutStore.getState().layouts[chat.layoutKey];
+    if (layout === undefined) return null;
+    // Reuse the existing non-chat file/browser sibling before splitting.
+    // Work the person isn't looking at never splits here: it tries every
+    // group without chats first (`placeAwayFromChats`).
+    const sideGroupId = pickReusableChatSiblingGroupId(layout, chat.groupId);
+    const reused =
+      sideGroupId === null ? null : placeIn(chat.layoutKey, sideGroupId);
+    if (reused !== null || preserveSelection || !shouldFocus) return reused;
+    return placeInSplitRightOf(chat.layoutKey, chat.groupId);
+  };
+  /**
+   * Background work never lands among the chats themselves:
+   * a group that holds chat tabs shows every tab, whichever chat it belongs to.
+   */
+  const placeAwayFromChats = (): PanelInstanceLocation | null => {
+    const layout = usePanelLayoutStore.getState().layouts[worktreeKey];
+    if (layout === undefined) return null;
+    const chatFreeGroupId =
+      pickReusableChatSiblingGroupId(layout, chatHere?.groupId ?? '') ??
+      pickChatFreeGroupId(layout);
+    if (chatFreeGroupId !== null) return placeIn(worktreeKey, chatFreeGroupId);
+    // A background split doesn't take focus or end a maximize, so it is
+    // still the place for background work when only chat groups exist.
+    const anchorGroupId = chatHere?.groupId ?? layout.activeGroupId;
+    return anchorGroupId === null
+      ? null
+      : placeInSplitRightOf(worktreeKey, anchorGroupId);
+  };
+  const placeInDefaultGroup = (): PanelInstanceLocation | null => {
     const layout = usePanelLayoutStore.getState().layouts[worktreeKey];
     const groupId =
       layout === undefined
@@ -317,26 +491,45 @@ function activateTarget(
         : contentPlacement
           ? pickContentTargetGroupId(layout)
           : layout.activeGroupId;
-    if (groupId !== null) {
-      added = addTo(worktreeKey, groupId);
-      addedLayoutKey = worktreeKey;
-      addedGroupId = groupId;
-    }
-  }
+    return groupId === null ? null : placeIn(worktreeKey, groupId);
+  };
 
-  if (added !== null) {
-    if (shouldFocus && contentPlacement && addedGroupId !== null) {
+  // A popup the person is looking at opens beside its opener, even in a
+  // group that holds chats: it shows where they clicked, like the opener
+  // itself, which that group's tab strip also shows in every chat. A
+  // background popup never joins its opener among the chats.
+  const openerGroupHoldsChats =
+    opener !== null &&
+    (usePanelLayoutStore
+      .getState()
+      .layouts[
+        opener.layoutKey
+      ]?.groups[opener.groupId]?.tabs.some((tab) => tab.kind === 'chat') ??
+      false);
+  let placed =
+    opener === null || (!shouldFocus && openerGroupHoldsChats)
+      ? null
+      : placeIn(opener.layoutKey, opener.groupId);
+  if (placed === null && getWorkspaceLayoutMode(worktreeKey) === 'minimal') {
+    placed = placeInMinimalSidePanel();
+  }
+  if (placed === null && chatHere !== null) placed = placeBesideChat(chatHere);
+  if (placed === null && !shouldFocus) placed = placeAwayFromChats();
+  placed ??= placeInDefaultGroup();
+
+  if (placed !== null) {
+    if (shouldFocus && contentPlacement) {
       // A new tab can land behind a maximized sibling or in a collapsed
       // group; surface it the same way a placed pipeline run is.
-      revealPanel({
-        layoutKey: addedLayoutKey,
-        groupId: addedGroupId,
-        panelId: added,
-      });
+      revealPanel(placed);
     }
-    selectActiveBrowser(projectId, worktreeId, browserId, shouldFocus);
+    // A popup from a page out of view doesn't become the active browser:
+    // commands that name no browser keep acting on the page on screen.
+    if (shouldFocus || opener === null) {
+      selectActiveBrowser(projectId, worktreeId, browserId, shouldFocus);
+    }
   }
-  return added !== null ? 'activated' : 'failed';
+  return placed !== null ? 'activated' : 'failed';
 }
 
 function handleActivation(target: BrowserPanelActivationTarget): void {
@@ -462,6 +655,7 @@ export function resetBrowserPanelActivationForTests(): void {
   unsubscribeLayouts = null;
   installed = false;
   pendingActivations.clear();
+  shownLayouts.clear();
   queuedTargets.clear();
   releaseByTarget.clear();
   for (const timeout of Array.from(queuedTargetTimeouts.values())) {

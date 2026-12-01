@@ -53,7 +53,10 @@ export function ItemMetaInfo({
 }): JSX.Element {
   const branchLabel =
     origin !== undefined
-      ? isDefaultWorktreeBranchName(origin.branchName, origin.worktreeId)
+      ? isDefaultWorktreeBranchName(
+          origin.branchName,
+          origin.worktreeName ?? '',
+        )
         ? DEFAULT_WORKTREE_DISPLAY_NAME
         : origin.branchName
       : null;

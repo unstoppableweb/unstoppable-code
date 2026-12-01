@@ -9,6 +9,11 @@ import {
   runCloudCoworkFirstOpen,
 } from './cloud-cowork-first-open-scenario.mjs';
 import {
+  prepareSharedArtifactPublish,
+  runSharedArtifactPublish,
+  setupSharedArtifactPublish,
+} from './shared-artifact-publish-scenario.mjs';
+import {
   measureProjectsRetention,
   prepareProjectsRetention,
   runProjectsRetention,
@@ -30,6 +35,10 @@ import {
 import { perfettoTraceEvents } from './perfetto-trace.mjs';
 import { w5StoreScenarios } from './w5-store-scenario.mjs';
 import { attachmentsScenarios } from './attachments-scenario.mjs';
+import {
+  TURN_CARDS_SHARING_SCENARIO,
+  turnCardsSharingScenarios,
+} from './turn-cards-sharing-scenario.mjs';
 import {
   padRetainedWorktreeRow,
   retainedIdleRates,
@@ -90,6 +99,7 @@ import {
   scopeResidencyWorktreeIds,
   seedScopeResidencyFixture,
 } from './scope-residency-fixture.mjs';
+import { DEMO_WORKTREE_ID, seededWorktreeId } from './seeded-worktree-ids.mjs';
 import { seedStressTranscript } from '../electron/stress-transcript-fixture.mjs';
 import { seedWorktreeRecoveryFixture } from '../electron/seeders/worktreeRecoveryFixture.mjs';
 import {
@@ -207,7 +217,10 @@ import {
 } from './diagnostics.mjs';
 import { prepareGitAttributionCapture } from './git-attribution.mjs';
 import { assessCodexSubagentThreadRouting } from './mixed-provider-validation.mjs';
-import { captureScenarioFailure } from './scenario-failure-diagnostics.mjs';
+import {
+  captureScenarioFailure,
+  createPerformanceLaunchObserver,
+} from './scenario-failure-diagnostics.mjs';
 import {
   LEDGER_FIXTURE_COWORK_ID,
   ledgerFixtureSearches,
@@ -216,6 +229,14 @@ import {
   seedLedgerFixture,
 } from './ledger-fixture.mjs';
 import { seedCostIndexAudit } from './cost-index-fixture.mjs';
+import {
+  STREAM_TYPING_COMPLETION_TEXT,
+  STREAM_TYPING_MARKER,
+  STREAM_TYPING_PROMPT,
+  streamTypingStepText,
+  streamTypingToolCall,
+  streamTypingTurn,
+} from './stream-typing-turn.mjs';
 import { measureAppQuit, scenarioWithQuit } from './quit-latency.mjs';
 import { performanceScenarioStatus } from './scenario-status.mjs';
 import { settlePerformanceScenario } from './smoke-acceptance.mjs';
@@ -229,7 +250,7 @@ const PERF_REPO_ROOT = path.resolve(
 
 const WORKSPACE_ID = 'demo-ts-pnpm-vite';
 const WORKSPACE_NAME = 'TypeScript pnpm Vite';
-const WORKTREE_ID = 'demo-main';
+const WORKTREE_ID = DEMO_WORKTREE_ID;
 const WORKTREE_BRANCH = 'demo-main';
 const VIEWPORT = { width: 1400, height: 900 };
 const PAINT_TIMEOUT_MS = 10_000;
@@ -1043,6 +1064,29 @@ export function seedWorkspace(userDataDir, apps = ['ts-pnpm-vite']) {
   return seed;
 }
 
+const PREEXISTING_WORKTREE_CREATED_AT_MS = Date.parse(
+  '2026-07-01T12:00:00.000Z',
+);
+
+function preexistingWorktreeName(index) {
+  return `perf-existing-${String(index).padStart(3, '0')}`;
+}
+
+function preexistingWorktreeCreatedAt(index) {
+  return new Date(
+    PREEXISTING_WORKTREE_CREATED_AT_MS + index * 1_000,
+  ).toISOString();
+}
+
+function preexistingWorktreeUuid(index) {
+  const name = preexistingWorktreeName(index);
+  return seededWorktreeId(
+    WORKSPACE_ID,
+    name,
+    preexistingWorktreeCreatedAt(index),
+  );
+}
+
 function seedPreexistingWorktrees(
   userDataDir,
   requestedCount,
@@ -1059,8 +1103,7 @@ function seedPreexistingWorktrees(
   const existingCount = persisted.worktrees.length;
 
   for (let index = existingCount; index < requestedCount; index += 1) {
-    const ordinal = String(index).padStart(3, '0');
-    const id = `perf-existing-${ordinal}`;
+    const id = preexistingWorktreeName(index);
     const worktreePath = path.join(workspaceDir, 'worktrees', id);
     execFileSync(
       'git',
@@ -1079,9 +1122,7 @@ function seedPreexistingWorktrees(
     persisted.worktrees.push({
       id,
       branchName: id,
-      createdAt: new Date(
-        Date.parse('2026-07-01T12:00:00.000Z') + index * 1_000,
-      ).toISOString(),
+      createdAt: preexistingWorktreeCreatedAt(index),
       trackedBaseBranch: 'main',
     });
   }
@@ -1367,7 +1408,7 @@ function prepareCodeGraphConcurrency(userDataDir, config) {
     .slice(0, config.codeGraphBuildWorktrees)
     .map((worktree) => {
       const worktreePath =
-        worktree.id === WORKTREE_ID
+        worktree.id === WORKTREE_BRANCH
           ? mainWorktreePath
           : path.join(workspaceDir, 'worktrees', worktree.id);
       generateCodeGraphFixture(
@@ -1375,7 +1416,8 @@ function prepareCodeGraphConcurrency(userDataDir, config) {
         config.codeGraphFixtureFilesPerWorktree,
       );
       return {
-        id: worktree.id,
+        id: seededWorktreeId(WORKSPACE_ID, worktree.id, worktree.createdAt),
+        storageKey: worktree.id,
         branchName: worktree.branchName,
         worktreePath,
       };
@@ -1388,7 +1430,7 @@ function prepareCodeGraphConcurrency(userDataDir, config) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [{ id: 'code-graph-probe-chat', title: 'Code Graph Probe' }],
   });
@@ -1619,7 +1661,7 @@ function prepareFileExplorer(userDataDir, config) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [
       { id: 'file-explorer-performance-chat', title: 'Explorer Performance' },
@@ -1980,7 +2022,7 @@ function seedLoadedUiState(userDataDir, config) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: Array.from({ length: config.loadedChatTabs }, (_, index) => ({
       id: `loaded-chat-${index + 1}`,
@@ -2246,7 +2288,7 @@ function preparePluginPicker(userDataDir, config) {
   const seededChat = seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [
       {
@@ -2527,7 +2569,7 @@ function prepareMenuSurfaces(userDataDir, config) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [
       {
@@ -3249,7 +3291,12 @@ function sourceWorktreeContainers(userDataDir) {
     const persisted = JSON.parse(readFileSync(worktreesPath, 'utf8'));
     return persisted.worktrees.map((worktree) => ({
       workspaceId: workspace.id,
-      worktreeId: worktree.id,
+      worktreeId: seededWorktreeId(
+        workspace.id,
+        worktree.id,
+        worktree.createdAt,
+      ),
+      worktreeStorageKey: worktree.id,
       branchName: worktree.branchName,
       cowork: false,
     }));
@@ -3286,6 +3333,7 @@ function seedPowerUserState(userDataDir, config, coworkIds) {
       ...entries.map((entry) => ({
         workspaceId,
         worktreeId: entry.id,
+        worktreeStorageKey: entry.id,
         branchName: entry.id,
         cowork: true,
       })),
@@ -3304,6 +3352,7 @@ function seedPowerUserState(userDataDir, config, coworkIds) {
     containers.push({
       workspaceId: coworkIds[index % coworkIds.length],
       worktreeId: `power-retained-entry-${index + 1}`,
+      worktreeStorageKey: `power-retained-entry-${index + 1}`,
       branchName: `power-retained-entry-${index + 1}`,
       cowork: true,
       retained: true,
@@ -3333,7 +3382,7 @@ function seedPowerUserState(userDataDir, config, coworkIds) {
       seedWorktreeChat({
         userDataDir,
         workspaceId: container.workspaceId,
-        worktreeId: container.worktreeId,
+        worktreeId: container.worktreeStorageKey,
         providerType: 'claude',
         tabs,
         activeTabId: tabs[0].id,
@@ -3349,7 +3398,7 @@ function seedPowerUserState(userDataDir, config, coworkIds) {
       'workspaces',
       container.workspaceId,
       'worktree-data',
-      container.worktreeId,
+      container.worktreeStorageKey,
       'panel-layout.json',
     );
     mkdirSync(path.dirname(layoutPath), { recursive: true });
@@ -3370,7 +3419,10 @@ function seedPowerUserState(userDataDir, config, coworkIds) {
       target: {
         kind: 'worktree_pipeline',
         projectId: firstContainer.workspaceId,
-        worktreeId: firstContainer.worktreeId,
+        // A saved watcher holds the legacy name: a build without UUID IDs
+        // matches it directly and one with them resolves it as a saved
+        // reference, so matched runs do the same watcher work.
+        worktreeId: firstContainer.worktreeStorageKey,
         executionId: `history-execution-${String((index % config.powerUserPipelineExecutions) + 1).padStart(5, '0')}`,
         workspaceName: 'Power User Workspace',
         worktreeBranchName: firstContainer.branchName,
@@ -3484,10 +3536,15 @@ function seedPowerUserState(userDataDir, config, coworkIds) {
   seedPluginPickerPlugins(userDataDir, 600);
   seedPluginPickerSkills(userDataDir, 82);
   seedPluginPickerMcpServers(userDataDir, 7);
-  const pipeline = seedPipelineHistoryState(userDataDir, {
-    pipelineHistoryExecutions: config.powerUserPipelineExecutions,
-    pipelineHistoryTotalBytes: config.powerUserPipelineTotalBytes,
-  });
+  const pipeline = seedPipelineHistoryState(
+    userDataDir,
+    {
+      pipelineHistoryExecutions: config.powerUserPipelineExecutions,
+      pipelineHistoryTotalBytes: config.powerUserPipelineTotalBytes,
+    },
+    // Saved under the legacy name, like the watchers above that target them.
+    { selectedWorktreeId: WORKTREE_BRANCH },
+  );
   const actualPipelineStateFiles = readdirSync(
     path.join(userDataDir, 'pipeline-executions'),
   ).filter((file) => file.endsWith('.json')).length;
@@ -4842,6 +4899,11 @@ function defaultCoworkNavigationIndexes(entryCount, requestedIterations) {
   );
 }
 
+// Version 2: the shared selection, tab-switch and typing probes run only on
+// chats inside the cap. Every record of these scenarios carries it, a paint
+// timeout included, and comparisons reject a pair recorded at another one.
+const DEFAULT_COWORK_WORKLOAD_VERSION = 2;
+
 async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
   await openMainPage(page);
   // CAN-2363 lifted the catch-all out of the project list into the top-level
@@ -4854,58 +4916,151 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
   if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
     await toggle.click();
   }
-  // Reveal every entry: the section caps itself at a handful, and a capped
-  // list measures none of the cost this scenario exists to measure.
+  // A build either expands the capped section in place (Show all, as
+  // develop did before the More page) or sends the rest to the project's
+  // More page. The comparison runs this driver against both builds, so take
+  // whichever control the build renders and run its own path, each under its
+  // own metric. `isVisible()` resolves immediately, and the cowork entry list
+  // arrives over IPC after the row mounts, so wait for one of the controls:
+  // a cold run could otherwise measure a list that is still in flight. Every
+  // fixture that runs this scenario seeds 50+ entries, so one is expected.
   const showAll = page.getByTestId(
     `sidebar-cowork-project-${DEFAULT_COWORK_WORKSPACE_ID}-show-all`,
   );
-  // `isVisible()` resolves immediately; the cowork entry list arrives over
-  // IPC after the row mounts, so a cold run can read `false` while it is
-  // still in flight and then measure the five-row capped list — the same
-  // "reported metrics from a state it never reached" failure fixed above.
-  // Every fixture that runs this scenario seeds 50+ entries, so the control
-  // is always expected.
-  await showAll.waitFor({ state: 'visible', timeout: 30_000 });
-  await showAll.click();
-  // Let the freshly revealed rows mount and paint. Without this their mount
-  // cost lands inside the scroll measurement below and is reported as scroll
-  // latency, which is not what the probe is for.
-  await nextPaint(page);
-
-  // Scroll the rail with the whole list revealed. Selecting entries never
-  // exercised the scroll path, so the cost of a long sidebar — sticky
-  // geometry, masks, clips, anything recomputed per frame — went unmeasured
-  // by this scenario even when it was not erroring out.
-  await recordResponsiveTask(
-    tasks,
-    'scroll_cowork_sidebar',
-    async () => {
-      const rail = page.getByTestId('sidebar-scroll-container');
-      const box = await rail.boundingBox();
-      // Returning here would bank a fast, zero-work "success" for a rail that
-      // never rendered. Fail the scenario instead.
-      expect(box).not.toBeNull();
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-      for (let step = 0; step < 24; step += 1) {
-        await page.mouse.wheel(0, 320);
-      }
-      for (let step = 0; step < 24; step += 1) {
-        await page.mouse.wheel(0, -320);
-      }
-      await rail.evaluate(
-        () =>
-          new Promise((resolve) => {
-            requestAnimationFrame(() => requestAnimationFrame(resolve));
-          }),
-      );
-    },
-    { entryCount: fixture.entryCount },
-    config.responsivenessBudgetMs,
+  const moreRow = page.getByTestId(
+    `sidebar-cowork-project-${DEFAULT_COWORK_WORKSPACE_ID}-archived-link`,
   );
+  await showAll.or(moreRow).first().waitFor({
+    state: 'visible',
+    timeout: 30_000,
+  });
+  const expandsInPlace = await showAll.isVisible();
+  // The chats inside the cap, which every build selects the same way: a
+  // sidebar click. Read before Show all expands the list.
+  const inCapEntryIds = new Set(
+    await page
+      .locator('[data-testid^="sidebar-work-entry-"]')
+      .evaluateAll((rows) =>
+        rows.map((row) =>
+          (row.getAttribute('data-testid') ?? '').slice(
+            'sidebar-work-entry-'.length,
+          ),
+        ),
+      ),
+  );
+  // Show all is clicked only once the shared selections are timed, so every
+  // build selects them with the same capped list mounted.
+  let expanded = false;
+  const expandList = async () => {
+    if (!expandsInPlace || expanded) return;
+    await showAll.click();
+    expanded = true;
+    // Let the rows mount and paint. Without this their mount cost lands
+    // inside the next measurement, which is not what it measures.
+    await nextPaint(page);
+  };
 
+  // Scroll the long list. Selecting entries never exercised the scroll path,
+  // so the cost of a long list (masks, clips, anything recomputed per frame)
+  // went unmeasured. It runs after the selection timings: opening the More
+  // page loads a chat, and a probe that ran first would leave the shared
+  // selection starting warm on one build only.
+  const scrollLongList = async () => {
+    await expandList();
+    if (expandsInPlace) {
+      // The whole list is in the rail. Chat navigation left it scrolled to
+      // the last row it opened, so start from the top: a pass from near the
+      // end would time a scroll that barely moves.
+      const rail = page.getByTestId('sidebar-scroll-container');
+      await rail.evaluate((element) => {
+        element.scrollTop = 0;
+      });
+      await nextPaint(page);
+      await recordResponsiveTask(
+        tasks,
+        'scroll_cowork_sidebar',
+        async () => {
+          const box = await rail.boundingBox();
+          // Returning here would bank a fast, zero-work "success" for a rail
+          // that never rendered. Fail the scenario instead.
+          expect(box).not.toBeNull();
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          for (let step = 0; step < 24; step += 1) {
+            await page.mouse.wheel(0, 320);
+          }
+          await expect
+            .poll(() => rail.evaluate((element) => element.scrollTop))
+            .toBeGreaterThan(0);
+          for (let step = 0; step < 24; step += 1) {
+            await page.mouse.wheel(0, -320);
+          }
+          // Bounded: a stalled renderer is recorded as unresponsive.
+          await nextPaint(page);
+        },
+        // Only builds that expand Chats in place take this path.
+        { entryCount: fixture.entryCount, diagnostic: true },
+        config.responsivenessBudgetMs,
+      );
+    } else {
+      // The rail shows only the capped rows and does not scroll in this
+      // fixture; every seeded chat past the cap is an Earlier card on the
+      // project's More page, so that is the list scrolled here.
+      await moreRow.click({ timeout: 30_000 });
+      const morePage = page.getByTestId('more-worktrees-page');
+      await morePage.waitFor({ state: 'visible', timeout: 30_000 });
+      await page
+        .locator('[data-testid^="more-worktrees-earlier-"]')
+        .first()
+        .waitFor({ state: 'visible', timeout: 30_000 });
+      await nextPaint(page);
+      // A page that fits needs no scrolling: timing it would bank a zero-work
+      // "success". Every fixture seeds 50+ chats, so it must overflow.
+      const moreOverflow = await morePage.evaluate(
+        (element) => element.scrollHeight - element.clientHeight,
+      );
+      expect(moreOverflow).toBeGreaterThan(0);
+      await recordResponsiveTask(
+        tasks,
+        'scroll_cowork_more_page',
+        async () => {
+          const box = await morePage.boundingBox();
+          expect(box).not.toBeNull();
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          for (let step = 0; step < 24; step += 1) {
+            await page.mouse.wheel(0, 320);
+          }
+          await expect
+            .poll(() => morePage.evaluate((element) => element.scrollTop))
+            .toBeGreaterThan(0);
+          for (let step = 0; step < 24; step += 1) {
+            await page.mouse.wheel(0, -320);
+          }
+          // Bounded: a stalled renderer is recorded as unresponsive.
+          await nextPaint(page);
+        },
+        {
+          entryCount: fixture.entryCount,
+          overflowPx: moreOverflow,
+          // Only builds with a More page take this path.
+          diagnostic: true,
+        },
+        config.responsivenessBudgetMs,
+      );
+      await page.getByTestId('more-worktrees-back').click({ timeout: 30_000 });
+      await morePage.waitFor({ state: 'hidden', timeout: 30_000 });
+    }
+  };
+
+  // Chats inside the cap first: they are the shared measurements, and the
+  // route-specific ones that follow change the list (Show all) or open
+  // another page.
   const navigationIndexes = defaultCoworkNavigationIndexes(
     fixture.entryCount,
     config.navigationIterations,
+  ).toSorted(
+    (a, b) =>
+      Number(!inCapEntryIds.has(fixture.entryIds[a])) -
+      Number(!inCapEntryIds.has(fixture.entryIds[b])),
   );
   let chatSelections = 0;
   let typingProbes = 0;
@@ -4914,21 +5069,76 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
     const entryId = fixture.entryIds[entryIndex];
     const ordinal = coworkEntryOrdinal(entryIndex);
     const row = page.getByTestId(`sidebar-work-entry-${entryId}`);
-    await recordResponsiveTask(
-      tasks,
-      'select_cowork_work_entry',
-      async () => {
-        await row.scrollIntoViewIfNeeded({ timeout: 30_000 });
-        await row.click({ timeout: 30_000 });
-        await expect(page.getByTestId('cowork-top-bar')).toBeVisible({
-          timeout: 30_000,
-        });
-        await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
-        await nextPaint(page);
-      },
-      { entryIndex, entryId, iteration: iteration + 1 },
-      config.responsivenessBudgetMs,
-    );
+    // `select_cowork_work_entry_in_cap` times only chats inside the cap, which
+    // every build selects the same way (a sidebar click), so the shared metric
+    // stays comparable. It replaces `select_cowork_work_entry`, which also
+    // timed expanded-list selections: a new key keeps a run from pairing with
+    // a baseline that measured that wider workload. A chat past the cap is timed under a diagnostic of
+    // its own route: after Show all, the sidebar click; with a More page,
+    // from the More click to the chat on screen.
+    const openChat = async () => {
+      await expect(page.getByTestId('cowork-top-bar')).toBeVisible({
+        timeout: 30_000,
+      });
+      await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
+      // The chat frame also renders loading states, and tab labels render
+      // before any message does. Stop once the clicked chat's open tab, its
+      // Overview, shows its last seeded user message (user text always
+      // carries the fixture marker), so every route ends at the same point:
+      // the transcript on screen.
+      const lastUserMessage =
+        config.coworkDefaultShortMessages -
+        (config.coworkDefaultShortMessages % 2 === 0 ? 1 : 0);
+      await expect(
+        visibleChatPanel(page)
+          .getByText(`${entryId}-overview message ${lastUserMessage}`)
+          .first(),
+      ).toBeVisible({ timeout: 30_000 });
+      await nextPaint(page);
+    };
+    const metadata = { entryIndex, entryId, iteration: iteration + 1 };
+    if (inCapEntryIds.has(entryId) || expandsInPlace) {
+      if (!inCapEntryIds.has(entryId)) await expandList();
+      await row.scrollIntoViewIfNeeded({ timeout: 30_000 });
+      // A chat that is already open takes the selected-row shortcut and
+      // loads nothing, so timing it would not measure a selection.
+      await expect(row).not.toHaveAttribute('aria-current', 'page');
+      const inCap = inCapEntryIds.has(entryId);
+      await recordResponsiveTask(
+        tasks,
+        inCap
+          ? 'select_cowork_work_entry_in_cap'
+          : 'select_cowork_work_entry_expanded',
+        async () => {
+          await row.click({ timeout: 30_000 });
+          await openChat();
+        },
+        // Only builds that expand Chats in place select past the cap here.
+        inCap ? metadata : { ...metadata, diagnostic: true },
+        config.responsivenessBudgetMs,
+      );
+    } else {
+      await recordResponsiveTask(
+        tasks,
+        'open_cowork_work_entry_from_more',
+        async () => {
+          await moreRow.click({ timeout: 30_000 });
+          const card = page.getByTestId(`more-worktrees-open-${entryId}`);
+          await card.scrollIntoViewIfNeeded({ timeout: 30_000 });
+          await card.click({ timeout: 30_000 });
+          await openChat();
+        },
+        // Only builds with a More page take this path.
+        { ...metadata, diagnostic: true },
+        config.responsivenessBudgetMs,
+      );
+    }
+
+    // Tab switches and typing are shared timings, so they run only where
+    // every build reached the chat the same way, with the same capped list:
+    // a chat inside the cap. Past the cap, one build has expanded the rail
+    // and the other came back from the More page.
+    if (!inCapEntryIds.has(entryId)) continue;
 
     for (const chatTitle of [
       `Long transcript ${ordinal}`,
@@ -4973,9 +5183,15 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
     typingProbes += 1;
   }
 
+  await scrollLongList();
+
   return {
     workEntries: fixture.entryCount,
     workEntriesVisited: navigationIndexes.length,
+    // 2: the shared selection, tab-switch and typing probes run only on chats
+    // inside the cap. Comparisons reject a pair recorded with another
+    // version (see comparison.mjs), as version 1 timed them on every chat.
+    workloadVersion: DEFAULT_COWORK_WORKLOAD_VERSION,
     chatsPerEntry: 3,
     chatSelections,
     typingProbes,
@@ -5084,7 +5300,7 @@ function prepareMathTranscripts(userDataDir, config) {
   const seeded = seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: tiers.map(({ id, title, messages }) => ({
       id,
@@ -5265,7 +5481,7 @@ async function prepareLinearReferenceTranscripts(userDataDir, config) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs,
     activeTabId: 'linear-plain',
@@ -6068,7 +6284,7 @@ export function prepareChatSearchIndexing(userDataDir, config) {
   const seeded = seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     activeTabId: foregroundChatId,
     tabs: [
@@ -8823,7 +9039,7 @@ async function prepareTranscriptToolActiveTurn(userDataDir, config) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     activeTabId: 'transcript-tool-active-turn',
     tabs: [
@@ -9256,7 +9472,7 @@ async function prepareChats(userDataDir, config, options) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [
       {
@@ -9419,7 +9635,7 @@ async function prepareMixedProviderAgentConcurrency(
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     activeTabId: descriptors[0].id,
     tabs: descriptors.map((descriptor) => ({
@@ -10311,7 +10527,7 @@ async function prepareManagedDelegationConcurrency(userDataDir, config) {
   const seeded = seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     activeTabId: descriptors[0].id,
     tabs: descriptors.map((descriptor) => ({
@@ -10934,7 +11150,7 @@ async function prepareDelegationRestartCycles(userDataDir, config) {
   const { file: legacyChats } = seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     activeTabId: DELEGATION_CYCLES_CHAT_ID,
     tabs: [
@@ -10963,7 +11179,7 @@ async function prepareDelegationRestartCycles(userDataDir, config) {
     '../../src/main/lib/chat-storage-v2.ts',
     import.meta.url,
   );
-  const storage = new ChatStorageV2(workspaceRoot, WORKTREE_ID);
+  const storage = new ChatStorageV2(workspaceRoot, WORKTREE_BRANCH);
   await storage.migrate(async () => ({
     revision: 1,
     index: { activeTabId: DELEGATION_CYCLES_CHAT_ID, runtimeByChatId: {} },
@@ -10988,7 +11204,7 @@ async function prepareDelegationRestartCycles(userDataDir, config) {
   const transcriptPath = path.join(
     workspaceRoot,
     'chat-storage-v2',
-    WORKTREE_ID,
+    WORKTREE_BRANCH,
     'transcripts',
     `${DELEGATION_CYCLES_CHAT_ID}.jsonl`,
   );
@@ -11394,14 +11610,14 @@ printf 'performance gate %s passed: %s\\n' "$step" "$(cat "$dir/payload")"
 export function multiChatStreamingChats(config) {
   return Array.from({ length: config.multiChatStreamingChats }, (_, index) => {
     const ordinal = index + 1;
+    const worktreeStorageKey =
+      index === 0 ? WORKTREE_BRANCH : preexistingWorktreeName(index);
     return {
       index: ordinal,
       key: `chat-${ordinal}`,
       chatId: `multi-chat-streaming-${ordinal}`,
-      worktreeId:
-        index === 0
-          ? WORKTREE_ID
-          : `perf-existing-${String(index).padStart(3, '0')}`,
+      worktreeId: index === 0 ? WORKTREE_ID : preexistingWorktreeUuid(index),
+      worktreeStorageKey,
       providerType: index % 2 === 0 ? 'claude' : 'codex',
       marker: `Canopy-CMCS${ordinal}`,
     };
@@ -11740,6 +11956,7 @@ const MANY_CHAT_RESIDENCY_STREAM_STEPS = 10;
 async function prepareManyChatResidency(userDataDir) {
   seedWorkspace(userDataDir);
   const fixture = await seedManyChatResidencyFixture(userDataDir);
+  const worktreeId = DEMO_WORKTREE_ID;
   const runtimeDir = path.join(userDataDir, 'perf-many-chat-residency');
   mkdirSync(runtimeDir, { recursive: true });
   const gateScriptPath = path.join(runtimeDir, 'gate.sh');
@@ -11776,7 +11993,7 @@ async function prepareManyChatResidency(userDataDir) {
       index: ordinal,
       key: `residency-${String(ordinal).padStart(2, '0')}`,
       chatId: seededChat.id,
-      worktreeId: fixture.worktreeId,
+      worktreeId,
       providerType: 'claude',
       // The mock provider only matches `[Canopy-C…]` markers.
       marker: `Canopy-CMCR${String(ordinal).padStart(3, '0')}`,
@@ -11805,6 +12022,8 @@ async function prepareManyChatResidency(userDataDir) {
 
   return {
     ...fixture,
+    worktreeId,
+    worktreeStorageKey: fixture.worktreeId,
     streamChats,
     runtimeDir,
     largeOutputBytes: statSync(largeOutputPath).size,
@@ -12327,15 +12546,15 @@ async function prepareMultiChatStreaming(userDataDir, config, { sequential }) {
   const prepared = [];
   for (const chat of chats) {
     const worktreePath =
-      chat.worktreeId === WORKTREE_ID
+      chat.worktreeStorageKey === WORKTREE_BRANCH
         ? mainWorktreePath
-        : path.join(workspaceDir, 'worktrees', chat.worktreeId);
+        : path.join(workspaceDir, 'worktrees', chat.worktreeStorageKey);
     const gateDir = path.join(runtimeDir, 'gates', chat.key);
     writeGateDirectory(gateDir, gateMode);
     seedWorktreeChat({
       userDataDir,
       workspaceId: WORKSPACE_ID,
-      worktreeId: chat.worktreeId,
+      worktreeId: chat.worktreeStorageKey,
       providerType: chat.providerType,
       activeTabId: chat.chatId,
       tabs: [
@@ -12964,7 +13183,7 @@ async function sendMultiChatStreamingMessageWithoutSelecting({ page, chat }) {
     text,
     providerType: chat.providerType,
     model: chat.providerType === 'codex' ? 'gpt-5.4' : 'sonnet',
-    approvalMode: 'full_access',
+    approvalMode: 'full-access',
   });
 }
 
@@ -12984,7 +13203,7 @@ async function measureChatSwitchCatchUpReturn({
     // derives pointer enter from `pointerover`, as from a real pointer.
     await page
       .locator(
-        `[data-testid="worktree-row"][data-worktree-id="${chat.worktreeId}"]`,
+        `[data-testid="worktree-row"][data-worktree-name="${chat.worktreeStorageKey}"]`,
       )
       .first()
       .dispatchEvent('pointerover');
@@ -14442,6 +14661,348 @@ async function runChats({ page, app, config, tasks, fixture }) {
   };
 }
 
+/**
+ * `chat-stream-typing` and `paired-chat-stream-typing` (CAN-7934): one chat
+ * streams a reply while its own composer is typed into. The local scenario
+ * streams through the real Claude provider path against the mock model; the
+ * paired one opens a chat that lives on a scripted paired computer in the
+ * main window and streams the same reply, chunked the same way over the same
+ * time, through that computer's pushes. Both are judged by the suite's
+ * key-to-paint budgets.
+ */
+const STREAM_TYPING_CHUNK_CHARACTERS = 16;
+
+/**
+ * The streamed reply as the mock model's steps (`streamTypingTurn`): each a
+ * paragraph and one side-effect-free tool call, then the completion text. A
+ * Claude chat shows each model step as it completes, so the chat's output
+ * grows step by step through the whole reply.
+ */
+export function buildStreamTypingConversation(config) {
+  const { steps, stepMs } = streamTypingTurn(config);
+  const scripted = Array.from({ length: steps }, (_, index) => ({
+    text: streamTypingStepText(index),
+    toolCalls: [streamTypingToolCall(index)],
+    stopReason: 'tool_use',
+    streamMs: stepMs,
+    chunkChars: STREAM_TYPING_CHUNK_CHARACTERS,
+  }));
+  scripted.push({
+    text: STREAM_TYPING_COMPLETION_TEXT,
+    stopReason: 'end_turn',
+    streamMs: stepMs,
+    chunkChars: STREAM_TYPING_CHUNK_CHARACTERS,
+  });
+  return { steps: scripted };
+}
+
+async function prepareChatStreamTyping(userDataDir, config) {
+  seedWorkspace(userDataDir);
+  seedWorktreeChat({
+    userDataDir,
+    workspaceId: WORKSPACE_ID,
+    worktreeId: WORKTREE_ID,
+    providerType: 'claude',
+    tabs: [{ id: 'stream-typing-chat', title: 'Stream typing chat' }],
+  });
+  await registerScenario(PERFORMANCE_MOCK_BASE_URL, STREAM_TYPING_MARKER, {
+    llm: buildStreamTypingConversation(config),
+  });
+  return {};
+}
+
+/**
+ * Types `interactionIterations` bursts into the visible chat's composer,
+ * each while `turnActive()` reports the turn running at its start and its
+ * end, so every measured key lands while output streams.
+ */
+/**
+ * Starts timing the visible chat's reply steps on the renderer clock, and
+ * the typing probe's measured keys beside them (`measuredKeyWindows`). It
+ * watches only the transcript list, never the composer, and reads only the
+ * nodes each change adds, so typing costs it nothing.
+ */
+async function watchStreamSteps(page) {
+  await visibleChatPanel(page)
+    .getByTestId('chat-message-list-scroll')
+    .evaluate((list) => {
+      const pattern = /Step (\d+) of the streamed reply/g;
+      const highestIn = (text) => {
+        let highest = 0;
+        for (const match of (text ?? '').matchAll(pattern))
+          highest = Math.max(highest, Number(match[1]));
+        return highest;
+      };
+      const steps = [{ step: highestIn(list.textContent), at: 0 }];
+      let callbackMs = 0;
+      const observer = new MutationObserver((records) => {
+        const startedAt = performance.now();
+        let step = 0;
+        for (const record of records) {
+          if (record.type === 'characterData')
+            step = Math.max(step, highestIn(record.target.textContent));
+          for (const node of record.addedNodes)
+            step = Math.max(step, highestIn(node.textContent));
+        }
+        if (step > steps.at(-1).step) steps.push({ step, at: startedAt });
+        callbackMs += performance.now() - startedAt;
+      });
+      observer.observe(list, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+      window.__CANOPY_STREAM_TYPING_STEPS__ = {
+        steps,
+        observer,
+        callbackMs: () => callbackMs,
+      };
+      if (window.__CANOPY_DESKTOP_PERF__)
+        window.__CANOPY_DESKTOP_PERF__.measuredKeyWindows = [];
+    });
+}
+
+/** Stops `watchStreamSteps`; returns the steps and measured keys it timed. */
+async function stopWatchingStreamSteps(page) {
+  return page.evaluate(() => {
+    const watch = window.__CANOPY_STREAM_TYPING_STEPS__;
+    watch?.observer.disconnect();
+    delete window.__CANOPY_STREAM_TYPING_STEPS__;
+    const perf = window.__CANOPY_DESKTOP_PERF__;
+    const keys = perf?.measuredKeyWindows ?? [];
+    if (perf) delete perf.measuredKeyWindows;
+    return {
+      steps: watch?.steps ?? [],
+      keys,
+      observerMs: watch?.callbackMs() ?? 0,
+    };
+  });
+}
+
+/**
+ * Types `interactionIterations` bursts into the visible chat's composer,
+ * each while `turnActive()` reports the turn running at its start and its
+ * end, so every measured key lands while output streams. The panel must
+ * show a new reply step while the composer is typed into: between the first
+ * measured key's keydown and the last one's paint confirmation, both as the
+ * typing probe records them, on the same renderer clock as the steps.
+ * Output that arrives only before the first key or after the last paint
+ * fails the sample.
+ */
+async function typeWhileStreaming({ page, config, tasks, turnActive, label }) {
+  await watchStreamSteps(page);
+  for (let index = 0; index < config.interactionIterations; index += 1) {
+    if (!(await turnActive()))
+      throw new Error(
+        `${label}: the reply finished before typing burst ${index + 1}; lengthen streamTypingReplyMs`,
+      );
+    await recordResponsiveTask(
+      tasks,
+      'type_while_chat_streams',
+      () =>
+        typeDraftAndWaitForPaint(page, {
+          scenario: label,
+          iteration: index + 1,
+          characters: config.typingCharacters,
+        }),
+      { iteration: index + 1, characters: config.typingCharacters },
+      config.responsivenessBudgetMs,
+    );
+    if (!(await turnActive()))
+      throw new Error(
+        `${label}: the reply finished during typing burst ${index + 1}; lengthen streamTypingReplyMs`,
+      );
+  }
+  const { steps, keys, observerMs } = await stopWatchingStreamSteps(page);
+  if (keys.length === 0)
+    throw new Error(`${label}: the typing probe recorded no measured keys`);
+  const firstKeyAt = Math.min(...keys.map((key) => key.keyAt));
+  const lastPaintAt = Math.max(...keys.map((key) => key.paintAt));
+  const stepAt = (at) =>
+    steps.filter((entry) => entry.at <= at).at(-1)?.step ?? 0;
+  const firstStep = stepAt(firstKeyAt);
+  const lastStep = stepAt(lastPaintAt);
+  const stepsWhileTyping = steps.filter(
+    (entry) => entry.at > firstKeyAt && entry.at <= lastPaintAt,
+  ).length;
+  if (stepsWhileTyping === 0)
+    throw new Error(
+      `${label}: the chat showed reply step ${firstStep} at the first measured key and ${lastStep} at the last paint; its output did not stream while the composer was typed into`,
+    );
+  return {
+    firstStep,
+    lastStep,
+    stepsWhileTyping,
+    observerMs: Math.round(observerMs * 10) / 10,
+  };
+}
+
+function preparePairedChatStreamTyping(userDataDir, config) {
+  if (!config.remoteControl)
+    throw new Error(
+      'paired-chat-stream-typing types in a chat on a paired computer; run it with --remote-control controller',
+    );
+  seedWorkspace(userDataDir);
+  return {};
+}
+
+/** The scripted computer whose chat the paired scenario types in. */
+function pairedStreamTypingPeer(remoteControl) {
+  const peer = remoteControl?.peers?.[0];
+  if (!peer?.deviceId)
+    throw new Error('paired-chat-stream-typing: no scripted computer is held');
+  return peer;
+}
+
+/** Whether the scripted computer's chat has a turn running. */
+async function pairedTurnActive(peer) {
+  const { chat } = await peer.stats();
+  // A stopped turn never completes: no wait should keep polling for it.
+  if (chat.turnsCancelled > 0)
+    throw new FatalWaitError(
+      "paired-chat-stream-typing: the paired computer's turn was stopped",
+    );
+  return chat.turnActive;
+}
+
+/** Where the scripted computer's chat lives, as that computer knows it. */
+const PAIRED_STREAM_TYPING_TASK = 'perf-rc-task-1';
+const PAIRED_STREAM_TYPING_CHAT = 'perf-rc-chat-1';
+
+/** Polls the scripted computer until its chat's turn has ended. */
+async function waitForPairedTurnEnd(peer, config) {
+  await waitUntil(async () => !(await pairedTurnActive(peer)), {
+    timeoutMs: config.streamTypingReplyMs + 120_000,
+    label: "the paired computer's streamed reply to complete",
+    intervalMs: 250,
+  });
+}
+
+async function runPairedChatStreamTyping({
+  page,
+  electronApp,
+  config,
+  tasks,
+  remoteControl,
+}) {
+  const peer = pairedStreamTypingPeer(remoteControl);
+  const qualify = (id) => `computer-${peer.deviceId}:${id}`;
+  await openMainPage(page);
+  const windowsBefore = electronApp.windows().length;
+  // A person opens the chat from its task in the sidebar, in this window.
+  await recordTask(tasks, 'open_paired_chat', async () => {
+    const row = page
+      .locator(
+        `[data-testid="worktree-row"][data-worktree-id="${qualify(PAIRED_STREAM_TYPING_TASK)}"]`,
+      )
+      .first();
+    await expect(row).toBeVisible({ timeout: 30_000 });
+    await row.click();
+    await expect(
+      chatPanelForTab(page, qualify(PAIRED_STREAM_TYPING_CHAT))
+        .locator('[data-chat-composer-root]')
+        .getByRole('textbox')
+        .first(),
+    ).toBeVisible({ timeout: 30_000 });
+  });
+  if (electronApp.windows().length !== windowsBefore)
+    throw new Error(
+      'paired-chat-stream-typing: opening the paired task opened another window; the chat must open in the main window',
+    );
+  const panel = visibleChatPanel(page);
+  await expect(panel).toHaveAttribute(
+    'data-panel-id',
+    `panel-chat-${qualify(PAIRED_STREAM_TYPING_CHAT)}`,
+  );
+  // The send goes to the paired computer (`chat:command`), which plays the
+  // streamed turn back through its pushes.
+  await recordTask(tasks, 'start_streamed_reply', async () => {
+    const composer = panel
+      .locator('[data-chat-composer-root]')
+      .getByRole('textbox')
+      .first();
+    await composer.fill(STREAM_TYPING_PROMPT);
+    await panel.getByRole('button', { name: 'Send message' }).click();
+    await expect(
+      panel.getByText(streamTypingStepText(0).slice(0, 40)).first(),
+    ).toBeVisible({ timeout: 60_000 });
+  });
+  const streamedWhileTyping = await typeWhileStreaming({
+    page,
+    config,
+    tasks,
+    turnActive: () => pairedTurnActive(peer),
+    label: 'paired-chat-stream-typing',
+  });
+  await recordTask(tasks, 'streamed_reply_complete', async () => {
+    await waitForPairedTurnEnd(peer, config);
+  });
+  // Judged by the paired computer's own transcript: the chat list is
+  // virtualized, so the completion text need not be mounted when it lands.
+  const { chat } = await peer.stats();
+  if (chat.turnsCompleted !== 1)
+    throw new Error(
+      `paired-chat-stream-typing: the paired computer completed ${chat.turnsCompleted} turns, not 1`,
+    );
+  if (chat.stepsCommitted !== config.streamTypingSteps)
+    throw new Error(
+      `paired-chat-stream-typing: the paired computer committed ${chat.stepsCommitted} of ${config.streamTypingSteps} steps`,
+    );
+  return {
+    streamedSteps: chat.stepsCommitted,
+    typingBursts: config.interactionIterations,
+    visibleStepsWhileTyping: streamedWhileTyping,
+    pairedChat: chat,
+  };
+}
+
+async function runChatStreamTyping({ page, app, config, tasks }) {
+  await openMainPage(page);
+  await app.selectWorktree(WORKTREE_BRANCH, NO_ACTIVITY_RAIL);
+  const panel = visibleChatPanel(page);
+  await expect(panel).toBeVisible({ timeout: 30_000 });
+  await recordTask(tasks, 'start_streamed_reply', async () => {
+    const composer = panel
+      .locator('[data-chat-composer-root]')
+      .getByRole('textbox')
+      .first();
+    await composer.fill(STREAM_TYPING_PROMPT);
+    await panel.getByRole('button', { name: 'Send message' }).click();
+    await expect(
+      panel.getByText(streamTypingStepText(0).slice(0, 40)).first(),
+    ).toBeVisible({ timeout: 60_000 });
+  });
+  const streamedWhileTyping = await typeWhileStreaming({
+    page,
+    config,
+    tasks,
+    turnActive: () => activeTurnCount(page).then((count) => count > 0),
+    label: 'chat-stream-typing',
+  });
+  await recordTask(tasks, 'streamed_reply_complete', async () => {
+    await waitUntil(() => activeTurnCount(page).then((count) => count === 0), {
+      timeoutMs: config.streamTypingReplyMs + 120_000,
+      label: 'the streamed reply to complete',
+      intervalMs: 250,
+    });
+    // Judged by the stored transcript, not the panel: the chat list is
+    // virtualized, so the completion text need not be mounted when it lands.
+    const replies = await persistedAssistantReplyCount(
+      page,
+      STREAM_TYPING_COMPLETION_TEXT,
+    );
+    if (replies !== 1)
+      throw new Error(
+        `chat-stream-typing: the stored transcript holds ${replies} completed replies, not 1`,
+      );
+  });
+  return {
+    streamedSteps: config.streamTypingSteps,
+    typingBursts: config.interactionIterations,
+    visibleStepsWhileTyping: streamedWhileTyping,
+  };
+}
+
 function buildNodeEvalCommand(source) {
   return `node -e "eval(Buffer.from('${Buffer.from(source).toString('base64')}','base64').toString())"`;
 }
@@ -14760,7 +15321,7 @@ function preparePipelines(userDataDir, config) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [{ id: 'pipeline-responsiveness-chat', title: 'Responsiveness' }],
   });
@@ -14830,7 +15391,11 @@ function pipelineHistoryStateShapes(count, totalBytes) {
   });
 }
 
-function seedPipelineHistoryState(userDataDir, config) {
+function seedPipelineHistoryState(
+  userDataDir,
+  config,
+  { selectedWorktreeId = WORKTREE_ID } = {},
+) {
   const stateShapes = pipelineHistoryStateShapes(
     config.pipelineHistoryExecutions,
     config.pipelineHistoryTotalBytes,
@@ -14841,7 +15406,7 @@ function seedPipelineHistoryState(userDataDir, config) {
     return seedPipelineExecution({
       userDataDir,
       workspaceId: selectedWorktree ? WORKSPACE_ID : 'historical-workspace',
-      worktreeId: selectedWorktree ? WORKTREE_ID : 'historical-worktree',
+      worktreeId: selectedWorktree ? selectedWorktreeId : 'historical-worktree',
       execution: {
         id: `history-execution-${String(index + 1).padStart(5, '0')}`,
         pipelineId: `history-pipeline-${(index % 12) + 1}`,
@@ -14877,7 +15442,7 @@ function preparePipelineHistory(userDataDir, config) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [{ id: 'pipeline-history-responsiveness', title: 'Responsiveness' }],
   });
@@ -15450,7 +16015,7 @@ function prepareScripts(userDataDir, config) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [{ id: 'script-responsiveness-chat', title: 'Responsiveness' }],
   });
@@ -16061,13 +16626,7 @@ async function runCodeGraphConcurrencyMode(
   }
 
   const graphArtifacts = fixture.worktrees.map((worktree) => {
-    const dbPath = path.join(
-      fixture.workspaceDir,
-      'worktree-data',
-      worktree.id,
-      'code-graph',
-      'graph.db',
-    );
+    const dbPath = codeGraphDbPath(fixture.workspaceDir, worktree.storageKey);
     if (!existsSync(dbPath)) {
       throw new Error(
         `Code Graph build did not create graph.db for ${worktree.id}`,
@@ -16445,7 +17004,7 @@ function prepareCodeGraphNewWorktree(userDataDir, config) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [{ id: 'code-graph-journey-chat', title: 'Code Graph Journey' }],
   });
@@ -16454,9 +17013,10 @@ function prepareCodeGraphNewWorktree(userDataDir, config) {
     readFileSync(path.join(workspaceDir, 'worktrees.json'), 'utf8'),
   );
   const worktrees = persisted.worktrees.map((worktree) => ({
-    id: worktree.id,
+    id: seededWorktreeId(WORKSPACE_ID, worktree.id, worktree.createdAt),
+    storageKey: worktree.id,
     path:
-      worktree.id === WORKTREE_ID
+      worktree.id === WORKTREE_BRANCH
         ? mainWorktreePath
         : path.join(workspaceDir, 'worktrees', worktree.id),
   }));
@@ -16465,7 +17025,7 @@ function prepareCodeGraphNewWorktree(userDataDir, config) {
     userDataDir,
     worktrees,
     refreshWorktrees: worktrees.filter(
-      (worktree) => worktree.id !== WORKTREE_ID,
+      (worktree) => worktree.storageKey !== WORKTREE_BRANCH,
     ),
     filesPerWorktree: config.codeGraphNewWorktreeFiles,
   };
@@ -16598,6 +17158,7 @@ async function runCodeGraphNewWorktree({ page, app, tasks, fixture }) {
     ),
   );
 
+  // A new worktree has no storage key: its storage is keyed by its UUID.
   const dbPath = codeGraphDbPath(fixture.workspaceDir, createdId);
   if (!existsSync(dbPath)) {
     throw new Error(`The new worktree ${createdId} has no graph.db`);
@@ -16693,15 +17254,21 @@ function prepareCodeGraphSmallEdit(userDataDir, config) {
     // worktree's branch diff; only the timed edits differ from it.
     const baseBranch = `${id}-base`;
     gitQuiet(['branch', baseBranch, commit], worktreePath);
+    const createdAt = new Date(
+      Date.parse('2026-07-01T12:00:00.000Z') + (index + 1) * 1_000,
+    ).toISOString();
     persisted.worktrees.push({
       id,
       branchName: id,
-      createdAt: new Date(
-        Date.parse('2026-07-01T12:00:00.000Z') + (index + 1) * 1_000,
-      ).toISOString(),
+      createdAt,
       trackedBaseBranch: baseBranch,
     });
-    return { ...fixture, id, worktreePath };
+    return {
+      ...fixture,
+      id: seededWorktreeId(WORKSPACE_ID, id, createdAt),
+      storageKey: id,
+      worktreePath,
+    };
   });
   writeFileSync(
     worktreesFilePath,
@@ -16711,7 +17278,7 @@ function prepareCodeGraphSmallEdit(userDataDir, config) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [{ id: 'code-graph-edit-chat', title: 'Code Graph Edits' }],
   });
@@ -16773,7 +17340,7 @@ async function runCodeGraphSmallEdit({ page, app, tasks, fixture }) {
         previousDiagnostics,
       );
       const metadata = readCodeGraphBuildMetadata(
-        codeGraphDbPath(fixture.workspaceDir, entry.id),
+        codeGraphDbPath(fixture.workspaceDir, entry.storageKey),
       ).build;
       const work = codeGraphBuildWork(metadata, diagnostic);
       for (const [key, value] of Object.entries(work)) {
@@ -16814,7 +17381,7 @@ async function prepareWorktreeConcurrency(userDataDir, config) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [{ id: 'large-worktree-chat-1', title: 'Large Worktree Chat 1' }],
   });
@@ -16987,7 +17554,7 @@ async function runLargeTranscriptConcurrency({
   );
 
   const mainDescriptor =
-    fixture.worktrees.find((worktree) => worktree.id === WORKTREE_ID) ??
+    fixture.worktrees.find((worktree) => worktree.id === WORKTREE_BRANCH) ??
     fixture.worktrees[0];
   await selectLargeTranscriptWorktree({
     page,
@@ -17022,7 +17589,7 @@ async function runLargeTranscriptConcurrency({
   const probeTabId = await createResponsivenessChat(page, tasks);
   const navigationTargets =
     fixture.worktrees.length > 1
-      ? fixture.worktrees.filter((worktree) => worktree.id !== WORKTREE_ID)
+      ? fixture.worktrees.filter((worktree) => worktree.id !== WORKTREE_BRANCH)
       : fixture.worktrees;
   let interactionsWithCombinedLoad = 0;
   let archiveViews = 0;
@@ -17234,7 +17801,7 @@ function prepareWorktrees(userDataDir, config) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [{ id: 'worktree-responsiveness-chat', title: 'Responsiveness' }],
   });
@@ -17246,7 +17813,7 @@ function prepareBrowserPanels(userDataDir, config) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [{ id: 'browser-performance-chat', title: 'Browser Performance' }],
   });
@@ -17275,7 +17842,7 @@ function prepareBrowserActions(userDataDir) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [{ id: 'browser-actions-chat', title: 'Browser Actions' }],
   });
@@ -17287,7 +17854,7 @@ function prepareBrowserAgentActions(userDataDir) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [
       { id: 'browser-agent-actions-chat', title: 'Browser Agent Actions' },
@@ -17381,7 +17948,7 @@ export function preparePlanOpen(userDataDir, config) {
   seedTrackedPlans({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     plans: [
       large.plan,
       smallPlan('plan-open-small-1', 'Plan open companion one'),
@@ -18716,6 +19283,28 @@ async function runArchiveResponsiveness({
   if (!fixture.independentWorkspace) {
     throw new Error('Archive responsiveness requires an independent workspace');
   }
+  const worktrees = JSON.parse(
+    readFileSync(fixture.worktreesPath, 'utf8'),
+  ).worktrees;
+  const originalWorktreeId = seededWorktreeId(
+    fixture.workspace.id,
+    fixture.original.id,
+    fixture.original.createdAt,
+  );
+  // Startup backfill may have rewritten the seeded version 1 rows to version 2.
+  const otherWorktree = worktrees.find(
+    (worktree) => (worktree.displayName ?? worktree.id) === fixture.otherId,
+  );
+  if (!otherWorktree) {
+    throw new Error(`Archive fixture is missing ${fixture.otherId}`);
+  }
+  const otherWorktreeId =
+    otherWorktree.uuid ??
+    seededWorktreeId(
+      fixture.workspace.id,
+      otherWorktree.id,
+      otherWorktree.createdAt,
+    );
   const marker = `Canopy-CARCHIVEPERF-${Date.now()}`;
   const siblingReply = `Sibling chat completed during archive ${marker}`;
   const independentReply = `Independent worktree chat completed during archive ${marker}`;
@@ -18733,7 +19322,7 @@ async function runArchiveResponsiveness({
   await app.selectWorktree(fixture.original.id, NO_ACTIVITY_RAIL);
   await installArchiveCaptureBarrier(electronApp, {
     projectId: fixture.workspace.id,
-    worktreeId: fixture.original.id,
+    worktreeId: originalWorktreeId,
   });
 
   let barrierReleased = false;
@@ -18767,7 +19356,7 @@ async function runArchiveResponsiveness({
         const text = `Provider output committed during archive ${marker}`;
         await commitArchiveSiblingProviderMarker(electronApp, {
           projectId: fixture.workspace.id,
-          worktreeId: fixture.otherId,
+          worktreeId: otherWorktreeId,
           chatId: `${fixture.otherId}-chat`,
           text,
         });
@@ -19610,13 +20199,14 @@ async function runGatedWorktrees({
 
   // Harness-side cost of each created worktree, kept out of every task.
   const harnessTimings = new Map();
+  const gitGateKeys = new Map();
   const tailWrittenLast = checkoutWritesTailLast(gitCheckoutConfig);
   // Read right after Git ready, before any later checkout can rewrite a marker.
   const recordGateHoldTimings = async (worktreeId) => {
     const state = await readWorktreeSetupLoadState(page);
     Object.assign(
       harnessTimings.get(worktreeId),
-      gateHoldTimings(gitGate, worktreeId, {
+      gateHoldTimings(gitGate, gitGateKeys.get(worktreeId), {
         tailWrittenLast,
         gitReadyAtMs: state?.gitReadyAt[worktreeId],
       }),
@@ -19625,7 +20215,7 @@ async function runGatedWorktrees({
   const gitGateHolds = [];
   const releaseGitGate = (worktreeId) => {
     if (gitGateHolds.some((hold) => hold.worktreeId === worktreeId)) return;
-    gitGate.release(worktreeId);
+    gitGate.release(gitGateKeys.get(worktreeId));
     gitGateHolds.push({ worktreeId });
   };
 
@@ -19663,19 +20253,25 @@ async function runGatedWorktrees({
     );
     const reservedRowAtMs = Date.now();
     createdIds.push(id);
+    const row = sidebarWorktreeRow(page, id);
+    const gitGateKey = await row.getAttribute('data-worktree-name');
+    if (!gitGateKey) {
+      throw new Error(`Worktree ${id} has no checkout storage name`);
+    }
+    gitGateKeys.set(id, gitGateKey);
     // Git setup for this worktree is now held at the gate until its
     // Git-pending probes ran. A checkout that never arrives fails explicitly.
-    await gitGate.waitForEntered(id, { timeoutMs: 60_000 });
+    await gitGate.waitForEntered(gitGateKey, { timeoutMs: 60_000 });
     harnessTimings.set(id, {
       // Negative when Git reached the gate before the row was observed.
-      gateEnteredAfterReservedRowMs: gitGate.enteredAtMs(id) - reservedRowAtMs,
+      gateEnteredAfterReservedRowMs:
+        gitGate.enteredAtMs(gitGateKey) - reservedRowAtMs,
       priorSetupDrainMs: null,
       // Harness detection after the renderer's Git ready; null for the
       // sustained-typing worktree, whose typing loop observes it.
       gitReadyObservedAfterReadyMs: null,
     });
 
-    const row = sidebarWorktreeRow(page, id);
     await row.click();
     await expect(page.getByTestId('page-main')).toBeVisible({
       timeout: 30_000,
@@ -19756,7 +20352,7 @@ async function runGatedWorktrees({
       harnessTimings.get(id).priorSetupDrainMs = drained.drainMs;
       await recordGitReadyAfterRelease(tasks, {
         gitGate,
-        worktreeId: id,
+        worktreeId: gitGateKeys.get(id),
         release: () => releaseGitGate(id),
         waitForGitReadyAt: async () => {
           const state = await waitUntil(
@@ -20026,11 +20622,16 @@ export function scenarioClientFeatureFlags(name, env = process.env) {
   const ledger = Object.hasOwn(LEDGER_SCENARIO_FLAGS, name)
     ? { ...pinned, 'canopy-ledger-enabled': LEDGER_SCENARIO_FLAGS[name] }
     : pinned;
-  // The cloud cowork scenario needs desktop cloud chats (CAN-6838).
+  // The cloud cowork scenario needs desktop cloud chats (CAN-6838); the
+  // publish and turn card scenarios need shared artifacts (CAN-8231,
+  // CAN-8249).
   const flags =
     name === 'cloud-cowork-first-open'
       ? { ...ledger, 'canopy-desktop-cloud-chats': true }
-      : ledger;
+      : name === 'shared-artifact-publish' ||
+          name === TURN_CARDS_SHARING_SCENARIO
+        ? { ...ledger, 'canopy-shared-artifacts': true }
+        : ledger;
   return Object.keys(flags).length > 0 ? flags : null;
 }
 
@@ -20059,6 +20660,7 @@ async function prepareLedgerScopes(
     userDataDir,
     workspaceId: WORKSPACE_ID,
     worktreeId: WORKTREE_ID,
+    worktreeStorageKey: WORKTREE_BRANCH,
     scopeEntries: config.ledgerScopeEntries,
     otherScopes: config.ledgerOtherScopes,
     otherScopeEntries: config.ledgerOtherScopeEntries,
@@ -20105,10 +20707,12 @@ async function seedLedgerFeedOverviewWork({ userDataDir, accountId }) {
     ),
   );
   const worktree = worktreeManifest.worktrees.find(
-    (candidate) => candidate.id === WORKTREE_ID,
+    (candidate) => candidate.id === WORKTREE_BRANCH,
   );
   if (typeof worktree?.createdAt !== 'string') {
-    throw new Error(`Ledger Feed fixture: ${WORKTREE_ID} has no creation time`);
+    throw new Error(
+      `Ledger Feed fixture: ${WORKTREE_BRANCH} has no creation time`,
+    );
   }
   const coworkEntries = JSON.parse(
     readFileSync(
@@ -20962,7 +21566,7 @@ function prepareSkillSuggestionsBackfill(userDataDir) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [
       {
@@ -21713,7 +22317,7 @@ async function prepareClaudeGraphOrientation(userDataDir, config, options) {
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_ID,
+    worktreeId: WORKTREE_BRANCH,
     providerType: 'claude',
     tabs: [
       {
@@ -21754,7 +22358,7 @@ async function prepareClaudeGraphOrientation(userDataDir, config, options) {
     userDataDir,
     worktreePath,
     initialHeadRef: readWorktreeHeadRef(worktreePath),
-    dbPath: codeGraphDbPath(workspaceDir, WORKTREE_ID),
+    dbPath: codeGraphDbPath(workspaceDir, WORKTREE_BRANCH),
     turns,
   };
 }
@@ -22311,6 +22915,19 @@ const W5_STORE = w5StoreScenarios({
 
 const SCENARIOS = {
   'sidebar-reorder': { prepare: prepareSidebarReorder, run: runSidebarReorder },
+  // CAN-8231: publish timing and main-thread blocking, with and without a
+  // poster capture, against a local hosted-service fake.
+  'shared-artifact-publish': {
+    prepare: (userDataDir, config, options) =>
+      prepareSharedArtifactPublish(userDataDir, config, {
+        ...options,
+        seedWorkspace,
+        workspaceId: WORKSPACE_ID,
+        worktreeId: WORKTREE_ID,
+      }),
+    beforeCapture: setupSharedArtifactPublish,
+    run: runSharedArtifactPublish,
+  },
   'cloud-cowork-first-open': {
     prepare: prepareCloudCoworkFirstOpen,
     launchEnv: cloudCoworkFirstOpenLaunchEnv,
@@ -22395,16 +23012,19 @@ const SCENARIOS = {
     prepare: (userDataDir, config) =>
       prepareDefaultCoworkWorkspace(userDataDir, config, 50),
     run: runDefaultCoworkWorkspace,
+    workloadVersion: DEFAULT_COWORK_WORKLOAD_VERSION,
   },
   'cowork-default-100': {
     prepare: (userDataDir, config) =>
       prepareDefaultCoworkWorkspace(userDataDir, config, 100),
     run: runDefaultCoworkWorkspace,
+    workloadVersion: DEFAULT_COWORK_WORKLOAD_VERSION,
   },
   'cowork-default-500': {
     prepare: (userDataDir, config) =>
       prepareDefaultCoworkWorkspace(userDataDir, config, 500),
     run: runDefaultCoworkWorkspace,
+    workloadVersion: DEFAULT_COWORK_WORKLOAD_VERSION,
   },
   'math-transcripts': {
     prepare: prepareMathTranscripts,
@@ -22463,6 +23083,15 @@ const SCENARIOS = {
     run: runPlanOpen,
   },
   chats: { prepare: prepareChats, run: runChats },
+  'chat-stream-typing': {
+    prepare: prepareChatStreamTyping,
+    run: runChatStreamTyping,
+  },
+  'paired-chat-stream-typing': {
+    prepare: preparePairedChatStreamTyping,
+    remoteControlChatTurn: streamTypingTurn,
+    run: runPairedChatStreamTyping,
+  },
   'mixed-provider-agent-concurrency': {
     prepare: prepareMixedProviderAgentConcurrency,
     run: runMixedProviderAgentConcurrency,
@@ -22639,6 +23268,18 @@ const SCENARIOS = {
     run: (context) => runCodeReviewRegistryCleanup(context, { trace: true }),
   },
   ...attachmentsScenarios({ recordTask, recordFrameWindow, openMainPage }),
+  // CAN-8249: turn cards' per-file share state lookups with sharing on.
+  ...turnCardsSharingScenarios({
+    recordTask,
+    recordFrameWindow,
+    openMainPage,
+    seedWorkspace,
+    workspaceId: WORKSPACE_ID,
+    worktreeId: WORKTREE_ID,
+    worktreeStorageKey: WORKTREE_BRANCH,
+    worktreeBranch: WORKTREE_BRANCH,
+    selectWorktreeOptions: NO_ACTIVITY_RAIL,
+  }),
   // CAN-5532 W5 store arms; run them with `--w5-store` or `--w5-store-arms`.
   'w5-store-startup': {
     prepare: W5_STORE.prepare,
@@ -22713,6 +23354,8 @@ export function scenarioHasAfterMeasurement(name) {
 
 const RELEASE_LIKE_E2E_PROVIDER_SCENARIOS = new Set([
   'frame-smoothness',
+  'chat-stream-typing',
+  'paired-chat-stream-typing',
   'transcript-streaming-tail',
   'transcript-streaming-history',
   'transcript-active-turn',
@@ -23006,6 +23649,7 @@ async function runPerformanceScenarioAttempt(
   Object.defineProperty(tasks, 'timings', { value: {} });
   Object.defineProperty(tasks, 'extraWork', { value: {} });
   const collection = scenarioWorkCollection(name, options);
+  const launchObserver = createPerformanceLaunchObserver();
   let electronApp;
   let rendererCrashes;
   let monitoring;
@@ -23040,6 +23684,7 @@ async function runPerformanceScenarioAttempt(
         config: config.remoteControl,
         runtime: options.remoteControlRuntime,
         userDataDir,
+        chatTurn: definition.remoteControlChatTurn?.(config) ?? null,
       });
     }
     // `--renderer-code-cache-scheme`: launchCanopy seeds the Experiments
@@ -23144,6 +23789,7 @@ async function runPerformanceScenarioAttempt(
     const launchEpochMs = performance.timeOrigin + launchStartedAt;
     const launched = await launchCanopy({
       userDataDir,
+      boundaryRecord: launchObserver.record,
       buildKind: options.releaseLike ? 'production' : undefined,
       rootPath: measuredBuildRootOption(options),
       viewportSize: options.studyViewportPreset ? options.viewport : VIEWPORT,
@@ -23239,6 +23885,9 @@ async function runPerformanceScenarioAttempt(
           launch: diagnosticLaunch,
           scenarioName: name,
           benchmarkContext: options.diagnosticContext,
+          generatedOutputRoot: path.dirname(
+            path.dirname(realpathSync(launched.productMainEntryPath)),
+          ),
         });
         Object.defineProperty(tasks, 'traceMark', {
           value: (label) =>
@@ -23331,6 +23980,7 @@ async function runPerformanceScenarioAttempt(
           fixture,
           launchStartedAt,
           releaseLike: options.releaseLike,
+          remoteControl,
         });
       }
       if (
@@ -23556,6 +24206,11 @@ async function runPerformanceScenarioAttempt(
           name,
           status: 'unresponsive',
           error: error.message,
+          // A sample that stopped early still says which workload it ran,
+          // so comparisons can check it (see comparison.mjs).
+          ...(definition.workloadVersion === undefined
+            ? {}
+            : { workloadVersion: definition.workloadVersion }),
           durationMs: performance.now() - scenarioStartedAt,
           ...(windowEvidence ? { windowEvidence } : { foreground }),
           launch: { firstWindowMs, domContentLoadedMs, shellReadyMs },
@@ -23580,34 +24235,54 @@ async function runPerformanceScenarioAttempt(
           ...(options.keepData ? { userDataDir } : {}),
         };
       }
-      if (error && typeof error === 'object') {
-        error.performanceDetails = {
-          tasks,
-          ...(windowEvidence ? { windowEvidence } : { foreground }),
-          launch: { firstWindowMs, domContentLoadedMs, shellReadyMs },
-          monitoring,
-          ...(remoteControl
-            ? {
-                remoteControl:
-                  error.remoteControl ??
-                  remoteControlPartialEvidence(remoteControl),
-              }
-            : {}),
-          ...(gitAttributionCapture
-            ? {
-                gitAttribution: gitAttributionCapture.summarize({
-                  tasks,
-                  mainPid: gitAttributionMainPid,
-                }),
-              }
-            : {}),
-          ...(diagnostics ? { diagnostics } : {}),
-          ...rendererCrashFields,
-          ...(options.keepData ? { userDataDir } : {}),
-        };
+      try {
+        if (error && typeof error === 'object') {
+          error.performanceDetails = {
+            tasks,
+            ...(windowEvidence ? { windowEvidence } : { foreground }),
+            launch: { firstWindowMs, domContentLoadedMs, shellReadyMs },
+            monitoring,
+            ...(remoteControl
+              ? {
+                  remoteControl:
+                    error.remoteControl ??
+                    remoteControlPartialEvidence(remoteControl),
+                }
+              : {}),
+            ...(gitAttributionCapture
+              ? {
+                  gitAttribution: gitAttributionCapture.summarize({
+                    tasks,
+                    mainPid: gitAttributionMainPid,
+                  }),
+                }
+              : {}),
+            ...(diagnostics ? { diagnostics } : {}),
+            ...rendererCrashFields,
+            ...(options.keepData ? { userDataDir } : {}),
+          };
+        }
+      } catch {
+        throw error;
       }
       throw error;
     }
+  } catch (error) {
+    try {
+      if (error && typeof error === 'object') {
+        error.performanceDetails = {
+          ...error.performanceDetails,
+          ...(error.diagnosticCapture
+            ? { diagnostics: error.diagnosticCapture }
+            : {}),
+          launchObservations: launchObserver.evidence,
+          ...(options.keepData ? { userDataDir } : {}),
+        };
+      }
+    } catch {
+      throw error;
+    }
+    throw error;
   } finally {
     // Before the app closes, whatever failed: release any holds and stop
     // every scripted peer, so none outlives the sample.

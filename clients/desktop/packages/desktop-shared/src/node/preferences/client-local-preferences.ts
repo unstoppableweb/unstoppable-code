@@ -19,10 +19,8 @@ import { clampUiScale } from '../../lib/ui-scale';
 import { DEFAULT_CLIENT_LOCAL_PREFERENCES } from './defaults';
 import {
   isColorMode,
-  isScrollbarBehavior,
   isSidebarAppearance,
   isThemeName,
-  isWorktreeDiffStatsStyle,
 } from './field-normalizers';
 import {
   clampNumber,
@@ -70,14 +68,11 @@ export function normalizeClientLocalPreferences(
     sidebarAppearance: isSidebarAppearance(data?.sidebarAppearance)
       ? data.sidebarAppearance
       : DEFAULT.sidebarAppearance,
-    worktreeDiffStatsStyle: isWorktreeDiffStatsStyle(
-      data?.worktreeDiffStatsStyle,
-    )
-      ? data.worktreeDiffStatsStyle
-      : DEFAULT.worktreeDiffStatsStyle,
-    scrollbarBehavior: isScrollbarBehavior(data?.scrollbarBehavior)
-      ? data.scrollbarBehavior
-      : DEFAULT.scrollbarBehavior,
+    // The Settings redesign removed Worktree diff stats and Scrollbars
+    // (2026-11-23, see removed-settings.ts): both behave the default way for
+    // everyone, so a value saved while the setting existed is not kept.
+    worktreeDiffStatsStyle: DEFAULT.worktreeDiffStatsStyle,
+    scrollbarBehavior: DEFAULT.scrollbarBehavior,
     // Clamped and snapped through the shared helper the Display slider and
     // the View-menu zoom items also use, so no surface can offer a scale the
     // store would rewrite behind it.

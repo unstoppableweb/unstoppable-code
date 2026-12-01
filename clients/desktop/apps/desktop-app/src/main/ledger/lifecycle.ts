@@ -11,6 +11,7 @@ import type {
   WorkspaceType,
 } from '@canopy/desktop-shared/types';
 import type { LedgerContainer } from '@canopy/protocol/canopy-core';
+import { worktreeSavedReferencesOfRow } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { parseWorkEntriesFile } from '../lib/cowork-work-entries-file';
 import {
   getArchivedContainerDir,
@@ -50,7 +51,11 @@ import {
   type LedgerLifecycleIntentKey,
   type LedgerLifecycleIntentKind,
 } from './lifecycle-intents';
-import { ledgerContainerKey } from './scope-bindings';
+import {
+  ledgerContainerKey,
+  worktreeSavedReferencesForContainer,
+  worktreeSavedReferencesForIncarnation,
+} from './scope-bindings';
 import { getLedgerStoreClient } from './storage-client';
 import { drainLedgerScopeBeforePurge, requestLedgerSync } from './sync-host';
 import { LedgerStorageHostError } from './storage-host';
@@ -407,6 +412,13 @@ export type LedgerContainerRegistryRead =
   | {
       readonly status: 'ok';
       readonly createdAtById: ReadonlyMap<string, string>;
+      /** The current row ID for each unambiguous saved owner ID. */
+      readonly idBySavedReference: ReadonlyMap<string, string>;
+      /** The actual rows, without the additional saved-reference aliases. */
+      readonly rows: readonly {
+        readonly id: string;
+        readonly createdAt: string;
+      }[];
     }
   | { readonly status: 'absent' }
   | { readonly status: 'unreadable' };
@@ -985,8 +997,10 @@ function listedElsewhere(
   );
   if (same === null) return null;
   if (!same) return 'none';
+  const worktreeId = registry.idBySavedReference.get(container.worktreeId);
+  if (worktreeId === undefined) return null;
   return worktreeLedgerIncarnation(workspaceId, {
-    id: container.worktreeId,
+    uuid: worktreeId,
     createdAt,
   });
 }
@@ -1092,7 +1106,31 @@ function intentOperation(
 function registryRows(
   registry: LedgerContainerRegistryRead,
 ): readonly (readonly [string, string])[] {
-  return registry.status === 'ok' ? Array.from(registry.createdAtById) : [];
+  return registry.status === 'ok'
+    ? registry.rows.map((row): readonly [string, string] => [
+        row.id,
+        row.createdAt,
+      ])
+    : [];
+}
+
+function findScopeForIncarnation(
+  store: LedgerStoreClient,
+  incarnation: LedgerContainerIncarnation,
+): Promise<LedgerScopeRecord | null> {
+  return store.findScope({
+    container: incarnation.container,
+    containerCreatedAt: incarnation.containerCreatedAt,
+    worktreeSavedReferences: worktreeSavedReferencesForIncarnation(incarnation),
+  });
+}
+
+function findScopesForContainer(
+  store: LedgerStoreClient,
+  container: LedgerContainer,
+  worktreeSavedReferences = worktreeSavedReferencesForContainer(container),
+): Promise<LedgerScopeRecord[]> {
+  return store.findContainerScopes({ container, worktreeSavedReferences });
 }
 
 /** The incarnation a scope is bound to. */
@@ -1667,9 +1705,19 @@ export class LedgerLifecycle {
       readRegistrySafely(persistence, 'work_entries', workspaceId),
     ]);
     const incarnations: LedgerContainerIncarnation[] = [];
+    // A row's other saved reference is its storage key.
+    const storageKeys = new Map<string, string>();
+    if (worktrees.status === 'ok')
+      for (const [reference, id] of worktrees.idBySavedReference)
+        if (reference !== id) storageKeys.set(id, reference);
     for (const [id, createdAt] of registryRows(worktrees)) {
+      const storageKey = storageKeys.get(id);
       incarnations.push(
-        worktreeLedgerIncarnation(workspaceId, { id, createdAt }),
+        worktreeLedgerIncarnation(workspaceId, {
+          uuid: id,
+          ...(storageKey === undefined ? {} : { storageKey }),
+          createdAt,
+        }),
       );
     }
     for (const [id, createdAt] of registryRows(entries)) {
@@ -1688,7 +1736,7 @@ export class LedgerLifecycle {
     incarnation: LedgerContainerIncarnation,
     retained: boolean,
   ): Promise<void> {
-    const scope = await step.store.findScope(incarnation);
+    const scope = await findScopeForIncarnation(step.store, incarnation);
     if (scope === null) return;
     // A retiring scope never becomes live again, so finish its retirement.
     if (!retained || scope.lifecycleState === 'retirement_pending') {
@@ -1702,7 +1750,7 @@ export class LedgerLifecycle {
     step: LedgerLifecycleStep,
     incarnation: LedgerContainerIncarnation,
   ): Promise<void> {
-    const scope = await step.store.findScope(incarnation);
+    const scope = await findScopeForIncarnation(step.store, incarnation);
     if (scope !== null) await this.retireScope(step, scope);
   }
 
@@ -1723,7 +1771,11 @@ export class LedgerLifecycle {
     const createdAt = canonicalizeLedgerInstant(archived.containerCreatedAt);
     if (createdAt === null) throw new LedgerLifecycleError('INVALID_INPUT');
     const matches = (
-      await step.store.findContainerScopes(archived.container)
+      await findScopesForContainer(
+        step.store,
+        archived.container,
+        worktreeSavedReferencesForIncarnation(archived),
+      )
     ).filter(
       (scope) =>
         canonicalizeLedgerInstant(scope.containerCreatedAt) === createdAt,
@@ -1760,7 +1812,7 @@ export class LedgerLifecycle {
     scope: LedgerScopeRecord,
     target: LedgerContainerIncarnation,
   ): Promise<boolean> {
-    const occupant = await step.store.findScope(target);
+    const occupant = await findScopeForIncarnation(step.store, target);
     return (
       occupant !== null && occupant.scope.ledgerId !== scope.scope.ledgerId
     );
@@ -1803,7 +1855,7 @@ export class LedgerLifecycle {
     ) {
       throw new LedgerLifecycleError('INVALID_INPUT');
     }
-    const scope = await step.store.findScope(from);
+    const scope = await findScopeForIncarnation(step.store, from);
     if (scope === null) return false;
     await this.moveUnlessOccupied(step, scope, to, async () => {
       const source = await classifyIncarnation(from, this.presenceReads());
@@ -1826,7 +1878,7 @@ export class LedgerLifecycle {
     to: LedgerContainerIncarnation,
     isSourceGone: () => Promise<boolean>,
   ): Promise<LedgerScopeRecord | null> {
-    const occupant = await step.store.findScope(to);
+    const occupant = await findScopeForIncarnation(step.store, to);
     // An empty move: the scope already belongs to the destination.
     if (occupant?.scope.ledgerId === scope.scope.ledgerId) return occupant;
     if (occupant === null) return this.moveScope(step, scope, to);
@@ -1942,7 +1994,7 @@ export class LedgerLifecycle {
   ): Promise<LedgerScopeRecord[]> {
     const scopes: LedgerScopeRecord[] = [];
     for (const incarnation of Array.from(chains.incarnations.values())) {
-      const scope = await step.store.findScope(incarnation);
+      const scope = await findScopeForIncarnation(step.store, incarnation);
       if (scope !== null && scope.lifecycleState !== 'retirement_pending') {
         scopes.push(scope);
       }
@@ -2060,7 +2112,7 @@ export class LedgerLifecycle {
     step: LedgerLifecycleStep,
     incarnation: LedgerContainerIncarnation,
   ): Promise<void> {
-    const scope = await step.store.findScope(incarnation);
+    const scope = await findScopeForIncarnation(step.store, incarnation);
     if (scope === null) return;
     const outcome = await this.settleScope(
       step,
@@ -2091,7 +2143,7 @@ export class LedgerLifecycle {
     if (containerCreatedAt !== null && wanted === null) {
       throw new LedgerLifecycleError('INVALID_INPUT');
     }
-    const scopes = (await step.store.findContainerScopes(container)).filter(
+    const scopes = (await findScopesForContainer(step.store, container)).filter(
       (scope) =>
         scope.lifecycleState !== 'archived' &&
         (wanted === null ||
@@ -2408,7 +2460,7 @@ export class LedgerLifecycle {
     const spent: LedgerLifecycleIntent[] = [];
     for (const intent of journal.intents) {
       if (intent.conflicted !== true) continue;
-      if ((await step.store.findScope(intent.from)) === null) {
+      if ((await findScopeForIncarnation(step.store, intent.from)) === null) {
         spent.push(intent);
       }
     }
@@ -2525,7 +2577,7 @@ export class LedgerLifecycle {
     if (candidates.length === 0) return NOT_RELOCATED;
     const [destination] = candidates;
     // A worktree that already minted a ledger of its own keeps it.
-    if ((await step.store.findScope(destination)) !== null) {
+    if ((await findScopeForIncarnation(step.store, destination)) !== null) {
       return RELOCATION_UNKNOWN;
     }
     return { kind: 'moved', destination };
@@ -2637,6 +2689,9 @@ export class LedgerLifecycle {
           ledgerId,
           container: target.container,
           containerCreatedAt: target.containerCreatedAt,
+          worktreeSavedReferences: worktreeSavedReferencesForContainer(
+            target.container,
+          ),
         });
         rebound = true;
         return this.recorded(scope, record);
@@ -2766,16 +2821,27 @@ async function readDesktopWorkspaceIndex(): Promise<ReadonlyMap<
   return workspaces;
 }
 
-function registryRead(
-  rows: readonly { readonly id: string; readonly createdAt: string }[],
+function registryRead<T extends { readonly createdAt: string }>(
+  rows: readonly T[],
+  idOfRow: (row: T) => string,
+  savedReferencesOfRow: (row: T) => readonly string[],
 ): LedgerContainerRegistryRead {
   const createdAtById = new Map<string, string>();
+  const idBySavedReference = new Map<string, string>();
   for (const row of rows) {
-    // Two rows with one ID leave the incarnation ambiguous.
-    if (createdAtById.has(row.id)) return UNREADABLE_REGISTRY;
-    createdAtById.set(row.id, row.createdAt);
+    for (const savedReference of savedReferencesOfRow(row)) {
+      // Two rows claiming one saved reference leave its incarnation ambiguous.
+      if (createdAtById.has(savedReference)) return UNREADABLE_REGISTRY;
+      createdAtById.set(savedReference, row.createdAt);
+      idBySavedReference.set(savedReference, idOfRow(row));
+    }
   }
-  return { status: 'ok', createdAtById };
+  return {
+    status: 'ok',
+    createdAtById,
+    idBySavedReference,
+    rows: rows.map((row) => ({ id: idOfRow(row), createdAt: row.createdAt })),
+  };
 }
 
 /**
@@ -2790,7 +2856,9 @@ async function readDesktopWorktreeRegistry(
   const { worktrees, authority } =
     await readWorkspaceWorktreesUnlocked(workspaceId);
   if (authority === 'absent') return { status: 'absent' };
-  return authority === 'ok' ? registryRead(worktrees) : UNREADABLE_REGISTRY;
+  return authority === 'ok'
+    ? registryRead(worktrees, (row) => row.uuid, worktreeSavedReferencesOfRow)
+    : UNREADABLE_REGISTRY;
 }
 
 async function readDesktopContainerRegistry(
@@ -2810,7 +2878,11 @@ async function readDesktopContainerRegistry(
   } catch {
     return UNREADABLE_REGISTRY;
   }
-  return registryRead(rows);
+  return registryRead(
+    rows,
+    (row) => row.id,
+    (row) => [row.id],
+  );
 }
 
 function toArchivedContainerRecord(

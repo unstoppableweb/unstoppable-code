@@ -85,6 +85,7 @@ export function LabsSettingsSection(): JSX.Element | null {
       errorDetails={port.errorDetails}
       onToggle={port.onToggle}
       layout={port.layout ?? CARD_LAYOUT}
+      trailingRows={port.trailingRows}
     />
   );
 }

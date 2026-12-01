@@ -44,6 +44,7 @@ import {
   type WorkflowEditPlan,
   type WorkflowEditSection,
 } from './workflow-edit-model';
+import { commitFocusedWorkflowField } from '../designer/WorkflowStepSettings';
 
 /** Actions with a fixed label. The toggle reads `Turn on` or `Turn off`. */
 type WorkflowEditLabeledActionId = Exclude<WorkflowEditActionId, 'toggle'>;
@@ -345,13 +346,21 @@ export function WorkflowEditShell({
       if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) {
         return;
       }
-      const { state, onSave: save } = saveRef.current;
       // The shell owns ⌘S while its item is editable; a read-only item leaves
       // the key to the host.
-      if (!state.visible) return;
+      if (!saveRef.current.state.visible) return;
       event.preventDefault();
       // A held key saves once.
-      if (!state.disabled && !event.repeat) save?.();
+      if (event.repeat) return;
+      void (async (): Promise<void> => {
+        // A field that applies when it loses focus (a step's condition,
+        // CAN-7836) applies first, so the save includes it; Save may only
+        // now be enabled.
+        const field = await commitFocusedWorkflowField(view);
+        const { state, onSave: save } = saveRef.current;
+        if (!state.disabled) save?.();
+        if (field?.isConnected) field.focus();
+      })();
     };
     view.addEventListener('keydown', onKeyDown);
     return (): void => view.removeEventListener('keydown', onKeyDown);

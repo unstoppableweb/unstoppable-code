@@ -1,12 +1,7 @@
 import { type JSX, type ReactNode, useId } from 'react';
-import { CHAT_UNIT_LABEL } from '@canopy/protocol';
+import { CHAT_UNIT_LABEL_PLURAL } from '@canopy/protocol';
 import {
-  IN_APP_NOTIFICATION_PLACEMENTS,
-  OS_NOTIFICATION_CATEGORY_SOUNDS,
   OS_NOTIFICATION_TOP_LEVEL_SOUNDS,
-  type InAppNotificationPlacement,
-  type NotificationCategoryKey,
-  type OsNotificationCategorySound,
   type OsNotificationTopLevelSound,
   type PromotionalNotificationCategory,
 } from '@canopy/desktop-shared/types';
@@ -14,89 +9,111 @@ import {
   osNotificationSoundsForPlatform,
   resolveOsNotificationSoundForPlatform,
 } from '@canopy/desktop-shared/notification-sounds';
-import { WORKFLOW_ITEM_LABEL } from '@canopy/ui-shared/lib/workflow-labels';
-import { brandText } from '@/lib/brand';
-import { defaultInAppNotificationPlacement } from '@/lib/useInAppNotificationPlacement';
-import { pt } from '@/lib/platform-text';
-import { localPlatform } from '@/lib/local-platform';
-import { uiText } from '@/lib/ui-text';
+import { WORKFLOW_ITEM_LABEL_PLURAL } from '@canopy/ui-shared/lib/workflow-labels';
 import {
-  Button,
-  Checkbox,
+  Bell2Icon,
+  BranchIcon,
+  ChatIcon,
+  LaptopIcon,
+  MessageIcon,
+  PlayIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
+import { brandText } from '@/lib/brand';
+import { localPlatform } from '@/lib/local-platform';
+import {
   Notice,
+  SettingsMarkLabel,
+  SettingsMultiSelect,
+  SettingsRowFailureText,
   SettingsSelect,
+  SettingsSwitchWithChoice,
   ToggleSwitch,
+  type SettingsMultiSelectOption,
   type SettingsSelectOption,
-  StatusLabel,
 } from '@canopy/ui-shared/components';
-import { SettingsRow, SettingsSubRow } from './SettingsLayout';
-import type {
-  NotificationSettingsController,
-  NotificationTestStatus,
+import { SettingsGroup, SettingsRow, SettingsSection } from './SettingsLayout';
+import {
+  NOTIFICATION_PLACES,
+  notificationKindPlaces,
+  type NotificationControl,
+  type NotificationKind,
+  type NotificationPlace,
+  type NotificationSettingsController,
 } from './notification-settings';
 
-// The bodies of this computer's notification settings, as bare rows. The
-// local Notifications tab wraps each in a section and group; the hosted
-// Notifications page puts them in device cards. They live in their own module
-// so both chunks share one copy.
+// This computer's notification settings, shared by the local Notifications
+// tab and the hosted Notifications page (which places the rows among the
+// account's own). They live in their own module so both chunks share one
+// copy. Until the preferences load, every switch shows busy and off.
 
 interface NotificationRowsProps {
   settings: NotificationSettingsController;
 }
 
-interface CategoryEntry {
-  key: NotificationCategoryKey;
+interface KindEntry {
+  kind: NotificationKind;
+  /** The row's leading mark, at the mark column's one size. */
+  mark: ReactNode;
   label: string;
   description: string;
 }
 
-const CATEGORY_ENTRIES: CategoryEntry[] = [
+const KIND_ENTRIES: readonly KindEntry[] = [
   {
-    key: 'chat',
-    label: CHAT_UNIT_LABEL,
-    description: `Assistant turn completions, plan approvals, and ${CHAT_UNIT_LABEL} alerts`,
+    kind: 'chats',
+    mark: <ChatIcon size="md" className="shrink-0" />,
+    label: CHAT_UNIT_LABEL_PLURAL,
+    description: 'An agent finished or needs you.',
   },
   {
-    key: 'script',
-    label: 'Script',
-    description: 'Script run completions and failures',
+    kind: 'git',
+    mark: <BranchIcon size="md" className="shrink-0" />,
+    label: 'Git',
+    description: 'Commits, pushes, pull requests.',
   },
   {
-    key: 'hook',
-    label: 'Hook',
-    description: 'Hook execution results',
+    kind: 'runs',
+    mark: <PlayIcon size="md" className="shrink-0" />,
+    label: 'Runs',
+    description: `Scripts, hooks, terminal, ${WORKFLOW_ITEM_LABEL_PLURAL.toLowerCase()}.`,
   },
   {
-    key: 'gitCommit',
-    label: 'Git commit',
-    description: 'Commit success and failure notifications',
-  },
-  {
-    key: 'gitPush',
-    label: 'Git push',
-    description: 'Push success and failure notifications',
-  },
-  {
-    key: 'prCreate',
-    label: 'PR create',
-    description: 'Pull request creation results',
-  },
-  {
-    key: 'pipeline',
-    label: WORKFLOW_ITEM_LABEL,
-    description: `${WORKFLOW_ITEM_LABEL} completion and worktree lifecycle alerts`,
-  },
-  {
-    key: 'terminal',
-    label: 'Terminal',
-    description: 'Terminal command completion and exit notifications',
-  },
-  {
-    key: 'runComment',
-    label: 'Run comment',
-    description: 'Replies and new comments on a run you shared',
+    kind: 'comments',
+    mark: <MessageIcon size="md" className="shrink-0" />,
+    label: 'Comments',
+    description: 'On runs you shared.',
   },
 ];
+
+const PLACE_LABELS: Readonly<Record<NotificationPlace, string>> = {
+  'in-app': 'In the app',
+  os: 'On this computer',
+};
+
+// The sentence other Settings rows say for a failed save. It has no button:
+// the control shows what is stored again, and changing it tries again.
+const SAVE_FAILED = "Couldn't save this setting. Try again.";
+
+/**
+ * A row's one line of text: that the last change of `control` was not saved
+ * while that stands, and `usual` otherwise.
+ */
+function subtitleOrSaveFailure(
+  settings: NotificationSettingsController,
+  control: NotificationControl,
+  usual: ReactNode,
+): ReactNode {
+  if (!settings.failedSaves.has(control)) return usual;
+  return (
+    <SettingsRowFailureText
+      failure={{
+        message: SAVE_FAILED,
+        errorSource: 'notification-settings-save',
+        testId: `notifications-save-error-${control}`,
+      }}
+    />
+  );
+}
 
 interface PromotionalChildEntry {
   key: PromotionalNotificationCategory;
@@ -106,16 +123,14 @@ interface PromotionalChildEntry {
 }
 
 /**
- * Children of the promotional master (CAN-3013). They replace the flat
- * `activation` row the category matrix used to carry: campaigns are sent by
- * main as OS notifications only, so the matrix's in-app and sound columns
- * never applied to them.
+ * Children of the promotional master (CAN-3013). Campaigns are sent by main
+ * as OS notifications only, so they are not a kind with places.
  */
 const PROMOTIONAL_CHILD_ENTRIES: PromotionalChildEntry[] = [
   {
     key: 'arbitrary',
     label: 'Other promotional notifications',
-    description: 'Occasional product tips and offers',
+    description: 'Occasional product tips and offers.',
     testId: 'notifications-toggle-promotional-arbitrary',
   },
 ];
@@ -128,39 +143,86 @@ const HOUR_OPTIONS: readonly SettingsSelectOption[] = Array.from(
   }),
 );
 
-// Category, In-app, OS notification (checkbox + sound + test).
-const CATEGORY_GRID_COLUMNS = '1fr 3.5rem 15rem';
-
-/** In-app banners: the on/off switch and where banners appear. */
-export function InAppNotificationRows({
+/**
+ * The places this computer notifies, the rows that lead "Show
+ * notifications": in the app, and on this computer with its sound beside the
+ * switch while it is on. Rows of a settings box.
+ */
+export function ShowNotificationsDeviceRows({
   settings,
 }: NotificationRowsProps): JSX.Element {
-  const { inAppPrefs } = settings;
+  const { inAppPrefs, osPrefs, loaded } = settings;
+  const inAppId = useId();
+  const osId = useId();
   return (
     <>
-      <ToggleRow
-        label="Show in-app banners"
-        description={`Banners inside ${brandText.appName} for the events you choose below. Separate from OS notifications.`}
-        checked={inAppPrefs.enabled}
-        onChange={(value) => {
-          void settings.handleInAppEnabledToggle(value);
-        }}
-        testId="notifications-toggle-in-app-enabled"
+      <SettingsRow
+        label={
+          <SettingsMarkLabel
+            mark={<Bell2Icon size="md" className="shrink-0" />}
+            title={PLACE_LABELS['in-app']}
+            subtitle={subtitleOrSaveFailure(
+              settings,
+              'in-app',
+              'Banners while you work.',
+            )}
+          />
+        }
+        htmlFor={inAppId}
+        dataTestId="notifications-in-app"
+        control={
+          <ToggleSwitch
+            id={inAppId}
+            checked={loaded && inAppPrefs.enabled}
+            busy={!loaded}
+            disabled={!loaded}
+            label={PLACE_LABELS['in-app']}
+            onChange={(value) => {
+              void settings.handleInAppEnabledToggle(value);
+            }}
+            dataTestId="notifications-toggle-in-app-enabled"
+          />
+        }
       />
       <SettingsRow
-        label="Placement"
-        htmlFor="notifications-in-app-placement"
-        description="Where banners appear in the window."
-        control={
-          <PlacementSelect
-            id="notifications-in-app-placement"
-            value={inAppPrefs.placement ?? defaultInAppNotificationPlacement()}
-            disabled={!inAppPrefs.enabled}
-            onChange={(value) => {
-              void settings.handleInAppPlacementChange(value);
-            }}
-            testId="notifications-select-in-app-placement"
+        label={
+          <SettingsMarkLabel
+            mark={<LaptopIcon size="md" className="shrink-0" />}
+            title={PLACE_LABELS.os}
+            subtitle={subtitleOrSaveFailure(
+              settings,
+              'os',
+              'When the app is in the background.',
+            )}
           />
+        }
+        htmlFor={osId}
+        dataTestId="notifications-os"
+        control={
+          <SettingsSwitchWithChoice
+            choice={
+              loaded && osPrefs.enabled ? (
+                <SoundSelect
+                  value={osPrefs.defaultSound}
+                  onChange={(value) => {
+                    void settings.handleDefaultSoundChange(value);
+                  }}
+                />
+              ) : undefined
+            }
+          >
+            <ToggleSwitch
+              id={osId}
+              checked={loaded && osPrefs.enabled}
+              busy={!loaded}
+              disabled={!loaded}
+              label={PLACE_LABELS.os}
+              onChange={(value) => {
+                void settings.handleMasterToggle(value);
+              }}
+              dataTestId="notifications-toggle-master"
+            />
+          </SettingsSwitchWithChoice>
         }
       />
     </>
@@ -168,187 +230,157 @@ export function InAppNotificationRows({
 }
 
 /**
- * OS notifications: the master switch, focus skip, default sound, quiet
- * hours and close-to-tray (journey-gated), and the test notification.
+ * "Notify me about": one row per kind of event, each a switch with a quiet
+ * dropdown of its places beside it while it is on. Every kind plays the one
+ * sound set beside "On this computer".
  */
-export function OsNotificationRows({
+export function NotifyAboutSection({
   settings,
 }: NotificationRowsProps): JSX.Element {
+  return (
+    <SettingsSection
+      title="Notify me about"
+      headingId="notifications-kinds-heading"
+      dataTestId="notifications-kinds-section"
+    >
+      <SettingsGroup>
+        {KIND_ENTRIES.map((entry) => (
+          <NotificationKindRow
+            key={entry.kind}
+            entry={entry}
+            settings={settings}
+          />
+        ))}
+      </SettingsGroup>
+    </SettingsSection>
+  );
+}
+
+function placesSummary(places: readonly NotificationPlace[]): string {
+  if (places.length === NOTIFICATION_PLACES.length) return 'Everywhere';
+  const [only] = places;
+  return only === undefined ? 'Nowhere' : PLACE_LABELS[only];
+}
+
+function NotificationKindRow({
+  entry,
+  settings,
+}: NotificationRowsProps & { entry: KindEntry }): JSX.Element {
+  const { inAppPrefs, osPrefs, loaded } = settings;
+  const switchId = useId();
+  const places = notificationKindPlaces(entry.kind, inAppPrefs, osPrefs);
+  const on = loaded && places.length > 0;
+  const placeOptions: readonly SettingsMultiSelectOption<NotificationPlace>[] =
+    NOTIFICATION_PLACES.map((place) => ({
+      value: place,
+      label: PLACE_LABELS[place],
+      testId: `notifications-kind-place-${entry.kind}-${place}`,
+    }));
+  return (
+    <SettingsRow
+      label={
+        <SettingsMarkLabel
+          mark={entry.mark}
+          title={entry.label}
+          subtitle={subtitleOrSaveFailure(
+            settings,
+            entry.kind,
+            entry.description,
+          )}
+        />
+      }
+      htmlFor={switchId}
+      dataTestId={`notify-${entry.kind}`}
+      control={
+        <SettingsSwitchWithChoice
+          choice={
+            on ? (
+              <SettingsMultiSelect
+                appearance="quiet"
+                options={placeOptions}
+                values={places}
+                aria-label={`Where ${entry.label.toLowerCase()} notifications show`}
+                summary={() => placesSummary(places)}
+                onValuesChange={(next) => {
+                  // No places left turns the kind off, and the dropdown goes
+                  // with the switch.
+                  void settings.handleKindPlacesChange(entry.kind, next);
+                }}
+                data-testid={`notifications-kind-places-${entry.kind}`}
+              />
+            ) : undefined
+          }
+        >
+          <ToggleSwitch
+            id={switchId}
+            checked={on}
+            busy={!loaded}
+            disabled={!loaded}
+            label={entry.label}
+            onChange={(value) => {
+              void settings.handleKindToggle(entry.kind, value);
+            }}
+            dataTestId={`notifications-kind-toggle-${entry.kind}`}
+          />
+        </SettingsSwitchWithChoice>
+      }
+    />
+  );
+}
+
+/**
+ * Promotional notifications, with their quiet hours and, on Windows, whether
+ * the app keeps running in the tray. Nothing while the activation journey is
+ * dark or the preferences have not loaded.
+ */
+export function PromotionalNotificationsSection({
+  settings,
+}: NotificationRowsProps): JSX.Element | null {
   const {
-    osPrefs,
+    promoPrefs,
     quietHours,
     closeToTray,
+    loaded,
     loadFailed,
-    testStatus,
     activationJourneyEnabled,
     isWindows,
     persistQuietHours,
   } = settings;
+  if (!activationJourneyEnabled || !loaded) return null;
   return (
-    <>
-      <ToggleRow
-        label="Send OS notifications"
-        description={`Native desktop notifications, so you are alerted while ${brandText.appName} is in the background.`}
-        checked={osPrefs.enabled}
-        onChange={(value) => {
-          void settings.handleMasterToggle(value);
-        }}
-        testId="notifications-toggle-master"
-      />
-      <ToggleRow
-        label={`Skip while ${brandText.appName} is focused`}
-        description="Don't send an OS notification for events already visible in the app."
-        checked={osPrefs.skipWhenFocused}
-        disabled={!osPrefs.enabled}
-        onChange={(value) => {
-          void settings.handleSkipWhenFocusedToggle(value);
-        }}
-        testId="notifications-toggle-skip-when-focused"
-      />
-      <SettingsRow
-        label="Default sound"
-        htmlFor="notifications-default-sound"
-        control={
-          <SoundSelect
-            id="notifications-default-sound"
-            value={osPrefs.defaultSound}
-            disabled={!osPrefs.enabled}
-            includeDefault={false}
-            onChange={(value) => {
-              if (isTopLevelSoundValue(value)) {
-                void settings.handleDefaultSoundChange(value);
-              }
-            }}
-            testId="notifications-default-sound"
-          />
-        }
-      />
-      {activationJourneyEnabled && (
-        <ToggleRow
-          label="Quiet hours for promotional notifications"
-          checked={quietHours.enabled}
-          disabled={loadFailed}
-          onChange={(value) => {
-            void persistQuietHours({ ...quietHours, enabled: value });
-          }}
-          testId="notifications-toggle-quiet-hours"
-        >
-          {quietHours.enabled && (
-            <>
-              {/* Each caption labels its dropdown, so clicking it opens it. */}
-              <SettingsSubRow
-                label="From"
-                htmlFor="quiet-hours-start"
-                control={
-                  <SettingsSelect
-                    width="fit"
-                    id="quiet-hours-start"
-                    options={HOUR_OPTIONS}
-                    value={String(quietHours.startHour)}
-                    onValueChange={(next) => {
-                      void persistQuietHours({
-                        ...quietHours,
-                        startHour: Number(next),
-                      });
-                    }}
-                    data-testid="notifications-quiet-hours-start"
-                  />
-                }
-              />
-              <SettingsSubRow
-                label="To"
-                htmlFor="quiet-hours-end"
-                description={
-                  quietHours.startHour === quietHours.endHour
-                    ? 'Start and end are the same, so no quiet time applies. Pick different hours.'
-                    : 'Holds promotional notifications only. Agent and workflow alerts still come through.'
-                }
-                control={
-                  <SettingsSelect
-                    width="fit"
-                    id="quiet-hours-end"
-                    options={HOUR_OPTIONS}
-                    value={String(quietHours.endHour)}
-                    onValueChange={(next) => {
-                      void persistQuietHours({
-                        ...quietHours,
-                        endHour: Number(next),
-                      });
-                    }}
-                    data-testid="notifications-quiet-hours-end"
-                  />
-                }
-              />
-            </>
-          )}
-        </ToggleRow>
-      )}
-      {/*
-        Windows-only: closing the window quits the app there, which ends
-        every scheduled notification. macOS keeps the app alive on window
-        close by platform convention, so the toggle would be a no-op, and
-        Linux is excluded because tray support varies by desktop
-        environment.
-      */}
-      {activationJourneyEnabled && isWindows && (
-        <ToggleRow
-          label="Keep running in the tray when the window closes"
-          checked={closeToTray}
-          disabled={loadFailed}
-          onChange={(value) => {
-            void settings.handleCloseToTrayToggle(value);
-          }}
-          testId="notifications-toggle-close-to-tray"
-        />
-      )}
-      <SettingsRow
-        label="Test notification"
-        description={pt(uiText.notifications.permissionHelper)}
-        control={
-          <Button
-            size="compact"
-            variant="secondary"
-            onClick={() => {
-              void settings.handleTestNotification();
-            }}
-            disabled={!osPrefs.enabled || testStatus === 'sending'}
-            data-testid="notifications-test-button"
-          >
-            Send test
-          </Button>
-        }
-      >
-        <TestStatusHint status={testStatus} />
-      </SettingsRow>
-    </>
-  );
-}
-
-/**
- * The promotional master and its children. Nothing while the activation
- * journey is dark.
- */
-export function PromotionalNotificationRows({
-  settings,
-}: NotificationRowsProps): JSX.Element | null {
-  const { promoPrefs, loadFailed, activationJourneyEnabled } = settings;
-  if (!activationJourneyEnabled) return null;
-  return (
-    <ToggleRow
-      label="All promotional notifications"
-      checked={promoPrefs.enabled}
-      disabled={loadFailed}
-      onChange={(value) => {
-        void settings.persistPromotional({ enabled: value });
-      }}
-      testId="notifications-toggle-promotional-master"
+    <SettingsSection
+      title="Promotional notifications"
+      description={`Tips and product news from ${brandText.appName}, sent as notifications on this computer. Agent, approval, and failure alerts are not affected.`}
+      dataTestId="notifications-promotional-section"
     >
-      <div
-        className="flex flex-col gap-2"
-        data-testid="notifications-promotional-children"
-      >
+      {loadFailed ? (
+        <Notice
+          intent="attention"
+          title="Reopen Settings to change these"
+          data-testid="notifications-promotional-load-failed"
+        >
+          Your saved choices could not be read, so these promotional and
+          quiet-hours settings show defaults and are locked to keep them from
+          being overwritten.
+        </Notice>
+      ) : null}
+      <SettingsGroup>
+        <ToggleRow
+          label="All promotional notifications"
+          description={subtitleOrSaveFailure(
+            settings,
+            'promotional',
+            undefined,
+          )}
+          checked={promoPrefs.enabled}
+          disabled={loadFailed}
+          onChange={(value) => {
+            void settings.persistPromotional({ enabled: value });
+          }}
+          testId="notifications-toggle-promotional-master"
+        />
         {PROMOTIONAL_CHILD_ENTRIES.map((entry) => (
-          <ToggleSubRow
+          <ToggleRow
             key={entry.key}
             label={entry.label}
             description={entry.description}
@@ -360,213 +392,104 @@ export function PromotionalNotificationRows({
             testId={entry.testId}
           />
         ))}
-      </div>
-    </ToggleRow>
-  );
-}
-
-/**
- * Why the promotional and quiet-hours controls are locked after a failed
- * read. Nothing when the read succeeded or the journey is dark.
- */
-export function PromotionalNotificationsLoadFailedNotice({
-  settings,
-}: NotificationRowsProps): JSX.Element | null {
-  if (!settings.loadFailed || !settings.activationJourneyEnabled) return null;
-  return (
-    <Notice
-      intent="attention"
-      title="Reopen Settings to change these"
-      data-testid="notifications-promotional-load-failed"
-    >
-      Your saved choices could not be read, so these promotional and quiet-hours
-      settings show defaults and are locked to keep them from being overwritten.
-    </Notice>
-  );
-}
-
-/** The category matrix: a header row, then one row per event category. */
-export function CategoryRows({ settings }: NotificationRowsProps): JSX.Element {
-  const { inAppPrefs, osPrefs } = settings;
-  const inAppDisabled = !inAppPrefs.enabled;
-  const osDisabled = !osPrefs.enabled;
-  return (
-    <>
-      <div
-        className="grid items-center gap-x-4 text-xs fg-tertiary"
-        style={{ gridTemplateColumns: CATEGORY_GRID_COLUMNS }}
-      >
-        <span>Category</span>
-        <span className="text-center">In-app</span>
-        <span>OS notification</span>
-      </div>
-      {CATEGORY_ENTRIES.map((entry) => (
-        <CategoryMatrixRow
-          key={entry.key}
-          entry={entry}
-          inAppChecked={inAppPrefs.categories[entry.key]}
-          inAppDisabled={inAppDisabled}
-          osChecked={osPrefs.categories[entry.key]}
-          osDisabled={osDisabled}
-          sound={osPrefs.categorySounds[entry.key]}
-          onInAppToggle={(value) => {
-            void settings.handleInAppCategoryToggle(entry.key, value);
+        <ToggleRow
+          label="Quiet hours for promotional notifications"
+          description={subtitleOrSaveFailure(
+            settings,
+            'quiet-hours',
+            'Holds promotional notifications only. Agent and workflow alerts still come through.',
+          )}
+          checked={quietHours.enabled}
+          disabled={loadFailed}
+          onChange={(value) => {
+            void persistQuietHours({ ...quietHours, enabled: value });
           }}
-          onOsToggle={(value) => {
-            void settings.handleOsCategoryToggle(entry.key, value);
-          }}
-          onSoundChange={(value) => {
-            if (isCategorySoundValue(value)) {
-              void settings.handleCategorySoundChange(entry.key, value);
-            }
-          }}
-          onTest={() => {
-            void settings.handleTestCategory(entry.key);
-          }}
+          testId="notifications-toggle-quiet-hours"
         />
-      ))}
-    </>
-  );
-}
-
-function TestStatusHint({
-  status,
-}: {
-  status: NotificationTestStatus;
-}): JSX.Element | null {
-  if (status === 'idle') return null;
-  if (status === 'sending') {
-    return <span className="text-s fg-secondary">Sending&hellip;</span>;
-  }
-  if (status === 'shown') {
-    return <span className="text-s fg-success">Test notification sent.</span>;
-  }
-  if (status === 'unsupported') {
-    return (
-      <StatusLabel size="s">
-        Notifications are not supported on this platform.
-      </StatusLabel>
-    );
-  }
-  return <StatusLabel size="s">{pt(uiText.notifications.failure)}</StatusLabel>;
-}
-
-interface CategoryMatrixRowProps {
-  entry: CategoryEntry;
-  inAppChecked: boolean;
-  inAppDisabled: boolean;
-  osChecked: boolean;
-  osDisabled: boolean;
-  sound: OsNotificationCategorySound;
-  onInAppToggle: (next: boolean) => void;
-  onOsToggle: (next: boolean) => void;
-  onSoundChange: (next: string) => void;
-  onTest: () => void;
-}
-
-function CategoryMatrixRow({
-  entry,
-  inAppChecked,
-  inAppDisabled,
-  osChecked,
-  osDisabled,
-  sound,
-  onInAppToggle,
-  onOsToggle,
-  onSoundChange,
-  onTest,
-}: CategoryMatrixRowProps): JSX.Element {
-  return (
-    <div
-      className="grid items-center gap-x-4"
-      style={{ gridTemplateColumns: CATEGORY_GRID_COLUMNS }}
-    >
-      <div className="flex min-w-0 flex-col gap-0.5">
-        <span className="text-s font-medium fg-primary">{entry.label}</span>
-        <span className="text-xs fg-secondary">{entry.description}</span>
-      </div>
-      <div className="flex justify-center">
-        <Checkbox
-          checked={inAppChecked}
-          disabled={inAppDisabled}
-          onChange={(e) => onInAppToggle(e.target.checked)}
-          aria-label={`Show in-app banner for ${entry.label}`}
-          data-testid={`notifications-toggle-in-app-${entry.key}`}
-        />
-      </div>
-      <div className="flex items-center gap-2">
-        <Checkbox
-          checked={osChecked}
-          disabled={osDisabled}
-          onChange={(e) => onOsToggle(e.target.checked)}
-          aria-label={`Send OS notification for ${entry.label}`}
-          data-testid={`notifications-toggle-os-${entry.key}`}
-        />
-        <SoundSelect
-          width="fill"
-          value={sound}
-          disabled={osDisabled || !osChecked}
-          includeDefault
-          onChange={onSoundChange}
-          testId={`notifications-sound-${entry.key}`}
-        />
-        <Button
-          size="compact"
-          variant="secondary"
-          onClick={onTest}
-          disabled={osDisabled || !osChecked}
-          aria-label={`Test ${entry.label} notification`}
-          data-testid={`notifications-test-${entry.key}`}
-        >
-          Test
-        </Button>
-      </div>
-    </div>
+        {quietHours.enabled ? (
+          <>
+            <HourRow
+              label="Quiet hours start"
+              value={quietHours.startHour}
+              disabled={loadFailed}
+              onChange={(startHour) => {
+                void persistQuietHours({ ...quietHours, startHour });
+              }}
+              testId="notifications-quiet-hours-start"
+            />
+            <HourRow
+              label="Quiet hours end"
+              description={
+                quietHours.startHour === quietHours.endHour
+                  ? 'Start and end are the same, so no quiet time applies. Pick different hours.'
+                  : undefined
+              }
+              value={quietHours.endHour}
+              disabled={loadFailed}
+              onChange={(endHour) => {
+                void persistQuietHours({ ...quietHours, endHour });
+              }}
+              testId="notifications-quiet-hours-end"
+            />
+          </>
+        ) : null}
+        {/*
+          Windows-only: closing the window quits the app there, which ends
+          every scheduled notification. macOS keeps the app alive on window
+          close by platform convention, so the toggle would be a no-op, and
+          Linux is excluded because tray support varies by desktop
+          environment.
+        */}
+        {isWindows ? (
+          <ToggleRow
+            label="Keep running in the tray when the window closes"
+            description={subtitleOrSaveFailure(
+              settings,
+              'close-to-tray',
+              undefined,
+            )}
+            checked={closeToTray}
+            disabled={loadFailed}
+            onChange={(value) => {
+              void settings.handleCloseToTrayToggle(value);
+            }}
+            testId="notifications-toggle-close-to-tray"
+          />
+        ) : null}
+      </SettingsGroup>
+    </SettingsSection>
   );
 }
 
 interface SoundSelectProps {
-  id?: string;
-  /** `fill` inside the category table's column; the row control otherwise. */
-  width?: 'control' | 'fill';
-  value: string;
-  disabled?: boolean;
-  includeDefault: boolean;
-  onChange: (next: string) => void;
-  testId?: string;
+  value: OsNotificationTopLevelSound;
+  onChange: (next: OsNotificationTopLevelSound) => void;
 }
 
-function SoundSelect({
-  id,
-  width = 'control',
-  value,
-  disabled = false,
-  includeDefault,
-  onChange,
-  testId,
-}: SoundSelectProps): JSX.Element {
-  // The OS only plays the sounds its own platform offers, so the list is the
-  // platform's. A saved sound from another platform shows as System, which is
-  // what actually plays. The toast always plays on this computer, so in a
-  // window that shows another computer the list is still this one's.
+/**
+ * The one notification sound, a quiet dropdown beside "On this computer".
+ * Every kind of notification plays it. The OS only plays the sounds its own
+ * platform offers, so the list is the platform's. A saved sound from another
+ * platform shows as System, which is what actually plays. The toast always
+ * plays on this computer, so in a window that shows another computer the list
+ * is still this one's.
+ */
+function SoundSelect({ value, onChange }: SoundSelectProps): JSX.Element {
   const platform = localPlatform();
-  const platformSounds = osNotificationSoundsForPlatform(platform);
-  const sounds: readonly string[] = includeDefault
-    ? ['Default', ...platformSounds]
-    : platformSounds;
-  const shownValue = resolveOsNotificationSoundForPlatform(
-    isCategorySoundValue(value) ? value : 'System',
-    platform,
-  );
   return (
     <SettingsSelect
-      id={id}
-      width={width}
-      options={sounds.map((sound) => ({ value: sound, label: sound }))}
-      value={shownValue}
-      disabled={disabled}
-      onValueChange={onChange}
-      data-testid={testId}
+      appearance="quiet"
+      prefix="Sound"
+      options={osNotificationSoundsForPlatform(platform).map((sound) => ({
+        value: sound,
+        label: sound,
+      }))}
+      value={resolveOsNotificationSoundForPlatform(value, platform)}
+      aria-label="Notification sound"
+      onValueChange={(next) => {
+        if (isTopLevelSoundValue(next)) onChange(next);
+      }}
+      data-testid="notifications-default-sound"
     />
   );
 }
@@ -577,68 +500,51 @@ function isTopLevelSoundValue(
   return OS_NOTIFICATION_TOP_LEVEL_SOUNDS.some((option) => option === value);
 }
 
-function isCategorySoundValue(
-  value: string,
-): value is OsNotificationCategorySound {
-  return OS_NOTIFICATION_CATEGORY_SOUNDS.some((option) => option === value);
+interface HourRowProps {
+  label: string;
+  description?: string;
+  value: number;
+  disabled: boolean;
+  onChange: (hour: number) => void;
+  testId: string;
 }
 
-function isInAppNotificationPlacementValue(
-  value: string,
-): value is InAppNotificationPlacement {
-  return IN_APP_NOTIFICATION_PLACEMENTS.some((option) => option === value);
-}
-
-/** Options read in sentence case; the stored values stay the same. */
-const PLACEMENT_LABELS: Record<InAppNotificationPlacement, string> = {
-  'top-right': 'Top right',
-  'bottom-right': 'Bottom right',
-  'bottom-left': 'Bottom left',
-  'top-left': 'Top left',
-};
-
-interface PlacementSelectProps {
-  id?: string;
-  value: InAppNotificationPlacement;
-  disabled?: boolean;
-  onChange: (next: InAppNotificationPlacement) => void;
-  testId?: string;
-}
-
-function PlacementSelect({
-  id,
+/** An hour of the day, one dropdown in its own row. */
+function HourRow({
+  label,
+  description,
   value,
-  disabled = false,
+  disabled,
   onChange,
   testId,
-}: PlacementSelectProps): JSX.Element {
+}: HourRowProps): JSX.Element {
+  const id = useId();
   return (
-    <SettingsSelect
-      id={id}
-      options={IN_APP_NOTIFICATION_PLACEMENTS.map((option) => ({
-        value: option,
-        label: PLACEMENT_LABELS[option],
-      }))}
-      value={value}
-      disabled={disabled}
-      onValueChange={(nextValue) => {
-        if (isInAppNotificationPlacementValue(nextValue)) {
-          onChange(nextValue);
-        }
-      }}
-      data-testid={testId}
+    <SettingsRow
+      label={label}
+      description={description}
+      htmlFor={id}
+      control={
+        <SettingsSelect
+          id={id}
+          options={HOUR_OPTIONS}
+          value={String(value)}
+          disabled={disabled}
+          onValueChange={(next) => onChange(Number(next))}
+          data-testid={testId}
+        />
+      }
     />
   );
 }
 
 interface ToggleRowProps {
   label: string;
-  description?: string;
+  description?: ReactNode;
   checked: boolean;
   disabled?: boolean;
   onChange: (next: boolean) => void;
   testId?: string;
-  children?: ReactNode;
 }
 
 /** One on/off setting: a switch on the row's trailing edge. */
@@ -649,45 +555,10 @@ function ToggleRow({
   disabled = false,
   onChange,
   testId,
-  children,
 }: ToggleRowProps): JSX.Element {
   const id = useId();
   return (
     <SettingsRow
-      label={label}
-      description={description}
-      htmlFor={id}
-      control={
-        <ToggleSwitch
-          id={id}
-          checked={checked}
-          disabled={disabled}
-          label={label}
-          onChange={onChange}
-          dataTestId={testId}
-        />
-      }
-    >
-      {children}
-    </SettingsRow>
-  );
-}
-
-/**
- * An on/off setting that depends on the row it sits in, such as one child of
- * a master switch. It goes in that row's children.
- */
-function ToggleSubRow({
-  label,
-  description,
-  checked,
-  disabled = false,
-  onChange,
-  testId,
-}: Omit<ToggleRowProps, 'children'>): JSX.Element {
-  const id = useId();
-  return (
-    <SettingsSubRow
       label={label}
       description={description}
       htmlFor={id}

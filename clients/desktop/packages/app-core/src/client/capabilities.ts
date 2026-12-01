@@ -479,6 +479,13 @@ export interface CanopyCapabilities {
    */
   readonly appAdvisorChats?: boolean;
   /**
+   * The host serves the Bot registry through `client.bots` (BOTS-08).
+   * Optional and default-deny. It says the adapter exists, not that Bots are
+   * on now: `client.bots.list()` reports `unavailable` while the `bots` Labs
+   * experiment is off or the paired computer does not announce Bots.
+   */
+  readonly bots?: boolean;
+  /**
    * The client serves the paired computer's plan, script, hook, pipeline and
    * summary rows itself (`worktree.activity` and `worktree.activityChanged`
    * over its own transport). Optional and default-deny. A Portal session

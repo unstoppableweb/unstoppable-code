@@ -61,6 +61,7 @@ import {
 } from '@/components/pages/usage/OtherAccountSnapshots';
 import { findClaudeLoginFailure } from './claudeLoginOutput';
 import { findAntigravityLoginFailure } from './antigravityLoginOutput';
+import { antigravitySignInState } from '@/lib/antigravity-settings';
 import {
   isRemoteSignIn,
   openSignInLink,
@@ -100,6 +101,15 @@ interface AuthLoginModalProps {
   introTestId?: string;
   /** Explicitly abandon an interrupted action, separately from settling close. */
   onCancel?: () => void;
+  /** The window host owns close-time auth reconciliation and focus return. */
+  windowHosted?: boolean;
+  /**
+   * Whether the current attempt's terminal started. A later attempt's result
+   * replaces an earlier one's; a result from a replaced attempt is dropped.
+   * A started terminal is not a finished sign-in. Terminal sign-ins only;
+   * Codex's own sign-in ignores it.
+   */
+  onStartResult?: (started: boolean) => void;
 }
 
 function providerLabel(provider: AuthTerminalProvider): string {
@@ -136,11 +146,13 @@ async function fetchProviderStatus(
   }
   if (provider === 'antigravity') {
     const snapshot = await window.api.getModelRegistry({ probe: true });
+    const signIn = antigravitySignInState(snapshot);
     return {
-      authenticated: (snapshot.antigravity?.length ?? 0) > 0,
+      authenticated: signIn === 'connected',
       accountLabel: null,
       detail: null,
-      error: null,
+      error:
+        signIn === 'unknown' ? "Couldn't check your Google sign-in." : null,
     };
   }
   if (provider === 'opencode')
@@ -316,6 +328,8 @@ function TerminalAuthLoginModal({
   intro,
   introTestId,
   onCancel,
+  windowHosted = false,
+  onStartResult,
 }: AuthLoginModalProps): JSX.Element {
   // Claude Code exits 0 only after a sign-in completes, wherever it runs, and
   // ends a failed one with a `Login failed: …` line.
@@ -330,6 +344,7 @@ function TerminalAuthLoginModal({
   const terminalRef = useRef<Terminal | null>(null);
   const sessionIdRef = useRef<string | null>(null);
   const onCloseRef = useRef(onClose);
+  const onStartResultRef = useRef(onStartResult);
   const loginOutputRef = useRef('');
   // Captures the account status from the mount-time status fetch only. The
   // login PTY waits for that fetch to settle so this stays the "before" side
@@ -358,6 +373,9 @@ function TerminalAuthLoginModal({
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
+  useEffect(() => {
+    onStartResultRef.current = onStartResult;
+  }, [onStartResult]);
   useEffect(() => {
     if (fallbackOpen) terminalRef.current?.focus();
   }, [fallbackOpen]);
@@ -556,15 +574,27 @@ function TerminalAuthLoginModal({
       // Forget the dead session immediately so cleanup writes don't try to
       // stop a PTY that already exited on its own.
       sessionIdRef.current = null;
+      // The native Google sign-in exits zero after authentication. Model
+      // discovery is separate and can still be empty or unavailable.
+      if (provider === 'antigravity') {
+        if (exitCode === 0 && (event.signal == null || event.signal === '0')) {
+          onCloseRef.current();
+          void refreshStatus();
+        } else
+          setView({
+            kind: 'login-failed',
+            exitCode,
+            detail:
+              findAntigravityLoginFailure(loginOutputRef.current) ?? undefined,
+          });
+        return;
+      }
       setView({ kind: 'exit-checking', exitCode });
       void refreshStatus().then((result) => {
         // Claude Code exits 0 only after a sign-in completes; a failed account
-        // change can leave the previous account signed in. Antigravity's
-        // sign-in also exits 0 only on success, and an older Google
-        // credential on the host still lists models after a rejected code.
-        const exitDecides = claudeSignIn || provider === 'antigravity';
+        // change can leave the previous account signed in.
         if (
-          (result?.authenticated && (!exitDecides || exitCode === 0)) ||
+          (result?.authenticated && (!claudeSignIn || exitCode === 0)) ||
           (provider === 'opencode' && exitCode === 0)
         ) {
           if (
@@ -585,10 +615,7 @@ function TerminalAuthLoginModal({
             exitCode,
             detail: claudeSignIn
               ? (findClaudeLoginFailure(loginOutputRef.current) ?? undefined)
-              : provider === 'antigravity'
-                ? (findAntigravityLoginFailure(loginOutputRef.current) ??
-                  undefined)
-                : undefined,
+              : undefined,
           });
         }
       });
@@ -701,6 +728,9 @@ function TerminalAuthLoginModal({
       .start({ provider, cols, rows })
       .then((response) => {
         starting = false;
+        if (!response?.sessionId) {
+          throw new Error('Auth terminal start returned no session ID');
+        }
         if (disposed) {
           void window.api.authTerminal
             .stop({ sessionId: response.sessionId })
@@ -710,6 +740,8 @@ function TerminalAuthLoginModal({
           return;
         }
         sessionIdRef.current = response.sessionId;
+        // `disposed` drops a replaced attempt's result above.
+        onStartResultRef.current?.(true);
         for (const entry of early.splice(0)) {
           if (entry.kind === 'output') handleOutput(entry.event);
           else handleExit(entry.event);
@@ -747,17 +779,19 @@ function TerminalAuthLoginModal({
       .catch((error: unknown) => {
         starting = false;
         early.length = 0;
+        if (disposed) return;
+        // Any rejected start is a failed start, shown or not.
+        onStartResultRef.current?.(false);
         const appError = toAppError(resolveClientAppError(error));
-        if (!appError || disposed) return;
+        const message = `The ${providerLabel(provider)} sign-in didn't open.`;
         // Say so instead of waiting on a browser that never opened (Claude's
         // terminal starts hidden) or on a terminal with no process behind it.
         setView({
           kind: 'login-failed',
           exitCode: null,
-          failure: inlineFailure(
-            appError,
-            `The ${providerLabel(provider)} sign-in didn't open.`,
-          ),
+          ...(appError === undefined
+            ? { detail: message }
+            : { failure: inlineFailure(appError, message) }),
         });
       });
 
@@ -792,7 +826,7 @@ function TerminalAuthLoginModal({
           });
         sessionIdRef.current = null;
       }
-      invalidateProviderCache(provider);
+      if (!windowHosted) invalidateProviderCache(provider);
       disposeLinks();
       try {
         term.dispose();
@@ -812,6 +846,7 @@ function TerminalAuthLoginModal({
     provider,
     refreshStatus,
     view.kind,
+    windowHosted,
   ]);
 
   const handleLogin = useCallback((): void => {
@@ -875,6 +910,8 @@ function TerminalAuthLoginModal({
       }
       maxWidth={snapshotsPanelOpen ? '4xl' : '3xl'}
       closeOnBackdrop
+      trapFocus={windowHosted}
+      {...(windowHosted ? { restoreFocusWhen: () => false } : {})}
       overlayClassName="z-modal"
       ownerDocument={ownerDocument}
     >
@@ -909,7 +946,7 @@ function TerminalAuthLoginModal({
               >
                 <StatusGlyph state="running" size={12} />
                 {view.kind === 'running'
-                  ? "Finish signing in in your browser. This window updates when you're done."
+                  ? "Finish signing in with your browser. This window updates when you're done."
                   : `Checking your ${providerLabel(provider)} account…`}
               </div>
               <Disclosure

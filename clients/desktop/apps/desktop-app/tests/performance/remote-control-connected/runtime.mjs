@@ -73,12 +73,12 @@ export async function startRemoteControlRuntime({ buildRoot, role }) {
  */
 export function startScriptedHost(
   runtime,
-  { apiKey, name, tasks, statusIntervalMs, mockBaseUrl },
+  { apiKey, name, tasks, statusIntervalMs, mockBaseUrl, chatTurn = null },
 ) {
   return startScriptedPeer(runtime, {
     name,
     label: 'Scripted computer',
-    config: { mockBaseUrl, apiKey, name, tasks, statusIntervalMs },
+    config: { mockBaseUrl, apiKey, name, tasks, statusIntervalMs, chatTurn },
   });
 }
 

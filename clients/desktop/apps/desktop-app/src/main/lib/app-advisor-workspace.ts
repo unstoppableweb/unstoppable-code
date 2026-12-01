@@ -51,7 +51,10 @@ const DEFAULT_SETTINGS: AppAdvisorWorkspaceSettingsFile = {
 };
 const serializeInstructions = createSerialQueue();
 
-function normalizeSettings(value: unknown): AppAdvisorWorkspaceSettingsFile {
+/** Also normalizes a custom Bot's retention fields (`bots/bot-settings.ts`). */
+export function normalizeSettings(
+  value: unknown,
+): AppAdvisorWorkspaceSettingsFile {
   if (!isRecord(value) || value.version !== 1) {
     return { ...DEFAULT_SETTINGS };
   }

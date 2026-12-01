@@ -27,6 +27,7 @@ import {
   type SharedCollectionCustomSkillPayload,
   type SharedCollectionDetail,
   type SharedCollectionItem,
+  type SharedCollectionWriteDocument,
   type SharedCollectionWriteItem,
 } from '@canopy/protocol/collections';
 import type {
@@ -225,6 +226,8 @@ export interface SharedCollectionConversionInput {
 export interface SharedCollectionConversionResult {
   rawCollection: string;
   customSkills: SharedCollectionCustomSkillPayload[];
+  /** The document `rawCollection` serializes. */
+  document: SharedCollectionWriteDocument;
 }
 
 /**
@@ -305,7 +308,7 @@ export async function buildSharedCollectionPayload(
     }
   }
 
-  const document = {
+  const document: SharedCollectionWriteDocument = {
     version: 1,
     name: input.name,
     description: input.description,
@@ -315,6 +318,7 @@ export async function buildSharedCollectionPayload(
   return {
     rawCollection: JSON.stringify(document),
     customSkills,
+    document,
   };
 }
 

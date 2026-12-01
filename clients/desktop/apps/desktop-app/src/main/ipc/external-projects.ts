@@ -1,5 +1,6 @@
 import path from 'node:path';
 import {
+  EXTERNAL_PROJECT_MAX_CUSTOM_ROOTS,
   EXTERNAL_PROJECT_PROVIDERS,
   IPC_CHANNELS,
   type ExternalProjectDiscoverRequest,
@@ -29,9 +30,6 @@ import { registerIpcHandler } from './register';
  * docs/external-project-import.md.
  */
 
-/** Folder-picker roots accepted per scan; each one costs a realpath and a git probe. */
-const MAX_CUSTOM_ROOTS = 50;
-
 function normalizeDiscoverRequest(
   request: unknown,
 ): ExternalProjectDiscoverRequest {
@@ -48,7 +46,7 @@ function normalizeDiscoverRequest(
           (root): root is string =>
             typeof root === 'string' && path.isAbsolute(root),
         )
-        .slice(0, MAX_CUSTOM_ROOTS)
+        .slice(0, EXTERNAL_PROJECT_MAX_CUSTOM_ROOTS)
     : undefined;
   return {
     ...(providers ? { providers } : {}),

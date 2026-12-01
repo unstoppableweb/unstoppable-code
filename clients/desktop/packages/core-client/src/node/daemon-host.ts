@@ -353,7 +353,9 @@ export function createCanopyDaemonHostLaunch(
       await prepare(signal);
       const secret = await readPrivate(tokenRef, signal);
       await verifyRuntime(signal);
-      if (secret === null || !/^[0-9a-f]{64}$/.test(secret))
+      // Only absence: churn and lock exhaustion already threw in readPrivate.
+      if (secret === null) return null;
+      if (!/^[0-9a-f]{64}$/.test(secret))
         throw failure('Core token is missing or malformed.');
       return secret;
     },

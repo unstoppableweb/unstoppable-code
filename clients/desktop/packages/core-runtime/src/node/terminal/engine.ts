@@ -35,9 +35,8 @@ import type {
   TerminalResourceHandle,
   TerminalRestoreRequest,
   TerminalWorktreeScope,
-  WorkerTerminalEvent,
-  WorkerTerminalEventListener,
   WorkerTerminalPort,
+  WorkerTerminalRendererEvent,
 } from './ports';
 import {
   computeTerminalRunningState,
@@ -675,6 +674,12 @@ function isPathInside(parentDir: string, childPath: string): boolean {
 }
 
 /**
+ * The engine emits only the renderer events: the byte-free status events
+ * come from the port in front of it (CAN-8071).
+ */
+type EngineEventListener = (event: WorkerTerminalRendererEvent) => void;
+
+/**
  * The terminal engine behind the in-process `worker.terminal` port. It owns
  * live PTYs, their replay and running state; every host fact and effect
  * (PTY spawning, shells, environment, checkouts, accounting, persistence and
@@ -695,9 +700,9 @@ export class TerminalEngine
 
   private readonly killExitGraceMs: number;
 
-  private eventSink: WorkerTerminalEventListener = (): void => {};
+  private eventSink: EngineEventListener = (): void => {};
 
-  private readonly eventListeners = new Set<WorkerTerminalEventListener>();
+  private readonly eventListeners = new Set<EngineEventListener>();
 
   private readonly attachments: TerminalAttachments;
 
@@ -720,11 +725,11 @@ export class TerminalEngine
     this.attachments = new TerminalAttachments(options);
   }
 
-  public setEventSink(sink: WorkerTerminalEventListener): void {
+  public setEventSink(sink: EngineEventListener): void {
     this.eventSink = sink;
   }
 
-  public addEventListener(listener: WorkerTerminalEventListener): () => void {
+  public addEventListener(listener: EngineEventListener): () => void {
     this.eventListeners.add(listener);
     let subscribed = true;
     return (): void => {
@@ -736,7 +741,7 @@ export class TerminalEngine
     };
   }
 
-  private emitEvent(event: WorkerTerminalEvent): void {
+  private emitEvent(event: WorkerTerminalRendererEvent): void {
     this.eventSink(event);
     this.eventListeners.forEach((listener) => {
       listener(event);

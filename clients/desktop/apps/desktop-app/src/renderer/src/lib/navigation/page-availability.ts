@@ -68,6 +68,10 @@ const FEATURE_FLAG_PAGE_GATES: Partial<
     label: 'Feed',
     flag: CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key,
   },
+  'shared-artifacts': {
+    label: 'Artifacts',
+    flag: CLIENT_FEATURE_FLAGS.canopySharedArtifacts.key,
+  },
 };
 
 /**

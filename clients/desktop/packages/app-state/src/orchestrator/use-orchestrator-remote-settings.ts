@@ -180,7 +180,7 @@ export function useOrchestratorRemoteSettings(
   ): Promise<void> => {
     if (!settings || !binding) return;
     setSaveError(null);
-    setSettings({
+    const next: RemoteControlAppAdvisorSettings = {
       ...settings,
       ...(patch.model !== undefined ? { model: patch.model } : {}),
       ...(patch.thinkingLevel !== undefined
@@ -189,7 +189,11 @@ export function useOrchestratorRemoteSettings(
       ...(patch.pluginSelections !== undefined
         ? { pluginSelections: patch.pluginSelections }
         : {}),
-    });
+    };
+    // A picked model replaces the saved one the desktop was replacing, so
+    // its warning goes (CAN-8111).
+    if (patch.model !== undefined) delete next.modelFallback;
+    setSettings(next);
     try {
       await binding.save(patch);
     } catch (error) {

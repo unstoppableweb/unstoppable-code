@@ -2,6 +2,8 @@ import { isActivitySectionId } from '../../constants/activity';
 import type { W5FileStore } from '@canopy/core-runtime/node/w5/file-store';
 import { readFile } from 'node:fs/promises';
 import * as path from 'node:path';
+import { readWorktreeRowIdentity } from '@canopy/core-runtime/node/w5/worktree-identity';
+import { readWorktreeList } from '@canopy/core-runtime/node/workspace/read-formats';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import type {
   ActivitySectionId,
@@ -246,19 +248,25 @@ async function readWorkspaceConfig(
   }
 }
 
-function normalizeWorktree(value: unknown): WorktreeData | null {
+function normalizeWorktree(
+  value: unknown,
+  workspaceId: string,
+): WorktreeData | null {
   if (!isRecord(value)) {
     return null;
   }
   if (
-    typeof value.id !== 'string' ||
     typeof value.branchName !== 'string' ||
     typeof value.createdAt !== 'string'
   ) {
     return null;
   }
+  const identity = readWorktreeRowIdentity(workspaceId, 2, value);
+  if (!identity) {
+    return null;
+  }
   const worktree: WorktreeData = {
-    id: value.id,
+    ...identity,
     branchName: value.branchName,
     createdAt: value.createdAt,
     label: typeof value.label === 'string' ? value.label : undefined,
@@ -286,17 +294,19 @@ async function readWorkspaceWorktrees(
   store?: W5FileStore,
 ): Promise<WorktreeData[]> {
   try {
-    const parsed: unknown = JSON.parse(
-      await readWorkspaceRecord(
-        getWorkspaceWorktreesFilePath(workspaceId),
-        store,
-      ),
+    const list = readWorktreeList(
+      {
+        state: 'present',
+        raw: await readWorkspaceRecord(
+          getWorkspaceWorktreesFilePath(workspaceId),
+          store,
+        ),
+      },
+      workspaceId,
     );
-    if (!isRecord(parsed) || !Array.isArray(parsed.worktrees)) {
-      return [];
-    }
-    return parsed.worktrees
-      .map((worktree) => normalizeWorktree(worktree))
+    if (list.authority !== 'ok') return [];
+    return list.worktrees
+      .map((worktree) => normalizeWorktree(worktree, workspaceId))
       .filter((worktree): worktree is WorktreeData => worktree !== null);
   } catch {
     return [];

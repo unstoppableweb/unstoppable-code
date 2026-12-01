@@ -24,6 +24,31 @@ export const APP_ERROR_CATALOG = {
     copy: { title: 'Check what you entered.' },
     summary: 'Input was not accepted',
   },
+  // Another device's send refused because it would move a started chat to
+  // another provider, for a controller that doesn't read `refusedSend`
+  // (CAN-8169). Fixed copy, so the instruction survives stable conversion.
+  'input.remote_provider_move_refused': {
+    kind: 'input',
+    recovery: 'fix_first',
+    copy: {
+      title: 'This send would move this chat to another provider.',
+      description:
+        'Change the model or Auto on that computer, or start a new chat.',
+    },
+    summary: 'Remote send would move a started chat to another provider',
+  },
+  // Another device's send to the Pipeline Editor, which takes messages only
+  // on this computer (CAN-7877). Fixed copy, so the reason survives stable
+  // conversion.
+  'input.remote_pipeline_editor_refused': {
+    kind: 'input',
+    recovery: 'fix_first',
+    copy: {
+      title: 'The Pipeline Editor takes messages only on this computer.',
+      description: 'Open the Pipeline Editor on that computer to use it.',
+    },
+    summary: 'Remote send to the Pipeline Editor refused',
+  },
   'app.runtime_unreachable': {
     kind: 'defect',
     copy: {

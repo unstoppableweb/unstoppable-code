@@ -337,6 +337,15 @@ export function chatTabHasConversationContent(
   );
 }
 
+export function usesStampedChatDefault(tab: ChatTab): boolean {
+  return (
+    tab.modelExplicitlyChosen !== true &&
+    tab.billingExplicitlyChosen !== true &&
+    tab.interfaceMode !== 'claude-code' &&
+    (tab.model === undefined || tab.model === tab.defaultStampModel)
+  );
+}
+
 /** Composer state, keyed by tab ID, that {@link isPristineChatTab} reads. */
 export type PristineChatTabComposerState = Pick<
   ChatState,
@@ -492,6 +501,9 @@ export function toQueuedDispatchOptions(
     ...(options.assistantMode ? { assistantMode: options.assistantMode } : {}),
     ...(options.hiddenContext ? { hiddenContext: options.hiddenContext } : {}),
     ...(options.activePlan ? { activePlan: options.activePlan } : {}),
+    ...(options.contextProjectId
+      ? { contextProjectId: options.contextProjectId }
+      : {}),
     ...(options.appAdvisorContext
       ? { appAdvisorContext: options.appAdvisorContext }
       : {}),

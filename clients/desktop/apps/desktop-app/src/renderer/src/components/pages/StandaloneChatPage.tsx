@@ -28,7 +28,6 @@ import {
   type JSX,
 } from 'react';
 import { subscribeToChatEvents } from '@/lib/chatEventFanout';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { useChatStore, useWorktreeChatRenderState } from '@/stores/chatStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { reportRendererConsoleError } from '@/lib/renderer-error-logging';
@@ -38,7 +37,6 @@ import {
   subscribeAppAdvisorDockCover,
 } from '@/stores/appAdvisorDockCover';
 import { placeActiveStandaloneChatInGroup } from '@/lib/panels/startChatInGroup';
-import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
 import { getSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { canNavigateToWorktreeFromSidebarItems } from '@/lib/worktreeNavigation';
@@ -114,17 +112,6 @@ export function StandaloneChatPage(): JSX.Element {
   const archiveOverlayChatId = useStandaloneChatStore(
     (s) => s.archiveOverlayChatId,
   );
-  // The archived-container viewer is page-like: while it is open for a cowork
-  // workspace, the entry-scoped top bar (New chat / Open in / layout) must not
-  // render above it — matching the Code page, where the viewer overlay covers
-  // WorktreeTopBar entirely. Same workspace gate as CoworkArchiveOverlay's
-  // cowork branch (synchronous, never summary-loaded).
-  const containerViewerOpen = useArchivedContainersStore(
-    (s) =>
-      s.viewer !== null &&
-      !isBotProjectId(s.viewer.workspaceId) &&
-      isCoworkChatTarget(s.viewer.workspaceId),
-  );
   const refreshWorkEntries = useStandaloneChatStore(
     (s) => s.refreshWorkEntries,
   );
@@ -195,9 +182,12 @@ export function StandaloneChatPage(): JSX.Element {
       activeEntryActiveTabId !== undefined &&
       s.hiddenChatTabIds.has(activeEntryActiveTabId),
   );
+  // Settings covers this page without unmounting it: a reply that finished
+  // under it is read once Settings closes (CAN-8042).
+  const coveredBySettings = useNavigationStore((s) => s.settingsOpen);
   const markTargetRead = useChatStore((s) => s.markTargetRead);
   useEffect(() => {
-    if (coveredByAppAdvisorDock) return;
+    if (coveredByAppAdvisorDock || coveredBySettings) return;
     const target = {
       projectId: activeChatProjectId,
       workEntryId: activeWorkEntryId,
@@ -218,6 +208,7 @@ export function StandaloneChatPage(): JSX.Element {
     activeEntryActiveTabHidden,
     archiveOverlayChatId,
     coveredByAppAdvisorDock,
+    coveredBySettings,
     markTargetRead,
   ]);
 
@@ -348,6 +339,10 @@ export function StandaloneChatPage(): JSX.Element {
   // page unmounts when the user leaves it, so while mounted the grid is on
   // screen unless Settings or an archive view covers it.
   const settingsOpen = useNavigationStore((s) => s.settingsOpen);
+  // The More page and the archived chats opened from it are pages of their
+  // own: while one is open, the open chat's top bar (name, Open in, layout)
+  // does not render above it, so the page is one card under the window's
+  // empty top bar row, as a code project's More page is.
   const archiveOverlayOpen = useCoworkArchiveOverlayOpen('cowork');
   const gridVisible = !settingsOpen && !archiveOverlayOpen;
   const hostState = useMemo<PanelHostState>(
@@ -446,6 +441,9 @@ export function StandaloneChatPage(): JSX.Element {
       ) {
         return;
       }
+      // A paired computer's task opened from here (CAN-8042) is where the
+      // person went; restoring or clearing would close it.
+      if (useChatStore.getState().pairedChatSelection !== null) return;
       const prev = previousWorktreeRef.current;
       if (
         prev &&
@@ -497,7 +495,7 @@ export function StandaloneChatPage(): JSX.Element {
   // ---------------------------------------------------------------------------
   // An open archive page, such as a cloud project's More page with no chat
   // left in it (CAN-6511), stays over the page instead of the cold start.
-  if (isColdStart && !containerViewerOpen && !archiveOverlayOpen) {
+  if (isColdStart && !archiveOverlayOpen) {
     return (
       <section className="flex h-full" data-testid="page-chat">
         <StandaloneColdStartEmptyState onNewChat={handleColdStartNewChat} />
@@ -516,7 +514,7 @@ export function StandaloneChatPage(): JSX.Element {
 
   return (
     <section className="flex h-full flex-col" data-testid="page-chat">
-      {ready && !containerViewerOpen && (
+      {ready && !archiveOverlayOpen && (
         <>
           <CoworkTopBar workspaceId={activeChatProjectId} />
           {/* A failed git or GitHub action from this work entry's chats (a

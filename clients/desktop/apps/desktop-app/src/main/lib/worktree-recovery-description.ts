@@ -1,3 +1,8 @@
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
+import {
+  isSavedWorktreeReference,
+  worktreeIdForSavedReference,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { matchesRecordedDirectoryIdentity } from '@canopy/core-runtime/node/w5/recorded-directory-identity';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { recordMetadataWork } from '@canopy/desktop-shared/node/work-counters';
@@ -5,6 +10,7 @@ import {
   archiveRecoveryStore,
   assertNoArchiveResolution,
   readArchiveRecoveryHolds,
+  type UnfinishedSetAsideReader,
 } from './archive-recovery-refs';
 import {
   isCompletedTurnDiffCleanup,
@@ -44,6 +50,7 @@ import {
   isRecoveryProjectUnreplaced,
   isUnverifiableReleaseCandidate,
   isDestructiveRecoveryOwnerless,
+  lifecycleJournalSlotName,
   needsDestructiveRecovery,
   isVerifiedProtectedPathIdentity,
   journalDirectoryUnreadable,
@@ -51,6 +58,7 @@ import {
   readBlockingDestructiveRecoveries,
   filterBlockingDestructiveRecoveries,
   readDirectoryStatIdentity,
+  readUnfinishedSetAsideRecords,
   type DestructiveRecoveryRecord,
 } from './w5-destructive-recovery';
 import { findWorktreeArchiveSourceRefusal } from './worktree-service';
@@ -62,6 +70,7 @@ import { admitArchiveResolutionOffer } from './worktree-archive-resolution-admis
 import { checkArchiveFinishAdmission } from './worktree-recovery-finish-admission';
 import type { ArchiveRecoveryReceipt } from '@canopy/desktop-shared/node/archive-recovery-store';
 import { readArchivedContainerManifestIncludingExpired } from './archived-containers';
+import { archivedContainerIdOfWorktree } from './archived-container-of-worktree';
 import {
   getArchivedContainerDir,
   getArchivedContainerChatsPath,
@@ -146,6 +155,22 @@ export function recoveryFromRefusal(
   return description;
 }
 
+/** A journal written before UUID IDs names the worktree by its old ID. */
+function namesRequestedWorktree(
+  record: Pick<DestructiveRecoveryRecord, 'workspaceId' | 'worktreeId'>,
+  request: Pick<WorktreeRecoveryContext, 'workspaceId' | 'worktreeId'>,
+): boolean {
+  return (
+    record.workspaceId === request.workspaceId &&
+    record.worktreeId !== undefined &&
+    isSavedWorktreeReference(
+      request.workspaceId,
+      request.worktreeId,
+      record.worktreeId,
+    )
+  );
+}
+
 function projectJournal(
   description: WorktreeRecoveryDescription,
   record: DestructiveRecoveryRecord,
@@ -155,15 +180,13 @@ function projectJournal(
     kind: 'journal',
     operation: record.operation,
     operationId: record.operationId,
-    attribution:
-      record.workspaceId !== request.workspaceId ||
-      record.worktreeId !== request.worktreeId
-        ? 'other'
-        : !record.createdAt || !request.expectedCreatedAt
-          ? 'unknown'
-          : record.createdAt === request.expectedCreatedAt
-            ? 'subject'
-            : 'other',
+    attribution: !namesRequestedWorktree(record, request)
+      ? 'other'
+      : !record.createdAt || !request.expectedCreatedAt
+        ? 'unknown'
+        : record.createdAt === request.expectedCreatedAt
+          ? 'subject'
+          : 'other',
   };
   description.stoppingPoint = worktreeRecoveryStoppingPoint(record.steps);
 }
@@ -203,7 +226,7 @@ async function stagedCopyFact(
 
 async function snapshotFacts(
   workspaceId: string,
-  worktreeId: string,
+  containerId: string,
   row: WorktreeData,
   config: WorkspaceConfigFile,
   manifest: ArchivedContainerManifestV2,
@@ -224,7 +247,7 @@ async function snapshotFacts(
         captured.referenceRepoPath !== source.referenceRepoPath ||
         !isArchivedContainerSnapshotRef(
           workspaceId,
-          worktreeId,
+          containerId,
           source.repoId,
           captured.snapshotRef,
         )
@@ -307,24 +330,32 @@ async function discardAction(
   request: WorktreeRecoveryContext,
   discard: WorktreeDiscardDescription | undefined,
   readReceipts: () => Promise<ArchiveRecoveryReceipt[]>,
+  readUnfinishedSetAside: UnfinishedSetAsideReader,
 ): Promise<WorktreeRecoveryDescription['actions']['discard']> {
   if (discard?.refusal?.reason === 'evidence-unreadable')
     return { eligible: false, reason: 'unavailable' };
+  // A journal written before UUID IDs names the worktree by its old ID.
+  const worktreeId = worktreeIdForSavedReference(
+    request.workspaceId,
+    request.worktreeId,
+  );
   if (
     request.expectedCreatedAt === null ||
     discard?.workspaceId !== request.workspaceId ||
-    discard.worktreeId !== request.worktreeId ||
+    (discard.worktreeId !== request.worktreeId &&
+      discard.worktreeId !== worktreeId) ||
     discard.createdAt !== request.expectedCreatedAt ||
     discard.status !== 'discardable'
   )
     return { eligible: false, reason: 'not-admitted' };
   try {
-    assertWorktreeDiscardAdmitted(request.workspaceId, request.worktreeId);
+    assertWorktreeDiscardAdmitted(request.workspaceId, worktreeId);
     await assertNoArchiveResolution(
       request.workspaceId,
       request.worktreeId,
       undefined,
       readReceipts,
+      readUnfinishedSetAside,
     );
     return { eligible: true };
   } catch {
@@ -333,8 +364,10 @@ async function discardAction(
 }
 
 /**
- * CAN-7014: whether a single, consistent, readable record may be moved aside.
- * CAN-7284 owns multi-copy admission and a durable per-operation intent record.
+ * CAN-7014 / CAN-7284: whether an operation's readable copies may be moved
+ * aside. One copy keeps CAN-7014's single rename; several copies, including
+ * conflicting and mixed archive/delete copies, go through one per-operation
+ * record. Every copy must be this worktree's, in its own slot or history name.
  * Journal facts only, so a running agent or another gate never withdraws it.
  * A project deletion's child stays for the parent's resume, as does a record
  * bound to unfinished Keep/Release. Execution re-checks it under the journal lock.
@@ -349,15 +382,32 @@ export async function setAsideAction(
     eligible: false,
     reason: 'not-admitted',
   };
+  // A journal written before UUID IDs names the worktree, and its slot, by
+  // the old ID; execution keys on the record's ID, so admission does too.
+  const savedId = operation.record.worktreeId;
   if (
-    operation.copies !== 1 ||
-    !operation.consistent ||
-    !operation.records.some(needsDestructiveRecovery) ||
-    !operation.records.every(
+    savedId === undefined ||
+    !isSavedWorktreeReference(workspaceId, worktreeId, savedId)
+  )
+    return refused;
+  const ownNames = new Set([
+    lifecycleJournalSlotName(workspaceId, savedId),
+    `${operation.record.operationId}.json`,
+  ]);
+  if (
+    operation.names.length !== operation.records.length ||
+    !operation.names.every((name) => ownNames.has(name)) ||
+    !operation.records.some(
       (record) =>
         record.operation === 'worktree-archive' &&
+        needsDestructiveRecovery(record),
+    ) ||
+    !operation.records.every(
+      (record) =>
+        (record.operation === 'worktree-archive' ||
+          record.operation === 'worktree-delete') &&
         record.workspaceId === workspaceId &&
-        record.worktreeId === worktreeId &&
+        record.worktreeId === savedId &&
         record.parentOperation === undefined &&
         isDestructiveRecoveryOwnerless(record),
     ) ||
@@ -387,6 +437,14 @@ export async function setAsideAction(
   }
 }
 
+/** One quarantine read per description or list, as receipts are shared. */
+function onceSetAsideReader(
+  read: UnfinishedSetAsideReader,
+): UnfinishedSetAsideReader {
+  let records: ReturnType<UnfinishedSetAsideReader> | undefined;
+  return () => (records ??= read());
+}
+
 async function describeWorktreeRecoveryFromInspection(
   request: WorktreeRecoveryContext,
   discard: WorktreeDiscardDescription | undefined,
@@ -399,6 +457,9 @@ async function describeWorktreeRecoveryFromInspection(
     readArchiveRecoveryHolds(request.workspaceId),
   readBlockingInspection: () => Promise<DestructiveRecoveryRecord[]> = () =>
     readBlockingDestructiveRecoveries(request.workspaceId, undefined, true),
+  readUnfinishedSetAside: UnfinishedSetAsideReader = onceSetAsideReader(() =>
+    readUnfinishedSetAsideRecords(request.workspaceId, request.worktreeId),
+  ),
 ): Promise<WorktreeRecoveryDescription> {
   const description = recoveryFromRefusal(request, error);
   if (description.destination.kind === 'journal-review') return description;
@@ -407,6 +468,7 @@ async function describeWorktreeRecoveryFromInspection(
     request,
     discard,
     readReceipts,
+    readUnfinishedSetAside,
   );
   try {
     validateId(request.workspaceId, 'workspaceId');
@@ -434,20 +496,34 @@ async function describeWorktreeRecoveryFromInspection(
       (description.evidence.kind === 'journal'
         ? description.evidence.operationId
         : undefined);
-    const operation =
+    const candidates =
       operationId !== undefined
-        ? scan.operations.find(
+        ? scan.operations.filter(
             (entry) => entry.record.operationId === operationId,
           )
-        : scan.operations.find(
+        : scan.operations.filter(
             (entry) =>
               (entry.slot === 'same-operation' || !entry.consistent) &&
-              entry.records.some(
-                (record) =>
-                  record.workspaceId === request.workspaceId &&
-                  record.worktreeId === request.worktreeId,
+              entry.records.some((record) =>
+                namesRequestedWorktree(record, request),
               ),
           );
+    // Journals under both the old ID and the UUID: execution refuses this
+    // too, so the row names no single operation (list each to set one aside).
+    if (
+      operationId === undefined &&
+      new Set(
+        candidates.flatMap((entry) =>
+          entry.records
+            .filter((record) => namesRequestedWorktree(record, request))
+            .map((record) => record.worktreeId),
+        ),
+      ).size > 1
+    ) {
+      description.check = 'multiple-saved-reference-slots';
+      return description;
+    }
+    const [operation] = candidates;
     if (!operation) return description;
     const { record } = operation;
     const diagnosis: NonNullable<WorktreeRecoveryDescription['diagnosis']> = {
@@ -473,6 +549,21 @@ async function describeWorktreeRecoveryFromInspection(
       operation,
       scan.operations,
     );
+    // CAN-7284: an interrupted Set aside owns the operation until it finishes.
+    if (
+      (await readUnfinishedSetAside()).some(
+        (folder) => folder.record.operationId === record.operationId,
+      )
+    ) {
+      diagnosis.check = 'set-aside-unfinished';
+      description.actions.retry = { eligible: false, reason: 'not-admitted' };
+      description.actions.finishArchive = {
+        eligible: false,
+        reason: 'not-admitted',
+      };
+      description.actions.discard = { eligible: false, reason: 'not-admitted' };
+      return description;
+    }
     if (!operation.consistent) {
       diagnosis.check = 'conflicting-journal-copies';
       return description;
@@ -486,13 +577,11 @@ async function describeWorktreeRecoveryFromInspection(
       description.evidence.kind !== 'journal' ||
       description.evidence.attribution !== 'subject'
     ) {
-      diagnosis.check =
-        record.workspaceId !== request.workspaceId ||
-        record.worktreeId !== request.worktreeId
-          ? 'operation-subject-mismatch'
-          : !record.createdAt || !request.expectedCreatedAt
-            ? 'created-at-missing'
-            : 'other-incarnation';
+      diagnosis.check = !namesRequestedWorktree(record, request)
+        ? 'operation-subject-mismatch'
+        : !record.createdAt || !request.expectedCreatedAt
+          ? 'created-at-missing'
+          : 'other-incarnation';
       return description;
     }
     // q-26 2a: an ownerless `active` journal is a crash; it reads as recovery-required.
@@ -574,7 +663,9 @@ async function describeWorktreeRecoveryFromInspection(
       diagnosis.check = 'list-unreadable';
       return description;
     }
-    const row = list.worktrees.find((entry) => entry.id === worktreeId);
+    const row = list.worktrees.find((entry) =>
+      isSavedReferenceOfWorktreeRow(entry, worktreeId),
+    );
     if (row && row.createdAt !== expectedCreatedAt) {
       diagnosis.check = 'other-incarnation';
       return description;
@@ -620,9 +711,15 @@ async function describeWorktreeRecoveryFromInspection(
         verification: 'verified',
       };
 
-    const manifest = await readArchivedContainerManifestIncludingExpired(
+    // A pre-UUID archive staged under the journal's old ID; resolve it as execution does.
+    const containerId = await archivedContainerIdOfWorktree(
       workspaceId,
       worktreeId,
+      record,
+    );
+    const manifest = await readArchivedContainerManifestIncludingExpired(
+      workspaceId,
+      containerId,
     ).catch((error: unknown) => {
       if (
         typeof error === 'object' &&
@@ -668,12 +765,12 @@ async function describeWorktreeRecoveryFromInspection(
       if (matchingManifest.version === 3)
         description.retained.stagedCopy = await stagedCopyFact(
           workspaceId,
-          worktreeId,
+          containerId,
           matchingManifest.recovery,
         );
       try {
         const chats = await lstat(
-          getArchivedContainerChatsPath(workspaceId, worktreeId),
+          getArchivedContainerChatsPath(workspaceId, containerId),
         );
         if (chats.isFile() && !chats.isSymbolicLink())
           description.retained.chats = {
@@ -687,12 +784,12 @@ async function describeWorktreeRecoveryFromInspection(
 
     const staged = await readArchivedContainerRecoveryJournal(
       workspaceId,
-      worktreeId,
+      containerId,
     );
     if (!matchingManifest && staged?.createdAt === expectedCreatedAt)
       description.retained.stagedCopy = await stagedCopyFact(
         workspaceId,
-        worktreeId,
+        containerId,
         staged.recovery,
       );
 
@@ -713,7 +810,7 @@ async function describeWorktreeRecoveryFromInspection(
     if (matchingManifest?.version === 2)
       description.retained.gitSnapshot = await snapshotFacts(
         workspaceId,
-        worktreeId,
+        containerId,
         row ?? matchingManifest.originalWorktree,
         config.config,
         matchingManifest,
@@ -823,7 +920,7 @@ async function describeWorktreeRecoveryFromInspection(
       ]);
       const git = await readArchivedGitStagedDescriptor(
         workspaceId,
-        worktreeId,
+        containerId,
         { recoveryOnly: true, readOnly: true },
       );
       const quarantine = await directoryFact(
@@ -906,6 +1003,7 @@ async function describeWorktreeRecoveryFromInspection(
           worktreeId,
           undefined,
           readReceipts,
+          readUnfinishedSetAside,
         );
         description.actions.retry = { eligible: true };
         description.code = 'external.worktree_recovery_retryable';
@@ -1006,6 +1104,9 @@ export async function listWorktreeRecovery(
     receipts ??= readArchiveRecoveryHolds(request.workspaceId);
     return receipts;
   };
+  const readUnfinishedSetAside = onceSetAsideReader(() =>
+    readUnfinishedSetAsideRecords(request.workspaceId),
+  );
   const assertReceiptsNormalizable = (): Promise<void> => {
     receiptPreflight ??= archiveRecoveryStore().assertWorkspaceNormalizable(
       request.workspaceId,
@@ -1042,6 +1143,7 @@ export async function listWorktreeRecovery(
       assertReceiptsNormalizable,
       readReceipts,
       readBlockingInspection,
+      readUnfinishedSetAside,
     );
     entries.push(description);
     if (
@@ -1050,7 +1152,8 @@ export async function listWorktreeRecovery(
       !operation.consistent ||
       operation.slot !== 'same-operation' ||
       !record.createdAt ||
-      description.destination.kind !== 'recovery'
+      description.destination.kind !== 'recovery' ||
+      description.diagnosis?.check === 'set-aside-unfinished'
     )
       continue;
     try {
@@ -1058,30 +1161,31 @@ export async function listWorktreeRecovery(
         persistRemovalCleanup: false,
       });
       const list = await discardRows;
-      if (
-        list.authority !== 'ok' ||
-        !list.worktrees.some(
-          (row) =>
-            row.id === record.worktreeId && row.createdAt === record.createdAt,
-        )
-      )
-        continue;
-      const discard = await describeDiscard(
-        request.workspaceId,
-        record.worktreeId,
-        {
-          includeRecoveryDiagnosis: false,
-          recovery: {
-            intent: context.intent,
-            expectedCreatedAt: context.expectedCreatedAt,
-            operationId: context.operationId,
-          },
+      const recordWorktreeId = record.worktreeId;
+      const listed =
+        list.authority === 'ok' && recordWorktreeId !== undefined
+          ? list.worktrees.find(
+              (row) =>
+                isSavedReferenceOfWorktreeRow(row, recordWorktreeId) &&
+                row.createdAt === record.createdAt,
+            )
+          : undefined;
+      if (!listed) continue;
+      // Discard looks the worktree up by its ID, which an older journal's
+      // saved reference may not be.
+      const discard = await describeDiscard(request.workspaceId, listed.uuid, {
+        includeRecoveryDiagnosis: false,
+        recovery: {
+          intent: context.intent,
+          expectedCreatedAt: context.expectedCreatedAt,
+          operationId: context.operationId,
         },
-      );
+      });
       description.actions.discard = await discardAction(
         context,
         discard,
         readReceipts,
+        readUnfinishedSetAside,
       );
     } catch {
       description.actions.discard = { eligible: false, reason: 'unavailable' };

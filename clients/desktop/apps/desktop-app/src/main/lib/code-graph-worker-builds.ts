@@ -72,7 +72,7 @@ async function resolveScope(
     item === undefined ||
     item.type === 'cowork' ||
     (target.worktreeId !== null &&
-      !item.worktrees.some((worktree) => worktree.id === target.worktreeId))
+      !item.worktrees.some((worktree) => worktree.uuid === target.worktreeId))
   ) {
     throw codeGraphScopeNotFoundError();
   }

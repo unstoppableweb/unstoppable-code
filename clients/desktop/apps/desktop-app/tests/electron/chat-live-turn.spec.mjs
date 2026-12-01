@@ -5,6 +5,7 @@ import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import { CanopyAppDriver } from './canopyApp.mjs';
 import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
+import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
 import {
   registerScenario,
   seedWorktreeChat,
@@ -361,11 +362,16 @@ test('a Claude chat uses the account proxy over its default proxy and records th
     expect(served.size).toBe(1);
     const [authIndex] = [...served];
 
+    // The renderer names the chat's worktree by its ID, its row UUID.
     const sessionAccounts = await window.evaluate(
       (chat) => window.api.accountProxy.sessionAccounts(chat),
       {
         projectId: WORKSPACE_ID,
-        worktreeId: WORKTREE_ID,
+        worktreeId: seededWorktreeIdentity(
+          userDataDir,
+          WORKSPACE_ID,
+          WORKTREE_ID,
+        ).id,
         chatId: 'proxy-chat',
       },
     );

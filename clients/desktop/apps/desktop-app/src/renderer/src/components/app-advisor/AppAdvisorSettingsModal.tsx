@@ -1,8 +1,13 @@
 /** Host adapter for the shared Orchestrator settings dialog. */
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
-import { ErrorState, Stack } from '@canopy/ui-shared/components';
-import { useEffect, useMemo, useState, type JSX } from 'react';
 import {
+  ErrorState,
+  ModelReplacedNotice,
+  Stack,
+} from '@canopy/ui-shared/components';
+import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
+import {
+  taskRowModelFallback,
   useOptionalCanopyClient,
   useOrchestratorSettingsDraft,
 } from '@canopy/app-state';
@@ -23,6 +28,11 @@ import { ModelThinkingPreferenceRow } from '@/components/settings/ModelThinkingP
 import { SettingsPluginPicker } from '@/components/settings/SettingsPluginPicker';
 import { saveAppAdvisorPreferencePatch } from '@/lib/appAdvisorPreferenceSave';
 import { createOrchestratorSettingsDraftClient } from '@/client/orchestrator-settings-client';
+import {
+  modelReplacedNoticeFacts,
+  refreshModelFallbacks,
+  useModelFallbacks,
+} from '@/stores/modelFallbacksStore';
 
 export interface AppAdvisorSettingsModalProps {
   onClose: () => void;
@@ -46,6 +56,11 @@ export function AppAdvisorSettingsModal({
   // Each Try again reads once more; the failure stays shown while it runs.
   const [prefsAttempt, setPrefsAttempt] = useState(0);
   const [prefsRetrying, setPrefsRetrying] = useState(false);
+  const modelReplaced = taskRowModelFallback(
+    useModelFallbacks(),
+    'orchestrator',
+  );
+  const modelSelectRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     let cancelled = false;
     void window.api
@@ -67,7 +82,10 @@ export function AppAdvisorSettingsModal({
   }, [prefsAttempt]);
   function savePreferences(patch: Partial<PreferencesData>): void {
     if (!prefs) return;
-    saveAppAdvisorPreferencePatch(prefs, patch, setPrefs);
+    saveAppAdvisorPreferencePatch(prefs, patch, (saved) => {
+      setPrefs(saved);
+      void refreshModelFallbacks();
+    });
   }
   return (
     <OrchestratorSettingsModal
@@ -77,7 +95,19 @@ export function AppAdvisorSettingsModal({
       defaults={
         prefs ? (
           <Stack gap="section">
+            {modelReplaced ? (
+              <ModelReplacedNotice
+                {...modelReplacedNoticeFacts(modelReplaced)}
+                scope="orchestrator"
+                onChooseModel={(): void => {
+                  modelSelectRef.current?.focus();
+                  modelSelectRef.current?.click();
+                }}
+                testId="app-advisor-settings-model-replaced"
+              />
+            ) : null}
             <ModelThinkingPreferenceRow
+              modelSelectRef={modelSelectRef}
               title="Default model"
               description={`Model and thinking level used for new ${ORCHESTRATOR_LABEL} chats.`}
               model={prefs.appAdvisorModel}

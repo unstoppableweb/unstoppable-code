@@ -1,31 +1,20 @@
+import { localPlatform } from '@/lib/local-platform';
+import { isVoiceDictationPlatform } from '@canopy/desktop-shared/platform-capabilities';
+import { DictationSettingRows } from './DictationSettingRows';
 import type { JSX } from 'react';
 import {
   COMMAND_DEFINITIONS,
   type CommandDefinition,
   type CommandId,
 } from '@/lib/keyboardShortcuts';
-import { useNavigationStore } from '@/stores/navigationStore';
-import { Button, Kbd } from '@canopy/ui-shared/components';
+import {
+  isPageAvailable,
+  useAvailablePages,
+} from '@/lib/navigation/page-availability';
+import { SettingsShortcutRow } from '@canopy/ui-shared/components';
 import { GlobalFocusShortcutSection } from './GlobalFocusShortcutSection';
-import { ScriptShortcutsSection } from './ScriptShortcutsSection';
-import {
-  COMPOSER_SHORTCUT_COMMAND_IDS,
-  ESSENTIAL_SHORTCUT_COMMAND_IDS,
-  LAYOUT_SHORTCUT_COMMAND_IDS,
-  NAVIGATION_SHORTCUT_COMMAND_IDS,
-  PANEL_SHORTCUT_COMMAND_IDS,
-  SURFACE_SHORTCUT_COMMAND_IDS,
-} from './keyboardShortcutSections';
-import {
-  SettingsGroup,
-  SettingsPage,
-  SettingsRow,
-  SettingsSection,
-} from './SettingsLayout';
-
-interface ShortcutRowProps {
-  command: CommandDefinition;
-}
+import { SHORTCUT_SECTIONS } from './keyboardShortcutSections';
+import { SettingsGroup, SettingsPage, SettingsSection } from './SettingsLayout';
 
 function findCommand(commandId: CommandId): CommandDefinition {
   const command = COMMAND_DEFINITIONS.find((entry) => entry.id === commandId);
@@ -41,100 +30,62 @@ function findCommand(commandId: CommandId): CommandDefinition {
   };
 }
 
-/** One command: its name on the leading side, its keys on the trailing side. */
-function ShortcutRow({ command }: ShortcutRowProps): JSX.Element {
+/**
+ * One command: its name on the leading side, its keys on the trailing side
+ * as one cap. A command with no keys of its own is reached from the command
+ * palette, and says so.
+ */
+function ShortcutRow({ command }: { command: CommandDefinition }): JSX.Element {
   return (
-    <SettingsRow
+    <SettingsShortcutRow
       label={command.title}
+      shortcut={command.shortcut ?? null}
+      emptyLabel="Command palette"
       dataTestId={`shortcut-row-${command.id}`}
-      control={
-        command.shortcut ? (
-          <Kbd data-testid="shortcut-keys" shortcut={command.shortcut} />
-        ) : (
-          <span className="text-xs fg-secondary">Command palette</span>
-        )
-      }
     />
   );
 }
 
-function ShortcutSection({
-  title,
-  commandIds,
-}: {
-  title: string;
-  commandIds: CommandId[];
-}): JSX.Element {
-  return (
-    <SettingsSection title={title}>
-      <SettingsGroup>
-        {commandIds.map((commandId) => (
-          <ShortcutRow key={commandId} command={findCommand(commandId)} />
-        ))}
-      </SettingsGroup>
-    </SettingsSection>
-  );
-}
-
+/**
+ * Settings → Shortcuts: the system-wide shortcut, which can be
+ * changed, then every in-app shortcut, read only, in the groups people look
+ * for them in. A command that opens a page shows only while the page is
+ * available (a Labs page that is off, or the Feed before the Ledger is on,
+ * is left out, as in the command palette).
+ */
 export function KeyboardShortcutsTab(): JSX.Element {
-  const openCommandPalette = useNavigationStore(
-    (state) => state.openCommandPalette,
-  );
+  // Subscribes to page availability, so the list follows Labs and flags.
+  useAvailablePages();
+  const shown = (command: CommandDefinition): boolean =>
+    command.page === undefined || isPageAvailable(command.page);
 
   return (
-    <SettingsPage
-      title="Keyboard shortcuts"
-      description="Use the command palette for navigation and common worktree actions."
-      dataTestId="settings-tab-shortcuts"
-    >
+    <SettingsPage title="Shortcuts" dataTestId="settings-tab-shortcuts">
       <GlobalFocusShortcutSection />
 
-      <ShortcutSection
-        title="Essentials"
-        commandIds={ESSENTIAL_SHORTCUT_COMMAND_IDS}
-      />
+      {/* Voice input sits with the keys that start it. Hidden where
+          dictation does not run. */}
+      {isVoiceDictationPlatform(localPlatform()) ? (
+        <SettingsSection title="Dictation">
+          <SettingsGroup>
+            <DictationSettingRows />
+          </SettingsGroup>
+        </SettingsSection>
+      ) : null}
 
-      <ShortcutSection
-        title="Tabs and surfaces"
-        commandIds={SURFACE_SHORTCUT_COMMAND_IDS}
-      />
-
-      <ShortcutSection
-        title="Composer"
-        commandIds={COMPOSER_SHORTCUT_COMMAND_IDS}
-      />
-
-      <ShortcutSection
-        title="Navigation"
-        commandIds={NAVIGATION_SHORTCUT_COMMAND_IDS}
-      />
-
-      <ShortcutSection
-        title="Layout"
-        commandIds={LAYOUT_SHORTCUT_COMMAND_IDS}
-      />
-
-      <ShortcutSection title="Panels" commandIds={PANEL_SHORTCUT_COMMAND_IDS} />
-
-      <ScriptShortcutsSection />
-
-      <SettingsSection title="Command palette">
-        <SettingsGroup>
-          <SettingsRow
-            label="Search"
-            description="Find worktrees, pages, settings, scripts, hooks, and activity actions."
-            control={
-              <Button
-                size="compact"
-                variant="secondary"
-                onClick={() => openCommandPalette()}
-              >
-                Open command palette
-              </Button>
-            }
-          />
-        </SettingsGroup>
-      </SettingsSection>
+      {SHORTCUT_SECTIONS.map((section) => {
+        const commands = section.commandIds.map(findCommand).filter(shown);
+        if (commands.length === 0) return null;
+        return (
+          <SettingsSection key={section.title} title={section.title}>
+            <SettingsGroup>
+              {commands.map((command) => (
+                <ShortcutRow key={command.id} command={command} />
+              ))}
+            </SettingsGroup>
+          </SettingsSection>
+        );
+      })}
     </SettingsPage>
   );
 }

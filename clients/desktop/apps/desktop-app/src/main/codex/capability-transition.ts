@@ -59,7 +59,9 @@ import {
   resolveGatewayToolSchemaProfile,
 } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { buildCodexSessionDynamicToolSpecs } from './session-dynamic-tools';
+import { botChatSessionHasMemoryTools } from '../bots/memory-session';
 import { resolveCodexCompatibleOllamaInvocation } from '../ollama/codex-compatible';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 function appendMcpDiscoveryInstructions(
   developerInstructions: string,
@@ -252,6 +254,14 @@ export async function materializeCodexCapabilityTransition(input: {
         input.codeGraphToolsAdvertised ??
         (!cowork && isCodeGraphAvailableForWorkspace(input.projectId)),
       includeLedger: ledgerScope !== null,
+      // A Bot chat keeps the memory tools its session started with (BOTS-25
+      // phase 02c); this never turns them on.
+      includeAppAdvisorMemory:
+        input.assistantMode === 'app-advisor' &&
+        botChatSessionHasMemoryTools({
+          projectId: input.projectId,
+          chatId: input.chatId,
+        }),
       interfaceTools: input.interfaceTools ?? [],
       toolSchemaProfile,
     });
@@ -285,6 +295,7 @@ export async function materializeCodexCapabilityTransition(input: {
     if (loadedItemCount === 0) {
       throw new Error('Cannot update Codex capabilities without chat history');
     }
+    await guardBotEntry(input.projectId);
     const cwd = resolveWorktreeCwd(
       input.projectId,
       input.worktreeId,

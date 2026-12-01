@@ -1,3 +1,4 @@
+import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { type JSX, useCallback, useMemo, useRef, useState } from 'react';
 import { unwrapShareOperationResult } from '@/lib/sharing/share-operation-result';
 import type {
@@ -21,6 +22,11 @@ import {
   type ShareResourceShareInput,
 } from '@canopy/ui-app/sharing';
 import { DesktopShareResourceDialog } from '@/components/shared/share/DesktopShareResourceDialog';
+import {
+  localCollectionVersion,
+  sharedCollectionVersion,
+  unpublishedWhenDifferent,
+} from '@/lib/sharing/unpublished-changes';
 import {
   buildSharedCollectionPayload,
   convertLocalCollectionToEditable,
@@ -58,6 +64,81 @@ interface ShareCollectionModalProps {
   onShared: (detail: SharedCollectionDetail) => void;
 }
 
+function plural(count: number, one: string, many: string): string {
+  return `${String(count)} ${count === 1 ? one : many}`;
+}
+
+/** The collapsed Includes line: what the collection carries. */
+function collectionIncludesSummary(collection: CollectionConfig): string {
+  const parts = [
+    ...(collection.skills.length > 0
+      ? [plural(collection.skills.length, 'skill', 'skills')]
+      : []),
+    ...(collection.plugins.length > 0
+      ? [plural(collection.plugins.length, 'plugin', 'plugins')]
+      : []),
+  ];
+  return parts.length === 0 ? 'Nothing yet' : parts.join(' · ');
+}
+
+/**
+ * The collection's own Includes rows (CAN-8228): its skills, and its plugins
+ * with the marketplace each one comes from. Supporting files are in the
+ * review above.
+ */
+function CollectionIncludes({
+  collection,
+}: {
+  readonly collection: CollectionConfig;
+}): JSX.Element | null {
+  if (collection.skills.length === 0 && collection.plugins.length === 0)
+    return null;
+  return (
+    <div
+      className="flex flex-col gap-2 text-s"
+      data-testid="share-collection-contents"
+    >
+      {collection.skills.length > 0 && (
+        <div className="flex flex-col gap-1">
+          <span className="text-xs fg-tertiary">Skills</span>
+          <ul className="flex flex-col gap-0.5">
+            {collection.skills.map((skill) => (
+              <li
+                key={`${skill.sourceId}/${skill.skillName}`}
+                className={`${REPLAY_MASK_CLASS} truncate fg-primary`}
+              >
+                {skill.skillName}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {collection.plugins.length > 0 && (
+        <div className="flex flex-col gap-1">
+          <span className="text-xs fg-tertiary">Plugins from marketplaces</span>
+          <ul className="flex flex-col gap-0.5">
+            {collection.plugins.map((plugin) => (
+              <li
+                key={`${plugin.marketplaceId}/${plugin.pluginName}`}
+                className="flex min-w-0 items-baseline gap-2"
+              >
+                <span className={`${REPLAY_MASK_CLASS} truncate fg-primary`}>
+                  {plugin.pluginName}
+                </span>
+                <span
+                  className={`${REPLAY_MASK_CLASS} truncate text-xs fg-tertiary`}
+                >
+                  {plugin.marketplaceId}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 type PreparedPayload = Awaited<ReturnType<typeof buildSharedCollectionPayload>>;
 
 /** Collection payload/package binding around the common share dialog. */
@@ -76,6 +157,10 @@ export function ShareCollectionModal({
   const [remoteLink, setRemoteLink] = useState<ShareDialogLink | null>(null);
   const [reconciliationRevision, setReconciliationRevision] = useState(0);
   const preparedPayload = useRef<PreparedPayload | null>(null);
+  // The version the prepared payload would publish, compared with the shared
+  // collection's for Changes not published (CAN-8242).
+  const [localVersion, setLocalVersion] = useState<string | null>(null);
+  const versionRead = useRef(0);
   const pendingShared = useRef<{ detail: SharedCollectionDetail } | null>(null);
 
   const loadExistingShare = useCallback(
@@ -133,6 +218,10 @@ export function ShareCollectionModal({
       analyze: async ({
         dismissedInvocations,
       }): Promise<PipelinePackageAnalysisSummary> => {
+        // Unknown until this prepare succeeds, so a failed one never leaves
+        // an older version in the comparison.
+        const read = ++versionRead.current;
+        setLocalVersion(null);
         const [skillsResult, marketplacesResult] = await Promise.all([
           window.skills.loadSkills(),
           window.plugins.loadMarketplaces(),
@@ -160,6 +249,14 @@ export function ShareCollectionModal({
             window.skills.readRawSkill(localSkillId),
         });
         preparedPayload.current = payload;
+        void localCollectionVersion(payload).then(
+          (version) => {
+            if (read === versionRead.current) setLocalVersion(version);
+          },
+          () => {
+            if (read === versionRead.current) setLocalVersion(null);
+          },
+        );
         return window.collections.analyzeCapabilityPackage({
           collectionId: collection.id,
           rawCollection: payload.rawCollection,
@@ -379,6 +476,10 @@ export function ShareCollectionModal({
     ? deriveExistingShare({
         ...remoteDetail,
         link: remoteLink,
+        ...unpublishedWhenDifferent(
+          localVersion,
+          sharedCollectionVersion(remoteDetail),
+        ),
       })
     : undefined;
 
@@ -392,12 +493,15 @@ export function ShareCollectionModal({
       subtitle={collection.name}
       landing="marketplace"
       capabilityPackage={{ port: packagePort }}
+      extraOptions={<CollectionIncludes collection={collection} />}
+      includesSummary={collectionIncludesSummary(collection)}
       {...(existingShare ? { existingShare } : {})}
       keepsOrganizationOwnership
       preflight={loadExistingShare}
       share={share}
       retryPublicLink={retryPublicLink}
       {...(canManagePublicLink(remoteDetail) ? { revokePublicLink } : {})}
+      unshareId={remoteDetail?.canDelete ? remoteDetail.id : null}
       onClose={onClose}
       onOpenAccountSettings={onOpenAccountSettings}
       onCompleted={handleCompleted}

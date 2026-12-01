@@ -2,8 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   canopyJsonValueSchemaWithin,
   INTERFACE_TOOL_CATALOG,
-  INTERFACE_TOOL_INPUT_MAX_BYTES,
-  INTERFACE_TOOL_REPLY_MAX_BYTES,
   isInterfaceToolName,
   type CANOPY_INTERFACE_KINDS,
   type CanopyErrorPayload,
@@ -165,14 +163,29 @@ const disconnected = (): InterfaceToolOutcome =>
 const cancelled = (): InterfaceToolOutcome =>
   failure('cancelled', 'The tool call was cancelled.');
 
-const inputSchema = canopyJsonValueSchemaWithin(INTERFACE_TOOL_INPUT_MAX_BYTES);
-const replySchema = canopyJsonValueSchemaWithin(INTERFACE_TOOL_REPLY_MAX_BYTES);
+const payloadSchemas = new Map<
+  number,
+  ReturnType<typeof canopyJsonValueSchemaWithin>
+>();
+
+function payloadSchemaFor(
+  maxBytes: number,
+): ReturnType<typeof canopyJsonValueSchemaWithin> {
+  let schema = payloadSchemas.get(maxBytes);
+  if (!schema) {
+    schema = canopyJsonValueSchemaWithin(maxBytes);
+    payloadSchemas.set(maxBytes, schema);
+  }
+  return schema;
+}
 
 function jsonObjectWithin(
   value: unknown,
-  schema: typeof inputSchema,
+  maxBytes: number,
 ): value is InterfaceToolPayload {
-  return isPayload(value) && schema.safeParse(value).success;
+  return (
+    isPayload(value) && payloadSchemaFor(maxBytes).safeParse(value).success
+  );
 }
 
 function isPayload(value: unknown): value is InterfaceToolPayload {
@@ -380,7 +393,15 @@ export class InterfaceToolRegistry {
   invoke(request: InterfaceToolInvokeRequest): Promise<InterfaceToolOutcome> {
     const { toolName, input, scope, signal, audience } = request;
     if (signal?.aborted) return Promise.resolve(cancelled());
-    if (!jsonObjectWithin(input, inputSchema))
+    if (!isInterfaceToolName(toolName))
+      return Promise.resolve(
+        failure(
+          'invalid_argument',
+          'This tool is not in the interface tool catalog.',
+        ),
+      );
+    const { deadlineMs, inputMaxBytes } = INTERFACE_TOOL_CATALOG[toolName];
+    if (!jsonObjectWithin(input, inputMaxBytes))
       return Promise.resolve(
         failure(
           'invalid_argument',
@@ -413,7 +434,6 @@ export class InterfaceToolRegistry {
       );
     const serving = lease;
     const callId = this.newCallId();
-    const { deadlineMs } = INTERFACE_TOOL_CATALOG[toolName];
     const call: InterfaceToolCall = {
       callId,
       toolName,
@@ -520,7 +540,8 @@ export class InterfaceToolRegistry {
     const lease = this.leases.get(owner);
     const pending = lease?.pending.get(callId);
     if (!lease || !pending) return 'unknown_call';
-    if (!jsonObjectWithin(reply, replySchema)) {
+    const { replyMaxBytes } = INTERFACE_TOOL_CATALOG[pending.toolName];
+    if (!jsonObjectWithin(reply, replyMaxBytes)) {
       pending.settle(
         failure('internal', 'The interface returned an invalid result.'),
       );

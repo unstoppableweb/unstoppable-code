@@ -85,6 +85,13 @@ export interface RevisionedChatSyncHost {
    * sending them.
    */
   onTrackedScopesChanged?(scopes: ChatGetStateRequest[]): void;
+  /**
+   * Whether anything for this project may install now. When false, a
+   * snapshot that arrives is dropped and a live event is held; the scope
+   * waits in `refreshing` until `resumeHeld` reads it again. A first
+   * hydration that arrives is released instead.
+   */
+  canInstall?(projectId: string): boolean;
 }
 
 /** Upper bound on buffered events per scope while a snapshot query runs. */
@@ -107,6 +114,8 @@ interface ScopeState {
   epoch: number;
   /** True while a snapshot query (hydrate or refresh) is in flight. */
   queryInFlight: boolean;
+  /** Waiting for `resumeHeld`: a snapshot or event arrived that could not install. */
+  held?: boolean;
 }
 
 function rememberEventId(scope: ScopeState, eventId: string): void {
@@ -169,6 +178,14 @@ export class RevisionedChatSync {
         // supersedes anything received meanwhile.
         return;
       case 'live':
+        if (this.host.canInstall?.(scope.projectId) === false) {
+          // Held, not applied: a refresh after `resumeHeld` replays it.
+          this.buffer(scope, event);
+          scope.phase = 'refreshing';
+          scope.held = true;
+          this.notify(scope);
+          return;
+        }
         this.applyLive(scope, event);
         return;
     }
@@ -178,11 +195,13 @@ export class RevisionedChatSync {
    * Hydrate one scope. Registers the scope for buffering BEFORE the snapshot
    * query is issued; the caller must already be forwarding transport events
    * into `handleEvent`. Safe to call repeatedly; concurrent/duplicate calls
-   * resolve to 'already'.
+   * resolve to 'already'. `stillCurrent`, when given, is asked once the
+   * snapshot arrives: false releases the scope before anything installs.
    */
   async hydrate(
     projectId: string,
     worktreeId: string,
+    options?: { readonly stillCurrent?: () => boolean },
   ): Promise<ChatScopeHydrateResult> {
     const key = chatScopeKey(projectId, worktreeId);
     const existing = this.scopes.get(key);
@@ -210,6 +229,16 @@ export class RevisionedChatSync {
       const current = this.scopes.get(key);
       if (!current || current.epoch !== epoch) {
         return 'failed'; // Released (or re-hydrated) while the query ran.
+      }
+      if (
+        options?.stillCurrent?.() === false ||
+        this.host.canInstall?.(projectId) === false
+      ) {
+        // The reader no longer wants it: nothing installs or replays.
+        this.scopes.delete(key);
+        this.notifyTrackedScopes();
+        this.host.onStatusChanged?.(projectId, worktreeId, null);
+        return 'failed';
       }
       current.queryInFlight = false;
       this.install(current, snapshot, 'hydrate');
@@ -287,6 +316,20 @@ export class RevisionedChatSync {
     scope.phase = 'refreshing';
     this.notify(scope);
     this.refresh(scope);
+  }
+
+  /**
+   * Reads again every scope held because it could not install, now that it
+   * can: the fresh snapshot supersedes what was dropped, and held events
+   * after it replay in order.
+   */
+  resumeHeld(): void {
+    for (const scope of this.scopes.values()) {
+      if (scope.held !== true) continue;
+      if (this.host.canInstall?.(scope.projectId) === false) continue;
+      scope.held = false;
+      this.refresh(scope);
+    }
   }
 
   /** Stop tracking a scope (idle unload / worktree removal). */
@@ -380,6 +423,13 @@ export class RevisionedChatSync {
     snapshot: ChatStateSnapshot,
     reason: 'hydrate' | 'refresh',
   ): void {
+    if (this.host.canInstall?.(scope.projectId) === false) {
+      // Dropped, not installed: `resumeHeld` reads the scope again.
+      scope.phase = 'refreshing';
+      scope.held = true;
+      this.notify(scope);
+      return;
+    }
     const held = scope.revision ?? -1;
     this.host.installSnapshot(snapshot, { reason });
     scope.revision = snapshot.revision;

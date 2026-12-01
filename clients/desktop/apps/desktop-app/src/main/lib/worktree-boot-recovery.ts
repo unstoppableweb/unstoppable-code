@@ -32,6 +32,7 @@ import { resolveWorkspaceReferenceRepoPath } from './workspace-reference-repo';
 import { listWorkspaceItems } from './workspace-service';
 import { startWorkspaceWorktreePostCreateSetup } from './workspace-worktree-runtime';
 import { mapWithConcurrency } from './concurrency';
+import { includedMemberCheckouts } from '@canopy/core-runtime/node/workspace/member-checkouts';
 import { reconcileWorktreeRecovery } from './worktree-repair';
 import { sendToWindow } from './window-send';
 import { WORKTREE_LIST_STORAGE, withStorageAdmission } from './w5-storage';
@@ -103,7 +104,7 @@ function startRecoveredWorkspacePostCreateSetup(
     detachedWorkCallback(() =>
       startWorkspaceWorktreePostCreateSetup({
         workspaceId: workspace.id,
-        worktreeId: worktree.id,
+        worktreeId: worktree.uuid,
         repos,
         getWindow,
       }),
@@ -126,7 +127,7 @@ async function promotePendingWorktree(
   const { status } = await reconcileWorktreeRecovery({
     kind: 'promote-pending',
     workspaceId,
-    worktreeId: worktree.id,
+    worktreeId: worktree.uuid,
     createdAt: worktree.createdAt,
     branchName,
   });
@@ -169,23 +170,18 @@ async function rollbackAdmittedMultiRepoWorktree(
   worktree: WorktreeData,
   referenceRepoPath?: string,
 ): Promise<void> {
-  const includedRepoIds = worktree.includedRepoIds;
-  const repos =
-    includedRepoIds === undefined
-      ? workspace.repos
-      : workspace.repos.filter((repo) => includedRepoIds.includes(repo.id));
   await rollbackWorkspaceWorktree(
     workspace.id,
-    worktree.id,
-    getWorkspaceWorktreeDir(workspace.id, worktree.id),
-    repos,
-    repos.map((repo) => repo.id),
+    worktree.uuid,
+    getWorkspaceWorktreeDir(workspace.id, worktree.uuid),
+    workspace.repos,
+    worktree.includedRepoIds ?? workspace.repos.map((repo) => repo.id),
     referenceRepoPath,
   ).catch(() => {});
   await rollbackPersistedReservation(
     workspace.id,
-    worktree.id,
-    getWorktreeDataDir(workspace.id, worktree.id),
+    worktree.uuid,
+    getWorktreeDataDir(workspace.id, worktree.uuid),
   );
 }
 
@@ -197,7 +193,7 @@ async function reconcileSingleRepoPendingWorktree(
   const referenceRepoPath = await resolveProjectReferenceRepoPath(
     workspace.repoPath,
   );
-  const worktreePath = getWorktreeDir(workspace.id, worktree.id);
+  const worktreePath = getWorktreeDir(workspace.id, worktree.uuid);
   const valid =
     (await pathExists(worktreePath)) &&
     (await isRegisteredWorktree(referenceRepoPath, worktreePath));
@@ -211,14 +207,14 @@ async function reconcileSingleRepoPendingWorktree(
     ) {
       startRecoveredSingleRepoPostCreateSetup(
         workspace,
-        worktree.id,
+        worktree.uuid,
         getWindow,
       );
     }
     return 'kept';
   }
 
-  await rollbackPendingSingleRepoWorktree(workspace.id, worktree.id);
+  await rollbackPendingSingleRepoWorktree(workspace.id, worktree.uuid);
   return 'removed';
 }
 
@@ -237,25 +233,36 @@ async function reconcileMultiRepoPendingWorktree(
   );
   const rootWorktreePath = getWorkspaceWorktreeRootRepoDir(
     workspace.id,
-    worktree.id,
+    worktree.uuid,
   );
-  const includedRepoIds = worktree.includedRepoIds;
-  const repos =
-    includedRepoIds === undefined
-      ? workspace.repos
-      : workspace.repos.filter((repo) => includedRepoIds.includes(repo.id));
+  const includedRepoIds = new Set(
+    worktree.includedRepoIds ?? workspace.repos.map((repo) => repo.id),
+  );
   const childChecks = await settleAll(
-    repos.map(async (repo) => {
-      const repoWorktreePath = getWorkspaceWorktreeRepoDir(
-        workspace.id,
-        worktree.id,
-        repo.id,
-      );
-      return (
-        (await pathExists(repoWorktreePath)) &&
-        (await isRegisteredWorktree(repo.repoPath, repoWorktreePath))
-      );
-    }),
+    includedMemberCheckouts(workspace.repos, includedRepoIds).map(
+      async (checkout) => {
+        // A row created before grouping holds the checkout at its first included member's folder.
+        const firstIncludedId = checkout.memberIds.find((id) =>
+          includedRepoIds.has(id),
+        );
+        const dirNames = new Set([checkout.dirName]);
+        if (firstIncludedId) dirNames.add(firstIncludedId);
+        for (const dirName of dirNames) {
+          const repoWorktreePath = getWorkspaceWorktreeRepoDir(
+            workspace.id,
+            worktree.uuid,
+            dirName,
+          );
+          if (
+            (await pathExists(repoWorktreePath)) &&
+            (await isRegisteredWorktree(checkout.repoPath, repoWorktreePath))
+          ) {
+            return true;
+          }
+        }
+        return false;
+      },
+    ),
   );
   const valid =
     (await pathExists(rootWorktreePath)) &&
@@ -291,12 +298,12 @@ async function exposeInterruptedSplitReservation(
 ): Promise<void> {
   const worktreePath =
     workspace.type === 'single-repo'
-      ? getWorktreeDir(workspace.id, worktree.id)
-      : getWorkspaceWorktreeDir(workspace.id, worktree.id);
+      ? getWorktreeDir(workspace.id, worktree.uuid)
+      : getWorkspaceWorktreeDir(workspace.id, worktree.uuid);
   await reconcileWorktreeRecovery({
     kind: 'expose-split-reservation',
     workspaceId: workspace.id,
-    worktreeId: worktree.id,
+    worktreeId: worktree.uuid,
     createdAt: worktree.createdAt,
     worktreePath,
   });
@@ -337,8 +344,8 @@ async function reconcileMissingReadyWorktree(
 
   const worktreePath =
     workspace.type === 'single-repo'
-      ? getWorktreeDir(workspace.id, worktree.id)
-      : getWorkspaceWorktreeDir(workspace.id, worktree.id);
+      ? getWorktreeDir(workspace.id, worktree.uuid)
+      : getWorkspaceWorktreeDir(workspace.id, worktree.uuid);
   if (await pathExists(worktreePath)) {
     return false;
   }
@@ -350,7 +357,7 @@ async function reconcileMissingReadyWorktree(
     await archiveSingleRepoWorktree({
       archiveTrigger: 'internal-rollback',
       workspaceId: workspace.id,
-      worktreeId: worktree.id,
+      worktreeId: worktree.uuid,
       repoPath: workspace.repoPath,
     });
     return true;
@@ -359,7 +366,7 @@ async function reconcileMissingReadyWorktree(
   await archiveMultiRepoWorktree({
     archiveTrigger: 'internal-rollback',
     workspaceId: workspace.id,
-    worktreeId: worktree.id,
+    worktreeId: worktree.uuid,
   });
   return true;
 }
@@ -416,7 +423,7 @@ export async function reconcileGitPendingWorktrees(
     const pendingWorktrees = workspace.worktrees.filter(
       (worktree) =>
         worktree.setupPhase === 'git-pending' &&
-        !interrupted(workspace.id, worktree.id),
+        !interrupted(workspace.id, worktree.uuid),
     );
     const removedPendingWorktreeKeys = new Set<string>();
 
@@ -426,10 +433,10 @@ export async function reconcileGitPendingWorktrees(
           await reconcileWorktreeRecovery({
             kind: 'expose-create-reservation',
             workspaceId: workspace.id,
-            worktreeId: worktree.id,
+            worktreeId: worktree.uuid,
             createdAt: worktree.createdAt,
             operationId: worktree.creation.operationId,
-            worktreePath: getWorktreeDir(workspace.id, worktree.id),
+            worktreePath: getWorktreeDir(workspace.id, worktree.uuid),
           });
           continue;
         }
@@ -451,11 +458,11 @@ export async function reconcileGitPendingWorktrees(
               );
         if (result === 'removed') {
           removedPendingWorktreeKeys.add(
-            createWorktreeReconcileKey(workspace.id, worktree.id),
+            createWorktreeReconcileKey(workspace.id, worktree.uuid),
           );
         }
       } catch (error) {
-        logReconcileError(workspace.id, worktree.id, error);
+        logReconcileError(workspace.id, worktree.uuid, error);
       }
     }
 
@@ -494,9 +501,9 @@ export async function reconcileGitPendingWorktrees(
 
     const missingReadyCandidates = workspace.worktrees.filter(
       (worktree) =>
-        !interrupted(workspace.id, worktree.id) &&
+        !interrupted(workspace.id, worktree.uuid) &&
         !removedPendingWorktreeKeys.has(
-          createWorktreeReconcileKey(workspace.id, worktree.id),
+          createWorktreeReconcileKey(workspace.id, worktree.uuid),
         ),
     );
     const recoveredReadyWorktrees = await mapWithConcurrency(
@@ -506,7 +513,7 @@ export async function reconcileGitPendingWorktrees(
         try {
           return await reconcileMissingReadyWorktree(workspace, worktree);
         } catch (error) {
-          logReconcileError(workspace.id, worktree.id, error);
+          logReconcileError(workspace.id, worktree.uuid, error);
           return false;
         }
       },

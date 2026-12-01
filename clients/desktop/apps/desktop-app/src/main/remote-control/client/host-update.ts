@@ -144,6 +144,21 @@ class HostUpdateWithdrawnError extends Error {
   }
 }
 
+/**
+ * The window that asked for a step no longer holds the computer (CAN-7770):
+ * nothing more is sent for it, even while another window keeps the
+ * connection.
+ */
+class HostUpdateNotAllowedError extends Error {
+  constructor() {
+    super('This window is not connected to that computer.');
+    classifyError(this, 'external.state_changed');
+  }
+}
+
+/** Whoever asked for a step may still send it; checked before every write. */
+export type HostUpdateAllowed = () => boolean;
+
 class HostUpdateSessionClosedError extends Error {
   constructor() {
     super('The connection to the other computer closed.');
@@ -349,7 +364,7 @@ export class RemoteHostUpdateTracker {
    * it has no candidate yet, downloads it, then asks it to restart once its
    * running chats finish.
    */
-  async update(): Promise<void> {
+  async update(allowed?: HostUpdateAllowed): Promise<void> {
     if (this.running) return;
     this.reason = null;
     this.upToDate = false;
@@ -361,17 +376,22 @@ export class RemoteHostUpdateTracker {
       let status = await this.readStatus();
       if (status.availableVersion === null || status.state === 'failed') {
         const flavor = status.releaseFlavor;
-        await this.write('core.update.check', {
-          components: ['desktop'],
-          // The host refuses any channel but its own compiled one.
-          channel:
-            UPDATE_CHANNEL_FOR_FLAVOR[
-              isReleaseFlavor(flavor) ? flavor : 'stable'
-            ],
-          requestedVersion: null,
-          force: false,
-          _meta: { idempotencyKey: this.newKey() },
-        });
+        await this.write(
+          'core.update.check',
+          {
+            components: ['desktop'],
+            // The host refuses any channel but its own compiled one.
+            channel:
+              UPDATE_CHANNEL_FOR_FLAVOR[
+                isReleaseFlavor(flavor) ? flavor : 'stable'
+              ],
+            requestedVersion: null,
+            force: false,
+            _meta: { idempotencyKey: this.newKey() },
+          },
+          undefined,
+          allowed,
+        );
         // The host's check settles before it answers, so this status is the
         // check's outcome: no candidate means its channel has nothing newer.
         status = await this.readStatus();
@@ -391,11 +411,16 @@ export class RemoteHostUpdateTracker {
         // A download already under way, from the host or another computer,
         // is only waited for.
         if (status.state !== 'downloading') {
-          await this.write('core.update.download', {
-            component: 'desktop',
-            version,
-            _meta: { idempotencyKey: this.newKey() },
-          });
+          await this.write(
+            'core.update.download',
+            {
+              component: 'desktop',
+              version,
+              _meta: { idempotencyKey: this.newKey() },
+            },
+            undefined,
+            allowed,
+          );
         }
         status = await this.waitFor(
           (next) =>
@@ -417,12 +442,18 @@ export class RemoteHostUpdateTracker {
           _meta: { idempotencyKey: this.newKey() },
         },
         () => this.withdrawals === withdrawals,
+        allowed,
       );
       if (!joined) this.restartRequested = true;
     } catch (error) {
+      // A step whose window let go ends quietly, whatever stopped it: its
+      // failure is no one's to see, and other windows may share this tracker.
+      const abandoned =
+        error instanceof HostUpdateNotAllowedError ||
+        (allowed !== undefined && !allowed());
       if (error instanceof HostUpdateWithdrawnError) {
         this.reason = 'cancelled-at-host';
-      } else if (!isSessionClosed(error)) {
+      } else if (!isSessionClosed(error) && !abandoned) {
         if (error instanceof HostUpdateRefusedError) {
           this.stepReason = refusalReason(error.failure);
           // The host turned the switch back on after refusing: its status
@@ -458,7 +489,7 @@ export class RemoteHostUpdateTracker {
   }
 
   /** Restarts the host now, stopping what runs there, instead of waiting. */
-  async restartNow(): Promise<void> {
+  async restartNow(allowed?: HostUpdateAllowed): Promise<void> {
     if (this.running) {
       throw classifyError(
         new Error(
@@ -485,17 +516,23 @@ export class RemoteHostUpdateTracker {
         _meta: { idempotencyKey: this.newKey() },
       },
       () => this.withdrawals === withdrawals,
+      allowed,
     );
     this.restartRequested = true;
     this.emit();
   }
 
   /** Withdraws the restart this computer asked for. */
-  async cancel(): Promise<void> {
+  async cancel(allowed?: HostUpdateAllowed): Promise<void> {
     this.cancelling = true;
     try {
       const result = UpdateApplyCancelResultSchema.safeParse(
-        await this.write('core.update.apply.cancel', { component: 'desktop' }),
+        await this.write(
+          'core.update.apply.cancel',
+          { component: 'desktop' },
+          undefined,
+          allowed,
+        ),
       );
       this.restartRequested = false;
       if (!result.success || !result.data.cancelled) {
@@ -710,8 +747,11 @@ export class RemoteHostUpdateTracker {
     params: unknown,
     /** Checked before each retry; false stops it, as when the host withdrew. */
     stillWanted?: () => boolean,
+    /** Checked before every attempt, the first included. */
+    allowed?: HostUpdateAllowed,
   ): Promise<unknown> {
     for (let attempt = 0; ; attempt += 1) {
+      if (allowed && !allowed()) throw new HostUpdateNotAllowedError();
       try {
         this.observationsAtWrite = this.observations;
         return await this.call(operation, params);

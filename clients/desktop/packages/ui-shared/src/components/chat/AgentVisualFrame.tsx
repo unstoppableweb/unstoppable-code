@@ -21,6 +21,7 @@ import {
   buildAgentVisualGestureWatchMessage,
   buildAgentVisualHostContextMessage,
   buildAgentVisualLoadMessage,
+  buildAgentVisualScrollToFragmentMessage,
   buildAgentVisualSrcDoc,
   buildAgentVisualWrapperSrcDoc,
   clampAgentVisualHeight,
@@ -29,8 +30,9 @@ import {
   type AgentVisualTheme,
 } from '../../lib/agent-visual-html';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
-import { DownloadIcon, ExternalIcon } from '../../icons/AppIcons';
+import { DownloadIcon, ExternalIcon, ShareIcon } from '../../icons/AppIcons';
 import { BUBBLE_ACTION_GLYPH_PX } from '../bubble-badge';
+import { ShareStateGlyph, type ShareActionState } from '../ShareActionButton';
 import { ControlButton, Button } from '../../primitives/Button';
 import { Tooltip } from '../../primitives/Tooltip';
 import {
@@ -65,6 +67,8 @@ export interface AgentVisualFrameTestIds {
   interactButton: string;
   expandButton: string;
   saveButton: string;
+  /** Optional: only hosts that pass `share` render the Share action. */
+  shareButton?: string;
   unavailableState: string;
   errorState: string;
   retryButton: string;
@@ -78,8 +82,35 @@ export interface AgentVisualFrameProps {
   /** Host snapshot; Worker A shares one observer per ownerDocument. */
   theme: AgentVisualTheme;
   onOpenLink(url: string): void;
+  /**
+   * A relative link clicked in the visual (CAN-8079), raw, for a host that
+   * serves pages: a shared site swaps `document` for the linked page. Called
+   * under the same gesture and focus checks as `onOpenLink`, and only for the
+   * document now shown. Absent, relative links do nothing, as in chat.
+   * Returns true when the host replaces `document` for the link, so the new
+   * page takes focus back once ready.
+   */
+  onNavigate?(href: string): boolean;
+  /**
+   * Scrolls the visual to `fragment` (empty: the top) once its document is
+   * ready, and again whenever `key` changes. A host that swapped `document`
+   * for a link with a fragment passes it here with a new key.
+   */
+  scrollTarget?: { readonly fragment: string; readonly key: number };
   onExpand?(): void;
   onSave?(): void;
+  /**
+   * The Share action (CAN-8018). `onShare` absent: no action. With
+   * `disabledReason`, the action renders disabled and its tooltip says why.
+   * With `state` (share panel v2, CAN-8230) the glyph shows who can open the
+   * visual and the tooltip names them.
+   */
+  share?: {
+    readonly label: string;
+    readonly onShare?: () => void;
+    readonly disabledReason?: string;
+    readonly state?: ShareActionState;
+  };
   onStatusChange?(status: AgentVisualFrameStatus): void;
   variant: 'inline' | 'expanded';
   /**
@@ -202,16 +233,47 @@ export function AgentVisualFrame(
   const statusRef = useRef<AgentVisualFrameStatus | null>(null);
   const lastAlive = useRef(0);
   const ready = useRef(false);
-  const callbacks = useRef({
+  const callbacks = useRef<{
+    onOpenLink(url: string): void;
+    onNavigate: ((href: string) => boolean) | undefined;
+    onStatusChange(status: AgentVisualFrameStatus): void;
+  }>({
     onOpenLink: (url: string): void => props.onOpenLink(url),
+    onNavigate:
+      props.onNavigate === undefined
+        ? undefined
+        : (href: string): boolean => props.onNavigate?.(href) === true,
     onStatusChange: (status: AgentVisualFrameStatus): void =>
       props.onStatusChange?.(status),
   });
   callbacks.current = {
     onOpenLink: (url: string): void => props.onOpenLink(url),
+    onNavigate:
+      props.onNavigate === undefined
+        ? undefined
+        : (href: string): boolean => props.onNavigate?.(href) === true,
     onStatusChange: (status: AgentVisualFrameStatus): void =>
       props.onStatusChange?.(status),
   };
+  const scrollTarget = useRef(props.scrollTarget);
+  scrollTarget.current = props.scrollTarget;
+  /** The `scrollTarget` key the current document has been sent. */
+  const deliveredScrollKey = useRef<number | null>(null);
+  /**
+   * A page link clicked inside the visual is swapping its document: the new
+   * one takes focus back once ready, so the user doesn't have to click again.
+   */
+  const refocusAfterSwap = useRef(false);
+  const deliverScrollTarget = useCallback((): void => {
+    const target = scrollTarget.current;
+    if (!target || !ready.current || deliveredScrollKey.current === target.key)
+      return;
+    deliveredScrollKey.current = target.key;
+    frame.current?.contentWindow?.postMessage(
+      buildAgentVisualScrollToFragmentMessage(target.fragment),
+      '*',
+    );
+  }, []);
   const source = useRef<{
     document: string;
     retry: number;
@@ -281,6 +343,7 @@ export function AgentVisualFrame(
     callbacks.current.onStatusChange?.(next);
   }, []);
   const deactivate = useCallback(() => {
+    refocusAfterSwap.current = false;
     if (watchingRef.current) {
       watchingRef.current = false;
       frame.current?.contentWindow?.postMessage(
@@ -333,6 +396,7 @@ export function AgentVisualFrame(
     const view = ownerDocument.defaultView;
     if (!view) return;
     ready.current = false;
+    deliveredScrollKey.current = null;
     lastAlive.current = Date.now();
     updateStatus('loading');
     const checkFocus = (): void => {
@@ -406,6 +470,20 @@ export function AgentVisualFrame(
         ) {
           callbacks.current.onOpenLink(target.href);
         }
+      } else if (message.kind === 'navigate') {
+        // Not before `ready`: a click still queued from a document the host
+        // already replaced is dropped. Until then the last click wins.
+        const onNavigate = callbacks.current.onNavigate;
+        if (
+          onNavigate !== undefined &&
+          ready.current &&
+          activatedRef.current &&
+          ownerDocument.activeElement === frame.current &&
+          view.navigator.userActivation?.isActive === true
+        ) {
+          // Only a link that replaced the document refocuses the next one.
+          refocusAfterSwap.current = onNavigate(message.href);
+        }
       } else if (message.kind === 'gesture') {
         if (lateGestureId.current === message.id) {
           lateGestureId.current = null;
@@ -448,6 +526,18 @@ export function AgentVisualFrame(
         ready.current = true;
         lastAlive.current = Date.now();
         updateStatus('ready');
+        if (message.state === 'ready') {
+          // The page a click inside the visual opened keeps the focus the
+          // click gave the old one; the press already proved the gesture.
+          if (refocusAfterSwap.current) {
+            refocusAfterSwap.current = false;
+            if (activatedRef.current) {
+              explicitRef.current = true;
+              frame.current?.focus();
+            }
+          }
+          deliverScrollTarget();
+        }
       } else if (message.state === 'navigated') {
         deactivate();
         updateStatus('navigated');
@@ -525,8 +615,15 @@ export function AgentVisualFrame(
     props.document,
     updateStatus,
     deactivate,
+    deliverScrollTarget,
     intersecting,
   ]);
+
+  // After the effect above, so a new document's target waits for its `ready`.
+  const scrollKey = props.scrollTarget?.key;
+  useEffect(() => {
+    if (mounted && scrollKey !== undefined) deliverScrollTarget();
+  }, [mounted, scrollKey, props.document, deliverScrollTarget]);
 
   useEffect(() => {
     if (!mounted) return;
@@ -800,6 +897,44 @@ export function AgentVisualFrame(
               onClick={(): void => props.onSave?.()}
             >
               <DownloadIcon {...glyph} />
+            </Button>
+          </Tooltip>
+        ) : null}
+        {props.share ? (
+          <Tooltip
+            label={
+              props.share.disabledReason ??
+              props.share.state?.label ??
+              props.share.label
+            }
+          >
+            <Button
+              variant="secondary"
+              size="compact"
+              iconOnly
+              touchArea="contained"
+              data-testid={props.testIds.shareButton}
+              data-share-state={props.share.state?.icon}
+              aria-label={props.share.label}
+              aria-description={props.share.state?.label}
+              // `aria-disabled`, not `disabled`, so the tooltip still says why.
+              aria-disabled={
+                props.share.disabledReason !== undefined ||
+                props.share.onShare === undefined
+              }
+              onClick={(): void => {
+                if (props.share?.disabledReason !== undefined) return;
+                props.share?.onShare?.();
+              }}
+            >
+              {props.share.state === undefined ? (
+                <ShareIcon {...glyph} />
+              ) : (
+                <ShareStateGlyph
+                  icon={props.share.state.icon}
+                  px={BUBBLE_ACTION_GLYPH_PX}
+                />
+              )}
             </Button>
           </Tooltip>
         ) : null}

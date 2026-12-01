@@ -108,7 +108,12 @@ function dispatch(
   const executionOptions =
     canCommit === undefined
       ? options
-      : { ...options, canCommitSend: canCommit, canCommitCreate: canCommit };
+      : {
+          ...options,
+          canCommitSend: canCommit,
+          canCommitCreate: canCommit,
+          canCommitSettings: canCommit,
+        };
   return dispatchTrustedChatCommand(request, {
     ...createChatCommandDispatchOptions(
       chatPort(),

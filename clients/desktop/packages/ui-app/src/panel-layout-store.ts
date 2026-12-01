@@ -66,3 +66,9 @@ export {
   rebindChatVisualsPanel,
   type OpenChatVisualsPanelRequest,
 } from './code/panels/chat-visuals-panel-open';
+export {
+  selectFocusedShareTab,
+  type FocusedShareTab,
+  type FocusedShareTabClassifier,
+  type FocusedShareTabLayout,
+} from './code/panels/focused-share-tab';

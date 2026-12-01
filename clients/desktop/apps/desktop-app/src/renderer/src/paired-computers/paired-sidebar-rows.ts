@@ -4,6 +4,7 @@ import {
   parseAuthorityQualifiedId,
 } from '@canopy/protocol/authority-qualified-id';
 import { resolveWorkspaceLayout } from '@canopy/protocol/remote-control/shell';
+import type { SidebarItemGroup } from '@canopy/protocol/sidebar';
 import { hasVisibleWorkspaceContent } from '@canopy/desktop-shared/lib/workspace-visibility';
 import {
   localProjectCopy,
@@ -68,6 +69,12 @@ export interface PairedSidebarRows {
    * to the task's owning `workspaceLocalId` on its paired computer.
    */
   readonly rowRemoteWorkspaceIds: ReadonlyMap<string, string>;
+  /**
+   * Paired computers' sidebar groups for this computer's projects, by
+   * project id, listed after that project's own groups (CAN-8093). A project
+   * only on paired computers carries its groups in `workspaces` instead.
+   */
+  readonly itemGroups: ReadonlyMap<string, readonly SidebarItemGroup[]>;
 }
 
 export const NO_PAIRED_SIDEBAR_ROWS: PairedSidebarRows = {
@@ -75,6 +82,7 @@ export const NO_PAIRED_SIDEBAR_ROWS: PairedSidebarRows = {
   worktrees: [],
   projects: new Map(),
   rowRemoteWorkspaceIds: new Map(),
+  itemGroups: new Map(),
 };
 
 export interface PairedSidebarRowsInput {
@@ -131,6 +139,59 @@ function qualified(deviceId: string, localId: string): string | null {
   return parseAuthorityQualifiedId(id)?.localId === localId ? id : null;
 }
 
+/** Qualified groups from the last build, reused while they read the same. */
+type ItemGroupCache = Map<string, { key: string; group: SidebarItemGroup }>;
+
+/**
+ * A paired computer's groups for one of its projects, with the group and
+ * member ids qualified as its rows are (CAN-8093). Names, colors, order and
+ * collapse are that computer's own. Only members that are tasks the same
+ * snapshot lists for that project are kept, so a group can never name more
+ * than that computer's own tasks, and a member the sidebar can't address is
+ * dropped; a group left with none goes too, unless that computer keeps it.
+ * A group that reads as last time is the same object, so a collapse kept in
+ * this window survives the rebuild.
+ *
+ * A task stacked under a member shows after the group here, not in it: the
+ * snapshot's stack parent is the branch parent, not the stack that computer
+ * shows once its own grouping settings and overrides apply, and a task
+ * listed outside its group is better than one hidden in a collapsed group.
+ */
+function qualifiedItemGroups(
+  deviceId: string,
+  groups: readonly SidebarItemGroup[] | undefined,
+  tasks: readonly PairedSidebarTask[] | undefined,
+  cache: ItemGroupCache,
+  seen: Set<string>,
+): SidebarItemGroup[] {
+  if (groups === undefined) return [];
+  const taskIds = new Set(tasks?.map((task) => task.localId));
+  return groups.flatMap((group): SidebarItemGroup[] => {
+    const id = qualified(deviceId, group.id);
+    if (id === null) return [];
+    const memberIds = group.memberIds.flatMap((member) => {
+      const memberId = taskIds.has(member) ? qualified(deviceId, member) : null;
+      return memberId === null ? [] : [memberId];
+    });
+    if (memberIds.length === 0 && group.keepWhenEmpty !== true) return [];
+    const { emptyAnchorId, ...rest } = group;
+    const anchor =
+      emptyAnchorId === undefined ? null : qualified(deviceId, emptyAnchorId);
+    const next: SidebarItemGroup = {
+      ...rest,
+      id,
+      memberIds,
+      ...(anchor === null ? {} : { emptyAnchorId: anchor }),
+    };
+    const key = JSON.stringify(next);
+    const cached = cache.get(id);
+    seen.add(id);
+    if (cached !== undefined && cached.key === key) return [cached.group];
+    cache.set(id, { key, group: next });
+    return [next];
+  });
+}
+
 function projectName(
   name: string,
   deviceIds: readonly string[],
@@ -147,11 +208,14 @@ function buildRows(
   grouping: ProjectGrouping,
   input: PairedSidebarRowsInput,
   localIds: ReadonlySet<string>,
+  groupCache: ItemGroupCache,
 ): PairedSidebarRows {
+  const seenGroups = new Set<string>();
   const workspaces: SidebarWorkspace[] = [];
   const worktrees: SidebarWorktree[] = [];
   const projects = new Map<string, PairedSidebarProject>();
   const rowRemoteWorkspaceIds = new Map<string, string>();
+  const itemGroups = new Map<string, readonly SidebarItemGroup[]>();
   const computerRank = new Map(
     Array.from(input.computers.keys())
       .sort()
@@ -206,13 +270,24 @@ function buildRows(
     for (const { member, deviceId } of paired)
       if (member.notSent !== undefined) notSent.set(deviceId, member.notSent);
     projects.set(targetId, { deviceIds, onlyOnPairedComputers, notSent });
+    // Each computer's own groups for its copy of the project, in computer
+    // order, as its rows follow (CAN-8093).
+    const groups = paired.flatMap(({ member, deviceId }) =>
+      qualifiedItemGroups(
+        deviceId,
+        workspacesByComputer.get(deviceId)?.get(localIdOf(member.projectId))
+          ?.itemGroups,
+        tasksByComputerWorkspace
+          .get(deviceId)
+          ?.get(localIdOf(member.projectId)),
+        groupCache,
+        seenGroups,
+      ),
+    );
     if (onlyOnPairedComputers) {
-      const firstLocalProjectId = firstPaired.member.projectId.slice(
-        firstPaired.member.projectId.indexOf(':') + 1,
-      );
       const source = workspacesByComputer
         .get(firstPaired.deviceId)
-        ?.get(firstLocalProjectId);
+        ?.get(localIdOf(firstPaired.member.projectId));
       workspaces.push({
         localId: targetId,
         name: projectName(group.name, deviceIds, input.computers),
@@ -221,16 +296,14 @@ function buildRows(
         itemSortMode: 'manual',
         ...(group.color === null ? {} : { color: group.color }),
         ...(source?.owner === undefined ? {} : { owner: source.owner }),
+        ...(groups.length === 0 ? {} : { itemGroups: groups }),
       });
-    }
+    } else if (groups.length > 0) itemGroups.set(targetId, groups);
     const seenInTarget = new Set<string>();
     for (const { member, deviceId } of paired) {
-      const localProjectId = member.projectId.slice(
-        member.projectId.indexOf(':') + 1,
-      );
       const projectTasks = tasksByComputerWorkspace
         .get(deviceId)
-        ?.get(localProjectId);
+        ?.get(localIdOf(member.projectId));
       if (projectTasks === undefined) continue;
       const base =
         PAIRED_ORDER_BASE +
@@ -249,17 +322,28 @@ function buildRows(
           workspaceLocalId: targetId,
           branch: task.branch,
           ...(task.label === undefined ? {} : { label: task.label }),
+          ...(task.displayName === undefined
+            ? {}
+            : { displayName: task.displayName }),
           ...(task.createdAt === undefined
             ? {}
             : { createdAt: task.createdAt }),
           ...(task.hidden === true ? { hidden: true } : {}),
+          ...(task.pinned === true ? { pinned: true } : {}),
           order: base + index,
         });
         index += 1;
       }
     }
   }
-  return { workspaces, worktrees, projects, rowRemoteWorkspaceIds };
+  for (const id of groupCache.keys())
+    if (!seenGroups.has(id)) groupCache.delete(id);
+  return { workspaces, worktrees, projects, rowRemoteWorkspaceIds, itemGroups };
+}
+
+/** A qualified project id's id on its computer. */
+function localIdOf(qualifiedProjectId: string): string {
+  return qualifiedProjectId.slice(qualifiedProjectId.indexOf(':') + 1);
 }
 
 /**
@@ -281,6 +365,7 @@ export function createPairedSidebarRowsBuilder(
     SidebarItem,
     { facts: unknown; copy: ProjectCopy }
   >();
+  const groupCache: ItemGroupCache = new Map();
   let previous: {
     grouping: ProjectGrouping;
     computers: PairedSidebarRowsInput['computers'];
@@ -316,10 +401,55 @@ export function createPairedSidebarRowsBuilder(
       grouping,
       input,
       new Set(input.localProjects.map((item) => item.id)),
+      groupCache,
     );
     previous = { grouping, computers: input.computers, localIds, rows };
     return rows;
   };
+}
+
+/** A paired computer's task as its chat is addressed: both ids qualified. */
+export interface PairedChatScope {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}
+
+/**
+ * The chat a paired task row opens (CAN-8042): the task's own project on
+ * its computer, from the row's remote workspace, never the project the row
+ * is listed under, which may be this computer's copy of it. Null for a row
+ * the rows did not emit, or ids that can't be addressed.
+ */
+export function pairedChatScopeForRow(
+  rows: Pick<PairedSidebarRows, 'rowRemoteWorkspaceIds'>,
+  sidebarWorkspaceId: string,
+  qualifiedTaskId: string,
+): PairedChatScope | null {
+  const authority = parseAuthorityQualifiedId(qualifiedTaskId)?.authority;
+  if (authority?.kind !== 'paired-computer') return null;
+  const remoteWorkspaceId = rows.rowRemoteWorkspaceIds.get(
+    pairedRowWorkspaceKey(sidebarWorkspaceId, qualifiedTaskId),
+  );
+  if (remoteWorkspaceId === undefined) return null;
+  const projectId = qualified(authority.deviceId, remoteWorkspaceId);
+  return projectId === null ? null : { projectId, worktreeId: qualifiedTaskId };
+}
+
+/** The row an open paired chat was opened from, for the sidebar selection. */
+export function pairedRowForChatScope(
+  rows: Pick<PairedSidebarRows, 'worktrees' | 'rowRemoteWorkspaceIds'>,
+  scope: PairedChatScope,
+): { readonly workspaceLocalId: string; readonly localId: string } | null {
+  for (const row of rows.worktrees) {
+    if (row.localId !== scope.worktreeId) continue;
+    const opens = pairedChatScopeForRow(
+      rows,
+      row.workspaceLocalId,
+      row.localId,
+    );
+    if (opens?.projectId === scope.projectId) return row;
+  }
+  return null;
 }
 
 /**
@@ -331,8 +461,25 @@ export function createPairedSidebarRowsBuilder(
 export function appendPairedSidebarRows<
   Rows extends Pick<SessionViewModel, 'workspaces' | 'worktrees'>,
 >(snapshot: Rows, paired: PairedSidebarRows): Rows {
-  if (paired.worktrees.length === 0 && paired.workspaces.length === 0)
+  if (
+    paired.worktrees.length === 0 &&
+    paired.workspaces.length === 0 &&
+    paired.itemGroups.size === 0
+  )
     return snapshot;
+  // A project here lists its paired computers' groups after its own.
+  const workspacesHere =
+    paired.itemGroups.size === 0
+      ? snapshot.workspaces
+      : snapshot.workspaces.map((workspace) => {
+          const groups = paired.itemGroups.get(workspace.localId);
+          return groups === undefined
+            ? workspace
+            : {
+                ...workspace,
+                itemGroups: [...(workspace.itemGroups ?? []), ...groups],
+              };
+        });
   const orderFrom =
     snapshot.workspaces.reduce(
       (highest, workspace) => Math.max(highest, workspace.order ?? 0),
@@ -342,9 +489,9 @@ export function appendPairedSidebarRows<
     ...snapshot,
     workspaces:
       paired.workspaces.length === 0
-        ? snapshot.workspaces
+        ? workspacesHere
         : [
-            ...snapshot.workspaces,
+            ...workspacesHere,
             ...paired.workspaces.map((workspace, index) => ({
               ...workspace,
               order: orderFrom + index,

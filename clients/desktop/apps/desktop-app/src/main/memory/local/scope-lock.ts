@@ -1,13 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import {
-  lstat,
-  mkdir,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
+import { lstat, mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { BRAND } from '@canopy/brand/current';
@@ -22,9 +14,13 @@ import { renameWithRetry } from '../../lib/atomic-file';
 import {
   MEMORY_DIR_MODE,
   MEMORY_FILE_MODE,
+  assertBotMemoryScopePathContained,
   ensureOwnerOnlyDir,
+  isBotMemoryScopeDir,
   isNodeError,
+  readMemoryText,
   runHoldingMemoryScopeLock,
+  assertMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
 
 /*
@@ -83,6 +79,7 @@ export interface MemoryScopeLockOptions {
   pid?: number;
   processKind?: LockProcessKind;
   isProcessAlive?: (pid: number) => boolean;
+  shouldContinue?: () => boolean | Promise<boolean>;
 }
 
 interface LockEnvironment {
@@ -103,6 +100,27 @@ export class LocalMemoryScopeLockTimeoutError extends Error {
     );
     this.name = 'LocalMemoryScopeLockTimeoutError';
   }
+}
+
+export class LocalMemoryScopeLockCancelledError extends Error {}
+
+async function assertLockAdmission(
+  shouldContinue: MemoryScopeLockOptions['shouldContinue'],
+): Promise<void> {
+  if (shouldContinue && !(await shouldContinue())) {
+    throw new LocalMemoryScopeLockCancelledError();
+  }
+}
+
+async function assertLockPaths(
+  scopeDir: string,
+  ...paths: string[]
+): Promise<void> {
+  if (isBotMemoryScopeDir(scopeDir)) {
+    await assertBotMemoryScopePathContained(scopeDir);
+    return;
+  }
+  for (const path of paths) await assertMemoryAccessContained(scopeDir, path);
 }
 
 /**
@@ -190,16 +208,19 @@ async function isRealDirectory(path: string): Promise<boolean> {
 }
 
 async function readOwner(
+  scopeDir: string,
   lockDir: string,
 ): Promise<MemoryLocalLockOwnerFile | null> {
+  await assertLockPaths(scopeDir, lockDir);
   if (!(await isRealDirectory(lockDir))) return null;
   for (let attempt = 1; ; attempt += 1) {
     try {
-      const parsed = MemoryLocalLockOwnerFileSchema.safeParse(
-        JSON.parse(
-          await readFile(join(lockDir, MEMORY_LOCK_OWNER_FILENAME), 'utf8'),
-        ),
+      const raw = await readMemoryText(
+        join(lockDir, MEMORY_LOCK_OWNER_FILENAME),
+        scopeDir,
       );
+      if (raw === null) return null;
+      const parsed = MemoryLocalLockOwnerFileSchema.safeParse(JSON.parse(raw));
       return parsed.success ? parsed.data : null;
     } catch (error) {
       // Windows refuses to open a file being renamed over for a moment.
@@ -224,12 +245,16 @@ interface LockInspection {
   linked: boolean;
 }
 
-async function inspectLock(lockDir: string): Promise<LockInspection | null> {
+async function inspectLock(
+  scopeDir: string,
+  lockDir: string,
+): Promise<LockInspection | null> {
   try {
+    await assertLockPaths(scopeDir, lockDir);
     const info = await lstat(lockDir, { bigint: true });
     const linked = !info.isDirectory();
     return {
-      owner: linked ? null : await readOwner(lockDir),
+      owner: linked ? null : await readOwner(scopeDir, lockDir),
       inode: info.ino.toString(),
       modifiedMs: linked ? 0 : Number(info.mtimeMs),
       linked,
@@ -280,25 +305,47 @@ async function createLockDir(
   scopeDir: string,
   name: string,
   owner: MemoryLocalLockOwnerFile,
+  shouldContinue?: MemoryScopeLockOptions['shouldContinue'],
 ): Promise<boolean> {
   const pending = join(scopeDir, `${PENDING_PREFIX}${randomUUID()}`);
+  const target = join(scopeDir, name);
+  await assertLockPaths(scopeDir, target, pending);
+  await assertLockAdmission(shouldContinue);
   try {
     await mkdir(pending, { mode: MEMORY_DIR_MODE });
   } catch (error) {
     if (!isNodeError(error, 'ENOENT')) throw error;
-    await ensureOwnerOnlyDir(scopeDir, { trustedScopeRoot: scopeDir });
+    await assertLockPaths(scopeDir, scopeDir);
+    await ensureOwnerOnlyDir(scopeDir, {
+      trustedScopeRoot: scopeDir,
+      ...(shouldContinue
+        ? {
+            beforeMutation: (): Promise<void> =>
+              assertLockAdmission(shouldContinue),
+          }
+        : {}),
+    });
+    await assertLockPaths(scopeDir, pending);
+    await assertLockAdmission(shouldContinue);
     await mkdir(pending, { mode: MEMORY_DIR_MODE });
   }
   try {
-    await writeFile(
-      join(pending, MEMORY_LOCK_OWNER_FILENAME),
-      serializeOwner(owner),
-      { encoding: 'utf8', mode: MEMORY_FILE_MODE, flag: 'wx' },
-    );
-    await rename(pending, join(scopeDir, name));
+    const ownerPath = join(pending, MEMORY_LOCK_OWNER_FILENAME);
+    await assertMemoryAccessContained(scopeDir, ownerPath);
+    await assertLockAdmission(shouldContinue);
+    await writeFile(ownerPath, serializeOwner(owner), {
+      encoding: 'utf8',
+      mode: MEMORY_FILE_MODE,
+      flag: 'wx',
+    });
+    await assertLockPaths(scopeDir, pending, target);
+    await assertLockAdmission(shouldContinue);
+    await rename(pending, target);
     return true;
   } catch (error) {
-    await rm(pending, { recursive: true, force: true }).catch(() => undefined);
+    await assertMemoryAccessContained(scopeDir, pending)
+      .then(() => rm(pending, { recursive: true, force: true }))
+      .catch(() => undefined);
     if (TARGET_TAKEN_CODES.some((code) => isNodeError(error, code))) {
       return false;
     }
@@ -317,11 +364,15 @@ async function moveStaleAside(
   scopeDir: string,
   name: string,
   stale: LockInspection,
+  shouldContinue?: MemoryScopeLockOptions['shouldContinue'],
 ): Promise<boolean> {
   const live = join(scopeDir, name);
   const tombstone = join(scopeDir, `${STALE_PREFIX}${lockName(stale)}`);
   try {
-    await renameWithRetry(live, tombstone);
+    await assertLockPaths(scopeDir, live, tombstone);
+    await assertLockAdmission(shouldContinue);
+    if (shouldContinue) await rename(live, tombstone);
+    else await renameWithRetry(live, tombstone);
   } catch (error) {
     if (isNodeError(error, 'ENOENT')) return true;
     // Another process already moved this owner's lock into that name.
@@ -330,17 +381,22 @@ async function moveStaleAside(
     }
     throw error;
   }
-  const moved = await inspectLock(tombstone);
+  const moved = await inspectLock(scopeDir, tombstone);
   if (moved === null || sameLock(moved, stale)) {
     if (moved !== null && !moved.linked) {
-      await writeFile(join(tombstone, STOLEN_MARKER), '', {
-        mode: MEMORY_FILE_MODE,
-        flag: 'wx',
-      }).catch(() => undefined);
+      const marker = join(tombstone, STOLEN_MARKER);
+      await assertMemoryAccessContained(scopeDir, marker);
+      if (!shouldContinue || (await shouldContinue())) {
+        await writeFile(marker, '', {
+          mode: MEMORY_FILE_MODE,
+          flag: 'wx',
+        }).catch(() => undefined);
+      }
     }
     return true;
   }
   try {
+    await assertLockPaths(scopeDir, tombstone, live);
     await renameWithRetry(tombstone, live);
   } catch {
     process.emitWarning(
@@ -359,10 +415,13 @@ async function removeIfOwned(
   token: string,
 ): Promise<boolean> {
   const directory = join(scopeDir, name);
-  if ((await readOwner(directory))?.token !== token) return false;
+  if ((await readOwner(scopeDir, directory))?.token !== token) return false;
   const released = join(scopeDir, `${RELEASED_PREFIX}${token}`);
+  await assertLockPaths(scopeDir, directory, released);
   await renameWithRetry(directory, released);
-  await rm(released, { recursive: true, force: true }).catch(() => undefined);
+  await assertLockPaths(scopeDir, released)
+    .then(() => rm(released, { recursive: true, force: true }))
+    .catch(() => undefined);
   return true;
 }
 
@@ -370,15 +429,22 @@ async function tryTakeMutex(
   scopeDir: string,
   owner: MemoryLocalLockOwnerFile,
   env: LockEnvironment,
+  shouldContinue?: MemoryScopeLockOptions['shouldContinue'],
 ): Promise<boolean> {
-  if (await createLockDir(scopeDir, TAKEOVER_DIRNAME, owner)) return true;
-  const holder = await inspectLock(join(scopeDir, TAKEOVER_DIRNAME));
+  if (await createLockDir(scopeDir, TAKEOVER_DIRNAME, owner, shouldContinue)) {
+    return true;
+  }
+  const holder = await inspectLock(scopeDir, join(scopeDir, TAKEOVER_DIRNAME));
   if (holder === null || !isStale(holder, env, mutexStaleMs(env))) {
     return false;
   }
   return (
-    (await moveStaleAside(scopeDir, TAKEOVER_DIRNAME, holder)) &&
-    createLockDir(scopeDir, TAKEOVER_DIRNAME, owner)
+    (await moveStaleAside(
+      scopeDir,
+      TAKEOVER_DIRNAME,
+      holder,
+      shouldContinue,
+    )) && createLockDir(scopeDir, TAKEOVER_DIRNAME, owner, shouldContinue)
   );
 }
 
@@ -390,12 +456,13 @@ async function takeMutex(
   scopeDir: string,
   env: LockEnvironment,
   waitMs: number,
+  shouldContinue?: MemoryScopeLockOptions['shouldContinue'],
 ): Promise<string | null> {
   const deadline = env.now() + waitMs;
   let retryMs = RETRY_MIN_MS;
   for (;;) {
     const owner = newOwner(env);
-    if (await tryTakeMutex(scopeDir, owner, env)) {
+    if (await tryTakeMutex(scopeDir, owner, env, shouldContinue)) {
       heldTokens.add(owner.token);
       return owner.token;
     }
@@ -439,14 +506,25 @@ async function withMutex<T>(
 async function takeOverStaleLock(
   scopeDir: string,
   env: LockEnvironment,
+  shouldContinue?: MemoryScopeLockOptions['shouldContinue'],
 ): Promise<boolean> {
-  const mutex = await takeMutex(scopeDir, env, 0);
+  const mutex = await takeMutex(scopeDir, env, 0, shouldContinue);
   if (mutex === null) return false;
   return withMutex(scopeDir, mutex, async () => {
-    const stale = await inspectLock(join(scopeDir, MEMORY_LOCK_DIRNAME));
+    const stale = await inspectLock(
+      scopeDir,
+      join(scopeDir, MEMORY_LOCK_DIRNAME),
+    );
     if (stale === null) return true;
     if (!isStale(stale, env, env.staleMs)) return false;
-    if (!(await moveStaleAside(scopeDir, MEMORY_LOCK_DIRNAME, stale))) {
+    if (
+      !(await moveStaleAside(
+        scopeDir,
+        MEMORY_LOCK_DIRNAME,
+        stale,
+        shouldContinue,
+      ))
+    ) {
       return false;
     }
     const owner = stale.owner;
@@ -461,19 +539,30 @@ async function takeOverStaleLock(
 }
 
 async function writeOwner(
+  scopeDir: string,
   lockDir: string,
   owner: MemoryLocalLockOwnerFile,
+  shouldContinue?: MemoryScopeLockOptions['shouldContinue'],
 ): Promise<void> {
   const target = join(lockDir, MEMORY_LOCK_OWNER_FILENAME);
   const temporary = `${target}.${randomUUID()}.tmp`;
   try {
+    await assertMemoryAccessContained(scopeDir, temporary);
+    await assertLockAdmission(shouldContinue);
     await writeFile(temporary, serializeOwner(owner), {
       encoding: 'utf8',
       mode: MEMORY_FILE_MODE,
+      flag: 'wx',
     });
-    await renameWithRetry(temporary, target);
+    await assertMemoryAccessContained(scopeDir, temporary);
+    await assertMemoryAccessContained(scopeDir, target);
+    await assertLockAdmission(shouldContinue);
+    if (shouldContinue) await rename(temporary, target);
+    else await renameWithRetry(temporary, target);
   } catch (error) {
-    await rm(temporary, { force: true }).catch(() => undefined);
+    await assertMemoryAccessContained(scopeDir, temporary)
+      .then(() => rm(temporary, { force: true }))
+      .catch(() => undefined);
     throw error;
   }
 }
@@ -485,7 +574,9 @@ async function writeOwner(
 async function removeOldTombstones(
   scopeDir: string,
   env: LockEnvironment,
+  shouldContinue?: MemoryScopeLockOptions['shouldContinue'],
 ): Promise<void> {
+  await assertLockPaths(scopeDir, scopeDir);
   const names = (await readdir(scopeDir).catch((): string[] => [])).filter(
     (name) =>
       name.startsWith(RELEASED_PREFIX) ||
@@ -493,17 +584,21 @@ async function removeOldTombstones(
       name.startsWith(PENDING_PREFIX),
   );
   if (names.length === 0) return;
-  const mutex = await takeMutex(scopeDir, env, 0).catch(() => null);
+  const mutex = await takeMutex(scopeDir, env, 0, shouldContinue).catch(
+    () => null,
+  );
   if (mutex === null) return;
   await withMutex(scopeDir, mutex, async () => {
     for (const name of names) {
       const path = join(scopeDir, name);
+      await assertLockPaths(scopeDir, path);
       const info = await lstat(path).catch(() => null);
       if (
         info !== null &&
         (name.startsWith(RELEASED_PREFIX) ||
           env.now() - info.mtimeMs > STALE_TOMBSTONE_RETENTION_MS)
       ) {
+        if (shouldContinue && !(await shouldContinue())) return;
         await rm(path, { recursive: true, force: true }).catch(() => undefined);
       }
     }
@@ -527,6 +622,7 @@ function holdLock(
   scopeDir: string,
   owner: MemoryLocalLockOwnerFile,
   env: LockEnvironment,
+  shouldContinue?: MemoryScopeLockOptions['shouldContinue'],
 ): MemoryScopeLock {
   const lockDir = join(scopeDir, MEMORY_LOCK_DIRNAME);
   heldTokens.add(owner.token);
@@ -542,20 +638,27 @@ function holdLock(
     );
   };
   const stillOwned = async (): Promise<boolean> =>
-    (await readOwner(lockDir))?.token === owner.token;
+    (await readOwner(scopeDir, lockDir))?.token === owner.token;
   const beat = async (): Promise<void> => {
     if (lost || released) return;
-    const mutex = await takeMutex(scopeDir, env, env.heartbeatMs);
+    const mutex = await takeMutex(
+      scopeDir,
+      env,
+      env.heartbeatMs,
+      shouldContinue,
+    );
     if (mutex === null) return;
     await withMutex(scopeDir, mutex, async () => {
       if (!(await stillOwned())) {
         markLost();
         return;
       }
-      await writeOwner(lockDir, {
-        ...owner,
-        heartbeatAt: new Date(env.now()).toISOString(),
-      });
+      await writeOwner(
+        scopeDir,
+        lockDir,
+        { ...owner, heartbeatAt: new Date(env.now()).toISOString() },
+        shouldContinue,
+      );
     });
   };
   const timer = setInterval(() => {
@@ -610,19 +713,24 @@ export async function acquireMemoryScopeLock(
   const env = lockEnvironment(options);
   const lockDir = join(scopeDir, MEMORY_LOCK_DIRNAME);
   const deadline = env.now() + env.timeoutMs;
+  const { shouldContinue } = options;
   let retryMs = RETRY_MIN_MS;
   for (;;) {
     const owner = newOwner(env);
-    if (await createLockDir(scopeDir, MEMORY_LOCK_DIRNAME, owner)) {
-      const lock = holdLock(scopeDir, owner, env);
-      await removeOldTombstones(scopeDir, env);
+    if (
+      await createLockDir(scopeDir, MEMORY_LOCK_DIRNAME, owner, shouldContinue)
+    ) {
+      const lock = holdLock(scopeDir, owner, env, shouldContinue);
+      await removeOldTombstones(scopeDir, env, shouldContinue).catch(
+        () => undefined,
+      );
       return lock;
     }
-    const holder = await inspectLock(lockDir);
+    const holder = await inspectLock(scopeDir, lockDir);
     if (
       holder !== null &&
       isStale(holder, env, env.staleMs) &&
-      (await takeOverStaleLock(scopeDir, env))
+      (await takeOverStaleLock(scopeDir, env, shouldContinue))
     ) {
       continue;
     }

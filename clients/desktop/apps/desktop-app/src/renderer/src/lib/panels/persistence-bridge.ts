@@ -126,6 +126,7 @@ import {
 } from '@/stores/workspaceLayoutModeStore';
 import { maybeOpenStartPage } from './start-page';
 import { webCorePanelLayouts } from './panel-layout-storage';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import {
@@ -429,6 +430,20 @@ function repairMinimalLayoutOnRevisit(worktreeKey: string): boolean {
   }
   return true;
 }
+
+// A paired computer's layouts name its chats, and a popped-out window keeps
+// showing one: both go with its access, unsaved (CAN-8042).
+registerPairedTeardown('panel layouts and popped-out windows', (drops) => {
+  const layouts = usePanelLayoutStore.getState();
+  for (const key of Object.keys(layouts.layouts)) {
+    if (isAuxPanelLayoutKey(key) || !drops(key)) continue;
+    cancelPendingSave(key);
+    hydratedKeys.delete(key);
+    customizedKeys.delete(key);
+    usePanelWindowsStore.getState().disposeWorktreeAuxWindows(key);
+    layouts.disposeLayout(key);
+  }
+});
 
 function cancelPendingSave(worktreeKey: string): void {
   const timer = pendingSaves.get(worktreeKey);

@@ -24,6 +24,7 @@ import {
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
 } from '../../types';
 import { abandonedArchivePaths } from './abandoned-paths';
+import { isSavedReferenceOfWorktreeRow } from '../../lib/worktree-saved-references';
 import { inspectDestructiveJournals } from '../w5-destructive-journal';
 import {
   inertArchiveGroup,
@@ -491,6 +492,7 @@ export async function collectInternalRootCleanupCandidates(
             }
             const list = readWorktreeList(
               await document(join(workspace, 'worktrees.json')),
+              id,
             );
             if (
               list.authority === 'unreadable' ||
@@ -545,7 +547,9 @@ export async function collectInternalRootCleanupCandidates(
                   );
                   continue;
                 }
-                const matchingRows = rows.filter((row) => row.id === item.name);
+                const matchingRows = rows.filter((row) =>
+                  isSavedReferenceOfWorktreeRow(row, item.name),
+                );
                 if (matchingRows.length > 1) {
                   warn(join(workspace, 'worktrees.json'));
                   continue;

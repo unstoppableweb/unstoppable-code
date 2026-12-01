@@ -20,8 +20,10 @@ import { isSqliteRow } from './sqlite-rows';
  * do not rely on doc-id prefixes. Version 10 records each body row's FTS rowid
  * (`body_fts_rowid`), because FTS5 cannot index `doc_id` and every doc-id
  * filter scanned the whole index; existing body rows have no recorded rowid.
+ * Version 11 keys worktree documents by the worktree's UUID instead of its
+ * name, so an index built before UUID IDs is rebuilt under the current IDs.
  */
-export const CHAT_SEARCH_SCHEMA_VERSION = 10;
+export const CHAT_SEARCH_SCHEMA_VERSION = 11;
 
 const REQUIRED_TABLES = [
   'search_meta',

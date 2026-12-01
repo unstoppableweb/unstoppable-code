@@ -37,6 +37,11 @@ import {
   type BrowserProfilePickerReason,
 } from './BrowserProfilePicker';
 import { BrowserDownloadsButton } from './BrowserDownloadsButton';
+import { BrowserShareButton } from './BrowserShareButton';
+import {
+  usePanelPlacement,
+  useTopRowShareHosted,
+} from '@canopy/ui-app/panel-contexts';
 import { BrowserProfileSubmenu } from './BrowserProfileSubmenu';
 import { useBrowserBarActions } from './useBrowserBarActions';
 
@@ -74,6 +79,11 @@ export function BrowserAddressBar({
     setProfileOpen(open);
   }, []);
   const moreRef = useRef<HTMLButtonElement | null>(null);
+  // The app's top row hosts Share for this panel's layout (CAN-8222); a
+  // docked or popped-out browser with no top row keeps it on its bar.
+  const topRowShareHosted = useTopRowShareHosted(
+    usePanelPlacement()?.layoutKey ?? null,
+  );
   const fullTools = !isMcpOAuthBrowserScope(
     snapshot.projectId,
     snapshot.worktreeId,
@@ -202,6 +212,9 @@ export function BrowserAddressBar({
             </HeaderActionButton>
           ) : null}
           {fullTools ? <BrowserDownloadsButton browserId={browserId} /> : null}
+          {fullTools && !topRowShareHosted ? (
+            <BrowserShareButton snapshot={snapshot} />
+          ) : null}
 
           <span className="relative inline-flex">
             <HeaderActionButton

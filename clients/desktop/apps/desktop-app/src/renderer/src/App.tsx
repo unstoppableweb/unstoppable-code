@@ -1,5 +1,6 @@
 import { AppLoadingScreen } from '@/components/onboarding/AppLoadingScreen';
 import { WindowsGitRequiredScreen } from '@/components/startup/WindowsGitRequiredScreen';
+import { DesktopProviderSignInHost } from '@/components/auth/DesktopProviderSignInHost';
 import { ResumeQueueModal } from '@/components/usage-limit/ResumeQueueModal';
 import { CloneProgressModal } from '@/components/worktree/CloneProgressModal';
 import { useCanopyDesktopSharedContainersEnabled } from '@/hooks/useCanopyDesktopSharedContainersEnabled';
@@ -41,9 +42,11 @@ import {
   type AppAdvisorAction,
   type ChatWindowCommand,
   type PreferencesLoadResult,
+  type PreferencesSavePatch,
   type WorktreeChatBadgesSummary,
 } from '@canopy/desktop-shared/types';
 import { REMOTE_CONTROL_LABEL } from '@canopy/protocol';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { SurfaceFindHost } from '@canopy/ui-app/find';
 import {
@@ -73,6 +76,10 @@ import { CommitMessageReviewModalHost } from './components/github/CommitMessageR
 import { GitHubConnectOfferHost } from './components/github/GitHubConnectOfferHost';
 import { ImportProjectsInvite } from './components/import-projects/ImportProjectsInvite';
 import { ImportProjectsModalHost } from './components/import-projects/ImportProjectsModalHost';
+import { useOnboardingActiveStore } from './components/onboarding/split-steps/onboardingActive';
+import { SplitStepOnboardingHost } from './components/onboarding/split-steps/SplitStepOnboardingHost';
+import { useSplitStepOnboardingEnabled } from './components/onboarding/split-steps/onboardingActive';
+import { useOnboardingReplayStore } from './components/onboarding/split-steps/onboardingReplay';
 import { DevPagesShell } from './components/pages/DevPagesShell';
 import { MainPage } from './components/pages/MainPage';
 import { WorktreeErrorNotice } from './components/worktree/WorktreeErrorNotice';
@@ -218,6 +225,7 @@ import { useFeatureFlagsStore } from './stores/featureFlagsStore';
 import { useRemoteControlStore } from './stores/remoteControlStore';
 import { useLabsExperimentEnabled } from './stores/labsExperimentsStore';
 import { ORCHESTRATOR_PAGE_EXPERIMENT_ID } from './lib/orchestratorPageExperiment';
+import { openOrchestratorWorkflowDraft } from './lib/workflows/orchestrator-workflow-draft';
 import { useFileLabelsStore } from './stores/fileLabelsStore';
 import { useFileTabUiStore } from './stores/fileTabUiStore';
 import { useGitHubStore } from './stores/githubStore';
@@ -308,6 +316,16 @@ const NoticeStateGalleryPage = lazy(() =>
   })),
 );
 
+const SharedArtifactsPage = lazy(() =>
+  import('./components/pages/SharedArtifactsPage').then((m) => ({
+    default: m.SharedArtifactsPage,
+  })),
+);
+const BotsPage = lazy(() =>
+  import('./components/pages/BotsPage').then((m) => ({
+    default: m.BotsPage,
+  })),
+);
 const FeedPage = lazy(() =>
   import('./components/pages/FeedPage').then((m) => ({
     default: m.FeedPage,
@@ -547,6 +565,9 @@ function App(): JSX.Element {
   const commandPaletteInitialQuery = useNavigationStore(
     (s) => s.commandPaletteInitialQuery,
   );
+  const commandPaletteHistoryProjectId = useNavigationStore(
+    (s) => s.commandPaletteHistoryProjectId,
+  );
   const appAdvisorQuickPromptOpen = useNavigationStore(
     (s) => s.appAdvisorQuickPromptOpen,
   );
@@ -630,7 +651,33 @@ function App(): JSX.Element {
   // Desktop Git startup gate. Unsupported builds resolve to `not-required`
   // synchronously and perform no IPC. When cloud sign-in is
   // required, keep the probe dormant until the account check is satisfied.
-  const gitGate = useWindowsGitRequirement({ enabled: cloudGateSatisfied });
+  const splitStepOnboarding = useSplitStepOnboardingEnabled();
+  // The computer the app drives decides the Git step: in a window showing
+  // another computer, a Linux or Windows host keeps its own Git screen.
+  const splitStepGit = splitStepOnboarding && window.platform === 'darwin';
+  // Split-step onboarding records the terms on its first step, on every
+  // platform, in place of the consent screen. Git comes first everywhere:
+  // as the flow's own Git step on macOS, and as the host's full-screen Git
+  // screen on Windows and Linux, each only when Git is missing. Under the
+  // sign-in wall the terms keep their screen before the wall, as without
+  // the flag.
+  const termsInOnboarding = splitStepOnboarding && !cloudSignInWallActive;
+  // Once onboarding has been given the terms it keeps the shell for this run,
+  // so recording them (and the guest mint that follows) never swaps the
+  // shell, and the dialog in it, for the loading screen.
+  const [onboardingHoldsTerms, setOnboardingHoldsTerms] = useState(false);
+  if (
+    termsInOnboarding &&
+    legalConsentAccepted === false &&
+    !onboardingHoldsTerms
+  )
+    setOnboardingHoldsTerms(true);
+  // The Git check waits for the account, except while onboarding holds the
+  // terms: then it runs from the start, as it does without guest mode, so it
+  // never puts the loading screen over the dialog once the guest is minted.
+  const gitGate = useWindowsGitRequirement({
+    enabled: cloudGateSatisfied || onboardingHoldsTerms,
+  });
   const appAdvisorOpen = useNavigationStore((s) => s.appAdvisorOpen);
   const appAdvisorFocused = useNavigationStore((s) => s.appAdvisorFocused);
   // The Orchestrator as a page in this window's content area (docked): its
@@ -713,6 +760,43 @@ function App(): JSX.Element {
   const closeRemoteControlDialog = useNavigationStore(
     (s) => s.closeRemoteControlDialog,
   );
+  // While onboarding holds the terms the shell is behind its dialog, and
+  // nothing in it may be reached from the keyboard either: Settings, the
+  // palettes, the quick prompt, the pull request picker and Remote Control
+  // stay shut until the terms are accepted, so nothing is saved before them.
+  const termsPending = onboardingHoldsTerms && legalConsentAccepted !== true;
+  // The same holds while onboarding's Git step stands in for the Git screen
+  // (macOS): the shell is behind it, but nothing that needs Git opens yet.
+  const gitPending =
+    splitStepGit &&
+    (gitGate.state.kind === 'checking' ||
+      gitGate.state.kind === 'required' ||
+      gitGate.state.kind === 'installing' ||
+      gitGate.state.kind === 'error');
+  const shellLocked = termsPending || gitPending;
+  useEffect(() => {
+    if (!shellLocked) return;
+    if (settingsOpen) closeSettings();
+    if (commandPaletteOpen) closeCommandPalette();
+    if (fileSearchPaletteOpen) closeFileSearchPalette();
+    if (appAdvisorQuickPromptOpen) closeAppAdvisorQuickPrompt();
+    if (prPickerOpen) closePrPicker();
+    if (remoteControlDialogOpen) closeRemoteControlDialog();
+  }, [
+    shellLocked,
+    settingsOpen,
+    commandPaletteOpen,
+    fileSearchPaletteOpen,
+    appAdvisorQuickPromptOpen,
+    prPickerOpen,
+    remoteControlDialogOpen,
+    closeSettings,
+    closeCommandPalette,
+    closeFileSearchPalette,
+    closeAppAdvisorQuickPrompt,
+    closePrPicker,
+    closeRemoteControlDialog,
+  ]);
   const previousActivePageRef = useRef(activePage);
   const watcherDeliverySchedulerRef = useRef(new WatcherDeliveryScheduler());
   const watcherDeliveryDeduplicatorRef = useRef(
@@ -744,7 +828,7 @@ function App(): JSX.Element {
   const worktreeRefsSignature = useProjectsStore((s) =>
     s.projects
       .flatMap((p) =>
-        p.type === 'cowork' ? [] : p.worktrees.map((w) => `${p.id}/${w.id}`),
+        p.type === 'cowork' ? [] : p.worktrees.map((w) => `${p.id}/${w.uuid}`),
       )
       .join('|'),
   );
@@ -1193,13 +1277,13 @@ function App(): JSX.Element {
         return [];
       }
       return p.worktrees.map((wt) => {
-        const key = `${p.id}/${wt.id}`;
+        const key = `${p.id}/${wt.uuid}`;
         if (wt.chatBadges) {
           badgeSeed[key] = wt.chatBadges;
         }
         return {
           projectId: p.id,
-          worktreeId: wt.id,
+          worktreeId: wt.uuid,
           needsEagerHydration:
             wt.chatBadges === undefined || wt.chatBadges.needsHydration,
         };
@@ -1239,7 +1323,30 @@ function App(): JSX.Element {
 
   const appReady =
     (preferencesLoaded && hasHydratedProjects) || appReadyWatchdogElapsed;
-  const startupView = resolveStartupGateView(appReady, gitGate.state);
+  const gateView = resolveStartupGateView(appReady, gitGate.state);
+  // The split-step onboarding owns the macOS Git gate: a dialog over the app
+  // instead of the full-screen gate, and a Check again in progress keeps the
+  // dialog rather than falling back to the loading screen.
+  // Each development replay mounts the flow anew, so it starts from its
+  // first step with nothing kept from the last time through.
+  const onboardingRound = useOnboardingReplayStore((state) => state.round);
+  // A development replay shows the flow even with its flag off
+  // (`onboardingReplay`); replays exist only in development and E2E builds.
+  const onboardingReplaying = useOnboardingReplayStore(
+    (state) => state.replaying,
+  );
+  const onboardingActive = useOnboardingActiveStore((state) => state.active);
+  const [gitGateSeen, setGitGateSeen] = useState(false);
+  if (gateView === 'git-gate' && !gitGateSeen) setGitGateSeen(true);
+  const startupView =
+    splitStepGit &&
+    (gateView === 'git-gate' ||
+      (gateView === 'loading' &&
+        appReady &&
+        gitGateSeen &&
+        gitGate.state.kind === 'checking'))
+      ? 'app'
+      : gateView;
   const startupUnlockReady =
     legalConsentAccepted === true &&
     cloudGateSatisfied &&
@@ -1426,6 +1533,14 @@ function App(): JSX.Element {
     return window.api.onDeepLinkSettingsOpen(openSettingsDeepLink);
   }, []);
 
+  // CAN-7371: New workflow in the Orchestrator window's Workflows panel opens
+  // its draft here, where the editor lives.
+  useEffect(() => {
+    return window.api.appAdvisor.onWorkflowDraftOpen(({ botId }) => {
+      openOrchestratorWorkflowDraft(botId);
+    });
+  }, []);
+
   // Privacy opt-in links (CAN-3383) open a confirmation sheet; receipt never
   // saves. Older links without parameters still arrive as a bare Settings open.
   useEffect(() => {
@@ -1510,7 +1625,12 @@ function App(): JSX.Element {
   if (legalConsentAccepted === null) {
     return <AppLoadingScreen />;
   }
-  if (!legalConsentAccepted) {
+  // With split-step onboarding the terms are the foot of its first step, so
+  // the app opens behind the dialog and the first step records acceptance;
+  // the shell stays behind the dialog until then (`SplitStepOnboardingHost`).
+  // Not under the sign-in wall: there the terms keep their own screen, before
+  // the wall, as without the flag.
+  if (!legalConsentAccepted && !termsInOnboarding) {
     return (
       <Suspense fallback={<AppLoadingScreen />}>
         <LegalConsentGate
@@ -1550,7 +1670,9 @@ function App(): JSX.Element {
         // interstitial. Hold the loading screen until it connects, unless
         // consent is already recorded (offline-deferred), in which case open the
         // shell and let the retry effect finish minting in the background.
-        if (!guestConsentSatisfiesGate) {
+        // While split-step onboarding holds the terms, the shell carries it:
+        // the guest is minted behind it once its first step records them.
+        if (!guestConsentSatisfiesGate && !onboardingHoldsTerms) {
           return <AppLoadingScreen />;
         }
       }
@@ -1630,97 +1752,141 @@ function App(): JSX.Element {
         ? 'card-below-bar'
         : 'card';
 
-  return (
-    <div
-      className="app-window-material relative flex h-screen w-screen overflow-hidden fg-primary"
-      data-window-layout={'inset'}
-      // With the sidebar hidden the cards' left edge is the window's: the
-      // inset layout gives them the same 4px there as on the right and bottom.
-      data-sidebar-hidden={sidebarHidden ? 'true' : undefined}
-    >
-      <div
-        // Under a covering page the sidebar is hidden from the accessibility
-        // tree here, and stops rendering once its fade ends
-        // (`.app-sidebar-page` in globals.css). Not `inert`: setting it
-        // restyled every element of the sidebar (15 to 20 ms) in the frame
-        // Settings opens, and again when it closes. The covering page takes
-        // the pointer, and its focus trap keeps the keyboard in it.
-        aria-hidden={mainShellCovered || undefined}
-        className="app-sidebar-page relative h-full shrink-0"
-        data-page-active={mainShellCovered ? 'false' : 'true'}
-        data-testid="app-sidebar-page"
-      >
-        <AppSidebar
-          // On the Orchestrator page only its row is selected.
-          activePage={appAdvisorDocked ? 'main' : activePage}
-          onNavigate={(page) => {
-            if (appAdvisorDocked) useAppAdvisorStore.getState().closeDialog();
-            dispatchUiAction({ type: 'navigation.go_to_page', page });
-          }}
-          onReturnToSectionRoot={returnToSectionRoot}
-          onSettingsClick={() =>
-            dispatchUiAction({ type: 'navigation.open_settings' })
-          }
-          settingsOpen={sidebarPageOpen}
-          onRemoteControlClick={() => {
-            requestRemoteControlDialogOpen();
-          }}
-          ledgerEnabled={ledgerEnabled}
-          claudeTuiWorkersEnabled={claudeTuiWorkersEnabled}
-          // With the Orchestrator page experiment the row opens it as a page
-          // here, in the normal chat layout; ⌘L and agent requests keep the
-          // floating panel.
-          onAppAdvisorClick={() => {
-            if (orchestratorPageEnabled) {
-              useAppAdvisorStore.getState().openDocked();
-            } else {
-              dispatchUiAction({ type: 'app_advisor.open' });
-            }
-          }}
-          appAdvisorOpen={appAdvisorOpen}
-          appAdvisorThinking={appAdvisorThinking}
-          appAdvisorUnread={appAdvisorUnread}
-          workersActive={workersActive}
+  // Outside the shell, so it keeps its place (and its step) when the shell
+  // mounts behind it once the terms are accepted.
+  const onboardingHost =
+    splitStepOnboarding || onboardingReplaying ? (
+      <SplitStepOnboardingHost
+        key={onboardingRound}
+        git={splitStepGit ? gitGate : null}
+        preferences={loadedPreferences}
+        acceptTerms={
+          legalConsentAccepted === false
+            ? async (patch: PreferencesSavePatch): Promise<void> => {
+                // The terms and the data choices, in one save.
+                await window.api.savePreferences(patch);
+                setLegalConsentAccepted(true);
+              }
+            : null
+        }
+      />
+    ) : null;
+  // Until the terms are accepted the shell stays unmounted, as behind the
+  // terms screen without the flag: nothing in it reads or writes the
+  // person's data (workspaces, other agents' chats) before they agree. The
+  // dialog sits over an empty window that can be dragged.
+  if (termsPending)
+    return (
+      <>
+        <div
+          aria-hidden="true"
+          className="app-window-material electron-drag h-screen w-screen"
+          data-testid="onboarding-terms-backdrop"
         />
-      </div>
-      <Surface
-        variant="pane"
-        // Hidden under a covering page (Settings, project settings) by the
-        // attribute alone, with `content-visibility: hidden`
-        // (`[data-app-main-shell]` in globals.css): the page inside stops
-        // rendering and takes no focus, pointer or accessibility tree entry,
-        // and nothing inside it is restyled. `inert`, `visibility` or a
-        // class added and removed here restyled every element of the page
-        // (2,400 on a worktree page, about 20 ms) in the frame the page
-        // opens and again when it closes. The dialog focus restore reads
-        // `aria-hidden` to know this shell is still covered (DialogModal
-        // `useModalFocusTrap`).
-        aria-hidden={mainShellCovered || undefined}
-        className="relative flex min-w-0 flex-1 flex-col"
-        data-app-main-shell=""
-        data-testid="app-main-shell"
+        {onboardingHost}
+        {/* In a window showing another computer, the Git step's Browse is
+            answered with a file picker from that computer: only this host
+            can show it. */}
+        <RemoteAccessHost />
+      </>
+    );
+
+  return (
+    <>
+      <div
+        className="app-window-material relative flex h-screen w-screen overflow-hidden fg-primary"
+        data-window-layout={'inset'}
+        // With the sidebar hidden the cards' left edge is the window's: the
+        // inset layout gives them the same 4px there as on the right and bottom.
+        data-sidebar-hidden={sidebarHidden ? 'true' : undefined}
       >
-        {shellDrawsTitlebarDragRegion(localPlatform()) && (
-          <div
-            className="electron-drag absolute inset-x-0 top-0 h-10"
-            data-testid="app-main-titlebar-drag-region"
-          />
-        )}
-        <Suspense
-          fallback={
-            // The inset layout keeps the page's card while it loads.
-            <main
-              className="relative flex min-w-0 flex-1"
-              data-main-frame={mainFrame}
-              data-testid="app-main-loading"
-            >
-              <DelayedLoadingPlaceholder className="flex-1">
-                <CenteredLoadingSpinner />
-              </DelayedLoadingPlaceholder>
-            </main>
-          }
+        <div
+          // Under a covering page the sidebar is hidden from the accessibility
+          // tree here, and stops rendering once its fade ends
+          // (`.app-sidebar-page` in globals.css). Not `inert`: setting it
+          // restyled every element of the sidebar (15 to 20 ms) in the frame
+          // Settings opens, and again when it closes. The covering page takes
+          // the pointer, and its focus trap keeps the keyboard in it.
+          aria-hidden={mainShellCovered || undefined}
+          className="app-sidebar-page relative h-full shrink-0"
+          data-page-active={mainShellCovered ? 'false' : 'true'}
+          data-testid="app-sidebar-page"
         >
-          {/* Session replay: the active page's classification
+          <AppSidebar
+            // On the Orchestrator page only its row is selected.
+            activePage={appAdvisorDocked ? 'main' : activePage}
+            onNavigate={(page) => {
+              if (appAdvisorDocked) useAppAdvisorStore.getState().closeDialog();
+              dispatchUiAction({ type: 'navigation.go_to_page', page });
+            }}
+            onReturnToSectionRoot={returnToSectionRoot}
+            onSettingsClick={() =>
+              dispatchUiAction({ type: 'navigation.open_settings' })
+            }
+            settingsOpen={sidebarPageOpen}
+            onRemoteControlClick={() => {
+              requestRemoteControlDialogOpen();
+            }}
+            ledgerEnabled={ledgerEnabled}
+            claudeTuiWorkersEnabled={claudeTuiWorkersEnabled}
+            // With the Orchestrator page experiment the row opens it as a page
+            // here, in the normal chat layout; ⌘L and agent requests keep the
+            // floating panel.
+            onAppAdvisorClick={() => {
+              if (orchestratorPageEnabled) {
+                // The row names the Orchestrator, whichever Bot the one Bot
+                // renderer shows (BOTS-09).
+                useAppAdvisorStore
+                  .getState()
+                  .openDocked({ botId: APP_ADVISOR_BOT_ID });
+              } else {
+                dispatchUiAction({ type: 'app_advisor.open' });
+              }
+            }}
+            appAdvisorOpen={appAdvisorOpen}
+            appAdvisorThinking={appAdvisorThinking}
+            appAdvisorUnread={appAdvisorUnread}
+            workersActive={workersActive}
+          />
+        </div>
+        <Surface
+          variant="pane"
+          // Hidden under a covering page (Settings, project settings) by the
+          // attribute alone, with `content-visibility: hidden`
+          // (`[data-app-main-shell]` in globals.css): the page inside stops
+          // rendering and takes no focus, pointer or accessibility tree entry,
+          // and nothing inside it is restyled. `inert`, `visibility` or a
+          // class added and removed here restyled every element of the page
+          // (2,400 on a worktree page, about 20 ms) in the frame the page
+          // opens and again when it closes. The dialog focus restore reads
+          // `aria-hidden` to know this shell is still covered (DialogModal
+          // `useModalFocusTrap`).
+          aria-hidden={mainShellCovered || undefined}
+          className="relative flex min-w-0 flex-1 flex-col"
+          data-app-main-shell=""
+          data-testid="app-main-shell"
+        >
+          {shellDrawsTitlebarDragRegion(localPlatform()) && (
+            <div
+              className="electron-drag absolute inset-x-0 top-0 h-10"
+              data-testid="app-main-titlebar-drag-region"
+            />
+          )}
+          <Suspense
+            fallback={
+              // The inset layout keeps the page's card while it loads.
+              <main
+                className="relative flex min-w-0 flex-1"
+                data-main-frame={mainFrame}
+                data-testid="app-main-loading"
+              >
+                <DelayedLoadingPlaceholder className="flex-1">
+                  <CenteredLoadingSpinner />
+                </DelayedLoadingPlaceholder>
+              </main>
+            }
+          >
+            {/* Session replay: the active page's classification
               (`NAVIGATION_PAGE_REPLAY_PRIVACY`). This long-lived element
               toggles the block, which is safe only while every blocked page
               is one users never see here (the internal galleries, and the
@@ -1728,96 +1894,105 @@ function App(): JSX.Element {
               open another destination instead). A
               user-facing `blocked` page must carry the block on its own root,
               which mounts with its content. */}
-          <main
-            className={
-              mainReplayBlockClass
-                ? `${mainReplayBlockClass} relative flex-1 min-w-0 overflow-auto`
-                : 'relative flex-1 min-w-0 overflow-auto'
-            }
-            data-main-frame={mainFrame}
-          >
-            {/* A worktree started, repaired, joined, archived or deleted
+            <main
+              className={
+                mainReplayBlockClass
+                  ? `${mainReplayBlockClass} relative flex-1 min-w-0 overflow-auto`
+                  : 'relative flex-1 min-w-0 overflow-auto'
+              }
+              data-main-frame={mainFrame}
+            >
+              {/* A worktree started, repaired, joined, archived or deleted
                 from the sidebar can fail while another page shows: the
                 failure is a card in the window's toast stack. */}
-            <WorktreeErrorNotice />
-            <div
-              className={
-                !appAdvisorDocked &&
-                (visiblePage === 'main' || visiblePage === 'kanban')
-                  ? 'h-full w-full'
-                  : 'hidden'
-              }
-              data-main-page-hidden={
-                !appAdvisorDocked &&
-                (visiblePage === 'main' || visiblePage === 'kanban')
-                  ? undefined
-                  : 'true'
-              }
-            >
-              <MainPage />
-            </div>
-            {appAdvisorDocked && <AppAdvisorDockPage />}
-            {/* Keyed so a section returning to its root from the sidebar
+              <WorktreeErrorNotice />
+              <div
+                className={
+                  !appAdvisorDocked &&
+                  (visiblePage === 'main' || visiblePage === 'kanban')
+                    ? 'h-full w-full'
+                    : 'hidden'
+                }
+                data-main-page-hidden={
+                  !appAdvisorDocked &&
+                  (visiblePage === 'main' || visiblePage === 'kanban')
+                    ? undefined
+                    : 'true'
+                }
+              >
+                <MainPage />
+              </div>
+              {appAdvisorDocked && <AppAdvisorDockPage />}
+              {/* Keyed so a section returning to its root from the sidebar
                 mounts fresh. Entering Customize from another page restores
                 where it was left (CAN-4267); its root return clears that. */}
-            {/* The Orchestrator page stands in for every other page while it
+              {/* The Orchestrator page stands in for every other page while it
                 shows. They stay mounted, hidden, so leaving it returns to
                 them as they were, and no page's teardown (a Cowork chat
                 restoring the previous selection) reads as navigation. */}
-            <div
-              className={appAdvisorDocked ? 'hidden' : 'contents'}
-              data-testid="app-pages"
-              // Hidden like the worktree page above: the inset frame rules
-              // skip what a hidden page holds (styles/globals.css).
-              data-main-page-hidden={appAdvisorDocked ? 'true' : undefined}
-            >
-              <Fragment key={sectionRootRequest}>
-                {visiblePage === 'overview' && <OverviewPage />}
-                {visiblePage === 'home' && <HomePage />}
-                {visiblePage === 'chat' && <StandaloneChatPage />}
-                {visiblePage !== null && isWorkflowsTabId(visiblePage) && (
-                  <WorkflowsPage tab={visiblePage} />
-                )}
-                {visiblePage === 'plugins' && (
-                  <PluginsPage
-                    onOpenAccountSettings={openAccountSettingsFromRemoteControl}
-                  />
-                )}
-                {visiblePage === 'audit' && <AuditTrailPage />}
-                {visiblePage !== null && isDevPage(visiblePage) && (
-                  <DevPagesShell
-                    page={visiblePage}
-                    onNavigate={(page) =>
-                      dispatchUiAction({ type: 'navigation.go_to_page', page })
-                    }
-                  >
-                    {visiblePage === 'notice-states' && (
-                      <NoticeStateGalleryPage />
-                    )}
-                    {visiblePage === 'header-states' && (
-                      <HeaderStateGalleryPage />
-                    )}
-                    {visiblePage === 'worktree-states' && (
-                      <WorktreeStateGalleryPage />
-                    )}
-                    {visiblePage === 'activity-states' && (
-                      <ActivityStateGalleryPage />
-                    )}
-                    {visiblePage === 'message-bubble-states' && (
-                      <MessageBubbleStateGalleryPage />
-                    )}
-                    {visiblePage === 'change-review' && <ChangeReviewPage />}
-                  </DevPagesShell>
-                )}
-                {visiblePage === 'statistics' && <StatisticsPage />}
-                {visiblePage === 'usage' && <UsagePage />}
-                {visiblePage === 'workers' && <WorkersPage />}
-                {visiblePage === 'feed' && <FeedPage />}
-              </Fragment>
-            </div>
-          </main>
-        </Suspense>
-        {/* Floating overlay, not a flow row: this host exists only for small
+              <div
+                className={appAdvisorDocked ? 'hidden' : 'contents'}
+                data-testid="app-pages"
+                // Hidden like the worktree page above: the inset frame rules
+                // skip what a hidden page holds (styles/globals.css).
+                data-main-page-hidden={appAdvisorDocked ? 'true' : undefined}
+              >
+                <Fragment key={sectionRootRequest}>
+                  {visiblePage === 'overview' && <OverviewPage />}
+                  {visiblePage === 'home' && <HomePage />}
+                  {visiblePage === 'chat' && <StandaloneChatPage />}
+                  {visiblePage !== null && isWorkflowsTabId(visiblePage) && (
+                    <WorkflowsPage tab={visiblePage} />
+                  )}
+                  {visiblePage === 'plugins' && (
+                    <PluginsPage
+                      onOpenAccountSettings={
+                        openAccountSettingsFromRemoteControl
+                      }
+                    />
+                  )}
+                  {visiblePage === 'audit' && <AuditTrailPage />}
+                  {visiblePage !== null && isDevPage(visiblePage) && (
+                    <DevPagesShell
+                      page={visiblePage}
+                      onNavigate={(page) =>
+                        dispatchUiAction({
+                          type: 'navigation.go_to_page',
+                          page,
+                        })
+                      }
+                    >
+                      {visiblePage === 'notice-states' && (
+                        <NoticeStateGalleryPage />
+                      )}
+                      {visiblePage === 'header-states' && (
+                        <HeaderStateGalleryPage />
+                      )}
+                      {visiblePage === 'worktree-states' && (
+                        <WorktreeStateGalleryPage />
+                      )}
+                      {visiblePage === 'activity-states' && (
+                        <ActivityStateGalleryPage />
+                      )}
+                      {visiblePage === 'message-bubble-states' && (
+                        <MessageBubbleStateGalleryPage />
+                      )}
+                      {visiblePage === 'change-review' && <ChangeReviewPage />}
+                    </DevPagesShell>
+                  )}
+                  {visiblePage === 'statistics' && <StatisticsPage />}
+                  {visiblePage === 'usage' && <UsagePage />}
+                  {visiblePage === 'workers' && <WorkersPage />}
+                  {visiblePage === 'feed' && <FeedPage />}
+                  {visiblePage === 'shared-artifacts' && (
+                    <SharedArtifactsPage />
+                  )}
+                  {visiblePage === 'bots' && <BotsPage />}
+                </Fragment>
+              </div>
+            </main>
+          </Suspense>
+          {/* Floating overlay, not a flow row: this host exists only for small
             app-status chips (currently the wake-lock indicator), and reserving
             a full-width strip under the panel grid for them pushed the whole
             app up whenever one appeared. It sizes to its content (zero when
@@ -1835,115 +2010,120 @@ function App(): JSX.Element {
             ancestor), so the chip paints above panel content but under every
             viewport overlay (dialogs, menus, tooltips), which start at
             `z-sticky`. */}
-        <div
-          id={APP_BOTTOM_STATUS_HOST_ID}
-          className="electron-no-drag pointer-events-none absolute right-3 bottom-3 z-30 flex items-center justify-end gap-3 [&>*]:pointer-events-auto"
-          data-testid="app-bottom-status"
-        />
-      </Surface>
-      <Suspense fallback={null}>
-        <SettingsOverlay
-          open={settingsOpen}
-          onClose={closeSettings}
-          initialSection={settingsInitialSection}
-        />
-      </Suspense>
-      {/* After Settings, which a report started from Settings must cover. */}
-      {memoryReportActive && (
+          <div
+            id={APP_BOTTOM_STATUS_HOST_ID}
+            hidden={onboardingActive}
+            className="electron-no-drag pointer-events-none absolute right-3 bottom-3 z-30 flex items-center justify-end gap-3 [&>*]:pointer-events-auto"
+            data-testid="app-bottom-status"
+          />
+        </Surface>
         <Suspense fallback={null}>
-          <MemoryReportOverlay />
-        </Suspense>
-      )}
-      {commandPaletteOpen && (
-        <Suspense fallback={null}>
-          <CommandPalette
-            initialQuery={commandPaletteInitialQuery}
-            onClose={closeCommandPalette}
+          <SettingsOverlay
+            open={settingsOpen && !shellLocked}
+            onClose={closeSettings}
+            initialSection={settingsInitialSection}
           />
         </Suspense>
-      )}
-      {appAdvisorQuickPromptOpen && (
-        <Suspense fallback={null}>
-          <AppAdvisorQuickPromptModal onClose={closeAppAdvisorQuickPrompt} />
-        </Suspense>
-      )}
-      <SurfaceFindHost />
-      {/* Early access: the shadow under the floating App Advisor panel, and
+        {/* After Settings, which a report started from Settings must cover. */}
+        {memoryReportActive && (
+          <Suspense fallback={null}>
+            <MemoryReportOverlay />
+          </Suspense>
+        )}
+        {commandPaletteOpen && !shellLocked && (
+          <Suspense fallback={null}>
+            <CommandPalette
+              // A history search opened over the palette starts fresh.
+              key={commandPaletteHistoryProjectId ?? ''}
+              initialQuery={commandPaletteInitialQuery}
+              historyProjectId={commandPaletteHistoryProjectId}
+              onClose={closeCommandPalette}
+            />
+          </Suspense>
+        )}
+        {appAdvisorQuickPromptOpen && !shellLocked && (
+          <Suspense fallback={null}>
+            <AppAdvisorQuickPromptModal onClose={closeAppAdvisorQuickPrompt} />
+          </Suspense>
+        )}
+        <SurfaceFindHost />
+        {/* Early access: the shadow under the floating App Advisor panel, and
           the bubble it folds into when minimized. */}
-      <AppAdvisorPanelShadow />
-      <AppAdvisorMinimizedBubble running={appAdvisorThinking} />
-      {fileSearchPaletteOpen && (
-        <Suspense fallback={null}>
-          <FileSearchPalette
-            initialQuery={fileSearchPaletteInitialQuery}
-            onClose={closeFileSearchPalette}
-          />
-        </Suspense>
-      )}
-      {prPickerOpen && (
-        <Suspense fallback={null}>
-          <PrPicker options={prPickerOptions} onClose={closePrPicker} />
-        </Suspense>
-      )}
-      {remoteControlDialogOpen && remoteControlAvailable && (
-        <Suspense fallback={null}>
-          <RemoteControlModal
-            onClose={closeRemoteControlDialog}
-            onOpenAccountSettings={openAccountSettingsFromRemoteControl}
-            onRequestSignIn={() => {
-              // Route through the shared cloud connect gate (CAN-936, WS3). The
-              // Portal modal stays mounted underneath, so once connected it
-              // recomputes cloudReady on CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT and
-              // advances to the Enable state — no Settings trip, no restart. We
-              // re-open the Portal modal in `proceed` in case it was dismissed
-              // meanwhile.
-              useCloudConnectGateStore.getState().requestConnect(
-                {
-                  title: REMOTE_CONTROL_LABEL,
-                  subtitle: `Sign in to ${brandText.appName} Cloud to enable ${REMOTE_CONTROL_LABEL}.`,
-                  toastMessage: `You're signed in. You can now turn on ${REMOTE_CONTROL_LABEL}.`,
-                },
-                () => {
-                  useNavigationStore.getState().openRemoteControlDialog();
-                },
-              );
-            }}
-          />
-        </Suspense>
-      )}
-      {/*
+        <AppAdvisorPanelShadow />
+        <AppAdvisorMinimizedBubble running={appAdvisorThinking} />
+        {fileSearchPaletteOpen && !shellLocked && (
+          <Suspense fallback={null}>
+            <FileSearchPalette
+              initialQuery={fileSearchPaletteInitialQuery}
+              onClose={closeFileSearchPalette}
+            />
+          </Suspense>
+        )}
+        {prPickerOpen && !shellLocked && (
+          <Suspense fallback={null}>
+            <PrPicker options={prPickerOptions} onClose={closePrPicker} />
+          </Suspense>
+        )}
+        {remoteControlDialogOpen && remoteControlAvailable && !shellLocked && (
+          <Suspense fallback={null}>
+            <RemoteControlModal
+              onClose={closeRemoteControlDialog}
+              onOpenAccountSettings={openAccountSettingsFromRemoteControl}
+              onRequestSignIn={() => {
+                // Route through the shared cloud connect gate (CAN-936, WS3). The
+                // Portal modal stays mounted underneath, so once connected it
+                // recomputes cloudReady on CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT and
+                // advances to the Enable state — no Settings trip, no restart. We
+                // re-open the Portal modal in `proceed` in case it was dismissed
+                // meanwhile.
+                useCloudConnectGateStore.getState().requestConnect(
+                  {
+                    title: REMOTE_CONTROL_LABEL,
+                    subtitle: `Sign in to ${brandText.appName} Cloud to enable ${REMOTE_CONTROL_LABEL}.`,
+                    toastMessage: `You're signed in. You can now turn on ${REMOTE_CONTROL_LABEL}.`,
+                  },
+                  () => {
+                    useNavigationStore.getState().openRemoteControlDialog();
+                  },
+                );
+              }}
+            />
+          </Suspense>
+        )}
+        {/*
         The one compatibility host for pipeline runs without a workspace
         owner; every owned run opens in its own pipeline-execution panel.
       */}
-      {pipelineCompatDetailOpen && (
+        {pipelineCompatDetailOpen && (
+          <Suspense fallback={null}>
+            <PipelineExecutionCompatHost />
+          </Suspense>
+        )}
+        <ImportPlanModalHost />
+        <ChatShareHost />
+        <CloudReachBackApprovalHost />
+        <SkillSuggestionsModal />
+        <WatcherModalHost />
+        <AddWorkspaceModalHost />
+        <AutomationInstallContinuationHost />
+        <UsageLimitResumeModal />
+        <ResumeQueueModal />
+        <DesktopProviderSignInHost />
+        <CloneProgressModal />
+        <ShareSessionStatusModal />
+        <RunCommentsModalHost />
+        <ImportSessionModalHost />
+        <ImportProjectsModalHost />
+        <ImportProjectsInvite />
+        <RepoRulesModalHost />
+        <ScriptActionsDesktopHost />
         <Suspense fallback={null}>
-          <PipelineExecutionCompatHost />
+          <SplitPreflightModalHost />
         </Suspense>
-      )}
-      <ImportPlanModalHost />
-      <ChatShareHost />
-      <CloudReachBackApprovalHost />
-      <SkillSuggestionsModal />
-      <WatcherModalHost />
-      <AddWorkspaceModalHost />
-      <AutomationInstallContinuationHost />
-      <UsageLimitResumeModal />
-      <ResumeQueueModal />
-      <CloneProgressModal />
-      <ShareSessionStatusModal />
-      <RunCommentsModalHost />
-      <ImportSessionModalHost />
-      <ImportProjectsModalHost />
-      <ImportProjectsInvite />
-      <RepoRulesModalHost />
-      <ScriptActionsDesktopHost />
-      <Suspense fallback={null}>
-        <SplitPreflightModalHost />
-      </Suspense>
-      <Suspense fallback={null}>
-        <FileTabCloseGuard />
-      </Suspense>
-      {/*
+        <Suspense fallback={null}>
+          <FileTabCloseGuard />
+        </Suspense>
+        {/*
         The App Advisor is no longer rendered as a top-most overlay in the
         main window. Its UI (transcript, composer, ask-user cards) lives
         in the standalone App Advisor BrowserWindow (see
@@ -1951,47 +2131,47 @@ function App(): JSX.Element {
         main renderer keeps only the runtime bridge so UI-state and
         dispatch-action renderer-tool requests can be serviced here.
       */}
-      <AppAdvisorMainRuntimeBridge />
-      {/* Mounted at the App root (not inside the lazily/conditionally rendered
+        <AppAdvisorMainRuntimeBridge />
+        {/* Mounted at the App root (not inside the lazily/conditionally rendered
           PipelinesPage) so pipeline-editor renderer-tool requests are serviced
           even when the user navigates away mid-turn. Reads the page/editor
           controllers from the bridge store, and tool calls can bring the
           Pipelines page online when those controllers are not mounted yet. */}
-      <PipelineEditorRuntimeBridge />
-      {/* Shared cloud connect gate (CAN-936, WS3): a single modal instance that
+        <PipelineEditorRuntimeBridge />
+        {/* Shared cloud connect gate (CAN-936, WS3): a single modal instance that
           any contextual sign-in prompt drives via `useCloudConnectGateStore`, so
           prompts never stack their own sign-in modals. */}
-      <CloudConnectGate />
-      <ShareInstallModalHost />
-      <DataSharingOptInSheetHost />
-      <OrgSharingRequirementNoticeHost />
-      <PublicShareDispatchHost />
-      <BranchFromConfirmationModalHost />
-      <BaseBranchChangeConfirmationModalHost />
-      <CommitMessageReviewModalHost />
-      <GitHubConnectOfferHost />
-      <DesktopBillingReadinessSync />
-      <BillingGatedReleaseHighlightsHost ready={startupUnlockReady} />
-      <RemoteAccessHost />
-      {/* `electron-no-drag` is load-bearing: a top corner overlaps the drag
+        <CloudConnectGate />
+        <ShareInstallModalHost />
+        <DataSharingOptInSheetHost />
+        <OrgSharingRequirementNoticeHost />
+        <PublicShareDispatchHost />
+        <BranchFromConfirmationModalHost />
+        <BaseBranchChangeConfirmationModalHost />
+        <CommitMessageReviewModalHost />
+        <GitHubConnectOfferHost />
+        <DesktopBillingReadinessSync />
+        <BillingGatedReleaseHighlightsHost ready={startupUnlockReady} />
+        <RemoteAccessHost />
+        {/* `electron-no-drag` is load-bearing: a top corner overlaps the drag
           strip a page without a top bar draws at its top edge, and app-region
           hit testing ignores z-order, so without it a window drag would take
           clicks from the banners and toasts here (CAN-5711). The box is
           content-sized, so the hole only covers notifications on screen. */}
-      <div
-        className={`electron-no-drag ${getInAppNotificationContainerClasses(
-          inAppNotificationPlacement,
-          {
-            // The notification stack starts top corners below the header.
-            clearHeader: true,
-          },
-        )}`}
-        data-testid="in-app-notification-corner"
-        // The corner's own `z-toast` class must not freeze a Browser page
-        // under it: each child below decides for itself (nearest marker wins).
-        data-canopy-browser-native-overlay="false"
-      >
-        {/* Nudge and banner are mutually exclusive by gate (guest vs
+        <div
+          className={`electron-no-drag ${getInAppNotificationContainerClasses(
+            inAppNotificationPlacement,
+            {
+              // The notification stack starts top corners below the header.
+              clearHeader: true,
+            },
+          )}`}
+          data-testid="in-app-notification-corner"
+          // The corner's own `z-toast` class must not freeze a Browser page
+          // under it: each child below decides for itself (nearest marker wins).
+          data-canopy-browser-native-overlay="false"
+        >
+          {/* Nudge and banner are mutually exclusive by gate (guest vs
             signed-in), so they never stack. Toasts render last, so with the
             bottom placements they sit nearest the screen edge as the
             transient layer; the container is `flex-col` for all four corners,
@@ -2005,47 +2185,57 @@ function App(): JSX.Element {
             surface shows its own disclosure — so it was a second, less
             informative copy of a message already on screen: it named a count
             but never the reasons (CAN-2551). */}
-        {/* The banners stay in this document and still freeze a Browser
+          {/* The banners stay in this document and still freeze a Browser
             page they cover; `empty:hidden` keeps the corner's gap unchanged
             while none shows. */}
-        <div
-          className="flex flex-col gap-2 empty:hidden"
-          data-canopy-browser-native-overlay="true"
-        >
-          {/* Announces each device that starts controlling this computer as
+          <div
+            // The banners keep their state, out of sight, while onboarding is
+            // open.
+            hidden={onboardingActive}
+            className="flex flex-col gap-2 empty:hidden"
+            data-canopy-browser-native-overlay="true"
+          >
+            {/* Announces each device that starts controlling this computer as
               a toast; the account menu's Remote Control item then carries
               the connected dot and opens the dialog below. Renders nothing
               itself. */}
-          <RemoteControlConnectToasts />
-          {/* Who is controlling this computer, with Disconnect; portals to
+            <RemoteControlConnectToasts />
+            {/* Who is controlling this computer, with Disconnect; portals to
               the body, so it adds nothing to this column. */}
-          <RemoteControlSessionsDialog />
-          {/* The top standing condition, as a pinned card in the toast
+            <RemoteControlSessionsDialog />
+            {/* The top standing condition, as a pinned card in the toast
               stack until it recovers or is closed; renders nothing here. */}
-          <Suspense fallback={null}>
-            <DesktopStandingConditions />
-          </Suspense>
-          <WorkspaceRecoveryNotice />
-          <GuestUpgradeNudge />
-          <OsNotificationOfferProducer />
-          <DeviceAiGatewayConflictNotice />
-          <RepeatTaskOfferProducer />
-          <SuggestionCorner />
-          <Suspense fallback={null}>
-            <MobileAppCtaBanner />
-          </Suspense>
-        </div>
-        {/* Over a live Browser page the toasts move into a native overlay
+            <Suspense fallback={null}>
+              <DesktopStandingConditions />
+            </Suspense>
+            <WorkspaceRecoveryNotice />
+            <GuestUpgradeNudge />
+            <OsNotificationOfferProducer />
+            <DeviceAiGatewayConflictNotice />
+            <RepeatTaskOfferProducer />
+            <SuggestionCorner />
+            <Suspense fallback={null}>
+              <MobileAppCtaBanner />
+            </Suspense>
+          </div>
+          {/* Over a live Browser page the toasts move into a native overlay
             layer above it, so the page keeps running under them. */}
-        <OverlayLayerSlot
-          slot="notifications"
-          placement={inAppNotificationPlacement}
-        >
-          <ToastContainer placement={inAppNotificationPlacement} />
-        </OverlayLayerSlot>
-        <ScriptFailureOutputModal />
-      </div>
-      {/*
+          {/* Onboarding is the one thing on screen while it is open: toasts,
+            the standing alerts among them, wait until it closes, except
+            those that must always be seen (another device taking control,
+            with its Disconnect). */}
+          <OverlayLayerSlot
+            slot="notifications"
+            placement={inAppNotificationPlacement}
+          >
+            <ToastContainer
+              placement={inAppNotificationPlacement}
+              urgentOnly={onboardingActive}
+            />
+          </OverlayLayerSlot>
+          <ScriptFailureOutputModal />
+        </div>
+        {/*
         Persistent titlebar corner: the ONE sidebar toggle, at constant window
         coordinates in both states, over a surface that keeps content from
         showing behind the macOS window controls while the sidebar changes
@@ -2055,146 +2245,152 @@ function App(): JSX.Element {
         collapsed. Only the corner's actual controls opt back into pointer
         events.
       */}
-      {!sidebarPageOpen && (
-        <div
-          className={`sidebar-instant-interactions electron-no-drag pointer-events-none absolute left-0 top-0 flex h-10 items-center gap-1 overflow-visible ${
-            // The revealed sidebar uses the shared sticky-chrome tier so page overlays cannot hide
-            // it; the corner must out-rank that for as long as the panel is on
-            // screen or the toggle is buried under the sidebar it controls.
-            // Outside the preview it returns to its context-local z-30, leaving modal and
-            // overlay stacking elsewhere exactly as it was.
-            sidebarPreviewPresented ? 'z-sticky' : 'z-30'
-          } ${
-            // Same handover rule as the sidebar and the header spacer: pinning
-            // a revealed preview commits the docked geometry in one frame, so
-            // the corner must not animate its width alongside them.
-            !sidebarHidden && sidebarPreviewSlidIn
-              ? ''
-              : 'sidebar-layout-transition transition-[width,background-color] duration-200 ease-in-out'
-          } ${
-            // Collapsed: transparent, so the page's own background (including
-            // gradient surfaces like Home) shows through with no sidebar-tinted
-            // box around the window controls. Expanded: a solid fallback outside
-            // macOS, but transparent over the already-frosted sidebar on macOS so
-            // the tint and blur are not applied twice.
-            sidebarHidden ? 'bg-transparent' : 'app-sidebar-titlebar-surface'
-          }`}
-          style={{
-            width: titlebarCornerWidthCss(
-              reserveTitlebarTrafficLights,
-              sidebarHidden,
-            ),
-            paddingLeft: titlebarToggleLeadingCss(reserveTitlebarTrafficLights),
-            // The macOS window buttons are fixed-size OS chrome the page zoom
-            // cannot reach, so the row that reads as one line with them holds
-            // their physical centre instead of riding the zoom. The outer
-            // `h-10` still zooms, so nothing below the titlebar moves.
-            paddingTop: titlebarRowPaddingTopCss(reserveTitlebarTrafficLights),
-            paddingBottom: titlebarRowPaddingBottomCss(
-              reserveTitlebarTrafficLights,
-            ),
-          }}
-          // Leave handling lives on the CORNER, not on the toggle alone: the
-          // history arrows and New Task are separate pointer-events islands,
-          // so a toggle-only handler returns early when the pointer lands on a
-          // sibling and then never hears about the pointer leaving the corner
-          // for good. `pointerout` bubbles from those children, so this fires
-          // even though the corner shell itself is pointer-events-none.
-          onPointerOut={(event): void => {
-            const next = event.relatedTarget;
-            if (
-              next instanceof Element &&
-              next.closest(
-                '[data-testid="app-sidebar"], [data-testid="app-titlebar-corner"]',
-              ) !== null
-            ) {
-              return;
-            }
-            requestSidebarPreviewClose({
-              unknownDestination: next === null,
-              pointer: { x: event.clientX, y: event.clientY },
-            });
-          }}
-          data-testid="app-titlebar-corner"
-        >
-          <span
-            className="pointer-events-auto inline-flex shrink-0"
-            // CAN-2415: hovering or keyboard-focusing the collapsed-state
-            // toggle temporarily previews the sidebar as an overlay; clicking
-            // still pins it open (the store clears the preview on pin). Touch
-            // pointers keep plain click behavior, and pointer *enter* (not
-            // move) means a click-to-hide with a stationary pointer never
-            // instantly re-opens the preview.
-            onPointerEnter={(event): void => {
-              if (event.pointerType === 'touch') return;
-              requestSidebarPreviewOpen({ immediate: true });
+        {!sidebarPageOpen && (
+          <div
+            className={`sidebar-instant-interactions electron-no-drag pointer-events-none absolute left-0 top-0 flex h-10 items-center gap-1 overflow-visible ${
+              // The revealed sidebar uses the shared sticky-chrome tier so page overlays cannot hide
+              // it; the corner must out-rank that for as long as the panel is on
+              // screen or the toggle is buried under the sidebar it controls.
+              // Outside the preview it returns to its context-local z-30, leaving modal and
+              // overlay stacking elsewhere exactly as it was.
+              sidebarPreviewPresented ? 'z-sticky' : 'z-30'
+            } ${
+              // Same handover rule as the sidebar and the header spacer: pinning
+              // a revealed preview commits the docked geometry in one frame, so
+              // the corner must not animate its width alongside them.
+              !sidebarHidden && sidebarPreviewSlidIn
+                ? ''
+                : 'sidebar-layout-transition transition-[width,background-color] duration-200 ease-in-out'
+            } ${
+              // Collapsed: transparent, so the page's own background (including
+              // gradient surfaces like Home) shows through with no sidebar-tinted
+              // box around the window controls. Expanded: a solid fallback outside
+              // macOS, but transparent over the already-frosted sidebar on macOS so
+              // the tint and blur are not applied twice.
+              sidebarHidden ? 'bg-transparent' : 'app-sidebar-titlebar-surface'
+            }`}
+            style={{
+              width: titlebarCornerWidthCss(
+                reserveTitlebarTrafficLights,
+                sidebarHidden,
+              ),
+              paddingLeft: titlebarToggleLeadingCss(
+                reserveTitlebarTrafficLights,
+              ),
+              // The macOS window buttons are fixed-size OS chrome the page zoom
+              // cannot reach, so the row that reads as one line with them holds
+              // their physical centre instead of riding the zoom. The outer
+              // `h-10` still zooms, so nothing below the titlebar moves.
+              paddingTop: titlebarRowPaddingTopCss(
+                reserveTitlebarTrafficLights,
+              ),
+              paddingBottom: titlebarRowPaddingBottomCss(
+                reserveTitlebarTrafficLights,
+              ),
             }}
-            onFocus={(event): void => {
-              if (
-                event.target instanceof Element &&
-                event.target.matches(':focus-visible')
-              ) {
-                requestSidebarPreviewOpenFromFocus();
-              }
-            }}
-            onBlur={(event): void => {
-              // Same rule as the panel: focus leaving the toggle is only a
-              // close signal when the pointer is not still on it or in the
-              // revealed sidebar.
-              if (event.currentTarget.matches(':hover')) return;
+            // Leave handling lives on the CORNER, not on the toggle alone: the
+            // history arrows and New Task are separate pointer-events islands,
+            // so a toggle-only handler returns early when the pointer lands on a
+            // sibling and then never hears about the pointer leaving the corner
+            // for good. `pointerout` bubbles from those children, so this fires
+            // even though the corner shell itself is pointer-events-none.
+            onPointerOut={(event): void => {
               const next = event.relatedTarget;
               if (
                 next instanceof Element &&
-                next.closest('[data-testid="app-sidebar"]') !== null
+                next.closest(
+                  '[data-testid="app-sidebar"], [data-testid="app-titlebar-corner"]',
+                ) !== null
               ) {
                 return;
               }
-              requestSidebarPreviewClose();
+              requestSidebarPreviewClose({
+                unknownDestination: next === null,
+                pointer: { x: event.clientX, y: event.clientY },
+              });
             }}
+            data-testid="app-titlebar-corner"
           >
-            <SidebarToggleButton
-              hidden={sidebarHidden}
-              onToggle={toggleSidebarHidden}
-            />
-          </span>
-          <NavigationHistoryButtons />
-          {/* The seat clip and the preview fade live on this host span, not
+            <span
+              className="pointer-events-auto inline-flex shrink-0"
+              // CAN-2415: hovering or keyboard-focusing the collapsed-state
+              // toggle temporarily previews the sidebar as an overlay; clicking
+              // still pins it open (the store clears the preview on pin). Touch
+              // pointers keep plain click behavior, and pointer *enter* (not
+              // move) means a click-to-hide with a stationary pointer never
+              // instantly re-opens the preview.
+              onPointerEnter={(event): void => {
+                if (event.pointerType === 'touch') return;
+                requestSidebarPreviewOpen({ immediate: true });
+              }}
+              onFocus={(event): void => {
+                if (
+                  event.target instanceof Element &&
+                  event.target.matches(':focus-visible')
+                ) {
+                  requestSidebarPreviewOpenFromFocus();
+                }
+              }}
+              onBlur={(event): void => {
+                // Same rule as the panel: focus leaving the toggle is only a
+                // close signal when the pointer is not still on it or in the
+                // revealed sidebar.
+                if (event.currentTarget.matches(':hover')) return;
+                const next = event.relatedTarget;
+                if (
+                  next instanceof Element &&
+                  next.closest('[data-testid="app-sidebar"]') !== null
+                ) {
+                  return;
+                }
+                requestSidebarPreviewClose();
+              }}
+            >
+              <SidebarToggleButton
+                hidden={sidebarHidden}
+                onToggle={toggleSidebarHidden}
+              />
+            </span>
+            <NavigationHistoryButtons />
+            {/* The seat clip and the preview fade live on this host span, not
               the button, so the button keeps the shared titlebar
               color/background transitions and the sidebar's
               instant-interaction scope cannot zero them. */}
-          <span
-            data-testid="titlebar-create-task-fade"
-            className={`titlebar-create-task-seat inline-flex shrink-0 ${
-              // Same handover rule as the sidebar: pinning a revealed preview
-              // commits the docked geometry in one frame.
-              !sidebarHidden && sidebarPreviewSlidIn
-                ? 'titlebar-create-task-seat-instant'
-                : ''
-            } ${sidebarPreviewing ? 'opacity-0' : 'opacity-100'} ${
-              showCollapsedCreateTask
-                ? 'pointer-events-auto'
-                : 'pointer-events-none'
-            }`}
-            style={createTaskSeatStyle}
-          >
-            <TitlebarIconButton
-              onClick={() =>
-                dispatchUiAction({
-                  type: 'navigation.go_to_page',
-                  page: 'home',
-                })
-              }
-              icon={EditBigIcon}
-              aria-label="New task"
-              tooltipLabel="New task"
-              aria-hidden={!showCollapsedCreateTask}
-              tabIndex={showCollapsedCreateTask ? 0 : -1}
-              data-testid="titlebar-create-task"
-            />
-          </span>
-        </div>
-      )}
-    </div>
+            <span
+              data-testid="titlebar-create-task-fade"
+              className={`titlebar-create-task-seat inline-flex shrink-0 ${
+                // Same handover rule as the sidebar: pinning a revealed preview
+                // commits the docked geometry in one frame.
+                !sidebarHidden && sidebarPreviewSlidIn
+                  ? 'titlebar-create-task-seat-instant'
+                  : ''
+              } ${sidebarPreviewing ? 'opacity-0' : 'opacity-100'} ${
+                showCollapsedCreateTask
+                  ? 'pointer-events-auto'
+                  : 'pointer-events-none'
+              }`}
+              style={createTaskSeatStyle}
+            >
+              <TitlebarIconButton
+                onClick={() =>
+                  dispatchUiAction({
+                    type: 'navigation.go_to_page',
+                    page: 'home',
+                  })
+                }
+                icon={EditBigIcon}
+                aria-label="New task"
+                tooltipLabel="New task"
+                aria-hidden={!showCollapsedCreateTask}
+                tabIndex={showCollapsedCreateTask ? 0 : -1}
+                data-testid="titlebar-create-task"
+              />
+            </span>
+          </div>
+        )}
+      </div>
+      {onboardingHost}
+    </>
   );
 }
 

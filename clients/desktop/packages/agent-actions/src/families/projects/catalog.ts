@@ -75,7 +75,7 @@ const PROJECT_READ_ADDRESS_FIELDS: readonly AgentActionField[] = [
     'taskId',
     'string',
     true,
-    'Canonical task ID from projects.list_tasks.',
+    'Task ID from projects.list_tasks. For code projects, provide its ID, worktree name, or UUID; Cowork and bot task IDs are exact.',
   ),
   field(
     'chatId',
@@ -211,7 +211,7 @@ export const PROJECT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
         'taskId',
         'string',
         false,
-        'Canonical task ID from projects.list_tasks; omit to list chats across the project.',
+        'For code projects, provide the task ID, worktree name, or UUID; Cowork and bot task IDs are exact. Omit to list chats across the project.',
       ),
       ...PROJECT_DISCOVERY_PAGE_FIELDS,
       field(
@@ -444,7 +444,12 @@ export const PROJECT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
       'Create or reuse an empty chat in an existing project task without navigating.',
     fields: [
       field('projectId', 'string', true, 'Explicit project ID from discovery.'),
-      field('taskId', 'string', true, 'Canonical task ID from discovery.'),
+      field(
+        'taskId',
+        'string',
+        true,
+        'For code projects, provide the task ID, worktree name, or UUID; Cowork and bot task IDs are exact.',
+      ),
       field(
         'initialMessage',
         'string',
@@ -505,7 +510,12 @@ export const PROJECT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
       'Steer an existing queued input into its active turn without changing its sender or navigating.',
     fields: [
       field('projectId', 'string', true, 'Explicit project ID from discovery.'),
-      field('taskId', 'string', true, 'Canonical task ID from discovery.'),
+      field(
+        'taskId',
+        'string',
+        true,
+        'For code projects, provide the task ID, worktree name, or UUID; Cowork and bot task IDs are exact.',
+      ),
       field('chatId', 'string', true, 'Canonical chat ID from discovery.'),
       field(
         'queuedMessageId',
@@ -532,10 +542,15 @@ export const PROJECT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
     type: 'projects.schedule_message',
     category: 'projects',
     summary:
-      'Save a one-time message to an existing project chat without navigating or changing target settings.',
+      'Save a one-time message to an existing project chat without navigating or changing target settings. With Bots on, the person is asked in this chat first, in every approval mode; a denial returns authorization_conflict and saves nothing.',
     fields: [
       field('projectId', 'string', true, 'Explicit project ID from discovery.'),
-      field('taskId', 'string', true, 'Canonical task ID from discovery.'),
+      field(
+        'taskId',
+        'string',
+        true,
+        'For code projects, provide the task ID, worktree name, or UUID; Cowork and bot task IDs are exact.',
+      ),
       field('chatId', 'string', true, 'Canonical chat ID from discovery.'),
       field(
         'text',
@@ -607,7 +622,12 @@ export const PROJECT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
         true,
         'Explicit target ID from discovery; never replaced by caller scope.',
       ),
-      field('taskId', 'string', true, 'Canonical task ID from discovery.'),
+      field(
+        'taskId',
+        'string',
+        true,
+        'For code projects, provide the task ID, worktree name, or UUID; Cowork and bot task IDs are exact.',
+      ),
       field('chatId', 'string', true, 'Canonical chat ID from discovery.'),
       field(
         'text',

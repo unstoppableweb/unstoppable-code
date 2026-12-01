@@ -28,7 +28,10 @@ import {
   normalizePreferences,
 } from '../normalize-preferences';
 
-/** A value for every client-local key that differs from its default. */
+/**
+ * A value for every client-local key that differs from its default, except
+ * the two settings that are held at their defaults.
+ */
 const CHANGED: ClientLocalPreferences = {
   windowBounds: { x: 10, y: 20, width: 1200, height: 800 },
   windowMaximized: true,
@@ -37,8 +40,10 @@ const CHANGED: ClientLocalPreferences = {
   theme: 'ocean',
   colorMode: 'dark',
   sidebarAppearance: 'opaque',
-  scrollbarBehavior: 'always',
-  worktreeDiffStatsStyle: 'complete',
+  // The Settings redesign removed Scrollbars and Worktree diff stats: both
+  // are held at their defaults (removed-settings.ts), so they cannot differ.
+  scrollbarBehavior: 'system',
+  worktreeDiffStatsStyle: 'short',
   uiScale: 125,
   sidebarWidth: 300,
   sidebarCollapsed: true,

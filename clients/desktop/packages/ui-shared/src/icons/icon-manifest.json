@@ -104,6 +104,55 @@
       "inset": 2,
       "note": "Apple platform mark (Simple Icons, CC0-1.0). Inset 2: the mark spans the full 24-unit box, so it is padded to Material's 20-unit live area (CAN-4423 captures)."
     },
+    "cardAmericanExpress": {
+      "source": "simple-icons",
+      "name": "americanexpress",
+      "fill": 0,
+      "class": "identity",
+      "note": "Card network mark (Simple Icons, CC0-1.0) for the payment method row in Billing. No inset: the row draws the mark wide, at its own proportions."
+    },
+    "cardDinersClub": {
+      "source": "simple-icons",
+      "name": "dinersclub",
+      "fill": 0,
+      "class": "identity",
+      "note": "Card network mark (Simple Icons, CC0-1.0) for the payment method row in Billing. No inset: the row draws the mark wide, at its own proportions."
+    },
+    "cardDiscover": {
+      "source": "simple-icons",
+      "name": "discover",
+      "fill": 0,
+      "class": "identity",
+      "note": "Card network mark (Simple Icons, CC0-1.0) for the payment method row in Billing. No inset: the row draws the mark wide, at its own proportions."
+    },
+    "cardJcb": {
+      "source": "simple-icons",
+      "name": "jcb",
+      "fill": 0,
+      "class": "identity",
+      "note": "Card network mark (Simple Icons, CC0-1.0) for the payment method row in Billing. No inset: the row draws the mark wide, at its own proportions."
+    },
+    "cardMastercard": {
+      "source": "simple-icons",
+      "name": "mastercard",
+      "fill": 0,
+      "class": "identity",
+      "note": "Card network mark (Simple Icons, CC0-1.0) for the payment method row in Billing. No inset: the row draws the mark wide, at its own proportions."
+    },
+    "cardVisa": {
+      "source": "simple-icons",
+      "name": "visa",
+      "fill": 0,
+      "class": "identity",
+      "note": "Card network mark (Simple Icons, CC0-1.0) for the payment method row in Billing. No inset: the row draws the mark wide, at its own proportions."
+    },
+    "cardStack": {
+      "source": "lucide",
+      "name": "gallery-vertical-end",
+      "fill": 0,
+      "class": "direct",
+      "note": "Lucide gallery-vertical-end, 2px stroke: a card with two more stacked behind it. The empty state of Featured work on Public profile."
+    },
     "apps": {
       "source": "lucide",
       "name": "blocks",

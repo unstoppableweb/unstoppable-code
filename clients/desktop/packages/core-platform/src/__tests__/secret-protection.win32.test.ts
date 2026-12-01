@@ -29,7 +29,10 @@ import {
   createWindowsSecretProtection,
 } from '../secret-protection/win32';
 import type { PlatformSecretProtectionServices } from '@canopy/core-runtime';
-import { storeFolder } from '../../../core-runtime/src/node/vault/repository/__tests__/store-fixtures';
+import {
+  storeFixtureClock,
+  storeFolder,
+} from '../../../core-runtime/src/node/vault/repository/__tests__/store-fixtures';
 import { openVaultReadRepository } from '../../../core-runtime/src/node/vault/repository/read-repository';
 import { initializeVault } from '../../../core-runtime/src/node/vault/repository/store-init';
 import { createVaultKeyHolder } from '../../../core-runtime/src/node/vault/repository/key-holder';
@@ -861,6 +864,7 @@ windows(
             store,
             slots: service,
             signal: call().signal,
+            clock: storeFixtureClock,
           });
           expect(first.kind).toBe('opened');
           if (first.kind !== 'opened') throw new Error('vault not opened');
@@ -896,6 +900,7 @@ windows(
             store,
             slots: service,
             signal: call().signal,
+            clock: storeFixtureClock,
           });
           if (reopened.kind !== 'opened')
             throw new Error('recovery view not opened');

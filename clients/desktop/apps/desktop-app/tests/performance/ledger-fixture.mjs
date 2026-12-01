@@ -47,15 +47,17 @@ function writeJson(filePath, value) {
 }
 
 /** The worktree's recorded creation time: the Ledger's container identity. */
-function worktreeCreatedAt(userDataDir, workspaceId, worktreeId) {
+function worktreeCreatedAt(userDataDir, workspaceId, worktreeStorageKey) {
   const file = readJson(
     path.join(userDataDir, 'workspaces', workspaceId, 'worktrees.json'),
   );
   const worktree = file.worktrees.find(
-    (candidate) => candidate.id === worktreeId,
+    (candidate) => candidate.id === worktreeStorageKey,
   );
   if (typeof worktree?.createdAt !== 'string') {
-    throw new Error(`Ledger fixture: ${worktreeId} has no creation time`);
+    throw new Error(
+      `Ledger fixture: ${worktreeStorageKey} has no creation time`,
+    );
   }
   return worktree.createdAt;
 }
@@ -178,6 +180,7 @@ export async function seedLedgerFixture({
   userDataDir,
   workspaceId,
   worktreeId,
+  worktreeStorageKey = worktreeId,
   scopeEntries,
   otherScopes,
   otherScopeEntries,
@@ -210,7 +213,7 @@ export async function seedLedgerFixture({
         containerCreatedAt: worktreeCreatedAt(
           userDataDir,
           workspaceId,
-          worktreeId,
+          worktreeStorageKey,
         ),
         accountId,
       },

@@ -2,6 +2,28 @@ import {
   isAntigravityPlanLabel,
   type AntigravityAccountSnapshot,
 } from '@canopy/protocol/remote-control/shell';
+import type { ModelRegistrySnapshot } from '@canopy/desktop-shared/types';
+
+type GoogleSignIn = NonNullable<ModelRegistrySnapshot['antigravitySignIn']>;
+let signIn: GoogleSignIn = 'unknown';
+type Discovery = ModelRegistrySnapshot['antigravityDiscovery'];
+let discovery: Discovery;
+
+export function peekAntigravityDiscovery(): Discovery {
+  return discovery;
+}
+
+export function setAntigravityDiscovery(result: Discovery): void {
+  discovery = result;
+}
+
+export function peekAntigravitySignIn(): GoogleSignIn {
+  return signIn;
+}
+
+export function setAntigravitySignIn(state: GoogleSignIn): void {
+  signIn = state;
+}
 
 /**
  * The Antigravity plan label from the last model discovery, kept in memory.

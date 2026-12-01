@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { onTerminalOutputProgress } from '@/client/terminal-output-progress';
 import { useTerminalDrawerAttentionStore } from '@/stores/terminalDrawerAttentionStore';
 
 export function useTerminalDrawerAttentionSubscriptions(): void {
@@ -11,7 +12,7 @@ export function useTerminalDrawerAttentionSubscriptions(): void {
       store.applyOutput(event),
     );
     // A terminal this window reads on its own connection (CAN-8070).
-    const progress = window.api.terminal.onOutputProgress((event) =>
+    const progress = onTerminalOutputProgress((event) =>
       store.applyOutput(event),
     );
     const exit = window.api.terminal.onExit((event) => store.applyExit(event));

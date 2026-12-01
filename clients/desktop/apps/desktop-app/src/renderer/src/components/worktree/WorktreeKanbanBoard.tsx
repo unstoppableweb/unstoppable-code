@@ -81,7 +81,7 @@ function KanbanStatusIndicator({
   backgroundTasks,
 }: KanbanStatusIndicatorProps): JSX.Element {
   const prStatus = useGitHubStore(
-    (state) => state.prStatuses[getWorktreeRecordKey(projectId, worktree.id)],
+    (state) => state.prStatuses[getWorktreeRecordKey(projectId, worktree.uuid)],
   );
   const effectivePrStatus =
     prStatus === undefined ? worktree.lastKnownPrStatus : prStatus;
@@ -165,7 +165,7 @@ export function WorktreeKanbanBoard({
   };
 
   for (const card of allCards) {
-    const key = getWorktreeRecordKey(card.project.id, card.worktree.id);
+    const key = getWorktreeRecordKey(card.project.id, card.worktree.uuid);
     const status = adapterProps.worktreeStatusMap.get(key) ?? 'idle';
     buckets[status].push(card);
   }
@@ -208,7 +208,7 @@ export function WorktreeKanbanBoard({
     for (const status of WORKTREE_UI_STATUSES) {
       const matched = hiddenBuckets[status].some(
         (card) =>
-          getWorktreeRecordKey(card.project.id, card.worktree.id) ===
+          getWorktreeRecordKey(card.project.id, card.worktree.uuid) ===
           adapterProps.selectedWorktreeKey,
       );
       if (matched) {
@@ -232,7 +232,7 @@ export function WorktreeKanbanBoard({
     status: WorktreeUiStatus,
     { project, worktree }: KanbanCard,
   ): JSX.Element => {
-    const wtKey = getWorktreeRecordKey(project.id, worktree.id);
+    const wtKey = getWorktreeRecordKey(project.id, worktree.uuid);
     const isSelected = adapterProps.selectedWorktreeKey === wtKey;
     const isRunningSetup = adapterProps.setupRunningWorktrees.has(wtKey);
     const isTearingDown = adapterProps.tearingDownWorktrees.has(wtKey);
@@ -247,10 +247,10 @@ export function WorktreeKanbanBoard({
           ref={isSelected ? scrollSelectedIntoView : null}
           data-testid={`worktree-kanban-card-${wtKey}`}
           onClick={(): void =>
-            adapterProps.onSelectWorktree(project.id, worktree.id)
+            adapterProps.onSelectWorktree(project.id, worktree.uuid)
           }
           onDoubleClick={(): void =>
-            onWorktreeDoubleClick?.(project.id, worktree.id)
+            onWorktreeDoubleClick?.(project.id, worktree.uuid)
           }
         >
           <div className="flex items-center justify-between gap-2 px-1">

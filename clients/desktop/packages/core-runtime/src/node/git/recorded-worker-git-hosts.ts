@@ -71,6 +71,10 @@ import type {
   WorkerGitExecutableObservation,
 } from './worker-git-executable';
 import { estimateGitUntrackedChanges } from './untracked-estimate';
+import {
+  worktreeCheckoutName,
+  worktreeCheckoutNameOfRow,
+} from '../w5/worktree-storage-keys';
 import type { WorkerGitDiffHost } from './worker-git-diff';
 import type { WorkerGitRemoteHost } from './worker-git-remote-get';
 import type { WorkerGitWorktreeHealthHost } from './worker-git-worktree-health';
@@ -445,17 +449,20 @@ export function createRecordedWorkerGitHosts(
     if (record.type === 'cowork') throw unresolved();
     const list = readWorktreeList(
       await files.readRecord(join(record.base, 'worktrees.json')),
+      record.workspaceId,
     );
     if (list.authority !== 'ok' || list.unreadableRowIds.includes(worktreeId))
       throw unresolved();
-    const rows = list.worktrees.filter((row) => row.id === worktreeId);
+    const rows = list.worktrees.filter((row) => row.uuid === worktreeId);
     const [row] = rows;
     if (
       rows.length !== 1 ||
-      (row?.workspaceId !== undefined && row.workspaceId !== record.workspaceId)
+      !row ||
+      (row.workspaceId !== undefined && row.workspaceId !== record.workspaceId)
     )
       throw unresolved();
-    return join(record.base, 'worktrees', worktreeId);
+    // The row read from this record's base names the checkout.
+    return join(record.base, 'worktrees', worktreeCheckoutNameOfRow(row));
   }
 
   const read = (
@@ -847,7 +854,7 @@ export function createRecordedWorkerGitHosts(
           : join(
               record.base,
               'worktrees',
-              scope.worktreeId,
+              worktreeCheckoutName(record.workspaceId, scope.worktreeId),
               ...(scope.repoId !== undefined &&
               scope.repoId !== WORKSPACE_ROOT_REPO_ID
                 ? ['repos', scope.repoId]
@@ -963,7 +970,11 @@ export function createRecordedWorkerGitHosts(
       readWorkspace: () =>
         Promise.resolve({
           type: record.type,
-          repos: record.repos.map(({ id, name }) => ({ id, name })),
+          repos: record.repos.map(({ id, name, repoPath }) => ({
+            id,
+            name,
+            repoPath,
+          })),
           hasSourceRepository: record.sourceRepoPath !== null,
         }),
       // desktop `listWorkspaceWorktreeRepoEntries`.
@@ -1000,10 +1011,11 @@ export function createRecordedWorkerGitHosts(
       readIncludedRepoIds: async (): Promise<string[] | undefined> => {
         const list = readWorktreeList(
           await files.readRecord(join(record.base, 'worktrees.json')),
+          record.workspaceId,
         );
         if (list.authority !== 'ok') return undefined;
         const included = list.worktrees.find(
-          (row) => row.id === worktreeId,
+          (row) => row.uuid === worktreeId,
         )?.includedRepoIds;
         return Array.isArray(included) &&
           included.every((id) => typeof id === 'string')
@@ -1028,7 +1040,11 @@ export function createRecordedWorkerGitHosts(
       return {
         record,
         worktreeId: scope.worktreeId,
-        worktreePath: join(record.base, 'worktrees', scope.worktreeId),
+        worktreePath: join(
+          record.base,
+          'worktrees',
+          worktreeCheckoutName(record.workspaceId, scope.worktreeId),
+        ),
       };
     },
     sources: (worktree, context) =>

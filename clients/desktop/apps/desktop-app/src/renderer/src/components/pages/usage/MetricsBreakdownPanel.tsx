@@ -8,6 +8,8 @@ import type {
 import { useObservabilityStore } from '@/stores/observabilityStore';
 import { useObservabilityEntriesInterest } from '@/lib/chat-interest';
 import { useProjectsStore } from '@/stores/projectsStore';
+import { useWorktreeNameForId } from '@/lib/worktreeNameForId';
+import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import {
   DataTable,
   DelayedLoadingPlaceholder,
@@ -252,6 +254,11 @@ function WorktreeBreakdownLabel({
   row: UsageBreakdownRow;
 }): JSX.Element {
   const projects = useProjectsStore((s) => s.projects);
+  const worktreeName = useWorktreeNameForId({
+    projects,
+    projectId: row.workspaceId,
+    worktreeId: row.worktreeId ?? '',
+  });
   if (!row.worktreeId) return <>{row.label}</>;
 
   const workspace = row.workspaceId
@@ -261,11 +268,14 @@ function WorktreeBreakdownLabel({
     workspace?.name ?? row.workspaceLabel ?? row.workspaceId ?? 'Project';
   const worktree =
     workspace && workspace.type !== 'cowork'
-      ? workspace.worktrees.find((w) => w.id === row.worktreeId)
+      ? workspace.worktrees.find((w) => w.uuid === row.worktreeId)
       : undefined;
   const branchName = worktree?.branchName;
-  if (branchName) {
-    return <>{`${workspaceLabel} / ${row.worktreeId} (${branchName})`}</>;
-  }
-  return <>{`${workspaceLabel} / ${row.worktreeId}`}</>;
+  return (
+    <span className={POSTHOG_REPLAY_MASK_CLASS}>
+      {branchName
+        ? `${workspaceLabel} / ${worktreeName} (${branchName})`
+        : `${workspaceLabel} / ${worktreeName}`}
+    </span>
+  );
 }

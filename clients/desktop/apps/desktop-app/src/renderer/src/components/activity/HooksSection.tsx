@@ -476,7 +476,7 @@ export function useHooksSectionHostModel({
       const proj = state.projects.find((p) => p.id === projectId);
       const worktree =
         proj && proj.type !== 'cowork'
-          ? proj.worktrees.find((wt) => wt.id === worktreeId)
+          ? proj.worktrees.find((wt) => wt.uuid === worktreeId)
           : undefined;
       return {
         project: proj,

@@ -1169,6 +1169,21 @@ export async function resolveEffectivePluginSelectionRefs(
       // collection's other account of it (CAN-6233), as it does for the
       // project's and the person's.
       if (accountPickedOver(ref, selections.mcpServerRefs ?? [])) continue;
+      if (ref.owner?.type === 'organization') {
+        sharedConnectionRefs.set(
+          JSON.stringify([
+            ref.owner.organizationId,
+            ref.serverId,
+            ref.configId,
+          ]),
+          {
+            serverId: ref.serverId,
+            configId: ref.configId,
+            organizationId: ref.owner.organizationId,
+          },
+        );
+        continue;
+      }
       const key = installedItemKey({ kind: 'mcp-config', ...ref });
       if (!mcpRefs.has(key)) {
         mcpRefs.set(key, ref);
@@ -1684,14 +1699,16 @@ export async function resolvePlugins(
       )
     : rawStandaloneMcpServers;
   // A project's shared connections (CAN-6246), behind local proxy routes.
-  const sharedConnectionServers = await resolveSharedConnectionServers({
-    refs: effectiveRefs.sharedConnectionRefs ?? [],
-    target: { projectId, worktreeId, chatId },
-    warnings,
-    options,
-    context: httpMcpContext,
-    proxyPortPreference: preferences.mcpProxyPort,
-  });
+  const sharedConnectionServers = options?.skipMcpServers
+    ? {}
+    : await resolveSharedConnectionServers({
+        refs: effectiveRefs.sharedConnectionRefs ?? [],
+        target: { projectId, worktreeId, chatId },
+        warnings,
+        options,
+        context: httpMcpContext,
+        proxyPortPreference: preferences.mcpProxyPort,
+      });
   const mcpServers: Record<string, unknown> = {
     ...standaloneMcpServers,
     ...sharedConnectionServers,

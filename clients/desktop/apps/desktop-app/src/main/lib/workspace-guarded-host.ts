@@ -64,6 +64,8 @@ import {
 import {
   moveWorktree,
   updateWorktree,
+  worktreeDataFromW5Outcome,
+  w5WorktreeOutcomeFromRow,
   WorktreeUpdateRefusedError,
 } from './worktree-update';
 
@@ -288,7 +290,7 @@ async function resolveWorktreeWorkspace(
         item.owner?.organizationId !== organizationId)
     )
       continue;
-    if (!item.worktrees.some((worktree) => worktree.id === worktreeId))
+    if (!item.worktrees.some((worktree) => worktree.uuid === worktreeId))
       continue;
     if (match !== undefined)
       throw new CoreGuardedRefusedError(
@@ -533,7 +535,10 @@ export const desktopWorkspaceGuardedHost: CoreWorkspaceGuardedHost = {
           admitOutcome: (outcome) => {
             if (verifiedList !== undefined)
               admitVerifiedList(workspaceId, verifiedList);
-            worktreeResult(workspaceId, outcome.worktree);
+            worktreeResult(
+              workspaceId,
+              worktreeDataFromW5Outcome(workspaceId, outcome.worktree),
+            );
           },
         }),
       ),
@@ -569,23 +574,30 @@ export const desktopWorkspaceGuardedHost: CoreWorkspaceGuardedHost = {
       await runWorkspaceMetadataProjection(projection);
       throw new WorkspaceMetadataProjectionAnswered();
     }
-    return pausedResult(
-      await setWorktreeHooksPaused(
-        {
-          workspaceId: input.workspaceId,
-          worktreeId: input.worktreeId,
-          ...revisioned(input.expectedRevision),
-          change: input.change,
-          source: settingsSource(call.caller),
-          idempotencyKey: call.idempotencyKey,
+    const outcome = await setWorktreeHooksPaused(
+      {
+        workspaceId: input.workspaceId,
+        worktreeId: input.worktreeId,
+        ...revisioned(input.expectedRevision),
+        change: input.change,
+        source: settingsSource(call.caller),
+        idempotencyKey: call.idempotencyKey,
+      },
+      wireCall(call, {
+        admitAddress: () => admitWorkspace(input.workspaceId, 'not-found'),
+        admitOutcome: (decided) => {
+          pausedResult(decided);
         },
-        wireCall(call, {
-          admitAddress: () => admitWorkspace(input.workspaceId, 'not-found'),
-          admitOutcome: (decided) => {
-            pausedResult(decided);
-          },
-        }),
-      ),
+      }),
     );
+    return pausedResult({
+      ...outcome,
+      worktree: {
+        ...w5WorktreeOutcomeFromRow(outcome.worktree),
+        ...(outcome.worktree.pausedHookKeys === undefined
+          ? {}
+          : { pausedHookKeys: outcome.worktree.pausedHookKeys }),
+      },
+    });
   },
 };

@@ -21,6 +21,10 @@ import {
   type WorkspaceIndexReadEntry,
 } from '../workspace/read-formats';
 import {
+  worktreeCheckoutNameOfRow,
+  worktreeStorageKeyOfRow,
+} from '../w5/worktree-storage-keys';
+import {
   buildCoworkRootCatalog,
   buildMultiRepoRootCatalog,
   buildSingleRepoRootCatalog,
@@ -418,22 +422,29 @@ export async function readFilesystemScope(
     if (!scope.worktreeId) return fail();
     const list = readWorktreeList(
       await read(paths.join(base, 'worktrees.json')),
+      workspaceId,
     );
     if (list.authority === 'absent') fail('notFound');
     if (list.authority !== 'ok') return fail();
     if (list.unreadableRowIds.includes(scope.worktreeId)) fail();
-    const rows = list.worktrees.filter((row) => row.id === scope.worktreeId);
+    const rows = list.worktrees.filter((row) => row.uuid === scope.worktreeId);
     if (rows.length === 0) fail(list.complete ? 'notFound' : 'invalidState');
     if (rows.length !== 1) fail();
-    containerCreatedAt = rows[0]?.createdAt ?? fail();
+    const selected = rows[0] ?? fail();
+    containerCreatedAt = selected.createdAt;
     if (
-      rows[0]?.workspaceId !== undefined &&
-      rows[0].workspaceId !== workspaceId
+      selected.workspaceId !== undefined &&
+      selected.workspaceId !== workspaceId
     )
       fail();
-    const home = paths.join(base, 'worktrees', scope.worktreeId);
+    // The row read from this data root names the checkout and the storage.
+    const home = paths.join(
+      base,
+      'worktrees',
+      worktreeCheckoutNameOfRow(selected),
+    );
     attachmentSource = await attachments(
-      paths.join(base, 'attachments', scope.worktreeId),
+      paths.join(base, 'attachments', worktreeStorageKeyOfRow(selected)),
     );
     if (type === 'single-repo') {
       catalog = buildSingleRepoRootCatalog({

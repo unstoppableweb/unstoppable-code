@@ -1,4 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import {
+  botMemoryOriginForProject,
+  isMemoryToolName,
+  markBotMemoryForIndex,
+  markLocalMemoryForIndex,
+} from '../memory/local/bot-memory-remote';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { chatTabLabel } from '@canopy/protocol';
 import type { TranscriptTarget } from '@canopy/protocol/canopy-core';
@@ -212,10 +218,31 @@ function getUpdatedAt(tab: PersistedChatTab, archivedAt?: string): number {
   return parseTimestamp(archivedAt) ?? parseTimestamp(tab.createdAt) ?? 0;
 }
 
-/** Role-prefixed transcript text and tool output enter FTS; V2 callers resolve full output. */
+/**
+ * Role-prefixed transcript text and tool output enter FTS; V2 callers resolve
+ * full output. In a Bot chat, Bot memory text is marked so a paired query
+ * can leave it out (CAN-8201); local results strip the marks.
+ */
 export function extractChatSearchBody(
   messages: PersistedChatMessage[],
+  projectId?: string,
 ): string {
+  const botChat = botMemoryOriginForProject(projectId) === 'bot';
+  const memoryCalls = new Set<string>();
+  if (botChat) {
+    for (const message of messages) {
+      if (!Array.isArray(message?.blocks)) continue;
+      for (const block of message.blocks) {
+        if (
+          typeof block === 'object' &&
+          block !== null &&
+          block.type === 'tool_use' &&
+          isMemoryToolName(block.toolName)
+        )
+          memoryCalls.add(block.toolUseId);
+      }
+    }
+  }
   return messages
     .map((message) => {
       if (
@@ -233,9 +260,15 @@ export function extractChatSearchBody(
         .map((block) => {
           if (typeof block !== 'object' || block === null) return '';
           if (block.type === 'text' && typeof block.text === 'string')
-            return block.text.trim();
+            return botChat
+              ? markLocalMemoryForIndex(block.text.trim())
+              : block.text.trim();
           if (block.type === 'tool_result' && typeof block.output === 'string')
-            return block.output.trim();
+            return botChat &&
+              (isMemoryToolName(block.toolName) ||
+                memoryCalls.has(block.toolUseId))
+              ? markBotMemoryForIndex(block.output.trim())
+              : block.output.trim();
           // A card whose children are in the delegate log has no child rows
           // here: its task and result stand in for them.
           if (
@@ -287,7 +320,7 @@ export function buildChatSearchDoc(
       tab.transcript?.messageCount ??
       tab.transcript?.committedMessageCount ??
       tab.messages.length,
-    body: projectedBody ?? extractChatSearchBody(tab.messages),
+    body: projectedBody ?? extractChatSearchBody(tab.messages, projectId),
     transcriptFingerprint:
       tab.transcript && projectedBody !== undefined
         ? transcriptFingerprint(tab.transcript)
@@ -494,6 +527,7 @@ export function buildArchivedContainerEntityDoc(
     manifest.label,
     manifest.branchName,
     manifest.originalWorktree?.label,
+    manifest.originalWorktree?.displayName,
     manifest.originalWorktree?.branchName,
     manifest.originalEntry?.title,
     summary?.title,

@@ -1709,6 +1709,49 @@ export function loadMigrationFilesystem(
     );
 }
 
+/**
+ * One entry of a folder commit: its components below the anchor folder, the
+ * entry name last, and the identities (`<dev>:<ino>`) the caller checked of
+ * its parent folder and of the entry, or `absent` for a target it found free.
+ */
+export interface FolderCommitEntry {
+  readonly components: readonly string[];
+  readonly folder: string;
+  readonly entry: string;
+}
+
+/** A rename, hard link or removal relative to checked folder handles. */
+export type FolderEntryCommit = (
+  operation: 'rename' | 'link' | 'unlink',
+  anchor: string,
+  from: FolderCommitEntry,
+  to?: FolderCommitEntry,
+) => void;
+
+/**
+ * The addon's handle-relative folder commit (Darwin and Linux, CAN-7392):
+ * each parent folder is opened from `anchor` without following a link and
+ * must be the one checked, and the operation runs through that handle.
+ * Errors keep the addon's code: an errno name, `ERR_MEMORY_FOLDER_CHANGED`
+ * for a folder or entry that is not the one checked.
+ */
+export function loadFolderEntryCommit(
+  os: PlatformOperatingSystem,
+  nativePath: string,
+): FolderEntryCommit {
+  if (os !== 'darwin' && os !== 'linux')
+    throw fail('capability_unavailable', UNSUPPORTED);
+  const native = loadNative(os, nativePath);
+  const commit = field(native, 'folderEntryCommit');
+  if (typeof commit !== 'function')
+    throw fail('capability_unavailable', UNSUPPORTED);
+  return (operation, anchor, from, to): void => {
+    const source = [from.components, from.folder, from.entry];
+    const target = to === undefined ? [] : [to.components, to.folder, to.entry];
+    Reflect.apply(commit, native, [operation, anchor, ...source, ...target]);
+  };
+}
+
 /** Linux directory publication has no safe plain-Node no-replace equivalent. */
 export function loadMigrationRenameNoReplace(
   nativePath: string,

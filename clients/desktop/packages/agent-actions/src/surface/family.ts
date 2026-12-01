@@ -33,6 +33,11 @@ export interface AgentActionCall<H> {
   turnKey?: string;
   actorKey?: string;
   toolUseId?: string;
+  /**
+   * True only when `toolUseId` is the provider's own id for the call, which a
+   * retry resends; never for a transport stand-in that restarts on reconnect.
+   */
+  toolUseIdStable?: boolean;
   signal?: AbortSignal;
   /** The host's report of an unexpected (untyped) action failure; never given the error text. */
   reportUnexpectedError?: (error: unknown) => void;

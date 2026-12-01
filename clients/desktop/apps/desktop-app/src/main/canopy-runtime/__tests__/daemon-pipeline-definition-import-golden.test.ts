@@ -280,7 +280,7 @@ describe('Remote Control and Portal curated installs go through main (CAN-7523)'
       'utf8',
     );
     expect(handlers).toMatch(
-      /PIPELINE_CHANNELS\.CURATED_IMPORT,[\s\S]{0,200}importCuratedPipeline\(request\)/,
+      /PIPELINE_CHANNELS\.CURATED_IMPORT,[\s\S]{0,200}importCuratedPipeline\(\s*request,\s*resolveRemoteBridgeSender\(event\.sender\)\s*\?\s*'remote_control'\s*:\s*'desktop',?\s*\)/,
     );
     const catalog = readFileSync(
       path.join(MAIN, 'pipelines', 'curated-pipeline-catalog.ts'),
@@ -292,7 +292,7 @@ describe('Remote Control and Portal curated installs go through main (CAN-7523)'
     expect(start).toBeGreaterThan(-1);
     const body = catalog.slice(start, catalog.indexOf('\nexport ', start + 1));
     // One argument: the import runs as main's desktop caller, by default.
-    expect(body).toMatch(/importRemotePipeline\(\{[\s\S]*?\}\);/);
+    expect(body).toMatch(/importRemotePipeline\(\{[\s\S]*?\}\)(?:;|,\s*\);)/);
     expect(body).not.toMatch(/importRemotePipeline\(\{[\s\S]*?\},\s*\w/);
     const dispatch = readFileSync(
       path.join(__dirname, '..', 'pipeline-definition-dispatch.ts'),

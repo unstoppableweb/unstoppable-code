@@ -174,9 +174,74 @@ it('holds every one-window call that changes something to a field allowlist (CAN
   // Sends ride chat:command, which takes the session from the saved chat;
   // the older send takes it from its caller.
   expect(oneWindowChannelAllowed('chat:send-message')).toBe(false);
-  // Approval answers wait until the host ties one to a chat's approval.
-  expect(oneWindowChannelAllowed('approval:respond')).toBe(false);
-  expect(oneWindowChannelAllowed('approval:dismiss')).toBe(false);
+  // Approval answers carry the request, its chat and a decision with no
+  // rule target: the host builds a session rule from the request (CAN-7865).
+  const approval = {
+    requestId: 'r',
+    projectId: 'p',
+    worktreeId: 'w',
+    chatId: 'c',
+  };
+  for (const decision of [
+    { behavior: 'allow', scope: 'once' },
+    { behavior: 'allow', scope: 'session' },
+    { behavior: 'deny', scope: 'once', message: 'No', stopTurn: true },
+    { behavior: 'deny', scope: 'session' },
+  ]) {
+    expect(
+      oneWindowInvocationAllowed('approval:respond', [
+        { ...approval, decision, policyRevision: 3 },
+      ]),
+    ).toBe(true);
+  }
+  for (const request of [
+    // A caller's rule target is never taken.
+    {
+      ...approval,
+      decision: {
+        behavior: 'allow',
+        scope: 'session',
+        target: { kind: 'tool', toolName: 'Bash' },
+      },
+    },
+    // Project and global rules are this computer's to make.
+    { ...approval, decision: { behavior: 'allow', scope: 'project' } },
+    { ...approval, decision: { behavior: 'deny', scope: 'global' } },
+    // An Allow carries no message or stop.
+    {
+      ...approval,
+      decision: { behavior: 'allow', scope: 'once', message: 'Yes' },
+    },
+    { ...approval, decision: { behavior: 'maybe', scope: 'once' } },
+    // An Allow names the revision of the card it answers, which the host
+    // requires.
+    { ...approval, decision: { behavior: 'allow', scope: 'once' } },
+    {
+      ...approval,
+      decision: { behavior: 'allow', scope: 'once' },
+      policyRevision: -1,
+    },
+    { ...approval, decision: { behavior: 'allow', scope: 'once' }, extra: 1 },
+    { ...approval, chatId: 7, decision: { behavior: 'allow', scope: 'once' } },
+    approval,
+  ]) {
+    expect(oneWindowInvocationAllowed('approval:respond', [request])).toBe(
+      false,
+    );
+  }
+  expect(
+    oneWindowInvocationAllowed('approval:respond', [
+      { ...approval, decision: { behavior: 'deny', scope: 'once' } },
+    ]),
+  ).toBe(true);
+  // A dismissal is a Deny once and names only the request and its chat.
+  expect(oneWindowInvocationAllowed('approval:dismiss', [approval])).toBe(true);
+  expect(
+    oneWindowInvocationAllowed('approval:dismiss', [
+      { ...approval, decision: { behavior: 'deny', scope: 'once' } },
+    ]),
+  ).toBe(false);
+  expect(oneWindowSendAllowed('approval:respond', [approval])).toBe(false);
   // Values are checked, not only names: plugin selections keep the hosted
   // shape, so no MCP credential routing, and a send's text is a string.
   const envelope = (command: Record<string, unknown>): unknown[] => [
@@ -189,28 +254,83 @@ it('holds every one-window call that changes something to a field allowlist (CAN
     },
   ];
   const selections = { collectionIds: [], skillRefs: [], pluginRefs: [] };
-  // No settings patch: turning on Auto would let a later send move the
-  // chat to another provider, and a patch replaces plugin selections whole.
+  // A settings patch sets Auto on or off and plugin selections in the
+  // hosted shape, at least one, and nothing else (CAN-7868).
+  const patchOf = (patch: unknown): unknown[] =>
+    envelope({ type: 'chat.patch_tab_settings', tabId: 't', patch });
+  for (const patch of [
+    { modelSelectionMode: 'auto' },
+    { modelSelectionMode: null },
+    { pluginSelections: selections },
+    { modelSelectionMode: 'auto', pluginSelections: selections },
+    // Thinking and speed, one per patch (CAN-8142).
+    { modelConfig: { thinkingLevel: 'high' } },
+    { modelConfig: { speed: 'fast' } },
+  ]) {
+    expect(oneWindowInvocationAllowed('chat:command', patchOf(patch))).toBe(
+      true,
+    );
+  }
+  for (const patch of [
+    {},
+    null,
+    [],
+    'auto',
+    { modelSelectionMode: 'manual' },
+    { modelSelectionMode: true },
+    { planMode: true },
+    { planMode: 'on' },
+    { modelConfig: { thinkingLevel: 'high', fastMode: true } },
+    { modelSelectionMode: 'auto', planMode: true },
+    { pluginSelections: { ...selections, mcpHttpAuthPreferences: [] } },
+    { pluginSelections: { collectionIds: [] } },
+    { customTitle: 'Renamed' },
+  ]) {
+    expect(oneWindowInvocationAllowed('chat:command', patchOf(patch))).toBe(
+      false,
+    );
+  }
+  // A patch names its tab with an ID.
   expect(
     oneWindowInvocationAllowed(
       'chat:command',
       envelope({
         type: 'chat.patch_tab_settings',
-        tabId: 't',
+        tabId: 7,
         patch: { modelSelectionMode: 'auto' },
       }),
     ),
   ).toBe(false);
+  // It needs the `settings` capability, which older hosts don't announce;
+  // so does a new chat's plugin selections, which a host serving new chats
+  // but not settings has no reviewed handling for.
+  const createWithSelections = envelope({
+    type: 'chat.create_tab',
+    tabId: 't',
+    pluginSelections: selections,
+  });
+  const beforeSettings = new Set(['send', 'createChat']);
   expect(
     oneWindowInvocationAllowed(
       'chat:command',
-      envelope({
-        type: 'chat.patch_tab_settings',
-        tabId: 't',
-        patch: { pluginSelections: selections },
-      }),
+      patchOf({ modelSelectionMode: 'auto' }),
+      beforeSettings,
     ),
   ).toBe(false);
+  expect(
+    oneWindowInvocationAllowed(
+      'chat:command',
+      createWithSelections,
+      beforeSettings,
+    ),
+  ).toBe(false);
+  expect(
+    oneWindowInvocationAllowed(
+      'chat:command',
+      createWithSelections,
+      new Set(['createChat', 'settings']),
+    ),
+  ).toBe(true);
   // Calls that change something are invokes; only reads may be sent.
   const send = envelope({
     type: 'chat.send_message',
@@ -220,8 +340,139 @@ it('holds every one-window call that changes something to a field allowlist (CAN
   });
   expect(oneWindowInvocationAllowed('chat:command', send)).toBe(true);
   expect(oneWindowSendAllowed('chat:command', send)).toBe(false);
+  const create = envelope({
+    type: 'chat.create_tab',
+    tabId: 't',
+    model: 'm',
+    planMode: true,
+  });
+  expect(oneWindowInvocationAllowed('chat:command', create)).toBe(true);
+  expect(oneWindowSendAllowed('chat:command', create)).toBe(false);
+  // Older hosts announcing only `send` allow send and Stop but refuse create.
+  const sendOnlyCapabilities = new Set(['send']);
+  expect(
+    oneWindowInvocationAllowed('chat:command', send, sendOnlyCapabilities),
+  ).toBe(true);
+  expect(
+    oneWindowInvocationAllowed('chat:command', create, sendOnlyCapabilities),
+  ).toBe(false);
+  expect(
+    oneWindowInvocationAllowed(
+      'chat:command',
+      create,
+      new Set(['send', 'createChat']),
+    ),
+  ).toBe(true);
+  expect(
+    oneWindowInvocationAllowed(
+      'chat:command',
+      envelope({
+        type: 'chat.create_tab',
+        tabId: 't',
+        deferredToolsAllowed: true,
+      }),
+    ),
+  ).toBe(false);
+  expect(
+    oneWindowInvocationAllowed(
+      'chat:command',
+      envelope({ type: 'chat.create_tab', tabId: 't', planMode: 'yes' }),
+    ),
+  ).toBe(false);
+  // A question's answer (CAN-7865) needs the answerQuestions capability; a
+  // blocking one commits only while the pairing holds (CAN-7877). Its
+  // dismissal stays off.
+  const answerCommand = {
+    type: 'chat.answer_question',
+    chatId: 'c',
+    questionId: 'q',
+    answers: [{ question: 'Which?', selectedOptions: ['A'] }],
+  };
+  expect(
+    oneWindowInvocationAllowed('chat:command', envelope(answerCommand)),
+  ).toBe(true);
+  expect(
+    oneWindowInvocationAllowed(
+      'chat:command',
+      envelope(answerCommand),
+      new Set(['answerQuestions']),
+    ),
+  ).toBe(true);
+  expect(
+    oneWindowInvocationAllowed(
+      'chat:command',
+      envelope(answerCommand),
+      new Set(['send', 'createChat']),
+    ),
+  ).toBe(false);
+  expect(
+    oneWindowInvocationAllowed(
+      'chat:command',
+      envelope({ type: 'chat.dismiss_question', chatId: 'c', questionId: 'q' }),
+    ),
+  ).toBe(false);
   expect(oneWindowSendAllowed('chat:set-interest', [])).toBe(true);
-  expect(oneWindowChannelAllowed('chat:model-change')).toBe(false);
+  // A model change (CAN-7868): every required field an ID, each optional
+  // one left out or of its type, and no other field. A confirmation is
+  // exactly `true`, so a `false` can't look like one.
+  const modelChange = {
+    projectId: 'p',
+    worktreeId: 'w',
+    chatId: 'c',
+    model: 'm',
+  };
+  for (const request of [
+    modelChange,
+    { ...modelChange, executionHarness: 'codex' },
+    { ...modelChange, providerSwitchConfirmed: true },
+    { ...modelChange, executionHarness: undefined },
+  ]) {
+    expect(oneWindowInvocationAllowed('chat:model-change', [request])).toBe(
+      true,
+    );
+  }
+  const withoutChat = { projectId: 'p', worktreeId: 'w', model: 'm' };
+  const withoutModel = { projectId: 'p', worktreeId: 'w', chatId: 'c' };
+  for (const request of [
+    // A missing required ID.
+    withoutChat,
+    withoutModel,
+    // Wrong types.
+    { ...modelChange, chatId: 7 },
+    { ...modelChange, model: { id: 'm' } },
+    { ...modelChange, executionHarness: 7 },
+    { ...modelChange, providerSwitchConfirmed: false },
+    { ...modelChange, providerSwitchConfirmed: 'true' },
+    { ...modelChange, chatId: 'c'.repeat(10_000) },
+    // Unknown fields, the harness lock and a notice included.
+    { ...modelChange, lockedHarness: 'claude' },
+    { ...modelChange, lockedProvider: 'claude' },
+    { ...modelChange, notice: {} },
+    { ...modelChange, toString: 'x' },
+  ]) {
+    expect(oneWindowInvocationAllowed('chat:model-change', [request])).toBe(
+      false,
+    );
+  }
+  // One request object, and only from a host that serves settings.
+  expect(
+    oneWindowInvocationAllowed('chat:model-change', [modelChange, {}]),
+  ).toBe(false);
+  expect(oneWindowInvocationAllowed('chat:model-change', [])).toBe(false);
+  expect(
+    oneWindowInvocationAllowed(
+      'chat:model-change',
+      [modelChange],
+      new Set(['send', 'createChat']),
+    ),
+  ).toBe(false);
+  expect(
+    oneWindowInvocationAllowed(
+      'chat:model-change',
+      [modelChange],
+      new Set(['settings']),
+    ),
+  ).toBe(true);
   // Stop names the exact turn; a plain Stop ends whatever turn runs.
   const scope = { projectId: 'p', worktreeId: 'w', chatId: 'c' };
   expect(oneWindowInvocationAllowed('chat:cancel', [scope])).toBe(false);

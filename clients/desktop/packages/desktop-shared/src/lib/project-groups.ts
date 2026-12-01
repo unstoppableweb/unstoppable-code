@@ -877,7 +877,7 @@ const pairedCopies = new WeakMap<
 /**
  * A paired computer's projects, from the `workspaces` of the
  * `desktop:session-snapshot` it sends on the one-window list (CAN-7758),
- * read only from what a computer at the one-window floor (protocol 26)
+ * read only from what a computer at the one-window floor (protocol 29)
  * sends. Nothing is guessed:
  *
  * - An organization project's identity is its organization project id,

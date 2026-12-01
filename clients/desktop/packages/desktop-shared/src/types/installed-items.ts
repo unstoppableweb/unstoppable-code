@@ -1,6 +1,7 @@
 import type {
   InstalledItemSnapshot,
   InstalledItemMutationResult,
+  ListInstalledItemStatusRequest,
   SetInstalledItemStatusRequest,
   UninstallInstalledItemRequest,
 } from '@canopy/protocol/installed-items';
@@ -15,7 +16,9 @@ export const INSTALLED_ITEM_CHANNELS = {
 } as const;
 
 export interface InstalledItemsAPI {
-  listStatus(): Promise<InstalledItemSnapshot>;
+  listStatus(
+    request?: ListInstalledItemStatusRequest,
+  ): Promise<InstalledItemSnapshot>;
   setStatus(
     request: SetInstalledItemStatusRequest,
   ): Promise<InstalledItemMutationResult>;

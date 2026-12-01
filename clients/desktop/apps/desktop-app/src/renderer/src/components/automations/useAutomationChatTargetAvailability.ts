@@ -6,6 +6,7 @@ import {
   getAutomationChatRunMode,
   getAutomationExistingChatTarget,
 } from '@canopy/desktop-shared/lib/automations';
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { useProjectsStore } from '@/stores/projectsStore';
 
 /** Whether an automation's "Existing chat" destination can take its next run. */
@@ -85,6 +86,8 @@ export function useAutomationChatTargetAvailability(
         const project = projects.find(
           (candidate) => candidate.id === sessionWorkspaceId,
         );
+        // A target saved before UUID IDs names its worktree by its old ID.
+        let worktreeId = sessionWorktreeId;
         if (sessionIsAppAdvisor || sessionIsCowork) {
           const listed = await window.api.workEntries.list({
             projectId: sessionWorkspaceId,
@@ -96,15 +99,18 @@ export function useAutomationChatTargetAvailability(
             settle('unavailable');
             return;
           }
-        } else if (
-          !project ||
-          project.type === 'cowork' ||
-          !project.worktrees.some(
-            (worktree) => worktree.id === sessionWorktreeId,
-          )
-        ) {
-          settle('unavailable');
-          return;
+        } else {
+          const worktree =
+            project && project.type !== 'cowork'
+              ? project.worktrees.find((row) =>
+                  isSavedReferenceOfWorktreeRow(row, sessionWorktreeId),
+                )
+              : undefined;
+          if (!worktree) {
+            settle('unavailable');
+            return;
+          }
+          worktreeId = worktree.uuid;
         }
         if (!sessionChatId) {
           settle('available');
@@ -112,7 +118,7 @@ export function useAutomationChatTargetAvailability(
         }
         const tabs = await window.api.chat.loadTabs({
           projectId: sessionWorkspaceId,
-          worktreeId: sessionWorktreeId,
+          worktreeId,
         });
         const available = tabs.tabs.some(
           (tab) =>

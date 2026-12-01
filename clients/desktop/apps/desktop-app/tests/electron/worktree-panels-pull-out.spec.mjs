@@ -31,7 +31,9 @@
 // both window hops without a respawn.
 
 import { expect, test } from '@playwright/test';
+import { CanopyAppDriver } from './canopyApp.mjs';
 import { closeCanopy } from './launchCanopy.mjs';
+import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
 import {
   collectLeaves,
   countLeaves,
@@ -97,7 +99,13 @@ test('history recovery exposes saved sessions without reloading or reopening clo
   try {
     // Keep the real IPC client, observer, terminal store and panel host. Only
     // the history transport is controlled, including historical byte replay.
-    await electronApp.evaluate(({ ipcMain }) => {
+    // The renderer names the worktree by its ID, its row UUID.
+    const { id: worktreeId } = seededWorktreeIdentity(
+      userDataDir,
+      'demo-ts-pnpm-vite',
+      'demo-main',
+    );
+    await electronApp.evaluate(({ ipcMain }, worktreeId) => {
       const loadChannel = 'terminal:load-worktree-state';
       const attachChannel = 'terminal:attach';
       const load = ipcMain._invokeHandlers.get(loadChannel);
@@ -114,7 +122,7 @@ test('history recovery exposes saved sessions without reloading or reopening clo
       const session = (id) => ({
         id,
         projectId: 'demo-ts-pnpm-vite',
-        worktreeId: 'demo-main',
+        worktreeId,
         shell: '/bin/zsh',
         shellBasename: 'zsh',
         cwd: '/',
@@ -126,7 +134,7 @@ test('history recovery exposes saved sessions without reloading or reopening clo
         const original = await load(event, request);
         if (
           request.projectId !== 'demo-ts-pnpm-vite' ||
-          request.worktreeId !== 'demo-main'
+          request.worktreeId !== worktreeId
         )
           return original;
         const history = fixture.available
@@ -170,7 +178,7 @@ test('history recovery exposes saved sessions without reloading or reopening clo
           seq: replay.length,
         };
       });
-    });
+    }, worktreeId);
     // Passive expansion must leave the empty placeholder empty, not spawn.
     await window.evaluate(() => {
       window.__canopyPanelTestApi.collapseGroup('group-terminal', false);
@@ -282,14 +290,354 @@ test('history recovery exposes saved sessions without reloading or reopening clo
   }
 });
 
+test('history recovery repaints a shown terminal in place (CAN-8024)', async () => {
+  test.setTimeout(120_000);
+  const { electronApp, userDataDir, window } = await seedPanelWorktree();
+
+  try {
+    // An exited terminal main serves while its record cannot be read. `down`:
+    // probes report the outage. `partial`: the daemon answers, but a load
+    // still cannot read history (as during a legacy import), so it lists the
+    // terminal and its attach replays only what main holds, each saying
+    // history is unavailable. `up`: loads and attaches serve the whole record.
+    // The renderer names the worktree by its ID, its row UUID.
+    const { id: worktreeId } = seededWorktreeIdentity(
+      userDataDir,
+      'demo-ts-pnpm-vite',
+      'demo-main',
+    );
+    await electronApp.evaluate(({ ipcMain }, worktreeId) => {
+      const loadChannel = 'terminal:load-worktree-state';
+      const attachChannel = 'terminal:attach';
+      const load = ipcMain._invokeHandlers.get(loadChannel);
+      const attach = ipcMain._invokeHandlers.get(attachChannel);
+      if (typeof load !== 'function' || typeof attach !== 'function')
+        throw new Error('Expected the terminal history handlers');
+      const fixture = { phase: 'down', confirmations: 0, attaches: [] };
+      globalThis.__terminalHistoryRepaint = fixture;
+      const id = 'repainted';
+      const session = {
+        id,
+        projectId: 'demo-ts-pnpm-vite',
+        worktreeId,
+        shell: '/bin/zsh',
+        shellBasename: 'zsh',
+        cwd: '/',
+        createdAt: 1,
+        title: id,
+      };
+      const AVAILABLE = { status: 'available' };
+      const UNAVAILABLE = {
+        status: 'unavailable',
+        reason: 'background_service',
+      };
+      ipcMain.removeHandler(loadChannel);
+      ipcMain.handle(loadChannel, async (event, request) => {
+        const original = await load(event, request);
+        if (
+          request.projectId !== 'demo-ts-pnpm-vite' ||
+          request.worktreeId !== worktreeId
+        )
+          return original;
+        if (request.historyStatusOnly)
+          return {
+            ...original,
+            history: fixture.phase === 'down' ? UNAVAILABLE : AVAILABLE,
+            historyRefreshSupported: true,
+          };
+        const history = fixture.phase === 'up' ? AVAILABLE : UNAVAILABLE;
+        if (request.historyConfirmationOnly) {
+          fixture.confirmations += 1;
+          return { ...original, history, historyRefreshSupported: true };
+        }
+        return {
+          ...original,
+          history,
+          historyRefreshSupported: true,
+          groups: [
+            {
+              id: `legacy-${id}`,
+              terminalIds: [id],
+              focusedTerminalId: id,
+              splitSizes: [1],
+            },
+          ],
+          terminals: [
+            {
+              session,
+              scrollbackLines:
+                fixture.phase === 'up'
+                  ? ['saved-history-line', 'held-tail-line']
+                  : ['held-tail-line'],
+              exitCode: 0,
+              signal: null,
+            },
+          ],
+          liveTerminalIds: [],
+        };
+      });
+      ipcMain.removeHandler(attachChannel);
+      ipcMain.handle(attachChannel, (event, request) => {
+        if (request.terminalId !== id) return attach(event, request);
+        const up = fixture.phase === 'up';
+        fixture.attaches.push(up ? 'available' : 'unavailable');
+        const replay = new TextEncoder().encode(
+          up
+            ? 'saved-history-line\r\nheld-tail-line\r\n'
+            : 'held-tail-line\r\n',
+        );
+        return {
+          session,
+          replay,
+          seq: replay.length,
+          history: up ? AVAILABLE : UNAVAILABLE,
+        };
+      });
+    }, worktreeId);
+    await window.evaluate(() => {
+      window.__canopyPanelTestApi.collapseGroup('group-terminal', false);
+    });
+    await expect
+      .poll(() =>
+        electronApp.evaluate(
+          () => globalThis.__terminalHistoryRepaint.confirmations,
+        ),
+      )
+      .toBeGreaterThan(0);
+    await electronApp.evaluate(() => {
+      globalThis.__terminalHistoryRepaint.phase = 'partial';
+    });
+    const pane = window.locator('[data-panel-content-host="panel-terminal"]');
+    await expect(pane.getByTestId('terminal-pane')).toBeVisible({
+      timeout: 20_000,
+    });
+    await expect
+      .poll(() => pane.innerText().then(normalizeTerminalText))
+      .toContain('held-tail-line');
+    await expect(
+      pane.getByTestId('terminal-history-unavailable-notice'),
+    ).toBeVisible();
+    expect(await pane.innerText().then(normalizeTerminalText)).not.toContain(
+      'saved-history-line',
+    );
+    await pane.locator('.xterm').evaluate((node) => {
+      node.__repaintIdentity = 'same-xterm';
+    });
+
+    await electronApp.evaluate(() => {
+      globalThis.__terminalHistoryRepaint.phase = 'up';
+    });
+    await expect(
+      pane.getByTestId('terminal-history-unavailable-notice'),
+    ).toHaveCount(0, { timeout: 40_000 });
+    // Repainted in place, without a remount: the whole history, once, in the
+    // same xterm, from the attach recovery asked for.
+    await expect
+      .poll(() => pane.innerText().then(normalizeTerminalText))
+      .toContain('saved-history-lineheld-tail-line');
+    const text = normalizeTerminalText(await pane.innerText());
+    expect(text.split('held-tail-line')).toHaveLength(2);
+    expect(
+      await pane.locator('.xterm').evaluate((node) => node.__repaintIdentity),
+    ).toBe('same-xterm');
+    expect(
+      await electronApp.evaluate(
+        () => globalThis.__terminalHistoryRepaint.attaches,
+      ),
+    ).toContain('available');
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+});
+
+test('history recovery repaints a live shell restored without its history (CAN-8024)', async () => {
+  test.setTimeout(120_000);
+  const { electronApp, userDataDir, window } = await seedPanelWorktree();
+
+  try {
+    // A real in-process shell stands in for one restored during an outage,
+    // which stays in main. Its attach replies are main's own window, with the
+    // history field and the recovered history added as main adds them to a
+    // shell it restored without history (the producer golden covers main's
+    // side). Once history recovers, the first reply still says unavailable,
+    // as when main's read lags the drawer's.
+    // The renderer names the worktree by its ID, its row UUID.
+    const { id: worktreeId } = seededWorktreeIdentity(
+      userDataDir,
+      'demo-ts-pnpm-vite',
+      'demo-main',
+    );
+    await electronApp.evaluate(({ ipcMain }, worktreeId) => {
+      const loadChannel = 'terminal:load-worktree-state';
+      const spawnChannel = 'terminal:spawn';
+      const attachChannel = 'terminal:attach';
+      const load = ipcMain._invokeHandlers.get(loadChannel);
+      const spawn = ipcMain._invokeHandlers.get(spawnChannel);
+      const attach = ipcMain._invokeHandlers.get(attachChannel);
+      if (
+        typeof load !== 'function' ||
+        typeof spawn !== 'function' ||
+        typeof attach !== 'function'
+      )
+        throw new Error('Expected the terminal history handlers');
+      const fixture = {
+        available: false,
+        shellId: null,
+        laggingReplies: 1,
+        unavailableLoads: 0,
+        attaches: [],
+      };
+      globalThis.__terminalLiveRepaint = fixture;
+      const inScope = (request) =>
+        request.projectId === 'demo-ts-pnpm-vite' &&
+        request.worktreeId === worktreeId;
+      const AVAILABLE = { status: 'available' };
+      const UNAVAILABLE = {
+        status: 'unavailable',
+        reason: 'background_service',
+      };
+      ipcMain.removeHandler(loadChannel);
+      ipcMain.handle(loadChannel, async (event, request) => {
+        const original = await load(event, request);
+        if (!inScope(request)) return original;
+        const history = fixture.available ? AVAILABLE : UNAVAILABLE;
+        if (request.historyStatusOnly)
+          return { ...original, history, historyRefreshSupported: true };
+        if (!fixture.available) fixture.unavailableLoads += 1;
+        return { ...original, history };
+      });
+      ipcMain.removeHandler(spawnChannel);
+      ipcMain.handle(spawnChannel, async (event, request) => {
+        const first = inScope(request) && fixture.shellId === null;
+        // Not a window's own call, so main keeps the shell in process.
+        const session = await spawn(
+          first ? { sender: { id: -1 } } : event,
+          request,
+        );
+        if (first) fixture.shellId = session.id;
+        return session;
+      });
+      ipcMain.removeHandler(attachChannel);
+      ipcMain.handle(attachChannel, async (event, request) => {
+        const reply = await attach(event, request);
+        if (request.terminalId !== fixture.shellId) return reply;
+        // Main's own window of an in-process shell is never empty.
+        if (reply.seq > 0 && reply.replay.length === 0)
+          throw new Error('Expected an in-process shell');
+        if (!fixture.available || fixture.laggingReplies > 0) {
+          if (fixture.available) fixture.laggingReplies -= 1;
+          fixture.attaches.push(fixture.available ? 'lagging' : 'unavailable');
+          return { ...reply, history: UNAVAILABLE };
+        }
+        fixture.attaches.push('available');
+        const history = new TextEncoder().encode('saved-history-line\r\n');
+        const replay = new Uint8Array(history.length + reply.replay.length);
+        replay.set(history);
+        replay.set(reply.replay, history.length);
+        return { ...reply, replay, history: AVAILABLE };
+      });
+    }, worktreeId);
+    const pane = await spawnPanelTerminal(window);
+    await expect
+      .poll(() =>
+        electronApp.evaluate(
+          () => globalThis.__terminalLiveRepaint.unavailableLoads,
+        ),
+      )
+      .toBeGreaterThan(0);
+    // A live shell shows no unavailable-history notice; its attach says so.
+    await expect
+      .poll(() =>
+        electronApp.evaluate(() => globalThis.__terminalLiveRepaint.attaches),
+      )
+      .toContain('unavailable');
+    await pane.click();
+    // Joined only by the shell, so PTY input echo cannot satisfy the check.
+    await window.keyboard.type("printf '%s%s\\n' 'before-' 'repaint'\n");
+    await expect
+      .poll(() => pane.innerText().then(normalizeTerminalText), {
+        timeout: 20_000,
+      })
+      .toContain('before-repaint');
+    expect(await pane.innerText().then(normalizeTerminalText)).not.toContain(
+      'saved-history-line',
+    );
+    await pane.locator('.xterm').evaluate((node) => {
+      node.__repaintIdentity = 'same-xterm';
+    });
+
+    await electronApp.evaluate(() => {
+      globalThis.__terminalLiveRepaint.available = true;
+    });
+    // The lagging reply left the pane partial; its retry repaints it in
+    // place, the history above the live output, each once.
+    await expect
+      .poll(() => pane.innerText().then(normalizeTerminalText), {
+        timeout: 40_000,
+      })
+      .toContain('saved-history-line');
+    const repainted = normalizeTerminalText(await pane.innerText());
+    expect(repainted.indexOf('saved-history-line')).toBeLessThan(
+      repainted.indexOf('before-repaint'),
+    );
+    expect(repainted.split('saved-history-line')).toHaveLength(2);
+    expect(repainted.split('before-repaint')).toHaveLength(2);
+    expect(
+      await electronApp.evaluate(
+        () => globalThis.__terminalLiveRepaint.attaches,
+      ),
+    ).toEqual(expect.arrayContaining(['unavailable', 'lagging', 'available']));
+    expect(
+      await pane.locator('.xterm').evaluate((node) => node.__repaintIdentity),
+    ).toBe('same-xterm');
+
+    // Live input and output continue below the repainted history.
+    await pane.click();
+    await window.keyboard.type("printf '%s%s\\n' 'after-' 'repaint'\n");
+    await expect
+      .poll(() => pane.innerText().then(normalizeTerminalText), {
+        timeout: 20_000,
+      })
+      .toContain('after-repaint');
+    const continued = normalizeTerminalText(await pane.innerText());
+    expect(continued.indexOf('before-repaint')).toBeLessThan(
+      continued.indexOf('after-repaint'),
+    );
+    expect(continued.split('saved-history-line')).toHaveLength(2);
+
+    // A reopened window's new xterm shows the same history above the live
+    // shell's output, though that history lies past the bytes `seq` counts.
+    await window.reload();
+    const app = new CanopyAppDriver(window);
+    await app.waitForShell({ timeout: 30_000 });
+    await app.selectWorktree('demo-main', { expandDefaultActivityRail: false });
+    const reopened = window.locator(
+      '[data-panel-content-host="panel-terminal"] [data-testid="terminal-pane"]',
+    );
+    await expect(reopened).toBeVisible({ timeout: 20_000 });
+    await expect
+      .poll(() => reopened.innerText().then(normalizeTerminalText), {
+        timeout: 20_000,
+      })
+      .toContain('after-repaint');
+    const shownAgain = normalizeTerminalText(await reopened.innerText());
+    expect(shownAgain.split('saved-history-line')).toHaveLength(2);
+    expect(shownAgain.indexOf('saved-history-line')).toBeLessThan(
+      shownAgain.indexOf('before-repaint'),
+    );
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+});
+
 /**
  * Real spawn, renderer and panel host. The first in-scope spawn after this
  * call flips history to available, so the next history refresh lists the new
  * shell, and main holds that spawn's reply until the test releases it: the
  * overlap a slow daemon spawn reply allows.
  */
-async function installSpawnRecoveryRace(electronApp) {
-  await electronApp.evaluate(({ ipcMain }) => {
+async function installSpawnRecoveryRace(electronApp, worktreeId) {
+  await electronApp.evaluate(({ ipcMain }, worktreeId) => {
     const loadChannel = 'terminal:load-worktree-state';
     const spawnChannel = 'terminal:spawn';
     const killChannel = 'terminal:kill';
@@ -313,7 +661,7 @@ async function installSpawnRecoveryRace(electronApp) {
     globalThis.__terminalAddRecoveryRace = fixture;
     const inScope = (request) =>
       request.projectId === 'demo-ts-pnpm-vite' &&
-      request.worktreeId === 'demo-main';
+      request.worktreeId === worktreeId;
     ipcMain.removeHandler(loadChannel);
     ipcMain.handle(loadChannel, async (event, request) => {
       const original = await load(event, request);
@@ -383,7 +731,7 @@ async function installSpawnRecoveryRace(electronApp) {
       fixture.killed.push(request.terminalId);
       return kill(event, request);
     });
-  });
+  }, worktreeId);
 }
 
 /**
@@ -423,7 +771,7 @@ async function releaseSpawnAfterRendererRecovery(electronApp, window) {
 }
 
 /** One binding across the main and auxiliary layouts, and it is in main. */
-async function expectBoundOnceInMainLayout(window, shellId) {
+async function expectBoundOnceInMainLayout(window, shellId, worktreeId) {
   const { bindings } = await window.evaluate(() =>
     window.__canopyPanelTestApi.getTerminalPlacementState(),
   );
@@ -431,7 +779,7 @@ async function expectBoundOnceInMainLayout(window, shellId) {
     bindings
       .filter((binding) => binding.terminalId === shellId)
       .map((binding) => binding.layoutKey),
-  ).toEqual(['demo-ts-pnpm-vite/demo-main']);
+  ).toEqual([`demo-ts-pnpm-vite/${worktreeId}`]);
 }
 
 async function waitForHistoryOutage(electronApp) {
@@ -459,7 +807,10 @@ test('Add Terminal keeps its shell when history recovery publishes it first', as
   const { electronApp, userDataDir, window } = await seedPanelWorktree();
 
   try {
-    await installSpawnRecoveryRace(electronApp);
+    await installSpawnRecoveryRace(
+      electronApp,
+      seededWorktreeIdentity(userDataDir, 'demo-ts-pnpm-vite', 'demo-main').id,
+    );
     await window.evaluate(() => {
       window.__canopyPanelTestApi.collapseGroup('group-terminal', false);
     });
@@ -491,7 +842,11 @@ test('Add Terminal keeps its shell when history recovery publishes it first', as
         .map(() => leaf.groupId),
     );
     expect(bindings).toEqual([DEFAULT_GROUP_IDS.terminal]);
-    await expectBoundOnceInMainLayout(window, shellId);
+    await expectBoundOnceInMainLayout(
+      window,
+      shellId,
+      seededWorktreeIdentity(userDataDir, 'demo-ts-pnpm-vite', 'demo-main').id,
+    );
     await tab.click();
     const pane = window.locator(
       `[data-panel-content-host="panel-terminal-${shellId}"] [data-testid="terminal-pane"]`,
@@ -531,7 +886,10 @@ test('composer command stays in the source layout when history recovery publishe
     await expect(aux.getByTestId('terminal-pane')).toHaveCount(1);
     await expect(window.getByTestId('terminal-pane')).toHaveCount(0);
 
-    await installSpawnRecoveryRace(electronApp);
+    await installSpawnRecoveryRace(
+      electronApp,
+      seededWorktreeIdentity(userDataDir, 'demo-ts-pnpm-vite', 'demo-main').id,
+    );
     await waitForHistoryOutage(electronApp);
 
     const chatPanel = window.locator(
@@ -559,7 +917,11 @@ test('composer command stays in the source layout when history recovery publishe
       .toContain('canopy-composer-recovery-race');
     await expect(aux.getByTestId('terminal-pane')).toHaveCount(1);
     await expectSpawnSurvived(electronApp, shellId);
-    await expectBoundOnceInMainLayout(window, shellId);
+    await expectBoundOnceInMainLayout(
+      window,
+      shellId,
+      seededWorktreeIdentity(userDataDir, 'demo-ts-pnpm-vite', 'demo-main').id,
+    );
   } finally {
     await closeCanopy(electronApp, userDataDir);
   }

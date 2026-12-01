@@ -1,32 +1,43 @@
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { useEffect, useRef, useState, type JSX } from 'react';
-import { emitPreferencesUpdated } from '@/lib/preferences-events';
-import {
-  SettingsRowsGroup,
-  SettingsRowsSection,
-} from '@canopy/ui-shared/components';
+import type { JSX } from 'react';
 import type { HarnessSetupClient } from '@canopy/app-core';
+import type { HarnessAntigravityRuntimeStatus } from '@canopy/protocol/remote-control/harness-setup';
 import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 import {
   AntigravityConnectionRow,
   useAntigravityRuntime,
 } from '@canopy/ui-app/harness-setup';
-import { useModelCatalogStore } from '@/stores/modelCatalogStore';
+import { useAntigravityConnection } from '@/hooks/useAntigravityConnection';
+import { recordAntigravityInstall } from '@/lib/antigravity-settings';
 import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
-import { type InlineFailure } from '@/lib/inline-app-error';
 import { DesktopHarnessSetupHost } from './DesktopHarnessSetupHost';
+import { LabsBadge } from '@canopy/ui-shared/components';
 
 interface GoogleSubscriptionConnectionProps {
-  readonly placement?: 'section' | 'row';
+  /** Antigravity is still a Labs feature: its name takes the Labs badge. */
+  readonly preview?: boolean;
+  /**
+   * What the Providers page read to place this row: the CLI's status and
+   * whether the person withdrew this app's access. The row starts on them,
+   * so it never opens on "Updating…" and then changes its line (Daniil,
+   * 2026-11-26). The page reads the CLI's status for it, once: the row then
+   * never reads it itself, as that read can hash the executable. The
+   * setting the row still reads again.
+   */
+  readonly initial?: {
+    readonly runtime: HarnessAntigravityRuntimeStatus | null;
+    readonly disconnected: boolean;
+  };
 }
 
 /**
  * The shared Antigravity row (`@canopy/ui-app/harness-setup`) with the
  * desktop's connection setting (`googleSubscriptionDisconnected`) and model
- * catalog. The managed CLI line comes from the shared row.
+ * catalog. The managed CLI line comes from the shared row. One provider row
+ * inside the caller's group on Settings, Providers.
  */
 export function GoogleSubscriptionConnection({
-  placement = 'section',
+  preview = false,
+  initial,
 }: GoogleSubscriptionConnectionProps = {}): JSX.Element | null {
   const client = useOptionalCanopyClient()?.harnessSetup?.antigravity;
   if (!client) return null;
@@ -34,7 +45,8 @@ export function GoogleSubscriptionConnection({
     <DesktopHarnessSetupHost>
       <DesktopGoogleSubscriptionConnection
         client={client}
-        placement={placement}
+        preview={preview}
+        initial={initial}
       />
     </DesktopHarnessSetupHost>
   );
@@ -42,109 +54,39 @@ export function GoogleSubscriptionConnection({
 
 function DesktopGoogleSubscriptionConnection({
   client,
-  placement,
+  preview,
+  initial,
 }: {
   readonly client: HarnessSetupClient['antigravity'];
-  readonly placement: 'section' | 'row';
+  readonly preview: boolean;
+  readonly initial: GoogleSubscriptionConnectionProps['initial'];
 }): JSX.Element {
-  const connected = useModelCatalogStore((state) =>
-    Boolean(state.snapshot?.antigravity?.length),
-  );
-  const [signIn, setSignIn] = useState(false);
-  const [disconnected, setDisconnected] = useState(false);
-  const disconnectedRef = useRef(false);
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<InlineFailure | null>(null);
-  useEffect(() => {
-    let current = true;
-    let synced = false;
-    const unsubscribe = window.api.onPreferencesSynced((preferences) => {
-      synced = true;
-      disconnectedRef.current =
-        preferences.googleSubscriptionDisconnected === true;
-      setDisconnected(preferences.googleSubscriptionDisconnected === true);
-    });
-    void window.api
-      .loadPreferences()
-      .then((preferences) => {
-        if (current && !synced) {
-          disconnectedRef.current =
-            preferences.googleSubscriptionDisconnected === true;
-          setDisconnected(preferences.googleSubscriptionDisconnected === true);
-        }
-      })
-      .catch((reason: unknown) => {
-        reportClientAppError(reason);
-        if (current)
-          setError({
-            error:
-              "Couldn't read the Antigravity connection setting. Reopen Settings to try again.",
-          });
-      })
-      .finally(() => {
-        if (current) setLoading(false);
-      });
-    return (): void => {
-      current = false;
-      unsubscribe();
-    };
-  }, []);
-  const refresh = async (): Promise<void> => {
-    setBusy(true);
-    setError(null);
-    try {
-      const snapshot = await window.api.getModelRegistry({ probe: true });
-      useModelCatalogStore.getState().hydrate(snapshot);
-      if (!disconnectedRef.current && !snapshot.antigravity?.length)
-        setError({
-          error:
-            'No Gemini models are available. Check that Antigravity CLI is installed, then sign in with your personal Google account.',
-        });
-    } catch (reason) {
-      reportClientAppError(reason);
-      setError({ error: "Couldn't refresh Antigravity models. Try again." });
-    } finally {
-      setBusy(false);
-    }
-  };
-  const changeConnection = async (disconnect: boolean): Promise<void> => {
-    setBusy(true);
-    setError(null);
-    try {
-      const preferences = await window.api.savePreferences({
-        googleSubscriptionDisconnected: disconnect,
-      });
-      disconnectedRef.current =
-        preferences.googleSubscriptionDisconnected === true;
-      setDisconnected(preferences.googleSubscriptionDisconnected === true);
-      emitPreferencesUpdated(preferences);
-      const snapshot = await window.api.getModelRegistry({
-        probe: !disconnect,
-      });
-      useModelCatalogStore.getState().hydrate(snapshot);
-      if (
-        !disconnect &&
-        !disconnectedRef.current &&
-        !snapshot.antigravity?.length
-      )
-        setSignIn(true);
-    } catch (reason) {
-      reportClientAppError(reason);
-      setError({
-        error: disconnect
-          ? "Couldn't disconnect Antigravity. Try again."
-          : "Couldn't reconnect Antigravity. Try again.",
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
-  const runtime = useAntigravityRuntime(client, { onInstalled: refresh });
-  const row = (
+  const {
+    connected,
+    signInUnknown,
+    disconnected,
+    busy,
+    loading,
+    refresh,
+    changeConnection,
+    signIn,
+    setSignIn,
+    error,
+    refreshWarning,
+  } = useAntigravityConnection(initial?.disconnected);
+  const failure = error ?? refreshWarning;
+  const runtime = useAntigravityRuntime(client, {
+    onInstalled: (connectAfterInstall, status) => {
+      recordAntigravityInstall(status);
+      return refresh(connectAfterInstall);
+    },
+    ...(initial ? { hostStatus: initial.runtime } : {}),
+  });
+  return (
     <AntigravityConnectionRow
       runtime={runtime}
       connected={connected}
+      signInUnknown={signInUnknown}
       disconnected={disconnected}
       busy={busy || loading}
       onDisconnect={(): void => {
@@ -159,20 +101,20 @@ function DesktopGoogleSubscriptionConnection({
       signInOpen={signIn}
       onSignInOpenChange={setSignIn}
       error={
-        error ? (
+        failure ? (
           <DesktopErrorBanner
             errorSource="google-subscription-connection"
-            error={error.error}
+            error={failure.error}
           />
         ) : undefined
       }
+      {...(preview
+        ? {
+            titleBadge: (
+              <LabsBadge data-testid="settings-provider-labs-badge" />
+            ),
+          }
+        : {})}
     />
-  );
-  return placement === 'row' ? (
-    row
-  ) : (
-    <SettingsRowsSection>
-      <SettingsRowsGroup>{row}</SettingsRowsGroup>
-    </SettingsRowsSection>
   );
 }

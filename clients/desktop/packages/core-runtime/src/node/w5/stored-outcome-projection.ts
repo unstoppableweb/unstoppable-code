@@ -126,6 +126,7 @@ function projectRow(
   row: Pick<
     W5WorktreeOutcome,
     | 'id'
+    | 'displayName'
     | 'branchName'
     | 'createdAt'
     | 'label'
@@ -133,7 +134,9 @@ function projectRow(
     | 'setupPhase'
   >,
 ): CoreWorktree {
-  return projectCoreWorktree(context.workspaceId, row);
+  // A stored outcome's `id` is the worktree's ID, its UUID.
+  const { id, ...fields } = row;
+  return projectCoreWorktree(context.workspaceId, { ...fields, uuid: id });
 }
 
 /** The v1 workspace receipt: `{ workspace, clonedRepoIds, scriptActionsOperationId? }`. */

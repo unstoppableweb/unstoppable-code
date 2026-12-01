@@ -1,5 +1,6 @@
 'use client';
 
+import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { Button, ControlButton } from '../primitives/Button';
 import {
   useId,
@@ -172,7 +173,8 @@ export function SidebarItemGroupHeader({
   count: number;
   unitLabel: SidebarItemGroupUnitLabel;
   contentId: string;
-  onToggle: () => void;
+  /** `byKeyboard` is set when the disclosure was activated from the keyboard. */
+  onToggle: (byKeyboard?: boolean) => void;
   onCreate: () => void;
   onMenu: () => void;
   menuRef?: RefObject<HTMLButtonElement | null>;
@@ -191,7 +193,10 @@ export function SidebarItemGroupHeader({
   const label = labelHidden ? countLabel : group.name;
   return (
     <div
-      className={`${headerRest.resting ? '' : 'group/sidebar-item '}relative flex h-7 min-w-0 items-center gap-1 px-1.5 pointer-coarse:h-11`}
+      // The header shows the person's own group name. Click autocapture
+      // copies a clicked button's text, so the mask sits on the header,
+      // which the disclosure button is inside, as a project header's does.
+      className={`${REPLAY_MASK_CLASS} ${headerRest.resting ? '' : 'group/sidebar-item '}relative flex h-7 min-w-0 items-center gap-1 px-1.5 pointer-coarse:h-11`}
       data-sidebar-header-resting={headerRest.resting || undefined}
       onPointerEnter={headerRest.onPointerEnter}
       onPointerMove={headerRest.onPointerMove}
@@ -206,7 +211,7 @@ export function SidebarItemGroupHeader({
         open={!group.collapsed}
         bodyId={contentId}
         onClick={(event): void => {
-          onToggle();
+          onToggle(event.detail === 0);
           if (event.detail > 0) event.currentTarget.blur();
         }}
         {...activatorProps}
@@ -217,7 +222,8 @@ export function SidebarItemGroupHeader({
         </span>
         <span
           id={`${contentId}-label`}
-          className={labelHidden ? 'sr-only' : 'truncate'}
+          // A group's name is the person's own: replay masks it, and its title.
+          className={`${REPLAY_MASK_CLASS} ${labelHidden ? 'sr-only' : 'truncate'}`}
           title={labelHidden ? undefined : group.name}
         >
           {labelHidden ? `${group.name}, ${countLabel}` : label}
@@ -227,7 +233,8 @@ export function SidebarItemGroupHeader({
             className={`ml-auto inline-flex shrink-0 items-center gap-1 ${!readOnly ? 'group-hover/sidebar-item:hidden group-focus-within/sidebar-item:hidden' : ''}`}
           >
             {status && (
-              <span className="inline-flex h-6 w-6 items-center justify-center">
+              // A status that shows nothing right now takes no room.
+              <span className="inline-flex h-6 w-6 items-center justify-center empty:hidden">
                 {status}
               </span>
             )}
@@ -730,6 +737,8 @@ export function SidebarItemGroup({
   const headerRef = useRef<HTMLButtonElement | null>(null);
   const toggleRef = useRef<HTMLButtonElement | null>(null);
   const toggleFocusPending = useRef(false);
+  // A keyboard expand that hides the header hands focus to the rail.
+  const railFocusPending = useRef(false);
   const railAnchorRef = useRef<HTMLSpanElement | null>(null);
   const [menu, setMenu] = useState<'header' | 'rail' | null>(null);
   const [editor, setEditor] = useState<'header' | 'rail' | null>(null);
@@ -753,6 +762,19 @@ export function SidebarItemGroup({
       focusTarget.focus({ preventScroll: true });
   }, [editor, group.name, returnFocusRef]);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  // An expanded group whose label is hidden has no header, so its rail is
+  // the one control that collapses it again: a list that doesn't drag gives
+  // it no activator, so it takes focus here instead.
+  const headerHidden =
+    group.labelHidden === true && count > 0 && !group.collapsed;
+  useLayoutEffect((): void => {
+    if (!railFocusPending.current) return;
+    railFocusPending.current = false;
+    if (headerHidden)
+      rootRef.current
+        ?.querySelector<HTMLElement>('[data-testid="sidebar-item-group-rail"]')
+        ?.focus();
+  }, [group.collapsed, headerHidden]);
   // Viewport top of a stuck (sticky) header when a collapse was requested.
   const stuckHeaderTop = useRef<number | null>(null);
   const toggle = (): void => {
@@ -797,12 +819,23 @@ export function SidebarItemGroup({
     <div
       ref={rootRef}
       role="group"
-      aria-labelledby={group.labelHidden ? undefined : `${contentId}-label`}
-      aria-label={group.labelHidden ? `${group.name} group` : undefined}
+      aria-labelledby={
+        group.labelHidden ? `${contentId}-name` : `${contentId}-label`
+      }
       className="relative flex flex-col gap-px py-1"
       data-sidebar-item-group-id={group.id}
       data-testid={`sidebar-item-group-${group.id}`}
     >
+      {group.labelHidden && (
+        // The hidden label's name, kept out of replay: an aria-label
+        // attribute would carry it unmasked.
+        <span
+          id={`${contentId}-name`}
+          className={`${REPLAY_MASK_CLASS} sr-only`}
+        >
+          {`${group.name} group`}
+        </span>
+      )}
       <span
         ref={railAnchorRef}
         aria-hidden="true"
@@ -814,7 +847,9 @@ export function SidebarItemGroup({
         collapsed={group.collapsed}
         expanded={menu !== null || editor !== null}
         onToggle={toggle}
-        activatorProps={activatorProps}
+        activatorProps={
+          activatorProps ?? (headerHidden ? { tabIndex: 0 } : undefined)
+        }
         onContextMenu={(event): void => {
           event.preventDefault();
           const root = rootRef.current;
@@ -832,7 +867,10 @@ export function SidebarItemGroup({
         count={count}
         unitLabel={unitLabel}
         contentId={contentId}
-        onToggle={toggle}
+        onToggle={(byKeyboard): void => {
+          railFocusPending.current = byKeyboard === true;
+          toggle();
+        }}
         onCreate={actions.onCreate}
         canCreate={canCreate}
         onMenu={(): void => setMenu('header')}

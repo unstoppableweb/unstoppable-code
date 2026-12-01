@@ -18,6 +18,7 @@ import {
   PAIRED_COMPUTER_ID_CHANNELS,
   PAIRED_COMPUTER_ID_OPAQUE_FIELDS,
 } from '../../../shared/paired-computer-target';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { onIpcMessage, registerIpcHandler } from '../register';
 
 type Invoke = (event: unknown, ...args: unknown[]) => unknown;
@@ -235,6 +236,33 @@ describe('main refuses paired computer ids (CAN-8065)', () => {
       expect(handler).toHaveBeenCalledWith(...local);
     },
   );
+
+  // CAN-8345: the main window's plugin edits reach chat:update-plugins
+  // only through saveChatPluginSelections, which refuses a paired chat
+  // first. A call that missed it still writes nothing here.
+  it("refuses a paired chat's plugin selections on chat:update-plugins and writes nothing", async () => {
+    const write = jest.fn<string, unknown[]>(() => 'saved');
+    registerIpcHandler(IPC_CHANNELS.chatUpdatePlugins, (_event, ...args) =>
+      write(...args),
+    );
+    const request = (
+      address: (localId: string) => string,
+    ): Record<string, unknown> => ({
+      projectId: address('proj-1'),
+      worktreeId: address('wt-1'),
+      chatId: address('chat-1'),
+      pluginSelections: { collectionIds: [], skillRefs: [], pluginRefs: [] },
+    });
+    await expect(
+      invoke(IPC_CHANNELS.chatUpdatePlugins, request(paired)),
+    ).rejects.toThrow();
+    expect(write).not.toHaveBeenCalled();
+    const local = request((localId) => localId);
+    await expect(invoke(IPC_CHANNELS.chatUpdatePlugins, local)).resolves.toBe(
+      'saved',
+    );
+    expect(write).toHaveBeenCalledWith(local);
+  });
 
   it('refuses a paired id anywhere in a request, or as an argument', async () => {
     const handler = jest.fn<string, unknown[]>(() => 'served');

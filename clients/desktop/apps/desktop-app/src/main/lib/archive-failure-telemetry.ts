@@ -1,3 +1,4 @@
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import {
   archiveErrorWithFrames,
   restoredArchiveErrorFrames,
@@ -244,9 +245,10 @@ export async function withArchiveFailureTelemetry<T>(
             // Slots outlive completed operations and can belong to a reused ID.
             if (candidate?.createdAt && candidate.state !== 'completed') {
               let createdAt = addressed.expectedCreatedAt;
+              const addressedWorktreeId = addressed.worktreeId;
               if (
                 createdAt === undefined &&
-                addressed.worktreeId !== undefined
+                addressedWorktreeId !== undefined
               ) {
                 const { readWorkspaceWorktreesUnlocked } =
                   await import('./workspace-persistence');
@@ -254,8 +256,8 @@ export async function withArchiveFailureTelemetry<T>(
                 const list = await readWorkspaceWorktreesUnlocked(
                   addressed.workspaceId,
                 ).catch(() => null);
-                const rows = list?.worktrees.filter(
-                  (row) => row.id === addressed.worktreeId,
+                const rows = list?.worktrees.filter((row) =>
+                  isSavedReferenceOfWorktreeRow(row, addressedWorktreeId),
                 );
                 if (list?.authority === 'ok' && rows?.length === 1)
                   createdAt = rows[0]?.createdAt;

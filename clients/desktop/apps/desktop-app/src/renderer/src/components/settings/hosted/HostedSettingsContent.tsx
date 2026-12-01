@@ -32,6 +32,9 @@ import { useDeviceAiGatewaySettingsAvailable } from '@/hooks/useDeviceAiGatewayS
 // Imported here, inside the hosted content chunk, so the device sections
 // load with hosted pages rather than with the overlay.
 import { AccountDeviceSettings } from './AccountDeviceSettings';
+import { DesktopAccountDeviceSlotsProvider } from './DesktopAccountDeviceSlots';
+import { DesktopIntegrationsDeviceSlotsProvider } from './DesktopIntegrationsDeviceSlots';
+import { DesktopNotificationsDeviceSlotsProvider } from './DesktopNotificationsDeviceSlots';
 import { DeviceAiGatewayPage } from './DeviceAiGatewayPage';
 import { HostedSettingsHostFailureNotice } from './HostedSettingsHostFailureNotice';
 import { useHostedSettingsAccount } from './desktop-settings-host-context';
@@ -65,9 +68,8 @@ function openOrganizations(): void {
 }
 
 /**
- * Signed out, the sign-in is the "Signed in on this computer" card on the
- * hosted Account page, so the signed-out state's Sign in goes there and
- * never leaves the app.
+ * Signed out, the hosted Account page is the sign-in, so the signed-out
+ * state's Sign in goes there and never leaves the app.
  */
 function openAccountSignIn(): void {
   useNavigationStore
@@ -76,12 +78,31 @@ function openAccountSignIn(): void {
 }
 
 /**
- * Account pages whose "On this computer" sections always render, so signed
- * out they show only those sections. Public profile's section is flag-gated
- * and the rest have none, so those keep the signed-out state.
+ * What signing in gives on an account page, for its signed-out state. A page
+ * without a line of its own says the account-wide one.
+ */
+const SIGNED_OUT_MESSAGES: Partial<
+  Readonly<Record<AccountSettingsPage, string>>
+> = {
+  profile: 'Sign in to set up your public profile.',
+  billing: 'Sign in to see your credits, payment methods and invoices.',
+  digests: 'Sign in to choose the digests you get.',
+};
+
+/**
+ * Account pages whose device sections always render, so signed out they show
+ * only those sections: the Account page is then the sign-in itself, and
+ * Notifications and Connections keep this computer's own rows. The rest keep
+ * the signed-out state and nothing under it.
  */
 const SIGNED_OUT_DEVICE_PAGES: ReadonlySet<AccountSettingsPage> =
-  new Set<AccountSettingsPage>(['account', 'notifications', 'integrations']);
+  new Set<AccountSettingsPage>([
+    'account',
+    // The Account page opened at Sign-in: the same sign-in row leads it.
+    'security',
+    'notifications',
+    'integrations',
+  ]);
 
 type AccountScopeShellState =
   | 'loading'
@@ -101,10 +122,16 @@ type AccountScopeShellState =
 function AccountScopeShell({
   route,
   state,
+  titleHidden = false,
   children,
 }: {
   readonly route: AccountSettingsRoute;
   readonly state: AccountScopeShellState;
+  /**
+   * The page is its signed-out state alone: no visible title over it, so the
+   * state sits where the Account page's sign-in does (Daniil, 2026-11-26).
+   */
+  readonly titleHidden?: boolean;
   readonly children?: ReactNode;
 }): JSX.Element {
   const pageKey = hostedSettingsPageKey(route);
@@ -122,11 +149,26 @@ function AccountScopeShell({
       data-hosted-settings-state={state === 'ready' ? undefined : state}
       data-hosted-settings-page={pageKey}
     >
-      <AccountSettingsFrame
-        after={<AccountDeviceSettings page={route.page} hostState={state} />}
-      >
-        {children}
-      </AccountSettingsFrame>
+      {/* This computer's rows inside the shared pages (Switch account,
+          Personal projects, the usage limit choice); the region after the
+          page shows them while the page does not. */}
+      <DesktopAccountDeviceSlotsProvider>
+        {/* Connections: this computer's GitHub rows in the GitHub card. */}
+        <DesktopIntegrationsDeviceSlotsProvider>
+          {/* Notifications: this computer's places and sounds in the
+              shared page's rows. */}
+          <DesktopNotificationsDeviceSlotsProvider>
+            <AccountSettingsFrame
+              titleHidden={titleHidden}
+              after={
+                <AccountDeviceSettings page={route.page} hostState={state} />
+              }
+            >
+              {children}
+            </AccountSettingsFrame>
+          </DesktopNotificationsDeviceSlotsProvider>
+        </DesktopIntegrationsDeviceSlotsProvider>
+      </DesktopAccountDeviceSlotsProvider>
     </div>
   );
 }
@@ -283,8 +325,15 @@ function SignedInHostedSettingsContent({
       bootstrap.data !== null &&
       accountRoute.page === 'integrations' &&
       !bootstrap.data.account.integrationsEnabled;
-    const state: AccountScopeShellState =
-      errorState !== null
+    // The server refused this computer's sign-in: the Account page's
+    // sign-in row is then the one Sign in, the same as signed out, instead
+    // of a second prompt above it.
+    const serverSignedOut =
+      blockingError?.code === 'unauthenticated' &&
+      (accountRoute.page === 'account' || accountRoute.page === 'security');
+    const state: AccountScopeShellState = serverSignedOut
+      ? 'signed_out'
+      : errorState !== null
         ? 'error'
         : loading
           ? 'loading'
@@ -369,16 +418,24 @@ export function HostedSettingsContent({
         />
       );
     // Where this computer's sections fill the page, they lead it with no
-    // sign-in prompt (the Account device card is the sign-in). Pages with
-    // nothing on this computer keep the prompt rather than render empty.
+    // sign-in prompt (the Account page is the sign-in). Pages with nothing
+    // on this computer say what signing in gives there, and their Sign in
+    // opens the Account page.
+    const deviceGateway = route.page === 'ai-gateway' && aiGatewayEnabled;
+    const deviceSections = SIGNED_OUT_DEVICE_PAGES.has(route.page);
     return (
-      <AccountScopeShell route={route} state="signed_out">
-        {route.page === 'ai-gateway' && aiGatewayEnabled ? (
+      <AccountScopeShell
+        route={route}
+        state="signed_out"
+        titleHidden={!deviceGateway && !deviceSections}
+      >
+        {deviceGateway ? (
           <DeviceAiGatewayPage />
-        ) : SIGNED_OUT_DEVICE_PAGES.has(route.page) ? null : (
+        ) : deviceSections ? null : (
           <HostedSettingsErrorState
             code="signed_out"
             onSignIn={openAccountSignIn}
+            signedOutMessage={SIGNED_OUT_MESSAGES[route.page]}
           />
         )}
       </AccountScopeShell>

@@ -10,6 +10,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { getDesktopChatWaits } from '../chat-waits/desktop-chat-waits';
 import { getDesktopApprovalBroker } from './approval-broker';
+import { sameApprovalRuleTarget } from './approval-decision-validation';
 
 // Pending tool approvals are owned by the core approval broker (CAN-4129).
 // These adapters keep the names the IPC handlers, the approval session and
@@ -75,6 +76,11 @@ export interface ApprovalResponder {
   readonly id: string;
   /** The sender and the window it acts for (`approvalOwnersFor`). */
   readonly owners: readonly object[];
+  /**
+   * A remote controller's bridge answers (CAN-7865): it settles only a
+   * chat's approval, with the rule the host builds (`remoteDecision`).
+   */
+  readonly remote?: boolean;
 }
 
 // One-use secret consumers stay out of the replayable card presentation.
@@ -108,6 +114,41 @@ function isSecretInputAllow(
     decision.behavior === 'allow' &&
     pendingView(requestId)?.presentation.secretInput !== undefined
   );
+}
+
+/**
+ * What a remote controller's answer may settle (CAN-7865), or null to refuse
+ * it. Only an approval that belongs to a chat: a non-chat prompt, such as a
+ * cloud MCP server's reach-back, is answered only on this computer. Never a
+ * project or global rule, and a session rule is built from the request
+ * itself: a target the caller sends must name the same thing, and a request
+ * with no rule to offer refuses it. A secret prompt only fails closed: a
+ * Deny once, never an Allow or a rule.
+ */
+function remoteDecision(
+  requestId: string,
+  decision: ApprovalPromptDecision,
+): ApprovalPromptDecision | null {
+  if (decision.scope === 'project' || decision.scope === 'global') return null;
+  const request = pendingView(requestId)?.presentation;
+  // Settled already: the broker only replays this responder's own accepted
+  // answer and settles nothing, so a retry gets its earlier result.
+  if (!request) return decision;
+  if (request.surface === 'non-chat') return null;
+  if (
+    request.secretInput !== undefined &&
+    (decision.behavior !== 'deny' || decision.scope !== 'once')
+  )
+    return null;
+  if (decision.scope === 'once') return decision;
+  const target = request.suggestedTarget;
+  if (
+    target === undefined ||
+    (decision.target !== undefined &&
+      !sameApprovalRuleTarget(decision.target, target))
+  )
+    return null;
+  return { ...decision, target };
 }
 
 /** Open requests these owners may answer, each with its current policy revision. */
@@ -149,6 +190,9 @@ export function resolveApproval(
 ): boolean {
   // A secret-input card is allowed only with its secret.
   if (isSecretInputAllow(requestId, decision)) return false;
+  const settled =
+    responder.remote === true ? remoteDecision(requestId, decision) : decision;
+  if (settled === null) return false;
   return (
     getDesktopApprovalBroker().respond({
       requestId,
@@ -156,7 +200,7 @@ export function resolveApproval(
       responderId: responder.id,
       responder: responder.owners,
       policyRevision: policyRevision ?? null,
-      decision,
+      decision: settled,
     }).status !== 'refused'
   );
 }

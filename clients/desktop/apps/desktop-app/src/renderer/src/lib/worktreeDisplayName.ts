@@ -5,7 +5,8 @@ import {
 
 export function getWorktreeBranchDisplayName(params: {
   rawBranch: string;
-  worktreeId: string;
+  /** The worktree's generated name (`worktreeNameOf(row)`), not its ID. */
+  worktreeName: string;
   hasMultipleBranches: boolean;
   getBranchDisplayName: (branchName: string) => string;
   /** Name for a generated default branch; defaults to "New Task". */
@@ -15,7 +16,7 @@ export function getWorktreeBranchDisplayName(params: {
     return params.rawBranch;
   }
 
-  if (isDefaultWorktreeBranchName(params.rawBranch, params.worktreeId)) {
+  if (isDefaultWorktreeBranchName(params.rawBranch, params.worktreeName)) {
     return params.defaultDisplayName ?? DEFAULT_WORKTREE_DISPLAY_NAME;
   }
 

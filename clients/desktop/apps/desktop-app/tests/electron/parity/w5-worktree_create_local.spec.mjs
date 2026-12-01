@@ -90,14 +90,16 @@ function createWorktree(window, request) {
 
 function rowSummaries() {
   return readWorktreeRows(userDataDir, PROJECT_ID).map((row) => ({
-    id: row.id,
+    id: row.uuid,
+    name: row.displayName,
     branchName: row.branchName,
     setupPhase: row.setupPhase,
   }));
 }
 
-function checkout(worktreeId) {
-  return checkoutPath(userDataDir, PROJECT_ID, worktreeId);
+/** A worktree's checkout, which is named by its display name. */
+function checkout(worktreeName) {
+  return checkoutPath(userDataDir, PROJECT_ID, worktreeName);
 }
 
 async function waitForReadyRows(expectedIds) {
@@ -123,7 +125,7 @@ async function waitForRecoveryRequiredRow(response) {
     .poll(
       () =>
         readWorktreeRows(userDataDir, PROJECT_ID).map((row) => ({
-          id: row.id,
+          id: row.uuid,
           branchName: row.branchName,
           setupPhase: row.setupPhase,
           state: row.creation?.state,
@@ -156,8 +158,10 @@ test('worktree_create_local/normal: worktree:create commits a git-pending row fi
       trackedBaseBranch: 'main',
       setupPhase: 'git-pending',
     });
-    // Default branch: `<worktree id>-<epoch ms>`.
-    expect(response.branchName).toMatch(new RegExp(`^${response.id}-\\d+$`));
+    // Default branch: `<worktree name>-<epoch ms>`.
+    expect(response.branchName).toMatch(
+      new RegExp(`^${response.displayName}-\\d+$`),
+    );
     // The row is durable before the response; the checkout may still be running.
     expect(rowSummaries()).toEqual([
       expect.objectContaining({
@@ -168,16 +172,19 @@ test('worktree_create_local/normal: worktree:create commits a git-pending row fi
 
     await waitForReadyRows([response.id]);
     expect(readWorktreeRows(userDataDir, PROJECT_ID)[0]).toMatchObject({
-      id: response.id,
+      uuid: response.id,
+      displayName: response.displayName,
       createdAt: response.createdAt,
       trackedBaseBranch: 'main',
     });
-    expect(registeredWorktreePaths(repoPath)).toEqual([checkout(response.id)]);
-    expect(git(checkout(response.id), ['rev-parse', 'HEAD'])).toBe(
+    expect(registeredWorktreePaths(repoPath)).toEqual([
+      checkout(response.displayName),
+    ]);
+    expect(git(checkout(response.displayName), ['rev-parse', 'HEAD'])).toBe(
       git(repoPath, ['rev-parse', 'main']),
     );
     expect(
-      git(checkout(response.id), ['symbolic-ref', '--short', 'HEAD']),
+      git(checkout(response.displayName), ['symbolic-ref', '--short', 'HEAD']),
     ).toBe(response.branchName);
   } finally {
     await closeCanopy(launched.electronApp, userDataDir);
@@ -228,13 +235,13 @@ test('worktree_create_local/normal: workspace:create-worktree checks out the sou
       .poll(
         () =>
           readWorktreeRows(userDataDir, workspaceId).map((row) => [
-            row.id,
+            row.uuid,
             row.setupPhase,
           ]),
         { timeout: 30_000 },
       )
       .toEqual([[response.id, 'git-ready']]);
-    const root = checkoutPath(userDataDir, workspaceId, response.id);
+    const root = checkoutPath(userDataDir, workspaceId, response.displayName);
     expect(existsSync(path.join(root, 'canopy.json'))).toBe(true);
     expect(existsSync(path.join(root, 'repos', 'child', '.git'))).toBe(true);
   } finally {
@@ -262,7 +269,7 @@ test('worktree_create_local/normal: workspace:create-worktree on a source repo t
       .poll(
         () =>
           readWorktreeRows(userDataDir, workspaceId).map((row) => ({
-            id: row.id,
+            id: row.uuid,
             setupPhase: row.setupPhase,
             state: row.creation?.state,
             phase: row.creation?.phase,
@@ -277,7 +284,7 @@ test('worktree_create_local/normal: workspace:create-worktree on a source repo t
           phase: 'source-root-repair',
         },
       ]);
-    const root = checkoutPath(userDataDir, workspaceId, response.id);
+    const root = checkoutPath(userDataDir, workspaceId, response.displayName);
     expect(existsSync(path.join(root, 'canopy.json'))).toBe(true);
     expect(existsSync(path.join(root, 'repos'))).toBe(false);
   } finally {
@@ -306,7 +313,11 @@ test('worktree_create_local/idempotent_retry: replaying a request creates a seco
     expect(first.branchName).not.toBe(second.branchName);
     expect(retry).toContain('Branch name "feature-x" is already in use');
     expect(registeredWorktreePaths(repoPath)).toEqual(
-      [checkout(first.id), checkout(second.id), checkout(named.id)].sort(),
+      [
+        checkout(first.displayName),
+        checkout(second.displayName),
+        checkout(named.displayName),
+      ].sort(),
     );
   } finally {
     await closeCanopy(launched.electronApp, userDataDir);
@@ -325,14 +336,14 @@ test('worktree_create_local/concurrent_client: two parallel app creates serializ
 
     expect(left.id).not.toBe(right.id);
     expect(registeredWorktreePaths(repoPath)).toEqual(
-      [checkout(left.id), checkout(right.id)].sort(),
+      [checkout(left.displayName), checkout(right.displayName)].sort(),
     );
-    expect(git(checkout(left.id), ['symbolic-ref', '--short', 'HEAD'])).toBe(
-      'left',
-    );
-    expect(git(checkout(right.id), ['symbolic-ref', '--short', 'HEAD'])).toBe(
-      'right',
-    );
+    expect(
+      git(checkout(left.displayName), ['symbolic-ref', '--short', 'HEAD']),
+    ).toBe('left');
+    expect(
+      git(checkout(right.displayName), ['symbolic-ref', '--short', 'HEAD']),
+    ).toBe('right');
   } finally {
     await closeCanopy(launched.electronApp, userDataDir);
   }
@@ -361,9 +372,16 @@ test('worktree_create_local/concurrent_client: of two parallel app creates of on
     await waitForReadyRows([winner.id]);
 
     expect(rowSummaries()).toEqual([
-      { id: winner.id, branchName: 'race', setupPhase: 'git-ready' },
+      {
+        id: winner.id,
+        name: winner.displayName,
+        branchName: 'race',
+        setupPhase: 'git-ready',
+      },
     ]);
-    expect(registeredWorktreePaths(repoPath)).toEqual([checkout(winner.id)]);
+    expect(registeredWorktreePaths(repoPath)).toEqual([
+      checkout(winner.displayName),
+    ]);
   } finally {
     await closeCanopy(launched.electronApp, userDataDir);
   }
@@ -400,13 +418,13 @@ test('worktree_create_local/concurrent_client: a CLI create that read the list b
     const result = await cli;
 
     expect(result.code).toBe(0);
-    expect(rowSummaries().map((row) => row.id)).toEqual([
+    expect(rowSummaries().map((row) => row.name)).toEqual([
       'from-cli',
-      appCreated.id,
+      appCreated.displayName,
     ]);
     // Publication rereads after Git; both acknowledged checkouts stay tracked.
     expect(registeredWorktreePaths(repoPath)).toEqual(
-      [checkout(appCreated.id), checkout('from-cli')].sort(),
+      [checkout(appCreated.displayName), checkout('from-cli')].sort(),
     );
     const listed = await runCli(userDataDir, [
       'workspace',
@@ -420,7 +438,7 @@ test('worktree_create_local/concurrent_client: a CLI create that read the list b
         .split(/\r?\n/)
         .filter(Boolean)
         .map((row) => row.split('\t')[0]),
-    ).toEqual(['from-cli', appCreated.id]);
+    ).toEqual(['from-cli', appCreated.displayName]);
   } finally {
     await closeCanopy(launched.electronApp, userDataDir);
   }
@@ -445,7 +463,12 @@ async function interruptHeldCreate(interrupt) {
       .poll(() => heldGitCommandCount(gateDir), { timeout: 30_000 })
       .toBe(1);
     expect(rowSummaries()).toEqual([
-      { id: response.id, branchName: 'held', setupPhase: 'git-pending' },
+      {
+        id: response.id,
+        name: response.displayName,
+        branchName: 'held',
+        setupPhase: 'git-pending',
+      },
     ]);
   } catch (error) {
     // The interrupt never ran, so this helper still owns the app. The close
@@ -462,9 +485,14 @@ async function interruptHeldCreate(interrupt) {
   try {
     // Row-first: the reservation is durable, the checkout never started.
     expect(rowSummaries()).toEqual([
-      { id: response.id, branchName: 'held', setupPhase: 'git-pending' },
+      {
+        id: response.id,
+        name: response.displayName,
+        branchName: 'held',
+        setupPhase: 'git-pending',
+      },
     ]);
-    expect(existsSync(checkout(response.id))).toBe(false);
+    expect(existsSync(checkout(response.displayName))).toBe(false);
   } finally {
     releaseGitGate(gateDir);
   }
@@ -486,7 +514,7 @@ test('worktree_create_local/graceful_shutdown: a quit while git worktree add is 
     launched = await launchW5App({ userDataDir });
     await waitForRecoveryRequiredRow(response);
 
-    expect(existsSync(checkout(response.id))).toBe(false);
+    expect(existsSync(checkout(response.displayName))).toBe(false);
     expect(registeredWorktreePaths(repoPath)).toEqual([]);
   } finally {
     if (launched) await closeCanopy(launched.electronApp, userDataDir);
@@ -506,7 +534,7 @@ test('worktree_create_local/crash_restart: SIGKILL while git worktree add is hel
     launched = await launchW5App({ userDataDir });
     await waitForRecoveryRequiredRow(response);
 
-    expect(existsSync(checkout(response.id))).toBe(false);
+    expect(existsSync(checkout(response.displayName))).toBe(false);
     expect(registeredWorktreePaths(repoPath)).toEqual([]);
   } finally {
     if (launched) await closeCanopy(launched.electronApp, userDataDir);
@@ -554,7 +582,9 @@ test('worktree_create_local/crash_restart: next launch promotes a git-pending ro
     .poll(() => rowSummaries(), { timeout: 30_000 })
     .toEqual([
       {
-        id: 'pending-with-checkout',
+        // A version 1 row reads with a derived UUID and its old ID as name.
+        id: expect.any(String),
+        name: 'pending-with-checkout',
         branchName: 'pending-with-checkout',
         setupPhase: 'git-ready',
       },
@@ -563,7 +593,7 @@ test('worktree_create_local/crash_restart: next launch promotes a git-pending ro
     const { items } = await window.api.loadProjects();
     return items
       .find((item) => item.id === projectId)
-      ?.worktrees.map((row) => row.id);
+      ?.worktrees.map((row) => row.displayName);
   }, PROJECT_ID);
   expect(listed).toEqual(['pending-with-checkout']);
   // The checkout with no row stays on disk and registered, reported nowhere.
@@ -596,9 +626,11 @@ test('worktree_create_local/client_disconnect: a renderer reload while git workt
     releaseGitGate(gateDir);
 
     await waitForReadyRows([response.id]);
-    expect(registeredWorktreePaths(repoPath)).toEqual([checkout(response.id)]);
+    expect(registeredWorktreePaths(repoPath)).toEqual([
+      checkout(response.displayName),
+    ]);
     expect(
-      git(checkout(response.id), ['symbolic-ref', '--short', 'HEAD']),
+      git(checkout(response.displayName), ['symbolic-ref', '--short', 'HEAD']),
     ).toBe('after-reload');
   } finally {
     await closeCanopy(launched.electronApp, userDataDir);

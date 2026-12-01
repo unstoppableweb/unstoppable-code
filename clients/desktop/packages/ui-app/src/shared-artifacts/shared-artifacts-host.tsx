@@ -13,6 +13,29 @@ export interface SharedArtifactViewer {
   readonly signedIn: boolean;
   readonly userId?: string;
   readonly organizationIds: readonly string[];
+  /** The signed-in person's name and photo, for the viewer's avatar. */
+  readonly name?: string;
+  readonly image?: string | null;
+}
+
+/**
+ * The viewer page's own chrome (CAN-8229), for a host that shows the viewer
+ * as a whole page: the home link and the active brand's name and mark.
+ * Absent: the viewer shows no home link, no "Made with" footer and leaves
+ * the document title alone.
+ */
+export interface SharedArtifactChromeHost {
+  /** The host's home page, for the brand mark and the "Made with" link. */
+  readonly homeHref: string;
+  /** The active brand's display name. */
+  readonly brandName: string;
+  /** The active brand's logo as inline SVG markup. */
+  readonly brandLogoSvg: string;
+  /**
+   * Names the page after the artifact once it has loaded; null puts the
+   * host's own title back. Link unfurls never see it.
+   */
+  readonly setDocumentTitle: (title: string | null) => void;
 }
 
 /** How HTML and SVG artifacts reach the agent-visual sandbox. */
@@ -26,6 +49,26 @@ export interface SharedArtifactFrameHost {
    * or referrer.
    */
   readonly openLink: (url: string) => void;
+}
+
+/** A page of a site artifact: `path` null is the entry page (CAN-8079). */
+export interface SharedArtifactSiteLocation {
+  /** A normalized site-relative page path, or null for `index.html`. */
+  readonly path: string | null;
+  /** The decoded fragment to scroll to, or null. */
+  readonly fragment: string | null;
+}
+
+/**
+ * Where a site artifact's viewer is, owned by a host with addresses (the web
+ * page keeps it in its history). The viewer only reads it and asks for a
+ * move, never touching history itself; without the port it keeps the page in
+ * its own state. A page path given for an artifact that isn't a site shows
+ * the page-not-found state.
+ */
+export interface SharedArtifactSitePageHost extends SharedArtifactSiteLocation {
+  /** Moves to `target` as a new history entry. */
+  readonly navigate: (target: SharedArtifactSiteLocation) => void;
 }
 
 /** The account ports `ShareResourceDialog` needs, for a signed-in manager. */
@@ -57,12 +100,17 @@ export interface SharedArtifactsHost {
   readonly copyText: (text: string) => Promise<boolean>;
   /**
    * The sign-in page that returns to `returnPath`. Receives only a path
-   * built by `sharedArtifactSharePath` from a validated id, and encodes it.
+   * built by `sharedArtifactSharePath` or `sharedArtifactSitePagePath` from a
+   * validated id and page path, and encodes it.
    */
   readonly signInHref: (returnPath: string) => string;
   readonly openArtifact: (artifactId: string) => void;
   /** Absent: the share controls are not offered on this host. */
   readonly share?: SharedArtifactShareHost;
+  /** Absent: a site's current page lives in the viewer's own state. */
+  readonly sitePage?: SharedArtifactSitePageHost;
+  /** Absent: the viewer is mounted inside the host's own chrome. */
+  readonly chrome?: SharedArtifactChromeHost;
 }
 
 const SharedArtifactsHostContext = createContext<SharedArtifactsHost | null>(

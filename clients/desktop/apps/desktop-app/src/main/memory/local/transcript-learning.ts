@@ -26,7 +26,7 @@ import {
 } from '@canopy/desktop-shared/lib/structured-helper-query';
 import { localMemoryStore } from './memory-store';
 import { resolveLocalMemoryRunModel } from './helper-model';
-import { resolveLocalMemoryPolicy } from './policy';
+import { resolveChatLearningPolicy } from './transcript-learning-policy';
 import { resolveLocalMemoryScope } from './scope-resolver';
 import {
   chatLearningEnabled,
@@ -61,6 +61,18 @@ export function chatsAreIdle(): boolean {
 
 export { collectChatEvidence } from './transcript-learning-evidence';
 
+function learningWorkspaceId(
+  scope: LocalMemoryScopeRequest,
+): string | undefined {
+  switch (scope.scope) {
+    case 'user':
+    case 'bot':
+      return undefined;
+    case 'workspace':
+      return scope.workspaceId;
+  }
+}
+
 async function turnStillAllowed(
   turn: LearningTurn,
   scope: LocalMemoryScopeRequest,
@@ -73,7 +85,7 @@ async function turnStillAllowed(
       resolved.signedInAccountId !== turn.accountId)
   )
     return false;
-  const policy = await resolveLocalMemoryPolicy(turn);
+  const policy = await resolveChatLearningPolicy(turn);
   const current = resolveLocalMemoryScope(scope);
   if (
     current.dir !== resolved.dir ||
@@ -81,13 +93,18 @@ async function turnStillAllowed(
     chatLearningAccountId() !== turn.accountId
   )
     return false;
-  if (scope.scope === 'user')
-    return policy.kind === 'unscoped' && turn.owner === undefined;
-  return (
-    policy.kind === 'scoped' &&
-    policy.workspaceId === scope.workspaceId &&
-    JSON.stringify(policy.owner) === JSON.stringify(turn.owner)
-  );
+  switch (scope.scope) {
+    case 'user':
+      return policy.kind === 'unscoped' && turn.owner === undefined;
+    case 'workspace':
+      return (
+        policy.kind === 'scoped' &&
+        policy.workspaceId === scope.workspaceId &&
+        JSON.stringify(policy.owner) === JSON.stringify(turn.owner)
+      );
+    case 'bot':
+      return false;
+  }
 }
 
 function sameChat(left: LearningChatRef, right: LearningChatRef): boolean {
@@ -196,6 +213,7 @@ export async function learnFromChats(
   signal?: AbortSignal,
 ): Promise<ChatLearningResult> {
   const skipped: ChatLearningResult = { status: 'skipped', notes: 0 };
+  if (scope.scope === 'bot') return skipped;
   if (!isChatLearningFlagEnabled()) return skipped;
   const accountId = chatLearningAccountId();
   if (accountId === undefined) return skipped;
@@ -259,7 +277,7 @@ export async function learnFromChats(
       : { kind: 'personal' };
     const run = await resolveLocalMemoryRunModel(
       await readPreferencesFile(),
-      scope.scope === 'workspace' ? scope.workspaceId : undefined,
+      learningWorkspaceId(scope),
       { workOwner },
     );
     if ('refusal' in run || !(await mayContinue())) return skipped;
@@ -317,8 +335,7 @@ export async function learnFromChats(
         kind: 'local-memory-consolidation',
         label: 'Learn from chats',
         scopeDir: key,
-        workspaceId:
-          scope.scope === 'workspace' ? scope.workspaceId : undefined,
+        workspaceId: learningWorkspaceId(scope),
         workOwner,
         helperModel: run.helperModel,
         systemPrompt: TRANSCRIPT_EXTRACTION_SYSTEM_PROMPT,
@@ -418,9 +435,7 @@ export async function learnFromChats(
     }
     if (notes && canRead()) {
       broadcastLocalMemoryChanged(scope);
-      await requestLocalMemoryConsolidation(
-        scope.scope === 'workspace' ? { workspaceId: scope.workspaceId } : {},
-      );
+      await requestLocalMemoryConsolidation(scope);
     }
     return { status: 'learned', notes };
   } finally {

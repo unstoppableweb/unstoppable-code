@@ -2,7 +2,11 @@ import type { LocalMemoryScopeRequest } from '@canopy/desktop-shared/types';
 import { readPreferencesFile } from '../../lib/preferences-store';
 import { isTrivialMemoryInput } from '../memory-context';
 import { localMemoryStore } from './memory-store';
-import { LOCAL_MEMORY_RECALL_BUDGET, renderLocalMemoryRecall } from './render';
+import {
+  LOCAL_MEMORY_RECALL_BUDGET,
+  renderBotMemoryRecall,
+  renderLocalMemoryRecall,
+} from './render';
 import { resolveLocalMemoryPolicy } from './policy';
 import type { RecentInboxNote } from './store';
 import { getCanopyReleaseFlavor } from '../../lib/app-identity';
@@ -90,7 +94,7 @@ export async function prepareLocalMemoryContext(options: {
     projectId: options.projectId,
     worktreeId: options.worktreeId,
   });
-  if (policy.kind === 'blocked') return null;
+  if (policy.kind === 'blocked' || policy.kind === 'bot') return null;
   // Private memory keeps this project's chats away from user-scope memory.
   const userMemoryExcluded = policy.kind === 'scoped' && policy.privateMemory;
   const userScope: LocalMemoryScopeRequest = { scope: 'user' };
@@ -196,6 +200,95 @@ export async function prepareLocalMemoryContext(options: {
     );
   }
   return prepared;
+}
+
+/** Notes with text, as the renderer counts them. */
+function nonEmptyNotes(notes: RecentInboxNote[]): RecentInboxNote[] {
+  return notes.filter((note) => note.text.replace(/\0/g, '').trim().length > 0);
+}
+
+/** The renderer's exact excerpts paired with their source notes. */
+function pairExcerpts(
+  notes: RecentInboxNote[],
+  excerpts: string[],
+): RecentInboxNote[] {
+  return excerpts.flatMap((text, index) => {
+    const source = notes[index];
+    return source ? [{ ...source, text }] : [];
+  });
+}
+
+/**
+ * The Bot-first `<local_memory>` block of a Bot's own chat (BOTS-25 phase
+ * 02c), or null. Only a session that started with the memory tools asks for
+ * it. The policy is resolved once at turn admission: a `bot` policy gives
+ * the Bot's memory first and then the person's user memory; any other
+ * result (the experiment off, the Bot deleted or unreadable) gives no block,
+ * never a user-only one. The store checks the Bot's admission again after
+ * each read, and a refusal there also gives no block.
+ */
+export async function prepareBotMemoryContext(options: {
+  userText: string;
+  projectId: string;
+  worktreeId: string;
+}): Promise<{ renderedBlock: string } | null> {
+  const preferences = await readPreferencesFile().catch(() => null);
+  if (
+    !preferences?.localMemoryEnabled ||
+    isTrivialMemoryInput(options.userText)
+  ) {
+    return null;
+  }
+  const policy = await resolveLocalMemoryPolicy({
+    projectId: options.projectId,
+    worktreeId: options.worktreeId,
+  });
+  if (policy.kind !== 'bot') return null;
+  const botScope: LocalMemoryScopeRequest = {
+    scope: 'bot',
+    botId: policy.botId,
+  };
+  const userScope: LocalMemoryScopeRequest = { scope: 'user' };
+  let reads: [
+    Awaited<ReturnType<typeof localMemoryStore.readIndex>>,
+    RecentInboxNote[],
+    Awaited<ReturnType<typeof localMemoryStore.readIndex>>,
+    RecentInboxNote[],
+  ];
+  try {
+    reads = await Promise.all([
+      localMemoryStore.readIndex(botScope),
+      localMemoryStore.readRecentNotes(botScope, recentNotesBudget),
+      localMemoryStore.readIndex(userScope),
+      localMemoryStore.readRecentNotes(userScope, recentNotesBudget),
+    ]);
+  } catch {
+    // A Bot refused after its reads, or a read failed: no block at all.
+    return null;
+  }
+  const [botIndex, botRecent, userIndex, userRecent] = reads;
+  const rendered = renderBotMemoryRecall({
+    botIndex,
+    botNotes: botRecent.map((note) => note.text),
+    userIndex,
+    userNotes: userRecent.map((note) => note.text),
+  });
+  if (!rendered) return null;
+  const { referencedTopicFileKeys } =
+    await import('@canopy/memory-consolidation/topic-reference');
+  recordInjectedUsage(
+    botScope,
+    rendered.botIndex,
+    pairExcerpts(nonEmptyNotes(botRecent), rendered.includedBotNoteTexts),
+    referencedTopicFileKeys,
+  );
+  recordInjectedUsage(
+    userScope,
+    rendered.userIndex,
+    pairExcerpts(nonEmptyNotes(userRecent), rendered.includedUserNoteTexts),
+    referencedTopicFileKeys,
+  );
+  return { renderedBlock: rendered.block };
 }
 
 function memoryHoldoutBucket(turnId: string): number {

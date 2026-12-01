@@ -6,14 +6,24 @@ import {
   type OrgTranscriptExport,
 } from '@canopy/protocol/canopy-core/core';
 import {
+  ActionMenuItems,
+  ActionMenuRowStyle,
   Badge,
   Button,
   DataTable,
   DialogModal,
   ErrorBanner,
+  MENU_GAP,
+  Menu,
   Notice,
+  useDataTableHideFrom,
+  type ActionMenuItem,
   type DataTableColumn,
 } from '@canopy/ui-shared/components';
+import {
+  MoreHorizontalIcon,
+  TrashIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
 import type { SettingsFailure } from '../../errors';
 import { withPrivacyClass } from '../../account/privacy-class';
 import {
@@ -31,43 +41,107 @@ import {
   exportExpiryLabel,
   exportFailureReason,
   exportIncludesLabel,
+  exportPreparingLabel,
   formatTranscriptBytes,
   formatTranscriptDate,
+  formatTranscriptDateTime,
   formatTranscriptRange,
   memberName,
 } from './transcripts-format';
 import { useLoadMoreSentinel, usePagedList } from './use-paged-list';
+import { usePollWhileVisible } from './use-poll-while-visible';
 
-function ExportStatus({
+/** How often the list re-reads its first page while an export is preparing. */
+const PREPARING_REFRESH_MS = 10_000;
+
+/** The secondary line under a cell's primary text. */
+const NOTE_CLASS = 'text-xs fg-secondary';
+
+/**
+ * The Export cell: the range, then what it includes and its size. Below the
+ * table's `sm` width the Requested column is hidden and its value folds in
+ * here as a third line.
+ */
+function ExportCell({
   item,
+  blockClassName,
 }: {
   readonly item: OrgTranscriptExport;
-}): JSX.Element | null {
+  readonly blockClassName: string;
+}): JSX.Element {
+  const hideFromSm = useDataTableHideFrom('sm');
+  const includes = exportIncludesLabel(item);
+  return (
+    <span className="flex flex-col">
+      <span className="whitespace-nowrap">
+        {formatTranscriptRange({ from: item.from, to: item.to })}
+      </span>
+      <span className={NOTE_CLASS}>
+        {item.sizeBytes === null
+          ? includes
+          : `${includes} · ${formatTranscriptBytes(item.sizeBytes)}`}
+      </span>
+      <span className={`${NOTE_CLASS} ${hideFromSm}`}>
+        Requested {formatTranscriptDateTime(item.requestedAt)} by{' '}
+        <span className={withPrivacyClass('', blockClassName)}>
+          {memberName(item.requestedBy)}
+        </span>
+      </span>
+    </span>
+  );
+}
+
+/** The Requested cell: when, then who, truncated with the full name on hover. */
+function RequestedCell({
+  item,
+  blockClassName,
+}: {
+  readonly item: OrgTranscriptExport;
+  readonly blockClassName: string;
+}): JSX.Element {
+  const name = memberName(item.requestedBy);
+  return (
+    <span className="flex flex-col">
+      <span className="whitespace-nowrap">
+        {formatTranscriptDateTime(item.requestedAt)}
+      </span>
+      {/* Zero intrinsic width, so a long name truncates instead of widening
+          the column. */}
+      <span className={`block w-0 min-w-full truncate ${NOTE_CLASS}`}>
+        by{' '}
+        <span className={withPrivacyClass('', blockClassName)} title={name}>
+          {name}
+        </span>
+      </span>
+    </span>
+  );
+}
+
+function exportStatusNote(item: OrgTranscriptExport): string | null {
   switch (item.status) {
+    case 'preparing':
+      return exportPreparingLabel(item.requestedAt);
+    case 'ready':
+      return item.expiresAt === null ? null : exportExpiryLabel(item.expiresAt);
+    case 'failed':
+      return exportFailureReason(item.failureReason);
+    case 'expired':
+    case 'deleted':
+      return null;
+  }
+}
+
+/** The shared Badge in each status's tone. */
+function statusBadge(
+  status: OrgTranscriptExport['status'],
+): JSX.Element | null {
+  switch (status) {
     case 'preparing':
       return <Badge tone="warning">Preparing</Badge>;
     case 'ready':
-      return (
-        <span className="flex items-center gap-2 whitespace-nowrap">
-          <Badge tone="success">Ready</Badge>
-          {item.expiresAt === null ? null : (
-            <span className="text-xs fg-secondary">
-              {exportExpiryLabel(item.expiresAt)}
-            </span>
-          )}
-        </span>
-      );
-    case 'failed': {
-      const reason = exportFailureReason(item.failureReason);
-      return (
-        <span className="flex items-center gap-2 whitespace-nowrap">
-          <Badge tone="danger">Failed</Badge>
-          {reason === null ? null : (
-            <span className="text-xs fg-secondary">{reason}</span>
-          )}
-        </span>
-      );
-    }
+      return <Badge tone="success">Ready</Badge>;
+    case 'failed':
+      return <Badge tone="danger">Failed</Badge>;
     case 'expired':
       return (
         <Badge tone="neutral" muted>
@@ -77,6 +151,99 @@ function ExportStatus({
     case 'deleted':
       return null;
   }
+}
+
+/** The status badge, with its note (age, expiry or failure) under it. */
+function ExportStatus({
+  item,
+}: {
+  readonly item: OrgTranscriptExport;
+}): JSX.Element | null {
+  if (item.status === 'deleted') return null;
+  const note = exportStatusNote(item);
+  return (
+    <span className="flex flex-col items-start gap-0.5">
+      {statusBadge(item.status)}
+      {note === null ? null : <span className={NOTE_CLASS}>{note}</span>}
+    </span>
+  );
+}
+
+/**
+ * Download for a Ready export, and a ⋯ menu with Delete for Ready, Failed and
+ * Expired ones. Preparing exports have no actions.
+ */
+function ExportRowActions({
+  item,
+  onDownload,
+  onDelete,
+}: {
+  readonly item: OrgTranscriptExport;
+  readonly onDownload: (item: OrgTranscriptExport) => void;
+  readonly onDelete: (item: OrgTranscriptExport) => void;
+}): JSX.Element | null {
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef<HTMLButtonElement>(null);
+  if (item.status === 'preparing' || item.status === 'deleted') return null;
+  const label = `Actions for the ${formatTranscriptDate(item.requestedAt)} export`;
+  const items: ActionMenuItem[] = [
+    {
+      key: 'delete',
+      label: 'Delete',
+      icon: <TrashIcon />,
+      tone: 'destructive',
+      testId: `transcripts-export-delete-${item.id}`,
+    },
+  ];
+  return (
+    <span className="flex items-center justify-end gap-1">
+      {item.status === 'ready' ? (
+        <Button
+          variant="secondary"
+          size="compact"
+          onClick={(): void => onDownload(item)}
+          data-testid={`transcripts-export-download-${item.id}`}
+        >
+          Download
+        </Button>
+      ) : null}
+      <Button
+        ref={anchorRef}
+        variant="ghost"
+        size="compact"
+        iconOnly
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        data-testid={`transcripts-export-actions-${item.id}`}
+        onClick={(): void => setOpen(!open)}
+      >
+        <MoreHorizontalIcon size={16} aria-hidden="true" />
+      </Button>
+      <Menu
+        open={open}
+        onOpenChange={setOpen}
+        anchorRef={anchorRef}
+        placement="bottom-right"
+        gap={MENU_GAP}
+        interaction="menu"
+        aria-label={label}
+        className="w-44"
+      >
+        <ActionMenuRowStyle>
+          <ActionMenuItems
+            items={items}
+            onSelect={(): void => {
+              setOpen(false);
+              // Hand focus back to the trigger, as a Menu pick does.
+              anchorRef.current?.focus({ preventScroll: true });
+              onDelete(item);
+            }}
+          />
+        </ActionMenuRowStyle>
+      </Menu>
+    </span>
+  );
 }
 
 function DeleteExportDialog({
@@ -102,6 +269,7 @@ function DeleteExportDialog({
       footer={
         <div className="flex justify-end">
           <Button
+            size="compact"
             variant="destructive"
             loading={busy}
             loadingLabel="Deleting export…"
@@ -133,9 +301,11 @@ function DeleteExportDialog({
 
 /**
  * Exports: every export of the organization except deleted ones, newest
- * first, with Download for Ready exports and Delete for Ready, Failed and
- * Expired ones. Preparing exports have no actions; the worker retries a
- * failed attempt on its own.
+ * first, with Download for Ready exports and Delete, in a ⋯ menu, for Ready,
+ * Failed and Expired ones. Preparing exports have no actions; the worker
+ * retries a failed attempt on its own. While an export is preparing and the
+ * page is visible, the list re-reads its first page every 10 seconds, so the
+ * row turns Ready or Failed on its own.
  */
 export function TranscriptExportsView({
   organizationId,
@@ -166,7 +336,7 @@ export function TranscriptExportsView({
     },
     [client, organizationId],
   );
-  const { state, loadMore, retry } = usePagedList(
+  const { state, loadMore, retry, refresh } = usePagedList(
     organizationId,
     load,
     (item) => item.id,
@@ -218,53 +388,34 @@ export function TranscriptExportsView({
     }
   };
 
+  const requestDelete = useCallback((item: OrgTranscriptExport): void => {
+    setDeleteFailure(null);
+    deleteKey.current = null;
+    setDeleting(item);
+  }, []);
+
   const columns = useMemo(
     (): ReadonlyArray<DataTableColumn<OrgTranscriptExport>> => [
       {
-        key: 'requested',
-        header: 'Requested',
-        overflow: 'nowrap',
-        render: (item) => formatTranscriptDate(item.requestedAt),
-      },
-      {
-        key: 'by',
-        header: 'By',
-        overflow: 'truncate',
+        key: 'export',
+        header: 'Export',
+        overflow: 'wrap',
         render: (item) => (
-          <span className={withPrivacyClass('', blockClassName)}>
-            {memberName(item.requestedBy)}
-          </span>
+          <ExportCell item={item} blockClassName={blockClassName} />
         ),
       },
       {
-        key: 'range',
-        header: 'Range',
-        overflow: 'nowrap',
-        showFrom: 'md',
-        render: (item) =>
-          formatTranscriptRange({ from: item.from, to: item.to }),
-      },
-      {
-        key: 'includes',
-        header: 'Includes',
-        showFrom: 'lg',
-        render: (item) => exportIncludesLabel(item),
-      },
-      {
-        key: 'size',
-        header: 'Size',
-        align: 'right',
-        overflow: 'nowrap',
-        render: (item) => {
-          if (item.status === 'preparing') return 'Pending';
-          return item.sizeBytes === null
-            ? '—'
-            : formatTranscriptBytes(item.sizeBytes);
-        },
+        key: 'requested',
+        header: 'Requested',
+        showFrom: 'sm',
+        render: (item) => (
+          <RequestedCell item={item} blockClassName={blockClassName} />
+        ),
       },
       {
         key: 'status',
         header: 'Status',
+        overflow: 'wrap',
         render: (item) => <ExportStatus item={item} />,
       },
       {
@@ -272,44 +423,27 @@ export function TranscriptExportsView({
         header: 'Actions',
         headerHidden: true,
         align: 'right',
-        render: (item) =>
-          item.status === 'preparing' || item.status === 'expired' ? null : (
-            <span className="flex items-center justify-end gap-1">
-              {item.status === 'ready' ? (
-                <Button
-                  variant="secondary"
-                  size="compact"
-                  onClick={(): void => void download(item)}
-                  data-testid={`transcripts-export-download-${item.id}`}
-                >
-                  Download
-                </Button>
-              ) : null}
-              <Button
-                variant="ghost-destructive"
-                size="compact"
-                onClick={(): void => {
-                  setDeleteFailure(null);
-                  deleteKey.current = null;
-                  setDeleting(item);
-                }}
-                data-testid={`transcripts-export-delete-${item.id}`}
-              >
-                Delete
-              </Button>
-            </span>
-          ),
+        render: (item) => (
+          <ExportRowActions
+            item={item}
+            onDownload={(row): void => void download(row)}
+            onDelete={requestDelete}
+          />
+        ),
       },
     ],
-    [blockClassName, download],
+    [blockClassName, download, requestDelete],
   );
 
+  // Deleted and just-removed rows stay hidden through every refresh.
   const rows =
     state.status === 'ready'
       ? state.items.filter(
           (item) => item.status !== 'deleted' && !removed.has(item.id),
         )
       : [];
+  const preparing = rows.some((item) => item.status === 'preparing');
+  usePollWhileVisible(preparing, refresh, PREPARING_REFRESH_MS);
 
   return (
     <div className="flex flex-col gap-4" data-testid="transcripts-exports">

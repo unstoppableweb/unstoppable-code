@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { namesPairedComputer } from '@/lib/paired-storage';
 
 export const ACTIVITY_CARD_ELEMENT_ID = 'worktree-activity-card';
 
@@ -19,7 +20,8 @@ function readOpenWorktrees(): OpenWorktrees {
     if (!Array.isArray(parsed)) return {};
     const open: Record<string, true> = {};
     for (const key of parsed) {
-      if (typeof key === 'string') open[key] = true;
+      if (typeof key === 'string' && !namesPairedComputer(key))
+        open[key] = true;
     }
     return open;
   } catch {
@@ -31,7 +33,10 @@ function writeOpenWorktrees(open: OpenWorktrees): void {
   try {
     window.localStorage.setItem(
       ACTIVITY_CARD_OPEN_STORAGE_KEY,
-      JSON.stringify(Object.keys(open)),
+      // A paired computer's task is remembered for this session only.
+      JSON.stringify(
+        Object.keys(open).filter((key) => !namesPairedComputer(key)),
+      ),
     );
   } catch {
     // Storage full or unavailable: the choice still holds for this session.

@@ -43,7 +43,10 @@ import { REMOTE_IPC_CHANNELS } from '@canopy/protocol/remote-control/channels';
 import { subscribeToChatEvents } from '@/lib/chatEventFanout';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isWebCoreScope } from '@/lib/chat-authority';
-import { pairedComputerScopeCapabilities } from '@/lib/paired-computer-scope-capabilities';
+import {
+  announcedPairedComputerScopeOptions,
+  pairedComputerScopeCapabilities,
+} from '@/lib/paired-computer-scope-capabilities';
 import {
   pairedComputerHasCapability,
   usePairedComputerConnectionStore,
@@ -71,7 +74,9 @@ import { recordTerminalOutputApplied } from '@/lib/renderer-diagnostics/recorder
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import { createDesktopBotsClient } from '@/lib/bots/desktop-bots-client';
 import { createDesktopFeedbackReportClient } from './feedback-report-client';
+import { createDesktopSharedArtifactsClient } from '@/lib/shared-artifacts/desktop-shared-artifacts-client';
 import { ipcTranscriptReadClient } from './ipc-transcript-read-client';
 import {
   deleteTrackedPlan,
@@ -199,6 +204,12 @@ function createNormalDesktopCapabilities(
       typeof window !== 'undefined' &&
       window.api?.remoteControl?.getContext().mode !== 'remote',
     mcpRemovalForce:
+      typeof window !== 'undefined' &&
+      window.api?.remoteControl?.getContext().mode !== 'remote',
+    // The Bot registry (BOTS-08) is this computer's: a window controlling
+    // another computer does not show this one's Bots. `client.bots.list()`
+    // still reports `unavailable` while the `bots` experiment is off.
+    bots:
       typeof window !== 'undefined' &&
       window.api?.remoteControl?.getContext().mode !== 'remote',
     feedbackDiagnostics: true,
@@ -698,7 +709,19 @@ export function createDesktopCanopyClient(
           },
         }
       : {}),
+    // Shared artifacts (CAN-8018). The capability is not in the static set:
+    // `DesktopSharedArtifactsHost` adds it while the flag is on and an account
+    // is signed in, and main refuses every call otherwise. Absent in a
+    // local-only build, which has no cloud to publish to.
+    ...(isLocalOnlyBuild() ||
+    typeof window === 'undefined' ||
+    window.api?.sharedArtifacts === undefined
+      ? {}
+      : { sharedArtifacts: createDesktopSharedArtifactsClient() }),
     workflowsPanel: createLazyWorkflowsPanelClient(),
+    // Registry reads (BOTS-10, BOTS-08). Writes stay refused until the
+    // placement operations land.
+    bots: createDesktopBotsClient(),
     orchestratorSettingsDraft: createOrchestratorSettingsDraftClient(),
     // Payment forms stay in the browser: purchases hand off to it.
     creditsHandoff: createDesktopCreditsHandoff(),
@@ -756,6 +779,7 @@ export function createDesktopCanopyClient(
   } satisfies Pick<
     CanopyClient,
     | 'workflowsPanel'
+    | 'bots'
     | 'creditsHandoff'
     | 'orchestratorSettingsDraft'
     | 'autoDeleteAttentionReceipts'
@@ -794,17 +818,14 @@ function pairedScopeCapabilities(
   host: CanopyCapabilities,
   projectId: string,
 ): CanopyCapabilities {
-  if (!isOneWindowEnabled()) {
-    return pairedComputerScopeCapabilities(host, {
-      composer: false,
-      send: false,
-    });
-  }
+  if (!isOneWindowEnabled()) return pairedComputerScopeCapabilities(host);
   const connection = usePairedComputerConnectionStore.getState();
-  return pairedComputerScopeCapabilities(host, {
-    composer: pairedComputerHasCapability(connection, projectId, 'composer'),
-    send: pairedComputerHasCapability(connection, projectId, 'send'),
-  });
+  return pairedComputerScopeCapabilities(
+    host,
+    announcedPairedComputerScopeOptions((capability) =>
+      pairedComputerHasCapability(connection, projectId, capability),
+    ),
+  );
 }
 
 /** Singleton desktop client injected into the renderer `CanopyClientProvider`. */

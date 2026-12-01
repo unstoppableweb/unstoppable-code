@@ -282,6 +282,11 @@ export interface OrganizationCapabilityService {
     workspaceId: string,
     connectorScope: ConnectorScope | undefined,
   ): Promise<OrganizationLayer | undefined>;
+  /** Returns null when live project authorization refuses the requested scope. */
+  cachedLayerFor(
+    workspaceId: string,
+    connectorScope: ConnectorScope | undefined,
+  ): Promise<OrganizationLayer | null | undefined>;
   refresh(
     scope: OrganizationCapabilityScope,
   ): Promise<OrganizationCapabilitySnapshot | null>;
@@ -691,6 +696,52 @@ export function createOrganizationCapabilityService(deps: {
     return (await resolveLayer(workspaceId, connectorScope))?.layer;
   }
 
+  function layerFromSnapshot(
+    snapshot: OrganizationCapabilitySnapshot,
+  ): OrganizationLayer {
+    const layer = organizationLayerSelections(snapshot);
+    return {
+      layer,
+      allowed: {
+        organizationId: snapshot.scope.organizationId,
+        selections: layer,
+      },
+      items: organizationLayerItems(snapshot),
+    };
+  }
+
+  async function cachedLayerFor(
+    workspaceId: string,
+    connectorScope: ConnectorScope | undefined,
+  ): Promise<OrganizationLayer | null | undefined> {
+    const scope = organizationCapabilityScope(connectorScope);
+    if (!scope) return undefined;
+    const accountId = await deps.accountId();
+    if (accountId === null) return undefined;
+    if (scope.projectId !== null) {
+      const authorization = await deps.calls.projectSetup(scope.projectId);
+      if (authorization.kind === 'refused') return null;
+      if (authorization.kind === 'unavailable') return undefined;
+    }
+    const key = organizationCapabilityScopeKey(scope);
+    // Observe the next published layer, including the first one. The live
+    // project read above confirms access; status does not install its result,
+    // refresh copies, or update a workspace's grants.
+    noteReader(key, workspaceId);
+    const known = await snapshots();
+    if (accountId !== (await deps.accountId())) return undefined;
+    const snapshot = known.get(key);
+    return snapshot?.accountId === accountId
+      ? layerFromSnapshot(snapshot)
+      : undefined;
+  }
+
+  function noteReader(key: string, workspaceId: string): void {
+    const seen = readers.get(key) ?? new Set<string>();
+    seen.add(workspaceId);
+    readers.set(key, seen);
+  }
+
   /** `layerFor`, with the set it was resolved from. */
   async function resolveLayer(
     workspaceId: string,
@@ -714,9 +765,7 @@ export function createOrganizationCapabilityService(deps: {
       return undefined;
     }
     const key = organizationCapabilityScopeKey(scope);
-    const seen = readers.get(key) ?? new Set<string>();
-    seen.add(workspaceId);
-    readers.set(key, seen);
+    noteReader(key, workspaceId);
     const stored = (await snapshots()).get(key);
     // Another account's set is never served; it is replaced on the next read.
     const cached = stored?.accountId === accountId ? stored : undefined;
@@ -741,19 +790,12 @@ export function createOrganizationCapabilityService(deps: {
       allowedSkills.delete(workspaceId);
       return undefined;
     }
-    const layer = organizationLayerSelections(snapshot);
+    const layer = layerFromSnapshot(snapshot);
     allowedSkills.set(workspaceId, {
       accountId: snapshot.accountId,
-      skills: new Set(layer.skillRefs.map((ref) => skillKey(ref))),
+      skills: new Set(layer.layer.skillRefs.map((ref) => skillKey(ref))),
     });
-    return {
-      layer: {
-        layer,
-        allowed: { organizationId: scope.organizationId, selections: layer },
-        items: organizationLayerItems(snapshot),
-      },
-      snapshot,
-    };
+    return { layer, snapshot };
   }
 
   async function pipelinesFor(
@@ -841,6 +883,7 @@ export function createOrganizationCapabilityService(deps: {
 
   return {
     layerFor,
+    cachedLayerFor,
     refresh,
     refreshOrganization,
     refreshProject,
@@ -984,6 +1027,16 @@ export function organizationLayerForWorkspace(
       ? service.layerFor(workspaceId, connectorScope)
       : Promise.resolve(undefined);
   return productionService().layerFor(workspaceId, connectorScope);
+}
+
+/** Status projection for a fresh chat, using already admitted organization items. */
+export function cachedOrganizationLayerForWorkspace(
+  workspaceId: string,
+  connectorScope: ConnectorScope | undefined,
+): Promise<OrganizationLayer | null | undefined> {
+  if (organizationCapabilityScope(connectorScope) === undefined)
+    return Promise.resolve(undefined);
+  return productionService().cachedLayerFor(workspaceId, connectorScope);
 }
 
 /**

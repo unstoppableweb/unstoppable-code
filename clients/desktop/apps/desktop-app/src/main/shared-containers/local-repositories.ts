@@ -7,6 +7,7 @@ import {
   listWorkspaceWorktreeRepoEntries,
   resolveWorktreeCodeGraphRepositories,
 } from '../lib/worktree-repo-entries';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 export interface SharedContainerLocalRepository {
   repoId: string;
@@ -20,6 +21,7 @@ export async function listSharedContainerLocalRepositories(
   projectId: string,
   worktreeId: string,
 ): Promise<SharedContainerLocalRepository[]> {
+  await guardBotEntry(projectId);
   const worktreeRoot = resolveWorktreeCwd(projectId, worktreeId);
   const entries = await listWorkspaceWorktreeRepoEntries(
     projectId,

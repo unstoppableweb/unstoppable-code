@@ -207,7 +207,7 @@ exports[`activity:changed-files keeps 200 untracked files without a truncated fl
 }
 `;
 
-exports[`activity:changed-files keeps the failures of invalid and unknown scopes: Bad/feature-01 1`] = `
+exports[`activity:changed-files keeps the failures of invalid and unknown scopes: Bad/0ee167f2-7d19-534a-96a3-787088e50f7b 1`] = `
 {
   "error": {
     "message": "Invalid projectId: must be lowercase alphanumeric with hyphens",
@@ -216,7 +216,7 @@ exports[`activity:changed-files keeps the failures of invalid and unknown scopes
 }
 `;
 
-exports[`activity:changed-files keeps the failures of invalid and unknown scopes: ghost-ws/feature-01 1`] = `
+exports[`activity:changed-files keeps the failures of invalid and unknown scopes: ghost-ws/0ee167f2-7d19-534a-96a3-787088e50f7b 1`] = `
 {
   "result": {
     "committed": [],
@@ -461,7 +461,7 @@ exports[`activity:changed-files selects the local default without origin and lis
 }
 `;
 
-exports[`activity:file-diff keeps request validation messages: {"projectId":"multi-ws","worktreeId":"feature-01","repoId":"Bad","filePath":"shared.txt","source":"uncommitted"} 1`] = `
+exports[`activity:file-diff keeps request validation messages: {"projectId":"multi-ws","worktreeId":"af00e537-e461-506c-a8bd-f4ded8db0d07","repoId":"Bad","filePath":"shared.txt","source":"uncommitted"} 1`] = `
 {
   "error": {
     "message": "Invalid repoId: must be lowercase alphanumeric with hyphens",
@@ -470,7 +470,7 @@ exports[`activity:file-diff keeps request validation messages: {"projectId":"mul
 }
 `;
 
-exports[`activity:file-diff keeps request validation messages: {"projectId":"single-ws","worktreeId":"feature-01","filePath":""} 1`] = `
+exports[`activity:file-diff keeps request validation messages: {"projectId":"single-ws","worktreeId":"0ee167f2-7d19-534a-96a3-787088e50f7b","filePath":""} 1`] = `
 {
   "error": {
     "message": "Invalid filePath",
@@ -479,7 +479,7 @@ exports[`activity:file-diff keeps request validation messages: {"projectId":"sin
 }
 `;
 
-exports[`activity:file-diff keeps request validation messages: {"projectId":"single-ws","worktreeId":"feature-01","filePath":"../x"} 1`] = `
+exports[`activity:file-diff keeps request validation messages: {"projectId":"single-ws","worktreeId":"0ee167f2-7d19-534a-96a3-787088e50f7b","filePath":"../x"} 1`] = `
 {
   "error": {
     "message": "Invalid filePath",
@@ -488,7 +488,7 @@ exports[`activity:file-diff keeps request validation messages: {"projectId":"sin
 }
 `;
 
-exports[`activity:file-diff keeps request validation messages: {"projectId":"single-ws","worktreeId":"feature-01","filePath":"/etc/hosts"} 1`] = `
+exports[`activity:file-diff keeps request validation messages: {"projectId":"single-ws","worktreeId":"0ee167f2-7d19-534a-96a3-787088e50f7b","filePath":"/etc/hosts"} 1`] = `
 {
   "error": {
     "message": "Invalid filePath",
@@ -497,7 +497,7 @@ exports[`activity:file-diff keeps request validation messages: {"projectId":"sin
 }
 `;
 
-exports[`activity:file-diff keeps request validation messages: {"projectId":"single-ws","worktreeId":"feature-01","filePath":"edit.txt","source":"staged"} 1`] = `
+exports[`activity:file-diff keeps request validation messages: {"projectId":"single-ws","worktreeId":"0ee167f2-7d19-534a-96a3-787088e50f7b","filePath":"edit.txt","source":"staged"} 1`] = `
 {
   "error": {
     "message": "Invalid source",

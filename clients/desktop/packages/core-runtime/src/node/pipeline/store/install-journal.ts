@@ -30,6 +30,10 @@ import { lstat, readdir, readFile, readlink } from 'node:fs/promises';
 import * as path from 'node:path';
 import { parsePipelineText } from '@canopy/pipeline-interop/parse-pipeline';
 import { isSafeCapabilityRelativePath } from '@canopy/protocol/capability-files';
+import {
+  normalizeWorkflowProvenanceEvent,
+  type WorkflowProvenanceEvent,
+} from '@canopy/protocol/pipelines';
 import type { PipelineAssetInstallPlan } from './assets';
 import type { PipelineDefinitionStore } from './definitions-store';
 
@@ -71,9 +75,10 @@ interface CommittedPipelineSubscription {
   readonly observedLedgerVersion?: string | null;
 }
 
-interface CommittedMarkerClear {
+export interface CommittedMarkerClear {
   readonly definitionId: string;
   readonly revision: number;
+  readonly event?: WorkflowProvenanceEvent;
 }
 
 /**
@@ -214,7 +219,7 @@ function hashPipelinePackageYaml(rawPipeline: string): string {
   return createHash('sha256').update(rawPipeline).digest('hex');
 }
 
-const INTENT_VERSION = 4;
+const INTENT_VERSION = 6;
 export const INTENT_FILE = /^[0-9a-f-]{36}\.json$/;
 const INTENT_ID = /^[0-9a-f-]{36}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -489,6 +494,8 @@ export interface PipelineInstallJournalIntent<
     contentHash: string;
     assets?: true;
   }): Promise<void>;
+  /** Records the revision an install actually wrote, before other effects. */
+  noteDefinitionWritten(definitionId: string, revision: number): Promise<void>;
   /**
    * Before writing a definition's supporting files: keeps a copy of every
    * file the plan overwrites, then notes each file, the folders it creates
@@ -524,7 +531,7 @@ export interface PipelineInstallJournalIntent<
    * rollback, then drop the record. When an undo fails the record stays for
    * startup recovery and this rejects.
    */
-  rollBack(): Promise<void>;
+  rollBack(onRestored?: (revision: number) => void): Promise<void>;
 }
 
 /** A host's install journal: what {@link createPipelineInstallJournal} returns. */
@@ -630,6 +637,8 @@ export function createPipelineInstallJournal<
     change: 'created' | 'replaced' | 'linked';
     /** The document hash the install writes. */
     contentHash: string;
+    writtenRevision?: number;
+    restoredRevision?: number;
     previous?: ReplacedDefinition;
     /** Remove the definition's supporting files with it (automation installs). */
     assets?: true;
@@ -685,6 +694,27 @@ export function createPipelineInstallJournal<
       change: value.change,
       contentHash: value.contentHash,
     };
+    if (value.writtenRevision !== undefined) {
+      if (
+        typeof value.writtenRevision !== 'number' ||
+        !Number.isSafeInteger(value.writtenRevision) ||
+        value.writtenRevision < 1 ||
+        definition.change === 'linked'
+      )
+        return null;
+      definition.writtenRevision = value.writtenRevision;
+    }
+    if (value.restoredRevision !== undefined) {
+      if (
+        definition.change !== 'replaced' ||
+        definition.writtenRevision === undefined ||
+        typeof value.restoredRevision !== 'number' ||
+        !Number.isSafeInteger(value.restoredRevision) ||
+        value.restoredRevision < 1
+      )
+        return null;
+      definition.restoredRevision = value.restoredRevision;
+    }
     const previous = value.previous;
     if (previous !== undefined) {
       if (
@@ -756,7 +786,7 @@ export function createPipelineInstallJournal<
       return { kind: 'unreadable' };
     if (value.version > INTENT_VERSION) return { kind: 'newer' };
     if (
-      ![1, 2, 3, 4].includes(value.version) ||
+      ![1, 2, 3, 4, 5, 6].includes(value.version) ||
       typeof value.id !== 'string' ||
       typeof value.startedAt !== 'string' ||
       (value.source !== 'shared' &&
@@ -772,13 +802,13 @@ export function createPipelineInstallJournal<
       if (!definition) return { kind: 'unreadable' };
       definitions.push(definition);
     }
+    // Version 5 is an uncommitted record that notes the written revision;
+    // version 6 is a committed one whose clears carry provenance (CAN-7409).
+    const committed =
+      value.version === 3 || value.version === 4 || value.version === 6;
     const markerClears: CommittedMarkerClear[] = [];
-    if (value.version >= 3) {
-      if (
-        value.source === 'curated' ||
-        !Array.isArray(value.markerClears) ||
-        value.markerClears.length === 0
-      )
+    if (committed) {
+      if (!Array.isArray(value.markerClears) || value.markerClears.length === 0)
         return { kind: 'unreadable' };
       const writtenIds = new Set(
         definitions
@@ -795,15 +825,30 @@ export function createPipelineInstallJournal<
           marker.revision <= 0
         )
           return { kind: 'unreadable' };
+        const event = normalizeWorkflowProvenanceEvent(marker.event);
+        if (
+          (value.source === 'curated' || marker.event !== undefined) &&
+          event === undefined
+        )
+          return { kind: 'unreadable' };
         markerClears.push({
+          ...(event && { event }),
           definitionId: marker.definitionId,
           revision: marker.revision,
         });
       }
       if (writtenIds.size > 0) return { kind: 'unreadable' };
     }
+    if (
+      value.version === 6 &&
+      !markerClears.some(({ event }) => event !== undefined)
+    )
+      return { kind: 'unreadable' };
     let subscription: CommittedPipelineSubscription | undefined;
-    if (value.version === 4) {
+    if (
+      value.version === 4 ||
+      (value.version === 6 && value.subscription !== undefined)
+    ) {
       const record = value.subscription;
       if (
         (value.source !== 'shared' && value.source !== 'package_share') ||
@@ -839,7 +884,7 @@ export function createPipelineInstallJournal<
         source: value.source,
         startedAt: value.startedAt,
         definitions,
-        ...(value.version >= 3 && { markerClears }),
+        ...(committed && { markerClears }),
         ...(subscription && { subscription }),
       },
     };
@@ -861,14 +906,24 @@ export function createPipelineInstallJournal<
       dataRoot: getDataDir(),
     });
     // Older hosts leave records with supporting files or committed clears
-    // alone when they cannot settle them.
-    const version = intent.subscription
-      ? 4
-      : intent.markerClears
-        ? 3
-        : intent.definitions.some((entry) => entry.assetFiles)
-          ? 2
-          : 1;
+    // alone when they cannot settle them. Clears that carry provenance use
+    // version 6, which earlier readers leave for a host that can replay the
+    // event instead of dropping or setting it aside.
+    const version = intent.markerClears?.some(
+      ({ event }) => event !== undefined,
+    )
+      ? 6
+      : intent.subscription
+        ? 4
+        : intent.markerClears
+          ? 3
+          : intent.definitions.some(
+                (entry) => entry.writtenRevision !== undefined,
+              )
+            ? 5
+            : intent.definitions.some((entry) => entry.assetFiles)
+              ? 2
+              : 1;
     await writeStoreFileDurably(
       intentPath(intent.id),
       `${JSON.stringify({ ...intent, version }, null, 2)}\n`,
@@ -1236,10 +1291,39 @@ export function createPipelineInstallJournal<
    */
   async function undoDefinition(
     definition: IntentDefinition,
-  ): Promise<'removed' | 'undone' | 'edited' | 'kept'> {
+  ): Promise<'removed' | 'undone' | 'edited' | 'kept' | number> {
     const id = definition.definitionId;
     if (definition.change === 'linked') return 'undone';
     const state = readDefinition(id);
+    const { writtenRevision, restoredRevision } = definition;
+    if (restoredRevision !== undefined) {
+      // A retry may still owe effects even when the document was restored.
+      return state.kind === 'stored' &&
+        state.revision === restoredRevision &&
+        definition.previous &&
+        state.hash === hashPipelinePackageYaml(definition.previous.text)
+        ? 'undone'
+        : 'edited';
+    }
+    // The previous text past the written revision is this install's own
+    // restore when the note of it was lost (an exit or a failed journal write
+    // after the restore), so its record and receipt still go back. A person
+    // who saved exactly the previous text is read the same way; nothing is
+    // written to the document either way.
+    if (
+      definition.change === 'replaced' &&
+      definition.previous &&
+      state.kind === 'stored' &&
+      state.revision !== writtenRevision &&
+      state.hash === hashPipelinePackageYaml(definition.previous.text)
+    )
+      return 'undone';
+    if (
+      state.kind === 'stored' &&
+      writtenRevision !== undefined &&
+      state.revision > writtenRevision
+    )
+      return 'edited';
     if (definition.change === 'created') {
       // Its metadata and supporting files go whenever the copy does, also
       // when an earlier rollback removed the copy and exited before them.
@@ -1273,6 +1357,7 @@ export function createPipelineInstallJournal<
       const current = inspectStoredPipelineDocument(id);
       if (
         current.kind !== 'stored' ||
+        current.revision !== state.revision ||
         hashPipelinePackageYaml(current.rawContent) !== definition.contentHash
       )
         return 'edited';
@@ -1290,14 +1375,7 @@ export function createPipelineInstallJournal<
     const previous = definition.previous;
     if (!previous) return 'kept';
     if (state.kind !== 'stored') return 'edited';
-    if (state.hash === hashPipelinePackageYaml(previous.text)) return 'undone';
     if (state.hash !== definition.contentHash) return 'edited';
-    const current = inspectStoredPipelineDocument(id);
-    if (
-      current.kind !== 'stored' ||
-      hashPipelinePackageYaml(current.rawContent) !== definition.contentHash
-    )
-      return 'edited';
     const restored = writeStoredPipeline(
       {
         id,
@@ -1307,13 +1385,13 @@ export function createPipelineInstallJournal<
         content: parsePipelineText(previous.text),
         rawContent: previous.text,
       },
-      { expectedRevision: current.revision, requireExisting: true },
+      { expectedRevision: state.revision, requireExisting: true },
     );
     if (!restored.ok) {
       if (restored.reason === 'revision_conflict') return 'edited';
       throw new Error(restored.message);
     }
-    return 'undone';
+    return restored.value.revision;
   }
 
   async function undoInstallRecord(
@@ -1384,7 +1462,10 @@ export function createPipelineInstallJournal<
     await removeIntent(id);
   }
 
-  async function rollBackIntent(intent: IntentFile): Promise<void> {
+  async function rollBackIntent(
+    intent: IntentFile,
+    onRestored?: (revision: number) => void,
+  ): Promise<void> {
     await assertWritable();
     const lackingPort = lackingPortFor(intent);
     if (lackingPort) {
@@ -1400,6 +1481,13 @@ export function createPipelineInstallJournal<
     for (const definition of [...intent.definitions].reverse()) {
       try {
         const outcome = await undoDefinition(definition);
+        if (typeof outcome === 'number') {
+          if (definition.writtenRevision !== undefined) {
+            definition.restoredRevision = outcome;
+            await writeIntent(intent);
+          }
+          onRestored?.(outcome);
+        }
         if (outcome === 'kept') continue;
         if (outcome === 'edited') {
           // The edit, its record and its receipt stay; the files the install
@@ -1907,6 +1995,10 @@ export function createPipelineInstallJournal<
         claimedDefinitions.set(input.definitionId, intent.id);
         await save();
       },
+      async noteDefinitionWritten(definitionId, revision): Promise<void> {
+        definitionFor(definitionId).writtenRevision = revision;
+        await save();
+      },
       async noteAssetFiles(definitionId, plan): Promise<void> {
         const definition = definitionFor(definitionId);
         if (definition.assetFiles)
@@ -2034,14 +2126,14 @@ export function createPipelineInstallJournal<
           throw new PipelineInstallCleanupPendingError();
         }
       },
-      async rollBack(): Promise<void> {
+      async rollBack(onRestored): Promise<void> {
         if (intent.markerClears) return;
         // A rollback that fails leaves the record for startup recovery, so what
         // it covers stays claimed for the rest of this process, and no run
         // starts against it.
         if (written) {
           await Promise.resolve().then(assertWritable).catch(leftForOwner);
-          await rollBackIntent(intent).catch((error: unknown) => {
+          await rollBackIntent(intent, onRestored).catch((error: unknown) => {
             unconfirmedIntents.add(intent.id);
             ended('unconfirmed');
             throw error;

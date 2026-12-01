@@ -259,7 +259,9 @@ export function DelegationPage(): JSX.Element {
           }
         } finally {
           saveRunning.current = false;
-          if (mounted.current) setSaving(null);
+          // Cleared whether or not the page is on screen: a kept page hidden
+          // during the save keeps this state and would stay busy when shown again.
+          setSaving(null);
         }
       };
       void save();

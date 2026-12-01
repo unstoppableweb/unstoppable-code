@@ -96,6 +96,7 @@ describe('worktree:schedule-task-branch-naming helper qualification', () => {
     await generateAndRenameBranch({
       projectId: 'project',
       worktreeId: 'worktree',
+      worktreeName: 'worktree',
       cwd: '/repo',
       userMessage: 'Name the feature',
       branchResult: { matches: true },

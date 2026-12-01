@@ -39,14 +39,17 @@ export const WORKSPACE_LABEL_PLURAL = 'Projects';
 // future rename touches just this line — plus the Dart mirror below, which
 // cannot import it:
 //   - apps/mobile/lib/ui/features/device_link/computer_connect/connection_view.dart
-//     hardcodes "Remote Control" in the setup steps that tell users which
+//     hardcodes the name in the setup steps that tell users which
 //     desktop setting lets Computer connect find the computer.
 // A rename here must update it too, or that screen names a setting that no
 // longer exists. No test checks the mirror.
-// Capitalized for use as a title/heading/button/nav label and at the start of a
-// sentence; lowercase it inline (.toLowerCase()) for mid-sentence prose copy
-// (e.g. "...before enabling remote control.").
-export const REMOTE_CONTROL_LABEL = 'Remote Control';
+// Sentence case, like every other label (2026-11-26): "Remote control", never
+// "Remote Control". It keeps its capital R wherever it names the feature or
+// its page ("Settings → Remote control", "Turn on Remote control"); lowercase
+// it inline (.toLowerCase()) only for plain prose about the activity
+// (e.g. "...before enabling remote control."). `copy:check-sentence-case`
+// refuses the old capitalization in rendered copy.
+export const REMOTE_CONTROL_LABEL = 'Remote control';
 // User-facing name for the app-wide agent formerly called "App Advisor".
 // Internally this feature is still `app_advisor` / `app-advisor` /
 // `APP_ADVISOR_*` (the bot id, action families, IPC channels, Portal commands,

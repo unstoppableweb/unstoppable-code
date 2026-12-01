@@ -1,15 +1,14 @@
 'use client';
 
-import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
-import { ControlButton } from '@canopy/ui-shared/components';
+import {
+  isPairedComputerId,
+  parseAuthorityQualifiedId,
+} from '@canopy/protocol/authority-qualified-id';
 import {
   requestArchiveRecoveryReview,
   useArchiveRecoveryWorkspaceIds,
 } from '@canopy/app-state';
-import {
-  SidebarArchivedRow,
-  SidebarGroupStrip,
-} from '@canopy/ui-shared/components';
+import { SidebarGroupStrip } from '@canopy/ui-shared/components';
 import { useSidebarAutoDelete } from './SidebarAutoDelete';
 import {
   CodeSidebarItemGroups,
@@ -24,7 +23,6 @@ import {
 import {
   SidebarDropLine,
   SidebarNestingRail,
-  Button,
   MenuItem,
   MenuItemIcon,
   Dot,
@@ -40,13 +38,16 @@ import { useProjectListPagination } from './sidebar/useProjectListPagination';
 import { createStableRowElements } from './sidebar/stable-row-elements';
 import {
   SidebarRowsList,
-  WINDOWED_SIDEBAR_ROWS_MIN,
   type SidebarRowListPosition,
 } from './sidebar/WindowedSidebarRows';
 import {
   PendingProjectRows,
   type SidebarPendingProject,
 } from './PendingProjectRow';
+import {
+  UnavailableProjectRows,
+  type SidebarUnavailableProject,
+} from './UnavailableProjectRow';
 import {
   canDragSidebarRow,
   toRecencyMs,
@@ -88,20 +89,13 @@ import {
   type WorkspaceSectionHeaderContextAction,
   workspaceChildUnitLabel,
   SIDEBAR_ROW_TEXT_INSET_CLASSNAME,
-  SidebarToggleRow,
   WorktreeRow,
   type WorktreeRowProps,
   type WorktreeRowPrStatus,
   type WorktreeRowDepthBadge,
   type WorktreeSetupPhase,
 } from '@canopy/ui-shared/components';
-import {
-  ArchiveIcon,
-  Lock,
-  RefreshIcon,
-  ShareIcon,
-  TrashIcon,
-} from '@canopy/ui-shared/icons/AppIcons';
+import { ArchiveIcon, ShareIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { WORKTREE_UNIT_LABEL_PLURAL } from '@canopy/protocol';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
@@ -121,7 +115,7 @@ import {
   type PendingWorktreeCreate,
   type WorkspaceSectionsSnapshot,
   type WorktreeRuntimeProjection,
-  claimPendingWorktreeId,
+  claimPendingWorktree,
   isPendingCreateRow,
   mergePendingCreateRows,
   partitionWorkspaces,
@@ -134,6 +128,7 @@ import {
   rollUpPendingQuestionWorktreeKeys,
   withPendingGroupMember,
   workspaceWorktreeIds,
+  workspaceWorktreeNames,
   worktreeRowKey,
 } from './workspace-sections-model';
 import {
@@ -143,8 +138,8 @@ import {
   workspaceLayout,
 } from './worktree-status';
 import type { SnapshotWorkspace, SnapshotWorktree } from './worktree-status';
+import type { SidebarItemGroup } from '@canopy/protocol/sidebar';
 import { workspaceColor, workspaceKind } from './sidebar-model';
-import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { isMacPlatform } from '../../find/shortcut-target';
 import {
   resolveSelectionClick,
@@ -157,6 +152,7 @@ import {
   type WorktreeMultiSelectBinding,
 } from './sidebar/use-sidebar-worktree-bulk';
 import type { WorkEntryMultiSelectBinding } from './sidebar/use-sidebar-work-entry-bulk';
+import { sidebarSectionAtRest } from './sidebar/sidebar-section-rest';
 import {
   SIDEBAR_SELECTION_ROW_ATTR,
   type SidebarSelectionRow,
@@ -203,15 +199,6 @@ export interface CoworkWorkspaceSlotContext extends WorkspaceSectionSlotContext 
    * absent where the host wired no Work Entry removal.
    */
   readonly workEntryMultiSelect?: WorkEntryMultiSelectBinding;
-}
-
-export interface ArchivedWorktreeEntry {
-  readonly id: string;
-  readonly title: string;
-  readonly subtitle?: string;
-  /** Host-formatted timestamp copy, preserving native date-format policy. */
-  readonly timestamp?: string;
-  readonly locked?: boolean;
 }
 
 export interface WorktreeRowSlotContext {
@@ -427,6 +414,133 @@ export type UseWorktreeRowOverrides = (
   context: WorktreeRowSlotContext,
 ) => WorktreeRowOverrides | undefined;
 
+/**
+ * A project's paired rows as their computers group them (CAN-8093): each
+ * computer's blocks in that computer's order, after the previous
+ * computer's, from its own groups only. Pinned rows lead their computer's
+ * blocks; manual order, since that computer's order already decided them.
+ */
+function pairedItemGroupBlocks(
+  rows: readonly SnapshotWorktree[],
+  groups: readonly SidebarItemGroup[],
+  selectedId: string | undefined,
+): SidebarItemGroupBlock[] {
+  const computerOf = (id: string): string =>
+    parseAuthorityQualifiedId(id)?.authorityId ?? '';
+  // A computer with a group it keeps while empty lists it even when none
+  // of its rows show.
+  const computers: string[] = [];
+  for (const id of [
+    ...rows.map((row) => row.localId),
+    ...groups.map((group) => group.id),
+  ]) {
+    const computer = computerOf(id);
+    if (!computers.includes(computer)) computers.push(computer);
+  }
+  return computers.flatMap((computer) =>
+    buildSidebarItemGroupBlocks(
+      rows
+        .filter((row) => computerOf(row.localId) === computer)
+        .map((row) => ({
+          rootId: row.localId,
+          itemIds: [row.localId],
+          pinned: row.pinned === true,
+        })),
+      groups.filter((group) => computerOf(group.id) === computer),
+      'manual',
+      selectedId,
+    ),
+  );
+}
+
+interface PairedGroupMemberStatus {
+  readonly active: boolean;
+  readonly unread: boolean;
+  readonly backgroundTasks: number;
+}
+
+/** Reads one paired member's live status through the host's row overrides. */
+function PairedGroupMemberProbe({
+  context,
+  useRowOverrides,
+  onStatus,
+}: {
+  readonly context: WorktreeRowSlotContext;
+  readonly useRowOverrides: UseWorktreeRowOverrides;
+  readonly onStatus: (id: string, status: PairedGroupMemberStatus) => void;
+}): null {
+  const overrides = useRowOverrides(context);
+  // As a row reads it: a streaming chat, or a workflow running there.
+  const active =
+    overrides?.isStreaming === true || overrides?.pipelineStatus === 'running';
+  const unread = overrides?.hasUnread === true;
+  const backgroundTasks = overrides?.backgroundTasks ?? 0;
+  const id = context.worktree.localId;
+  useLayoutEffect(() => {
+    onStatus(id, { active, unread, backgroundTasks });
+  }, [id, active, unread, backgroundTasks, onStatus]);
+  return null;
+}
+
+/**
+ * A collapsed paired group's status (CAN-8093): its rows are unmounted and a
+ * paired task's live status is never on the list's rows, so each member's
+ * is read as its row reads it, through the host's row overrides.
+ */
+function PairedGroupStatus({
+  contexts,
+  useRowOverrides,
+}: {
+  readonly contexts: readonly WorktreeRowSlotContext[];
+  readonly useRowOverrides: UseWorktreeRowOverrides;
+}): JSX.Element {
+  const [statuses, setStatuses] = useState<
+    ReadonlyMap<string, PairedGroupMemberStatus>
+  >(() => new Map());
+  const onStatus = useCallback(
+    (id: string, status: PairedGroupMemberStatus): void => {
+      setStatuses((current) => {
+        const previous = current.get(id);
+        if (
+          previous?.active === status.active &&
+          previous.unread === status.unread &&
+          previous.backgroundTasks === status.backgroundTasks
+        )
+          return current;
+        return new Map(current).set(id, status);
+      });
+    },
+    [],
+  );
+  const ids = new Set(contexts.map((context) => context.worktree.localId));
+  const members = [...statuses].filter(([id]) => ids.has(id));
+  const backgroundTasks = members.reduce(
+    (total, [, status]) => total + status.backgroundTasks,
+    0,
+  );
+  return (
+    <>
+      {contexts.map((context) => (
+        <PairedGroupMemberProbe
+          key={context.worktree.localId}
+          context={context}
+          useRowOverrides={useRowOverrides}
+          onStatus={onStatus}
+        />
+      ))}
+      {members.some(([, status]) => status.active) ? (
+        <span aria-label="Active work in group">
+          <LoadingSpinner sizePx={14} decorative />
+        </span>
+      ) : members.some(([, status]) => status.unread) ? (
+        <Dot tone="unread" label="Unread work in group" />
+      ) : backgroundTasks > 0 ? (
+        <AgentStateGlyph state="background" backgroundTasks={backgroundTasks} />
+      ) : null}
+    </>
+  );
+}
+
 function useNoWorktreeRowOverrides(): WorktreeRowOverrides | undefined {
   return undefined;
 }
@@ -484,6 +598,58 @@ export interface WorkspaceBranchGrouping {
     string,
     string | null | undefined
   >;
+}
+
+/** Frames a Shift+Up/Down target off the window has to render and take focus. */
+const SELECTION_FOCUS_FRAMES = 3;
+
+/**
+ * While a row is revealed its list renders every row, so each is placed at
+ * its measured height. The row is scrolled to again in each frame where its
+ * place moves or it is out of view, until it holds still in view this many
+ * frames in a row: a frame's animation callbacks run before the sizes of the
+ * rows it rendered are observed, so one still frame can come before they
+ * are measured.
+ */
+const REVEAL_STILL_FRAMES = 3;
+const REVEAL_SETTLE_FRAMES = 30;
+
+/**
+ * Where `element` sits in its nearest scrolling ancestor's content, which
+ * scrolling leaves alone and only a layout change moves, and how far that
+ * ancestor is scrolled; null without one.
+ */
+function placeInScroller(
+  element: HTMLElement,
+): { readonly place: number; readonly scrollTop: number } | null {
+  const scroller = scrollerOf(element);
+  if (scroller === null) return null;
+  return {
+    place:
+      element.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top +
+      scroller.scrollTop,
+    scrollTop: scroller.scrollTop,
+  };
+}
+/** Whether `element` lies wholly inside its scrolling ancestor's view. */
+function inScrollerView(element: HTMLElement): boolean {
+  const scroller = scrollerOf(element);
+  if (scroller === null) return true;
+  const view = scroller.getBoundingClientRect();
+  const box = element.getBoundingClientRect();
+  return box.top >= view.top - 1 && box.bottom <= view.bottom + 1;
+}
+/** `element`'s nearest scrolling ancestor, if any. */
+function scrollerOf(element: HTMLElement): HTMLElement | null {
+  const view = element.ownerDocument.defaultView;
+  let scroller = element.parentElement;
+  while (
+    scroller !== null &&
+    !/auto|scroll/.test(view?.getComputedStyle(scroller).overflowY ?? '')
+  )
+    scroller = scroller.parentElement;
+  return scroller;
 }
 
 export interface WorkspaceDialogTriggerContext {
@@ -844,15 +1010,9 @@ export interface WorkspacesSidebarSectionsTestIds {
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => string;
-  readonly hiddenWorkspacesToggle?: string;
   readonly hiddenWorktreesToggle?: (workspaceLocalId: string) => string;
   /** The hidden-worktrees disclosure and its rows, per workspace. */
   readonly hiddenWorktreesSection?: string;
-  readonly archivedWorktreesToggle?: (workspaceLocalId: string) => string;
-  readonly archivedWorktreeRow?: (
-    workspaceLocalId: string,
-    archivedWorktreeId: string,
-  ) => string;
 }
 
 export interface WorkspacesSidebarSectionsProps {
@@ -905,16 +1065,16 @@ export interface WorkspacesSidebarSectionsProps {
    * Presentation profile for the workspace section header and its rows.
    *
    * - `'detailed'` (default) — today's rendering everywhere: backend pip always
-   *   on, count at rest, worktree id under every row.
+   *   on, count at rest, worktree name under every row.
    * - `'quiet'` — the backend pip renders only when the sidebar actually holds
    *   more than one backend (a glyph repeated down every row distinguishes
    *   nothing) and the count shows only while a section is collapsed.
    *
-   * Repo-backed and remote-control rows keep their worktree identity under
-   * BOTH profiles, and repoless cowork rows drop it under both — the id is
-   * only dropped where it is unreadable (`cloud:task:<uuid>`) and there is no
-   * branch, PR, or diff to replace it. The web chat sidebar renders
-   * `'detailed'`, the desktop profile (web chat parity, slice 6).
+   * Repo-backed and remote-control rows keep their worktree name under BOTH
+   * profiles, and repoless cowork rows drop it under both — the local id is
+   * unreadable (`cloud:task:<uuid>`) and there is no branch, PR, or diff to
+   * replace it. The web chat sidebar renders `'detailed'`, the desktop
+   * profile (web chat parity, slice 6).
    */
   readonly rowPresentation?: 'detailed' | 'quiet';
   readonly worktreeDiffStatsStyle?: 'short' | 'complete';
@@ -943,8 +1103,8 @@ export interface WorkspacesSidebarSectionsProps {
     context: WorktreeRowSlotContext,
   ) => ReactNode;
   /**
-   * Host-owned replacement for the row's worktree id line (desktop: the
-   * launch script's stop control). Returning nothing keeps the plain id.
+   * Host-owned replacement for the row's worktree name line (desktop: the
+   * launch script's stop control). Returning nothing keeps the plain name.
    */
   readonly renderWorktreeIdSlot?: (
     context: WorktreeRowSlotContext,
@@ -1020,6 +1180,13 @@ export interface WorkspacesSidebarSectionsProps {
     context: CoworkWorkspaceSlotContext,
   ) => ReactNode;
   /**
+   * Host rows listed first under an expanded workspace header, before its
+   * worktrees and outside its item groups, as desktop lists the Bots pinned
+   * to a project. Omitted, nothing is added. Not drawn for a collapsed or
+   * headerless workspace.
+   */
+  readonly renderWorkspaceLeadingRows?: (workspaceLocalId: string) => ReactNode;
+  /**
    * Omission keeps the archived section completely absent. With hidden
    * worktrees placed behind More, the host's row counts them too.
    */
@@ -1046,34 +1213,10 @@ export interface WorkspacesSidebarSectionsProps {
   ) => readonly WorkspaceSectionHeaderContextAction[];
   readonly archivedCount?: (workspaceLocalId: string) => number | undefined;
   /**
-   * `undefined` means summaries have not loaded yet; an array (including an
-   * empty one) means loading has completed.
+   * The Projects menu's Show choice. `hidden` lists only the hidden projects,
+   * in place of the others; `all` (default) lists the rest.
    */
-  readonly archivedEntries?: (
-    workspaceLocalId: string,
-  ) => readonly ArchivedWorktreeEntry[] | undefined;
-  readonly onLoadArchived?: (workspaceLocalId: string) => void | Promise<void>;
-  readonly archivedExpanded?: (workspaceLocalId: string) => boolean;
-  readonly onArchivedExpandedChange?: (
-    workspaceLocalId: string,
-    expanded: boolean,
-  ) => void;
-  readonly onViewArchived?: (
-    workspaceLocalId: string,
-    archivedWorktreeId: string,
-  ) => void;
-  readonly onRestoreArchived?: (
-    workspaceLocalId: string,
-    archivedWorktreeId: string,
-  ) => void;
-  readonly onDeleteArchived?: (
-    workspaceLocalId: string,
-    archivedWorktreeId: string,
-  ) => void;
-  readonly renderArchivedActions?: (
-    workspaceLocalId: string,
-    entry: ArchivedWorktreeEntry,
-  ) => ReactNode;
+  readonly projectsView?: 'all' | 'hidden';
   readonly renderWorktreeDialogs?: (
     context: WorktreeDialogTriggerContext,
   ) => ReactNode;
@@ -1129,6 +1272,12 @@ export interface WorkspacesSidebarSectionsProps {
   /** Bound the mounted rows in a top-level project list. */
   readonly paginateProjects?: boolean;
   /**
+   * Names this list in a host's pagination memory
+   * (`SidebarListMemoryContext`), so two lists in one sidebar keep
+   * their own page.
+   */
+  readonly projectPaginationKey?: string;
+  /**
    * Tree workspaces render their rows without the project header, its pinned
    * copies, or a drag activator: the rows of a tree-shaped Chats owner, whose
    * section header (`StandaloneChatsSidebarSection`) stands in for it
@@ -1137,8 +1286,6 @@ export interface WorkspacesSidebarSectionsProps {
    * workspace's `data-workspace-id`, so this list does not repeat it.
    */
   readonly headerless?: boolean;
-  /** The project list disclosure reads `More` / `Less`, with no count. */
-  readonly compactProjectPagination?: boolean;
   /** Project headers drop their row counters. */
   readonly hideWorkspaceCounts?: boolean;
   /**
@@ -1189,6 +1336,13 @@ export interface WorkspacesSidebarSectionsProps {
    * applies to them: the host passes exactly the rows it wants shown.
    */
   readonly pendingProjects?: readonly SidebarPendingProject[];
+  /**
+   * Indexed projects whose settings the host could not read, so they have no
+   * workspace row (CAN-7883). Like `pendingProjects`, they render after the
+   * paged list, count as content for the empty state, and are exactly the
+   * rows the host wants shown in this context.
+   */
+  readonly unavailableProjects?: readonly SidebarUnavailableProject[];
   readonly additionalProjects?: readonly SidebarAdditionalProject[];
   readonly onWorktreeRowElement?: (
     workspaceLocalId: string,
@@ -1308,6 +1462,7 @@ function WorkspaceDropIndicator({
 }
 
 const NO_PENDING_PROJECTS: readonly SidebarPendingProject[] = [];
+const NO_UNAVAILABLE_PROJECTS: readonly SidebarUnavailableProject[] = [];
 const NO_PENDING_CREATES: ReadonlyMap<string, PendingWorktreeCreate> =
   new Map();
 
@@ -1346,18 +1501,12 @@ export function WorkspacesSidebarSections({
   isWorktreeSpaceMuted,
   isWorktreeListed,
   renderCoworkWorkspace,
+  renderWorkspaceLeadingRows,
   archivedCount,
+  projectsView = 'all',
   renderArchivedSection,
   hiddenWorktreesPlacement,
   hiddenWorktreeActions,
-  archivedEntries,
-  onLoadArchived,
-  archivedExpanded,
-  onArchivedExpandedChange,
-  onViewArchived,
-  onRestoreArchived,
-  onDeleteArchived,
-  renderArchivedActions,
   renderWorktreeDialogs,
   renderPipelinePopover,
   renderTerminalPopover,
@@ -1371,8 +1520,8 @@ export function WorkspacesSidebarSections({
   onWorkspaceCollapsedChange,
   visibleWorkspaceIds,
   paginateProjects = false,
+  projectPaginationKey,
   headerless = false,
-  compactProjectPagination = false,
   hideWorkspaceCounts = false,
   hideWorkspaceOptionsForFinePointer = false,
   worktreeHoverPreview = false,
@@ -1385,6 +1534,7 @@ export function WorkspacesSidebarSections({
   emptyListMark,
   additionalRows,
   pendingProjects = NO_PENDING_PROJECTS,
+  unavailableProjects = NO_UNAVAILABLE_PROJECTS,
   additionalProjects,
   onWorktreeRowElement,
   pendingRevealTarget,
@@ -1417,17 +1567,61 @@ export function WorkspacesSidebarSections({
   const [collapsedOverrides, setCollapsedOverrides] = useState<
     Record<string, boolean>
   >({});
-  const [hiddenWorkspacesExpanded, setHiddenWorkspacesExpanded] =
-    useState(false);
   const [hiddenWorktreesExpanded, setHiddenWorktreesExpanded] = useState<
     Record<string, boolean>
   >({});
-  const [archivedExpandedOverrides, setArchivedExpandedOverrides] = useState<
-    Record<string, boolean>
-  >({});
-  const [archivedLoadStates, setArchivedLoadStates] = useState<
-    Record<string, 'loading' | 'settled'>
-  >({});
+  // A Shift+Up/Down target outside a long list's window (CAN-8077): its
+  // section renders every row until it is given focus (CAN-8136).
+  const [selectionFocusKey, setSelectionFocusKey] = useState<string | null>(
+    null,
+  );
+  // The row the Shift+Up/Down came from, and its workspace: focus is given to
+  // the target only while it is still on that row, which may be a pinned
+  // copy outside the section, or in that workspace's section (or nowhere).
+  const selectionFocusOriginRef = useRef<{
+    element: HTMLElement;
+    workspaceLocalId: string;
+  } | null>(null);
+  // The target renders in the commit that sets the key; a few frames more
+  // cover a row that mounts later.
+  useLayoutEffect(() => {
+    if (selectionFocusKey === null) return undefined;
+    let frame = 0;
+    const attempt = (framesLeft: number): void => {
+      const origin = selectionFocusOriginRef.current;
+      const section =
+        origin === null
+          ? null
+          : document.querySelector(
+              `[data-sidebar-workspace-id="${CSS.escape(origin.workspaceLocalId)}"]`,
+            );
+      const active = document.activeElement;
+      if (
+        active !== null &&
+        active !== document.body &&
+        active !== origin?.element &&
+        section?.contains(active) !== true
+      ) {
+        setSelectionFocusKey(null);
+        return;
+      }
+      const row = document.querySelector<HTMLElement>(
+        `[${SIDEBAR_SELECTION_ROW_ATTR}="${CSS.escape(selectionFocusKey)}"]`,
+      );
+      if (row !== null) row.focus();
+      if (row !== null || framesLeft === 0) {
+        setSelectionFocusKey(null);
+        return;
+      }
+      frame = requestAnimationFrame(() => {
+        attempt(framesLeft - 1);
+      });
+    };
+    attempt(SELECTION_FOCUS_FRAMES);
+    return (): void => {
+      cancelAnimationFrame(frame);
+    };
+  }, [selectionFocusKey]);
   // One pending create per workspace, rendered as a synthetic row through the
   // real row pipeline until the host lists the created worktree.
   const [pendingCreates, setPendingCreates] =
@@ -1460,6 +1654,19 @@ export function WorkspacesSidebarSections({
   const activeRevealTargetRef = useRef<string | null>(null);
   const revealedTargetRef = useRef<string | null>(null);
   const rowElementsRef = useRef(new Map<string, HTMLDivElement>());
+  // A windowed list places the rows it hasn't rendered from an estimate, so
+  // while a row is revealed its section renders every row, as a plain list
+  // does, and windows them again once the row holds still.
+  const [settlingReveal, setSettlingReveal] = useState<string | null>(null);
+  // The reveal whose settling is current; a newer one ends the older one's.
+  const revealAttemptRef = useRef(0);
+  // The settling reveal's row and attempt, set as it starts. The one thing
+  // any effect or frame reads to tell which reveal is settling: the
+  // rendered state above lags a commit behind a row that mounts and
+  // starts its reveal during layout.
+  const settlingAttemptRef = useRef<{ key: string; attempt: number } | null>(
+    null,
+  );
   const rowElementCallbacksRef = useRef(
     new Map<string, (element: HTMLDivElement | null) => void>(),
   );
@@ -1517,30 +1724,6 @@ export function WorkspacesSidebarSections({
     }
     return false;
   })();
-  const requestArchivedLoad = useCallback(
-    (workspaceLocalId: string): void => {
-      if (!onLoadArchived) return;
-      setArchivedLoadStates((previous) => ({
-        ...previous,
-        [workspaceLocalId]: 'loading',
-      }));
-      void Promise.resolve()
-        .then(() => onLoadArchived(workspaceLocalId))
-        .catch(() => undefined)
-        .finally(() => {
-          if (!mountedRef.current) return;
-          setArchivedLoadStates((previous) =>
-            previous[workspaceLocalId] === 'loading'
-              ? {
-                  ...previous,
-                  [workspaceLocalId]: 'settled',
-                }
-              : previous,
-          );
-        });
-    },
-    [onLoadArchived],
-  );
   const partitions = partitionWorkspaces(workspaces, worktrees, {
     includeFlat: renderCoworkWorkspace !== undefined,
     visibleWorkspaceIds,
@@ -1548,10 +1731,15 @@ export function WorkspacesSidebarSections({
     linkedPersonalWorkspaceIds,
     standaloneChats: state.standaloneChats,
   });
+  // The Projects menu's Show choice: the hidden projects replace the list
+  // rather than trailing it behind a row of their own.
+  const showingHidden = projectsView === 'hidden';
   const projects: readonly (SnapshotWorkspace | SidebarAdditionalProject)[] =
-    additionalProjects?.length
-      ? [...partitions.visible, ...additionalProjects]
-      : partitions.visible;
+    showingHidden
+      ? partitions.hidden
+      : additionalProjects?.length
+        ? [...partitions.visible, ...additionalProjects]
+        : partitions.visible;
   const projectPage = useProjectListPagination(
     projects,
     (workspace) => workspace.localId,
@@ -1560,8 +1748,11 @@ export function WorkspacesSidebarSections({
       ...retainedWorkspaceIds,
       pendingRevealTarget?.workspaceLocalId,
     ],
-    context?.kind === 'organization' ? context.organizationId : 'personal',
+    // Per view as well as per scope: All and Hidden page separately, so
+    // paging one (or a remembered drawer page) never changes the other.
+    `${context?.kind === 'organization' ? context.organizationId : 'personal'}:${projectsView}`,
     paginateProjects,
+    projectPaginationKey,
   );
   const renderedWorktreeKeys = useMemo((): readonly string[] => {
     const keys: string[] = [];
@@ -1592,20 +1783,15 @@ export function WorkspacesSidebarSections({
         }
       }
     };
+    // Hidden projects need no pass of their own: the Show choice puts them
+    // in this same list in place of the visible ones.
     for (const item of projectPage.projects) {
       if ('node' in item) continue;
       collectForWorkspace(item);
     }
-    if (hiddenWorkspacesExpanded) {
-      for (const workspace of partitions.hidden) {
-        collectForWorkspace(workspace);
-      }
-    }
     return keys;
   }, [
     projectPage.projects,
-    hiddenWorkspacesExpanded,
-    partitions.hidden,
     worktrees,
     collapsedOverrides,
     hiddenWorktreesExpanded,
@@ -1649,12 +1835,52 @@ export function WorkspacesSidebarSections({
       }
       if (revealedTargetRef.current === key) return;
       // Scroll the row itself (it carries the automation attributes the
-      // desktop suite records), smoothly, as the legacy list did.
-      (element.querySelector('[data-worktree-id]') ?? element).scrollIntoView({
-        behavior: 'smooth',
-        block: 'nearest',
-      });
+      // desktop suite records), at once, as every row of its list renders.
+      const reveal = (row: HTMLDivElement): void => {
+        (row.querySelector('[data-worktree-id]') ?? row).scrollIntoView({
+          behavior: 'instant',
+          block: 'nearest',
+        });
+      };
+      reveal(element);
       revealedTargetRef.current = key;
+      setSettlingReveal(key);
+      const attempt = ++revealAttemptRef.current;
+      settlingAttemptRef.current = { key, attempt };
+      let last = placeInScroller(element)?.place;
+      let still = 0;
+      const view = element.ownerDocument.defaultView;
+      const release = (): void => {
+        if (settlingAttemptRef.current?.attempt !== attempt) return;
+        settlingAttemptRef.current = null;
+        setSettlingReveal(null);
+      };
+      const settle = (framesLeft: number): void => {
+        view?.requestAnimationFrame(() => {
+          if (attempt !== revealAttemptRef.current) return;
+          const row = rowElementsRef.current.get(key);
+          const now = row?.isConnected === true ? placeInScroller(row) : null;
+          if (row === undefined || now === null) {
+            release();
+            return;
+          }
+          // The rows around it were measured and moved it, or a correction
+          // they made moved the sidebar away from it: scroll again.
+          if (
+            last === undefined ||
+            Math.abs(now.place - last) > 1 ||
+            !inScrollerView(row)
+          ) {
+            reveal(row);
+            last = now.place;
+            still = 0;
+          } else still += 1;
+          if (still < REVEAL_STILL_FRAMES && framesLeft > 0)
+            settle(framesLeft - 1);
+          else release();
+        });
+      };
+      settle(REVEAL_SETTLE_FRAMES);
     },
     [],
   );
@@ -1809,49 +2035,25 @@ export function WorkspacesSidebarSections({
     };
   }, []);
   useEffect(() => {
-    if (!onLoadArchived || archivedCount === undefined) return;
-    for (const workspace of workspaces) {
-      const workspaceLocalId = workspace.localId;
-      const expanded =
-        archivedExpanded?.(workspaceLocalId) ??
-        archivedExpandedOverrides[workspaceLocalId] ??
-        false;
-      if (!expanded) {
-        if (archivedLoadStates[workspaceLocalId] !== undefined) {
-          setArchivedLoadStates((previous) => {
-            if (previous[workspaceLocalId] === undefined) return previous;
-            const next = { ...previous };
-            delete next[workspaceLocalId];
-            return next;
-          });
-        }
-        continue;
-      }
-      if (
-        (archivedCount(workspaceLocalId) ?? 0) > 0 &&
-        archivedEntries?.(workspaceLocalId) === undefined &&
-        archivedLoadStates[workspaceLocalId] === undefined
-      ) {
-        requestArchivedLoad(workspaceLocalId);
-      }
-    }
-  }, [
-    archivedCount,
-    archivedEntries,
-    archivedExpanded,
-    archivedExpandedOverrides,
-    archivedLoadStates,
-    onLoadArchived,
-    requestArchivedLoad,
-    workspaces,
-  ]);
-  useEffect(() => {
     if (!pendingRevealTarget) {
       activeRevealTargetRef.current = null;
       revealedTargetRef.current = null;
       return;
     }
     const key = `${pendingRevealTarget.workspaceLocalId}:${pendingRevealTarget.worktreeLocalId}`;
+    // Another target ends a settling reveal, whether or not its row is
+    // rendered yet; desktop's clearing the request once the row mounts
+    // doesn't.
+    const settling = settlingAttemptRef.current;
+    if (
+      settling !== null &&
+      settling.key !== key &&
+      settling.attempt === revealAttemptRef.current
+    ) {
+      revealAttemptRef.current += 1;
+      settlingAttemptRef.current = null;
+      setSettlingReveal(null);
+    }
     if (activeRevealTargetRef.current !== key) {
       activeRevealTargetRef.current = key;
       revealedTargetRef.current = null;
@@ -1875,7 +2077,8 @@ export function WorkspacesSidebarSections({
     projects.length === 0 &&
     partitions.hidden.length === 0 &&
     additionalRows === undefined &&
-    pendingProjects.length === 0
+    pendingProjects.length === 0 &&
+    unavailableProjects.length === 0
   ) {
     return (
       <>
@@ -1900,17 +2103,23 @@ export function WorkspacesSidebarSections({
     const workspace = workspaces.find(
       (candidate) => candidate.localId === workspaceLocalId,
     );
-    // Claim the id only where the workspace says its host honors claims;
-    // otherwise a temporary key stands in and the baseline diff resolves it.
+    // Claim the id and name only where the workspace says its host honors
+    // claims; otherwise a temporary key stands in and the baseline diff
+    // resolves it.
     const claim =
       workspace === undefined
         ? undefined
-        : claimPendingWorktreeId(workspace, baseline);
+        : claimPendingWorktree(
+            workspace,
+            workspaceWorktreeNames(workspaceLocalId, state.worktrees),
+          );
     pendingCreateCounter.current += 1;
     const startedAtMs = Date.now();
     const entry: PendingWorktreeCreate = {
-      key: claim ?? `pending-create:${pendingCreateCounter.current}`,
+      key:
+        claim?.worktreeId ?? `pending-create:${pendingCreateCounter.current}`,
       claimed: claim !== undefined,
+      ...(claim === undefined ? {} : { claimedName: claim.worktreeName }),
       baseline,
       ...(groupId ? { groupId } : {}),
       createdAt: new Date(startedAtMs).toISOString(),
@@ -1934,11 +2143,7 @@ export function WorkspacesSidebarSections({
         return next;
       });
     };
-    void onCreateWorktree(
-      workspaceLocalId,
-      groupId,
-      claim === undefined ? undefined : { worktreeId: claim },
-    )
+    void onCreateWorktree(workspaceLocalId, groupId, claim)
       .then((result) => {
         if (!mountedRef.current) return;
         // No create was started: nothing will arrive for this row.
@@ -2113,8 +2318,28 @@ export function WorkspacesSidebarSections({
     const pairedVisibleRows = rows.visible.filter((worktree) =>
       isPairedComputerId(worktree.localId),
     );
+    // The section's long lists window only while nothing is under way in it
+    // (CAN-8136).
+    const sectionAtRest = sidebarSectionAtRest({
+      revealSettling: rows.visible.some(
+        (row) => settlingReveal === `${workspace.localId}:${row.localId}`,
+      ),
+      focusPending: rows.visible.some(
+        (row) =>
+          worktreeRowKey(workspace.localId, row.localId) === selectionFocusKey,
+      ),
+    });
     const localHiddenRows = rows.hidden.filter(
       (worktree) => !isPairedComputerId(worktree.localId),
+    );
+    // A paired computer's groups (CAN-8093) are that computer's own: they
+    // hold only its rows, list with them, read-only, and never take this
+    // computer's group commands, row menus or drops.
+    const localItemGroups = (workspace.itemGroups ?? []).filter(
+      (group) => !isPairedComputerId(group.id),
+    );
+    const pairedItemGroups = (workspace.itemGroups ?? []).filter((group) =>
+      isPairedComputerId(group.id),
     );
     const workspaceType = workspaceKind(workspace);
     const childUnitLabel = workspaceChildUnitLabel(workspaceType).toLowerCase();
@@ -2195,7 +2420,10 @@ export function WorkspacesSidebarSections({
     const nameByWorktreeId = new Map(
       [...localVisibleRows, ...localHiddenRows].map((worktree) => [
         worktree.localId,
-        { branchName: worktree.branch, animalName: worktree.localId },
+        {
+          branchName: worktree.branch,
+          animalName: worktree.displayName ?? worktree.localId,
+        },
       ]),
     );
     const depthBadgeFor = (
@@ -2224,12 +2452,11 @@ export function WorkspacesSidebarSections({
         ? itemGroupCommandsFor?.(workspace.localId)
         : undefined;
     const itemGroupsEnabled =
-      itemGroupCommands !== undefined ||
-      (workspace.itemGroups?.length ?? 0) > 0;
+      itemGroupCommands !== undefined || localItemGroups.length > 0;
     // A create inside a group lists its pending row as the group's first
     // member, where the created row will land.
     const itemGroupsWithPending = withPendingGroupMember(
-      workspace.itemGroups ?? [],
+      localItemGroups,
       pendingCreates.get(workspace.localId),
     );
     const rootUnits = grouping
@@ -2285,6 +2512,16 @@ export function WorkspacesSidebarSections({
     const persistedCollapsed = workspace.collapsed === true;
     const collapsed =
       collapsedOverrides[workspace.localId] ?? persistedCollapsed;
+    // With its groups, a paired computer's rows list as that computer has
+    // them, read-only (CAN-8093); a group it keeps while empty lists too.
+    const pairedBlocks =
+      collapsed || pairedItemGroups.length === 0
+        ? []
+        : pairedItemGroupBlocks(
+            pairedVisibleRows,
+            pairedItemGroups,
+            selectedItemId,
+          );
     if (worktreeMultiSelect !== undefined) {
       const visibleById =
         itemGroupsEnabled && !collapsed
@@ -2323,15 +2560,7 @@ export function WorkspacesSidebarSections({
         ),
       );
     }
-    const archivedIsExpanded =
-      archivedExpanded?.(workspace.localId) ??
-      archivedExpandedOverrides[workspace.localId] ??
-      false;
-    const archivedItems = archivedEntries?.(workspace.localId);
-    const archivedItemCount =
-      archivedItems === undefined
-        ? (archivedCount?.(workspace.localId) ?? 0)
-        : archivedItems.length;
+    const archivedItemCount = archivedCount?.(workspace.localId) ?? 0;
     // An expanded workspace with nothing under it, nothing being created, and
     // nothing retained says so rather than rendering an empty body, as the
     // desktop project section did (its header always toggles, so the line is
@@ -2342,6 +2571,7 @@ export function WorkspacesSidebarSections({
       rows.visible.length === 0 &&
       rows.hidden.length === 0 &&
       itemBlocks.length === 0 &&
+      pairedBlocks.length === 0 &&
       !pendingCreates.has(workspace.localId) &&
       archivedItemCount === 0;
     const workspaceSelected =
@@ -2402,9 +2632,9 @@ export function WorkspacesSidebarSections({
         workspace.type === 'cowork' &&
         (!worktree.branch || worktree.branch === 'cloud');
       // A row whose own client reports `'branch'` identifies itself by its
-      // real branch alone: its id names no local checkout, so it gets no id
+      // real branch alone: its id names no local checkout, so it gets no name
       // slot. Resolved from the ROW's id, like every other per-row capability
-      // here; unset (desktop, Remote Control, Cowork) keeps the id slot.
+      // here; unset (desktop, Remote Control, Cowork) keeps the name slot.
       const branchIdentityRow =
         capsOf(worktree.localId).worktreeIdPresentation === 'branch';
       return {
@@ -2416,7 +2646,9 @@ export function WorkspacesSidebarSections({
         worktreeIdSlot:
           repolessCoworkRow || branchIdentityRow
             ? null
-            : (renderWorktreeIdSlot?.(rowContext) ?? worktree.localId),
+            : (renderWorktreeIdSlot?.(rowContext) ??
+              worktree.displayName ??
+              worktree.localId),
         ...projectWorktreeRuntime(worktree, {
           hasPendingQuestion: pendingQuestionWorktreeKeys.has(
             worktreeRowKey(workspace.localId, worktree.localId),
@@ -2534,6 +2766,11 @@ export function WorkspacesSidebarSections({
         !removalInProgress &&
         !pendingRow &&
         worktreeMultiSelect?.isSelectable(workspace, worktree) === true;
+      // In select mode the row is a checkbox.
+      const selectMode =
+        !pinnedSurface &&
+        rowSelectable &&
+        worktreeMultiSelect?.selectModeFor(workspace.localId) === true;
       const toggleRowSelection = (shiftKey: boolean): void => {
         if (multiSelection === undefined || !rowSelectable) return;
         if (shiftKey) multiSelection.selectRange(workspace.localId, rowKey);
@@ -2562,21 +2799,12 @@ export function WorkspacesSidebarSections({
               }
             : {})}
           variant="bare"
-          aria-setsize={listPosition?.setSize}
-          aria-posinset={listPosition?.posInSet}
-          role={
-            !pinnedSurface &&
-            rowSelectable &&
-            worktreeMultiSelect?.selectModeFor(workspace.localId)
-              ? 'checkbox'
-              : undefined
-          }
+          // A checkbox can't carry a place in a list.
+          aria-setsize={selectMode ? undefined : listPosition?.setSize}
+          aria-posinset={selectMode ? undefined : listPosition?.posInSet}
+          role={selectMode ? 'checkbox' : undefined}
           aria-checked={
-            !pinnedSurface &&
-            rowSelectable &&
-            worktreeMultiSelect?.selectModeFor(workspace.localId)
-              ? multiSelection?.isSelected(rowKey)
-              : undefined
+            selectMode ? multiSelection?.isSelected(rowKey) : undefined
           }
           // The frame owns keyboard activation; the shared row owns pointer
           // intent. Ignore focus on nested status/menu controls.
@@ -2697,6 +2925,8 @@ export function WorkspacesSidebarSections({
                   );
                   if (intent === null) return;
                   event.preventDefault();
+                  // Any later selection action supersedes a queued focus.
+                  setSelectionFocusKey(null);
                   if (intent === 'toggle') toggleRowSelection(false);
                   else if (intent === 'extend-up' || intent === 'extend-down') {
                     const target = multiSelection.extend(
@@ -2710,6 +2940,17 @@ export function WorkspacesSidebarSections({
                         SIDEBAR_SELECTION_ROW_ATTR,
                         target,
                       );
+                      if (
+                        event.currentTarget.ownerDocument.activeElement?.getAttribute(
+                          SIDEBAR_SELECTION_ROW_ATTR,
+                        ) !== target
+                      ) {
+                        selectionFocusOriginRef.current = {
+                          element: event.currentTarget,
+                          workspaceLocalId: workspace.localId,
+                        };
+                        setSelectionFocusKey(target);
+                      }
                     }
                   } else if (intent === 'select-all') {
                     multiSelection.selectAllInList(workspace.localId);
@@ -2831,6 +3072,9 @@ export function WorkspacesSidebarSections({
                 ? `${testIds?.worktreeRow?.(workspace.localId, worktree.localId) ?? 'worktree-row'}-${pinnedSurface}`
                 : testIds?.worktreeRow?.(workspace.localId, worktree.localId),
               dataWorktreeId: worktree.localId,
+              // Pinned copies omit the name so name locators resolve to the flow row.
+              dataWorktreeName:
+                pinnedSurface === undefined ? worktree.displayName : undefined,
               dataProjectId: workspace.localId,
               dataBranch: worktree.branch,
             }}
@@ -2937,13 +3181,18 @@ export function WorkspacesSidebarSections({
         ? worktreeRowKey(workspace.localId, pendingRevealTarget.worktreeLocalId)
         : null,
     ].filter((key): key is string => key !== null);
+    // Without groups, a paired computer's rows list flat; with them, the
+    // grouped list below takes their place (CAN-8093).
     const pairedVisibleList =
-      collapsed || pairedVisibleRows.length === 0 ? null : (
+      collapsed ||
+      pairedVisibleRows.length === 0 ||
+      pairedItemGroups.length > 0 ? null : (
         <SidebarRowsList
           className={pairedListClassName}
           rowGap={worktreeRowGap ?? 'hairline'}
           rowKeys={pairedRowKeys}
-          windowed={pairedVisibleRows.length > WINDOWED_SIDEBAR_ROWS_MIN}
+          windowed
+          renderAll={!sectionAtRest}
           keepRenderedKeys={pairedKeptKeys}
           renderRow={renderPairedRow}
         />
@@ -2997,6 +3246,97 @@ export function WorkspacesSidebarSections({
         : undefined;
     const onItemGroupError = (error: unknown): void =>
       onCreationError?.(workspace.localId, error);
+    // No commands: no drag and no group menus, and collapsing a group does
+    // so in this window only. A collapsed group reads its members' live
+    // status as their rows do.
+    const renderPairedGroupStatus = (
+      block: SidebarItemGroupBlock,
+    ): ReactNode => {
+      if (useWorktreeRowOverrides === undefined)
+        return renderGroupStatus(block);
+      const contexts = block.units
+        .flatMap((unit) => unit.itemIds)
+        .flatMap((id): WorktreeRowSlotContext[] => {
+          const worktree = pairedVisibleRows.find((row) => row.localId === id);
+          return worktree
+            ? [
+                {
+                  workspace,
+                  worktree,
+                  selected: false,
+                  hidden: false,
+                  sortable: false,
+                  worktreeRemoval: false,
+                },
+              ]
+            : [];
+        });
+      return (
+        <PairedGroupStatus
+          contexts={contexts}
+          useRowOverrides={useWorktreeRowOverrides}
+        />
+      );
+    };
+    const pairedGroupedList =
+      pairedBlocks.length === 0 ? null : (
+        <div
+          className={
+            localVisibleRows.length > 0 || itemBlocks.length > 0
+              ? 'mt-px'
+              : undefined
+          }
+        >
+          <CodeSidebarItemGroups
+            // A long list windows its blocks as this computer's own grouped
+            // list does (CAN-8077): its rows are read-only and wait on
+            // nothing off screen. It windows only while its section is at
+            // rest (CAN-8136); the selected row's block and a row waiting to
+            // be revealed stay rendered.
+            windowRows
+            atRest={sectionAtRest}
+            blocks={pairedBlocks}
+            selectedItemId={selectedItemId}
+            groups={pairedItemGroups}
+            keepRenderedItemIds={pairedVisibleRows
+              .filter(
+                (row) =>
+                  pendingRevealTarget?.workspaceLocalId === workspace.localId &&
+                  pendingRevealTarget.worktreeLocalId === row.localId,
+              )
+              .map((row) => row.localId)}
+            mode="manual"
+            rowGap={worktreeRowGap}
+            itemGap={worktreeRowGap}
+            unitLabel={itemGroupUnitLabel}
+            dragEnabled={false}
+            canDragRow={(): boolean => false}
+            canCreate={false}
+            onCreate={(): void => undefined}
+            onError={onItemGroupError}
+            renderStatus={renderPairedGroupStatus}
+            renderPreview={(): ReactNode => null}
+            renderRow={(id, _menu, _nested, position): ReactNode => {
+              const worktree = pairedVisibleRows.find(
+                (row) => row.localId === id,
+              );
+              return worktree
+                ? pairedRowElements.stabilize(
+                    worktreeRowKey(workspace.localId, worktree.localId),
+                    renderRow(
+                      worktree,
+                      false,
+                      undefined,
+                      undefined,
+                      undefined,
+                      position,
+                    ),
+                  )
+                : null;
+            }}
+          />
+        </div>
+      );
     let itemGroupEditor = itemGroupEditorsRef.current.get(workspace.localId);
     if (!itemGroupEditor) {
       itemGroupEditor = { current: null };
@@ -3016,7 +3356,7 @@ export function WorkspacesSidebarSections({
         ? codeSidebarItemGroupRowMenu(
             {
               blocks: itemBlocks,
-              groups: workspace.itemGroups ?? [],
+              groups: localItemGroups,
               mode: itemSortMode,
               commands: itemGroupCommands,
               unitLabel: itemGroupUnitLabel,
@@ -3033,9 +3373,11 @@ export function WorkspacesSidebarSections({
         : undefined;
     const visibleList = itemGroupsEnabled ? (
       <CodeSidebarItemGroups
+        windowRows
+        atRest={sectionAtRest}
         blocks={itemBlocks}
         selectedItemId={selectedItemId}
-        groups={workspace.itemGroups ?? []}
+        groups={localItemGroups}
         mode={itemSortMode}
         rowGap={worktreeRowGap}
         itemGap={worktreeRowGap}
@@ -3081,7 +3423,7 @@ export function WorkspacesSidebarSections({
             />
           );
         }}
-        renderRow={(id, menu, nested): ReactNode => {
+        renderRow={(id, menu, nested, position): ReactNode => {
           const worktree = rows.visible.find((row) => row.localId === id);
           return worktree
             ? renderRow(
@@ -3092,9 +3434,17 @@ export function WorkspacesSidebarSections({
                   : undefined,
                 undefined,
                 menu,
+                position,
               )
             : null;
         }}
+        keepRenderedItemIds={rows.visible
+          .filter(
+            (row) =>
+              pendingRevealTarget?.workspaceLocalId === workspace.localId &&
+              pendingRevealTarget.worktreeLocalId === row.localId,
+          )
+          .map((row) => row.localId)}
       />
     ) : (
       flatVisibleList
@@ -3578,11 +3928,15 @@ export function WorkspacesSidebarSections({
             </SidebarList>
           )}
           {!collapsed &&
+            !headerless &&
+            renderWorkspaceLeadingRows?.(workspace.localId)}
+          {!collapsed &&
             (rows.visible.length > 0 ||
               rows.hidden.length > 0 ||
               itemBlocks.length > 0 ||
+              pairedBlocks.length > 0 ||
               pendingCreates.has(workspace.localId) ||
-              (archivedCount !== undefined && archivedItemCount > 0) ||
+              archivedItemCount > 0 ||
               renderArchivedSection !== undefined ||
               showsEmptyState) && (
               // 1px under the header and 1px between rows: the legacy
@@ -3612,7 +3966,7 @@ export function WorkspacesSidebarSections({
                   <>
                     {(localVisibleRows.length > 0 || itemBlocks.length > 0) &&
                       wrappedVisibleList}
-                    {pairedVisibleList}
+                    {pairedGroupedList ?? pairedVisibleList}
                   </>
                 )}
                 {hiddenPlacement === 'more' &&
@@ -3625,11 +3979,20 @@ export function WorkspacesSidebarSections({
                   )}
                 {inlineHiddenWorktrees.length > 0 && (
                   <div
-                    className="mt-0.5 min-w-0"
+                    className="mt-px min-w-0"
                     data-testid={testIds?.hiddenWorktreesSection}
                   >
                     <HiddenItemsRow
-                      label={`Hidden ${WORKTREE_UNIT_LABEL_PLURAL.toLowerCase()}`}
+                      // Where the host can draw a More row under it (the
+                      // archived link, or a project whose paired-computer
+                      // worktrees stay inline beside More), the row is
+                      // named, so a project never shows two More rows.
+                      {...(hiddenPlacement === 'more' ||
+                      renderArchivedSection !== undefined
+                        ? {
+                            label: `Hidden ${WORKTREE_UNIT_LABEL_PLURAL.toLowerCase()}`,
+                          }
+                        : {})}
                       count={inlineHiddenWorktrees.length}
                       contextMenuActions={
                         actionableInlineHiddenIds.length > 0
@@ -3667,134 +4030,6 @@ export function WorkspacesSidebarSections({
                   // Counted by the More row only when they wait behind it.
                   hiddenWorktreeCount: moreHiddenWorktrees.length,
                 })}
-                {!renderArchivedSection &&
-                  archivedCount !== undefined &&
-                  archivedItemCount > 0 && (
-                    <div
-                      className="pt-1"
-                      data-testid="archived-worktrees-section"
-                      data-archived-workspace-id={workspace.localId}
-                    >
-                      <SidebarToggleRow
-                        label={`Archived (${archivedItemCount})`}
-                        expanded={archivedIsExpanded}
-                        leading={<ArchiveIcon size="sm" />}
-                        testId={testIds?.archivedWorktreesToggle?.(
-                          workspace.localId,
-                        )}
-                        onToggle={(): void => {
-                          const nextExpanded = !archivedIsExpanded;
-                          if (onArchivedExpandedChange) {
-                            onArchivedExpandedChange(
-                              workspace.localId,
-                              nextExpanded,
-                            );
-                          } else {
-                            setArchivedExpandedOverrides((previous) => ({
-                              ...previous,
-                              [workspace.localId]: nextExpanded,
-                            }));
-                          }
-                        }}
-                      />
-                      {archivedIsExpanded &&
-                        (archivedItems === undefined ? (
-                          <div className="flex items-center gap-2 px-2 py-1.5">
-                            {archivedLoadStates[workspace.localId] ===
-                              'loading' && <LoadingSpinner tone="secondary" />}
-                          </div>
-                        ) : (
-                          <div className="flex flex-col gap-0.5">
-                            {archivedItems.map((entry) => (
-                              <SidebarArchivedRow key={entry.id}>
-                                <ControlButton
-                                  data-testid={testIds?.archivedWorktreeRow?.(
-                                    workspace.localId,
-                                    entry.id,
-                                  )}
-                                  data-project-id={workspace.localId}
-                                  data-archived-worktree-id={entry.id}
-                                  onClick={(): void =>
-                                    onViewArchived?.(
-                                      workspace.localId,
-                                      entry.id,
-                                    )
-                                  }
-                                  presentation="sidebar-archived-entry"
-                                >
-                                  <span className="min-w-0 flex-1">
-                                    <span
-                                      className={`${REPLAY_MASK_CLASS} block truncate text-s leading-snug fg-secondary`}
-                                    >
-                                      {entry.title}
-                                    </span>
-                                    {entry.subtitle && (
-                                      <span
-                                        className={`${REPLAY_MASK_CLASS} block truncate text-2xs fg-secondary`}
-                                      >
-                                        {entry.subtitle}
-                                      </span>
-                                    )}
-                                  </span>
-                                  {entry.locked && (
-                                    <Lock
-                                      size={10}
-                                      aria-label="Locked"
-                                      data-testid={`archived-worktree-lock-${entry.id}`}
-                                      className="shrink-0 fg-warning"
-                                    />
-                                  )}
-                                  {entry.timestamp && (
-                                    <span className="shrink-0 text-2xs fg-secondary">
-                                      {entry.timestamp}
-                                    </span>
-                                  )}
-                                </ControlButton>
-                                {renderArchivedActions ? (
-                                  <span className="absolute inset-y-0 right-0.5 flex items-center">
-                                    {renderArchivedActions(
-                                      workspace.localId,
-                                      entry,
-                                    )}
-                                  </span>
-                                ) : onRestoreArchived ? (
-                                  <Button
-                                    variant="ghost"
-                                    size="compact"
-                                    iconOnly
-                                    aria-label={`Restore ${entry.title}`}
-                                    onClick={(): void =>
-                                      onRestoreArchived(
-                                        workspace.localId,
-                                        entry.id,
-                                      )
-                                    }
-                                  >
-                                    <RefreshIcon size="sm" />
-                                  </Button>
-                                ) : null}
-                                {!renderArchivedActions && onDeleteArchived && (
-                                  <Button
-                                    variant="ghost"
-                                    size="compact"
-                                    iconOnly
-                                    aria-label={`Delete ${entry.title}`}
-                                    onClick={(): void =>
-                                      onDeleteArchived(
-                                        workspace.localId,
-                                        entry.id,
-                                      )
-                                    }
-                                  >
-                                    <TrashIcon size={16} />
-                                  </Button>
-                                )}
-                              </SidebarArchivedRow>
-                            ))}
-                          </div>
-                        ))}
-                    </div>
-                  )}
               </div>
             )}
         </SidebarSection>
@@ -3816,7 +4051,12 @@ export function WorkspacesSidebarSections({
         'node' in workspace ? (
           <Fragment key={workspace.localId}>{workspace.node}</Fragment>
         ) : (
-          renderWorkspace(workspace, false, index, projectPage.projects.length)
+          renderWorkspace(
+            workspace,
+            showingHidden,
+            index,
+            projectPage.projects.length,
+          )
         ),
       )}
       <ProjectListPagination
@@ -3825,35 +4065,10 @@ export function WorkspacesSidebarSections({
         onShowMore={projectPage.showMore}
         onShowLess={projectPage.showLess}
         touchTargets={touchTargets}
-        compactLabels={compactProjectPagination}
       />
       <PendingProjectRows projects={pendingProjects} />
+      <UnavailableProjectRows projects={unavailableProjects} />
       {additionalRows}
-      {partitions.hidden.length > 0 && (
-        <div className="pt-1 flex flex-col gap-1">
-          <HiddenItemsRow
-            label="Hidden projects"
-            count={partitions.hidden.length}
-            expanded={hiddenWorkspacesExpanded}
-            onToggle={(): void =>
-              setHiddenWorkspacesExpanded((previous) => !previous)
-            }
-            dataTestId={testIds?.hiddenWorkspacesToggle}
-          />
-          {hiddenWorkspacesExpanded && (
-            <div className="flex flex-col gap-1 opacity-80">
-              {partitions.hidden.map((workspace, index) =>
-                renderWorkspace(
-                  workspace,
-                  true,
-                  index,
-                  partitions.hidden.length,
-                ),
-              )}
-            </div>
-          )}
-        </div>
-      )}
     </div>
   );
 }

@@ -51,6 +51,11 @@ export interface ChooseProviderDialogProps<TModel extends ProviderChoiceModel> {
   readonly rowError?: ProviderChoiceRowError | null;
   /** The control that opened the dialog; focus returns to it on close. */
   readonly restoreFocusRef?: RefObject<HTMLElement | null>;
+  /**
+   * Read when the dialog closes: `false` leaves focus where it is, for a row
+   * action that hands focus to another surface (such as a sign-in).
+   */
+  readonly restoreFocusWhen?: () => boolean;
   readonly footer?: ReactNode;
   readonly dataTestId?: string;
   /** The clock for "resets at", so a past reset drops its clause. */
@@ -128,6 +133,7 @@ export function ChooseProviderDialog<TModel extends ProviderChoiceModel>({
   formatResetsAt,
   rowError = null,
   restoreFocusRef,
+  restoreFocusWhen,
   footer,
   dataTestId = 'switch-provider-dialog',
   now = Date.now,
@@ -164,6 +170,7 @@ export function ChooseProviderDialog<TModel extends ProviderChoiceModel>({
       // opens it on its own, and returns on close.
       trapFocus
       {...(restoreFocusRef !== undefined ? { restoreFocusRef } : {})}
+      {...(restoreFocusWhen !== undefined ? { restoreFocusWhen } : {})}
     >
       <div className="flex flex-col gap-3">
         <ProviderChoiceList

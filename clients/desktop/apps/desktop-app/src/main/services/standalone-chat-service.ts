@@ -4,7 +4,10 @@ import { assertAgentModelAdmission } from '../agents/agent-default-model';
 import { readCoworkFolderMissing } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { removeUnstartedWorkEntry } from '../lib/cowork-work-entries';
-import { assertCoworkWorkspaceRootPresent } from '../lib/cowork-folder-guard';
+import {
+  assertCoworkWorkspaceRootPresent,
+  coworkSettingsUnavailable,
+} from '../lib/cowork-folder-guard';
 import {
   hasChatContinuationSession,
   resolveChatModelChangeHarness,
@@ -21,7 +24,10 @@ import { randomUUID } from 'node:crypto';
 import { inputDeliveryViews } from '@canopy/desktop-shared/chat-input-delivery';
 import { newChatPluginDefaultsStamp } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
-import { getChatQueueService } from './chat-queue-service';
+import {
+  getChatQueueService,
+  type ChatQueueSubmitOptions,
+} from './chat-queue-service';
 import { resolvePersonalGatewaySendRoute } from '../agents/no-billing-source-refusal';
 import type { BrowserWindow } from 'electron';
 import {
@@ -80,8 +86,12 @@ import {
 import { checkModelGatewayRoute } from '../lib/model-gateway-state';
 import { assertTurnModelGatewayRoute } from '../lib/model-gateway-turn';
 import { listCoworkWorkspacesAsChatProjects } from '../lib/cowork-workspace-crud';
-import type { SidebarItemsSnapshot } from '../lib/sidebar-items';
+import {
+  readAllSidebarItemsSnapshot,
+  type SidebarItemsSnapshot,
+} from '../lib/sidebar-items';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
+import { getCoworkRootDecision } from '../lib/workspace-registry';
 import {
   createWorkEntry,
   listWorkEntries,
@@ -300,7 +310,7 @@ function firstLineTitle(text: string): string {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .find(Boolean);
-  return first ? first.slice(0, 60) : `${REMOTE_CONTROL_LABEL} Chat`;
+  return first ? first.slice(0, 60) : `${REMOTE_CONTROL_LABEL} chat`;
 }
 
 function capturedExecutionHarnessForStandaloneTab(
@@ -725,8 +735,8 @@ async function isLegacyArchivedChat(
  * Resolves a portal standalone-chat reference — `(projectId?, chatId)`, no
  * entry dimension on the wire — to its cowork workspace + work entry. An
  * explicit workspace id wins; otherwise every cowork workspace is scanned
- * for the chat; a brand-new chat falls back to the default workspace with
- * `entryId: null` (senders create an entry for it).
+ * for the chat when its root is known. Only an unambiguous new chat falls
+ * back to the default workspace with `entryId: null`.
  */
 export async function resolveStandaloneChatTarget(
   input?: {
@@ -755,28 +765,45 @@ export async function resolveStandaloneChatTarget(
     return { workspaceId, ...resolution, isArchived };
   }
 
+  const defaultWorkspaceId = resolveCoworkWorkspaceId(DEFAULT_CHAT_PROJECT_ID);
   if (input?.chatId) {
-    const projects = await readStandaloneProjects();
-    for (const project of projects) {
+    const sidebarSnapshot = await readAllSidebarItemsSnapshot({
+      persistRemovalCleanup: false,
+    });
+    let unresolved = false;
+    for (const workspaceId of sidebarSnapshot.indexedCoworkWorkspaceIds) {
+      if (getCoworkRootDecision(workspaceId) === undefined) {
+        unresolved = true;
+        continue;
+      }
       const resolution = await resolveWorkEntryForChat(
-        project.id,
+        workspaceId,
         input.chatId,
       );
       if (resolution.entryId || resolution.archivedInEntryId) {
         return {
-          workspaceId: project.id,
+          workspaceId,
           ...resolution,
           isArchived: resolution.archivedInEntryId !== null,
         };
       }
-      if (await isLegacyArchivedChat(project.id, input.chatId)) {
-        return { workspaceId: project.id, ...resolution, isArchived: true };
+      if (await isLegacyArchivedChat(workspaceId, input.chatId)) {
+        return { workspaceId, ...resolution, isArchived: true };
       }
     }
+    if (
+      unresolved ||
+      (sidebarSnapshot.indexAuthority !== 'ok' &&
+        sidebarSnapshot.indexAuthority !== 'absent') ||
+      sidebarSnapshot.workspaceReads.get(defaultWorkspaceId)?.manifest ===
+        'unreadable'
+    )
+      throw coworkSettingsUnavailable();
+    await readStandaloneProjects(false, sidebarSnapshot);
   }
 
   return {
-    workspaceId: resolveCoworkWorkspaceId(DEFAULT_CHAT_PROJECT_ID),
+    workspaceId: defaultWorkspaceId,
     entryId: null,
     archivedInEntryId: null,
     isArchived: false,
@@ -1815,7 +1842,12 @@ export async function sendStandaloneChatMessage(
   if (request.workEntryId !== undefined) {
     validateId(request.workEntryId, 'workEntryId');
   }
+  const requestedWorkspaceId = request.projectLocalId ?? request.projectId;
+  if (requestedWorkspaceId)
+    await assertCoworkWorkspaceRootPresent(requestedWorkspaceId);
   const resolved = await resolveStandaloneChatTarget(request);
+  if (!requestedWorkspaceId)
+    await assertCoworkWorkspaceRootPresent(resolved.workspaceId);
   if (resolved.isArchived) {
     throw new Error(
       'Archived standalone chats are read-only. Restore the chat before sending a message.',
@@ -1910,9 +1942,11 @@ async function sendStandaloneChatMessageOnce(
   if (request.workEntryId !== undefined) {
     validateId(request.workEntryId, 'workEntryId');
   }
+  const resolved =
+    initialResolved ?? (await resolveStandaloneChatTarget(request));
+  if (!requestedWorkspaceId)
+    await assertCoworkWorkspaceRootPresent(resolved.workspaceId);
   if (request.userMessageId !== undefined) {
-    const resolved =
-      initialResolved ?? (await resolveStandaloneChatTarget(request));
     if (resolved.isArchived) {
       throw new Error(
         'Archived standalone chats are read-only. Restore the chat before sending a message.',
@@ -2002,8 +2036,6 @@ async function sendStandaloneChatMessageOnce(
   } else {
     cancelTransientRetriesForChatId(request.chatId, 'manual-send');
   }
-  const resolved =
-    initialResolved ?? (await resolveStandaloneChatTarget(request));
   if (resolved.isArchived) {
     throw new Error(
       'Archived standalone chats are read-only. Restore the chat before sending a message.',
@@ -2374,6 +2406,13 @@ async function sendStandaloneChatMessageOnce(
           : await queue.admitDirectDispatch(queueTarget, userMessageId);
         if (!admission) {
           assertCanCommitSend(options);
+          // A queued row keeps the sender's pairing check (CAN-7877).
+          const pairingCheckArgs: [
+            beforeImmediateDispatch?: undefined,
+            submitOptions?: ChatQueueSubmitOptions,
+          ] = options.canCommitSend
+            ? [undefined, { canCommit: options.canCommitSend }]
+            : [];
           await queue.submit(
             {
               ...queueTarget,
@@ -2416,6 +2455,7 @@ async function sendStandaloneChatMessageOnce(
               ...(request.agentSent ? { agentSent: request.agentSent } : {}),
             },
             'portal',
+            ...pairingCheckArgs,
           );
           return {
             ok: true,

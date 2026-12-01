@@ -1,3 +1,5 @@
+import { REMOTE_IPC_CHANNELS } from './ipc-channels';
+import { ListInstalledItemStatusArgsSchema } from '../installed-items';
 import { ORG_REPOSITORY_OWNER_URL_MAX_LENGTH } from '../org-projects';
 import { REMOTE_PLUGIN_INSTALL_PROVIDERS } from '../plugins/remote-install';
 import {
@@ -24,15 +26,12 @@ import {
  *   exactly `{ operationId, confirmation }` entries. The computer compares it
  *   with its own fresh description and refuses any difference.
  *
- * Shapes are checked by hand, key by key: the handlers' own schemas strip
- * unknown keys rather than refusing them.
- *
- * Channel names are string literals: this module can't import `channels.ts`,
- * which re-exports it.
+ * Browser arguments must match the named channel's exact shape. Installed
+ * item status shares its strict schema with the IPC handler.
+ * This module cannot import `channels.ts`, which re-exports it.
  */
 
 const REPOSITORY_OWNER_LOOKUP_CHANNEL = 'org-projects:find-repository-owner';
-const INSTALLED_ITEMS_LIST_STATUS_CHANNEL = 'installed-items:list-status';
 const INSTALLED_ITEMS_SET_STATUS_CHANNEL = 'installed-items:set-status';
 const INSTALLED_ITEMS_UNINSTALL_CHANNEL = 'installed-items:uninstall';
 const PLUGINS_INSTALL_PLUGIN_CHANNEL = 'plugins:install-plugin';
@@ -455,8 +454,8 @@ export function browserInvocationAllowed(
   switch (channel) {
     case REPOSITORY_OWNER_LOOKUP_CHANNEL:
       return browserRepositoryOwnerLookupAllowed(args);
-    case INSTALLED_ITEMS_LIST_STATUS_CHANNEL:
-      return args.length === 0;
+    case REMOTE_IPC_CHANNELS.installedItemsListStatus:
+      return ListInstalledItemStatusArgsSchema.safeParse(args).success;
     case INSTALLED_ITEMS_SET_STATUS_CHANNEL:
     case INSTALLED_ITEMS_UNINSTALL_CHANNEL:
       return args.length === 1;

@@ -310,7 +310,7 @@ function findSourceWorktree(
   const workspace = findGitWorkspace(items, action.sourceWorkspaceId);
   if ('error' in workspace) return workspace;
   const worktree = workspace.worktrees.find(
-    (candidate) => candidate.id === action.sourceWorktreeId,
+    (candidate) => candidate.uuid === action.sourceWorktreeId,
   );
   if (!worktree)
     return {
@@ -450,7 +450,7 @@ async function listWorktrees(
       workspace: workspaceSummary(workspace),
       totalWorktrees: workspace.worktrees.length,
       worktrees: workspace.worktrees.map((item) =>
-        worktreeSummary(item, memberships.get(item.id)),
+        worktreeSummary(item, memberships.get(item.uuid)),
       ),
     },
   };

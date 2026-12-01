@@ -15,10 +15,8 @@ import {
 } from '../lib/row-chips';
 import type { FieldButtonNest } from './field-button-nest';
 import {
-  SIDEBAR_ITEM_IDLE_CLASSNAME,
   SIDEBAR_ITEM_SELECTED_CLASSNAME,
   SIDEBAR_ROW_GRID_CLASSNAME,
-  SIDEBAR_ROW_TEXT_INSET_CLASSNAME,
   sidebarNavIconItemClassName,
 } from './sidebar-item-classes';
 import { OPERATIONAL_STATUS_COLORS } from '../lib/operational-status-colors';
@@ -268,15 +266,15 @@ const VIEWER_THUMBNAIL_CLASS =
 /**
  * The box of every attachment tile, whether it is pressable or a named
  * picture: a message's row (`more`, `file`, `image`) and the media viewer's
- * strip, whose item on screen carries a ring 2px outside its edge while the
- * others dim until hovered.
+ * strip, whose item on screen carries a hairline ring 2px outside its edge
+ * while the others dim until hovered.
  */
 export const TILE_PRESENTATION_CLASS = {
   more: `${MESSAGE_TILE_CLASS} flex items-center justify-center text-xs fg-secondary hover:fg-primary`,
   file: `${MESSAGE_TILE_CLASS} flex flex-col justify-between p-1.5 text-left`,
   image: `${MESSAGE_TILE_CLASS} block`,
   thumbnail: `${VIEWER_THUMBNAIL_CLASS} opacity-60 hover:opacity-100`,
-  'thumbnail-current': `${VIEWER_THUMBNAIL_CLASS} ring-2 ring-fg-primary ring-offset-2 ring-offset-transparent`,
+  'thumbnail-current': `${VIEWER_THUMBNAIL_CLASS} ring-1 ring-fg-secondary ring-offset-2 ring-offset-(--media-ground)`,
 };
 
 const TILE_PRESS_CLASS = `transition-[scale] ${BUTTON_PRESS_CLASS}`;
@@ -457,8 +455,22 @@ export const SHARED_CONTROL_RECIPES = {
   'panel-tab-close': 'canopy-panel-tab-close',
   'panel-tab-edge-count': 'canopy-panel-tab-edge-count',
   'panel-tab-list-close': 'canopy-panel-tab-list-close',
+  // One picture tile of a Settings picture choice: the drawing over its
+  // radio mark and name.
+  'settings-picture-choice':
+    'focus-ring flex min-w-0 flex-col gap-2 rounded-lg p-1.5 text-left transition-colors hover:bg-subtle disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent',
+  // The highlight runs edge to edge between the dividers, square except
+  // where the row meets the group's own rounded corners.
   'settings-select-row':
-    'focus-ring -mx-2 -my-3 box-content flex min-h-10 min-w-0 flex-1 items-center justify-between gap-6 rounded-md px-2 py-3 text-left transition-colors hover:bg-subtle focus-visible:bg-subtle disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent',
+    'focus-ring -mx-4 -my-3 box-content flex min-h-10 min-w-0 flex-1 items-center justify-between gap-6 px-4 py-3 text-left transition-colors hover:bg-subtle focus-visible:bg-subtle disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent group-first/settings-button-row:rounded-t-lg group-last/settings-button-row:rounded-b-lg',
+  // A settings row that opens something and also carries an action of its
+  // own (`SettingsButtonRow` with `action`). The button holds the label; its
+  // `::before` stretches the press target and the highlight over the whole
+  // row, under the action, square except where the row meets the group's
+  // rounded corners. The highlight goes while the pointer is on the action,
+  // which shows its own.
+  'settings-action-row':
+    "focus-ring focus-ring-stretched flex min-h-10 min-w-0 flex-1 items-center text-left before:absolute before:inset-0 before:transition-colors before:content-[''] hover:before:bg-subtle focus-visible:before:bg-subtle disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:before:bg-transparent group-first/settings-button-row:before:rounded-t-lg group-last/settings-button-row:before:rounded-b-lg",
   'activity-action-card': ({ attached }: { attached: boolean }) =>
     `electron-no-drag focus-ring flex min-h-11 select-none w-full touch-manipulation items-center gap-3 bg-tertiary p-3 text-left fg-primary ${attached ? 'rounded-t-lg rounded-b-none' : 'rounded-lg shadow-sm'} transition-[transform,scale] duration-150 enabled:hover:bg-[var(--bg-activity-card-hover)] active:scale-99`,
   'table-filter-toggle': ({
@@ -522,10 +534,13 @@ export const SHARED_CONTROL_RECIPES = {
     presentation: 'summary' | 'detail';
   }) =>
     `focus-ring focus-ring-stretched inline-flex min-h-8 min-w-0 max-w-3/5 shrink items-center rounded-sm text-left before:absolute ${presentation === 'summary' ? 'before:inset-1 before:rounded-lg' : 'focus-ring-inset before:inset-0 before:rounded-[calc(var(--radius-xl)-5px)]'} aria-disabled:cursor-default pointer-coarse:min-h-11`,
+  // The project More row's frame (`archived-container-item` at `item`
+  // size), so every More row in the sidebar reads the same.
+  // Idle in the grey of the worktree and chat rows, like the More link.
   'sidebar-more-row': ({ touchTarget }: { touchTarget: boolean }) =>
-    `focus-ring group/sidebar-item relative flex ${
+    `focus-ring flex pr-1.5 ${
       touchTarget ? 'min-h-11' : 'h-8'
-    } w-full items-center gap-1.5 rounded-row px-1.5 py-0 text-left text-s font-normal fg-secondary hover:bg-subtle`,
+    } rounded-row pointer-coarse:min-h-11 w-full items-center ${SIDEBAR_ROW_GRID_CLASSNAME} text-left text-s leading-snug transition-colors fg-secondary hover:bg-subtle`,
   'composer-plus': ({
     tapTarget,
     active,
@@ -611,7 +626,10 @@ export const SHARED_CONTROL_RECIPES = {
     selected: boolean;
   }) =>
     `focus-ring flex pr-1.5 ${rowSized ? 'h-8 rounded-row' : 'h-7 rounded-md'} pointer-coarse:min-h-11 w-full items-center ${SIDEBAR_ROW_GRID_CLASSNAME} text-left ${size === 'item' ? 'text-s leading-snug' : 'text-xs'} transition-colors ${
-      selected ? SIDEBAR_ITEM_SELECTED_CLASSNAME : SIDEBAR_ITEM_IDLE_CLASSNAME
+      // Idle in the grey of the worktree and chat rows it sits under.
+      selected
+        ? SIDEBAR_ITEM_SELECTED_CLASSNAME
+        : 'fg-secondary hover:bg-subtle'
     }`,
   'cancel-action': ({ tone }: { tone: CancelActionButtonTone }) =>
     `electron-no-drag focus-ring flex h-6 w-8 items-center justify-center rounded-full transition-colors ${TONE_CLASS_NAMES[tone]}`,
@@ -633,6 +651,11 @@ export const SHARED_CONTROL_RECIPES = {
     } bg-accent enabled:hover:bg-accent/90 disabled:opacity-40`,
   'creatable-picker-field': PICKER_FIELD_CLASS,
   'picker-field': PICKER_FIELD_CLASS,
+  // One of the two chevrons at the end of a number field (`TextInput`
+  // `type="number"`): half the field's 24px inner height each, in the
+  // adornment ink, primary on hover and press.
+  'number-field-step':
+    'flex h-3 w-4 items-center justify-center fg-tertiary transition-colors hover:fg-primary active:fg-primary disabled:pointer-events-none disabled:fg-disabled pointer-coarse:h-5 pointer-coarse:w-6',
   'inline-mention': INLINE_CHIP_CLASS,
   'merge-queue-trigger': ({
     tone,
@@ -642,18 +665,6 @@ export const SHARED_CONTROL_RECIPES = {
     open: boolean;
   }) =>
     `${TRIGGER_BASE} ${TONE_CLASS[tone].idle} ${open ? TONE_CLASS[tone].open : ''}`,
-  'project-list-page': ({
-    firstInRow,
-    touchTargets,
-  }: {
-    firstInRow: boolean;
-    touchTargets: boolean;
-  }) =>
-    `focus-ring flex ${
-      touchTargets ? 'min-h-11' : 'h-7 pointer-coarse:min-h-11'
-    } min-w-0 items-center gap-1.5 rounded-row ${
-      firstInRow ? `${SIDEBAR_ROW_TEXT_INSET_CLASSNAME} pr-1.5` : 'px-1.5'
-    } text-left text-s font-normal fg-tertiary hover:bg-subtle hover:fg-primary`,
   'search-field-endcap': ({
     nest,
     tone,

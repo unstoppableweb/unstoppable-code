@@ -1,3 +1,4 @@
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import type * as LegacyStorage from './fixtures/w5-legacy-storage';
 import type * as NativeFs from 'node:fs';
 import type * as PipelinesService from '../../services/pipelines-service';
@@ -5,6 +6,9 @@ import type * as HookRecovery from '../hook-recovery';
 import type * as DaemonHealth from '../../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonHealth } from '../../canopy-runtime/electron-daemon-health';
 import type * as DesktopW5Recovery from '../../canopy-runtime/desktop-w5-recovery';
+import type * as Reconciliation from '../worktree-registry-reconciliation';
+import type * as WorktreeLiveCleanup from '../worktree-live-cleanup';
+import type * as DaemonCodeGraphRoute from '../../code-graph/daemon-code-graph-route';
 import type { W5RecoveryStatus } from '@canopy/protocol/remote-control/shell';
 // CAN-7835 (CAN-7155 slice 4a, Seam B): Electron main's direct readers serve
 // from the read cache whenever it can answer, over the real cache, record
@@ -24,6 +28,7 @@ import type { W5RecoveryStatus } from '@canopy/protocol/remote-control/shell';
 // admissions equal today's and read nothing; a served refusal is confirmed by
 // today's read, so a row the cache has not heard of yet is still admitted.
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -77,6 +82,19 @@ jest.mock('../window-send', () => ({
 // cleanup work stays out of these read measurements.
 jest.mock('../worktree-registry-reconciliation', () => ({
   reconcileExternalWorktreeSnapshot: jest.fn(() => Promise.resolve()),
+}));
+// The one case that runs the real cleanup checks only its storage keys. Live
+// services and the daemon's code-graph drain stay out: that drain opens a
+// daemon session whose health events can latch a later case's fresh health.
+jest.mock('../worktree-live-cleanup', () => ({
+  ...jest.requireActual<typeof WorktreeLiveCleanup>('../worktree-live-cleanup'),
+  cleanupLiveWorktreeState: jest.fn(() => Promise.resolve()),
+}));
+jest.mock('../../code-graph/daemon-code-graph-route', () => ({
+  ...jest.requireActual<typeof DaemonCodeGraphRoute>(
+    '../../code-graph/daemon-code-graph-route',
+  ),
+  drainDaemonCodeGraphWorktree: jest.fn(() => Promise.resolve()),
 }));
 jest.mock('../desktop-telemetry', () => ({
   recordWorkspaceCrudTelemetry: jest.fn(),
@@ -228,9 +246,11 @@ import {
 import { publishWorktreeGitReady } from '../worktree-git-ready-hooks';
 import { reconcileExternalWorktreeSnapshot } from '../worktree-registry-reconciliation';
 import { sendToAllWindows } from '../window-send';
+import { terminalPersistenceStore } from '../../terminal/persistence';
 import {
   getTrackedPrSnapshotLocations,
   isPrHookActiveForRepo,
+  reconcileTrackedWorkspaceWorktrees,
   startPolling,
   stopPolling,
 } from '../github-poller';
@@ -353,12 +373,21 @@ const TEMP_CONFIG: WorkspaceConfigFile = {
 let incarnation = 0;
 const createdAt = (): string =>
   `2026-11-01T00:${String(Math.floor(incarnation / 60)).padStart(2, '0')}:${String(incarnation % 60).padStart(2, '0')}.000Z`;
-const ROW = (id: string, extra: Partial<WorktreeData> = {}): WorktreeData => ({
-  id,
-  branchName: `branch-${id}`,
-  createdAt: createdAt(),
-  ...extra,
-});
+/** Each fixture name's latest incarnation's UUID (see {@link ROW}). */
+const fixtureUuids = new Map<string, string>();
+const ROW = (id: string, extra: Partial<WorktreeData> = {}): WorktreeData => {
+  const rowCreatedAt = createdAt();
+  // Each incarnation has its own ID, as a new row's UUID would be.
+  const uuid = deriveWorktreeUuid('fixture', id, rowCreatedAt);
+  fixtureUuids.set(id, uuid);
+  return {
+    uuid,
+    displayName: id,
+    branchName: `branch-${id}`,
+    createdAt: rowCreatedAt,
+    ...extra,
+  };
+};
 
 /**
  * A workspace a describe adds to the seed: a cowork workspace, one whose
@@ -371,6 +400,8 @@ let extraFixture:
   | 'unsupported-id'
   | 'unreadable-list' = 'none';
 const UNREADABLE_LIST_ID = 'badlist';
+/** Seeds m2 as a worktree created before UUID IDs: its storage keeps its name. */
+let legacyM2 = false;
 const UNSUPPORTED_ID = 'legacy.id';
 /**
  * A manifest that decides nothing fails every W5e registry refresh, as it
@@ -429,13 +460,16 @@ function seed(): void {
     writeFileSync(join(workspaces, 'broken', 'workspace.json'), '{"version":');
   const lists: Record<string, WorktreeData[]> = {
     single: [ROW('s1'), ROW('s2', { setupPhase: 'git-pending' })],
-    multi: [ROW('m1', { includedRepoIds: ['api'] }), ROW('m2')],
+    multi: [
+      ROW('m1', { includedRepoIds: ['api'] }),
+      ROW('m2', legacyM2 ? { storageKey: 'm2' } : {}),
+    ],
     temp: [ROW('t1')],
   };
   for (const [id, worktrees] of Object.entries(lists))
     writeFileSync(
       join(workspaces, id, 'worktrees.json'),
-      JSON.stringify({ version: 1, worktrees }),
+      JSON.stringify({ version: 2, worktrees }),
     );
   if (ids.includes(UNREADABLE_LIST_ID))
     writeFileSync(
@@ -783,9 +817,12 @@ async function foreignCommit(write: () => Promise<unknown>): Promise<void> {
   }
 }
 
-const admits =
-  (projectId: string, worktreeId: string) => (): Promise<boolean> =>
-    isWorktreeObservationTarget(projectId, worktreeId);
+/** The ID (UUID) of the fixture row named `name`; other names pass through. */
+const idOf = (name: string): string => fixtureUuids.get(name) ?? name;
+
+/** Admission of the fixture row named `name`, by its ID (UUID). */
+const admits = (projectId: string, name: string) => (): Promise<boolean> =>
+  isWorktreeObservationTarget(projectId, idOf(name));
 
 /** A served refusal reads again as today and refuses only if today does. */
 async function expectRefusalConfirmed(
@@ -858,12 +895,12 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
     });
     const runtime = createDesktopRuntime();
     startWorktreeBranchObserver({ dispatcher: runtime, getWindow: () => null });
-    const ready = (worktreeId: string) => (): Promise<void> =>
+    const ready = (name: string) => (): Promise<void> =>
       publishWorktreeGitReady({
         projectId: 'multi',
-        worktreeId,
+        worktreeId: idOf(name),
         workspaceKind: 'multi-repo',
-        branchName: `branch-${worktreeId}`,
+        branchName: `branch-${name}`,
       });
     const manifest = join(workspaces, 'multi', 'workspace.json');
     try {
@@ -911,7 +948,7 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
       const read = (): Promise<boolean> =>
         isPrHookActiveForRepo({
           projectId,
-          worktreeId,
+          worktreeId: idOf(worktreeId),
           ...(repoId ? { repoId } : {}),
           triggerName: 'pr_opened',
         });
@@ -968,7 +1005,7 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
   });
 
   test('RR1: a served snapshot defers its cleanup until the view closes', async () => {
-    markWorkspaceWorktreeRecentlyRemoved('multi', 'm2', createdAt());
+    markWorkspaceWorktreeRecentlyRemoved('multi', idOf('m2'), createdAt());
     const listFile = join(workspaces, 'multi', 'worktrees.json');
     const served = await run(() =>
       readThroughDesktopW5Cache(W5_DISCOVER_REQUEST, () =>
@@ -978,7 +1015,9 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
     expect(served.w5['readView.cachedDirect']).toBe(1);
     const item = served.value.file.items.find((entry) => entry.id === 'multi');
     expect(
-      item && 'worktrees' in item ? item.worktrees.map((row) => row.id) : [],
+      item && 'worktrees' in item
+        ? item.worktrees.map((row) => row.displayName)
+        : [],
     ).toEqual(['m1']);
     // The cleanup re-read and committed once the view closed.
     expect(
@@ -986,7 +1025,7 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
         JSON.parse(readFileSync(listFile, 'utf8')) as {
           worktrees: WorktreeData[];
         }
-      ).worktrees.map((row) => row.id),
+      ).worktrees.map((row) => row.displayName),
     ).toEqual(['m1']);
     // The cleanup is an own commit: served once its trailing refill settles.
     await fireOwnRefill();
@@ -1112,7 +1151,7 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
         }
       };
     const expected = await today(through());
-    expect(expected.value.map((row) => row.id)).toEqual(['s1', 's2']);
+    expect(expected.value.map((row) => row.displayName)).toEqual(['s1', 's2']);
     const served = await run(
       through({
         ...defaultCoreWorkspaceReadServices(),
@@ -1192,7 +1231,7 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
       expect(entry.w5).toMatchObject({ 'readView.cachedDirect': 1 });
     expect(
       (await asProductionAsync(listReader('temp'))).worktrees.map(
-        (row) => row.id,
+        (row) => row.displayName,
       ),
     ).toEqual(['t1', 't2']);
   });
@@ -1339,6 +1378,69 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
         ),
       ).rejects.toBe(failure);
       expect(calls).toBe(1);
+    });
+  });
+
+  describe('a worktree created before UUID IDs', () => {
+    beforeAll(() => {
+      legacyM2 = true;
+    });
+    afterAll(() => {
+      legacyM2 = false;
+    });
+
+    test("CAN-7153: another origin's removal on the stream's first list event cleans its name-keyed storage", async () => {
+      const actual = jest.requireActual<typeof Reconciliation>(
+        '../worktree-registry-reconciliation',
+      );
+      // What projects:load remembers; the event itself carries no previous rows.
+      const loaded = (
+        JSON.parse(
+          readFileSync(join(workspaces, 'multi', 'worktrees.json'), 'utf8'),
+        ) as { worktrees: WorktreeData[] }
+      ).worktrees;
+      actual.rememberWorktreeRows('multi', loaded);
+      // The poller tracks the loaded rows, as after a sidebar sync.
+      reconcileTrackedWorkspaceWorktrees('multi', loaded);
+      const nameKeyed = join(workspaces, 'multi', 'worktree-data', 'm2');
+      mkdirSync(nameKeyed, { recursive: true });
+      writeFileSync(join(nameKeyed, 'panel-layout.json'), '{}');
+      let cleanup: Promise<void> | undefined;
+      jest
+        .mocked(reconcileExternalWorktreeSnapshot)
+        .mockClear()
+        .mockImplementationOnce((...args) => {
+          cleanup = actual.reconcileExternalWorktreeSnapshot(...args);
+          return cleanup;
+        });
+      // The terminal record's retirement queues in the store's outbox for the
+      // daemon, and a later drain would reach it from another case.
+      const retire = jest
+        .spyOn(terminalPersistenceStore, 'retireTerminalRecord')
+        .mockResolvedValue(true);
+      try {
+        await foreignCommit(() =>
+          removeWorkspaceWorktrees('multi', (row) => row.displayName === 'm2'),
+        );
+        await until(() => cleanup !== undefined);
+        await cleanup;
+      } finally {
+        retire.mockRestore();
+        reconcileTrackedWorkspaceWorktrees('multi', []);
+      }
+      expect(
+        jest
+          .mocked(reconcileExternalWorktreeSnapshot)
+          .mock.calls.map(([id, rows, previous]) => [
+            id,
+            rows.map((row) => row.displayName),
+            previous,
+          ]),
+      ).toEqual([['multi', ['m1'], []]]);
+      expect(existsSync(nameKeyed)).toBe(false);
+      expect(
+        existsSync(join(workspaces, 'multi', 'worktree-data', idOf('m2'))),
+      ).toBe(false);
     });
   });
 
@@ -1498,7 +1600,7 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
 
     test('a tombstoned row is decided as today, without a cleanup write', async () => {
       // Admission reads the unfiltered list today; RR1 is the list readers'.
-      markWorkspaceWorktreeRecentlyRemoved('multi', 'm2', createdAt());
+      markWorkspaceWorktreeRecentlyRemoved('multi', idOf('m2'), createdAt());
       const listFile = join(workspaces, 'multi', 'worktrees.json');
       const before = readFileSync(listFile, 'utf8');
       expect(await expectServed(admits('multi', 'm2'))).toBe(true);
@@ -1518,22 +1620,23 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
       mkdirSync(cwd, { recursive: true });
       expect(
         await expectServed(() =>
-          withWorktreeGitRead('single', 's1', 'unavailable', () =>
+          withWorktreeGitRead('single', idOf('s1'), 'unavailable', () =>
             Promise.resolve('read'),
           ),
         ),
       ).toBe('read');
-      // The path form admits once on its own, then once through the id form.
+      // The path form resolves its folder's worktree ID (the folder is the
+      // display name), admits once on its own, then once through the id form.
       expect(
         await expectServed(
           () =>
             withGitReadPath(cwd, 'unavailable', () => Promise.resolve('read')),
-          2,
+          3,
         ),
       ).toBe('read');
       // A missing folder is still refused after a served admission.
       const missing = await run(() =>
-        withWorktreeGitRead('multi', 'm1', 'unavailable', () =>
+        withWorktreeGitRead('multi', idOf('m1'), 'unavailable', () =>
           Promise.resolve('read'),
         ),
       );
@@ -1552,7 +1655,7 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
       expect(created.w5['readView.cacheMiss.unaccepted']).toBeUndefined();
       expect((await today(admits('single', 's3'))).value).toBe(true);
       await asProductionAsync(() =>
-        removeWorkspaceWorktrees('single', (row) => row.id === 's1'),
+        removeWorkspaceWorktrees('single', (row) => row.displayName === 's1'),
       );
       const removed = await run(admits('single', 's1'));
       expect(removed.value).toBe(false);
@@ -1563,7 +1666,7 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
       jest.mocked(reconcileExternalWorktreeSnapshot).mockClear();
       jest.mocked(sendToAllWindows).mockClear();
       await foreignCommit(() =>
-        removeWorkspaceWorktrees('multi', (row) => row.id === 'm2'),
+        removeWorkspaceWorktrees('multi', (row) => row.displayName === 'm2'),
       );
       expect(applied.at(-1)).toMatchObject({ worktreeLists: ['multi'] });
       // CAN-7156: another origin's list commit gets the outside-change
@@ -1571,7 +1674,10 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
       expect(
         jest
           .mocked(reconcileExternalWorktreeSnapshot)
-          .mock.calls.map(([id, rows]) => [id, rows.map((row) => row.id)]),
+          .mock.calls.map(([id, rows]) => [
+            id,
+            rows.map((row) => row.displayName),
+          ]),
       ).toEqual([['multi', ['m1']]]);
       expect(jest.mocked(sendToAllWindows).mock.calls).toEqual([
         [IPC_CHANNELS.workspaceWorktreesUpdated, { workspaceId: 'multi' }],
@@ -1584,7 +1690,7 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
       writeFileSync(
         join(workspaces, 'multi', 'worktrees.json'),
         JSON.stringify({
-          version: 1,
+          version: 2,
           worktrees: [ROW('m1', { includedRepoIds: ['api'] })],
         }),
       );
@@ -1612,7 +1718,7 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
         'single',
         's2',
         (): Promise<unknown> =>
-          updateWorkspaceWorktree('single', 's2', (row) => ({
+          updateWorkspaceWorktree('single', idOf('s2'), (row) => ({
             ...row,
             setupPhase: 'git-ready',
           })),
@@ -1636,7 +1742,7 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
           const stale = await run(listReader(projectId));
           expect(stale.w5['readView.cachedDirect']).toBe(1);
           const staleRow = stale.value.worktrees.find(
-            (row) => row.id === worktreeId,
+            (row) => row.displayName === worktreeId,
           );
           expect(!staleRow || staleRow.setupPhase === 'git-pending').toBe(true);
           const admitted = await run(admits(projectId, worktreeId));
@@ -1750,17 +1856,17 @@ describe('Seam B direct readers served from the read cache (CAN-7835)', () => {
     startPolling(() => null);
     // No sweep or refresh timer runs; the hook still enrolls.
     stopPolling();
-    const ready = (worktreeId: string) => (): Promise<void> =>
+    const ready = (name: string) => (): Promise<void> =>
       publishWorktreeGitReady({
         projectId: 'single',
-        worktreeId,
+        worktreeId: idOf(name),
         workspaceKind: 'single-repo',
-        branchName: `branch-${worktreeId}`,
+        branchName: `branch-${name}`,
       });
-    const tracked = (worktreeId: string): boolean =>
+    const tracked = (name: string): boolean =>
       getTrackedPrSnapshotLocations().some(
         (location) =>
-          location.projectId === 'single' && location.worktreeId === worktreeId,
+          location.projectId === 'single' && location.worktreeId === idOf(name),
       );
     const list = join(workspaces, 'single', 'worktrees.json');
     try {

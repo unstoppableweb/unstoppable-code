@@ -6,13 +6,15 @@
  * allowed from then on. A removed provider, gateway or GitHub connection is
  * blocked again; MCP hosts stay allowed until the app restarts.
  *
- * A self-host build also registers two origin sources: `cloud`, the
- * configured server (static, allowed from guard install), and `relay`, the
- * relay origin from the server's last accepted relay token.
+ * A self-host build also registers three origin sources: `cloud`, the
+ * configured server (static, allowed from guard install); `relay`, the
+ * relay origin from the server's last accepted relay token; and
+ * `model-gateway`, the https gateway origins the signed-in account record
+ * names (cleared on sign-out).
  *
  * Nothing here registers anything unless a guarded profile is on. MCP hosts
  * are recorded by `./mcp-egress-hosts`, relay origins by
- * `./relay-egress-origin`.
+ * `./relay-egress-origin`, gateway origins by `./gateway-egress-origin`.
  */
 import { peekProviderNativeAuthAvailability } from '../auth/provider-auth-state';
 import { getCanopyCloudBaseUrl } from '../canopy-cloud/config';
@@ -32,6 +34,7 @@ import {
   registerEgressAllowedHostSource,
   registerEgressAllowedOriginSource,
 } from './egress-policy';
+import { getModelGatewayEgressOrigins } from './gateway-egress-origin';
 import { getNotedMcpEgressHosts } from './mcp-egress-hosts';
 import { isEgressGuardedBuild, isSelfHostBuild } from './profile';
 import { getNotedRelayEgressOrigins } from './relay-egress-origin';
@@ -69,6 +72,10 @@ export function registerLocalOnlyEgressHostSources(): void {
       static: true,
     });
     registerEgressAllowedOriginSource('relay', getNotedRelayEgressOrigins);
+    registerEgressAllowedOriginSource(
+      'model-gateway',
+      getModelGatewayEgressOrigins,
+    );
   }
   registerEgressAllowedHostSource(
     'ai-gateway',

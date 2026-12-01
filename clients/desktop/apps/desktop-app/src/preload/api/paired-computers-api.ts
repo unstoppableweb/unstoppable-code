@@ -90,6 +90,13 @@ export function createPairedComputersApi(
     },
     getState: (deviceId): Promise<PairedComputerState> =>
       ipc.invoke(IPC_CHANNELS.remoteControlComputerState, deviceId),
+    update: async (deviceId, action): Promise<void> => {
+      await ipc.invoke(
+        IPC_CHANNELS.remoteControlComputerUpdate,
+        deviceId,
+        action,
+      );
+    },
     localProjectFacts: (
       projectIds,
     ): Promise<Record<string, PairedComputerLocalProjectFacts>> =>

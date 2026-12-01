@@ -27,7 +27,12 @@ const KBD_CAP_CLASS_NAME =
  * `shortcut` draw their own caps. A capsule button draws a `KbdChip`, which
  * is a capsule in a capsule and already concentric.
  */
-export type KbdNest = 'field' | 'field-md' | 'tooltip' | 'option-row';
+export type KbdNest =
+  | 'field'
+  | 'field-md'
+  | 'tooltip'
+  | 'option-row'
+  | 'settings-row';
 
 /** A cap on its own line is a capsule; a nested cap takes its host's corner. */
 const KBD_CORNER_CLASS_NAME: Readonly<Record<KbdNest | 'none', string>> = {
@@ -36,6 +41,8 @@ const KBD_CORNER_CLASS_NAME: Readonly<Record<KbdNest | 'none', string>> = {
   'field-md': 'rounded-kbd-field-md',
   tooltip: 'rounded-kbd-tooltip',
   'option-row': 'rounded-kbd-option-row',
+  // A list of shortcuts reads as keys on a keyboard: one squared cap a key.
+  'settings-row': 'rounded-kbd-field',
 };
 
 function capGlyphClassName(key: string): string | undefined {

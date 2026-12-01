@@ -25,6 +25,7 @@ import type {
   ItemStoreMaintenanceTarget,
 } from '@canopy/core-runtime/node/maintenance/item-store-targets';
 import { W5CommitLog } from '@canopy/core-runtime/node/w5/commit-log';
+import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage/storage-ownership.generated';
 import {
   joinW5RootPresence,
   leaveW5RootPresenceSync,
@@ -682,6 +683,89 @@ posix(
       primary: 'absent',
       primaryVersusRecord: 'unknown',
     });
+  },
+);
+
+posix(
+  'm. preferences under a daemon-owned row (CAN-5722 F1c2): no mutating window holds or can set them aside; diagnose still reports them',
+  async () => {
+    put(join(data, 'preferences.json'), '{"version":2,"generation":1}');
+    const before = snapshot();
+    await jest.isolateModulesAsync(async () => {
+      // The compiled rows, flipped as a flip build compiles them.
+      jest.doMock(
+        '@canopy/core-runtime/storage/storage-ownership.generated',
+        () => ({
+          ...jest.requireActual<object>(
+            '@canopy/core-runtime/storage/storage-ownership.generated',
+          ),
+          STORAGE_OWNERSHIP: STORAGE_OWNERSHIP.map((row) =>
+            row.id === 'preferences'
+              ? { ...row, transitionOwner: 'daemon' as const }
+              : row,
+          ),
+        }),
+      );
+      const flipped = await import('../item-store-maintenance');
+      const rows = async (mutating: boolean): Promise<string[]> =>
+        (
+          await flipped.electronItemStoreMaintenanceOptions(data, { mutating })
+        ).targets.map((target) => target.key.row);
+      const others = [
+        'file_annotations',
+        'workspace_notes',
+        'workspace_prompts',
+        'workspace_claude_md',
+        'workspace_repo_rules',
+        'cowork_managed_dir',
+      ];
+      expect(await rows(true)).toEqual(others);
+      expect(await rows(false)).toEqual([...others, 'preferences']);
+      // The read-only target names no set-aside copy, even for a live file.
+      const readOnlyTargets: readonly ItemStoreMaintenanceTarget[] = (
+        await flipped.electronItemStoreMaintenanceOptions(data, {
+          mutating: false,
+        })
+      ).targets;
+      const readOnly = readOnlyTargets.find(
+        (target) => target.key.row === 'preferences',
+      );
+      expect(() =>
+        readOnly?.setAside.copyPath(join(data, 'preferences.json')),
+      ).toThrow('The daemon owns the preferences files.');
+
+      const options = await flipped.electronItemStoreMaintenanceOptions(data, {
+        mutating: true,
+      });
+      const held = await withExclusiveOfflineMaintenance(options, (window) =>
+        Promise.resolve(window.roots.map((root) => root.key.row)),
+      );
+      expect(held).not.toContain('preferences');
+      expect(held).toContain('workspace_notes');
+      await expect(
+        flipped.createElectronItemStoreQuiesce(data, { mutating: true })(() =>
+          Promise.resolve('ran'),
+        ),
+      ).resolves.toBe('ran');
+
+      const diagnosis = (await flipped.diagnoseElectronItemStores(data)).find(
+        (entry) => entry.row === 'preferences',
+      );
+      expect(diagnosis).toMatchObject({ root: data, status: 'present' });
+      expect(diagnosis?.files.map((file) => file.path)).toEqual([
+        'preferences.json',
+      ]);
+    });
+    jest.dontMock('@canopy/core-runtime/storage/storage-ownership.generated');
+    expect(snapshot()).toEqual(before);
+    expect(leftovers()).toEqual([]);
+    // The compiled rows (inert): the mutating window keeps preferences.
+    const compiled = await electronItemStoreMaintenanceOptions(data, {
+      mutating: true,
+    });
+    expect(compiled.targets.map((target) => target.key.row)).toContain(
+      'preferences',
+    );
   },
 );
 

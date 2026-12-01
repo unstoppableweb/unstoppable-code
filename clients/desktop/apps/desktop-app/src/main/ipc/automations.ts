@@ -1,4 +1,11 @@
+import {
+  PERSON_WORKFLOW_ACTOR,
+  type WorkflowProvenanceAuthor,
+} from '@canopy/protocol/pipelines';
+import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { app } from 'electron';
+import { createHash } from 'node:crypto';
+import { automationShareContentKey } from '@canopy/desktop-shared/lib/automation-sharing';
 import { publishAutoDeleteActivity } from '../lib/work-entry-auto-delete/activity';
 import { collectScheduledAutomationTargetKeys } from '../lib/auto-archive';
 import type { ShareOperationResult } from '@canopy/protocol/sharing';
@@ -54,6 +61,8 @@ import {
   type DeleteSharedAutomationIpcRequest,
   type InstallAutomationCapabilityPackageRequest,
   type InstallAutomationPipelinesResponse,
+  type InstallSharedAutomationRequest,
+  type InstallSharedAutomationResponse,
   type PreviewAutomationPipelinesResponse,
   type ScheduledActivity,
   type ListSharedAutomationsIpcRequest,
@@ -90,6 +99,10 @@ import {
   createAutomationFromForm,
   updateAutomationFromForm,
 } from '../automations/chat-automation-save';
+import {
+  installSharedAutomation,
+  type SharedAutomationInstaller,
+} from '../automations/shared-automation-install';
 import {
   ownedChatProjector,
   projectOwnedChatAutomation,
@@ -192,6 +205,19 @@ function validateCreateRequest(request: unknown): string | null {
   return validateAutomationCreateRequest(request);
 }
 
+/**
+ * The person writing through a renderer's automations IPC, for the history
+ * (CAN-7409). A call the Remote Control bridge replays is the controller's.
+ * The same test as `formSaveCaller`'s, so the two never classify apart.
+ */
+function automationIpcAuthor(sender: { id: number }): WorkflowProvenanceAuthor {
+  return {
+    actor: PERSON_WORKFLOW_ACTOR,
+    via:
+      resolveRemoteBridgeSender(sender) !== null ? 'remote_control' : 'desktop',
+  };
+}
+
 function validateUpdateRequest(request: unknown): string | null {
   if (!isRecord(request)) return 'Automation update request must be an object.';
   if (typeof request.id !== 'string' || request.id.trim() === '') {
@@ -227,6 +253,30 @@ function validateUpdateRequest(request: unknown): string | null {
   );
   if (installedFromError) return installedFromError;
   return null;
+}
+
+const INSTALL_SOURCES: ReadonlySet<unknown> = new Set([
+  'shared',
+  'public',
+  'curated',
+]);
+
+/** The install request's shape; its share is built and checked in main. */
+function validateInstallSharedRequest(request: unknown): string | null {
+  if (
+    !isRecord(request) ||
+    !isRecord(request.share) ||
+    typeof request.share.id !== 'string' ||
+    !isRecord(request.share.automation) ||
+    !isRecord(request.bindings) ||
+    typeof request.installedAt !== 'string' ||
+    !INSTALL_SOURCES.has(request.source) ||
+    (request.leaveDisabled !== undefined &&
+      typeof request.leaveDisabled !== 'boolean')
+  )
+    return 'The shared automation install request is invalid.';
+  if (request.existingAutomationId === undefined) return null;
+  return validateIdRequest({ id: request.existingAutomationId });
 }
 
 function validateIdRequest(request: unknown): string | null {
@@ -357,14 +407,47 @@ type AutomationsWindowAccessors = Pick<
  * (CAN-6003).
  */
 
+/**
+ * The hash of what the automation's shared copy is built from, read as soon
+ * as a share request arrives so an edit made meanwhile still reads as
+ * unpublished (CAN-8242). It hashes the automation as the window lists it (an owned
+ * chat's projection), the same one the share panel hashes.
+ *
+ * The hash only feeds that label, so a failed read keeps no hash and the
+ * share still goes out; the label then stays unknown (CAN-8252).
+ */
+async function automationLocalContentHash(
+  activityId: string,
+): Promise<string | undefined> {
+  try {
+    const activities = await getAutomationsService().allActivities();
+    const activity = activities.find((entry) => entry.id === activityId);
+    if (activity === undefined) return undefined;
+    const listed = withOwnedChatProjectionPass(() =>
+      projectOwnedChatAutomation(activity, activities),
+    );
+    return createHash('sha256')
+      .update(automationShareContentKey(listed))
+      .digest('hex');
+  } catch (error: unknown) {
+    logMainProcessError(
+      'Could not hash the automation for its share; sharing without it',
+      error,
+    );
+    return undefined;
+  }
+}
+
 async function writeRemoteMetadataFromDetail(
   activityId: string,
   detail: SharedAutomationDetail,
+  localContentHash: string | undefined,
 ): Promise<void> {
   await getAutomationsService().setActivityRemoteMetadata(activityId, {
     accountId: detail.createdBy.id,
     remoteId: detail.id,
     contentHash: detail.contentHash,
+    ...(localContentHash === undefined ? {} : { localContentHash }),
     shareScope: detail.shareScope,
     // Server-canonical share/update time — the local clock can drift from
     // the timestamps the server reports in list/detail responses.
@@ -422,6 +505,8 @@ export async function createSharedAutomationForCaller(
   const { activityId, ...createRequest } = request;
   validateId(activityId, 'automation id');
   return toShareOperationResult(async () => {
+    // Read first, nearest the snapshot the caller built the document from.
+    const localContentHash = await automationLocalContentHash(activityId);
     await withShareStage('access', async () => {
       await assertSharedAutomationsSupported();
       if (resourceContextEnabled()) {
@@ -436,7 +521,7 @@ export async function createSharedAutomationForCaller(
       }
     });
     const detail = await createSharedAutomation(createRequest);
-    await writeRemoteMetadataFromDetail(activityId, detail);
+    await writeRemoteMetadataFromDetail(activityId, detail, localContentHash);
     return detail;
   });
 }
@@ -448,9 +533,10 @@ export async function updateSharedAutomationForCaller(
   validateId(activityId, 'automation id');
   validateId(updateRequest.automationId, 'shared automation id');
   return toShareOperationResult(async () => {
+    const localContentHash = await automationLocalContentHash(activityId);
     await withShareStage('access', assertSharedAutomationsSupported);
     const detail = await updateSharedAutomation(updateRequest);
-    await writeRemoteMetadataFromDetail(activityId, detail);
+    await writeRemoteMetadataFromDetail(activityId, detail, localContentHash);
     return detail;
   });
 }
@@ -484,6 +570,22 @@ function projectPublishedAutomations(
     logMainProcessError('Failed to publish the automations list', error);
     return undefined;
   }
+}
+
+/**
+ * The one caller value of a form save, from one reading of its sender: the
+ * history's author (CAN-7409) and, CAN-8019 (A11), whether it is the
+ * person's own automation editor. A Remote Control controller's call reaches
+ * these handlers through the hidden bridge renderer and is not that editor,
+ * so it never manages a standing republish grant. Invariant: the bridge is
+ * the only renderer that relays someone other than this computer's person; a
+ * new one must be excluded here too.
+ */
+function formSaveCaller(sender: { id: number }): SharedAutomationInstaller {
+  const provenance = automationIpcAuthor(sender);
+  return provenance.via === 'desktop'
+    ? { provenance, personEditor: true }
+    : { provenance };
 }
 
 export function registerAutomationsHandlers(
@@ -539,15 +641,16 @@ export function registerAutomationsHandlers(
         return;
       }
       if (snapshot === undefined) return;
+      const published = service.withAddedBy(snapshot);
       sendToWindow(
         accessors.getMainWindow(),
         IPC_CHANNELS.automationsChanged,
-        snapshot,
+        published,
       );
       sendToWindow(
         accessors.getAppAdvisorWindow(),
         IPC_CHANNELS.automationsChanged,
-        snapshot,
+        published,
       );
     },
   });
@@ -556,7 +659,8 @@ export function registerAutomationsHandlers(
     [AutomationsListRequest | undefined],
     AutomationsListResponse
   >(IPC_CHANNELS.automationsList, async (_event, request) =>
-    listAutomationsForCaller(request),
+    // CAN-7409: only the windows' list names who added each schedule.
+    service.withAddedBy(await listAutomationsForCaller(request)),
   );
 
   registerIpcHandler<
@@ -570,13 +674,20 @@ export function registerAutomationsHandlers(
 
   registerIpcHandler<[AutomationCreateRequest], AutomationMutationResponse>(
     IPC_CHANNELS.automationsCreate,
-    async (_event, request) => {
+    async (event, request) => {
       try {
         const validationError = validateCreateRequest(request);
         if (validationError) return { ok: false, error: validationError };
         // A person writing the automation clears any agent marker, and may
         // save a chat automation as a pipeline (CAN-4551).
-        return await createAutomationFromForm(request);
+        // CAN-8019 (A11): the person's own editor is the one caller that
+        // manages `artifactRepublish`. A Remote Control controller's call,
+        // replayed by the bridge renderer, is not that person's editor.
+        return await createAutomationFromForm(
+          request,
+          service,
+          formSaveCaller(event.sender),
+        );
       } catch (error) {
         const coworkFolderMissing = readCoworkFolderMissing(error);
         return {
@@ -590,24 +701,53 @@ export function registerAutomationsHandlers(
 
   registerIpcHandler<[AutomationUpdateRequest], AutomationMutationResponse>(
     IPC_CHANNELS.automationsUpdate,
-    async (_event, request) => {
+    async (event, request) => {
       try {
         const validationError = validateUpdateRequest(request);
         if (validationError) return { ok: false, error: validationError };
-        return await updateAutomationFromForm(request);
+        return await updateAutomationFromForm(
+          request,
+          service,
+          formSaveCaller(event.sender),
+        );
       } catch (error) {
         return { ok: false, error: errorMessage(error) };
       }
     },
   );
 
+  // CAN-8147: the install dialog's one step. Main saves the bundled
+  // workflow, the schedule and its capability package, turns a fresh copy
+  // on, and puts everything back, history included, when a step fails.
+  registerIpcHandler<
+    [InstallSharedAutomationRequest],
+    InstallSharedAutomationResponse
+  >(IPC_CHANNELS.automationsInstallShared, async (event, request) => {
+    try {
+      const validationError = validateInstallSharedRequest(request);
+      if (validationError) return { ok: false, error: validationError };
+      return await installSharedAutomation(
+        request,
+        formSaveCaller(event.sender),
+        service,
+      );
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+  });
+
   registerIpcHandler<[AutomationDeleteRequest], AutomationMutationResponse>(
     IPC_CHANNELS.automationsDelete,
-    async (_event, request) => {
+    async (event, request) => {
       try {
         const validationError = validateIdRequest(request);
         if (validationError) return { ok: false, error: validationError };
-        return await service.delete(request);
+        return await service.delete(
+          request,
+          undefined,
+          undefined,
+          automationIpcAuthor(event.sender),
+        );
       } catch (error) {
         return { ok: false, error: errorMessage(error) };
       }
@@ -954,7 +1094,7 @@ export function registerAutomationsHandlers(
     AutomationMutationResponse
   >(
     IPC_CHANNELS.automationsSharedPipelineReviewApprove,
-    async (_event, request) => {
+    async (event, request) => {
       if (!isRecord(request) || typeof request.id !== 'string') {
         return { ok: false, error: 'Automation id is required.' };
       }
@@ -978,7 +1118,10 @@ export function registerAutomationsHandlers(
         },
       });
       if (pinError) return { ok: false, error: pinError };
-      return service.approveSharedPipelineReview(request);
+      return service.approveSharedPipelineReview(
+        request,
+        automationIpcAuthor(event.sender),
+      );
     },
   );
 }

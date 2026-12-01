@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { diffWorkCounters, evaluateMainWithRetry } from './monitor.mjs';
+import { seededWorktreeId } from './seeded-worktree-ids.mjs';
 import { percentile } from './statistics.mjs';
 
 /*
@@ -193,7 +194,9 @@ function prepareW5StoreScenario(helpers, userDataDir, config) {
   return {
     workspaceIds,
     largeWorkspaceId: primary.id,
-    largeRowIds: largeList.worktrees.map((row) => row.id),
+    largeRowIds: largeList.worktrees.map((row) =>
+      seededWorktreeId(primary.id, row.id, row.createdAt),
+    ),
     repoPath: primary.repoPath,
   };
 }

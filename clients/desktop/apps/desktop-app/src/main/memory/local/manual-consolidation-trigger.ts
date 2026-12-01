@@ -12,6 +12,7 @@ import { logMainProcessWarn } from '../../lib/main-process-logging';
 import { readPreferencesFile } from '../../lib/preferences-store';
 import { broadcastLocalMemoryChanged } from './change-events';
 import { LOCAL_MEMORY_SYNCED_REBUILD_MESSAGE } from '@canopy/protocol/local-memory';
+import { LOCAL_MEMORY_MODEL_UNAVAILABLE_MESSAGE } from '@canopy/desktop-shared/types/local-memory';
 import { localMemoryScopeDir } from './scope-resolver';
 import {
   assertReplicaStillSyncing,
@@ -19,6 +20,7 @@ import {
   LocalMemoryReplicaUnavailableError,
   localMemoryReplicaHooks,
 } from './replica-hooks';
+import { assertBotMemoryScopePathContained } from '@canopy/memory-store/memory-files';
 import {
   beginLocalMemoryConsolidationRun,
   endLocalMemoryConsolidationRun,
@@ -32,6 +34,7 @@ import type {
   RunConsolidationOptions,
   RunConsolidationResult,
 } from './consolidation-task';
+import type * as StructuredHelper from './structured-helper';
 import {
   LocalMemoryPreconditionError,
   recordMemoryEdit,
@@ -41,6 +44,7 @@ import {
   resolveLocalMemoryRunModel,
   type LocalMemoryHelperModel,
 } from './helper-model';
+import { BotMemoryUnavailableError, isBotMemoryAdmitted } from './policy';
 import { isHelperNoBillingSourceError } from '../../agents/helper-no-billing-source';
 import {
   clearConsolidatedMemory,
@@ -147,7 +151,13 @@ function runErrorOutcome(error: unknown): ConsolidationRunOutcome {
 function scopeWorkspaceId(
   request: LocalMemoryScopeRequest,
 ): string | undefined {
-  return request.scope === 'workspace' ? request.workspaceId : undefined;
+  switch (request.scope) {
+    case 'user':
+    case 'bot':
+      return undefined;
+    case 'workspace':
+      return request.workspaceId;
+  }
 }
 
 /**
@@ -464,6 +474,31 @@ function scopeDirectory(request: LocalMemoryScopeRequest): string {
   return localMemoryScopeDir(request);
 }
 
+/**
+ * For a Bot scope, the memory policy's admission, read again at each write
+ * (CAN-8146); undefined for user and project memory.
+ */
+function botWriteAdmission(
+  request: LocalMemoryScopeRequest,
+): (() => Promise<boolean>) | undefined {
+  if (request.scope !== 'bot') return undefined;
+  const { botId } = request;
+  return () => isBotMemoryAdmitted(botId);
+}
+
+/** Runs `precondition` after a Bot scope's admission check. */
+function admittedPrecondition(
+  request: LocalMemoryScopeRequest,
+  precondition: (() => Promise<void>) | undefined,
+): (() => Promise<void>) | undefined {
+  const admitted = botWriteAdmission(request);
+  if (admitted === undefined) return precondition;
+  return async () => {
+    if (!(await admitted())) throw new BotMemoryUnavailableError();
+    await precondition?.();
+  };
+}
+
 async function runConsolidationTask(
   request: LocalMemoryScopeRequest,
   scopeDir: string,
@@ -478,13 +513,14 @@ async function runConsolidationTask(
   // needed when a run actually fires; local dynamic imports are safe in
   // packaged main.
   const { runLocalMemoryConsolidation } = await import('./consolidation-task');
+  const workspaceId = scopeWorkspaceId(request);
+  const admitted = botWriteAdmission(request);
   return runLocalMemoryConsolidation({
     scopeDir,
-    ...(request.scope === 'workspace'
-      ? { workspaceId: request.workspaceId }
-      : {}),
+    ...(workspaceId === undefined ? {} : { workspaceId }),
     ...helperModel,
     ...overrides,
+    ...(admitted === undefined ? {} : { shouldContinue: admitted }),
   });
 }
 
@@ -511,12 +547,24 @@ function manualOutcome(
 }
 
 async function persistOutcome(
+  request: LocalMemoryScopeRequest,
   scopeDir: string,
   outcome: ConsolidationRunOutcome,
   at: string,
 ): Promise<void> {
+  const admitted = botWriteAdmission(request);
   try {
-    await recordConsolidationRun(scopeDir, { ...outcome, at });
+    if (admitted === undefined) {
+      await recordConsolidationRun(scopeDir, { ...outcome, at });
+      return;
+    }
+    // A Bot the policy no longer admits gets no status written.
+    if (!(await admitted())) return;
+    await recordConsolidationRun(scopeDir, {
+      ...outcome,
+      at,
+      shouldContinue: admitted,
+    });
   } catch (error) {
     logMainProcessWarn('Local memory consolidation outcome was not saved', {
       scopeDir,
@@ -536,6 +584,9 @@ export async function runManualLocalMemoryConsolidation(
   request: LocalMemoryScopeRequest,
 ): Promise<ManualConsolidationOutcome> {
   const scopeDir = scopeDirectory(request);
+  if (request.scope === 'bot') {
+    await assertBotMemoryScopePathContained(scopeDir);
+  }
   // The scope is held before anything about this request is decided, so a
   // refusal below can never overwrite the status of a consolidation,
   // rebuild or restore that owns the scope.
@@ -570,7 +621,7 @@ export async function runManualLocalMemoryConsolidation(
   if ('refusal' in run) {
     const finishedAt = new Date().toISOString();
     try {
-      await persistOutcome(scopeDir, run.refusal, finishedAt);
+      await persistOutcome(request, scopeDir, run.refusal, finishedAt);
     } finally {
       endLocalMemoryConsolidationRun(scopeDir);
     }
@@ -597,7 +648,7 @@ export async function runManualLocalMemoryConsolidation(
   }
   const finishedAt = new Date().toISOString();
   try {
-    await persistOutcome(scopeDir, outcome, finishedAt);
+    await persistOutcome(request, scopeDir, outcome, finishedAt);
   } finally {
     endLocalMemoryConsolidationRun(scopeDir);
     broadcastLocalMemoryChanged(request);
@@ -644,7 +695,10 @@ export async function runManualLocalMemoryRebuild(
   precondition?: () => Promise<void>,
 ): Promise<LocalMemoryRebuildResult> {
   const scopeDir = scopeDirectory(request);
-  if (await isSyncedMemoryReplica(scopeDir)) {
+  if (request.scope === 'bot') {
+    await assertBotMemoryScopePathContained(scopeDir);
+  }
+  if (request.scope !== 'bot' && (await isSyncedMemoryReplica(scopeDir))) {
     return rebuildResult('skipped', LOCAL_MEMORY_SYNCED_REBUILD_MESSAGE);
   }
   if (!beginLocalMemoryConsolidationRun(scopeDir, 'rebuild')) {
@@ -652,6 +706,55 @@ export async function runManualLocalMemoryRebuild(
   }
   broadcastLocalMemoryChanged(request);
   try {
+    if (request.scope === 'bot') {
+      let preferences: PreferencesData;
+      try {
+        preferences = await readPreferencesFile();
+      } catch (error) {
+        return rebuildResult('failed', failureReason(error));
+      }
+      let run: Awaited<ReturnType<typeof resolveManualRunModel>>;
+      try {
+        run = await resolveManualRunModel(preferences, request);
+      } catch (error) {
+        return rebuildResult('failed', failureReason(error));
+      }
+      if ('refusal' in run) {
+        let reason = run.refusal.reason ?? run.refusal.result;
+        if (
+          run.refusal.result === 'skipped' &&
+          reason === LOCAL_MEMORY_MODEL_UNAVAILABLE_MESSAGE
+        ) {
+          try {
+            const { BOT_MEMORY_MODEL_UNAVAILABLE_REASON } =
+              await import('./structured-helper');
+            reason = BOT_MEMORY_MODEL_UNAVAILABLE_REASON;
+          } catch (error) {
+            return rebuildResult('failed', failureReason(error));
+          }
+        }
+        return rebuildResult(
+          run.refusal.result === 'skipped' ? 'skipped' : 'failed',
+          reason,
+        );
+      }
+      let structuredHelper: typeof StructuredHelper;
+      try {
+        structuredHelper = await import('./structured-helper');
+      } catch (error) {
+        return rebuildResult('failed', failureReason(error));
+      }
+      try {
+        await structuredHelper.assertOnDeviceBotMemoryModel(
+          run.helperModel.model,
+        );
+      } catch {
+        return rebuildResult(
+          'skipped',
+          structuredHelper.BOT_MEMORY_MODEL_UNAVAILABLE_REASON,
+        );
+      }
+    }
     let prepared:
       | RebuildRefusal
       | {
@@ -666,9 +769,10 @@ export async function runManualLocalMemoryRebuild(
           reason: string;
           snapshotId: string | null;
         };
+    const admittedRebuild = admittedPrecondition(request, precondition);
     try {
       prepared = await withMemoryWriteLock(scopeDir, async () => {
-        await precondition?.();
+        await admittedRebuild?.();
         await recordMemoryEdit(scopeDir);
         const plan = await planRebuild(request, scopeDir);
         if (!plan.ok) return plan;
@@ -688,7 +792,11 @@ export async function runManualLocalMemoryRebuild(
             };
       });
     } catch (error) {
-      if (error instanceof LocalMemoryPreconditionError) throw error;
+      if (
+        error instanceof LocalMemoryPreconditionError ||
+        error instanceof BotMemoryUnavailableError
+      )
+        throw error;
       return rebuildResult('failed', failureReason(error));
     }
     if (!prepared.ok) {
@@ -710,7 +818,13 @@ export async function runManualLocalMemoryRebuild(
         unusableRebuildImports = pending.unusableRebuildImports;
         return pending.total;
       },
-      mayContinue: localMemoryStillEnabled,
+      mayContinue: async () => {
+        const admitted = botWriteAdmission(request);
+        return (
+          (await localMemoryStillEnabled()) &&
+          (admitted === undefined || (await admitted()))
+        );
+      },
       stopReason: 'local-memory-disabled',
       runOnce: () =>
         enqueueBackgroundHelperTask({
@@ -743,7 +857,12 @@ export async function runManualLocalMemoryRebuild(
         tracker.recordRun(result);
         const outcome = refusal ?? consolidationRunOutcome(result);
         refusal = null;
-        await persistOutcome(scopeDir, outcome, new Date().toISOString());
+        await persistOutcome(
+          request,
+          scopeDir,
+          outcome,
+          new Date().toISOString(),
+        );
         broadcastLocalMemoryChanged(request);
       },
     });
@@ -780,6 +899,8 @@ export async function restoreManualLocalMemorySnapshot(
     throw new Error('Choose a memory snapshot.');
   }
   const scopeDir = scopeDirectory(request);
+  const botScope = request.scope === 'bot';
+  if (botScope) await assertBotMemoryScopePathContained(scopeDir);
   const cancelled: LocalMemorySnapshotRestoreResponse = {
     status: 'skipped',
     reason: 'cancelled',
@@ -790,9 +911,15 @@ export async function restoreManualLocalMemorySnapshot(
   // also when that changes while the restore waits for the lock.
   const target = {
     dir: scopeDir,
-    accountId: localMemoryReplicaHooks()?.replicaAccountId(scopeDir) ?? null,
+    accountId: botScope
+      ? null
+      : (localMemoryReplicaHooks()?.replicaAccountId(scopeDir) ?? null),
   };
-  if (target.accountId === null && (await isSyncedMemoryReplica(scopeDir))) {
+  if (
+    !botScope &&
+    target.accountId === null &&
+    (await isSyncedMemoryReplica(scopeDir))
+  ) {
     return cancelled;
   }
   if (!beginLocalMemoryConsolidationRun(scopeDir, 'restore')) {
@@ -808,8 +935,9 @@ export async function restoreManualLocalMemorySnapshot(
       ({ previousSnapshotId } = await restoreLocalMemorySnapshot(
         scopeDir,
         snapshotId,
-        () => assertReplicaStillSyncing(target),
-        precondition,
+        () =>
+          botScope ? Promise.resolve() : assertReplicaStillSyncing(target),
+        admittedPrecondition(request, precondition),
       ));
     } catch (error) {
       if (error instanceof LocalMemoryReplicaUnavailableError) return cancelled;
@@ -817,7 +945,7 @@ export async function restoreManualLocalMemorySnapshot(
     }
     // In a synced replica the restored documents are a manual edit against
     // the base they were restored on (design §14.1).
-    localMemoryReplicaHooks()?.noteChanged(scopeDir);
+    if (!botScope) localMemoryReplicaHooks()?.noteChanged(scopeDir);
     return { status: 'restored', previousSnapshotId };
   } finally {
     endLocalMemoryConsolidationRun(scopeDir);

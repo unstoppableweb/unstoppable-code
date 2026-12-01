@@ -1,6 +1,11 @@
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import {
+  type PluginCopyReaderEvidence,
+  publishPluginCopyReaderLease,
+  readOtherPluginCopyReaderLeases,
+} from './plugin-copy-reader-lease';
 
 /** Deletion authority is fully qualified, lexical and case-preserving. */
 export function pluginCopyPathIdentity(value: string): string | undefined {
@@ -272,7 +277,48 @@ const observedPaths = new Set<string>();
 let observedCharacters = 0;
 let observedFull = false;
 
+/**
+ * A copy basename is `[a-z0-9_-]` ending in a copy token, so it can only match
+ * inside such a run, ending at one of its tokens. Persisting just those
+ * prefixes keeps every match while leaving the rest of each string in memory.
+ */
+function copyNameFragments(texts: Iterable<string>): string[] {
+  const fragments = new Set<string>();
+  for (const text of texts)
+    for (const [run] of text.toLowerCase().matchAll(/[a-z0-9_-]+/g)) {
+      let end = 0;
+      for (const token of run.matchAll(copyToken)) end = token.index + 9;
+      if (end) fragments.add(run.slice(0, end));
+    }
+  return Array.from(fragments);
+}
+
+function observedEvidence(): PluginCopyReaderEvidence {
+  return observedFull
+    ? { full: true, texts: [], paths: [] }
+    : {
+        full: false,
+        texts: copyNameFragments(observed),
+        paths: Array.from(observedPaths),
+      };
+}
+
 export function observePluginCopyReferences(
+  document: unknown,
+  managedRoot: string,
+): void {
+  const size = observed.size;
+  const full = observedFull;
+  recordPluginCopyReferences(document, managedRoot);
+  if (!observedFull && observed.size === 0) return;
+  publishPluginCopyReaderLease(
+    managedRoot,
+    observedEvidence,
+    observedFull !== full || observed.size !== size,
+  );
+}
+
+function recordPluginCopyReferences(
   document: unknown,
   managedRoot: string,
 ): void {
@@ -332,10 +378,37 @@ export function overlapsPluginCopyReferences(
   return false;
 }
 
-export function isObservedPluginCopy(candidate: string): boolean {
+function historyProtects(
+  candidate: string,
+  history: {
+    full: boolean;
+    texts: Iterable<string>;
+    paths: Iterable<string>;
+  },
+): boolean {
   return (
-    observedFull ||
-    textProtectsCopy(candidate, observed) ||
-    overlapsPluginCopyReferences(candidate, observedPaths)
+    history.full ||
+    textProtectsCopy(candidate, history.texts) ||
+    overlapsPluginCopyReferences(candidate, history.paths)
+  );
+}
+
+export function isObservedPluginCopy(candidate: string): boolean {
+  return historyProtects(candidate, {
+    full: observedFull,
+    texts: observed,
+    paths: observedPaths,
+  });
+}
+
+/** Another live process or thread names the copy, or its lease cannot be judged. */
+export async function isPluginCopyReadElsewhere(
+  candidate: string,
+  managedRoot: string,
+): Promise<boolean> {
+  const leases = await readOtherPluginCopyReaderLeases(managedRoot);
+  return (
+    leases.state === 'uncertain' ||
+    leases.evidence.some((history) => historyProtects(candidate, history))
   );
 }

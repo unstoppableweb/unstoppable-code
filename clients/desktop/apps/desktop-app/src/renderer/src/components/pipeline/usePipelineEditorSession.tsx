@@ -7,12 +7,27 @@ import {
   useState,
 } from 'react';
 import { ConfirmDialog } from '@canopy/ui-shared/components';
-import type { UnsavedChangesSaveResult } from '@canopy/ui-app/workflows';
+import {
+  commitFocusedWorkflowField,
+  hasPendingWorkflowFieldEdits,
+  revealPendingWorkflowFields,
+  useHasPendingWorkflowFieldEdits,
+  workflowCommitOnBlurFieldFocused,
+  type UnsavedChangesSaveResult,
+} from '@canopy/ui-app/workflows';
 import type { RemoteControlPipelineDefinitionViewModel } from '@canopy/protocol/remote-control/shell';
 import type {
   Pipeline,
   PipelineInfo,
 } from '@canopy/execution-engine/types/pipeline';
+import {
+  EMPTY_SCRIPT_MESSAGE,
+  firstEmptyScriptStep,
+} from '@/lib/pipelineEmptyScript';
+import {
+  firstRunWorkflowProblem,
+  readListedChild,
+} from '@/lib/runWorkflowStepProblems';
 import {
   usePipelineEditor,
   type MainView,
@@ -39,11 +54,24 @@ import { SHARE_PIPELINE_GATE_CONTEXT } from '@/lib/share-gate-context';
 import type { PipelineFlowSource } from '@/components/pipeline/flow/PipelineFlowDiagram';
 import { toPipelineDefinitionViewModel } from './pipeline-read-detail-adapter';
 import { openCloudAccountSettings } from '@/lib/navigation/settings-destinations';
+import {
+  PIPELINE_SAVE_COMMAND_EVENT,
+  PipelineSaveCommandEvent,
+  type PipelineHostSaveResult,
+} from './pipeline-save-command';
 
 export const SHARED_PIPELINE_SAVE_IMPACT_MESSAGE =
   'People using this workflow in their automations will need to approve your changes before they run again.';
 
 const SAVE_FAILED_MESSAGE = 'The workflow could not be saved.';
+// CAN-8148: what an agent's save command is told when the editor can't
+// start a save at all. The person sees no message for these.
+const COMMAND_READ_ONLY_REASON =
+  "This workflow is read-only, so the editor can't save it. Duplicate it to change it.";
+const COMMAND_LOADING_REASON =
+  'The workflow is still loading in the editor, so nothing was saved. Try again in a moment.';
+const COMMAND_NOT_LOADED_REASON =
+  "The workflow didn't load in the editor, so nothing was saved.";
 
 /** What the editor is pointed at. A share that moves the pipeline swaps it. */
 export interface PipelineEditorTarget {
@@ -101,9 +129,10 @@ export interface PipelineEditorSessionOptions {
    * Handles the `pipeline.save` command (an agent's or App Advisor's save of
    * the open pipeline) instead of the editor's own definition save, so a host
    * whose Save does more (the Workflow page's "Send as", CAN-7186) runs the
-   * same checks and writes for it.
+   * same checks and writes for it. Settles when the save it started ends,
+   * whether or not that save reached main.
    */
-  saveCommand?: () => void;
+  saveCommand?: (agentPipelineId?: string) => Promise<PipelineHostSaveResult>;
 }
 
 export interface PipelineEditorSession {
@@ -144,7 +173,7 @@ export interface PipelineEditorSession {
    * `{ ok: false, message }` when validation or the save fails; the editor
    * stays dirty either way.
    */
-  save: () => Promise<UnsavedChangesSaveResult>;
+  save: (options?: SaveOptions) => Promise<UnsavedChangesSaveResult>;
   /** `save` without waiting, for a button. */
   requestSave: () => void;
   /** Drops unsaved edits back to the last saved definition. */
@@ -208,7 +237,27 @@ export interface PipelineEditorSession {
 
   /** The shared-pipeline save-impact confirmation, while open. */
   saveImpactDialog: ReactNode;
+  /**
+   * CAN-8148: a host's save opened a dialog that waits for the person (the
+   * Workflow page's agent-grant choice). A waiting agent save command is
+   * told so at once. Call the returned function when the dialog closes.
+   */
+  noteConfirmationOpen: () => () => void;
 }
+
+interface SaveOptions {
+  /** The persisted workflow targeted by an agent's save command. */
+  readonly agentPipelineId?: string;
+  /**
+   * The workflow the host's own checks passed (Send as, schedules). The
+   * Designer save stores this workflow or none: one changed since is left
+   * unsaved, with a reason, so the next save checks it.
+   */
+  readonly checked?: Pipeline | null;
+}
+
+const CHANGED_WHILE_SAVING =
+  'The workflow changed while it was being checked. Save again to check the changes.';
 
 type SaveOutcome =
   | { readonly ok: true; readonly saved: PipelineInfo }
@@ -250,6 +299,7 @@ export function usePipelineEditorSession(
     sharedRemoteId,
   });
   const editor = usePipelineEditor(editorTarget);
+  const hasPendingFieldEdits = useHasPendingWorkflowFieldEdits();
   const setEditorMainView = editor.setMainView;
   const [shareOpen, setShareOpen] = useState(false);
   const { requestShare, shareGateModal } = useShareAccess();
@@ -416,6 +466,18 @@ export function usePipelineEditorSession(
         setRawYamlError(null);
       }
 
+      // A Setup draft lives in the Designer: YAML doesn't hold it, and an
+      // edit in List or Map replaces the step it's kept for. Another view
+      // opens once it's applied or discarded, and the draft shows meanwhile.
+      if (
+        editor.mainView === 'designer' &&
+        view !== 'designer' &&
+        hasPendingWorkflowFieldEdits()
+      ) {
+        revealPendingWorkflowFields();
+        return;
+      }
+
       // Switching into raw mode: serialize current pipeline
       if (!isRawMode && view === 'raw') {
         if (editor.pipeline) {
@@ -456,80 +518,169 @@ export function usePipelineEditorSession(
     [],
   );
 
-  const saveCurrentPipeline = useCallback(async (): Promise<SaveOutcome> => {
-    const wasDraft =
-      editorTarget.pipelineId === null &&
-      !editorTarget.sharedRemoteId &&
-      editor.pipelineInfo === null;
-    const finish = (saved: PipelineInfo | null): SaveOutcome => {
-      if (!saved) return { ok: false, message: SAVE_FAILED_MESSAGE };
-      setRelatedDataRevision((revision) => revision + 1);
-      onSavedRef.current?.(saved, { wasDraft });
-      return { ok: true, saved };
-    };
+  const saveCurrentPipeline = useCallback(
+    async (
+      options?: SaveOptions,
+      confirmAgentSchedulesStop?: readonly string[],
+    ): Promise<SaveOutcome> => {
+      const saveOptions = {
+        agentPipelineId: options?.agentPipelineId,
+        confirmAgentSchedulesStop,
+      };
+      const wasDraft =
+        editorTarget.pipelineId === null &&
+        !editorTarget.sharedRemoteId &&
+        editor.pipelineInfo === null;
+      const finish = (saved: PipelineInfo | null): SaveOutcome => {
+        if (!saved) return { ok: false, message: SAVE_FAILED_MESSAGE };
+        setRelatedDataRevision((revision) => revision + 1);
+        onSavedRef.current?.(saved, { wasDraft });
+        return { ok: true, saved };
+      };
 
-    if (isRawMode) {
-      const result = tryParseAndValidateYaml(rawYamlText);
-      if (!result.success) {
-        setRawYamlError(result.error);
-        return { ok: false, message: result.error };
+      if (isRawMode) {
+        // A Setup draft left in the Designer isn't in the YAML: a save waits
+        // until it's applied or discarded there.
+        if (hasPendingWorkflowFieldEdits())
+          return {
+            ok: false,
+            message:
+              'A step has a Setup edit that isn’t applied. Apply or discard it in the Designer before saving.',
+          };
+        const result = tryParseAndValidateYaml(rawYamlText);
+        if (!result.success) {
+          setRawYamlError(result.error);
+          return { ok: false, message: result.error };
+        }
+
+        setRawYamlError(null);
+        const rawYamlDirty = rawYamlText !== rawYamlBaselineRef.current;
+        const sent = rawYamlDirty ? result.pipeline : editor.pipeline;
+        const previousNames = editor.retitleFromNames();
+        const saved = await editor.save(
+          rawYamlDirty ? result.pipeline : undefined,
+          saveOptions,
+        );
+        if (saved) {
+          // A save that stored more than the text said (an Orchestrator
+          // entry's new title) shows what it stored, so a later raw edit
+          // can't write the old text back. Text typed while it saved stays,
+          // unsaved.
+          const stored = editor.getSavedPipeline();
+          const text =
+            stored && stored !== sent
+              ? serializePipelineToYaml(stored)
+              : rawYamlText;
+          if (text !== rawYamlText) {
+            if (rawYamlTextRef.current === rawYamlText) setRawYamlText(text);
+            else retitleTypedRawYaml(previousNames, saved.name);
+          }
+          rawYamlBaselineRef.current = text;
+          setRawYamlError(null);
+        }
+        return finish(saved);
       }
 
-      setRawYamlError(null);
-      const rawYamlDirty = rawYamlText !== rawYamlBaselineRef.current;
-      const sent = rawYamlDirty ? result.pipeline : editor.pipeline;
-      const previousNames = editor.retitleFromNames();
-      const saved = await editor.save(
-        rawYamlDirty ? result.pipeline : undefined,
-      );
-      if (saved) {
-        // A save that stored more than the text said (an Orchestrator
-        // entry's new title) shows what it stored, so a later raw edit
-        // can't write the old text back. Text typed while it saved stays,
-        // unsaved.
-        const stored = editor.getSavedPipeline();
-        const text =
-          stored && stored !== sent
-            ? serializePipelineToYaml(stored)
-            : rawYamlText;
-        if (text !== rawYamlText) {
-          if (rawYamlTextRef.current === rawYamlText) setRawYamlText(text);
-          else retitleTypedRawYaml(previousNames, saved.name);
+      // Child workflow reads can finish after another edit. Only save the
+      // definition that passed both the host and the Designer checks.
+      const designerSaveGate = async (): Promise<
+        | { readonly ok: false; readonly message: string }
+        | { readonly ok: true; readonly editor: typeof editor }
+      > => {
+        const pendingRefusal = (): {
+          readonly ok: false;
+          readonly message: string;
+        } => {
+          revealPendingWorkflowFields();
+          return {
+            ok: false,
+            message: 'Apply or fix the highlighted field before saving.',
+          };
+        };
+        if (hasPendingWorkflowFieldEdits()) {
+          await commitFocusedWorkflowField();
+          if (hasPendingWorkflowFieldEdits()) return pendingRefusal();
         }
-        rawYamlBaselineRef.current = text;
-        setRawYamlError(null);
+        const checkedEditor = editorRef.current;
+        const checked = checkedEditor.pipeline;
+        const hostChecked = options?.checked;
+        if (hostChecked !== undefined && hostChecked !== checked)
+          return { ok: false, message: CHANGED_WHILE_SAVING };
+        // A cleared script is in the workflow already, so it's held here, at
+        // save, not as a field: other views stay open to fix it.
+        const emptyScript = firstEmptyScriptStep(checked);
+        if (emptyScript !== null) {
+          checkedEditor.setSelection({ type: 'step', ...emptyScript });
+          return { ok: false, message: EMPTY_SCRIPT_MESSAGE };
+        }
+        // A Run another workflow step whose settings the executor refuses
+        // together is written as typed, and held here with the reason.
+        const runWorkflowProblem = await firstRunWorkflowProblem(
+          checked,
+          readListedChild,
+        );
+        if (hasPendingWorkflowFieldEdits()) return pendingRefusal();
+        const current = editorRef.current;
+        if (current.pipeline !== checked)
+          return { ok: false, message: CHANGED_WHILE_SAVING };
+        if (runWorkflowProblem !== null) {
+          current.setSelection({
+            type: 'step',
+            jobId: runWorkflowProblem.jobId,
+            stepIndex: runWorkflowProblem.stepIndex,
+          });
+          return { ok: false, message: runWorkflowProblem.message };
+        }
+        return { ok: true, editor: current };
+      };
+      const gate = await designerSaveGate();
+      if (!gate.ok) return gate;
+      const latestEditor = gate.editor;
+      const shown = latestEditor.pipeline;
+      const previousNames = latestEditor.retitleFromNames();
+      const saved = await latestEditor.save(undefined, saveOptions);
+      // Raw view opened during the save shows what it stored; text typed
+      // there since keeps every edit, with only the entry title moved.
+      const stored = latestEditor.getSavedPipeline();
+      if (
+        saved &&
+        shown !== null &&
+        stored !== null &&
+        stored !== shown &&
+        isRawModeRef.current
+      ) {
+        if (rawYamlTextRef.current === serializePipelineToYaml(shown)) {
+          const text = serializePipelineToYaml(stored);
+          setRawYamlText(text);
+          rawYamlBaselineRef.current = text;
+        } else retitleTypedRawYaml(previousNames, saved.name);
       }
       return finish(saved);
-    }
+    },
+    [
+      editorTarget.pipelineId,
+      editorTarget.sharedRemoteId,
+      isRawMode,
+      rawYamlText,
+      editor,
+      retitleTypedRawYaml,
+    ],
+  );
 
-    const shown = editor.pipeline;
-    const previousNames = editor.retitleFromNames();
-    const saved = await editor.save();
-    // Raw view opened during the save shows what it stored; text typed
-    // there since keeps every edit, with only the entry title moved.
-    const stored = editor.getSavedPipeline();
-    if (
-      saved &&
-      shown !== null &&
-      stored !== null &&
-      stored !== shown &&
-      isRawModeRef.current
-    ) {
-      if (rawYamlTextRef.current === serializePipelineToYaml(shown)) {
-        const text = serializePipelineToYaml(stored);
-        setRawYamlText(text);
-        rawYamlBaselineRef.current = text;
-      } else retitleTypedRawYaml(previousNames, saved.name);
-    }
-    return finish(saved);
-  }, [
-    editorTarget.pipelineId,
-    editorTarget.sharedRemoteId,
-    isRawMode,
-    rawYamlText,
-    editor,
-    retitleTypedRawYaml,
-  ]);
+  // CAN-8148: dialogs open now that wait for the person to confirm a save,
+  // and the agent save commands waiting on a save, told when one opens.
+  const openConfirmationsRef = useRef(0);
+  const commandWaitersRef = useRef(new Set<() => void>());
+  const noteConfirmationOpen = useCallback((): (() => void) => {
+    openConfirmationsRef.current += 1;
+    for (const waiter of [...commandWaitersRef.current]) waiter();
+    let open = true;
+    return (): void => {
+      if (!open) return;
+      open = false;
+      openConfirmationsRef.current -= 1;
+    };
+  }, []);
 
   // Publisher warning (CAN-3354): saving a shared pipeline that pinned
   // automations use sends them back for review. Ask once before saving when
@@ -560,13 +711,17 @@ export function usePipelineEditorSession(
       }
       if (!affected) return true;
       return await new Promise<boolean>((resolve) => {
-        saveImpactResolverRef.current = resolve;
+        const closeConfirmation = noteConfirmationOpen();
+        saveImpactResolverRef.current = (confirmed): void => {
+          closeConfirmation();
+          resolve(confirmed);
+        };
         setSaveImpactConfirmOpen(true);
       });
     } finally {
       saveImpactCheckPendingRef.current = false;
     }
-  }, [editorSharedRemoteId]);
+  }, [editorSharedRemoteId, noteConfirmationOpen]);
   const resolveSaveImpactConfirm = useCallback((confirmed: boolean): void => {
     const resolve = saveImpactResolverRef.current;
     saveImpactResolverRef.current = null;
@@ -604,50 +759,67 @@ export function usePipelineEditorSession(
     [],
   );
 
-  const saveWithImpactConfirm = useCallback((): Promise<SaveOutcome> => {
-    const pending = saveWithImpactPromiseRef.current;
-    if (pending) return pending;
-    const next = (async (): Promise<SaveOutcome> => {
-      if (!(await confirmSharedSaveImpact())) return { ok: false };
-      // A save that never reaches main (a Raw YAML parse failure) must not
-      // read an earlier save's refusal.
-      editor.clearScheduleRefusal();
-      let outcome = await saveCurrentPipeline();
-      // The confirmation names the schedules shown. When the set changed
-      // while the dialog was open, main asks again with the new list, and
-      // the dialog shows it in the same save (a few times at most).
-      for (let asked = 0; asked < 3; asked += 1) {
-        const refusal = editor.scheduleRefusal();
-        if (outcome.ok || refusal?.kind !== 'needs_confirmation')
-          return outcome;
-        const confirmed = await new Promise<boolean>((resolve) => {
-          scheduleStopResolverRef.current = resolve;
-          // Main's own message: which schedules stop, and why.
-          setScheduleStopMessage(refusal.message);
-        });
-        if (!confirmed) return { ok: false };
-        editor.confirmAgentSchedulesStopOnNextSave(refusal.scheduleIds ?? []);
-        outcome = await saveCurrentPipeline();
-      }
-      return outcome;
-    })();
-    saveWithImpactPromiseRef.current = next;
-    const clearPending = (): void => {
-      if (saveWithImpactPromiseRef.current === next) {
-        saveWithImpactPromiseRef.current = null;
-      }
-    };
-    void next.then(clearPending, clearPending);
-    return next;
-  }, [confirmSharedSaveImpact, editor, saveCurrentPipeline]);
+  const saveWithImpactConfirm = useCallback(
+    (options?: SaveOptions): Promise<SaveOutcome> => {
+      const pending = saveWithImpactPromiseRef.current;
+      if (pending) return pending;
+      const next = (async (): Promise<SaveOutcome> => {
+        if (!(await confirmSharedSaveImpact())) return { ok: false };
+        // A save that never reaches main (a Raw YAML parse failure) must not
+        // read an earlier save's refusal.
+        editor.clearScheduleRefusal();
+        let outcome = await saveCurrentPipeline(options);
+        // The confirmation names the schedules shown. When the set changed
+        // while the dialog was open, main asks again with the new list, and
+        // the dialog shows it in the same save (a few times at most).
+        for (let asked = 0; asked < 3; asked += 1) {
+          const refusal = editor.scheduleRefusal();
+          if (outcome.ok || refusal?.kind !== 'needs_confirmation')
+            return outcome;
+          const confirmed = await new Promise<boolean>((resolve) => {
+            const closeConfirmation = noteConfirmationOpen();
+            scheduleStopResolverRef.current = (answer): void => {
+              closeConfirmation();
+              resolve(answer);
+            };
+            // Main's own message: which schedules stop, and why.
+            setScheduleStopMessage(refusal.message);
+          });
+          if (!confirmed) return { ok: false };
+          outcome = await saveCurrentPipeline(
+            options,
+            refusal.scheduleIds ?? [],
+          );
+        }
+        return outcome;
+      })();
+      saveWithImpactPromiseRef.current = next;
+      const clearPending = (): void => {
+        if (saveWithImpactPromiseRef.current === next) {
+          saveWithImpactPromiseRef.current = null;
+        }
+      };
+      void next.then(clearPending, clearPending);
+      return next;
+    },
+    [
+      confirmSharedSaveImpact,
+      editor,
+      noteConfirmationOpen,
+      saveCurrentPipeline,
+    ],
+  );
 
-  const save = useCallback(async (): Promise<UnsavedChangesSaveResult> => {
-    const outcome = await saveWithImpactConfirm();
-    if (outcome.ok) return { ok: true };
-    return outcome.message === undefined
-      ? { ok: false }
-      : { ok: false, message: outcome.message };
-  }, [saveWithImpactConfirm]);
+  const save = useCallback(
+    async (options?: SaveOptions): Promise<UnsavedChangesSaveResult> => {
+      const outcome = await saveWithImpactConfirm(options);
+      if (outcome.ok) return { ok: true };
+      return outcome.message === undefined
+        ? { ok: false }
+        : { ok: false, message: outcome.message };
+    },
+    [saveWithImpactConfirm],
+  );
 
   const handleSave = useCallback((): void => {
     void saveWithImpactConfirm();
@@ -658,9 +830,9 @@ export function usePipelineEditorSession(
 
   const handleRelatedNavigate = useCallback(
     (navigate: (savedPipelineInfo?: PipelineInfo) => void): void => {
-      const dirty = isRawMode
-        ? isRawYamlDirty || editor.isDirty
-        : editor.isDirty;
+      const dirty =
+        (isRawMode ? isRawYamlDirty || editor.isDirty : editor.isDirty) ||
+        hasPendingWorkflowFieldEdits();
       if (!dirty) {
         navigate(editor.pipelineInfo ?? undefined);
         return;
@@ -687,21 +859,101 @@ export function usePipelineEditorSession(
 
   const saveCommandRef = useRef(saveCommand);
   saveCommandRef.current = saveCommand;
+  // Whether the editor holds edits not saved yet, as of the latest render.
+  const hasUnsavedEditsRef = useRef(false);
+  // The save paths as of the latest render: a save from a shortcut runs
+  // them after a focused field's edit has rendered.
+  const handleSaveRef = useRef(handleSave);
+  handleSaveRef.current = handleSave;
+  const saveWithImpactConfirmRef = useRef(saveWithImpactConfirm);
+  saveWithImpactConfirmRef.current = saveWithImpactConfirm;
   useEffect(() => {
-    const onSaveCommand = (): void => {
-      const host = saveCommandRef.current;
-      if (host) host();
-      else handleSave();
+    const onSaveCommand = (event: Event): void => {
+      if (!(event instanceof PipelineSaveCommandEvent)) return;
+      // Claimed now, so the command knows an editor took it.
+      event.preventDefault();
+      // A confirmation already open belongs to an earlier save: this
+      // command waits on it too, and never starts a second save.
+      if (openConfirmationsRef.current > 0) {
+        event.report({ status: 'awaiting_confirmation' });
+        return;
+      }
+      const opened = editorRef.current;
+      if (opened.readonly) {
+        event.report({ status: 'refused', reason: COMMAND_READ_ONLY_REASON });
+        return;
+      }
+      if (opened.loading || opened.pipeline === null) {
+        event.report({
+          status: 'refused',
+          reason: opened.loading
+            ? COMMAND_LOADING_REASON
+            : COMMAND_NOT_LOADED_REASON,
+        });
+        return;
+      }
+      const waiter = (): void => {
+        event.report({ status: 'awaiting_confirmation' });
+      };
+      commandWaitersRef.current.add(waiter);
+      void (async (): Promise<void> => {
+        await commitFocusedWorkflowField();
+        // As of the render after a focused field's edit applied.
+        const changes = hasUnsavedEditsRef.current;
+        const editorForCommand = editorRef.current;
+        const agentPipelineId = opened.pipelineInfo?.id;
+        try {
+          const host = saveCommandRef.current;
+          const result: PipelineHostSaveResult = await (host
+            ? host(agentPipelineId)
+            : saveWithImpactConfirmRef.current({ agentPipelineId }));
+          if (result.ok) {
+            // CAN-8148: the host knows what it wrote, such as "Send as"
+            // choices the editor does not count as its own changes.
+            event.report({
+              status: 'saved',
+              changes: result.changes ?? changes,
+            });
+            return;
+          }
+          // CAN-8148: the host stored the definition, then a later write
+          // failed: the agent is told both, never that nothing saved.
+          if (result.definitionSaved && result.message !== undefined) {
+            event.report({
+              status: 'partially_saved',
+              changes,
+              reason: result.message,
+            });
+            return;
+          }
+          // A save that main refused shows main's reason in the editor.
+          const stored = editorForCommand.lastSaveError();
+          const shown = result.message ?? stored ?? SAVE_FAILED_MESSAGE;
+          event.report({
+            status: 'refused',
+            reason:
+              shown === SAVE_FAILED_MESSAGE && stored !== null
+                ? `${shown} ${stored}`
+                : shown,
+          });
+        } finally {
+          // A save that throws reports nothing: the command answers that
+          // its outcome is not known once its bound passes.
+          commandWaitersRef.current.delete(waiter);
+        }
+      })();
     };
-    window.addEventListener('canopy:pipeline-save-active', onSaveCommand);
+    window.addEventListener(PIPELINE_SAVE_COMMAND_EVENT, onSaveCommand);
     return (): void => {
-      window.removeEventListener('canopy:pipeline-save-active', onSaveCommand);
+      window.removeEventListener(PIPELINE_SAVE_COMMAND_EVENT, onSaveCommand);
     };
   }, [handleSave]);
 
   const hasUnsavedEdits: boolean =
     !editor.readonly &&
-    (isRawMode ? isRawYamlDirty || editor.isDirty : editor.isDirty);
+    ((isRawMode ? isRawYamlDirty || editor.isDirty : editor.isDirty) ||
+      hasPendingFieldEdits);
+  hasUnsavedEditsRef.current = hasUnsavedEdits;
   const targetKey = [
     editorTarget.pipelineSource ?? '',
     editorTarget.sharedRemoteId ?? '',
@@ -723,8 +975,11 @@ export function usePipelineEditorSession(
 
   // Effective canSave: in raw mode, the textarea is validated at save time.
   const effectiveCanSave: boolean = isRawMode
-    ? !editor.readonly && !editor.saving && (isRawYamlDirty || editor.isDirty)
-    : editor.canSave;
+    ? !editor.readonly &&
+      !editor.saving &&
+      (isRawYamlDirty || editor.isDirty || hasPendingFieldEdits)
+    : editor.canSave ||
+      (!editor.readonly && !editor.saving && hasPendingFieldEdits);
 
   /**
    * Handle active panel change, with validation gating when leaving raw mode.
@@ -745,6 +1000,9 @@ export function usePipelineEditorSession(
     [isRawMode, rawYamlText, applyRawYaml, editor],
   );
 
+  const canSaveRef = useRef(effectiveCanSave);
+  canSaveRef.current = effectiveCanSave;
+
   const handleKeyDown = useCallback(
     (e: KeyboardEvent): void => {
       const mod = e.metaKey || e.ctrlKey;
@@ -752,6 +1010,8 @@ export function usePipelineEditorSession(
       if (isRawMode && mod && e.key === 'z') {
         return;
       }
+      // A Settings field still holding typed text undoes within itself.
+      if (mod && e.key === 'z' && workflowCommitOnBlurFieldFocused()) return;
       if (mod && e.key === 'z' && !e.shiftKey) {
         e.preventDefault();
         editor.undo();
@@ -760,12 +1020,14 @@ export function usePipelineEditorSession(
         editor.redo();
       } else if (mod && e.key === 's' && bindSaveShortcut) {
         e.preventDefault();
-        if (effectiveCanSave) {
-          handleSave();
-        }
+        void (async (): Promise<void> => {
+          const field = await commitFocusedWorkflowField();
+          if (canSaveRef.current) handleSaveRef.current();
+          if (field?.isConnected) field.focus();
+        })();
       }
     },
-    [editor, isRawMode, effectiveCanSave, handleSave, bindSaveShortcut],
+    [editor, isRawMode, bindSaveShortcut],
   );
 
   useEffect((): (() => void) | undefined => {
@@ -973,6 +1235,7 @@ export function usePipelineEditorSession(
 
     // The schedule-stop confirmation (CAN-5782) shows where the shared
     // save's does.
+    noteConfirmationOpen,
     saveImpactDialog: (
       <>
         {saveImpactDialog}

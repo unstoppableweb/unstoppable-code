@@ -20,6 +20,7 @@ import {
 import {
   getElectronDaemonFilesContext,
   probeElectronDaemonW5,
+  type ElectronW5DaemonProbe,
 } from './electron-daemon-access';
 import { leaseElectronW5RecordPort } from './electron-w5-record-port';
 import {
@@ -55,24 +56,59 @@ async function awaitServableDaemon(
   signal: AbortSignal,
 ): Promise<'attach' | 'spawn'> {
   const bound = performance.now() + W5_RELEASE_WAIT_MS;
-  let refusal: 'peer_held' | 'version_skew' | undefined;
+  // The last waited-out daemon, which decides what the bound does.
+  let last: Extract<ElectronW5DaemonProbe, { kind: 'wait' }> | undefined;
+  // Set once another build left just before its stop at the bound: one more
+  // probe, past the bound, finds what replaced it.
+  let pastBound = false;
+  // The one bound decision, however the bound ran out; `undefined` asks for
+  // that one more probe. Another build (CAN-8121), with or without the
+  // preference document, gets only the bound branch: an older release's is
+  // stopped and replaced (CAN-8314), anything else admitted so the attach is
+  // not refused. A stop never asks for a probe, so the bound stops at most
+  // one daemon.
+  const expire = async (): Promise<'attach' | 'spawn' | undefined> => {
+    const at = last;
+    if (at?.anotherBuild) {
+      const settled = await settleRefusedW5Daemon(at, 0, signal);
+      if (settled === 'admitted') return 'attach';
+      if (settled === 'replaced' || pastBound) return 'spawn';
+      pastBound = true;
+      last = undefined;
+      return undefined;
+    }
+    if (at?.afterWait === 'attach') return 'attach';
+    throw outlived(at?.refusal ?? 'peer_held');
+  };
   for (;;) {
     signal.throwIfAborted();
-    const probeRemaining = Math.ceil(bound - performance.now());
-    if (probeRemaining <= 0) throw outlived(refusal ?? 'peer_held');
-    const found = await probeElectronDaemonW5(
-      Math.min(PROBE_TIMEOUT_MS, probeRemaining),
-      signal,
-    ).catch((error: unknown): never => {
+    const probeRemaining = pastBound
+      ? PROBE_TIMEOUT_MS
+      : Math.ceil(bound - performance.now());
+    if (probeRemaining <= 0) {
+      const decided = await expire();
+      if (decided) return decided;
+      continue;
+    }
+    let found: Awaited<ReturnType<typeof probeElectronDaemonW5>>;
+    try {
+      found = await probeElectronDaemonW5(
+        Math.min(PROBE_TIMEOUT_MS, probeRemaining),
+        signal,
+      );
+    } catch (error) {
       // A final shortened probe can exhaust the refused daemon's wait budget.
       if (
-        refusal &&
+        last &&
         performance.now() >= bound &&
         toCanopyClientError(error).payload.kind === 'deadline_exceeded'
-      )
-        throw outlived(refusal);
+      ) {
+        const decided = await expire();
+        if (decided) return decided;
+        continue;
+      }
       throw error;
-    });
+    }
     if (found.kind === 'absent') return 'spawn';
     if (found.kind === 'accept') return 'attach';
     if (found.kind === 'refuse')
@@ -80,17 +116,26 @@ async function awaitServableDaemon(
         found.refusal,
         'Another app holds the workspace records.',
       );
-    // A skewed daemon is waited out too: after an update, the previous
-    // build's daemon idles out like any other; an RC or prod peer does not.
-    refusal = found.refusal ?? 'peer_held';
+    // A skewed daemon, or another build's (CAN-8121), is waited out too:
+    // after an update, the previous build's daemon idles out like any other;
+    // an RC or prod peer does not. One serving W5 without the preference
+    // document is attached after it.
+    last = found;
     const remaining = Math.ceil(bound - performance.now());
-    if (remaining <= 0) throw outlived(refusal);
-    try {
-      await settleRefusedW5Daemon(found.descriptor, remaining, signal);
-    } catch (error) {
-      throw canopyDaemonRefusal(error) === 'peer_held'
-        ? outlived(refusal)
-        : error;
+    let settled: Awaited<ReturnType<typeof settleRefusedW5Daemon>> | 'bound';
+    if (remaining <= 0) settled = 'bound';
+    else
+      try {
+        settled = await settleRefusedW5Daemon(found, remaining, signal);
+      } catch (error) {
+        if (canopyDaemonRefusal(error) !== 'peer_held') throw error;
+        settled = 'bound';
+      }
+    if (settled === 'admitted') return 'attach';
+    if (settled === 'replaced') return 'spawn';
+    if (settled === 'bound') {
+      const decided = await expire();
+      if (decided) return decided;
     }
   }
 }

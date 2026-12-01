@@ -1,4 +1,4 @@
-import { readFile, readdir, unlink } from 'node:fs/promises';
+import { readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   MEMORY_SYNC_LIMITS,
@@ -21,7 +21,9 @@ import {
   isMemoryMarkdownFileName,
   isNodeError,
   moveWithoutReplacing,
+  readMemoryText,
   writeMemoryFileDurably,
+  assertMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
 import { memoryNoteId } from '@canopy/memory-store/note-identity';
 import { LocalMemoryScopeLockLostError } from '../local/scope-lock';
@@ -196,17 +198,6 @@ function retirementOf(
   ];
 }
 
-async function readTextOrNull(path: string): Promise<string | null> {
-  try {
-    return await readFile(path, 'utf8');
-  } catch (error) {
-    if (isNodeError(error, 'ENOENT') || isNodeError(error, 'EISDIR')) {
-      return null;
-    }
-    throw error;
-  }
-}
-
 /** Names tried for a kept note before giving up. */
 const MAX_KEPT_NOTE_NAMES = 100;
 
@@ -228,7 +219,7 @@ async function keepNoteOnDevice(
   note: MemoryNote,
 ): Promise<void> {
   const path = join(scopeDir, note.fileKey);
-  const occupant = await readTextOrNull(path);
+  const occupant = await readMemoryText(path, scopeDir);
   if (
     occupant !== null &&
     (note.kind === 'import' || memoryNoteId(occupant) === note.noteId)
@@ -330,7 +321,7 @@ async function settleLocalChange(
   localOnly: Set<string>,
 ): Promise<boolean> {
   const path = join(scopeDir, pending.fileKey);
-  const content = await readTextOrNull(path);
+  const content = await readMemoryText(path, scopeDir);
   const holding = content === null ? null : memoryNoteId(content);
   if (holding !== pending.noteId) {
     localOnly.delete(pending.noteId);
@@ -352,6 +343,7 @@ async function settleLocalChange(
   if (replacement === null) {
     await assertMemoryPathContained(scopeDir, path);
     await assertMemoryScopeLockHeld();
+    await assertMemoryAccessContained(scopeDir, path);
     await unlink(path).catch((error: unknown) => {
       if (!isNodeError(error, 'ENOENT')) throw error;
     });
@@ -814,6 +806,7 @@ async function findInboxNote(
   for (const folder of folders) {
     let names: string[];
     try {
+      await assertMemoryAccessContained(scopeDir, join(scopeDir, folder));
       names = await readdir(join(scopeDir, folder));
     } catch (error) {
       if (isNodeError(error, 'ENOENT') || isNodeError(error, 'ENOTDIR')) {
@@ -822,9 +815,9 @@ async function findInboxNote(
       throw error;
     }
     for (const name of names.filter(isMemoryMarkdownFileName)) {
-      const content = await readFile(
+      const content = await readMemoryText(
         join(scopeDir, folder, name),
-        'utf8',
+        scopeDir,
       ).catch(() => null);
       if (content !== null && memoryNoteId(content) === noteId) {
         return `${folder}/${name}`;
@@ -1042,9 +1035,9 @@ async function removeDeduplicatedImport(
     return;
   }
   const path = join(scopeDir, op.note.fileKey);
-  if ((await readTextOrNull(path)) === op.note.body) {
-    await assertMemoryPathContained(scopeDir, path);
+  if ((await readMemoryText(path, scopeDir)) === op.note.body) {
     await assertMemoryScopeLockHeld();
+    await assertMemoryPathContained(scopeDir, path);
     await unlink(path).catch((error: unknown) => {
       if (!isNodeError(error, 'ENOENT')) throw error;
     });

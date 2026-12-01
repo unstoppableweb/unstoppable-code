@@ -129,6 +129,17 @@ export {
   scheduleWakeupDescription,
   scheduleWakeupInputSchema,
   AGENT_MEMORY_SCOPES,
+  BOT_CHAT_MEMORY_SCOPES,
+  READ_BOT_CHAT_MEMORY_DESCRIPTION,
+  READ_BOT_CHAT_MEMORY_JSON_SCHEMA,
+  readBotChatMemoryInputSchema,
+  SAVE_BOT_CHAT_MEMORY_DESCRIPTION,
+  SAVE_BOT_CHAT_MEMORY_JSON_SCHEMA,
+  saveBotChatMemoryInputSchema,
+  SEARCH_BOT_CHAT_MEMORY_DESCRIPTION,
+  type BotChatMemoryScope,
+  type ReadBotChatMemoryInput,
+  type SaveBotChatMemoryInput,
   READ_MEMORY_FILE_KEY_PATTERN,
   READ_MEMORY_JSON_SCHEMA,
   readMemoryDescription,
@@ -519,6 +530,7 @@ export {
   APP_ADVISOR_PIPELINE_RUN_TARGET_MESSAGE,
   appAdvisorPipelineRunActionSchema,
   appAdvisorPipelinesActionCatalog,
+  CLOUD_PIPELINE_TYPES,
   createPipelinesActionFamily,
   GLOBAL_PIPELINE_RUN_MODE_MESSAGE,
   GLOBAL_PIPELINE_RUN_TARGET_MESSAGE,
@@ -526,12 +538,18 @@ export {
   PIPELINE_RUN_MAX_WATCHERS,
   PIPELINE_RUN_MODES,
   PIPELINES_ACTION_TYPES,
+  pipelineHistoryActionSchema,
+  pipelineHistoryNotFoundMessage,
   pipelineRunActionSchema,
   pipelineRunWatcherSchema,
   pipelinesActionCatalog,
+  pipelinesActionSchema,
   pipelinesDispatchJsonSchema,
   type AppAdvisorPipelineRunAction,
+  type PipelineHistoryAction,
   type PipelineRunAction,
+  type PipelinesAction,
+  type PipelinesActionType,
   type PipelineRunLocation,
   type PipelineRunWatcher,
 } from './families/pipelines';
@@ -566,6 +584,12 @@ export {
 export type { AgentPipelineExecutionsPort } from './port/pipeline-executions-port';
 export {
   PIPELINE_RUN_REJECTION_REASONS,
+  type AgentPipelineHistory,
+  type AgentPipelineHistoryActor,
+  type AgentPipelineHistoryChat,
+  type AgentPipelineHistoryEvent,
+  type AgentPipelineHistoryLog,
+  type AgentPipelineHistoryResult,
   type AgentPipelineRunExecution,
   type AgentPipelineRunRejectionReason,
   type AgentPipelineRunResult,
@@ -607,6 +631,29 @@ export {
   type AgentPullRequestReviewPort,
   type AgentReviewPublishRequest,
 } from './families/pull-request-review';
+
+export {
+  createSharedArtifactActionFamily,
+  sharedArtifactActionCatalog,
+  sharedArtifactDispatchJsonSchema,
+  sharedArtifactRepublishActionSchema,
+  SHARED_ARTIFACT_ACTION_TYPES,
+  SHARED_ARTIFACT_REPUBLISH_REFUSALS,
+  type AgentSharedArtifactRepublishRequest,
+  type AgentSharedArtifactsPort,
+  type SharedArtifactRepublishOutcome,
+  type SharedArtifactRepublishRefusal,
+} from './families/shared-artifacts';
+
+export {
+  createSharedRunCommentsActionFamily,
+  sharedRunCommentActionCatalog,
+  sharedRunCommentDispatchJsonSchema,
+  SHARED_RUN_COMMENT_ACTION_TYPES,
+  type AgentSharedRunCommentsPort,
+  type SharedRunCommentChat,
+  type SharedRunCommentWrite,
+} from './families/shared-run-comments';
 
 export {
   CAPABILITY_PACKAGE_ACTION_TYPES,

@@ -31,6 +31,7 @@ import {
   type PersistedTerminalEntry,
   type PersistedWorktreeTerminalStateFile,
   type SaveWorktreeTerminalStateRequest,
+  type TerminalAttachResponse,
   type TerminalGroup,
   type TerminalRecordHistoryStatus,
   type TerminalSession,
@@ -54,8 +55,17 @@ import {
 } from '@canopy/core-runtime/node/terminal/record/codec';
 import {
   applyTerminalRecordOp,
+  composeTerminalRecordLayouts,
+  crossesNetLayout,
+  forgetAsLayout,
+  isWireNetLayout,
   liveBinding,
   mergePendingRecord,
+  NetLayoutRunIndex,
+  netLayoutForgets,
+  renameInNetLayout,
+  type NetLayoutTerminalFacts,
+  type TerminalRecordNetLayout,
   type TerminalRecordPayloadState,
 } from '@canopy/core-runtime/node/terminal/record/ops';
 import type { TerminalPersistencePort } from '@canopy/core-runtime/node/terminal';
@@ -145,6 +155,8 @@ interface HistorySeedLease {
   revoked: boolean;
   preparation?: Promise<void>;
   entry?: PersistedTerminalEntry;
+  /** Whether `entry` holds the record's history, by a full load's rules. */
+  history?: TerminalRecordHistoryStatus;
 }
 
 function recipientRetirements(
@@ -311,6 +323,72 @@ const DRAIN_INTERVAL_MS = 30_000;
 const RETIREMENT_BARRIER_BOUND_MS = 10_000;
 // Views kept per worktree; a save from an evicted one forgets nothing.
 const SERVED_VIEW_LIMIT = 64;
+// The newest recovered history a live shell's replay carries, as a restore
+// seeds at most this much of it (CAN-8024).
+const RECOVERED_HISTORY_MAX_CHARS = 1024 * 1024;
+const HISTORY_AVAILABLE: TerminalRecordHistoryStatus = { status: 'available' };
+const HISTORY_UNAVAILABLE: TerminalRecordHistoryStatus = {
+  status: 'unavailable',
+  reason: 'background_service',
+};
+
+/**
+ * A live shell restored without its history, by the index revision of that
+ * lifetime, with the history the record held before it once read (CAN-8024).
+ */
+interface RestoredWithoutHistory {
+  readonly revision: number;
+  history?: string;
+}
+
+/**
+ * The record's text before a live shell's replay window: the text with the
+ * window's own as its suffix removed; '' when the record holds no more than
+ * the window, or when the window dropped its start (its replay is then not
+ * `seq` bytes); `null` when the two do not line up.
+ */
+function historyBeforeWindow(
+  recordText: string,
+  window: TerminalAttachResponse,
+): string | null {
+  if (window.replay.length !== window.seq) return '';
+  // An incomplete final character is not in the record yet.
+  const windowText = new StringDecoder('utf8').write(
+    Buffer.from(
+      window.replay.buffer,
+      window.replay.byteOffset,
+      window.replay.byteLength,
+    ),
+  );
+  if (recordText.endsWith(windowText))
+    return recordText.slice(0, recordText.length - windowText.length);
+  return windowText.endsWith(recordText) ? '' : null;
+}
+
+/** The newest whole lines of `text` within the recovered-history bound. */
+function newestHistory(text: string): string {
+  if (text.length <= RECOVERED_HISTORY_MAX_CHARS) return text;
+  const start = text.indexOf('\n', text.length - RECOVERED_HISTORY_MAX_CHARS);
+  return start < 0 ? '' : text.slice(start + 1);
+}
+
+/** The window with the history above it, as a restore with history seeds it. */
+function windowWithHistory(
+  window: TerminalAttachResponse,
+  history: string,
+): TerminalAttachResponse {
+  if (history.length === 0 || window.replay.length !== window.seq)
+    return { ...window, history: HISTORY_AVAILABLE };
+  return {
+    ...window,
+    replay: Buffer.concat([
+      // The line break a restore with history puts before its marker.
+      Buffer.from(`${history}\r\n`, 'utf8'),
+      window.replay,
+    ]),
+    history: HISTORY_AVAILABLE,
+  };
+}
 const PRODUCER_ID = 'electron_main';
 const RECIPIENT_RETIREMENT_LIFETIME_PREFIX = 'recipient-retirement/';
 
@@ -626,46 +704,487 @@ function shouldActivateSyntheticGroup(session: TerminalSession): boolean {
   return session.kind !== 'script' || session.focusOnSpawn === true;
 }
 
+type LayoutSaveOp = Extract<WorkerTerminalRecordOp, { op: 'layout.save' }>;
+
+function sameMembership(a: LayoutSaveOp, b: LayoutSaveOp): boolean {
+  return (
+    JSON.stringify(a.bindings) === JSON.stringify(b.bindings) &&
+    JSON.stringify([...a.servedIds].sort()) ===
+      JSON.stringify([...b.servedIds].sort()) &&
+    JSON.stringify([...a.referencedIds].sort()) ===
+      JSON.stringify([...b.referencedIds].sort())
+  );
+}
+
 /**
- * Bounds output retention and coalesces safe unattempted metadata only.
- * q-51 accepts O(N) custody per distinct membership transition/barrier and
- * O(R) per retained lifetime, not per edit/output. Authority-side net-state
- * layout operations follow up in CAN-7664; never evict custody or refuse edits.
+ * Drops earlier saves of the same membership, back to a forget or upsert,
+ * as before CAN-7664: their names are the only difference, and `op` has its own.
+ */
+function dropIdenticalLayout(
+  ops: WorkerTerminalRecordOp[],
+  op: LayoutSaveOp,
+): boolean {
+  let dropped = false;
+  for (let index = ops.length - 1; index >= 0; index -= 1) {
+    const previous = ops[index];
+    if (previous.op === 'forget' || previous.op === 'session.upsert') break;
+    if (previous.op !== 'layout.save') continue;
+    if (!sameMembership(previous, op)) break;
+    ops.splice(index, 1);
+    dropped = true;
+  }
+  return dropped;
+}
+
+function opTerminalId(op: WorkerTerminalRecordOp): string | null {
+  if (op.op === 'layout.save') return null;
+  return op.op === 'session.upsert' ? op.session.id : op.terminalId;
+}
+
+/**
+ * A forget at `before` wipes the terminal's entry, membership and name:
+ * every earlier queued op naming only that terminal changes nothing a base
+ * reaches, so it goes (upserts and exits included). Layout saves stay.
+ */
+function dropSupersededOps(
+  ops: WorkerTerminalRecordOp[],
+  terminalIds: Iterable<string>,
+  before = ops.length,
+): number {
+  const ids = new Set(terminalIds);
+  if (ids.size === 0) return 0;
+  let kept = 0;
+  for (let index = 0; index < before; index += 1) {
+    const id = opTerminalId(ops[index]);
+    if (id !== null && ids.has(id)) continue;
+    ops[kept] = ops[index];
+    kept += 1;
+  }
+  const dropped = before - kept;
+  if (dropped > 0) ops.splice(kept, dropped);
+  return dropped;
+}
+
+/**
+ * A re-registration replaces the terminal's earlier upsert, and the exits
+ * between, when nothing between needed the entry that upsert made: no
+ * output of it, and no save, forget or other upsert that could see or move
+ * entries and groups meanwhile.
+ */
+function dropRepeatedUpsert(
+  ops: WorkerTerminalRecordOp[],
+  terminalId: string,
+  before = ops.length,
+): number {
+  const exits: number[] = [];
+  for (let index = before - 1; index >= 0; index -= 1) {
+    const earlier = ops[index];
+    const id = opTerminalId(earlier);
+    if (earlier.op === 'session.upsert' && id === terminalId) {
+      for (const at of [...exits, index]) ops.splice(at, 1);
+      return exits.length + 1;
+    }
+    if (
+      earlier.op === 'layout.save' ||
+      earlier.op === 'forget' ||
+      earlier.op === 'session.upsert' ||
+      ((earlier.op === 'output.append' || earlier.op === 'output.replace') &&
+        id === terminalId)
+    )
+      return 0;
+    if (earlier.op === 'exit' && id === terminalId) exits.push(index);
+  }
+  return 0;
+}
+
+/** Whether the later saves overwrite everything `op` did to its terminal. */
+function supersededBy(
+  op: WorkerTerminalRecordOp,
+  post: NetLayoutTerminalFacts,
+): boolean {
+  return post.forgets || (op.op === 'rename' && post.seen);
+}
+
+interface NetLayoutPlan {
+  readonly net: TerminalRecordNetLayout;
+  readonly before: WorkerTerminalRecordOp[];
+  readonly after: WorkerTerminalRecordOp[];
+}
+
+function isForgetElement(element: TerminalRecordNetLayout): boolean {
+  const { layout } = element;
+  return (
+    element.rejoined.length === 0 &&
+    layout.referencedIds.length === 0 &&
+    layout.bindings.length === 0 &&
+    Object.keys(layout.terminalCustomNames).length === 0
+  );
+}
+
+/**
+ * `net`, then a forget of each of `terminalIds`, as composing each
+ * {@link forgetAsLayout} in turn would give, in one pass. After the first,
+ * a composed layout serves nothing it references, so each later forget only
+ * drops the terminal and appends it to the served IDs.
+ */
+function forgetInNetLayout(
+  net: TerminalRecordNetLayout,
+  terminalIds: readonly string[],
+): TerminalRecordNetLayout | null {
+  if (terminalIds.length === 0) return net;
+  const first = composeTerminalRecordLayouts(
+    net,
+    forgetAsLayout(terminalIds[0]),
+  );
+  if (!first || terminalIds.length === 1) return first;
+  const forgotten = new Set(terminalIds);
+  const kept = (id: string): boolean => !forgotten.has(id);
+  const { layout } = first;
+  const served = new Set(layout.servedIds);
+  for (const id of terminalIds) served.add(id);
+  return {
+    rejoined: first.rejoined.filter(kept),
+    layout: {
+      ...layout,
+      servedIds: Array.from(served),
+      referencedIds: layout.referencedIds.filter(kept),
+      bindings: layout.bindings.flatMap((binding) => {
+        const members = binding.members.filter((member) =>
+          kept(member.terminalId),
+        );
+        return members.length > 0 ? [{ ...binding, members }] : [];
+      }),
+      terminalCustomNames: Object.fromEntries(
+        Object.entries(layout.terminalCustomNames).filter(([id]) => kept(id)),
+      ),
+    },
+  };
+}
+
+/**
+ * Composes `elements` (a net layout, then layout saves: forgets as saves
+ * and the new save last) with the `gaps` of other ops between them, and
+ * finds where those ops go: the composition sits after the ones that may
+ * precede it and before the ones that may follow it. Ops the later saves
+ * overwrite go. Null when no single position fits every op. Linear in the
+ * run: each op reads only its terminal's facts, and forgets compose at once.
+ */
+function planNetLayout(
+  elements: readonly TerminalRecordNetLayout[],
+  gaps: readonly (readonly WorkerTerminalRecordOp[])[],
+): NetLayoutPlan | null {
+  const last = elements.length - 1;
+  const index = new NetLayoutRunIndex(elements);
+  const kept: {
+    op: WorkerTerminalRecordOp;
+    gap: number;
+    before: boolean;
+    after: boolean;
+    fold: boolean;
+  }[] = [];
+  for (const [gap, ops] of gaps.entries())
+    for (const op of ops) {
+      const terminalId = opTerminalId(op);
+      if (terminalId === null) return null;
+      const pre = index.facts(terminalId, 0, gap);
+      const post = index.facts(terminalId, gap + 1, last);
+      if (supersededBy(op, post)) continue;
+      kept.push({
+        op,
+        gap,
+        before: crossesNetLayout(op, pre, post, 'before'),
+        after: crossesNetLayout(op, pre, post, 'after'),
+        fold: op.op === 'rename' && pre.referenced && !post.seen,
+      });
+    }
+  // The latest position every earlier op may precede and every later one follow.
+  const follows = [...kept.map(() => false), true];
+  for (let at = kept.length - 1; at >= 0; at -= 1)
+    follows[at] = kept[at].after && follows[at + 1];
+  let cut = 0;
+  while (cut < kept.length && kept[cut].before) cut += 1;
+  while (cut >= 0 && !follows[cut]) cut -= 1;
+  if (cut < 0) return null;
+  // Renames moved before a terminal only earlier saves placed become its name.
+  const folds = new Map<
+    number,
+    Extract<WorkerTerminalRecordOp, { op: 'rename' }>[]
+  >();
+  for (const entry of kept.slice(0, cut))
+    if (entry.fold && entry.op.op === 'rename')
+      folds.set(entry.gap, [...(folds.get(entry.gap) ?? []), entry.op]);
+  let net: TerminalRecordNetLayout | null = elements[0];
+  let forgets: string[] = [];
+  for (let at = 1; at <= last && net; at += 1) {
+    const renames = folds.get(at - 1);
+    if (renames) {
+      net = forgetInNetLayout(net, forgets);
+      forgets = [];
+      for (const rename of renames) net = net && renameInNetLayout(net, rename);
+    }
+    if (at < last && isForgetElement(elements[at]))
+      forgets.push(...elements[at].layout.servedIds);
+    else {
+      net = net && forgetInNetLayout(net, forgets);
+      forgets = [];
+      net = net && composeTerminalRecordLayouts(net, elements[at].layout);
+    }
+  }
+  if (!net || !isWireNetLayout(net)) return null;
+  return {
+    net,
+    before: kept.slice(0, cut).map((entry) => entry.op),
+    after: kept.slice(cut).map((entry) => entry.op),
+  };
+}
+
+interface NetLayoutPlacement {
+  /** Where the replaced ops start: the run's head, or its rejoins. */
+  readonly start: number;
+  readonly peeled: ReadonlySet<string>;
+  readonly plan: NetLayoutPlan;
+}
+
+/**
+ * Plans `op` composed with the queued save and forgets before it, from
+ * `first` on, into one net layout: a forget of each rejoined terminal, then
+ * one `layout.save` (CAN-7664). Null when no single position fits the ops
+ * between them.
+ *
+ * An upsert of a terminal the run forgot, and that a later save places,
+ * cannot move across the forget. Its forget moves to the run's start
+ * instead (`peeled`): the later save overwrites whatever the run did to
+ * that terminal before the upsert.
+ */
+function planPlacement(
+  ops: readonly WorkerTerminalRecordOp[],
+  first: number,
+  op: LayoutSaveOp,
+): NetLayoutPlacement | null {
+  const head = ops[first];
+  let start = first;
+  let headNet: TerminalRecordNetLayout;
+  const headReferenced = new Set(
+    head.op === 'layout.save' ? head.referencedIds : [],
+  );
+  if (head.op === 'layout.save') {
+    // Forgets just before a save that references them are its rejoins.
+    const rejoined: string[] = [];
+    for (let index = first - 1; index >= 0; index -= 1) {
+      const previous = ops[index];
+      if (previous.op !== 'forget' || !headReferenced.has(previous.terminalId))
+        break;
+      rejoined.unshift(previous.terminalId);
+      start = index;
+    }
+    headNet = { rejoined, layout: head };
+  } else if (head.op === 'forget')
+    headNet = { rejoined: [], layout: forgetAsLayout(head.terminalId) };
+  else return null;
+  const tail = ops.slice(first + 1);
+  const plan = (peeled: ReadonlySet<string>): NetLayoutPlan | null => {
+    const elements: TerminalRecordNetLayout[] = [];
+    const gaps: WorkerTerminalRecordOp[][] = [[]];
+    elements.push(
+      head.op === 'forget'
+        ? // A peeled head moves too: an empty save stands in for it.
+          peeled.has(head.terminalId)
+          ? { rejoined: [], layout: { ...headNet.layout, servedIds: [] } }
+          : headNet
+        : {
+            rejoined: headNet.rejoined.filter((id) => !peeled.has(id)),
+            layout: {
+              ...head,
+              servedIds: head.servedIds.filter(
+                (id) => !peeled.has(id) || headReferenced.has(id),
+              ),
+            },
+          },
+    );
+    for (const queued of tail) {
+      if (queued.op === 'forget') {
+        if (peeled.has(queued.terminalId)) continue;
+        elements.push({
+          rejoined: [],
+          layout: forgetAsLayout(queued.terminalId),
+        });
+        gaps.push([]);
+      } else gaps[gaps.length - 1].push(queued);
+    }
+    elements.push({ rejoined: [], layout: op });
+    return planNetLayout(elements, gaps);
+  };
+  let peeled = new Set<string>();
+  let planned = plan(peeled);
+  if (!planned) {
+    // Peel the forget of each upserted terminal a later save places again.
+    const wiped = new Set([
+      ...headNet.rejoined,
+      ...(head.op === 'forget'
+        ? [head.terminalId]
+        : head.servedIds.filter((id) => !headReferenced.has(id))),
+      ...tail.flatMap((queued) =>
+        queued.op === 'forget' ? [queued.terminalId] : [],
+      ),
+    ]);
+    // Only forgets before the terminal's upserts move.
+    const upserted = new Set<string>();
+    const forgottenAgain = new Set<string>();
+    for (const queued of tail)
+      if (queued.op === 'session.upsert') upserted.add(queued.session.id);
+      else if (queued.op === 'forget' && upserted.has(queued.terminalId))
+        forgottenAgain.add(queued.terminalId);
+    const referenced = new Set(op.referencedIds);
+    peeled = new Set(
+      Array.from(upserted).filter(
+        (terminalId) =>
+          wiped.has(terminalId) &&
+          !forgottenAgain.has(terminalId) &&
+          referenced.has(terminalId),
+      ),
+    );
+    if (peeled.size > 0) planned = plan(peeled);
+  }
+  return planned ? { start, peeled, plan: planned } : null;
+}
+
+/** Replaces the run with the placement's ops, then drops what they supersede. */
+function applyPlacement(
+  ops: WorkerTerminalRecordOp[],
+  { start, peeled, plan }: NetLayoutPlacement,
+): void {
+  const { net, before, after } = plan;
+  const prefix: WorkerTerminalRecordOp[] = [
+    ...Array.from(
+      peeled,
+      (terminalId): WorkerTerminalRecordOp => ({
+        op: 'forget',
+        terminalId,
+      }),
+    ),
+    ...before,
+  ];
+  const composed: WorkerTerminalRecordOp[] = [
+    ...net.rejoined.map(
+      (terminalId): WorkerTerminalRecordOp => ({ op: 'forget', terminalId }),
+    ),
+    net.layout,
+  ];
+  ops.splice(start, ops.length - start, ...prefix, ...composed, ...after);
+  // Nothing queued before the composition survives what it wipes.
+  let position =
+    start +
+    prefix.length -
+    dropSupersededOps(ops, netLayoutForgets(net), start + prefix.length);
+  // Upserts it moved past the saves may now repeat an earlier one.
+  const movedBefore = new Set(before);
+  for (let index = 0; index < position; index += 1) {
+    const moved = ops[index];
+    if (moved.op !== 'session.upsert' || !movedBefore.has(moved)) continue;
+    const dropped = dropRepeatedUpsert(ops, moved.session.id, index);
+    index -= dropped;
+    position -= dropped;
+  }
+}
+
+/**
+ * Composes a new layout save with the queued saves and forgets before it
+ * (CAN-7664). Starts the run at the last queued save; when the ops between
+ * fit no single position, at the earliest later forget where they do.
+ */
+function composeQueuedLayout(
+  ops: WorkerTerminalRecordOp[],
+  op: LayoutSaveOp,
+): boolean {
+  let start = ops.length;
+  for (let index = ops.length - 1; index >= 0; index -= 1) {
+    const candidate = ops[index];
+    if (candidate.op === 'forget') start = index;
+    else if (candidate.op === 'layout.save') {
+      start = index;
+      break;
+    }
+  }
+  const firsts: number[] = [];
+  for (let index = start; index < ops.length; index += 1)
+    if (ops[index].op === 'forget' || ops[index].op === 'layout.save')
+      firsts.push(index);
+  if (firsts.length === 0) return false;
+  let found = planPlacement(ops, firsts[0], op);
+  // Later heads are forgets. Leaving one out of the run only lets an op move
+  // more freely and the net layout shrink, so halving finds the first that
+  // fits in O(log n) plans instead of trying each.
+  let fits = 0;
+  if (!found) {
+    let fails = 0;
+    fits = firsts.length;
+    while (fits - fails > 1) {
+      const middle = Math.floor((fails + fits) / 2);
+      const placement = planPlacement(ops, firsts[middle], op);
+      if (placement) {
+        fits = middle;
+        found = placement;
+      } else fails = middle;
+    }
+  }
+  if (!found || fits >= firsts.length) return false;
+  applyPlacement(ops, found);
+  healQueuedLayouts(ops);
+  return true;
+}
+
+/**
+ * A composition that ends the queue also takes the save before it once the
+ * op that kept them apart is gone (a forget drops its terminal's upsert),
+ * so separations do not outlast their cause. Each step removes a save.
+ */
+function healQueuedLayouts(ops: WorkerTerminalRecordOp[]): void {
+  for (;;) {
+    const net = ops[ops.length - 1];
+    if (net?.op !== 'layout.save') return;
+    let earlier = ops.length - 2;
+    while (earlier >= 0 && ops[earlier].op !== 'layout.save') earlier -= 1;
+    if (earlier < 0) return;
+    ops.pop();
+    const placement = planPlacement(ops, earlier, net);
+    if (!placement) {
+      ops.push(net);
+      return;
+    }
+    applyPlacement(ops, placement);
+  }
+}
+
+/**
+ * Bounds output retention and coalesces unattempted ops. Layout saves and
+ * the forgets between them compose into one net layout per run of ops
+ * (CAN-7664, {@link composeQueuedLayout}), so membership transitions never
+ * add ops; a forget drops the terminal's earlier queued ops. Never evicts
+ * custody or refuses edits.
  */
 export function enqueueTerminalRecordOp(
   ops: WorkerTerminalRecordOp[],
   op: WorkerTerminalRecordOp,
 ): void {
-  if (op.op === 'layout.save' || op.op === 'rename') {
+  if (op.op === 'layout.save') {
+    if (!dropIdenticalLayout(ops, op) && composeQueuedLayout(ops, op)) return;
+  } else if (op.op === 'rename') {
     for (let index = ops.length - 1; index >= 0; index -= 1) {
       const previous = ops[index];
-      if (previous.op === 'forget' || previous.op === 'session.upsert') break;
-      if (previous.op === 'layout.save') {
-        if (op.op !== 'layout.save') break;
-        // Do not collapse membership transitions against an unknown base:
-        // intermediate key collisions can remove unseen authority members.
-        if (
-          JSON.stringify(previous.bindings) !== JSON.stringify(op.bindings) ||
-          JSON.stringify([...previous.servedIds].sort()) !==
-            JSON.stringify([...op.servedIds].sort()) ||
-          JSON.stringify([...previous.referencedIds].sort()) !==
-            JSON.stringify([...op.referencedIds].sort())
-        )
-          break;
+      if (
+        previous.op === 'forget' ||
+        previous.op === 'session.upsert' ||
+        previous.op === 'layout.save'
+      )
+        break;
+      if (previous.op === 'rename' && previous.terminalId === op.terminalId)
         ops.splice(index, 1);
-      } else if (
-        op.op === 'rename' &&
-        previous.op === 'rename' &&
-        previous.terminalId === op.terminalId
-      ) {
-        ops.splice(index, 1);
-      }
     }
-  }
+  } else if (op.op === 'forget') dropSupersededOps(ops, [op.terminalId]);
+  else if (op.op === 'session.upsert') dropRepeatedUpsert(ops, op.session.id);
   if (op.op !== 'output.append') {
     // A replacement or forget supersedes all unattempted output of that
     // history, even across metadata changes and split outbox entries.
-    // Keep the membership operations.
     const supersededOutput =
       op.op === 'forget' || op.op === 'output.replace'
         ? new Set([op.terminalId])
@@ -1014,7 +1533,7 @@ async function readTerminalWorktreeExists(
   const { readWorkspaceWorktreesDetailed } =
     await import('../lib/workspace-persistence');
   const list = await readWorkspaceWorktreesDetailed(projectId);
-  if (list.worktrees.some((entry) => entry.id === worktreeId)) return true;
+  if (list.worktrees.some((entry) => entry.uuid === worktreeId)) return true;
   if (list.authority !== 'ok' && list.authority !== 'absent') return null;
   const { readWorkEntriesFile } =
     await import('../lib/cowork-work-entries-file');
@@ -1067,6 +1586,12 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
 
   /** Entries prefetched for one synchronous engine restore or replay. */
   private readonly seeded = new Map<string, HistorySeedLease>();
+
+  /** Live shells main restored from a seed without the record's history. */
+  private readonly restoredWithoutHistory = new Map<
+    string,
+    RestoredWithoutHistory
+  >();
 
   private producerRunId: string | undefined;
 
@@ -1690,6 +2215,13 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
   public registerLiveSession(session: TerminalSession): void {
     if (!isDrawerOwnedTerminal(session)) return;
     this.revive(session.projectId, session.worktreeId);
+    // An engine restore registers inside its seed's lease.
+    const seed = this.seeded.get(session.id);
+    const seededWithoutHistory =
+      seed?.entry !== undefined &&
+      this.seedCurrent(session.id, seed) &&
+      seed.history?.status === 'unavailable';
+    this.restoredWithoutHistory.delete(session.id);
     this.revokeSeed(session.id);
     this.liveSessions.set(session.id, session);
     const scope = this.scope(session.projectId, session.worktreeId);
@@ -1708,6 +2240,10 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
       exitCode: null,
       signal: null,
     });
+    if (seededWithoutHistory)
+      this.restoredWithoutHistory.set(session.id, {
+        revision: this.nextIndexRevision,
+      });
     const grouped = scope.shadow.bindings.some((binding) =>
       binding.members.some((member) => member.terminalId === session.id),
     );
@@ -1802,6 +2338,86 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
       : null;
   }
 
+  /**
+   * Whether the seeded entry holds the record's history (CAN-8024), or null
+   * when nothing is seeded. A replay carries it so a window can repaint.
+   */
+  public getPersistedTerminalHistory(
+    terminalId: string,
+  ): TerminalRecordHistoryStatus | null {
+    const lease = this.seeded.get(terminalId);
+    return lease?.entry && this.seedCurrent(terminalId, lease)
+      ? (lease.history ?? null)
+      : null;
+  }
+
+  /**
+   * The replay of a terminal main holds (CAN-8024). A shell main restored
+   * while the record could not be read gets the history the record held
+   * before it once that read succeeds, above its own replay window, as a
+   * restore with history would have seeded it; until then its replay says
+   * history is `unavailable`. Other terminals get `window()` unchanged, as
+   * does one whose record text does not end with its window's.
+   */
+  public replayHeldTerminal(
+    terminalId: string,
+    window: () => TerminalAttachResponse,
+  ): TerminalAttachResponse | Promise<TerminalAttachResponse> {
+    const restored = this.restoredLifetime(terminalId);
+    if (!restored) return window();
+    if (restored.history !== undefined)
+      return windowWithHistory(window(), restored.history);
+    // Cached reachability: an outage answers at once, not after a read bound.
+    if (this.records.peekAvailable?.() === false)
+      return { ...window(), history: HISTORY_UNAVAILABLE };
+    return this.replayRecoveredHistory(terminalId, restored, window);
+  }
+
+  private async replayRecoveredHistory(
+    terminalId: string,
+    restored: RestoredWithoutHistory,
+    window: () => TerminalAttachResponse,
+  ): Promise<TerminalAttachResponse> {
+    const release = await this.prefetchPersistedEntry(terminalId);
+    try {
+      // Read with the window in the same turn: the seed holds the output
+      // main queued up to now, so the record's text ends with the window's.
+      const current = window();
+      if (this.restoredLifetime(terminalId) !== restored) return current;
+      const entry = this.getPersistedTerminalEntry(terminalId);
+      if (
+        !entry ||
+        this.getPersistedTerminalHistory(terminalId)?.status !== 'available'
+      )
+        return { ...current, history: HISTORY_UNAVAILABLE };
+      const history = historyBeforeWindow(
+        entry.scrollbackLines.join('\n'),
+        current,
+      );
+      if (history === null) {
+        this.restoredWithoutHistory.delete(terminalId);
+        logMainProcessWarn('A restored terminal keeps its replay', {
+          reason: 'history_mismatch',
+        });
+        return current;
+      }
+      restored.history = newestHistory(history);
+      return windowWithHistory(current, restored.history);
+    } finally {
+      release();
+    }
+  }
+
+  private restoredLifetime(
+    terminalId: string,
+  ): RestoredWithoutHistory | undefined {
+    const restored = this.restoredWithoutHistory.get(terminalId);
+    if (restored && this.index.get(terminalId)?.revision === restored.revision)
+      return restored;
+    this.restoredWithoutHistory.delete(terminalId);
+    return undefined;
+  }
+
   private seedCurrent(terminalId: string, lease: HistorySeedLease): boolean {
     const indexed = this.index.get(terminalId);
     return (
@@ -1828,6 +2444,7 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
   public readonly recordedTerminals: TerminalPersistencePort = {
     registerLiveSession: (session) => {
       this.revokeSeed(session.id);
+      this.restoredWithoutHistory.delete(session.id);
       this.recordedIds.add(session.id);
       this.liveSessions.set(session.id, session);
       if (!isDrawerOwnedTerminal(session)) return;
@@ -4306,6 +4923,7 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
     scope.loadReceipts.add(receipts);
     let scrollbackLines: string[] = [];
     let watermarks: ProducerWatermarks = undefined;
+    let historyRead = false;
     try {
       if (persistedAllowed && this.retirementPending(scope))
         await withTimeout(this.drainRetirements(), LOAD_DRAIN_BOUND_MS);
@@ -4329,6 +4947,8 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
       const legacyEntry = legacy?.worker.terminals.find(
         (entry) => entry.session.id === terminalId,
       );
+      // As a full load: an uncomposed import needs its readable legacy file.
+      historyRead = read !== null && (!read.importPending || legacy !== null);
       if (legacyEntry) {
         scrollbackLines =
           read && read.scrollbackLines.length > 0
@@ -4349,6 +4969,7 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
           )?.scrollbackLines ?? [];
       }
     } catch (error) {
+      historyRead = false;
       logMainProcessWarn('Restoring a terminal without its history', {
         reason: error instanceof Error ? error.name : 'error',
       });
@@ -4394,7 +5015,13 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
       (candidate) => candidate.session.id === terminalId,
     );
     if (!restored) return;
-    if (this.seedCurrent(terminalId, lease)) lease.entry = restored;
+    if (this.seedCurrent(terminalId, lease)) {
+      lease.entry = restored;
+      lease.history =
+        persistedAllowed && historyRead
+          ? HISTORY_AVAILABLE
+          : HISTORY_UNAVAILABLE;
+    }
   }
 
   // -----------------------------------------------------------------------
@@ -4801,6 +5428,7 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
       indexed.session.worktreeId === scope.worktreeId
     ) {
       this.index.delete(terminalId);
+      this.restoredWithoutHistory.delete(terminalId);
     }
     const seeded = this.seeded.get(terminalId);
     if (seeded?.scope === scope) this.revokeSeed(terminalId);
@@ -5296,6 +5924,7 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
         )
       ) {
         this.index.delete(terminalId);
+        this.restoredWithoutHistory.delete(terminalId);
         this.revokeSeed(terminalId);
       }
     for (const [id, lease] of this.seeded)
@@ -5377,9 +6006,10 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
     if (this.earlierMerged && !held) return;
     // Never block deletion or enlarge its frozen identity set. Sources still
     // unread at activation retain custody, but cannot recreate its tombstone.
-    // q-51 option 1 (CAN-7664) covers O(prepared intents), per retained lifetime, never
-    // per edit/output. Unactivated intents remain until their owner/recovery
-    // proves abandonment; only that uncertainty can hold their sends.
+    // q-51 option 1 covers O(prepared intents), per retained lifetime, never
+    // per edit/output; CAN-7664's net layouts leave it unchanged. Unactivated
+    // intents remain until their owner/recovery proves abandonment; only that
+    // uncertainty can hold their sends.
     const fence = {
       id,
       projectId: retirement.projectId,
@@ -5482,6 +6112,9 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
           else if (op.op === 'layout.save') {
             for (const binding of op.bindings)
               for (const member of binding.members) ids.add(member.terminalId);
+            // Forgets a composed save carries (CAN-7664), as `forget` ops.
+            for (const terminalId of forgottenTerminalIds(op))
+              ids.add(terminalId);
           } else ids.add(op.terminalId);
         }
         for (const terminalId of ids) {

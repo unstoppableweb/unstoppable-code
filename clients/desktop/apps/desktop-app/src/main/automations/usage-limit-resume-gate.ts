@@ -1,3 +1,4 @@
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type {
   AutomationAction,
   ProviderUsageSummary,
@@ -52,11 +53,18 @@ export function findUsageResumeEntry(
   entries: UsageLimitedChatEntry[],
   target: UsageLimitedChatTarget,
 ): UsageLimitedChatEntry | undefined {
+  // Entries saved before UUID worktree IDs hold the worktree's storage key.
+  const worktreeId = worktreeIdForSavedReference(
+    target.projectId,
+    target.worktreeId,
+  );
   return entries.find(
     (entry) =>
       entry.projectId === target.projectId &&
-      entry.worktreeId === target.worktreeId &&
-      entry.chatId === target.chatId,
+      entry.chatId === target.chatId &&
+      (entry.worktreeId === target.worktreeId ||
+        worktreeIdForSavedReference(entry.projectId, entry.worktreeId) ===
+          worktreeId),
   );
 }
 

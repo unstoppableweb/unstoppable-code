@@ -28,8 +28,8 @@ interface PopoverBaseProps {
   readonly gap?: number;
   /**
    * The panel's width: `sm` 224px, `md` 288px (default), `lg` 320px, or
-   * `content` to fit what it holds. Surface, inset, radius, shadow and layer
-   * belong to the popover.
+   * `content` to fit what it holds. Surface, inset, radius, edge, shadow and
+   * layer belong to the popover.
    */
   readonly width?: PopoverWidth;
   /** First focus target; defaults to the first focusable descendant. */
@@ -118,7 +118,7 @@ export type PopoverWidth = 'sm' | 'md' | 'lg' | 'content';
 /**
  * A small panel tied to a control, a point or a box: a preview, a short form.
  * Built on `Menu`, so it places, flips and clamps in the window like
- * every menu, on the menu surface (fill, radius, shadow) with a 12px inset.
+ * every menu, on the menu surface (fill, radius, edge, shadow) with a 12px inset.
  * Opening moves focus into it and keeps Tab inside; Escape, an outside
  * press, and for a point a window resize or blur close it, and focus goes
  * back to the control. A `dialog` role names it; it is not modal.

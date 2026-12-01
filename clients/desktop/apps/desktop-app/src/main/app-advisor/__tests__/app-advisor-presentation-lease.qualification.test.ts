@@ -215,6 +215,45 @@ describe('App Advisor presentation through interface leases (CAN-4133)', () => {
     expect(windowRequest).not.toHaveBeenCalled();
   });
 
+  it("CAN-8148: a workflow save is told the editor's answer, and an ended window as unknown", async () => {
+    const lease = leases();
+    mockBoundTools = ['ui.app_advisor.present'];
+
+    const answered = presentAppAdvisorAction({
+      action: { type: 'pipeline.save' },
+      requestId: 'r-save-1',
+      destination,
+    });
+    const call = await delivered(lease.main);
+    const refused = {
+      requestId: call.callId,
+      ok: false,
+      result: { status: 'refused', reason: 'Choose who sends' },
+      error: { code: 'validation_failed', message: 'Choose who sends' },
+    };
+    lease.registry.reply('main-1', call.callId, refused);
+    await expect(answered).resolves.toEqual({
+      ...refused,
+      requestId: 'r-save-1',
+    });
+
+    // The window closes or reloads after it took the save.
+    lease.main.length = 0;
+    const ended = presentAppAdvisorAction({
+      action: { type: 'pipeline.save' },
+      requestId: 'r-save-2',
+      destination,
+    });
+    await delivered(lease.main);
+    lease.registry.endLease('main-1');
+    await expect(ended).resolves.toMatchObject({
+      requestId: 'r-save-2',
+      ok: false,
+      result: { status: 'unknown' },
+      error: { code: 'timeout', retryable: false },
+    });
+  });
+
   it('a domain action is never sent through the presentation tool', async () => {
     const lease = leases();
     mockBoundTools = ['ui.app_advisor.present'];

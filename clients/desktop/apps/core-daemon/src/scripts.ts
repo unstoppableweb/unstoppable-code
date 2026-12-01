@@ -24,6 +24,7 @@ import {
 } from '@canopy/core-runtime/node';
 import { refusingExecutionSecretSource } from '@canopy/core-runtime/node/execution-secrets';
 import { validateId } from '@canopy/core-runtime/node/identifiers';
+import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   createWorkerScriptHandlers,
   createWorkerScriptStreamHandlers,
@@ -342,7 +343,8 @@ export function createDaemonScriptHost(
           'workspaces',
           projectId,
           'script-runs',
-          worktreeId,
+          // Electron main names a run folder by the worktree's storage key.
+          worktreeStorageKey(projectId, worktreeId),
         );
       },
       fileStem: scriptRunFileStem,

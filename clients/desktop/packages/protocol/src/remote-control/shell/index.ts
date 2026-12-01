@@ -2710,6 +2710,23 @@ export interface RemoteControlAppAdvisorSettings {
   projectAgentAccess?: RemoteControlAppAdvisorProjectAgentAccess;
   /** Absent when the paired desktop predates project-agent access settings. */
   projectAgentAccessOwnerOptions?: RemoteControlAppAdvisorProjectAgentAccessOwnerOption[];
+  /**
+   * The saved model the desktop replaces with `model` for new chats
+   * (CAN-8111). Absent when nothing is replaced, and from a desktop that
+   * predates it.
+   */
+  modelFallback?: RemoteControlAppAdvisorModelFallback;
+}
+
+/** A replaced saved Orchestrator model, named the way the desktop names it. */
+export interface RemoteControlAppAdvisorModelFallback {
+  storedModelLabel: string;
+  /** Null when no model stands in: the automatic one runs. */
+  inUseModelLabel: string | null;
+  /** `checking` while the model's source has not answered yet. */
+  status: 'unavailable' | 'checking';
+  /** An Ollama model, which starting Ollama brings back. */
+  localModel: boolean;
 }
 
 /**
@@ -5328,12 +5345,12 @@ export interface RemoteControlWorktreeCreatePayload extends SidebarItemGroupCrea
    */
   chatId?: string;
   /**
-   * A client-claimed id for the new worktree, picked with
-   * `pickUniqueAnimalName` and the workspace's `worktreeIdClaimPrefix`. Send
-   * it only when the workspace publishes that prefix. The host honors a free,
-   * generator-shaped claim and otherwise names the worktree itself; the id the
-   * host actually used is authoritative. A malformed id is `invalid_payload`.
-   * Older hosts ignore the field.
+   * A client-claimed id for the new worktree: a fresh UUID, sent only when
+   * the workspace publishes `worktreeIdClaimPrefix`. A host keeps a UUID no
+   * worktree holds; a generator-shaped name (`pickUniqueAnimalName` with that
+   * prefix) is a checkout-name claim. Otherwise the host names the worktree
+   * itself; the id the host actually used is authoritative. A malformed id is
+   * `invalid_payload`. Older hosts ignore the field.
    */
   worktreeId?: string;
   /** Check out this existing branch instead of creating one (`worktree_create_from_v1`). */
@@ -8508,6 +8525,12 @@ export interface RemoteControlAppAdvisorChatSummary extends Omit<
   /** True only for the chat selected in the desktop's current Work Entry. */
   desktopCurrent?: boolean;
   /**
+   * `primary` on a custom Bot's Primary chat (CAN-7400). Its `workEntryId` is
+   * the Bot's Primary scope, which is not a Work Entry. Absent on every
+   * other chat.
+   */
+  role?: 'primary';
+  /**
    * Number of armed (status `active`) App Advisor watchers whose fired
    * message will be delivered into this chat (CAN-2569). Omitted when zero
    * or when the projecting desktop predates this field; consumers treat
@@ -10020,9 +10043,9 @@ export interface RemoteControlSessionShellState {
      */
     layout?: RemoteControlWorkspaceLayout;
     /**
-     * The prefix this host puts on generated worktree ids (empty in
+     * The prefix this host puts on generated worktree names (empty in
      * production). Its presence, even as `''`, means the host honors a
-     * client-claimed worktree id on create (`RemoteControlWorktreeCreatePayload.worktreeId`);
+     * client-claimed worktree id or name on create (`RemoteControlWorktreeCreatePayload.worktreeId`);
      * test `!== undefined`, never truthiness. Absent on hosts that name every
      * worktree themselves (older desktops, cloud).
      */
@@ -10123,6 +10146,12 @@ export interface RemoteControlSessionShellState {
     workspaceLocalId: string;
     branch: string;
     label?: string;
+    /**
+     * The desktop worktree's generated name (its animal name), for name
+     * sinks such as the row's name attribute and depth-badge tooltip. Absent
+     * on cloud rows and from older desktops; readers fall back to `localId`.
+     */
+    displayName?: string;
     /**
      * Backend this row's work executes on. This is the authoritative value —
      * the workspace-level field only covers a workspace with no rows.

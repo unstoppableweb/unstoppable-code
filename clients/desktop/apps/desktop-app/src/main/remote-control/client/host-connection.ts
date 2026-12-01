@@ -49,6 +49,7 @@ import { RpcClosedError, RpcPeer, RpcRemoteError } from '../transport/rpc-peer';
 import {
   RemoteHostUpdateTracker,
   servesHostUpdates,
+  type HostUpdateAllowed,
   type LocalRelease,
 } from './host-update';
 import type {
@@ -214,7 +215,11 @@ export class RemoteHostConnection {
   }
 
   /** Runs an update step on the host while the two can't connect. */
-  async updateHost(action: RemoteControlHostUpdateAction): Promise<void> {
+  async updateHost(
+    action: RemoteControlHostUpdateAction,
+    /** Checked before each write the step sends; see `HostUpdateAllowed`. */
+    allowed?: HostUpdateAllowed,
+  ): Promise<void> {
     const tracker = this.updateTracker;
     if (!tracker || !this.updateSessionOpen()) {
       throw classifyError(
@@ -226,25 +231,26 @@ export class RemoteHostConnection {
       case 'update':
         // Steps take as long as the download; progress and failures reach
         // the window through the status.
-        void tracker.update().catch((error: unknown) => {
+        void tracker.update(allowed).catch((error: unknown) => {
           this.options.log?.('Remote host update step failed', {
             message: error instanceof Error ? error.message : String(error),
           });
         });
         return;
       case 'restart-now':
-        return tracker.restartNow();
+        return tracker.restartNow(allowed);
       case 'cancel':
-        return tracker.cancel();
+        return tracker.cancel(allowed);
     }
   }
 
   keepConnected(): void {
     this.wanted = true;
     // Opening the computer again is the user's choice to reconnect; the next
-    // hello says again which computer needs an update, if either does.
+    // hello says again which computer needs an update, if either does. The
+    // last update status stays until that hello replaces it, so a window
+    // keeps its notice (and Reconnect) while the computer answers (CAN-7770).
     this.endedMessage = null;
-    this.staticUpdate = null;
     // The session kept for updates stays; Reconnect reads the host again.
     if (this.updateSessionOpen()) {
       this.updateTracker?.refresh();

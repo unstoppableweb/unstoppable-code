@@ -257,7 +257,10 @@ function subscribeSources(
       }
     }),
     useChatStore.subscribe((state, previous) => {
-      if (state.selectedWorktree !== previous.selectedWorktree) {
+      if (
+        state.selectedWorktree !== previous.selectedWorktree ||
+        state.pairedChatSelection !== previous.pairedChatSelection
+      ) {
         invalidate();
         return;
       }

@@ -9,6 +9,8 @@ import type {
   CoworkWorkEntryData,
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
+import { BOT_PRIMARY_SCOPE_ID } from '@canopy/protocol/chat-targets';
+import { isBotPrimaryScopeTask, readBotPrimary } from '../../bots/primary-chat';
 import { matchesChatFilters, projectChatRow } from '../chats-list';
 import { workEntryBase, matchesTaskFilters } from '../tasks-list';
 import { hasRunningChats, readTaskRuntimeSnapshot } from '../runtime-state';
@@ -24,6 +26,12 @@ export function botChatRow(
   snapshot: ChatStateSnapshot,
 ): BotChatRow {
   const bot = requireBot(botId);
+  const role: BotChatRow['role'] =
+    bot.kind === 'custom' &&
+    taskId === BOT_PRIMARY_SCOPE_ID &&
+    readBotPrimary(botId)?.chatId === tab.id
+      ? 'primary'
+      : undefined;
   const { projectId, ...row } = projectChatRow(
     bot.projectId,
     taskId,
@@ -34,6 +42,7 @@ export function botChatRow(
   return {
     ...row,
     botId,
+    ...(role ? { role } : {}),
     capabilities: {
       canRead: true,
       canSend: row.capabilities.canSend,
@@ -89,12 +98,37 @@ export async function listBotChatRows(
   const bot = requireBot(action.botId);
   assertRetained(action.retentionStates);
   const entries = await readBotEntries(bot.botId);
-  const selected = action.taskId
-    ? entries.filter((entry) => entry.id === action.taskId)
-    : entries;
-  if (action.taskId && selected.length === 0)
+  const homeOnly =
+    action.taskId !== undefined &&
+    isBotPrimaryScopeTask(bot.botId, action.taskId);
+  const selected =
+    action.taskId && !homeOnly
+      ? entries.filter((entry) => entry.id === action.taskId)
+      : homeOnly
+        ? []
+        : entries;
+  if (action.taskId && !homeOnly && selected.length === 0)
     throw new DiscoveryError('not_found', 'Task was not found.');
   const items: BotChatRow[] = [];
+
+  if (bot.kind === 'custom') {
+    const homeRows: BotChatRow[] = [];
+    const snapshot = await readTaskRuntimeSnapshot(
+      bot.projectId,
+      BOT_PRIMARY_SCOPE_ID,
+    );
+    for (const tab of snapshot.tabsFile.tabs) {
+      if (tab.kind === 'file') continue;
+      const row = botChatRow(bot.botId, BOT_PRIMARY_SCOPE_ID, tab, snapshot);
+      if (matchesChatFilters(action, row)) homeRows.push(row);
+    }
+    homeRows.sort(
+      (left, right): number =>
+        Number(right.role === 'primary') - Number(left.role === 'primary'),
+    );
+    items.push(...homeRows);
+  }
+
   for (const entry of selected) {
     const snapshot = await readTaskRuntimeSnapshot(bot.projectId, entry.id);
     for (const tab of snapshot.tabsFile.tabs) {

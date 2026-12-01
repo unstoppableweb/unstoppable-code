@@ -16,8 +16,11 @@ import {
 import { createWorkerAgentAdapter } from '../canopy-runtime/worker-agent-adapter';
 import {
   createDesktopProviderHost,
+  PROVIDER_STATUS_DEADLINE_MS,
   type DesktopProviderSources,
 } from '../agent-providers/desktop-provider-host';
+import { createMainWindowPushSource } from '../remote-control/host/main-window-pushes';
+import { sendToWebContents } from '../lib/web-contents-send';
 import { registerModelRegistryHandlers } from '../ipc/ollama';
 
 jest.mock('node-pty', () => {
@@ -29,7 +32,11 @@ const mockHandlers = new Map<
   string,
   (
     event: unknown,
-    request?: { probe?: boolean; recheck?: boolean },
+    request?: {
+      probe?: boolean;
+      recheck?: boolean;
+      antigravityConnectId?: string;
+    },
   ) => Promise<unknown>
 >();
 jest.mock('../ipc/register', () => ({
@@ -37,7 +44,11 @@ jest.mock('../ipc/register', () => ({
     channel: string,
     handler: (
       event: unknown,
-      request?: { probe?: boolean; recheck?: boolean },
+      request?: {
+        probe?: boolean;
+        recheck?: boolean;
+        antigravityConnectId?: string;
+      },
     ) => Promise<unknown>,
   ): void => {
     mockHandlers.set(channel, handler);
@@ -192,8 +203,11 @@ function fakeSources(): DesktopProviderSources {
   };
 }
 
-function register(resolveCaller: () => CanopyCallerDescriptor): void {
-  const host = createDesktopProviderHost(fakeSources());
+function register(
+  resolveCaller: () => CanopyCallerDescriptor,
+  sources = fakeSources(),
+): void {
+  const host = createDesktopProviderHost(sources);
   list = jest.fn(
     (...args: Parameters<typeof host.list>): ReturnType<typeof host.list> =>
       host.list(...args),
@@ -213,7 +227,11 @@ function register(resolveCaller: () => CanopyCallerDescriptor): void {
 
 function asyncHandler(): (
   event: unknown,
-  request?: { probe?: boolean; recheck?: boolean },
+  request?: {
+    probe?: boolean;
+    recheck?: boolean;
+    antigravityConnectId?: string;
+  },
 ) => Promise<unknown> {
   const handler = mockHandlers.get(IPC_CHANNELS.modelRegistryGet);
   if (!handler) throw new Error('model-registry:get handler not registered');
@@ -303,6 +321,117 @@ it('Check again re-reads the provider setup facts before it re-projects', async 
   ]);
 });
 
+it.each([
+  ['required', 'unknown'],
+  ['connected', 'connected'],
+] as const)(
+  'a timed-out recheck after %s preserves only confirmed access',
+  async (previous, expected) => {
+    jest.useFakeTimers();
+    try {
+      register(() => trustedCaller, {
+        ...fakeSources(),
+        buildRegistry: () => ({
+          ...fixture,
+          antigravitySignIn: previous,
+          antigravityDiscovery: 'ready',
+        }),
+        readAuthState: (provider) =>
+          provider === 'antigravity'
+            ? new Promise((resolve) =>
+                setTimeout(
+                  () => resolve('ready'),
+                  PROVIDER_STATUS_DEADLINE_MS + 2,
+                ),
+              )
+            : Promise.resolve('ready'),
+      });
+      const reading = asyncHandler()(
+        { sender: {} },
+        { probe: true, recheck: true },
+      );
+      await jest.advanceTimersByTimeAsync(PROVIDER_STATUS_DEADLINE_MS + 1);
+      await expect(reading).resolves.toMatchObject({
+        antigravitySignIn: expected,
+        antigravityDiscovery: 'inconclusive',
+      });
+      await jest.advanceTimersByTimeAsync(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  },
+);
+
+it.each([
+  ['missing', '4c93a01e-f42d-46a7-9ae8-42c299669794', true],
+  ['ready', '4c93a01e-f42d-46a7-9ae8-42c299669794', false],
+  ['missing', 'x'.repeat(36), false],
+] as const)(
+  'delivers only a late rejection to the initiating Connect window (%s)',
+  async (result, connectId, expectReceipt) => {
+    jest.useFakeTimers();
+    try {
+      const completion = Promise.withResolvers<typeof result>();
+      const send = jest.fn();
+      const sender = { id: 32, isDestroyed: (): boolean => false, send };
+      let state: ModelRegistrySnapshot['antigravitySignIn'] = 'unknown';
+      register(() => trustedCaller, {
+        ...fakeSources(),
+        buildRegistry: () => ({ ...fixture, antigravitySignIn: state }),
+        readAuthState: async (provider) =>
+          provider === 'antigravity' ? completion.promise : 'ready',
+      });
+      const checking = asyncHandler()(
+        { sender },
+        { probe: true, recheck: true, antigravityConnectId: connectId },
+      );
+      await jest.advanceTimersByTimeAsync(PROVIDER_STATUS_DEADLINE_MS + 1);
+      await expect(checking).resolves.toMatchObject({
+        antigravitySignIn: 'unknown',
+      });
+      expect(send).not.toHaveBeenCalled();
+      state = result === 'missing' ? 'required' : 'connected';
+      completion.resolve(result);
+      await jest.advanceTimersByTimeAsync(1);
+      if (expectReceipt) {
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(send).toHaveBeenCalledWith(
+          IPC_CHANNELS.modelRegistryUpdated,
+          expect.objectContaining({
+            antigravityConnectId: connectId,
+            antigravitySignIn: 'required',
+          }),
+        );
+      } else expect(send).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  },
+);
+
+it('Check again returns the catalog after a disconnect during the setup read', async () => {
+  register(() => trustedCaller);
+  let current = fixture;
+  const disconnected: ModelRegistrySnapshot = {
+    ...fixture,
+    antigravity: [],
+    antigravitySignIn: 'unknown',
+  };
+  mockFactsRefresh.mockImplementationOnce(async () => {
+    await Promise.resolve();
+    current = disconnected;
+    return true;
+  });
+  await mockBuild.withImplementation(
+    () => current,
+    async () => {
+      await expect(
+        asyncHandler()({ sender: {} }, { probe: true, recheck: true }),
+      ).resolves.toBe(disconnected);
+    },
+  );
+});
+
 // CAN-6718 review: a computer no remote session has attached to keeps its
 // probe as it was, with no setup read and no session-stale push.
 it('Check again reads no setup facts before a remote session attaches', async () => {
@@ -325,4 +454,27 @@ it('a probe without Check again keeps the setup facts throttled', async () => {
   expect(mockFactsRefresh).not.toHaveBeenCalled();
   expect(mockPublish).not.toHaveBeenCalled();
   expect(mockRemoteControlCatalogChanged).toHaveBeenCalledTimes(1);
+});
+
+it('mirrors normal registry updates and keeps a local Connect receipt on its window', () => {
+  const sender = { send: jest.fn() };
+  const mirror = jest.fn();
+  const stop = createMainWindowPushSource(() => sender).subscribe(mirror);
+  try {
+    const receipt = {
+      ...fixture,
+      antigravityConnectId: '4c93a01e-f42d-46a7-9ae8-42c299669794',
+    };
+    sendToWebContents(sender, IPC_CHANNELS.modelRegistryUpdated, fixture);
+    sendToWebContents(sender, IPC_CHANNELS.modelRegistryUpdated, receipt);
+    expect(sender.send).toHaveBeenLastCalledWith(
+      IPC_CHANNELS.modelRegistryUpdated,
+      receipt,
+    );
+    expect(mirror.mock.calls).toEqual([
+      [IPC_CHANNELS.modelRegistryUpdated, [fixture]],
+    ]);
+  } finally {
+    stop();
+  }
 });

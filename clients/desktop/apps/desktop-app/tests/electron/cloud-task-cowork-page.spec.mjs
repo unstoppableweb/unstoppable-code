@@ -1118,6 +1118,12 @@ test("a cloud chat's deliverable saves through main's save dialog, and opens fro
       window,
       'And [the tides](/vercel/sandbox/workspace/deliverables/session-1/tides.csv).',
     );
+    // The user's link can render before the mock turn starts, and that turn
+    // wakes the sandbox. Wait until the turn has finished, then sleep it, so
+    // the click reads the saved copy.
+    await expect(
+      window.getByText('Seeded reply: And the tides.').first(),
+    ).toBeVisible({ timeout: 15_000 });
     const tides = window
       .getByTestId('chat-local-file-link')
       .filter({ hasText: 'the tides' })

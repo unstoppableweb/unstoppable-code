@@ -8,7 +8,7 @@ import type { DesktopDomainAdapter } from './desktop-runtime';
 /** The render engine behind `worker.visual.render`; Electron main's offscreen service by default, tests inject one. */
 export type WorkerVisualHost = Pick<
   VisualPreviewService,
-  'measure' | 'preview'
+  'measure' | 'preview' | 'firstScreen'
 >;
 
 const desktopVisualHost: WorkerVisualHost = {
@@ -21,6 +21,10 @@ const desktopVisualHost: WorkerVisualHost = {
     (await import('../browser/visual-preview-service'))
       .getVisualPreviewService()
       .preview(request),
+  firstScreen: async (request) =>
+    (await import('../browser/visual-preview-service'))
+      .getVisualPreviewService()
+      .firstScreen(request),
 };
 
 /**
@@ -44,6 +48,29 @@ export function createWorkerVisualAdapter(
           // The render never reads them; host paths stay with the caller.
           unresolvedImagePaths: [],
         };
+        if (params.mode === 'firstScreen') {
+          // An artifact's poster (CAN-8231): the first screen as PNG bytes.
+          const result = await host.firstScreen({
+            html: params.prepared.html,
+            viewport: params.viewport,
+            appearance: params.appearance,
+            sizes: params.sizes,
+            maxBytes: params.maxBytes,
+            deadlineMs: params.deadlineMs,
+            signal: context.signal,
+          });
+          return {
+            mode: 'firstScreen',
+            status: result.status,
+            png:
+              result.png === null
+                ? null
+                : {
+                    base64: Buffer.from(result.png).toString('base64'),
+                    bytes: result.png.byteLength,
+                  },
+          };
+        }
         const appearance = params.appearance
           ? { appearance: params.appearance }
           : {};

@@ -51,13 +51,24 @@ export type SettingsSelectItem<Value extends string = string> =
   | SettingsSelectGroup<Value>;
 
 /**
- * `control` (the default) is the 144px Settings column. `field` is the 208px
- * Settings field width: a dropdown in a group beside text fields takes it,
- * so a group mixing fields and dropdowns lines their edges up on one width.
- * `fit` takes the chosen label's width, for a dropdown inside a sentence.
+ * `control` (the default) is the 144px Settings column, the compact preset
+ * of `SETTINGS_CONTROL_WIDTH_CLASS`. `wide` is its 288px preset: a dropdown
+ * with long choices, or one in a group beside Settings text fields, so
+ * their edges line up on one width. `field` is 208px, for a dropdown beside
+ * text fields outside Settings (a dialog's form, an editor).
+ * `fit` takes the width of its longest choice, so choosing another never
+ * resizes it, for a dropdown inside a sentence or beside other controls.
  * `fill` takes the parent's width, for a column the caller sizes.
  */
-export type SettingsSelectWidth = 'control' | 'field' | 'fit' | 'fill';
+export type SettingsSelectWidth = 'control' | 'wide' | 'field' | 'fit' | 'fill';
+
+/**
+ * `field` is the 28px rounded rectangle. `quiet` is a ghost capsule (value
+ * and chevron, no fill or edge) for the rarer choice that rides beside a
+ * row's switch, such as how often a digest goes out; it takes its label's
+ * width, so `width` does not apply.
+ */
+export type SettingsSelectAppearance = 'field' | 'quiet';
 
 export interface SettingsSelectProps<Value extends string = string> {
   readonly options: readonly SettingsSelectItem<Value>[];
@@ -65,6 +76,12 @@ export interface SettingsSelectProps<Value extends string = string> {
   readonly value: Value | null;
   readonly onValueChange: (value: Value) => void;
   readonly width?: SettingsSelectWidth;
+  readonly appearance?: SettingsSelectAppearance;
+  /**
+   * A quiet dropdown's lead-in, in the tertiary ink before the value
+   * ("Sound" before "Glass"), when the row's label does not name the choice.
+   */
+  readonly prefix?: string;
   /** Shown while no option is chosen; defaults to the first option. */
   readonly placeholder?: string;
   readonly disabled?: boolean;
@@ -145,6 +162,8 @@ export function SettingsSelect<Value extends string>({
   value,
   onValueChange,
   width = 'control',
+  appearance = 'field',
+  prefix,
   placeholder,
   disabled = false,
   busy = false,
@@ -202,16 +221,27 @@ export function SettingsSelect<Value extends string>({
     inFormField && width === 'control' ? 'fill' : width;
   // `fill` sits the trigger in a shrinkable wrapper: the shared button never
   // shrinks, so a full-width trigger beside other controls would overflow.
-  const widthClassName =
-    shownWidth === 'fill'
+  const quiet = appearance === 'quiet';
+  const widthClassName = quiet
+    ? 'max-w-64'
+    : shownWidth === 'fill'
       ? 'w-full'
       : shownWidth === 'fit'
         ? 'max-w-64'
         : shownWidth === 'field'
           ? 'w-52'
-          : 'w-36';
+          : shownWidth === 'wide'
+            ? // The two Settings presets, as literal classes (the class
+              // linter reads them): keep them in step with
+              // `SETTINGS_CONTROL_WIDTH_CLASS`.
+              'w-72'
+            : 'w-36';
+  // A field sized by its label takes its longest choice's width, so the
+  // box keeps its size whichever choice shows. A quiet dropdown has no box:
+  // it is as wide as the value it shows, so its chevron sits by the text.
+  const sizedByLongest = !quiet && shownWidth === 'fit';
   const wrapperClassName =
-    shownWidth === 'fill' ? 'inline-flex w-full min-w-0' : 'contents';
+    shownWidth === 'fill' && !quiet ? 'inline-flex w-full min-w-0' : 'contents';
 
   const renderOption = (option: SettingsSelectOption<Value>): JSX.Element => {
     const selected = option.value === value;
@@ -248,9 +278,10 @@ export function SettingsSelect<Value extends string>({
           ref={setTrigger}
           id={id ?? triggerId}
           // A dropdown is a field: the 28px rounded rectangle, not the
-          // capsule of the actions beside it.
-          size="field"
-          variant="secondary"
+          // capsule of the actions beside it. A quiet one is a ghost
+          // capsule beside its row's switch.
+          size={quiet ? 'compact' : 'field'}
+          variant={quiet ? 'ghost' : 'secondary'}
           className={widthClassName}
           style={{
             paddingLeft: chosen?.preview ? 11 : undefined,
@@ -271,11 +302,36 @@ export function SettingsSelect<Value extends string>({
           onClick={() => setOpen((current) => !current)}
         >
           {chosen?.preview}
-          <span
-            className={`min-w-0 flex-1 truncate text-left ${showsPlaceholder ? 'fg-tertiary' : ''} ${privacyClassName}`}
-          >
-            {shownLabel}
-          </span>
+          {quiet && prefix ? (
+            <span className="shrink-0 fg-tertiary">{prefix}</span>
+          ) : null}
+          {sizedByLongest ? (
+            // Every choice's label shares one grid cell with the shown one:
+            // the cell is as wide as the longest, and only the shown label
+            // paints.
+            <span className="grid min-w-0 flex-1 text-left">
+              {flat.map((option) => (
+                <span
+                  key={option.value}
+                  aria-hidden="true"
+                  className={`invisible col-start-1 row-start-1 h-0 truncate ${privacyClassName}`}
+                >
+                  {option.label}
+                </span>
+              ))}
+              <span
+                className={`col-start-1 row-start-1 min-w-0 truncate ${showsPlaceholder ? 'fg-tertiary' : ''} ${privacyClassName}`}
+              >
+                {shownLabel}
+              </span>
+            </span>
+          ) : (
+            <span
+              className={`min-w-0 flex-1 truncate text-left ${showsPlaceholder ? 'fg-tertiary' : ''} ${privacyClassName}`}
+            >
+              {shownLabel}
+            </span>
+          )}
           <ChevronDownIcon
             size={14}
             aria-hidden="true"

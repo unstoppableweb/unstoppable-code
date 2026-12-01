@@ -7,9 +7,16 @@
  * root. Assertions are outcomes only: what was sent, each entry's status and
  * which interruption survives. Storage mechanics stay with R0-F5 (CAN-7176).
  */
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type {
   ChatTabsFile,
   PersistedChatMessage,
@@ -38,6 +45,7 @@ import type * as QueueStorageModule from '../resume-queue-storage';
 interface SentResume {
   userMessageId: string;
   text: string;
+  worktreeId?: string;
 }
 
 const mockChat: {
@@ -111,6 +119,7 @@ jest.mock('../chat-service', () =>
   mockPartially('../chat-service', {
     buildExistingTabDispatchOptions: (): Promise<object> => Promise.resolve({}),
     sendWorktreeChatMessage: (request: {
+      worktreeId: string;
       chatId: string;
       text: string;
       userMessageId: string;
@@ -121,6 +130,7 @@ jest.mock('../chat-service', () =>
       mockChat.sent.push({
         userMessageId: request.userMessageId,
         text: request.text,
+        worktreeId: request.worktreeId,
       });
       mockChat.tab = {
         ...tab,
@@ -261,8 +271,14 @@ async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
       paths: await import('../../lib/paths'),
       queueStorage: await import('../resume-queue-storage'),
     };
-    app.resume.registerUsageLimitedChatsHandlers(() => null);
-    outcome = { value: await run(app) };
+    // Fresh modules have no row source; main installs one at startup.
+    const uninstallRowSource = app.paths.installDesktopWorktreeRowSource();
+    try {
+      app.resume.registerUsageLimitedChatsHandlers(() => null);
+      outcome = { value: await run(app) };
+    } finally {
+      uninstallRowSource();
+    }
   });
   if (!outcome) throw new Error('The app process returned no result.');
   return outcome.value;
@@ -648,6 +664,64 @@ describe('CAN-4708 Q4 execution reasons', () => {
         expect.objectContaining({ status: 'resumed' }),
       ]);
       expect(mockPipelineResumes.calls).toEqual([]);
+    });
+  });
+});
+
+describe('CAN-7153 worktree UUID identity', () => {
+  const LEGACY_UUID = '5b0d7c1e-3a2f-5e4d-9c8b-7a6f5e4d3c2b';
+
+  /** The row of a worktree created before UUID IDs: its storage keeps its old name. */
+  async function seedLegacyWorktreeRow(app: App): Promise<void> {
+    const path = app.paths.getWorkspaceWorktreesFilePath(scope.projectId);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(
+      path,
+      JSON.stringify({
+        version: 2,
+        worktrees: [
+          {
+            uuid: LEGACY_UUID,
+            displayName: 'renamed',
+            storageKey: scope.worktreeId,
+            branchName: 'renamed',
+            createdAt: new Date(0).toISOString(),
+          },
+        ],
+      }),
+    );
+  }
+
+  it('CAN-7153: an interruption and a claimed resume saved under the old name of a worktree resume it once by its UUID on relaunch, a resume queued by its UUID joins them, and the interruption clears', async () => {
+    await inProcess(async (app) => {
+      await seedLegacyWorktreeRow(app);
+      await app.registry.recordInterruptedChats([shutdownEntry()]);
+      await writeQueue(app, [entry(chatItem, 'saved', 'resuming', 5_000)]);
+    });
+
+    await inProcess(async (app) => {
+      const queue = app.host.getResumeQueue();
+      await queue.initialize();
+      expect(queue.snapshot().entries).toEqual([
+        expect.objectContaining({ id: 'saved', status: 'waiting' }),
+      ]);
+      await queue.enqueue([
+        {
+          ...chatItem,
+          target: { kind: 'chat', ...target, worktreeId: LEGACY_UUID },
+        },
+      ]);
+      expect(queue.snapshot().entries).toEqual([
+        expect.objectContaining({ id: 'saved', status: 'waiting' }),
+      ]);
+      await queue.tick();
+      expect(queue.snapshot().entries).toEqual([
+        expect.objectContaining({ id: 'saved', status: 'resumed' }),
+      ]);
+      expect(mockChat.sent).toEqual([
+        expect.objectContaining({ worktreeId: LEGACY_UUID }),
+      ]);
+      expect(await app.registry.readUsageLimitedChats(true)).toEqual([]);
     });
   });
 });

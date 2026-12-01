@@ -224,7 +224,7 @@ function openPipelineAgentActions(
     execute: async (key, args, context) => {
       if (!isPipelineAgentActionToolKey(key))
         return {
-          text: 'This workflow step may only post a code review as the GitHub App.',
+          text: "This workflow step may only post a code review as the GitHub App or update its automation's shared artifact.",
           isError: true,
         };
       return executeCanopyInjectedTool(

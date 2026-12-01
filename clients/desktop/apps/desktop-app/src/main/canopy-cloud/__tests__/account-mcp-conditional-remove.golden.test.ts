@@ -28,10 +28,11 @@ jest.mock('../client', () => {
       baseUrl: string;
     }> => Promise.resolve({ apiKey: 'key', baseUrl: 'https://cloud.test' }),
     assertCanopyCloudCapability: (): Promise<void> => Promise.resolve(),
-    requestCanopyCloudJson: (
+    requestCanopyCloudJson: async (
       path: string,
-      init: RequestInit,
+      init: RequestInit & { beforeRequest?: () => Promise<void> },
     ): Promise<unknown> => {
+      await init.beforeRequest?.();
       mockRequests.push(`${init.method ?? 'GET'} ${path}`);
       return mockRefusal
         ? Promise.reject(
@@ -53,7 +54,10 @@ jest.mock('../../mcp/oauth-client', () => ({
   openExternalUrl: (): Promise<void> => Promise.resolve(),
 }));
 
-import { removeAccountMcpConnection } from '../mcp-connections';
+import {
+  removeAccountMcpConnection,
+  updateAccountMcpConnection,
+} from '../mcp-connections';
 
 const ID = '1b4e28ba-2fa1-11d2-883f-0016d3cca427';
 
@@ -70,6 +74,23 @@ test('Remove on an account row deletes it outright', async () => {
     `DELETE /api/v1/mcp-connections/${ID}?remove=1`,
   ]);
 });
+
+test.each(['update', 'remove'] as const)(
+  'revalidates installed-item authority at the terminal account %s request',
+  async (operation) => {
+    const validateCurrent = jest.fn(() =>
+      Promise.reject(new Error('workspace authority changed')),
+    );
+
+    await expect(
+      operation === 'update'
+        ? updateAccountMcpConnection(ID, { enabled: false }, validateCurrent)
+        : removeAccountMcpConnection(ID, {}, validateCurrent),
+    ).rejects.toThrow('workspace authority changed');
+    expect(validateCurrent).toHaveBeenCalledTimes(1);
+    expect(mockRequests).toEqual([]);
+  },
+);
 
 test('a failed sign-in’s cleanup goes to its own route, never a removal', async () => {
   await expect(

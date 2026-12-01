@@ -169,7 +169,7 @@ function BlockedChangesNotice({
           {!canRecover && cold.canRecover && !restart && !complete && (
             <p>
               Recover workspace records in the app on the computer that holds
-              them. This step cannot run from Remote Control.
+              them. This step cannot run from Remote control.
             </p>
           )}
           {cold.entries.length > 0 && (

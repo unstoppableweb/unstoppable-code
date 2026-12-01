@@ -1,10 +1,5 @@
 import { type JSX, type ReactNode, useId, useState } from 'react';
-import {
-  Button,
-  Notice,
-  ToggleSwitch,
-  ProviderStatusDot,
-} from '@canopy/ui-shared';
+import { Button, Notice, ToggleSwitch } from '@canopy/ui-shared';
 import {
   EyeIcon,
   EyeOffIcon,
@@ -47,10 +42,11 @@ import { AccountProxyErrorMessage } from './AccountProxyErrorMessage';
 import { AccountProxyStrategyRow } from './AccountProxyStrategyRow';
 import {
   ACCOUNT_PROXY_PAGE_DESCRIPTION,
+  ACCOUNT_PROXY_SETTINGS_TITLE,
   accountProxyErrorField,
   accountProxyHost,
 } from './accountProxyCopy';
-import { StatusLabel } from '@canopy/ui-shared/components';
+import { SettingsMarkLabel, StatusLabel } from '@canopy/ui-shared/components';
 
 function ErrorText({
   children,
@@ -126,7 +122,7 @@ function ConnectForm({ initialUrl, onCancel }: ConnectFormProps): JSX.Element {
         control={
           <SettingsTextField
             id={urlId}
-            width="md"
+            width="wide"
             mono
             value={url}
             onChange={(event): void => setUrl(event.target.value)}
@@ -152,7 +148,7 @@ function ConnectForm({ initialUrl, onCancel }: ConnectFormProps): JSX.Element {
           <>
             <SettingsTextField
               id={keyId}
-              width="md"
+              width="wide"
               type={keyVisible ? 'text' : 'password'}
               value={key}
               onChange={(event): void => setKey(event.target.value)}
@@ -231,12 +227,13 @@ function ConnectionSection({
   if (changingKey || status.state === 'needs-key') {
     return (
       <SettingsSection
-        title="Connection"
+        title={ACCOUNT_PROXY_SETTINGS_TITLE}
         description={
           status.state === 'needs-key'
             ? 'Add the management key to use this server on this device.'
-            : undefined
+            : ACCOUNT_PROXY_PAGE_DESCRIPTION
         }
+        dataTestId="settings-account-proxy-section"
       >
         <ConnectForm
           initialUrl={connection.url}
@@ -268,18 +265,21 @@ function ConnectionSection({
     </>
   );
   return (
-    <SettingsSection title="Connection">
+    <SettingsSection
+      title={ACCOUNT_PROXY_SETTINGS_TITLE}
+      description={ACCOUNT_PROXY_PAGE_DESCRIPTION}
+      dataTestId="settings-account-proxy-section"
+    >
       <SettingsGroup>
         <SettingsRow
           dataTestId="account-proxy-connection"
           label={
-            <span className="inline-flex items-center gap-2">
-              <GlobeIcon size="sm" aria-hidden />
-              <span className={POSTHOG_REPLAY_BLOCK_CLASS}>{host}</span>
-              <ProviderStatusDot tone={status.error ? 'failed' : 'connected'} />
-            </span>
+            <SettingsMarkLabel
+              mark={<GlobeIcon size="md" />}
+              title={<span className={POSTHOG_REPLAY_BLOCK_CLASS}>{host}</span>}
+              subtitle={statusLine}
+            />
           }
-          description={statusLine}
           control={
             <Button
               size="compact"
@@ -350,7 +350,7 @@ function RoutingSection({
     : 'This server sends each request to the next account. Turn on session affinity in its config to keep a chat on one account.';
   return (
     <SettingsSection
-      title="Routing"
+      title="Proxy routing"
       description={
         local
           ? 'What goes through the proxy on this device, and how it picks an account.'
@@ -414,15 +414,34 @@ function RoutingSection({
 const SWITCH_FAILED = "Couldn't change the account proxy setting. Try again.";
 const DISCONNECT_FAILED = "Couldn't disconnect the account proxy. Try again.";
 
-function TermsNotice(): JSX.Element {
-  return (
-    <SettingsSection>
+/**
+ * The provider-terms warning. While the proxy is off it heads the proxy's
+ * sections on Providers, so it carries their title.
+ */
+function TermsNotice({
+  titled = false,
+}: {
+  readonly titled?: boolean;
+}): JSX.Element {
+  const notice = (
+    <>
       <Notice intent="attention" title="Check each provider's terms.">
         Using a subscription outside the provider's own apps can break its
         terms, and the provider can suspend the account.
       </Notice>
       <ClaudeConnectorRoutingSettingNote route="account-proxy" />
+    </>
+  );
+  return titled ? (
+    <SettingsSection
+      title={ACCOUNT_PROXY_SETTINGS_TITLE}
+      description={ACCOUNT_PROXY_PAGE_DESCRIPTION}
+      dataTestId="settings-account-proxy-section"
+    >
+      {notice}
     </SettingsSection>
+  ) : (
+    <SettingsSection>{notice}</SettingsSection>
   );
 }
 
@@ -617,8 +636,13 @@ function TurnOnSection(): JSX.Element {
   );
 }
 
-/** Settings > Multi-account proxy (CAN-4019). */
-export function AccountProxyTab(): JSX.Element {
+/**
+ * Settings, Providers: the account proxy (CAN-4019), as sections at the end
+ * of Providers while its flag is on. It is on unless the user turned it off:
+ * its connection, the accounts it shares and how it routes, or the switch
+ * that turns it back on.
+ */
+export function AccountProxyProviderSections(): JSX.Element | null {
   const status = useAccountProxyStatus();
   const pageAvailable = useAccountProxyPageAvailable();
   const [mode, setMode] = useState<AccountProxyMode>('server');
@@ -627,76 +651,31 @@ export function AccountProxyTab(): JSX.Element {
     status?.available === true &&
     (local || status.state === 'connected' || status.state === 'error');
   useAccountProxyLiveRefresh(connected);
+  // The flag served off hides the sections at once, before main has
+  // reconciled the proxy's status.
+  if (!pageAvailable || !status) return null;
 
-  if (!status) {
+  if (!status.available) {
     return (
-      <SettingsPage
-        title="Multi-account proxy"
-        description={ACCOUNT_PROXY_PAGE_DESCRIPTION}
-        dataTestId="settings-tab-account-proxy"
-      >
-        <SettingsLoading variant="spinner" />
-      </SettingsPage>
-    );
-  }
-
-  if (pageAvailable && !status.available && status.connection) {
-    return (
-      <SettingsPage
-        title="Multi-account proxy"
-        description={ACCOUNT_PROXY_PAGE_DESCRIPTION}
-        dataTestId="settings-tab-account-proxy"
-      >
-        <TermsNotice />
-        <TurnedOnSection status={status} />
-      </SettingsPage>
-    );
-  }
-
-  if (pageAvailable && !status.available) {
-    return (
-      <SettingsPage
-        title="Multi-account proxy"
-        description={ACCOUNT_PROXY_PAGE_DESCRIPTION}
-        dataTestId="settings-tab-account-proxy"
-      >
-        <TermsNotice />
-        <TurnOnSection />
-      </SettingsPage>
-    );
-  }
-
-  // The flag served off hides the page at once, before main has reconciled
-  // the proxy's status.
-  if (!pageAvailable || !status.available) {
-    return (
-      <SettingsPage
-        title="Multi-account proxy"
-        description={ACCOUNT_PROXY_PAGE_DESCRIPTION}
-        dataTestId="settings-tab-account-proxy"
-      >
-        <SettingsSection>
-          <SettingsGroup>
-            <SettingsRow
-              label="Account proxy unavailable"
-              description="The account proxy isn't available right now. Try again later."
-            />
-          </SettingsGroup>
-        </SettingsSection>
-      </SettingsPage>
+      <>
+        <TermsNotice titled />
+        {status.connection ? (
+          <TurnedOnSection status={status} />
+        ) : (
+          <TurnOnSection />
+        )}
+      </>
     );
   }
 
   return (
-    <SettingsPage
-      title="Multi-account proxy"
-      description={ACCOUNT_PROXY_PAGE_DESCRIPTION}
-      dataTestId="settings-tab-account-proxy"
-    >
-      <TermsNotice />
-      <TurnedOnSection status={status} />
+    <>
       {status.state === 'not-configured' ? (
-        <SettingsSection title="Connection">
+        <SettingsSection
+          title={ACCOUNT_PROXY_SETTINGS_TITLE}
+          description={ACCOUNT_PROXY_PAGE_DESCRIPTION}
+          dataTestId="settings-account-proxy-section"
+        >
           {status.local.phase === 'unsupported' ? (
             <ConnectForm initialUrl="" />
           ) : (
@@ -714,9 +693,11 @@ export function AccountProxyTab(): JSX.Element {
       ) : (
         <ConnectionSection status={status} />
       )}
+      <TermsNotice />
+      <TurnedOnSection status={status} />
       {connected ? (
         <SettingsSection
-          title="Accounts"
+          title="Proxy accounts"
           description="Accounts the proxy shares. Limits refresh every minute."
           dataTestId="account-proxy-accounts"
         >
@@ -741,6 +722,27 @@ export function AccountProxyTab(): JSX.Element {
         </SettingsSection>
       ) : null}
       {connected ? <RoutingSection status={status} /> : null}
+    </>
+  );
+}
+
+/**
+ * The old Multi-account proxy page. Its sections are on Providers and the
+ * `account-proxy` section opens Providers; this stays only while
+ * SettingsOverlay still names the page.
+ */
+export function AccountProxyTab(): JSX.Element {
+  const status = useAccountProxyStatus();
+  return (
+    <SettingsPage
+      title={ACCOUNT_PROXY_SETTINGS_TITLE}
+      dataTestId="settings-tab-account-proxy"
+    >
+      {!status ? (
+        <SettingsLoading variant="spinner" />
+      ) : (
+        <AccountProxyProviderSections />
+      )}
     </SettingsPage>
   );
 }

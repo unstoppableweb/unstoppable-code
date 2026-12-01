@@ -28,6 +28,7 @@ import type {
   OperationRecovery,
   OperationServicePort,
 } from '../operations/service';
+import { worktreeSavedReferences } from '../w5/worktree-storage-keys';
 
 /*
  * The initiated-work engine (CAN-4144). A source (hooks first; automations
@@ -322,6 +323,28 @@ function fingerprintOf(
     .digest('hex');
 }
 
+type SavedReferenceAliasRequest = Pick<
+  InitiatedWorkRequest<unknown>,
+  'origin' | 'owner' | 'scope' | 'targetKey'
+>;
+
+function isReadyAcceptRequest(
+  request: OperationAcceptRequest | Promise<OperationAcceptRequest>,
+): request is OperationAcceptRequest {
+  return !(request instanceof Promise);
+}
+
+function targetKeyForSavedReference(
+  targetKey: string,
+  workspaceId: string,
+  worktreeId: string,
+  savedWorktreeId: string,
+): string {
+  const currentPrefix = `${workspaceId}\0${worktreeId}\0`;
+  if (!targetKey.startsWith(currentPrefix)) return targetKey;
+  return `${workspaceId}\0${savedWorktreeId}\0${targetKey.slice(currentPrefix.length)}`;
+}
+
 function errorPayloadFor(
   failure: CanopyErrorPayload,
   gate: InitiatedWorkGate,
@@ -475,14 +498,21 @@ export class InitiatedWorkEngine {
     };
     let acceptances: InitiatedWorkAcceptance[];
     try {
+      const pending = input.runs.map((admission) => {
+        const stopped = admission.stopped;
+        return this.acceptRequestWithSavedReferenceAliases(admission, {
+          keyed: !stopped || stopped.verdict.decision === 'skipped',
+        });
+      });
+      const requests = pending.every(isReadyAcceptRequest)
+        ? pending
+        : await Promise.all(pending.map((request) => Promise.resolve(request)));
       const outcomes = await this.operations.admitInitiatedRuns({
         ...(input.head && { head: input.head }),
-        runs: input.runs.map((admission) => {
+        runs: input.runs.map((admission, index) => {
           const stopped = admission.stopped;
           return {
-            request: this.acceptRequest(admission, {
-              keyed: !stopped || stopped.verdict.decision === 'skipped',
-            }),
+            request: requests[index],
             ...(stopped && {
               finishAs: this.stoppedTerminal([], stopped.gate, stopped.verdict),
             }),
@@ -847,6 +877,93 @@ export class InitiatedWorkEngine {
     };
   }
 
+  /**
+   * The accept request, keyed by the receipt a run of this occurrence was
+   * recorded under before UUID worktree IDs, when one exists: a saved
+   * receipt names the worktree by its storage key. Looked up before
+   * admission; only pre-switch writers recorded those receipts, so none can
+   * appear between the lookup and the admission. Returned synchronously
+   * when the worktree has no saved reference, so admission takes no extra
+   * turn of the event loop for it.
+   */
+  private acceptRequestWithSavedReferenceAliases(
+    request: SavedReferenceAliasRequest,
+    options: { keyed: boolean },
+  ): OperationAcceptRequest | Promise<OperationAcceptRequest> {
+    const operationRequest = this.acceptRequest(request, options);
+    const receipt = operationRequest.receipt;
+    const { workspaceId, worktreeId } = request.scope;
+    if (
+      receipt === undefined ||
+      workspaceId === undefined ||
+      worktreeId === undefined
+    )
+      return operationRequest;
+
+    const savedReferences = worktreeSavedReferences(workspaceId, worktreeId);
+    if (savedReferences.length < 2) return operationRequest;
+    return this.acceptRequestWithSavedReceipt(request, options, {
+      operationRequest,
+      receipt,
+      workspaceId,
+      worktreeId,
+      savedReferences,
+    });
+  }
+
+  private async acceptRequestWithSavedReceipt(
+    request: SavedReferenceAliasRequest,
+    options: { keyed: boolean },
+    {
+      operationRequest,
+      receipt,
+      workspaceId,
+      worktreeId,
+      savedReferences,
+    }: {
+      operationRequest: OperationAcceptRequest;
+      receipt: NonNullable<OperationAcceptRequest['receipt']>;
+      workspaceId: string;
+      worktreeId: string;
+      savedReferences: readonly string[];
+    },
+  ): Promise<OperationAcceptRequest> {
+    if (
+      (await this.operations.lookupReceipt(operationRequest.kind, receipt))
+        .status !== 'none'
+    )
+      return operationRequest;
+
+    for (const savedWorktreeId of savedReferences.slice(1)) {
+      const aliasRequest = this.acceptRequest(
+        {
+          ...request,
+          scope: { ...request.scope, worktreeId: savedWorktreeId },
+          targetKey: targetKeyForSavedReference(
+            request.targetKey,
+            workspaceId,
+            worktreeId,
+            savedWorktreeId,
+          ),
+        },
+        options,
+      );
+      const aliasReceipt = aliasRequest.receipt;
+      if (
+        aliasReceipt !== undefined &&
+        (
+          await this.operations.lookupReceipt(
+            operationRequest.kind,
+            aliasReceipt,
+          )
+        ).status !== 'none'
+      )
+        return { ...operationRequest, receipt: aliasReceipt };
+    }
+
+    return operationRequest;
+  }
+
   /** The terminal record of a run a gate stopped. */
   private stoppedTerminal(
     passed: readonly InitiatedWorkGateOutcome[],
@@ -905,8 +1022,11 @@ export class InitiatedWorkEngine {
     gate: InitiatedWorkGate,
     verdict: Exclude<InitiatedWorkGateVerdict, { decision: 'passed' }>,
   ): Promise<InitiatedWorkSubmission<T>> {
+    const accept = this.acceptRequestWithSavedReferenceAliases(request, {
+      keyed: verdict.decision === 'skipped',
+    });
     const recorded = await this.operations.admitFinished(
-      this.acceptRequest(request, { keyed: verdict.decision === 'skipped' }),
+      isReadyAcceptRequest(accept) ? accept : await accept,
       this.stoppedTerminal(passed, gate, verdict),
     );
     if (recorded.status !== 'accepted')
@@ -937,8 +1057,11 @@ export class InitiatedWorkEngine {
     run: LiveRun,
   ): Promise<Admission> {
     try {
+      const accept = this.acceptRequestWithSavedReferenceAliases(request, {
+        keyed: true,
+      });
       const admitted = await this.operations.admit(
-        this.acceptRequest(request, { keyed: true }),
+        isReadyAcceptRequest(accept) ? accept : await accept,
       );
       if (admitted.status !== 'accepted')
         return { status: 'duplicate', operation: admitted.operation };

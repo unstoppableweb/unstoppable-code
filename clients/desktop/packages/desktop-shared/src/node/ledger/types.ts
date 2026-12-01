@@ -112,6 +112,8 @@ export interface LedgerBindScopeInput {
   readonly containerCreatedAt: string;
   /** Signed-in account at first use; ignored when the scope already exists. */
   readonly accountId: string | null;
+  /** Ordered saved owner IDs for a code worktree; absent for other containers. */
+  readonly worktreeSavedReferences?: readonly string[];
 }
 
 export interface LedgerBindScopeResult {
@@ -122,6 +124,14 @@ export interface LedgerBindScopeResult {
 export interface LedgerFindScopeInput {
   readonly container: LedgerContainer;
   readonly containerCreatedAt: string;
+  /** Ordered saved owner IDs for a code worktree; absent for other containers. */
+  readonly worktreeSavedReferences?: readonly string[];
+}
+
+export interface LedgerFindContainerScopesInput {
+  readonly container: LedgerContainer;
+  /** Saved owner IDs for a code worktree; absent for other containers. */
+  readonly worktreeSavedReferences?: readonly string[];
 }
 
 /**
@@ -151,6 +161,8 @@ export interface LedgerRebindScopeInput {
   readonly container: LedgerContainer;
   /** The restored container's own creation time (RFC 3339). */
   readonly containerCreatedAt: string;
+  /** Ordered saved owner IDs for a code worktree; absent for other containers. */
+  readonly worktreeSavedReferences?: readonly string[];
 }
 
 export interface LedgerPurgeScopeResult {

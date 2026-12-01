@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { TextDecoder } from 'node:util';
+import { worktreeRowUuid } from '../worktree-identity';
 // Type-only: this module stays free of the commit log's node:sqlite runtime.
 import type { W5Resource } from './commit-log';
 import type {
@@ -225,7 +226,9 @@ function rowOccurrences(
   const counts = image
     ? rowIdCounts(
         image,
-        resource.kind === 'workspace' ? 'workspaces' : 'worktrees',
+        resource.kind === 'workspace'
+          ? { key: 'workspaces' }
+          : { key: 'worktrees', workspaceId: resource.workspaceId },
       )
     : null;
   return counts ? (counts.get(id) ?? 0) : undefined;
@@ -234,8 +237,9 @@ function rowOccurrences(
 /** String row IDs and their counts, or null when the image has no readable rows. */
 function rowIdCounts(
   image: W5FileImage,
-  key: 'workspaces' | 'worktrees',
+  rowKind: { key: 'workspaces' } | { key: 'worktrees'; workspaceId: string },
 ): ReadonlyMap<string, number> | null {
+  const key = rowKind.key;
   const frozen = Object.isFrozen(image);
   const known = frozen ? rowCountMemo.get(image) : undefined;
   if (known !== undefined) return known;
@@ -243,9 +247,16 @@ function rowIdCounts(
   let counts: Map<string, number> | null = null;
   if (rows !== undefined) {
     counts = new Map();
-    for (const row of rows)
-      if (isRecord(row) && typeof row.id === 'string')
-        counts.set(row.id, (counts.get(row.id) ?? 0) + 1);
+    for (const row of rows) {
+      // Worktree resources are keyed by the UUID a row names, even a
+      // version 1 row without one.
+      const id = !isRecord(row)
+        ? undefined
+        : rowKind.key === 'worktrees'
+          ? worktreeRowUuid(rowKind.workspaceId, row)
+          : row.id;
+      if (typeof id === 'string') counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
   }
   if (frozen) rowCountMemo.set(image, counts);
   return counts;

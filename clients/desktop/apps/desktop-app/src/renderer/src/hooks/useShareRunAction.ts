@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from 'react';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useActivityStore } from '@/stores/activityStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
@@ -49,6 +50,12 @@ export interface ShareRunActionController {
    * meta) before the dialog closes and reports success.
    */
   onShared: (result: ShareRunSuccess) => Promise<void>;
+  /**
+   * Share panel v2's Stop sharing (CAN-8226): clears the local "Shared"
+   * indicator, then revokes the cloud share, restoring the indicator if the
+   * revoke fails. Rejects with the failure.
+   */
+  unshare: () => Promise<void>;
 }
 
 /**
@@ -235,6 +242,38 @@ export function useShareRunAction(
     [projectId, unshareRun, worktreeId, target],
   );
 
+  const unshare = useCallback(async (): Promise<void> => {
+    if (projectId === null || worktreeId === null || target === null)
+      throw new Error('The session could not be unshared.');
+    // The live share, not the one the panel opened on: it may have been
+    // shared or moved since, and a failed revoke restores exactly this.
+    const previous = useChatStore
+      .getState()
+      .worktreeChats[
+        `${projectId}/${worktreeId}`
+      ]?.tabs.find((tab) => tab.id === target.chatId)?.sharedRun;
+    await useChatStore
+      .getState()
+      .setSharedRun(projectId, worktreeId, target.chatId, undefined);
+    try {
+      await unshareRun(projectId, worktreeId, target.chatId);
+    } catch (error) {
+      if (previous !== undefined) {
+        await useChatStore
+          .getState()
+          .setSharedRun(projectId, worktreeId, target.chatId, previous)
+          // The revoke failure is what the person sees; record this one.
+          .catch((restoreError: unknown) => {
+            reportClientAppError(restoreError);
+          });
+      }
+      throw error;
+    }
+    if (isCoworkChatTarget(projectId)) {
+      void useStandaloneChatStore.getState().refreshWorkEntries();
+    }
+  }, [projectId, target, unshareRun, worktreeId]);
+
   return {
     target,
     entryVisible,
@@ -243,5 +282,6 @@ export function useShareRunAction(
     submit,
     checkEligibility,
     onShared,
+    unshare,
   };
 }

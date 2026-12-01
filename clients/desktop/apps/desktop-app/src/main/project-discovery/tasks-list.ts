@@ -68,7 +68,7 @@ export async function listTaskRows(
   for (const { worktree, row } of candidates) {
     const snapshot = await readTaskRuntimeSnapshot(
       project.projectId,
-      worktree.id,
+      worktree.uuid,
     );
     const chatIds = chatIdsIn(snapshot.tabsFile.tabs);
     const hasRunning = hasRunningChats(snapshot, chatIds);
@@ -115,7 +115,11 @@ function worktreeBase(
 ): ProjectTaskRow {
   return {
     projectId,
-    taskId: worktree.id,
+    taskId: worktree.uuid,
+    ...(worktree.uuid !== undefined ? { uuid: worktree.uuid } : {}),
+    ...(worktree.displayName !== undefined
+      ? { displayName: worktree.displayName }
+      : {}),
     title: worktree.label ?? worktree.branchName,
     status: worktree.status ?? 'active',
     retentionState: 'retained',
@@ -222,5 +226,5 @@ function chatIdsIn(
 }
 
 function isDiscoverableWorktree(worktree: WorktreeData): boolean {
-  return worktree.hidden !== true && worktree.id !== COWORK_HOME_WORKTREE_ID;
+  return worktree.hidden !== true && worktree.uuid !== COWORK_HOME_WORKTREE_ID;
 }

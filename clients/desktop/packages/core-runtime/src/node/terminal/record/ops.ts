@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setOwn } from './identity';
-import type {
-  WorkerTerminalRecordBinding,
-  WorkerTerminalRecordOp,
+import {
+  fitsWorkerTerminalId,
+  WorkerTerminalRecordOpSchema,
+  type WorkerTerminalRecordBinding,
+  type WorkerTerminalRecordOp,
 } from '@canopy/protocol/canopy-core';
 import {
   TERMINAL_CUSTOM_NAME_MAX_LENGTH,
@@ -217,10 +219,30 @@ function saveLayout(
   }
   const unseen = (terminalId: string): boolean =>
     !served.has(terminalId) && !referenced.has(terminalId);
-  const bindings: WorkerTerminalRecordBinding[] = op.bindings.map((binding) =>
+  record.bindings = rebaseLayoutBindings(record.bindings, op.bindings, unseen);
+  const names: Record<string, string> = {};
+  for (const [terminalId, name] of Object.entries(record.terminalCustomNames))
+    if (unseen(terminalId)) setOwn(names, terminalId, name);
+  for (const [terminalId, name] of Object.entries(op.terminalCustomNames)) {
+    const sanitized = referenced.has(terminalId) ? sanitizeName(name) : null;
+    if (sanitized !== null) setOwn(names, terminalId, sanitized);
+  }
+  record.terminalCustomNames = names;
+}
+
+/**
+ * A save's bindings, then the members of `previous` whose terminals it did
+ * not see: in a binding of the same key, else in their own, in order.
+ */
+function rebaseLayoutBindings(
+  previousBindings: readonly TerminalBinding[],
+  saved: readonly WorkerTerminalRecordBinding[],
+  unseen: (terminalId: string) => boolean,
+): WorkerTerminalRecordBinding[] {
+  const bindings: WorkerTerminalRecordBinding[] = saved.map((binding) =>
     structuredClone(binding),
   );
-  for (const previous of record.bindings) {
+  for (const previous of previousBindings) {
     const kept = previous.members.filter((member) => unseen(member.terminalId));
     if (!kept.length) continue;
     const same = bindings.find((binding) => binding.key === previous.key);
@@ -251,15 +273,297 @@ function saveLayout(
       }
     } else bindings.push({ ...previous, members: kept });
   }
-  record.bindings = bindings;
-  const names: Record<string, string> = {};
-  for (const [terminalId, name] of Object.entries(record.terminalCustomNames))
-    if (unseen(terminalId)) setOwn(names, terminalId, name);
-  for (const [terminalId, name] of Object.entries(op.terminalCustomNames)) {
-    const sanitized = referenced.has(terminalId) ? sanitizeName(name) : null;
-    if (sanitized !== null) setOwn(names, terminalId, sanitized);
+  return bindings;
+}
+
+type TerminalRecordLayoutSave = Extract<
+  WorkerTerminalRecordOp,
+  { op: 'layout.save' }
+>;
+
+/**
+ * A run of layout changes as one (CAN-7664): a `forget` of each `rejoined`
+ * terminal (forgotten, then referenced again), then `layout`.
+ */
+export interface TerminalRecordNetLayout {
+  readonly rejoined: readonly string[];
+  readonly layout: TerminalRecordLayoutSave;
+}
+
+/** `forget` is the save that was served the terminal and references nothing. */
+export function forgetAsLayout(terminalId: string): TerminalRecordLayoutSave {
+  return {
+    op: 'layout.save',
+    servedIds: [terminalId],
+    referencedIds: [],
+    bindings: [],
+    terminalCustomNames: {},
+  };
+}
+
+function seenBy(layout: TerminalRecordLayoutSave): Set<string> {
+  return new Set([...layout.servedIds, ...layout.referencedIds]);
+}
+
+function forgottenBy(layout: TerminalRecordLayoutSave): Set<string> {
+  const referenced = new Set(layout.referencedIds);
+  return new Set(layout.servedIds.filter((id) => !referenced.has(id)));
+}
+
+function boundBy(layout: TerminalRecordLayoutSave): Set<string> {
+  return new Set(
+    layout.bindings.flatMap((binding) =>
+      binding.members.map((member) => member.terminalId),
+    ),
+  );
+}
+
+function uniqueLayoutKeys(layout: TerminalRecordLayoutSave): boolean {
+  try {
+    validateTerminalRecordLayout(layout);
+    return true;
+  } catch {
+    return false;
   }
-  record.terminalCustomNames = names;
+}
+
+/** Whether `apply` takes the composition: within the wire limits. */
+export function isWireNetLayout(net: TerminalRecordNetLayout): boolean {
+  return WorkerTerminalRecordOpSchema.safeParse(net.layout).success;
+}
+
+/** The terminals the net layout's application forgets, rejoined or not. */
+export function netLayoutForgets(net: TerminalRecordNetLayout): Set<string> {
+  return new Set([...net.rejoined, ...forgottenBy(net.layout)]);
+}
+
+/**
+ * `previous`, then `next`, as one net layout, or null when either repeats a
+ * binding or member key. {@link isWireNetLayout} checks the wire limits.
+ *
+ * Applied to any record, the result equals applying `previous` and then
+ * `next`, with one exception (class 1 below), wherever the record and saves
+ * keep what every writer keeps: a (binding key, member key) pair names one
+ * terminal, and a binding key one groupId (keys are minted per group and
+ * terminal; live keys derive from the terminal). Write S/R for a save's
+ * served and referenced IDs, F = S − R for what it forgets, "seen" for S ∪ R.
+ * - Entries: the result forgets F₁ ∪ F₂ less what it references, and
+ *   R = (R₁ − F₂) ∪ R₂, ordered as the live re-adds of the pair happen. A
+ *   terminal in F₁ ∩ R₂ is wiped and then referenced again: it becomes
+ *   `rejoined`, and its `forget` goes first.
+ * - Seen set: S ∪ R equals seen₁ ∪ seen₂, so the record keeps exactly the
+ *   members whose terminals neither save saw (rebase keeps every member of
+ *   an unseen terminal), and drops the same members of seen ones.
+ * - Bindings: `next` is rebased onto `previous`'s bindings, as the record
+ *   would rebase it after `previous`. Applied to a record afterwards, a
+ *   member that `previous` merged into a key the record already held, and
+ *   that `next` did not see, still sits in that key's binding. A
+ *   merge-renamed key derives from (binding key, incoming key, terminal), so
+ *   it is the same whichever save meets the colliding member first.
+ * - Names: `next`'s for R₂, `previous`'s raw names for R₁ − seen₂,
+ *   sanitized once at application, as each save sanitizes them.
+ *
+ * Class 1, the one membership deviation (q-51 follow-up, CAN-7664). When
+ * `previous` holds a binding key that `next` drops, and `next` saw every
+ * member `previous` put in it, the result no longer carries that key. The
+ * record's own members of that key that neither save saw keep the record's
+ * binding: its groupId and its order. Applying the saves in turn would have
+ * put them under `previous`'s groupId, at `previous`'s position. Nothing is
+ * removed either way, and seen terminals match exactly. No bounded op can
+ * match here: a sequential result depends on every dropped intermediate key.
+ */
+export function composeTerminalRecordLayouts(
+  previous: TerminalRecordNetLayout,
+  next: TerminalRecordLayoutSave,
+): TerminalRecordNetLayout | null {
+  const before = previous.layout;
+  if (!uniqueLayoutKeys(before) || !uniqueLayoutKeys(next)) return null;
+  const forgottenBefore = forgottenBy(before);
+  const forgottenNext = forgottenBy(next);
+  const referencedBefore = new Set(before.referencedIds);
+  const referencedNext = new Set(next.referencedIds);
+  const seenNext = seenBy(next);
+  const referencedIds = Array.from(
+    new Set([
+      ...before.referencedIds.filter((id) => !forgottenNext.has(id)),
+      ...next.referencedIds,
+    ]),
+  );
+  const referenced = new Set(referencedIds);
+  const servedIds = Array.from(
+    new Set([...before.servedIds, ...next.servedIds]),
+  ).filter((id) => !referenced.has(id));
+  const terminalCustomNames: Record<string, string> = {};
+  for (const [terminalId, name] of Object.entries(before.terminalCustomNames))
+    if (referencedBefore.has(terminalId) && !seenNext.has(terminalId))
+      setOwn(terminalCustomNames, terminalId, name);
+  for (const [terminalId, name] of Object.entries(next.terminalCustomNames))
+    if (referencedNext.has(terminalId))
+      setOwn(terminalCustomNames, terminalId, name);
+  const layout: TerminalRecordLayoutSave = {
+    op: 'layout.save',
+    servedIds,
+    referencedIds,
+    bindings: rebaseLayoutBindings(
+      before.bindings,
+      next.bindings,
+      (terminalId) => !seenNext.has(terminalId),
+    ),
+    terminalCustomNames,
+  };
+  if (!uniqueLayoutKeys(layout)) return null;
+  return {
+    rejoined: Array.from(
+      new Set([
+        ...previous.rejoined.filter((id) => referenced.has(id)),
+        ...next.referencedIds.filter((id) => forgottenBefore.has(id)),
+      ]),
+    ),
+    layout,
+  };
+}
+
+/** A rename `before` the net layout replaces: the layout's name becomes it. */
+export function renameInNetLayout(
+  net: TerminalRecordNetLayout,
+  rename: Extract<WorkerTerminalRecordOp, { op: 'rename' }>,
+): TerminalRecordNetLayout {
+  const terminalCustomNames = { ...net.layout.terminalCustomNames };
+  delete terminalCustomNames[rename.terminalId];
+  if (rename.name !== null)
+    setOwn(terminalCustomNames, rename.terminalId, rename.name);
+  return { ...net, layout: { ...net.layout, terminalCustomNames } };
+}
+
+/** What a run of net layouts, composed, does to one terminal (CAN-7664). */
+export interface NetLayoutTerminalFacts {
+  /** A save of the run serves or references it. */
+  readonly seen: boolean;
+  /** The last save of the run that sees it references it. */
+  readonly referenced: boolean;
+  /** A save binds it and no later one sees it without binding it. */
+  readonly bound: boolean;
+  /** A save of the run forgets it, rejoined or not. */
+  readonly forgets: boolean;
+}
+
+const UNSEEN: NetLayoutTerminalFacts = {
+  seen: false,
+  referenced: false,
+  bound: false,
+  forgets: false,
+};
+
+interface NetLayoutTerminalEvent {
+  readonly at: number;
+  readonly seen: boolean;
+  readonly referenced: boolean;
+  readonly bound: boolean;
+  readonly forgets: boolean;
+}
+
+/**
+ * The facts {@link composeTerminalRecordLayouts} would give each terminal for
+ * any prefix or suffix of a run, without composing it: composition keeps
+ * the last seeing save's reference, the bindings of saves no later one saw,
+ * and every forget. One pass over the run; each query reads one terminal.
+ */
+export class NetLayoutRunIndex {
+  private readonly events = new Map<string, NetLayoutTerminalEvent[]>();
+
+  constructor(elements: readonly TerminalRecordNetLayout[]) {
+    for (const [at, element] of elements.entries()) {
+      const { layout } = element;
+      const referenced = new Set(layout.referencedIds);
+      const served = new Set(layout.servedIds);
+      const bound = boundBy(layout);
+      const forgets = new Set([
+        ...element.rejoined,
+        ...layout.servedIds.filter((id) => !referenced.has(id)),
+      ]);
+      for (const id of new Set([...served, ...referenced, ...bound])) {
+        const list = this.events.get(id) ?? [];
+        if (list.length === 0) this.events.set(id, list);
+        list.push({
+          at,
+          seen: served.has(id) || referenced.has(id),
+          referenced: referenced.has(id),
+          bound: bound.has(id),
+          forgets: forgets.has(id),
+        });
+      }
+    }
+  }
+
+  /** The composition of elements `from` through `to`, inclusive. */
+  facts(terminalId: string, from: number, to: number): NetLayoutTerminalFacts {
+    const list = this.events.get(terminalId);
+    if (!list) return UNSEEN;
+    let lastSeen: NetLayoutTerminalEvent | undefined;
+    let lastBound = -1;
+    let forgets = false;
+    for (const event of list) {
+      if (event.at < from) continue;
+      if (event.at > to) break;
+      if (event.seen) lastSeen = event;
+      if (event.bound) lastBound = event.at;
+      forgets ||= event.forgets;
+    }
+    return {
+      seen: lastSeen !== undefined,
+      referenced: lastSeen?.referenced === true,
+      bound: lastBound >= 0 && lastBound >= (lastSeen?.at ?? -1),
+      forgets,
+    };
+  }
+}
+
+/**
+ * Whether an op of a terminal, found between the run composing to `pre` and
+ * the run composing to `post`, may move to `placement` of their composition
+ * without changing the record any base reaches (CAN-7664). Output and exits
+ * always may: they name in-process terminals, which the authority never
+ * re-adds as live. A rename `before` of a terminal only `pre` placed needs
+ * {@link renameInNetLayout}.
+ *
+ * Class 2, entry order only: a save re-adds a live daemon terminal it
+ * references when the record lacks it. Such an entry may then sit on the
+ * other side of an entry a moved upsert created, in the record's entry
+ * list. Groups, membership, output, exits and names match. No reader orders
+ * by entries today (groups follow bindings, live groups the live sessions,
+ * terminal lists sort by label); revisit if one starts to.
+ */
+export function crossesNetLayout(
+  op: WorkerTerminalRecordOp,
+  pre: NetLayoutTerminalFacts,
+  post: NetLayoutTerminalFacts,
+  placement: 'before' | 'after',
+): boolean {
+  if (op.op === 'rename')
+    // After `post`, a rename of a terminal `post` saw would override it.
+    // Before, `pre` would drop a name set after it forgot the terminal.
+    return placement === 'after'
+      ? !post.seen
+      : post.seen || !(pre.seen && !pre.referenced);
+  if (op.op !== 'session.upsert') return true;
+  // An upsert binds an unbound terminal to a live group whose key depends on
+  // the bindings at that moment, which a save can take or free. It moves
+  // only where the terminal is in a group anyway, or a save of the run
+  // decides its membership.
+  const placedPre = pre.referenced && pre.bound;
+  if (placement === 'after')
+    // After `post`, it would recreate what `post` forgot. It adds no group
+    // where the terminal is bound: by `post`, or by `pre` when `post`, not
+    // seeing it, keeps that membership.
+    return (
+      !post.forgets &&
+      ((post.referenced && post.bound) || (placedPre && !post.seen))
+    );
+  // Before, `pre` would wipe what the upsert recreated, unless `post` does.
+  if (pre.forgets) return post.forgets;
+  // `post` replaces the membership of a terminal it saw; `pre` replaces the
+  // membership of one it binds, which the upsert then left alone.
+  return post.seen || placedPre;
 }
 
 /**
@@ -330,7 +634,13 @@ export function applyTerminalRecordOp(
 ): void {
   switch (op.op) {
     case 'session.upsert':
-      if (isDrawerOwnedTerminal(op.session))
+      // Past the new-ID bound only an imported terminal is named (CAN-8025):
+      // it is updated, never created.
+      if (
+        isDrawerOwnedTerminal(op.session) &&
+        (fitsWorkerTerminalId(op.session.id) ||
+          recordEntry(record, op.session.id) !== undefined)
+      )
         upsertRecordSession(record, op.session);
       return;
     case 'output.append': {

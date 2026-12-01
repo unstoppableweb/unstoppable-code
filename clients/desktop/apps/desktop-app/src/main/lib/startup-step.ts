@@ -22,7 +22,7 @@ const STARTUP_MIGRATION_CONSOLE_MESSAGES = {
     'Failed to migrate automation run history:',
   'migration.claude_worker_modes': 'Failed to migrate Claude worker modes:',
   'migration.sidebar_remote_control':
-    'Failed to migrate sidebar Remote Control:',
+    'Failed to migrate sidebar Remote control:',
   'migration.sidebar_more_pages': 'Failed to migrate sidebar More pages:',
   'migration.local_memory_default': 'Failed to migrate local memory default:',
   'migration.sidebar_sort_default': 'Failed to migrate sidebar sort default:',

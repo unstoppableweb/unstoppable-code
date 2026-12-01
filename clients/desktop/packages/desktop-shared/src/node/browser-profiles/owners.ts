@@ -1,6 +1,11 @@
 import { BrowserProfileError } from '@canopy/desktop-shared/browser-profile-error';
 import { join } from 'node:path';
 import {
+  worktreeIdForSavedReference,
+  worktreeStorageKey,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { readWorktreeList } from '@canopy/core-runtime/node/workspace/read-formats';
+import {
   APP_ADVISOR_PROJECT_ID,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
@@ -71,28 +76,42 @@ async function ownersInWorkspace(
     if (allowMissing) return [];
     invalidRegistry();
   }
-  if (!isProfileRecord(value) || value.version !== 1) invalidRegistry();
-  const rows = entries ? value.entries : value.worktrees;
-  if (!Array.isArray(rows)) invalidRegistry();
-  return rows.map((row) => {
+  if (entries) {
     if (
-      !isProfileRecord(row) ||
-      !isProfileId(row.id) ||
-      typeof row.createdAt !== 'string' ||
-      !row.createdAt
+      !isProfileRecord(value) ||
+      value.version !== 1 ||
+      !Array.isArray(value.entries)
     )
       invalidRegistry();
-    const scope: BrowserTaskScope = advisor
-      ? { kind: 'app_advisor_work_entry', workEntryId: row.id }
-      : entries
-        ? {
+    return value.entries.map((row) => {
+      if (
+        !isProfileRecord(row) ||
+        !isProfileId(row.id) ||
+        typeof row.createdAt !== 'string' ||
+        !row.createdAt
+      )
+        invalidRegistry();
+      const scope: BrowserTaskScope = advisor
+        ? { kind: 'app_advisor_work_entry', workEntryId: row.id }
+        : {
             kind: 'cowork_work_entry',
             workspaceId: projectId,
             workEntryId: row.id,
-          }
-        : { kind: 'worktree', projectId, worktreeId: row.id };
-    return { scope, projectId, worktreeId: row.id, createdAt: row.createdAt };
-  });
+          };
+      return { scope, projectId, worktreeId: row.id, createdAt: row.createdAt };
+    });
+  }
+
+  const raw = JSON.stringify(value);
+  if (raw === undefined) invalidRegistry();
+  const list = readWorktreeList({ state: 'present', raw }, projectId);
+  if (list.authority !== 'ok' || !list.complete) invalidRegistry();
+  return list.worktrees.map((row) => ({
+    scope: { kind: 'worktree', projectId, worktreeId: row.uuid },
+    projectId,
+    worktreeId: row.uuid,
+    createdAt: row.createdAt,
+  }));
 }
 
 /** No lenient registry readers: corruption must not look like owner deletion. */
@@ -106,13 +125,14 @@ export async function resolveBrowserTaskOwner(
       'invalid_request',
       'Invalid browser task identity.',
     );
+  const currentWorktreeId = worktreeIdForSavedReference(projectId, worktreeId);
   const type = isBotProjectId(projectId)
     ? 'cowork'
     : (await workspaceRows(dataRoot)).find((row) => row.id === projectId)?.type;
   if (!type) return null;
   return (
     (await ownersInWorkspace(dataRoot, projectId, type)).find(
-      (owner) => owner.worktreeId === worktreeId,
+      (owner) => owner.worktreeId === currentWorktreeId,
     ) ?? null
   );
 }
@@ -139,7 +159,10 @@ export function legacyBrowserPartition(
   projectId: string,
   worktreeId: string,
 ): string {
-  return `persist:canopy-browser-${encodeURIComponent(projectId)}-${encodeURIComponent(worktreeId)}`;
+  // A legacy partition predates task profiles and is named by the worktree's
+  // ID of that time, which phase 06 keeps as its storage key.
+  const storageKey = worktreeStorageKey(projectId, worktreeId);
+  return `persist:canopy-browser-${encodeURIComponent(projectId)}-${encodeURIComponent(storageKey)}`;
 }
 
 /** Only inspect registries whose project prefix could alias the legacy locator. */

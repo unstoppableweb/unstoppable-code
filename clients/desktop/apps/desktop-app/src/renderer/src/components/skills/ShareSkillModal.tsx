@@ -40,6 +40,7 @@ import {
 } from '@/lib/sharedResourceErrors';
 import { canManagePublicLink } from '@/components/shared/share/canManagePublicLink';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
+import { sha256Hex } from '@/lib/sharing/content-hash';
 import {
   shareRepairBinding,
   skillShareRepairEligibility,
@@ -91,10 +92,11 @@ interface ShareSkillModalProps {
 }
 
 /**
- * Skill-specific wrapper over the desktop share dialog. The scope selector,
- * pickers, account gating, dependency review and result states are shared;
- * what makes a *skill* share a skill share is the raw-bytes upload and the
- * snapshot note. Sharing never removes the local skill.
+ * Skill-specific wrapper over the desktop share panel. General access,
+ * account gating, the Includes review and result states are shared; what
+ * makes a *skill* share a skill share is the raw-bytes upload, the snapshot
+ * note and the content hash that says whether the shared copy is behind.
+ * Sharing never removes the local skill.
  */
 export function ShareSkillModal({
   skill,
@@ -113,6 +115,10 @@ export function ShareSkillModal({
     null,
   );
   const [remoteLink, setRemoteLink] = useState<ShareDialogLink | null>(null);
+  // The hash of the local SKILL.md when the panel opened, to tell whether
+  // the shared copy is behind it (Changes not published).
+  const [localHash, setLocalHash] = useState<string | null>(null);
+  const hashRead = useRef(0);
   // The SKILL.md bytes the last analysis scanned. The share re-reads and
   // refuses to ship a package reviewed against different bytes.
   const analyzedRawSkill = useRef<string | null>(null);
@@ -131,6 +137,21 @@ export function ShareSkillModal({
         const detail = await window.skills.getShared(skill.remote.remoteId);
         assertCurrent?.();
         setRemoteDetail(detail);
+        // Best effort: without the local hash the panel still offers
+        // Publish update, it just can't say whether anything changed.
+        // A later load (another skill or account) makes this read stale.
+        const read = ++hashRead.current;
+        void window.skills
+          .readRawSkill(skillPath)
+          .then(sha256Hex)
+          .then(
+            (hash) => {
+              if (read === hashRead.current) setLocalHash(hash);
+            },
+            () => {
+              if (read === hashRead.current) setLocalHash(null);
+            },
+          );
         const refreshedLink = await skillLinks.linkFromDetail(detail);
 
         assertCurrent?.();
@@ -144,15 +165,24 @@ export function ShareSkillModal({
           : existingShareLoadFailure('skill', error);
       }
     },
-    [skill.remote?.accountId, skill.remote?.remoteId],
+    [skill.remote?.accountId, skill.remote?.remoteId, skillPath],
   );
 
   const existingShare = useMemo(
     (): ShareResourceExistingShare | undefined =>
       remoteDetail
-        ? deriveExistingShare({ ...remoteDetail, link: remoteLink })
+        ? deriveExistingShare({
+            ...remoteDetail,
+            link: remoteLink,
+            // The cloud hashes SKILL.md only, so a match can't vouch for
+            // supporting files: only a difference is reported, and Publish
+            // update stays offered otherwise.
+            ...(localHash !== null && localHash !== remoteDetail.contentHash
+              ? { unpublishedChanges: true }
+              : {}),
+          })
         : undefined,
-    [remoteDetail, remoteLink],
+    [localHash, remoteDetail, remoteLink],
   );
 
   const revokePublicLink = useCallback(
@@ -237,6 +267,7 @@ export function ShareSkillModal({
       // Build the share payload from the exact SKILL.md bytes: the server
       // hashes the raw bytes and the SHA-256 must round-trip identically.
       const outgoingRawSkill = await window.skills.readRawSkill(skillPath);
+      void sha256Hex(outgoingRawSkill).then(setLocalHash, () => undefined);
       // Taking a linked skill down to "Only me" with its stored text keeps the
       // cloud's package: committing it again would send nothing new, and
       // would refuse a skill stored before the secret check (CAN-7226).
@@ -460,6 +491,10 @@ export function ShareSkillModal({
       share={share}
       retryPublicLink={retryPublicLink}
       {...(canManagePublicLink(remoteDetail) ? { revokePublicLink } : {})}
+      unshareId={remoteDetail?.canDelete ? remoteDetail.id : null}
+      {...(onPublicLinkRemoved
+        ? { onStoppedSharing: onPublicLinkRemoved }
+        : {})}
       onClose={onClose}
       onOpenAccountSettings={onOpenAccountSettings}
       onCompleted={handleCompleted}

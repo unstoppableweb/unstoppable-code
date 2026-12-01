@@ -5,6 +5,7 @@ import {
   type RemoteControlProviderSetupState,
   type RemoteControlProviderSetupStatuses,
 } from '@canopy/protocol/remote-control/shell';
+import { peekAntigravitySignIn } from '../antigravity/account';
 import { isAntigravityHarnessEnabled } from '../antigravity/feature-flag';
 import { isCopilotHarnessEnabled } from '../copilot/feature-flag';
 import { isCursorHarnessEnabled } from '../cursor/feature-flag';
@@ -34,7 +35,7 @@ export interface ProviderSetupFacts {
   /** The managed runtime (or, for Antigravity, a verified copy) is present. */
   installed?: boolean;
   /** The person connected it, or has not turned it off. */
-  enabled?: boolean;
+  enabled?: boolean | 'unreadable';
 }
 
 const REFRESH_INTERVAL_MS = 60_000;
@@ -66,13 +67,16 @@ let primed = false;
 export function deriveProviderSetupState(input: {
   flagEnabled: boolean;
   available: boolean | undefined;
+  signInRequired?: boolean;
   facts: ProviderSetupFacts | undefined;
 }): RemoteControlProviderSetupState | undefined {
   if (!input.flagEnabled) return 'flag_off';
   if (input.facts?.supported === false) return 'unsupported_host';
+  if (input.facts?.enabled === 'unreadable') return 'unavailable';
   if (input.available === true) return 'ready';
   if (input.facts?.installed === false) return 'not_installed';
   if (input.facts?.enabled === false) return 'disabled';
+  if (input.signInRequired) return 'signed_out';
   if (input.available === false) return 'unavailable';
   return undefined;
 }
@@ -131,6 +135,8 @@ export function peekRemoteControlProviderSetup(
     const state = deriveProviderSetupState({
       flagEnabled: FLAGS[provider](),
       available: availability[provider],
+      signInRequired:
+        provider === 'antigravity' && peekAntigravitySignIn() === 'required',
       facts: facts.get(provider),
     });
     if (state) statuses[provider] = state;
@@ -139,16 +145,16 @@ export function peekRemoteControlProviderSetup(
 }
 
 async function readAntigravityFacts(): Promise<ProviderSetupFacts> {
-  const { antigravityRuntimeStatus, isAntigravityConnectionEnabled } =
+  const { antigravityRuntimeStatus, readAntigravityConnectionEnabled } =
     await import('../antigravity/connection');
   const [status, enabled] = await Promise.all([
     antigravityRuntimeStatus(),
-    isAntigravityConnectionEnabled(),
+    readAntigravityConnectionEnabled(),
   ]);
   return {
     supported: status.supported,
     installed: status.installed,
-    enabled,
+    enabled: enabled ?? 'unreadable',
   };
 }
 

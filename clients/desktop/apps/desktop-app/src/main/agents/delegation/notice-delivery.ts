@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import {
+  isSavedWorktreeReference,
+  worktreeIdForSavedReference,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
   buildDelegationNoticeMessage,
   type DelegationNotice,
 } from '@canopy/agent-actions';
@@ -289,10 +293,13 @@ export class DelegationNoticeDelivery {
       target.worktreeId,
       target.chatId,
     );
-    for (const key of Array.from(this.parentTreeKeys(rootKey)))
+    const parentKeys = this.parentTreeKeys(rootKey);
+    for (const key of Array.from(parentKeys)) {
       this.closingReasons.delete(key);
-    // Reattaching retries a root batch whose hand-off failed.
-    if (this.blockedParents.delete(rootKey)) this.pumpParent(rootKey);
+      // The current root and any saved-owner variants are live route keys.
+      if (key.startsWith('root:') && this.blockedParents.delete(key))
+        this.pumpParent(key);
+    }
     const candidates = new Map<string, DeliveryBatch[]>();
     for (const pending of this.store.pending()) {
       if (
@@ -1087,7 +1094,7 @@ export class DelegationNoticeDelivery {
       const outcome: GeneratedWatcherMessageDeliveryOutcome =
         await deliverGeneratedWatcherMessageToChat({
           projectId,
-          worktreeId,
+          worktreeId: worktreeIdForSavedReference(projectId, worktreeId),
           chatId,
           userMessageId: batch.batchId,
           text: batch.message.text,
@@ -1236,11 +1243,16 @@ export class DelegationNoticeDelivery {
       const records = Array.from(this.catalog.values()).filter(
         (record) =>
           record.parent.projectId === projectId &&
-          record.parent.worktreeId === worktreeId &&
+          isSavedWorktreeReference(
+            projectId,
+            worktreeId,
+            record.parent.worktreeId,
+          ) &&
           record.parent.chatId === chatId,
       );
       const childIds = new Set<string>();
       for (const record of records) {
+        keys.add(parentKeyForRecord(record));
         if (record.parentDelegationId) childIds.add(record.parentDelegationId);
         childIds.add(record.state.delegationId);
       }
@@ -1278,7 +1290,11 @@ export class DelegationNoticeDelivery {
   ): boolean {
     return (
       record.parent.projectId === target.projectId &&
-      record.parent.worktreeId === target.worktreeId &&
+      isSavedWorktreeReference(
+        target.projectId,
+        target.worktreeId,
+        record.parent.worktreeId,
+      ) &&
       record.parent.chatId === target.chatId
     );
   }
@@ -1303,7 +1319,11 @@ export class DelegationNoticeDelivery {
     if (directReason) return directReason;
     const { projectId, worktreeId, chatId } = entry.record.parent;
     return this.closingReasons.get(
-      delegationNoticeRootParentKey(projectId, worktreeId, chatId),
+      delegationNoticeRootParentKey(
+        projectId,
+        worktreeIdForSavedReference(projectId, worktreeId),
+        chatId,
+      ),
     );
   }
 

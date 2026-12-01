@@ -3,7 +3,7 @@ import {
   IPC_CHANNELS,
   isWorkspaceContext,
   type SetWorkspaceContextRequest,
-  type WorkspaceContextState,
+  type WorkspaceContextSnapshot,
 } from '@canopy/desktop-shared/types';
 import { validateId } from '../lib/validation';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
@@ -37,6 +37,10 @@ function parseSetRequest(value: unknown): SetWorkspaceContextRequest {
 
 export function registerWorkspaceContextHandlers(): void {
   const service = getWorkspaceContextService();
+  const snapshot = (): WorkspaceContextSnapshot => ({
+    ...service.getState(),
+    accountEpoch: service.accountEpoch(),
+  });
 
   service.subscribe((state) => {
     for (const window of BrowserWindow.getAllWindows()) {
@@ -50,16 +54,21 @@ export function registerWorkspaceContextHandlers(): void {
     }
   });
 
-  registerIpcHandler<[], WorkspaceContextState>(
+  registerIpcHandler<[], WorkspaceContextSnapshot>(
     IPC_CHANNELS.workspaceContextGet,
-    () => Promise.resolve(service.getState()),
+    async () => {
+      await service.whenIdle();
+      return snapshot();
+    },
   );
 
-  registerIpcHandler<[unknown], WorkspaceContextState>(
+  registerIpcHandler<[unknown], WorkspaceContextSnapshot>(
     IPC_CHANNELS.workspaceContextSet,
     async (_event, request) => {
       const parsed = parseSetRequest(request);
-      return service.setContext(parsed.context, parsed.expectedRevision);
+      await service.setContext(parsed.context, parsed.expectedRevision);
+      await service.whenIdle();
+      return snapshot();
     },
   );
 }

@@ -26,5 +26,6 @@ export type {
 } from '@canopy/protocol/suggestions';
 
 export * from './workflows-panel-client';
+export * from './bots-client';
 export * from './orchestrator-settings';
 export * from './unsupported-operation';

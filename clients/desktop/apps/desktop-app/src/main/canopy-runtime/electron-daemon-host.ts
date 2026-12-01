@@ -90,6 +90,7 @@ import {
   WORKER_TERMINAL_RECORD_LIFECYCLE_INSTRUCTION_DEFINITIONS,
   WORKER_TERMINAL_RECORD_QUERY_DEFINITIONS,
   WORKER_TERMINAL_SESSION_INSTRUCTION_DEFINITIONS,
+  WORKER_TERMINAL_EVENTS_STREAM_DEFINITIONS,
   WORKER_TERMINAL_STREAM_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -270,6 +271,8 @@ export const ELECTRON_DAEMON_DEFINITIONS = {
     'core.events.subscribe':
       CORE_TRANSPORT_STREAM_DEFINITIONS['core.events.subscribe'],
     ...WORKER_TERMINAL_STREAM_DEFINITIONS,
+    // Main's terminal status (CAN-8071); never on a renderer relay.
+    ...WORKER_TERMINAL_EVENTS_STREAM_DEFINITIONS,
     ...WORKER_SCRIPT_STREAM_DEFINITIONS,
     // The daemon's execution status for the resource monitor (CAN-5690);
     // a daemon without it refuses the stream and the monitor goes on alone.

@@ -33,7 +33,7 @@ async function taskIdentity(
   const task = await readProjectWorktree(projectId, taskId);
   if (!task) throw new DiscoveryError('not_found', 'Task was not found.');
   return JSON.stringify({
-    id: task.id,
+    id: task.uuid,
     createdAt: task.createdAt,
     branchName: task.branchName,
     label: task.label,

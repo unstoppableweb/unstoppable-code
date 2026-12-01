@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { seededWorktreeId } from './seeded-worktree-ids.mjs';
 
 export const SCOPE_RESIDENCY = Object.freeze({
   workspaceId: 'demo-ts-pnpm-vite',
@@ -16,6 +17,9 @@ const SCOPE_RESIDENCY_TIMESTAMP = Date.parse('2026-10-01T12:00:00.000Z');
 const SCOPE_RESIDENCY_TOOL_ROW_INTERVAL = 18;
 const SCOPE_RESIDENCY_TOOL_ROW_START = 8;
 const SCOPE_RESIDENCY_CREATED_AT = '2026-10-01T12:00:00.000Z';
+const SCOPE_RESIDENCY_WORKTREE_CREATED_AT_MS = Date.parse(
+  '2026-07-01T12:00:00.000Z',
+);
 
 // This is pinned by tests/performance/scope-residency-fixture.test.mjs.
 export const SCOPE_RESIDENCY_FIXTURE_DIGEST =
@@ -173,17 +177,28 @@ export function buildScopeResidencyFixture({
   }
 
   const digest = createHash('sha256');
-  const worktrees = worktreeIds.map((worktreeId) => {
+  const worktrees = worktreeIds.map((worktreeStorageKey, index) => {
+    const worktreeId = seededWorktreeId(
+      SCOPE_RESIDENCY.workspaceId,
+      worktreeStorageKey,
+      new Date(
+        SCOPE_RESIDENCY_WORKTREE_CREATED_AT_MS + (index + 1) * 1_000,
+      ).toISOString(),
+    );
     const chats = Array.from(
       { length: SCOPE_RESIDENCY.chatsPerWorktree },
       (_, chatIndex) => {
         const ordinal = chatIndex + 1;
-        const id = `scope-residency-${worktreeId}-chat-${String(ordinal).padStart(2, '0')}`;
-        const messages = buildScopeResidencyChatMessages(seed, worktreeId, id);
-        const renderMarker = `${SCOPE_RESIDENCY.renderMarkerPrefix} ${worktreeId} ${id} transcript rendered from canonical storage.`;
+        const id = `scope-residency-${worktreeStorageKey}-chat-${String(ordinal).padStart(2, '0')}`;
+        const messages = buildScopeResidencyChatMessages(
+          seed,
+          worktreeStorageKey,
+          id,
+        );
+        const renderMarker = `${SCOPE_RESIDENCY.renderMarkerPrefix} ${worktreeStorageKey} ${id} transcript rendered from canonical storage.`;
         return {
           id,
-          title: `Scope residency ${worktreeId} chat ${String(ordinal).padStart(2, '0')}`,
+          title: `Scope residency ${worktreeStorageKey} chat ${String(ordinal).padStart(2, '0')}`,
           renderMarker,
           messages,
         };
@@ -191,12 +206,13 @@ export function buildScopeResidencyFixture({
     );
     digest.update(
       JSON.stringify({
-        worktreeId,
+        worktreeId: worktreeStorageKey,
         chats: chats.map(({ id, messages }) => ({ id, messages })),
       }),
     );
     return {
       worktreeId,
+      storageKey: worktreeStorageKey,
       activeChatId: chats[0].id,
       chats,
     };
@@ -251,7 +267,7 @@ export async function seedScopeResidencyFixture(
   );
 
   for (const worktree of fixture.worktrees) {
-    const storage = new ChatStorageV2(workspaceRoot, worktree.worktreeId);
+    const storage = new ChatStorageV2(workspaceRoot, worktree.storageKey);
     await storage.migrate(async () => ({
       revision: 1,
       index: {
@@ -289,15 +305,18 @@ export async function seedScopeResidencyFixture(
   return {
     workspaceId: SCOPE_RESIDENCY.workspaceId,
     seed: fixture.seed,
-    worktrees: fixture.worktrees.map(({ worktreeId, activeChatId, chats }) => ({
-      worktreeId,
-      activeChatId,
-      chats: chats.map(({ id, title, renderMarker }) => ({
-        id,
-        title,
-        renderMarker,
-      })),
-    })),
+    worktrees: fixture.worktrees.map(
+      ({ worktreeId, storageKey, activeChatId, chats }) => ({
+        worktreeId,
+        storageKey,
+        activeChatId,
+        chats: chats.map(({ id, title, renderMarker }) => ({
+          id,
+          title,
+          renderMarker,
+        })),
+      }),
+    ),
     dimensions: fixture.dimensions,
     fixtureDigest: fixture.fixtureDigest,
   };

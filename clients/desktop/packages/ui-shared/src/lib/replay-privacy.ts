@@ -18,3 +18,10 @@ export const REPLAY_BLOCK_CLASS = 'ph-no-capture';
  * never on the row, tab, or button around it, or around a field whose
  * placeholder is conversation content. */
 export const REPLAY_MASK_CLASS = 'ph-mask';
+
+/** Autocapture opt-out. PostHog's click autocapture skips an element carrying
+ * this class, and everything inside it, so its text (`$el_text`) and
+ * attributes are never sent; session replay ignores the class. Put it on a
+ * container whose buttons hold user-authored names, where `REPLAY_MASK_CLASS`
+ * on the name hides it from recordings but not from the click it is in. */
+export const AUTOCAPTURE_IGNORE_CLASS = 'ph-sensitive';

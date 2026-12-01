@@ -11,7 +11,10 @@ declare global {
 
 export function createInstalledItemsAPI(): InstalledItemsAPI {
   return {
-    listStatus: () => ipcRenderer.invoke(INSTALLED_ITEM_CHANNELS.LIST_STATUS),
+    listStatus: (request) =>
+      request === undefined
+        ? ipcRenderer.invoke(INSTALLED_ITEM_CHANNELS.LIST_STATUS)
+        : ipcRenderer.invoke(INSTALLED_ITEM_CHANNELS.LIST_STATUS, request),
     setStatus: (request) =>
       ipcRenderer.invoke(INSTALLED_ITEM_CHANNELS.SET_STATUS, request),
     uninstall: (request) =>

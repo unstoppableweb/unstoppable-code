@@ -40,6 +40,7 @@ import {
   version,
 } from 'node:os';
 import {
+  basename,
   dirname,
   join,
   posix,
@@ -71,6 +72,7 @@ import {
   type FeedbackPrepareRequest,
   type FeedbackPrepareResponse,
   type FeedbackWorkspaceSelection,
+  type LocalMemoryScopeRequest,
 } from '@canopy/desktop-shared/types';
 import type {
   AgentAuditEntry,
@@ -109,6 +111,7 @@ import {
   preferencesReadPaths,
   w5RecordReadPaths,
 } from '../lib/paths';
+import { worktreeSavedReferences } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { listWorkEntryIds } from '../lib/cowork-work-entries';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
@@ -577,7 +580,7 @@ async function collectFeedbackFiles(
       resolveLocalMemoryScope(scope).dir,
     ).catch(() => null);
     builder.addGeneratedJson(
-      `memory-health/${scope.scope === 'user' ? 'user' : scope.workspaceId}.json`,
+      `memory-health/${memoryHealthFilename(scope)}.json`,
       { history: state?.history ?? [] },
     );
   }
@@ -618,6 +621,17 @@ async function collectFeedbackFiles(
     );
   }
   return { crashDumps };
+}
+
+function memoryHealthFilename(scope: LocalMemoryScopeRequest): string {
+  switch (scope.scope) {
+    case 'user':
+      return 'user';
+    case 'workspace':
+      return scope.workspaceId;
+    case 'bot':
+      return `bot-${scope.botId}`;
+  }
 }
 
 async function includeCoreDiagnostics(
@@ -1079,6 +1093,17 @@ async function includeWorktreePipelineDiagnostics(
   );
 }
 
+/** The owner IDs saved records may hold for the selected worktrees. */
+function savedWorktreeReferenceSet(
+  selection: FeedbackWorkspaceSelection,
+): Set<string> {
+  return new Set(
+    selection.worktreeIds.flatMap((worktreeId) =>
+      worktreeSavedReferences(selection.workspaceId, worktreeId),
+    ),
+  );
+}
+
 function buildSelectedWorktreeMap(
   selections: FeedbackWorkspaceSelection[],
 ): Map<string, Set<string>> {
@@ -1089,7 +1114,7 @@ function buildSelectedWorktreeMap(
     }
     selectedWorktrees.set(
       selection.workspaceId,
-      new Set(selection.worktreeIds),
+      savedWorktreeReferenceSet(selection),
     );
   }
   return selectedWorktrees;
@@ -1581,28 +1606,25 @@ async function includeWorktreeChatDetails(
       }
       selectedWorktrees.set(
         selection.workspaceId,
-        new Set(selection.worktreeIds),
+        savedWorktreeReferenceSet(selection),
       );
       await Promise.all(
         selection.worktreeIds.map(async (worktreeId) => {
-          await includeCanonicalChatDetails(
-            builder,
-            dirname(
-              dirname(
-                getWorkspaceChatTabsFilePath(selection.workspaceId, worktreeId),
-              ),
-            ),
+          const tabsFilePath = getWorkspaceChatTabsFilePath(
+            selection.workspaceId,
             worktreeId,
           );
+          await includeCanonicalChatDetails(
+            builder,
+            dirname(dirname(tabsFilePath)),
+            basename(tabsFilePath, '.json'),
+          );
+          // The manifest is keyed by the storage key the tabs file is named by.
           await addLegacyChatTabsIfCurrent(
             builder,
-            dirname(
-              dirname(
-                getWorkspaceChatTabsFilePath(selection.workspaceId, worktreeId),
-              ),
-            ),
-            worktreeId,
-            getWorkspaceChatTabsFilePath(selection.workspaceId, worktreeId),
+            dirname(dirname(tabsFilePath)),
+            basename(tabsFilePath, '.json'),
+            tabsFilePath,
           );
           await builder.addFileIfSafe(
             getWorktreeSummaryFilePath(selection.workspaceId, worktreeId),

@@ -33,17 +33,10 @@ export interface RetryState {
 export function useRetry(run: () => unknown): RetryState {
   const [retrying, setRetrying] = useState(false);
   const latest = useRef(0);
-  const mounted = useRef(true);
   const runRef = useRef(run);
   useEffect(() => {
     runRef.current = run;
   });
-  useEffect(() => {
-    mounted.current = true;
-    return (): void => {
-      mounted.current = false;
-    };
-  }, []);
 
   const retry = useCallback((): void => {
     const id = ++latest.current;
@@ -51,16 +44,19 @@ export function useRetry(run: () => unknown): RetryState {
     try {
       result = runRef.current();
     } catch {
-      if (mounted.current) setRetrying(false);
+      setRetrying(false);
       return;
     }
     if (!isPromiseLike(result)) {
-      if (mounted.current) setRetrying(false);
+      setRetrying(false);
       return;
     }
     setRetrying(true);
+    // Whether or not the host is on screen: one kept mounted and hidden (a
+    // desktop Settings page) is shown again with this state, so a run that
+    // settled meanwhile must not leave the capsule spinning.
     const settle = (): void => {
-      if (mounted.current && latest.current === id) setRetrying(false);
+      if (latest.current === id) setRetrying(false);
     };
     Promise.resolve(result).then(settle, settle);
   }, []);

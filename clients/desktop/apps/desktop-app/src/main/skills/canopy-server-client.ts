@@ -38,6 +38,11 @@ import {
   assertResourceShareDestination,
   assertResourceShareTransition,
 } from '../lib/resource-share-context';
+import {
+  assertResourceAccountSnapshot,
+  resourceAccountSnapshot,
+} from '../lib/resource-context';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { assertShareScopeTarget } from '../lib/share-scope-target';
 import {
   ShareOperationError,
@@ -122,14 +127,11 @@ function sharedSkillQuery(request: ListSharedSkillsRequest): URLSearchParams {
   return query;
 }
 
-export async function getSharedSkill(
+async function readSharedSkill(
   skillId: string,
   credentialContext?: CanopyCloudCredentialContext,
 ): Promise<SharedSkillDetail> {
-  const snapshot = skillResourceContextEnabled()
-    ? await skillContextSnapshot()
-    : undefined;
-  const detail = await withPackageVersionNegotiation((version) =>
+  return withPackageVersionNegotiation((version) =>
     requestCanopyCloudJson<SharedSkillDetail>(
       `${API_PREFIX}/skills/${encodeURIComponent(skillId)}`,
       {
@@ -138,10 +140,32 @@ export async function getSharedSkill(
       },
     ),
   );
+}
+
+export async function getSharedSkill(
+  skillId: string,
+  credentialContext?: CanopyCloudCredentialContext,
+): Promise<SharedSkillDetail> {
+  const snapshot = skillResourceContextEnabled()
+    ? await skillContextSnapshot()
+    : undefined;
+  const detail = await readSharedSkill(skillId, credentialContext);
   if (snapshot !== undefined) {
     await assertSkillContext({ owner: detail.owner });
     await assertSkillContextSnapshot(snapshot);
   }
+  return detail;
+}
+
+export async function getSharedSkillForContext(
+  skillId: string,
+  context: WorkspaceContext,
+  credentialContext?: CanopyCloudCredentialContext,
+): Promise<SharedSkillDetail> {
+  const snapshot = await resourceAccountSnapshot();
+  const detail = await readSharedSkill(skillId, credentialContext);
+  await assertSkillContext({ owner: detail.owner }, undefined, context);
+  await assertResourceAccountSnapshot(snapshot);
   return detail;
 }
 

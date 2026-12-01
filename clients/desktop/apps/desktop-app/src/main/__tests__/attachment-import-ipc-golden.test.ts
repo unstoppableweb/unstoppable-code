@@ -102,7 +102,11 @@ jest.mock('../shared-containers/publish/scheduler', () => ({
 
 import { registerWorktreeAttachmentHandlers } from '../ipc/worktree-attachments';
 import { registerWorkspaceItemHandlers } from '../ipc/workspace-items';
-import { registerWorkspaceTypes } from '../lib/workspace-registry';
+import {
+  beginWorkspaceRegistryRead,
+  publishWorkspaceRegistry,
+} from '../lib/workspace-registry';
+import { getWorkspacesRootDir } from '../lib/paths';
 import {
   createDesktopRuntime,
   type DesktopCanopyDispatcher,
@@ -150,6 +154,7 @@ const WORKSPACE_TYPES: ReadonlyArray<[string, WorkspaceType]> = [
   ['code-ws', 'single-repo'],
   ['multi-ws', 'multi-repo'],
   ['cowork-ws', 'cowork'],
+  [STANDALONE_CHAT_PROJECT_ID, 'cowork'],
 ];
 
 beforeAll(() => {
@@ -169,7 +174,15 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
-  registerWorkspaceTypes(new Map(WORKSPACE_TYPES));
+  publishWorkspaceRegistry(
+    beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+    new Map(WORKSPACE_TYPES),
+    new Map([
+      ['cowork-ws', null],
+      [STANDALONE_CHAT_PROJECT_ID, null],
+    ]),
+    { completeIndex: true },
+  );
   rmSync(dataDir, { recursive: true, force: true });
   rmSync(sourceDir, { recursive: true, force: true });
   mkdirSync(dataDir, { recursive: true });

@@ -1,3 +1,8 @@
+import {
+  capturedWorktreeIdForCheckoutName,
+  worktreeCheckoutNameOfRow,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { relative, sep } from 'node:path';
 import {
   assertWorkingDirectoryAvailable,
@@ -17,6 +22,7 @@ import {
 import { readWorkspaceWorktreesUnlocked } from './workspace-persistence';
 import { isCoworkWorkspace } from './workspace-registry';
 import { isWorkspaceTargetRemovalPending } from './workspace-target-exclusion';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 /**
  * The list names the worktree as a settled row. Never throws, so a served
@@ -34,7 +40,9 @@ async function isListedWorktree(
       list.authority !== 'absent'
     )
       return false;
-    const row = list.worktrees.find((entry) => entry.id === worktreeId);
+    const row = list.worktrees.find((entry) =>
+      isSavedReferenceOfWorktreeRow(entry, worktreeId),
+    );
     return !!row && row.setupPhase !== 'git-pending';
   } catch {
     return false;
@@ -79,6 +87,9 @@ export async function isWorktreeReadAvailable(
 ): Promise<boolean> {
   if (!(await isWorktreeObservationTarget(projectId, worktreeId))) return false;
   try {
+    const observed = resolveWorktreeTargetIds(projectId, worktreeId);
+    if (!observed) return false;
+    await guardBotEntry(observed.projectId, cwd ? [cwd] : []);
     await assertWorkingDirectoryAvailable(
       cwd ?? resolveWorktreeCwd(projectId, worktreeId),
     );
@@ -90,6 +101,44 @@ export async function isWorktreeReadAvailable(
   } catch {
     return false;
   }
+}
+
+/**
+ * The worktree whose checkout folder is `checkoutName`. The folder is named
+ * after the display name, so it is not an ID: the captured keys of a worktree
+ * being created or cleaned up, then the one listed row with that name. A name
+ * that matches neither resolves to itself, as a legacy row's folder does.
+ */
+async function worktreeIdForCheckoutName(
+  projectId: string,
+  checkoutName: string,
+): Promise<string> {
+  const captured = capturedWorktreeIdForCheckoutName(projectId, checkoutName);
+  if (captured !== undefined) return captured;
+  return readThroughDesktopW5Cache(
+    w5WorkspaceFileRequest('worktrees', projectId),
+    () => listedWorktreeIdForCheckoutName(projectId, checkoutName),
+    // No listed match reads again, as a served refusal does above.
+    { acceptServed: (worktreeId) => worktreeId !== checkoutName },
+  );
+}
+
+async function listedWorktreeIdForCheckoutName(
+  projectId: string,
+  checkoutName: string,
+): Promise<string> {
+  try {
+    const rows = (
+      await readWorkspaceWorktreesUnlocked(projectId)
+    ).worktrees.filter(
+      (row) => worktreeCheckoutNameOfRow(row) === checkoutName,
+    );
+    const [row] = rows;
+    if (rows.length === 1 && row) return row.uuid;
+  } catch {
+    // The availability check that follows refuses an unreadable list.
+  }
+  return checkoutName;
 }
 
 /** Path-only background reads retain retirement admission across their awaits. */
@@ -105,9 +154,10 @@ export async function withGitReadPath<T>(
     parts[1] &&
     parts[3]
   ) {
-    if (!(await isWorktreeReadAvailable(parts[1], parts[3], cwd)))
+    const worktreeId = await worktreeIdForCheckoutName(parts[1], parts[3]);
+    if (!(await isWorktreeReadAvailable(parts[1], worktreeId, cwd)))
       return unavailable;
-    return withWorktreeGitRead(parts[1], parts[3], unavailable, read);
+    return withWorktreeGitRead(parts[1], worktreeId, unavailable, read);
   }
   try {
     await assertWorkingDirectoryAvailable(cwd);

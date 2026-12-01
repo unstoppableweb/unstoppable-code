@@ -17,7 +17,12 @@ const RANGE_OPTIONS: ReadonlyArray<{ ms: number; label: string }> = [
  * paid from their own AI Credits. The range picker sits inside the card so it
  * hides with the card when the feature is off for them.
  */
-export function ProfileRoutingBacktestSection(): JSX.Element {
+export function ProfileRoutingBacktestSection({
+  variant = 'card',
+}: {
+  /** `inset` draws the estimate as a settings group, under a section title. */
+  readonly variant?: 'card' | 'inset';
+} = {}): JSX.Element {
   const [rangeMs, setRangeMs] = useState(RANGE_OPTIONS[1].ms);
   const rangeLabelId = useId();
   const rangeLabel =
@@ -28,12 +33,13 @@ export function ProfileRoutingBacktestSection(): JSX.Element {
       data-testid="profile-routing-backtest-section"
     >
       <RoutingBacktestCard
+        variant={variant}
         subject={{ kind: 'user' }}
         rangeMs={rangeMs}
         rangeLabel={rangeLabel}
         billingHref="/account/billing"
         controls={
-          <span className="flex items-center gap-2 text-xs fg-secondary">
+          <span className="flex items-center gap-3 text-xs fg-secondary">
             <span id={rangeLabelId}>Range</span>
             <SettingsSelect
               aria-labelledby={rangeLabelId}

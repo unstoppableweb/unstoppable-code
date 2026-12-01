@@ -28,6 +28,7 @@ import {
   type WorkerTerminalAttachItem,
   type WorkerTerminalCreateParams,
   type WorkerTerminalCreateResult,
+  type WorkerTerminalEventsItem,
 } from '@canopy/protocol/canopy-core';
 import type {
   TerminalEnvironment,
@@ -42,8 +43,17 @@ import { TerminalRecordAdmissionDeferred } from '../record-admission';
 import { terminalPersistenceStore } from '../persistence';
 
 let mockRecordCapability = false;
+/**
+ * The streams a record-capable daemon lists apart from its operations, as
+ * the real manifest does: a check of the wrong kind finds nothing (CAN-8072).
+ */
+const mockStreams: ReadonlySet<string> = new Set([
+  'worker.terminal.attach',
+  'worker.terminal.events',
+]);
 
 type Frame = { kind: 'item'; item: WorkerTerminalAttachItem };
+type EventsFrame = { kind: 'item'; item: WorkerTerminalEventsItem };
 
 interface RouteState {
   root: string;
@@ -60,6 +70,9 @@ interface RouteState {
   sinks: Map<string, (frame: Frame) => void>;
   /** Every attachment opened in the file, so teardown can end each terminal. */
   allSinks: Map<string, (frame: Frame) => void>;
+  /** Each stream opened and closed, as `open <operation>` or `close <terminal>`. */
+  streams: string[];
+  eventsSink: ((frame: EventsFrame) => void) | undefined;
   spawned: Array<{ file: string; env: TerminalEnvironment }>;
   /** Sessions handed to the persistence port. */
   registered: TerminalSession[];
@@ -79,6 +92,8 @@ const mockState: RouteState = {
   kills: [],
   sinks: new Map(),
   allSinks: new Map(),
+  streams: [],
+  eventsSink: undefined,
   spawned: [],
   registered: [],
   enhancedEnv: {},
@@ -224,7 +239,9 @@ jest.mock('../../canopy-runtime/electron-daemon-access', () => ({
         return {
           client: {
             manifest: {
-              has: (): boolean => mockRecordCapability,
+              has: (kind: string, name: string): boolean =>
+                mockRecordCapability &&
+                (kind === 'streams') === mockStreams.has(name),
               schemaRevisions: new Map([['worker.terminal.create', 2]]),
             },
             signal: new AbortController().signal,
@@ -276,15 +293,26 @@ jest.mock('../../canopy-runtime/electron-daemon-access', () => ({
                 throw new Error(`Unexpected operation: ${operation}`);
               }),
             openStream: jest.fn(
-              (_operation: string, params: { terminalId: string }) =>
-                Promise.resolve({
-                  onFrame: (sink: (frame: Frame) => void): (() => void) => {
-                    mockState.sinks.set(params.terminalId, sink);
-                    mockState.allSinks.set(params.terminalId, sink);
+              (operation: string, params: { terminalId?: string }) => {
+                mockState.streams.push(`open ${operation}`);
+                const { terminalId } = params;
+                return Promise.resolve({
+                  onFrame: (
+                    sink: (frame: Frame | EventsFrame) => void,
+                  ): (() => void) => {
+                    if (terminalId === undefined) mockState.eventsSink = sink;
+                    else {
+                      mockState.sinks.set(terminalId, sink);
+                      mockState.allSinks.set(terminalId, sink);
+                    }
                     return (): void => undefined;
                   },
-                  close: (): void => undefined,
-                }),
+                  close: (): void => {
+                    if (terminalId !== undefined)
+                      mockState.streams.push(`close ${terminalId}`);
+                  },
+                });
+              },
             ),
           },
         };
@@ -407,6 +435,8 @@ beforeEach(() => {
   mockState.writes = [];
   mockState.kills = [];
   mockState.sinks.clear();
+  mockState.streams = [];
+  mockState.eventsSink = undefined;
   mockState.spawned = [];
   mockState.registered = [];
   mockState.enhancedEnv = { PATH: '/usr/bin:/bin' };
@@ -725,6 +755,89 @@ describe('Claude terminals on the daemon terminal route (CAN-5097)', () => {
       signal: TERMINAL_CANOPY_MANAGED_CLEANUP_SIGNAL,
       kind: 'claude-code',
     });
+  });
+
+  it("the route's events adapter opens worker.terminal.events as a stream, and main then holds no attachment (CAN-8072)", async () => {
+    // Every earlier case's terminal ends, so the next mirror asks its session.
+    for (const [terminalId, sink] of mockState.allSinks)
+      sink(exitItem(terminalId));
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    await flush();
+    expect(getDaemonTerminals().count()).toBe(0);
+    mockState.streams = [];
+    mockRecordCapability = true;
+    const recordClient = jest
+      .spyOn(terminalPersistenceStore, 'recordClientFor')
+      .mockResolvedValue({
+        projectId: 'project',
+        worktreeId: 'task',
+        legacyLayout: 'workspaces',
+        incarnation: null,
+      });
+    try {
+      const session = await spawnPlacedManagedTerminal(request());
+      await flush();
+      expect(mockState.streams).toEqual([
+        'open worker.terminal.events',
+        'open worker.terminal.attach',
+      ]);
+      const events$ = mockState.eventsSink;
+      if (!events$) throw new Error('No events stream');
+      events$({
+        kind: 'item',
+        item: {
+          type: 'snapshot',
+          terminals: [
+            {
+              terminalId: session.id,
+              scope: { workspaceId: 'project', worktreeId: 'task' },
+              kind: 'managed',
+              running: true,
+              processName: 'claude',
+              outputOffset: 0,
+              createdAt: 1,
+            },
+          ],
+          recentExits: [],
+          revision: 1,
+        },
+      });
+      await flush();
+      expect(
+        events.flatMap((event) =>
+          event.type === 'runningChanged' ? [event.payload] : [],
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          terminalId: session.id,
+          running: true,
+          processName: 'claude',
+        }),
+      ]);
+      // No remote session listens and no window asked to be relayed it.
+      expect(mockState.streams.at(-1)).toBe(`close ${session.id}`);
+      events$({
+        kind: 'item',
+        item: {
+          type: 'exit',
+          terminalId: session.id,
+          scope: { workspaceId: 'project', worktreeId: 'task' },
+          exitCode: 0,
+          signal: null,
+          outputOffset: 0,
+          confirmed: true,
+        },
+      });
+      await flush();
+      expect(
+        events.filter(
+          (event) =>
+            event.type === 'exit' && event.payload.terminalId === session.id,
+        ),
+      ).toHaveLength(1);
+    } finally {
+      recordClient.mockRestore();
+    }
   });
 
   it('no log line carries the integration token', () => {

@@ -1,0 +1,149 @@
+import { useMemo } from 'react';
+import { create } from 'zustand';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import {
+  deriveBotProposalCardModel,
+  readBotProposalToolCall,
+} from '@canopy/ui-shared/components/bots';
+import type { BotProposalView } from '@canopy/desktop-shared/lib/bot-proposals';
+import { brand } from '@/lib/brand';
+import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
+import type { KeepsOwnRow } from './tool-step-groups';
+
+/**
+ * Keeps a Bot proposal that waits for an answer on its own row when its
+ * turn folds (CAN-8163), the way an answered question or a sign-in recovery
+ * stays in view. The fact comes only from what each proposal card read from
+ * main's record (`BotProposalToolCard`); nothing else fetches proposals.
+ *
+ * By chat, then by proposal ID: true when the chat's card last read a
+ * proposal that offered Create Bot, Apply changes or Try again; false when
+ * it offered none (answered, expired, refused for good, or not this chat's
+ * or this computer's proposal). A read counts only for the chat whose card
+ * made it: a fork's copy of the call reads nothing and folds in the fork
+ * alone. A proposal no card in the chat has read in this window is absent.
+ */
+const useBotProposalReads = create<{
+  byChat: Readonly<Record<string, Readonly<Record<string, boolean>>>>;
+}>(() => ({ byChat: {} }));
+
+const NO_READS: Readonly<Record<string, boolean>> = {};
+
+/**
+ * Whether the card for a proposal read from main's record offers Create Bot,
+ * Apply changes or Try again: open, open after a refusal another click can
+ * get past, or an interrupted accept. Answered, expired, archived and
+ * refused-for-good proposals (only Not now left) wait for nothing.
+ */
+export function botProposalWaitsForAnswer(
+  view: BotProposalView | null,
+  nowMs: number,
+): boolean {
+  return (
+    view !== null &&
+    deriveBotProposalCardModel(
+      view,
+      { pending: null, error: null },
+      nowMs,
+    ).actions.some((action) => action.answer === 'accept')
+  );
+}
+
+/** Records what a proposal card in a chat read from main's record. */
+export function noteBotProposalRead(
+  chatId: string,
+  proposalId: string,
+  waits: boolean,
+): void {
+  const { byChat } = useBotProposalReads.getState();
+  const reads = byChat[chatId] ?? NO_READS;
+  if (reads[proposalId] === waits) return;
+  // Only this chat's entry is replaced, so other chats keep their rule.
+  useBotProposalReads.setState({
+    byChat: { ...byChat, [chatId]: { ...reads, [proposalId]: waits } },
+  });
+}
+
+/** What the proposal cards in a chat read, by proposal ID. */
+export function botProposalReadsOf(
+  chatId: string,
+): Readonly<Record<string, boolean>> {
+  return useBotProposalReads.getState().byChat[chatId] ?? NO_READS;
+}
+
+/**
+ * A proposal card's one read of main's record (CAN-8133), and what it
+ * records for its chat's fold.
+ */
+export async function readBotProposalCard(
+  card: {
+    chatId: string | undefined;
+    localChat: string | undefined;
+    proposalId: string;
+  },
+  get: (request: {
+    chatId: string;
+    proposalId: string;
+  }) => Promise<BotProposalView | null>,
+  now: () => number,
+): Promise<BotProposalView | null> {
+  const { chatId, localChat, proposalId } = card;
+  if (localChat === undefined) {
+    // Another computer's chat shows no card, so its row folds in that chat.
+    // A view with no chat (a transcript viewer) folds as before; it records
+    // nothing.
+    if (chatId !== undefined) noteBotProposalRead(chatId, proposalId, false);
+    return null;
+  }
+  // A failed read throws and records nothing: the row keeps what the last
+  // read said (or stays, unread), and the card reads again when it mounts.
+  const view = await get({ chatId: localChat, proposalId });
+  noteBotProposalRead(
+    localChat,
+    proposalId,
+    botProposalWaitsForAnswer(view, now()),
+  );
+  return view;
+}
+
+/**
+ * A bots.propose call keeps its own row unless its card read a proposal that
+ * waits for nothing. One no card has read yet keeps it too, so its card can
+ * mount and read the record (a reopened chat or an app restart).
+ */
+export function botProposalKeepsOwnRow(
+  waits: Readonly<Record<string, boolean>>,
+  trustedMcpNamespace: string,
+): KeepsOwnRow {
+  return (block) => {
+    const proposalId = readBotProposalToolCall(
+      block.toolName,
+      block.input,
+      block.result,
+      trustedMcpNamespace,
+    );
+    return proposalId !== null && waits[proposalId] !== false;
+  };
+}
+
+/**
+ * The rule for a chat's proposal rows, from its own cards' reads; undefined
+ * with Bots off or for a view with no chat (no change).
+ */
+export function useBotProposalRows(
+  chatId: string | undefined,
+): KeepsOwnRow | undefined {
+  const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  // The chat's own entry: a read in another chat keeps it, so this chat's
+  // rule and its split messages stay as they were.
+  const reads = useBotProposalReads((state) =>
+    chatId === undefined ? NO_READS : (state.byChat[chatId] ?? NO_READS),
+  );
+  return useMemo(
+    () =>
+      botsEnabled && chatId !== undefined
+        ? botProposalKeepsOwnRow(reads, brand.tools.namespace)
+        : undefined,
+    [botsEnabled, chatId, reads],
+  );
+}

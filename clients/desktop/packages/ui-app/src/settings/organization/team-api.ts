@@ -588,6 +588,23 @@ export async function updateAllowExternalContainerSharing(
 }
 
 /**
+ * Whether members may turn on public links for this organization's shared
+ * artifacts (CAN-8018). Turning it off pauses existing public links.
+ */
+export async function updateAllowPublicArtifactSharing(
+  client: AccountOrganizationSettingsClient,
+  orgId: string,
+  allowPublicArtifactSharing: boolean,
+): Promise<OrganizationConfigDetail> {
+  return settle(() =>
+    client.write('organization.settings.policies.update', {
+      organizationId: orgId,
+      allowPublicArtifactSharing,
+    }),
+  );
+}
+
+/**
  * One page of the organization's external shares (CAN-3420). Owners and
  * Admins only; the server refuses Members.
  */

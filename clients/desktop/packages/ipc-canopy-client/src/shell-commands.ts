@@ -89,6 +89,8 @@ export interface ShellCommandDeps {
   readonly channels: ChannelClient;
   /** The controller's App Advisor surface, for Orchestrator questions. */
   readonly appAdvisorSurface: ChannelClient | null;
+  /** Whether the computer announced Bot targets; absent, the default Bot only. */
+  readonly botsSupport?: () => 'supported' | 'unsupported' | 'unknown';
   readonly randomId: () => string;
   readonly now: () => string;
   /**
@@ -636,6 +638,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
     now: deps.now,
     modelProvider,
     resolveReferences,
+    botsAnnounced: (): boolean => deps.botsSupport?.() === 'supported',
   });
 
   /**

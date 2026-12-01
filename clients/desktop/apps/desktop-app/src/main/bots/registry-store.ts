@@ -1,10 +1,12 @@
 import { isStorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
+import { randomUUID } from 'node:crypto';
 import { readFile, readdir, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
   APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
+  BOT_PRIMARY_CHAT_ALIAS,
   isBotId,
   isBotProjectId,
   type BotId,
@@ -14,6 +16,7 @@ import {
   BotGlyphSchema,
   BotNameSchema,
   BotRecordSchema,
+  type BotArchiveState,
   type BotPin,
   type BotRecord,
 } from '@canopy/protocol/canopy-core';
@@ -28,6 +31,25 @@ const MAX_RECEIPTS = 256;
 const RECEIPT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type BotRegistryOperation = 'create' | 'update' | 'pins.set' | 'delete';
+type BotRegistryMutation = BotRegistryOperation | 'primary.set' | 'archive.set';
+
+/** BOTS-56: a Bot's archive lifecycle; `active` is a record with no `archive`. */
+export type BotArchiveLifecycle = 'active' | BotArchiveState['state'];
+
+/** The lifecycle of `record` (see {@link BotArchiveLifecycle}). */
+export function botArchiveLifecycle(record: BotRecord): BotArchiveLifecycle {
+  return record.archive?.state ?? 'active';
+}
+
+const ARCHIVE_TRANSITIONS: ReadonlySet<string> = new Set([
+  'active>archiving',
+  'archiving>archived',
+  'archiving>active',
+  'archived>active',
+]);
+
+/** Primary revision of a custom Bot's first Primary chat; 0 means none yet. */
+export const FIRST_PRIMARY_REVISION = 1;
 
 export interface BotRegistryReceipt {
   scope: string;
@@ -54,7 +76,8 @@ export type BotRegistryFailure =
   | 'default_bot_protected'
   | 'experiment_off'
   | 'key_reused'
-  | 'storage_failed';
+  | 'storage_failed'
+  | 'archive_in_progress';
 
 export class BotRegistryError extends Error {
   /**
@@ -93,6 +116,12 @@ export interface BotUpdatePatch {
 
 export interface BotRegistryStore {
   load(): Promise<void>;
+  /**
+   * A load for reads that never changes the disk: no temporary-file cleanup
+   * and no quarantine. A corrupt or unreadable file exposes the default Bot
+   * only, in memory, and leaves the recovery to the next writer load.
+   */
+  loadForRead(): Promise<void>;
   snapshot(): readonly BotRecord[];
   create(
     input: BotCreateInput,
@@ -115,7 +144,44 @@ export interface BotRegistryStore {
     expectedRevision: number,
     receipt?: BotRegistryReceipt,
   ): Promise<BotRecord>;
+  /**
+   * Main-internal (no protocol operation): name a Bot's current Primary
+   * chat, the default Bot's included (BOTS-20). Increments `primaryRevision` and `revision`. Refused unless the
+   * stored `primaryRevision` equals `expectedPrimaryRevision`, so a handoff
+   * and a repair can never both win. Used by Primary provisioning to repair a
+   * Bot that has no Primary, and later by handoff (BOTS slice 12).
+   */
+  setPrimary(
+    botId: string,
+    expectedPrimaryRevision: number,
+    primaryChatId: string,
+    assertCanCommit?: () => void,
+  ): Promise<BotRecord>;
+  /**
+   * Main-internal (BOTS-56, no protocol operation of its own): move a custom
+   * Bot from `from` to `to` in its archive lifecycle, through the archive
+   * service only. Allowed: active->archiving, archiving->archived,
+   * archiving->active and archived->active. Refused with
+   * `archive_in_progress` unless the stored lifecycle is `from`, so two
+   * writers can never both win; the record revision is not an input, so an
+   * identity edit during an archive does not fail it.
+   */
+  setArchiveState(
+    botId: string,
+    from: BotArchiveLifecycle,
+    to: BotArchiveLifecycle,
+  ): Promise<BotRecord>;
+  /**
+   * Called after each durable commit (create, update, pins.set, delete,
+   * setPrimary, setArchiveState) with every stored record, deleted ones included; never before
+   * the write is durable, and not for a keyed replay that writes nothing. A
+   * listener error is logged and never changes the commit's outcome. Returns
+   * an unsubscribe function.
+   */
+  onCommitted(listener: BotRegistryCommitListener): () => void;
 }
+
+export type BotRegistryCommitListener = (bots: readonly BotRecord[]) => void;
 
 export interface BotRegistryFileSystem {
   readFile(filePath: string, encoding: 'utf8'): Promise<string>;
@@ -132,6 +198,8 @@ export interface BotRegistryStoreDependencies {
   log: (message: string, error: unknown) => void;
   fileSystem?: BotRegistryFileSystem;
   writeAtomically?: (filePath: string, contents: string) => Promise<void>;
+  /** ID of a new Primary chat tab; defaults to a random UUID, as for every tab. */
+  newChatId?: () => string;
 }
 
 let singleton: BotRegistryStore | null = null;
@@ -345,6 +413,20 @@ function parseUpdatePatch(value: unknown): ParsedUpdatePatch {
   return { fields, hasName, name };
 }
 
+/** A tab ID: never empty and never the host-resolved alias itself. */
+function parsePrimaryChatId(value: unknown): string {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > 128 ||
+    value === BOT_PRIMARY_CHAT_ALIAS ||
+    !/^[A-Za-z0-9_-]+$/.test(value)
+  ) {
+    throw new BotRegistryError('invalid_input');
+  }
+  return value;
+}
+
 function createDefaultBot(): BotRecord {
   return BotRecordSchema.parse({
     botId: APP_ADVISOR_BOT_ID,
@@ -364,14 +446,30 @@ function createDefaultBot(): BotRecord {
   });
 }
 
+/**
+ * The default Bot's Primary as stored, when it is consistent: no Primary at
+ * revision 0, or a named Primary at revision 1 or later (BOTS-20). Anything
+ * else is dropped, so the host names a fresh Primary; the tab it named keeps
+ * its data as an ordinary chat once the repair clears its role.
+ */
+function defaultBotPrimary(
+  record: BotRecord,
+): Pick<BotRecord, 'primaryChatId' | 'primaryRevision'> {
+  return record.primaryChatId !== null && record.primaryRevision >= 1
+    ? {
+        primaryChatId: record.primaryChatId,
+        primaryRevision: record.primaryRevision,
+      }
+    : { primaryChatId: null, primaryRevision: 0 };
+}
+
 function normalizeDefaultBot(record: BotRecord): BotRecord {
   const result = BotRecordSchema.safeParse({
     ...record,
     kind: 'default',
     name: ORCHESTRATOR_LABEL,
     createdAt: DEFAULT_TIMESTAMP,
-    primaryChatId: null,
-    primaryRevision: 0,
+    ...defaultBotPrimary(record),
     deletedAt: null,
   });
   return result.success ? result.data : createDefaultBot();
@@ -467,6 +565,30 @@ function parseRegistryFile(value: unknown): RegistryFileParseResult {
   return { kind: 'valid', records: withDefaultBot(records), receipts };
 }
 
+interface RegistryLoadState {
+  status: 'healthy-absent' | 'loaded' | 'unreadable' | 'unsupported';
+}
+
+interface BotRegistryLoadRead {
+  status: RegistryLoadState['status'];
+  record: BotRecord | null;
+}
+
+const registryLoadReaders = new WeakMap<
+  BotRegistryStore,
+  (botId: BotId) => Promise<BotRegistryLoadRead>
+>();
+
+export function readBotRegistryLoadState(
+  store: BotRegistryStore,
+  botId: BotId,
+): Promise<BotRegistryLoadRead> {
+  return (
+    registryLoadReaders.get(store)?.(botId) ??
+    Promise.resolve({ status: 'unreadable', record: null })
+  );
+}
+
 function cloneRecord(record: BotRecord): BotRecord {
   return structuredClone(record);
 }
@@ -488,13 +610,30 @@ export function createBotRegistryStore(
     (async (filePath: string, contents: string): Promise<void> =>
       writeFileAtomically(filePath, contents, { mode: 0o600, durable: true }));
   const nextBotId = createBotIdGenerator(dependencies.now);
+  const nextChatId = dependencies.newChatId ?? randomUUID;
 
   let records: BotRecord[] = [createDefaultBot()];
   let receipts: BotReceipt[] = [];
   let loaded = false;
+  // A read-only load never cleans or quarantines, so it does not count as a
+  // writer load: the first writer load after it still does the recovery.
+  let writerLoaded = false;
   let needsReload = false;
   let readOnly: 'retry' | 'permanent' | null = null;
+  let loadState: RegistryLoadState = { status: 'unreadable' };
   let queue: Promise<void> = Promise.resolve();
+  const commitListeners = new Set<BotRegistryCommitListener>();
+
+  function notifyCommitted(): void {
+    if (commitListeners.size === 0) return;
+    for (const listener of [...commitListeners]) {
+      try {
+        listener(records.map(cloneRecord));
+      } catch (error) {
+        log('A Bot registry commit listener failed', error);
+      }
+    }
+  }
 
   function log(message: string, error: unknown): void {
     try {
@@ -545,6 +684,7 @@ export function createBotRegistryStore(
     try {
       await fileSystem.rename(dependencies.filePath, quarantinePath);
       setDefaultState();
+      loadState = { status: 'healthy-absent' };
     } catch (error) {
       exposeDefaultOnly();
       loaded = true;
@@ -555,9 +695,11 @@ export function createBotRegistryStore(
   }
 
   async function loadIfNeeded(): Promise<void> {
-    if (readOnly === 'permanent') return;
-    if (loaded && !needsReload && readOnly !== 'retry') return;
+    if (writerLoaded && readOnly === 'permanent') return;
+    if (writerLoaded && loaded && !needsReload && readOnly !== 'retry') return;
     needsReload = false;
+    loadState = { status: 'unreadable' };
+    writerLoaded = true;
 
     await cleanOrphanTemporaryFiles();
 
@@ -567,6 +709,7 @@ export function createBotRegistryStore(
     } catch (error) {
       if (errorCode(error) === 'ENOENT') {
         setDefaultState();
+        loadState = { status: 'healthy-absent' };
         return;
       }
       exposeDefaultOnly();
@@ -591,6 +734,7 @@ export function createBotRegistryStore(
       loaded = true;
       needsReload = false;
       readOnly = 'permanent';
+      loadState = { status: 'unsupported' };
       log(
         'Bot registry uses a newer unsupported version',
         new Error('Unsupported registry version'),
@@ -607,6 +751,72 @@ export function createBotRegistryStore(
     loaded = true;
     needsReload = false;
     readOnly = null;
+    loadState = { status: 'loaded' };
+  }
+
+  // Reads (core.bots.list and .get) never change the disk. A corrupt file
+  // stays in place; this keeps the same in-memory state as a quarantine that
+  // could not rename (default Bot only, retry), so the next writer load
+  // quarantines it and removes abandoned temporary files. A read that
+  // clears the retry flags also sets loadState, because loadIfNeeded then
+  // returns early and would keep reporting an earlier failed load.
+  async function loadForReadIfNeeded(): Promise<void> {
+    if (readOnly === 'permanent') return;
+    if (loaded && !needsReload && readOnly !== 'retry') return;
+
+    let contents: string;
+    try {
+      contents = await fileSystem.readFile(dependencies.filePath, 'utf8');
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') {
+        setDefaultState();
+        loadState = { status: 'healthy-absent' };
+        return;
+      }
+      leaveForWriterRecovery('Could not read the Bot registry', error);
+      return;
+    }
+
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(contents);
+    } catch (error) {
+      leaveForWriterRecovery('Found a corrupt Bot registry', error);
+      return;
+    }
+
+    const parsed = parseRegistryFile(decoded);
+    if (parsed.kind === 'newer') {
+      exposeDefaultOnly();
+      loaded = true;
+      needsReload = false;
+      readOnly = 'permanent';
+      loadState = { status: 'unsupported' };
+      log(
+        'Bot registry uses a newer unsupported version',
+        new Error('Unsupported registry version'),
+      );
+      return;
+    }
+    if (parsed.kind === 'corrupt') {
+      leaveForWriterRecovery('Found a corrupt Bot registry', parsed.error);
+      return;
+    }
+
+    records = parsed.records;
+    receipts = parsed.receipts;
+    loaded = true;
+    needsReload = false;
+    readOnly = null;
+    loadState = { status: 'loaded' };
+  }
+
+  function leaveForWriterRecovery(message: string, cause: unknown): void {
+    exposeDefaultOnly();
+    loaded = true;
+    needsReload = true;
+    readOnly = 'retry';
+    log(message, cause);
   }
 
   async function cleanOrphanTemporaryFiles(): Promise<void> {
@@ -778,10 +988,13 @@ export function createBotRegistryStore(
     loaded = true;
     needsReload = false;
     readOnly = null;
+    loadState = { status: 'loaded' };
+    // Listeners run last, after every committed field (including load state).
+    notifyCommitted();
   }
 
   function mutate(
-    operationName: BotRegistryOperation,
+    operationName: BotRegistryMutation,
     receipt: BotRegistryReceipt | undefined,
     validate: () => void,
     operation: () => Promise<BotRecord>,
@@ -815,9 +1028,17 @@ export function createBotRegistryStore(
     });
   }
 
-  return {
-    load: (): Promise<void> => serialize(loadIfNeeded),
+  const load = (): Promise<void> => serialize(loadIfNeeded);
+  const store: BotRegistryStore = {
+    load,
+    loadForRead: (): Promise<void> => serialize(loadForReadIfNeeded),
     snapshot: (): readonly BotRecord[] => records.map(cloneRecord),
+    onCommitted: (listener: BotRegistryCommitListener): (() => void) => {
+      commitListeners.add(listener);
+      return (): void => {
+        commitListeners.delete(listener);
+      };
+    },
     create: (
       input: BotCreateInput,
       receipt?: BotRegistryReceipt,
@@ -841,6 +1062,13 @@ export function createBotRegistryStore(
           if (records.some((record) => record.botId === botId)) {
             throw new BotRegistryError('storage_failed');
           }
+          let primaryChatId: string;
+          try {
+            primaryChatId = parsePrimaryChatId(nextChatId());
+          } catch (error) {
+            log('Could not generate a Primary chat ID', error);
+            throw new BotRegistryError('storage_failed');
+          }
           const candidate: unknown = {
             botId,
             kind: 'custom',
@@ -851,11 +1079,12 @@ export function createBotRegistryStore(
               projectId,
               pinnedAt: timestamp,
             })),
-            showInSidebar:
-              parsedInput.showInSidebar ?? parsedInput.projectIds.length === 0,
+            // Every new Bot is listed in the Bots section; project pins only
+            // add a shortcut under each project (CAN-8300).
+            showInSidebar: parsedInput.showInSidebar ?? true,
             pinnedToTop: parsedInput.pinnedToTop ?? false,
-            primaryChatId: null,
-            primaryRevision: 0,
+            primaryChatId,
+            primaryRevision: FIRST_PRIMARY_REVISION,
             createdAt: timestamp,
             updatedAt: timestamp,
             revision: 1,
@@ -1039,9 +1268,114 @@ export function createBotRegistryStore(
           return cloneRecord(parsedRecord.data);
         },
       ),
+    setPrimary: (
+      botId: string,
+      expectedPrimaryRevision: number,
+      primaryChatId: string,
+      assertCanCommit?: () => void,
+    ): Promise<BotRecord> =>
+      mutate(
+        'primary.set',
+        undefined,
+        // BOTS-20: the default Bot names its Primary here too, under the
+        // same Bots gate and primary-revision fence as a custom Bot.
+        (): void => undefined,
+        async (): Promise<BotRecord> => {
+          const chatId = parsePrimaryChatId(primaryChatId);
+          const record = requireBot(botId);
+          requireRevision(expectedPrimaryRevision);
+          if (record.primaryRevision !== expectedPrimaryRevision) {
+            throw new BotRegistryError('revision_conflict');
+          }
+          const timestamp = currentTime();
+          const candidate: unknown = {
+            ...record,
+            primaryChatId: chatId,
+            primaryRevision: record.primaryRevision + 1,
+            updatedAt: updatedTimestamp(record, timestamp),
+            revision: record.revision + 1,
+          };
+          const parsedRecord = BotRecordSchema.safeParse(candidate);
+          if (!parsedRecord.success)
+            throw new BotRegistryError('invalid_input');
+          assertCanCommit?.();
+          await persist(
+            records.map((existing) =>
+              existing.botId === botId
+                ? parsedRecord.data
+                : cloneRecord(existing),
+            ),
+          );
+          return cloneRecord(parsedRecord.data);
+        },
+      ),
+    setArchiveState: (
+      botId: string,
+      from: BotArchiveLifecycle,
+      to: BotArchiveLifecycle,
+    ): Promise<BotRecord> =>
+      mutate(
+        'archive.set',
+        undefined,
+        (): void => {
+          if (botId === APP_ADVISOR_BOT_ID) {
+            throw new BotRegistryError('default_bot_protected');
+          }
+          if (!ARCHIVE_TRANSITIONS.has(`${from}>${to}`)) {
+            throw new BotRegistryError('invalid_input');
+          }
+        },
+        async (): Promise<BotRecord> => {
+          const record = requireBot(botId);
+          if (botArchiveLifecycle(record) !== from) {
+            throw new BotRegistryError('archive_in_progress');
+          }
+          const timestamp = currentTime();
+          const candidate: Record<string, unknown> = {
+            ...record,
+            updatedAt: updatedTimestamp(record, timestamp),
+            revision: record.revision + 1,
+          };
+          if (to === 'active') delete candidate.archive;
+          else candidate.archive = { state: to, since: timestamp };
+          const parsedRecord = BotRecordSchema.safeParse(candidate);
+          if (!parsedRecord.success)
+            throw new BotRegistryError('storage_failed');
+          await persist(
+            records.map((existing) =>
+              existing.botId === botId
+                ? parsedRecord.data
+                : cloneRecord(existing),
+            ),
+          );
+          return cloneRecord(parsedRecord.data);
+        },
+      ),
   };
+  registryLoadReaders.set(store, (botId) =>
+    serialize(async () => {
+      await loadIfNeeded();
+      const { status } = loadState;
+      if (status === 'unreadable' || status === 'unsupported') {
+        return { status, record: null };
+      }
+      const record = records.find((candidate) => candidate.botId === botId);
+      return {
+        status,
+        record: record === undefined ? null : cloneRecord(record),
+      };
+    }),
+  );
+  return store;
 }
 
 export function getBotRegistryStore(): BotRegistryStore {
   return (singleton ??= createBotRegistryStore(botRegistryHostDependencies()));
+}
+
+/** Post-commit seam of the main registry (see `BotRegistryStore.onCommitted`). */
+export function onBotRegistryCommitted(
+  listener: BotRegistryCommitListener,
+): () => void {
+  return getBotRegistryStore().onCommitted(listener);
 }

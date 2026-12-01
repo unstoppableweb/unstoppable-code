@@ -7,6 +7,7 @@ import {
   LedgerCommandReceiptSchema,
   LedgerEntrySchema,
   LedgerMutationSchema,
+  LedgerOpaqueIdSchema,
   LedgerSequenceSchema,
   LedgerTitleSchema,
   LedgerUuidSchema,
@@ -162,6 +163,7 @@ import type {
   LedgerBindScopeInput,
   LedgerBindScopeResult,
   LedgerFindGlobalScopeInput,
+  LedgerFindContainerScopesInput,
   LedgerFindScopeInput,
   LedgerGetEntryInput,
   LedgerHandBackEntryInput,
@@ -200,6 +202,36 @@ import type {
 } from './types';
 
 const SCOPE_SEQUENCE_TEXT = /^(0|[1-9][0-9]{0,15})$/;
+
+function lookupContainerItemIds(
+  container: LedgerContainer,
+  currentItemId: string,
+  worktreeSavedReferences: readonly string[] | undefined,
+): readonly string[] {
+  if (container.kind !== 'code_worktree') {
+    if (worktreeSavedReferences !== undefined) {
+      throw new LedgerStoreError('INVALID_INPUT', {
+        field: 'worktreeSavedReferences',
+      });
+    }
+    return [currentItemId];
+  }
+  if (worktreeSavedReferences === undefined) return [currentItemId];
+  const references = parseLedgerInput(
+    z.array(LedgerOpaqueIdSchema).min(1),
+    worktreeSavedReferences,
+    'worktreeSavedReferences',
+  );
+  if (
+    !references.includes(container.worktreeId) ||
+    new Set(references).size !== references.length
+  ) {
+    throw new LedgerStoreError('INVALID_INPUT', {
+      field: 'worktreeSavedReferences',
+    });
+  }
+  return references;
+}
 
 const LedgerEntryOutboxPayloadSchema = z.strictObject({
   entry: LedgerEntrySchema,
@@ -542,7 +574,10 @@ export class LedgerRepository {
   bindScope(input: LedgerBindScopeInput): LedgerBindScopeResult {
     return this.command('bindScope', (): LedgerBindScopeResult => {
       const binding = parseLedgerScopeBinding(input);
-      const existing = this.selectScopeByIdentity(binding);
+      const existing = this.selectScopeByIdentity(
+        binding,
+        input.worktreeSavedReferences,
+      );
       if (existing === null) {
         return { scope: this.insertScope(binding), created: true };
       }
@@ -562,6 +597,7 @@ export class LedgerRepository {
       (): LedgerScopeRecord | null =>
         this.selectScopeByIdentity(
           parseLedgerScopeIdentity(input.container, input.containerCreatedAt),
+          input.worktreeSavedReferences,
         )?.record ?? null,
     );
   }
@@ -589,7 +625,10 @@ export class LedgerRepository {
       }
       const scope = this.insertScope({
         ...binding,
-        containerCreatedAt: this.mintIncarnation(binding.columns),
+        containerCreatedAt: this.mintIncarnation(
+          binding.container,
+          binding.columns,
+        ),
       });
       this.prepare(LEDGER_SQL.insertGlobalBinding).run(
         binding.ownerKey,
@@ -636,11 +675,18 @@ export class LedgerRepository {
    * global container these are every account's global Ledger of that owner,
    * bound or not.
    */
-  findContainerScopes(container: LedgerContainer): LedgerScopeRecord[] {
+  findContainerScopes(
+    input: LedgerFindContainerScopesInput,
+  ): LedgerScopeRecord[] {
     return this.query((): LedgerScopeRecord[] => {
-      const columns = parseLedgerContainerColumns(container);
+      const columns = parseLedgerContainerColumns(input.container);
+      const itemIds = lookupContainerItemIds(
+        input.container,
+        columns.itemId,
+        input.worktreeSavedReferences,
+      );
       return this.prepare(LEDGER_SQL.listContainerScopes)
-        .all(columns.kind, columns.parentId, columns.itemId)
+        .all(columns.kind, columns.parentId, JSON.stringify(itemIds))
         .map((row) => scopeFromRow(row).record);
     });
   }
@@ -755,7 +801,10 @@ export class LedgerRepository {
       const scope = this.requireScope(rebinding.ledgerId);
       assertContainerLifecycle(scope);
       const from = scope.record.lifecycleState;
-      const occupant = this.selectScopeByIdentity(rebinding);
+      const occupant = this.selectScopeByIdentity(
+        rebinding,
+        input.worktreeSavedReferences,
+      );
       if (
         occupant?.ledgerId === scope.ledgerId &&
         isLedgerScopeWritable(from)
@@ -1520,15 +1569,27 @@ export class LedgerRepository {
   }
 
   private selectScopeByIdentity(
-    identity: Pick<LedgerScopeIdentity, 'columns' | 'containerCreatedAt'>,
+    identity: Pick<
+      LedgerScopeIdentity,
+      'container' | 'columns' | 'containerCreatedAt'
+    >,
+    worktreeSavedReferences?: readonly string[],
   ): LedgerScopeState | null {
-    const row = this.prepare(LEDGER_SQL.selectScopeByContainer).get(
-      identity.columns.kind,
-      identity.columns.parentId,
+    const itemIds = lookupContainerItemIds(
+      identity.container,
       identity.columns.itemId,
-      identity.containerCreatedAt,
+      worktreeSavedReferences,
     );
-    return row === undefined ? null : scopeFromRow(row);
+    for (const itemId of itemIds) {
+      const row = this.prepare(LEDGER_SQL.selectScopeByContainer).get(
+        identity.columns.kind,
+        identity.columns.parentId,
+        itemId,
+        identity.containerCreatedAt,
+      );
+      if (row !== undefined) return scopeFromRow(row);
+    }
+    return null;
   }
 
   /**
@@ -1561,11 +1622,15 @@ export class LedgerRepository {
    * first millisecond after it that is free when the clock repeated or went
    * back.
    */
-  private mintIncarnation(columns: LedgerScopeIdentity['columns']): string {
+  private mintIncarnation(
+    container: LedgerContainer,
+    columns: LedgerScopeIdentity['columns'],
+  ): string {
     let instantMs = this.now().getTime();
     let containerCreatedAt = toLedgerTimestamp(new Date(instantMs));
     while (
-      this.selectScopeByIdentity({ columns, containerCreatedAt }) !== null
+      this.selectScopeByIdentity({ container, columns, containerCreatedAt }) !==
+      null
     ) {
       instantMs += 1;
       containerCreatedAt = toLedgerTimestamp(new Date(instantMs));

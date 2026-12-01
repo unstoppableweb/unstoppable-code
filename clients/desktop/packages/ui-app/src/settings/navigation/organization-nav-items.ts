@@ -35,8 +35,6 @@ export interface TeamNavItem {
   readonly description: string;
   readonly icon: typeof FeedIcon;
   readonly href: (orgId: string) => string;
-  /** A "New" tag both rails draw after the label, for a recently added page. */
-  readonly tag?: 'new';
 }
 
 /**
@@ -102,7 +100,6 @@ export const TEAM_NAV_ITEMS: readonly TeamNavItem[] = [
       'Chat transcripts members share with this organization. Only owners can see this page.',
     icon: MessagesSquare,
     href: (id) => `/organization/${id}/transcripts`,
-    tag: 'new',
   },
   {
     key: 'settings',

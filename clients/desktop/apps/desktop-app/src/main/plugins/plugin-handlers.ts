@@ -444,10 +444,10 @@ async function companionInstallState(
   | undefined
 > {
   try {
-    const { installedItemService } =
+    const { listInstalledPluginRefs } =
       await import('../installed-items/installed-item-service');
-    const [snapshot, records] = await Promise.all([
-      installedItemService.listStatus(),
+    const [plugins, records] = await Promise.all([
+      listInstalledPluginRefs(),
       itemHarnessInstallStore.read(),
     ]);
     const linked = new Set(
@@ -465,17 +465,7 @@ async function companionInstallState(
       ),
     );
     const installed = [
-      ...snapshot.items.flatMap((entry) =>
-        entry.target.kind === 'plugin'
-          ? [
-              harnessInstallItemKey({
-                kind: 'plugin',
-                marketplaceId: entry.target.marketplaceId,
-                pluginName: entry.target.pluginName,
-              }),
-            ]
-          : [],
-      ),
+      ...plugins.map(harnessInstallItemKey),
       ...Object.keys(records),
     ];
     // A copy whose removal is still queued is claimed again, not taken for

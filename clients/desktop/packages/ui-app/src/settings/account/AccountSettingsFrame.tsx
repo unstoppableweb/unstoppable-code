@@ -14,20 +14,25 @@ import { AccountPageHeader } from './account-page-header';
  * Hosts render this one frame for every state of an account page (loading,
  * ready, failed), so the header never moves while the body changes. A host
  * notice about the page renders below the header.
+ *
+ * `titleHidden` keeps the title for assistive technology only, for a page
+ * that is one centered state and nothing else (desktop, signed out).
  */
 export function AccountSettingsFrame({
   children,
   before,
   after,
+  titleHidden = false,
 }: {
   children: ReactNode;
   before?: ReactNode;
   after?: ReactNode;
+  titleHidden?: boolean;
 }): JSX.Element {
   return (
     <SettingsPageColumn as="main">
       {before}
-      <AccountPageHeader />
+      <AccountPageHeader titleHidden={titleHidden} />
       <div
         className="flex w-full flex-1 flex-col gap-10"
         data-testid="account-settings-body"

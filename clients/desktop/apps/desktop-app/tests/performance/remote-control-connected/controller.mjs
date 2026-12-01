@@ -107,6 +107,7 @@ export async function prepareRemoteControlController({
   config,
   runtime,
   userDataDir,
+  chatTurn = null,
 }) {
   const { appKey, peerKeys } = await registerRemoteControlAccount(
     runtime,
@@ -116,6 +117,7 @@ export async function prepareRemoteControlController({
   return {
     config,
     runtime,
+    chatTurn,
     appKey,
     peerKeys,
     peers: [],
@@ -341,6 +343,7 @@ export async function connectRemoteControlController(session, { page }) {
         tasks: config.tasks,
         statusIntervalMs: config.statusIntervalMs,
         mockBaseUrl: PERFORMANCE_MOCK_BASE_URL,
+        chatTurn: session.chatTurn,
       }),
     ),
   );
@@ -637,6 +640,8 @@ export async function verifyRemoteControlCapture(session) {
             relayConnects: peer.relayConnects,
             refusedRequests: peer.refusedRequests,
             snapshotJsonBytes: peer.lastSnapshotJsonBytes,
+            // Task 1's chat (CAN-7934): what it served and played so far.
+            chat: peer.chat ?? null,
           }
         : null,
     };

@@ -13,9 +13,13 @@ import { WORKTREE_UNIT_LABEL_PLURAL } from '@canopy/protocol';
 import {
   ArchiveIcon,
   ArrowUpRight,
+  CheckIcon,
   EyeIcon,
   EyeOffIcon,
+  HistoryIcon,
   MoreHorizontalIcon,
+  PencilIcon,
+  PinIcon,
   RefreshIcon,
   TrashIcon,
   TrashPermanentlyIcon,
@@ -46,10 +50,17 @@ import { Tooltip } from '../primitives/Tooltip';
  * same page.
  */
 
-export type MoreWorktreeState = 'hidden' | 'archived' | 'deleted';
+/**
+ * `earlier`: live rows the sidebar's list cap leaves off (a chat project's
+ * older chats), listed here so the project keeps one More row.
+ */
+export type MoreWorktreeState = 'earlier' | 'hidden' | 'archived' | 'deleted';
 
 export type MoreWorktreeMenuIcon =
   | 'open'
+  | 'pin'
+  | 'rename'
+  | 'done'
   | 'unhide'
   | 'restore'
   | 'archive'
@@ -84,6 +95,17 @@ export interface MoreWorktreeItem {
   readonly branch?: string;
   readonly insertions?: number;
   readonly deletions?: number;
+  /**
+   * What the item cost, already formatted by a host that records cost (this
+   * page imports no cost code). Absent shows nothing.
+   */
+  readonly costLabel?: string;
+  /**
+   * How much disk the item uses, already formatted by a host that measures
+   * it (such as `At least 12 MB`, or `…` while measuring). Absent shows
+   * nothing.
+   */
+  readonly sizeLabel?: string;
   /** Short date the item reached its state, such as `Nov 10`. */
   readonly date: string;
   /** Deleted items: how long they can still be restored, such as `26 days to restore`. */
@@ -122,12 +144,14 @@ const SECTIONS: readonly {
   readonly state: MoreWorktreeState;
   readonly title: string;
 }[] = [
+  { state: 'earlier', title: 'Earlier' },
   { state: 'hidden', title: 'Hidden' },
   { state: 'archived', title: 'Archived' },
   { state: 'deleted', title: 'Deleted' },
 ];
 
 const STATE_ICON = {
+  earlier: HistoryIcon,
   hidden: EyeOffIcon,
   archived: ArchiveIcon,
   deleted: TrashIcon,
@@ -141,6 +165,9 @@ const CARD_CONTAINER_CLASS_NAME = '@container/more-card';
 
 const MENU_ICON = {
   open: ArrowUpRight,
+  pin: PinIcon,
+  rename: PencilIcon,
+  done: CheckIcon,
   unhide: EyeIcon,
   restore: RefreshIcon,
   archive: ArchiveIcon,
@@ -166,14 +193,19 @@ export function MoreWorktreesPage({
   initialTab = 'all',
   testIdPrefix = 'more-worktrees',
 }: MoreWorktreesPageProps): JSX.Element {
-  const [tab, setTab] = useState<MoreWorktreesTab>(initialTab);
+  const [chosenTab, setTab] = useState<MoreWorktreesTab>(initialTab);
   const [query, setQuery] = useState('');
   const needle = query.trim().toLowerCase();
   const counts = useMemo(() => {
-    const next = { hidden: 0, archived: 0, deleted: 0 };
+    const next = { earlier: 0, hidden: 0, archived: 0, deleted: 0 };
     for (const item of items ?? []) next[item.state] += 1;
     return next;
   }, [items]);
+  // The Earlier tab shows only while it has rows. Once the last one leaves
+  // (pinned, archived, deleted), the page falls back to All instead of
+  // staying filtered to a tab that is no longer offered.
+  const tab: MoreWorktreesTab =
+    chosenTab === 'earlier' && counts.earlier === 0 ? 'all' : chosenTab;
   const total = items?.length ?? 0;
   const visible = (items ?? []).filter(
     (item) => (tab === 'all' || item.state === tab) && matches(item, needle),
@@ -188,12 +220,22 @@ export function MoreWorktreesPage({
       <PageColumn width="content" as="main">
         <PageHeader
           title={
-            <>
-              More <span className={REPLAY_MASK_CLASS}>{projectName}</span>{' '}
-              {unitLabelPlural.toLowerCase()}
-            </>
+            // The Chats section is a project named for its rows: `More
+            // chats`, not `More Chats chats`.
+            projectName.toLowerCase() === unitLabelPlural.toLowerCase() ? (
+              <>More {unitLabelPlural.toLowerCase()}</>
+            ) : (
+              <>
+                More <span className={REPLAY_MASK_CLASS}>{projectName}</span>{' '}
+                {unitLabelPlural.toLowerCase()}
+              </>
+            )
           }
-          description={`${unitLabelPlural} you hid, archived or deleted.`}
+          description={
+            counts.earlier > 0
+              ? `Earlier ${unitLabelPlural.toLowerCase()}, and ${unitLabelPlural.toLowerCase()} you hid, archived or deleted.`
+              : `${unitLabelPlural} you hid, archived or deleted.`
+          }
           {...(actions === undefined ? {} : { actions })}
           tabs={
             <TabBar<MoreWorktreesTab>
@@ -202,6 +244,16 @@ export function MoreWorktreesPage({
               onChange={setTab}
               items={[
                 { id: 'all', label: 'All', count: total },
+                // Only chat projects have earlier rows; the tab shows then.
+                ...(counts.earlier > 0
+                  ? [
+                      {
+                        id: 'earlier' as const,
+                        label: 'Earlier',
+                        count: counts.earlier,
+                      },
+                    ]
+                  : []),
                 { id: 'hidden', label: 'Hidden', count: counts.hidden },
                 { id: 'archived', label: 'Archived', count: counts.archived },
                 { id: 'deleted', label: 'Deleted', count: counts.deleted },
@@ -258,6 +310,11 @@ export function MoreWorktreesPage({
                 (item) => item.state === state,
               );
               if (sectionItems.length === 0) return null;
+              // A section with no card menu keeps no room for one, so its
+              // actions sit at the cards' edge instead of beside a gap.
+              const reserveMenu = sectionItems.some(
+                (item) => (item.menuActions?.length ?? 0) > 0,
+              );
               return (
                 <Stack
                   key={state}
@@ -276,6 +333,7 @@ export function MoreWorktreesPage({
                       <MoreWorktreeCard
                         key={item.id}
                         item={item}
+                        reserveMenu={reserveMenu}
                         testIdPrefix={testIdPrefix}
                       />
                     ))}
@@ -292,9 +350,12 @@ export function MoreWorktreesPage({
 
 function MoreWorktreeCard({
   item,
+  reserveMenu = false,
   testIdPrefix,
 }: {
   readonly item: MoreWorktreeItem;
+  /** Another card in the list has a menu: keep its room on this one too. */
+  readonly reserveMenu?: boolean;
   readonly testIdPrefix: string;
 }): JSX.Element {
   const Icon = STATE_ICON[item.state];
@@ -361,7 +422,11 @@ function MoreWorktreeCard({
               {item.title}
             </span>
           </span>
-          {(item.branch !== undefined || hasChanges || item.note) && (
+          {(item.branch !== undefined ||
+            hasChanges ||
+            item.costLabel !== undefined ||
+            item.sizeLabel !== undefined ||
+            item.note !== undefined) && (
             <span className="flex min-w-0 items-center gap-1.5 text-xs fg-tertiary">
               {item.branch !== undefined && (
                 <span
@@ -375,6 +440,25 @@ function MoreWorktreeCard({
                 <span className="inline-flex shrink-0 gap-1.5 tabular-nums">
                   <span className="fg-success">+{insertions}</span>
                   <span className="fg-destructive">−{deletions}</span>
+                </span>
+              )}
+              {item.costLabel !== undefined && (
+                <span
+                  className="shrink-0 tabular-nums"
+                  data-testid={`${testIdPrefix}-cost-${item.id}`}
+                >
+                  <span className="sr-only">Cost </span>
+                  {item.costLabel}
+                </span>
+              )}
+              {item.sizeLabel !== undefined && (
+                <span
+                  className="shrink-0 tabular-nums"
+                  title="Measured footprint; retained Git objects may be shared"
+                  data-testid={`${testIdPrefix}-size-${item.id}`}
+                >
+                  <span className="sr-only">Disk usage </span>
+                  {item.sizeLabel}
                 </span>
               )}
               {item.note !== undefined && (
@@ -409,7 +493,11 @@ function MoreWorktreeCard({
             {item.progressLabel}
           </span>
           {busy ? null : (
-            <MoreWorktreeActions item={item} testIdPrefix={testIdPrefix} />
+            <MoreWorktreeActions
+              item={item}
+              reserveMenu={reserveMenu}
+              testIdPrefix={testIdPrefix}
+            />
           )}
         </span>
       </div>
@@ -419,9 +507,11 @@ function MoreWorktreeCard({
 
 function MoreWorktreeActions({
   item,
+  reserveMenu,
   testIdPrefix,
 }: {
   readonly item: MoreWorktreeItem;
+  readonly reserveMenu: boolean;
   readonly testIdPrefix: string;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
@@ -441,60 +531,70 @@ function MoreWorktreeActions({
           />
         )}
       </span>
-      {/* The label names a user-authored title: keep it out of session replay. */}
-      <span className={`flex ${REPLAY_MASK_CLASS}`}>
-        <Button
-          ref={triggerRef}
-          id={triggerId}
-          variant="ghost"
-          size="sm"
-          iconOnly
-          disabled={menuActions.length === 0}
-          aria-label={`More actions for ${item.title}`}
-          aria-haspopup="menu"
-          aria-expanded={open}
-          data-testid={`${testIdPrefix}-actions-${item.id}`}
-          onClick={(): void => setOpen((value) => !value)}
-        >
-          <MoreHorizontalIcon size="md" exactSize aria-hidden="true" />
-        </Button>
-      </span>
-      <Menu
-        open={open}
-        onOpenChange={setOpen}
-        anchorRef={triggerRef}
-        placement="bottom-right"
-        gap={MENU_GAP}
-        interaction="menu"
-        aria-labelledby={triggerId}
-        className="w-48"
-      >
-        <ActionMenuRowStyle>
-          {menuActions.map((action) => {
-            const ActionIcon = MENU_ICON[action.icon];
-            return [
-              action.separated === true ? (
-                <MenuDivider key={`${action.id}-divider`} />
-              ) : null,
-              <MenuItem
-                key={action.id}
-                {...(action.tone === undefined ? {} : { tone: action.tone })}
-                disabled={action.disabled}
-                data-testid={action.testId}
-                onClick={(): void => {
-                  setOpen(false);
-                  action.onSelect();
-                }}
-              >
-                <MenuItemIcon>
-                  <ActionIcon />
-                </MenuItemIcon>
-                {action.label}
-              </MenuItem>,
-            ];
-          })}
-        </ActionMenuRowStyle>
-      </Menu>
+      {menuActions.length > 0 ? (
+        <>
+          {/* The label names a user-authored title: keep it out of session
+              replay. */}
+          <span className={`flex ${REPLAY_MASK_CLASS}`}>
+            <Button
+              ref={triggerRef}
+              id={triggerId}
+              variant="ghost"
+              size="sm"
+              iconOnly
+              aria-label={`More actions for ${item.title}`}
+              aria-haspopup="menu"
+              aria-expanded={open}
+              data-testid={`${testIdPrefix}-actions-${item.id}`}
+              onClick={(): void => setOpen((value) => !value)}
+            >
+              <MoreHorizontalIcon size="md" exactSize aria-hidden="true" />
+            </Button>
+          </span>
+          <Menu
+            open={open}
+            onOpenChange={setOpen}
+            anchorRef={triggerRef}
+            placement="bottom-right"
+            gap={MENU_GAP}
+            interaction="menu"
+            aria-labelledby={triggerId}
+            className="w-48"
+          >
+            <ActionMenuRowStyle>
+              {menuActions.map((action) => {
+                const ActionIcon = MENU_ICON[action.icon];
+                return [
+                  action.separated === true ? (
+                    <MenuDivider key={`${action.id}-divider`} />
+                  ) : null,
+                  <MenuItem
+                    key={action.id}
+                    {...(action.tone === undefined
+                      ? {}
+                      : { tone: action.tone })}
+                    disabled={action.disabled}
+                    data-testid={action.testId}
+                    onClick={(): void => {
+                      setOpen(false);
+                      action.onSelect();
+                    }}
+                  >
+                    <MenuItemIcon>
+                      <ActionIcon />
+                    </MenuItemIcon>
+                    {action.label}
+                  </MenuItem>,
+                ];
+              })}
+            </ActionMenuRowStyle>
+          </Menu>
+        </>
+      ) : reserveMenu ? (
+        // No menu on this card, but its neighbours have one: the button's
+        // room, empty, keeps every card's primary action in one column.
+        <span className="size-7 shrink-0" aria-hidden="true" />
+      ) : null}
     </div>
   );
 }

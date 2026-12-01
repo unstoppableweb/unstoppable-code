@@ -19,6 +19,10 @@ import {
   type AgentDelegationTranscriptItem,
 } from '@canopy/protocol/delegation';
 import { randomUUID } from 'node:crypto';
+import {
+  worktreeIdForSavedReference,
+  worktreeSavedReferences,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { parseCursorReportedUsage } from '@canopy/agent-transcript/lib/cursor-usage';
 import type { PersistedChatTurnState } from '@canopy/agent-transcript/turn';
 import { isAssistantPatch } from '@canopy/agent-transcript/lib/assistant-snapshot';
@@ -58,6 +62,7 @@ import { CANOPY_AUTH_FAILURE_EVENT_TYPE } from '@canopy/protocol/auth-recovery';
 import {
   ChatTurnFailureEvidence,
   type ChatTurnFailure,
+  type ChatTurnFailureCode,
 } from './chat-turn-failure';
 import {
   CANOPY_ACCOUNT_PROXY_SWITCH_EVENT_TYPE,
@@ -135,6 +140,10 @@ import type {
 } from '../services/org-project-auto-conversion';
 import { createDesktopInstrumentationOperationKey } from '@canopy/desktop-instrumentation';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import {
+  botMemoryOriginForAuditEntry,
+  type BotMemoryOrigin,
+} from '../memory/local/bot-memory-remote';
 import { bucketEntries } from '@canopy/desktop-shared/lib/auditTimeBucket';
 import { getToolCategory } from '@canopy/desktop-shared/lib/turn-utils';
 import {
@@ -239,7 +248,6 @@ import {
   countPlanUsageEvent,
   defaultTokens,
   defaultToolCounts,
-  entryMatchesWorktree,
   getRetentionCutoffTime,
   isAuditFileInsideWindow,
   isRecord,
@@ -2382,23 +2390,23 @@ function mapAuditStatusToFailureReason(
 interface ChatTurnOperationContext {
   trigger: UsageInitiationSource;
   failure?: ChatTurnFailure;
+  failureCode?: ChatTurnFailureCode;
   subAgentFailure?: ChatTurnFailure;
 }
 
 /**
  * A failed turn always carries a category; an abandoned one only when a cause
  * was seen, so a plain cancel is not reported as a failure. A sub-agent
- * failure is reported on any outcome.
+ * failure is reported on any outcome. Only a failed turn carries a code.
  */
 function resolveChatTurnFailures(
   openEntry: OpenAuditEntry,
   status: AgentAuditStatus,
   error: string | undefined,
   options: { setupFailure?: boolean } | undefined,
-): { failure?: ChatTurnFailure; subAgentFailure?: ChatTurnFailure } {
-  const { failure, subAgentFailure } = (
-    openEntry.failureEvidence ?? new ChatTurnFailureEvidence()
-  ).classify({
+): Omit<ChatTurnOperationContext, 'trigger'> {
+  const evidence = openEntry.failureEvidence ?? new ChatTurnFailureEvidence();
+  const { failure, subAgentFailure } = evidence.classify({
     provider: openEntry.entry.provider,
     ...(error === undefined ? {} : { error }),
   });
@@ -2411,6 +2419,14 @@ function resolveChatTurnFailures(
           : undefined));
   return {
     ...(rootFailure ? { failure: rootFailure } : {}),
+    ...(status === 'failure'
+      ? {
+          failureCode: evidence.failureCode({
+            provider: openEntry.entry.provider,
+            ...(options?.setupFailure === true ? { setupFailure: true } : {}),
+          }),
+        }
+      : {}),
     ...(subAgentFailure ? { subAgentFailure } : {}),
   };
 }
@@ -2431,6 +2447,7 @@ function buildAuditOperationContext(
     ...(chatTurn?.subAgentFailure
       ? { sub_agent_failure_category: chatTurn.subAgentFailure.category }
       : {}),
+    ...(chatTurn?.failureCode ? { failure_code: chatTurn.failureCode } : {}),
     event_type: entry.eventType,
     provider: entry.provider,
     status,
@@ -2640,6 +2657,95 @@ function chatEntryMetadata(
     ...(entry.chatMode ? { chatMode: entry.chatMode } : {}),
     ...(entry.linkTarget ? { linkTarget: entry.linkTarget } : {}),
   };
+}
+
+/**
+ * The `chat:` session keys a saved entry of this chat may begin with, the
+ * current one first: an entry ID holds the worktree ID of when it was made.
+ */
+function savedChatKeys(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+): readonly string[] {
+  return worktreeSavedReferences(projectId, worktreeId).map(
+    (savedWorktreeId) => `chat:${projectId}/${savedWorktreeId}/${chatId}`,
+  );
+}
+
+/** `savedChatKeys` for a session key; any other key is only itself. */
+function savedChatKeysOfKey(key: string): readonly string[] {
+  const match = /^chat:([^/]+)\/([^/]+)\/(.+)$/.exec(key);
+  const [, projectId, worktreeId, chatId] = match ?? [];
+  return projectId && worktreeId && chatId
+    ? savedChatKeys(projectId, worktreeId, chatId)
+    : [key];
+}
+
+function startsWithSavedChatKey(
+  entry: AgentAuditEntry,
+  keys: readonly string[],
+): boolean {
+  return keys.some((key) => entry.id.startsWith(`${key}:`));
+}
+
+/**
+ * Matches a saved owner ID that names this worktree (see
+ * `worktreeSavedReferences`); with no worktree, an absent owner.
+ */
+function savedWorktreeOwnerMatcher(
+  projectId: string,
+  worktreeId: string | undefined,
+): (owner: string | undefined) => boolean {
+  if (worktreeId === undefined) return (owner) => owner === undefined;
+  const savedReferences = worktreeSavedReferences(projectId, worktreeId);
+  return (owner) => owner !== undefined && savedReferences.includes(owner);
+}
+
+/**
+ * An entry as the service publishes it: an owner saved under a worktree's
+ * older ID, and a worktree link target's, name the worktree by its current ID.
+ * The entry's own ID and transcript path keep their saved form.
+ */
+function withCurrentWorktreeOwner(entry: AgentAuditEntry): AgentAuditEntry {
+  const { projectId, worktreeId, linkTarget } = entry;
+  const currentWorktreeId =
+    projectId && worktreeId
+      ? worktreeIdForSavedReference(projectId, worktreeId)
+      : worktreeId;
+  const linkProjectId = linkTarget?.projectId ?? projectId;
+  const currentLinkWorktreeId =
+    linkTarget?.worktreeId &&
+    linkProjectId &&
+    (linkTarget.kind === 'worktree-chat' ||
+      linkTarget.kind === 'pipeline-editor')
+      ? worktreeIdForSavedReference(linkProjectId, linkTarget.worktreeId)
+      : linkTarget?.worktreeId;
+  if (
+    currentWorktreeId === worktreeId &&
+    currentLinkWorktreeId === linkTarget?.worktreeId
+  )
+    return entry;
+  return {
+    ...entry,
+    ...(currentWorktreeId ? { worktreeId: currentWorktreeId } : {}),
+    ...(linkTarget && currentLinkWorktreeId
+      ? { linkTarget: { ...linkTarget, worktreeId: currentLinkWorktreeId } }
+      : {}),
+  };
+}
+
+/** Matches a record of this worktree, saved under its ID or an older one. */
+function savedWorktreeRecordMatcher(
+  projectId: string,
+  worktreeId: string,
+): (record: {
+  readonly projectId?: string;
+  readonly worktreeId?: string;
+}) => boolean {
+  const matchesSavedOwner = savedWorktreeOwnerMatcher(projectId, worktreeId);
+  return (record) =>
+    record.projectId === projectId && matchesSavedOwner(record.worktreeId);
 }
 
 function buildTranscriptRequest(
@@ -3988,6 +4094,15 @@ export class ObservabilityService {
 
   /** The snapshot without provider account usage, which stays host-fed. */
   loadAuditOverview(): Omit<AgentObservabilitySnapshot, 'usage'> {
+    const overview = this.savedAuditOverview();
+    return {
+      ...overview,
+      recentEntries: overview.recentEntries.map(withCurrentWorktreeOwner),
+    };
+  }
+
+  /** The overview as persisted: entries keep the owners they were saved with. */
+  private savedAuditOverview(): Omit<AgentObservabilitySnapshot, 'usage'> {
     return {
       version: 1,
       historicalMode: 'forward-only',
@@ -4001,6 +4116,17 @@ export class ObservabilityService {
   ): Promise<AgentAuditHistoryResponse> {
     await this.loadRetentionDaysFromPreferences();
 
+    // A worktree's history includes entries saved under its older ID.
+    const matchesSavedOwner =
+      request.projectId && request.worktreeId
+        ? savedWorktreeOwnerMatcher(request.projectId, request.worktreeId)
+        : undefined;
+    const anyWorktreeRequest = { ...request, worktreeId: undefined };
+    const matchesRequest = (entry: AgentAuditEntry): boolean =>
+      matchesSavedOwner
+        ? matchesSavedOwner(entry.worktreeId) &&
+          matchesHistoryRequest(entry, anyWorktreeRequest)
+        : matchesHistoryRequest(entry, request);
     const limit = Math.min(200, Math.max(1, request.limit ?? 50));
 
     const auditDir = getAgentObservabilityAuditDir();
@@ -4053,7 +4179,7 @@ export class ObservabilityService {
         deduped.set(entry.id, entry);
       }
       const matchCount = Array.from(deduped.values()).filter((entry) =>
-        matchesHistoryRequest(entry, request),
+        matchesRequest(entry),
       ).length;
       const neededCount =
         cursor === undefined ? limit : limit + persistedEntries.size;
@@ -4069,7 +4195,7 @@ export class ObservabilityService {
     }
 
     const filtered = Array.from(deduped.values())
-      .filter((entry) => matchesHistoryRequest(entry, request))
+      .filter(matchesRequest)
       .sort(compareEntries);
 
     const startIndex =
@@ -4080,9 +4206,11 @@ export class ObservabilityService {
       .slice(startIndex, startIndex + limit)
       .map((entry): AgentAuditEntry => {
         const contextWorkspaceId = resolveAuditContextWorkspaceId(entry);
-        return contextWorkspaceId === undefined
-          ? entry
-          : { ...entry, contextWorkspaceId };
+        return withCurrentWorktreeOwner(
+          contextWorkspaceId === undefined
+            ? entry
+            : { ...entry, contextWorkspaceId },
+        );
       });
     const nextCursor =
       startIndex + limit < filtered.length
@@ -4648,6 +4776,51 @@ export class ObservabilityService {
     this.loadedManagedDelegationAuditDays.add(day);
   }
 
+  /**
+   * Whether the audit entry an Audit Trail transcript belongs to is a Bot's
+   * (CAN-8201), so a remote copy can drop its Bot memory text. An entry this
+   * computer cannot find is unknown.
+   */
+  async auditTranscriptBotMemoryOrigin(
+    request: unknown,
+  ): Promise<BotMemoryOrigin> {
+    if (
+      typeof request !== 'object' ||
+      request === null ||
+      !('id' in request) ||
+      !('startedAt' in request) ||
+      typeof request.id !== 'string' ||
+      typeof request.startedAt !== 'string'
+    ) {
+      return 'unknown';
+    }
+    const id = request.id;
+    const pending = this.pendingPersistedEntries.filter(
+      (entry) => entry.id === id,
+    );
+    const held =
+      pending[pending.length - 1] ??
+      this.recentEntries.find((entry) => entry.id === id) ??
+      this.managedDelegationAuditEntriesById.get(id);
+    if (held !== undefined) return botMemoryOriginForAuditEntry(held);
+    let found: AgentAuditEntry | undefined;
+    try {
+      const contents = await readFile(
+        getAgentObservabilityAuditDayFilePath(toIsoDay(request.startedAt)),
+        'utf8',
+      );
+      for (const line of contents.split('\n')) {
+        if (!line.includes(id)) continue;
+        const parsed = safeJsonParse(line.trim());
+        const entry = parsed ? normalizeAuditEntry(parsed) : null;
+        if (entry?.id === id) found = entry;
+      }
+    } catch {
+      return 'unknown';
+    }
+    return botMemoryOriginForAuditEntry(found);
+  }
+
   async loadTranscript(
     request: AgentAuditTranscriptRequest,
   ): Promise<AgentAuditTranscriptResponse> {
@@ -4956,10 +5129,14 @@ export class ObservabilityService {
       entry.eventType === 'app_advisor' ||
       entry.eventType === 'pipeline_editor' ||
       entry.eventType === 'worktree_plan_chat';
+    const matchesSavedOwner = savedWorktreeOwnerMatcher(
+      event.workspaceId,
+      event.worktreeId,
+    );
     const matchesScope = (entry: AgentAuditEntry): boolean =>
       isChatTurnEntry(entry) &&
       entry.projectId === event.workspaceId &&
-      entry.worktreeId === event.worktreeId &&
+      matchesSavedOwner(entry.worktreeId) &&
       entry.chatId === event.chatId;
 
     let matchedOpenEntry: OpenAuditEntry | undefined;
@@ -5396,9 +5573,16 @@ export class ObservabilityService {
         });
       return;
     }
+    const chatKeys = savedChatKeys(
+      options.projectId,
+      options.worktreeId,
+      options.chatId,
+    );
     const previous =
       this.openEntries.get(key)?.entry ??
-      this.recentEntries.find((entry) => entry.id.startsWith(`${key}:`));
+      this.recentEntries.find((entry) =>
+        startsWithSavedChatKey(entry, chatKeys),
+      );
     this.startChatTurn({
       ...options,
       model: previous?.model,
@@ -5442,11 +5626,12 @@ export class ObservabilityService {
     ) {
       return { entry: openEntry.entry, openEntry };
     }
+    const matchesSavedOwner = savedWorktreeOwnerMatcher(projectId, worktreeId);
     const matches = this.recentEntries
       .filter(
         (entry) =>
           entry.projectId === projectId &&
-          entry.worktreeId === worktreeId &&
+          matchesSavedOwner(entry.worktreeId) &&
           entry.chatId === chatId &&
           (userMessageId === undefined ||
             entry.userMessageId === userMessageId),
@@ -5584,6 +5769,10 @@ export class ObservabilityService {
       const launchedInOpenTurn =
         openParent !== undefined &&
         child.createdAt >= Date.parse(openParent.startedAt);
+      const matchesSavedOwner = savedWorktreeOwnerMatcher(
+        projectId,
+        worktreeId,
+      );
       const matchedParentEntry =
         (openParent?.userMessageId === child.parentTurnId || launchedInOpenTurn
           ? openParent
@@ -5591,7 +5780,7 @@ export class ObservabilityService {
         this.recentEntries.find(
           (candidate) =>
             candidate.projectId === projectId &&
-            candidate.worktreeId === worktreeId &&
+            matchesSavedOwner(candidate.worktreeId) &&
             candidate.chatId === chatId &&
             candidate.userMessageId === child.parentTurnId,
         );
@@ -5731,9 +5920,10 @@ export class ObservabilityService {
 
     if (!this.openEntries.has(key)) {
       if (!this.turnStateAudit) {
-        if (isRootAgentContinuationEvent(data)) this.reviveChatTurn(key);
+        if (isRootAgentContinuationEvent(data))
+          this.reviveChatTurn(key, projectId, worktreeId, chatId);
       } else if (isRootAgentContinuationEvent(data)) {
-        this.openAutonomousTurnEntry(key);
+        this.openAutonomousTurnEntry(key, projectId, worktreeId, chatId);
       } else if (
         data.type !== 'codex' &&
         isTerminalChatEventData(data) &&
@@ -5755,8 +5945,9 @@ export class ObservabilityService {
           chatId,
           data,
         ).catch((): void => undefined);
+      const chatKeys = savedChatKeys(projectId, worktreeId, chatId);
       const previous = this.recentEntries.find((entry) =>
-        entry.id.startsWith(`${key}:`),
+        startsWithSavedChatKey(entry, chatKeys),
       );
       if (
         (previous?.provider === 'claude' || this.claudeQueryIds.has(key)) &&
@@ -7064,7 +7255,7 @@ export class ObservabilityService {
     const key = `chat:${projectId}/${worktreeId}/${chatId}`;
     let transcriptState = this.transcriptStates.get(key);
     if (!transcriptState) {
-      this.reviveChatTurn(key);
+      this.reviveChatTurn(key, projectId, worktreeId, chatId);
       transcriptState = this.transcriptStates.get(key);
     }
     if (!transcriptState) {
@@ -7131,10 +7322,12 @@ export class ObservabilityService {
     payload: unknown,
   ): Promise<void> {
     const key = `chat:${projectId}/${worktreeId}/${chatId}`;
+    const chatKeys = savedChatKeys(projectId, worktreeId, chatId);
     let transcriptState = this.transcriptStates.get(key);
     if (!transcriptState) {
       const finalizedEntry = this.recentEntries.find(
-        (entry) => entry.id.startsWith(`${key}:`) && entry.status !== 'running',
+        (entry) =>
+          startsWithSavedChatKey(entry, chatKeys) && entry.status !== 'running',
       );
       if (!finalizedEntry) {
         return;
@@ -7184,19 +7377,35 @@ export class ObservabilityService {
    * and fresh counters. Its terminal frame closes it, as a dispatched turn's
    * does, so the entry keeps the terminal's usage and cost.
    */
-  private openAutonomousTurnEntry(key: string): void {
+  private openAutonomousTurnEntry(
+    key: string,
+    projectId: string,
+    worktreeId: string,
+    chatId: string,
+  ): void {
     const turn = this.pendingAutonomousTurns.get(key)?.shift();
     if (!turn) return;
+    const chatKeys = savedChatKeys(projectId, worktreeId, chatId);
     const previous = this.recentEntries.find((entry) =>
-      entry.id.startsWith(`${key}:`),
+      startsWithSavedChatKey(entry, chatKeys),
     );
     if (!previous) return;
     const startedAt = new Date(turn.startedAtMs).toISOString();
+    const metadata = chatEntryMetadata(previous);
+    const currentWorktreeLinkTarget =
+      metadata.linkTarget?.kind === 'worktree-chat' ||
+      metadata.linkTarget?.kind === 'pipeline-editor'
+        ? { ...metadata.linkTarget, worktreeId }
+        : undefined;
     const entry: AgentAuditEntry = {
-      ...chatEntryMetadata(previous),
+      ...metadata,
       id: `${key}:${startedAt}:${turn.id}`,
       status: 'running',
       startedAt,
+      worktreeId,
+      ...(currentWorktreeLinkTarget
+        ? { linkTarget: currentWorktreeLinkTarget }
+        : {}),
       tokens: defaultTokens(),
       messageCount: 0,
       assistantMessageCount: 0,
@@ -7244,9 +7453,16 @@ export class ObservabilityService {
     this.upsertRecentEntry(entry);
   }
 
-  private reviveChatTurn(key: string): void {
+  private reviveChatTurn(
+    key: string,
+    projectId: string,
+    worktreeId: string,
+    chatId: string,
+  ): void {
+    const chatKeys = savedChatKeys(projectId, worktreeId, chatId);
     const existingEntry = this.recentEntries.find(
-      (entry) => entry.id.startsWith(`${key}:`) && entry.status !== 'running',
+      (entry) =>
+        startsWithSavedChatKey(entry, chatKeys) && entry.status !== 'running',
     );
     if (
       !existingEntry ||
@@ -7718,9 +7934,12 @@ export class ObservabilityService {
   ): void {
     const openEntry = this.openEntries.get(key);
     if (!openEntry) {
+      const chatKeys = savedChatKeysOfKey(key);
       const auditEntryId =
         this.observedTaskEntryIdsByKey.get(key) ??
-        this.recentEntries.find((entry) => entry.id.startsWith(`${key}:`))?.id;
+        this.recentEntries.find((entry) =>
+          startsWithSavedChatKey(entry, chatKeys),
+        )?.id;
       const recentEntry = auditEntryId
         ? this.recentEntries.find((entry) => entry.id === auditEntryId)
         : undefined;
@@ -7857,24 +8076,33 @@ export class ObservabilityService {
     await this.enqueuePersistenceTask(async (): Promise<void> => {
       await this.runFlush();
 
-      const chatKeyPrefix = `chat:${projectId}/${worktreeId}/`;
+      // Records saved under the worktree's older ID are the worktree's too.
+      const ownsRecord = savedWorktreeRecordMatcher(projectId, worktreeId);
+      const chatKeyPrefixes = worktreeSavedReferences(
+        projectId,
+        worktreeId,
+      ).map((savedWorktreeId) => `chat:${projectId}/${savedWorktreeId}/`);
+      const ownsChatKey = (key: string): boolean =>
+        chatKeyPrefixes.some((prefix) => key.startsWith(prefix));
       const transcriptPaths = new Set<string>();
       if (this.plansAwaitingCountedIds) {
         this.plansAwaitingCountedIds = this.plansAwaitingCountedIds.filter(
           ({ event }) =>
-            event.workspaceId !== projectId || event.worktreeId !== worktreeId,
+            !ownsRecord({
+              projectId: event.workspaceId,
+              worktreeId: event.worktreeId,
+            }),
         );
       }
       for (const key of Array.from(this.claudeTaskTrackers.keys())) {
-        if (key.startsWith(chatKeyPrefix)) this.claudeTaskTrackers.delete(key);
+        if (ownsChatKey(key)) this.claudeTaskTrackers.delete(key);
       }
       for (const state of Array.from(this.retiringTranscriptStates)) {
-        if (state.key.startsWith(chatKeyPrefix))
-          this.retiringTranscriptStates.delete(state);
+        if (ownsChatKey(state.key)) this.retiringTranscriptStates.delete(state);
       }
 
       for (const [key, openEntry] of Array.from(this.openEntries.entries())) {
-        if (!entryMatchesWorktree(openEntry.entry, projectId, worktreeId)) {
+        if (!ownsRecord(openEntry.entry)) {
           continue;
         }
 
@@ -7893,7 +8121,7 @@ export class ObservabilityService {
       }
 
       for (const key of Array.from(this.codexSubagentUsageByChat.keys())) {
-        if (key.startsWith(chatKeyPrefix)) {
+        if (ownsChatKey(key)) {
           this.codexSubagentUsageByChat.delete(key);
         }
       }
@@ -7901,12 +8129,7 @@ export class ObservabilityService {
       for (const [key, transcriptState] of Array.from(
         this.transcriptStates.entries(),
       )) {
-        if (
-          !key.startsWith(chatKeyPrefix) &&
-          (transcriptState.budget.projectId !== projectId ||
-            transcriptState.budget.worktreeId !== worktreeId)
-        )
-          continue;
+        if (!ownsChatKey(key) && !ownsRecord(transcriptState.budget)) continue;
         transcriptPaths.add(transcriptState.path);
         this.transcriptStates.delete(key);
         this.pipelineOutputBuffers.delete(key);
@@ -7917,22 +8140,21 @@ export class ObservabilityService {
       for (const [path, budget] of Array.from(
         this.transcriptBudgets.entries(),
       )) {
-        if (budget.projectId !== projectId || budget.worktreeId !== worktreeId)
-          continue;
+        if (!ownsRecord(budget)) continue;
         transcriptPaths.add(path);
         this.transcriptBudgets.delete(path);
       }
 
       this.pendingPersistedEntries = this.pendingPersistedEntries.filter(
-        (entry) => !entryMatchesWorktree(entry, projectId, worktreeId),
+        (entry) => !ownsRecord(entry),
       );
       this.pendingSessionDiagnostics = this.pendingSessionDiagnostics.filter(
-        (entry) => !entryMatchesWorktree(entry, projectId, worktreeId),
+        (entry) => !ownsRecord(entry),
       );
       // Usage metrics intentionally survive worktree archive/deletion so
       // deletion outcomes remain computable after worktree-scoped data is gone.
       this.recentEntries = this.recentEntries.filter(
-        (entry) => !entryMatchesWorktree(entry, projectId, worktreeId),
+        (entry) => !ownsRecord(entry),
       );
       await Promise.all(
         Array.from(transcriptPaths, (path) =>
@@ -7955,9 +8177,10 @@ export class ObservabilityService {
     projectId: string,
     worktreeId: string,
   ): Promise<void> {
+    const ownsRecord = savedWorktreeRecordMatcher(projectId, worktreeId);
     await this.enqueuePersistenceTask(async (): Promise<void> => {
       this.pendingSessionDiagnostics = this.pendingSessionDiagnostics.filter(
-        (entry) => !entryMatchesWorktree(entry, projectId, worktreeId),
+        (entry) => !ownsRecord(entry),
       );
       await purgePersistedWorktreeObservabilityData(projectId, worktreeId);
     });
@@ -7979,8 +8202,9 @@ export class ObservabilityService {
       const unwritten = this.pendingSessionDiagnostics.filter(
         (entry) => entry.waitOperationId === waitOperationId,
       ).length;
+      const ownsRecord = savedWorktreeRecordMatcher(projectId, worktreeId);
       this.pendingSessionDiagnostics = this.pendingSessionDiagnostics.filter(
-        (entry) => !entryMatchesWorktree(entry, projectId, worktreeId),
+        (entry) => !ownsRecord(entry),
       );
       if (unwritten < records)
         await purgePersistedWorktreeSessionDiagnostics(projectId, worktreeId);
@@ -9481,7 +9705,7 @@ export class ObservabilityService {
     nextEntries.push({ ...entry });
     nextEntries.sort(compareEntries);
     this.recentEntries = nextEntries.slice(0, RECENT_ENTRY_LIMIT);
-    this.emit({ type: 'entries', entries: [entry] });
+    this.emit({ type: 'entries', entries: [withCurrentWorktreeOwner(entry)] });
   }
 
   private recordActiveAccountSnapshot(summary: ProviderUsageSummary): void {
@@ -11022,7 +11246,10 @@ export class ObservabilityService {
 
   private async flushSnapshot(): Promise<void> {
     const snapshotPath = getAgentObservabilitySnapshotPath();
-    const snapshot = this.loadSnapshot();
+    const snapshot: AgentObservabilitySnapshot = {
+      ...this.savedAuditOverview(),
+      usage: this.buildUsageOverview(),
+    };
     // Native account labels are volatile and must never be restored from disk.
     delete snapshot.usage.openCodeAccounts;
     delete snapshot.usage.antigravityAccount;

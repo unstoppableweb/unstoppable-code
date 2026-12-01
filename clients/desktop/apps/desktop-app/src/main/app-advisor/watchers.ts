@@ -6,6 +6,11 @@ import { publishAutoDeleteActivity } from '../lib/work-entry-auto-delete/activit
 import { collectWatcherTargetKeys } from '../lib/auto-archive';
 import { z } from 'zod';
 import {
+  isSavedWorktreeReference,
+  worktreeIdForSavedReference,
+  worktreeSavedReferences,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
   newInlineWatcherSchema,
   type AgentSendAcceptanceFacts,
   type InlineChatWatcherReservationInput,
@@ -40,12 +45,27 @@ import {
   type WatcherDeliveryIngressCheck,
 } from '@canopy/desktop-shared/lib/chat-watcher-contracts';
 import {
+  captureChatWatcherBotAdmission,
   decideChatWatcherAccess,
   normalizeChatWatcherResourceIncarnation,
+  requireChatWatcherBotAccess,
   resolveChatWatcherTarget,
   resolveLegacyChatWatcher,
   ChatWatcherAccessError,
 } from './chat-watcher-access';
+import {
+  admitBotEffect,
+  captureLocalBotEffectAdmission,
+  combineBotEffectAdmissions,
+  resolveBotEffectTarget,
+  runDefaultBotEffect,
+  runNonBotEffect,
+  runResolvedBotEffect,
+  runSystemMaintenanceEffect,
+  type BotEffectAdmission,
+  type BotEffectTarget,
+  type SystemMaintenanceTarget,
+} from '../bots/bot-effect-admission';
 import {
   readCanonicalWatcherStore,
   writeCanonicalWatcherStore,
@@ -72,8 +92,11 @@ import { DiscoveryError } from '../project-discovery/errors';
 import { withProjectWorktreeReadMemo } from '../project-discovery/sources';
 import {
   ensureBotRegistryLoaded,
+  requireBot,
   requireBotWorkspace,
 } from '../project-discovery/bots/registry';
+import { isBotsExperimentEnabled } from '../bots/gate';
+import { WatcherRegistrationRollbackError } from './watcher-registration-errors';
 
 /**
  * A watcher operation is scoped to the chat that owns it: the destination
@@ -252,11 +275,19 @@ import {
   type WatchGitHubItemsResult,
 } from '@canopy/desktop-shared/types';
 import {
+  APP_ADVISOR_BOT_ID,
   botIdForProjectId,
+  BOT_PRIMARY_SCOPE_ID,
   isBotId,
   isBotProjectId,
   projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
+import {
+  isBotPrimaryAlias,
+  isCurrentBotPrimary,
+  NO_PRIMARY_CHAT_MESSAGE,
+  resolveBotPrimaryAddress,
+} from '../bots/primary-chat';
 import type {
   GitHubPullRequestFiredContext,
   GitHubPullRequestNotificationSelection,
@@ -424,6 +455,37 @@ interface AppAdvisorWatchersFile {
   updatedAt: string;
   watchers: ChatWatcherRecord[];
   inlineReservations?: InlineReservationRecord[];
+}
+
+interface OwnWatcherRegistrationWrite {
+  readonly createdIds: readonly string[];
+  readonly reservationId?: string;
+}
+
+/** Rows a Bot-admitted registration creates stay inert until rechecked. */
+function admissionPendingIds(
+  write: OwnWatcherRegistrationWrite,
+  admission: BotEffectAdmission | undefined,
+): ReadonlySet<string> | undefined {
+  return admission && write.createdIds.length
+    ? new Set(write.createdIds)
+    : undefined;
+}
+
+function inlineCreatedWatcherIds(
+  file: AppAdvisorWatchersFile,
+  reservation: InlineReservationRecord,
+): string[] {
+  return reservation.receipts.flatMap(({ disposition, watcherId }) =>
+    disposition === 'created' &&
+    file.watchers.some(
+      (row) =>
+        row.id === watcherId &&
+        row.inlineReservationId === reservation.reservationId,
+    )
+      ? [watcherId]
+      : [],
+  );
 }
 
 export interface AppAdvisorWatcherSurfaces {
@@ -700,6 +762,72 @@ function isPipelineWatcherTriggerEvent(event: ExecutionEvent): boolean {
 
 function equalTrimmed(left: string, right: string): boolean {
   return left.trim() === right.trim();
+}
+
+function isProjectWorktreeScope(projectId: string): boolean {
+  return (
+    projectId !== APP_ADVISOR_PROJECT_ID &&
+    projectId !== STANDALONE_CHAT_PROJECT_ID &&
+    !isCoworkWorkspace(projectId) &&
+    !isWorkEntryWorkspace(projectId)
+  );
+}
+
+function savedWorktreeReferences(
+  projectId: string,
+  worktreeId: string,
+): readonly string[] {
+  if (!isProjectWorktreeScope(projectId)) return [worktreeId];
+  const currentWorktreeId = currentWorktreeIdForSavedReference(
+    projectId,
+    worktreeId,
+  );
+  return worktreeSavedReferences(projectId, currentWorktreeId);
+}
+
+function worktreeReferenceMatches(
+  projectId: string,
+  currentWorktreeId: string,
+  savedWorktreeId: string,
+): boolean {
+  if (!isProjectWorktreeScope(projectId))
+    return currentWorktreeId === savedWorktreeId;
+  const currentId = currentWorktreeIdForSavedReference(
+    projectId,
+    currentWorktreeId,
+  );
+  return isSavedWorktreeReference(projectId, currentId, savedWorktreeId);
+}
+
+function currentWorktreeIdForSavedReference(
+  projectId: string,
+  savedWorktreeId: string,
+): string {
+  return isProjectWorktreeScope(projectId)
+    ? worktreeIdForSavedReference(projectId, savedWorktreeId)
+    : savedWorktreeId;
+}
+
+function currentDestination(
+  destination: AppAdvisorWatcherDestination,
+): AppAdvisorWatcherDestination {
+  return {
+    ...destination,
+    worktreeId: currentWorktreeIdForSavedReference(
+      destination.projectId,
+      destination.worktreeId,
+    ),
+  };
+}
+
+function readChatTabsForSavedReference(
+  projectId: string,
+  worktreeId: string,
+): ReturnType<typeof readChatTabsFile> {
+  return readChatTabsFile(
+    projectId,
+    currentWorktreeIdForSavedReference(projectId, worktreeId),
+  );
 }
 
 function githubStatesEqual(
@@ -1251,11 +1379,10 @@ async function watchersFileSignature(filePath: string): Promise<string | null> {
   }
 }
 
-function parseWatchersSnapshot(
-  filePath: string,
-  signature: string,
-  raw: string,
-): WatchersFileSnapshot {
+function parseLegacyWatcherFile(raw: string): {
+  updatedAt: unknown;
+  watchers: unknown[];
+} {
   const parsed: unknown = JSON.parse(raw);
   if (
     !isRecord(parsed) ||
@@ -1264,20 +1391,27 @@ function parseWatchersSnapshot(
   ) {
     throw new Error('Legacy watcher store has an unsupported format.');
   }
+  return { updatedAt: parsed.updatedAt, watchers: parsed.watchers };
+}
+
+function parseWatchersSnapshot(
+  filePath: string,
+  signature: string,
+  raw: string,
+): WatchersFileSnapshot {
+  const { updatedAt, watchers } = parseLegacyWatcherFile(raw);
   return {
     path: filePath,
     signature,
     updatedAt:
-      typeof parsed.updatedAt === 'string'
-        ? parsed.updatedAt
-        : new Date().toISOString(),
-    legacyDelegateRows: parsed.watchers.filter(
+      typeof updatedAt === 'string' ? updatedAt : new Date().toISOString(),
+    legacyDelegateRows: watchers.filter(
       (raw) => decodeLegacyDelegateWatcher(raw) !== undefined,
     ),
     // A store written before retention existed is bounded from its first
     // read; the next write persists the same rows.
     watchers: retainRecentCompletedWatchers(
-      parsed.watchers.filter(isPersistedWatcher),
+      watchers.filter(isPersistedWatcher),
     ),
   };
 }
@@ -1493,7 +1627,13 @@ function isSameDestination(
   }
   return (
     watcher.destination.projectId === destination.projectId &&
-    watcher.destination.worktreeId === destination.worktreeId &&
+    (isProjectWorktreeScope(destination.projectId)
+      ? worktreeReferenceMatches(
+          destination.projectId,
+          destination.worktreeId,
+          watcher.destination.worktreeId,
+        )
+      : watcher.destination.worktreeId === destination.worktreeId) &&
     watcher.destination.chatId === destination.chatId
   );
 }
@@ -1560,7 +1700,10 @@ async function readDestinationChatTitle(
     return destination;
   try {
     const tab = (
-      await readChatTabsFile(destination.projectId, destination.worktreeId)
+      await readChatTabsForSavedReference(
+        destination.projectId,
+        destination.worktreeId,
+      )
     ).tabs.find((candidate) => candidate.id === destination.chatId);
     const chatTitle = optionalTrimmed(tab?.title);
     return chatTitle ? { ...destination, chatTitle } : destination;
@@ -1597,7 +1740,12 @@ function isLiveDelegateWatcherInScope(
     recipientDelegationId(watcher) !== undefined &&
     (watcher.status === 'active' || watcher.status === 'firing') &&
     watcher.destination.projectId === projectId &&
-    (worktreeId === undefined || watcher.destination.worktreeId === worktreeId)
+    (worktreeId === undefined ||
+      worktreeReferenceMatches(
+        projectId,
+        worktreeId,
+        watcher.destination.worktreeId,
+      ))
   );
 }
 
@@ -1619,27 +1767,358 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
+function botIdForWatcherTarget(target: unknown): string | null {
+  if (!isRecord(target)) return null;
+  if (typeof target.botId === 'string') return target.botId;
+  return typeof target.projectId === 'string'
+    ? botIdForProjectId(target.projectId.trim())
+    : null;
+}
+
+function isBotWatcherTarget(target: unknown): boolean {
+  return botIdForWatcherTarget(target) !== null;
+}
+
+function isCustomBotWatcherTarget(target: unknown): boolean {
+  const botId = botIdForWatcherTarget(target);
+  return botId !== null && botId !== APP_ADVISOR_BOT_ID && isBotId(botId);
+}
+
+const CUSTOM_BOT_LEGACY_WATCHER_REFUSAL =
+  'Local and legacy watchers cannot target a custom Bot yet. Use a chat watcher.';
+
+class BotWatcherTargetUnavailableError extends ChatWatcherAccessError {
+  constructor() {
+    super('runtime_unavailable');
+  }
+}
+
+type WatcherWriteEffect =
+  | {
+      target: Exclude<BotEffectTarget, { kind: 'unresolved' }>;
+      admission: BotEffectAdmission | undefined;
+      guardLegacyPublication?: boolean;
+      /** IDs of new rows to write as {@link ADMISSION_PENDING_ROW_KIND}. */
+      admissionPending?: ReadonlySet<string>;
+    }
+  | { rows: WatcherRowWrites };
+
+/**
+ * CAN-7373: a new Bot watcher row is written in this wrapper before the
+ * post-write admission recheck, and unwrapped only by a write published under
+ * that admission. No reader unwraps it, so a row left behind by a crash or a
+ * failed compensating removal never matches, delivers or re-arms, also after
+ * a restart or once access returns; the next write drops it.
+ */
+const ADMISSION_PENDING_ROW_KIND = 'watcher_admission_pending';
+
+function isAdmissionPendingRow(raw: unknown): boolean {
+  return isRecord(raw) && raw.kind === ADMISSION_PENDING_ROW_KIND;
+}
+
+function watcherStoreAddress(
+  value: unknown,
+):
+  | (({ botId: string } | { projectId: string }) & Record<string, unknown>)
+  | undefined {
+  if (!isRecord(value)) return undefined;
+  if (value.botId === APP_ADVISOR_BOT_ID)
+    return { projectId: APP_ADVISOR_PROJECT_ID };
+  if (typeof value.botId === 'string') return { ...value, botId: value.botId };
+  if (typeof value.projectId !== 'string') return undefined;
+  return {
+    ...value,
+    projectId:
+      value.projectId === STANDALONE_CHAT_PROJECT_ID &&
+      typeof value.worktreeId === 'string'
+        ? resolveCoworkWorkspaceId(value.worktreeId)
+        : value.projectId,
+  };
+}
+
+class WatcherRowPublishRefused extends Error {}
+
+function isWatcherRowRefusal(error: unknown): boolean {
+  return (
+    watcherAdmissionRefusal(error) !== undefined ||
+    isBotWorkspaceUnavailable(error) ||
+    (error instanceof DiscoveryError && error.code === 'cursor_context_changed')
+  );
+}
+
+function watcherStoreRowId(row: unknown): string | undefined {
+  if (!isRecord(row)) return undefined;
+  if (typeof row.id === 'string') return row.id;
+  if (typeof row.reservationId === 'string') return row.reservationId;
+  return isRecord(row.watcher) && typeof row.watcher.id === 'string'
+    ? row.watcher.id
+    : undefined;
+}
+
+class WatcherRowWrites {
+  private readonly checks = new Map<string, readonly (() => true)[]>();
+  private readonly published = new Set<string>();
+  readonly refused = new Set<string>();
+
+  has(id: string): boolean {
+    return this.checks.has(id);
+  }
+
+  get size(): number {
+    return this.checks.size;
+  }
+
+  private refuse(id: string): false {
+    this.checks.delete(id);
+    this.refused.add(id);
+    return false;
+  }
+
+  async admit(row: AppAdvisorWatcher, ...scopes: unknown[]): Promise<boolean> {
+    return this.admitAddresses(row.id, row.destination, [
+      row.destination,
+      row.target,
+      row.executionScope,
+      ...scopes,
+    ]);
+  }
+
+  async admitAddresses(
+    id: string,
+    destination: AppAdvisorWatcherDestination | undefined,
+    values: readonly unknown[],
+  ): Promise<boolean> {
+    if (this.refused.has(id)) return false;
+    if (this.has(id)) return true;
+    const checks: Array<() => true> = [];
+    let resolved = false;
+    try {
+      for (const value of values) {
+        const address = watcherStoreAddress(value);
+        if (!address) continue;
+        const target = resolveBotEffectTarget(address);
+        switch (target.kind) {
+          case 'unresolved':
+            return this.refuse(id);
+          case 'bot': {
+            let admission: BotEffectAdmission | undefined;
+            if (destination) {
+              const owner = watcherStoreAddress(destination);
+              const projectId =
+                owner && typeof owner.projectId === 'string'
+                  ? owner.projectId
+                  : destination.projectId;
+              admission = await requireLiveBotWatcherTargets(
+                trustedRecipient({ ...destination, projectId }),
+                [address],
+              );
+            } else {
+              await ensureBotRegistryLoaded();
+              admission = captureLocalBotEffectAdmission(target.botId);
+            }
+            if (!admission) return this.refuse(id);
+            await admitBotEffect(admission, (assertCurrent) => {
+              checks.push(assertCurrent);
+            });
+            break;
+          }
+          case 'default_bot':
+            await runDefaultBotEffect(target.target, () => {
+              resolved = true;
+            });
+            break;
+          case 'non_bot':
+            await runNonBotEffect(target.target, () => {
+              resolved = true;
+            });
+            break;
+        }
+      }
+    } catch (error) {
+      if (isWatcherRowRefusal(error)) return this.refuse(id);
+      throw error;
+    }
+    if (!resolved && !checks.length) return this.refuse(id);
+    this.checks.set(id, checks);
+    return true;
+  }
+
+  assertCurrent = (): true => {
+    for (const checks of this.checks.values())
+      for (const check of checks) check();
+    return true;
+  };
+
+  assertBeforePublish = (): true => {
+    let rejected = false;
+    for (const [id, checks] of this.checks) {
+      if (this.published.has(id)) continue;
+      try {
+        for (const check of checks) check();
+      } catch (error) {
+        if (!isWatcherRowRefusal(error)) throw error;
+        this.refuse(id);
+        rejected = true;
+      }
+    }
+    if (rejected) throw new WatcherRowPublishRefused();
+    return true;
+  };
+
+  noteCanonicalPublication(
+    previous: unknown[],
+    next: unknown[],
+    staged: ReadonlySet<string>,
+  ): void {
+    const group = (rows: unknown[]): Map<string, unknown[]> => {
+      const byId = new Map<string, unknown[]>();
+      for (const row of rows) {
+        const id = watcherStoreRowId(row);
+        if (id === undefined || !this.has(id) || staged.has(id)) continue;
+        const existing = byId.get(id);
+        if (existing) existing.push(row);
+        else byId.set(id, [row]);
+      }
+      return byId;
+    };
+    const before = group(previous);
+    const after = group(next);
+    for (const id of this.checks.keys()) {
+      if (JSON.stringify(before.get(id)) !== JSON.stringify(after.get(id)))
+        this.published.add(id);
+    }
+  }
+
+  noteLegacyPublication(): void {
+    for (const id of this.checks.keys()) this.published.add(id);
+  }
+
+  finish(): void {
+    this.published.clear();
+  }
+}
+
+function watcherBatchEffectTarget(
+  destination: AppAdvisorWatcherDestination,
+  targets: readonly unknown[],
+): BotEffectTarget {
+  const botIds = [destination, ...targets].map(botIdForWatcherTarget);
+  const botId =
+    botIds.find((id) => id && id !== APP_ADVISOR_BOT_ID) ??
+    botIds.find((id) => id === APP_ADVISOR_BOT_ID);
+  return resolveBotEffectTarget(botId ? { botId } : destination);
+}
+
+/** A synchronous current-ness check for an admission predicate. */
+function botAdmissionIsCurrent(admission: BotEffectAdmission): boolean {
+  try {
+    return admission.assertCurrent();
+  } catch {
+    return false;
+  }
+}
+
+function combineWatcherAdmissions(
+  ...admissions: Array<BotEffectAdmission | undefined>
+): BotEffectAdmission | undefined {
+  return combineBotEffectAdmissions(
+    admissions.flatMap((admission) => (admission ? [admission] : [])),
+  );
+}
+
+async function requireLiveBotWatcherTargets(
+  recipient: TrustedChatWatcherRecipient,
+  targets: readonly unknown[],
+): Promise<BotEffectAdmission | undefined> {
+  const botIds = new Set(
+    targets.flatMap((target) => {
+      const botId = botIdForWatcherTarget(target);
+      return botId === null ? [] : [botId];
+    }),
+  );
+  if (!botIds.size) return undefined;
+  const admission = await captureChatWatcherBotAdmission(recipient);
+  try {
+    await ensureBotRegistryLoaded();
+  } catch {
+    throw new BotWatcherTargetUnavailableError();
+  }
+  return admitBotEffect(admission, () => {
+    for (const botId of botIds) requireBot(botId);
+    const admissions: BotEffectAdmission[] = [];
+    for (const target of targets) {
+      const botId = botIdForWatcherTarget(target);
+      if (!botId || !isRecord(target)) continue;
+      const taskId = target.taskId ?? target.worktreeId;
+      const resolved =
+        typeof target.chatId === 'string' && typeof taskId === 'string'
+          ? resolveBotPrimaryAddress({ botId, taskId, chatId: target.chatId })
+          : undefined;
+      if (resolved?.kind === 'no_primary')
+        throw new BotWatcherTargetUnavailableError();
+      admissions.push(
+        admission.withBot(
+          botId,
+          resolved?.kind === 'primary' ? resolved.primary : undefined,
+        ),
+      );
+    }
+    return combineBotEffectAdmissions(admissions);
+  }).catch((error: unknown) => {
+    if (isBotWorkspaceUnavailable(error))
+      throw new BotWatcherTargetUnavailableError();
+    throw watcherAdmissionRefusal(error) ?? error;
+  });
+}
+
+function watcherAdmissionRefusal(
+  error: unknown,
+): ChatWatcherAccessError | undefined {
+  if (error instanceof ChatWatcherAccessError) return error;
+  if (error instanceof DiscoveryError) {
+    if (error.code === 'advisor_access_disabled')
+      return new ChatWatcherAccessError(error.code);
+    if (error.code === 'not_found')
+      return new BotWatcherTargetUnavailableError();
+  }
+}
+
 async function requireBotWorkspaceForProjectId(
   projectId: string,
+  recipient?: TrustedChatWatcherRecipient,
 ): Promise<void> {
   const botId = botIdForProjectId(projectId);
   if (botId) {
     await ensureBotRegistryLoaded?.();
+    if (recipient) await requireChatWatcherBotAccess(recipient);
     requireBotWorkspace(botId);
   }
 }
 
 async function requireBotWorkspaceForWatcherTarget(
   target: unknown,
+  recipient?: TrustedChatWatcherRecipient,
 ): Promise<void> {
   if (!isRecord(target) || Array.isArray(target)) return;
   if (typeof target.botId === 'string') {
     await ensureBotRegistryLoaded?.();
+    if (recipient) await requireChatWatcherBotAccess(recipient);
     requireBotWorkspace(target.botId);
     return;
   }
   if (typeof target.projectId === 'string')
-    await requireBotWorkspaceForProjectId(target.projectId);
+    await requireBotWorkspaceForProjectId(target.projectId, recipient);
+}
+
+function isVisibleBot(botId: string): boolean {
+  try {
+    requireBot(botId);
+    return true;
+  } catch (error) {
+    if (error instanceof DiscoveryError && error.code === 'unknown_bot')
+      return false;
+    throw error;
+  }
 }
 
 function isBotWorkspaceUnavailable(error: unknown): error is DiscoveryError {
@@ -1663,7 +2142,10 @@ function isIntegerInRange(
 }
 
 function localScopeKey(projectId: string, worktreeId: string): string {
-  return JSON.stringify([projectId, worktreeId]);
+  return JSON.stringify([
+    projectId,
+    currentWorktreeIdForSavedReference(projectId, worktreeId),
+  ]);
 }
 
 /** The fence a release lifts: a workspace deletion's block or one scope key. */
@@ -1690,15 +2172,63 @@ interface LocalWatcherScope {
 function persistedLocalWatcherScope(
   watcher: AppAdvisorWatcher,
 ): LocalWatcherScope {
-  return watcher.executionScope ?? watcher.destination;
+  return currentLocalWatcherScope(
+    watcher.executionScope ?? watcher.destination,
+  );
 }
 
 function persistedLocalWatcherScopes(
   watcher: AppAdvisorWatcher,
 ): LocalWatcherScope[] {
   return watcher.executionScope
-    ? [watcher.destination, watcher.executionScope]
-    : [watcher.destination];
+    ? [
+        currentLocalWatcherScope(watcher.destination),
+        currentLocalWatcherScope(watcher.executionScope),
+      ]
+    : [currentLocalWatcherScope(watcher.destination)];
+}
+
+function currentLocalWatcherScope(scope: LocalWatcherScope): LocalWatcherScope {
+  return {
+    ...scope,
+    worktreeId: currentWorktreeIdForSavedReference(
+      scope.projectId,
+      scope.worktreeId,
+    ),
+  };
+}
+
+function localWatcherConfigurationKeys(
+  target: LocalWatcherTarget,
+  scope: AppAdvisorWatcher['executionScope'],
+): readonly string[] {
+  const targetKey =
+    target.kind === 'scheduled_wakeup'
+      ? { kind: target.kind, delaySeconds: target.delaySeconds }
+      : target;
+  const scopes = scope
+    ? savedWorktreeReferences(
+        scope.projectId,
+        currentWorktreeIdForSavedReference(scope.projectId, scope.worktreeId),
+      ).map((worktreeId) => ({ ...scope, worktreeId }))
+    : [undefined];
+  return scopes.map((executionScope) =>
+    JSON.stringify({ target: targetKey, executionScope }),
+  );
+}
+
+function localWatcherConfigurationsMatch(
+  leftTarget: LocalWatcherTarget,
+  leftScope: AppAdvisorWatcher['executionScope'],
+  rightTarget: LocalWatcherTarget,
+  rightScope: AppAdvisorWatcher['executionScope'],
+): boolean {
+  const rightKeys = new Set(
+    localWatcherConfigurationKeys(rightTarget, rightScope),
+  );
+  return localWatcherConfigurationKeys(leftTarget, leftScope).some((key) =>
+    rightKeys.has(key),
+  );
 }
 
 function localWatcherMatchesScope(
@@ -1706,10 +2236,15 @@ function localWatcherMatchesScope(
   projectId: string,
   worktreeId?: string,
 ): boolean {
+  const currentWorktreeId =
+    worktreeId === undefined
+      ? undefined
+      : currentWorktreeIdForSavedReference(projectId, worktreeId);
   return persistedLocalWatcherScopes(watcher).some(
     (scope) =>
       scope.projectId === projectId &&
-      (worktreeId === undefined || scope.worktreeId === worktreeId),
+      (currentWorktreeId === undefined ||
+        scope.worktreeId === currentWorktreeId),
   );
 }
 
@@ -1717,6 +2252,7 @@ function localWatcherScopeCreatedAt(
   scope: LocalWatcherScope,
 ): Promise<string | null> {
   return withinChatWaitPhase('scope_resolution', async () => {
+    scope = currentLocalWatcherScope(scope);
     if (isWorkEntryWorkspace(scope.projectId)) {
       return (
         (await listWorkEntries(scope.projectId)).find(
@@ -1730,6 +2266,7 @@ function localWatcherScopeCreatedAt(
 
 function localWatcherScopeExists(scope: LocalWatcherScope): Promise<boolean> {
   return withinChatWaitPhase('scope_resolution', async () => {
+    scope = currentLocalWatcherScope(scope);
     if (!isWorkEntryWorkspace(scope.projectId)) {
       return isWorkspaceWorktreeCurrent(
         scope.projectId,
@@ -2977,6 +3514,113 @@ function buildDedupeKey(
   });
 }
 
+function targetWorktreeVariants(
+  target: AppAdvisorWatcherTarget,
+): readonly AppAdvisorWatcherTarget[] {
+  if (
+    target.kind !== 'worktree_chat' &&
+    target.kind !== 'worktree_chat_scope' &&
+    target.kind !== 'worktree_hook' &&
+    target.kind !== 'worktree_pipeline'
+  )
+    return [target];
+  return savedWorktreeReferences(target.projectId, target.worktreeId).map(
+    (worktreeId) => ({ ...target, worktreeId }),
+  );
+}
+
+function buildDedupeKeyVariants(
+  trigger: AppAdvisorWatcherTriggerType,
+  target: AppAdvisorWatcherTarget,
+  destination: AppAdvisorWatcherDestination,
+): readonly string[] {
+  const keys = new Set<string>();
+  const destinationWorktreeIds = savedWorktreeReferences(
+    destination.projectId,
+    destination.worktreeId,
+  );
+  for (const destinationWorktreeId of destinationWorktreeIds) {
+    const destinationVariant = {
+      ...destination,
+      worktreeId: destinationWorktreeId,
+    };
+    for (const targetVariant of targetWorktreeVariants(target)) {
+      keys.add(buildDedupeKey(trigger, targetVariant, destinationVariant));
+    }
+  }
+  return [...keys];
+}
+
+function dedupeKeyMatchesSavedReferences(
+  savedKey: string,
+  trigger: AppAdvisorWatcherTriggerType,
+  target: AppAdvisorWatcherTarget,
+  destination: AppAdvisorWatcherDestination,
+): boolean {
+  return buildDedupeKeyVariants(trigger, target, destination).includes(
+    savedKey,
+  );
+}
+
+function canonicalChatWatcherEquivalenceKeys(
+  entry: CanonicalChatWatcherEntry,
+  destination?: AppAdvisorWatcherDestination,
+  legacyTarget?: AppAdvisorWatcherTarget,
+): readonly string[] {
+  let targetVariants: CanonicalChatWatcherEntry[];
+  if (entry.trigger === 'project_task_chat_completion') {
+    targetVariants = savedWorktreeReferences(
+      entry.target.projectId,
+      entry.target.taskId,
+    ).map((taskId) => ({
+      ...entry,
+      target: { ...entry.target, taskId },
+    }));
+  } else if (
+    entry.trigger === 'project_new_chat_started' &&
+    entry.target.taskId !== undefined
+  ) {
+    targetVariants = savedWorktreeReferences(
+      entry.target.projectId,
+      entry.target.taskId,
+    ).map((taskId) => ({
+      ...entry,
+      target: { ...entry.target, taskId },
+    }));
+  } else {
+    targetVariants = [entry];
+  }
+  const destinationVariants = destination
+    ? savedWorktreeReferences(
+        destination.projectId,
+        destination.worktreeId,
+      ).map((worktreeId) => ({ ...destination, worktreeId }))
+    : [undefined];
+  const keys = new Set<string>();
+  for (const targetVariant of targetVariants) {
+    for (const destinationVariant of destinationVariants) {
+      const key = destinationVariant
+        ? canonicalChatWatcherEquivalenceKey(
+            targetVariant,
+            recipientKey(destinationVariant),
+          )
+        : canonicalChatWatcherEquivalenceKey(targetVariant);
+      keys.add(legacyTarget ? turnBoundEquivalenceKey(key, legacyTarget) : key);
+    }
+  }
+  return [...keys];
+}
+
+function canonicalChatWatcherEntriesEquivalent(
+  left: CanonicalChatWatcherEntry,
+  right: CanonicalChatWatcherEntry,
+): boolean {
+  const leftKeys = new Set(canonicalChatWatcherEquivalenceKeys(left));
+  return canonicalChatWatcherEquivalenceKeys(right).some((key) =>
+    leftKeys.has(key),
+  );
+}
+
 function defaultLabel(
   trigger: AppAdvisorWatcherTriggerType,
   target: AppAdvisorWatcherTarget,
@@ -3119,7 +3763,7 @@ function countNewWatchersForCap(
   destination: AppAdvisorWatcherDestination,
   active: AppAdvisorWatcher[],
   semanticKeys?: {
-    entries: ReadonlyMap<number, string>;
+    entries: ReadonlyMap<number, readonly string[]>;
     existing: readonly string[];
   },
 ): number {
@@ -3135,13 +3779,12 @@ function countNewWatchersForCap(
       count += 1;
       continue;
     }
-    const dedupeKey =
+    const dedupeKeys =
       semanticKeys?.entries.get(index) ??
-      buildDedupeKey(entry.trigger, entry.target, destination);
-    if (knownDedupeKeys.has(dedupeKey)) {
+      buildDedupeKeyVariants(entry.trigger, entry.target, destination);
+    if (dedupeKeys.some((dedupeKey) => knownDedupeKeys.has(dedupeKey)))
       continue;
-    }
-    knownDedupeKeys.add(dedupeKey);
+    dedupeKeys.forEach((dedupeKey) => knownDedupeKeys.add(dedupeKey));
     count += 1;
   }
   return count;
@@ -3210,7 +3853,11 @@ function validateWatcherInput(
         (entry.target.kind !== 'worktree_pipeline' &&
           entry.target.kind !== 'worktree_hook') ||
         entry.target.projectId !== destination.projectId ||
-        entry.target.worktreeId !== destination.worktreeId
+        !worktreeReferenceMatches(
+          destination.projectId,
+          destination.worktreeId,
+          entry.target.worktreeId,
+        )
       ) {
         return 'Worktree chat watchers can only target pipeline executions or hook triggers in the same worktree.';
       }
@@ -3223,7 +3870,11 @@ function validateWatcherInput(
     chatReceivesFire &&
     entry.target.kind === 'worktree_chat' &&
     equalTrimmed(entry.target.projectId, destination.projectId) &&
-    equalTrimmed(entry.target.worktreeId, destination.worktreeId) &&
+    worktreeReferenceMatches(
+      destination.projectId,
+      destination.worktreeId.trim(),
+      entry.target.worktreeId.trim(),
+    ) &&
     equalTrimmed(entry.target.chatId, destination.chatId)
   ) {
     return 'A chat watcher cannot watch itself: the target chat is the destination chat that would receive the fired message. Target a different chat.';
@@ -3316,9 +3967,10 @@ function validateWatcherInput(
 function findWorktreeChatSession(
   target: Extract<AppAdvisorWatcherTarget, { kind: 'worktree_chat' }>,
 ): ChatActiveSessionInfo | undefined {
-  return getActiveSessionInfos(target.projectId, target.worktreeId).find(
-    (info) => info.chatId === target.chatId,
-  );
+  return getActiveSessionInfos(
+    target.projectId,
+    currentWorktreeIdForSavedReference(target.projectId, target.worktreeId),
+  ).find((info) => info.chatId === target.chatId);
 }
 
 function findStandaloneChatSession(
@@ -3402,7 +4054,13 @@ function pipelineExecutionMatchesWorkspaceScope(
     isCoworkWorkspace(target.projectId);
   return (
     execution.project_id === target.projectId &&
-    (isRegisteredCoworkWorkspace || execution.worktree_id === target.worktreeId)
+    (isRegisteredCoworkWorkspace ||
+      (execution.worktree_id !== undefined &&
+        worktreeReferenceMatches(
+          target.projectId,
+          execution.worktree_id,
+          target.worktreeId,
+        )))
   );
 }
 
@@ -3634,40 +4292,60 @@ function watcherRefusal(
   );
 }
 
-async function authorizeWatcherDelivery(
-  watcher: AppAdvisorWatcher,
-): Promise<void> {
-  if (!backgroundExecutionContextEnabled()) return;
-  const destination = await findPersistedChatTab(
-    watcher.destination.projectId,
-    watcher.destination.worktreeId,
-    watcher.destination.chatId,
+export async function authorizeWatcherDelivery(
+  watcher: ChatWatcherRecord,
+): Promise<BotEffectAdmission | undefined> {
+  const target = resolveBotEffectTarget(watcher.destination);
+  if (target.kind === 'unresolved')
+    throw new BotWatcherTargetUnavailableError();
+  const source = isChatWatcher(watcher)
+    ? (watcher.canonical?.target ?? watcher.target)
+    : undefined;
+  const admission =
+    target.kind === 'bot' || isCustomBotWatcherTarget(source)
+      ? await requireLiveBotWatcherTargets(
+          trustedRecipient(watcher.destination),
+          [watcher.destination, source],
+        )
+      : undefined;
+  if (!backgroundExecutionContextEnabled()) return admission;
+  const currentRecipient = currentDestination(watcher.destination);
+  const destinationTab = await findPersistedChatTab(
+    currentRecipient.projectId,
+    currentRecipient.worktreeId,
+    currentRecipient.chatId,
   );
   const resources = await watcherAuthorizationResources(
     watcher,
-    destination?.tab,
+    destinationTab?.tab,
     'delivery',
   );
   const authorization = await retryTransientWatcherAuthorization(() =>
     authorizeBackgroundExecution(
       watcher.executionContext,
       resources,
-      watcher.destination,
+      currentRecipient,
     ),
   );
   if (!authorization.allow) throw watcherRefusal(authorization, 'delivery');
-  if (destination && watcher.executionContext !== undefined) {
+  if (destinationTab && watcher.executionContext !== undefined) {
     // Defer the heavy chat-state repository/transcript graph until a flagged delivery.
     const { getChatStateService } =
       await import('../services/chat-state-service');
-    await getChatStateService().updateCompatibilityTab(
-      { projectId: destination.projectId, worktreeId: destination.worktreeId },
-      watcher.destination.chatId,
-      (tab) => ({ ...tab, executionContext: watcher.executionContext }),
-      undefined,
-      { metadataOnly: true },
+    await runResolvedBotEffect(target, admission, (beforePublish) =>
+      getChatStateService().updateCompatibilityTab(
+        {
+          projectId: destinationTab.projectId,
+          worktreeId: destinationTab.worktreeId,
+        },
+        watcher.destination.chatId,
+        (tab) => ({ ...tab, executionContext: watcher.executionContext }),
+        undefined,
+        { metadataOnly: true, beforePublish },
+      ),
     );
   }
+  return admission;
 }
 
 /**
@@ -3682,15 +4360,15 @@ async function destinationHasWatcherDelivery(
 ): Promise<boolean> {
   let scope = {
     projectId: destination.projectId,
-    worktreeId: destination.worktreeId,
+    worktreeId: currentWorktreeIdForSavedReference(
+      destination.projectId,
+      destination.worktreeId,
+    ),
   };
   if (isBotProjectId(destination.projectId)) {
-    const { entryId } = await resolveWorkEntryForChat(
-      destination.projectId,
-      destination.chatId,
-    );
-    if (!entryId) return false;
-    scope = { projectId: destination.projectId, worktreeId: entryId };
+    const worktreeId = await resolveBotDestinationWorktreeId(destination);
+    if (!worktreeId) return false;
+    scope = { projectId: destination.projectId, worktreeId };
   }
   // Defer the heavy chat-state repository/transcript graph until a replay.
   const { getChatStateService } =
@@ -3700,6 +4378,48 @@ async function destinationHasWatcherDelivery(
     destination.chatId,
     `watcher-${deliveryId}`,
   );
+}
+
+/** Resolve a Bot destination chat in either a Task or the Bot's home scope. */
+async function resolveBotDestinationWorktreeId(
+  destination: AppAdvisorWatcherDestination,
+): Promise<string | null> {
+  const botId = botIdForProjectId(destination.projectId);
+  if (!botId) return null;
+  let bot: ReturnType<typeof requireBotWorkspace>;
+  const recipient =
+    botId === APP_ADVISOR_BOT_ID ? undefined : trustedRecipient(destination);
+  try {
+    if (recipient) await requireChatWatcherBotAccess(recipient);
+    await ensureBotRegistryLoaded?.();
+    if (recipient) await requireChatWatcherBotAccess(recipient);
+    bot = requireBotWorkspace(botId);
+  } catch (error) {
+    if (
+      isBotWorkspaceUnavailable(error) ||
+      error instanceof ChatWatcherAccessError
+    )
+      return null;
+    throw error;
+  }
+  if (
+    bot.kind === 'custom' &&
+    destination.worktreeId === BOT_PRIMARY_SCOPE_ID
+  ) {
+    const persisted = await findPersistedChatTab(
+      destination.projectId,
+      BOT_PRIMARY_SCOPE_ID,
+      destination.chatId,
+    );
+    return persisted && persisted.tab.kind !== 'file'
+      ? BOT_PRIMARY_SCOPE_ID
+      : null;
+  }
+  const owner = await resolveWorkEntryForChat(
+    destination.projectId,
+    destination.chatId,
+  );
+  return owner.entryId;
 }
 
 /** Authorize arming with the context and resource graph delivery will check. */
@@ -3763,14 +4483,15 @@ async function resolveInheritedWatcherContext(
     if (state?.execution_context !== undefined) return state.execution_context;
   }
   if (target.kind === 'worktree_chat') {
+    const worktreeId = currentWorktreeIdForSavedReference(
+      target.projectId,
+      target.worktreeId,
+    );
     return (
-      (await readChatTabsFile(target.projectId, target.worktreeId)).tabs.find(
-        (tab) => tab.id === target.chatId,
-      )?.executionContext ??
-      (await resolveBackgroundWorkspaceContext(
-        target.projectId,
-        target.worktreeId,
-      ))
+      (
+        await readChatTabsForSavedReference(target.projectId, worktreeId)
+      ).tabs.find((tab) => tab.id === target.chatId)?.executionContext ??
+      (await resolveBackgroundWorkspaceContext(target.projectId, worktreeId))
     );
   }
   if (target.kind === 'standalone_chat') {
@@ -3789,27 +4510,32 @@ async function resolveInheritedWatcherContext(
     );
   }
   if ('projectId' in target) {
+    const worktreeId =
+      'worktreeId' in target
+        ? currentWorktreeIdForSavedReference(
+            target.projectId,
+            target.worktreeId,
+          )
+        : undefined;
     return target.kind === 'standalone_chat_project'
       ? resolveBackgroundWorkspaceContext(
           STANDALONE_CHAT_PROJECT_ID,
           target.projectId,
         )
-      : resolveBackgroundWorkspaceContext(
-          target.projectId,
-          'worktreeId' in target ? target.worktreeId : undefined,
-        );
+      : resolveBackgroundWorkspaceContext(target.projectId, worktreeId);
   }
+  const recipient = currentDestination(destination);
   return (
     (
       await findPersistedChatTab(
-        destination.projectId,
-        destination.worktreeId,
-        destination.chatId,
+        recipient.projectId,
+        recipient.worktreeId,
+        recipient.chatId,
       )
     )?.tab.executionContext ??
     (await resolveBackgroundWorkspaceContext(
-      destination.projectId,
-      destination.worktreeId,
+      recipient.projectId,
+      recipient.worktreeId,
     ))
   );
 }
@@ -3841,9 +4567,13 @@ async function enrichWatcherTarget(
     };
   }
   if (target.kind === 'worktree_chat') {
+    const worktreeId = currentWorktreeIdForSavedReference(
+      target.projectId,
+      target.worktreeId,
+    );
     const [worktree, tabsFile] = await Promise.all([
-      readWorktreeDisplayMetadata(target.projectId, target.worktreeId),
-      readChatTabsFile(target.projectId, target.worktreeId),
+      readWorktreeDisplayMetadata(target.projectId, worktreeId),
+      readChatTabsForSavedReference(target.projectId, worktreeId),
     ]);
     const tab = tabsFile.tabs.find(
       (candidate) => candidate.id === target.chatId,
@@ -3881,9 +4611,13 @@ async function enrichWatcherTarget(
   }
 
   if (target.kind === 'worktree_chat_scope') {
-    const worktree = await readWorktreeDisplayMetadata(
+    const worktreeId = currentWorktreeIdForSavedReference(
       target.projectId,
       target.worktreeId,
+    );
+    const worktree = await readWorktreeDisplayMetadata(
+      target.projectId,
+      worktreeId,
     );
     return {
       ...target,
@@ -3900,9 +4634,13 @@ async function enrichWatcherTarget(
   }
 
   if (target.kind === 'worktree_hook') {
-    const worktree = await readWorktreeDisplayMetadata(
+    const worktreeId = currentWorktreeIdForSavedReference(
       target.projectId,
       target.worktreeId,
+    );
+    const worktree = await readWorktreeDisplayMetadata(
+      target.projectId,
+      worktreeId,
     );
     let hookKey = optionalTrimmed(target.hookKey);
     if (!hookKey && target.scope) {
@@ -3920,9 +4658,13 @@ async function enrichWatcherTarget(
     };
   }
 
+  const worktreeId = currentWorktreeIdForSavedReference(
+    target.projectId,
+    target.worktreeId,
+  );
   if (target.runOn === 'cloud') {
     const [worktree, run] = await Promise.all([
-      readWorktreeDisplayMetadata(target.projectId, target.worktreeId),
+      readWorktreeDisplayMetadata(target.projectId, worktreeId),
       cloudRunTargetDisplay(target, cloudRunWatcherDeps()),
     ]);
     return {
@@ -3935,7 +4677,7 @@ async function enrichWatcherTarget(
   }
 
   const [worktree, state] = await Promise.all([
-    readWorktreeDisplayMetadata(target.projectId, target.worktreeId),
+    readWorktreeDisplayMetadata(target.projectId, worktreeId),
     target.executionId
       ? loadExecutionState(
           target.executionId,
@@ -4066,7 +4808,13 @@ async function chatWatcherScope(
   target: ChatWatcherTarget,
 ): Promise<{ projectId: string; worktreeId: string } | null> {
   if (target.kind === 'worktree_chat') {
-    return { projectId: target.projectId, worktreeId: target.worktreeId };
+    return {
+      projectId: target.projectId,
+      worktreeId: currentWorktreeIdForSavedReference(
+        target.projectId,
+        target.worktreeId,
+      ),
+    };
   }
   if (!isCoworkWorkspace(target.projectId)) {
     return {
@@ -4177,7 +4925,11 @@ function watcherMatchesHookEvent(
   const target = watcher.target;
   if (
     !equalTrimmed(event.projectId, target.projectId) ||
-    !equalTrimmed(event.worktreeId, target.worktreeId) ||
+    !worktreeReferenceMatches(
+      target.projectId,
+      event.worktreeId.trim(),
+      target.worktreeId.trim(),
+    ) ||
     event.triggerName !== target.triggerName
   ) {
     return false;
@@ -4278,7 +5030,11 @@ function correlationMatchesChatEvent(
     return (
       event.scope === 'worktree' &&
       equalTrimmed(event.projectId, chat.projectId) &&
-      equalTrimmed(event.worktreeId, chat.worktreeId ?? '') &&
+      worktreeReferenceMatches(
+        chat.projectId,
+        event.worktreeId.trim(),
+        chat.worktreeId ?? '',
+      ) &&
       equalTrimmed(event.chatId, chat.chatId)
     );
   }
@@ -4623,7 +5379,8 @@ async function findPersistedChatTab(
   projectId: string;
   worktreeId: string;
 } | null> {
-  const file = await readChatTabsFile(projectId, worktreeId);
+  worktreeId = currentWorktreeIdForSavedReference(projectId, worktreeId);
+  const file = await readChatTabsForSavedReference(projectId, worktreeId);
   const tab = file.tabs.find((entry) => entry.id === chatId);
   if (tab) return { tab, projectId, worktreeId };
   if (projectId !== STANDALONE_CHAT_PROJECT_ID) return null;
@@ -5096,6 +5853,7 @@ function canonicalChatHoldKey(
 
 /** How one canonical terminal is dispatched to the authorized matcher. */
 interface CanonicalTerminalDispatch {
+  admission?: BotEffectAdmission;
   /** Match only this watcher: a settled-turn catch-up. */
   onlyWatcherId?: string;
   stoppedInputOnly?: boolean;
@@ -5222,7 +5980,10 @@ function chatFiringHoldKey(parts: {
       : parts.projectId;
   if (parts.scope === 'standalone' || isCoworkWorkspace(projectId))
     return `standalone:${projectId}:${parts.chatId}`;
-  return `worktree:${projectId}:${parts.worktreeId}:${parts.chatId}`;
+  return `worktree:${projectId}:${currentWorktreeIdForSavedReference(
+    projectId,
+    parts.worktreeId,
+  )}:${parts.chatId}`;
 }
 
 // Registration cancellation is an admission guard, not persisted watcher state.
@@ -5343,6 +6104,33 @@ function recipientKey(destination: AppAdvisorWatcherDestination): string {
   ]);
 }
 
+async function noPrimaryBotAliasTarget(
+  target: unknown,
+  recipient: TrustedChatWatcherRecipient,
+): Promise<boolean> {
+  if (
+    !isRecord(target) ||
+    typeof target.botId !== 'string' ||
+    typeof target.taskId !== 'string' ||
+    typeof target.chatId !== 'string' ||
+    !isBotPrimaryAlias(target.chatId)
+  )
+    return false;
+  await requireChatWatcherBotAccess(recipient);
+  await ensureBotRegistryLoaded?.();
+  await requireChatWatcherBotAccess(recipient);
+  // A Bot that never existed and one hidden while Bots are off both lack a
+  // Primary; neither may answer differently from any other Bot it can't find.
+  if (!isVisibleBot(target.botId)) return false;
+  return (
+    resolveBotPrimaryAddress({
+      botId: target.botId,
+      taskId: target.taskId,
+      chatId: target.chatId,
+    }).kind === 'no_primary'
+  );
+}
+
 function addressMatchesScope(
   address: CanonicalChatAddress,
   target: ResolvedChatWatcherTarget,
@@ -5351,34 +6139,67 @@ function addressMatchesScope(
   if ('projectId' in address) {
     if (!('projectId' in scope) || address.projectId !== scope.projectId)
       return false;
-  } else if (!('botId' in scope) || address.botId !== scope.botId) return false;
+  } else {
+    if (!('botId' in scope) || address.botId !== scope.botId) return false;
+    if ('chatId' in scope && isBotPrimaryAlias(scope.chatId))
+      return isCurrentBotPrimary(scope.botId, address.taskId, address.chatId);
+  }
+  const taskMatches =
+    scope.taskId === undefined ||
+    (address.taskId !== undefined &&
+      ('projectId' in scope
+        ? worktreeReferenceMatches(
+            scope.projectId,
+            address.taskId,
+            scope.taskId,
+          )
+        : address.taskId === scope.taskId));
   return (
-    (scope.taskId === undefined || scope.taskId === address.taskId) &&
-    (!('chatId' in scope) || scope.chatId === address.chatId)
+    taskMatches && (!('chatId' in scope) || scope.chatId === address.chatId)
   );
 }
 
-/** Internal delivery transport shape, never used for canonical matching. */
+/** Internal transport uses the latest concrete address from access. */
 function chatTransportTarget(
-  entry: CanonicalChatWatcherEntry,
   resolved: ResolvedChatWatcherTarget,
 ): AppAdvisorWatcherTarget {
-  const address = entry.target;
-  const projectId =
-    'projectId' in address
-      ? address.projectId
-      : isBotId(address.botId)
-        ? projectIdForBotId(address.botId)
-        : APP_ADVISOR_PROJECT_ID;
-  if ('chatId' in address)
-    return resolved.kind === 'project' && resolved.projectType === 'cowork'
-      ? { kind: 'standalone_chat', projectId, chatId: address.chatId }
+  if (resolved.kind === 'project') {
+    const address = resolved.address;
+    if ('chatId' in address)
+      return resolved.projectType === 'cowork'
+        ? {
+            kind: 'standalone_chat',
+            projectId: address.projectId,
+            chatId: address.chatId,
+          }
+        : {
+            kind: 'worktree_chat',
+            projectId: address.projectId,
+            worktreeId: address.taskId,
+            chatId: address.chatId,
+          };
+    return address.taskId === undefined
+      ? {
+          kind: 'standalone_chat_project',
+          projectId: address.projectId,
+        }
       : {
-          kind: 'worktree_chat',
-          projectId,
+          kind: 'worktree_chat_scope',
+          projectId: address.projectId,
           worktreeId: address.taskId,
-          chatId: address.chatId,
         };
+  }
+  const address = resolved.address;
+  const projectId = isBotId(address.botId)
+    ? projectIdForBotId(address.botId)
+    : APP_ADVISOR_PROJECT_ID;
+  if ('chatId' in address)
+    return {
+      kind: 'worktree_chat',
+      projectId,
+      worktreeId: address.taskId,
+      chatId: address.chatId,
+    };
   return address.taskId === undefined
     ? { kind: 'standalone_chat_project', projectId }
     : { kind: 'worktree_chat_scope', projectId, worktreeId: address.taskId };
@@ -5408,6 +6229,23 @@ function accessEvidence(
   };
 }
 
+type AllowedChatWatcherAccess = Extract<
+  Awaited<ReturnType<typeof decideChatWatcherAccess>>,
+  { allowed: true }
+>;
+
+function primaryAccessChanged(
+  previous: AllowedChatWatcherAccess,
+  latest: AllowedChatWatcherAccess,
+): boolean {
+  return (
+    previous.primaryAlias?.primaryRevision !==
+      latest.primaryAlias?.primaryRevision ||
+    JSON.stringify(previous.target.address) !==
+      JSON.stringify(latest.target.address)
+  );
+}
+
 function evidenceEqual(
   left: ChatWatcherEvidence,
   right: ChatWatcherEvidence,
@@ -5427,17 +6265,21 @@ function rawChatAddressMatches(
   address: CanonicalChatAddress,
 ): boolean {
   const canonical = canonicalChatWatcherEntrySchema.safeParse(row.canonical);
-  if (canonical.success)
-    return addressMatchesScope(
-      address,
+  if (canonical.success) {
+    if (hasInvalidCurrentPrimaryBinding(row)) return false;
+    const target: ResolvedChatWatcherTarget =
       'projectId' in canonical.data.target
         ? {
             kind: 'project',
             projectType: 'code',
             address: canonical.data.target,
           }
-        : { kind: 'bot', address: canonical.data.target },
+        : { kind: 'bot', address: canonical.data.target };
+    return addressMatchesScope(
+      address,
+      currentBoundPrimaryTarget(row) ?? target,
     );
+  }
   const target = row.target;
   if (
     !('projectId' in address) ||
@@ -5447,7 +6289,12 @@ function rawChatAddressMatches(
     return false;
   if (target.kind === 'worktree_chat' || target.kind === 'worktree_chat_scope')
     return (
-      target.worktreeId.trim() === address.taskId &&
+      address.taskId !== undefined &&
+      worktreeReferenceMatches(
+        target.projectId,
+        address.taskId,
+        target.worktreeId.trim(),
+      ) &&
       (!('chatId' in target) || target.chatId.trim() === address.chatId)
     );
   if (target.kind === 'standalone_chat')
@@ -5467,7 +6314,11 @@ function chatTargetNamesRawChat(
     return (
       event.scope === 'worktree' &&
       equalTrimmed(event.projectId, target.projectId) &&
-      equalTrimmed(event.worktreeId, target.worktreeId) &&
+      worktreeReferenceMatches(
+        target.projectId,
+        event.worktreeId.trim(),
+        target.worktreeId.trim(),
+      ) &&
       equalTrimmed(event.chatId, target.chatId)
     );
   if (target.kind !== 'standalone_chat') return false;
@@ -5498,6 +6349,76 @@ function effectiveChatBinding(
   if (turn !== undefined && mirror !== undefined && turn !== mirror)
     return { blocked: true };
   return { blocked: false, inputId: turn ?? mirror };
+}
+
+/** A current cursor pins the concrete Primary chat whose input it selected. */
+function currentBoundPrimaryTarget(
+  row: ChatWatcherRecord,
+): ResolvedChatWatcherTarget | undefined {
+  const canonical = canonicalChatWatcherEntrySchema.safeParse(row.canonical);
+  const binding = effectiveChatBinding(row);
+  if (
+    !canonical.success ||
+    !('botId' in canonical.data.target) ||
+    !('chatId' in canonical.data.target) ||
+    !isBotPrimaryAlias(canonical.data.target.chatId) ||
+    row.observation?.mode !== 'current' ||
+    binding.blocked ||
+    binding.inputId === undefined ||
+    row.target.kind !== 'worktree_chat' ||
+    row.target.worktreeId !== BOT_PRIMARY_SCOPE_ID ||
+    isBotPrimaryAlias(row.target.chatId)
+  )
+    return undefined;
+  const botId = botIdForProjectId(row.target.projectId);
+  if (!botId || botId !== canonical.data.target.botId) return undefined;
+  return {
+    kind: 'bot',
+    address: {
+      botId,
+      taskId: row.target.worktreeId,
+      chatId: row.target.chatId,
+    },
+  };
+}
+
+function hasInvalidCurrentPrimaryBinding(row: ChatWatcherRecord): boolean {
+  const canonical = canonicalChatWatcherEntrySchema.safeParse(row.canonical);
+  const binding = effectiveChatBinding(row);
+  return (
+    canonical.success &&
+    'botId' in canonical.data.target &&
+    'chatId' in canonical.data.target &&
+    isBotPrimaryAlias(canonical.data.target.chatId) &&
+    row.observation?.mode === 'current' &&
+    (binding.blocked || binding.inputId !== undefined) &&
+    currentBoundPrimaryTarget(row) === undefined
+  );
+}
+
+function chatRowAccessTarget(
+  row: ChatWatcherRecord,
+  target: ResolvedChatWatcherTarget,
+): ResolvedChatWatcherTarget {
+  return currentBoundPrimaryTarget(row) ?? target;
+}
+
+function isUnboundPrimaryAlias(row: ChatWatcherRecord): boolean {
+  const canonical = canonicalChatWatcherEntrySchema.safeParse(row.canonical);
+  return (
+    canonical.success &&
+    'botId' in canonical.data.target &&
+    'chatId' in canonical.data.target &&
+    isBotPrimaryAlias(canonical.data.target.chatId) &&
+    currentBoundPrimaryTarget(row) === undefined
+  );
+}
+
+function sameSourceOwner(
+  left: ChatWatcherEvidence['sourceOwner'],
+  right: ChatWatcherEvidence['sourceOwner'],
+): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
 }
 
 /** The turn a legacy chat completion target names, if it names one. */
@@ -5715,7 +6636,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return {
       storedOwner: (rows = this.cachedWatcherRows()): ChatWaitScope => {
         const live = this.liveInlineReservations.get(reservationId);
-        if (live) return live;
+        if (live) return live.scope;
         for (const raw of rows.canonical) {
           if (!isRecord(raw) || raw.reservationId !== reservationId) continue;
           const parsed = inlineReservationSchema.safeParse(raw);
@@ -5743,10 +6664,19 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private pendingDeliveries = new Map<string, PendingWatcherDelivery>();
   private chatDeliveryTasks = new Set<Promise<void>>();
   /** Each live reservation's owner scope, for its confirmation or cancel. */
-  private liveInlineReservations = new Map<string, ChatWaitScope>();
+  private liveInlineReservations = new Map<
+    string,
+    { scope: ChatWaitScope; admission: BotEffectAdmission | undefined }
+  >();
+  private ownRegistrationWrites = new WeakSet<OwnWatcherRegistrationWrite>();
+  private ownInlineRegistrationWrites = new Map<
+    string,
+    OwnWatcherRegistrationWrite
+  >();
   /** Current-process proof only: an older binary cannot report its queue handoffs. */
   private unsubmittedChatDeliveries = new Set<string>();
   private githubDeliveriesInFlight = new Set<string>();
+  private githubAdmissionRetryAt = new Map<string, number>();
   private githubDeliveryTimer: ReturnType<typeof setTimeout> | null = null;
   private configured = false;
   private blockedLocalScopes = new Set<string>();
@@ -5777,9 +6707,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             )
           )
             return undefined;
+          const writes = new WatcherRowWrites();
+          if (!(await writes.admit(row))) return undefined;
           mutate(row);
           row.updatedAt = new Date().toISOString();
-          await this.writeFile(file);
+          await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
           return row;
         },
@@ -5875,15 +6807,21 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           watcher.canonical,
         );
         if (!parsed.success) return { ok: false, reason: 'migration_required' };
-        const target = await resolveChatWatcherTarget(parsed.data);
+        if (hasInvalidCurrentPrimaryBinding(watcher))
+          return { ok: false, reason: 'migration_required' };
+        const target =
+          currentBoundPrimaryTarget(watcher) ??
+          (await resolveChatWatcherTarget(parsed.data));
         if (!isCanonicalChatWatcherTrigger(watcher.trigger)) {
           const legacy = legacyChatEntry(watcher);
           if (!legacy) return { ok: false, reason: 'migration_required' };
           const normalized = legacyChatWatcherToCanonical(legacy, target);
           if (
             !normalized.ok ||
-            canonicalChatWatcherEquivalenceKey(normalized.entry) !==
-              canonicalChatWatcherEquivalenceKey(parsed.data)
+            !canonicalChatWatcherEntriesEquivalent(
+              normalized.entry,
+              parsed.data,
+            )
           )
             return { ok: false, reason: 'migration_required' };
         } else if (watcher.trigger !== parsed.data.trigger)
@@ -5953,7 +6891,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     } else {
       const resolved = await this.resolveChatRow(watcher);
       if (!resolved.ok) return { allowed: false, reason: resolved.reason };
-      target = resolved.target;
+      target = chatRowAccessTarget(watcher, resolved.target);
     }
     return decideChatWatcherAccess(
       trustedRecipient(watcher.destination),
@@ -5967,17 +6905,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   ): Promise<CanonicalChatAddress | null> {
     const botId = botIdForProjectId(destination.projectId);
     if (botId) {
-      const owner = await resolveWorkEntryForChat(
-        destination.projectId,
-        destination.chatId,
-      );
-      return owner.entryId
-        ? {
-            botId,
-            taskId: owner.entryId,
-            chatId: destination.chatId,
-          }
-        : null;
+      const taskId = await resolveBotDestinationWorktreeId(destination);
+      return taskId ? { botId, taskId, chatId: destination.chatId } : null;
     }
     if (
       isCoworkWorkspace(destination.projectId) ||
@@ -5997,7 +6926,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
     return {
       projectId: destination.projectId,
-      taskId: destination.worktreeId,
+      taskId: currentWorktreeIdForSavedReference(
+        destination.projectId,
+        destination.worktreeId,
+      ),
       chatId: destination.chatId,
     };
   }
@@ -6025,15 +6957,47 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   > {
     const destination = { ...input.destination };
     delete destination.delegationId;
-    try {
-      await requireBotWorkspaceForProjectId(destination.projectId);
-      await requireBotWorkspaceForWatcherTarget(input.target);
-    } catch (error) {
-      if (!isBotWorkspaceUnavailable(error)) throw error;
+    const recipient = trustedRecipient(destination);
+    const effectTarget = watcherBatchEffectTarget(destination, [input.target]);
+    if (effectTarget.kind === 'unresolved')
       return {
         ok: false,
-        code: 'target_not_ready',
-        error: error.message,
+        code: 'not_found',
+        error: 'Watcher target is unavailable.',
+      };
+    let admission: BotEffectAdmission | undefined;
+    try {
+      if (isBotWatcherTarget(input.target) || isBotWatcherTarget(destination))
+        await requireChatWatcherBotAccess(recipient);
+      if (await noPrimaryBotAliasTarget(input.target, recipient))
+        return { ok: false, code: 'not_found', error: NO_PRIMARY_CHAT_MESSAGE };
+      await requireBotWorkspaceForProjectId(destination.projectId, recipient);
+      await requireBotWorkspaceForWatcherTarget(input.target, recipient);
+      admission = await requireLiveBotWatcherTargets(recipient, [
+        input.target,
+        destination,
+      ]);
+    } catch (error) {
+      if (error instanceof ChatWatcherAccessError)
+        return {
+          ok: false,
+          code:
+            error.reason === 'advisor_access_disabled'
+              ? error.reason
+              : 'owner_context_unavailable',
+          error: 'Watcher target is unavailable.',
+        };
+      if (!isBotWorkspaceUnavailable(error)) throw error;
+      const noPrimary = await noPrimaryBotAliasTarget(
+        input.target,
+        recipient,
+      ).catch(() => false);
+      return {
+        ok: false,
+        code: noPrimary ? 'not_found' : 'target_not_ready',
+        error: noPrimary
+          ? NO_PRIMARY_CHAT_MESSAGE
+          : 'Watcher target is unavailable.',
       };
     }
     const entries = z
@@ -6092,37 +7056,75 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         let target: ResolvedChatWatcherTarget;
         try {
           wait.phase('resolution');
-          target = await resolveChatWatcherTarget(entry);
-        } catch {
+          target = await resolveChatWatcherTarget(entry, recipient);
+        } catch (error) {
+          if (
+            error instanceof ChatWatcherAccessError &&
+            error.reason === 'advisor_access_disabled'
+          )
+            return {
+              ok: false,
+              code: error.reason,
+              error: 'Watcher target is unavailable.',
+            };
+          const noPrimary = await noPrimaryBotAliasTarget(
+            input.target,
+            recipient,
+          ).catch(() => false);
           return {
             ok: false,
             code: 'not_found',
-            error: 'Watcher target was not found.',
+            error: noPrimary
+              ? NO_PRIMARY_CHAT_MESSAGE
+              : 'Watcher target was not found.',
           };
         }
-        if (await this.isOwnChat(destination, input.target))
-          return {
-            ok: false,
-            code: 'validation_failed',
-            error: 'A chat watcher cannot watch itself.',
-          };
         wait.phase('authorization');
         const access = await decideChatWatcherAccess(
           trustedRecipient(destination),
           target,
         );
-        if (!access.allowed)
+        if (!access.allowed) {
+          const noPrimary = await noPrimaryBotAliasTarget(
+            input.target,
+            recipient,
+          ).catch(() => false);
           return {
             ok: false,
-            code:
-              access.reason === 'advisor_access_disabled'
+            code: noPrimary
+              ? 'not_found'
+              : access.reason === 'advisor_access_disabled'
                 ? 'advisor_access_disabled'
                 : access.reason === 'runtime_unavailable'
                   ? 'owner_context_unavailable'
                   : 'not_found',
-            error: 'Watcher target is unavailable.',
+            error: noPrimary
+              ? NO_PRIMARY_CHAT_MESSAGE
+              : 'Watcher target is unavailable.',
           };
-        authorized.push({ target, authority: accessEvidence(access) });
+        }
+        if ('chatId' in entry.target) {
+          const address = access.target.address;
+          if (!('chatId' in address))
+            return {
+              ok: false,
+              code: 'not_found',
+              error: 'Watcher target chat is unavailable.',
+            };
+          if (await this.isOwnChat(destination, address))
+            return {
+              ok: false,
+              code: 'validation_failed',
+              error: 'A chat watcher cannot watch itself.',
+            };
+        }
+        authorized.push({
+          target: access.target,
+          authority: accessEvidence(access),
+        });
+        const equivalenceKeys = new Set(
+          canonicalChatWatcherEquivalenceKeys(entry, destination),
+        );
         const key = canonicalChatWatcherEquivalenceKey(
           entry,
           recipientKey(destination),
@@ -6141,10 +7143,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             const resolved = await this.resolveChatRow(row);
             if (
               resolved.ok &&
-              canonicalChatWatcherEquivalenceKey(
+              canonicalChatWatcherEquivalenceKeys(
                 resolved.entry,
-                recipientKey(row.destination),
-              ) === key
+                row.destination,
+              ).some((key) => equivalenceKeys.has(key))
             ) {
               duplicate = row;
               break;
@@ -6171,7 +7173,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           version: 1,
           id: randomUUID(),
           trigger: entry.trigger,
-          target: chatTransportTarget(entry, target),
+          target: chatTransportTarget(access.target),
           destination,
           status: 'active',
           label: metadata.label?.trim() || 'Chat watcher',
@@ -6196,7 +7198,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         );
         if (executionContext !== undefined)
           row.executionContext = executionContext;
-        prepared.push({ row, target, authority: accessEvidence(access) });
+        prepared.push({
+          row,
+          target: access.target,
+          authority: accessEvidence(access),
+        });
         active.push(row);
         receipts.push({ watcherId: row.id, disposition: 'created' });
       }
@@ -6209,12 +7215,20 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         if (
           !fresh.allowed ||
           !evidenceEqual(item.authority, accessEvidence(fresh))
-        )
+        ) {
+          const noPrimary = !fresh.allowed
+            ? await noPrimaryBotAliasTarget(input.target, recipient).catch(
+                () => false,
+              )
+            : false;
           return {
             ok: false,
-            code: 'owner_context_unavailable',
-            error: 'Watcher context changed while reserving.',
+            code: noPrimary ? 'not_found' : 'owner_context_unavailable',
+            error: noPrimary
+              ? NO_PRIMARY_CHAT_MESSAGE
+              : 'Watcher context changed while reserving.',
           };
+        }
       }
       file.watchers.push(...prepared.map((item) => item.row));
       file.inlineReservations = [
@@ -6231,13 +7245,61 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         },
       ];
       wait.phase('storage');
-      await this.writeFile(file);
-      this.liveInlineReservations.set(
+      const ownWrite = this.rememberOwnRegistrationWrite(
+        prepared.map(({ row }) => row.id),
         reservationId,
-        watcherOwnerScope(destination),
       );
-      this.notifyChange(file.watchers);
-      return { ok: true, reservation: { reservationId, receipts } };
+      const admissionPending = admissionPendingIds(ownWrite, admission);
+      const result = await this.guardOwnWatcherRegistrationWrite(
+        ownWrite,
+        async () => {
+          await runResolvedBotEffect(effectTarget, admission, () =>
+            this.writeFile(file, undefined, undefined, {
+              target: effectTarget,
+              admission,
+              admissionPending,
+            }),
+          );
+          return runResolvedBotEffect(effectTarget, admission, async () => {
+            if (admissionPending)
+              await this.publishAdmittedRegistrations(
+                file,
+                admissionPending,
+                effectTarget,
+                admission,
+              );
+            this.liveInlineReservations.set(reservationId, {
+              scope: watcherOwnerScope(destination),
+              admission,
+            });
+            if (admission)
+              this.ownInlineRegistrationWrites.set(reservationId, ownWrite);
+            this.notifyChange(file.watchers);
+            return {
+              ok: true,
+              reservation: { reservationId, receipts },
+            } satisfies Awaited<
+              ReturnType<
+                InlineChatWatcherReservationPort['reserveInlineChatWatchers']
+              >
+            >;
+          });
+        },
+      );
+      if ('refusal' in result) {
+        const { refusal } = result;
+        return {
+          ok: false,
+          code:
+            refusal instanceof BotWatcherTargetUnavailableError
+              ? 'target_not_ready'
+              : refusal.reason === 'advisor_access_disabled'
+                ? refusal.reason
+                : 'owner_context_unavailable',
+          error: 'Watcher target is unavailable.',
+        };
+      }
+      return result.value;
     });
   }
 
@@ -6258,27 +7320,90 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           throw new Error(
             'Inline watcher acceptance does not match the reserved input.',
           );
-        const events: {
-          event: CanonicalChatTerminalEvent;
-          stoppedWatcherId?: string;
-        }[] = [];
-        // Keep the deferred event until the normal matcher durably creates its outbox.
-        for (const receipt of reservation.receipts) {
-          const row = file.watchers.find(
-            (candidate) => candidate.id === receipt.watcherId,
-          );
-          if (!row) continue;
-          delete row.inlineReservationId;
-          if (row.inlineDeferredTerminal)
-            events.push({
-              event: row.inlineDeferredTerminal,
-              stoppedWatcherId: row.inlineDeferredStop ? row.id : undefined,
+        const botTargets = [reservation.target, reservation.destination];
+        const checkBot = botTargets.some(isBotWatcherTarget);
+        const ownWrite = this.ownInlineRegistrationWrites.get(reservationId);
+        const result = await this.guardOwnWatcherRegistrationWrite(
+          ownWrite,
+          async () => {
+            const effectTarget = watcherBatchEffectTarget(
+              reservation.destination,
+              [reservation.target],
+            );
+            if (effectTarget.kind === 'unresolved')
+              throw new BotWatcherTargetUnavailableError();
+            const admission =
+              this.liveInlineReservations.get(reservationId)?.admission ??
+              (await requireLiveBotWatcherTargets(
+                trustedRecipient(reservation.destination),
+                botTargets,
+              ));
+            const events: {
+              event: CanonicalChatTerminalEvent;
+              stoppedWatcherId?: string;
+            }[] = [];
+            const confirmedIds: string[] = [];
+            const writesConfirmation = reservation.state !== 'confirmed';
+            if (writesConfirmation) {
+              // Keep the deferred event until the normal matcher durably creates its outbox.
+              for (const receipt of reservation.receipts) {
+                const row = file.watchers.find(
+                  (candidate) => candidate.id === receipt.watcherId,
+                );
+                if (!row) continue;
+                if (
+                  checkBot &&
+                  (receipt.disposition !== 'created' ||
+                    row.inlineReservationId !== reservationId ||
+                    (ownWrite && !ownWrite.createdIds.includes(row.id)))
+                )
+                  continue;
+                delete row.inlineReservationId;
+                if (ownWrite?.createdIds.includes(row.id))
+                  confirmedIds.push(row.id);
+                if (row.inlineDeferredTerminal)
+                  events.push({
+                    event: row.inlineDeferredTerminal,
+                    stoppedWatcherId: row.inlineDeferredStop
+                      ? row.id
+                      : undefined,
+                  });
+              }
+              reservation.state = 'confirmed';
+            }
+            // Confirmed rows stay inert until the recheck below admits them.
+            const admissionPending =
+              admission && confirmedIds.length
+                ? new Set(confirmedIds)
+                : undefined;
+            if (writesConfirmation)
+              await runResolvedBotEffect(effectTarget, admission, () =>
+                this.writeFile(file, undefined, undefined, {
+                  target: effectTarget,
+                  admission,
+                  admissionPending,
+                }),
+              );
+            return runResolvedBotEffect(effectTarget, admission, async () => {
+              if (admissionPending)
+                await this.publishAdmittedRegistrations(
+                  file,
+                  admissionPending,
+                  effectTarget,
+                  admission,
+                );
+              return {
+                receipts: reservation.receipts,
+                events,
+                admission,
+                effectTarget,
+              };
             });
-        }
-        reservation.state = 'confirmed';
-        await this.writeFile(file);
+          },
+        );
+        if ('refusal' in result) return null;
         this.liveInlineReservations.delete(reservationId);
-        return { receipts: reservation.receipts, events };
+        return result.value;
       },
       undefined,
       {
@@ -6286,10 +7411,49 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         scope: this.inlineReservationOwner(reservationId),
       },
     );
-    for (const { event, stoppedWatcherId } of confirmed.events) {
-      if (stoppedWatcherId)
-        void (await this.dispatchStoppedTerminal(event, stoppedWatcherId));
-      else await this.handleCanonicalChatTerminalEvent(event);
+    if (!confirmed) return [];
+    const replay = async (): Promise<void> => {
+      for (const { event, stoppedWatcherId } of confirmed.events)
+        await runResolvedBotEffect(
+          confirmed.effectTarget,
+          confirmed.admission,
+          async () => {
+            if (stoppedWatcherId)
+              void (await this.dispatchStoppedTerminal(
+                event,
+                stoppedWatcherId,
+                confirmed.admission,
+              ));
+            else
+              await this.handleCanonicalChatTerminalEvent(
+                event,
+                confirmed.admission,
+              );
+          },
+        );
+    };
+    if (confirmed.events.length > 0) {
+      if (confirmed.effectTarget.kind === 'bot') {
+        const task = replay()
+          .catch((error: unknown) => {
+            if (!watcherAdmissionRefusal(error))
+              logMainProcessWarn(
+                'Deferred watcher terminal replay failed.',
+                error,
+              );
+          })
+          .finally(() => {
+            this.chatDeliveryTasks.delete(task);
+          });
+        this.chatDeliveryTasks.add(task);
+      } else {
+        try {
+          await replay();
+        } catch (error) {
+          if (!watcherAdmissionRefusal(error)) throw error;
+          return [];
+        }
+      }
     }
     return confirmed.receipts;
   }
@@ -6304,21 +7468,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         if (reservation)
           wait.attributeOwner(watcherOwnerScope(reservation.destination));
         if (!reservation || reservation.state === 'confirmed') return;
-        const created = new Set(
-          reservation.receipts
-            .filter((row) => row.disposition === 'created')
-            .map((row) => row.watcherId),
+        await this.removeWatcherRegistrations(
+          file,
+          inlineCreatedWatcherIds(file, reservation),
+          reservationId,
         );
-        file.watchers = file.watchers.filter(
-          (row) =>
-            !created.has(row.id) || row.inlineReservationId !== reservationId,
-        );
-        file.inlineReservations = file.inlineReservations?.filter(
-          (row) => row.reservationId !== reservationId,
-        );
-        await this.writeFile(file);
-        this.liveInlineReservations.delete(reservationId);
-        this.notifyChange(file.watchers);
       },
       undefined,
       {
@@ -6351,15 +7505,32 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             }
           : { trigger: 'bot_task_chat_completion', target: reservation.target };
       try {
-        const target = await resolveChatWatcherTarget(entry);
-        const access = await decideChatWatcherAccess(
-          trustedRecipient(reservation.destination),
-          target,
-        );
-        if (!access.allowed || !access.context) continue;
         const pendingIds = new Set(
           reservation.receipts.map((receipt) => receipt.watcherId),
         );
+        const boundWatcher = file.watchers.find(
+          (row) =>
+            row.inlineReservationId === reservation.reservationId &&
+            pendingIds.has(row.id) &&
+            currentBoundPrimaryTarget(row) !== undefined,
+        );
+        const savedTarget = boundWatcher
+          ? currentBoundPrimaryTarget(boundWatcher)
+          : undefined;
+        const target =
+          savedTarget ??
+          (await resolveChatWatcherTarget(
+            entry,
+            trustedRecipient(reservation.destination),
+          ));
+        const accessTarget = boundWatcher
+          ? chatRowAccessTarget(boundWatcher, target)
+          : target;
+        const access = await decideChatWatcherAccess(
+          trustedRecipient(reservation.destination),
+          accessTarget,
+        );
+        if (!access.allowed || !access.context) continue;
         if (
           file.watchers.some(
             (row) =>
@@ -6382,11 +7553,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         // A failed or inaccessible probe is unknown, never proof of non-acceptance.
         const fresh = await decideChatWatcherAccess(
           trustedRecipient(reservation.destination),
-          target,
+          accessTarget,
         );
         if (
           !fresh.allowed ||
-          !evidenceEqual(accessEvidence(access), accessEvidence(fresh))
+          !evidenceEqual(accessEvidence(access), accessEvidence(fresh)) ||
+          primaryAccessChanged(access, fresh)
         )
           continue;
         if (!this.configured || generation !== this.configurationGeneration)
@@ -6448,16 +7620,90 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         code: 'invalid_arguments',
         error: 'Invalid watcher recipient or batch.',
       };
-    try {
-      await requireBotWorkspaceForProjectId(destination.projectId);
-      for (const watcher of input.watchers)
-        await requireBotWorkspaceForWatcherTarget(watcher.target);
-    } catch (error) {
-      if (!isBotWorkspaceUnavailable(error)) throw error;
+    const recipient = trustedRecipient(destination);
+    const botTargetIndex = input.watchers.findIndex((watcher) =>
+      isBotWatcherTarget(watcher.target),
+    );
+    const effectTarget = watcherBatchEffectTarget(
+      destination,
+      input.watchers.map(({ target }) => target),
+    );
+    // An ID that names no Bot is unavailable, as for an unregistered Bot.
+    if (effectTarget.kind === 'unresolved')
       return {
         ok: false,
         code: 'runtime_unavailable',
         error: 'Watcher target is unavailable.',
+        rejectedIndex: Math.max(0, botTargetIndex),
+      };
+    let admission: BotEffectAdmission | undefined;
+    if (botTargetIndex >= 0 || isBotWatcherTarget(destination)) {
+      try {
+        await requireChatWatcherBotAccess(recipient);
+      } catch (error) {
+        if (!(error instanceof ChatWatcherAccessError)) throw error;
+        return {
+          ok: false,
+          code: error.reason,
+          error: 'Watcher target is unavailable.',
+          rejectedIndex: Math.max(0, botTargetIndex),
+        };
+      }
+    }
+    for (const [index, watcher] of input.watchers.entries()) {
+      if (!isCanonicalChatWatcherTrigger(watcher.trigger)) continue;
+      try {
+        if (await noPrimaryBotAliasTarget(watcher.target, recipient))
+          return {
+            ok: false,
+            code: 'not_found',
+            error: NO_PRIMARY_CHAT_MESSAGE,
+            rejectedIndex: index,
+          };
+      } catch (error) {
+        if (!(error instanceof ChatWatcherAccessError)) throw error;
+        return {
+          ok: false,
+          code: error.reason,
+          error: 'Watcher target is unavailable.',
+          rejectedIndex: index,
+        };
+      }
+    }
+    try {
+      await requireBotWorkspaceForProjectId(destination.projectId, recipient);
+      for (const watcher of input.watchers)
+        await requireBotWorkspaceForWatcherTarget(watcher.target, recipient);
+      admission = await requireLiveBotWatcherTargets(recipient, [
+        destination,
+        ...input.watchers.map(({ target }) => target),
+      ]);
+    } catch (error) {
+      if (error instanceof ChatWatcherAccessError)
+        return {
+          ok: false,
+          code: error.reason,
+          error: 'Watcher target is unavailable.',
+          rejectedIndex: Math.max(0, botTargetIndex),
+        };
+      if (!isBotWorkspaceUnavailable(error)) throw error;
+      let noPrimary = false;
+      for (const watcher of input.watchers) {
+        if (
+          await noPrimaryBotAliasTarget(watcher.target, recipient).catch(
+            () => false,
+          )
+        ) {
+          noPrimary = true;
+          break;
+        }
+      }
+      return {
+        ok: false,
+        code: noPrimary ? 'not_found' : 'runtime_unavailable',
+        error: noPrimary
+          ? NO_PRIMARY_CHAT_MESSAGE
+          : 'Watcher target is unavailable.',
       };
     }
     const enqueue = this.enqueueChatMutation({
@@ -6471,6 +7717,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         | {
             entry: CanonicalChatWatcherEntry;
             target: ResolvedChatWatcherTarget;
+            resourceTarget: ResolvedChatWatcherTarget;
             observation?: ChatObservationCursor;
             authority: ChatWatcherEvidence;
             legacy?: SetupWatcherEntry;
@@ -6493,12 +7740,28 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           entry = parsed.data;
           try {
             wait.phase('resolution');
-            target = await resolveChatWatcherTarget(entry);
-          } catch {
+            target = await resolveChatWatcherTarget(entry, recipient);
+          } catch (error) {
+            if (
+              error instanceof ChatWatcherAccessError &&
+              error.reason === 'advisor_access_disabled'
+            )
+              return {
+                ok: false,
+                code: error.reason,
+                error: 'Watcher target is unavailable.',
+                rejectedIndex: index,
+              };
+            const noPrimary = await noPrimaryBotAliasTarget(
+              entry.target,
+              recipient,
+            ).catch(() => false);
             return {
               ok: false,
               code: 'not_found',
-              error: 'Watcher target was not found.',
+              error: noPrimary
+                ? NO_PRIMARY_CHAT_MESSAGE
+                : 'Watcher target was not found.',
               rejectedIndex: index,
             };
           }
@@ -6571,20 +7834,37 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           trustedRecipient(destination),
           target,
         );
-        if (!access.allowed)
+        if (!access.allowed) {
+          const noPrimary = await noPrimaryBotAliasTarget(
+            entry.target,
+            recipient,
+          ).catch(() => false);
           return {
             ok: false,
-            code:
-              access.reason === 'owner_boundary' ||
-              access.reason === 'migration_required'
+            code: noPrimary
+              ? 'not_found'
+              : access.reason === 'owner_boundary' ||
+                  access.reason === 'migration_required'
                 ? 'not_found'
                 : access.reason,
-            error: 'Watcher target is unavailable.',
+            error: noPrimary
+              ? NO_PRIMARY_CHAT_MESSAGE
+              : 'Watcher target is unavailable.',
             rejectedIndex: index,
           };
+        }
+        const resourceTarget = access.target;
         let observation: ChatObservationCursor | undefined;
         if ('chatId' in entry.target) {
-          if (await this.isOwnChat(destination, entry.target))
+          const resourceAddress = resourceTarget.address;
+          if (!('chatId' in resourceAddress))
+            return {
+              ok: false,
+              code: 'runtime_unavailable',
+              error: 'Watcher target chat is unavailable.',
+              rejectedIndex: index,
+            };
+          if (await this.isOwnChat(destination, resourceAddress))
             return {
               ok: false,
               code: 'invalid_arguments',
@@ -6611,9 +7891,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             if (!legacyInput) observation = { mode: 'next', armedAt };
           } else {
             wait.phase('resolution');
-            const active = await activeChatInput(entry.target);
+            const active = await activeChatInput(resourceAddress);
             const held = this.isChatTargetHeld(
-              chatTransportTarget(entry, target),
+              chatTransportTarget(resourceTarget),
             );
             if (!isWatchableActiveInput(active) && !held)
               return {
@@ -6634,18 +7914,29 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             trustedRecipient(destination),
             target,
           );
-          if (!fresh.allowed)
+          if (!fresh.allowed) {
+            const noPrimary = await noPrimaryBotAliasTarget(
+              entry.target,
+              recipient,
+            ).catch(() => false);
             return {
               ok: false,
-              code:
-                fresh.reason === 'owner_boundary' ? 'not_found' : fresh.reason,
-              error: 'Watcher target is unavailable.',
+              code: noPrimary
+                ? 'not_found'
+                : fresh.reason === 'owner_boundary'
+                  ? 'not_found'
+                  : fresh.reason,
+              error: noPrimary
+                ? NO_PRIMARY_CHAT_MESSAGE
+                : 'Watcher target is unavailable.',
               rejectedIndex: index,
             };
+          }
         }
         prepared.push({
           entry,
           target,
+          resourceTarget,
           observation,
           authority: accessEvidence(access),
           legacy: legacyInput,
@@ -6669,7 +7960,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           const duplicate = legacy.allowDuplicate
             ? undefined
             : active.find(
-                (row) => row.dedupeKey === key && watcherSatisfiesDedupe(row),
+                (row) =>
+                  dedupeKeyMatchesSavedReferences(
+                    row.dedupeKey,
+                    legacy.trigger,
+                    legacy.target,
+                    destination,
+                  ) && watcherSatisfiesDedupe(row),
               );
           if (duplicate) {
             results.push({ status: 'deduped', watcher: toSummary(duplicate) });
@@ -6714,14 +8011,25 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           results.push({ status: 'created', watcher: toSummary(row) });
           continue;
         }
-        const { entry, target, observation, legacy, authority } = item;
+        const {
+          entry,
+          target,
+          resourceTarget,
+          observation,
+          legacy,
+          authority,
+        } = item;
         const key = canonicalChatWatcherEquivalenceKey(
           entry,
           recipientKey(destination),
         );
-        const boundKey = legacy
-          ? turnBoundEquivalenceKey(key, legacy.target)
-          : key;
+        const boundKeys = new Set(
+          canonicalChatWatcherEquivalenceKeys(
+            entry,
+            destination,
+            legacy?.target,
+          ),
+        );
         let existing: ChatWatcherRecord | undefined;
         if (!entry.allowDuplicate)
           for (const row of active) {
@@ -6735,13 +8043,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             const resolved = await this.resolveChatRow(row);
             if (
               resolved.ok &&
-              turnBoundEquivalenceKey(
-                canonicalChatWatcherEquivalenceKey(
-                  resolved.entry,
-                  recipientKey(row.destination),
-                ),
+              canonicalChatWatcherEquivalenceKeys(
+                resolved.entry,
+                row.destination,
                 row.target,
-              ) === boundKey
+              ).some((key) => boundKeys.has(key))
             ) {
               existing = row;
               break;
@@ -6772,7 +8078,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             code: 'invalid_arguments',
             error: 'Active watcher limit reached.',
           };
-        const encoding = storeFor(entry.trigger, target);
+        const encoding = storeFor(entry.trigger, resourceTarget);
         const now = new Date().toISOString();
         const row: ChatWatcherRecord = {
           version: 1,
@@ -6785,7 +8091,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                   encoding.legacy.target,
                   legacy ? legacyTurnBinding(legacy.target) : undefined,
                 )
-              : chatTransportTarget(entry, target),
+              : chatTransportTarget(resourceTarget),
           destination,
           status: 'active',
           label: entry.label?.trim() || 'Chat watcher',
@@ -6810,15 +8116,27 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           trustedRecipient(destination),
           target,
         );
-        if (!fresh.allowed || !evidenceEqual(authority, accessEvidence(fresh)))
+        if (
+          !fresh.allowed ||
+          !evidenceEqual(authority, accessEvidence(fresh))
+        ) {
+          const noPrimary = !fresh.allowed
+            ? await noPrimaryBotAliasTarget(entry.target, recipient).catch(
+                () => false,
+              )
+            : false;
           return {
             ok: false,
-            code:
-              !fresh.allowed && fresh.reason === 'owner_boundary'
+            code: noPrimary
+              ? 'not_found'
+              : !fresh.allowed && fresh.reason === 'owner_boundary'
                 ? 'not_found'
                 : 'runtime_unavailable',
-            error: 'Watcher context changed while arming.',
+            error: noPrimary
+              ? NO_PRIMARY_CHAT_MESSAGE
+              : 'Watcher context changed while arming.',
           };
+        }
         file.watchers.push(row);
         active.push(row);
         wait.phase('response_projection');
@@ -6847,41 +8165,90 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         if (
           !fresh.allowed ||
           !evidenceEqual(item.authority, accessEvidence(fresh))
-        )
+        ) {
+          const noPrimary = !fresh.allowed
+            ? await noPrimaryBotAliasTarget(item.entry.target, recipient).catch(
+                () => false,
+              )
+            : false;
           return {
             ok: false,
-            code:
-              !fresh.allowed &&
-              (fresh.reason === 'owner_boundary' ||
-                fresh.reason === 'migration_required')
+            code: noPrimary
+              ? 'not_found'
+              : !fresh.allowed &&
+                  (fresh.reason === 'owner_boundary' ||
+                    fresh.reason === 'migration_required')
                 ? 'not_found'
                 : 'runtime_unavailable',
-            error: 'Watcher target is unavailable.',
+            error: noPrimary
+              ? NO_PRIMARY_CHAT_MESSAGE
+              : 'Watcher target is unavailable.',
           };
+        }
       }
       wait.phase('storage');
-      await this.writeFile(file);
-      this.notifyChange(file.watchers);
-      for (const result of results) {
-        const row = file.watchers.find(
-          (candidate) => candidate.id === result.watcher.id,
-        );
-        if (!row || !isChatWatcher(row)) continue;
-        wait.phase('response_projection');
-        result.watcher =
-          'destination' in result.watcher
-            ? ((
-                await this.addAdvisorAccessAvailability(
-                  [row],
-                  [toSummary(row)],
-                  {
-                    redact: true,
-                  },
-                )
-              )[0] ?? unavailableSummary(toSummary(row), 'runtime_unavailable'))
-            : await this.canonicalProjection(row);
+      const ownWrite = this.rememberOwnRegistrationWrite(
+        results.flatMap(({ status, watcher }) =>
+          status === 'created' ? [watcher.id] : [],
+        ),
+      );
+      const admissionPending = admissionPendingIds(ownWrite, admission);
+      const guarded = await this.guardOwnWatcherRegistrationWrite(
+        ownWrite,
+        async () => {
+          await runResolvedBotEffect(effectTarget, admission, () =>
+            this.writeFile(file, undefined, undefined, {
+              target: effectTarget,
+              admission,
+              admissionPending,
+            }),
+          );
+          await runResolvedBotEffect(effectTarget, admission, async () => {
+            for (const result of results) {
+              const row = file.watchers.find(
+                (candidate) => candidate.id === result.watcher.id,
+              );
+              if (!row || !isChatWatcher(row)) continue;
+              wait.phase('response_projection');
+              result.watcher =
+                'destination' in result.watcher
+                  ? ((
+                      await this.addAdvisorAccessAvailability(
+                        [row],
+                        [toSummary(row)],
+                        { redact: true },
+                      )
+                    )[0] ??
+                    unavailableSummary(toSummary(row), 'runtime_unavailable'))
+                  : await this.canonicalProjection(row);
+            }
+          });
+          return runResolvedBotEffect<CanonicalChatWatcherSetupResult>(
+            effectTarget,
+            admission,
+            async () => {
+              if (admissionPending)
+                await this.publishAdmittedRegistrations(
+                  file,
+                  admissionPending,
+                  effectTarget,
+                  admission,
+                );
+              this.notifyChange(file.watchers);
+              return { ok: true, results };
+            },
+          );
+        },
+      );
+      if ('refusal' in guarded) {
+        return {
+          ok: false,
+          code: guarded.refusal.reason,
+          error: 'Watcher target is unavailable.',
+          rejectedIndex: Math.max(0, botTargetIndex),
+        };
       }
-      return { ok: true, results };
+      return guarded.value;
     });
   }
 
@@ -7044,14 +8411,16 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
 
   async handleCanonicalChatStartedEvent(
     event: CanonicalChatStartedEvent,
+    admission?: BotEffectAdmission,
   ): Promise<void> {
-    void (await this.handleCanonicalChatEvent(event));
+    void (await this.handleCanonicalChatEvent(event, { admission }));
   }
 
   async handleCanonicalChatTerminalEvent(
     event: CanonicalChatTerminalEvent,
+    admission?: BotEffectAdmission,
   ): Promise<void> {
-    void (await this.dispatchCanonicalTerminal(event));
+    void (await this.dispatchCanonicalTerminal(event, { admission }));
   }
 
   async reconcileStoppedTurn(
@@ -7103,8 +8472,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async dispatchStoppedTerminal(
     event: CanonicalChatTerminalEvent,
     watcherId: string,
+    admission?: BotEffectAdmission,
   ): Promise<Array<Promise<void>>> {
     return this.dispatchCanonicalTerminal(event, {
+      admission,
       onlyWatcherId: watcherId,
       stoppedInputOnly: true,
       automation: false,
@@ -7230,9 +8601,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     event: CanonicalChatTerminalEvent,
     options: CanonicalTerminalDispatch,
   ): Promise<void> {
+    const effectTarget = resolveBotEffectTarget(event.address);
+    if (effectTarget.kind === 'unresolved') return;
     await this.enqueueMutation(
       async () => {
         const file = await this.readFile();
+        const admissions: BotEffectAdmission[] = [];
+        if (options.admission) admissions.push(options.admission);
         let changed = false;
         for (const row of file.watchers) {
           const binding = effectiveChatBinding(row);
@@ -7249,12 +8624,34 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             terminalEndsInput(event, binding.inputId) &&
             !row.inlineDeferredTerminal
           ) {
+            try {
+              const admission = await requireLiveBotWatcherTargets(
+                trustedRecipient(row.destination),
+                [row.destination, event.address],
+              );
+              if (admission) admissions.push(admission);
+            } catch (error) {
+              if (!watcherAdmissionRefusal(error)) throw error;
+              continue;
+            }
             row.inlineDeferredTerminal = event;
             if (options.stoppedInputOnly) row.inlineDeferredStop = true;
             changed = true;
           }
         }
-        if (changed) await this.writeFile(file);
+        if (changed) {
+          const admission = combineBotEffectAdmissions(admissions);
+          try {
+            await runResolvedBotEffect(effectTarget, admission, () =>
+              this.writeFile(file, undefined, undefined, {
+                target: effectTarget,
+                admission,
+              }),
+            );
+          } catch (error) {
+            if (!watcherAdmissionRefusal(error)) throw error;
+          }
+        }
       },
       undefined,
       {
@@ -7288,6 +8685,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     event: CanonicalChatEvent,
     options: CanonicalTerminalDispatch = {},
   ): Promise<Array<Promise<void>>> {
+    const effectTarget = resolveBotEffectTarget(event.address);
+    if (effectTarget.kind === 'unresolved') return [];
+    const defaultBotEventAdmission =
+      effectTarget.kind === 'default_bot' && !options.admission
+        ? captureLocalBotEffectAdmission()
+        : undefined;
+    if ('botId' in event.address) await ensureBotRegistryLoaded?.();
     const enqueue = this.enqueueChatMutation({
       name: `watcher.canonical_${event.kind}`,
       scope: watcherWaitScope(event.address),
@@ -7295,7 +8699,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const deliveries = await enqueue(async (wait) => {
       wait.phase('storage');
       const file = await this.readFile();
-      const deliveries: ChatWatcherRecord[] = [];
+      const deliveries: {
+        row: ChatWatcherRecord;
+        admission?: BotEffectAdmission;
+      }[] = [];
+      const admissions: BotEffectAdmission[] = [];
+      if (options.admission) admissions.push(options.admission);
       let changed = false;
       for (const row of file.watchers) {
         if (
@@ -7325,6 +8734,16 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             terminalEndsInput(event, binding.inputId) &&
             !row.inlineDeferredTerminal
           ) {
+            try {
+              const admission = await requireLiveBotWatcherTargets(
+                trustedRecipient(row.destination),
+                [row.destination, event.address],
+              );
+              if (admission) admissions.push(admission);
+            } catch (error) {
+              if (!watcherAdmissionRefusal(error)) throw error;
+              continue;
+            }
             row.inlineDeferredTerminal = event;
             if (options.stoppedInputOnly) row.inlineDeferredStop = true;
             changed = true;
@@ -7341,7 +8760,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const resolved = await this.resolveChatRow(row);
         if (
           !resolved.ok ||
-          !addressMatchesScope(event.address, resolved.target)
+          !addressMatchesScope(
+            event.address,
+            chatRowAccessTarget(row, resolved.target),
+          )
         ) {
           row.deniedChatEventsThrough = event.occurredAt;
           changed = true;
@@ -7377,6 +8799,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           changed = true;
           continue; // persist refusal before any future recovery
         }
+        if (access.botAdmission) admissions.push(access.botAdmission);
         if (completion) {
           if (event.kind !== 'terminal') continue;
           // Mismatched dual bindings stay inspectably blocked, never guessed.
@@ -7471,7 +8894,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           !fresh.allowed ||
           JSON.stringify(fresh.sourceOwner) !==
             JSON.stringify(access.sourceOwner) ||
-          fresh.resourceIncarnation !== access.resourceIncarnation
+          fresh.resourceIncarnation !== access.resourceIncarnation ||
+          !addressMatchesScope(
+            event.address,
+            chatRowAccessTarget(row, resolved.target),
+          )
         ) {
           if (
             !row.deniedChatEventsThrough ||
@@ -7564,27 +8991,70 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           },
         };
         row.chatDeliveryId = deliveryId;
-        if (recipientDelegationId(row) === undefined)
-          this.unsubmittedChatDeliveries.add(deliveryId);
         delete row.inlineDeferredTerminal;
         delete row.inlineDeferredStop;
         row.status = 'firing';
         row.updatedAt = new Date().toISOString();
-        deliveries.push(row);
+        deliveries.push({ row, admission: access.botAdmission });
         changed = true;
       }
       if (changed) {
         wait.phase('storage');
-        await this.writeFile(file);
-        this.notifyChange(file.watchers);
+        const defaultBotDenialAdmission =
+          admissions.length === 0 && deliveries.length === 0
+            ? defaultBotEventAdmission
+            : undefined;
+        const admission =
+          combineBotEffectAdmissions(admissions) ??
+          defaultBotDenialAdmission ??
+          (effectTarget.kind === 'bot' && deliveries.length === 0
+            ? captureLocalBotEffectAdmission(effectTarget.botId)
+            : undefined);
+        const newDeliveries = deliveries.flatMap(({ row }) =>
+          row.chatDeliveryId && recipientDelegationId(row) === undefined
+            ? [row.chatDeliveryId]
+            : [],
+        );
+        try {
+          await runResolvedBotEffect(effectTarget, admission, () => {
+            for (const deliveryId of newDeliveries)
+              this.unsubmittedChatDeliveries.add(deliveryId);
+            return this.writeFile(file, undefined, undefined, {
+              target: effectTarget,
+              admission,
+              guardLegacyPublication: defaultBotDenialAdmission !== undefined,
+            });
+          });
+        } catch (error) {
+          for (const deliveryId of newDeliveries)
+            this.unsubmittedChatDeliveries.delete(deliveryId);
+          if (!watcherAdmissionRefusal(error)) throw error;
+          return [];
+        }
+        try {
+          await runResolvedBotEffect(effectTarget, admission, () =>
+            this.notifyChange(file.watchers),
+          );
+        } catch (error) {
+          if (!watcherAdmissionRefusal(error)) throw error;
+          for (const deliveryId of newDeliveries)
+            this.unsubmittedChatDeliveries.delete(deliveryId);
+          return [];
+        }
       }
       return deliveries;
     });
     // The firing is durable; never make the producer's turn wait on another
     // chat's delivery acknowledgement (a cross-chat wait cycle). Callers off
     // a producer's turn may await the returned deliveries.
-    return deliveries.map((row) => {
-      const task: Promise<void> = this.deliverWatcher(row)
+    return deliveries.map(({ row, admission }) => {
+      const destination = resolveBotEffectTarget(row.destination);
+      if (destination.kind === 'unresolved') return Promise.resolve();
+      const task: Promise<void> = runResolvedBotEffect(
+        destination,
+        admission,
+        () => this.deliverWatcher(row, undefined, undefined, admission),
+      )
         .catch((error: unknown) =>
           logMainProcessWarn('Chat watcher delivery failed.', error),
         )
@@ -7604,13 +9074,18 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
 
   private async reconcileCanonicalChatWatcher(
     row: ChatWatcherRecord,
+    primaryRetry = 0,
   ): Promise<void> {
     if (row.inlineReservationId) return;
     const resolved = await this.resolveChatRow(row);
     if (!resolved.ok) return;
+    const effectTarget = watcherBatchEffectTarget(row.destination, [
+      resolved.target.address,
+    ]);
+    if (effectTarget.kind === 'unresolved') return;
     const access = await decideChatWatcherAccess(
       trustedRecipient(row.destination),
-      resolved.target,
+      chatRowAccessTarget(row, resolved.target),
     );
     if (!access.allowed) return; // authorize before any transcript or input scan
     const observation = row.observation;
@@ -7618,9 +9093,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     // Legacy turn rows saved before setup authority was recorded rely on the
     // live access check above; only recorded, changed authority is a mismatch.
     const legacyWithoutEvidence = !recorded && followsTurnSuccession(row);
+    const dynamicAlias = isUnboundPrimaryAlias(row);
     if (
       !legacyWithoutEvidence &&
-      (!recorded || !evidenceEqual(recorded, accessEvidence(access)))
+      (!recorded ||
+        (dynamicAlias
+          ? !sameSourceOwner(recorded.sourceOwner, access.sourceOwner)
+          : !evidenceEqual(recorded, accessEvidence(access))))
     ) {
       await this.enqueueMutation(
         async () => {
@@ -7630,7 +9109,17 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           );
           if (current && current.status === 'active') {
             current.deniedChatEventsThrough = new Date().toISOString();
-            await this.writeFile(file);
+            const admission = access.botAdmission;
+            try {
+              await runResolvedBotEffect(effectTarget, admission, () =>
+                this.writeFile(file, undefined, undefined, {
+                  target: effectTarget,
+                  admission,
+                }),
+              );
+            } catch (error) {
+              if (!watcherAdmissionRefusal(error)) throw error;
+            }
           }
         },
         undefined,
@@ -7642,14 +9131,20 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       return;
     }
     const evidence = recorded ?? accessEvidence(access);
+    const admission = access.botAdmission;
     if (row.inlineDeferredTerminal) {
-      if (row.inlineDeferredStop)
-        void (await this.dispatchStoppedTerminal(
-          row.inlineDeferredTerminal,
-          row.id,
-        ));
-      else
-        await this.handleCanonicalChatTerminalEvent(row.inlineDeferredTerminal);
+      const terminal = row.inlineDeferredTerminal;
+      await runResolvedBotEffect(effectTarget, admission, async () => {
+        if (row.inlineDeferredStop)
+          void (await this.dispatchStoppedTerminal(
+            terminal,
+            row.id,
+            admission,
+          ));
+        else await this.handleCanonicalChatTerminalEvent(terminal, admission);
+      }).catch((error: unknown) => {
+        if (!watcherAdmissionRefusal(error)) throw error;
+      });
       return;
     }
     if ('chatId' in resolved.entry.target) {
@@ -7667,8 +9162,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         (row.target.kind === 'worktree_chat' ||
           row.target.kind === 'standalone_chat')
       ) {
-        const state = await readChatRecoveryState(row.target);
-        const runtime = state?.snapshot.runtimeByChatId[row.target.chatId];
+        const recoveryTarget = chatTransportTarget(access.target);
+        if (
+          recoveryTarget.kind !== 'worktree_chat' &&
+          recoveryTarget.kind !== 'standalone_chat'
+        )
+          return;
+        const state = await readChatRecoveryState(recoveryTarget);
+        const runtime = state?.snapshot.runtimeByChatId[recoveryTarget.chatId];
         // Legacy failure/cancellation activity is terminal evidence, unlike
         // an absent host, idle state, or restart interruption.
         if (
@@ -7680,10 +9181,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         ) {
           await this.handleChatTerminalEvent({
             scope:
-              row.target.kind === 'worktree_chat' ? 'worktree' : 'standalone',
+              recoveryTarget.kind === 'worktree_chat'
+                ? 'worktree'
+                : 'standalone',
             projectId: state.projectId,
             worktreeId: state.worktreeId,
-            chatId: row.target.chatId,
+            chatId: recoveryTarget.chatId,
             status: runtime.status === 'failed' ? 'failure' : 'cancelled',
             data: { type: 'result' },
             receivedAt: new Date(runtime.lastActivityAt).toISOString(),
@@ -7738,13 +9241,20 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           continue;
         const fresh = await decideChatWatcherAccess(
           trustedRecipient(row.destination),
-          resolved.target,
+          chatRowAccessTarget(row, resolved.target),
         );
         if (!fresh.allowed) return;
-        await this.handleCanonicalChatTerminalEvent({
+        if (primaryAccessChanged(access, fresh)) {
+          if (primaryRetry < 2)
+            await this.reconcileCanonicalChatWatcher(row, primaryRetry + 1);
+          return;
+        }
+        const address = access.target.address;
+        if (!('chatId' in address)) return;
+        const terminal: CanonicalChatTerminalEvent = {
           kind: 'terminal',
-          eventId: JSON.stringify(['terminal', resolved.entry.target, inputId]),
-          address: resolved.entry.target,
+          eventId: JSON.stringify(['terminal', address, inputId]),
+          address,
           sourceInputId: inputId,
           sourceInputAcceptedAt: new Date(acceptedAt).toISOString(),
           occurredAt: new Date(attempt.turnSettledAt).toISOString(),
@@ -7757,6 +9267,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                   attempt.turnOutcome === 'interrupted'
                 ? 'interrupted'
                 : 'completed',
+        };
+        await runResolvedBotEffect(effectTarget, admission, () =>
+          this.handleCanonicalChatTerminalEvent(terminal, admission),
+        ).catch((error: unknown) => {
+          if (!watcherAdmissionRefusal(error)) throw error;
         });
         return;
       }
@@ -7791,10 +9306,25 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     for (const taskId of taskIds) {
       const fresh = await decideChatWatcherAccess(
         trustedRecipient(row.destination),
-        resolved.target,
+        chatRowAccessTarget(row, resolved.target),
       );
       if (!fresh.allowed) return;
+      if (primaryAccessChanged(access, fresh)) {
+        if (primaryRetry < 2)
+          await this.reconcileCanonicalChatWatcher(row, primaryRetry + 1);
+        return;
+      }
       const snapshot = await readTaskRuntimeSnapshot(projectId, taskId);
+      const latest = await decideChatWatcherAccess(
+        trustedRecipient(row.destination),
+        chatRowAccessTarget(row, resolved.target),
+      );
+      if (!latest.allowed) return;
+      if (primaryAccessChanged(access, latest)) {
+        if (primaryRetry < 2)
+          await this.reconcileCanonicalChatWatcher(row, primaryRetry + 1);
+        return;
+      }
       for (const tab of snapshot.tabsFile.tabs) {
         if (tab.kind === 'file') continue;
         const first = (tab.inputDelivery?.rows ?? [])
@@ -7843,8 +9373,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         Date.parse(left.occurredAt) - Date.parse(right.occurredAt) ||
         left.eventId.localeCompare(right.eventId),
     );
-    for (const event of starts)
-      await this.handleCanonicalChatStartedEvent(event);
+    try {
+      for (const event of starts)
+        await runResolvedBotEffect(effectTarget, admission, () =>
+          this.handleCanonicalChatStartedEvent(event, admission),
+        );
+    } catch (error) {
+      if (!watcherAdmissionRefusal(error)) throw error;
+    }
   }
 
   /** Access/owner/account hooks may call this; the bounded timer is fallback. */
@@ -7984,6 +9520,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const file = await this.readFile();
         const rebound: string[] = [];
         const updatedAt = new Date().toISOString();
+        const writes = new WatcherRowWrites();
         for (const watcher of file.watchers) {
           if (
             backgroundDestinationWorkspaceId(watcher.destination) !==
@@ -7995,15 +9532,16 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             watcher.executionContext !== input.previousContext
           )
             continue;
+          if (!(await writes.admit(watcher))) continue;
           watcher.executionContext = input.nextContext;
           watcher.updatedAt = updatedAt;
           rebound.push(watcher.id);
         }
         if (rebound.length > 0) {
-          await this.writeFile(file);
+          await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
         }
-        return rebound;
+        return rebound.filter((id) => writes.has(id));
       },
       undefined,
       {
@@ -8157,6 +9695,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     if (this.canonicalDeliveryRetry) clearTimeout(this.canonicalDeliveryRetry);
     this.canonicalDeliveryRetry = null;
     this.liveInlineReservations.clear();
+    this.ownInlineRegistrationWrites.clear();
     this.unsubmittedChatDeliveries.clear();
     this.configurationGeneration += 1;
     this.summaryNotificationGeneration += 1;
@@ -8167,6 +9706,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       clearTimeout(this.githubDeliveryTimer);
       this.githubDeliveryTimer = null;
     }
+    this.githubAdmissionRetryAt.clear();
     for (const watcherId of Array.from(this.pendingDeliveries.keys())) {
       this.cancelPendingDelivery(watcherId);
     }
@@ -8305,10 +9845,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     if (!resolved.ok || effectiveChatBinding(watcher).blocked) return false;
     const access = await decideChatWatcherAccess(
       trustedRecipient(watcher.destination),
-      resolved.target,
+      chatRowAccessTarget(watcher, resolved.target),
     );
     if (!access.allowed) return false;
-    const target = watcher.target;
+    const admission = access.botAdmission;
+    const target = chatTransportTarget(access.target);
     if (target.kind !== 'worktree_chat' && target.kind !== 'standalone_chat') {
       return false;
     }
@@ -8333,6 +9874,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       ...chat,
       userMessageId: turnUserMessageId,
     });
+    if (admission) {
+      try {
+        await admitBotEffect(admission, () => undefined);
+      } catch (error) {
+        if (!watcherAdmissionRefusal(error)) throw error;
+        return false;
+      }
+    }
     const { outcome } = succession;
     if (outcome === 'pending') {
       const held = this.heldChatTargets.get(holdKey);
@@ -8383,6 +9932,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const canonical = await this.canonicalTerminalOf(event);
         if (!canonical) return;
         const deliveries = await this.dispatchCanonicalTerminal(canonical, {
+          admission,
           onlyWatcherId: watcherId,
           stage,
           automation: false,
@@ -8399,7 +9949,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     worktreeId: string;
   }): Promise<LegacyDelegateWatcher[]> {
     return (await this.readLegacyDelegateRows()).flatMap((row) =>
-      row.projectId === scope.projectId && row.worktreeId === scope.worktreeId
+      row.projectId === scope.projectId &&
+      worktreeReferenceMatches(
+        scope.projectId,
+        scope.worktreeId,
+        row.worktreeId,
+      )
         ? [
             {
               id: row.id,
@@ -8425,18 +9980,50 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     });
   }
 
-  async removeLegacyDelegateWatchers(ids: readonly string[]): Promise<void> {
+  async removeLegacyDelegateWatchers(
+    ids: readonly string[],
+    scope?:
+      | { projectId: string; worktreeId?: string }
+      | { maintenance: SystemMaintenanceTarget },
+  ): Promise<void> {
     const requestedIds = new Set(ids);
     if (requestedIds.size === 0) return;
     const removed = await this.enqueueMutation(
       async () => {
-        const legacyRows = (await this.readLegacyDelegateRows()).filter((row) =>
-          requestedIds.has(row.id),
-        );
+        const writes = new WatcherRowWrites();
+        const migration = scope !== undefined && 'maintenance' in scope;
+        const legacyRows: LegacyDelegateWatcherRow[] = [];
+        for (const row of await this.readLegacyDelegateRows()) {
+          if (!requestedIds.has(row.id)) continue;
+          if (
+            scope &&
+            'projectId' in scope &&
+            (scope.projectId !== row.projectId ||
+              (scope.worktreeId !== undefined &&
+                !worktreeReferenceMatches(
+                  scope.projectId,
+                  scope.worktreeId,
+                  row.worktreeId,
+                )))
+          )
+            continue;
+          if (
+            migration ||
+            (await writes.admitAddresses(row.id, undefined, [scope ?? row]))
+          )
+            legacyRows.push(row);
+        }
         if (legacyRows.length === 0) return [];
         // Migration removal is silent: no cancellation or subscriber notification.
-        await this.writeFile(await this.readFile(), undefined, requestedIds);
-        return legacyRows;
+        await this.writeFile(
+          await this.readFile(),
+          undefined,
+          new Set(legacyRows.map(({ id }) => id)),
+          migration ? undefined : { rows: writes },
+        );
+        return migration
+          ? legacyRows
+          : legacyRows.filter((row) => writes.has(row.id));
       },
       undefined,
       {
@@ -8470,12 +10057,21 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     executionScope?: LocalWatcherScope,
     context?: { signal?: AbortSignal },
   ): Promise<AppAdvisorWatcherSummary> {
+    if (
+      [destination, executionScope].some(isCustomBotWatcherTarget) &&
+      isBotsExperimentEnabled()
+    )
+      throw new DiscoveryError(
+        'unsupported_action',
+        CUSTOM_BOT_LEGACY_WATCHER_REFUSAL,
+      );
     await requireBotWorkspaceForProjectId(destination.projectId);
     if (executionScope)
       await requireBotWorkspaceForProjectId(executionScope.projectId);
     checkRegistrationSignal(context?.signal);
     if (hasInvalidRecipient(destination))
       throw new Error('Watcher recipient is unavailable.');
+    destination = currentDestination(destination);
     const wait = startChatWaitOperation({
       name: 'watcher.create_local_watcher',
       scope: watcherOwnerScope(destination),
@@ -8510,7 +10106,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           );
         }
         persistedExecutionScope = {
-          ...executionScope,
+          ...currentLocalWatcherScope(executionScope),
           createdAt: currentCreatedAt,
         };
       }
@@ -8567,17 +10163,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           );
         }
         const file = await awaitRegistration(this.readFile(), context?.signal);
-        const configurationKey = (
-          value: LocalWatcherTarget,
-          scope?: AppAdvisorWatcher['executionScope'],
-        ): string =>
-          JSON.stringify({
-            target:
-              value.kind === 'scheduled_wakeup'
-                ? { kind: value.kind, delaySeconds: value.delaySeconds }
-                : value,
-            executionScope: scope,
-          });
         const existing = file.watchers.find(
           (w) =>
             w.createdByToolUseId === toolUseId &&
@@ -8588,8 +10173,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           if (
             (existing.target.kind !== 'scheduled_wakeup' &&
               existing.target.kind !== 'command_watch') ||
-            configurationKey(existing.target, existing.executionScope) !==
-              configurationKey(target, persistedExecutionScope) ||
+            !localWatcherConfigurationsMatch(
+              existing.target,
+              existing.executionScope,
+              target,
+              persistedExecutionScope,
+            ) ||
             existing.followUpInstruction !== followUpInstruction
           )
             throw new Error(
@@ -8611,8 +10200,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             (w.target.kind === 'command_watch' ||
               w.target.kind === 'scheduled_wakeup') &&
             w.target.kind === target.kind &&
-            configurationKey(w.target, w.executionScope) ===
-              configurationKey(target, persistedExecutionScope) &&
+            localWatcherConfigurationsMatch(
+              w.target,
+              w.executionScope,
+              target,
+              persistedExecutionScope,
+            ) &&
             w.followUpInstruction === followUpInstruction &&
             (target.kind === 'scheduled_wakeup' ||
               w.executionContext === executionContext),
@@ -8653,7 +10246,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           },
         };
         file.watchers.push(row);
-        await this.writeFile(file, context?.signal);
+        const writes = new WatcherRowWrites();
+        if (!(await writes.admit(row)))
+          throw new BotWatcherTargetUnavailableError();
+        await this.writeFile(file, context?.signal, undefined, {
+          rows: writes,
+        });
+        if (!writes.has(row.id)) throw new BotWatcherTargetUnavailableError();
         this.notifyChange(file.watchers);
         return toSummary(row);
       },
@@ -8754,11 +10353,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     if (!started?.size) return false;
     const file = await this.readFile();
     let changed = false;
+    const writes = new WatcherRowWrites();
     for (const watcher of file.watchers) {
       if (
         started.has(watcher.id) &&
         watcher.runtimeState?.kind === 'local_watcher' &&
         watcher.runtimeState.cancellationPending &&
+        (await writes.admit(watcher)) &&
         !this.handOffToAnotherLocalFence(watcher, releasing)
       ) {
         delete watcher.runtimeState.cancellationPending;
@@ -8767,10 +10368,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       }
     }
     if (changed) {
-      await this.writeFile(file);
+      await this.writeFile(file, undefined, undefined, { rows: writes });
       this.notifyChange(file.watchers);
     }
-    return changed;
+    return changed && writes.size > 0;
   }
 
   /**
@@ -8839,9 +10440,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         (await this.readLegacyDelegateRows())
           .filter(
             (row) =>
-              row.projectId === projectId && row.worktreeId === worktreeId,
+              row.projectId === projectId &&
+              worktreeReferenceMatches(projectId, worktreeId, row.worktreeId),
           )
           .map((row) => row.id),
+        { projectId, worktreeId },
       );
       // Another operation still removing this scope keeps admission shut.
       const holders = this.localScopeFenceHolders.get(scopeKey);
@@ -8866,18 +10469,19 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const file = await this.readFile();
         // Delegate recipients live in this scope's delegation store, so their
         // watchers of every kind end with it.
-        const retained = file.watchers.filter(
+        const writes = new WatcherRowWrites();
+        const removable = file.watchers.filter(
           (watcher) =>
-            !(
-              (localWatcherMatchesScope(watcher, projectId, worktreeId) &&
-                watcher.runtimeState?.kind === 'local_watcher' &&
-                watcher.runtimeState.cancellationPending !== undefined) ||
-              isLiveDelegateWatcherInScope(watcher, projectId, worktreeId)
-            ),
+            (localWatcherMatchesScope(watcher, projectId, worktreeId) &&
+              watcher.runtimeState?.kind === 'local_watcher' &&
+              watcher.runtimeState.cancellationPending !== undefined) ||
+            isLiveDelegateWatcherInScope(watcher, projectId, worktreeId),
         );
-        if (retained.length !== file.watchers.length) {
-          file.watchers = retained;
-          await this.writeFile(file);
+        for (const row of removable)
+          await writes.admit(row, { projectId, worktreeId });
+        if (writes.size) {
+          file.watchers = file.watchers.filter((row) => !writes.has(row.id));
+          await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
         }
       },
@@ -8894,18 +10498,18 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     await this.enqueueMutation(
       async () => {
         const file = await this.readFile();
-        const retained = file.watchers.filter(
+        const writes = new WatcherRowWrites();
+        const removable = file.watchers.filter(
           (watcher) =>
-            !(
-              (localWatcherMatchesScope(watcher, projectId) &&
-                watcher.runtimeState?.kind === 'local_watcher' &&
-                watcher.runtimeState.cancellationPending !== undefined) ||
-              isLiveDelegateWatcherInScope(watcher, projectId)
-            ),
+            (localWatcherMatchesScope(watcher, projectId) &&
+              watcher.runtimeState?.kind === 'local_watcher' &&
+              watcher.runtimeState.cancellationPending !== undefined) ||
+            isLiveDelegateWatcherInScope(watcher, projectId),
         );
-        if (retained.length !== file.watchers.length) {
-          file.watchers = retained;
-          await this.writeFile(file);
+        for (const row of removable) await writes.admit(row, { projectId });
+        if (writes.size) {
+          file.watchers = file.watchers.filter((row) => !writes.has(row.id));
+          await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
         }
       },
@@ -8919,6 +10523,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       (await this.readLegacyDelegateRows())
         .filter((row) => row.projectId === projectId)
         .map((row) => row.id),
+      { projectId },
     );
     for (const scope of Array.from(this.blockedLocalScopes)) {
       const ids: unknown = JSON.parse(scope);
@@ -8969,8 +10574,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         }
         if (changed) {
           file.watchers = retained;
-          await this.writeFile(file);
-          this.notifyChange(file.watchers);
+          const maintenance = resolveBotEffectTarget({
+            kind: 'system_maintenance',
+          });
+          await runSystemMaintenanceEffect(maintenance.target, async () => {
+            await this.writeFile(file);
+            this.notifyChange(file.watchers);
+          });
         }
         return (file.inlineReservations ?? [])
           .filter((row) => row.state === 'pending')
@@ -9082,9 +10692,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             localWatcherMatchesScope(w, projectId, worktreeId) &&
             (w.status === 'active' || w.status === 'firing'),
         );
-        const ids = new Set(removed.map((w) => w.id));
+        const writes = new WatcherRowWrites();
+        const ids = new Set<string>();
         for (const watcher of removed) {
           if (watcher.runtimeState?.kind === 'local_watcher') {
+            if (!(await writes.admit(watcher, { projectId, worktreeId })))
+              continue;
+            ids.add(watcher.id);
             if (watcher.runtimeState.cancellationPending === undefined)
               started.add(watcher.id);
             watcher.runtimeState.cancellationPending ??= {
@@ -9099,10 +10713,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
         }
         if (ids.size) {
-          await this.writeFile(file);
+          await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
         }
-        return Array.from(ids);
+        return Array.from(ids).filter((id) => writes.has(id));
       },
       undefined,
       {
@@ -9168,6 +10782,18 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     destination: AppAdvisorWatcherDestination,
     context?: { toolUseId?: string; signal?: AbortSignal },
   ): Promise<SetupAppAdvisorWatchersResult> {
+    const rejectedIndex = input.watchers.findIndex(({ target }) =>
+      isCustomBotWatcherTarget(target),
+    );
+    if (
+      (isCustomBotWatcherTarget(destination) || rejectedIndex >= 0) &&
+      isBotsExperimentEnabled()
+    )
+      return {
+        ok: false,
+        error: CUSTOM_BOT_LEGACY_WATCHER_REFUSAL,
+        rejectedIndex: Math.max(0, rejectedIndex),
+      };
     await requireBotWorkspaceForProjectId(destination.projectId);
     for (const watcher of input.watchers)
       await requireBotWorkspaceForWatcherTarget(watcher.target);
@@ -9451,27 +11077,22 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             const resolved = await this.resolveChatRow(row);
             if (resolved.ok)
               existingChatKeys.push(
-                turnBoundEquivalenceKey(
-                  canonicalChatWatcherEquivalenceKey(
-                    resolved.entry,
-                    recipientKey(destination),
-                  ),
+                ...canonicalChatWatcherEquivalenceKeys(
+                  resolved.entry,
+                  row.destination,
                   row.target,
                 ),
               );
           }
-          const chatEntryKeys = new Map<number, string>();
+          const chatEntryKeys = new Map<number, readonly string[]>();
           wait.phase('authorization');
           for (const [index, metadata] of Array.from(chatMetadata.entries())) {
-            const key = canonicalChatWatcherEquivalenceKey(
+            const keys = canonicalChatWatcherEquivalenceKeys(
               metadata.entry,
-              recipientKey(destination),
+              destination,
+              input.watchers[index]?.target,
             );
-            const legacyTarget = input.watchers[index]?.target;
-            chatEntryKeys.set(
-              index,
-              legacyTarget ? turnBoundEquivalenceKey(key, legacyTarget) : key,
-            );
+            chatEntryKeys.set(index, keys);
           }
           const creationsNeeded = countNewWatchersForCap(
             entries,
@@ -9500,6 +11121,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             { ok: true }
           >['results'] = [];
           let changed = false;
+          const writes = new WatcherRowWrites();
 
           for (const [entryIndex, entry] of Array.from(entries.entries())) {
             const metadata = chatMetadata.get(entryIndex);
@@ -9516,20 +11138,17 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                 const resolved = await this.resolveChatRow(row);
                 if (
                   resolved.ok &&
-                  turnBoundEquivalenceKey(
-                    canonicalChatWatcherEquivalenceKey(
-                      resolved.entry,
-                      recipientKey(destination),
-                    ),
+                  canonicalChatWatcherEquivalenceKeys(
+                    resolved.entry,
+                    row.destination,
                     row.target,
-                  ) ===
-                    turnBoundEquivalenceKey(
-                      canonicalChatWatcherEquivalenceKey(
-                        metadata.entry,
-                        recipientKey(destination),
-                      ),
+                  ).some((key) =>
+                    canonicalChatWatcherEquivalenceKeys(
+                      metadata.entry,
+                      destination,
                       entry.target,
-                    )
+                    ).includes(key),
+                  )
                 ) {
                   canonicalExisting = row;
                   break;
@@ -9541,8 +11160,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                 ? undefined
                 : active.find(
                     (watcher) =>
-                      watcher.dedupeKey === dedupeKey &&
-                      watcherSatisfiesDedupe(watcher),
+                      dedupeKeyMatchesSavedReferences(
+                        watcher.dedupeKey,
+                        entry.trigger,
+                        entry.target,
+                        destination,
+                      ) && watcherSatisfiesDedupe(watcher),
                   ));
             if (existing) {
               results.push({ status: 'deduped', watcher: toSummary(existing) });
@@ -9578,6 +11201,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             );
             if (executionContext !== undefined)
               watcher.executionContext = executionContext;
+            if (!(await writes.admit(watcher)))
+              return {
+                ok: false,
+                error: 'Watcher target is unavailable.',
+                rejectedIndex: entryIndex,
+              };
             file.watchers.push(watcher);
             active.push(watcher);
             results.push({ status: 'created', watcher: toSummary(watcher) });
@@ -9604,7 +11233,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
           if (changed) {
             wait.phase('persistence');
-            await this.writeFile(file, context?.signal);
+            await this.writeFile(file, context?.signal, undefined, {
+              rows: writes,
+            });
             this.notifyChange(file.watchers);
           }
           wait.phase('response_projection');
@@ -9835,7 +11466,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         : existingFile.watchers.find(
             (watcher) =>
               (watcher.status === 'active' || watcher.status === 'firing') &&
-              watcher.dedupeKey === dedupeKey,
+              dedupeKeyMatchesSavedReferences(
+                watcher.dedupeKey,
+                'github_workflow_runs_changed',
+                provisionalTarget,
+                destination,
+              ),
           );
     if (duplicate) {
       return {
@@ -10051,7 +11687,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                 (watcher) =>
                   (watcher.status === 'active' ||
                     watcher.status === 'firing') &&
-                  watcher.dedupeKey === dedupeKey,
+                  dedupeKeyMatchesSavedReferences(
+                    watcher.dedupeKey,
+                    'github_workflow_runs_changed',
+                    provisionalTarget,
+                    destination,
+                  ),
               );
         if (existing) {
           return {
@@ -10119,7 +11760,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           watcher.executionContext = executionContext;
         file.watchers.push(watcher);
         wait.phase('persistence');
-        await this.writeFile(file, context?.signal);
+        const writes = new WatcherRowWrites();
+        if (!(await writes.admit(watcher)))
+          throw new BotWatcherTargetUnavailableError();
+        await this.writeFile(file, context?.signal, undefined, {
+          rows: writes,
+        });
+        if (!writes.has(watcher.id))
+          throw new BotWatcherTargetUnavailableError();
         this.notifyChange(file.watchers);
         return {
           ok: true,
@@ -10253,7 +11901,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                 (watcher) =>
                   (watcher.status === 'active' ||
                     watcher.status === 'firing') &&
-                  watcher.dedupeKey === dedupeKey &&
+                  dedupeKeyMatchesSavedReferences(
+                    watcher.dedupeKey,
+                    'github_pull_requests_changed',
+                    target,
+                    destination,
+                  ) &&
                   githubPullRequestWatcherObservesKeys(
                     watcher,
                     watched.map(({ item }) => githubPullRequestKey(item)),
@@ -10322,7 +11975,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           watcher.executionContext = executionContext;
         file.watchers.push(watcher);
         wait.phase('persistence');
-        await this.writeFile(file, context?.signal);
+        const writes = new WatcherRowWrites();
+        if (!(await writes.admit(watcher)))
+          throw new BotWatcherTargetUnavailableError();
+        await this.writeFile(file, context?.signal, undefined, {
+          rows: writes,
+        });
+        if (!writes.has(watcher.id))
+          throw new BotWatcherTargetUnavailableError();
         this.notifyChange(file.watchers);
         return {
           ok: true,
@@ -10492,6 +12152,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         wait.phase('storage');
         const file = await this.readFile();
         const pendingIds: string[] = [];
+        const writes = new WatcherRowWrites();
         let changed = false;
         const now = new Date().toISOString();
 
@@ -10504,6 +12165,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           ) {
             continue;
           }
+          if (!(await writes.admit(watcher))) continue;
           const runtimeState = watcher.runtimeState;
           let watcherChanged = false;
           const observationsByKey = new Map<
@@ -10777,10 +12439,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
 
         if (changed) {
           wait.phase('persistence');
-          await this.writeFile(file);
+          await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
         }
-        return pendingIds;
+        return pendingIds.filter((id) => writes.has(id));
       },
       undefined,
       {
@@ -10874,6 +12536,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         wait.phase('storage');
         const file = await this.readFile();
         const pendingIds: string[] = [];
+        const writes = new WatcherRowWrites();
         let changed = false;
         const now = new Date().toISOString();
         for (const watcher of file.watchers) {
@@ -10886,6 +12549,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           ) {
             continue;
           }
+          if (!(await writes.admit(watcher))) continue;
           const observed = new Map(
             observation.observations
               .filter((entry) => entry.subscriberIds.includes(watcher.id))
@@ -10956,10 +12620,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         }
         if (changed) {
           wait.phase('persistence');
-          await this.writeFile(file);
+          await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
         }
-        return pendingIds;
+        return pendingIds.filter((id) => writes.has(id));
       },
       undefined,
       {
@@ -11026,6 +12690,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           undefined,
           watcherOwnerScope(file.watchers[index].destination),
         );
+      const writes = new WatcherRowWrites();
+      if (index !== -1 && !(await writes.admit(file.watchers[index])))
+        return { found: false, markedLocal: false, deletedPresenter: false };
       if (
         index !== -1 &&
         this.canDeletePresenterHeldWatcher(file.watchers[index])
@@ -11037,8 +12704,16 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             if (!(error instanceof WatcherPresenterUnavailableError))
               throw error;
           });
-        await this.deletePresenterHeldWatcher(file, index);
-        return { found: true, markedLocal: false, deletedPresenter: true };
+        const deletedPresenter = await this.deletePresenterHeldWatcher(
+          file,
+          index,
+          writes,
+        );
+        return {
+          found: deletedPresenter,
+          markedLocal: false,
+          deletedPresenter,
+        };
       }
       if (
         index === -1 ||
@@ -11057,7 +12732,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           previousStatus: 'active',
         };
         watcher.updatedAt = new Date().toISOString();
-        await this.writeFile(file);
+        await this.writeFile(file, undefined, undefined, { rows: writes });
+        if (!writes.has(watcher.id))
+          return { found: false, markedLocal: false, deletedPresenter: false };
         this.notifyChange(file.watchers);
       }
       return { found: true, markedLocal, deletedPresenter: false };
@@ -11080,14 +12757,16 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               undefined,
               watcherOwnerScope(watcher.destination),
             );
+          const writes = new WatcherRowWrites();
           if (
             watcher?.runtimeState?.kind === 'local_watcher' &&
             watcher.runtimeState.cancellationPending &&
+            (await writes.admit(watcher)) &&
             !this.handOffToAnotherLocalFence(watcher)
           ) {
             delete watcher.runtimeState.cancellationPending;
             watcher.updatedAt = new Date().toISOString();
-            await this.writeFile(file);
+            await this.writeFile(file, undefined, undefined, { rows: writes });
             this.notifyChange(file.watchers);
           }
         }, wait);
@@ -11099,11 +12778,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     let delegateNotice:
       | { watcher: AppAdvisorWatcher; delegationId: string }
       | undefined;
-    await this.enqueueMutationStep(async (wait) => {
+    const removed = await this.enqueueMutationStep(async (wait) => {
       wait.phase('storage_read');
       const file = await this.readFile();
       const index = file.watchers.findIndex((watcher) => watcher.id === id);
-      if (index === -1) return;
+      if (index === -1) return false;
+      const writes = new WatcherRowWrites();
+      if (!(await writes.admit(file.watchers[index]))) return false;
       wait.phase(
         'storage',
         undefined,
@@ -11120,12 +12801,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           await this.deliverDeletedWatcherNotification(watcher);
         }
       }
-      file.watchers.splice(index, 1);
       wait.phase('persistence');
-      await this.writeFile(file);
-
-      this.notifyChange(file.watchers);
+      return this.removeWatcherRegistrations(file, [id], undefined, writes);
     }, wait);
+    if (!removed) return false;
     this.clearDelegateDeliveryRetry(id);
     this.presenterHeldWatcherIds.delete(id);
     if (delegateNotice)
@@ -11140,6 +12819,132 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     wait.phase('delivery_retry_schedule');
     await this.scheduleNextGitHubDeliveryRetry();
     return true;
+  }
+
+  private async removeWatcherRegistrations(
+    file: AppAdvisorWatchersFile,
+    watcherIds: readonly string[],
+    reservationId?: string,
+    writes = new WatcherRowWrites(),
+  ): Promise<boolean> {
+    const ids = new Set(watcherIds);
+    for (const row of file.watchers)
+      if (ids.has(row.id)) await writes.admit(row);
+    const reservation = file.inlineReservations?.find(
+      (row) => row.reservationId === reservationId,
+    );
+    const removeReservation =
+      reservation !== undefined &&
+      watcherIds.every(
+        (id) => !file.watchers.some((row) => row.id === id) || writes.has(id),
+      ) &&
+      (await writes.admitAddresses(
+        reservation.reservationId,
+        reservation.destination,
+        [reservation.destination, reservation.target],
+      ));
+    if (!writes.size) return false;
+    file.watchers = file.watchers.filter(
+      (row) => !ids.has(row.id) || !writes.has(row.id),
+    );
+    if (removeReservation)
+      file.inlineReservations = file.inlineReservations?.filter(
+        (row) => row.reservationId !== reservationId,
+      );
+    await this.writeFile(file, undefined, undefined, { rows: writes });
+    if (removeReservation && writes.has(reservation.reservationId)) {
+      this.liveInlineReservations.delete(reservation.reservationId);
+      this.ownInlineRegistrationWrites.delete(reservation.reservationId);
+    }
+    this.notifyChange(file.watchers);
+    return writes.size > 0;
+  }
+
+  /**
+   * Publishes rows written as {@link ADMISSION_PENDING_ROW_KIND} under the
+   * current admission. A refused or failed write leaves them inert on disk.
+   */
+  private publishAdmittedRegistrations(
+    file: AppAdvisorWatchersFile,
+    pending: ReadonlySet<string>,
+    target: Exclude<BotEffectTarget, { kind: 'unresolved' }>,
+    admission: BotEffectAdmission | undefined,
+  ): Promise<void> {
+    return this.writeFile(file, undefined, undefined, {
+      target,
+      admission,
+      // A version-1 row goes live at the legacy rename, so check it there too.
+      guardLegacyPublication: file.watchers.some(
+        (row) =>
+          pending.has(row.id) && !isCanonicalChatWatcherTrigger(row.trigger),
+      ),
+    });
+  }
+
+  private rememberOwnRegistrationWrite(
+    createdIds: string[],
+    reservationId?: string,
+  ): OwnWatcherRegistrationWrite {
+    const write = Object.freeze({
+      createdIds: Object.freeze(createdIds),
+      reservationId,
+    });
+    this.ownRegistrationWrites.add(write);
+    return write;
+  }
+
+  private async guardOwnWatcherRegistrationWrite<Result>(
+    write: OwnWatcherRegistrationWrite | undefined,
+    effect: () => Promise<Result>,
+  ): Promise<{ value: Result } | { refusal: ChatWatcherAccessError }> {
+    try {
+      return { value: await effect() };
+    } catch (error) {
+      const refusal = watcherAdmissionRefusal(error);
+      if (!refusal) throw error;
+      if (write) await this.rollbackOwnRefusedRegistrations(write);
+      return { refusal };
+    }
+  }
+
+  private async rollbackOwnRefusedRegistrations(
+    write: OwnWatcherRegistrationWrite,
+  ): Promise<void> {
+    if (!this.activeMutationWait || !this.ownRegistrationWrites.has(write))
+      throw new WatcherRegistrationRollbackError(
+        'watcher_registration_rollback_not_owned',
+      );
+    const { createdIds, reservationId } = write;
+    if (!createdIds.length && reservationId === undefined) return;
+    try {
+      const file = await this.readFile();
+      file.watchers = file.watchers.filter(
+        ({ id }) => !createdIds.includes(id),
+      );
+      file.inlineReservations = file.inlineReservations?.filter(
+        (row) => row.reservationId !== reservationId,
+      );
+      await this.writeFile(file, undefined, undefined, undefined, write);
+      this.ownRegistrationWrites.delete(write);
+      if (reservationId !== undefined) {
+        this.liveInlineReservations.delete(reservationId);
+        this.ownInlineRegistrationWrites.delete(reservationId);
+      }
+    } catch (error) {
+      const code =
+        isErrnoException(error) &&
+        typeof error.code === 'string' &&
+        /^E[A-Z0-9_]{1,24}$/.test(error.code)
+          ? error.code
+          : 'watcher_registration_rollback_failed';
+      logMainProcessWarn('Watcher registration rollback failed.', {
+        watcherIds: createdIds,
+        code,
+      });
+      throw new WatcherRegistrationRollbackError(
+        'watcher_registration_rollback_failed',
+      );
+    }
   }
 
   /**
@@ -11185,6 +12990,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         let changed = false;
         const results: DeleteWatchersResult['results'] = [];
         const cancellableIds: string[] = [];
+        const writes = new WatcherRowWrites();
 
         for (const watcherId of input.watcherIds) {
           const index = file.watchers.findIndex(
@@ -11199,10 +13005,21 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
 
           const watcher = file.watchers[index];
+          if (!(await writes.admit(watcher))) {
+            results.push({ watcherId, status: 'not_found' });
+            continue;
+          }
           if (this.canDeletePresenterHeldWatcher(watcher)) {
-            await this.deletePresenterHeldWatcher(file, index);
-            changed = true;
-            results.push({ watcherId, status: 'deleted' });
+            const deleted = await this.deletePresenterHeldWatcher(
+              file,
+              index,
+              writes,
+            );
+            changed ||= deleted;
+            results.push({
+              watcherId,
+              status: deleted ? 'deleted' : 'not_found',
+            });
             continue;
           }
           if (watcher.status === 'firing') {
@@ -11232,10 +13049,21 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         }
 
         if (changed) {
-          await this.writeFile(file);
+          await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
         }
-        return { results, cancellableIds, changed } as const;
+        for (const result of results) {
+          if (
+            result.status === 'deleted' &&
+            writes.refused.has(result.watcherId)
+          )
+            result.status = 'not_found';
+        }
+        return {
+          results,
+          cancellableIds: cancellableIds.filter((id) => writes.has(id)),
+          changed,
+        } as const;
       },
       undefined,
       {
@@ -11265,7 +13093,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           wait.phase('storage');
           const file = await this.readFile();
           let changed = false;
+          const writes = new WatcherRowWrites();
+          for (const watcher of file.watchers)
+            if (prepared.cancellableIds.includes(watcher.id))
+              await writes.admit(watcher);
           file.watchers = file.watchers.filter((watcher) => {
+            if (!writes.has(watcher.id)) return true;
             if (cancelledIds.has(watcher.id)) {
               changed = true;
               return false;
@@ -11283,7 +13116,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             return true;
           });
           if (changed) {
-            await this.writeFile(file);
+            await this.writeFile(file, undefined, undefined, { rows: writes });
             this.notifyChange(file.watchers);
           }
         },
@@ -11358,7 +13191,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const now = new Date().toISOString();
         const cancellable: string[] = [];
         let changed = false;
-        file.watchers = file.watchers.filter((watcher) => {
+        const writes = new WatcherRowWrites();
+        const removable = new Set<string>();
+        for (const watcher of file.watchers) {
           const recipient = recipientDelegationId(watcher);
           if (
             !isSameDestination(watcher, target) ||
@@ -11366,7 +13201,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             (delegationIds !== undefined && !delegationIds.has(recipient)) ||
             (watcher.status !== 'active' && watcher.status !== 'firing')
           )
-            return true;
+            continue;
+          if (!(await writes.admit(watcher))) continue;
           this.clearDelegateDeliveryRetry(watcher.id);
           this.presenterHeldWatcherIds.delete(watcher.id);
           changed = true;
@@ -11377,15 +13213,16 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             };
             watcher.updatedAt = now;
             cancellable.push(watcher.id);
-            return true;
+          } else {
+            removable.add(watcher.id);
           }
-          return false;
-        });
+        }
         if (changed) {
-          await this.writeFile(file);
+          file.watchers = file.watchers.filter((row) => !removable.has(row.id));
+          await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
         }
-        return cancellable;
+        return cancellable.filter((id) => writes.has(id));
       },
       undefined,
       {
@@ -11410,7 +13247,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         wait.phase('storage');
         const file = await this.readFile();
         let changed = false;
+        const writes = new WatcherRowWrites();
+        for (const watcher of file.watchers)
+          if (cancellableIds.includes(watcher.id)) await writes.admit(watcher);
         file.watchers = file.watchers.filter((watcher) => {
+          if (!writes.has(watcher.id)) return true;
           if (cancelled.has(watcher.id)) {
             changed = true;
             return false;
@@ -11430,7 +13271,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           return true;
         });
         if (changed) {
-          await this.writeFile(file);
+          await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
         }
       },
@@ -11824,7 +13665,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       chatFiringHoldKey({
         scope: 'worktree',
         projectId: target.projectId,
-        worktreeId: target.worktreeId,
+        worktreeId: currentWorktreeIdForSavedReference(
+          target.projectId,
+          target.worktreeId,
+        ),
         chatId: target.chatId,
       }),
     );
@@ -11843,7 +13687,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       async (wait) => {
         const file = await this.readFile();
         const watcher = file.watchers.find((entry) => entry.id === id);
-        if (!watcher) {
+        const writes = new WatcherRowWrites();
+        if (!watcher || !(await writes.admit(watcher))) {
           return { ok: false, error: 'Watcher not found.' };
         }
         wait.phase(
@@ -11858,7 +13703,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         watcher.followUpInstruction =
           trimmed && trimmed.length > 0 ? trimmed : undefined;
         watcher.updatedAt = new Date().toISOString();
-        await this.writeFile(file);
+        await this.writeFile(file, undefined, undefined, { rows: writes });
+        if (!writes.has(watcher.id))
+          return { ok: false, error: 'Watcher not found.' };
         this.notifyChange(file.watchers);
         return { ok: true };
       },
@@ -12039,8 +13886,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         if (candidates.length === 0) return { fired: [], correlated: [] };
         const matching: AppAdvisorWatcher[] = [];
         const advisorPromptWatcherIds = new Set<string>();
+        const writes = new WatcherRowWrites();
         let withheld = false;
         for (const watcher of candidates) {
+          if (!(await writes.admit(watcher))) continue;
           const access = await this.appAdvisorPromptAccess(watcher, event);
           if (access && !access.allowed) {
             markAutomationRunWithheld(watcher, event.completedAt);
@@ -12052,7 +13901,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         }
         if (matching.length === 0) {
           if (withheld) {
-            await this.writeFile(file);
+            await this.writeFile(file, undefined, undefined, { rows: writes });
             this.notifyChange(file.watchers);
           }
           return { fired: [], correlated: [] };
@@ -12085,9 +13934,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
           watcher.updatedAt = now;
         }
-        await this.writeFile(file);
+        await this.writeFile(file, undefined, undefined, { rows: writes });
         this.notifyChange(file.watchers);
-        return { fired, correlated };
+        return {
+          fired: fired.filter(({ id }) => writes.has(id)),
+          correlated: correlated.filter(({ id }) => writes.has(id)),
+        };
       },
       undefined,
       {
@@ -12149,8 +14001,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         if (candidates.length === 0) return [];
         const watchers: AppAdvisorWatcher[] = [];
         const advisorPromptWatcherIds = new Set<string>();
+        const writes = new WatcherRowWrites();
         let withheld = false;
         for (const watcher of candidates) {
+          if (!(await writes.admit(watcher))) continue;
           // Classify against the event delivered, so a chat it names in the
           // Orchestrator is checked here and kept on the outbox for replays.
           const event = build(watcher);
@@ -12166,7 +14020,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         }
         if (watchers.length === 0) {
           if (withheld) {
-            await this.writeFile(file);
+            await this.writeFile(file, undefined, undefined, { rows: writes });
             this.notifyChange(file.watchers);
           }
           return [];
@@ -12185,9 +14039,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           watcher.status = 'firing';
           watcher.updatedAt = now;
         }
-        await this.writeFile(file);
+        await this.writeFile(file, undefined, undefined, { rows: writes });
         this.notifyChange(file.watchers);
-        return watchers.map((watcher) => ({ ...watcher }));
+        return watchers
+          .filter(({ id }) => writes.has(id))
+          .map((watcher) => ({ ...watcher }));
       },
       undefined,
       {
@@ -12237,8 +14093,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         if (candidates.length === 0) return [];
         const watchers: AppAdvisorWatcher[] = [];
         const advisorPromptWatcherIds = new Set<string>();
+        const writes = new WatcherRowWrites();
         let withheld = false;
         for (const watcher of candidates) {
+          if (!(await writes.admit(watcher))) continue;
           // Classify against the event delivered, so a chat it names in the
           // Orchestrator is checked here and kept on the outbox for replays.
           const event = build(watcher);
@@ -12254,7 +14112,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         }
         if (watchers.length === 0) {
           if (withheld) {
-            await this.writeFile(file);
+            await this.writeFile(file, undefined, undefined, { rows: writes });
             this.notifyChange(file.watchers);
           }
           return [];
@@ -12273,9 +14131,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           watcher.status = 'firing';
           watcher.updatedAt = now;
         }
-        await this.writeFile(file);
+        await this.writeFile(file, undefined, undefined, { rows: writes });
         this.notifyChange(file.watchers);
-        return watchers.map((watcher) => ({ ...watcher }));
+        return watchers
+          .filter(({ id }) => writes.has(id))
+          .map((watcher) => ({ ...watcher }));
       },
       undefined,
       {
@@ -12333,6 +14193,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       )
         continue;
       try {
+        const writes = new WatcherRowWrites();
+        if (!(await writes.admit(watcher))) continue;
         if (
           await automationCorrelationCanResume(
             watcher.runtimeState.pendingCorrelation,
@@ -12359,10 +14221,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                   current.runtimeState.pendingCorrelation.runId !== runId
                 )
                   return;
+                const currentWrites = new WatcherRowWrites();
+                if (!(await currentWrites.admit(current))) return;
+                writes.assertCurrent();
                 if (current.runtimeState.pendingCorrelation.chat)
                   delete current.runtimeState.pendingCorrelation.chat
                     .turnUserMessageId;
-                await this.writeFile(file);
+                await this.writeFile(file, undefined, undefined, {
+                  rows: currentWrites,
+                });
               },
               undefined,
               {
@@ -12375,14 +14242,19 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         }
         if (!this.configured || generation !== this.configurationGeneration)
           return;
+        const dispatched = await correlatedPipelineChatSend(
+          watcher.runtimeState.pendingCorrelation,
+        );
+        writes.assertCurrent();
+        if (!this.configured || generation !== this.configurationGeneration)
+          return;
         await this.fireAutomationWatchersByIds(
           [watcher.id],
           'The app restarted. The dispatched work has completed or its saved target is no longer available. Check the saved outcome before taking further action.',
-          await correlatedPipelineChatSend(
-            watcher.runtimeState.pendingCorrelation,
-          ),
+          dispatched,
         );
       } catch (error) {
+        if (watcherAdmissionRefusal(error)) continue;
         logMainProcessError(
           `Failed to reconcile automation watcher ${watcher.id}:`,
           error,
@@ -12644,8 +14516,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           watcher.status === 'delivery_failed'
         )
           return;
+        const writes = new WatcherRowWrites();
+        if (!(await writes.admit(watcher))) return;
         markAutomationRunWithheld(watcher, completedAt);
-        await this.writeFile(file);
+        await this.writeFile(file, undefined, undefined, { rows: writes });
         this.notifyChange(file.watchers);
       },
       undefined,
@@ -12666,7 +14540,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       async () => {
         const file = await this.readFile();
         const now = new Date().toISOString();
-        const watchers = file.watchers.filter(
+        const candidates = file.watchers.filter(
           (watcher) =>
             watcher.status === 'active' &&
             !watcher.pendingLocalDelivery &&
@@ -12680,6 +14554,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               watcher.observedPipelinePauses?.[event.executionId] !==
                 event.pauseKey),
         );
+        const watchers: AppAdvisorWatcher[] = [];
+        const writes = new WatcherRowWrites();
+        for (const watcher of candidates) {
+          if (await writes.admit(watcher)) watchers.push(watcher);
+        }
         if (watchers.length === 0) {
           return [];
         }
@@ -12688,9 +14567,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           watcher.status = 'firing';
           watcher.updatedAt = now;
         }
-        await this.writeFile(file);
+        await this.writeFile(file, undefined, undefined, { rows: writes });
         this.notifyChange(file.watchers);
-        return watchers.map((watcher) => ({ ...watcher }));
+        return watchers
+          .filter(({ id }) => writes.has(id))
+          .map((watcher) => ({ ...watcher }));
       },
       undefined,
       {
@@ -12749,7 +14630,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async deletePresenterHeldWatcher(
     file: AppAdvisorWatchersFile,
     index: number,
-  ): Promise<void> {
+    writes: WatcherRowWrites,
+  ): Promise<boolean> {
     const watcher = file.watchers[index];
     const deliveryIds = new Set(
       [watcher.pendingLocalDelivery?.deliveryId, watcher.chatDeliveryId].filter(
@@ -12758,7 +14640,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
     file.watchers.splice(index, 1);
     delete watcher.pendingLocalDelivery;
-    await this.writeFile(file);
+    await this.writeFile(file, undefined, undefined, { rows: writes });
+    if (!writes.has(watcher.id)) return false;
     const previous = await this.loadCanonicalRows();
     const released = releaseChatAuthorityReceipts(previous, deliveryIds);
     if (released.some((row, position) => row !== previous[position])) {
@@ -12766,21 +14649,30 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       await writeCanonicalWatcherStore(
         canonicalStorePath(),
         retainChatAuthorityReceipts(released),
+        writes.assertCurrent,
       );
     }
     this.cancelPendingDelivery(watcher.id);
     this.presenterHeldWatcherIds.delete(watcher.id);
     for (const id of deliveryIds) this.unsubmittedChatDeliveries.delete(id);
     this.notifyChange(file.watchers);
+    return true;
   }
 
   private async deliverWatcher(
     watcher: AppAdvisorWatcher,
     event?: WatcherFiringEvent,
     stableDeliveryId?: string,
+    admission?: BotEffectAdmission,
   ): Promise<void> {
     if (event || stableDeliveryId || !watcher.pendingLocalDelivery)
-      return this.deliverWatcherAttempt(watcher, event, stableDeliveryId);
+      return this.deliverWatcherAttempt(
+        watcher,
+        event,
+        stableDeliveryId,
+        undefined,
+        admission,
+      );
 
     // Replay and held deletion reserve the same identity under the mutation queue.
     const reserved = await this.enqueueMutation(
@@ -12814,6 +14706,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         undefined,
         undefined,
         reserved.key,
+        admission,
       );
     } finally {
       this.localDeliveriesInFlight.delete(reserved.key);
@@ -12825,8 +14718,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     event?: WatcherFiringEvent,
     stableDeliveryId?: string,
     reservedInFlightKey?: string,
+    carriedAdmission?: BotEffectAdmission,
   ): Promise<void> {
     const generation = this.configurationGeneration;
+    let admission = carriedAdmission;
     if (isChatWatcher(watcher)) {
       const pending = watcher.pendingLocalDelivery;
       // Receipt wins over a revoked grant: never resend a committed input.
@@ -12853,6 +14748,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         this.scheduleCanonicalDeliveryRetry();
         return;
       }
+      admission ??= access.botAdmission;
     }
     const automationEvent =
       event && 'kind' in event && event.kind === 'automation_run'
@@ -12891,17 +14787,19 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
     if (!watcher.pendingLocalDelivery && !stableDeliveryId) {
       if (!event || !decideWatcherEvent(event).deliver) return;
-      watcher = await this.enqueueMutation(
+      const prepared = await this.enqueueMutation(
         async () => {
           const file = await this.readFile();
           const stored = file.watchers.find((entry) => entry.id === watcher.id);
           if (!stored) return watcher;
+          const writes = new WatcherRowWrites();
+          if (!(await writes.admit(stored))) return undefined;
           if (!stored.pendingLocalDelivery) {
             stored.pendingLocalDelivery = createLocalDelivery(stored, event);
             if (initialAdvisorAccess) markAppAdvisorPromptDelivery(stored);
           }
-          await this.writeFile(file);
-          return { ...stored };
+          await this.writeFile(file, undefined, undefined, { rows: writes });
+          return writes.has(stored.id) ? { ...stored } : undefined;
         },
         undefined,
         {
@@ -12909,6 +14807,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           scope: watcherOwnerScope(watcher.destination),
         },
       );
+      if (!prepared) return;
+      watcher = prepared;
     }
     const pending = watcher.pendingLocalDelivery;
     if (!this.configured || generation !== this.configurationGeneration) return;
@@ -12946,7 +14846,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         // it steers the delegate's active run or starts a follow-up run. The
         // root chat is never sent the message, and no renderer acknowledges it.
         // A denied authorization fails the delivery before the delegate resumes.
-        await authorizeWatcherDelivery(watcher);
+        const botAdmission = await authorizeWatcherDelivery(watcher);
         try {
           let accessWithheld = false;
           const delivered = await this.deliverToDelegateRecipient(
@@ -12979,6 +14879,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                   return true;
                 }
               : undefined,
+            botAdmission,
           );
           if (accessWithheld || !delivered) return;
         } catch (error) {
@@ -13028,7 +14929,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       if (!this.surfaces) {
         throw new Error('App Advisor watcher service is not configured.');
       }
-      await authorizeWatcherDelivery(watcher);
+      const effectTarget = resolveBotEffectTarget(watcher.destination);
+      if (effectTarget.kind === 'unresolved')
+        throw new BotWatcherTargetUnavailableError();
+      admission = combineWatcherAdmissions(
+        admission,
+        await authorizeWatcherDelivery(watcher),
+      );
       // Recheck access at the last boundary before the chat takes the input.
       if (isChatWatcher(watcher)) {
         const fresh = await this.chatRowAccess(watcher);
@@ -13037,6 +14944,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           this.scheduleCanonicalDeliveryRetry();
           return;
         }
+        admission ??= fresh.botAdmission;
       }
       if (initialAdvisorAccess) {
         const access = await this.appAdvisorPromptAccess(
@@ -13058,11 +14966,16 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       }
       queueMayHaveAccepted = true;
       try {
-        await this.deliverWatcherMessageToChat(
-          watcher,
-          message,
-          deliveryId,
-          watcherFired,
+        await runResolvedBotEffect(effectTarget, admission, () =>
+          this.deliverWatcherMessageToChat(
+            watcher,
+            message,
+            deliveryId,
+            watcherFired,
+            undefined,
+            undefined,
+            admission,
+          ),
         );
       } catch (error) {
         // Main delivers in process: an outright failure never reached the
@@ -13093,8 +15006,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       }
       if (
         isChatWatcher(watcher) &&
-        ((error instanceof Error &&
-          error.message === 'Watcher delivery is held.') ||
+        (watcherAdmissionRefusal(error) ||
+          (error instanceof Error &&
+            error.message === 'Watcher delivery is held.') ||
           (isRecord(error) && error.outcome === 'held') ||
           !(await this.chatRowAccess(watcher)).allowed)
       ) {
@@ -13164,6 +15078,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       return (
         watcher.status === 'firing' &&
         pending !== undefined &&
+        (this.githubAdmissionRetryAt.get(watcher.id) ?? 0) <= now &&
         Date.parse(pending.nextAttemptAt) <= now
       );
     });
@@ -13201,8 +15116,19 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         return;
       }
       const pending = runtimeState.pendingDelivery;
+      const holdAdmissionRetry = (): void => {
+        this.githubAdmissionRetryAt.set(
+          watcherId,
+          Date.now() + GITHUB_DELIVERY_RETRY_DELAYS_MS[0],
+        );
+      };
       const dueAt = Date.parse(pending.nextAttemptAt);
-      if (Number.isFinite(dueAt) && dueAt > Date.now()) {
+      if (
+        Math.max(
+          Number.isFinite(dueAt) ? dueAt : 0,
+          this.githubAdmissionRetryAt.get(watcherId) ?? 0,
+        ) > Date.now()
+      ) {
         await this.scheduleNextGitHubDeliveryRetry();
         return;
       }
@@ -13211,17 +15137,26 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         await authorizeWatcherDelivery(watcher);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        await this.enqueueMutation(
+        const refused = await this.enqueueMutation(
           async () => {
             const currentFile = await this.readFile();
             const current = currentFile.watchers.find(
               (entry) => entry.id === watcherId,
             );
             const currentState = githubRuntimeStateOf(current);
-            if (currentState?.pendingDelivery?.eventId === pending.eventId) {
+            const writes = new WatcherRowWrites();
+            if (
+              current &&
+              currentState?.pendingDelivery?.eventId === pending.eventId
+            ) {
+              if (!(await writes.admit(current))) return true;
               delete currentState.pendingDelivery;
-              await this.writeFile(currentFile);
+              await this.writeFile(currentFile, undefined, undefined, {
+                rows: writes,
+              });
+              return !writes.has(current.id);
             }
+            return false;
           },
           undefined,
           {
@@ -13229,6 +15164,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             scope: watcherOwnerScope(watcher.destination),
           },
         );
+        if (refused) {
+          holdAdmissionRetry();
+          return;
+        }
         // A settled pull request is never observed again, so its dropped
         // event could not be rebuilt: fail the watcher instead of resuming.
         if (
@@ -13242,6 +15181,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         }
         return;
       }
+      this.githubAdmissionRetryAt.delete(watcherId);
 
       let deliveryError: string | undefined;
       let recipientNotReady = false;
@@ -13294,6 +15234,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             return;
           }
           const currentPending = currentState.pendingDelivery;
+          const writes = new WatcherRowWrites();
+          if (!(await writes.admit(current))) {
+            holdAdmissionRetry();
+            return;
+          }
           const now = new Date().toISOString();
           if (!deliveryError) {
             const consume =
@@ -13355,7 +15300,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               current.firedAt = now;
             }
           }
-          await this.writeFile(currentFile);
+          await this.writeFile(currentFile, undefined, undefined, {
+            rows: writes,
+          });
+          if (!writes.has(current.id)) {
+            deliverAgain = false;
+            holdAdmissionRetry();
+          }
           this.notifyChange(currentFile.watchers);
         },
         undefined,
@@ -13403,7 +15354,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           ) {
             return [];
           }
-          return [Date.parse(runtimeState.pendingDelivery.nextAttemptAt)];
+          const dueAt = Date.parse(runtimeState.pendingDelivery.nextAttemptAt);
+          return [
+            Math.max(dueAt, this.githubAdmissionRetryAt.get(watcher.id) ?? 0),
+          ];
         })
         .filter(Number.isFinite),
     );
@@ -13423,19 +15377,31 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async deliverDeletedWatcherNotification(
     watcher: AppAdvisorWatcher,
   ): Promise<void> {
-    if (isChatWatcher(watcher) && !(await this.chatRowAccess(watcher)).allowed)
-      return;
-    await authorizeWatcherDelivery(watcher);
+    const effectTarget = resolveBotEffectTarget(watcher.destination);
+    if (effectTarget.kind === 'unresolved')
+      throw new BotWatcherTargetUnavailableError();
+    const access = isChatWatcher(watcher)
+      ? await this.chatRowAccess(watcher)
+      : undefined;
+    if (access && !access.allowed) return;
+    const admission = combineWatcherAdmissions(
+      access?.botAdmission,
+      await authorizeWatcherDelivery(watcher),
+    );
     // Access can be revoked while root authorization runs.
     if (isChatWatcher(watcher) && !(await this.chatRowAccess(watcher)).allowed)
       return;
     const message = buildDeletedMessage(watcher);
-    await this.deliverWatcherMessageToChat(
-      watcher,
-      message,
-      randomUUID(),
-      undefined,
-      WATCHER_DELIVERY_ACK_TIMEOUT_MS,
+    await runResolvedBotEffect(effectTarget, admission, () =>
+      this.deliverWatcherMessageToChat(
+        watcher,
+        message,
+        randomUUID(),
+        undefined,
+        WATCHER_DELIVERY_ACK_TIMEOUT_MS,
+        undefined,
+        admission,
+      ),
     );
   }
 
@@ -13444,16 +15410,27 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     destination: AppAdvisorWatcherDestination,
     text: string,
   ): Promise<void> {
-    await this.deliverWatcherMessageToChat(
-      { id: randomUUID(), destination },
-      {
-        text,
-        hiddenContextText:
-          'System-origin work entry auto-delete notification. This is not a user request.',
-      },
-      randomUUID(),
-      { kind: 'work-entry-auto-delete' },
-      WATCHER_DELIVERY_ACK_TIMEOUT_MS,
+    const effectTarget = resolveBotEffectTarget(destination);
+    if (effectTarget.kind === 'unresolved')
+      throw new BotWatcherTargetUnavailableError();
+    const admission = await requireLiveBotWatcherTargets(
+      trustedRecipient(destination),
+      [destination],
+    );
+    await runResolvedBotEffect(effectTarget, admission, () =>
+      this.deliverWatcherMessageToChat(
+        { id: randomUUID(), destination },
+        {
+          text,
+          hiddenContextText:
+            'System-origin work entry auto-delete notification. This is not a user request.',
+        },
+        randomUUID(),
+        { kind: 'work-entry-auto-delete' },
+        WATCHER_DELIVERY_ACK_TIMEOUT_MS,
+        undefined,
+        admission,
+      ),
     );
   }
 
@@ -13466,6 +15443,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     sendTerminalPresenterWithRetry?: (
       command: ChatWindowCommand,
     ) => Promise<boolean>,
+    carriedAdmission?: BotEffectAdmission,
   ): Promise<WatcherChatDeliveryOutcome> {
     const surfaces = this.surfaces;
     if (!surfaces) {
@@ -13474,36 +15452,47 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
 
     let deadlineExpired = false;
     const delivery = (async (): Promise<WatcherChatDeliveryOutcome> => {
-      let worktreeId = watcher.destination.worktreeId;
+      const effectTarget = resolveBotEffectTarget(watcher.destination);
+      if (effectTarget.kind === 'unresolved')
+        throw new BotWatcherTargetUnavailableError();
+      const admission =
+        carriedAdmission ??
+        (await requireLiveBotWatcherTargets(
+          trustedRecipient(watcher.destination),
+          [watcher.destination],
+        ));
+      const destination = currentDestination(watcher.destination);
+      let worktreeId = destination.worktreeId;
       if (isBotProjectId(watcher.destination.projectId)) {
-        const resolution = await resolveWorkEntryForChat(
-          watcher.destination.projectId,
-          watcher.destination.chatId,
+        const resolvedWorktreeId = await resolveBotDestinationWorktreeId(
+          watcher.destination,
         );
-        if (!resolution.entryId) {
-          throw new Error(
-            `Orchestrator watcher destination chat ${watcher.destination.chatId} is unavailable.`,
-          );
-        }
-        worktreeId = resolution.entryId;
+        worktreeId = await runResolvedBotEffect(effectTarget, admission, () => {
+          if (!resolvedWorktreeId) throw new BotWatcherTargetUnavailableError();
+          return resolvedWorktreeId;
+        }).catch((error: unknown) => {
+          throw watcherAdmissionRefusal(error) ?? error;
+        });
       }
 
-      if (deadlineExpired) {
-        throw new Error('Watcher message delivery timed out.');
-      }
-
-      const result = await surfaces.deliverWatcherMessage({
-        projectId: watcher.destination.projectId,
-        worktreeId,
-        chatId: watcher.destination.chatId,
-        watcherId: watcher.id,
-        deliveryId,
-        text: message.text,
-        hiddenContextText: message.hiddenContextText,
-        ...(watcherFired ? { watcherFired } : {}),
+      const result = await runResolvedBotEffect(effectTarget, admission, () => {
+        if (deadlineExpired)
+          throw new Error('Watcher message delivery timed out.');
+        return surfaces.deliverWatcherMessage({
+          projectId: destination.projectId,
+          worktreeId,
+          chatId: destination.chatId,
+          watcherId: watcher.id,
+          deliveryId,
+          text: message.text,
+          hiddenContextText: message.hiddenContextText,
+          ...(watcherFired ? { watcherFired } : {}),
+        });
+      }).catch((error: unknown) => {
+        throw watcherAdmissionRefusal(error) ?? error;
       });
       if (result !== 'terminal_presenter') return result;
-      if (isBotProjectId(watcher.destination.projectId)) {
+      if (isBotProjectId(destination.projectId)) {
         throw new Error(
           'App Advisor watcher delivery cannot use the terminal presenter.',
         );
@@ -13514,9 +15503,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
 
       const command: ChatWindowCommand = {
         type: 'send_watcher_message',
-        projectId: watcher.destination.projectId,
-        worktreeId: watcher.destination.worktreeId,
-        chatId: watcher.destination.chatId,
+        projectId: destination.projectId,
+        worktreeId,
+        chatId: destination.chatId,
         watcherId: watcher.id,
         deliveryId,
         text: message.text,
@@ -13603,25 +15592,40 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     hiddenContextText: string,
     deliveryId: string,
     beforeDelivery?: () => Promise<boolean>,
+    botAdmission?: BotEffectAdmission,
   ): Promise<boolean> {
     // Defer this import to break the delegation service's watcher cycle.
     const { deliverManagedDelegationWatcherToChild } =
       await import('../agents/delegation/service');
     if (beforeDelivery && !(await beforeDelivery())) return false;
+    // A Bot fact (deletion, Primary chat, access, account) may change after
+    // authorization. A failed refresh is a refusal the caller retries.
+    if (botAdmission) {
+      try {
+        await botAdmission.refresh();
+      } catch {
+        throw new ChildMessageAdmissionRefusedError();
+      }
+    }
     // The delegate inbox may wait behind earlier messages. Refuse admission
-    // if access, account or owner context changed since this decision.
+    // if access, account or owner context or a Bot fact changed since this
+    // decision.
     const authority = watcherDeliveryAuthorityGeneration();
+    const destination = currentDestination(watcher.destination);
     try {
       await deliverManagedDelegationWatcherToChild(
         {
-          projectId: watcher.destination.projectId,
-          worktreeId: watcher.destination.worktreeId,
+          projectId: destination.projectId,
+          worktreeId: destination.worktreeId,
         },
         delegationId,
         hiddenContextText,
         deliveryId,
-        beforeDelivery
-          ? (): boolean => watcherDeliveryAuthorityGeneration() === authority
+        beforeDelivery || botAdmission
+          ? (): boolean =>
+              (!beforeDelivery ||
+                watcherDeliveryAuthorityGeneration() === authority) &&
+              (!botAdmission || botAdmissionIsCurrent(botAdmission))
           : undefined,
       );
       return true;
@@ -13652,7 +15656,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async delegateRecipientCanLoad(
     watcher: AppAdvisorWatcher,
   ): Promise<boolean> {
-    const { projectId, worktreeId, chatId } = watcher.destination;
+    const { projectId, worktreeId, chatId } = currentDestination(
+      watcher.destination,
+    );
     // Scope removal decides: a commit removes the watcher, and a failed
     // removal lets delivery resume.
     if (
@@ -13663,7 +15669,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     try {
       if (!(await localWatcherScopeExists({ projectId, worktreeId })))
         return false;
-      const tabs = await readChatTabsFile(projectId, worktreeId);
+      const tabs = await readChatTabsForSavedReference(projectId, worktreeId);
       return tabs.tabs.some((tab) => tab.id === chatId && tab.kind !== 'file');
     } catch {
       // An unreadable scope is not evidence that the recipient is gone.
@@ -13777,7 +15783,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       async (wait) => {
         const file = await this.readFile();
         const watcher = file.watchers.find((entry) => entry.id === id);
-        if (!watcher) {
+        const writes = new WatcherRowWrites();
+        if (!watcher || !(await writes.admit(watcher))) {
           return;
         }
         wait.attributeOwner(watcherOwnerScope(watcher.destination));
@@ -13789,7 +15796,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         watcher.updatedAt = now;
         watcher.firedAt = now;
         delete watcher.deliveryError;
-        await this.writeFile(file);
+        await this.writeFile(file, undefined, undefined, { rows: writes });
         this.notifyChange(file.watchers);
       },
       undefined,
@@ -13808,7 +15815,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       async (wait) => {
         const file = await this.readFile();
         const watcher = file.watchers.find((entry) => entry.id === id);
-        if (!watcher) {
+        const writes = new WatcherRowWrites();
+        if (!watcher || !(await writes.admit(watcher))) {
           return;
         }
         wait.attributeOwner(watcherOwnerScope(watcher.destination));
@@ -13832,7 +15840,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         } else {
           delete watcher.deliveryError;
         }
-        await this.writeFile(file);
+        await this.writeFile(file, undefined, undefined, { rows: writes });
         this.notifyChange(file.watchers);
       },
       undefined,
@@ -13896,7 +15904,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       async (wait) => {
         const file = await this.readFile();
         const watcher = file.watchers.find((entry) => entry.id === id);
-        if (!watcher) {
+        const writes = new WatcherRowWrites();
+        if (!watcher || !(await writes.admit(watcher))) {
           return;
         }
         wait.attributeOwner(watcherOwnerScope(watcher.destination));
@@ -13907,7 +15916,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         watcher.updatedAt = now;
         watcher.firedAt = now;
         watcher.deliveryError = deliveryError;
-        await this.writeFile(file);
+        await this.writeFile(file, undefined, undefined, { rows: writes });
         this.notifyChange(file.watchers);
       },
       undefined,
@@ -14212,16 +16221,34 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     file: AppAdvisorWatchersFile,
     signal?: AbortSignal,
     removedLegacyDelegateIds?: ReadonlySet<string>,
+    effect?: WatcherWriteEffect,
+    ownRollback?: OwnWatcherRegistrationWrite,
   ): Promise<void> {
-    return withinChatWaitPhase('persistence', () =>
-      this.writeStoreCopy(file, signal, removedLegacyDelegateIds),
-    );
+    return withinChatWaitPhase('persistence', async () => {
+      for (;;) {
+        try {
+          await this.writeStoreCopy(
+            file,
+            signal,
+            removedLegacyDelegateIds,
+            effect,
+            ownRollback,
+          );
+          if (effect && 'rows' in effect) effect.rows.finish();
+          return;
+        } catch (error) {
+          if (!(error instanceof WatcherRowPublishRefused)) throw error;
+        }
+      }
+    });
   }
 
   private async writeStoreCopy(
     file: AppAdvisorWatchersFile,
     signal?: AbortSignal,
     removedLegacyDelegateIds: ReadonlySet<string> = new Set(),
+    effect?: WatcherWriteEffect,
+    ownRollback?: OwnWatcherRegistrationWrite,
   ): Promise<void> {
     checkRegistrationSignal(signal);
     // Refuse the pair before either installer can publish a partial mutation.
@@ -14241,30 +16268,106 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     await mkdir(dir, { recursive: true });
     const snapshot = await this.loadSnapshot();
     const previousLegacy = snapshot?.watchers ?? [];
+    const rowWrites = effect && 'rows' in effect ? effect.rows : undefined;
+    const guardLegacyPublication =
+      effect && 'target' in effect && effect.guardLegacyPublication;
+    const admissionPending =
+      effect && 'target' in effect ? effect.admissionPending : undefined;
+    const isPending = (row: AppAdvisorWatcher): boolean =>
+      admissionPending?.has(row.id) ?? false;
+    const pendingRow = (row: AppAdvisorWatcher): unknown =>
+      isPending(row) ? { kind: ADMISSION_PENDING_ROW_KIND, watcher: row } : row;
+    const removesLegacyDelegate = (raw: unknown): boolean => {
+      const id = decodeLegacyDelegateWatcher(raw)?.id;
+      return (
+        id !== undefined &&
+        removedLegacyDelegateIds.has(id) &&
+        (rowWrites?.has(id) ?? true)
+      );
+    };
     const rawLegacyDelegates = (snapshot?.legacyDelegateRows ?? []).filter(
-      (raw) =>
-        !removedLegacyDelegateIds.has(
-          decodeLegacyDelegateWatcher(raw)?.id ?? '',
-        ),
+      (raw) => !removesLegacyDelegate(raw),
     );
+    const storedCanonical = ownRollback
+      ? await readCanonicalWatcherStore(canonicalStorePath())
+      : await this.loadCanonicalRows();
+    let rollbackRows: { legacy: unknown[]; canonical: unknown[] } | undefined;
+    if (ownRollback) {
+      const keep = (row: unknown): boolean => {
+        const id = watcherStoreRowId(row);
+        return (
+          id === undefined ||
+          (id !== ownRollback.reservationId &&
+            !ownRollback.createdIds.includes(id))
+        );
+      };
+      const legacy = snapshot
+        ? parseLegacyWatcherFile(await readFile(filePath, 'utf8')).watchers
+        : [];
+      rollbackRows = {
+        legacy: legacy.filter(keep),
+        canonical: storedCanonical.filter(keep),
+      };
+      if (
+        rollbackRows.legacy.length === legacy.length &&
+        rollbackRows.canonical.length === storedCanonical.length
+      )
+        return;
+    }
     const previousSidecar = committedCanonicalRows(
-      await this.loadCanonicalRows(),
+      storedCanonical,
       previousLegacy,
     );
+    if (rowWrites) {
+      const previousRows = new Map(
+        [...previousLegacy, ...previousSidecar.filter(isPersistedWatcher)].map(
+          (row) => [row.id, row],
+        ),
+      );
+      const retainedIds = new Set(file.watchers.map(({ id }) => id));
+      file.watchers = file.watchers.flatMap((row) =>
+        rowWrites.has(row.id) ? [row] : (previousRows.get(row.id) ?? []),
+      );
+      for (const id of rowWrites.refused) {
+        const row = previousRows.get(id);
+        if (row && !retainedIds.has(id)) file.watchers.push(row);
+      }
+      if (rowWrites.refused.size) {
+        file.inlineReservations = [
+          ...(file.inlineReservations ?? []).filter(
+            (row) => !rowWrites.refused.has(row.reservationId),
+          ),
+          ...previousSidecar.flatMap((raw) => {
+            const reservation = inlineReservationSchema.safeParse(raw);
+            return reservation.success &&
+              rowWrites.refused.has(reservation.data.reservationId)
+              ? [reservation.data]
+              : [];
+          }),
+        ];
+      }
+      if (!rowWrites.size) return;
+    }
     file.watchers = retainRecentCompletedWatchers(file.watchers);
     const oldLegacyIds = new Set(previousLegacy.map((row) => row.id));
     const oldCanonicalIds = new Set(
       previousSidecar.filter(isPersistedWatcher).map((row) => row.id),
     );
+    const inLegacy = (row: AppAdvisorWatcher): boolean =>
+      rowWrites && !rowWrites.has(row.id)
+        ? oldLegacyIds.has(row.id)
+        : !isCanonicalChatWatcherTrigger(row.trigger);
+    const inCanonical = (row: AppAdvisorWatcher): boolean =>
+      rowWrites && !rowWrites.has(row.id)
+        ? oldCanonicalIds.has(row.id)
+        : isCanonicalChatWatcherTrigger(row.trigger);
+    // A pending row is inert in either file, so it needs no batch witness.
     const newLegacy = file.watchers.filter(
-      (row) =>
-        !isCanonicalChatWatcherTrigger(row.trigger) &&
-        !oldLegacyIds.has(row.id),
+      (row) => inLegacy(row) && !oldLegacyIds.has(row.id) && !isPending(row),
     );
     const newCanonical = file.watchers.filter(
       (row) =>
-        isCanonicalChatWatcherTrigger(row.trigger) &&
-        !oldCanonicalIds.has(row.id),
+        inCanonical(row) && !oldCanonicalIds.has(row.id) && !isPending(row),
     );
     // Only mixed setup additions need a two-store witness. Existing rows keep
     // their IDs and facts, and single-store batches commit with one rename.
@@ -14277,7 +16380,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       version: 1,
       updatedAt: new Date().toISOString(),
       watchers: file.watchers
-        .filter((row) => !isCanonicalChatWatcherTrigger(row.trigger))
+        .filter(inLegacy)
         .map((row) =>
           batchId && newLegacyIds.has(row.id)
             ? { ...row, chatWatcherBatchId: batchId }
@@ -14287,9 +16390,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const opaqueSidecar = previousSidecar.filter(
       (row) =>
         !isPersistedWatcher(row) &&
-        !removedLegacyDelegateIds.has(
-          decodeLegacyDelegateWatcher(row)?.id ?? '',
-        ) &&
+        !isAdmissionPendingRow(row) &&
+        !removesLegacyDelegate(row) &&
         !inlineReservationSchema.safeParse(row).success,
     );
     const receiptIds = new Set(
@@ -14391,6 +16493,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     ];
     for (const row of lifecycleRows) {
       if (
+        (rowWrites === undefined || rowWrites.has(row.id)) &&
         row.chatDeliveryId &&
         receiptIds.has(row.chatDeliveryId) &&
         (recipientDelegationId(row) !== undefined ||
@@ -14400,22 +16503,63 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       )
         releaseIds.add(row.chatDeliveryId);
     }
+    const retainedReceipts = new Set(
+      retainChatAuthorityReceipts(opaqueSidecar),
+    );
     const sidecarRows = [
-      ...retainChatAuthorityReceipts(opaqueSidecar),
+      ...opaqueSidecar.filter((row) => {
+        const id = watcherStoreRowId(row);
+        return (
+          retainedReceipts.has(row) ||
+          (id !== undefined && rowWrites?.refused.has(id))
+        );
+      }),
       ...retainedReservations,
       ...file.watchers
-        .filter((row) => isCanonicalChatWatcherTrigger(row.trigger))
+        .filter(inCanonical)
         .map((row) =>
-          row.inlineReservationId
-            ? { kind: 'inline_chat_pending_watcher', watcher: row }
-            : batchId && newCanonicalIds.has(row.id)
-              ? { ...row, chatWatcherBatch: { state: 'staged', batchId } }
-              : row,
+          isPending(row)
+            ? pendingRow(row)
+            : row.inlineReservationId
+              ? { kind: 'inline_chat_pending_watcher', watcher: row }
+              : batchId && newCanonicalIds.has(row.id)
+                ? { ...row, chatWatcherBatch: { state: 'staged', batchId } }
+                : row,
         ),
     ];
     this.canonicalSnapshot = null;
-    await writeCanonicalWatcherStore(canonicalStorePath(), sidecarRows);
-    const serialized = `${JSON.stringify({ ...updatedFile, watchers: [...updatedFile.watchers, ...rawLegacyDelegates] })}\n`;
+    const publish = (
+      scopedEffect: WatcherWriteEffect | undefined,
+      write: (beforePublish?: () => true) => Promise<void>,
+    ): Promise<void> =>
+      scopedEffect
+        ? 'rows' in scopedEffect
+          ? write(scopedEffect.rows.assertBeforePublish)
+          : runResolvedBotEffect(
+              scopedEffect.target,
+              scopedEffect.admission,
+              write,
+            )
+        : write();
+    await publish(effect, (beforePublish) =>
+      writeCanonicalWatcherStore(
+        canonicalStorePath(),
+        rollbackRows?.canonical ?? sidecarRows,
+        beforePublish,
+      ),
+    );
+    rowWrites?.noteCanonicalPublication(
+      storedCanonical,
+      sidecarRows,
+      batchId ? newCanonicalIds : new Set(),
+    );
+    const serialized = `${JSON.stringify({
+      ...updatedFile,
+      watchers: rollbackRows?.legacy ?? [
+        ...updatedFile.watchers.map(pendingRow),
+        ...rawLegacyDelegates,
+      ],
+    })}\n`;
     const tempPath = join(
       dir,
       `.app-advisor-watchers-${process.pid}-${randomUUID()}.tmp`,
@@ -14432,28 +16576,39 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         await handle.close();
       }
       checkRegistrationSignal(signal);
-      await rename(tempPath, filePath);
+      await publish(
+        batchId || rowWrites || guardLegacyPublication ? effect : undefined,
+        (beforePublish) => {
+          beforePublish?.();
+          return rename(tempPath, filePath);
+        },
+      );
       renamed = true;
+      rowWrites?.noteLegacyPublication();
       await fsyncDirectory(dir);
     } finally {
       if (!renamed) {
         await unlink(tempPath).catch(() => undefined);
       }
     }
-    if (batchId || releaseIds.size) {
+    if (!rollbackRows && (batchId || releaseIds.size)) {
       // Residual: crash before promotion + downgrade before the next new-reader write can lose the witness.
-      await writeCanonicalWatcherStore(
-        canonicalStorePath(),
-        retainChatAuthorityReceipts(
-          releaseChatAuthorityReceipts(
-            committedCanonicalRows(sidecarRows, updatedFile.watchers),
-            releaseIds,
+      await publish(batchId ? effect : undefined, (beforePublish) =>
+        writeCanonicalWatcherStore(
+          canonicalStorePath(),
+          retainChatAuthorityReceipts(
+            releaseChatAuthorityReceipts(
+              committedCanonicalRows(sidecarRows, updatedFile.watchers),
+              releaseIds,
+            ),
           ),
+          beforePublish,
         ),
       );
     }
-    for (const deliveryId of Array.from(releaseIds))
-      this.unsubmittedChatDeliveries.delete(deliveryId);
+    if (!rollbackRows)
+      for (const deliveryId of Array.from(releaseIds))
+        this.unsubmittedChatDeliveries.delete(deliveryId);
     // Parse what was written, so the snapshot holds exactly what a read of
     // the file would produce without reading it back.
     const signature = await watchersFileSignature(filePath);
@@ -14462,6 +16617,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       signature === null
         ? null
         : parseWatchersSnapshot(filePath, signature, serialized);
+    if (!rollbackRows && this.ownInlineRegistrationWrites.size > 0) {
+      const retained = new Set(
+        retainedReservations.map(({ reservationId }) => reservationId),
+      );
+      for (const id of this.ownInlineRegistrationWrites.keys())
+        if (!retained.has(id)) this.ownInlineRegistrationWrites.delete(id);
+    }
   }
 
   private enqueueChatMutation(diagnostics: {

@@ -47,7 +47,10 @@ import {
   type TerminalRecordOutboxFile,
 } from '../record-outbox';
 import { getWorktreeTerminalReplayWitnessFilePath } from '../../lib/paths';
-import type { TerminalRecordClientPort } from '../record-client';
+import {
+  recordApplyParamsFor,
+  type TerminalRecordClientPort,
+} from '../record-client';
 import type { readWorkspaceWorktreesDetailed } from '../../lib/workspace-persistence';
 import { fixture, session } from './fixtures/terminal-persistence';
 import {
@@ -64,6 +67,7 @@ import type {
 import type {
   LoadWorktreeTerminalStateRequest,
   LoadWorktreeTerminalStateResponse,
+  TerminalAttachResponse,
 } from '@canopy/protocol/terminal';
 import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import {
@@ -144,6 +148,8 @@ let records: TerminalRecordClientPort;
 // Lost replies are injected per test; the daemon still applied the batch.
 let loseApplyReplies = 0;
 let applyCalls = 0;
+// Whether the runtime advertises record.apply revision 2 (CAN-8025).
+let storedIdUpserts = true;
 function recordsFor(owner: number): TerminalRecordClientPort {
   const reach = <T>(run: () => T): Promise<T> =>
     Promise.resolve().then(() => {
@@ -155,8 +161,10 @@ function recordsFor(owner: number): TerminalRecordClientPort {
     peekAvailable: () => up && owner === epoch,
     open: (client) => reach(() => authority.open(client)),
     historyRead: (params) => reach(() => authority.historyRead(params)),
-    apply: (params) =>
+    apply: (batch) =>
       reach(() => {
+        // As the record client sends the batch to this runtime.
+        const params = recordApplyParamsFor(batch, storedIdUpserts);
         // As the dispatcher validates params before the handler runs.
         if (!WorkerTerminalRecordApplyParamsSchema.safeParse(params).success)
           throw Object.assign(new Error('invalid'), {
@@ -5007,6 +5015,7 @@ beforeEach(() => {
   records = recordsFor(epoch);
   loseApplyReplies = 0;
   applyCalls = 0;
+  storedIdUpserts = true;
   mockRoot = fs.mkdtempSync(join(tmpdir(), 'rstore-'));
   up = true;
   authority = newAuthority();
@@ -7441,23 +7450,29 @@ describe('a retired lifetime never writes into the next one', () => {
     first.registerLiveSession(session('a'));
     await settle();
     await first.drainAll();
-    let release: () => void = () => undefined;
-    let held = false;
+    let release: (() => void) | undefined;
+    let held: () => void = () => undefined;
+    const waiting = new Promise<void>((resolve) => {
+      held = resolve;
+    });
     const s = withIncarnation(() => Promise.resolve('inc-1'), {
       ...records,
       available: () => {
-        if (held) return records.available();
-        held = true;
+        if (release) return records.available();
         return new Promise((resolve) => {
           release = (): void => resolve(true);
+          held();
         });
       },
     });
     const loading = s.loadWorktreeState('p', 'w');
-    await settle(20);
+    // Retire only once this load is held in available(). A timer can expire
+    // first, and the one-shot hold is then missed or taken by the drain.
+    await waiting;
     void s.retireTerminalRecord({ projectId: 'p', worktreeId: 'w' });
     await s.drainAll();
     expect(fs.existsSync(recordPath())).toBe(false);
+    if (!release) throw new Error('load did not hold available()');
     release();
     await loading;
     await settle();
@@ -7891,6 +7906,125 @@ it('an undrained restore stays in process with its queued history', async () => 
   release();
   up = true;
   await s.drainAll();
+});
+
+it("a history seed says whether it holds the record's history, for terminal:attach (CAN-8024)", async () => {
+  const s = store();
+  await s.loadWorktreeState('p', 'w');
+  s.registerLiveSession(session('shown'));
+  s.appendTerminalOutput('p', 'w', 'shown', Buffer.from('saved line\n'));
+  s.markTerminalExited('p', 'w', 'shown', 0, null);
+  await s.drainAll();
+  const next = store();
+  await next.loadWorktreeState('p', 'w');
+  up = false;
+  const outage = await next.prefetchPersistedEntry('shown');
+  expect(next.getPersistedTerminalHistory('shown')).toEqual({
+    status: 'unavailable',
+    reason: 'background_service',
+  });
+  outage();
+  expect(next.getPersistedTerminalHistory('shown')).toBeNull();
+  up = true;
+  const recovered = await next.prefetchPersistedEntry('shown');
+  try {
+    expect(next.getPersistedTerminalEntry('shown')?.scrollbackLines).toEqual([
+      'saved line',
+      '',
+    ]);
+    expect(next.getPersistedTerminalHistory('shown')).toEqual({
+      status: 'available',
+    });
+  } finally {
+    recovered();
+  }
+});
+
+it('a shell restored live during an outage replays its recovered history above its own output (CAN-8024)', async () => {
+  const s = store();
+  await s.loadWorktreeState('p', 'w');
+  s.registerLiveSession(session('shell'));
+  s.appendTerminalOutput('p', 'w', 'shell', Buffer.from('saved line\n'));
+  s.markTerminalExited('p', 'w', 'shell', null, 'app-quit');
+  await s.drainAll();
+  const next = store();
+  await next.loadWorktreeState('p', 'w');
+  up = false;
+  // As the engine restores it in process: registered inside its seed.
+  const seed = await next.prefetchPersistedEntry('shell');
+  next.registerLiveSession(session('shell'));
+  seed();
+  // As the engine's window holds it: the restart marker, then live output
+  // ending in half a character the record cannot hold yet.
+  let shown = Buffer.alloc(0);
+  const output = (chunk: Buffer): void => {
+    shown = Buffer.concat([shown, chunk]);
+    next.appendTerminalOutput('p', 'w', 'shell', chunk);
+  };
+  output(Buffer.from('\x1b[2m[Terminal restarted]\x1b[0m\r\n'));
+  const umlaut = Buffer.from('ä');
+  output(Buffer.concat([Buffer.from('$ ls\r\n'), umlaut.subarray(0, 1)]));
+  const window = (): TerminalAttachResponse => ({
+    session: session('shell'),
+    replay: Uint8Array.from(shown),
+    seq: shown.length,
+  });
+  const withHistory = (): Buffer =>
+    Buffer.concat([Buffer.from('saved line\n\r\n'), shown]);
+  const outage = await next.replayHeldTerminal('shell', window);
+  expect(Buffer.from(outage.replay).equals(shown)).toBe(true);
+  expect(outage.history).toEqual({
+    status: 'unavailable',
+    reason: 'background_service',
+  });
+  up = true;
+  const recovered = await next.replayHeldTerminal('shell', window);
+  expect(Buffer.from(recovered.replay).equals(withHistory())).toBe(true);
+  expect(recovered).toMatchObject({
+    seq: shown.length,
+    history: { status: 'available' },
+  });
+  // Later output follows the same history, after the queue has drained.
+  output(Buffer.concat([umlaut.subarray(1), Buffer.from('b\r\n')]));
+  await next.drainAll();
+  const later = await next.replayHeldTerminal('shell', window);
+  expect(Buffer.from(later.replay).equals(withHistory())).toBe(true);
+  expect(later.seq).toBe(shown.length);
+  // The durable record, as a reopen reads it, holds the same history.
+  const client = await next.recordClientFor('p', 'w');
+  expect(authority.historyRead({ client, terminalId: 'shell' }).text).toBe(
+    `saved line\n${shown.toString('utf8')}`,
+  );
+  // A new lifetime, or a shell restored with its history, is replayed as is.
+  next.registerLiveSession(session('shell'));
+  const fresh = next.replayHeldTerminal('shell', window);
+  expect(fresh).not.toBeInstanceOf(Promise);
+  expect(fresh).toEqual(window());
+});
+
+it('a restored shell whose record does not end with its replay keeps that replay (CAN-8024)', async () => {
+  const s = store();
+  await s.loadWorktreeState('p', 'w');
+  s.registerLiveSession(session('shell'));
+  s.appendTerminalOutput('p', 'w', 'shell', Buffer.from('saved line\n'));
+  s.markTerminalExited('p', 'w', 'shell', null, 'app-quit');
+  await s.drainAll();
+  const next = store();
+  await next.loadWorktreeState('p', 'w');
+  up = false;
+  const seed = await next.prefetchPersistedEntry('shell');
+  next.registerLiveSession(session('shell'));
+  seed();
+  next.appendTerminalOutput('p', 'w', 'shell', Buffer.from('recorded\r\n'));
+  up = true;
+  const window = (): TerminalAttachResponse => ({
+    session: session('shell'),
+    replay: Uint8Array.from(Buffer.from('not what main recorded\r\n')),
+    seq: 24,
+  });
+  expect(await next.replayHeldTerminal('shell', window)).toEqual(window());
+  // Not retried: it stays as main holds it.
+  expect(next.replayHeldTerminal('shell', window)).toEqual(window());
 });
 
 it('a host switch times out behind an unacknowledged exit without losing its history', async () => {
@@ -10286,9 +10420,13 @@ describe('pending output coalescing writes what it always wrote (CAN-7859)', () 
         'append b 58',
       ],
     },
+    // CAN-7664: the save that references `a` again composes with the save
+    // that forgot it, keeping a rejoin `forget a` that the later forget
+    // supersedes. Output queued while `a` was forgotten no longer merges
+    // into output after the rejoin, which the authority never applied.
     'a forgetting layout save and a forget are barriers': {
-      steps: 'bff960b3564e917a22279f5281f9ecf8eaf0841c3aee974b9f9ae444df6fc7a7',
-      final: ['layout.save', 'layout.save', 'forget a', 'append a 32'],
+      steps: '9cff183ad59217a2d153542109d08bab818a2d98d5450ace506a3a43f5e57a40',
+      final: ['layout.save', 'forget a', 'append a 32'],
     },
     'appends after a direct replace': {
       steps: '0f7fe1e8dc474ea38666f3f18da1c026951f0eb02febf00e51c6afafe15b7850',
@@ -10333,4 +10471,87 @@ describe('pending output coalescing writes what it always wrote (CAN-7859)', () 
       pinned[name],
     );
   });
+});
+
+it.each([true, false])(
+  'CAN-8025 an imported id over 512 characters restored in process (record.apply revision 2: %s)',
+  async (revision2) => {
+    storedIdUpserts = revision2;
+    const long = 'L'.repeat(600);
+    const client = {
+      projectId: 'p',
+      worktreeId: 'w',
+      legacyLayout: 'workspaces' as const,
+      incarnation: null,
+    };
+    const state = fixture();
+    // The usual state after a quit.
+    state.terminals.push({
+      session: session(long),
+      scrollbackLines: ['L0'],
+      exitCode: 0,
+      signal: 'app-quit',
+    });
+    state.groups[0].terminalIds.push(long);
+    state.groups[0].splitSizes = [0.2, 0.3, 0.5];
+    fs.mkdirSync(join(legacyPath(), '..'), { recursive: true });
+    fs.writeFileSync(legacyPath(), JSON.stringify(state));
+    const s = store();
+    expect((await s.loadWorktreeState('p', 'w')).history?.status).toBe(
+      'available',
+    );
+    const entry = (): ReturnType<
+      typeof authority.open
+    >['terminals'][number] => {
+      const found = authority
+        .open(client)
+        .terminals.find((t) => t.session.id === long);
+      if (!found) throw new Error('Expected the imported terminal');
+      return found;
+    };
+    const before = applyCalls;
+    // As the engine's in-process restore registers it, beside a new shell.
+    s.registerLiveSession({ ...session(long), createdAt: 2 });
+    s.appendTerminalOutput('p', 'w', long, Buffer.from('\nafter'));
+    s.registerLiveSession(session('c'));
+    s.appendTerminalOutput('p', 'w', 'c', Buffer.from('C0'));
+    await s.drainAll();
+    // One batch carries both shells' writes; neither holds the other back.
+    expect(applyCalls - before).toBe(1);
+    expect(authority.historyRead({ client, terminalId: long }).text).toBe(
+      'L0\nafter',
+    );
+    expect(authority.historyRead({ client, terminalId: 'c' }).text).toBe('C0');
+    s.markTerminalExited('p', 'w', long, null, '9');
+    await s.drainAll();
+    if (revision2) {
+      // As a short id's: the restore cleared the quit, the exit is stored.
+      expect(entry()).toMatchObject({ exitCode: null, signal: '9' });
+      expect(entry().session.createdAt).toBe(2);
+    } else {
+      // An older runtime refuses the upsert: the stored session and exit stay.
+      expect(entry()).toMatchObject({ exitCode: 0, signal: 'app-quit' });
+      expect(entry().session.createdAt).toBe(1);
+    }
+  },
+);
+
+it('CAN-8025 a session upsert past the new-id bound never creates a terminal', async () => {
+  const long = 'N'.repeat(600);
+  const client = {
+    projectId: 'p',
+    worktreeId: 'w',
+    legacyLayout: 'workspaces' as const,
+    incarnation: null,
+  };
+  fs.mkdirSync(join(legacyPath(), '..'), { recursive: true });
+  fs.writeFileSync(legacyPath(), JSON.stringify(fixture()));
+  const s = store();
+  await s.loadWorktreeState('p', 'w');
+  s.registerLiveSession(session(long));
+  s.registerLiveSession(session('c'));
+  await s.drainAll();
+  const ids = authority.open(client).terminals.map((t) => t.session.id);
+  expect(ids).toContain('c');
+  expect(ids).not.toContain(long);
 });

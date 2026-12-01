@@ -2,16 +2,22 @@ import type { AgentSentReceivingContext } from '@canopy/ui-shared';
 import { TranscriptSearchRevealContext } from './transcript-search-reveal';
 import { memo, type ReactNode } from 'react';
 import {
+  BotGlyph,
+  BotSilentTurnNote,
   MARKDOWN_ROOT_PROPS,
   useChatMessageContextMenu,
   WakeTurnBoundary,
 } from '@canopy/ui-shared/components';
+import { isBotSilencePrefix } from '@canopy/agent-transcript/lib/bot-silence';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import type { AppliedOrgMemoryTurn, PendingQuestion } from '@/stores/chatStore';
 import { ChatBlockRenderer, ChatVisualResult } from './ChatBlockRenderer';
 import { getDisplayBlockKey } from './display-block-keys';
 import { LAYOUT_BLOCK_TYPES } from '@canopy/desktop-shared/lib/transcript-fingerprint';
 import { UserBubble } from './UserBubble';
 import type { DisplayMessage } from './types';
+import { useBotReplyGlyph } from '@/components/bots/BotReplyGlyphContext';
 
 /** What started a wake's task: its tool call, else the prompt that made it. */
 export interface SpawningCallTarget {
@@ -87,6 +93,9 @@ export const ChatMessageItem = memo(function ChatMessageItem({
         (block) => block.type === 'text' && block.text !== '',
       ),
     });
+  const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  // A custom Bot's Primary chat puts its glyph beside each reply (BOTS-09).
+  const botReplyGlyph = useBotReplyGlyph();
   const wake = message.blocks[0];
   if (message.role === 'system' && wake?.type === 'wake_boundary') {
     const target: SpawningCallTarget = {
@@ -207,6 +216,26 @@ export const ChatMessageItem = memo(function ChatMessageItem({
     ));
   }
 
+  // A Bot's `[SILENCE]` reply (BOTS-05) shows a quiet note, never the token.
+  if (message.role === 'assistant' && message.silent === true) {
+    return <BotSilentTurnNote input={message.silentInput ?? 'background'} />;
+  }
+  // While a Bot turn streams, text that may still become `[SILENCE]` is held
+  // back so the token never flashes; once it diverges it shows normally.
+  if (
+    botsEnabled &&
+    streaming &&
+    message.role === 'assistant' &&
+    message.blocks.every((block) => block.type === 'text') &&
+    isBotSilencePrefix(
+      message.blocks
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join(''),
+    )
+  ) {
+    return null;
+  }
+
   // Messages whose blocks all render as nothing (empty text/thinking, e.g.
   // streaming artifacts) must not mount a wrapper div: the transcript's
   // space-y rules give even an empty div a margin slot, which makes the
@@ -227,7 +256,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
       <div
         // px-3 matches the user bubble's internal text inset so flat assistant/
         // system content shares the same left/right text edges as bubble text.
-        className="focus-ring flex min-w-0 max-w-full justify-start px-3"
+        className="focus-ring flex min-w-0 max-w-full justify-start gap-2 px-3"
         data-role={message.role}
         data-chat-message-id={message.id}
         // Diagram names read headings from this message only.
@@ -236,6 +265,15 @@ export const ChatMessageItem = memo(function ChatMessageItem({
         // descendants still receive their own events through the shared guard.
         {...contextMenuTarget}
       >
+        {botReplyGlyph !== null &&
+          message.role === 'assistant' &&
+          message.blocks.some(
+            (block) => block.type === 'text' && block.text.trim().length > 0,
+          ) && (
+            <span className="mt-0.5 shrink-0" data-testid="bot-reply-glyph">
+              <BotGlyph value={botReplyGlyph} size="xs" />
+            </span>
+          )}
         <div className="flex flex-col min-w-0 max-w-full text-s fg-primary has-[[data-testid=ask-user-question-card]]:w-full has-[[data-testid=chat-visual-block]]:w-full has-[[data-chat-notice]]:w-full has-[[data-step-row]]:w-full gap-1">
           {message.blocks.map((block, i) => (
             <ChatBlockRenderer

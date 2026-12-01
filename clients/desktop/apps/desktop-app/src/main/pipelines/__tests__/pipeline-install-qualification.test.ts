@@ -20,6 +20,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import * as pipelinePaths from '@canopy/execution-engine/pipelines/config-paths';
 import {
+  getStoredPipeline,
   getStoredPipelineText,
   listStoredPipelines,
   saveStoredPipeline,
@@ -70,6 +71,7 @@ import {
 } from '../pipeline-package-install-store';
 import * as pipelineStore from '@canopy/execution-engine/pipelines/store';
 import * as logging from '../../lib/main-process-logging';
+import * as durableStoreWrite from '../../lib/durable-store-write';
 import { installPipelineAssets } from '../pipeline-asset-install';
 import {
   beginPipelineInstallIntent,
@@ -490,6 +492,117 @@ describe('pipeline install crash qualification (CAN-5633)', () => {
     expect((await receipts().find('pipelines', REMOTE))?.hash).toBe(
       hashPipelinePackageYaml(later),
     );
+  });
+
+  describe('a retried rollback recognizes its own restore', () => {
+    /** A replacement that noted the revision it wrote, as installs do. */
+    async function installReplacement(
+      id: string,
+      before: string,
+      after: string,
+    ): Promise<PipelineInstallIntent> {
+      await seedReplaced(id, before);
+      const intent = await beginPipelineInstallIntent('shared');
+      const [note, write, ...rest] = installSteps(
+        intent,
+        id,
+        after,
+        'replaced',
+      );
+      await note();
+      await write();
+      const revision = getStoredPipeline(id).data?.info.revision;
+      if (revision === undefined) throw new Error('No written revision');
+      await intent.noteDefinitionWritten(id, revision);
+      for (const step of rest) await step();
+      return intent;
+    }
+
+    /** Loses the record of the restored revision, as an exit right after the restore would. */
+    function loseRestoreNote(): { restore: () => void; lost: () => boolean } {
+      const write = durableStoreWrite.writeStoreFileDurably;
+      let lost = false;
+      const spy = jest
+        .spyOn(durableStoreWrite, 'writeStoreFileDurably')
+        .mockImplementation(async (file, data, options) => {
+          if (
+            !lost &&
+            typeof data === 'string' &&
+            data.includes('"restoredRevision"')
+          ) {
+            lost = true;
+            throw new Error('Exited before the restore was noted');
+          }
+          return write(file, data, options);
+        });
+      return { restore: () => spy.mockRestore(), lost: () => lost };
+    }
+
+    async function expectRestored(id: string, before: string): Promise<void> {
+      expect(getStoredPipelineText(id).data).toBe(before);
+      expect(await installRecordFor(id)).toEqual(
+        expect.objectContaining({
+          pipelineContentHash: hashPipelinePackageYaml(before),
+          packageDigest: OLD_DIGEST,
+        }),
+      );
+      expect((await receipts().find('pipelines', REMOTE))?.hash).toBe(
+        hashPipelinePackageYaml(before),
+      );
+      expect(await intentFiles()).toEqual([]);
+    }
+
+    it('finishes the record and receipt when the live rollback lost the note of its restore', async () => {
+      const id = 'restore-note-live';
+      const before = yaml('Before');
+      const intent = await installReplacement(id, before, yaml('After'));
+      const fault = loseRestoreNote();
+
+      await expect(intent.rollBack()).rejects.toThrow();
+      fault.restore();
+      expect(fault.lost()).toBe(true);
+      expect(getStoredPipelineText(id).data).toBe(before);
+      expect(await intentFiles()).toHaveLength(1);
+
+      await recoverInterruptedPipelineInstalls();
+
+      await expectRestored(id, before);
+    });
+
+    it('finishes the record and receipt when a startup recovery lost the note of its restore', async () => {
+      const id = 'restore-note-recovery';
+      const before = yaml('Before');
+      await installReplacement(id, before, yaml('After'));
+      const fault = loseRestoreNote();
+
+      await recoverInterruptedPipelineInstalls();
+      fault.restore();
+      expect(fault.lost()).toBe(true);
+      expect(getStoredPipelineText(id).data).toBe(before);
+      expect(await intentFiles()).toHaveLength(1);
+
+      await recoverInterruptedPipelineInstalls();
+
+      await expectRestored(id, before);
+    });
+
+    it('keeps a replacement edited after the install wrote it, with its record and receipt', async () => {
+      const id = 'replacement-edited';
+      const after = yaml('After');
+      await installReplacement(id, yaml('Before'), after);
+      save(id, yaml('Edited'), false);
+
+      await recoverInterruptedPipelineInstalls();
+
+      expect(getStoredPipelineText(id).data).toBe(yaml('Edited'));
+      expect((await installRecordFor(id))?.pipelineContentHash).toBe(
+        hashPipelinePackageYaml(after),
+      );
+      expect((await receipts().find('pipelines', REMOTE))?.hash).toBe(
+        hashPipelinePackageYaml(after),
+      );
+      expect(await intentFiles()).toEqual([]);
+    });
   });
 
   it('keeps a definition changed after the install wrote it, with its record and receipt', async () => {

@@ -540,7 +540,8 @@ export interface ModelPickerMenuProps {
       readonly connected: boolean;
       /**
        * What the connect button does: `sign-in` opens the host's sign-in
-       * flow, `settings` (the default) sends the user to Settings.
+       * flow, `settings` (the default) sends the user to Settings. Set
+       * `settings` explicitly when Settings can act on an unavailable reason.
        */
       readonly connectVia?: 'sign-in' | 'settings';
       /**
@@ -3329,7 +3330,8 @@ export function ModelPickerMenu({
                         : `Connect ${connectHarnessLabel} in Settings`)
                     }
                     action={
-                      activeRunnableHarness.unavailableReason ? (
+                      activeRunnableHarness.unavailableReason &&
+                      activeRunnableHarness.connectVia !== 'settings' ? (
                         harnessTabs?.onRecheckHarnesses ? (
                           <Button
                             type="button"

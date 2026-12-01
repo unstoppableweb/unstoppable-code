@@ -1,5 +1,12 @@
 import { createServer, type Server } from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -183,7 +190,11 @@ jest.mock('../agents/user-supplied-credential', () => ({
 jest.mock('../ipc/register', () => ({ registerIpcHandler: jest.fn() }));
 
 import { registerIpcHandler } from '../ipc/register';
-import { registerMcpServerHandlers } from '../ipc/mcp-servers';
+import {
+  registerMcpServerHandlers,
+  resumeInstalledDeviceMcpServerRemoval,
+  setInstalledMcpConfigEnabled,
+} from '../ipc/mcp-servers';
 import { writeMcpToolsCacheEntry } from '../mcp/tool-discovery';
 
 let server: Server;
@@ -579,6 +590,78 @@ test('dedicated repair IPC forwards exact options, independent of the damaged in
   ).rejects.toBeDefined();
   expect(forceMcpRemovalThroughCore).toHaveBeenCalledTimes(calls);
   jest.mocked(forceMcpRemovalThroughCore).mockClear();
+});
+
+test('saved uninstall repair stays on the core operation and carries its admission', async () => {
+  const validateCurrent = jest.fn(() => Promise.resolve());
+  await resumeInstalledDeviceMcpServerRemoval(
+    serverId,
+    '11111111-1111-4111-8111-111111111111',
+    validateCurrent,
+  );
+  expect(forceMcpRemovalThroughCore).toHaveBeenLastCalledWith(
+    {
+      serverId,
+      mode: 'preserve-evidence',
+      recoveryId: '11111111-1111-4111-8111-111111111111',
+    },
+    validateCurrent,
+  );
+});
+
+test('an authorized status retry repairs a stale index without changing the server definition', async () => {
+  const before: unknown = JSON.parse(
+    await readFile(getMcpServerFilePath(serverId), 'utf8'),
+  );
+  const beforeIdentity = await stat(getMcpServerFilePath(serverId), {
+    bigint: true,
+  });
+  await writeFile(
+    getMcpServersIndexFilePath(),
+    JSON.stringify({
+      version: 1,
+      servers: [
+        {
+          id: serverId,
+          name: 'Fixture',
+          description: '',
+          type: 'http',
+          configs: [{ id: configId, name: 'Default', enabled: false }],
+          urlHost: '127.0.0.1',
+          urlScheme: 'http',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    }),
+  );
+
+  await setInstalledMcpConfigEnabled(serverId, configId, true, () =>
+    Promise.resolve(),
+  );
+
+  expect(
+    JSON.parse(await readFile(getMcpServerFilePath(serverId), 'utf8')),
+  ).toEqual(before);
+  const afterIdentity = await stat(getMcpServerFilePath(serverId), {
+    bigint: true,
+  });
+  expect({
+    dev: afterIdentity.dev,
+    ino: afterIdentity.ino,
+    birthtimeNs: afterIdentity.birthtimeNs,
+    mtimeNs: afterIdentity.mtimeNs,
+    size: afterIdentity.size,
+  }).toEqual({
+    dev: beforeIdentity.dev,
+    ino: beforeIdentity.ino,
+    birthtimeNs: beforeIdentity.birthtimeNs,
+    mtimeNs: beforeIdentity.mtimeNs,
+    size: beforeIdentity.size,
+  });
+  const repaired = JSON.parse(
+    await readFile(getMcpServersIndexFilePath(), 'utf8'),
+  ) as { servers: Array<{ configs: Array<{ enabled: boolean }> }> };
+  expect(repaired.servers[0]?.configs[0]?.enabled).toBe(true);
 });
 
 test('the index serves the record, and removing the server removes it from every harness (CAN-6815)', async () => {

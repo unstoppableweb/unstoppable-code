@@ -12,7 +12,10 @@ import type {
   ApprovePipelineForSchedulesResult,
   Pipeline,
 } from '@canopy/execution-engine/types/pipeline';
-import type { PipelineScheduleApprovalFacts } from '@canopy/protocol/pipelines';
+import type {
+  PipelineScheduleApprovalFacts,
+  WorkflowProvenanceVia,
+} from '@canopy/protocol/pipelines';
 import { nativeGrantContentHash } from '../automations/chat-automation-native-grant';
 import {
   readPipelineLocalMetadata,
@@ -71,6 +74,15 @@ function storedUserPipeline(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The `nativeGrantContentHash` digest of the stored user pipeline's content,
+ * or null when it can't be read (CAN-8220).
+ */
+export function userPipelineContentHash(pipelineId: string): string | null {
+  const stored = storedUserPipeline(pipelineId);
+  return stored === undefined ? null : nativeGrantContentHash(stored.content);
 }
 
 /** Whether the stored approval reads back as `approval`. */
@@ -256,12 +268,15 @@ export function scheduleApprovalFacts(
  * **Approve for schedules** (person-only): stamps the saved content when it
  * is still the revision and content the person's page shows.
  */
-export function approvePipelineForSchedules({
-  pipelineId,
-  revision,
-  contentDigest,
-  packageDigest,
-}: ApprovePipelineForSchedulesRequest): Promise<ApprovePipelineForSchedulesResult> {
+export function approvePipelineForSchedules(
+  {
+    pipelineId,
+    revision,
+    contentDigest,
+    packageDigest,
+  }: ApprovePipelineForSchedulesRequest,
+  via: WorkflowProvenanceVia,
+): Promise<ApprovePipelineForSchedulesResult> {
   return withPipelineScheduleGuard(
     pipelineId,
     async (): Promise<ApprovePipelineForSchedulesResult> => {
@@ -332,7 +347,7 @@ export function approvePipelineForSchedules({
         revision,
         ...(current === undefined ? {} : { packageDigest: current }),
       };
-      recordPersonApprovalTakeover(pipelineId, approval);
+      recordPersonApprovalTakeover(pipelineId, approval, via);
       // Success only when the stamp reads back and no agent author remains.
       if (
         !approvalRecorded(pipelineId, approval) ||

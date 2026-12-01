@@ -4,7 +4,7 @@ import {
   importRequest,
 } from './migration-fixtures';
 import { openVaultStore } from '../store';
-import { recordingSecureFiles } from './store-fixtures';
+import { recordingSecureFiles, storeFixtureClock } from './store-fixtures';
 
 const [folder, boundary] = process.argv.slice(2);
 if (!folder || !boundary)
@@ -31,6 +31,7 @@ async function main(): Promise<void> {
   const opened = await openVaultStore({
     folder,
     platform: { os: 'darwin', secureFiles: recordingSecureFiles() },
+    clock: storeFixtureClock,
     faults: {
       sync(commit) {
         commit();

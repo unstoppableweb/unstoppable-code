@@ -34,6 +34,7 @@ import {
   WorkerGitWorktreeHealthGetResultSchema,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import {
   APP_ADVISOR_PROJECT_ID,
   CODE_REVIEW_CHAT_PROJECT_ID,
@@ -164,6 +165,9 @@ function workspaceEntry(id: string, type: string, order: number): object {
   return { id, name: id, type, color: '#38BDF8', collapsed: false, order };
 }
 
+const WORKTREE_CREATED_AT = '2026-10-26T00:00:00.000Z';
+const legacyWorktreeUuids = new Map<string, string>();
+
 interface Row {
   id: string;
   includedRepoIds?: string[];
@@ -172,11 +176,16 @@ interface Row {
 }
 
 function writeWorktrees(workspaceId: string, rows: Row[]): void {
+  for (const row of rows)
+    legacyWorktreeUuids.set(
+      JSON.stringify([workspaceId, row.id]),
+      deriveWorktreeUuid(workspaceId, row.id, WORKTREE_CREATED_AT),
+    );
   writeJson(join(workspaceDir(workspaceId), 'worktrees.json'), {
     version: 1,
     worktrees: rows.map((row) => ({
       branchName: row.id,
-      createdAt: '2026-10-26T00:00:00.000Z',
+      createdAt: WORKTREE_CREATED_AT,
       ...row,
     })),
   });
@@ -245,6 +254,12 @@ const STALE_ISSUE = {
 
 const repos: Record<string, string> = {};
 
+function worktreeUuid(workspaceId: string, displayName: string): string {
+  return (
+    legacyWorktreeUuids.get(JSON.stringify([workspaceId, displayName])) ??
+    displayName
+  );
+}
 let closeW5Store: (() => Promise<void>) | undefined;
 
 beforeAll(async () => {
@@ -408,11 +423,11 @@ beforeAll(async () => {
 
   await registerCodeReviewTarget(`${SINGLE_WS}--healthy`, {
     projectId: SINGLE_WS,
-    worktreeId: 'healthy',
+    worktreeId: worktreeUuid(SINGLE_WS, 'healthy'),
   });
   await registerCodeReviewTarget(`${SINGLE_WS}--missing`, {
     projectId: SINGLE_WS,
-    worktreeId: 'missing',
+    worktreeId: worktreeUuid(SINGLE_WS, 'missing'),
   });
   await registerCodeReviewTarget('viewer--scope', {
     projectId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
@@ -420,11 +435,11 @@ beforeAll(async () => {
   });
   await registerPlanExploreTarget('plan-01', {
     projectId: MULTI_WS,
-    worktreeId: 'untracked',
+    worktreeId: worktreeUuid(MULTI_WS, 'untracked'),
   });
   await registerPlanExploreTarget('plan-tracked', {
     projectId: MULTI_WS,
-    worktreeId: 'tracked',
+    worktreeId: worktreeUuid(MULTI_WS, 'tracked'),
   });
   // A row a check recording under the chat scope's own id would rewrite.
   writeWorktrees(PLAN_EXPLORE_CHAT_PROJECT_ID, [
@@ -555,12 +570,16 @@ const field = (value: unknown, key: string): unknown =>
  */
 function storedHealth(
   list: string | undefined,
-  worktreeId: string,
+  worktreeName: string,
   responseWorktree: unknown,
 ): unknown {
   const rows = field(list ? JSON.parse(list) : null, 'worktrees');
+  // A version 1 row that no write has rewritten still carries its name as id.
   const stored: unknown = Array.isArray(rows)
-    ? rows.find((entry: unknown) => field(entry, 'id') === worktreeId)
+    ? rows.find(
+        (entry: unknown) =>
+          (field(entry, 'displayName') ?? field(entry, 'id')) === worktreeName,
+      )
     : undefined;
   if (typeof stored !== 'object' || stored === null) return null;
   const healthIssue = scrub(field(stored, 'healthIssue'));
@@ -620,14 +639,20 @@ async function check(
 
 const single = (worktreeId: string): Promise<Record<string, unknown>> =>
   check(
-    { projectId: SINGLE_WS, worktreeId },
+    { projectId: SINGLE_WS, worktreeId: worktreeUuid(SINGLE_WS, worktreeId) },
     { workspaceId: SINGLE_WS, worktreeId },
   );
 const multi = (
   worktreeId: string,
   workspaceId = MULTI_WS,
 ): Promise<Record<string, unknown>> =>
-  check({ projectId: workspaceId, worktreeId }, { workspaceId, worktreeId });
+  check(
+    {
+      projectId: workspaceId,
+      worktreeId: worktreeUuid(workspaceId, worktreeId),
+    },
+    { workspaceId, worktreeId },
+  );
 
 describe('worktree:health-check single-repo worktrees', () => {
   it('clears a stored issue and the split recovery flag on a healthy checkout', async () => {
@@ -769,7 +794,7 @@ describe('worktree:health-check scopes', () => {
     expect(tracked).toMatchSnapshot('tracked');
     expect(
       JSON.parse(String(field(tracked.outcome, 'response'))),
-    ).toMatchObject({ healthy: true, worktree: { id: 'tracked' } });
+    ).toMatchObject({ healthy: true, worktree: { displayName: 'tracked' } });
     expect(tracked.changedLists).not.toContain(PLAN_EXPLORE_CHAT_PROJECT_ID);
   });
 
@@ -1027,17 +1052,16 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
     worktreeId: string;
   }): string => {
     const path = join(workspaceDir(row.workspaceId), 'worktrees.json');
-    const rows = field(
-      JSON.parse(readFileSync(path, 'utf8')) as unknown,
-      'worktrees',
-    );
+    const list: unknown = JSON.parse(readFileSync(path, 'utf8'));
+    const rows = field(list, 'worktrees');
     if (!Array.isArray(rows)) throw new Error(`No worktree list at ${path}.`);
+    // A recorded check rewrites the list as version 2; keep its version.
     writeJson(path, {
-      version: 1,
+      version: field(list, 'version'),
       worktrees: rows.map((entry: unknown) =>
         typeof entry === 'object' &&
         entry !== null &&
-        field(entry, 'id') === row.worktreeId
+        (field(entry, 'displayName') ?? field(entry, 'id')) === row.worktreeId
           ? { ...entry, healthIssue: STALE_ISSUE, splitRecoveryRequired: true }
           : entry,
       ),
@@ -1054,6 +1078,11 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
     row?: { workspaceId: string; worktreeId: string },
   ): Promise<Record<string, unknown>> => {
     register();
+    // Fixture rows are named; requests carry the row's ID, its UUID.
+    request = {
+      ...request,
+      worktreeId: worktreeUuid(request.projectId, request.worktreeId),
+    };
     const seeded = row && seedStale(row);
     const inProcess = await check(request, row, event);
     register(platform);
@@ -1084,7 +1113,10 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
     register(platform);
     seedStale(row);
     const routed = await check(
-      { projectId: workspaceId, worktreeId },
+      {
+        projectId: workspaceId,
+        worktreeId: worktreeUuid(workspaceId, worktreeId),
+      },
       row,
       event,
     );
@@ -1173,7 +1205,10 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
       const seeded = seedStale(row);
       query.mockClear();
       const pending = check(
-        { projectId: SINGLE_WS, worktreeId: 'healthy' },
+        {
+          projectId: SINGLE_WS,
+          worktreeId: worktreeUuid(SINGLE_WS, 'healthy'),
+        },
         row,
         { sender },
       );
@@ -1263,9 +1298,16 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
         register('darwin');
         const seeded = seedStale(row);
         query.mockClear();
-        const pending = check({ projectId: workspaceId, worktreeId }, row, {
-          sender,
-        });
+        const pending = check(
+          {
+            projectId: workspaceId,
+            worktreeId: worktreeUuid(workspaceId, worktreeId),
+          },
+          row,
+          {
+            sender,
+          },
+        );
         await entered.promise;
         listing.mockClear();
         sender.emit('did-navigate');
@@ -1339,9 +1381,16 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
         register('darwin');
         const seeded = seedStale(row);
         query.mockClear();
-        const pending = check({ projectId: workspaceId, worktreeId }, row, {
-          sender,
-        });
+        const pending = check(
+          {
+            projectId: workspaceId,
+            worktreeId: worktreeUuid(workspaceId, worktreeId),
+          },
+          row,
+          {
+            sender,
+          },
+        );
         await entered.promise;
         sender.emit('did-navigate');
         release.resolve();
@@ -1400,7 +1449,10 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
       const seeded = seedStale(row);
       query.mockClear();
       const pending = check(
-        { projectId: MULTI_NO_SOURCE_WS, worktreeId: 'git-root' },
+        {
+          projectId: MULTI_NO_SOURCE_WS,
+          worktreeId: worktreeUuid(MULTI_NO_SOURCE_WS, 'git-root'),
+        },
         row,
         { sender },
       );
@@ -1434,7 +1486,10 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
       const seeded = seedStale(row);
       query.mockClear();
       const navigated = check(
-        { projectId: SINGLE_WS, worktreeId: 'healthy' },
+        {
+          projectId: SINGLE_WS,
+          worktreeId: worktreeUuid(SINGLE_WS, 'healthy'),
+        },
         row,
         { sender },
       );
@@ -1449,9 +1504,16 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
       deadlineMs = 100;
       register('darwin');
       const timedOut = await within(
-        check({ projectId: SINGLE_WS, worktreeId: 'healthy' }, row, {
-          sender: new FakeSender(1),
-        }),
+        check(
+          {
+            projectId: SINGLE_WS,
+            worktreeId: worktreeUuid(SINGLE_WS, 'healthy'),
+          },
+          row,
+          {
+            sender: new FakeSender(1),
+          },
+        ),
         2_000,
       );
       expect(timedOut).not.toBe('pending');
@@ -1574,7 +1636,11 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
           owner.signal,
         );
         const reading = files.client.query('worker.filesystem.roots.list', {
-          scope: { workspaceId: SINGLE_WS, worktreeId: 'healthy', authorityId },
+          scope: {
+            workspaceId: SINGLE_WS,
+            worktreeId: worktreeUuid(SINGLE_WS, 'healthy'),
+            authorityId,
+          },
         });
         const git = await connections.get(
           { ...window, grants: [WORKER_GIT_GRANTS.read] },
@@ -1586,7 +1652,7 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
           git.client.query('worker.git.worktree.health.get', {
             scope: {
               workspaceId: SINGLE_WS,
-              worktreeId: 'healthy',
+              worktreeId: worktreeUuid(SINGLE_WS, 'healthy'),
               authorityId,
             },
           }),
@@ -1640,8 +1706,11 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
                 await inspectWorktreeHealth(
                   desktopWorktreeHealthSources(
                     workspaceId,
-                    worktreeId,
-                    resolveWorktreeCwd(workspaceId, worktreeId),
+                    worktreeUuid(workspaceId, worktreeId),
+                    resolveWorktreeCwd(
+                      workspaceId,
+                      worktreeUuid(workspaceId, worktreeId),
+                    ),
                   ),
                 ),
               ),
@@ -1688,7 +1757,7 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
         await connected().query('worker.git.worktree.health.get', {
           scope: {
             workspaceId: RELATIVE_SOURCE_WS,
-            worktreeId: 'plain-root',
+            worktreeId: worktreeUuid(RELATIVE_SOURCE_WS, 'plain-root'),
             authorityId,
           },
         }),
@@ -1733,7 +1802,7 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
   it('keeps Windows on the in-process check, with no daemon contact', async () => {
     register();
     const inProcess = await check(
-      { projectId: SINGLE_WS, worktreeId: 'missing' },
+      { projectId: SINGLE_WS, worktreeId: worktreeUuid(SINGLE_WS, 'missing') },
       { workspaceId: SINGLE_WS, worktreeId: 'missing' },
       event,
     );
@@ -1741,7 +1810,10 @@ describe('worktree:health-check through the daemon route (CAN-4729)', () => {
     query.mockClear();
     expect(
       await check(
-        { projectId: SINGLE_WS, worktreeId: 'missing' },
+        {
+          projectId: SINGLE_WS,
+          worktreeId: worktreeUuid(SINGLE_WS, 'missing'),
+        },
         { workspaceId: SINGLE_WS, worktreeId: 'missing' },
         event,
       ),

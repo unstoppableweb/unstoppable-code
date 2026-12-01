@@ -27,6 +27,7 @@ import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { HostedFirstPartyClient } from '@canopy/protocol/remote-control';
 import type {
   PairedComputerState,
+  PairedComputerUpdateAction,
   RemoteControlForgetDeviceRequest,
   RemoteControlOpenPairingWindowResult,
   RemoteControlPairingEvent,
@@ -43,7 +44,7 @@ import {
   RemoteHostConnection,
   type PinnedHostSession,
 } from './client/host-connection';
-import type { LocalRelease } from './client/host-update';
+import type { HostUpdateAllowed, LocalRelease } from './client/host-update';
 import {
   assertSafeToOpen,
   copyRemoteFile,
@@ -216,6 +217,8 @@ export interface RemoteControlServiceDeps {
     isAuthorized: () => boolean,
     /** Whether the session is a one-window session (CAN-7854). */
     oneWindow: boolean,
+    /** Whether the controller reads `refusedSend` (CAN-8169). */
+    readsSendRefusal: boolean,
   ) => Promise<HostBridge>;
   /**
    * The App Advisor window a controller shows for this computer, made per
@@ -646,7 +649,7 @@ export class RemoteControlService {
   async initialize(): Promise<void> {
     await this.refreshCaches();
     await this.migrateOptIn().catch((error: unknown) => {
-      this.deps.log?.('Remote Control opt-in migration failed', error);
+      this.deps.log?.('Remote control opt-in migration failed', error);
       this.scheduleMigrationRetry();
     });
     await this.deps.uploads.pruneExpired().catch(() => undefined);
@@ -1262,7 +1265,7 @@ export class RemoteControlService {
     try {
       this.deps.broadcastPairingEvent?.(event);
     } catch (error) {
-      this.deps.log?.('Remote Control pairing event failed to send', error);
+      this.deps.log?.('Remote control pairing event failed to send', error);
     }
   }
 
@@ -1975,7 +1978,7 @@ export class RemoteControlService {
       });
     } catch (error) {
       this.deps.log?.(
-        'Remote Control could not save a narrowed pairing',
+        'Remote control could not save a narrowed pairing',
         error,
       );
       return false;
@@ -2119,6 +2122,7 @@ export class RemoteControlService {
           (): boolean => this.sessionStillServes(hostSession, session),
           // Bridges start after the hello, which fixes the session's mode.
           hostSession.isOneWindow,
+          hostSession.readsSendRefusal,
         ),
       onAppAdvisorWindowState: (state): void => appAdvisor?.applyState(state),
       mainWindowPushes: this.deps.mainWindowPushes,
@@ -2475,7 +2479,7 @@ export class RemoteControlService {
         ? { approved: true }
         : { approved: false, reason: 'cancelled' };
     } catch (error) {
-      this.deps.log?.('Remote Control could not save a link pairing', error);
+      this.deps.log?.('Remote control could not save a link pairing', error);
       return { approved: false, reason: 'persist_failed' };
     }
   }
@@ -3138,6 +3142,18 @@ export class RemoteControlService {
     stillWanted?: () => boolean,
   ): Promise<unknown> {
     return this.windowless.invoke(deviceId, channel, args, stillWanted);
+  }
+
+  /**
+   * Runs an update step on a held computer that needs an update before the
+   * two can connect (CAN-7770); see `updateHost` for a computer's window.
+   */
+  updateComputer(
+    deviceId: string,
+    action: PairedComputerUpdateAction,
+    allowed?: HostUpdateAllowed,
+  ): Promise<void> {
+    return this.windowless.updateComputer(deviceId, action, allowed);
   }
 
   /** Sends to a held computer; see `invokeComputer`. */

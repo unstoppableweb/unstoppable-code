@@ -13,7 +13,8 @@ interface BranchRenameWarningResult {
 }
 
 export function shouldWarnBranchNotRenamed(params: {
-  worktreeId: string;
+  /** The worktree's generated name, not its ID. */
+  worktreeName: string;
   worktreeBranchName: string;
   isMultiRepo: boolean;
   hasBranchBeenPushed: boolean;
@@ -23,7 +24,7 @@ export function shouldWarnBranchNotRenamed(params: {
     const unrenamedRepos: UnrenamedRepo[] = (params.repoBranches ?? [])
       .filter(
         (rb) =>
-          isDefaultWorktreeBranchName(rb.branch, params.worktreeId) &&
+          isDefaultWorktreeBranchName(rb.branch, params.worktreeName) &&
           !rb.hasBranchBeenPushed,
       )
       .map((rb) => ({
@@ -39,8 +40,10 @@ export function shouldWarnBranchNotRenamed(params: {
   }
 
   const shouldWarn =
-    isDefaultWorktreeBranchName(params.worktreeBranchName, params.worktreeId) &&
-    !params.hasBranchBeenPushed;
+    isDefaultWorktreeBranchName(
+      params.worktreeBranchName,
+      params.worktreeName,
+    ) && !params.hasBranchBeenPushed;
 
   return { shouldWarn, unrenamedRepos: [] };
 }

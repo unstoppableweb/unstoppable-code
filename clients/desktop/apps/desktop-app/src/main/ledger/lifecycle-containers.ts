@@ -1,4 +1,5 @@
 import type { LedgerContainer } from '@canopy/protocol/canopy-core';
+import { worktreeStorageKeyOfRow } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   APP_ADVISOR_PROJECT_ID,
   type ArchivedContainerManifest,
@@ -14,6 +15,12 @@ import type { LedgerContainerIncarnation } from './lifecycle';
 /** A persisted row: the container's own ID and creation time (RFC 3339). */
 interface LedgerContainerRow {
   readonly id: string;
+  readonly createdAt: string;
+}
+
+interface LedgerWorktreeRow {
+  readonly uuid: string;
+  readonly storageKey?: string;
   readonly createdAt: string;
 }
 
@@ -57,13 +64,21 @@ export function workEntryLedgerIncarnation(
   };
 }
 
-/** A code worktree at the incarnation its `worktrees.json` row records. */
+/**
+ * A code worktree at the incarnation its `worktrees.json` row records, keyed
+ * by its storage key: a worktree created before UUID IDs was bound under its
+ * name, which a lookup can still resolve once no row lists it.
+ */
 export function worktreeLedgerIncarnation(
   workspaceId: string,
-  worktree: LedgerContainerRow,
+  worktree: LedgerWorktreeRow,
 ): LedgerContainerIncarnation {
   return {
-    container: { kind: 'code_worktree', workspaceId, worktreeId: worktree.id },
+    container: {
+      kind: 'code_worktree',
+      workspaceId,
+      worktreeId: worktreeStorageKeyOfRow(worktree),
+    },
     containerCreatedAt: worktree.createdAt,
   };
 }
@@ -75,9 +90,18 @@ export function worktreeLedgerIncarnation(
 export function archivedLedgerIncarnation(
   manifest: ArchivedContainerManifest,
 ): LedgerContainerIncarnation {
-  return manifest.kind === 'worktree'
-    ? worktreeLedgerIncarnation(manifest.projectId, manifest)
-    : workEntryLedgerIncarnation(manifest.projectId, manifest);
+  if (manifest.kind !== 'worktree')
+    return workEntryLedgerIncarnation(manifest.projectId, manifest);
+  // Keyed by its storage key, like a listed row.
+  const original = manifest.originalWorktree;
+  return {
+    container: {
+      kind: 'code_worktree',
+      workspaceId: manifest.projectId,
+      worktreeId: original ? worktreeStorageKeyOfRow(original) : manifest.id,
+    },
+    containerCreatedAt: manifest.createdAt,
+  };
 }
 
 /**
@@ -89,7 +113,10 @@ export function restoredLedgerIncarnation(
   restored: LedgerContainerRow,
 ): LedgerContainerIncarnation {
   return manifest.kind === 'worktree'
-    ? worktreeLedgerIncarnation(manifest.projectId, restored)
+    ? worktreeLedgerIncarnation(manifest.projectId, {
+        uuid: restored.id,
+        createdAt: restored.createdAt,
+      })
     : workEntryLedgerIncarnation(manifest.projectId, restored);
 }
 

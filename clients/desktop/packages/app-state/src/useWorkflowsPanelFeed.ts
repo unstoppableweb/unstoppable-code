@@ -12,7 +12,12 @@ import {
 
 type WorkflowsPanelHeader = Pick<
   WorkflowsPanelSnapshot,
-  'workspaceLabel' | 'worktreeLabel' | 'hasWorktrees' | 'canCreate'
+  | 'workspaceLabel'
+  | 'worktreeLabel'
+  | 'hasWorktrees'
+  | 'canCreate'
+  | 'workspace'
+  | 'botViews'
 >;
 
 /** Never subscribes on hosts that cannot provide the workspace feed. */
@@ -25,10 +30,16 @@ export function useWorkflowsPanelFeed(scope: WorkflowsPanelScope): {
   const capabilities = useWorkspaceCapabilities(scope.projectId);
   const feed =
     capabilities.workflowsPanel === true ? client.workflowsPanel : undefined;
-  const { panelId, projectId, worktreeId, worktreeOnly } = scope;
+  const { panelId, projectId, worktreeId, worktreeOnly, botView } = scope;
   const request = useMemo(
-    () => ({ panelId, projectId, worktreeId, worktreeOnly }),
-    [panelId, projectId, worktreeId, worktreeOnly],
+    (): WorkflowsPanelScope => ({
+      panelId,
+      projectId,
+      worktreeId,
+      worktreeOnly,
+      ...(botView !== undefined ? { botView } : {}),
+    }),
+    [panelId, projectId, worktreeId, worktreeOnly, botView],
   );
   const [loaded, setLoaded] = useState<{
     readonly feed: typeof feed;
@@ -59,6 +70,12 @@ export function useWorkflowsPanelFeed(scope: WorkflowsPanelScope): {
           worktreeLabel: loaded.snapshot.worktreeLabel,
           hasWorktrees: loaded.snapshot.hasWorktrees,
           canCreate: loaded.snapshot.canCreate,
+          ...(loaded.snapshot.workspace !== undefined
+            ? { workspace: loaded.snapshot.workspace }
+            : {}),
+          ...(loaded.snapshot.botViews !== undefined
+            ? { botViews: loaded.snapshot.botViews }
+            : {}),
         }
       : null;
   return {

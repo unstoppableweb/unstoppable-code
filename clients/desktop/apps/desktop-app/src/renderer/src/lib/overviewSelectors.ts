@@ -12,6 +12,7 @@ import {
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   type SidebarItem,
 } from '@canopy/desktop-shared/types';
+import { worktreeNameForId } from './worktreeNameForId';
 
 /**
  * Resolves a plan-explore scope's plan id to the real worktree it runs against
@@ -131,15 +132,16 @@ function buildWorktreeLabel(
   worktreeId: string,
 ): WorktreeLabel {
   const project = projects.find((item) => item.id === projectId);
-  const worktree =
-    project && project.type !== 'cowork'
-      ? project.worktrees.find((item) => item.id === worktreeId)
-      : undefined;
   return {
     projectId,
     worktreeId,
     workspaceName: project?.name ?? projectId,
-    worktreeName: worktree?.branchName ?? worktreeId,
+    worktreeName: worktreeNameForId({
+      projects,
+      projectId,
+      worktreeId,
+      liveName: (row) => row.branchName,
+    }),
   };
 }
 

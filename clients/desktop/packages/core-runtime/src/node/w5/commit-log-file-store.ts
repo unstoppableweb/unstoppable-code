@@ -79,6 +79,11 @@ export interface W5ReservationInput {
  * The commit-log host calls the store makes. Hosts keep worker construction,
  * startup, shutdown and root selection; this only names the calls.
  */
+export interface W5CaptureOptions {
+  /** Read only an existing ready worker; never launch recovery. */
+  launch?: 'never';
+}
+
 export interface W5CommitLogHostPort {
   /** The W5 data root the host captures and writes under. */
   readonly root: string;
@@ -107,6 +112,7 @@ export interface W5CommitLogHostPort {
   capture(
     request: W5CaptureRequest,
     signal?: AbortSignal,
+    options?: W5CaptureOptions,
   ): Promise<W5CaptureResult>;
   captureForPreparation?(request: W5CaptureRequest): Promise<W5CaptureResult>;
 }

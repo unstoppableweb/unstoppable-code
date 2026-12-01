@@ -1,5 +1,6 @@
 import {
   type JSX,
+  type RefObject,
   useCallback,
   useEffect,
   useMemo,
@@ -14,18 +15,19 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { RunShareScope } from '@canopy/protocol/runs';
 import { formatOrgNameList } from '@canopy/ui-shared/lib/org-lapse-sentence';
-import type {
-  ShareResourceOutcome,
-  ShareDialogLink,
-  ShareResourceExistingShare,
-  ShareResourcePreflightResult,
-  ShareResourceScope,
-  ShareResourceShareInput,
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import {
+  SHARE_PANEL_COPY,
+  type ShareAccess,
+  type ShareAccessChoice,
+  type ShareAccessKind,
+  type SharePanelMenuItem,
+  type SharePanelStopSharing,
 } from '@canopy/ui-app/sharing';
 import { resolveSharedRunUrl } from '@/lib/share-links';
-import { DesktopShareResourceDialog } from './share/DesktopShareResourceDialog';
+import { scopedShareAccess } from '@/lib/sharing/scoped-share-access';
+import { DesktopSharePanel } from './share/DesktopSharePanel';
 
-const SHARE_SCOPES: readonly ShareResourceScope[] = ['team', 'organization'];
 const SHARED_RUN_DISCLOSURE =
   'This shared session is redacted, may be truncated, stays synchronized as the session continues, and can be unshared at any time.';
 
@@ -34,7 +36,7 @@ function unavailableDescription(retentionDays: number | undefined): string {
     retentionDays !== undefined && retentionDays > 0
       ? `which is kept for ${retentionDays} days. This session falls outside that ${retentionDays}-day window, so`
       : 'which is kept only for a limited window. This session falls outside it, so';
-  return `A shared run is built from this session's recorded activity, ${window} there is nothing left to publish — its messages stay available here. More recent sessions can still be shared, and you can widen the window under Settings → General → Agent observability.`;
+  return `A shared run is built from this session's recorded activity, ${window} there is nothing left to publish — its messages stay available here. More recent sessions can still be shared, and you can widen the window with Keep activity logs for, under Settings → Advanced.`;
 }
 
 function blockedDescription(organizationNames: string[] | undefined): string {
@@ -145,36 +147,37 @@ interface ShareRunModalProps {
   onShared?: (result: ShareRunSuccess) => void | Promise<void>;
   checkEligibility?: () => Promise<ShareRunEligibilityResponse>;
   existingShare?: SharedRunMetadata;
+  /** Stops sharing the session (Stop sharing in ⚙). */
+  onUnshare?: () => Promise<void>;
+  /** The Share button the panel anchors to. */
+  anchorRef?: RefObject<HTMLElement | null>;
+  /** Session actions in ⚙, e.g. Comments. */
+  menuItems?: readonly SharePanelMenuItem[];
 }
 
-function existingShareFromMetadata(
-  share: SharedRunMetadata,
-  link: ShareDialogLink | null,
-): ShareResourceExistingShare | undefined {
-  if (share.shareScope === 'private') return undefined;
-  const target =
-    share.shareScope === 'team' && share.teamId
-      ? {
-          id: share.teamId,
-          name: share.teamName ?? 'Shared team',
-          ...(share.organizationName
-            ? { secondaryLabel: share.organizationName }
-            : {}),
-        }
-      : share.shareScope === 'organization' && share.organizationId
-        ? {
-            id: share.organizationId,
-            name: share.organizationName ?? 'Shared organization',
-          }
-        : undefined;
-  return {
-    audience: share.shareScope,
-    ...(target ? { target } : {}),
-    ...(link ? { link } : {}),
-  };
+const RUN_ACCESS: readonly ShareAccessKind[] = ['team', 'organization'];
+
+function runShareAccess(share: SharedRunMetadata | undefined): ShareAccess {
+  if (share === undefined) return scopedShareAccess({ scope: 'private' });
+  return scopedShareAccess({
+    scope: share.shareScope,
+    ...(share.teamId === undefined ? {} : { teamId: share.teamId }),
+    ...(share.teamName === undefined ? {} : { teamName: share.teamName }),
+    ...(share.organizationId === undefined
+      ? {}
+      : { organizationId: share.organizationId }),
+    ...(share.organizationName === undefined
+      ? {}
+      : { organizationName: share.organizationName }),
+  });
 }
 
-/** Run eligibility/upsert binding around the common share dialog. */
+/**
+ * The session share, as the General access panel (CAN-8226): picking a team or organization
+ * shares (or moves) the redacted session at once. A session whose activity
+ * aged out, or that an organization's policy or billing blocks, shows why in
+ * place of General access.
+ */
 export function ShareRunModal({
   runTitle,
   ownerDocument,
@@ -183,130 +186,151 @@ export function ShareRunModal({
   onShared,
   checkEligibility,
   existingShare,
+  onUnshare,
+  anchorRef,
+  menuItems,
 }: ShareRunModalProps): JSX.Element {
-  const [runtimeUnavailable, setRuntimeUnavailable] =
-    useState<ShareUnavailableState | null>(null);
-  const [existingLink, setExistingLink] = useState<ShareDialogLink | null>(
+  const [share, setShare] = useState<SharedRunMetadata | undefined>(
+    existingShare?.shareScope === 'private' ? undefined : existingShare,
+  );
+  const [link, setLink] = useState<string | null>(null);
+  const [unavailable, setUnavailable] = useState<ShareUnavailableState | null>(
     null,
   );
-  const pending = useRef<ShareRunSuccess | null>(null);
+  const externalId = share?.externalId;
+
+  // Another surface stopped or moved the share while the panel was open:
+  // follow it, unless this panel is the one changing it.
+  const applyingRef = useRef(false);
+  const liveShare =
+    existingShare?.shareScope === 'private' ? undefined : existingShare;
+  useEffect(() => {
+    if (applyingRef.current) return;
+    setShare(liveShare);
+  }, [liveShare]);
 
   useEffect(() => {
     let cancelled = false;
-    setExistingLink(null);
-    if (!existingShare || existingShare.shareScope === 'private') {
-      return (): void => {
-        cancelled = true;
-      };
-    }
-    void resolveSharedRunUrl(existingShare.externalId).then((url) => {
-      if (!cancelled && url) setExistingLink({ url, kind: 'scoped' });
+    setLink(null);
+    if (externalId === undefined) return undefined;
+    void resolveSharedRunUrl(externalId).then((url) => {
+      if (!cancelled) setLink(url);
     });
     return (): void => {
       cancelled = true;
     };
-  }, [existingShare]);
+  }, [externalId]);
 
-  const preflight =
-    useCallback(async (): Promise<ShareResourcePreflightResult> => {
-      if (runtimeUnavailable) {
-        return { status: 'blocked', body: unavailableBody(runtimeUnavailable) };
-      }
-      if (!checkEligibility) return { status: 'ready' };
-      try {
-        const result = await checkEligibility();
-        if (result.shareable) return { status: 'ready' };
-        const unavailable = unavailableFromRefusal(result);
-        return unavailable
-          ? { status: 'blocked', body: unavailableBody(unavailable) }
-          : { status: 'ready' };
-      } catch {
-        return { status: 'ready' };
-      }
-    }, [checkEligibility, runtimeUnavailable]);
+  useEffect(() => {
+    if (!checkEligibility) return undefined;
+    let cancelled = false;
+    checkEligibility()
+      .then((result) => {
+        if (cancelled || result.shareable) return;
+        setUnavailable(unavailableFromRefusal(result));
+      })
+      // The share itself reports the truth; record why the check failed.
+      .catch((error: unknown) => {
+        reportClientAppError(error);
+      });
+    return (): void => {
+      cancelled = true;
+    };
+  }, [checkEligibility]);
 
-  const share = useCallback(
-    async (input: ShareResourceShareInput): Promise<ShareResourceOutcome> => {
-      if (input.scope !== 'team' && input.scope !== 'organization') {
+  const onChangeAccess = useCallback(
+    async (
+      next: ShareAccessChoice,
+    ): Promise<{ readonly link: string | null }> => {
+      if (next.kind === 'public')
         throw new Error('Choose a team or organization for this session.');
-      }
       const result = await onShare({
-        shareScope: input.scope,
-        ...(input.teamId ? { teamId: input.teamId } : {}),
-        ...(input.organizationId
-          ? { organizationId: input.organizationId }
-          : {}),
+        shareScope: next.kind,
+        ...(next.kind === 'team'
+          ? { teamId: next.target.id }
+          : { organizationId: next.target.id }),
       });
       if (!result.externalId) {
-        if (result.reason === 'blocked-by-org-billing') {
+        if (result.reason === 'blocked-by-org-billing')
           throw new Error(
             billingBlockedDescription(result.blockedByOrganizationNames),
           );
-        }
-        const unavailable = unavailableFromRefusal(result);
-        if (unavailable) {
-          setRuntimeUnavailable(unavailable);
+        const refusal = unavailableFromRefusal(result);
+        if (refusal) {
+          setUnavailable(refusal);
           throw new Error('This session is no longer available to share.');
         }
         throw new Error('The session could not be shared.');
       }
-      pending.current = {
+      applyingRef.current = true;
+      const shared: ShareRunSuccess = {
         externalId: result.externalId,
-        shareScope: input.scope,
-        ...(input.scope === 'team' && input.teamId
-          ? { teamId: input.teamId, teamName: input.targetName }
-          : {}),
-        ...(input.scope === 'organization' && input.organizationId
-          ? {
-              organizationId: input.organizationId,
-              organizationName: input.targetName,
-            }
-          : {}),
+        shareScope: next.kind,
+        ...(next.kind === 'team'
+          ? { teamId: next.target.id, teamName: next.target.name }
+          : {
+              organizationId: next.target.id,
+              organizationName: next.target.name,
+            }),
       };
-      return {
-        shareUrl: (await resolveSharedRunUrl(result.externalId)) ?? undefined,
-      };
+      // The cloud share landed: show it even if saving it locally fails.
+      setShare({
+        ...shared,
+        ...(next.kind === 'team' && next.target.organizationId !== undefined
+          ? { organizationId: next.target.organizationId }
+          : {}),
+        ...(next.kind === 'team' && next.target.secondaryLabel !== undefined
+          ? { organizationName: next.target.secondaryLabel }
+          : {}),
+        sharedAt: new Date().toISOString(),
+      });
+      try {
+        await onShared?.(shared);
+      } finally {
+        applyingRef.current = false;
+      }
+      return { link: await resolveSharedRunUrl(result.externalId) };
     },
-    [onShare],
+    [onShare, onShared],
   );
 
-  const handleCompleted = useCallback(async (): Promise<void> => {
-    if (!pending.current) return;
-    const result = pending.current;
-    await onShared?.(result);
-    pending.current = null;
-  }, [onShared]);
+  const access = useMemo(() => runShareAccess(share), [share]);
 
-  const notes = useMemo(
-    () => (
-      <p className="text-xs fg-secondary" data-testid="share-run-disclaimer">
-        {SHARED_RUN_DISCLOSURE}
-      </p>
-    ),
-    [],
-  );
+  const stopSharing = useMemo((): SharePanelStopSharing | undefined => {
+    if (share === undefined || onUnshare === undefined) return undefined;
+    return {
+      body: SHARE_PANEL_COPY.stopSharingBody('session'),
+      onStop: onUnshare,
+    };
+  }, [onUnshare, share]);
 
   return (
-    <DesktopShareResourceDialog
+    <DesktopSharePanel
       resourceNoun="session"
       testIdPrefix="share-run"
       requiredCapability="runs-crud-v1"
-      scopes={SHARE_SCOPES}
-      subtitle={runTitle}
-      ownerDocument={ownerDocument}
-      notes={notes}
-      preflight={preflight}
-      {...(existingShare
-        ? {
-            existingShare: existingShareFromMetadata(
-              existingShare,
-              existingLink,
-            ),
-          }
-        : {})}
-      share={share}
+      title={runTitle ?? 'Session'}
+      offered={RUN_ACCESS}
+      access={access}
+      link={link}
+      owner={{ name: null, isYou: true }}
+      notes={
+        <p
+          className="text-xs text-pretty fg-secondary"
+          data-testid="share-run-disclaimer"
+        >
+          {SHARED_RUN_DISCLOSURE}
+        </p>
+      }
+      {...(unavailable === null
+        ? {}
+        : { blocked: unavailableBody(unavailable) })}
+      onChangeAccess={onChangeAccess}
+      {...(stopSharing === undefined ? {} : { stopSharing })}
+      {...(menuItems === undefined || share === undefined ? {} : { menuItems })}
+      {...(anchorRef === undefined ? {} : { anchorRef })}
+      {...(ownerDocument === undefined ? {} : { ownerDocument })}
       onClose={onClose}
-      onCompleted={handleCompleted}
     />
   );
 }

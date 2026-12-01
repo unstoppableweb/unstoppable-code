@@ -47,11 +47,13 @@ function isAvailableStatus(status: CursorConnectionStatus): boolean {
  * package manifest synchronously. Both work; neither belongs on the load
  * path of every module that only asks whether Cursor is available.
  */
-async function refreshCursorRuntimeStatus(): Promise<CursorConnectionStatus> {
+async function refreshCursorRuntimeStatus(options?: {
+  allowPreferenceRecovery?: boolean;
+}): Promise<CursorConnectionStatus> {
   const generation = ++currentGeneration;
   try {
     const { cursorConnectionStatus } = await import('./runtime-status');
-    const status = await cursorConnectionStatus();
+    const status = await cursorConnectionStatus(options);
     if (generation === currentGeneration) {
       lastAvailability = isAvailableStatus(status);
     }
@@ -80,9 +82,11 @@ async function refreshCursorRuntimeStatus(): Promise<CursorConnectionStatus> {
  * caller, or a remote Portal command must not durably persist a model the next
  * send would refuse. A status failure fails closed.
  */
-export async function isCursorRuntimeAvailable(): Promise<boolean> {
+export async function isCursorRuntimeAvailable(options?: {
+  allowPreferenceRecovery?: boolean;
+}): Promise<boolean> {
   try {
-    return isAvailableStatus(await refreshCursorRuntimeStatus());
+    return isAvailableStatus(await refreshCursorRuntimeStatus(options));
   } catch {
     return false;
   }

@@ -25,6 +25,7 @@ import {
   readPreferencesFileDetailed,
 } from './preferences-store';
 import { inMcpRefRewritePhase } from '../mcp/server-ref-rewrite-outcome';
+import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 
 function needsNormalization(tab: {
   kind?: unknown;
@@ -202,7 +203,10 @@ export async function normalizeWorkspaceChatsForInheritedPluginDefaults(
       if (index && !index.tabs.some(needsNormalization)) continue;
       await inMcpRefRewritePhase('normalization', () =>
         getChatStateService().updateCompatibilityTabs(
-          { projectId: workspaceId, worktreeId: scopeId },
+          {
+            projectId: workspaceId,
+            worktreeId: worktreeIdForStorageKey(workspaceId, scopeId),
+          },
           (tabsFile) =>
             normalizeTabsFile(tabsFile, previousDefaults, inherited),
         ),

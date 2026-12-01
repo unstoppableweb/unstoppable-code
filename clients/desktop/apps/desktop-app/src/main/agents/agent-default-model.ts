@@ -9,6 +9,7 @@ import {
   type ChatModel,
   type ModelHarness,
   type PreferencesData,
+  type ProviderModelSelection,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
@@ -16,12 +17,46 @@ import {
   parseAgentRouteModelId,
 } from '@canopy/protocol/agents';
 import {
+  approvalCompatibleDefaultProvider,
   NoDispatchableModelError,
   requireLaneAwareDefaultSelection,
-  resolveAppAdvisorDefaultModel,
+  resolveDefaultBotModelSelection,
 } from '../lib/default-model-lane-resolver';
+import { requireSavedLocalDefaultKept } from '../lib/saved-local-default';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
+
+interface AgentDestinationDefaultOptions {
+  approvalCompatibleDefault?: boolean;
+  /**
+   * The default is taken by a send nobody sees first (a creation's first
+   * message): a saved local (Ollama) default that cannot run refuses it.
+   */
+  keepSavedLocalDefault?: boolean;
+  persistLane?: boolean;
+  preferences?: PreferencesData;
+}
+
+/**
+ * The model and thinking level a new chat of the Bot behind `projectId`
+ * starts on when it names none: the Default Bot model with the `bots` Labs
+ * experiment on, otherwise the Orchestrator's model exactly as before.
+ */
+export async function resolveBotChatStartSelection(
+  preferences: PreferencesData,
+  projectId: string,
+  options?: { persistLane?: boolean | undefined },
+): Promise<ProviderModelSelection> {
+  // Lazy, as in the memory policy: the gate loads the Labs runtime.
+  const { isBotsExperimentEnabled } = await import('../bots/gate');
+  return resolveDefaultBotModelSelection(preferences, {
+    botsEnabled: isBotsExperimentEnabled(),
+    projectId,
+    ...(options?.persistLane !== undefined
+      ? { persistLane: options.persistLane }
+      : {}),
+  });
+}
 
 /**
  * The Settings default a new chat in `projectId` would start on, used to
@@ -32,23 +67,42 @@ import { isCoworkWorkspace } from '../lib/workspace-registry';
  */
 export async function resolveAgentDestinationDefaultModel(
   projectId: string | undefined,
+  options?: AgentDestinationDefaultOptions,
 ): Promise<ChatModel> {
-  const preferences = await readPreferencesFile();
+  const preferences = options?.preferences ?? (await readPreferencesFile());
   if (projectId !== undefined && isBotProjectId(projectId)) {
-    return resolveAppAdvisorDefaultModel(preferences);
+    return (
+      await resolveBotChatStartSelection(preferences, projectId, {
+        persistLane: options?.persistLane,
+      })
+    ).model;
   }
+  const scope =
+    projectId !== undefined &&
+    (isCoworkWorkspace(projectId) || projectId === PIPELINE_EDITOR_PROJECT_ID)
+      ? 'chat'
+      : 'worktree';
+  // An unattended send (the one caller that asks for an approval-compatible
+  // default) and a creation's first message show nobody the model an
+  // inheriting Agent is pinned to, so a saved local (Ollama) default that
+  // cannot run refuses them.
+  const keepSavedLocalDefault =
+    options?.approvalCompatibleDefault || options?.keepSavedLocalDefault
+      ? await requireSavedLocalDefaultKept(scope, preferences)
+      : undefined;
   const selection = await requireLaneAwareDefaultSelection(
     preferences,
-    projectId !== undefined &&
-      (isCoworkWorkspace(projectId) || projectId === PIPELINE_EDITOR_PROJECT_ID)
-      ? 'chat'
-      : 'worktree',
+    scope,
     { workspaceId: projectId ?? null },
-    undefined,
+    options?.approvalCompatibleDefault
+      ? approvalCompatibleDefaultProvider(preferences, scope)
+      : undefined,
     // Answers "what would this chat start on?" without restamping the
     // Portal catalog projection.
     false,
+    options?.persistLane,
   );
+  keepSavedLocalDefault?.(selection.model);
   return selection.model;
 }
 
@@ -94,6 +148,8 @@ const DEFAULT_MODEL_PREFERENCE_KEYS = [
   'defaultChatModelByProvider',
   'defaultWorktreeProvider',
   'defaultWorktreeModelByProvider',
+  'defaultBotProvider',
+  'defaultBotModelByProvider',
   'appAdvisorModel',
 ] as const satisfies readonly (keyof PreferencesData)[];
 
@@ -218,12 +274,13 @@ export async function resolveSendModelPin(
     worktreeId?: string;
     chatId?: string;
     executionHarness?: ModelHarness;
+    approvalCompatibleDefault?: boolean;
   },
 ): Promise<ChatModel | undefined> {
   const selected = requested ?? stored;
   if (selected === undefined) return undefined;
   assertAgentRouteModel(selected, stored);
-  const pinned = await pinSelectedAgent(projectId, stored, selected);
+  const pinned = await pinSelectedAgent(projectId, stored, selected, target);
   // Whatever the send carries is checked: the selection, a route the chat
   // keeps, or one pinned just now.
   assertAgentRouteBaseAvailable(pinned ?? selected, stored);
@@ -235,6 +292,7 @@ async function pinSelectedAgent(
   projectId: string,
   stored: ChatModel | undefined,
   selected: ChatModel,
+  options?: { approvalCompatibleDefault?: boolean },
 ): Promise<ChatModel | undefined> {
   if (!isInheritingAgentModel(selected)) return undefined;
   if (
@@ -242,7 +300,7 @@ async function pinSelectedAgent(
     parseAgentRouteModelId(stored)?.agentId === selected
   )
     return stored;
-  return pinInheritingAgentToDestination(selected, projectId);
+  return pinInheritingAgentToDestination(selected, projectId, options);
 }
 
 /**
@@ -252,6 +310,7 @@ async function pinSelectedAgent(
 export async function pinInheritingAgentToDestination(
   model: ChatModel,
   projectId: string,
+  options?: AgentDestinationDefaultOptions,
 ): Promise<ChatModel> {
   assertAgentRouteModel(model);
   let selected = model;
@@ -259,7 +318,7 @@ export async function pinInheritingAgentToDestination(
     try {
       selected = formatInheritedAgentRoute(
         model,
-        await resolveAgentDestinationDefaultModel(projectId),
+        await resolveAgentDestinationDefaultModel(projectId, options),
       );
     } catch (error) {
       if (!(error instanceof NoDispatchableModelError)) throw error;

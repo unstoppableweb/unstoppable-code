@@ -62,6 +62,7 @@ import {
   isExecutionFailureCode,
   isExecutionFailureOrigin,
 } from './execution-failure';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { encodeMatrixIpcErrorMessage } from '@canopy/execution-engine/types/pipeline';
 import {
   refreshAllJobGroups,
@@ -2252,7 +2253,37 @@ function parseExecutionStateDocument(
   const migrated = migrateExecutionStateToCurrent(typedState);
   normalizeRecoveryCheckpoints(migrated, executionsDir);
   validateCurrentExecutionState(migrated, executionsDir);
+  projectSavedWorktreeOwners(migrated);
   return migrated;
+}
+
+/**
+ * A run saved before a worktree's ID changed names it by its older ID, so
+ * every reader sees the owners as current IDs: replay, locks and archive
+ * fences then agree. Reading never writes; the next save records them.
+ */
+function projectSavedWorktreeOwners(state: ExecutionState): void {
+  if (state.project_id !== undefined && state.worktree_id !== undefined)
+    state.worktree_id = worktreeIdForSavedReference(
+      state.project_id,
+      state.worktree_id,
+    );
+  if (state.target?.scope === 'worktree')
+    state.target.worktree_id = worktreeIdForSavedReference(
+      state.target.workspace_id,
+      state.target.worktree_id,
+    );
+  for (const chat of [
+    state.agent_origin,
+    state.initiator?.kind === 'app_advisor' || state.initiator?.kind === 'agent'
+      ? state.initiator.chat
+      : undefined,
+  ])
+    if (chat)
+      chat.worktreeId = worktreeIdForSavedReference(
+        chat.projectId,
+        chat.worktreeId,
+      );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

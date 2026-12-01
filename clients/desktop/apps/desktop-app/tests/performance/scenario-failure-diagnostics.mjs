@@ -1,6 +1,46 @@
 const MAX_TEXT_LENGTH = 256;
 const MAX_ARRAY_LENGTH = 12;
 const MAX_OBJECT_KEYS = 20;
+const LAUNCH_STAGES = new Set([
+  'electron-launch',
+  'main-window-selection',
+  'main-window-native-association',
+  'main-window-native-evaluate',
+  'main-window-native-dispose',
+  'viewport-set',
+  'resize-dispatch',
+  'launch-observation-truncated',
+]);
+const LAUNCH_OUTCOMES = new Set(['entered', 'fulfilled', 'rejected']);
+
+export function createPerformanceLaunchObserver() {
+  const evidence = { events: [], truncated: false };
+  let bytes = 0;
+  return {
+    evidence,
+    record(stage, details = {}) {
+      if (!LAUNCH_STAGES.has(stage)) return;
+      if (stage === 'launch-observation-truncated') {
+        evidence.truncated = true;
+        return;
+      }
+      const event = {
+        stage,
+        order: evidence.events.length + 1,
+        ...(LAUNCH_OUTCOMES.has(details.outcome)
+          ? { outcome: details.outcome }
+          : {}),
+      };
+      const size = Buffer.byteLength(JSON.stringify(event));
+      if (evidence.events.length >= 64 || bytes + size > 29_000) {
+        evidence.truncated = true;
+        return;
+      }
+      bytes += size;
+      evidence.events.push(event);
+    },
+  };
+}
 
 export function boundScenarioFailureValue(
   value,
@@ -86,6 +126,9 @@ export function failedPerformanceScenario(name, durationMs, error) {
     durationMs,
     tasks: details.tasks ?? [],
     ...(details.launch ? { launch: details.launch } : {}),
+    ...(details.launchObservations
+      ? { launchObservations: details.launchObservations }
+      : {}),
     ...(details.foreground ? { foreground: details.foreground } : {}),
     ...(details.windowEvidence
       ? { windowEvidence: details.windowEvidence }

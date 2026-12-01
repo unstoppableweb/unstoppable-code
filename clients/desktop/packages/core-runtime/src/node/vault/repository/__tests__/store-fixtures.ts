@@ -65,6 +65,14 @@ export interface StoreFolder {
   remove(): void;
 }
 
+/**
+ * The time every fixture store commits at. A reader over such a store takes
+ * the same clock: tombstones are kept 30 days from their commit, so one read
+ * with the real clock sees them as expired from 2026-11-28 on.
+ */
+export const storeFixtureClock = (): Date =>
+  new Date('2026-10-29T12:00:00.000Z');
+
 export function storeFolder(secureFiles = recordingSecureFiles()): StoreFolder {
   const root = mkdtempSync(join(tmpdir(), 'vault-store-'));
   const folder = join(root, 'vault');
@@ -73,7 +81,7 @@ export function storeFolder(secureFiles = recordingSecureFiles()): StoreFolder {
       folder: options.folder ?? folder,
       platform: { os: options.os ?? 'darwin', secureFiles },
       openBusyTimeoutMs: options.openBusyTimeoutMs ?? 0,
-      clock: () => new Date('2026-10-29T12:00:00.000Z'),
+      clock: storeFixtureClock,
       faults: options.faults,
     });
   return {

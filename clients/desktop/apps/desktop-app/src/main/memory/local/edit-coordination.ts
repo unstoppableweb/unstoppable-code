@@ -1,5 +1,13 @@
 import { resolve } from 'node:path';
-import { withMemoryScopeLock } from './scope-lock';
+import {
+  LocalMemoryWriteAdmissionError,
+  runWithMemoryWriteAdmission,
+  type MemoryWriteAdmission,
+} from '@canopy/memory-store/memory-files';
+import {
+  LocalMemoryScopeLockCancelledError,
+  withMemoryScopeLock,
+} from './scope-lock';
 import {
   advanceMemoryScopeRevision,
   memoryScopeNeedsBackfill,
@@ -23,8 +31,11 @@ export function memoryEditRevision(scopeDir: string): Promise<string> {
  * {@link withMemoryWriteLock}, before the write: a write that then fails
  * only makes a concurrent consolidation start over.
  */
-export function recordMemoryEdit(scopeDir: string): Promise<void> {
-  return advanceMemoryScopeRevision(resolve(scopeDir));
+export function recordMemoryEdit(
+  scopeDir: string,
+  shouldContinue?: MemoryWriteAdmission,
+): Promise<void> {
+  return advanceMemoryScopeRevision(resolve(scopeDir), shouldContinue);
 }
 
 /**
@@ -33,20 +44,49 @@ export function recordMemoryEdit(scopeDir: string): Promise<void> {
  * `prepareMemoryScopeForWrite`): a scope a newer build made read-only
  * rejects with `LocalMemoryScopeReadOnlyError` before `write` runs.
  */
+export function withMemoryWriteLock<T>(
+  scopeDir: string,
+  write: () => Promise<T>,
+): Promise<T>;
+export function withMemoryWriteLock<T>(
+  scopeDir: string,
+  write: () => Promise<T>,
+  shouldContinue: MemoryWriteAdmission | undefined,
+): Promise<T | undefined>;
 export async function withMemoryWriteLock<T>(
   scopeDir: string,
   write: () => Promise<T>,
-): Promise<T> {
+  shouldContinue?: MemoryWriteAdmission,
+): Promise<T | undefined> {
   const key = resolve(scopeDir);
   const previous = writes.get(key) ?? Promise.resolve();
   const operation = previous
     .catch(() => undefined)
-    .then(() =>
-      withMemoryScopeLock(key, async () => {
-        await prepareMemoryScopeForWrite(key);
-        return write();
-      }),
-    );
+    .then(async () => {
+      if (shouldContinue && !(await shouldContinue())) return undefined;
+      const critical = async (): Promise<T | undefined> => {
+        if (shouldContinue && !(await shouldContinue())) return undefined;
+        const preparedWrite = async (): Promise<T> => {
+          await prepareMemoryScopeForWrite(key, shouldContinue);
+          return write();
+        };
+        return shouldContinue
+          ? runWithMemoryWriteAdmission(shouldContinue, preparedWrite)
+          : preparedWrite();
+      };
+      if (!shouldContinue) return withMemoryScopeLock(key, critical);
+      try {
+        return await withMemoryScopeLock(key, critical, { shouldContinue });
+      } catch (error) {
+        if (
+          error instanceof LocalMemoryScopeLockCancelledError ||
+          error instanceof LocalMemoryWriteAdmissionError
+        ) {
+          return undefined;
+        }
+        throw error;
+      }
+    });
   writes.set(key, operation);
   try {
     return await operation;

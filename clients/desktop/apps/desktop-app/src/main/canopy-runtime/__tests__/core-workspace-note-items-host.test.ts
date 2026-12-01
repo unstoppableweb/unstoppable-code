@@ -21,6 +21,7 @@ import {
   type CoreWorkspaceItemUpsertParams,
 } from '@canopy/protocol/canopy-core';
 import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 
 // Files removed just before their next raw read. The stores read text, so
@@ -96,12 +97,15 @@ jest.mock('../../shared-containers/publish/scheduler', () => ({
   }),
 }));
 
-import { registerWorkspaceTypes } from '../../lib/workspace-registry';
+import {
+  beginWorkspaceRegistryRead,
+  publishWorkspaceRegistry,
+} from '../../lib/workspace-registry';
 import {
   coworkMigrationMapTestExports,
   writeCoworkMigrationMap,
 } from '../../lib/cowork-migration-map';
-import { getWorkspaceHomeDir } from '../../lib/paths';
+import { getWorkspaceHomeDir, getWorkspacesRootDir } from '../../lib/paths';
 import {
   saveNote as saveCoworkNote,
   savePrompt as saveCoworkPrompt,
@@ -172,12 +176,18 @@ beforeEach(async () => {
   mkdirSync(dataDir);
   originalDataDir = process.env.CANOPY_DATA_DIR;
   process.env.CANOPY_DATA_DIR = dataDir;
-  registerWorkspaceTypes(
+  publishWorkspaceRegistry(
+    beginWorkspaceRegistryRead(getWorkspacesRootDir()),
     new Map([
       ['code-ws', 'single-repo'],
       ['cowork-ws', 'cowork'],
       ['legacy-chat', 'cowork'],
     ]),
+    new Map([
+      ['cowork-ws', null],
+      ['legacy-chat', null],
+    ]),
+    { completeIndex: true },
   );
   coworkMigrationMapTestExports.resetCache();
   await writeCoworkMigrationMap({ 'legacy-chat': 'cowork-ws' });
@@ -258,9 +268,11 @@ describe('desktop note and prompt items host', () => {
         ],
       }),
     );
+    // The seeded version 1 row's ID is derived; `wt-1` is only its name.
+    const worktreeId = deriveWorktreeUuid('code-ws', 'wt-1', '2020-01-01');
     const created = await runtime.instruction(
       'core.workspace.item.upsert',
-      params({ kind: 'prompt', title: 'Review', originWorktreeId: 'wt-1' }),
+      params({ kind: 'prompt', title: 'Review', originWorktreeId: worktreeId }),
       write(),
     );
     expect(CoreWorkspaceItemSchema.parse(created)).toEqual(created);
@@ -270,7 +282,7 @@ describe('desktop note and prompt items host', () => {
       content: '# Plan\n',
       mediaType: 'text/markdown',
       origin: {
-        worktreeId: 'wt-1',
+        worktreeId,
         branchName: 'feature/one',
         worktreeExists: true,
       },

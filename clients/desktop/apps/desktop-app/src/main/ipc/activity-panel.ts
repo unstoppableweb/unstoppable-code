@@ -99,6 +99,7 @@ import {
 } from '../canopy-runtime/worker-git-dispatch';
 import type { DaemonGitRoute } from '../canopy-runtime/daemon-git-route';
 import type { DesktopIpcCallerResolver } from './file-tree';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 const SAFE_TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MAX_FULL_OUTPUT_BYTES = 1024 * 1024;
@@ -746,6 +747,7 @@ export function registerActivityPanelHandlers(
         request.projectId,
         request.repoId,
       );
+      await guardBotEntry(request.projectId, [repoPath]);
       await waitForFetchHeadStart(fetchOrigin(repoPath));
       revalidateDefaultBranchInBackground(repoPath);
       const effectiveBaseBranch = await resolveEffectiveBaseBranchForRepo({
@@ -831,6 +833,7 @@ export function registerActivityPanelHandlers(
         request.repoId,
       );
 
+      await guardBotEntry(request.projectId, [repoPath]);
       const result = await getFileDiffBetweenTrees(
         repoPath,
         request.filePath,
@@ -882,6 +885,12 @@ export function registerActivityPanelHandlers(
         request.projectId,
         request.repoId,
       );
+      await guardBotEntry(request.projectId, [
+        join(repoPath, request.filePath),
+        ...(request.previousPath === undefined
+          ? []
+          : [join(repoPath, request.previousPath)]),
+      ]);
       const currentFile = (await getChangedFilesList(repoPath)).find(
         (file) => file.path === request.filePath,
       );
@@ -893,6 +902,15 @@ export function registerActivityPanelHandlers(
         : request.previousPath;
       if (revertStatus === 'renamed' && revertPreviousPath === undefined) {
         throw new Error('previousPath is required for renamed files');
+      }
+      // The current Git state can replace the path from the request.
+      if (
+        revertPreviousPath !== undefined &&
+        revertPreviousPath !== request.previousPath
+      ) {
+        await guardBotEntry(request.projectId, [
+          join(repoPath, revertPreviousPath),
+        ]);
       }
 
       await revertFileThroughWorker(

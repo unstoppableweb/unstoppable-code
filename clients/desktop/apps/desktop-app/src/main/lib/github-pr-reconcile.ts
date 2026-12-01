@@ -124,7 +124,7 @@ export async function listReconcilableRepos(): Promise<ReconcilableRepo[]> {
     >();
 
     for (const worktree of entry.worktrees) {
-      const worktreePath = getWorktreeDir(entry.id, worktree.id);
+      const worktreePath = getWorktreeDir(entry.id, worktree.uuid);
       // Resolve the same checkout paths the poller resolves. Reading the
       // worktree root alone would miss every sibling repo of a multi-repo
       // workspace, and find nothing at all when the root is not itself a repo.

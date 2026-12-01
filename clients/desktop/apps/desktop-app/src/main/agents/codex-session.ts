@@ -1,5 +1,8 @@
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
-import { unattendedPluginOptions } from './turn-account-resolution';
+import {
+  artifactRepublishRuntimeFields,
+  unattendedPluginOptions,
+} from './turn-account-resolution';
 import { observeRoutedCodexTurnStart } from './session-event-router';
 import { chatVisualsEligible } from '../lib/chat-visuals-feature-flag';
 import { createShowVisualHost } from '../canopy-tools/show-visual-host';
@@ -249,6 +252,7 @@ import { codexNativeMemoryThreadConfig } from '@canopy/execution-engine/node/lib
 import { readLocalMemoryEnabledPreference } from '../lib/preferences-store';
 import { requestShowFilesThroughLease } from '../canopy-tools/show-files-runtime';
 import { hasInterfaceTool } from './interface-tool-binding';
+import { codexTurnFailureState, turnEndStateStamp } from './turn-end-state';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
 import type { ThreadStartParams } from '@canopy/execution-engine/node/codex-runtime/generated/v2/ThreadStartParams';
 import type { CodexIngestionLagChange } from '@canopy/execution-engine/node/codex-runtime/runtime-service';
@@ -2427,6 +2431,7 @@ export class CodexProvider implements AgentProvider {
           type: 'error',
           error:
             'The managed session could not start or finish its owned cleanup.',
+          ...turnEndStateStamp('managed_session_failed'),
         }),
       ).catch((deliveryError: unknown) =>
         logMainProcessWarn(
@@ -2513,6 +2518,7 @@ export class CodexProvider implements AgentProvider {
     let terminalAdmissionFailed = false;
     let currentMessage: QueuedCodexMessage | undefined;
     let currentExecutionUserMessageId: string | undefined;
+    let appServerExitedDuringTurn = false;
     const emitTerminal = async (
       data: unknown,
       settlePendingSend = false,
@@ -3284,6 +3290,8 @@ export class CodexProvider implements AgentProvider {
                   ...(opts.selectedRepoId
                     ? { repoId: opts.selectedRepoId }
                     : {}),
+                  // CAN-8019: the automation turn's republish context.
+                  ...artifactRepublishRuntimeFields(opts),
                   // Cowork chats dispatch directory-scoped pipeline runs at
                   // the workspace folder; worktree-only actions are
                   // filtered/rejected by the action layer.
@@ -3333,6 +3341,7 @@ export class CodexProvider implements AgentProvider {
           includeCodeGraph: codeGraphToolsAdvertised,
           includeChatVisuals,
           includeLedger: ledger.tools !== null,
+          includeAppAdvisorMemory: opts.appAdvisorMemoryTools === true,
           includeSecretRequests,
           interfaceTools: opts.interfaceTools ?? [],
           isCodeReview,
@@ -3691,6 +3700,13 @@ export class CodexProvider implements AgentProvider {
                     ...requestOptions,
                     ...(ledger.tools ? { ledgerRuntime: ledger.tools } : {}),
                     interfaceTools: opts.interfaceTools ?? [],
+                    ...(opts.appAdvisorMemoryTools === true
+                      ? {
+                          memoryTools: {
+                            provider: opts.providerType ?? 'codex',
+                          },
+                        }
+                      : {}),
                   },
                 )
               : opts.assistantMode === 'pipeline-editor' &&
@@ -3725,6 +3741,7 @@ export class CodexProvider implements AgentProvider {
               codexActiveTurnCount: details.activeTurnCount,
               recoveryScheduled: details.recoveryScheduled,
             });
+            if (!details.recoveryScheduled) appServerExitedDuringTurn = true;
           },
           onProcessError: (details): void => {
             recordCodexProcessDiagnostic({
@@ -3803,6 +3820,7 @@ export class CodexProvider implements AgentProvider {
 
         currentMessage = message;
         currentExecutionUserMessageId = message.userMessageId;
+        appServerExitedDuringTurn = false;
         // `input` is computed below from send-time invocation normalization.
         const turnPlanMode = getPlanMode();
         setActiveTurn(message);
@@ -4327,6 +4345,9 @@ export class CodexProvider implements AgentProvider {
             // A structured marker for app-server transport failures, so the
             // chat retry service never has to match the message text.
             ...(classifyCodexTransportError(error) ?? {}),
+            ...turnEndStateStamp(
+              codexTurnFailureState(error, appServerExitedDuringTurn),
+            ),
           });
           clearActiveTurn();
         }
@@ -4368,6 +4389,9 @@ export class CodexProvider implements AgentProvider {
       await emitTerminal({
         type: 'error',
         error: error instanceof Error ? error.message : String(error),
+        ...turnEndStateStamp(
+          codexTurnFailureState(error, appServerExitedDuringTurn),
+        ),
       });
       clearActiveTurn();
     } finally {

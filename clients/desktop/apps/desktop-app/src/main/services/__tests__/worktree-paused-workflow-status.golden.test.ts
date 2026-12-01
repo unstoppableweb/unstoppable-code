@@ -54,7 +54,8 @@ function makeRuntime(executionsDir: string, rootDir: string): ExecutionRuntime {
 
 function makeWorktree(id: string): WorktreeData {
   return {
-    id,
+    uuid: id,
+    displayName: id,
     branchName: `feature/${id}`,
     createdAt: '2026-11-26T00:00:00.000Z',
   };
@@ -68,7 +69,7 @@ function makeCandidate(
     surface: 'single-repo',
     workspaceId,
     workspaceName: workspaceId,
-    targetId: worktree.id,
+    targetId: worktree.uuid,
     targetName: worktree.branchName,
     createdAt: worktree.createdAt,
     inactivityDays: 14,
@@ -176,7 +177,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
       makeExecutionState({
         id: 'exec-paused-1',
         projectId: 'ws-1',
-        worktreeId: wtPaused.id,
+        worktreeId: wtPaused.uuid,
         status: 'paused',
         executionsDir,
         rootDir,
@@ -187,7 +188,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
       makeExecutionState({
         id: 'exec-done-1',
         projectId: 'ws-1',
-        worktreeId: wtDone.id,
+        worktreeId: wtDone.uuid,
         status: 'success',
         executionsDir,
         rootDir,
@@ -225,7 +226,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
     const runningState = makeExecutionState({
       id: 'exec-running-1',
       projectId: 'ws-1',
-      worktreeId: wtPaused.id,
+      worktreeId: wtPaused.uuid,
       status: 'running',
       executionsDir,
       rootDir,
@@ -254,7 +255,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
     const settlingPausedState = makeExecutionState({
       id: 'exec-settling-paused-1',
       projectId: 'ws-1',
-      worktreeId: wtDone.id,
+      worktreeId: wtDone.uuid,
       status: 'paused',
       executionsDir,
       rootDir,
@@ -291,6 +292,39 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
     expect(listSpy).toHaveBeenCalledTimes(2);
   });
 
+  it('CAN-7153 shows a workflow paused under the old name of a worktree on its UUID row after the upgrade', async () => {
+    const legacy: WorktreeData = {
+      uuid: '5b0d7c1e-3a2f-5e4d-9c8b-7a6f5e4d3c2b',
+      displayName: 'renamed',
+      storageKey: 'wt-legacy',
+      branchName: 'feature/renamed',
+      createdAt: '2026-11-26T00:00:00.000Z',
+    };
+    const listPath = join(rootDir, 'workspaces', 'ws-1', 'worktrees.json');
+    await fs.mkdir(join(rootDir, 'workspaces', 'ws-1'), { recursive: true });
+    await fs.writeFile(
+      listPath,
+      JSON.stringify({ version: 2, worktrees: [legacy] }),
+    );
+    // Saved before the upgrade, while the worktree's ID was its name.
+    await saveExecutionState(
+      makeExecutionState({
+        id: 'exec-legacy-paused',
+        projectId: 'ws-1',
+        worktreeId: 'wt-legacy',
+        status: 'paused',
+        executionsDir,
+        rootDir,
+      }),
+      executionsDir,
+    );
+
+    const statuses = await getWorktreeRuntimeStatuses([
+      { workspaceId: 'ws-1', worktree: legacy },
+    ]);
+    expect(statuses.get(`ws-1\0${legacy.uuid}`)?.pipelineStatus).toBe('paused');
+  });
+
   it('tracks live pause, resume, and terminal broadcasts without rescanning disk', async () => {
     const wt = makeWorktree('wt-live');
     const listSpy = jest.spyOn(
@@ -307,7 +341,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
     const pausedState = makeExecutionState({
       id: 'exec-live-1',
       projectId: 'ws-1',
-      worktreeId: wt.id,
+      worktreeId: wt.uuid,
       status: 'paused',
       executionsDir,
       rootDir,
@@ -372,7 +406,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
     const diskPaused = makeExecutionState({
       id: 'exec-disk-paused',
       projectId: 'ws-1',
-      worktreeId: wtFinished.id,
+      worktreeId: wtFinished.uuid,
       status: 'paused',
       executionsDir,
       rootDir,
@@ -416,7 +450,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
     const livePaused = makeExecutionState({
       id: 'exec-live-paused',
       projectId: 'ws-1',
-      worktreeId: wtPaused.id,
+      worktreeId: wtPaused.uuid,
       status: 'paused',
       executionsDir,
       rootDir,
@@ -443,7 +477,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
     const pausedState = makeExecutionState({
       id: 'exec-archived-1',
       projectId: 'ws-1',
-      worktreeId: wt.id,
+      worktreeId: wt.uuid,
       status: 'paused',
       executionsDir,
       rootDir,
@@ -519,7 +553,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
       makeExecutionState({
         id: 'exec-recovered-1',
         projectId: 'ws-1',
-        worktreeId: wt.id,
+        worktreeId: wt.uuid,
         status: 'paused',
         executionsDir,
         rootDir,
@@ -542,7 +576,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
       makeExecutionState({
         id: 'exec-readable-1',
         projectId: 'ws-1',
-        worktreeId: wtReadable.id,
+        worktreeId: wtReadable.uuid,
         status: 'paused',
         executionsDir,
         rootDir,
@@ -578,7 +612,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
       makeExecutionState({
         id: 'exec-transient-1',
         projectId: 'ws-1',
-        worktreeId: wtTransient.id,
+        worktreeId: wtTransient.uuid,
         status: 'paused',
         executionsDir,
         rootDir,
@@ -618,7 +652,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
       makeExecutionState({
         id: 'exec-parent-cancelled',
         projectId: 'ws-1',
-        worktreeId: wtCancelledParent.id,
+        worktreeId: wtCancelledParent.uuid,
         status: 'cancelled',
         executionsDir,
         rootDir,
@@ -629,7 +663,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
       makeExecutionState({
         id: 'exec-child-after-parent-cancel',
         projectId: 'ws-1',
-        worktreeId: wtCancelledParent.id,
+        worktreeId: wtCancelledParent.uuid,
         status: 'paused',
         parentExecutionId: 'exec-parent-cancelled',
         executionsDir,
@@ -643,7 +677,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
       makeExecutionState({
         id: 'exec-child-missing-parent',
         projectId: 'ws-1',
-        worktreeId: wtMissingParent.id,
+        worktreeId: wtMissingParent.uuid,
         status: 'paused',
         parentExecutionId: 'exec-does-not-exist',
         executionsDir,
@@ -657,7 +691,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
       makeExecutionState({
         id: 'exec-cycle-a',
         projectId: 'ws-1',
-        worktreeId: wtCyclicParent.id,
+        worktreeId: wtCyclicParent.uuid,
         status: 'paused',
         parentExecutionId: 'exec-cycle-b',
         executionsDir,
@@ -669,7 +703,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
       makeExecutionState({
         id: 'exec-cycle-b',
         projectId: 'ws-1',
-        worktreeId: wtCyclicParent.id,
+        worktreeId: wtCyclicParent.uuid,
         status: 'paused',
         parentExecutionId: 'exec-cycle-a',
         executionsDir,
@@ -683,7 +717,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
     const liveParent = makeExecutionState({
       id: 'exec-parent-paused',
       projectId: 'ws-1',
-      worktreeId: wtActiveNested.id,
+      worktreeId: wtActiveNested.uuid,
       status: 'paused',
       executionsDir,
       rootDir,
@@ -691,7 +725,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
     const liveChild = makeExecutionState({
       id: 'exec-child-paused',
       projectId: 'ws-1',
-      worktreeId: wtActiveNested.id,
+      worktreeId: wtActiveNested.uuid,
       status: 'paused',
       parentExecutionId: liveParent.id,
       executionsDir,
@@ -743,7 +777,7 @@ describe('durable paused-workflow runtime status (CAN-7945)', () => {
       state: makeExecutionState({
         id: 'exec-live-orphan-child',
         projectId: 'ws-1',
-        worktreeId: wtActiveNested.id,
+        worktreeId: wtActiveNested.uuid,
         status: 'paused',
         parentExecutionId: liveParent.id,
         executionsDir,

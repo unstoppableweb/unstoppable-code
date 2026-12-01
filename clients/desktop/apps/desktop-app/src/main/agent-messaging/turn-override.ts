@@ -21,6 +21,7 @@ import {
   type ChatSendTurnOverride,
   type ChatTabPluginSelections,
   type ModelHarness,
+  type ProviderModelSelection,
 } from '@canopy/desktop-shared/types';
 import { mergeAgentModelConfig } from '@canopy/execution-engine/lib/codex-speed';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
@@ -32,8 +33,11 @@ import {
   surfaceForChat,
 } from '../lib/approval-mode-resolution';
 import { readWorkspaceApprovals } from '../lib/approvals-persistence';
+import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import { mergePluginSelections } from '../lib/plugin-selection-utils';
 import { readPreferencesFile } from '../lib/preferences-store';
+import { requireLaneAwareDefaultSelection } from '../lib/default-model-lane-resolver';
+import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { readWorkspaceApprovalsManifest } from '../lib/workspace-approvals-manifest';
 import {
   assertOpenCodeConnectionGeneration,
@@ -50,6 +54,7 @@ import type { buildExistingTabDispatchOptions } from '../services/chat-service';
 export interface ChatTurnOverrideRequest {
   /** Aliases are resolved by the caller. */
   model?: string;
+  approvalCompatibleDefault?: boolean;
   /** Thinking effort and fast mode. */
   modelConfig?: AgentModelConfig;
   planMode?: boolean;
@@ -242,15 +247,43 @@ export async function resolveChatTurnOverride(
   request: ChatTurnOverrideRequest,
   promptPluginSelections?: ChatTabPluginSelections,
 ): Promise<ChatSendTurnOverride> {
+  let fallback: ProviderModelSelection | undefined;
+  if (
+    request.approvalCompatibleDefault &&
+    !request.model &&
+    selectedTurnHarness(tab, undefined, undefined) === 'antigravity'
+  ) {
+    const { isInheritedAntigravityDraft } =
+      await import('../services/chat-service');
+    const { tabs } = await readChatTabsFile(
+      target.projectId,
+      target.worktreeId,
+    );
+    const draft = tabs.find((entry) => entry.id === target.chatId);
+    if (!draft || draft.model !== tab.model)
+      throw new Error(
+        'The destination chat changed before the message could be sent.',
+      );
+    if (isInheritedAntigravityDraft(draft)) {
+      fallback = await requireLaneAwareDefaultSelection(
+        await readPreferencesFile(),
+        isCoworkWorkspace(target.projectId) ? 'chat' : 'worktree',
+        { workspaceId: target.projectId },
+        'claude',
+        false,
+      );
+    }
+  }
   const namedModel = request.model
     ? resolveKnownModel(request.model)
-    : undefined;
+    : fallback?.model;
   // Resolve inherited Agents before OpenCode admission, matching the send.
   const model =
     namedModel &&
     ((await resolveSendModelPin(target.projectId, tab.model, namedModel, {
       ...target,
       executionHarness: getExecutionHarnessForModel(namedModel),
+      approvalCompatibleDefault: request.approvalCompatibleDefault,
     })) ??
       namedModel);
   if (request.model && !model)
@@ -289,10 +322,11 @@ export async function resolveChatTurnOverride(
         harness,
         {
           modelConfig: providerChanged
-            ? request.modelConfig
+            ? (request.modelConfig ?? fallback?.modelConfig)
             : request.modelConfig
               ? mergeAgentModelConfig(tab.modelConfig, request.modelConfig)
               : tab.modelConfig,
+          thinkingLevel: fallback?.thinkingLevel,
         },
         preferences?.providerModelConfigDefaults,
       )

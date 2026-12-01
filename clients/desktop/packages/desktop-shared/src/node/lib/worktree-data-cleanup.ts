@@ -1,6 +1,7 @@
 import type { RmOptions } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import { isPathInside } from '@canopy/execution-engine/node/lib/path-safety';
 import { validateId } from '@canopy/execution-engine/node/lib/validation';
@@ -19,6 +20,8 @@ export async function removePersistedWorktreeDataDirectory(
      * root; the default covers user workspaces only.
      */
     worktreeDataRootDir?: string;
+    /** Physical target already resolved by a caller that also verifies it. */
+    worktreeDataTargetPath?: string;
     /** Host filesystem adapter; Electron must unlink ASAR files physically. */
     removeTree?: (path: string, options: RmOptions) => Promise<void>;
   },
@@ -28,7 +31,9 @@ export async function removePersistedWorktreeDataDirectory(
   const root =
     options?.worktreeDataRootDir ??
     join(getCanopyDataDir(), 'workspaces', workspaceId, 'worktree-data');
-  const target = join(root, worktreeId);
+  const target =
+    options?.worktreeDataTargetPath ??
+    join(root, worktreeStorageKey(workspaceId, worktreeId));
   if (target === root || !isPathInside(root, target)) {
     throw new Error('Invalid worktree data cleanup path');
   }

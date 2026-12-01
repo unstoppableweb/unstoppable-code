@@ -1,4 +1,4 @@
-import { win32 } from 'node:path';
+import { posix, win32 } from 'node:path';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import { getCanopyRuntimeMode } from '@canopy/execution-engine/canopy-paths';
@@ -34,19 +34,40 @@ export interface W5ConfinementAddonHost {
 export function selectW5ConfinementAddon(
   host: W5ConfinementAddonHost,
 ): string | undefined {
-  if (host.os !== 'win32') return undefined;
+  return host.os === 'win32' ? selectOwnedChildAddon(host) : undefined;
+}
+
+/**
+ * The owned-child addon on any host OS, found as
+ * {@link selectW5ConfinementAddon} finds it on win32: under
+ * `resources/cli`, or the `build:owned-child` output in a dev runtime.
+ */
+export function selectOwnedChildAddon(
+  host: W5ConfinementAddonHost,
+): string | undefined {
+  if (host.os === null) return undefined;
+  const path = host.os === 'win32' ? win32 : posix;
   if (host.runtimeMode === 'dev')
     return host.sourceDirectory === undefined
       ? undefined
-      : win32.join(host.sourceDirectory, `win32-${host.arch}`, ADDON);
+      : path.join(host.sourceDirectory, `${host.os}-${host.arch}`, ADDON);
   return host.resourcesPath === undefined
     ? undefined
-    : win32.join(host.resourcesPath, 'cli', ADDON);
+    : path.join(host.resourcesPath, 'cli', ADDON);
 }
 
 /** This process's addon location; see {@link selectW5ConfinementAddon}. */
 export function hostW5ConfinementAddon(): string | undefined {
-  return selectW5ConfinementAddon({
+  return selectW5ConfinementAddon(currentAddonHost());
+}
+
+/** This process's addon location; see {@link selectOwnedChildAddon}. */
+export function hostOwnedChildAddon(): string | undefined {
+  return selectOwnedChildAddon(currentAddonHost());
+}
+
+function currentAddonHost(): W5ConfinementAddonHost {
+  return {
     os: hostOperatingSystem(),
     runtimeMode: getCanopyRuntimeMode(),
     arch: process.arch,
@@ -58,5 +79,5 @@ export function hostW5ConfinementAddon(): string | undefined {
       typeof __CANOPY_OWNED_CHILD_SOURCE_DIR__ === 'string'
         ? __CANOPY_OWNED_CHILD_SOURCE_DIR__
         : undefined,
-  });
+  };
 }

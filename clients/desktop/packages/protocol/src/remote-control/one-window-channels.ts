@@ -1,4 +1,10 @@
-import { isHostedId } from './hosted-channels';
+import { isCodexSpeed } from '../automations';
+import { isThinkingLevel } from '../thinking';
+import {
+  isHostedAnswers,
+  isHostedId,
+  isHostedPluginSelections,
+} from './hosted-channels';
 import {
   DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION,
   DESKTOP_ONE_WINDOW_MODE,
@@ -33,14 +39,21 @@ import {
  *   serves it, with the reason beside the floor.
  * - New features go to core operations with per-operation versions, not
  *   here, once the core route exists for them.
+ * - Every entry's capability, field allowlist and types are recorded
+ *   (CAN-7763): after a change, run
+ *   `pnpm run remote-control:controller-shapes:write`, and follow
+ *   `check:remote-control-controller-shapes` for a change an older computer
+ *   would see.
  *
  * The `sidebar`, `chats`, `composer` and `approvals` capabilities are
  * read-only: what the desktop chat backend (`stores/chat/backend.ts`) and the
- * sidebar read and follow (CAN-7758). The `send` capability changes
- * things, and every call in it carries only the
- * fields of its allowlist (`ONE_WINDOW_REQUEST_FIELDS`,
- * `ONE_WINDOW_CHAT_COMMAND_FIELDS`; CAN-7854); a call that changes anything
- * and has no allowlist is refused. Comments name the backend member each
+ * sidebar read and follow (CAN-7758). The `createChat`, `send`,
+ * `answerApprovals`, `answerQuestions`, `settings`, `readState` and `modes`
+ * capabilities change things, and every call in them
+ * carries only the fields of its allowlist
+ * (`ONE_WINDOW_REQUEST_FIELDS`, `ONE_WINDOW_CHAT_COMMAND_FIELDS`; CAN-7854,
+ * CAN-7865, CAN-7866, CAN-8142); a call that changes anything and has no allowlist is
+ * refused. Comments name the backend member each
  * channel serves.
  */
 export const ONE_WINDOW_CAPABILITY_CHANNELS = {
@@ -87,13 +100,14 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
   /** Tool approval requests, shown on the controlling computer. */
   approvals: [
     // approvals.onRequest, onCancelled, onAutoResolved and pendingRequests.
-    // Answering waits until the host ties a response to a chat's approval
-    // and builds the saved rule from that approval itself (CAN-7865).
+    // Answering them is its own capability, `answerApprovals`.
     'approval:request',
     'approval:cancelled',
     'approval:auto-resolved',
     'approval:pending-requests',
   ],
+  /** Start a new chat on the host with that computer's defaults (CAN-7907). */
+  createChat: ['chat:command'],
   /** Send and stop (CAN-7854). */
   send: [
     // chat.command for the store's typed commands, each held to its
@@ -114,13 +128,59 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
     // dispatch the next message.
     'chat:cancel',
   ],
-  // A chat's settings stay off for now (CAN-7854): the plan, thinking and
-  // speed setters save after a lock without checking the session's pairing
-  // again, and changing plan mode restarts a terminal-backed chat's
-  // terminal, ending its running turn. The chat's model (chat:model-change)
-  // waits until the host derives the chat's harness lock for a remote caller
-  // (CAN-7868), and its approval mode (approval:mode-set) stays off: it
-  // writes this computer's default for every chat.
+  /**
+   * Answer or dismiss a chat's tool approval (CAN-7865). The host settles a
+   * remote response only for an approval that belongs to a chat, builds a
+   * "for this session" rule from the request itself, never from the caller,
+   * and refuses project and global rules and any allow of a secret prompt.
+   */
+  answerApprovals: [
+    // approvals.respond: Allow or Deny, once or for this session.
+    'approval:respond',
+    // approvals.dismiss: Deny once, with no message.
+    'approval:dismiss',
+  ],
+  /**
+   * Answer a chat's question (CAN-7865): chat.answer_question, held to the
+   * hosted answer's bounds. A blocking answer commits only while the
+   * session's pairing holds (CAN-7877), and the host refuses a remote answer
+   * to a secret or person-only question. Its dismissal stays off (CAN-7767).
+   */
+  answerQuestions: ['chat:command'],
+  /**
+   * A chat's model, Auto and plugin selections (CAN-7868). The host takes a
+   * started chat's harness lock from the saved chat for every remote caller
+   * and moves it to another provider only on `providerSwitchConfirmed`; it
+   * refuses a remote Auto for a started chat Auto would move to another
+   * provider; and a patch's selections, which can't carry this computer's
+   * MCP auth routes, keep the saved ones.
+   */
+  settings: ['chat:model-change', 'chat:command'],
+  // The approval mode (approval:mode-set) stays off: it writes this
+  // computer's default for every chat.
+  /**
+   * A chat's unread and attention markers (CAN-7866): chat.mark_read,
+   * chat.mark_unread and chat.dismiss_attention. A read or attention
+   * acknowledgement names what it saw of the chat: its marker revision
+   * (`attentionVersion`), which the host moves at every raise of either
+   * marker, and its committed transcript revision (`transcriptRevision`).
+   * The host clears only when both still match, so a late acknowledgement
+   * never clears a marker raised after it, and a raise the marker misses
+   * fails closed. Each commits only while the session's pairing holds.
+   */
+  readState: ['chat:command'],
+  /**
+   * A chat's thinking level and Codex speed (CAN-8142), as a
+   * chat.patch_tab_settings that sets exactly one of them. The host runs it
+   * through the same settings host as this computer's own setters: under the
+   * chat's settings lock, committed only while the session's pairing holds,
+   * then applied to the live session. It refuses both for a chat whose Claude
+   * terminal, visible or auto-mode, has a live process (it takes them only
+   * by relaunching), and a speed for a chat not on Codex. The thinking and
+   * speed setter channels themselves stay off. Plan mode stays off until its
+   * terminal launch state is designed (CAN-8360).
+   */
+  modes: ['chat:command'],
 } as const satisfies Readonly<Record<string, readonly string[]>>;
 
 export type OneWindowCapability = keyof typeof ONE_WINDOW_CAPABILITY_CHANNELS;
@@ -167,28 +227,124 @@ const ONE_WINDOW_READ_CHANNELS: ReadonlySet<string> = new Set<string>([
   ...ONE_WINDOW_CAPABILITY_CHANNELS.approvals,
 ]);
 
+const ONE_WINDOW_APPROVAL_RESPOND_CHANNEL = 'approval:respond';
+
+/**
+ * What a request field may hold: an ID-sized string, one that may be left
+ * out, or exactly `true` or nothing (a confirmation, never `false`).
+ */
+type OneWindowFieldValue = 'id' | 'optionalId' | 'optionalTrue';
+
+/**
+ * The fields of each call that changes something, each taking one request
+ * object (CAN-7854), with what each may hold. An approval answer's values
+ * are checked on their own (`oneWindowApprovalResponseAllowed`). Stop names
+ * the exact turn (`expectedUserMessageId`), as for a hosted controller:
+ * without it the host's plain Stop ends whatever turn runs when the request
+ * lands, and can keep queue state for a chat that does not exist.
+ *
+ * A dismissal (CAN-7865) is a Deny once and names only the request and its
+ * chat.
+ *
+ * A model change (CAN-7868) names the chat, the model and optionally its
+ * harness. It never names the harness lock (`lockedHarness`,
+ * `lockedProvider`), which the host takes from the saved chat, or a
+ * `notice`, which would write a line into the chat's transcript. Moving a
+ * started chat to another provider takes `providerSwitchConfirmed`.
+ */
+const ONE_WINDOW_REQUEST_VALUES: ReadonlyMap<
+  string,
+  Readonly<Record<string, OneWindowFieldValue>>
+> = new Map<string, Readonly<Record<string, OneWindowFieldValue>>>([
+  [
+    'chat:cancel',
+    {
+      projectId: 'id',
+      worktreeId: 'id',
+      chatId: 'id',
+      expectedUserMessageId: 'id',
+    },
+  ],
+  [
+    'approval:dismiss',
+    { requestId: 'id', projectId: 'id', worktreeId: 'id', chatId: 'id' },
+  ],
+  [
+    'chat:model-change',
+    {
+      projectId: 'id',
+      worktreeId: 'id',
+      chatId: 'id',
+      model: 'id',
+      executionHarness: 'optionalId',
+      providerSwitchConfirmed: 'optionalTrue',
+    },
+  ],
+]);
+
 /**
  * The only request fields a one-window controller may send on each call
- * that changes something, each taking one request object (CAN-7854). Every
- * field is required and every value is an ID-sized string. Stop names the
- * exact turn
- * (`expectedUserMessageId`), as for a hosted controller: without it the
- * host's plain Stop ends whatever turn runs when the request lands, and can
- * keep queue state for a chat that does not exist.
+ * that changes something (CAN-7854).
+ *
+ * An approval answer (CAN-7865) names the request and its chat, and its
+ * decision carries only `behavior`, `scope` (once or this session),
+ * `message` and `stopTurn`, the last two only on a Deny. An Allow names the
+ * policy revision of the card it answers, which the host requires. It never carries a
+ * rule target: the host builds a session rule from the request it settles.
  */
 export const ONE_WINDOW_REQUEST_FIELDS: ReadonlyMap<
   string,
   ReadonlySet<string>
 > = new Map([
+  ...Array.from(
+    ONE_WINDOW_REQUEST_VALUES,
+    ([channel, fields]): [string, ReadonlySet<string>] => [
+      channel,
+      new Set(Object.keys(fields)),
+    ],
+  ),
   [
-    'chat:cancel',
-    new Set(['projectId', 'worktreeId', 'chatId', 'expectedUserMessageId']),
+    ONE_WINDOW_APPROVAL_RESPOND_CHANNEL,
+    new Set([
+      'requestId',
+      'projectId',
+      'worktreeId',
+      'chatId',
+      'decision',
+      'policyRevision',
+    ]),
   ],
 ]);
 
+/** The capability a host must announce for each allowlisted request channel. */
+const ONE_WINDOW_REQUEST_CAPABILITY: Readonly<
+  Record<string, OneWindowCapability>
+> = {
+  'chat:cancel': 'send',
+  [ONE_WINDOW_APPROVAL_RESPOND_CHANNEL]: 'answerApprovals',
+  'approval:dismiss': 'answerApprovals',
+  'chat:model-change': 'settings',
+};
+
+function fieldValueAllowed(kind: OneWindowFieldValue, value: unknown): boolean {
+  switch (kind) {
+    case 'id':
+      return isHostedId(value);
+    case 'optionalId':
+      return value === undefined || isHostedId(value);
+    case 'optionalTrue':
+      return value === undefined || value === true;
+  }
+}
+
+/** An approval answer's decision fields: never a rule target (CAN-7865). */
+export const ONE_WINDOW_APPROVAL_DECISION_FIELDS: ReadonlySet<string> = new Set(
+  ['behavior', 'scope', 'message', 'stopTurn'],
+);
+
 /**
  * The `chat:command` commands a one-window controller may send, each with
- * the only fields it may carry: a send.
+ * the only fields it may carry: a new chat, a send and a settings patch.
  * They follow the hosted controller's reviewed
  * commands and value checks (`HOSTED_CHAT_COMMAND_FIELDS`, CAN-5985 and
  * CAN-7445), narrower, and are kept here so neither profile widens the
@@ -201,19 +357,20 @@ export const ONE_WINDOW_REQUEST_FIELDS: ReadonlyMap<
  *
  * - archive, restore, fork, reset, close, reorder, file tabs, seeded tabs,
  *   approval mode, plan exit and dismissals (CAN-7767, one at a time);
- * - question answers, until the host refuses a remote answer to a secret
- *   or person-only question at settlement (CAN-7865);
- * - read and attention state, until the host checks the version a remote
- *   acknowledgement names (CAN-7866);
+ * - a question's dismissal (CAN-7767); its answer is allowed (CAN-7865);
+ * - read and attention state is allowed (CAN-7866): an acknowledgement
+ *   (`chat.mark_read`, `chat.dismiss_attention`) must name the marker
+ *   and transcript revisions it saw, which the host checks, and a mark
+ *   unread carries only
+ *   the user's explicit `manual`;
  * - `chat.set_model`, which takes the provider from its caller, never;
- * - settings patches (`chat.patch_tab_settings`), CAN-7868: turning on
- *   Auto lets a later send route a chat to another provider with its
- *   transcript, unasked; plugin selections replace the saved ones whole,
- *   dropping this computer's MCP auth preferences; and plan mode and model
- *   settings skip the live-session update their dedicated setters make;
- * - a new chat (`chat.create_tab`), until the host gives it this computer's
- *   defaults without a write before the create commits and keeps a retried
- *   create's receipt (CAN-7907);
+ *   a model change is `chat:model-change` (see `ONE_WINDOW_REQUEST_FIELDS`);
+ * - in a settings patch (`chat.patch_tab_settings`), every key but Auto
+ *   (`modelSelectionMode`: 'auto' or null) and plugin selections in the
+ *   hosted shape (CAN-7868), or, under `modes`, exactly one of a
+ *   `modelConfig.thinkingLevel` or a `modelConfig.speed` (CAN-8142), never
+ *   mixed with the others; the rest are this computer's own (titles,
+ *   archive, plan review);
  * - a queued message's edit, steer (`chat.steer_queued_message`), Run now
  *   (`chat.force_queued_message`) and cancel, until CAN-7877 holds the
  *   queue's writes and dispatches to the pairing.
@@ -226,8 +383,87 @@ export const ONE_WINDOW_CHAT_COMMAND_FIELDS: ReadonlyMap<
   string,
   ReadonlySet<string>
 > = new Map([
+  [
+    'chat.create_tab',
+    new Set(['type', 'tabId', 'model', 'planMode', 'pluginSelections']),
+  ],
   ['chat.send_message', new Set(['type', 'chatId', 'userMessageId', 'text'])],
+  [
+    'chat.answer_question',
+    new Set(['type', 'chatId', 'questionId', 'answers']),
+  ],
+  ['chat.patch_tab_settings', new Set(['type', 'tabId', 'patch'])],
+  [
+    'chat.mark_read',
+    new Set(['type', 'chatId', 'attentionVersion', 'transcriptRevision']),
+  ],
+  ['chat.mark_unread', new Set(['type', 'chatId', 'manual'])],
+  [
+    'chat.dismiss_attention',
+    new Set(['type', 'chatId', 'attentionVersion', 'transcriptRevision']),
+  ],
 ]);
+
+/** The keys a one-window settings patch may set, at least one (CAN-7868). */
+const ONE_WINDOW_TAB_PATCH_FIELDS: ReadonlySet<string> = new Set([
+  'modelSelectionMode',
+  'pluginSelections',
+]);
+
+/**
+ * The keys a one-window patch under `modes` may set: a modelConfig of exactly
+ * one setting, and none of {@link ONE_WINDOW_TAB_PATCH_FIELDS} with it
+ * (CAN-8142).
+ */
+const ONE_WINDOW_MODE_PATCH_FIELDS: ReadonlySet<string> = new Set([
+  'modelConfig',
+]);
+
+/** The `modelConfig` keys a `modes` patch may set, exactly one. */
+const ONE_WINDOW_MODE_CONFIG_FIELDS: ReadonlySet<string> = new Set([
+  'thinkingLevel',
+  'speed',
+]);
+
+/** Whether a settings patch is a `modes` patch: thinking or speed. */
+export function isOneWindowModesPatch(patch: unknown): boolean {
+  return (
+    isRecord(patch) &&
+    Object.keys(patch).length > 0 &&
+    onlyFields(patch, ONE_WINDOW_MODE_PATCH_FIELDS)
+  );
+}
+
+/**
+ * Exactly one setting per patch: a modelConfig of exactly one of
+ * thinkingLevel or speed. Each remote call then makes one live change, so
+ * none is applied against a value read before another one's change.
+ */
+function oneWindowModesPatchAllowed(patch: Record<string, unknown>): boolean {
+  if (Object.keys(patch).length !== 1) return false;
+  const config = patch.modelConfig;
+  return (
+    isRecord(config) &&
+    Object.keys(config).length === 1 &&
+    onlyFields(config, ONE_WINDOW_MODE_CONFIG_FIELDS) &&
+    (config.thinkingLevel === undefined ||
+      isThinkingLevel(config.thinkingLevel)) &&
+    (config.speed === undefined || isCodexSpeed(config.speed))
+  );
+}
+
+/** The capability a host must announce for each allowlisted `chat:command` type. */
+export const ONE_WINDOW_CHAT_COMMAND_CAPABILITY: Readonly<
+  Record<string, OneWindowCapability>
+> = {
+  'chat.create_tab': 'createChat',
+  'chat.send_message': 'send',
+  'chat.answer_question': 'answerQuestions',
+  'chat.patch_tab_settings': 'settings',
+  'chat.mark_read': 'readState',
+  'chat.mark_unread': 'readState',
+  'chat.dismiss_attention': 'readState',
+};
 
 /** The command types of {@link ONE_WINDOW_CHAT_COMMAND_FIELDS}, sorted. */
 export const ONE_WINDOW_CHAT_COMMANDS: readonly string[] = Array.from(
@@ -241,7 +477,7 @@ export const ONE_WINDOW_CHAT_COMMANDS: readonly string[] = Array.from(
  * of these commands from this caller, so a request naming one would look
  * guarded and not be. A command that needs one joins with it.
  */
-const ONE_WINDOW_CHAT_ENVELOPE_FIELDS: ReadonlySet<string> = new Set([
+export const ONE_WINDOW_CHAT_ENVELOPE_FIELDS: ReadonlySet<string> = new Set([
   'schemaVersion',
   'commandId',
   'projectId',
@@ -263,11 +499,48 @@ function onlyFields(
 /** The longest message a one-window send carries, as for a hosted one. */
 const ONE_WINDOW_MAX_TEXT_LENGTH = 200_000;
 
+function optionalId(value: unknown): boolean {
+  return value === undefined || isHostedId(value);
+}
+
+/** A marker revision: a whole number, never negative. */
+function isRevision(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function optionalBoolean(value: unknown): boolean {
+  return value === undefined || typeof value === 'boolean';
+}
+
 /** One reviewed command's values, after its field names are checked. */
 function oneWindowCommandValuesAllowed(
   command: Record<string, unknown>,
 ): boolean {
   switch (command.type) {
+    case 'chat.create_tab':
+      return (
+        isHostedId(command.tabId) &&
+        optionalId(command.model) &&
+        optionalBoolean(command.planMode) &&
+        (command.pluginSelections === undefined ||
+          isHostedPluginSelections(command.pluginSelections))
+      );
+    case 'chat.patch_tab_settings': {
+      const patch = command.patch;
+      if (isHostedId(command.tabId) && isOneWindowModesPatch(patch))
+        return isRecord(patch) && oneWindowModesPatchAllowed(patch);
+      return (
+        isHostedId(command.tabId) &&
+        isRecord(patch) &&
+        Object.keys(patch).length > 0 &&
+        onlyFields(patch, ONE_WINDOW_TAB_PATCH_FIELDS) &&
+        (patch.modelSelectionMode === undefined ||
+          patch.modelSelectionMode === 'auto' ||
+          patch.modelSelectionMode === null) &&
+        (patch.pluginSelections === undefined ||
+          isHostedPluginSelections(patch.pluginSelections))
+      );
+    }
     case 'chat.send_message':
       return (
         isHostedId(command.chatId) &&
@@ -276,13 +549,71 @@ function oneWindowCommandValuesAllowed(
         command.text.length > 0 &&
         command.text.length <= ONE_WINDOW_MAX_TEXT_LENGTH
       );
+    case 'chat.answer_question':
+      return (
+        isHostedId(command.chatId) &&
+        isHostedId(command.questionId) &&
+        isHostedAnswers(command.answers)
+      );
+    // An acknowledgement always names both revisions it saw.
+    case 'chat.mark_read':
+    case 'chat.dismiss_attention':
+      return (
+        isHostedId(command.chatId) &&
+        isRevision(command.attentionVersion) &&
+        isRevision(command.transcriptRevision)
+      );
+    case 'chat.mark_unread':
+      return (
+        isHostedId(command.chatId) &&
+        (command.manual === undefined || command.manual === true)
+      );
     default:
       return false;
   }
 }
 
+/**
+ * An approval answer's values (CAN-7865): Allow or Deny, once or for this
+ * session, a Deny's optional message and stop, and the revision it saw.
+ */
+function oneWindowApprovalResponseAllowed(
+  request: Record<string, unknown>,
+): boolean {
+  const { decision, policyRevision } = request;
+  if (
+    !isHostedId(request.requestId) ||
+    !isHostedId(request.projectId) ||
+    !isHostedId(request.worktreeId) ||
+    !isHostedId(request.chatId) ||
+    (policyRevision !== undefined &&
+      !(Number.isSafeInteger(policyRevision) && Number(policyRevision) >= 0)) ||
+    !isRecord(decision) ||
+    !onlyFields(decision, ONE_WINDOW_APPROVAL_DECISION_FIELDS) ||
+    (decision.scope !== 'once' && decision.scope !== 'session')
+  )
+    return false;
+  // The host refuses an Allow without the revision of the card it answers.
+  if (decision.behavior === 'allow')
+    return (
+      policyRevision !== undefined &&
+      decision.message === undefined &&
+      decision.stopTurn === undefined
+    );
+  return (
+    decision.behavior === 'deny' &&
+    (decision.message === undefined ||
+      (typeof decision.message === 'string' &&
+        decision.message.length <= ONE_WINDOW_MAX_TEXT_LENGTH)) &&
+    optionalBoolean(decision.stopTurn)
+  );
+}
+
 /** One reviewed `chat:command` with only its reviewed fields and values. */
-function oneWindowChatCommandAllowed(args: readonly unknown[]): boolean {
+function oneWindowChatCommandAllowed(
+  args: readonly unknown[],
+  capabilities?: ReadonlySet<string>,
+): boolean {
   const request = args[0];
   if (
     args.length !== 1 ||
@@ -296,6 +627,27 @@ function oneWindowChatCommandAllowed(args: readonly unknown[]): boolean {
     return false;
   const command = request.command;
   if (!isRecord(command) || typeof command.type !== 'string') return false;
+  // Thinking and speed are their own capability (CAN-8142).
+  const requiredCapability =
+    command.type === 'chat.patch_tab_settings' &&
+    isOneWindowModesPatch(command.patch)
+      ? 'modes'
+      : ONE_WINDOW_CHAT_COMMAND_CAPABILITY[command.type];
+  if (
+    capabilities !== undefined &&
+    (requiredCapability === undefined || !capabilities.has(requiredCapability))
+  ) {
+    return false;
+  }
+  // A new chat's plugin selections are a setting: a host that serves new
+  // chats but not settings has no reviewed handling for them.
+  if (
+    capabilities !== undefined &&
+    command.type === 'chat.create_tab' &&
+    command.pluginSelections !== undefined &&
+    !capabilities.has('settings')
+  )
+    return false;
   const fields = ONE_WINDOW_CHAT_COMMAND_FIELDS.get(command.type);
   return (
     fields !== undefined &&
@@ -326,21 +678,37 @@ function oneWindowModelRegistryReadAllowed(args: readonly unknown[]): boolean {
 export function oneWindowInvocationAllowed(
   channel: string,
   args: readonly unknown[],
+  capabilities?: ReadonlySet<string>,
 ): boolean {
   if (!oneWindowChannelAllowed(channel)) return false;
   if (channel === ONE_WINDOW_MODEL_REGISTRY_CHANNEL)
     return oneWindowModelRegistryReadAllowed(args);
   if (ONE_WINDOW_READ_CHANNELS.has(channel)) return true;
   if (channel === ONE_WINDOW_CHAT_COMMAND_CHANNEL)
-    return oneWindowChatCommandAllowed(args);
+    return oneWindowChatCommandAllowed(args, capabilities);
   const fields = ONE_WINDOW_REQUEST_FIELDS.get(channel);
+  const requiredCapability = ONE_WINDOW_REQUEST_CAPABILITY[channel];
+  if (
+    capabilities !== undefined &&
+    (requiredCapability === undefined || !capabilities.has(requiredCapability))
+  )
+    return false;
   const request = args[0];
+  if (
+    fields === undefined ||
+    args.length !== 1 ||
+    !isRecord(request) ||
+    !onlyFields(request, fields)
+  )
+    return false;
+  if (channel === ONE_WINDOW_APPROVAL_RESPOND_CHANNEL)
+    return oneWindowApprovalResponseAllowed(request);
+  const values = ONE_WINDOW_REQUEST_VALUES.get(channel);
   return (
-    fields !== undefined &&
-    args.length === 1 &&
-    isRecord(request) &&
-    onlyFields(request, fields) &&
-    Array.from(fields).every((field) => isHostedId(request[field]))
+    values !== undefined &&
+    Object.entries(values).every(([field, kind]) =>
+      fieldValueAllowed(kind, request[field]),
+    )
   );
 }
 
@@ -406,10 +774,23 @@ export function oneWindowControllerProfile(): NonNullable<
  * - Any other host, below the floor or on another protocol without the mode,
  *   serves nothing.
  */
-export function oneWindowHostChannels(
+const ONE_WINDOW_READ_CAPABILITIES: readonly OneWindowCapability[] = [
+  'approvals',
+  'chats',
+  'composer',
+  'sidebar',
+];
+
+/**
+ * The known one-window capabilities a host serves to this controller, from its
+ * hello. Kept distinct from channel membership so capabilities that share a
+ * multiplexed channel (such as `send` and `createChat` on `chat:command`)
+ * negotiate independently with older hosts.
+ */
+export function oneWindowHostCapabilitySet(
   hello: HelloResult,
   local: RemoteVersion,
-): ReadonlySet<string> | null {
+): ReadonlySet<OneWindowCapability> | null {
   const hostVersion = hello.version?.protocolVersion;
   if (
     hostVersion === undefined ||
@@ -417,9 +798,19 @@ export function oneWindowHostChannels(
   )
     return null;
   const announced = hello.features?.oneWindow;
-  if (announced !== undefined)
-    return oneWindowChannelsFor(announced.capabilities);
+  if (announced !== undefined) {
+    return new Set(announced.capabilities.filter(isOneWindowCapability));
+  }
   return hostVersion === local.protocolVersion
-    ? new Set(ONE_WINDOW_READ_CHANNELS)
+    ? new Set(ONE_WINDOW_READ_CAPABILITIES)
     : null;
+}
+
+export function oneWindowHostChannels(
+  hello: HelloResult,
+  local: RemoteVersion,
+): ReadonlySet<string> | null {
+  const capabilities = oneWindowHostCapabilitySet(hello, local);
+  if (!capabilities) return null;
+  return oneWindowChannelsFor(Array.from(capabilities));
 }

@@ -40,6 +40,7 @@ import type {
   WorkerPipelineHostRequest,
 } from '@canopy/protocol/canopy-core';
 import type { ExecutionPlanPersistenceHooks } from '@canopy/execution-engine/node/pipelines/executor/types';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import type * as PlanPersistence from '../lib/plan-persistence';
 import type * as OwnerRequests from '../pipelines/pipeline-owner-requests';
 import type * as ExecutionRuntime from '../pipelines/execution-runtime';
@@ -128,7 +129,17 @@ function isPlansUpdatedEvent(
 
 const WORKSPACE_ID = 'golden-plans';
 const COWORK_ID = 'golden-cowork';
+// The seeded version-1 row's storage key: requests, the checkout and the
+// plans file use it.
 const WORKTREE_ID = 'golden-wt';
+const WORKTREE_CREATED_AT = '2026-10-01T00:00:00.000Z';
+// The row's worktree ID, derived from its storage key. Plans read through
+// IPC carry it as their owner.
+const WORKTREE_UUID = deriveWorktreeUuid(
+  WORKSPACE_ID,
+  WORKTREE_ID,
+  WORKTREE_CREATED_AT,
+);
 
 let root: string;
 let dataDir: string;
@@ -214,7 +225,7 @@ beforeAll(async () => {
       {
         id: WORKTREE_ID,
         branchName: 'golden',
-        createdAt: '2026-10-01T00:00:00.000Z',
+        createdAt: WORKTREE_CREATED_AT,
       },
     ],
   });
@@ -321,7 +332,7 @@ function stable(value: unknown): unknown {
     if (
       key &&
       /(^id$|Id$)/.test(key) &&
-      ![WORKSPACE_ID, WORKTREE_ID, COWORK_ID].includes(node) &&
+      ![WORKSPACE_ID, WORKTREE_ID, WORKTREE_UUID, COWORK_ID].includes(node) &&
       // Sentinels such as __workspace_root__ are behaviour, not ids.
       !/^__\w+__$/.test(node)
     )
@@ -410,14 +421,64 @@ describe('tracked plan lifecycle (CAN-4165 golden)', () => {
       IPC_CHANNELS.trackedPlansList,
       scope,
     );
+    // IPC reports the row's worktree ID as each plan's owner; persistence
+    // keeps the owner as saved, so compare the restart with a stored read.
+    const stored = await persistence.listTrackedPlans(
+      WORKSPACE_ID,
+      WORKTREE_ID,
+    );
+    expect(before.map((plan) => plan.worktreeId)).toEqual(
+      before.map(() => WORKTREE_UUID),
+    );
     let after: TrackedPlanData[] = [];
     await jest.isolateModulesAsync(async () => {
       const isolated = await import('../lib/plan-persistence');
       after = await isolated.listTrackedPlans(WORKSPACE_ID, WORKTREE_ID);
     });
     expect(after.map((plan) => plan.id)).toEqual(before.map((plan) => plan.id));
-    expect(after).toEqual(before);
+    expect(after).toEqual(stored);
+    // As strict as before the UUID switch: the restarted read is the IPC
+    // listing in full, with the owner as saved instead of projected.
+    expect(after).toEqual(
+      before.map((plan) => ({ ...plan, worktreeId: WORKTREE_ID })),
+    );
     expect(before.map((plan) => plan.id)).toContain(second.id);
+  });
+
+  // The web keys a worktree's Activity rows by its ID, so a plan whose
+  // record still names the old ID would be dropped there.
+  it("lists and reads a pre-UUID plan for Remote Control under its worktree's ID", async () => {
+    const { listPlans, readPlan } = await import('../services/plans-service');
+    const stored = await persistence.listTrackedPlans(
+      WORKSPACE_ID,
+      WORKTREE_ID,
+    );
+    expect(stored.length).toBeGreaterThan(0);
+    expect(stored.map((plan) => plan.worktreeId)).toEqual(
+      stored.map(() => WORKTREE_ID),
+    );
+    const summaries = await listPlans({
+      projectId: WORKSPACE_ID,
+      worktreeId: WORKTREE_UUID,
+    });
+    expect(summaries.map((plan) => plan.planId)).toEqual(
+      stored.map((plan) => plan.id),
+    );
+    expect(summaries.map((plan) => plan.worktreeLocalId)).toEqual(
+      stored.map(() => WORKTREE_UUID),
+    );
+    const [first] = stored;
+    const detail = await readPlan({
+      projectId: WORKSPACE_ID,
+      worktreeId: WORKTREE_UUID,
+      planId: must(first).id,
+    });
+    expect(detail).toMatchObject({
+      workspaceLocalId: WORKSPACE_ID,
+      worktreeLocalId: WORKTREE_UUID,
+      planId: must(first).id,
+      content: must(first).content,
+    });
   });
 
   it('sends no renderer event for a direct persistence write', async () => {

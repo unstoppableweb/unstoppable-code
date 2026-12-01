@@ -101,7 +101,20 @@ export function toggleDataChoicesGroup<K extends string>(
   return next;
 }
 
-const SOME_ON_LABEL = 'Some on';
+/**
+ * The first-run data choices' own words, in one place: the card below and
+ * split-step onboarding's rows (`OnboardingDataChoices`) say the same thing.
+ */
+export const DATA_CHOICES_COPY = {
+  heading: 'What you share',
+  customize: 'Customize',
+  done: 'Done',
+  usageLabel: 'Help improve the app',
+  activityLabel: 'Sync activity to your account',
+  activityHint: 'Turn this on to use the features below.',
+  activityDetailHint: 'Secrets are scrubbed and transcripts are encrypted.',
+  someOn: 'Some on',
+} as const;
 
 function GroupSwitch({
   id,
@@ -126,7 +139,7 @@ function GroupSwitch({
           className="text-xs fg-secondary"
           data-testid={`${dataTestId}-mixed`}
         >
-          {SOME_ON_LABEL}
+          {DATA_CHOICES_COPY.someOn}
         </span>
       ) : null}
       <ToggleSwitch
@@ -147,7 +160,8 @@ export type DataChoicesActivityValue = Readonly<
   Record<DataSharingScopeKey, boolean>
 >;
 
-const ACTIVITY_ROWS: readonly UsageDataRow<DataSharingScopeKey>[] =
+/** The activity sync group's rows: one per data-sharing type. */
+export const DATA_CHOICES_ACTIVITY_ROWS: readonly UsageDataRow<DataSharingScopeKey>[] =
   DATA_SHARING_SCOPE_ORDER.map((scope) => ({
     key: scope,
     label: DATA_SHARING_SCOPE_LABELS[scope],
@@ -210,20 +224,20 @@ export function DataChoicesCard<K extends string>({
   const bodyId = useId();
   const usageStatus = resolveDataChoicesGroupStatus(rows, value, locks);
   const activityStatus = activity
-    ? resolveDataChoicesGroupStatus(ACTIVITY_ROWS, activity.value)
+    ? resolveDataChoicesGroupStatus(DATA_CHOICES_ACTIVITY_ROWS, activity.value)
     : null;
   const rowsPrefix = `${idPrefix}-usage-data`;
 
   const usageGroupRow = (
     <SettingsRowsRow
       dataTestId={`${idPrefix}-group-usage`}
-      label="Help improve the app"
+      label={DATA_CHOICES_COPY.usageLabel}
       description={usageDescription}
       htmlFor={`${idPrefix}-group-usage-switch`}
       control={
         <GroupSwitch
           id={`${idPrefix}-group-usage-switch`}
-          label="Help improve the app"
+          label={DATA_CHOICES_COPY.usageLabel}
           status={usageStatus}
           dataTestId={`${idPrefix}-group-usage-toggle`}
           onToggle={(): void =>
@@ -238,22 +252,25 @@ export function DataChoicesCard<K extends string>({
     activity && activityStatus ? (
       <SettingsRowsRow
         dataTestId={`${idPrefix}-group-activity`}
-        label="Sync activity to your account"
+        label={DATA_CHOICES_COPY.activityLabel}
         description={
           expanded
-            ? 'Secrets are scrubbed and transcripts are encrypted.'
-            : 'Turn this on to use the features below.'
+            ? DATA_CHOICES_COPY.activityDetailHint
+            : DATA_CHOICES_COPY.activityHint
         }
         htmlFor={`${idPrefix}-group-activity-switch`}
         control={
           <GroupSwitch
             id={`${idPrefix}-group-activity-switch`}
-            label="Sync activity to your account"
+            label={DATA_CHOICES_COPY.activityLabel}
             status={activityStatus}
             dataTestId={`${idPrefix}-group-activity-toggle`}
             onToggle={(): void =>
               activity.onChange(
-                toggleDataChoicesGroup(ACTIVITY_ROWS, activity.value),
+                toggleDataChoicesGroup(
+                  DATA_CHOICES_ACTIVITY_ROWS,
+                  activity.value,
+                ),
               )
             }
           />
@@ -283,7 +300,7 @@ export function DataChoicesCard<K extends string>({
     >
       <div className="flex items-center justify-between gap-3">
         <Heading level={2} variant="section" id={headingId}>
-          What you share
+          {DATA_CHOICES_COPY.heading}
         </Heading>
         <Button
           aria-expanded={expanded}
@@ -293,7 +310,7 @@ export function DataChoicesCard<K extends string>({
           variant="link"
           data-settings-control="link"
         >
-          {expanded ? 'Done' : 'Customize'}
+          {expanded ? DATA_CHOICES_COPY.done : DATA_CHOICES_COPY.customize}
         </Button>
       </div>
       <div
@@ -306,7 +323,7 @@ export function DataChoicesCard<K extends string>({
             them into a card per group, each with its per-flow rows. */}
         {expanded ? (
           <>
-            <SettingsRowsGroup ariaLabel="Help improve the app">
+            <SettingsRowsGroup ariaLabel={DATA_CHOICES_COPY.usageLabel}>
               {usageGroupRow}
               <UsageDataRows
                 rows={extraRows ? [...rows, ...extraRows] : rows}
@@ -321,7 +338,7 @@ export function DataChoicesCard<K extends string>({
               />
             </SettingsRowsGroup>
             {activity && activityGroupRow ? (
-              <SettingsRowsGroup ariaLabel="Sync activity to your account">
+              <SettingsRowsGroup ariaLabel={DATA_CHOICES_COPY.activityLabel}>
                 {activityGroupRow}
                 {DATA_SHARING_SCOPE_ORDER.map((scope) => {
                   const switchId = `${idPrefix}-activity-${scope}`;

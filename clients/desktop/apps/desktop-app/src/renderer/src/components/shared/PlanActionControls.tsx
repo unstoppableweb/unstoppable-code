@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
   type JSX,
+  type Ref,
 } from 'react';
 import {
   ActionMenuRowStyle,
@@ -20,9 +21,13 @@ import {
   ChevronDownMediumIcon,
   MoreHorizontalIcon,
   SearchIcon,
-  ShareIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { Tooltip } from '@canopy/ui-shared';
+import {
+  SHARE_ACTION_LABEL,
+  ShareStateGlyph,
+  type ShareActionState,
+} from '@canopy/ui-shared/components';
 
 /**
  * Below this control-row width the labelled Explore/Share buttons stop fitting
@@ -31,6 +36,12 @@ import { Tooltip } from '@canopy/ui-shared';
  * overflowing (see `flex-wrap` on the wrapper).
  */
 const COMPACT_WIDTH = 248;
+
+/** A plan with no share reads Not shared until its state arrives. */
+const SHARE_NOT_SHARED_STATE: ShareActionState = {
+  icon: 'lock',
+  label: 'Not shared',
+};
 
 export interface PlanActionControlsProps {
   onExplore: () => void;
@@ -43,18 +54,25 @@ export interface PlanActionControlsProps {
   /** Hide the Explore button entirely (e.g. when already inside Explore). */
   showExplore?: boolean;
   /**
-   * Open the share flow. When provided, a Share button renders before the
-   * Execute control. The caller owns the label/disabled/busy state machine.
+   * Open (or, while it is open, close) the share panel. When provided, a
+   * Share button renders before the Execute control.
    */
   onShare?: () => void;
-  /** Visible label for the Share button (e.g. `Share`, `Shared`, `Retry share`). */
-  shareLabel?: string;
   /** Tooltip for the Share button (e.g. why it is disabled). */
   shareTitle?: string;
   /** Disable the Share button (e.g. while viewing an old revision). */
   shareDisabled?: boolean;
   /** Reflect an in-flight share so the button cannot be re-triggered. */
   shareBusy?: boolean;
+  /**
+   * The plan's access (CAN-8226). The label is always Share, the glyph
+   * shows the audience, and the tooltip names it.
+   */
+  shareState?: ShareActionState;
+  /** The Share button, for a share panel anchored to it. */
+  shareButtonRef?: Ref<HTMLButtonElement>;
+  /** The share panel the button opens is open. */
+  shareExpanded?: boolean;
   /** Disable execution choices after a plan has already been acted on. */
   executeDisabled?: boolean;
   /** Tooltip for Execute, such as why its choices are disabled. */
@@ -87,10 +105,12 @@ export function PlanActionControls({
   exploreDisabled = false,
   showExplore = true,
   onShare,
-  shareLabel = 'Share',
   shareTitle,
   shareDisabled = false,
   shareBusy = false,
+  shareState = SHARE_NOT_SHARED_STATE,
+  shareButtonRef,
+  shareExpanded = false,
   executeDisabled = false,
   executeTitle,
   executeEmphasis = 'primary',
@@ -160,11 +180,12 @@ export function PlanActionControls({
   }, [executeDisabled, onImplement, closeMenu]);
 
   const handleShare = useCallback((): void => {
-    if (shareDisabled || shareBusy) {
+    // An open panel always closes; only opening waits on the share state.
+    if (!shareExpanded && (shareDisabled || shareBusy)) {
       return;
     }
     onShare?.();
-  }, [onShare, shareBusy, shareDisabled]);
+  }, [onShare, shareBusy, shareDisabled, shareExpanded]);
 
   const showOpen = primaryAction === 'open' && onOpen && openVenue;
 
@@ -243,40 +264,27 @@ export function PlanActionControls({
       )}
 
       {onShare && (
-        <Tooltip
-          label={shareTitle ?? (compact ? shareLabel : undefined)}
-          suppressed={shareTitle === undefined && !compact}
-        >
-          {compact ? (
-            <Button
-              size="compact"
-              variant="secondary"
-              iconOnly
-              aria-label={shareLabel}
-              onClick={handleShare}
-              disabled={shareDisabled || shareBusy}
-              aria-busy={shareBusy}
-              data-testid={`${dataTestIdPrefix}-share`}
-            >
-              <ShareIcon size="sm" />
-            </Button>
-          ) : (
-            <Button
-              size="compact"
-              variant="secondary"
-              onClick={handleShare}
-              disabled={shareDisabled || shareBusy}
-              aria-label={shareLabel}
-              aria-busy={shareBusy}
-              data-testid={`${dataTestIdPrefix}-share`}
-            >
-              <ShareIcon size="sm" />
-              {shareLabel}
-            </Button>
-          )}
+        <Tooltip label={shareTitle ?? shareState.label}>
+          <Button
+            ref={shareButtonRef}
+            size="compact"
+            variant="secondary"
+            iconOnly={compact}
+            onClick={handleShare}
+            disabled={!shareExpanded && (shareDisabled || shareBusy)}
+            aria-label={SHARE_ACTION_LABEL}
+            aria-description={shareState.label}
+            aria-haspopup="dialog"
+            aria-expanded={shareExpanded}
+            aria-busy={shareBusy}
+            data-testid={`${dataTestIdPrefix}-share`}
+            data-share-state={shareState.icon}
+          >
+            <ShareStateGlyph icon={shareState.icon} />
+            {!compact && SHARE_ACTION_LABEL}
+          </Button>
         </Tooltip>
       )}
-
       {/* Copy plan stays in view beside Share, the same shared action as the
           web plan card's; the Execute menu no longer repeats it. */}
       <PlanCopyAction

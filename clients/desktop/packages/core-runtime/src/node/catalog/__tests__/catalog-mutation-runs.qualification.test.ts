@@ -480,3 +480,44 @@ describe('catalog mutation receipts (CAN-4123)', () => {
     }
   });
 });
+
+describe('the launching desktop tag principal (CAN-7201)', () => {
+  it('replays a keyed mutation across a spawned then attached launch, with one owner', async () => {
+    const local = {
+      principalId: 'local-user',
+      clientInstanceId: 'electron-main-catalog',
+      authorityId: 'local',
+      interfaceKind: 'desktop' as const,
+      grants: [],
+    };
+    // A launch that spawned the daemon proves its connections; an attached
+    // launch does not. Both callers keep principal local-user.
+    const spawned = { ...local, dispatchTagPrincipal: 'local-desktop' };
+    const as = (
+      caller: CanopyHandlerContext['caller'],
+      effect: () => Promise<Result>,
+    ): CatalogMutationRequest<Result> => ({
+      ...request(effect),
+      context: { ...context, caller },
+    });
+
+    const first = open();
+    const effect = jest.fn(
+      (): Promise<Result> => Promise.resolve({ value: 'done' }),
+    );
+    const done = await first.runs.run(as(spawned, effect));
+    first.operations.close();
+
+    const second = open();
+    const retry = jest.fn(
+      (): Promise<Result> => Promise.resolve({ value: 'again' }),
+    );
+    await expect(second.runs.run(as(local, retry))).resolves.toEqual(done);
+    expect(effect).toHaveBeenCalledTimes(1);
+    expect(retry).not.toHaveBeenCalled();
+    const { items } = await second.operations.list({ limit: 10 });
+    expect(items.map((operation) => operation.owner)).toEqual([
+      { kind: 'principal', id: 'local-user' },
+    ]);
+  });
+});

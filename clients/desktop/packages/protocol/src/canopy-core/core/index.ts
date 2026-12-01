@@ -117,6 +117,7 @@ export * from './pullRequest/review-publish';
 export * from './workspace/cowork-folder';
 export * from './workspaceRecovery/registry';
 
+export * from './worktree/residue';
 export * from './memory/cloud-consent';
 export * from './organizationTranscripts/operations';
 export * from './sharing/operations';

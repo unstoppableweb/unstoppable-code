@@ -1,8 +1,10 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
+  createWorkspaceReadinessLaunchResolver,
   isLaunchedReadinessFixObsolete,
   launchedReadinessFixKey,
+  readinessLaunchRoute,
   type LaunchedReadinessFixes,
   type WorkspaceReadinessLaunchInventory,
 } from '@/lib/workspaceReadinessLaunches';
@@ -16,20 +18,29 @@ import { useChatStore } from '@/stores/chatStore';
 export function useWorkspaceReadinessMissingChats(
   records: LaunchedReadinessFixes,
 ): readonly string[] {
+  const projects = useProjectsStore((state) => state.projects);
+  const resolver = useMemo(
+    () => createWorkspaceReadinessLaunchResolver(projects),
+    [projects],
+  );
   return useChatStore(
-    useShallow((state) =>
-      Object.values(records)
-        .filter((record) => {
-          const chatKey = `${record.workspaceId}/${record.worktreeId}`;
-          const chat = state.worktreeChats[chatKey];
-          return (
-            chat !== undefined &&
-            hydratedKeys.has(chatKey) &&
-            !chat.tabs.some((tab) => tab.id === record.chatId)
-          );
-        })
-        .map(launchedReadinessFixKey),
-    ),
+    useShallow((state) => {
+      const missing: string[] = [];
+      for (const [storeKey, record] of Object.entries(records)) {
+        const launch = resolver.resolve(record, storeKey);
+        const route = readinessLaunchRoute(launch);
+        const chatKey = `${route.workspaceId}/${route.worktreeId}`;
+        const chat = state.worktreeChats[chatKey];
+        if (
+          chat !== undefined &&
+          hydratedKeys.has(chatKey) &&
+          !chat.tabs.some((tab) => tab.id === record.chatId)
+        ) {
+          missing.push(launch.saved.key);
+        }
+      }
+      return missing;
+    }),
   );
 }
 
@@ -60,10 +71,19 @@ export function reconcileWorkspaceReadinessLaunches(): void {
   const records = Object.values(launches.records);
   if (records.length === 0) return;
   const inventory = currentInventory();
+  const resolver = createWorkspaceReadinessLaunchResolver(inventory.projects);
+  const completeResolver = createWorkspaceReadinessLaunchResolver(
+    inventory.completeProjects ?? inventory.projects,
+  );
   const obsolete = records.filter(
     (record) =>
       !launches.pendingSendKeys[launchedReadinessFixKey(record)] &&
-      isLaunchedReadinessFixObsolete(record, inventory),
+      isLaunchedReadinessFixObsolete(
+        record,
+        inventory,
+        resolver,
+        completeResolver,
+      ),
   );
   if (obsolete.length > 0) launches.removeLaunches(obsolete);
 }

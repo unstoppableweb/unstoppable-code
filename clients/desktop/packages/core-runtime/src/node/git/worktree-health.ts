@@ -5,6 +5,7 @@ import {
   WORKSPACE_ROOT_REPO_NAME,
 } from '@canopy/protocol/ui-labels';
 import { isUnreadablePathError } from '../filesystem/unreadable-path-error';
+import { memberCheckoutDirName } from '../workspace/member-checkouts';
 
 /** A broken repository of a multi-repository worktree, as the host reports it. */
 export interface WorktreeHealthRepoIssue {
@@ -41,10 +42,17 @@ export interface WorktreeHealthPathKind {
   isFile(): boolean;
 }
 
-/** The workspace facts the check needs; `type` is the workspace type. */
+/**
+ * The workspace facts the check needs; `type` is the workspace type. A null
+ * `repoPath` is one the reader could not use; that member shares no checkout.
+ */
 export interface WorktreeHealthWorkspace {
   readonly type: string;
-  readonly repos: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+  readonly repos: ReadonlyArray<{
+    readonly id: string;
+    readonly name: string;
+    readonly repoPath: string | null;
+  }>;
   readonly hasSourceRepository: boolean;
 }
 
@@ -254,13 +262,30 @@ async function collectRepoIssues(
     includedRepoIds === undefined ? null : new Set(includedRepoIds);
   const isExpected = (repoId: string): boolean =>
     !expectedRepoIds || expectedRepoIds.has(repoId);
+  // Members sharing a repository share its checkout at the owner's folder; a
+  // row created before grouping may hold the member's own folder instead.
+  const groupable = workspace.repos.flatMap(({ id, repoPath }) =>
+    repoPath === null ? [] : [{ id, repoPath }],
+  );
+  const checkoutDirOf = (repoId: string): string =>
+    memberCheckoutDirName(groupable, repoId);
+  const expectedCheckoutDirs = new Set(
+    workspace.repos
+      .filter((configured) => isExpected(configured.id))
+      .map((configured) => checkoutDirOf(configured.id)),
+  );
 
   for (const configured of workspace.repos) {
-    if (isExpected(configured.id) && !presentRepoIds.has(configured.id))
+    const checkoutDir = checkoutDirOf(configured.id);
+    if (
+      isExpected(configured.id) &&
+      !presentRepoIds.has(checkoutDir) &&
+      !presentRepoIds.has(configured.id)
+    )
       repoIssues.push({
         repoId: configured.id,
         repoName: configured.name || configured.id,
-        repoPath: join(worktreePath, 'repos', configured.id),
+        repoPath: join(worktreePath, 'repos', checkoutDir),
         code: listingUnreadable ? 'unreadable' : 'missing-repository',
         message: listingUnreadable
           ? 'Repository directory could not be read.'
@@ -271,7 +296,10 @@ async function collectRepoIssues(
   for (const entry of entries) {
     // Explicitly scoped worktrees may carry user-owned payload directories
     // beneath repos/. Only configured, included checkout ids are Git repos.
-    if (entry.repoId === WORKSPACE_ROOT_REPO_ID || !isExpected(entry.repoId))
+    if (
+      entry.repoId === WORKSPACE_ROOT_REPO_ID ||
+      !(isExpected(entry.repoId) || expectedCheckoutDirs.has(entry.repoId))
+    )
       continue;
     const result = await validateRepoPath(sources, entry.repoPath);
     if (!result.ok) repoIssues.push(toRepoIssue(entry, result));

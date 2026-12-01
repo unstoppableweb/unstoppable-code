@@ -125,12 +125,14 @@ export function AccountLabsSection(): JSX.Element {
               errorCopy.actionFailure(caught, { action: 'save your choice' }),
             );
         } finally {
-          if (mounted.current)
-            setPending((current) =>
-              Object.fromEntries(
-                Object.entries(current).filter(([id]) => id !== experimentId),
-              ),
-            );
+          // Never guarded: `mounted` is also false while a kept page is
+          // hidden, and a switch left pending then would still be locked when
+          // the page is shown. The read made then brings its value.
+          setPending((current) =>
+            Object.fromEntries(
+              Object.entries(current).filter(([id]) => id !== experimentId),
+            ),
+          );
         }
       };
       void save();

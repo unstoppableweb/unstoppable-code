@@ -2,6 +2,7 @@
 
 import { ControlButton } from '@canopy/ui-shared/components';
 import { LinkedMemoryRow } from '@canopy/ui-shared/components';
+import type { LocalMemoryScope } from '@canopy/app-core/local-memory';
 import {
   REPLAY_BLOCK_CLASS,
   REPLAY_MASK_CLASS,
@@ -332,7 +333,7 @@ export function rowMenuItems(handlers: {
 export interface MemoryRowProps {
   readonly entry: MemoryEntry;
   /** Which scope the memory is saved in, for hosts and tests to tell apart. */
-  readonly scope: 'user' | 'workspace';
+  readonly scope: LocalMemoryScope['scope'];
   readonly meta: string;
   readonly time: string;
   readonly onOpen: () => void;

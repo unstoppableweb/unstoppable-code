@@ -3,6 +3,18 @@
  * unreachable-only fallback, and awaited restart cleanup over an injected
  * daemon connection. Real daemon hosts are covered by code-graph-conformance.
  */
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
+
+const projectWorktreeId = (id: string): string =>
+  deriveWorktreeUuid('project', id, 'now');
+const mockWorktreeId = projectWorktreeId('task');
+const mockNeverBuiltWorktreeId = projectWorktreeId('never-built');
+const mockOtherWorktreeId = projectWorktreeId('other');
+const mockRememberedWorktreeId = projectWorktreeId('remembered');
+const mockUnreachableWorktreeId = projectWorktreeId('unreachable');
+const mockFailingWorktreeId = projectWorktreeId('failing');
+const mockExitingWorktreeId = projectWorktreeId('exiting');
+
 const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
 jest.mock('../../canopy-runtime/electron-daemon-access', () => ({
   getElectronDaemonConnections: (): unknown => ({
@@ -48,7 +60,7 @@ jest.mock('../../lib/sidebar-items', () => ({
           id: 'project',
           type: 'single-repo',
           name: 'Project',
-          worktrees: [{ id: 'task' }],
+          worktrees: [{ uuid: mockWorktreeId, displayName: 'task' }],
         },
       ],
     }),
@@ -146,7 +158,7 @@ let mockLabs: LabsExperimentsService | undefined;
 const SCOPE = {
   kind: 'worktree' as const,
   workspaceId: 'project',
-  worktreeId: 'task',
+  worktreeId: mockWorktreeId,
   mode: 'verified' as const,
 };
 
@@ -185,7 +197,7 @@ describe('daemon code-graph restart cleanup (CAN-5719)', () => {
         if (platform === 'unknown') throw new Error('unknown host');
         return platform;
       });
-      await drainDaemonCodeGraphWorktree('project', 'never-built');
+      await drainDaemonCodeGraphWorktree('project', mockNeverBuiltWorktreeId);
       expect(mockGet).not.toHaveBeenCalled();
     },
   );
@@ -207,15 +219,16 @@ describe('daemon code-graph restart cleanup (CAN-5719)', () => {
       );
       if (remembered) await buildCodeGraphInDaemon(SCOPE);
       let drained = false;
-      const draining = drainDaemonCodeGraphWorktree('project', 'task').then(
-        () => {
-          drained = true;
-        },
-      );
+      const draining = drainDaemonCodeGraphWorktree(
+        'project',
+        mockWorktreeId,
+      ).then(() => {
+        drained = true;
+      });
       await cancellationStarted;
       expect(instructions.at(-1)).toEqual([
         'worker.codeGraph.builds.cancel',
-        { workspaceId: 'project', worktreeId: 'task' },
+        { workspaceId: 'project', worktreeId: mockWorktreeId },
       ]);
       expect(drained).toBe(false);
       finish();
@@ -236,11 +249,11 @@ describe('daemon code-graph restart cleanup (CAN-5719)', () => {
         generationTimeoutMinutes: 1,
       });
       const { instructions } = daemon(() => Promise.resolve({ canceled: 0 }));
-      await drainDaemonCodeGraphWorktree('project', 'other');
+      await drainDaemonCodeGraphWorktree('project', mockOtherWorktreeId);
       expect(instructions).toEqual([
         [
           'worker.codeGraph.builds.cancel',
-          { workspaceId: 'project', worktreeId: 'other' },
+          { workspaceId: 'project', worktreeId: mockOtherWorktreeId },
         ],
       ]);
     },
@@ -248,15 +261,18 @@ describe('daemon code-graph restart cleanup (CAN-5719)', () => {
 
   it('still drains remembered daemon work on an unsupported host', async () => {
     const { instructions } = daemon(() => Promise.resolve({ canceled: 0 }));
-    await buildCodeGraphInDaemon({ ...SCOPE, worktreeId: 'remembered' });
+    await buildCodeGraphInDaemon({
+      ...SCOPE,
+      worktreeId: mockRememberedWorktreeId,
+    });
     mockPlatform.mockReturnValue('freebsd');
-    await drainDaemonCodeGraphWorktree('project', 'remembered');
+    await drainDaemonCodeGraphWorktree('project', mockRememberedWorktreeId);
     expect(instructions[1]).toEqual([
       'worker.codeGraph.builds.cancel',
-      { workspaceId: 'project', worktreeId: 'remembered' },
+      { workspaceId: 'project', worktreeId: mockRememberedWorktreeId },
     ]);
     mockGet.mockClear();
-    await drainDaemonCodeGraphWorktree('project', 'remembered');
+    await drainDaemonCodeGraphWorktree('project', mockRememberedWorktreeId);
     expect(mockGet).not.toHaveBeenCalled();
   });
 
@@ -265,7 +281,7 @@ describe('daemon code-graph restart cleanup (CAN-5719)', () => {
       markUnreachable(new Error('unreachable'), 'start_failed'),
     );
     await expect(
-      drainDaemonCodeGraphWorktree('project', 'unreachable'),
+      drainDaemonCodeGraphWorktree('project', mockUnreachableWorktreeId),
     ).resolves.toBeUndefined();
     expect(mockWarn).toHaveBeenCalledTimes(1);
   });
@@ -281,18 +297,21 @@ describe('daemon code-graph restart cleanup (CAN-5719)', () => {
         }),
       ),
     );
-    await buildCodeGraphInDaemon({ ...SCOPE, worktreeId: 'failing' });
+    await buildCodeGraphInDaemon({
+      ...SCOPE,
+      worktreeId: mockFailingWorktreeId,
+    });
     await expect(
-      drainDaemonCodeGraphWorktree('project', 'failing'),
+      drainDaemonCodeGraphWorktree('project', mockFailingWorktreeId),
     ).resolves.toBeUndefined();
     expect(mockWarn).toHaveBeenCalledTimes(1);
     mockPlatform.mockReturnValue('freebsd');
     const retry = daemon(() => Promise.resolve({ canceled: 0 }));
-    await drainDaemonCodeGraphWorktree('project', 'failing');
+    await drainDaemonCodeGraphWorktree('project', mockFailingWorktreeId);
     expect(retry.instructions).toEqual([
       [
         'worker.codeGraph.builds.cancel',
-        { workspaceId: 'project', worktreeId: 'failing' },
+        { workspaceId: 'project', worktreeId: mockFailingWorktreeId },
       ],
     ]);
   });
@@ -310,7 +329,7 @@ describe('daemon code-graph restart cleanup (CAN-5719)', () => {
       },
     });
     const failure = await queryCodeGraphInDaemon({
-      scope: { workspaceId: 'project', worktreeId: 'task' },
+      scope: { workspaceId: 'project', worktreeId: mockWorktreeId },
       queryKind: 'ui-summary',
       read: { kind: 'summary' },
     }).catch((error: unknown) => error);
@@ -328,7 +347,7 @@ describe('daemon code-graph restart cleanup (CAN-5719)', () => {
       },
     });
     const failure = await queryCodeGraphInDaemon({
-      scope: { workspaceId: 'project', worktreeId: 'task' },
+      scope: { workspaceId: 'project', worktreeId: mockWorktreeId },
       queryKind: 'ui-summary',
       read: { kind: 'summary' },
     }).catch((error: unknown) => error);
@@ -367,7 +386,7 @@ function labs(
 }
 
 const SUMMARY = {
-  scope: { workspaceId: 'project', worktreeId: 'task' },
+  scope: { workspaceId: 'project', worktreeId: mockWorktreeId },
   queryKind: 'ui-summary',
   read: { kind: 'summary' },
 } as const;
@@ -951,7 +970,7 @@ describe('default code-graph dispatcher route (CAN-5719)', () => {
       await reconcileCodeGraphAvailability();
       expect(cancels).toContainEqual({
         workspaceId: 'project',
-        worktreeId: 'task',
+        worktreeId: mockWorktreeId,
       });
       expect(cancels).toContainEqual({
         workspaceId: 'project',
@@ -1045,7 +1064,7 @@ describe('default code-graph dispatcher route (CAN-5719)', () => {
         typeof params === 'object' &&
         params !== null &&
         'worktreeId' in params &&
-        params.worktreeId === 'task';
+        params.worktreeId === mockWorktreeId;
       const cancels: unknown[] = [];
       let finishCancel: (() => void) | undefined;
       mockGet.mockResolvedValue({
@@ -1065,7 +1084,11 @@ describe('default code-graph dispatcher route (CAN-5719)', () => {
         },
       });
       queueView([
-        { graphScope: 'worktree', workspaceId: 'project', worktreeId: 'task' },
+        {
+          graphScope: 'worktree',
+          workspaceId: 'project',
+          worktreeId: mockWorktreeId,
+        },
       ]);
       mockFeatureEnabled.mockReturnValue(false);
       const reconciling = reconcileCodeGraphAvailability();
@@ -1083,7 +1106,7 @@ describe('default code-graph dispatcher route (CAN-5719)', () => {
       await reconcileCodeGraphAvailability();
       expect(cancels).toContainEqual({
         workspaceId: 'project',
-        worktreeId: 'task',
+        worktreeId: mockWorktreeId,
       });
     });
 
@@ -1195,16 +1218,17 @@ describe('cleanup across answered-but-still-exiting graph hosts (CAN-5683)', () 
         expect(fingerprintHost.exited).toBe(false);
         expect(buildHost.exited).toBe(false);
         let cleanupContinued = false;
-        const cleanup = drainDaemonCodeGraphWorktree('project', 'exiting').then(
-          () => {
-            cleanupContinued = true;
-          },
-        );
+        const cleanup = drainDaemonCodeGraphWorktree(
+          'project',
+          mockExitingWorktreeId,
+        ).then(() => {
+          cleanupContinued = true;
+        });
         await flushMicrotasks();
         expect(instructions).toEqual([
           [
             'worker.codeGraph.builds.cancel',
-            { workspaceId: 'project', worktreeId: 'exiting' },
+            { workspaceId: 'project', worktreeId: mockExitingWorktreeId },
           ],
         ]);
         // Both kills must land together, not leave the writer running behind

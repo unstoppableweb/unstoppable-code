@@ -2,19 +2,25 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { BRAND } from '@canopy/brand/current';
 import {
   projectWorkflowTrigger,
+  readWorkflowAsksFor,
   runContextRoots,
   setManualEntries,
+  setWorkflowAsksFor,
   type WorkflowManualEntry,
 } from '@canopy/pipeline-interop/workflow-designer-trigger';
 import {
   WORKFLOW_DESIGNER_ENTRY_LABELS,
   workflowTriggerRefusalMessage,
+  type WorkflowDesignerStepFilter,
   type WorkflowDesignerTriggerCard,
+  type TriggerAsksForModel,
+  type TriggerAsksForTarget,
   type WorkflowTriggerPanelProps,
 } from '@canopy/ui-app/workflows';
 import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
 import type { UsePipelineEditorReturn } from '../../hooks/usePipelineEditor';
 import type { DesignerTriggerHost } from './PipelineEditorBody';
+import { resolvePipelineModelAliasLenient } from '@canopy/pipeline-interop/normalize-pipeline';
 
 /** The names the executor reads `event_name` under, for this brand. */
 const ROOTS = runContextRoots(BRAND.internalName);
@@ -25,6 +31,18 @@ export interface DesignerTrigger {
   readonly close: () => void;
   readonly card: WorkflowDesignerTriggerCard | undefined;
   readonly panel: WorkflowTriggerPanelProps | undefined;
+  /** Manual's Asks for, edited in the panel (CAN-7836 phase 07). */
+  readonly asksFor:
+    | {
+        readonly model: TriggerAsksForModel;
+        readonly onChange: (
+          target: TriggerAsksForTarget,
+          inputs: Readonly<Record<string, unknown>> | undefined,
+        ) => void;
+        readonly readonly: boolean;
+        readonly resolveModelChoice: (choice: string) => string | null;
+      }
+    | undefined;
 }
 
 type ScheduleKind = 'schedule' | 'once';
@@ -35,6 +53,18 @@ type ScheduleKind = 'schedule' | 'once';
  * the host adds them; one chosen before the person saves opens after their
  * own save, never by saving for them.
  */
+/** How `resolvePipelineModelAlias` tells an alias from a model name. */
+const MODEL_ALIAS = /^\$[a-z][a-z0-9-]*$/;
+
+/**
+ * A `model` input's choice as `normalizePipeline` reads it: a known alias as
+ * its model, null for an alias it refuses, anything else as written.
+ */
+function resolveModelChoice(choice: string): string | null {
+  const model = resolvePipelineModelAliasLenient(choice);
+  return model === choice && MODEL_ALIAS.test(choice) ? null : model;
+}
+
 export function useDesignerTrigger(
   editor: UsePipelineEditorReturn,
   host: DesignerTriggerHost | undefined,
@@ -136,8 +166,14 @@ export function useDesignerTrigger(
     setError(null);
   }, []);
 
-  if (!trigger)
-    return { open: false, close, card: undefined, panel: undefined };
+  if (!trigger || !pipeline)
+    return {
+      open: false,
+      close,
+      card: undefined,
+      panel: undefined,
+      asksFor: undefined,
+    };
 
   const entryTitle = [
     ...trigger.entries.map((entry) => WORKFLOW_DESIGNER_ENTRY_LABELS[entry]),
@@ -151,6 +187,14 @@ export function useDesignerTrigger(
       : pipelineInfo === null
         ? 'Choose a trigger'
         : entryTitle;
+  const stepFilters = new Map<string, WorkflowDesignerStepFilter>();
+  for (const set of trigger.entrySets) {
+    if (set.stepIndex === undefined) continue;
+    stepFilters.set(`step:${set.jobId}:${String(set.stepIndex)}`, {
+      entries: set.entries,
+      ...(set.rest !== undefined ? { rest: set.rest } : {}),
+    });
+  }
   const card: WorkflowDesignerTriggerCard = {
     title,
     ...(schedules.length > 0
@@ -165,6 +209,7 @@ export function useDesignerTrigger(
     onSelect: select,
     onDismiss: close,
     stepEntries: trigger.stepEntries,
+    stepFilters,
   };
   const blockedReason = !runsByHand
     ? 'Turn on Run first: schedules start the workflow as a run.'
@@ -189,6 +234,31 @@ export function useDesignerTrigger(
           },
         }
       : {}),
+    ...(host?.editingSchedule ? { editingSchedule: host.editingSchedule } : {}),
   };
-  return { open, close, card, panel };
+  const asks = readWorkflowAsksFor(pipeline);
+  const asksFor = {
+    model:
+      asks.kind === 'held'
+        ? {
+            kind: 'held' as const,
+            // Settings writes `on.dispatch.inputs`, which would replace
+            // these rather than change them: only YAML can move them.
+            reason:
+              'Run asks for inputs listed at the top of this workflow’s YAML. To change them here, move them under on.dispatch.inputs in YAML.',
+          }
+        : asks,
+    readonly,
+    resolveModelChoice,
+    // Only `on:` changes, through `setTriggerInputDefs`; the entries the
+    // inputs belong to keep their own guard (`entry-inputs`).
+    onChange: (
+      target: TriggerAsksForTarget,
+      inputs: Readonly<Record<string, unknown>> | undefined,
+    ): void => {
+      const next = setWorkflowAsksFor(pipeline, target, inputs);
+      if (next !== pipeline) replaceEntirePipeline(next);
+    },
+  };
+  return { open, close, card, panel, asksFor };
 }

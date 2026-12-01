@@ -8,8 +8,9 @@ import { searchFlagIsSet, teamPagePropsFromData } from './team-page-props';
 
 /**
  * `/organization/[orgId]`: the organization's activity feed, the primary
- * view. `?joined=1` (set by the invite accept route after a redemption)
- * confirms the join instead of leaving the viewer to infer it.
+ * view. `?joined=1` confirms a join instead of leaving the viewer to infer
+ * it. The page still honors it, but the web invite accept route no longer
+ * sets it: a redemption now lands on `/chat` (CAN-8240).
  */
 export function OrganizationFeedPage({
   page,

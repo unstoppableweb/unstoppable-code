@@ -13,7 +13,8 @@ const OPERATION_NAME = 'canopy.share_dialog';
  * never led to a dialog records nothing.
  */
 export function trackShareDialogOpen(
-  resourceKind: 'skill' | 'plugin' | 'pipeline',
+  // `artifact` carries no title, path or content (CAN-8018).
+  resourceKind: 'skill' | 'plugin' | 'pipeline' | 'artifact',
   source: ShareRequestSource,
 ): void {
   const context = { resource_kind: resourceKind, source };

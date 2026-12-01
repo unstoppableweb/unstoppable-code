@@ -373,10 +373,12 @@ export async function readCodexPlugin(
 
 export async function installCodexPlugin(
   params: PluginInstallParams,
+  validateCurrent?: () => Promise<void>,
 ): Promise<PluginInstallResponse> {
-  return withConnection((connection) =>
-    connection.request('plugin/install', params),
-  );
+  return withConnection(async (connection) => {
+    await validateCurrent?.();
+    return connection.request('plugin/install', params);
+  });
 }
 
 /** plugin/read describes the marketplace, not the installed revision.
@@ -528,10 +530,14 @@ export async function refreshCuratedCodexPlugins(
   return refreshed;
 }
 
-export async function uninstallCodexPlugin(pluginId: string): Promise<void> {
-  await withConnection((connection) =>
-    connection.request('plugin/uninstall', { pluginId }),
-  );
+export async function uninstallCodexPlugin(
+  pluginId: string,
+  validateCurrent?: () => Promise<void>,
+): Promise<void> {
+  await withConnection(async (connection) => {
+    await validateCurrent?.();
+    return connection.request('plugin/uninstall', { pluginId });
+  });
 }
 
 function sourceKind(source: PluginSource): PluginSource['type'] {

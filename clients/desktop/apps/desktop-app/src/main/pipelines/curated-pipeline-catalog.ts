@@ -1,3 +1,9 @@
+import {
+  HOST_WORKFLOW_INSTALL_AUTHOR,
+  withWorkflowInstallAuthor,
+  workflowInstallEvent,
+} from './workflow-install-provenance';
+import type { WorkflowProvenanceVia } from '@canopy/protocol/pipelines';
 import { createHash, randomUUID } from 'node:crypto';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import type { PipelineDefinitionRemote } from '@canopy/core-runtime/node/pipeline';
@@ -475,7 +481,13 @@ export async function readCuratedPipelineRemote(
             throw error;
           }
         }
-        await intent.finish();
+        await intent.finish([
+          {
+            definitionId: result.data.id,
+            revision: result.data.revision,
+            event: workflowInstallEvent(true, result.data.updatedAt),
+          },
+        ]);
       } catch (error) {
         await intent.rollBack().catch((rollbackError: unknown) => {
           logMainProcessWarn(
@@ -511,6 +523,7 @@ export async function readCuratedPipelineRemote(
  */
 export async function importCuratedPipeline(
   input: ImportCuratedPipelineRequest,
+  via: WorkflowProvenanceVia = 'desktop',
 ): Promise<PipelineInfo> {
   if (
     !record(input) ||
@@ -537,12 +550,16 @@ export async function importCuratedPipeline(
         () => undefined,
       );
     try {
-      imported = await importRemotePipeline({
-        remoteDefinitionId: `curated:${key}`,
-        expectedRemoteVersion: expectedContentHash,
-        nameOverride: null,
-        owner,
-      });
+      imported = await withWorkflowInstallAuthor(
+        { ...HOST_WORKFLOW_INSTALL_AUTHOR, via },
+        () =>
+          importRemotePipeline({
+            remoteDefinitionId: `curated:${key}`,
+            expectedRemoteVersion: expectedContentHash,
+            nameOverride: null,
+            owner,
+          }),
+      );
     } catch (error) {
       throw curatedImportError(error);
     }

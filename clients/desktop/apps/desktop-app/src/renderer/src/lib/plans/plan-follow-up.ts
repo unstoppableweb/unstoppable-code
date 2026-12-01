@@ -110,6 +110,8 @@ async function implementLinkedPlan(
       text: buildImplementPlanMessage(plan.content),
       trackedPlanImplementation: attempt,
     },
+    // The thrown refusal below is this follow-up's own report.
+    { callerReportsFailure: true },
   );
   if (disposition !== 'accepted') {
     throw new Error(OWNING_CHAT_SEND_REJECTED_MESSAGE);

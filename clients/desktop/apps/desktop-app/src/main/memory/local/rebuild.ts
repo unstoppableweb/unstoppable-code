@@ -1,11 +1,4 @@
-import {
-  access,
-  lstat,
-  readFile,
-  readdir,
-  stat,
-  unlink,
-} from 'node:fs/promises';
+import { access, lstat, readdir, stat, unlink } from 'node:fs/promises';
 import { basename, isAbsolute, join } from 'node:path';
 import type { LocalMemoryScopeRequest } from '@canopy/desktop-shared/types';
 import {
@@ -33,6 +26,8 @@ import {
   ensureOwnerOnlyMemoryDir,
   isMemoryMarkdownFileName,
   moveWithoutReplacing,
+  readMemoryText,
+  assertMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
 import { memoryNoteId } from '@canopy/memory-store/note-identity';
 
@@ -91,7 +86,11 @@ async function exists(filePath: string): Promise<boolean> {
   }
 }
 
-async function listMarkdownFiles(directory: string): Promise<string[]> {
+async function listMarkdownFiles(
+  scopeDir: string,
+  directory: string,
+): Promise<string[]> {
+  await assertMemoryAccessContained(scopeDir, directory);
   try {
     const entries = await readdir(directory, { withFileTypes: true });
     return entries
@@ -130,12 +129,17 @@ export async function listMemoryReplacementFiles(
     'imported',
     `imported/${ARCHIVE_DIRNAME}`,
   ])
-    for (const name of await listMarkdownFiles(join(scopeDir, folder)))
+    for (const name of await listMarkdownFiles(
+      scopeDir,
+      join(scopeDir, folder),
+    ))
       fileKeys.push(`${folder}/${name}`);
   const files: MemoryReplacementFile[] = [];
   for (const fileKey of fileKeys.sort()) {
     try {
-      const entry = await lstat(join(scopeDir, fileKey));
+      const path = join(scopeDir, fileKey);
+      await assertMemoryAccessContained(scopeDir, path);
+      const entry = await lstat(path);
       if (entry.isFile())
         files.push({
           fileKey,
@@ -180,7 +184,7 @@ async function restoreArchivedInboxNotes(
   const inboxDir = join(scopeDir, 'inbox');
   const archiveDir = join(inboxDir, ARCHIVE_DIRNAME);
   const duplicates = new Set<string>();
-  const archived = (await listMarkdownFiles(archiveDir)).filter(
+  const archived = (await listMarkdownFiles(scopeDir, archiveDir)).filter(
     (name) => !name.startsWith(PRUNED_TOPIC_ARCHIVE_PREFIX),
   );
   if (archived.length === 0) return duplicates;
@@ -199,10 +203,10 @@ async function restoreArchivedInboxNotes(
         if (!isNodeError(error, 'EEXIST')) throw error;
       }
       const [archivedText, pendingText] = await Promise.all([
-        readFile(source, 'utf8'),
-        readFile(destination, 'utf8'),
+        readMemoryText(source, scopeDir),
+        readMemoryText(destination, scopeDir),
       ]);
-      if (archivedText === pendingText) {
+      if (archivedText !== null && archivedText === pendingText) {
         if (memoryNoteId(archivedText) === null) {
           duplicates.add(filename);
           break;
@@ -338,11 +342,12 @@ export async function planConsolidatedSourceRestore(
   scopeDir: string,
 ): Promise<SourceRestorePlan> {
   // Listing both archives first also proves they are readable.
-  await listMarkdownFiles(join(scopeDir, 'inbox', ARCHIVE_DIRNAME));
+  await listMarkdownFiles(scopeDir, join(scopeDir, 'inbox', ARCHIVE_DIRNAME));
   const archived = await listMarkdownFiles(
+    scopeDir,
     join(scopeDir, 'imported', ARCHIVE_DIRNAME),
   );
-  const staged = await listMarkdownFiles(join(scopeDir, 'imported'));
+  const staged = await listMarkdownFiles(scopeDir, join(scopeDir, 'imported'));
   const ledger = await inspectImportState(scopeDir);
   if (unmappedImportFileCount(ledger, staged, archived) > 0) {
     return { ok: false, reason: unmappedImportsReason(ledger) };
@@ -604,7 +609,7 @@ export async function consolidatedSourcesFullyRestored(
   restored: RestoredSourcesHandle,
 ): Promise<boolean> {
   const archivedNotes = (
-    await listMarkdownFiles(join(scopeDir, 'inbox', ARCHIVE_DIRNAME))
+    await listMarkdownFiles(scopeDir, join(scopeDir, 'inbox', ARCHIVE_DIRNAME))
   ).filter((name) => !name.startsWith(PRUNED_TOPIC_ARCHIVE_PREFIX));
   if (archivedNotes.some((name) => !restored.duplicateInboxNotes.has(name))) {
     return false;
@@ -627,7 +632,11 @@ interface FileIdentity {
   ino: bigint;
 }
 
-async function fileIdentity(filePath: string): Promise<FileIdentity | null> {
+async function fileIdentity(
+  scopeDir: string,
+  filePath: string,
+): Promise<FileIdentity | null> {
+  await assertMemoryAccessContained(scopeDir, filePath);
   try {
     const info = await stat(filePath, { bigint: true });
     return info.isFile() ? { dev: info.dev, ino: info.ino } : null;
@@ -637,10 +646,13 @@ async function fileIdentity(filePath: string): Promise<FileIdentity | null> {
   }
 }
 
-async function archiveIdentities(directory: string): Promise<FileIdentity[]> {
+async function archiveIdentities(
+  scopeDir: string,
+  directory: string,
+): Promise<FileIdentity[]> {
   const identities: FileIdentity[] = [];
-  for (const name of await listMarkdownFiles(directory)) {
-    const identity = await fileIdentity(join(directory, name));
+  for (const name of await listMarkdownFiles(scopeDir, directory)) {
+    const identity = await fileIdentity(scopeDir, join(directory, name));
     if (identity !== null) identities.push(identity);
   }
   return identities;
@@ -719,13 +731,13 @@ export async function trackRebuildSources(
   const tracked = new Map<string, TrackedSource>();
   for (const name of await listPendingInboxNotes(scopeDir)) {
     tracked.set(`inbox/${name}`, {
-      identity: await fileIdentity(join(scopeDir, 'inbox', name)),
+      identity: await fileIdentity(scopeDir, join(scopeDir, 'inbox', name)),
       initialStamp: undefined,
     });
   }
   for (const fileKey of Array.from(rebuilding)) {
     tracked.set(fileKey, {
-      identity: await fileIdentity(join(scopeDir, fileKey)),
+      identity: await fileIdentity(scopeDir, join(scopeDir, fileKey)),
       initialStamp: consolidationStamp(ledgerAtStart, fileKey),
     });
   }
@@ -745,6 +757,7 @@ export async function trackRebuildSources(
       const known = archives.get(folder);
       if (known !== undefined) return known;
       const identities = await archiveIdentities(
+        scopeDir,
         join(scopeDir, folder, ARCHIVE_DIRNAME),
       );
       archives.set(folder, identities);
@@ -770,7 +783,7 @@ export async function trackRebuildSources(
     let unresolved = 0;
     for (const [fileKey, source] of Array.from(tracked)) {
       if (present.has(fileKey)) {
-        const identity = await fileIdentity(join(scopeDir, fileKey));
+        const identity = await fileIdentity(scopeDir, join(scopeDir, fileKey));
         if (identity !== null) {
           source.identity = identity;
           continue;
@@ -847,12 +860,7 @@ export async function clearConsolidatedMemory(
   guard: LocalMemoryWriteGuard,
 ): Promise<void> {
   const indexPath = join(scopeDir, 'MEMORY.md');
-  let memoryMd = '';
-  try {
-    memoryMd = await readFile(indexPath, 'utf8');
-  } catch (error) {
-    if (!isNodeError(error, 'ENOENT')) throw error;
-  }
+  const memoryMd = (await readMemoryText(indexPath, scopeDir)) ?? '';
   const topics = await listTopicFilenames(scopeDir);
   const profileKept = topics.some(isChatHistoryProfileTopic);
   const profileLine = profileKept

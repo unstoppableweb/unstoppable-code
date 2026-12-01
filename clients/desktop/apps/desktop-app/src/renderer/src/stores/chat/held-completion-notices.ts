@@ -12,6 +12,7 @@ import {
 } from './notifications';
 import { chatHasCloseBlockingWork } from './slices/revisioned';
 import { chatStoreApi } from './store-ref';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 import {
   subscribeChatDelegatesSettled,
   type ChatDelegationTarget,
@@ -87,6 +88,14 @@ function forget(key: string): void {
   stopListening?.();
   stopListening = undefined;
 }
+
+// A held notice quotes a paired chat's reply: it goes with the computer's
+// access, before its settle timer can show it (CAN-8042).
+registerPairedTeardown('held completion notices', (drops) => {
+  for (const [key, notice] of heldNotices)
+    if (drops(notice.toast?.projectId ?? notice.pings[0]?.projectId))
+      forget(key);
+});
 
 function listenForSettledWork(): void {
   if (stopListening) return;

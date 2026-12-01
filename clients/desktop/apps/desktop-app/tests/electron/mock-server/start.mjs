@@ -20,6 +20,7 @@ import { handleLinearRequest } from './routes/linear.mjs';
 import { handleAuthUsageRequest } from './routes/authUsage.mjs';
 import { handleSharedContainersRequest } from './routes/shared-containers.mjs';
 import { handleSharedPlansRequest } from './routes/shared-plans.mjs';
+import { handleSharedArtifactsRequest } from './routes/shared-artifacts.mjs';
 import { handleCloudProjectsRequest } from './routes/cloud-projects.mjs';
 import { handleHostedSettingsRequest } from './routes/hosted-settings.mjs';
 import { handleMemorySyncRequest } from './routes/memory-sync.mjs';
@@ -165,6 +166,12 @@ async function handleRequest(request, response) {
   // `/__mock/shared-plans/*` control routes, so they run before the cloud
   // surface and the control plane's `/__mock/*` catch-all.
   if (await handleSharedPlansRequest(request, response, url)) {
+    return;
+  }
+  // Shared artifacts own `/api/v1/shared-artifacts/*` and
+  // `/__mock/shared-artifacts/*` (CAN-8231), before the control plane's
+  // catch-all.
+  if (await handleSharedArtifactsRequest(request, response, url)) {
     return;
   }
   // Personal cloud project identity serves keys with a `cloudProjects` slice;

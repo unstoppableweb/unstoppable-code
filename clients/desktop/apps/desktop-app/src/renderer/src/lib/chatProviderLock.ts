@@ -10,7 +10,11 @@ import {
   inferLegacyExecutionHarness,
   isTerminalBackedInterfaceMode,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_PROJECT_ID,
+  BOT_PRIMARY_SCOPE_ID,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
 import { getProviderLabel } from '@/lib/providerLabels';
 import type { ChatTab } from '@/stores/chat/types';
 
@@ -145,6 +149,39 @@ export interface ContinuableTabLike extends TabLike {
    * in explicitly.
    */
   hasUnansweredQuestion?: boolean;
+  /** The Bot Primary mirror main writes on the tab (`ChatTab.role`). */
+  role?: 'primary';
+}
+
+/**
+ * Where a continue starts, for its one Bot exception: the chat's worktree and
+ * whether the Bots experiment is on.
+ */
+export interface BotPrimaryHandoffScope {
+  worktreeId: string | undefined;
+  botsEnabled: boolean;
+}
+
+/**
+ * Whether `tab` is the current Primary of a custom Bot while Bots is on, the
+ * only Bot chat whose cross-harness continue is a handoff (BOTS-24): main makes
+ * the new chat the Primary. Mirrors main's `readPrimaryHandoffClaim`, which
+ * stays the authority and refuses a moved Primary, a running turn or new
+ * messages. The Orchestrator and every other Bot chat stay refused.
+ */
+function isBotPrimaryHandoffSource(
+  tab: ContinuableTabLike,
+  projectId: string | undefined,
+  scope: BotPrimaryHandoffScope | undefined,
+): boolean {
+  return (
+    scope?.botsEnabled === true &&
+    scope.worktreeId === BOT_PRIMARY_SCOPE_ID &&
+    tab.role === 'primary' &&
+    projectId !== undefined &&
+    projectId !== APP_ADVISOR_PROJECT_ID &&
+    isBotProjectId(projectId)
+  );
 }
 
 /**
@@ -159,12 +196,14 @@ export function canContinueOnOtherHarness(
   tab: ContinuableTabLike | undefined,
   targetProvider: AgentProviderType,
   projectId: string | undefined,
+  botPrimaryScope?: BotPrimaryHandoffScope,
 ): ContinueOnOtherHarnessCheck {
   return checkProviderChange(
     tab,
     targetProvider,
     projectId,
     isContinuableHarnessPair,
+    botPrimaryScope,
   );
 }
 
@@ -195,6 +234,7 @@ function checkProviderChange(
     lockedProvider: AgentProviderType,
     rowProvider: AgentProviderType,
   ) => boolean,
+  botPrimaryScope?: BotPrimaryHandoffScope,
 ): ContinueOnOtherHarnessCheck {
   if (!tab || tab.kind === 'file') {
     return {
@@ -216,7 +256,9 @@ function checkProviderChange(
   }
   if (
     !pairAllowed(sourceProvider, targetProvider) ||
-    (projectId !== undefined && isBotProjectId(projectId)) ||
+    (projectId !== undefined &&
+      isBotProjectId(projectId) &&
+      !isBotPrimaryHandoffSource(tab, projectId, botPrimaryScope)) ||
     isTerminalBackedInterfaceMode(tab.interfaceMode)
   ) {
     return {

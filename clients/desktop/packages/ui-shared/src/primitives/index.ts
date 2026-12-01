@@ -39,6 +39,8 @@ export * from './NestedMenuFlyout';
 
 // Feedback
 export * from './Notice';
+export * from './composer-notice-order';
+export * from './composer-notice-slot';
 export * from './Progress';
 export * from './Skeleton';
 export * from './LoadingSpinner';

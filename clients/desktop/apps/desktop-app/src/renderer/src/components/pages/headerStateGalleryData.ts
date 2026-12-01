@@ -250,7 +250,8 @@ export function buildDemoProject(
     collapsed: false,
     order: 0,
     worktrees: states.map((state) => ({
-      id: state.id,
+      uuid: state.id,
+      displayName: state.title,
       branchName: state.branchName,
       createdAt: '2026-08-19T12:00:00.000Z',
     })),

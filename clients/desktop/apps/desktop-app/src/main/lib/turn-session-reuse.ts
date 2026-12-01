@@ -1,10 +1,12 @@
-import type {
-  ChatQueueTarget,
-  ChatSendMessageRequest,
-  SettingsHeldChange,
+import {
+  isAgentModel,
+  type ChatQueueTarget,
+  type ChatSendMessageRequest,
+  type SettingsHeldChange,
 } from '@canopy/desktop-shared/types';
 import { orderedSettingsHeldChanges } from '@canopy/protocol/remote-control/shell';
 import {
+  buildSessionKey,
   chatHasNativeBackgroundWork,
   canPreserveSessionCapabilitySnapshot,
   canReuseSession,
@@ -12,6 +14,7 @@ import {
   getSessionChangedOptions,
   getSessionRecreateReasons,
   getSessionTurnSettings,
+  updateSessionModel,
   type SessionRecreateReason,
   type SessionTurnSettings,
 } from '../agents/session-manager';
@@ -219,6 +222,27 @@ export function applyLiveSessionSettings<T extends ChatSendMessageRequest>(
 }
 
 /**
+ * Whether a refused ordinary send may run on the live session's captured
+ * settings: only when its Plan and proposal restrictions match the live
+ * session, so the fallback never runs a restricted request more broadly.
+ */
+export function liveSettingsKeepRestrictions(
+  request: ChatSendMessageRequest,
+): boolean {
+  const live = getSessionTurnSettings(
+    request.projectId,
+    request.worktreeId,
+    request.chatId,
+  );
+  return (
+    live !== undefined &&
+    (request.planMode === true) === (live.planMode === true) &&
+    (request.codexProposalMode === 'required') ===
+      (live.codexProposalMode === 'required')
+  );
+}
+
+/**
  * The live session's user-editable settings, without approval: approval
  * always follows the live approval registry and is never held.
  */
@@ -237,4 +261,34 @@ export function liveSessionSettingsOverlay(
   delete overlay.approvalMode;
   delete overlay.sessionApprovalRules;
   return overlay;
+}
+
+/**
+ * Moves the chat's live session to the request's model in place, as the
+ * model picker does for an idle session, so a send that runs on the live
+ * session's settings still runs on the model the person chose. Only a model
+ * change within the live provider and harness qualifies; Agent models need a
+ * new session and keep the live model. Returns whether the model changed.
+ */
+export async function applyRequestModelToLiveSession(
+  request: ChatSendMessageRequest,
+): Promise<boolean> {
+  const { projectId, worktreeId, chatId, model } = request;
+  const live = getSessionTurnSettings(projectId, worktreeId, chatId);
+  const session = getSession(projectId, worktreeId, chatId);
+  if (
+    !live?.model ||
+    !session ||
+    !model ||
+    model === live.model ||
+    isAgentModel(model) ||
+    isAgentModel(live.model) ||
+    (request.providerType ?? live.providerType) !== live.providerType ||
+    (request.executionHarness ?? live.executionHarness) !==
+      live.executionHarness
+  )
+    return false;
+  await session.setModel(model);
+  updateSessionModel(buildSessionKey(projectId, worktreeId, chatId), model);
+  return true;
 }

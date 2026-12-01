@@ -128,6 +128,10 @@ import { CloudSandboxStatusLine } from '@canopy/ui-app/cloud-sandbox-status';
 import { useCloudWorktreeSandboxState } from '@/stores/chat/web-core/sandbox-states';
 import { useCloudFilesWake } from './cloud-files-wake';
 import { useBusyChatIds } from '@/lib/panels/busy-chat-panels';
+import {
+  requestShare,
+  useShareHostAvailable,
+} from '@/stores/shareRequestStore';
 
 const EMPTY_EXPANDED_PATHS = new Set<string>();
 const DRAG_AUTO_EXPAND_DELAY_MS = 500;
@@ -2901,6 +2905,37 @@ export function FilesTreeTab({
     [projectId, worktreeId],
   );
 
+  // Share a file as an artifact (CAN-8219) or a folder as a site
+  // (CAN-8079), titled by its name. The dialog prefers an HTML page's
+  // `<title>` for a new artifact.
+  const shareHostAvailable = useShareHostAvailable();
+  const handleShareAsArtifact = useCallback(
+    (target: FileTreeActionTarget): void => {
+      if (!projectId || !worktreeId) return;
+      const ownerDocument = hostRef.current?.ownerDocument;
+      requestShare(
+        {
+          kind: 'artifact',
+          source: {
+            type: target.kind === 'file' ? 'workspaceFile' : 'workspaceFolder',
+            projectId,
+            worktreeId,
+            fileRootLocalId: target.node.root.repoId,
+            relativePath: target.node.relativePath,
+          },
+          title: target.node.name,
+        },
+        {
+          source: 'file_tree',
+          ...(ownerDocument && ownerDocument !== document
+            ? { ownerDocument }
+            : {}),
+        },
+      );
+    },
+    [projectId, worktreeId],
+  );
+
   const focusVisibleRow = useCallback(
     (currentId: string, offset: number): void => {
       const ids = visibleRowIds();
@@ -3852,6 +3887,9 @@ export function FilesTreeTab({
           onOpenInApp={handleOpenInApp}
           canPaste={clipboard !== null}
           localFiles={localFiles}
+          {...(shareHostAvailable
+            ? { onShareAsArtifact: handleShareAsArtifact }
+            : {})}
           canMention={chatFileMentions === true}
           startPageState={((): FileTreeActionMenuProps['startPageState'] => {
             if (

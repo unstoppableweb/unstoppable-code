@@ -1,5 +1,6 @@
 // Chat-event application to tabs: turn timers, tool-use closing, terminal
 // field cleanup, and App Advisor mirror tab transforms.
+import { applyBotSilentTurnStamp } from '@canopy/agent-transcript/lib/bot-silence';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { appendSentAsMessageFallbackMarker } from '@canopy/desktop-shared/lib/ask-user-answers';
 import {
@@ -57,6 +58,15 @@ function getPersistedPromptMessages(
       typeof message.timestamp === 'number' &&
       Array.isArray(message.blocks),
   );
+}
+
+/** Marks a Bot's silent reply from its root terminal event's stamp (BOTS-05). */
+function withBotSilentTurnStamp(
+  tab: ChatTab,
+  data: Record<string, unknown>,
+): ChatTab {
+  const messages = applyBotSilentTurnStamp(tab.messages, data);
+  return messages === tab.messages ? tab : { ...tab, messages };
 }
 
 function mergePersistedPromptMessages(
@@ -171,9 +181,12 @@ export function applyTabEvent(
         childToolLiveness: { kind: 'unknown' },
       },
     );
-    return reduced === tabWithPersistedPromptMessages
-      ? tabWithPersistedPromptMessages
-      : { ...tabWithPersistedPromptMessages, ...reduced };
+    return withBotSilentTurnStamp(
+      reduced === tabWithPersistedPromptMessages
+        ? tabWithPersistedPromptMessages
+        : { ...tabWithPersistedPromptMessages, ...reduced },
+      data,
+    );
   }
 
   const reduced = applyClaudeTranscriptEvent(
@@ -186,10 +199,12 @@ export function applyTabEvent(
       childToolLiveness: { kind: 'unknown' },
     },
   );
-  const applied =
+  const applied = withBotSilentTurnStamp(
     reduced === tabWithPersistedPromptMessages
       ? tabWithPersistedPromptMessages
-      : { ...tabWithPersistedPromptMessages, ...reduced };
+      : { ...tabWithPersistedPromptMessages, ...reduced },
+    data,
+  );
   const appliedWithForkContext =
     data.canopy_fork_model_context === 'fresh' && applied.forkedFrom
       ? {

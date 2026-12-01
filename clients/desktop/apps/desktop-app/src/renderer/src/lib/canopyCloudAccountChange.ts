@@ -1,6 +1,7 @@
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 import type { CanopyCloudAccountPublicState } from '@canopy/desktop-shared/types';
 import { clearRecentUserVisibleError } from '@canopy/ui-shared/lib';
+import { readRemoteControlContext } from '@/stores/remoteControlStore';
 
 /**
  * Why `CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT` fired, as an additive
@@ -26,6 +27,52 @@ export function announceCanopyCloudAccountChanged(
           detail: { reason },
         }),
   );
+}
+
+/**
+ * Fired when the signed-in account changes in the main process, for
+ * example an App Advisor key save or the shared browser sign-in, which no
+ * renderer screen announces (CAN-8160). Main sends only a new sign-in
+ * session. This is not {@link CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT}: that
+ * event's listeners keep their own timing, so a consumer of account-scoped
+ * state opts in with {@link subscribeMainProcessAccountChanges}.
+ */
+export const CANOPY_CLOUD_MAIN_PROCESS_ACCOUNT_CHANGED_EVENT =
+  'canopy:main-process-account-changed';
+
+/**
+ * Relays main's push to this window as
+ * {@link CANOPY_CLOUD_MAIN_PROCESS_ACCOUNT_CHANGED_EVENT}. A window showing another
+ * computer follows that computer's account, not this one's, and doesn't
+ * subscribe. Returns an unsubscribe.
+ */
+export function followMainProcessAccountChanges(
+  showsThisComputer: () => boolean = () =>
+    readRemoteControlContext().mode === 'local',
+): () => void {
+  if (!showsThisComputer()) return () => undefined;
+  return window.api.onCanopyCloudAccountChanged(() => {
+    window.dispatchEvent(
+      new Event(CANOPY_CLOUD_MAIN_PROCESS_ACCOUNT_CHANGED_EVENT),
+    );
+  });
+}
+
+/** Calls `listener` on each account change made in the main process. */
+export function subscribeMainProcessAccountChanges(
+  listener: () => void,
+): () => void {
+  const handler = (): void => listener();
+  window.addEventListener(
+    CANOPY_CLOUD_MAIN_PROCESS_ACCOUNT_CHANGED_EVENT,
+    handler,
+  );
+  return (): void => {
+    window.removeEventListener(
+      CANOPY_CLOUD_MAIN_PROCESS_ACCOUNT_CHANGED_EVENT,
+      handler,
+    );
+  };
 }
 
 export function readCanopyCloudAccountChangeReason(

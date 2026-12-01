@@ -18,6 +18,7 @@ export function isWorkspaceLayoutMode(
 export const BILLING_LANES = [
   'claude-native',
   'codex-native',
+  'antigravity-native',
   'ai-credits',
   'ollama',
 ] as const satisfies readonly BillingLane[];

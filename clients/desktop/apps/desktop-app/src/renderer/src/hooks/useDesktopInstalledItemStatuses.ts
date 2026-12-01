@@ -1,12 +1,40 @@
 import { useMemo } from 'react';
 import {
   useInstalledItemStatuses,
+  type InstalledItemSnapshotState,
   type InstalledItemStatusController,
   type InstalledItemStatusSource,
 } from '@canopy/ui-shared';
 import { withIpcErrorMessage } from '@/lib/ipcErrorMessage';
 import { SKILLS_CHANGED_EVENT } from '@/lib/skillsChanged';
-import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
+import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import {
+  useWorkspaceContext,
+  useWorkspaceContextStore,
+} from '@/stores/workspaceContextStore';
+import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
+
+// Stable across renders: the page memoizes its entries on this state.
+const LOADING: InstalledItemSnapshotState = { kind: 'loading' };
+
+function assertCurrentSource(sourceKey: string): void {
+  const current = useWorkspaceContextStore.getState();
+  const scoped = useFeatureFlagsStore
+    .getState()
+    .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key);
+  if (
+    current.pendingSwitches > 0 ||
+    JSON.stringify([
+      scoped ? current.state.context : null,
+      scoped ? current.mainAccountEpoch : current.accountEpoch,
+    ]) !== sourceKey
+  )
+    throw new Error(
+      'The workspace scope changed while the status operation was pending.',
+    );
+}
 
 /**
  * Desktop transport for installed-item status (CAN-4255): the preload
@@ -15,16 +43,55 @@ import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
  * CAN-5309) fires without `installed-items:changed`. Absent in renderer
  * contexts without the bridge, where status renders read-only.
  */
-function desktopInstalledItemSource(): InstalledItemStatusSource | null {
+export function desktopInstalledItemSource(
+  context: WorkspaceContext | undefined,
+  workspaceRevision: number | undefined,
+  accountEpoch: number,
+  sourceKey: string,
+): InstalledItemStatusSource | null {
   const api = typeof window === 'undefined' ? undefined : window.installedItems;
   if (!api) return null;
   return {
-    listStatus: () => api.listStatus(),
-    setStatus: (request) => api.setStatus(request),
+    listStatus: async () => {
+      assertCurrentSource(sourceKey);
+      return context === undefined
+        ? api.listStatus()
+        : api.listStatus({
+            context,
+            expectedWorkspaceRevision: workspaceRevision,
+            expectedAccountEpoch: accountEpoch,
+          });
+    },
+    setStatus: async (request) => {
+      assertCurrentSource(sourceKey);
+      return api.setStatus(
+        context === undefined
+          ? request
+          : {
+              ...request,
+              context,
+              expectedWorkspaceRevision: workspaceRevision,
+              expectedAccountEpoch: accountEpoch,
+            },
+      );
+    },
     // A rejection main recorded keeps its record on the error the shared hook
     // keeps as the outcome's `cause`, so the removal confirmation does not
     // record it again.
-    uninstall: (request) => withIpcErrorMessage(() => api.uninstall(request)),
+    uninstall: (request) =>
+      withIpcErrorMessage(() => {
+        assertCurrentSource(sourceKey);
+        return api.uninstall(
+          context === undefined
+            ? request
+            : {
+                ...request,
+                context,
+                expectedWorkspaceRevision: workspaceRevision,
+                expectedAccountEpoch: accountEpoch,
+              },
+        );
+      }),
     subscribe: (refresh) => {
       const onChange = (): void => {
         void refresh();
@@ -39,8 +106,9 @@ function desktopInstalledItemSource(): InstalledItemStatusSource | null {
       );
       const onSkillsChanged = (): void => onChange();
       window.addEventListener(SKILLS_CHANGED_EVENT, onSkillsChanged);
-      // An org or context switch changes what the main process will report;
-      // current rows stay while the shared hook re-reads.
+      // A membership-only update can change what main reports in the same
+      // scope; current rows stay while the shared hook re-reads. A scope
+      // switch replaces the source instead (see below).
       const unsubscribeContext = useWorkspaceContextStore.subscribe(
         (state, previous) => {
           if (state.appliedGeneration !== previous.appliedGeneration)
@@ -64,15 +132,52 @@ function desktopInstalledItemSource(): InstalledItemStatusSource | null {
  */
 export function useDesktopInstalledItemStatuses(
   enabled = true,
-): InstalledItemStatusController {
-  // One stable source while enabled, so the shared hook loads once and then
-  // follows change events.
-  const source = useMemo(
-    () => (enabled ? desktopInstalledItemSource() : null),
-    [enabled],
+): InstalledItemStatusController & { readonly sourceKey: string | null } {
+  // One stable source per applied scope while enabled, so the shared hook
+  // loads once and then follows change events. The store's context changes
+  // only after main applies a switch, so the new source's read reports the
+  // new scope, and the shared hook hides the previous scope's rows until it
+  // lands (CAN-7860).
+  const context = useWorkspaceContext();
+  const scoped = useCanopyOrgProjectsEnabled();
+  const hydrated = useWorkspaceContextStore((store) => store.hydrated);
+  const pending = useWorkspaceContextStore(
+    (store) => store.pendingSwitches > 0,
   );
-  return useInstalledItemStatuses(
+  const accountEpoch = useWorkspaceContextStore((store) => store.accountEpoch);
+  const mainAccountEpoch = useWorkspaceContextStore(
+    (store) => store.mainAccountEpoch,
+  );
+  const workspaceRevision = useWorkspaceContextStore(
+    (store) => store.state.revision,
+  );
+  const requestContext = scoped ? context : undefined;
+  const requestAccountEpoch = scoped ? mainAccountEpoch : accountEpoch;
+  const loading =
+    pending || (scoped && (!hydrated || requestAccountEpoch === null));
+  const sourceKey =
+    enabled && !loading
+      ? JSON.stringify([requestContext ?? null, requestAccountEpoch])
+      : null;
+  const source = useMemo(
+    () =>
+      sourceKey === null || requestAccountEpoch === null
+        ? null
+        : desktopInstalledItemSource(
+            requestContext,
+            scoped ? workspaceRevision : undefined,
+            requestAccountEpoch,
+            sourceKey,
+          ),
+    [requestAccountEpoch, requestContext, scoped, sourceKey, workspaceRevision],
+  );
+  const controller = useInstalledItemStatuses(
     source,
     'Status is unavailable in this window.',
   );
+  return {
+    ...controller,
+    sourceKey,
+    state: enabled && loading ? LOADING : controller.state,
+  };
 }

@@ -36,12 +36,21 @@ import type {
   PipelineAgentChatAddress,
   PipelinePreferenceLocator,
 } from '@canopy/execution-engine/types/pipeline';
-import type {
-  WorkflowScheduleTarget,
-  WorkflowScheduleValues,
+import {
+  appendWorkflowProvenanceEvent,
+  normalizeWorkflowProvenanceLog,
+  PERSON_WORKFLOW_ACTOR,
+  workflowProvenanceEvent,
+  type WorkflowProvenanceAuthor,
+  type WorkflowProvenanceEvent,
+  type WorkflowProvenanceLog,
+  type WorkflowProvenanceVia,
+  type WorkflowScheduleTarget,
+  type WorkflowScheduleValues,
 } from '@canopy/protocol/pipelines';
 import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
 import { getPipelineLocalMetadataFilePath } from '../lib/paths';
+import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
 
 /**
  * Main-only facts about a user pipeline that never travel with its content:
@@ -51,6 +60,9 @@ export interface PipelineLocalMetadata {
   /** Serialized owner (`personal` / `org:<uuid>`). */
   owner?: string;
   agentAuthor?: PipelineAgentAuthor;
+  workflowProvenance?: WorkflowProvenanceLog;
+  /** Highest committed install marker receipt applied to this definition. */
+  workflowInstallRevision?: number;
   markerWritePending?: true;
   /**
    * The automation this pipeline was generated for, which deletes it with
@@ -188,6 +200,15 @@ function normalizeEntry(value: unknown): PipelineLocalMetadata {
     const recordedAt = nonEmptyString(value.agentAuthor.recordedAt);
     if (chat && recordedAt) entry.agentAuthor = { chat, recordedAt };
   }
+  const provenance = normalizeWorkflowProvenanceLog(value.workflowProvenance);
+  if (provenance !== undefined) entry.workflowProvenance = provenance;
+  const installRevision = value.workflowInstallRevision;
+  if (
+    typeof installRevision === 'number' &&
+    Number.isSafeInteger(installRevision) &&
+    installRevision > 0
+  )
+    entry.workflowInstallRevision = installRevision;
   if (value.markerWritePending === true) entry.markerWritePending = true;
   const ownerAutomationId = nonEmptyString(value.ownerAutomationId);
   if (ownerAutomationId) entry.ownerAutomationId = ownerAutomationId;
@@ -446,6 +467,17 @@ export function readPipelineLocalMetadata(
   );
 }
 
+/**
+ * One read of the file for many user pipelines' entries (CAN-7409): a list
+ * resolves every row from this snapshot instead of reading the file per row.
+ */
+export function userPipelineLocalMetadataSnapshot(): (
+  pipelineId: string,
+) => PipelineLocalMetadata {
+  const { entries } = readMetadataFile();
+  return (pipelineId) => entries[userPipelineKey(pipelineId)] ?? {};
+}
+
 export function recordUserPipelineOwner(
   pipelineId: string,
   owner: string,
@@ -460,6 +492,38 @@ export type UserPipelineMarkerWriteResult =
   | 'unreadable'
   | 'write_failed'
   | 'restore_unconfirmed';
+
+/** Preserve the last known author of a legacy workflow before changing its marker. */
+function appendWorkflowWrite(
+  previous: PipelineLocalMetadata | undefined,
+  event: WorkflowProvenanceEvent,
+): WorkflowProvenanceLog {
+  if (event.change === 'created')
+    return appendWorkflowProvenanceEvent(undefined, event);
+  let log = previous?.workflowProvenance;
+  if (log === undefined) {
+    log = appendWorkflowProvenanceEvent(
+      undefined,
+      workflowProvenanceEvent(
+        'created',
+        { actor: { kind: 'system', reason: 'migration' }, via: 'desktop' },
+        { at: event.at },
+      ),
+    );
+    const marker = previous?.agentAuthor;
+    if (marker && Number.isFinite(Date.parse(marker.recordedAt))) {
+      log = appendWorkflowProvenanceEvent(
+        log,
+        workflowProvenanceEvent(
+          'created',
+          workflowAuthorForAgentChat(marker.chat),
+          { at: marker.recordedAt },
+        ),
+      );
+    }
+  }
+  return appendWorkflowProvenanceEvent(log, event);
+}
 
 function confirmRequiredMetadataWrite(
   outcome: PipelineLocalMetadataWriteOutcome | 'unchanged',
@@ -503,7 +567,15 @@ export function setUserPipelineAgentAuthorIfCurrent(
   expected: {
     readonly revision: number;
     readonly requireDurable?: true;
+    readonly restoreProvenance?: { readonly log?: WorkflowProvenanceLog };
+    readonly committedInstallEvent?: WorkflowProvenanceEvent;
     readonly preservePending?: true;
+    readonly provenance?: {
+      readonly author: WorkflowProvenanceAuthor;
+      readonly previousName: string | undefined;
+      readonly savedName: string;
+      readonly savedAt: string;
+    };
   },
   owner?: string,
 ): UserPipelineMarkerWriteResult {
@@ -515,6 +587,13 @@ export function setUserPipelineAgentAuthorIfCurrent(
       if (metadata.unreadable === true) return 'unreadable';
       const key = userPipelineKey(pipelineId);
       const previous = metadata.entries[key];
+      if (
+        expected.committedInstallEvent &&
+        previous?.workflowInstallRevision === expected.revision
+      )
+        return confirmRequiredMetadataWrite('unchanged')
+          ? 'unchanged'
+          : 'write_failed';
       const {
         agentAuthor,
         nativeGrant,
@@ -550,6 +629,37 @@ export function setUserPipelineAgentAuthorIfCurrent(
       };
       if (expected.preservePending) next.markerWritePending = true;
       else if (expected.requireDurable) delete next.markerWritePending;
+      const provenance = expected.provenance;
+      if (provenance) {
+        const change =
+          provenance.previousName === undefined
+            ? 'created'
+            : provenance.author.actor.kind === 'person' &&
+                agentAuthor &&
+                expectedAuthor === undefined
+              ? 'made_yours'
+              : provenance.previousName !== provenance.savedName
+                ? 'renamed'
+                : 'edited';
+        next.workflowProvenance = appendWorkflowWrite(
+          previous,
+          workflowProvenanceEvent(change, provenance.author, {
+            at: provenance.savedAt,
+          }),
+        );
+      }
+      if (expected.restoreProvenance) {
+        const log = expected.restoreProvenance.log;
+        if (log) next.workflowProvenance = log;
+        else delete next.workflowProvenance;
+      }
+      if (expected.committedInstallEvent) {
+        next.workflowProvenance = appendWorkflowWrite(
+          previous,
+          expected.committedInstallEvent,
+        );
+        next.workflowInstallRevision = expected.revision;
+      }
       if (isDeepStrictEqual(previous ?? {}, next))
         return !expected.requireDurable ||
           confirmRequiredMetadataWrite('unchanged')
@@ -648,12 +758,27 @@ export function withRequiredUserPipelineMarker<T>(
   owner: string | undefined,
   run: () => T,
   preservePending?: true,
+  provenance?: WorkflowProvenanceAuthor,
+  restoreProvenance?: { readonly log?: WorkflowProvenanceLog },
 ): T {
-  const finalize: DefinitionFinalizer = (saved) => {
+  const finalize: DefinitionFinalizer = (saved, previousName) => {
     const result = setUserPipelineAgentAuthorIfCurrent(
       saved.id,
       author,
-      { revision: saved.revision, requireDurable: true, preservePending },
+      {
+        revision: saved.revision,
+        requireDurable: true,
+        preservePending,
+        restoreProvenance,
+        ...(provenance && {
+          provenance: {
+            author: provenance,
+            previousName,
+            savedName: saved.name,
+            savedAt: saved.updatedAt,
+          },
+        }),
+      },
       owner,
     );
     if (result === 'written' || result === 'unchanged')
@@ -844,16 +969,26 @@ export function recordUserPipelineOwnerReported(
 export function recordPersonApprovalTakeover(
   pipelineId: string,
   approval: PipelinePersonApproval,
+  via: WorkflowProvenanceVia,
 ): void {
   const personAuthoredAt = new Date().toISOString();
   updateUserPipelineEntry(pipelineId, (entry) => {
     const { agentAuthor, personApprovedDigest, ...rest } = entry;
-    void agentAuthor;
     void personApprovedDigest;
     return {
       ...rest,
       personAuthoredAt,
       personAuthoredContentHash: approval.contentHash,
+      ...(agentAuthor && {
+        workflowProvenance: appendWorkflowWrite(
+          entry,
+          workflowProvenanceEvent(
+            'made_yours',
+            { actor: PERSON_WORKFLOW_ACTOR, via },
+            { at: personAuthoredAt },
+          ),
+        ),
+      }),
       personApprovedDigest: {
         contentHash: approval.contentHash,
         revision: approval.revision,

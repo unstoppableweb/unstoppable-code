@@ -296,6 +296,15 @@ export interface TerminalAttachResponse {
    * to deduplicate at the attach → live-subscribe seam.
    */
   seq: number;
+  /**
+   * Whether `replay` holds a terminal's saved history (CAN-8024), set on a
+   * replay read from its record and on that of a shell main restored without
+   * its history. `unavailable` means it holds only what main had while the
+   * record could not be read; a later `available` reply supersedes those
+   * bytes, so the window repaints them in place. Absent on other live
+   * replays and older hosts: the window keeps what it shows.
+   */
+  history?: TerminalRecordHistoryStatus;
 }
 
 export interface TerminalWriteRequest {

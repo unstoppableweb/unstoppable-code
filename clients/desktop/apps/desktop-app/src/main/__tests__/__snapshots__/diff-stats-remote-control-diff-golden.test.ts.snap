@@ -76,7 +76,7 @@ Use '--' to separate paths from revisions, like this:
 }
 `;
 
-exports[`worktree:diff-stats keeps identifier validation messages: {"projectId":"Bad","worktreeId":"feature-01"} 1`] = `
+exports[`worktree:diff-stats keeps identifier validation messages: {"projectId":"Bad","worktreeId":"0ee167f2-7d19-534a-96a3-787088e50f7b"} 1`] = `
 {
   "error": {
     "message": "Invalid projectId: must be lowercase alphanumeric with hyphens",
@@ -102,49 +102,49 @@ exports[`worktree:diff-stats-batch answers diff-only and full rows, and an inval
       "insertions": 35,
       "mode": "diff_only",
       "projectId": "single-ws",
-      "worktreeId": "feature-01",
+      "worktreeId": "0ee167f2-7d19-534a-96a3-<oid>",
     },
     {
       "deletions": 0,
       "insertions": 100000,
       "mode": "diff_only",
       "projectId": "many-ws",
-      "worktreeId": "feature-01",
+      "worktreeId": "3ae1e294-4c23-5034-9736-<oid>",
     },
     {
       "deletions": 0,
       "insertions": 0,
       "mode": "diff_only",
       "projectId": "unborn-ws",
-      "worktreeId": "feature-01",
+      "worktreeId": "4e3cc229-2a07-569f-9cce-<oid>",
     },
     {
       "deletions": 1,
       "insertions": 6,
       "mode": "diff_only",
       "projectId": "conflict-ws",
-      "worktreeId": "feature-01",
+      "worktreeId": "4a1ca13c-ff88-524c-8366-<oid>",
     },
     {
       "deletions": 0,
       "insertions": 3,
       "mode": "diff_only",
       "projectId": "no-origin-ws",
-      "worktreeId": "feature-01",
+      "worktreeId": "da328aff-1cce-562a-9349-<oid>",
     },
     {
       "deletions": 0,
       "insertions": 1,
       "mode": "diff_only",
       "projectId": "no-origin-ws",
-      "worktreeId": "feature-02",
+      "worktreeId": "208767ca-1f2e-5c68-b25f-<oid>",
     },
     {
       "deletions": 0,
       "insertions": 16,
       "mode": "diff_only",
       "projectId": "multi-ws",
-      "worktreeId": "feature-01",
+      "worktreeId": "af00e537-e461-506c-a8bd-<oid>",
     },
     {
       "baseBranch": "main",
@@ -162,7 +162,7 @@ exports[`worktree:diff-stats-batch answers diff-only and full rows, and an inval
       "hasUnpushedCommits": false,
       "insertions": 35,
       "projectId": "single-ws",
-      "worktreeId": "feature-01",
+      "worktreeId": "0ee167f2-7d19-534a-96a3-<oid>",
     },
     {
       "baseBranch": "main",
@@ -180,13 +180,13 @@ exports[`worktree:diff-stats-batch answers diff-only and full rows, and an inval
       "hasUnpushedCommits": false,
       "insertions": 100000,
       "projectId": "many-ws",
-      "worktreeId": "feature-01",
+      "worktreeId": "3ae1e294-4c23-5034-9736-<oid>",
     },
     {
       "deletions": 0,
       "insertions": 0,
       "projectId": "unborn-ws",
-      "worktreeId": "feature-01",
+      "worktreeId": "4e3cc229-2a07-569f-9cce-<oid>",
     },
     {
       "baseBranch": "main",
@@ -204,7 +204,7 @@ exports[`worktree:diff-stats-batch answers diff-only and full rows, and an inval
       "hasUnpushedCommits": false,
       "insertions": 6,
       "projectId": "conflict-ws",
-      "worktreeId": "feature-01",
+      "worktreeId": "4a1ca13c-ff88-524c-8366-<oid>",
     },
     {
       "baseBranch": "main",
@@ -222,7 +222,7 @@ exports[`worktree:diff-stats-batch answers diff-only and full rows, and an inval
       "hasUnpushedCommits": false,
       "insertions": 3,
       "projectId": "no-origin-ws",
-      "worktreeId": "feature-01",
+      "worktreeId": "da328aff-1cce-562a-9349-<oid>",
     },
     {
       "baseBranch": "gone",
@@ -240,7 +240,7 @@ exports[`worktree:diff-stats-batch answers diff-only and full rows, and an inval
       "hasUnpushedCommits": false,
       "insertions": 1,
       "projectId": "no-origin-ws",
-      "worktreeId": "feature-02",
+      "worktreeId": "208767ca-1f2e-5c68-b25f-<oid>",
     },
     {
       "baseBranch": "main",
@@ -342,13 +342,13 @@ exports[`worktree:diff-stats-batch answers diff-only and full rows, and an inval
           "repoName": "notes",
         },
       ],
-      "worktreeId": "feature-01",
+      "worktreeId": "af00e537-e461-506c-a8bd-<oid>",
     },
     {
       "deletions": 0,
       "insertions": 0,
       "projectId": "Bad",
-      "worktreeId": "feature-01",
+      "worktreeId": "0ee167f2-7d19-534a-96a3-<oid>",
     },
   ],
 }

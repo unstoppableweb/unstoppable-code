@@ -73,7 +73,10 @@ jest.mock('../../services/desktop-structure-signal', () => ({
 
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import type { W5RecordPortTransport } from '@canopy/core-runtime/node/w5/record-port';
-import { createW5BoundaryFixture } from './fixtures/w5-boundary-fixture';
+import {
+  createW5BoundaryFixture,
+  legacyWorktreeId,
+} from './fixtures/w5-boundary-fixture';
 import { startW5DaemonRecordHarness } from '@canopy/desktop-shared/node/w5-routed-writes/__tests__/fixtures/w5-daemon-record-harness';
 import { W5CommitLogHost } from '../../w5-commit-log/commit-log-host';
 import { guardW5RecordPortCalls } from '../../canopy-runtime/w5-record-port-guard';
@@ -103,6 +106,7 @@ const WORKER = join(__dirname, 'fixtures/w5-commit-log-source-worker.ts');
 
 let dir: string;
 let root: string;
+let oneId: string;
 let host: W5CommitLogHost;
 let harness: Awaited<ReturnType<typeof startW5DaemonRecordHarness>>;
 let restore: () => void;
@@ -167,10 +171,13 @@ async function installGuardedStore(): Promise<void> {
 }
 
 beforeEach(async () => {
-  ({ dir, root } = createW5BoundaryFixture((createdAt) => [
-    { id: 'one', branchName: 'first', createdAt },
-    { id: 'two', branchName: 'second', createdAt },
-  ]));
+  ({ dir, root } = createW5BoundaryFixture((createdAt) => {
+    oneId = legacyWorktreeId({ id: 'one', createdAt });
+    return [
+      { id: 'one', branchName: 'first', createdAt },
+      { id: 'two', branchName: 'second', createdAt },
+    ];
+  }));
   dir = realpathSync(dir);
   root = join(dir, 'data', 'workspaces');
   originalDataDir = process.env.CANOPY_DATA_DIR;
@@ -215,7 +222,7 @@ it('keeps acknowledged A, refuses B, leaves C outcome-unknown and admits indepen
   const resource = {
     kind: 'worktree',
     workspaceId: 'a',
-    worktreeId: 'one',
+    worktreeId: oneId,
   } as const;
   await rename('acknowledged-A');
   const revisionA = await host.revision(resource);

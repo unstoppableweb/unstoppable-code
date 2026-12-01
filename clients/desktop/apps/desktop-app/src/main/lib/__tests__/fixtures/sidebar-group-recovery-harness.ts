@@ -216,19 +216,38 @@ export async function liveAuthority(host: W5CommitLogHost): Promise<{
   };
 }
 
-const rowsSchema = z
+const legacyRowSchema = z
   .object({
-    version: z.literal(1),
-    worktrees: z.array(
-      z
-        .object({
-          id: z.string(),
-          creation: z.object({ state: z.string() }).passthrough().optional(),
-        })
-        .passthrough(),
-    ),
+    id: z.string(),
+    createdAt: z.string(),
+    uuid: z.string().optional(),
+    creation: z.object({ state: z.string() }).passthrough().optional(),
   })
   .passthrough();
+const currentRowSchema = z
+  .object({
+    uuid: z.string().uuid(),
+    createdAt: z.string(),
+    displayName: z.string(),
+    creation: z.object({ state: z.string() }).passthrough().optional(),
+  })
+  .passthrough();
+// Keep name-based scenario assertions across the upgrade; registry retains raw bytes.
+const rowsSchema = z.union([
+  z
+    .object({ version: z.literal(1), worktrees: z.array(legacyRowSchema) })
+    .passthrough(),
+  z
+    .object({ version: z.literal(2), worktrees: z.array(currentRowSchema) })
+    .passthrough()
+    .transform((value) => ({
+      ...value,
+      worktrees: value.worktrees.map((row) => ({
+        ...row,
+        id: row.displayName,
+      })),
+    })),
+]);
 const groupsSchema = z
   .object({
     version: z.number(),
@@ -253,7 +272,7 @@ export async function snapshot(
   );
   const entries = workEntries
     ? z
-        .object({ version: z.literal(1), entries: rowsSchema.shape.worktrees })
+        .object({ version: z.literal(1), entries: z.array(legacyRowSchema) })
         .parse(JSON.parse(registry))
     : undefined;
   const sidecar = await readFile(

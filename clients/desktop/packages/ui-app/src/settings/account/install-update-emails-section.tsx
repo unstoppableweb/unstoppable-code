@@ -18,11 +18,22 @@ function renderCardFrame(content: ReactNode): ReactNode {
   );
 }
 
+function renderBoxRow(content: ReactNode): ReactNode {
+  return content;
+}
+
 /**
- * The shared "Updates to things I've installed" row (CAN-2334) in the web
- * Account → Notifications card chrome, so it sits like the Work digests and
- * Push notifications cards beside it. Desktop mounts the same row in its
- * Settings-kit section.
+ * The shared "Updates to installed items" row (CAN-2334) as one row of the
+ * Notifications page's Email box, after the work digest. Nothing unless the
+ * host reports `installUpdateEmails`.
+ */
+export function InstallUpdateEmailsRow(): JSX.Element {
+  return <InstallUpdateEmailsSetting renderFrame={renderBoxRow} />;
+}
+
+/**
+ * The same row in its own card, for the web re-export that still names it.
+ * The Notifications page shows {@link InstallUpdateEmailsRow} instead.
  */
 export function InstallUpdateEmailsSection(): JSX.Element {
   return <InstallUpdateEmailsSetting renderFrame={renderCardFrame} />;

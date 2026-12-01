@@ -13,6 +13,10 @@ import { worktreeSummaryContentHash } from '@canopy/desktop-shared/lib/worktree-
 import { MAX_TELEMETRY_SUMMARIES_PER_WORKTREE } from '@canopy/protocol';
 import { writeFileAtomically } from './atomic-file';
 import { resolveWorktreeSummaryFilePath } from './resolve-worktree';
+import {
+  guardBotEntryPaths,
+  isCustomBotProject,
+} from '../bots/bot-entry-guard';
 import { isRecord } from './type-guards';
 
 /**
@@ -75,6 +79,8 @@ async function readWorktreeSummaryFileNormalized(
 ): Promise<WorktreeSummaryFile | null> {
   try {
     const filePath = resolveWorktreeSummaryFilePath(projectId, worktreeId);
+    if (isCustomBotProject(projectId))
+      await guardBotEntryPaths(projectId, [filePath]);
     const raw = await readFile(filePath, 'utf8');
     const parsed = parseWorktreeSummaryFile(JSON.parse(raw));
     return parsed.kind === 'present' ? parsed.file : null;
@@ -188,6 +194,8 @@ export async function readWorktreeSummaryWriteAbortReason(
 ): Promise<WorktreeSummaryWriteAbortReason | null> {
   try {
     const filePath = resolveWorktreeSummaryFilePath(projectId, worktreeId);
+    if (isCustomBotProject(projectId))
+      await guardBotEntryPaths(projectId, [filePath]);
     return writeAbortReason(await readWorktreeSummaryFileForWrite(filePath));
   } catch {
     return null;
@@ -224,6 +232,8 @@ export async function writeWorktreeSummarySnapshot(
 ): Promise<WorktreeSummaryWriteResult | WorktreeSummaryWriteAborted | null> {
   try {
     const filePath = resolveWorktreeSummaryFilePath(projectId, worktreeId);
+    if (isCustomBotProject(projectId))
+      await guardBotEntryPaths(projectId, [filePath]);
     const summaryDir = dirname(filePath);
     await mkdir(summaryDir, { recursive: true });
 

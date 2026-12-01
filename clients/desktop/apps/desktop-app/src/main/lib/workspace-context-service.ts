@@ -213,17 +213,6 @@ function organizationsOf(
   });
 }
 
-/**
- * The server mints `org-projects-v1` per user from the same rollout flag. The
- * catalog and organization Chats need it, so consumers re-check when it
- * changes even though the memberships did not.
- */
-function hasOrgProjectsCapability(
-  entry: CanopyCloudAccountEntry | null,
-): boolean {
-  return entry?.capabilities.includes('org-projects-v1') === true;
-}
-
 function isMember(
   context: WorkspaceContext,
   organizations: readonly WorkspaceContextOrganization[],
@@ -265,7 +254,6 @@ export function createWorkspaceContextService(): WorkspaceContextService {
   let unsubscribeAccount: (() => void) | null = null;
   let unsubscribeFlags: (() => void) | null = null;
   let rolloutEnabled = isRolloutEnabled();
-  let orgProjectsCapability = false;
   let personalOrganizationId: string | null = null;
 
   /**
@@ -291,7 +279,11 @@ export function createWorkspaceContextService(): WorkspaceContextService {
   }
 
   function broadcast(reason: WorkspaceContextChangeReason): void {
-    const payload: WorkspaceContextBroadcast = { ...projected(), reason };
+    const payload: WorkspaceContextBroadcast = {
+      ...projected(),
+      accountEpoch: accountGeneration,
+      reason,
+    };
     listeners.forEach((listener) => {
       try {
         listener(payload);
@@ -335,7 +327,6 @@ export function createWorkspaceContextService(): WorkspaceContextService {
     entry: CanopyCloudAccountEntry | null,
   ): Promise<void> {
     accountId = accountKey(entry);
-    orgProjectsCapability = hasOrgProjectsCapability(entry);
     personalOrganizationId = entry?.personalOrganizationId ?? null;
     const organizations = organizationsOf(entry);
     persistedFile ??= await readPersistedFile();
@@ -400,11 +391,6 @@ export function createWorkspaceContextService(): WorkspaceContextService {
       broadcast('account-change');
       return;
     }
-    const capabilityChanged =
-      hasOrgProjectsCapability(entry) !== orgProjectsCapability;
-    const personalMappingChanged =
-      personalOrganizationId !== (entry?.personalOrganizationId ?? null);
-    orgProjectsCapability = hasOrgProjectsCapability(entry);
     personalOrganizationId = entry?.personalOrganizationId ?? null;
     const organizations = organizationsOf(entry);
     if (!isMember(state.context, organizations)) {
@@ -432,11 +418,10 @@ export function createWorkspaceContextService(): WorkspaceContextService {
         );
       });
     if (unchanged) {
-      // Organization availability is the rollout flag plus the capability the
-      // server mints from it, so a capability change is announced like a
-      // rollout flip.
-      if (capabilityChanged || personalMappingChanged)
-        broadcast('organizations');
+      // The account event still advances accountGeneration. Publish it even
+      // when the projected memberships are unchanged so renderers cannot keep
+      // issuing requests from the preceding authority generation.
+      broadcast('organizations');
       return;
     }
     state = { ...state, organizations };

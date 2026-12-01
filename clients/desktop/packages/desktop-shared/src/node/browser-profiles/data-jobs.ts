@@ -12,6 +12,7 @@ import {
   withProfileWriter,
   writeProfileJson,
 } from './storage';
+import { browserTaskOwnerKey, sameBrowserTaskOwner } from './scope-references';
 import type {
   BrowserDataActor,
   BrowserDataJob,
@@ -76,6 +77,21 @@ function actorKey(actor: BrowserDataActor): string {
     browserTaskScopeTuple(actor.taskScope),
     actor.taskIncarnationId,
   ]);
+}
+function sameActor(
+  a: BrowserDataActor,
+  b: BrowserDataActor,
+  aOwnerKey?: string,
+): boolean {
+  return (
+    a.kind === b.kind &&
+    (a.kind === 'user' ||
+      (b.kind === 'agent' &&
+        a.taskIncarnationId === b.taskIncarnationId &&
+        (aOwnerKey === undefined
+          ? sameBrowserTaskOwner(a.taskScope, b.taskScope)
+          : aOwnerKey === browserTaskOwnerKey(b.taskScope))))
+  );
 }
 function validateJob(value: unknown): asserts value is BrowserDataJob {
   if (
@@ -231,11 +247,14 @@ export class BrowserDataJobs {
     };
   }
   private allowed(record: JobRecord, actor: BrowserDataActor): void {
-    if (actor.kind !== 'user' && actorKey(actor) !== actorKey(record.actor))
-      throw new BrowserProfileError(
-        'scope_unresolved',
-        'This job belongs to another task.',
-      );
+    if (actor.kind !== 'user') {
+      actorKey(actor);
+      if (!sameActor(actor, record.actor))
+        throw new BrowserProfileError(
+          'scope_unresolved',
+          'This job belongs to another task.',
+        );
+    }
   }
   private expired(record: JobRecord): void {
     if (record.tombstone)
@@ -380,6 +399,8 @@ export class BrowserDataJobs {
     profileId?: string,
   ): Promise<{ jobs: BrowserDataJob[]; nextOffset?: number }> {
     actorKey(actor);
+    const actorOwnerKey =
+      actor.kind === 'agent' ? browserTaskOwnerKey(actor.taskScope) : undefined;
     if (
       !Number.isSafeInteger(offset) ||
       offset < 0 ||
@@ -398,7 +419,8 @@ export class BrowserDataJobs {
         !record ||
         record.tombstone ||
         (profileId && record.job.profileId !== profileId) ||
-        (actor.kind !== 'user' && actorKey(actor) !== actorKey(record.actor))
+        (actor.kind !== 'user' &&
+          !sameActor(actor, record.actor, actorOwnerKey))
       )
         continue;
       jobs.push(structuredClone(record.job));

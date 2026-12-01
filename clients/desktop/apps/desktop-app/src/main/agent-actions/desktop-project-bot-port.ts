@@ -34,6 +34,58 @@ type DesktopAgentActionCall = AgentActionCall<CanopyInjectedToolRuntime>;
 
 const BOT_TYPES: ReadonlySet<string> = new Set(BOT_ACTION_TYPES);
 
+type ProjectTaskReferenceAction = Extract<
+  ProjectAction,
+  {
+    type:
+      | 'projects.list_task_chats'
+      | 'projects.get_last_user_message'
+      | 'projects.get_last_agent_response'
+      | 'projects.read_history'
+      | 'projects.send_message'
+      | 'projects.steer_queued_message'
+      | 'projects.schedule_message'
+      | 'projects.create_task_chat';
+  }
+>;
+
+function isProjectTaskReferenceAction(
+  action: ProjectAction | BotAction,
+): action is ProjectTaskReferenceAction {
+  switch (action.type) {
+    case 'projects.list_task_chats':
+    case 'projects.get_last_user_message':
+    case 'projects.get_last_agent_response':
+    case 'projects.read_history':
+    case 'projects.send_message':
+    case 'projects.steer_queued_message':
+    case 'projects.schedule_message':
+    case 'projects.create_task_chat':
+      return true;
+    default:
+      return false;
+  }
+}
+
+async function canonicalizeProjectTaskReference(
+  action: ProjectAction | BotAction,
+  caller: Extract<ProjectDiscoveryCaller, { kind: 'project_agent' }>,
+): Promise<ProjectAction | BotAction> {
+  if (!isProjectTaskReferenceAction(action) || action.taskId === undefined)
+    return action;
+
+  const { canonicalProjectTaskId } =
+    await import('../project-discovery/task-reference');
+  return {
+    ...action,
+    taskId: await canonicalProjectTaskId(
+      action.projectId,
+      action.taskId,
+      caller,
+    ),
+  };
+}
+
 /** Whether this call's surface may offer the bot actions. */
 export function offersBotActions(actionTypes: readonly string[]): boolean {
   return actionTypes.some((type) => BOT_TYPES.has(type));
@@ -382,6 +434,10 @@ export function createDesktopProjectBotPort(
           'surface_unavailable',
           `${action.type} needs the calling chat's scope.`,
         );
+      const dispatchedAction = await canonicalizeProjectTaskReference(
+        action,
+        caller,
+      );
       const source = {
         projectId: caller.projectId,
         worktreeId: caller.worktreeId,
@@ -393,41 +449,54 @@ export function createDesktopProjectBotPort(
         ...sendAdmissions(admissions, call),
         ...(call.toolUseId ? { toolUseId: call.toolUseId } : {}),
       };
-      switch (action.type) {
+      switch (dispatchedAction.type) {
         case 'projects.list':
         case 'projects.list_tasks':
         case 'projects.list_task_chats': {
           const { dispatchProjectDiscoveryAction } =
             await import('../project-discovery');
-          return dispatchProjectDiscoveryAction(action, caller);
+          return dispatchProjectDiscoveryAction(dispatchedAction, caller);
         }
         case 'projects.get_last_user_message':
         case 'projects.get_last_agent_response':
         case 'projects.read_history': {
           const { dispatchProjectReadAction } =
             await import('../project-discovery/reads');
-          return dispatchProjectReadAction(action, caller);
+          return dispatchProjectReadAction(dispatchedAction, caller);
         }
         case 'projects.send_message':
         case 'bots.send_message': {
           const { dispatchAgentChatSend } =
             await import('../agent-messaging/send-orchestration');
           return writeResponse(async () => ({
-            ...(await dispatchAgentChatSend(action, sendContext)),
+            ...(await dispatchAgentChatSend(dispatchedAction, sendContext)),
           }));
         }
         case 'projects.steer_queued_message': {
           const { dispatchAgentChatSteer } =
             await import('../agent-messaging/steer-orchestration');
           return writeResponse(async () => ({
-            ...(await dispatchAgentChatSteer(action, sendContext)),
+            ...(await dispatchAgentChatSteer(dispatchedAction, sendContext)),
           }));
         }
         case 'projects.schedule_message': {
           const { dispatchAgentChatSchedule } =
             await import('../agent-messaging/schedule-orchestration');
           return writeResponse(async () => ({
-            ...(await dispatchAgentChatSchedule(action, sendContext)).receipt,
+            ...(
+              await dispatchAgentChatSchedule(dispatchedAction, {
+                ...sendContext,
+                // CAN-7370: the card asks in the calling chat's window.
+                scheduleChangeAsk: {
+                  ...(call.toolUseId ? { toolUseId: call.toolUseId } : {}),
+                  ...(call.signal ? { signal: call.signal } : {}),
+                  approvalWindow: () =>
+                    call.host.worktreeActionRuntime?.getWindow() ??
+                    call.host.approvalWindow?.() ??
+                    null,
+                },
+              })
+            ).receipt,
           }));
         }
         case 'projects.create_task':
@@ -437,13 +506,21 @@ export function createDesktopProjectBotPort(
           const { dispatchAgentChatCreation } =
             await import('../agent-messaging/creation-orchestration');
           return writeResponse(async () => ({
-            ...(await dispatchAgentChatCreation(action, sendContext)),
+            ...(await dispatchAgentChatCreation(dispatchedAction, sendContext)),
           }));
+        }
+        case 'bots.propose': {
+          const { dispatchBotProposeAction } =
+            await import('../project-discovery/bots/propose');
+          return dispatchBotProposeAction(action, caller, {
+            chat: source,
+            ...(call.toolUseId ? { requestKey: call.toolUseId } : {}),
+          });
         }
         default: {
           const { dispatchBotAction } =
             await import('../project-discovery/bots');
-          return dispatchBotAction(action, caller);
+          return dispatchBotAction(dispatchedAction, caller);
         }
       }
     },

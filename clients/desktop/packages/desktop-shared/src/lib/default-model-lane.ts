@@ -1,4 +1,8 @@
 import {
+  AI_GATEWAY_MODELS,
+  ANTIGRAVITY_MODELS,
+  CLAUDE_MODELS,
+  CODEX_MODELS,
   DEFAULT_CREDITS_CODEX_MODEL,
   getExecutionHarnessForModel,
   isSelectableOllamaModel,
@@ -11,19 +15,48 @@ import {
   isGuestAllowedModelId,
 } from '@canopy/protocol/models';
 import {
+  isGatewayOnlyModel,
   isGatewayRoutableModel,
   resolveGatewayModelEntry,
   resolveModelIdForGatewayId,
+  resolveOrgGatewayOrganizationId,
 } from '@canopy/execution-engine/lib/gateway-model-availability';
 import type { BillingLane } from '@canopy/protocol/preferences';
 import { findEquivalentModel } from './model-identity';
 
+/** Workspace chats retain host write rules, including in Full access mode. */
+export const ANTIGRAVITY_DEFAULT_WRITE_APPROVAL_VERIFIED: boolean = false;
+
 export { BILLING_LANES, isBillingLane } from '@canopy/protocol/preferences';
 export type { BillingLane } from '@canopy/protocol/preferences';
+
+export function isHostedCreditsRoute(model?: ChatModel): boolean {
+  return (
+    isGatewayRoutableModel(model) &&
+    resolveOrgGatewayOrganizationId(model) === undefined
+  );
+}
+
+export function isCreditsRoutableNativeModel(model?: ChatModel): boolean {
+  return isHostedCreditsRoute(model) && !isGatewayOnlyModel(model);
+}
+
+export function listCreditsLaneModels(): ChatModel[] {
+  const candidates = new Set<ChatModel>(AI_GATEWAY_MODELS);
+  for (const catalog of [CLAUDE_MODELS, CODEX_MODELS]) {
+    for (const model of catalog) {
+      if (!candidates.has(model) && isCreditsRoutableNativeModel(model)) {
+        candidates.add(model);
+      }
+    }
+  }
+  return [...candidates];
+}
 
 export interface BillingLaneAvailability {
   claudeNativeAuth: boolean | undefined;
   codexNativeAuth: boolean | undefined;
+  antigravityNativeAuth?: boolean;
   creditsEligible: boolean | undefined;
   /**
    * The Claude probe settled without an answer and this process has no
@@ -69,6 +102,7 @@ export interface LaneModelDefaults {
   claude: ProviderModelSelection;
   codex: ProviderModelSelection;
   ollama: ProviderModelSelection | null;
+  antigravity?: ProviderModelSelection | null;
   aiCredits?: ProviderModelSelection | null;
 }
 
@@ -198,6 +232,7 @@ export type DefaultModelLaneResolution =
         | 'ollama-only'
         | 'claude-native'
         | 'codex-native'
+        | 'antigravity-native'
         | 'ai-credits'
         | 'last-known-lane'
         | 'policy-fallback';
@@ -382,6 +417,11 @@ function laneAvailability(
       return availability.claudeNativeAuth;
     case 'codex-native':
       return availability.codexNativeAuth;
+    case 'antigravity-native':
+      return (
+        ANTIGRAVITY_DEFAULT_WRITE_APPROVAL_VERIFIED &&
+        availability.antigravityNativeAuth === true
+      );
     case 'ai-credits':
       // See {@link EnforcedOrgGatewayLane} §1: under enforcement this lane
       // carries the org's gateway, funded by the member's own key. A Personal
@@ -398,6 +438,7 @@ function laneAvailability(
 function providerLane(provider: AgentProviderType): BillingLane {
   if (provider === 'codex') return 'codex-native';
   if (provider === 'ollama') return 'ollama';
+  if (provider === 'antigravity') return 'antigravity-native';
   return 'claude-native';
 }
 
@@ -417,6 +458,18 @@ function defaultCandidates(
   if (lane === 'claude-native') return [defaults.claude];
   if (lane === 'codex-native') return [defaults.codex];
   if (lane === 'ollama') return defaults.ollama ? [defaults.ollama] : [];
+  if (lane === 'antigravity-native') {
+    const selection = defaults.antigravity;
+    if (helperCandidates || !selection) return [];
+    return [
+      {
+        ...selection,
+        thinkingLevel:
+          clampThinkingLevel?.(selection.thinkingLevel, selection.model) ??
+          selection.thinkingLevel,
+      },
+    ];
+  }
   // See {@link EnforcedOrgGatewayLane} §2. Ahead of the configured credits
   // default too: a remembered hosted model is excluded under enforcement, and
   // it is the lane's ONLY candidate, so honoring it would strand the lane.
@@ -565,6 +618,9 @@ function runnableOnLane(
       provisional: false,
     };
   }
+  if (lane === 'antigravity-native') {
+    return { runnable: ANTIGRAVITY_MODELS.includes(model), provisional: false };
+  }
   if (lane === 'ollama') {
     return {
       runnable: isModelInRegistry(model) && isSelectableOllamaModel(model),
@@ -678,7 +734,10 @@ export function resolveDefaultModelLane(input: {
   const order: BillingLane[] = input.ollamaPinned
     ? ['ollama', ...baseOrder]
     : ollamaOnly
-      ? ['ollama']
+      ? [
+          ...(preferredLane === 'antigravity-native' ? [preferredLane] : []),
+          'ollama',
+        ]
       : [
           ...(preferredLane === 'ollama' ? [] : [preferredLane]),
           ...baseOrder.filter((lane) => lane !== preferredLane),

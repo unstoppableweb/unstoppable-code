@@ -22,6 +22,7 @@ import type {
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
 import type { CoreWorkspaceGuardedHost } from '@canopy/core-runtime/node/workspace/guarded-commands';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import type { CoreWorkspaceLifecycleHost } from '@canopy/core-runtime/node/workspace/lifecycle-commands';
 import type { CoreWorkspaceMetadataHost } from '@canopy/core-runtime/node/workspace/metadata-commands';
 import type { CoreArchiveHost } from '../core-archive-adapter';
@@ -1001,7 +1002,7 @@ persistenceIt(
         verdict: 'refused',
         check: 'conflicting-journal-copies',
       });
-      // q-31 a / CAN-7284: conflicting archive copies are explicitly excluded.
+      // CAN-7284: conflicting archive copies offer Set aside.
       expect(
         conflict.entries.map((entry) =>
           worktreeRecoveryOfferedActions(entry, {
@@ -1009,7 +1010,7 @@ persistenceIt(
             canSetAside: true,
           }),
         ),
-      ).toEqual([[]]);
+      ).toEqual([['set-aside']]);
       // Copy relevance is not decided by whichever filename sorts first.
       const firstCopy = history < slot ? history : slot;
       const secondCopy = history < slot ? slot : history;
@@ -1030,8 +1031,8 @@ persistenceIt(
           verdict: 'refused',
           check: 'conflicting-journal-copies',
         });
-        // Explicit exclusions: settled/unfinished archive copies and mixed
-        // archive/delete copies, with the non-active copy first (CAN-7284).
+        // CAN-7284: settled/unfinished archive copies and mixed archive/delete
+        // copies offer Set aside, with the non-active copy first.
         expect(
           listed.entries.map((entry) =>
             worktreeRecoveryOfferedActions(entry, {
@@ -1039,7 +1040,7 @@ persistenceIt(
               canSetAside: true,
             }),
           ),
-        ).toEqual([[]]);
+        ).toEqual([['set-aside']]);
         expect(JSON.parse(await readFile(firstCopy, 'utf8'))).toEqual(hidden);
         expect(JSON.parse(await readFile(secondCopy, 'utf8'))).toEqual(journal);
       }
@@ -1612,11 +1613,23 @@ it.each(
         };
         const { readWorkspaceWorktreesDetailed } =
           await import('../../lib/workspace-persistence');
+        // A version 1 row reads with a derived UUID; its name stays its storage key.
+        const { id: _legacyId, ...rowFields } = row;
+        void _legacyId;
+        const listedRow = {
+          ...rowFields,
+          uuid: deriveWorktreeUuid(workspaceId, worktreeId, row.createdAt),
+          displayName: worktreeId,
+          storageKey: worktreeId,
+        };
         expect(
           await readWorkspaceWorktreesDetailed(workspaceId, {
             persistRemovalCleanup: false,
           }),
-        ).toMatchObject({ authority: 'ok', worktrees: listed ? [row] : [] });
+        ).toMatchObject({
+          authority: 'ok',
+          worktrees: listed ? [listedRow] : [],
+        });
         const before = await runtime.query(
           'core.worktree.recovery.list',
           { workspaceId, operationId },

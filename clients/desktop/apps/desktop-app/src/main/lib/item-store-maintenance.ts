@@ -21,6 +21,7 @@ import {
   type ItemStoreDiagnosis,
   type ItemStoreMaintenanceTarget,
 } from '@canopy/core-runtime/node/maintenance/item-store-targets';
+import { isDaemonPreferencesWriter } from '@canopy/core-runtime/node/preferences/daemon-writer-row';
 import {
   createCanopyStartupClaimPort,
   type CanopyStartupClaimPort,
@@ -34,7 +35,8 @@ import { isErrnoException } from './type-guards';
 
 /*
  * CAN-4498: Electron's composition of the exclusive offline window over the
- * six item stores and preferences (CAN-7995). Callable only before
+ * six item stores and preferences (CAN-7995), the latter in mutating windows
+ * only while Electron owns its row. Callable only before
  * admitDesktopW5Host joins root presence; the window refuses
  * `caller-admitted` otherwise. No production
  * caller yet: CAN-4735 PR 7 places the call in the pre-admission launch slot.
@@ -76,6 +78,29 @@ function refused(
   );
 }
 
+const DAEMON_OWNED_PREFERENCES: ItemStoreMaintenanceTarget['setAside'] =
+  Object.freeze({
+    marker: '.damaged-',
+    copyPath: (): never => {
+      throw new Error('The daemon owns the preferences files.');
+    },
+  });
+
+/**
+ * Lane 2 (b), CAN-5722 F1c2: under a daemon-owned preferences row, no mutating
+ * window holds preferences, and a read-only one keeps them for `diagnose` with
+ * a set-aside rule that refuses every path.
+ */
+function withoutPreferencesWrites(
+  target: ItemStoreMaintenanceTarget,
+  mutating: boolean,
+): readonly ItemStoreMaintenanceTarget[] {
+  if (target.key.row !== 'preferences') return [target];
+  return mutating
+    ? []
+    : [Object.freeze({ ...target, setAside: DAEMON_OWNED_PREFERENCES })];
+}
+
 /** The window's options for this canonical data root. */
 export async function electronItemStoreMaintenanceOptions(
   dataRoot: string,
@@ -111,15 +136,20 @@ export async function electronItemStoreMaintenanceOptions(
     },
   });
   claimPort.current = claims;
+  const targets = createItemStoreMaintenanceTargets({
+    dataRoot,
+    coworkDirNames: BRAND.storage.projectConfigDirNames,
+  });
   return {
     dataRoot,
     os,
     mutating: options.mutating,
     signal: options.signal,
-    targets: createItemStoreMaintenanceTargets({
-      dataRoot,
-      coworkDirNames: BRAND.storage.projectConfigDirNames,
-    }),
+    targets: isDaemonPreferencesWriter()
+      ? targets.flatMap((target) =>
+          withoutPreferencesWrites(target, options.mutating),
+        )
+      : targets,
     deps: {
       claims,
       platform,

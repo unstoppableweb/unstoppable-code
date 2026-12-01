@@ -144,7 +144,7 @@ test('a local-only build reaches no host but loopback through workspace, worktre
     // 4. The local-only badge first: everything below means nothing in a
     // normal build.
     await driver.openSettings();
-    await driver.openSettingsSection('canopy');
+    await driver.openSettingsSection('legal');
     await expect(
       window.getByTestId('settings-local-only-badge'),
       'The build under test is not local-only: Settings has no local-only badge. Build with CANOPY_LOCAL_ONLY=true, or use an E2E build (CANOPY_E2E_LOCAL_ONLY=1 is set by the launcher).',
@@ -249,8 +249,9 @@ test('a local-only build reaches no host but loopback through workspace, worktre
     await expect
       .poll(
         () =>
+          // A new row is keyed by its UUID, the ID the create returns.
           worktreeRows(roots.data, WORKSPACE_ID).find(
-            (row) => row.id === worktree.id,
+            (row) => row.uuid === worktree.id,
           )?.setupPhase,
         { timeout: 30_000 },
       )
@@ -260,7 +261,8 @@ test('a local-only build reaches no host but loopback through workspace, worktre
       'workspaces',
       WORKSPACE_ID,
       'worktrees',
-      worktree.id,
+      // The checkout folder is named after the worktree's display name.
+      worktree.displayName,
     );
     expect(existsSync(path.join(checkout, 'README.md'))).toBe(true);
     expect(git(checkout, ['symbolic-ref', '--short', 'HEAD'])).toBe(
@@ -306,7 +308,7 @@ test('a local-only build reaches no host but loopback through workspace, worktre
     ).toHaveAttribute('aria-checked', 'true');
     await window.keyboard.press('Escape');
     await driver.openSettings();
-    await driver.openSettingsSection('canopy');
+    await driver.openSettingsSection('legal');
     await expect(window.getByTestId('settings-local-only-badge')).toBeVisible();
     await driver.closeSettings();
 

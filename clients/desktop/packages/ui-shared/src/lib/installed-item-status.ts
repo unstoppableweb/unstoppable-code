@@ -1,4 +1,5 @@
 import {
+  aggregateInstalledItemStatus,
   installedItemKey,
   installedItemTargetForEntry,
   type InstalledItemMutationResult,
@@ -41,7 +42,13 @@ export const INSTALLED_ITEM_STATUS_COPY: Record<
   InstalledItemStatus,
   { readonly label: string; readonly description: string }
 > = {
-  active: { label: 'Active', description: 'Added to every new chat' },
+  // Active means selected for new chats somewhere in the current scope: by
+  // default, or by one or more projects (CAN-7860). It never promises every
+  // new chat, since a project can select an item the default leaves out.
+  active: {
+    label: 'Active',
+    description: 'Used in new chats by default or in specific projects',
+  },
   available: {
     label: 'Available',
     description: 'Type / and the plugin name to use its skills',
@@ -158,7 +165,7 @@ export function installedItemStatusDescription(
 export const INSTALLED_STATUS_FILTER_ANY_LABEL = 'Any status';
 
 export const INSTALLED_ITEM_STATUS_DESCRIPTION_LINE =
-  'Active items are added to every new chat. Available ones load when you or an agent need them. Disabled ones stay installed but are hidden.';
+  'Active items are used in new chats by default or in specific projects. Available ones load when you or an agent need them. Disabled ones stay installed but are hidden.';
 
 /**
  * A Customize status filter value: a status, or the rows with an update
@@ -429,16 +436,30 @@ export function installedEntryStatusState(
       pluginName: ref.key,
     };
   if (ref.type === 'curated-mcp' && connections) {
-    const targets = new Map<string, InstalledItemTarget>();
+    const items = new Map<string, InstalledItemSnapshotEntry>();
     for (const connection of connections) {
       const target: InstalledItemTarget = connection.accountConnectionId
         ? { kind: 'account-mcp', connectionId: connection.accountConnectionId }
         : { kind: 'mcp-server', serverId: connection.serverId };
-      if (findInstalledItem(state.snapshot, target))
-        targets.set(installedItemTargetKey(target), target);
+      const item = findInstalledItem(state.snapshot, target);
+      if (item) items.set(installedItemTargetKey(target), item);
     }
-    if (targets.size === 1)
-      bindings.push({ entry: ref, target: Array.from(targets.values())[0] });
+    if (items.size === 1)
+      bindings.push({
+        entry: ref,
+        target: Array.from(items.values())[0].target,
+      });
+    if (items.size > 1) {
+      const status = aggregateInstalledItemStatus(
+        Array.from(items.values()).flatMap((item) => item.status ?? []),
+      );
+      if (status !== null)
+        return {
+          kind: 'fixed',
+          status,
+          reason: 'Change status on each account.',
+        };
+    }
   }
   const resolved = installedItemTargetForEntry(
     targetRef,
@@ -473,6 +494,7 @@ export interface ActiveInstalledItemCounts {
 /** Host transport for status reads and mutations. */
 export interface InstalledItemStatusSource {
   listStatus(): Promise<InstalledItemSnapshot>;
+  unsupportedReason?(error: unknown): string | null;
   setStatus(
     request: SetInstalledItemStatusRequest,
   ): Promise<InstalledItemMutationResult>;
@@ -483,12 +505,14 @@ export interface InstalledItemStatusSource {
   subscribe?(refresh: () => Promise<boolean>): () => void;
 }
 
-/** A mutation's outcome, reconciled to the effective state the host returned. */
+/** A mutation's outcome, with effective status confirmed by a subsequent read. */
 export interface InstalledItemMutationOutcome {
   readonly ok: boolean;
   /** Failure copy for an inline error; absent on success. */
   readonly message?: string;
   readonly notices: readonly InstalledItemNotice[];
+  /** Effective status from a fresh read of the same source and target. */
+  readonly effectiveStatus?: InstalledItemStatus;
   /**
    * The host confirmed the device MCP server is gone but cleanup did not
    * finish (CAN-7362). Not `ok`: callers close their confirmation only when

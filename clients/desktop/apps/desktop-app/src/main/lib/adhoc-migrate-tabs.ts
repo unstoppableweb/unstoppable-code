@@ -1,4 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import {
+  captureWorktreeKeys,
+  runWithCapturedWorktreeKeys,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { withChatAddressChangedInstruction } from '@canopy/desktop-shared/lib/chat-address-prompt';
 import { agentChatAddress } from './agent-chat-address';
 import {
@@ -21,6 +25,7 @@ import {
 import { readChatTabsFile } from './chat-tabs-reader';
 import { getChatStateService } from '../services/chat-state-service';
 import { resolveWorktreeCwd } from './resolve-worktree';
+import { readWorkspaceWorktrees } from './workspace-persistence';
 
 interface AdhocMigrateTabsDependencies {
   readTabs: typeof readChatTabsFile;
@@ -302,6 +307,43 @@ export async function adhocMigrateWorktreeTabs(
   request: ChatAdhocMigrateTabsRequest,
   dependencies: Partial<AdhocMigrateTabsDependencies> = {},
 ): Promise<ChatAdhocMigrateTabsResponse> {
+  const worktrees = await readWorkspaceWorktrees(
+    request.destinationWorkspaceId,
+    { persistRemovalCleanup: false },
+  );
+  const destination = worktrees.find(
+    (worktree) => worktree.uuid === request.destinationWorktreeId,
+  );
+  const transition = destination?.adhocTransitionSource;
+  const joined = transition?.joinedWorktreeMigration;
+  const sourceKeys =
+    transition?.sourceWorkspaceId === request.sourceWorkspaceId &&
+    transition.sourceWorktreeId === request.sourceWorktreeId
+      ? transition.sourceKeys
+      : joined?.workspaceId === request.sourceWorkspaceId &&
+          joined.worktreeId === request.sourceWorktreeId
+        ? joined.sourceKeys
+        : undefined;
+  // Never take storage keys from the renderer's migration payload.
+  const capturedSource =
+    sourceKeys?.workspaceId === request.sourceWorkspaceId &&
+    sourceKeys.worktreeId === request.sourceWorktreeId
+      ? sourceKeys
+      : undefined;
+  const capturedDestination = destination
+    ? captureWorktreeKeys(request.destinationWorkspaceId, destination)
+    : undefined;
+  return runWithCapturedWorktreeKeys(capturedSource, () =>
+    runWithCapturedWorktreeKeys(capturedDestination, () =>
+      migrateWorktreeTabs(request, dependencies),
+    ),
+  );
+}
+
+async function migrateWorktreeTabs(
+  request: ChatAdhocMigrateTabsRequest,
+  dependencies: Partial<AdhocMigrateTabsDependencies>,
+): Promise<ChatAdhocMigrateTabsResponse> {
   const deps = { ...DEFAULT_DEPENDENCIES, ...dependencies };
   const source = await deps.readTabs(
     request.sourceWorkspaceId,
@@ -310,6 +352,21 @@ export async function adhocMigrateWorktreeTabs(
   if (source.tabs.length === 0) {
     return { migratedTabIds: [] };
   }
+
+  const { isRegistryPrimaryChat, PrimaryChatProtectedError } =
+    await import('../bots/primary-chat');
+  if (
+    source.tabs.some(
+      (tab) =>
+        tab.role === 'primary' ||
+        isRegistryPrimaryChat(
+          request.sourceWorkspaceId,
+          request.sourceWorktreeId,
+          tab.id,
+        ),
+    )
+  )
+    throw new PrimaryChatProtectedError('move');
 
   // Defensive longest-fromRoot-first sort; the combine backend already
   // guarantees this ordering.
@@ -342,6 +399,7 @@ export async function adhocMigrateWorktreeTabs(
         title: nextPath,
         messages: [],
       };
+      delete clonedFile.role;
       idMap.set(sourceTab.id, clonedFile.id);
       migratedTabs.push(clonedFile);
       continue;

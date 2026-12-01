@@ -26,6 +26,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { isWorktreeUuid } from '@canopy/protocol/uuid';
 import { LoadingSpinner } from '../primitives/LoadingSpinner';
 import { ControlButton, Button } from '../primitives/Button';
 import { GroupedDiffStats } from './GroupedDiffStats';
@@ -233,11 +234,11 @@ export interface WorktreeRowHealthIssue {
 export interface WorktreeRowDepthBadge {
   /** Hops below the top-most base-branch ancestor (always >= 1 when present). */
   depth: number;
-  /** The top-most base-branch ancestor's branch name and animal (worktree) id. */
+  /** The top-most base-branch ancestor's branch and generated worktree name. */
   topMost: { branchName: string; animalName: string };
   /**
-   * The direct parent's branch name and animal id. Present only when the direct
-   * parent differs from the top-most ancestor (i.e. `depth >= 2`).
+   * The direct parent's branch and generated worktree name. Present only when
+   * the direct parent differs from the top-most ancestor (i.e. `depth >= 2`).
    */
   directParent?: { branchName: string; animalName: string };
 }
@@ -617,6 +618,11 @@ export interface WorktreeRowProps {
   ) => void;
   /** Data-worktree-id forwarded for automation. */
   dataWorktreeId?: string;
+  /**
+   * The worktree's generated name for automation; omitted when the host has
+   * none.
+   */
+  dataWorktreeName?: string;
   /** Data-project-id forwarded so worktree rows are uniquely addressable. */
   dataProjectId?: string;
   /** Data-branch forwarded for automation row selection by branch name. */
@@ -1890,6 +1896,7 @@ function WorktreeRowImpl(
     onScheduledMessagesIconBlur,
     onScheduledMessagesIconKeyDown,
     dataWorktreeId,
+    dataWorktreeName,
     dataProjectId,
     dataBranch,
     dataTestId,
@@ -2538,6 +2545,14 @@ function WorktreeRowImpl(
   // The hover card shows the full title, branch, and worktree id, so a row
   // with one leaves its text without the OS tooltip.
   const nativeTitles = hoverPreview === undefined;
+  const nativeSubtitleTitle =
+    (specialStatusLabel?.trim() ? specialStatusLabel : undefined) ??
+    (typeof worktreeIdSlot === 'string' && worktreeIdSlot.trim()
+      ? worktreeIdSlot
+      : undefined) ??
+    (worktreeId?.trim() && !isWorktreeUuid(worktreeId)
+      ? worktreeId
+      : undefined);
   const worktreeIdentity =
     worktreeIdSlot === null
       ? null
@@ -3175,6 +3190,7 @@ function WorktreeRowImpl(
         ref={ref}
         data-testid={dataTestId}
         data-worktree-id={dataWorktreeId}
+        data-worktree-name={dataWorktreeName}
         data-project-id={dataProjectId}
         data-branch={dataBranch}
         data-display-mode={displayMode}
@@ -4089,6 +4105,7 @@ function WorktreeRowImpl(
       ref={ref}
       data-testid={dataTestId}
       data-worktree-id={dataWorktreeId}
+      data-worktree-name={dataWorktreeName}
       data-project-id={dataProjectId}
       data-branch={dataBranch}
       data-display-mode={displayMode}
@@ -4205,9 +4222,7 @@ function WorktreeRowImpl(
             <span className="flex min-w-0 flex-1 items-center gap-1.5">
               <span
                 className="block min-w-0 truncate-fade"
-                title={
-                  nativeTitles ? (specialStatusLabel ?? worktreeId) : undefined
-                }
+                title={nativeTitles ? nativeSubtitleTitle : undefined}
               >
                 {subtitleContent}
               </span>
@@ -4520,8 +4535,14 @@ function WorktreeRowPreviewCard({
     !pr.hasConflicts &&
     !isPrStatusInMergeQueue(pr) &&
     (row.runtimeState === 'done' || row.uiStatus === 'done');
-  const branch =
-    branchName || (row.worktreeIdSlot === null ? undefined : worktreeId);
+  const branchIdFallback =
+    row.worktreeIdSlot !== null &&
+    typeof worktreeId === 'string' &&
+    worktreeId.trim().length > 0 &&
+    !isWorktreeUuid(worktreeId)
+      ? worktreeId
+      : undefined;
+  const branch = branchName?.trim() ? branchName : branchIdFallback;
   const base = baseBranch?.trim();
   return (
     <div className="flex select-text flex-col gap-2.5 text-xs">

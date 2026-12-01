@@ -1,4 +1,4 @@
-import { lstat, readFile, readdir, unlink } from 'node:fs/promises';
+import { lstat, readdir, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
   MEMORY_INDEX_PATH,
@@ -33,11 +33,13 @@ import {
   isNodeError,
   moveWithoutReplacing,
   readMemoryFile,
+  readMemoryFileBytes,
   replaceMemoryFileIfUnchanged,
   sameMemoryFileContent,
   writeMemoryFileAtomically,
   writeMemoryFileDurably,
   type MemoryFileContent,
+  assertMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
 import {
   memoryNoteId,
@@ -199,18 +201,15 @@ function emptyResult(): MemoryReplicaApplyResult {
   };
 }
 
-async function readTextOrNull(path: string): Promise<string | null> {
-  try {
-    return await readFile(path, 'utf8');
-  } catch (error) {
-    if (isNodeError(error, 'ENOENT') || isNodeError(error, 'ENOTDIR')) {
-      return null;
-    }
-    throw error;
-  }
+async function readTextOrNull(
+  scopeDir: string,
+  path: string,
+): Promise<string | null> {
+  return (await readMemoryFileBytes(path, scopeDir))?.toString('utf8') ?? null;
 }
 
-async function exists(path: string): Promise<boolean> {
+async function exists(scopeDir: string, path: string): Promise<boolean> {
+  await assertMemoryAccessContained(scopeDir, path);
   try {
     await lstat(path);
     return true;
@@ -220,7 +219,11 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-async function markdownNames(directory: string): Promise<string[]> {
+async function markdownNames(
+  scopeDir: string,
+  directory: string,
+): Promise<string[]> {
+  await assertMemoryAccessContained(scopeDir, directory);
   try {
     return (await readdir(directory, { withFileTypes: true }))
       .filter((entry) => entry.isFile() && isMemoryMarkdownFileName(entry.name))
@@ -242,9 +245,10 @@ export async function removeMemoryFile(
   path: string,
   unchanged?: () => Promise<boolean>,
 ): Promise<boolean> {
-  await assertMemoryPathContained(scopeDir, dirname(path));
   await assertMemoryScopeLockHeld();
   if (unchanged !== undefined && !(await unchanged())) return false;
+  await assertMemoryPathContained(scopeDir, dirname(path));
+  await assertMemoryAccessContained(scopeDir, path);
   try {
     await unlink(path);
   } catch (error) {
@@ -259,16 +263,21 @@ export async function removeMemoryFile(
  * lossy decode, which no two reads can tell apart (see `readMemoryFile`).
  */
 function holds(
+  scopeDir: string,
   path: string,
   expected: MemoryFileContent | null,
 ): () => Promise<boolean> {
   return async () =>
-    sameMemoryFileContent(await readMemoryFile(path), expected);
+    sameMemoryFileContent(await readMemoryFile(path, scopeDir), expected);
 }
 
 /** Whether a conflict copy at `path` holds exactly `live`. */
-async function copyHolds(path: string, live: Buffer): Promise<boolean> {
-  return (await readMemoryFile(path))?.bytes.equals(live) === true;
+async function copyHolds(
+  scopeDir: string,
+  path: string,
+  live: Buffer,
+): Promise<boolean> {
+  return (await readMemoryFile(path, scopeDir))?.bytes.equals(live) === true;
 }
 
 /**
@@ -279,7 +288,7 @@ async function copyHolds(path: string, live: Buffer): Promise<boolean> {
 async function otherSpellings(root: string, path: string): Promise<string[]> {
   if (path === MEMORY_INDEX_PATH) return [];
   const identity = memoryDocumentIdentity(path);
-  return (await markdownNames(join(root, dirname(path))))
+  return (await markdownNames(root, join(root, dirname(path))))
     .map((name) => `${dirname(path)}/${name}`)
     .filter(
       (other) => other !== path && memoryDocumentIdentity(other) === identity,
@@ -331,9 +340,9 @@ async function indexInboxNotes(
     { folder: join('inbox', '.consolidated'), archived: true },
   ];
   for (const { folder, archived } of folders) {
-    for (const name of await markdownNames(join(scopeDir, folder))) {
+    for (const name of await markdownNames(scopeDir, join(scopeDir, folder))) {
       const path = join(scopeDir, folder, name);
-      const content = await readTextOrNull(path);
+      const content = await readTextOrNull(scopeDir, path);
       const id = content === null ? null : memoryNoteId(content);
       if (content === null || id === null) continue;
       if (notes.get(id)?.archived === false) continue;
@@ -369,7 +378,7 @@ async function indexImports(
     if (!isLiveImportEntry(entry) || entry.noteId === undefined) continue;
     const path = join(scopeDir, entry.stagedAs);
     const pendingImport = entry.consolidatedAt === undefined;
-    const archived = !pendingImport || !(await exists(path));
+    const archived = !pendingImport || !(await exists(scopeDir, path));
     notes.set(entry.noteId, {
       fileKey: entry.stagedAs,
       path: archived
@@ -526,7 +535,11 @@ class ReplicaApply {
       if (
         conflict.path === path &&
         conflict.oursFile.startsWith(CONFLICTS_PREFIX) &&
-        (await copyHolds(join(this.scopeDir, conflict.oursFile), live))
+        (await copyHolds(
+          this.scopeDir,
+          join(this.scopeDir, conflict.oursFile),
+          live,
+        ))
       ) {
         return true;
       }
@@ -546,12 +559,15 @@ class ReplicaApply {
       this.state.conflicts.map((conflict) => conflict.oursFile),
     );
     const conflicts = memorySyncPrivateDir(this.scopeDir, 'conflicts');
-    for (const name of await markdownNames(join(conflicts, folder))) {
+    for (const name of await markdownNames(
+      this.scopeDir,
+      join(conflicts, folder),
+    )) {
       const relative = `${folder}${name}`;
       if (
         name.startsWith(prefix) &&
         !recorded.has(`${CONFLICTS_PREFIX}${relative}`) &&
-        (await copyHolds(join(conflicts, relative), live))
+        (await copyHolds(this.scopeDir, join(conflicts, relative), live))
       ) {
         return relative;
       }
@@ -607,6 +623,7 @@ class ReplicaApply {
     const key = this.basePathFor(path);
     if (this.base[key] === undefined) return null;
     return readTextOrNull(
+      this.scopeDir,
       join(memorySyncPrivateDir(this.scopeDir, 'base'), key),
     );
   }
@@ -722,7 +739,7 @@ class ReplicaApply {
   ): Promise<boolean> {
     await this.beforeDocumentWrite();
     const target = join(this.scopeDir, path);
-    const unchanged = holds(target, expected);
+    const unchanged = holds(this.scopeDir, target, expected);
     const written =
       content === null
         ? await removeMemoryFile(this.scopeDir, target, unchanged)
@@ -784,12 +801,12 @@ class ReplicaApply {
   private async readLive(
     path: string,
   ): Promise<{ spelling: string; live: MemoryFileContent | null }> {
-    const live = await readMemoryFile(join(this.scopeDir, path));
+    const live = await readMemoryFile(join(this.scopeDir, path), this.scopeDir);
     const prior = this.basePathFor(path);
     if (live !== null || prior === path) return { spelling: path, live };
     return {
       spelling: prior,
-      live: await readMemoryFile(join(this.scopeDir, prior)),
+      live: await readMemoryFile(join(this.scopeDir, prior), this.scopeDir),
     };
   }
 
@@ -846,7 +863,7 @@ class ReplicaApply {
   ): Promise<void> {
     const source = join(this.scopeDir, other);
     for (let attempt = 0; attempt < MAX_LIVE_WRITE_ATTEMPTS; attempt += 1) {
-      const ours = await readMemoryFile(source);
+      const ours = await readMemoryFile(source, this.scopeDir);
       if (ours === null) return;
       const edited =
         (ours.text === null ||
@@ -860,7 +877,13 @@ class ReplicaApply {
       if (edited) {
         await this.recordConflict(path, ours, revision, 'overlap', other);
       }
-      if (await removeMemoryFile(this.scopeDir, source, holds(source, ours))) {
+      if (
+        await removeMemoryFile(
+          this.scopeDir,
+          source,
+          holds(this.scopeDir, source, ours),
+        )
+      ) {
         this.result.documentsChanged += 1;
         return;
       }
@@ -973,7 +996,10 @@ class ReplicaApply {
     revision: number,
   ): Promise<void> {
     for (let attempt = 0; attempt < MAX_LIVE_WRITE_ATTEMPTS; attempt += 1) {
-      const live = await readMemoryFile(join(this.scopeDir, spelling));
+      const live = await readMemoryFile(
+        join(this.scopeDir, spelling),
+        this.scopeDir,
+      );
       if (live === null) return;
       const next = await this.decideLive(path, spelling, live, null, revision);
       if (next.keep || (await this.writeLive(spelling, live, next.content))) {
@@ -1068,8 +1094,9 @@ class ReplicaApply {
       if (claimed) continue;
       const path = join(this.scopeDir, candidate);
       if (
-        !(await exists(path)) ||
-        (await readTextOrNull(path).catch(() => null)) === content
+        !(await exists(this.scopeDir, path)) ||
+        (await readTextOrNull(this.scopeDir, path).catch(() => null)) ===
+          content
       ) {
         return candidate;
       }
@@ -1282,13 +1309,16 @@ class ReplicaApply {
     );
     const localDocuments = [
       MEMORY_INDEX_PATH,
-      ...(await markdownNames(join(this.scopeDir, 'topics'))).map(
-        (name) => `topics/${name}`,
-      ),
+      ...(
+        await markdownNames(this.scopeDir, join(this.scopeDir, 'topics'))
+      ).map((name) => `topics/${name}`),
     ];
     for (const path of localDocuments) {
       if (listed.has(memoryDocumentIdentity(path))) continue;
-      const live = await readMemoryFile(join(this.scopeDir, path));
+      const live = await readMemoryFile(
+        join(this.scopeDir, path),
+        this.scopeDir,
+      );
       if (live === null) continue;
       const preserved = await this.preservedElsewhere({
         kind: 'document',
@@ -1345,7 +1375,10 @@ class ReplicaApply {
         (entry) => (isLiveImportEntry(entry) ? [entry.stagedAs] : []),
       ),
     );
-    for (const name of await markdownNames(join(this.scopeDir, 'imported'))) {
+    for (const name of await markdownNames(
+      this.scopeDir,
+      join(this.scopeDir, 'imported'),
+    )) {
       if (!claimed.has(`imported/${name}`))
         await this.displace(`imported/${name}`);
     }
@@ -1477,7 +1510,7 @@ class ReplicaApply {
       this.keepLocalOnly(noteId);
       return;
     }
-    const content = await readTextOrNull(local.path);
+    const content = await readTextOrNull(this.scopeDir, local.path);
     if (content === null || memoryNoteId(content) !== noteId) return;
     const body = inboxNoteBody(content);
     if (body === null || sha256Hex(body) !== contentHash) {
@@ -1750,7 +1783,7 @@ export async function listConsumableNotes(
       entry.consolidatedAt === undefined &&
       entry.noteId !== undefined &&
       !held.has(entry.noteId) &&
-      (await exists(join(scopeDir, entry.stagedAs)))
+      (await exists(scopeDir, join(scopeDir, entry.stagedAs)))
     ) {
       notes.set(entry.stagedAs, {
         noteId: entry.noteId,

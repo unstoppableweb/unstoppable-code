@@ -6,6 +6,7 @@ import {
   type SpaceRole,
 } from '../../primitives/Stack';
 import {
+  useEffect,
   useId,
   useRef,
   type JSX,
@@ -13,8 +14,10 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
+import { QuietSecondaryButtons } from '../../primitives/Button';
 import { Heading } from '../../primitives/Heading';
 import { NoticeShapeProvider } from '../../primitives/Notice';
+import { ErrorBannerShapeProvider } from '../../primitives/StatusBlocks';
 import { SETTINGS_GROUP_CLASS } from './SettingsCard';
 import { SettingsRowDescriptionContext } from '../../primitives/SettingsRowDescription';
 
@@ -35,6 +38,12 @@ export { useSettingsRowDescriptionId } from '../../primitives/SettingsRowDescrip
 export interface SettingsRowsSectionProps {
   readonly title?: ReactNode;
   readonly description?: ReactNode;
+  /**
+   * A link on the title's line, at its trailing end, that leaves the page
+   * for what the section is about ("View profile"). A link only: anything
+   * that changes a setting stays a row in the box.
+   */
+  readonly titleLink?: ReactNode;
   /** Id for the heading, so the section is named by it. */
   readonly headingId?: string;
   readonly ariaLabel?: string;
@@ -66,11 +75,13 @@ const FILL_CLASS = 'grow basis-0';
 /**
  * One group of related settings: the heading sits over the section's box,
  * on the box's outer left edge, and whitespace alone separates sections.
- * The heading holds only text; every action lives in a row inside the box.
+ * The heading holds only text, plus at most one link out (`titleLink`);
+ * every action lives in a row inside the box.
  */
 export function SettingsRowsSection({
   title,
   description,
+  titleLink,
   headingId,
   ariaLabel,
   dataTestId,
@@ -90,9 +101,18 @@ export function SettingsRowsSection({
       {title || description ? (
         <Stack gap="tight">
           {title ? (
-            <Heading level={2} variant="section" id={headingId}>
-              {title}
-            </Heading>
+            titleLink ? (
+              <div className="flex items-center justify-between gap-4">
+                <Heading level={2} variant="section" id={headingId}>
+                  {title}
+                </Heading>
+                <span className="shrink-0">{titleLink}</span>
+              </div>
+            ) : (
+              <Heading level={2} variant="section" id={headingId}>
+                {title}
+              </Heading>
+            )
           ) : null}
           {description ? (
             <div className="text-xs text-pretty fg-secondary">
@@ -129,6 +149,14 @@ export interface SettingsRowsGroupProps {
    */
   readonly surface?: 'box' | 'plain' | 'list';
   /**
+   * For a `plain` group that is all its host shows, such as a dialog's body:
+   * the first row drops its top padding and the last its bottom padding, so
+   * the host's own inset is the only space around the list and the rows do
+   * not stand a second gap off the dialog's header and footer. Off by
+   * default.
+   */
+  readonly flush?: boolean;
+  /**
    * Host-owned replay marker for rows that render user content, such as
    * instruction text. The heading above the box stays recorded. Set it from
    * mount; a recorder ignores a block class added to an element it has
@@ -145,11 +173,87 @@ export interface SettingsRowsGroupProps {
    * the footer stays in view. See {@link FILL_BOX_CLASS}.
    */
   readonly fill?: boolean;
+  /**
+   * A row that joins the group after the group first showed opens to its
+   * height and fades in, so the rows under it move down instead of jumping.
+   * For a list whose rows arrive or change lists on their own, such as a
+   * provider that has just connected. The rows the group first shows never
+   * animate. Off by default.
+   */
+  readonly rowEnterMotion?: boolean;
   readonly children?: ReactNode;
+}
+
+/** A row's entrance: quick to start, under the 300ms a list change can take. */
+const ROW_ENTER_MS = 200;
+const ROW_ENTER_EASING = 'cubic-bezier(0.23, 1, 0.32, 1)';
+
+/** Opens one row that has just joined a group, from nothing to its size. */
+function playRowEnter(row: HTMLElement): void {
+  const reducedMotion =
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
+  const { height } = row.getBoundingClientRect();
+  if (height === 0 || typeof row.animate !== 'function') return;
+  if (reducedMotion) {
+    // No movement: the row is in its place at once and only fades in.
+    row.animate([{ opacity: 0 }, { opacity: 1 }], {
+      duration: ROW_ENTER_MS,
+      easing: 'ease-out',
+    });
+    return;
+  }
+  const style = getComputedStyle(row);
+  const overflow = row.style.overflow;
+  // Clipped only while it opens: at rest a row's press highlight runs past
+  // its sides into the box's padding.
+  row.style.overflow = 'clip';
+  const restore = (): void => {
+    row.style.overflow = overflow;
+  };
+  row
+    .animate(
+      [
+        { height: '0px', paddingTop: '0px', paddingBottom: '0px', opacity: 0 },
+        {
+          height: `${height}px`,
+          paddingTop: style.paddingTop,
+          paddingBottom: style.paddingBottom,
+          opacity: 1,
+        },
+      ],
+      { duration: ROW_ENTER_MS, easing: ROW_ENTER_EASING },
+    )
+    .finished.then(restore, restore);
+}
+
+/**
+ * Plays {@link playRowEnter} on each row added to the group after it
+ * mounted. The observer starts once the first rows are in, so they show as
+ * they are.
+ */
+function useRowEnterMotion(
+  group: RefObject<HTMLDivElement | null>,
+  enabled: boolean,
+): void {
+  useEffect(() => {
+    const element = group.current;
+    if (!enabled || !element) return undefined;
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (node instanceof HTMLElement && node.parentElement === element)
+            playRowEnter(node);
+        }
+      }
+    });
+    observer.observe(element, { childList: true });
+    return (): void => observer.disconnect();
+  }, [group, enabled]);
 }
 
 const PLAIN_GROUP_CLASS = 'flex flex-col divide-y *:py-3';
 const LIST_GROUP_CLASS = 'flex flex-col divide-y';
+const FLUSH_GROUP_CLASS = '*:first:pt-0 *:last:pb-0';
 
 /**
  * A `fill` box. The box itself grows into the section, so its minimum stays
@@ -160,7 +264,7 @@ const LIST_GROUP_CLASS = 'flex flex-col divide-y';
  * shared tokens stylesheet), so the unused height under the footer stays
  * transparent.
  */
-const FILL_BOX_CLASS = `settings-fill-box flex flex-col divide-y px-4 *:py-3 ${FILL_CLASS} before:rounded-lg before:bg-secondary before:ring-[length:var(--border-hairline)] before:ring-line-base`;
+const FILL_BOX_CLASS = `settings-fill-box flex flex-col divide-y px-4 settings-row-dividers *:-mx-4 *:px-4 *:py-3 ${FILL_CLASS} before:rounded-lg before:bg-secondary before:ring-[length:var(--border-hairline)] before:ring-line-base`;
 
 /**
  * The box a section's rows live in: the shared settings group (the secondary
@@ -174,8 +278,12 @@ export function SettingsRowsGroup({
   surface = 'box',
   replayPrivacy,
   fill = false,
+  flush = false,
+  rowEnterMotion = false,
   children,
 }: SettingsRowsGroupProps): JSX.Element {
+  const groupRef = useRef<HTMLDivElement | null>(null);
+  useRowEnterMotion(groupRef, rowEnterMotion);
   const surfaceClass =
     surface === 'list'
       ? fill
@@ -190,19 +298,25 @@ export function SettingsRowsGroup({
           : SETTINGS_GROUP_CLASS;
   const replayClass = replayPrivacy ? `${replayPrivacy.blockClassName} ` : '';
   const disabledClass = disabled ? ' pointer-events-none opacity-50' : '';
+  const flushClass =
+    flush && surface === 'plain' ? ` ${FLUSH_GROUP_CLASS}` : '';
   return (
     <div
+      ref={groupRef}
       role={ariaLabel ? 'group' : undefined}
       aria-label={ariaLabel}
       aria-disabled={disabled || undefined}
       inert={disabled}
       data-testid={dataTestId}
       data-surface={surface}
-      className={`${replayClass}${surfaceClass}${disabledClass}`}
+      className={`${replayClass}${surfaceClass}${flushClass}${disabledClass}`}
     >
       {/* A notice inside a row is part of that row's content, not a card.
-          Always mounted, so toggling a notice keeps the rows' state. */}
-      <NoticeShapeProvider shape="default">{children}</NoticeShapeProvider>
+          Always mounted, so toggling a notice keeps the rows' state. Its
+          actions take the 13px/18px label of every Settings button. */}
+      <NoticeShapeProvider shape="default" actionSize="compact">
+        {children}
+      </NoticeShapeProvider>
     </div>
   );
 }
@@ -232,6 +346,12 @@ export function useRowToggleClick(): {
     const control = controlRef.current;
     const target = event.target;
     if (!control || !(target instanceof Element) || control.contains(target)) {
+      return;
+    }
+    // A control's menu renders in a portal, outside the row, yet React still
+    // bubbles its clicks here: choosing a quiet dropdown's option must not
+    // flip the switch beside it.
+    if (!event.currentTarget.contains(target)) {
       return;
     }
     // A double or triple click repeats the first press, and a click that ends
@@ -279,8 +399,21 @@ export interface SettingsRowsRowProps {
    * line, or `SettingsRowsSubRow`s for settings that depend on this one.
    */
   readonly children?: ReactNode;
-  /** Space before and between the row's child blocks; callers add no margins. */
+  /**
+   * Space before and between the row's child blocks; callers add no margins.
+   * Defaults to 12px under a row with a control and 8px under a label alone,
+   * so a label is never farther from its text area than the text area is
+   * from the dividers.
+   */
   readonly contentGap?: SpaceRole;
+  /**
+   * `top` is for a control taller than one line, a text area: the label
+   * starts at the control's top, set down so its first line sits on the
+   * control's first line of text. `title` puts a one-line value on the
+   * title's own line, above the subtitle, for a list of figures (an amount
+   * beside what it was for). Every other row centers (the default).
+   */
+  readonly align?: 'center' | 'top' | 'title';
 }
 
 interface RowLineProps extends SettingsRowsRowProps {
@@ -288,6 +421,8 @@ interface RowLineProps extends SettingsRowsRowProps {
   readonly gapClassName: string;
   /** Marks a top-level row's label; a sub-row's label is not a row label. */
   readonly rowLabel: boolean;
+  /** A dependent row inside its parent: it draws its own hairline above. */
+  readonly subRow?: boolean;
 }
 
 function RowLine({
@@ -298,27 +433,40 @@ function RowLine({
   labelId,
   dataTestId,
   fact = false,
+  align = 'center',
   children,
   labelClassName,
   gapClassName,
   rowLabel,
+  subRow = false,
 }: RowLineProps): JSX.Element {
   const { controlRef, onRowClick } = useRowToggleClick();
   const rowLabelMarker = rowLabel ? '' : undefined;
   const generatedDescriptionId = useId();
   const descriptionId = description ? generatedDescriptionId : undefined;
   return (
-    <div className={`flex flex-col ${gapClassName}`} data-testid={dataTestId}>
-      {/* The control moves under its label only on a phone-width screen. */}
+    <div
+      // A sub-row's hairline runs through the box's trailing padding
+      // (`px-4` in the settings group), and sits the row's own padding
+      // above its text. It starts at the sub-row's text, so past the mark
+      // column when the sub-row leads with a mark (`settings-sub-row-divider`).
+      className={`flex flex-col ${gapClassName}${subRow ? ' settings-sub-row-divider -mr-4 border-t pr-4 pt-3' : ''}`}
+      data-testid={dataTestId}
+    >
+      {/* The control moves under its label only on a phone-width screen.
+          The line keeps the row's 40px height for its control, and for a
+          label that is the whole row. A label over a block of its own (a
+          text area, a list) is only as tall as its text, so the label sits
+          no farther from its block than the block sits from the dividers. */}
       <div
-        className="flex min-h-10 items-center justify-between gap-x-6 gap-y-2 max-sm:flex-wrap"
+        className={`flex ${control ? 'min-h-10' : 'only:min-h-10'} justify-between gap-x-6 gap-y-2 max-sm:flex-wrap ${align === 'center' ? 'items-center' : 'items-start'}`}
         onClick={onRowClick}
       >
         <div
           className={
             fact
               ? 'shrink-0 flex flex-col gap-0.5'
-              : 'min-w-0 flex-1 flex flex-col gap-0.5 max-sm:min-w-[min(100%,12rem)]'
+              : `min-w-0 flex-1 flex flex-col gap-0.5 max-sm:min-w-[min(100%,12rem)] ${align === 'top' ? 'pt-1.25' : ''}`
           }
         >
           {htmlFor ? (
@@ -342,7 +490,7 @@ function RowLine({
           {description ? (
             <div
               id={descriptionId}
-              className="text-xs text-pretty fg-secondary"
+              className="text-caption text-pretty fg-secondary"
             >
               {description}
             </div>
@@ -359,12 +507,15 @@ function RowLine({
           >
             {/* The control adds the description to its `aria-describedby`. */}
             <SettingsRowDescriptionContext.Provider value={descriptionId}>
-              {control}
+              <QuietSecondaryButtons value>{control}</QuietSecondaryButtons>
             </SettingsRowDescriptionContext.Provider>
           </div>
         ) : null}
       </div>
-      {children}
+      {/* A failure under a row is a line of the row, not a box in the box. */}
+      <ErrorBannerShapeProvider shape="row">
+        {children}
+      </ErrorBannerShapeProvider>
     </div>
   );
 }
@@ -379,7 +530,14 @@ export function SettingsRowsRow(props: SettingsRowsRowProps): JSX.Element {
     <RowLine
       {...props}
       labelClassName="block text-s font-medium fg-primary"
-      gapClassName={SPACE_ROLE_GAP_CLASS[props.contentGap ?? 'item']}
+      // A label over a block of its own sits 8px from it, inside the 12px
+      // the block keeps from the row's dividers; a row with a control keeps
+      // 12px between its line and what is under it.
+      gapClassName={
+        SPACE_ROLE_GAP_CLASS[
+          props.contentGap ?? (props.control ? 'item' : 'inline')
+        ]
+      }
       rowLabel
     />
   );
@@ -387,6 +545,12 @@ export function SettingsRowsRow(props: SettingsRowsRowProps): JSX.Element {
 
 export interface SettingsRowsValueProps {
   readonly dataTestId?: string;
+  /**
+   * `title` draws the value as the row's title is drawn (size, weight and
+   * ink), for a figure that reads on the title's line as its peer: an amount
+   * beside what it was for. `value` (the default) is the quieter fact.
+   */
+  readonly emphasis?: 'value' | 'title';
   /** Tabular figures for counts, amounts and times. */
   readonly numeric?: boolean;
   /** A monospaced value (a key, a path, a score); breaks anywhere. */
@@ -404,6 +568,7 @@ export interface SettingsRowsValueProps {
  */
 export function SettingsRowsValue({
   dataTestId,
+  emphasis = 'value',
   numeric = false,
   mono = false,
   title,
@@ -411,7 +576,7 @@ export function SettingsRowsValue({
 }: SettingsRowsValueProps): JSX.Element {
   return (
     <span
-      className={`min-w-0 text-right text-s fg-secondary${mono ? ' break-all font-mono' : ' break-words'}${numeric ? ' tabular-nums' : ''}`}
+      className={`min-w-0 text-right text-s ${emphasis === 'title' ? 'font-medium fg-primary' : 'fg-secondary'}${mono ? ' break-all font-mono' : ' break-words'}${numeric ? ' tabular-nums' : ''}`}
       data-testid={dataTestId}
       title={title}
     >
@@ -424,9 +589,10 @@ export type SettingsRowsSubRowProps = Omit<SettingsRowsRowProps, 'labelId'>;
 
 /**
  * A setting that depends on the row it sits in, such as the maximum behind a
- * "Limit…" switch. It goes in the parent row's children, so no hairline
- * splits it from its parent; its label takes the regular weight so the parent
- * stays the row's heading.
+ * "Limit…" switch. It goes in the parent row's children. A hairline splits
+ * it from the row above, as one splits every row: it starts at the row's
+ * text and runs to the box's trailing edge. Its label takes the regular
+ * weight so the parent stays the row's heading.
  */
 export function SettingsRowsSubRow(
   props: SettingsRowsSubRowProps,
@@ -434,9 +600,10 @@ export function SettingsRowsSubRow(
   return (
     <RowLine
       {...props}
-      labelClassName="block text-s fg-primary"
+      labelClassName="block text-xs fg-primary"
       gapClassName={SPACE_ROLE_GAP_CLASS[props.contentGap ?? 'inline']}
       rowLabel={false}
+      subRow
     />
   );
 }

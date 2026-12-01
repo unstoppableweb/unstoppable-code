@@ -109,7 +109,7 @@ const unavailableCounts: ProjectCounts = {
 function countWorktrees(worktrees: WorktreeData[]): ProjectCounts {
   const discoverable = worktrees.filter(
     (worktree) =>
-      worktree.hidden !== true && worktree.id !== COWORK_HOME_WORKTREE_ID,
+      worktree.hidden !== true && worktree.uuid !== COWORK_HOME_WORKTREE_ID,
   );
   const doneTaskCount = discoverable.filter(
     (worktree) => worktree.status === 'done',

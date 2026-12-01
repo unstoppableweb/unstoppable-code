@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import { Notice, NoticeButton } from '../../primitives/Notice';
 
 export const FIRST_SEND_FAILED_CHOOSE_MODEL_LABEL = 'Choose another model';
@@ -56,7 +56,11 @@ export function FirstSendFailedNotice({
   className,
   'data-testid': testId = 'first-send-failed-notice',
 }: FirstSendFailedNoticeProps): JSX.Element {
-  const chooseModelRef = useRef<HTMLButtonElement>(null);
+  // State, not a ref: a notice waiting behind a higher one in a composer's
+  // one-notice slot renders no button, and the key stays pending until the
+  // button mounts, so focus moves only once the notice is on screen.
+  const [chooseModelButton, setChooseModelButton] =
+    useState<HTMLButtonElement | null>(null);
   const focusedKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -65,11 +69,10 @@ export function FirstSendFailedNotice({
     // A disabled button cannot take focus; keep the key pending until the
     // retry settles instead of spending it on a no-op.
     if (busy) return;
-    const button = chooseModelRef.current;
-    if (button === null) return;
+    if (chooseModelButton === null) return;
     focusedKeyRef.current = focusKey;
-    button.focus();
-  }, [focusKey, busy]);
+    chooseModelButton.focus();
+  }, [focusKey, busy, chooseModelButton]);
 
   return (
     <Notice
@@ -94,7 +97,7 @@ export function FirstSendFailedNotice({
             </NoticeButton>
           )}
           <NoticeButton
-            ref={chooseModelRef}
+            ref={setChooseModelButton}
             variant="primary"
             disabled={busy}
             onClick={onChooseModel}

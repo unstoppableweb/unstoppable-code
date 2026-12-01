@@ -22,10 +22,9 @@ import {
 } from '@canopy/desktop-shared/lib/terminal-preset-images';
 import {
   ImagePlus,
-  PlusIcon,
+  PencilIcon,
   SyncIcon,
   TerminalBorderedIcon,
-  TrashIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import {
   fetchTerminalPanelPreferences,
@@ -43,8 +42,10 @@ import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/post
 import { Tooltip } from '@canopy/ui-shared/primitives/Tooltip';
 import {
   Button,
+  DialogModal,
+  SettingsListItemRow,
+  SettingsMarkLabel,
   SettingsSelect,
-  Surface,
   ToggleSwitch,
 } from '@canopy/ui-shared/components';
 import {
@@ -56,6 +57,14 @@ import {
   resolveTerminalPresetImageDataUrl,
   type TerminalPresetColorMode,
 } from '@/lib/terminalPresetIcons';
+import {
+  EnvironmentDetailDialog,
+  EnvironmentsDialogs,
+  EnvironmentsRows,
+  EnvironmentsSaveBar,
+  EnvironmentsStorageNotice,
+  useEnvironmentsSettings,
+} from './EnvironmentsTab';
 import {
   SettingsGroup,
   SettingsPage,
@@ -71,33 +80,26 @@ interface ShellOption {
   isDefault: boolean;
 }
 
-function presetIconPreview(preset: TerminalPreset): JSX.Element {
-  if (preset.icon?.kind === 'image') {
+/** The preset's mark in the list: its image for this mode, its character, or the terminal glyph. */
+function presetIconMark(
+  preset: TerminalPreset,
+  colorMode: TerminalPresetColorMode,
+): JSX.Element {
+  const image = resolveTerminalPresetImageDataUrl(preset.icon, colorMode);
+  if (image) {
     return (
-      <span className="flex items-center gap-1">
-        {preset.icon.lightDataUrl ? (
-          <ImageThumbnail
-            variant="terminal-icon"
-            src={preset.icon.lightDataUrl}
-            alt="Light mode preset icon"
-            data-testid="terminal-preset-image-light"
-          />
-        ) : null}
-        {preset.icon.darkDataUrl ? (
-          <ImageThumbnail
-            variant="terminal-icon"
-            src={preset.icon.darkDataUrl}
-            alt="Dark mode preset icon"
-            data-testid="terminal-preset-image-dark"
-          />
-        ) : null}
-      </span>
+      <ImageThumbnail
+        variant="menu-icon"
+        src={image}
+        alt=""
+        data-testid={`terminal-preset-image-${colorMode}`}
+      />
     );
   }
   if (preset.icon?.kind === 'character') {
-    return <span className="text-m leading-none">{preset.icon.value}</span>;
+    return <span className="text-s leading-none">{preset.icon.value}</span>;
   }
-  return <TerminalBorderedIcon size="xl" />;
+  return <TerminalBorderedIcon size="md" />;
 }
 
 /**
@@ -175,14 +177,15 @@ function PresetImageModeRow({
   );
 }
 
-/** The presets header row's hint: how many presets the list holds. */
+/** The presets row's hint: how many presets the list holds. */
 function presetCountLabel(count: number): string {
-  if (count === 0) return 'No presets yet';
-  return `${String(count)} preset${count === 1 ? '' : 's'}`;
+  if (count === 0) return 'No presets yet.';
+  return `${String(count)} preset${count === 1 ? '' : 's'}.`;
 }
 
 export function TerminalTab(): JSX.Element {
   const colorMode = useTerminalPresetColorMode();
+  const environments = useEnvironmentsSettings();
   const [profiles, setProfiles] = useState<TerminalShellProfile[]>([]);
   const [disabledShells, setDisabledShells] = useState<
     TerminalShellProfileId[]
@@ -211,6 +214,8 @@ export function TerminalTab(): JSX.Element {
         setPresets(preferences.terminalPresets);
         setRevision(preferences.revision);
         setLoaded(true);
+        // The latest read wins: a failure kept from an earlier showing ends.
+        setLoadError(false);
       })
       .catch((caught: unknown) => {
         reportClientAppError(caught);
@@ -397,17 +402,19 @@ export function TerminalTab(): JSX.Element {
   );
   const draftDarkImage = resolveTerminalPresetImageDataUrl(draftImage, 'dark');
 
+  const presetsBusy = !loaded || saving;
+  const startEditPreset = (preset: TerminalPreset): void =>
+    setDraft({
+      ...preset,
+      terminalProfileId:
+        preset.terminalProfileId === 'default'
+          ? defaultShellProfileId
+          : preset.terminalProfileId,
+    });
+
   return (
-    <SettingsPage
-      title="Terminal"
-      description="Choose the shells and command presets available when opening a Terminal panel."
-      dataTestId="settings-tab-terminal"
-    >
-      <SettingsSection
-        title="Shells"
-        description="Show or hide shells detected on this computer."
-        dataTestId="terminal-settings-shells"
-      >
+    <SettingsPage title="Terminal" dataTestId="settings-tab-terminal">
+      <SettingsSection title="Shells" dataTestId="terminal-settings-shells">
         <DesktopErrorBanner
           errorSource="terminal-settings-load-error"
           className=""
@@ -463,8 +470,7 @@ export function TerminalTab(): JSX.Element {
       </SettingsSection>
 
       <SettingsSection
-        title="Presets"
-        description="Open a selected shell and immediately run a default command."
+        title="Presets and environments"
         dataTestId="terminal-settings-presets"
       >
         {error?.section === 'presets' ? (
@@ -478,45 +484,34 @@ export function TerminalTab(): JSX.Element {
             onDismiss={(): void => setError(null)}
           />
         ) : null}
+        <EnvironmentsStorageNotice settings={environments} />
         <SettingsGroup>
           <SettingsRow
-            label="Saved presets"
+            label="Presets"
             description={presetCountLabel(presets.length)}
+            dataTestId="terminal-settings-presets-row"
             control={
               <Button
                 size="compact"
                 variant="secondary"
                 data-testid="terminal-preset-add"
                 onClick={startAddPreset}
-                disabled={!loaded || draft !== null || saving}
+                disabled={presetsBusy || draft !== null}
               >
-                <PlusIcon size="sm" />
-                Add preset
+                New preset
               </Button>
             }
           />
           {presets.map((preset) => (
-            <div
+            <SettingsListItemRow
               key={preset.id}
-              data-testid={`terminal-preset-${preset.id}`}
-              className="flex min-h-10 items-center gap-3"
-            >
-              <Surface
-                variant="group"
-                size="small"
-                className="min-w-8 shrink-0"
-              >
-                <div className="flex items-center justify-center min-h-8 px-1 fg-secondary">
-                  {presetIconPreview(preset)}
-                </div>
-              </Surface>
-              <div className="min-w-0 flex-1">
-                {/* The name flips the preset's switch; the command below stays
-                    selectable text. */}
-                <SettingsRow
-                  htmlFor={`terminal-preset-switch-${preset.id}`}
-                  label={preset.name}
-                  description={
+              dataTestId={`terminal-preset-${preset.id}`}
+              htmlFor={`terminal-preset-switch-${preset.id}`}
+              label={
+                <SettingsMarkLabel
+                  mark={presetIconMark(preset, colorMode)}
+                  title={preset.name}
+                  subtitle={
                     <span
                       className={`${POSTHOG_REPLAY_BLOCK_CLASS} block truncate font-mono`}
                     >
@@ -524,214 +519,222 @@ export function TerminalTab(): JSX.Element {
                     </span>
                   }
                 />
-              </div>
-              <Button
-                size="compact"
-                variant="secondary"
-                disabled={!loaded || saving}
-                onClick={() =>
-                  setDraft({
-                    ...preset,
-                    terminalProfileId:
-                      preset.terminalProfileId === 'default'
-                        ? defaultShellProfileId
-                        : preset.terminalProfileId,
-                  })
-                }
-              >
-                Edit
-              </Button>
-              <ToggleSwitch
-                id={`terminal-preset-switch-${preset.id}`}
-                checked={preset.enabled}
-                label={`${preset.name} preset`}
-                dataTestId={`terminal-preset-toggle-${preset.id}`}
-                disabled={!loaded || saving}
-                onChange={(enabled) => {
-                  const next = presets.map((entry) =>
-                    entry.id === preset.id ? { ...entry, enabled } : entry,
-                  );
-                  setPresets(next);
-                  void persist(disabledShells, next);
-                }}
-              />
-              <Button
-                size="compact"
-                variant="secondary"
-                iconOnly
-                aria-label={`Remove ${preset.name}`}
-                disabled={!loaded || saving}
-                onClick={() => {
-                  const next = presets.filter(
-                    (entry) => entry.id !== preset.id,
-                  );
-                  setPresets(next);
-                  void persist(disabledShells, next);
-                }}
-              >
-                <TrashIcon size="sm" />
-              </Button>
-            </div>
-          ))}
-        </SettingsGroup>
-
-        {draft ? (
-          <SettingsGroup dataTestId="terminal-preset-editor">
-            <SettingsRow
-              label="Name"
-              htmlFor="terminal-preset-name"
-              control={
-                <SettingsTextField
-                  id="terminal-preset-name"
-                  width="md"
-                  aria-label="Preset name"
-                  value={draft.name}
-                  maxLength={64}
-                  onChange={(event) =>
-                    setDraft({ ...draft, name: event.target.value })
-                  }
-                  placeholder="Custom TUI"
-                />
               }
-            />
-            <SettingsRow
-              label="Shell"
-              htmlFor="terminal-preset-shell"
-              control={
-                <SettingsSelect
-                  id="terminal-preset-shell"
-                  aria-label="Shell"
-                  options={shellOptions.map((option) => ({
-                    value: option.id,
-                    label: option.label,
-                  }))}
-                  value={draft.terminalProfileId}
-                  onValueChange={(next) => {
-                    const selected = shellOptions.find(
-                      (option) => option.id === next,
-                    );
-                    if (!selected) return;
-                    setDraft({
-                      ...draft,
-                      terminalProfileId: selected.id,
-                    });
-                  }}
-                />
-              }
-            />
-            <SettingsRow
-              label="Command"
-              htmlFor="terminal-preset-command"
-              description="Runs in the shell when the terminal opens."
-            >
-              <SettingsTextField
-                mono
-                id="terminal-preset-command"
-                width="full"
-                aria-label="Command"
-                value={draft.command}
-                maxLength={4000}
-                onChange={(event) =>
-                  setDraft({ ...draft, command: event.target.value })
-                }
-                placeholder="npm run dev"
-              />
-            </SettingsRow>
-            <SettingsRow
-              label="Icon"
-              htmlFor="terminal-preset-icon-character"
-              description="A character, or an image or SVG."
               control={
                 <>
-                  <SettingsTextField
-                    id="terminal-preset-icon-character"
-                    width="xs"
-                    aria-label="Icon character"
-                    value={
-                      draft.icon?.kind === 'character' ? draft.icon.value : ''
-                    }
-                    maxLength={16}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      const icon: TerminalPresetIcon | undefined = value
-                        ? { kind: 'character', value }
-                        : undefined;
-                      setDraft({ ...draft, icon });
+                  <Button
+                    size="compact"
+                    variant="ghost"
+                    iconOnly
+                    aria-label={`Edit ${preset.name}`}
+                    data-testid={`terminal-preset-edit-${preset.id}`}
+                    disabled={presetsBusy}
+                    onClick={() => startEditPreset(preset)}
+                  >
+                    <PencilIcon size="sm" />
+                  </Button>
+                  <ToggleSwitch
+                    id={`terminal-preset-switch-${preset.id}`}
+                    checked={preset.enabled}
+                    label={`${preset.name} preset`}
+                    dataTestId={`terminal-preset-toggle-${preset.id}`}
+                    disabled={presetsBusy}
+                    onChange={(enabled) => {
+                      const next = presets.map((entry) =>
+                        entry.id === preset.id ? { ...entry, enabled } : entry,
+                      );
+                      setPresets(next);
+                      void persist(disabledShells, next);
                     }}
-                    placeholder="★"
                   />
-                  {!draftImage ? (
-                    <PresetImageButton
-                      inputLabel="Image or SVG"
-                      onChange={(event) => handleImage(event, colorMode)}
-                    >
-                      <ImagePlus size="sm" />
-                      Image or SVG
-                    </PresetImageButton>
-                  ) : null}
                 </>
               }
+              onRemove={() => {
+                const next = presets.filter((entry) => entry.id !== preset.id);
+                setPresets(next);
+                void persist(disabledShells, next);
+              }}
+              removeLabel={`Remove ${preset.name}`}
+              removeDisabled={presetsBusy}
             />
-            {draftImage && draftLightImage && draftDarkImage ? (
-              <SettingsRow
-                label="Image or SVG"
-                description="A missing mode reuses the configured image."
-                dataTestId="terminal-preset-images"
-                control={
-                  draftImage.lightDataUrl && draftImage.darkDataUrl ? (
-                    <Tooltip label="Swap light and dark images">
-                      <Button
-                        size="compact"
-                        variant="secondary"
-                        iconOnly
-                        aria-label="Swap light and dark preset images"
-                        onClick={handleSwapImages}
-                      >
-                        <SyncIcon size="sm" />
-                      </Button>
-                    </Tooltip>
-                  ) : null
-                }
-              >
-                <PresetImageModeRow
-                  colorMode="light"
-                  configuredDataUrl={draftImage.lightDataUrl}
-                  resolvedDataUrl={draftLightImage}
-                  onChange={(event) => handleImage(event, 'light')}
+          ))}
+          {draft ? (
+            <DialogModal
+              title={
+                presets.some((preset) => preset.id === draft.id)
+                  ? 'Edit preset'
+                  : 'New preset'
+              }
+              maxWidth="xl"
+              onClose={() => setDraft(null)}
+              dataTestId="terminal-preset-editor"
+              footer={
+                <>
+                  <Button size="compact" onClick={() => setDraft(null)}>
+                    Cancel
+                  </Button>
+                  <Button
+                    size="compact"
+                    variant="primary"
+                    onClick={handleSavePreset}
+                    disabled={
+                      presetsBusy || !draft.name.trim() || !draft.command.trim()
+                    }
+                  >
+                    Save preset
+                  </Button>
+                </>
+              }
+            >
+              {/* The preset's fields as plain rows on the dialog. The draft
+                  reaches the list only on Save preset. */}
+              <SettingsGroup surface="plain">
+                <SettingsRow
+                  label="Name"
+                  htmlFor="terminal-preset-name"
+                  control={
+                    <SettingsTextField
+                      id="terminal-preset-name"
+                      width="wide"
+                      aria-label="Preset name"
+                      value={draft.name}
+                      maxLength={64}
+                      onChange={(event) =>
+                        setDraft({ ...draft, name: event.target.value })
+                      }
+                      placeholder="Custom TUI"
+                    />
+                  }
                 />
-                <PresetImageModeRow
-                  colorMode="dark"
-                  configuredDataUrl={draftImage.darkDataUrl}
-                  resolvedDataUrl={draftDarkImage}
-                  onChange={(event) => handleImage(event, 'dark')}
+                <SettingsRow
+                  label="Shell"
+                  htmlFor="terminal-preset-shell"
+                  control={
+                    <SettingsSelect
+                      id="terminal-preset-shell"
+                      aria-label="Shell"
+                      options={shellOptions.map((option) => ({
+                        value: option.id,
+                        label: option.label,
+                      }))}
+                      value={draft.terminalProfileId}
+                      onValueChange={(next) => {
+                        const selected = shellOptions.find(
+                          (option) => option.id === next,
+                        );
+                        if (!selected) return;
+                        setDraft({
+                          ...draft,
+                          terminalProfileId: selected.id,
+                        });
+                      }}
+                    />
+                  }
                 />
-              </SettingsRow>
-            ) : null}
-            <div className="flex justify-end gap-2">
-              <Button
-                size="compact"
-                variant="secondary"
-                onClick={() => setDraft(null)}
-              >
-                Cancel
-              </Button>
-              <Button
-                size="compact"
-                variant="primary"
-                onClick={handleSavePreset}
-                disabled={
-                  !loaded ||
-                  saving ||
-                  !draft.name.trim() ||
-                  !draft.command.trim()
-                }
-              >
-                Save preset
-              </Button>
-            </div>
-          </SettingsGroup>
-        ) : null}
+                <SettingsRow
+                  label="Command"
+                  htmlFor="terminal-preset-command"
+                  description="Runs in the shell when the terminal opens."
+                  control={
+                    <SettingsTextField
+                      mono
+                      id="terminal-preset-command"
+                      width="wide"
+                      aria-label="Command"
+                      value={draft.command}
+                      maxLength={4000}
+                      onChange={(event) =>
+                        setDraft({ ...draft, command: event.target.value })
+                      }
+                      placeholder="npm run dev"
+                    />
+                  }
+                />
+                <SettingsRow
+                  label="Icon"
+                  htmlFor="terminal-preset-icon-character"
+                  description="A character, or an image or SVG."
+                  control={
+                    <>
+                      <SettingsTextField
+                        id="terminal-preset-icon-character"
+                        width="compact"
+                        aria-label="Icon character"
+                        value={
+                          draft.icon?.kind === 'character'
+                            ? draft.icon.value
+                            : ''
+                        }
+                        maxLength={16}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          const icon: TerminalPresetIcon | undefined = value
+                            ? { kind: 'character', value }
+                            : undefined;
+                          setDraft({ ...draft, icon });
+                        }}
+                        placeholder="★"
+                      />
+                      {!draftImage ? (
+                        <PresetImageButton
+                          inputLabel="Image or SVG"
+                          onChange={(event) => handleImage(event, colorMode)}
+                        >
+                          <ImagePlus size="sm" />
+                          Image or SVG
+                        </PresetImageButton>
+                      ) : null}
+                    </>
+                  }
+                />
+                {draftImage && draftLightImage && draftDarkImage ? (
+                  <SettingsRow
+                    label="Image or SVG"
+                    description="A missing mode reuses the configured image."
+                    dataTestId="terminal-preset-images"
+                    control={
+                      draftImage.lightDataUrl && draftImage.darkDataUrl ? (
+                        <Tooltip label="Swap light and dark images">
+                          <Button
+                            size="compact"
+                            variant="secondary"
+                            iconOnly
+                            aria-label="Swap light and dark preset images"
+                            onClick={handleSwapImages}
+                          >
+                            <SyncIcon size="sm" />
+                          </Button>
+                        </Tooltip>
+                      ) : null
+                    }
+                  >
+                    <PresetImageModeRow
+                      colorMode="light"
+                      configuredDataUrl={draftImage.lightDataUrl}
+                      resolvedDataUrl={draftLightImage}
+                      onChange={(event) => handleImage(event, 'light')}
+                    />
+                    <PresetImageModeRow
+                      colorMode="dark"
+                      configuredDataUrl={draftImage.darkDataUrl}
+                      resolvedDataUrl={draftDarkImage}
+                      onChange={(event) => handleImage(event, 'dark')}
+                    />
+                  </SettingsRow>
+                ) : null}
+              </SettingsGroup>
+            </DialogModal>
+          ) : null}
+          <EnvironmentsRows settings={environments} />
+        </SettingsGroup>
       </SettingsSection>
+      {/* One environment opens in a dialog over the tab; while it is open,
+          its footer saves and the tab's save bar stands down. */}
+      {environments.openEnvironment ? null : (
+        <EnvironmentsSaveBar settings={environments} whenNeeded />
+      )}
+      <EnvironmentDetailDialog settings={environments} />
+      <EnvironmentsDialogs settings={environments} />
     </SettingsPage>
   );
 }

@@ -126,6 +126,13 @@ export interface CreateSettingsStoreOptions {
    */
   readonly initialBootstraps?: Readonly<Record<string, SettingsBootstrap>>;
   /**
+   * Page data this account loaded earlier (an earlier Settings session),
+   * keyed by {@link settingsRouteKey}. Like the bootstraps, it renders at
+   * once but stays `idle`, so a visit still reads the server and replaces it
+   * in one step; a page nobody visits is never read. Ignored when signed out.
+   */
+  readonly initialPages?: Readonly<Record<string, SettingsPageData>>;
+  /**
    * The route Settings opens on. An organization route browses its
    * organization from creation, so that organization's bootstrap is
    * requested on the first render rather than after an effect selects it.
@@ -156,6 +163,17 @@ function seededBootstraps(
   const entries: Record<string, SettingsBootstrapEntry> = {};
   for (const [key, data] of Object.entries(bootstraps))
     entries[key] = { status: 'idle', data, error: null };
+  return entries;
+}
+
+/** Earlier page data as `idle` entries: shown, but still read on a visit. */
+function seededPages(
+  pages: Readonly<Record<string, SettingsPageData>> | undefined,
+): Readonly<Record<string, SettingsPageEntry>> {
+  if (pages === undefined) return {};
+  const entries: Record<string, SettingsPageEntry> = {};
+  for (const [key, data] of Object.entries(pages))
+    entries[key] = { status: 'idle', data, error: null, revision: 0 };
   return entries;
 }
 
@@ -232,7 +250,8 @@ export function createSettingsStore(
   client: AccountOrganizationSettingsClient,
   options: CreateSettingsStoreOptions,
 ): SettingsStore {
-  const { accountId, storage, initialBootstraps, initialRoute } = options;
+  const { accountId, storage, initialBootstraps, initialPages, initialRoute } =
+    options;
   const initialOrganizationId =
     accountId !== null && initialRoute?.scope === 'organization'
       ? initialRoute.organizationId
@@ -399,7 +418,7 @@ export function createSettingsStore(
     return {
       accountId,
       bootstraps: accountId === null ? {} : seededBootstraps(initialBootstraps),
-      pages: {},
+      pages: accountId === null ? {} : seededPages(initialPages),
       selectedOrganizationId: initialOrganizationId,
       organizationDetails: {},
       refreshGeneration: 0,
@@ -564,6 +583,21 @@ export function createSettingsStore(
       prefetchedOnly.clear();
     },
   });
+}
+
+/**
+ * Whether a route still shows the page data an earlier Settings session left
+ * (`initialPages`): no read of this session has answered for it, whether one
+ * is on its way or failed. Seeded data is the only data at revision 0, since
+ * every applied response bumps it. Something added elsewhere since may be
+ * missing from such data, so a page must not save a whole list built from it.
+ */
+export function selectSettingsPageAwaitsRead(
+  state: SettingsStoreState,
+  route: SettingsRoute,
+): boolean {
+  const entry = state.pages[settingsRouteKey(route)];
+  return entry !== undefined && entry.data !== null && entry.revision === 0;
 }
 
 /** The bootstrap entry for an organization, `idle` until requested. */

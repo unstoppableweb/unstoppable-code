@@ -24,6 +24,8 @@ export {
 export {
   CANOPY_DAEMON_W5_HOST_CHECK,
   classifyCanopyDaemonCapability,
+  isAnotherCanopyBuild,
+  isOlderCanopyBuild,
   probeCanopyDaemon,
   waitForCanopyDaemonRelease,
   type CanopyDaemonCapability,

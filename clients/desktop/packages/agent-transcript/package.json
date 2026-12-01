@@ -14,6 +14,7 @@
     "./turn": "./src/turn/index.ts",
     "./agent-tasks": "./src/agent-tasks/index.ts",
     "./*": "./src/*",
+    "./lib/bot-silence": "./src/lib/bot-silence.ts",
     "./lib/command-read-display": "./src/lib/command-read-display.ts",
     "./lib/plan-tool-input": "./src/lib/plan-tool-input.ts",
     "./lib/delegation-card-state": "./src/lib/delegation-card-state.ts",

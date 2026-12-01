@@ -272,6 +272,12 @@ export interface OrganizationDetail {
    * the service always populates it.
    */
   allowExternalContainerSharing?: boolean;
+  /**
+   * Whether members may turn on public links for shared artifacts this
+   * organization governs (CAN-8018), as on {@link OrganizationConfigDetail}.
+   * Optional for the same back-compat reason; the service always populates it.
+   */
+  allowPublicArtifactSharing?: boolean;
 }
 
 /**

@@ -93,6 +93,8 @@ export type McpProxiedToolCallGate = (call: {
   tool: string;
   args: Record<string, unknown>;
   requestId?: string;
+  /** False only after the proxy conclusively refused to forward this POST. */
+  mayHaveDispatched?: () => boolean;
 }) => Promise<boolean | { readonly refusal: string }>;
 
 export interface AgentMcpConnectionsOptions {
@@ -101,6 +103,7 @@ export interface AgentMcpConnectionsOptions {
   /** True while the transport listens. */
   readonly listening: () => boolean;
   readonly credentials: McpConnectionCredentials;
+  readonly detachedPostTimeoutMs?: number;
 }
 
 const SAFE_FORWARD_HEADERS = new Set([
@@ -192,6 +195,8 @@ export class AgentMcpConnections {
   private readonly options: AgentMcpConnectionsOptions;
   private routes = new Map<string, InternalMcpProxyRoute>();
   private routesBySession = new Map<string, Set<string>>();
+  private readonly uncertainPostGates = new WeakSet<McpProxiedToolCallGate>();
+  private readonly pendingSessionPosts = new Map<string, Set<() => boolean>>();
   private readonly sessionToolCallGates = new Map<
     string,
     McpProxiedToolCallGate
@@ -461,6 +466,25 @@ export class AgentMcpConnections {
     return this.routes.size;
   }
 
+  isSessionProxyUrl(sessionId: string, url: string): boolean {
+    for (const routeId of this.routesBySession.get(sessionId) ?? []) {
+      if (this.options.proxyUrl(routeId) === url) return true;
+    }
+    return false;
+  }
+
+  hasUnconfirmedSessionPost(sessionId: string): boolean {
+    const gate = this.sessionToolCallGates.get(sessionId);
+    return gate !== undefined && this.uncertainPostGates.has(gate);
+  }
+
+  hasPendingSessionPosts(sessionId: string): boolean {
+    for (const isPending of this.pendingSessionPosts.get(sessionId) ?? []) {
+      if (isPending()) return true;
+    }
+    return false;
+  }
+
   /** Serves one request for a route id: 404 when unknown, 405 for other methods, else forwarding. */
   async serve(
     req: IncomingMessage,
@@ -484,7 +508,52 @@ export class AgentMcpConnections {
       return;
     }
 
-    await this.forwardRequest(req, res, route);
+    const session = route.sessionId;
+    if (
+      req.method !== 'POST' ||
+      session === null ||
+      !this.sessionToolCallGates.has(session)
+    ) {
+      await this.forwardRequest(req, res, route);
+      return;
+    }
+    const dispatch = { sent: false, settled: false };
+    await this.trackSessionPost(
+      session,
+      res,
+      async () => {
+        try {
+          await this.forwardRequest(req, res, route, dispatch);
+        } finally {
+          dispatch.settled = true;
+        }
+      },
+      () => dispatch.sent || this.routes.get(routeId) === route,
+    );
+  }
+
+  async trackSessionPost(
+    session: string,
+    res: ServerResponse,
+    handle: () => Promise<void>,
+    isPending = (): boolean => true,
+  ): Promise<void> {
+    // OAuth and body buffering both precede the execution gate. A disconnected
+    // client also cannot prove the forwarding coroutine has returned.
+    const posts =
+      this.pendingSessionPosts.get(session) ?? new Set<() => boolean>();
+    posts.add(isPending);
+    this.pendingSessionPosts.set(session, posts);
+    const release = (): void => {
+      posts.delete(isPending);
+      if (!posts.size) this.pendingSessionPosts.delete(session);
+    };
+    try {
+      await handle();
+    } finally {
+      if (res.destroyed || res.writableFinished) release();
+      else res.once('close', release);
+    }
   }
 
   /** Shutdown: removes every account route status and clears routes and the session index (gates stay). */
@@ -507,6 +576,7 @@ export class AgentMcpConnections {
     route: InternalMcpProxyRoute,
     body: string,
     res: ServerResponse,
+    mayHaveDispatched?: () => boolean,
   ): Promise<'answered' | 'forward'> {
     let parsed: unknown;
     try {
@@ -564,6 +634,7 @@ export class AgentMcpConnections {
           proxyUrl: this.options.proxyUrl(route.routeId),
           tool,
           args,
+          ...(mayHaveDispatched && { mayHaveDispatched }),
           ...(id !== null ? { requestId: String(id) } : {}),
         });
       } catch (error) {
@@ -610,14 +681,16 @@ export class AgentMcpConnections {
     req: IncomingMessage,
     res: ServerResponse,
     route: InternalMcpProxyRoute,
+    dispatch?: { sent: boolean; settled: boolean },
   ): Promise<void> {
     const selectedRouteActive = (gate?: McpProxiedToolCallGate): boolean =>
-      !route.requireToolCallGate ||
-      (this.routes.get(route.routeId) === route &&
-        route.sessionId !== null &&
-        (gate
-          ? this.sessionToolCallGates.get(route.sessionId) === gate
-          : this.sessionToolCallGates.has(route.sessionId)));
+      (!dispatch || this.routes.get(route.routeId) === route) &&
+      (!route.requireToolCallGate ||
+        (this.routes.get(route.routeId) === route &&
+          route.sessionId !== null &&
+          (gate
+            ? this.sessionToolCallGates.get(route.sessionId) === gate
+            : this.sessionToolCallGates.has(route.sessionId))));
     const selectedRouteUnavailable = (): void => {
       writeJson(res, 200, {
         jsonrpc: '2.0',
@@ -687,9 +760,18 @@ export class AgentMcpConnections {
         });
         return;
       }
+      if (!selectedRouteActive(gate)) {
+        selectedRouteUnavailable();
+        return;
+      }
       if (
-        (await this.answerGatedToolCall(gate, route, bufferedBody, res)) ===
-        'answered'
+        (await this.answerGatedToolCall(
+          gate,
+          route,
+          bufferedBody,
+          res,
+          dispatch ? () => dispatch.sent || !dispatch.settled : undefined,
+        )) === 'answered'
       )
         return;
     }
@@ -827,7 +909,9 @@ export class AgentMcpConnections {
         pendingLists?.drop(mcpSession, listRequest.id);
     };
 
+    let upstreamResponse: IncomingMessage | undefined;
     const upstreamReq = requestFn(options, (upstreamRes) => {
+      upstreamResponse = upstreamRes;
       const upstreamStatusCode = upstreamRes.statusCode;
       if (route.authSupplier === 'canopy-cloud') {
         if (upstreamStatusCode === 401) {
@@ -892,7 +976,8 @@ export class AgentMcpConnections {
       }
       const forwardResponse = (): void => {
         if (res.destroyed) {
-          upstreamRes.destroy();
+          if (dispatch) upstreamRes.resume();
+          else upstreamRes.destroy();
           settleOwnList(undefined);
           return;
         }
@@ -917,6 +1002,14 @@ export class AgentMcpConnections {
           upstreamRes.statusMessage,
           copyResponseHeaders(upstreamRes),
         );
+        if (dispatch) {
+          res.once('close', () => {
+            if (!upstreamRes.readableEnded) {
+              upstreamRes.unpipe(res);
+              upstreamRes.resume();
+            }
+          });
+        }
         upstreamRes.pipe(res);
       };
       // Persist the rejection before the caller can retry the failed request.
@@ -927,6 +1020,7 @@ export class AgentMcpConnections {
       else forwardResponse();
     });
 
+    if (dispatch) dispatch.sent = true;
     upstreamReq.on('error', (error: Error) => {
       settleOwnList(undefined);
       if (res.headersSent) {
@@ -939,7 +1033,40 @@ export class AgentMcpConnections {
       });
     });
 
+    // A tracked POST can outlive its downstream client. Node closes the
+    // ClientRequest on upstream completion or transport termination.
+    const upstreamClosed = dispatch
+      ? new Promise<void>((resolve) => {
+          let deadline: NodeJS.Timeout | undefined;
+          const onDownstreamClose = (): void => {
+            if (res.writableFinished) return;
+            deadline = setTimeout(() => {
+              upstreamReq.destroy();
+            }, this.options.detachedPostTimeoutMs ?? 30_000);
+            deadline.unref();
+          };
+          upstreamReq.once('close', () => {
+            // A detached caller cannot observe an incomplete upstream response.
+            // Both expiry and an upstream reset can follow a committed write.
+            if (
+              (deadline !== undefined ||
+                (res.destroyed && !res.writableFinished)) &&
+              !upstreamResponse?.complete &&
+              route.sessionId !== null
+            ) {
+              const activeGate = this.sessionToolCallGates.get(route.sessionId);
+              if (activeGate) this.uncertainPostGates.add(activeGate);
+            }
+            clearTimeout(deadline);
+            res.off('close', onDownstreamClose);
+            resolve();
+          });
+          if (res.destroyed) onDownstreamClose();
+          else res.once('close', onDownstreamClose);
+        })
+      : undefined;
     if (bufferedBody !== null) upstreamReq.end(bufferedBody);
     else req.pipe(upstreamReq);
+    await upstreamClosed;
   }
 }

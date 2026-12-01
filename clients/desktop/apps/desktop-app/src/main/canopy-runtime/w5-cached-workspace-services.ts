@@ -22,8 +22,8 @@ export {
  * images instead of a fresh capture. Seam B's direct readers (CAN-7835)
  * serve through `w5-read-cache-server.ts`, which keeps them from loading
  * this adapter. Kept out of `w5-read-cache.ts`, which main loads lazily, so
- * the composition root does not load the cache. W10's core read model
- * (CAN-7153) replaces it.
+ * the composition root does not load the cache. Retained as Electron main's
+ * client cache (CAN-7153 q-1); CAN-8359 routes these reads to the daemon.
  */
 
 /** Flip builds outside Windows; elsewhere every reader keeps today's path. */

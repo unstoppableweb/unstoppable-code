@@ -15,7 +15,7 @@ export interface LocalReplicaContext {
 
 /** The list row fields that establish a worktree's initial replicas. */
 export interface LocalReplicaWorktree {
-  id: string;
+  uuid: string;
   branchName: string;
   restoredFromFilesOnlyArchiveId?: string;
   includedRepoIds?: readonly string[];
@@ -42,7 +42,7 @@ export function recordLocalWorktreeReplica(
     repositories: Array.from(new Set(repoIds)).map((repoId) => ({
       authorityId: context.authorityId,
       workspaceId,
-      worktreeId: worktree.id,
+      worktreeId: worktree.uuid,
       repoId,
       targetId: {
         primaryAuthorityId: context.authorityId,
@@ -67,7 +67,7 @@ export function recordLocalWorktreeReplica(
   };
   // Legacy identity strings that cannot be admitted are kept unrecorded,
   // rather than inventing replacements or changing existing local behavior.
-  return parseWorktreeReplica(replica, workspaceId, worktree.id).state ===
+  return parseWorktreeReplica(replica, workspaceId, worktree.uuid).state ===
     'recorded'
     ? replica
     : { state: 'never-recorded' };

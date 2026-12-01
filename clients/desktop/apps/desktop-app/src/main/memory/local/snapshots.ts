@@ -24,9 +24,12 @@ import { recordMemoryEdit, withMemoryWriteLock } from './edit-coordination';
 import {
   assertMemoryPathContained,
   assertMemoryScopeLockHeld,
+  assertMemoryWriteAdmitted,
   ensureOwnerOnlyMemoryDir,
   isMemoryMarkdownFileName,
   readMemoryText,
+  assertMemoryAccessContained,
+  isMemoryAccessContained,
 } from '@canopy/memory-store/memory-files';
 import { topicIdentity } from '@canopy/memory-consolidation/topic-identity';
 
@@ -135,6 +138,7 @@ function parseManifest(value: unknown): SnapshotManifest | null {
  * the snapshot could not have saved.
  */
 export async function listTopicFilenames(scopeDir: string): Promise<string[]> {
+  await assertMemoryAccessContained(scopeDir, join(scopeDir, 'topics'));
   try {
     const entries = await readdir(join(scopeDir, 'topics'), {
       withFileTypes: true,
@@ -150,6 +154,7 @@ export async function listTopicFilenames(scopeDir: string): Promise<string[]> {
 }
 
 async function snapshotIds(scopeDir: string): Promise<string[]> {
+  await assertMemoryAccessContained(scopeDir, snapshotsDir(scopeDir));
   try {
     const entries = await readdir(snapshotsDir(scopeDir), {
       withFileTypes: true,
@@ -197,6 +202,7 @@ async function pruneSnapshots(
   justMade: string,
 ): Promise<void> {
   const directory = snapshotsDir(scopeDir);
+  await assertMemoryAccessContained(scopeDir, directory);
   const entries = await readdir(directory, { withFileTypes: true });
   const staleStaging = entries
     .filter(
@@ -218,7 +224,11 @@ async function pruneSnapshots(
   }
   for (const name of [...staleStaging, ...expired]) {
     await assertMemoryScopeLockHeld();
-    await rm(join(directory, name), { recursive: true, force: true });
+    const path = join(directory, name);
+    if (await isMemoryAccessContained(scopeDir, path)) {
+      await assertMemoryWriteAdmitted();
+      await rm(path, { recursive: true, force: true });
+    }
   }
 }
 
@@ -235,10 +245,13 @@ function snapshotId(now: Date): string {
 export async function readLocalMemoryState(
   scopeDir: string,
 ): Promise<LocalMemoryState> {
-  const memoryMd = await readMemoryText(join(scopeDir, 'MEMORY.md'));
+  const memoryMd = await readMemoryText(join(scopeDir, 'MEMORY.md'), scopeDir);
   const topicFiles: Array<{ filename: string; content: string }> = [];
   for (const filename of await listTopicFilenames(scopeDir)) {
-    const content = await readMemoryText(join(scopeDir, 'topics', filename));
+    const content = await readMemoryText(
+      join(scopeDir, 'topics', filename),
+      scopeDir,
+    );
     if (content !== null) topicFiles.push({ filename, content });
   }
   return { memoryMd, topicFiles };
@@ -270,9 +283,18 @@ async function saveSnapshot(
     topics: topicFiles.map((topic) => topic.filename),
   };
   try {
+    await assertMemoryAccessContained(scopeDir, join(staging, 'topics'));
+    await assertMemoryWriteAdmitted();
     await mkdir(join(staging, 'topics'), { recursive: true, mode: 0o700 });
-    const write = (path: string, content: string): Promise<void> =>
-      writeFile(path, content, { encoding: 'utf8', mode: 0o600 });
+    const write = async (path: string, content: string): Promise<void> => {
+      await assertMemoryAccessContained(scopeDir, path);
+      await assertMemoryWriteAdmitted();
+      await writeFile(path, content, {
+        encoding: 'utf8',
+        flag: 'wx',
+        mode: 0o600,
+      });
+    };
     if (memoryMd !== null) await write(join(staging, 'MEMORY.md'), memoryMd);
     for (const topic of topicFiles) {
       await write(join(staging, 'topics', topic.filename), topic.content);
@@ -282,9 +304,20 @@ async function saveSnapshot(
       `${JSON.stringify(manifest, null, 2)}\n`,
     );
     await assertMemoryScopeLockHeld();
+    await assertMemoryAccessContained(scopeDir, staging);
+    await assertMemoryAccessContained(scopeDir, join(directory, id));
+    await assertMemoryWriteAdmitted();
     await rename(staging, join(directory, id));
   } catch (error) {
-    await rm(staging, { recursive: true, force: true }).catch(() => undefined);
+    try {
+      await assertMemoryAccessContained(scopeDir, staging);
+      await assertMemoryWriteAdmitted();
+      await rm(staging, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
+    } catch {
+      // Preserve the original failure if cleanup is not admitted.
+    }
     throw error;
   }
   await pruneSnapshots(scopeDir, id);
@@ -335,6 +368,7 @@ async function readManifest(
 ): Promise<SnapshotManifest | null> {
   const raw = await readMemoryText(
     join(snapshotsDir(scopeDir), id, SNAPSHOT_MANIFEST),
+    scopeDir,
   );
   if (raw === null) return null;
   try {
@@ -373,7 +407,7 @@ export async function readLocalMemorySnapshot(
   }
   const root = join(snapshotsDir(scopeDir), id);
   const requiredText = async (path: string): Promise<string> => {
-    const content = await readMemoryText(path);
+    const content = await readMemoryText(path, scopeDir);
     if (content === null)
       throw new Error("Couldn't read that memory snapshot.");
     return content;
@@ -433,7 +467,13 @@ function restoredIndex(
 }
 
 /** Whether two paths name one file (one name may be a case variant). */
-async function sameFile(left: string, right: string): Promise<boolean> {
+async function sameFile(
+  scopeDir: string,
+  left: string,
+  right: string,
+): Promise<boolean> {
+  await assertMemoryAccessContained(scopeDir, left);
+  await assertMemoryAccessContained(scopeDir, right);
   try {
     const [a, b] = await Promise.all([
       stat(left, { bigint: true }),
@@ -479,7 +519,11 @@ async function topicsOutsideSnapshot(
     let isRestoredFile = false;
     for (const variant of variants) {
       const path = join(topicsDir, variant);
-      isRestoredFile ||= await sameFile(join(topicsDir, filename), path);
+      isRestoredFile ||= await sameFile(
+        scopeDir,
+        join(topicsDir, filename),
+        path,
+      );
     }
     if (!isRestoredFile) outside.push(join(topicsDir, filename));
   }
@@ -667,6 +711,7 @@ function createLocalMemoryWriteGuard(
   const verify = async (path: string): Promise<string | null> => {
     if (stopped) stop();
     await assertMemoryPathContained(scopeDir, dirname(path));
+    await assertMemoryAccessContained(scopeDir, path);
     await assertMemoryScopeLockHeld();
     const key = keyFor(path);
     if (key === null) return null;
@@ -682,7 +727,7 @@ function createLocalMemoryWriteGuard(
     }
     let live: string | null;
     try {
-      live = await readMemoryText(path);
+      live = await readMemoryText(path, scopeDir);
     } catch (error) {
       stopped = true;
       throw error;
@@ -694,17 +739,24 @@ function createLocalMemoryWriteGuard(
   const guard: LocalMemoryWriteGuard = {
     async stage(targetPath, content) {
       if (stopped) stop();
+      await assertMemoryAccessContained(scopeDir, targetPath);
       await ensureOwnerOnlyMemoryDir(scopeDir, dirname(targetPath));
       const temporaryPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
       staged.add(temporaryPath);
+      await assertMemoryAccessContained(scopeDir, temporaryPath);
+      await assertMemoryWriteAdmitted();
       await writeFile(temporaryPath, content, {
         encoding: 'utf8',
+        flag: 'wx',
         mode: 0o600,
       });
       return { targetPath, temporaryPath, content };
     },
     async replace(file) {
       const previous = await verify(file.targetPath);
+      await assertMemoryAccessContained(scopeDir, file.temporaryPath);
+      await assertMemoryAccessContained(scopeDir, file.targetPath);
+      await assertMemoryWriteAdmitted();
       await rename(file.temporaryPath, file.targetPath);
       staged.delete(file.temporaryPath);
       changedMemory = true;
@@ -714,6 +766,8 @@ function createLocalMemoryWriteGuard(
     },
     async remove(targetPath) {
       await verify(targetPath);
+      await assertMemoryAccessContained(scopeDir, targetPath);
+      await assertMemoryWriteAdmitted();
       await unlinkIfPresent(targetPath);
       changedMemory = true;
       const key = keyFor(targetPath);
@@ -722,6 +776,9 @@ function createLocalMemoryWriteGuard(
     async move(from, to) {
       await verify(from);
       await verify(to);
+      await assertMemoryAccessContained(scopeDir, from);
+      await assertMemoryAccessContained(scopeDir, to);
+      await assertMemoryWriteAdmitted();
       await rename(from, to);
       changedMemory = true;
     },
@@ -730,7 +787,12 @@ function createLocalMemoryWriteGuard(
     guard,
     discardStaged: async (): Promise<void> => {
       await Promise.all(
-        Array.from(staged, (path) => unlink(path).catch(() => undefined)),
+        Array.from(staged, async (path) => {
+          await assertMemoryAccessContained(scopeDir, path);
+          await unlink(path);
+        }).map((cleanup) => {
+          return cleanup.catch(() => undefined);
+        }),
       );
       staged.clear();
     },

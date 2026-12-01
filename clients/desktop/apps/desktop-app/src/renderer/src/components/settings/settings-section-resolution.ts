@@ -22,9 +22,9 @@ import type {
  *
  * On desktop platforms where Ollama is unsupported (per the shared
  * `isOllamaSupportedOnPlatform()` predicate), a requested or persisted
- * `'ollama'` section downgrades to the default `'canopy'` section so the
- * renderer never mounts the Ollama tab. Ollama is supported on macOS and
- * Windows.
+ * `'ollama'` section opens Providers (`'account'`), which shows no Ollama
+ * card there. `'claude'` always opens Providers through its alias: the
+ * Claude card is there whatever Claude-only rows the platform shows.
  *
  * The `'code-graph'` section downgrades to `'canopy'` while the Code Graph
  * feature flag is off, matching its hidden nav entry. `'remote-access'` does
@@ -49,10 +49,7 @@ export function resolveSettingsSection(
     return 'canopy';
   }
   if (migrated === 'ollama' && !isOllamaSupportedOnPlatform()) {
-    return 'canopy';
-  }
-  if (migrated === 'claude' && options.claudeSettingsAvailable === false) {
-    return 'canopy';
+    return 'account';
   }
   if (migrated === 'code-graph' && options.codeGraphEnabled === false) {
     return 'canopy';

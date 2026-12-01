@@ -1,6 +1,9 @@
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
 import { isAgentSecretRequestsEnabled } from '../agent-secrets/feature-gate';
-import { unattendedPluginOptions } from './turn-account-resolution';
+import {
+  artifactRepublishRuntimeFields,
+  unattendedPluginOptions,
+} from './turn-account-resolution';
 import { openOpenCodeExecutionForWorkerRun } from '../agent-runs/opencode-worker-runtime';
 import { assertAgentWorkerContext } from '../agent-runs/agent-worker-context';
 import { resolveSessionAiCreditsAttribution } from './ai-credits-routing';
@@ -814,10 +817,13 @@ export class OpenCodeProvider implements AgentProvider {
           : undefined;
         const token = randomBytes(32).toString('base64url');
         await proxy.registerCanopyWorktreeSessionRoute({
+          turnSignal: runtime.signal,
           sessionKey: key,
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
+          // CAN-8019: the automation turn's republish context.
+          ...artifactRepublishRuntimeFields(opts),
           interfaceTools: opts.interfaceTools ?? [],
           assistantMode: opts.assistantMode,
           ...(serverMode === 'app-advisor'

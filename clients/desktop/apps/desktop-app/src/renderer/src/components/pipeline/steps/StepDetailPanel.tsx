@@ -19,7 +19,7 @@ import { TextAreaField } from '../shared/TextAreaField';
 import { SelectField } from '../shared/SelectField';
 import { ToggleField } from '../shared/ToggleField';
 import { KeyValueEditor } from '../shared/KeyValueEditor';
-import { PipelineDetailPanelShell } from './PipelinePanelPrimitives';
+import { PipelineDetailPanelFrame } from './PipelinePanelPrimitives';
 import { AutomationSidebarGroupPicker } from '../../automations/AutomationSidebarGroupPicker';
 import {
   AutomationSendAs,
@@ -29,9 +29,10 @@ import { pt } from '@/lib/platform-text';
 import { uiText } from '@/lib/ui-text';
 import {
   buildStepTargetFromForm,
+  parseStepTargetScope,
   readStepTargetForm,
+  TARGET_SCOPE_OPTIONS,
   type StepTargetFormState,
-  type StepTargetScope,
 } from '@/lib/pipelineStepTarget';
 import {
   stepSidebarGroupField,
@@ -69,7 +70,25 @@ interface StepDetailPanelProps {
   inputValues?: Readonly<Record<string, string>>;
   /** A send step's "Send as" (CAN-7186), when the host offers it. */
   sendAs?: StepSendAsField | undefined;
+  /**
+   * Draws its own header; off when a host frames it, as the Designer's
+   * details panel does (CAN-7836).
+   */
+  framed?: boolean;
+  /**
+   * One of the Designer's tabs (CAN-7836): Setup holds what the step runs,
+   * Settings its ID, name and common settings. Omitted, both show, in the
+   * order List and Map have always shown them.
+   */
+  section?: StepDetailSection;
 }
+
+/**
+ * `more` is only the environment and skip on missing action: the Designer's
+ * Settings tab draws the rest itself (CAN-7836 phase 02). `action` is Setup
+ * without the inputs, for a Setup layout that edits them itself (phase 03).
+ */
+export type StepDetailSection = 'setup' | 'settings' | 'more' | 'action';
 
 /** A send step's "Send as" choice, as the workflow page reads it. */
 export interface StepSendAsField {
@@ -116,22 +135,6 @@ function parseLogFormatHintValue(value: string): LogFormatHint | undefined {
 /** The only `uses` value that carries a `target`. */
 const RUN_PIPELINE_USES = 'builtin/run-pipeline';
 
-const TARGET_SCOPE_OPTIONS: { value: StepTargetScope; label: string }[] = [
-  { value: 'inherit', label: 'Inherit' },
-  { value: 'global', label: 'Global' },
-  { value: 'directory', label: 'Directory' },
-  { value: 'worktree', label: 'Worktree' },
-];
-
-function parseStepTargetScope(value: string): StepTargetScope | undefined {
-  for (const option of TARGET_SCOPE_OPTIONS) {
-    if (value === option.value) {
-      return option.value;
-    }
-  }
-  return undefined;
-}
-
 export function StepDetailPanel({
   step,
   stepIndex,
@@ -142,7 +145,13 @@ export function StepDetailPanel({
   lockedReason,
   inputValues,
   sendAs,
+  framed = true,
+  section,
 }: StepDetailPanelProps): JSX.Element {
+  const showInputs = section === undefined || section === 'setup';
+  const showSetup = showInputs || section === 'action';
+  const showSettings = section === undefined || section === 'settings';
+  const showMore = showSettings || section === 'more';
   const readonly = readonlyProp || lockedReason !== undefined;
   const [idDraft, setIdDraft] = useState(step.id ?? '');
   const [idError, setIdError] = useState<string | null>(null);
@@ -260,368 +269,401 @@ export function StepDetailPanel({
   }
 
   return (
-    <PipelineDetailPanelShell title={headerLabel} onClose={onClose}>
+    <PipelineDetailPanelFrame
+      framed={framed}
+      title={headerLabel}
+      onClose={onClose}
+    >
       {lockedReason !== undefined && (
         <Notice intent="attention" role="none">
           {lockedReason}
         </Notice>
       )}
       {/* Step ID */}
-      <FormField
-        label="Step ID"
-        hint="Optional identifier for this step"
-        {...(idError !== null
-          ? {
-              // It can quote another step's authored name: never recorded.
-              error: <span className={REPLAY_BLOCK_CLASS}>{idError}</span>,
-            }
-          : {})}
-      >
-        {onRenameId ? (
-          <TextField
-            value={idDraft}
-            onChange={(e): void => changeId(e.target.value)}
-            onBlur={(): void => {
-              // Refused text never outlives the field's focus: it shows the
-              // ID the step has, which is the one a save writes.
-              if (idError !== null) {
-                setIdDraft(step.id ?? '');
-                setIdError(null);
+      {showSettings && (
+        <FormField
+          label="Step ID"
+          hint="Optional identifier for this step"
+          {...(idError !== null
+            ? {
+                // It can quote another step's authored name: never recorded.
+                error: <span className={REPLAY_BLOCK_CLASS}>{idError}</span>,
               }
-            }}
-            placeholder="e.g. build, test, deploy"
-            disabled={readonly}
-          />
-        ) : (
-          <TextField
-            value={step.id || ''}
-            onChange={(e): void =>
-              handleFieldChange('id', e.target.value || undefined)
-            }
-            placeholder="e.g. build, test, deploy"
-            disabled={readonly}
-          />
-        )}
-      </FormField>
+            : {})}
+        >
+          {onRenameId ? (
+            <TextField
+              value={idDraft}
+              onChange={(e): void => changeId(e.target.value)}
+              onBlur={(): void => {
+                // Refused text never outlives the field's focus: it shows the
+                // ID the step has, which is the one a save writes.
+                if (idError !== null) {
+                  setIdDraft(step.id ?? '');
+                  setIdError(null);
+                }
+              }}
+              placeholder="e.g. build, test, deploy"
+              disabled={readonly}
+            />
+          ) : (
+            <TextField
+              value={step.id || ''}
+              onChange={(e): void =>
+                handleFieldChange('id', e.target.value || undefined)
+              }
+              placeholder="e.g. build, test, deploy"
+              disabled={readonly}
+            />
+          )}
+        </FormField>
+      )}
 
       {/* Step Name */}
-      <FormField label="Step name" hint="Optional display name">
-        <TextField
-          value={step.name || ''}
-          onChange={(e): void =>
-            handleFieldChange('name', e.target.value || undefined)
-          }
-          placeholder="e.g. Build project"
-          disabled={readonly}
-        />
-      </FormField>
+      {showSettings && (
+        <FormField label="Step name" hint="Optional display name">
+          <TextField
+            value={step.name || ''}
+            onChange={(e): void =>
+              handleFieldChange('name', e.target.value || undefined)
+            }
+            placeholder="e.g. Build project"
+            disabled={readonly}
+          />
+        </FormField>
+      )}
 
       {/* Type toggle */}
-      <FormField label="Type">
-        <SegmentedControl
-          label="Step type"
-          value={mode}
-          options={STEP_MODE_OPTIONS}
-          onChange={handleModeSwitch}
-          disabled={readonly}
-          width="fill"
-        />
-      </FormField>
+      {showSetup && (
+        <FormField label="Type">
+          <SegmentedControl
+            label="Step type"
+            value={mode}
+            options={STEP_MODE_OPTIONS}
+            onChange={handleModeSwitch}
+            disabled={readonly}
+            width="fill"
+          />
+        </FormField>
+      )}
 
       {/* Mode-specific fields */}
-      <div>
-        <Divider />
-        <div className="flex flex-col pt-2 gap-4">
-          {mode === 'action' ? (
-            <>
-              <FormField label="Uses" hint="Action reference">
-                <TextField
-                  value={step.uses || ''}
-                  onChange={(e): void => handleUsesChange(e.target.value)}
-                  placeholder="builtin/action-name or project/action-name"
-                  disabled={readonly}
-                />
-              </FormField>
-
-              {sidebarGroup && (
-                <FormField
-                  label="Sidebar group"
-                  hint="The group the new task joins in the sidebar"
-                >
-                  {sidebarGroup.kind === 'picker' ? (
-                    <AutomationSidebarGroupPicker
-                      scope={sidebarGroup.scope}
-                      value={sidebarGroup.value}
-                      onChange={(name): void =>
-                        onChange(withStepSidebarGroup(step, name))
-                      }
-                      disabled={readonly}
-                    />
-                  ) : (
-                    <TextField
-                      value={sidebarGroup.value}
-                      onChange={(e): void =>
-                        onChange(withStepSidebarGroup(step, e.target.value))
-                      }
-                      placeholder="No group"
-                      disabled={readonly}
-                      data-testid="step-sidebar-group-name"
-                    />
-                  )}
+      {showSetup && (
+        <div>
+          {section === undefined && <Divider />}
+          <div className="flex flex-col pt-2 gap-4">
+            {mode === 'action' ? (
+              <>
+                <FormField label="Uses" hint="Action reference">
+                  <TextField
+                    value={step.uses || ''}
+                    onChange={(e): void => handleUsesChange(e.target.value)}
+                    placeholder="builtin/action-name or project/action-name"
+                    disabled={readonly}
+                  />
                 </FormField>
-              )}
 
-              {sendAs &&
-                (sendAs.connectors.length > 0 || sendAs.notes.length > 0) && (
-                  <Stack gap="inline">
-                    {sendAs.connectors.length > 0 && (
-                      <AutomationSendAs
-                        connectors={sendAs.connectors}
-                        onChange={sendAs.onChange}
-                        disabled={readonly || sendAs.disabled}
-                        subject="step"
+                {sidebarGroup && (
+                  <FormField
+                    label="Sidebar group"
+                    hint="The group the new task joins in the sidebar"
+                  >
+                    {sidebarGroup.kind === 'picker' ? (
+                      <AutomationSidebarGroupPicker
+                        scope={sidebarGroup.scope}
+                        value={sidebarGroup.value}
+                        onChange={(name): void =>
+                          onChange(withStepSidebarGroup(step, name))
+                        }
+                        disabled={readonly}
+                      />
+                    ) : (
+                      <TextField
+                        value={sidebarGroup.value}
+                        onChange={(e): void =>
+                          onChange(withStepSidebarGroup(step, e.target.value))
+                        }
+                        placeholder="No group"
+                        disabled={readonly}
+                        data-testid="step-sidebar-group-name"
                       />
                     )}
-                    {sendAs.notes.map((note) => (
-                      <p
-                        key={note}
-                        className="text-xs fg-secondary text-pretty"
-                      >
-                        {note}
-                      </p>
-                    ))}
+                  </FormField>
+                )}
+
+                {sendAs &&
+                  (sendAs.connectors.length > 0 || sendAs.notes.length > 0) && (
+                    <Stack gap="inline">
+                      {sendAs.connectors.length > 0 && (
+                        <AutomationSendAs
+                          connectors={sendAs.connectors}
+                          onChange={sendAs.onChange}
+                          disabled={readonly || sendAs.disabled}
+                          subject="step"
+                        />
+                      )}
+                      {sendAs.notes.map((note) => (
+                        <p
+                          key={note}
+                          className="text-xs fg-secondary text-pretty"
+                        >
+                          {note}
+                        </p>
+                      ))}
+                    </Stack>
+                  )}
+
+                {showInputs && (
+                  <Stack gap="inline">
+                    <Heading level={4} variant="label">
+                      Inputs (with)
+                    </Heading>
+                    <KeyValueEditor
+                      value={step.with || {}}
+                      onChange={handleWithChange}
+                      readonly={readonly}
+                    />
                   </Stack>
                 )}
 
-              <Stack gap="inline">
-                <Heading level={4} variant="label">
-                  Inputs (with)
-                </Heading>
-                <KeyValueEditor
-                  value={step.with || {}}
-                  onChange={handleWithChange}
-                  readonly={readonly}
-                />
-              </Stack>
-
-              <FormField
-                label="Log format"
-                hint="Choose how this action step’s log should be rendered"
-              >
-                <SelectField
-                  value={step.log_format_hint || ''}
-                  onChange={(e): void =>
-                    handleFieldChange(
-                      'log_format_hint',
-                      parseLogFormatHintValue(e.target.value),
-                    )
-                  }
-                  options={LOG_FORMAT_HINT_OPTIONS}
-                  disabled={readonly}
-                />
-              </FormField>
-
-              {isRunPipeline && (
-                <div
-                  className="flex flex-col pt-2 gap-4"
-                  data-testid="step-target-editor"
+                <FormField
+                  label="Log format"
+                  hint="Choose how this action step’s log should be rendered"
                 >
-                  <Divider />
-                  <div className="pt-2 flex flex-col gap-4">
-                    <Heading level={4} variant="label">
-                      Target
-                    </Heading>
+                  <SelectField
+                    value={step.log_format_hint || ''}
+                    onChange={(e): void =>
+                      handleFieldChange(
+                        'log_format_hint',
+                        parseLogFormatHintValue(e.target.value),
+                      )
+                    }
+                    options={LOG_FORMAT_HINT_OPTIONS}
+                    disabled={readonly}
+                  />
+                </FormField>
 
-                    <FormField
-                      label="Scope"
-                      hint="Where the child workflow runs. Inherit reuses this step’s context."
-                    >
-                      <SelectField
-                        value={targetForm.scope}
-                        onChange={(e): void => {
-                          const scope = parseStepTargetScope(e.target.value);
-                          if (!scope) return;
-                          updateTargetForm({ scope });
-                        }}
-                        options={TARGET_SCOPE_OPTIONS}
-                        disabled={readonly}
-                      />
-                    </FormField>
+                {/* The Designer's Run another workflow layout draws Target
+                    itself, as where it runs. */}
+                {isRunPipeline && section !== 'action' && (
+                  <div
+                    className="flex flex-col pt-2 gap-4"
+                    data-testid="step-target-editor"
+                  >
+                    <Divider />
+                    <div className="pt-2 flex flex-col gap-4">
+                      <Heading level={4} variant="label">
+                        Target
+                      </Heading>
 
-                    {targetForm.scope === 'directory' && (
-                      <FormField label="Path">
-                        <TextField
-                          value={targetForm.path}
-                          onChange={(e): void =>
-                            updateTargetForm({ path: e.target.value })
-                          }
-                          placeholder="Path for child workflow"
+                      <FormField
+                        label="Scope"
+                        hint="Where the child workflow runs. Inherit reuses this step’s context."
+                      >
+                        <SelectField
+                          value={targetForm.scope}
+                          onChange={(e): void => {
+                            const scope = parseStepTargetScope(e.target.value);
+                            if (!scope) return;
+                            updateTargetForm({ scope });
+                          }}
+                          options={TARGET_SCOPE_OPTIONS}
                           disabled={readonly}
                         />
                       </FormField>
-                    )}
 
-                    {targetForm.scope === 'worktree' && (
-                      <>
-                        <FormField label="Project ID">
+                      {targetForm.scope === 'directory' && (
+                        <FormField label="Path">
                           <TextField
-                            value={targetForm.workspaceId}
+                            value={targetForm.path}
                             onChange={(e): void =>
-                              updateTargetForm({ workspaceId: e.target.value })
+                              updateTargetForm({ path: e.target.value })
                             }
-                            placeholder="workspace_id"
+                            placeholder="Path for child workflow"
                             disabled={readonly}
                           />
                         </FormField>
+                      )}
 
-                        <FormField label="Worktree ID">
-                          <TextField
-                            value={targetForm.worktreeId}
-                            onChange={(e): void =>
-                              updateTargetForm({ worktreeId: e.target.value })
-                            }
-                            placeholder="worktree_id"
-                            disabled={readonly}
-                          />
-                        </FormField>
-                      </>
-                    )}
+                      {targetForm.scope === 'worktree' && (
+                        <>
+                          <FormField label="Project ID">
+                            <TextField
+                              value={targetForm.workspaceId}
+                              onChange={(e): void =>
+                                updateTargetForm({
+                                  workspaceId: e.target.value,
+                                })
+                              }
+                              placeholder="workspace_id"
+                              disabled={readonly}
+                            />
+                          </FormField>
+
+                          <FormField label="Worktree ID">
+                            <TextField
+                              value={targetForm.worktreeId}
+                              onChange={(e): void =>
+                                updateTargetForm({ worktreeId: e.target.value })
+                              }
+                              placeholder="worktree_id"
+                              disabled={readonly}
+                            />
+                          </FormField>
+                        </>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
-            </>
-          ) : (
-            <>
-              <FormField label="Run" hint="Inline script to execute">
-                <TextAreaField
-                  value={step.run || ''}
-                  onChange={(e): void =>
-                    handleFieldChange('run', e.target.value || undefined)
-                  }
-                  rows={6}
-                  placeholder="echo 'hello world'"
-                  disabled={readonly}
-                />
-              </FormField>
+                )}
+              </>
+            ) : section === 'action' ? null : (
+              // The Designer's Run script layout draws these itself.
+              <>
+                <FormField label="Run" hint="Inline script to execute">
+                  <TextAreaField
+                    value={step.run || ''}
+                    onChange={(e): void =>
+                      handleFieldChange('run', e.target.value || undefined)
+                    }
+                    rows={6}
+                    placeholder="echo 'hello world'"
+                    disabled={readonly}
+                  />
+                </FormField>
 
-              <FormField label="Shell">
-                <SelectField
-                  value={step.shell || ''}
-                  onChange={(e): void =>
-                    handleFieldChange(
-                      'shell',
-                      (e.target.value as Step['shell']) || undefined,
-                    )
-                  }
-                  options={buildShellOptions()}
-                  disabled={readonly}
-                />
-              </FormField>
+                <FormField label="Shell">
+                  <SelectField
+                    value={step.shell || ''}
+                    onChange={(e): void =>
+                      handleFieldChange(
+                        'shell',
+                        (e.target.value as Step['shell']) || undefined,
+                      )
+                    }
+                    options={buildShellOptions()}
+                    disabled={readonly}
+                  />
+                </FormField>
 
-              <FormField label="Working directory">
-                <TextField
-                  value={step.working_directory || ''}
-                  onChange={(e): void =>
-                    handleFieldChange(
-                      'working_directory',
-                      e.target.value || undefined,
-                    )
-                  }
-                  placeholder="e.g. ./packages/core"
-                  disabled={readonly}
-                />
-              </FormField>
-            </>
-          )}
+                <FormField label="Working directory">
+                  <TextField
+                    value={step.working_directory || ''}
+                    onChange={(e): void =>
+                      handleFieldChange(
+                        'working_directory',
+                        e.target.value || undefined,
+                      )
+                    }
+                    placeholder="e.g. ./packages/core"
+                    disabled={readonly}
+                  />
+                </FormField>
+              </>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Common fields */}
-      <div>
-        <Divider />
-        <div className="flex flex-col pt-2 gap-4">
-          <Heading level={4} variant="label">
-            Common settings
-          </Heading>
+      {showMore && (
+        <div>
+          {section === undefined && <Divider />}
+          <div className="flex flex-col pt-2 gap-4">
+            {/* The Settings tab is its own heading. */}
+            {section === undefined && (
+              <Heading level={4} variant="label">
+                Common settings
+              </Heading>
+            )}
 
-          <FormField
-            label="Condition (if)"
-            hint="Expression that determines if this step runs"
-          >
-            <TextField
-              value={step.if || ''}
-              onChange={(e): void =>
-                handleFieldChange('if', e.target.value || undefined)
-              }
-              placeholder="e.g. steps.build.outcome == 'success'"
-              disabled={readonly}
-            />
-          </FormField>
-
-          <Stack gap="inline">
-            <Heading level={4} variant="label">
-              Environment variables
-            </Heading>
-            <KeyValueEditor
-              value={step.env || {}}
-              onChange={handleEnvChange}
-              readonly={readonly}
-            />
-          </Stack>
-
-          <FormField label="Timeout (minutes)">
-            <TextField
-              type="number"
-              value={
-                step.timeout_minutes !== undefined
-                  ? String(step.timeout_minutes)
-                  : ''
-              }
-              onChange={(e): void => {
-                const val = e.target.value;
-                if (val === '') {
-                  handleFieldChange('timeout_minutes', undefined);
-                } else {
-                  const num = Number(val);
-                  if (!Number.isNaN(num) && num >= 0) {
-                    handleFieldChange('timeout_minutes', num);
+            {showSettings && (
+              <FormField
+                label="Condition (if)"
+                hint="Expression that determines if this step runs"
+              >
+                <TextField
+                  value={step.if || ''}
+                  onChange={(e): void =>
+                    handleFieldChange('if', e.target.value || undefined)
                   }
-                }
-              }}
-              placeholder="No timeout"
-              min="0"
-              disabled={readonly}
-            />
-          </FormField>
+                  placeholder="e.g. steps.build.outcome == 'success'"
+                  disabled={readonly}
+                />
+              </FormField>
+            )}
 
-          <FormField label="Continue on error">
-            <ToggleField
-              checked={step.continue_on_error || false}
-              onChange={(checked): void =>
-                handleFieldChange('continue_on_error', checked || undefined)
-              }
-              disabled={readonly}
-              label="Continue on error"
-            />
-          </FormField>
-
-          {step.uses !== undefined && (
-            <FormField label="Skip on missing action">
-              <ToggleField
-                checked={step.skip_on_missing_action || false}
-                onChange={(checked): void =>
-                  handleFieldChange(
-                    'skip_on_missing_action',
-                    checked || undefined,
-                  )
-                }
-                disabled={readonly}
-                label="Skip on missing action"
+            <Stack gap="inline">
+              <Heading level={4} variant="label">
+                Environment variables
+              </Heading>
+              <KeyValueEditor
+                value={step.env || {}}
+                onChange={handleEnvChange}
+                readonly={readonly}
               />
-            </FormField>
-          )}
+            </Stack>
+
+            {showSettings && (
+              <>
+                <FormField label="Timeout (minutes)">
+                  <TextField
+                    type="number"
+                    value={
+                      step.timeout_minutes !== undefined
+                        ? String(step.timeout_minutes)
+                        : ''
+                    }
+                    onChange={(e): void => {
+                      const val = e.target.value;
+                      if (val === '') {
+                        handleFieldChange('timeout_minutes', undefined);
+                      } else {
+                        const num = Number(val);
+                        if (!Number.isNaN(num) && num >= 0) {
+                          handleFieldChange('timeout_minutes', num);
+                        }
+                      }
+                    }}
+                    placeholder="No timeout"
+                    min="0"
+                    disabled={readonly}
+                  />
+                </FormField>
+
+                <FormField label="Continue on error">
+                  <ToggleField
+                    checked={step.continue_on_error || false}
+                    onChange={(checked): void =>
+                      handleFieldChange(
+                        'continue_on_error',
+                        checked || undefined,
+                      )
+                    }
+                    disabled={readonly}
+                    label="Continue on error"
+                  />
+                </FormField>
+              </>
+            )}
+
+            {step.uses !== undefined && (
+              <FormField label="Skip on missing action">
+                <ToggleField
+                  checked={step.skip_on_missing_action || false}
+                  onChange={(checked): void =>
+                    handleFieldChange(
+                      'skip_on_missing_action',
+                      checked || undefined,
+                    )
+                  }
+                  disabled={readonly}
+                  label="Skip on missing action"
+                />
+              </FormField>
+            )}
+          </div>
         </div>
-      </div>
-    </PipelineDetailPanelShell>
+      )}
+    </PipelineDetailPanelFrame>
   );
 }

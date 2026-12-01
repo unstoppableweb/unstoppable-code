@@ -3,7 +3,11 @@ import {
   type ChatActiveSessionInfo,
   type LocalMemoryScopeRequest,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  isBotProjectId,
+  projectIdForBotId,
+  type BotId,
+} from '@canopy/protocol/chat-targets';
 import {
   getAllActiveSessionInfos,
   subscribeChatSessionActivity,
@@ -25,10 +29,12 @@ import {
   consolidationRunOutcome,
   readConsolidationState,
   recordConsolidationRun,
+  type ConsolidationRunOutcome,
 } from './consolidation-state';
 import type { RunConsolidationResult } from './consolidation-task';
 import { resolveLocalMemoryRunModel } from './helper-model';
 import { isHelperNoBillingSourceError } from '../../agents/helper-no-billing-source';
+import { resolveLocalMemoryPolicy } from './policy';
 import { resolveMemoryWorkspaceId } from './workspace-scope';
 
 export const LOCAL_MEMORY_CONSOLIDATION_DEBOUNCE_MS = 5 * 60_000;
@@ -36,10 +42,15 @@ export const LOCAL_MEMORY_CONSOLIDATION_HOURLY_CAP_MS = 60 * 60_000;
 
 interface ConsolidationScope {
   scopeDir: string;
-  workspaceId?: string;
+  request: LocalMemoryScopeRequest;
 }
 
-const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+interface DebouncedScope {
+  timer: ReturnType<typeof setTimeout>;
+  request: LocalMemoryScopeRequest;
+}
+
+const debounceTimers = new Map<string, DebouncedScope>();
 const cancellationEpochs = new Map<string, number>();
 const inFlight = new Set<string>();
 const pendingAfterFlight = new Map<string, ConsolidationScope>();
@@ -62,27 +73,44 @@ function isSessionBusy(session: ChatActiveSessionInfo): boolean {
   return session.turnActive || session.pendingMessageCount > 0;
 }
 
+function currentSessions(): ChatActiveSessionInfo[] {
+  return getAllActiveSessionInfos();
+}
+
 function currentRelevantSessions(): ChatActiveSessionInfo[] {
-  return getAllActiveSessionInfos().filter(
+  return currentSessions().filter(
     (session) => !isBotProjectId(session.projectId),
   );
 }
 
+function scopeForRequest(request: LocalMemoryScopeRequest): ConsolidationScope {
+  return { request, scopeDir: localMemoryScopeDir(request) };
+}
+
 function userScope(): ConsolidationScope {
-  return { scopeDir: localMemoryScopeDir({ scope: 'user' }) };
+  return scopeForRequest({ scope: 'user' });
 }
 
 function scopeRequest(scope: ConsolidationScope): LocalMemoryScopeRequest {
-  return scope.workspaceId === undefined
-    ? { scope: 'user' }
-    : { scope: 'workspace', workspaceId: scope.workspaceId };
+  return scope.request;
 }
 
 function workspaceScope(workspaceId: string): ConsolidationScope {
-  return {
-    scopeDir: localMemoryScopeDir({ scope: 'workspace', workspaceId }),
-    workspaceId,
-  };
+  return scopeForRequest({ scope: 'workspace', workspaceId });
+}
+
+function botScope(botId: BotId): ConsolidationScope {
+  return scopeForRequest({ scope: 'bot', botId });
+}
+
+function scopeWorkspaceId(scope: ConsolidationScope): string | undefined {
+  switch (scope.request.scope) {
+    case 'user':
+    case 'bot':
+      return undefined;
+    case 'workspace':
+      return scope.request.workspaceId;
+  }
 }
 
 /**
@@ -102,14 +130,50 @@ async function resolveSessionWorkspaceId(
   });
 }
 
+async function botScopeIdForSession(
+  session: ChatActiveSessionInfo,
+): Promise<BotId | null> {
+  const policy = await resolveLocalMemoryPolicy(session);
+  return policy.kind === 'bot' ? policy.botId : null;
+}
+
 async function isScopeIdle(scope: ConsolidationScope): Promise<boolean> {
+  if (scope.request.scope === 'bot') {
+    const projectId = projectIdForBotId(scope.request.botId);
+    const policy = await resolveLocalMemoryPolicy({
+      projectId,
+      worktreeId: projectId,
+    });
+    if (policy.kind !== 'bot' || policy.botId !== scope.request.botId)
+      return false;
+    for (const session of currentSessions()) {
+      if (!isBotProjectId(session.projectId) || !isSessionBusy(session))
+        continue;
+      const sessionPolicy = await resolveLocalMemoryPolicy(session);
+      if (
+        sessionPolicy.kind === 'bot' &&
+        sessionPolicy.botId === scope.request.botId
+      )
+        return false;
+    }
+    return true;
+  }
   const busySessions = currentRelevantSessions().filter(isSessionBusy);
-  if (scope.workspaceId === undefined) {
-    // User-scope memory can be written from any session.
-    return busySessions.length === 0;
+  if (scope.request.scope === 'user') {
+    // User-scope memory can be written from any session, including a Bot
+    // chat whose memory is on (BOTS-25 phase 02c, R3-D07).
+    if (busySessions.length > 0) return false;
+    for (const session of currentSessions()) {
+      if (!isBotProjectId(session.projectId) || !isSessionBusy(session))
+        continue;
+      if ((await botScopeIdForSession(session)) !== null) return false;
+    }
+    return true;
   }
   for (const session of busySessions) {
-    if ((await resolveSessionWorkspaceId(session)) === scope.workspaceId) {
+    if (
+      (await resolveSessionWorkspaceId(session)) === scope.request.workspaceId
+    ) {
       return false;
     }
   }
@@ -117,15 +181,14 @@ async function isScopeIdle(scope: ConsolidationScope): Promise<boolean> {
 }
 
 function cancelScope(scope: ConsolidationScope): void {
-  const timer = debounceTimers.get(scope.scopeDir);
-  if (timer) {
-    clearTimeout(timer);
-    debounceTimers.delete(scope.scopeDir);
-  }
-  cancellationEpochs.set(
-    scope.scopeDir,
-    (cancellationEpochs.get(scope.scopeDir) ?? 0) + 1,
-  );
+  cancelScopeDir(scope.scopeDir);
+}
+
+function cancelScopeDir(scopeDir: string): void {
+  const timer = debounceTimers.get(scopeDir);
+  if (timer) clearTimeout(timer.timer);
+  debounceTimers.delete(scopeDir);
+  cancellationEpochs.set(scopeDir, (cancellationEpochs.get(scopeDir) ?? 0) + 1);
 }
 
 async function scheduleScope(
@@ -141,28 +204,22 @@ async function scheduleScope(
     return;
   }
   const existingTimer = debounceTimers.get(scope.scopeDir);
-  if (existingTimer) {
-    clearTimeout(existingTimer);
-  }
+  if (existingTimer) clearTimeout(existingTimer.timer);
   const timer = setTimeout(() => {
     debounceTimers.delete(scope.scopeDir);
     void attemptScopeConsolidation(scope);
   }, delayMs);
   timer.unref?.();
-  debounceTimers.set(scope.scopeDir, timer);
+  debounceTimers.set(scope.scopeDir, { timer, request: scope.request });
 }
 
-export async function requestLocalMemoryConsolidation(options: {
-  workspaceId?: string;
-}): Promise<void> {
+export async function requestLocalMemoryConsolidation(
+  request: LocalMemoryScopeRequest,
+): Promise<void> {
   if (!started) {
     return;
   }
-  await scheduleScope(
-    options.workspaceId === undefined
-      ? userScope()
-      : workspaceScope(options.workspaceId),
-  );
+  await scheduleScope(scopeForRequest(request));
 }
 
 /**
@@ -171,14 +228,11 @@ export async function requestLocalMemoryConsolidation(options: {
  * nothing, so its hourly stamp is cleared instead of holding the retry back.
  */
 export async function retryLocalMemoryConsolidation(
-  options: { workspaceId?: string },
+  request: LocalMemoryScopeRequest,
   delayMs: number,
 ): Promise<void> {
   if (!started) return;
-  const scope =
-    options.workspaceId === undefined
-      ? userScope()
-      : workspaceScope(options.workspaceId);
+  const scope = scopeForRequest(request);
   lastRunAt.delete(scope.scopeDir);
   await scheduleScope(scope, delayMs);
 }
@@ -252,6 +306,20 @@ async function attemptScopeConsolidation(
   // the epoch past this snapshot, and concurrent attempts queue behind this
   // one instead of interleaving preflight reads.
   const epoch = cancellationEpochs.get(scope.scopeDir) ?? 0;
+  const shouldContinue = (): Promise<boolean> =>
+    schedulerMayWrite(scope, epoch, pass);
+  const recordAdmittedOutcome = async (
+    outcome: ConsolidationRunOutcome,
+  ): Promise<void> => {
+    if (scope.request.scope === 'bot') {
+      if (!(await shouldContinue())) return;
+      return recordConsolidationRun(scope.scopeDir, {
+        ...outcome,
+        shouldContinue,
+      });
+    }
+    return recordConsolidationRun(scope.scopeDir, outcome);
+  };
   inFlight.add(scope.scopeDir);
   try {
     if (!(await isScopeIdle(scope))) {
@@ -306,7 +374,7 @@ async function attemptScopeConsolidation(
     // Learning may create the first inbox note, so run before the clean-input
     // short circuit. The ordinary debounce/queue remains the idle trigger.
     // Flag-off shipping path: one in-memory flag read; no import, await or I/O.
-    if (isChatLearningFlagEnabled()) {
+    if (scope.request.scope !== 'bot' && isChatLearningFlagEnabled()) {
       const { requestChatLearning } =
         await import('./transcript-learning-request');
       await requestChatLearning(scopeRequest(scope)).catch(() => {
@@ -379,7 +447,7 @@ async function attemptScopeConsolidation(
         try {
           run = await resolveLocalMemoryRunModel(
             currentPreferences,
-            scope.workspaceId,
+            scopeWorkspaceId(scope),
           );
         } catch (error) {
           endLocalMemoryConsolidationRun(scope.scopeDir);
@@ -396,7 +464,7 @@ async function attemptScopeConsolidation(
             // the organization blocks it, and memory is never sent to
             // another model in its place. The status line says why; the next
             // idle transition tries again.
-            await recordConsolidationRun(scope.scopeDir, run.refusal);
+            await recordAdmittedOutcome(run.refusal);
           } finally {
             endLocalMemoryConsolidationRun(scope.scopeDir);
           }
@@ -408,16 +476,14 @@ async function attemptScopeConsolidation(
         broadcastLocalMemoryChanged(scopeRequest(scope));
         let result: RunConsolidationResult;
         try {
+          const workspaceId = scopeWorkspaceId(scope);
           result = await runLocalMemoryConsolidation({
             scopeDir: scope.scopeDir,
-            ...(scope.workspaceId ? { workspaceId: scope.workspaceId } : {}),
+            ...(workspaceId === undefined ? {} : { workspaceId }),
             ...helperModel,
-            shouldContinue: () => schedulerMayWrite(scope, epoch, pass),
+            shouldContinue,
           });
-          await recordConsolidationRun(
-            scope.scopeDir,
-            consolidationRunOutcome(result),
-          );
+          await recordAdmittedOutcome(consolidationRunOutcome(result));
         } finally {
           endLocalMemoryConsolidationRun(scope.scopeDir);
           broadcastLocalMemoryChanged(scopeRequest(scope));
@@ -449,7 +515,7 @@ async function attemptScopeConsolidation(
         code: 'LOCAL_MEMORY_CONSOLIDATION_SCHEDULER_FAILED',
       });
     }
-    await recordConsolidationRun(scope.scopeDir, {
+    await recordAdmittedOutcome({
       result: noBillingSource ? 'skipped' : 'failed',
       reason,
     }).catch(() => undefined);
@@ -480,14 +546,34 @@ async function processSessionActivity(): Promise<void> {
   if (!started) {
     return;
   }
-  const sessions = currentRelevantSessions();
+  const sessions = currentSessions();
   const current = new Map(
     sessions.map((session) => [sessionKey(session), session]),
   );
   const becameIdleWorkspaceIds = new Set<string>();
+  const becameIdleBotIds = new Set<BotId>();
   let anySessionBecameIdle = false;
 
   for (const session of sessions) {
+    if (isBotProjectId(session.projectId)) {
+      const botId = await botScopeIdForSession(session);
+      // With the Bot's memory on, its chat also reads and saves user memory
+      // (R3-D07): a busy one cancels user consolidation, and its idle
+      // transition schedules user memory as well as its own.
+      if (isSessionBusy(session)) {
+        if (botId !== null) {
+          cancelScope(botScope(botId));
+          cancelScope(userScope());
+        }
+        continue;
+      }
+      const previous = previousSessions.get(sessionKey(session));
+      if (previous && isSessionBusy(previous) && botId !== null) {
+        becameIdleBotIds.add(botId);
+        anySessionBecameIdle = true;
+      }
+      continue;
+    }
     if (isSessionBusy(session)) {
       const workspaceId = await resolveSessionWorkspaceId(session);
       if (workspaceId !== null) {
@@ -508,6 +594,14 @@ async function processSessionActivity(): Promise<void> {
 
   for (const [key, previous] of Array.from(previousSessions.entries())) {
     if (!current.has(key) && isSessionBusy(previous)) {
+      if (isBotProjectId(previous.projectId)) {
+        const botId = await botScopeIdForSession(previous);
+        if (botId !== null) {
+          becameIdleBotIds.add(botId);
+          anySessionBecameIdle = true;
+        }
+        continue;
+      }
       anySessionBecameIdle = true;
       const workspaceId = await resolveSessionWorkspaceId(previous);
       if (workspaceId !== null) {
@@ -520,6 +614,9 @@ async function processSessionActivity(): Promise<void> {
   for (const workspaceId of Array.from(becameIdleWorkspaceIds)) {
     await scheduleScope(workspaceScope(workspaceId));
   }
+  for (const botId of Array.from(becameIdleBotIds)) {
+    await scheduleScope(botScope(botId));
+  }
   if (anySessionBecameIdle) {
     // User-scope memory can be written by any session — including sentinel
     // sessions with no workspace resolution — so any idle transition re-arms
@@ -531,7 +628,7 @@ async function processSessionActivity(): Promise<void> {
     .then((preferences) => {
       if (!preferences.localMemoryEnabled) {
         for (const scopeDir of Array.from(debounceTimers.keys())) {
-          cancelScope({ scopeDir });
+          cancelScopeDir(scopeDir);
         }
       }
     })
@@ -545,10 +642,7 @@ export async function runLocalMemoryLearningPassForE2e(
   if (!isE2eBuild()) throw new Error('Test-only memory pass unavailable');
   if (e2ePass !== undefined)
     throw new Error('Test-only memory pass already running');
-  const scope =
-    request.scope === 'user'
-      ? userScope()
-      : workspaceScope(request.workspaceId);
+  const scope = scopeForRequest(request);
   const pass: OneShotPass = { cancelled: false };
   e2ePass = pass;
   try {
@@ -564,7 +658,7 @@ export function startLocalMemoryConsolidationScheduler(): void {
   }
   started = true;
   previousSessions = new Map(
-    currentRelevantSessions().map((session) => [sessionKey(session), session]),
+    currentSessions().map((session) => [sessionKey(session), session]),
   );
   unsubscribeSessionActivity = subscribeChatSessionActivity(
     handleSessionActivity,
@@ -580,7 +674,7 @@ export function stopLocalMemoryConsolidationScheduler(): void {
   unsubscribeSessionActivity?.();
   unsubscribeSessionActivity = null;
   for (const timer of Array.from(debounceTimers.values())) {
-    clearTimeout(timer);
+    clearTimeout(timer.timer);
   }
   const scopeDirs = new Set([
     ...Array.from(debounceTimers.keys()),
@@ -599,7 +693,10 @@ export function stopLocalMemoryConsolidationScheduler(): void {
 
 export const localMemoryConsolidationSchedulerTestExports = {
   handleSessionActivity,
+  processSessionActivity,
   attemptScopeConsolidation,
+  scheduledScopes: (): LocalMemoryScopeRequest[] =>
+    Array.from(debounceTimers.values(), ({ request }) => request),
   reset(): void {
     stopLocalMemoryConsolidationScheduler();
     debounceTimers.clear();

@@ -7,6 +7,7 @@ import {
   serializeWorkspaceContext,
   type WorkspaceContext,
 } from '@canopy/protocol/workspace-context';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type {
   ForeignActivityProjection,
   ForeignActivityStopRequest,
@@ -296,9 +297,21 @@ export class ForeignActivityCarryoverService {
       await this.openAccountEpoch(generation);
       return;
     }
-    const retained = parsed.data.entries.filter((entry): boolean =>
-      this.canRetainContext(entry.operation.context),
-    );
+    const retained = parsed.data.entries
+      .filter((entry): boolean =>
+        this.canRetainContext(entry.operation.context),
+      )
+      // An entry saved under a worktree's older ID is the current worktree's.
+      .map((entry) => ({
+        ...entry,
+        operation: {
+          ...entry.operation,
+          worktreeId: worktreeIdForSavedReference(
+            entry.operation.workspaceId,
+            entry.operation.worktreeId,
+          ),
+        },
+      }));
     this.ledger.restore({ ...parsed.data, entries: retained }, context);
     await this.hydrate(
       retained.map((entry): ForeignActivityOperation => entry.operation),

@@ -161,6 +161,7 @@ const ARCHIVE_REFUSALS: Readonly<
   'not-found': NOT_FOUND,
   busy: INVALID_STATE_REFRESH,
   'source-unavailable': INVALID_STATE_REFRESH,
+  'restore-finish-pending': { kind: 'unavailable', retry: 'same-key' },
 };
 
 const DELETION_REFUSALS: Readonly<
@@ -525,7 +526,7 @@ function retainedWorktree(
   worktree: WorktreeData,
 ): Omit<CoreWorktree, 'state'> {
   return {
-    worktreeId: worktree.id,
+    worktreeId: worktree.uuid,
     workspaceId: manifest.projectId,
     name: worktree.label || worktree.branchName,
     baseBranch: worktree.trackedBaseBranch ?? null,
@@ -576,7 +577,7 @@ async function findRetainedWorktree(
   const manifest = manifests.find(
     (entry) =>
       entry.kind === 'worktree' &&
-      entry.originalWorktree?.id === worktreeId &&
+      entry.originalWorktree?.uuid === worktreeId &&
       (expectedCreatedAt === undefined ||
         entry.originalWorktree.createdAt === expectedCreatedAt),
   );

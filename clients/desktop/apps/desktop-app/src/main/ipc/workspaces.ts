@@ -2,6 +2,7 @@ import { worktreeRemovalIntent } from '@canopy/protocol/remote-control/shell/wor
 import { sourceChangeGit } from '../canopy-runtime/worker-git-worktree-adapter';
 import type { ScriptActionsAddMetadata } from '@canopy/protocol/script-actions';
 import { normalizeRepositoryCloneUrl } from '@canopy/protocol/remote-control/shell';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { bindCombinationAfterJoin } from '../lib/adhoc-combination-binding';
 import { requestOrgProjectAutoConversion } from '../services/org-project-auto-conversion-host';
 import { mkdir, rm } from 'node:fs/promises';
@@ -292,8 +293,8 @@ async function createInitialWorktreeForTemporaryWorkspaceResponse(
     throw new Error('Cannot create a worktree for a cowork project.');
   }
 
-  const existingWorktreeIds = response.workspace.worktrees.map(
-    (worktree) => worktree.id,
+  const existingWorktreeIds = response.workspace.worktrees.map((worktree) =>
+    worktreeNameOf(worktree),
   );
 
   if (response.workspace.type === 'single-repo') {
@@ -1280,6 +1281,9 @@ export function registerWorkspaceHandlers(
       if (request.worktreeId !== undefined) {
         validateId(request.worktreeId, 'worktreeId');
       }
+      if (request.worktreeName !== undefined) {
+        validateId(request.worktreeName, 'worktreeName');
+      }
 
       const response = (
         await lifecycleCommands(event).createWorktree(
@@ -1311,6 +1315,9 @@ export function registerWorkspaceHandlers(
               existingWorktreeIds: request.existingWorktreeIds,
               ...(request.worktreeId !== undefined && {
                 claimedWorktreeId: request.worktreeId,
+              }),
+              ...(request.worktreeName !== undefined && {
+                claimedWorktreeName: request.worktreeName,
               }),
               startPostCreateSetup: true,
               startWorkspacePostCreateSetup:
@@ -1370,14 +1377,14 @@ export function registerWorkspaceHandlers(
         }
         const retainedCreation = worktrees.find(
           (row) =>
-            row.id === request.worktreeId &&
+            row.uuid === request.worktreeId &&
             row.creation?.state === 'recovery-required' &&
             row.creation.phase === 'source-root-repair' &&
             row.setupPhase === 'git-pending',
         );
         const retainedOperationId = retainedCreation?.creation?.operationId;
         const includedRepoIds = worktrees.find(
-          (row) => row.id === request.worktreeId,
+          (row) => row.uuid === request.worktreeId,
         )?.includedRepoIds;
         const assertRetainedIncarnation = async (): Promise<void> => {
           if (!retainedCreation || !retainedOperationId) return;
@@ -1390,7 +1397,7 @@ export function registerWorkspaceHandlers(
             throw new Error('Scoped worktree projection was not captured.');
           }
           const current = currentResult.legacyResult.find(
-            (row) => row.id === request.worktreeId,
+            (row) => row.uuid === request.worktreeId,
           );
           if (
             !current ||

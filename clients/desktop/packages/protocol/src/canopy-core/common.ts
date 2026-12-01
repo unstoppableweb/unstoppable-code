@@ -80,6 +80,7 @@ export const CanopyCallerDescriptorSchema = z.strictObject({
   authorityId: BOUNDED_IDENTIFIER_SCHEMA,
   interfaceKind: z.enum(CANOPY_INTERFACE_KINDS),
   grants: z.array(CanopyGrantNameSchema).max(256),
+  dispatchTagPrincipal: BOUNDED_IDENTIFIER_SCHEMA.optional(),
 });
 
 export type CanopyCallerDescriptor = z.output<

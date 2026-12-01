@@ -19,6 +19,12 @@
  * keys with the injected tools: App Advisor advertises them under its own
  * names, and only to a session whose Ledger exposure gate passed when it
  * started (see {@link isAppAdvisorLedgerToolKey}).
+ *
+ * SaveMemory, SearchMemory and ReadMemory do the same for a Bot's own chat
+ * (BOTS-25 phase 02c): a Bot chat session advertises them only when it
+ * started while the `bots` experiment was on (see
+ * {@link isAppAdvisorMemoryToolKey}). Every other session's list is
+ * unchanged.
  */
 import { BRAND } from '@canopy/brand/current';
 import { buildInjectedToolNamesForBrand } from '@canopy/protocol/brand';
@@ -60,7 +66,10 @@ export type AppAdvisorToolKey =
   | 'load_deferred_tools'
   | 'add_ledger_entry'
   | 'search_ledger_entries'
-  | 'update_ledger_entry';
+  | 'update_ledger_entry'
+  | 'save_memory'
+  | 'search_memory'
+  | 'read_memory';
 
 /**
  * The Agent Ledger tools in the App Advisor registry. Unlike App Advisor's
@@ -71,6 +80,15 @@ export type AppAdvisorToolKey =
 export type AppAdvisorLedgerToolKey = Extract<
   AppAdvisorToolKey,
   'add_ledger_entry' | 'search_ledger_entries' | 'update_ledger_entry'
+>;
+
+/**
+ * The memory tools in the App Advisor registry, advertised only to a Bot
+ * chat session that started with them (BOTS-25 phase 02c).
+ */
+export type AppAdvisorMemoryToolKey = Extract<
+  AppAdvisorToolKey,
+  'save_memory' | 'search_memory' | 'read_memory'
 >;
 
 export type AppAdvisorToolProvider = 'claude' | 'codex';
@@ -267,6 +285,24 @@ export const APP_ADVISOR_TOOL_REGISTRY: Record<
     claudeToolName: claudeAppAdvisorTool('UpdateFeedEntry'),
     codexToolName: codexAppAdvisorTool('update_feed_entry'),
   },
+  save_memory: {
+    canonicalKey: 'save_memory',
+    displayName: 'SaveMemory',
+    claudeToolName: claudeAppAdvisorTool('SaveMemory'),
+    codexToolName: codexAppAdvisorTool('save_memory'),
+  },
+  search_memory: {
+    canonicalKey: 'search_memory',
+    displayName: 'SearchMemory',
+    claudeToolName: claudeAppAdvisorTool('SearchMemory'),
+    codexToolName: codexAppAdvisorTool('search_memory'),
+  },
+  read_memory: {
+    canonicalKey: 'read_memory',
+    displayName: 'ReadMemory',
+    claudeToolName: claudeAppAdvisorTool('ReadMemory'),
+    codexToolName: codexAppAdvisorTool('read_memory'),
+  },
 };
 
 /** Ordered list of registry entries — handy for exhaustive iteration. */
@@ -297,6 +333,9 @@ export const APP_ADVISOR_TOOL_ENTRIES: readonly AppAdvisorToolExposure[] = [
   APP_ADVISOR_TOOL_REGISTRY.add_ledger_entry,
   APP_ADVISOR_TOOL_REGISTRY.search_ledger_entries,
   APP_ADVISOR_TOOL_REGISTRY.update_ledger_entry,
+  APP_ADVISOR_TOOL_REGISTRY.save_memory,
+  APP_ADVISOR_TOOL_REGISTRY.search_memory,
+  APP_ADVISOR_TOOL_REGISTRY.read_memory,
 ];
 
 /** Closed list of the App Advisor's canonical tool keys. */
@@ -327,6 +366,9 @@ export const APP_ADVISOR_TOOL_KEYS: readonly AppAdvisorToolKey[] = [
   'add_ledger_entry',
   'search_ledger_entries',
   'update_ledger_entry',
+  'save_memory',
+  'search_memory',
+  'read_memory',
 ] as const;
 
 const LEGACY_APP_ADVISOR_CODEX_TOOL_NAMES: Readonly<
@@ -367,6 +409,9 @@ const LEGACY_APP_ADVISOR_CODEX_TOOL_NAMES: Readonly<
   add_ledger_entry: [],
   search_ledger_entries: [],
   update_ledger_entry: [],
+  save_memory: [],
+  search_memory: [],
+  read_memory: [],
 };
 
 const APP_ADVISOR_MCP_DISPLAY_TO_KEY: ReadonlyMap<string, AppAdvisorToolKey> =
@@ -421,6 +466,9 @@ const APP_ADVISOR_CODEX_SUFFIX_TO_KEY: ReadonlyMap<string, AppAdvisorToolKey> =
     ['add_ledger_entry', 'add_ledger_entry'],
     ['search_ledger_entries', 'search_ledger_entries'],
     ['update_ledger_entry', 'update_ledger_entry'],
+    ['save_memory', 'save_memory'],
+    ['search_memory', 'search_memory'],
+    ['read_memory', 'read_memory'],
   ]);
 
 function getBrandedAppAdvisorToolKey(
@@ -432,7 +480,7 @@ function getBrandedAppAdvisorToolKey(
   }
 
   const codexMatch = toolName.match(
-    /^(.+)_app_advisor_(ask_user_question|get_script_output|read_pipeline_yaml|show_files|show_capabilities|get_file_comments|respond_to_file_comment|search_actions|get_current_ui_state|dispatch_action|get_pipeline_debug_context|search_watchers|setup_watchers|watch_github_items|get_github_pull_request_status|watch_command|schedule_wakeup|set_auto_archive|set_chat_auto_archive|archive_chat|set_work_entry_auto_delete|set_project_work_entry_auto_delete|start_forked_agent|search_deferred_tools|load_deferred_tools|add_feed_entry|search_feed_entries|update_feed_entry|add_ledger_entry|search_ledger_entries|update_ledger_entry)$/,
+    /^(.+)_app_advisor_(ask_user_question|get_script_output|read_pipeline_yaml|show_files|show_capabilities|get_file_comments|respond_to_file_comment|search_actions|get_current_ui_state|dispatch_action|get_pipeline_debug_context|search_watchers|setup_watchers|watch_github_items|get_github_pull_request_status|watch_command|schedule_wakeup|set_auto_archive|set_chat_auto_archive|archive_chat|set_work_entry_auto_delete|set_project_work_entry_auto_delete|start_forked_agent|search_deferred_tools|load_deferred_tools|add_feed_entry|search_feed_entries|update_feed_entry|add_ledger_entry|search_ledger_entries|update_ledger_entry|save_memory|search_memory|read_memory)$/,
   );
   if (codexMatch) {
     return APP_ADVISOR_CODEX_SUFFIX_TO_KEY.get(codexMatch[2]) ?? null;
@@ -471,6 +519,19 @@ export function isAppAdvisorLedgerToolKey(
   key: AppAdvisorToolKey,
 ): key is AppAdvisorLedgerToolKey {
   return APP_ADVISOR_LEDGER_TOOL_KEYS.has(key);
+}
+
+const APP_ADVISOR_MEMORY_TOOL_KEYS: ReadonlySet<AppAdvisorToolKey> =
+  new Set<AppAdvisorToolKey>(['save_memory', 'search_memory', 'read_memory']);
+
+/**
+ * True for SaveMemory, SearchMemory and ReadMemory, which only a Bot chat
+ * session that started with them advertises and runs.
+ */
+export function isAppAdvisorMemoryToolKey(
+  key: AppAdvisorToolKey,
+): key is AppAdvisorMemoryToolKey {
+  return APP_ADVISOR_MEMORY_TOOL_KEYS.has(key);
 }
 
 /**

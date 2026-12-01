@@ -43,6 +43,12 @@ import {
   homeModelFailureMessage,
 } from '@/components/home/homeModelFailureCopy';
 import { SPLIT_PR_BLOCKER_COPY } from '@/lib/splitPrEligibilityInputs';
+import type { HandoffSummaryKind } from '@canopy/desktop-shared/types';
+import {
+  HANDOFF_MODEL_CHOOSE_LABEL,
+  handoffModelRepairCopyFor,
+  type HandoffModelRepairFacts,
+} from '@/lib/handoff-model-repair';
 import { brandText } from '@/lib/brand';
 import { SKILL_SHARE_NUDGE_COPY } from '@/components/chat/SkillShareNudgeBanner';
 import {
@@ -63,8 +69,8 @@ import { installRevealNotice } from '@/components/share/installRevealNotice';
 import { automationRunsInMessage } from '@canopy/execution-engine/lib/automation-context-copy';
 import { CONTACT_ORG_ADMIN_COPY } from '@/lib/openBillingPage';
 import {
+  CHAT_RENAME_FAILED_TITLE,
   CHAT_STATE_COMMAND_FAILED_NOTICE,
-  CHAT_STATE_COMMAND_FAILED_TITLE,
   CHAT_STATE_CONFLICT_NOTICE,
   CHAT_STATE_CONFLICT_TITLE,
   CHAT_STATE_REFRESH_ERROR_HEADING,
@@ -88,6 +94,32 @@ import {
  */
 
 const brand = brandText.appName;
+
+function handoffModelRepairEntry(
+  id: string,
+  title: string,
+  note: string,
+  facts: HandoffModelRepairFacts,
+  kind: HandoffSummaryKind = 'continue-on-other-harness',
+): NoticeGalleryEntry {
+  const copy = handoffModelRepairCopyFor(facts, kind);
+  return {
+    id,
+    title,
+    note,
+    intent: 'attention',
+    heading: copy.title,
+    message: copy.message,
+    ...(kind === 'stale-session' ? { actionsPlacement: 'below' as const } : {}),
+    actions: [
+      ...(kind === 'stale-session' ? [{ label: 'Start new session' }] : []),
+      { label: HANDOFF_MODEL_CHOOSE_LABEL },
+      ...(copy.useDefaultLabel !== undefined
+        ? [{ label: copy.useDefaultLabel, variant: 'primary' as const }]
+        : []),
+    ],
+  };
+}
 
 export interface NoticeGalleryAction {
   label: string;
@@ -263,7 +295,7 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
   {
     id: 'composer',
     title: 'Composer',
-    note: 'Stacked above the chat input in one column that collapses when nothing is up. Every one is a short title for the state, then the choice or next step on the same line.',
+    note: 'Above the chat input, one at a time: the most important by COMPOSER_NOTICE_ORDER shows and the rest wait, while a refused change that is outranked is cleared. Every one is a short title for the state, then the choice or next step on the same line.',
     entries: [
       {
         id: 'session-resume-failed',
@@ -376,6 +408,19 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
         actions: [
           { label: resumeAtLabel('6:00 PM') },
           { label: continueWithLabel('codex', 'Codex'), variant: 'primary' },
+        ],
+        dismissible: true,
+      },
+      {
+        id: 'several-notices-compete',
+        title: 'Several notices at once: only the winner shows',
+        note: 'A usage limit and "This chat needs a provider" both apply. The usage limit ranks higher in COMPOSER_NOTICE_ORDER, so it is the only notice shown; closing it reveals the provider notice if that still applies.',
+        intent: 'attention',
+        heading: 'Claude usage limit reached',
+        message: usageLimitMessage('6:00 PM'),
+        actions: [
+          { label: resumeAtLabel('6:00 PM') },
+          { label: SWITCH_PROVIDER_LABEL, variant: 'primary' },
         ],
         dismissible: true,
       },
@@ -873,25 +918,34 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
         message: chatFilesNotAttachedNotice(['screenshot.png', 'brief.md']),
         dismissible: true,
       },
-    ],
-  },
-  {
-    id: 'transcript',
-    title: 'Transcript',
-    note: 'Notices that belong to a turn rather than to the composer: a title carries the state and the message explains it.',
-    entries: [
-      {
-        id: 'proxy-error-no-response',
-        title: "Proxy error: provider didn't respond",
-        intent: 'attention',
-        // The shared catalog's words, which the live notice renders.
-        heading: "The service didn't respond",
-        message: 'It may be busy; try again in a moment.',
-        actions: [
-          { label: 'Copy details' },
-          { label: 'Try again', variant: 'primary' },
-        ],
-      },
+      handoffModelRepairEntry(
+        'handoff-model-repair-local',
+        "Handoff model can't run: local model, hosted default",
+        'CAN-8112. In the switch-model dialog after Start new chat; Start new chat stays as the retry after starting Ollama.',
+        {
+          modelName: 'Llama 3',
+          reason: 'local-unavailable',
+          defaultName: 'Claude Haiku 4.5',
+          defaultLeavesComputer: true,
+        },
+      ),
+      handoffModelRepairEntry(
+        'handoff-model-repair-no-default',
+        "Handoff model can't run: default unavailable too",
+        'CAN-8112. The default is the model that failed, so only Choose a model.',
+        { modelName: 'Claude Haiku 4.5', reason: 'unavailable' },
+      ),
+      handoffModelRepairEntry(
+        'handoff-model-repair-session',
+        "Handoff model can't run: Hand off session",
+        "CAN-8112. Replaces a read-only session's notice after Hand off session; Start new session stays, and Hand off session stays only for a local model.",
+        {
+          modelName: 'GPT-5.5',
+          reason: 'unavailable',
+          defaultName: 'Claude Haiku 4.5',
+        },
+        'stale-session',
+      ),
       {
         id: 'chat-state-refreshing',
         title: 'Chat state: refreshing',
@@ -921,11 +975,31 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
       },
       {
         id: 'chat-state-command-failed',
-        title: 'Chat state: change not saved',
+        title: 'Chat state: rename not saved',
+        note: "A refused change the user just made names what didn't happen. Background changes that are refused stay silent.",
         intent: 'attention',
-        heading: CHAT_STATE_COMMAND_FAILED_TITLE,
+        heading: CHAT_RENAME_FAILED_TITLE,
         message: CHAT_STATE_COMMAND_FAILED_NOTICE,
         dismissible: true,
+      },
+    ],
+  },
+  {
+    id: 'transcript',
+    title: 'Transcript',
+    note: 'Notices that belong to a turn rather than to the composer: a title carries the state and the message explains it.',
+    entries: [
+      {
+        id: 'proxy-error-no-response',
+        title: "Proxy error: provider didn't respond",
+        intent: 'attention',
+        // The shared catalog's words, which the live notice renders.
+        heading: "The service didn't respond",
+        message: 'It may be busy; try again in a moment.',
+        actions: [
+          { label: 'Copy details' },
+          { label: 'Try again', variant: 'primary' },
+        ],
       },
       {
         id: 'transcript-sync-failed',

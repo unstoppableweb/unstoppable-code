@@ -61,6 +61,7 @@ export type CommandId =
   | 'navigate-pipelines'
   | 'navigate-automations'
   | 'navigate-feed'
+  | 'navigate-bots'
   | 'navigate-plugins'
   | 'navigate-audit'
   | 'navigate-statistics'
@@ -683,6 +684,13 @@ export const COMMAND_DEFINITIONS: CommandDefinition[] = [
     category: 'navigation',
     keywords: ['feed', 'ledger', 'entries', 'activity', 'teammates', 'devices'],
     page: 'feed',
+  },
+  {
+    id: 'navigate-bots',
+    title: 'Open Bots',
+    category: 'navigation',
+    keywords: ['bots', 'bot', 'agents', 'orchestrator', 'pinned'],
+    page: 'bots',
   },
   {
     id: 'navigate-plugins',

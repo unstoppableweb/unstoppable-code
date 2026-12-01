@@ -3,6 +3,7 @@ import { McpRemovalRecoverySchema } from '@canopy/protocol/mcp-removal';
 import {
   parseInstalledItemKey,
   InstalledItemRefSchema,
+  InstalledItemStatusContextSchema,
   InstalledItemUninstallTargetSchema,
 } from '@canopy/protocol/installed-items';
 import { z } from 'zod';
@@ -670,6 +671,7 @@ export function normalizePendingInstalledItemUninstalls(
     .object({
       target: InstalledItemUninstallTargetSchema,
       refs: z.array(InstalledItemRefSchema),
+      context: InstalledItemStatusContextSchema.optional(),
       mcpRemoval: McpRemovalRecoverySchema.optional(),
     })
     .strict()

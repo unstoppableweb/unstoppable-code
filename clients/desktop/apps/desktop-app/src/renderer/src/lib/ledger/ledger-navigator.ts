@@ -1,3 +1,4 @@
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import type { LedgerNavigator } from '@canopy/app-core';
 import type { LedgerFileRef } from '@canopy/protocol/canopy-core';
 import {
@@ -87,14 +88,16 @@ export async function openLedgerScope(
     return { ok: true };
   }
 
-  if (
-    !('worktrees' in project) ||
-    !project.worktrees.some((worktree) => worktree.id === scope.worktreeId)
-  ) {
-    return failed(SCOPE_UNAVAILABLE);
-  }
+  // A scope bound before UUID IDs names its worktree by its old ID.
+  const worktree =
+    'worktrees' in project
+      ? project.worktrees.find((row) =>
+          isSavedReferenceOfWorktreeRow(row, scope.worktreeId),
+        )
+      : undefined;
+  if (worktree === undefined) return failed(SCOPE_UNAVAILABLE);
   useNavigationStore.getState().navigate('main');
-  useChatStore.getState().selectWorktree(scope.projectId, scope.worktreeId);
+  useChatStore.getState().selectWorktree(scope.projectId, worktree.uuid);
   return { ok: true };
 }
 

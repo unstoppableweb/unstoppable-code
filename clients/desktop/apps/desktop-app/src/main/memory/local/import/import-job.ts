@@ -14,10 +14,13 @@ import { coworkWorkspaceRootDirFor } from '../../../lib/paths';
 import { readLocalMemoryEnabledPreference } from '../../../lib/preferences-store';
 import { readAllSidebarItems } from '../../../lib/sidebar-items';
 import { readWorkspaceConfig } from '../../../lib/workspace-persistence';
-import { localMemoryScopeDir } from '../scope-resolver';
+import { replicaAwareLocalMemoryScopeDir } from '../scope-resolver';
 import { broadcastLocalMemoryChanged } from '../change-events';
 import { requestLocalMemoryConsolidation } from '../consolidation-scheduler';
-import { isMemoryMarkdownFileName } from '@canopy/memory-store/memory-files';
+import {
+  isMemoryMarkdownFileName,
+  assertMemoryAccessContained,
+} from '@canopy/memory-store/memory-files';
 import { resolveLocalMemoryPolicy } from '../policy';
 import {
   discoverClaudeMemoryFiles,
@@ -89,11 +92,15 @@ function emptyJobResult(
 }
 
 function targetScopeDir(target: LocalMemoryImportTarget): string {
-  return localMemoryScopeDir(
-    target.scope === 'user'
-      ? { scope: 'user' }
-      : { scope: 'workspace', workspaceId: target.workspaceId },
-  );
+  switch (target.scope) {
+    case 'user':
+      return replicaAwareLocalMemoryScopeDir({ scope: 'user' });
+    case 'workspace':
+      return replicaAwareLocalMemoryScopeDir({
+        scope: 'workspace',
+        workspaceId: target.workspaceId,
+      });
+  }
 }
 
 async function scopeHasPendingStagedImports(
@@ -114,7 +121,9 @@ async function scopeHasPendingStagedImports(
     // after the import result has already been computed.
   }
   try {
-    const entries = await readdir(join(scopeDir, 'imported'), {
+    const directory = join(scopeDir, 'imported');
+    await assertMemoryAccessContained(scopeDir, directory);
+    const entries = await readdir(directory, {
       withFileTypes: true,
     });
     return entries.some(
@@ -423,7 +432,7 @@ async function enqueueLocalMemoryImportBatch(
       involvedUserScope &&
       (stagedUserScope ||
         (await scopeHasPendingStagedImports(
-          localMemoryScopeDir({ scope: 'user' }),
+          replicaAwareLocalMemoryScopeDir({ scope: 'user' }),
         )));
     const pendingWorkspaceIds = (
       await Promise.all(
@@ -432,15 +441,20 @@ async function enqueueLocalMemoryImportBatch(
           pending:
             stagedWorkspaceIds.has(workspaceId) ||
             (await scopeHasPendingStagedImports(
-              localMemoryScopeDir({ scope: 'workspace', workspaceId }),
+              replicaAwareLocalMemoryScopeDir({
+                scope: 'workspace',
+                workspaceId,
+              }),
             )),
         })),
       )
     ).filter(({ pending }) => pending);
     await Promise.all([
-      ...(pendingUserScope ? [requestLocalMemoryConsolidation({})] : []),
+      ...(pendingUserScope
+        ? [requestLocalMemoryConsolidation({ scope: 'user' })]
+        : []),
       ...pendingWorkspaceIds.map(({ workspaceId }) =>
-        requestLocalMemoryConsolidation({ workspaceId }),
+        requestLocalMemoryConsolidation({ scope: 'workspace', workspaceId }),
       ),
     ]);
   }

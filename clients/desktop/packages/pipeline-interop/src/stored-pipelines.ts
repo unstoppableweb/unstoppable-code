@@ -144,4 +144,12 @@ export interface PipelineSaveInput {
    * the stored ones; each schedule's own write is still checked.
    */
   pendingScheduleInputs?: Record<string, Record<string, string>>;
+  /**
+   * CAN-7409: set by the open editor only on the save it runs for an agent's
+   * `pipeline.save`, and its schedule-confirmation retry. Main counts the
+   * save as the agent's only while it holds that agent's own request and the
+   * save comes from this computer's window; it never makes a save the
+   * agent's by itself.
+   */
+  agentRequestedSave?: true;
 }

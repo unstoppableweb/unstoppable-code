@@ -1,5 +1,5 @@
 'use client';
-import type { JSX } from 'react';
+import { useRef, type JSX } from 'react';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
   useOrchestratorRemoteSettings,
@@ -9,6 +9,7 @@ import {
   AppAdvisorProjectAgentAccessControl,
   ErrorBanner,
   ErrorState,
+  ModelReplacedNotice,
   SettingsSelect,
   ThinkingLevelControl,
   ThinkingLevelProviderHint,
@@ -50,6 +51,7 @@ export function OrchestratorRemoteSettingsModal({
     handleProjectAgentAccessChange,
     saveDefaults,
   } = draft;
+  const modelSelectRef = useRef<HTMLButtonElement>(null);
   return (
     <OrchestratorSettingsModal
       onClose={onClose}
@@ -75,6 +77,18 @@ export function OrchestratorRemoteSettingsModal({
       defaults={
         settings ? (
           <Stack gap="section">
+            {settings.modelFallback ? (
+              <ModelReplacedNotice
+                {...settings.modelFallback}
+                scope="orchestrator"
+                computerLabel="the connected computer"
+                onChooseModel={(): void => {
+                  modelSelectRef.current?.focus();
+                  modelSelectRef.current?.click();
+                }}
+                testId="remote-control-app-advisor-settings-model-replaced"
+              />
+            ) : null}
             <div className="flex items-start justify-between gap-4">
               <Stack gap="tight">
                 <Heading level={2} variant="title">
@@ -87,6 +101,7 @@ export function OrchestratorRemoteSettingsModal({
               </Stack>
               <div className="flex items-center gap-2">
                 <SettingsSelect
+                  ref={modelSelectRef}
                   aria-label="Default model"
                   width="field"
                   options={settings.availableModels

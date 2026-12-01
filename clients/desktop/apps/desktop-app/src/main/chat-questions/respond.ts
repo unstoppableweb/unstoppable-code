@@ -18,6 +18,18 @@ import {
 } from '@canopy/protocol/remote-control/shell';
 import { getDesktopChatWaits } from '../chat-waits/desktop-chat-waits';
 import { getChatStateCommandPort } from '../ipc/chat-state';
+import {
+  isPersonOnlyChatQuestion,
+  isRemoteQuestionAnswerRefusal,
+  REMOTE_QUESTION_ANSWER_REFUSAL,
+  remoteQuestionAnswerRefused,
+  remoteQuestionAnswerRejection,
+} from './remote-answers';
+import {
+  CHAT_ANSWER_AUTHORIZATION_REVOKED_MESSAGE,
+  CHAT_ANSWER_WAIT_CLOSED_MESSAGE,
+  CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+} from '../services/chat-dispatch-authorization';
 
 const SETTLED_QUESTION_SCOPE_LIMIT = 256;
 // A settled wait leaves the lifecycle, but its answered record stays. The
@@ -42,20 +54,6 @@ function questionWaits(): ChatWaitLifecycle {
     },
   });
   return lifecycle;
-}
-
-// shortcut: kept for the process, one entry per hot-reload question; prune on
-// settle if person-only questions become common.
-const personOnlyQuestions = new Set<string>();
-
-/**
- * Mark a question only a person may answer, such as consent to run Mods
- * (decision 21): an answer counts only when its caller vouches that a person
- * gave it (`answeredByPerson`), and an external agent's answer or dismissal
- * is refused.
- */
-export function markPersonOnlyChatQuestion(questionId: string): void {
-  personOnlyQuestions.add(questionId);
 }
 
 /** Remember settled questions' scopes from now on; call before questions open. */
@@ -140,7 +138,7 @@ export async function respondToChatQuestion(
   request: RespondToChatQuestionRequest,
 ): Promise<ChatQuestionRespondOutcome> {
   if (
-    personOnlyQuestions.has(request.questionId) &&
+    isPersonOnlyChatQuestion(request.questionId) &&
     // Fails closed: a caller that does not vouch for a person (an MCP, CLI,
     // HTTP or daemon client of core.chat.question.respond) cannot answer.
     ((request.externalAgent ?? request.executionOptions?.agentSent) !==
@@ -175,6 +173,17 @@ export async function respondToChatQuestion(
             question.toolUseId === questionId) &&
           question.questions.some((entry) => entry.secretRequest !== undefined),
       ) === true;
+    // A remote controller settles neither a secret nor a person-only question
+    // (CAN-7865); it stays open for someone at this computer.
+    if (
+      request.executionOptions?.remoteController === true &&
+      remoteQuestionAnswerRefused(
+        state.tabsFile.pendingQuestions,
+        chatId,
+        questionId,
+      )
+    )
+      return { status: 'invalid', message: REMOTE_QUESTION_ANSWER_REFUSAL };
   } catch {
     return { status: 'unavailable' };
   }
@@ -245,6 +254,17 @@ export async function respondToChatQuestion(
     case 'conflict':
       return { status: 'conflict' };
     case 'rejected':
+      // A remote controller unpaired while its answer was in flight: nothing
+      // was saved and the question stays open for this computer (CAN-7877).
+      if (
+        result.reason === CHAT_ANSWER_AUTHORIZATION_REVOKED_MESSAGE ||
+        result.reason === CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE
+      )
+        return { status: 'invalid', message: result.reason };
+      // Its provider stopped waiting before the answer committed, as the
+      // check above finds when it comes first (CAN-8168).
+      if (result.reason === CHAT_ANSWER_WAIT_CLOSED_MESSAGE)
+        return { status: 'cancelled' };
       // Answers were validated above, so a reasoned rejection failed to commit.
       return result.reason === undefined
         ? { status: 'cancelled' }
@@ -283,6 +303,38 @@ export function respondToLiveChatQuestion(
 }
 
 /**
+ * The renderer's mcp:dismiss-user. A question settles as dismissed; one whose
+ * chat state no longer has it is cancelled on its wait. A remote controller
+ * settles only a chat question it may answer and never reaches that
+ * fallback (CAN-7865): the wait could be a non-chat approval, or a secret or
+ * person-only question whose chat state could not be read.
+ */
+export async function dismissChatQuestionFromRenderer(
+  requestId: string,
+  options: { remoteController?: true; canCommitSend?: () => boolean } = {},
+): Promise<void> {
+  const remote = options.remoteController === true;
+  const outcome = await respondToLiveChatQuestion(
+    requestId,
+    { kind: 'dismiss' },
+    remote || options.canCommitSend ? options : undefined,
+  );
+  if (outcome.status === 'applied' || outcome.status === 'already_settled')
+    return;
+  if (remote) {
+    if (isRemoteQuestionAnswerRefusal(outcome))
+      throw remoteQuestionAnswerRejection();
+    if (outcome.status === 'unavailable')
+      throw new Error('The chat state service is temporarily unavailable.');
+    return;
+  }
+  // `invalid` is a refusal, such as a secret request, which only its own
+  // form may settle: cancelling the wait would settle it anyway.
+  if (outcome.status !== 'invalid')
+    getDesktopChatWaits().cancel(requestId, { reason: 'cancelled' });
+}
+
+/**
  * The renderer's mcp:answer-user result. An unavailable chat state rejects, so
  * the renderer keeps the card for a retry instead of sending the answer as a
  * new message while the provider still waits (CAN-4128 review, D6 amended).
@@ -290,15 +342,23 @@ export function respondToLiveChatQuestion(
 export async function answerChatQuestionFromRenderer(
   requestId: string,
   answers: McpQuestionAnswer[],
+  options: { remoteController?: true; canCommitSend?: () => boolean } = {},
 ): Promise<McpAnswerUserResponse> {
-  // Only the window's question card sends this, so a person answered.
+  // Only a question card sends this, so a person answered; a remote
+  // controller's card is still refused a secret or person-only question.
   const outcome = await respondToLiveChatQuestion(
     requestId,
     { kind: 'answer', answers },
-    { answeredByPerson: true },
+    { answeredByPerson: true, ...options },
   );
   if (outcome.status === 'unavailable')
     throw new Error('The chat state service is temporarily unavailable.');
+  // The controlling window says why rather than dropping its answer.
+  if (
+    options.remoteController === true &&
+    isRemoteQuestionAnswerRefusal(outcome)
+  )
+    throw remoteQuestionAnswerRejection();
   return {
     accepted:
       outcome.status === 'applied' || outcome.status === 'already_settled',

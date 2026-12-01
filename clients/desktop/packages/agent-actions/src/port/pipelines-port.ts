@@ -1,4 +1,7 @@
-import type { PipelineRunAction } from '../families/pipelines/actions';
+import type {
+  PipelineHistoryAction,
+  PipelineRunAction,
+} from '../families/pipelines/actions';
 import type { AgentJson } from '../response';
 import type { AgentActionCall } from '../surface/family';
 
@@ -74,4 +77,82 @@ export interface AgentPipelinesPort<H> {
     request: PipelineRunAction,
     call: AgentActionCall<H>,
   ): Promise<AgentPipelineRunResult>;
+  /**
+   * Reads one workflow's history under the caller's `pipeline.get`
+   * visibility. Never writes. A workflow the caller can't see, or that
+   * does not exist, is `not_found`, with nothing that tells them apart.
+   */
+  history(
+    request: PipelineHistoryAction,
+    call: AgentActionCall<H>,
+  ): Promise<AgentPipelineHistoryResult>;
 }
+
+/** A chat an actor wrote from, with its title read now. */
+export type AgentPipelineHistoryChat = {
+  projectId: string;
+  worktreeId: string;
+  chatId: string;
+  /** The chat's title, or "a deleted chat" when it is gone. */
+  title: string;
+};
+
+/**
+ * Who made a change, as projected for a reader: never a path or content.
+ * `chat` is left out (the key absent) when the reader may not read that
+ * chat's project, and `agentId` comes only beside a `chat`.
+ */
+export type AgentPipelineHistoryActor =
+  | { kind: 'person' }
+  | {
+      kind: 'bot';
+      botId: string;
+      /** The Bot's name from the registry, when it is there. */
+      name?: string;
+      chat?: AgentPipelineHistoryChat;
+    }
+  | { kind: 'agent'; chat?: AgentPipelineHistoryChat; agentId?: string }
+  | { kind: 'workflow_assistant'; chat?: AgentPipelineHistoryChat }
+  | { kind: 'web_mcp'; clientName: string }
+  | { kind: 'system'; reason: 'migration' | 'conversion' | 'install' };
+
+export type AgentPipelineHistoryEvent = {
+  change: string;
+  actor: AgentPipelineHistoryActor;
+  via: string;
+  at: string;
+  /**
+   * The workflow a schedule targeted at this change, and before it; each
+   * only when the reader may read that workflow.
+   */
+  pipelineId?: string;
+  previousPipelineId?: string;
+};
+
+export type AgentPipelineHistoryLog = {
+  /** Oldest first. */
+  events: AgentPipelineHistoryEvent[];
+  /** Events the retention bound dropped. */
+  dropped: number;
+};
+
+export type AgentPipelineHistory = {
+  pipelineId: string;
+  /** The maker; null when no maker is known. */
+  madeBy: AgentPipelineHistoryActor | null;
+  workflow: AgentPipelineHistoryLog;
+  /**
+   * This workflow's schedules that have history and that the reader may
+   * list: current ones, then removed ones (`removed: true`) the reader
+   * could list live with the target and owner kept beside their history.
+   */
+  schedules: {
+    scheduleId: string;
+    removed: boolean;
+    log: AgentPipelineHistoryLog;
+  }[];
+};
+
+export type AgentPipelineHistoryResult =
+  | { status: 'found'; history: AgentPipelineHistory }
+  | { status: 'not_found' };

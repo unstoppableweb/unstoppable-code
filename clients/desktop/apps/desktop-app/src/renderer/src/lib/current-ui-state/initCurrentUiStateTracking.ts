@@ -178,6 +178,9 @@ export function initCurrentUiStateTracking(): () => void {
         activeChatId: state.activeChatId,
         navCollapsed: state.navCollapsed,
         groupEditorId: state.groupEditorId ?? null,
+        // The custom Bot the Bot renderer shows; `useShownCustomBot` reads it
+        // so the main window's Bot row and top bar follow that Bot.
+        botId: typeof state.botId === 'string' ? state.botId : null,
         settingsModalOpen: state.settingsModalOpen,
         archivedOverviewOpen: state.archivedOverviewOpen,
         archivedOverviewWorkspaceId: state.archivedOverviewWorkspaceId,

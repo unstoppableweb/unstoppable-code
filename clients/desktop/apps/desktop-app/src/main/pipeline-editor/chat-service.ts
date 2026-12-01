@@ -1,3 +1,5 @@
+import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind';
+import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
 import { getChatQueueService } from '../services/chat-queue-service';
 import type { ChatQueueRevivalLease } from '../services/chat-queue-service';
 import { buildTrustedUserPromptEvent } from '../lib/chat-trusted-user-prompt';
@@ -554,7 +556,7 @@ export async function dispatchPipelineEditorChatMessage(
           providerType,
           executionHarness,
           codexAppServerIdleTimeoutMinutes:
-            preferences.codexAppServerIdleTimeoutMinutes,
+            agentProcessIdleTimeoutMinutes(preferences),
           codexMultiAgentEnabled: false,
           rtkEnabled:
             executionHarness === 'claude' ? preferences.rtkEnabled : false,
@@ -832,7 +834,7 @@ export async function dispatchPipelineEditorChatMessage(
     }
     if (session.setCodexAppServerIdleTimeoutMinutes) {
       await session.setCodexAppServerIdleTimeoutMinutes(
-        preferences.codexAppServerIdleTimeoutMinutes,
+        agentProcessIdleTimeoutMinutes(preferences),
       );
     }
     const liveApprovalAuthority = await resolveChatTurnApprovalAuthority(
@@ -855,6 +857,7 @@ export async function dispatchPipelineEditorChatMessage(
     turnRun.signal.throwIfAborted();
     turnRun.executeSync(() =>
       session.sendMessage(providerSubmittedText, {
+        userInitiatedTurn: isDirectChatTurn(request),
         userMessageId: request.userMessageId,
       }),
     );

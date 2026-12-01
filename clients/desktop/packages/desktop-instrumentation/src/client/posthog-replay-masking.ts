@@ -17,10 +17,14 @@ const ALWAYS_MASKED_ATTRIBUTES: ReadonlySet<string> = new Set([
   'data-worktree-id',
   'data-parent-worktree-id',
   'data-worktree-selection-row',
+  // A sidebar block's and a group's id: a worktree's, or a group's, which
+  // for a paired computer's group names that computer (CAN-8093).
+  'data-sidebar-group-block',
+  'data-sidebar-item-group-id',
 ]);
 /** Test IDs that interpolate a workspace, worktree, or paired computer ID. */
 const IDENTIFIER_BEARING_TEST_ID =
-  /^(?:sidebar-(?:cowork-)?project-|hidden-worktrees-toggle-|archived-worktree-|sidebar-org-project-placeholder-)|computer-[^:]+:/i;
+  /^(?:sidebar-(?:cowork-|pending-)?project-|hidden-worktrees-toggle-|archived-worktree-|sidebar-org-project-placeholder-)|computer-[^:]+:/i;
 const MASKED_CONTENT_ATTRIBUTES: ReadonlySet<string> = new Set([
   'alt',
   'aria-description',

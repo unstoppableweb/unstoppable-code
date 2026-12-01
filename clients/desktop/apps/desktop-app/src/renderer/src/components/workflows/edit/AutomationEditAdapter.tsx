@@ -11,7 +11,9 @@ import type {
   ScheduledActivity,
   WorkflowEditSection,
 } from '@canopy/desktop-shared/types';
+import { workflowScheduleStop } from '@canopy/desktop-shared/lib/workflow-schedule-destination';
 import {
+  ScheduleAddedByLine,
   WorkflowEditShell,
   resolveWorkflowEditPlan,
   type UnsavedChangesSaveResult,
@@ -30,15 +32,20 @@ import {
 } from '../../automations/form/ActivityFormBody';
 import {
   automationDraftFromSeed,
+  hasChatAuthoredPayload,
   type FormState,
 } from '../../automations/form/automationFormState';
 import { SHARED_PIPELINE_REVIEW_NEEDED_MESSAGE } from '../../automations/ReviewSharedPipelineChangeModal';
 import type { AutomationsPageBodyApi } from '../../pages/AutomationsPage';
 import { openPipelineExecutionFromUi } from '@/lib/panels/open-pipeline-execution';
+import { AutomationConditionSetup } from './AutomationConditionSetup';
+import { scheduleRunsIn } from '@/lib/scheduleRunsIn';
+import { FormStateScheduleSetup } from './FormStateScheduleSetup';
 import { AutomationDesignerSection } from './AutomationDesignerSection';
 import { AutomationRunsSection } from './AutomationRunsSection';
 import {
   automationActionCard,
+  automationAddedBy,
   automationTriggerTitle,
 } from './automationDesignerModel';
 import { replaceSavedDraft } from './replaceSavedDraft';
@@ -135,6 +142,11 @@ interface AutomationEditorProps {
 /** The single draft this editor holds. */
 const DRAFT_KEY = 'automation';
 
+/** An If command's first line, as its card's title. */
+function firstLine(command: string): string {
+  return command.trim().split('\n')[0]?.trim() ?? '';
+}
+
 function AutomationEditor({
   targetKey,
   section,
@@ -151,7 +163,6 @@ function AutomationEditor({
   const canSubmitRef = useRef(canSubmit);
   canSubmitRef.current = canSubmit;
   const definitionRef = useRef<ActivityFormBodyHandle>(null);
-  const triggerRef = useRef<ActivityFormBodyHandle>(null);
   const sectionRef = useRef(section);
   sectionRef.current = section;
 
@@ -162,8 +173,6 @@ function AutomationEditor({
   const schedules = useScheduleDrafts({
     sources,
     beforeSave: (key) => {
-      // A late If Command answer would make the saved form dirty again.
-      triggerRef.current?.cancelPendingGenerations();
       // The Definition body blocks Save on checks only it can make (a
       // pending or invalid prompt, a chat that is gone). The unsaved-changes
       // prompt saves through here, so it honors them too.
@@ -207,6 +216,11 @@ function AutomationEditor({
 
   const draft = activity === null;
 
+  // An automation with an If command shows its "Only continue if" card
+  // (CAN-7836 phase 07). Once shown it stays while the editor is open, so
+  // clearing the command to type another doesn't take the card away.
+  const [conditionShown, setConditionShown] = useState(false);
+  if (!conditionShown && state.ifCommand.trim() !== '') setConditionShown(true);
   const handleChange = useCallback(
     (next: FormState, meta: ActivityFormChangeMeta): void => {
       change(DRAFT_KEY, next, meta);
@@ -323,18 +337,35 @@ function AutomationEditor({
           await save();
         }}
         fieldGroup={fieldGroup}
+        // The shell keeps every section mounted, hidden but the one shown:
+        // a hidden form doesn't scan its cron.
+        active={section === id}
         // A saved automation turns on and off from the shell's menu; a draft
         // sets it here, saved with the rest.
         showEnabledField={draft}
+        // CAN-8150: a stopped schedule's fires are skipped.
+        hideNextRun={
+          activity !== null && workflowScheduleStop(activity) !== undefined
+        }
         {...(id === 'definition'
           ? {
               handleRef: definitionRef,
               onSubmitAvailabilityChange: setCanSubmit,
             }
-          : { handleRef: triggerRef })}
+          : {})}
       />
     );
-    if (id !== 'definition') return body;
+    if (id !== 'definition') {
+      const addedBy = automationAddedBy(activity, projects);
+      return addedBy === undefined ? (
+        body
+      ) : (
+        <div className="flex flex-col gap-3">
+          {body}
+          <ScheduleAddedByLine actor={addedBy} />
+        </div>
+      );
+    }
     // Definition is the Designer: the trigger, the one action and its fields
     // (CAN-4224 phase 06). The trigger's fields stay in Trigger.
     const card = automationActionCard(state, activity, projects);
@@ -343,7 +374,44 @@ function AutomationEditor({
       <AutomationDesignerSection
         card={card}
         triggerTitle={automationTriggerTitle(state)}
+        // When it runs, edited in the trigger's panel over the same form the
+        // Trigger tab edits (CAN-7836 phase 07).
+        triggerSetup={
+          <FormStateScheduleSetup
+            state={state}
+            onChange={(next): void => handleChange(next, { origin: 'user' })}
+            runsIn={scheduleRunsIn(activity)}
+            // The Designer is in Definition; hidden, it doesn't scan.
+            active={section === 'definition'}
+            allowKindChange
+            // As the Trigger tab: an automation a chat wrote keeps its time.
+            readonly={saving || hasChatAuthoredPayload(state)}
+          />
+        }
+        // A save refused on a Definition field shows the action's panel,
+        // where that field and its error are.
+        definitionError={
+          shownError?.section === 'definition' ? shownError : null
+        }
         onOpenTrigger={(): void => setSection('trigger')}
+        {...(conditionShown
+          ? {
+              condition: {
+                title: firstLine(state.ifCommand) || 'Only continue if',
+                setup: (
+                  <AutomationConditionSetup
+                    command={state.ifCommand}
+                    // As the Trigger tab, which hides it for a chat's.
+                    readonly={saving || hasChatAuthoredPayload(state)}
+                    onChange={(ifCommand): void =>
+                      handleChange({ ...state, ifCommand }, { origin: 'user' })
+                    }
+                    onMore={(): void => setSection('trigger')}
+                  />
+                ),
+              },
+            }
+          : {})}
         {...(workflow
           ? {
               onOpenWorkflow: (): void =>

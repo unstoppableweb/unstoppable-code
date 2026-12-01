@@ -72,7 +72,7 @@ export async function listDiscoverableTaskIds(
         .map((entry) => entry.id)
     : (await readProjectWorktrees(projectId))
         .filter(isDiscoverableWorktree)
-        .map((worktree) => worktree.id);
+        .map((worktree) => worktree.uuid);
 }
 
 /** The public row for one chat tab in a task snapshot. */
@@ -205,7 +205,7 @@ export function matchesChatFilters(
 }
 
 export function isDiscoverableWorktree(worktree: WorktreeData): boolean {
-  return worktree.hidden !== true && worktree.id !== COWORK_HOME_WORKTREE_ID;
+  return worktree.hidden !== true && worktree.uuid !== COWORK_HOME_WORKTREE_ID;
 }
 
 export function isDiscoverableWorkEntry(entry: CoworkWorkEntryData): boolean {

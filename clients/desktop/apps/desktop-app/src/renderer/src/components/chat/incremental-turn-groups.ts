@@ -327,6 +327,13 @@ function sameIds(
   return left.length === right.length && left.every((id, i) => id === right[i]);
 }
 
+/** A row's silent-turn mark (BOTS-05): `silent` and who started the turn. */
+function botSilentMark(message: object): string {
+  const silent: unknown = Reflect.get(message, 'silent');
+  const input: unknown = Reflect.get(message, 'silentInput');
+  return silent === true ? `silent:${String(input)}` : '';
+}
+
 function turnGroupsMatch(a: TurnGroup, b: TurnGroup): boolean {
   if (a === b) return true;
   if (a.isComplete !== b.isComplete) return false;
@@ -343,6 +350,14 @@ function turnGroupsMatch(a: TurnGroup, b: TurnGroup): boolean {
   if (a.assistantMessages.length !== b.assistantMessages.length) return false;
   for (let i = 0; i < a.assistantMessages.length; i++) {
     if (a.assistantMessages[i].id !== b.assistantMessages[i].id) return false;
+    // A Bot's silent stamp (BOTS-05) can land on the final reply after its
+    // turn already completed; it changes no block.
+    if (
+      botSilentMark(a.assistantMessages[i]) !==
+      botSilentMark(b.assistantMessages[i])
+    ) {
+      return false;
+    }
     if (
       !blocksMatch(a.assistantMessages[i].blocks, b.assistantMessages[i].blocks)
     ) {

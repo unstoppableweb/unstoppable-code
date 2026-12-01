@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { duplexPair, type Duplex } from 'node:stream';
 import type { z } from 'zod';
 import type * as CoreRuntime from '@canopy/core-runtime';
+import type { RuntimeModule } from '@canopy/core-runtime';
 import { createCanopyClient, type CanopyClient } from '@canopy/core-client';
 import type * as CoreRuntimeNode from '@canopy/core-runtime/node';
 import type * as CommitEvents from '@canopy/core-runtime/node/w5/commit-events';
@@ -9,6 +10,7 @@ import type * as CommitLogHostModule from '@canopy/core-runtime/node/w5/commit-l
 import type * as CommitScope from '@canopy/core-runtime/node/w5/commit-scope';
 import type * as RepositoryLocks from '@canopy/core-runtime/node/w5/repository-locks';
 import type { W5CommitRequest } from '@canopy/core-runtime/node/w5/commit-log';
+import type { W5CaptureRequest } from '@canopy/core-runtime/node/w5/commit-log/capture-contract';
 import type { W5CommitOutcome } from '@canopy/core-runtime/node/w5/commit-log/worker-contract';
 import type { W5FileRead } from '@canopy/core-runtime/node/w5/file-store';
 import type * as FileStore from '@canopy/core-runtime/node/w5/file-store';
@@ -21,6 +23,7 @@ import {
 import type { PlatformByteStream } from '@canopy/core-runtime';
 import { createCanopyFramedConnection } from '@canopy/core-transport';
 import {
+  CORE_QUERY_DEFINITIONS,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_STREAM_DEFINITIONS,
   CORE_WORKSPACE_COMMITTED_EVENT,
@@ -31,6 +34,7 @@ import {
   type CanopyJsonValue,
 } from '@canopy/protocol/canopy-core';
 import type { W5RecordPortClient } from '../../w5-daemon-record-store';
+import { W5_TEST_CONFINEMENT_ADDON } from './w5-test-confinement-addon';
 
 /*
  * W5d1 (CAN-5522) test harness: the daemon side of the `core.workspace.*`
@@ -103,8 +107,23 @@ export interface W5HostedCommitHook {
   after?: (request: W5CommitRequest, outcome: W5CommitOutcome) => Promise<void>;
 }
 
+/** A client of the daemon's workspace and worktree reads (CAN-8350). */
+export type W5HostedReadsClient = CanopyClient<
+  Pick<
+    typeof CORE_QUERY_DEFINITIONS,
+    | 'core.workspace.list'
+    | 'core.workspace.get'
+    | 'core.worktree.list'
+    | 'core.worktree.get'
+  >,
+  Record<never, never>,
+  Record<never, never>
+>;
+
 export interface W5HostedMetadataHarness {
   readonly root: string;
+  /** Captures the daemon side asked its host for, refills included. */
+  captures(): number;
   /** Whether the daemon side's locks and commit scope are its own instances. */
   readonly isolated: boolean;
   /** The commit labels the daemon's host decided, in order. */
@@ -122,6 +141,19 @@ export interface W5HostedMetadataHarness {
     ) => Promise<void>;
     /** Runs after each keyed receipt lookup, before its caller sees it. */
     afterLookup?: () => Promise<void>;
+    /**
+     * Called synchronously as each capture is asked for, before the host
+     * sees it; throwing or rejecting fails that capture.
+     */
+    beforeCapture?: (
+      request: W5CaptureRequest,
+      signal: AbortSignal | undefined,
+    ) => Promise<void>;
+    /** Runs after each host capture returns, before its caller sees it. */
+    afterCapture?: (
+      request: W5CaptureRequest,
+      signal: AbortSignal | undefined,
+    ) => Promise<void>;
   };
   /**
    * The process's ownership rows, which both registries read: a test that
@@ -141,6 +173,8 @@ export interface W5HostedMetadataHarness {
   connectRecords(clientInstanceId?: string): Promise<W5RecordPortClient>;
   /** A `core.events` client: the daemon's journal, served as W5e serves it. */
   connectEvents(clientInstanceId?: string): Promise<W5HostedEventsClient>;
+  /** A client of the extra modules' workspace and worktree reads. */
+  connectReads(clientInstanceId?: string): Promise<W5HostedReadsClient>;
   /** A client of the metadata commands. */
   connectMetadata(
     clientInstanceId?: string,
@@ -163,6 +197,12 @@ export interface W5HostedMetadataHarnessOptions {
   readonly journalMaxEntries?: number;
   /** Entries one subscriber may lag by before its stream ends. */
   readonly eventsMaxPending?: number;
+  /** The host's per-request bound, so a held commit's outcome is unknown. */
+  readonly requestTimeoutMs?: number;
+  /** More daemon-side modules over the same event source (CAN-8350). */
+  readonly extraModules?: (
+    events: CommitEvents.W5CommitEventSource,
+  ) => readonly RuntimeModule[];
 }
 
 /** A platform byte stream over one end of an in-memory duplex. */
@@ -203,6 +243,7 @@ export async function startW5HostedMetadataHarness(
   options: W5HostedMetadataHarnessOptions,
 ): Promise<W5HostedMetadataHarness> {
   const commits: string[] = [];
+  let captures = 0;
   const hooks: W5HostedMetadataHarness['hooks'] = { commit: {} };
   let side: DaemonSide | undefined;
   // One ownership table for the process, built here first so the isolated
@@ -254,6 +295,11 @@ export async function startW5HostedMetadataHarness(
       dbPath: options.dbPath,
       root: options.root,
       workerEntry: options.workerEntry,
+      // win32 captures read through it, as a real daemon worker's do.
+      confinementAddon: W5_TEST_CONFINEMENT_ADDON,
+      ...(options.requestTimeoutMs !== undefined && {
+        requestTimeoutMs: options.requestTimeoutMs,
+      }),
     });
     // The host the event source watches, recording each decision.
     const recording: CommitEvents.W5CommitEventHost = {
@@ -282,7 +328,13 @@ export async function startW5HostedMetadataHarness(
       markReservationRecoveryRequired: (id, diagnostics) =>
         host.markReservationRecoveryRequired(id, diagnostics),
       revision: (resource) => host.revision(resource),
-      capture: (request) => host.capture(request),
+      capture: async (request, signal, captureOptions) => {
+        captures += 1;
+        await hooks.beforeCapture?.(request, signal);
+        const result = await host.capture(request, signal, captureOptions);
+        await hooks.afterCapture?.(request, signal);
+        return result;
+      },
     };
     const epoch = options.epoch ?? 'runtime:w5d1-test';
     const events = createW5CommitEventSource({
@@ -328,6 +380,7 @@ export async function startW5HostedMetadataHarness(
             maxPending: options.eventsMaxPending,
           }),
         }),
+        ...(options.extraModules?.(events) ?? []),
       ],
       daemonEpoch: epoch,
       principalFor: () => 'interface',
@@ -373,6 +426,8 @@ export async function startW5HostedMetadataHarness(
             'core.workspace.write',
             'core.events.read',
             'core.client.manage',
+            'core.workspace.read',
+            'core.worktree.read',
           ],
         },
         obligations: { hold: () => (): void => undefined },
@@ -387,6 +442,7 @@ export async function startW5HostedMetadataHarness(
 
   return {
     root: options.root,
+    captures: () => captures,
     isolated,
     commits,
     hooks,
@@ -466,6 +522,26 @@ export async function startW5HostedMetadataHarness(
         renewalIntervalMs: 300_000,
         _meta: { idempotencyKey: randomUUID() },
       });
+      return client;
+    },
+    async connectReads(clientInstanceId = 'electron-main') {
+      const client = await createCanopyClient({
+        connection: await connection(clientInstanceId, 'local-user'),
+        clientName: 'can-8350-reads',
+        clientVersion: '1',
+        definitions: {
+          queries: {
+            'core.workspace.list':
+              CORE_QUERY_DEFINITIONS['core.workspace.list'],
+            'core.workspace.get': CORE_QUERY_DEFINITIONS['core.workspace.get'],
+            'core.worktree.list': CORE_QUERY_DEFINITIONS['core.worktree.list'],
+            'core.worktree.get': CORE_QUERY_DEFINITIONS['core.worktree.get'],
+          },
+          instructions: {},
+          streams: {},
+        },
+      });
+      clients.push(client);
       return client;
     },
     async connectMetadata(

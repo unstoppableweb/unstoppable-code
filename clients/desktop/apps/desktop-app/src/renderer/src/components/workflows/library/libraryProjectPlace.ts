@@ -1,3 +1,4 @@
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { useMemo } from 'react';
 import { NEW_WORKTREE_DISPLAY_NAME } from '@canopy/desktop-shared/lib/default-worktree-branch';
 import type { SidebarItem, WorktreeData } from '@canopy/desktop-shared/types';
@@ -36,7 +37,7 @@ export type LibraryProjectPlace =
  * default branch.
  */
 export function libraryWorktreeName(
-  worktree: Pick<WorktreeData, 'id' | 'branchName' | 'label'>,
+  worktree: Pick<WorktreeData, 'displayName' | 'branchName' | 'label'>,
   getBranchDisplayName: (branchName: string) => string = (branchName) =>
     branchName,
 ): string {
@@ -44,7 +45,7 @@ export function libraryWorktreeName(
     worktree.label ??
     getWorktreeBranchDisplayName({
       rawBranch: worktree.branchName,
-      worktreeId: worktree.id,
+      worktreeName: worktreeNameOf(worktree),
       hasMultipleBranches: false,
       getBranchDisplayName,
       defaultDisplayName: NEW_WORKTREE_DISPLAY_NAME,
@@ -62,18 +63,18 @@ export function resolveLibraryProjectPlace(
   const project = projects.find((item) => item.id === selected.projectId);
   if (!project || project.type === 'cowork') return { kind: 'folder' };
   const worktree = project.worktrees.find(
-    (candidate) => candidate.id === selected.worktreeId,
+    (candidate) => candidate.uuid === selected.worktreeId,
   );
   if (!worktree) return { kind: 'folder' };
   return {
     kind: 'worktree',
     projectId: project.id,
     projectName: getWorkspaceDisplayName(project),
-    worktreeId: worktree.id,
+    worktreeId: worktree.uuid,
     worktreeName: libraryWorktreeName(worktree, getBranchDisplayName),
     otherWorktreeIds: project.worktrees
-      .filter((candidate) => candidate.id !== worktree.id)
-      .map((candidate) => candidate.id),
+      .filter((candidate) => candidate.uuid !== worktree.uuid)
+      .map((candidate) => candidate.uuid),
   };
 }
 

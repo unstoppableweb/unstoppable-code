@@ -23,6 +23,7 @@ import { brandText } from '@/lib/brand';
 import { useChatStore } from '@/stores/chatStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { openPipelineExecutionPanel } from '@/lib/panels/open-pipeline-execution';
@@ -179,15 +180,22 @@ function waitForAppAdvisorChatMaterialization(): Promise<void> {
   });
 }
 
-function worktreeExists(projectId: string, worktreeId: string): boolean {
-  return useProjectsStore
+/**
+ * The ID of the listed worktree a run names. A run recorded before UUID IDs
+ * names it by its old ID.
+ */
+function listedWorktreeId(
+  projectId: string,
+  savedWorktreeId: string,
+): string | undefined {
+  const project = useProjectsStore
     .getState()
-    .projects.some(
-      (project) =>
-        project.id === projectId &&
-        project.type !== 'cowork' &&
-        project.worktrees.some((worktree) => worktree.id === worktreeId),
-    );
+    .projects.find((candidate) => candidate.id === projectId);
+  return project && project.type !== 'cowork'
+    ? project.worktrees.find((worktree) =>
+        isSavedReferenceOfWorktreeRow(worktree, savedWorktreeId),
+      )?.uuid
+    : undefined;
 }
 
 async function pipelineExecutionExists(executionId: string): Promise<boolean> {
@@ -249,16 +257,20 @@ export async function resolveAvailableAutomationRunDestination(
     case 'none':
       return destination;
     case 'worktree-chat': {
-      if (!worktreeExists(destination.projectId, destination.worktreeId)) {
+      const worktreeId = listedWorktreeId(
+        destination.projectId,
+        destination.worktreeId,
+      );
+      if (worktreeId === undefined) {
         return { kind: 'none', reason: CHAT_UNAVAILABLE_REASON };
       }
       try {
         const tabs = await window.api.chat.loadTabs({
           projectId: destination.projectId,
-          worktreeId: destination.worktreeId,
+          worktreeId,
         });
         return tabs.tabs.some((tab) => tab.id === destination.chatId)
-          ? destination
+          ? { ...destination, worktreeId }
           : { kind: 'none', reason: CHAT_UNAVAILABLE_REASON };
       } catch {
         return { kind: 'none', reason: CHAT_UNAVAILABLE_REASON };
@@ -344,7 +356,8 @@ export async function resolveAvailableAutomationRunDestination(
         (!project ||
           (project.type !== 'cowork' &&
             destination.worktreeId &&
-            !worktreeExists(destination.projectId, destination.worktreeId)))
+            listedWorktreeId(destination.projectId, destination.worktreeId) ===
+              undefined))
       ) {
         return { kind: 'none', reason: PIPELINE_UNAVAILABLE_REASON };
       }
@@ -358,15 +371,9 @@ export async function resolveAvailableAutomationRunDestination(
 async function openWorktreeChat(
   destination: Extract<AutomationRunDestination, { kind: 'worktree-chat' }>,
 ): Promise<OpenAutomationRunDestinationResult> {
-  const { projectId, worktreeId, chatId, userMessageId } = destination;
-  const projects = useProjectsStore.getState().projects;
-  const exists = projects.some(
-    (project) =>
-      project.id === projectId &&
-      project.type !== 'cowork' &&
-      project.worktrees.some((worktree) => worktree.id === worktreeId),
-  );
-  if (!exists) {
+  const { projectId, chatId, userMessageId } = destination;
+  const worktreeId = listedWorktreeId(projectId, destination.worktreeId);
+  if (worktreeId === undefined) {
     return { ok: false, error: CHAT_UNAVAILABLE_REASON };
   }
 

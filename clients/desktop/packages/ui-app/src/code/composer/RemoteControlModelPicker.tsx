@@ -602,7 +602,9 @@ export function RemoteControlModelPicker({
           disabled: true,
           unavailableReason:
             managedSetupReason(providerAvailability, 'antigravity') ??
-            'Connect your personal Google account on the paired computer.',
+            modelPickerHarnessSetupReason('antigravity', 'unavailable', {
+              kind: 'paired',
+            }),
         };
       }
       if (

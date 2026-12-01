@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import type { WorkerTerminalRecordLegacyLayout } from '@canopy/protocol/canopy-core';
+import { worktreeStorageKey } from '../../w5/worktree-storage-keys';
 
 /** A path segment from a client id: never empty, a dot name or a separator. */
 // ASCII only: 255 characters is NAME_MAX bytes; 256 never worked on disk.
@@ -36,7 +37,10 @@ export function terminalRecordProjectDir(
   return join(terminalRecordsRoot(dataRoot), segment(projectId, 'projectId'));
 }
 
-/** One worktree's record directory, in the daemon's custody. */
+/**
+ * One worktree's record directory, in the daemon's custody, named by the
+ * worktree's storage key like its other owned storage.
+ */
 export function terminalRecordDir(
   dataRoot: string,
   projectId: string,
@@ -44,7 +48,7 @@ export function terminalRecordDir(
 ): string {
   return join(
     terminalRecordProjectDir(dataRoot, projectId),
-    segment(worktreeId, 'worktreeId'),
+    segment(worktreeStorageKey(projectId, worktreeId), 'worktreeId'),
   );
 }
 
@@ -64,7 +68,7 @@ export function legacyTerminalStatePath(
     layout,
     segment(projectId, 'projectId'),
     'worktree-data',
-    segment(worktreeId, 'worktreeId'),
+    segment(worktreeStorageKey(projectId, worktreeId), 'worktreeId'),
     'terminal-state.json',
   );
 }

@@ -20,10 +20,17 @@ export function getGitHubRemoteOwner(remoteUrl: string): string | null {
   return owner && /^[a-z\d](?:[a-z\d-]{0,38})$/i.test(owner) ? owner : null;
 }
 
-/** The owner's avatar at 2x the 16px project badge, or null for non-GitHub remotes. */
-export function getGitHubOwnerAvatarUrl(remoteUrl: string): string | null {
+/**
+ * The owner's avatar, or null for non-GitHub remotes. `size` is the image's
+ * pixel width: 32 by default, 2x the 16px project badge; a larger drawing
+ * (first run's 36px project tile) asks for 2x its own size.
+ */
+export function getGitHubOwnerAvatarUrl(
+  remoteUrl: string,
+  size = 32,
+): string | null {
   const owner = getGitHubRemoteOwner(remoteUrl);
   return owner
-    ? `https://github.com/${encodeURIComponent(owner)}.png?size=32`
+    ? `https://github.com/${encodeURIComponent(owner)}.png?size=${String(size)}`
     : null;
 }

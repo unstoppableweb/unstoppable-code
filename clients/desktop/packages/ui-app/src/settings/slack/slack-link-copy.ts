@@ -1,7 +1,4 @@
-import type {
-  SlackLinkAttentionReason,
-  SlackLinkStatus,
-} from '@canopy/protocol/settings/account-slack-link';
+import type { SlackLinkAttentionReason } from '@canopy/protocol/settings/account-slack-link';
 import type {
   SlackConnectThisComputerRefusal,
   SlackLinkStartRefusal,
@@ -29,6 +26,24 @@ export function slackCardSubtitle(): string {
   return `Link your Slack account so your mentions of ${SLACK_MENTION} start work on your computer.`;
 }
 
+/**
+ * The section's one explanation once a workspace is linked: what a mention
+ * does and whose mentions count. It is said here once, so the rows under it
+ * only name a workspace and its computer (Daniil, 2026-11-26).
+ */
+export function slackLinkedCardSubtitle(): string {
+  return `Mention ${SLACK_MENTION} in Slack to start work on your computer. Only your own posts reach it.`;
+}
+
+/**
+ * The row that links one more workspace, under the linked ones. Where a
+ * computer is picked first, the row opens that form instead.
+ */
+export const SLACK_CONNECT_ANOTHER_LABEL = 'Connect another workspace';
+
+/** The button that opens the Add to Slack page. */
+export const SLACK_ADD_TO_SLACK_LABEL = 'Add to Slack';
+
 /** {@link slackConsentText} for the computer the page runs on. */
 export const SLACK_CONSENT_THIS_COMPUTER = 'this computer';
 /** {@link slackConsentText} while no computer is picked yet. */
@@ -53,25 +68,17 @@ export function slackNewWorkspaceText(appName: string): string {
 /** The link after {@link slackNewWorkspaceText}; it opens `/slack`. */
 export const SLACK_ADD_FIRST_LINK_LABEL = 'Add it to Slack first.';
 
-export const SLACK_STATUS_LABELS: Readonly<Record<SlackLinkStatus, string>> = {
-  active: 'Active',
-  paused: 'Paused',
-  needs_attention: 'Needs attention',
-};
-
-/** The header dot's label when a link works. */
-export const SLACK_CONNECTED_LABEL = 'Connected';
-/** The header dot's label with no link. */
-export const SLACK_NOT_CONNECTED_LABEL = 'Not connected';
-
-/** The header dot's label when a link's computer is offline. */
-export const SLACK_COMPUTER_OFFLINE_LABEL = 'Computer offline';
-
 /**
  * Read to assistive technology when a new link lands. Sighted people see the
  * header's dot turn green and the new row instead.
  */
 export const SLACK_CONNECTED_ANNOUNCEMENT = 'Slack is connected.';
+
+/** Where an active link's mentions go, under its workspace name. */
+export function slackActiveLinkText(computerName: string | null): string {
+  const where = computerName === null ? 'this computer' : computerName;
+  return `Starts work on ${where}`;
+}
 
 /**
  * An active link whose computer is offline, so mentions can't reach it. With
@@ -95,9 +102,6 @@ export function slackOfflineLinkText(
  */
 export const SLACK_UNPAIRED_CHANGE_TEXT =
   'Its computer is no longer paired for agents. Change computer to keep using Slack.';
-
-/** Opens Connect for a workspace beside the section's existing links. */
-export const SLACK_CONNECT_ANOTHER_LABEL = 'Connect another Slack workspace';
 
 /** Opens the picker that moves a link to another computer. */
 export const SLACK_CHANGE_COMPUTER_LABEL = 'Change computer';
@@ -149,7 +153,7 @@ export function slackAttentionText(
     case 'connection_invalid':
     case 'client_disabled':
     case null:
-      return "This Slack connection can't be used. Connect again to replace it.";
+      return 'This connection stopped working. Connect again to fix it.';
   }
 }
 
@@ -281,11 +285,18 @@ export function slackConnectRefusalText(
       return "Couldn't pair this computer. Try again.";
     case 'too_many_attempts':
       return 'Too many unfinished Slack connections. Wait a few minutes and try again.';
+    case 'rate_limited':
+      return "Couldn't check this computer's sign-in right now. Wait a minute and try again.";
     case 'browser_failed':
       return "Couldn't open your browser. Try again.";
   }
 }
 
 export const SLACK_CONNECT_UNFINISHED_TITLE = "Connecting didn't finish.";
+/**
+ * Slack's row while a connect waits on the browser: Connect has opened
+ * Slack's sign-in there, and the section reads again until the new link
+ * lands. It is the row's one line of state, not a notice.
+ */
 export const SLACK_CONTINUE_IN_BROWSER_TEXT =
-  'Finish connecting in your browser.';
+  'Finish signing in with Slack in your browser.';

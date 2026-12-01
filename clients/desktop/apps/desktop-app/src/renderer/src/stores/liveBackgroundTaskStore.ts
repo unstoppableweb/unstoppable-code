@@ -19,6 +19,7 @@
  */
 import { create } from 'zustand';
 import { isWebCoreScope } from '@/lib/chat-authority';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import type { ChildToolLiveness } from '@canopy/agent-transcript';
 import { isCloseBlockingTaskType } from '@canopy/desktop-shared/lib/background-work';
 import type {
@@ -255,8 +256,10 @@ export const useLiveBackgroundTaskStore = create<LiveBackgroundTaskState>(
       worktreeId,
     ): Promise<ActivityLiveBgTasksResponse | null> => {
       // main tracks only local chats' background work; a web core chat's
-      // agent tasks come from its own snapshot (CAN-5976).
-      if (isWebCoreScope(projectId)) return null;
+      // agent tasks come from its own snapshot (CAN-5976), and a paired
+      // computer's ids never go to it (CAN-8042).
+      if (isWebCoreScope(projectId) || isPairedComputerId(projectId))
+        return null;
       const activityApi =
         typeof window === 'undefined' ? undefined : window.api?.activity;
       if (typeof activityApi?.listLiveBgTasks !== 'function') return null;

@@ -2,6 +2,7 @@ import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { memo, type JSX } from 'react';
 import { RestoreIcon as AppCatalogRestoreIcon } from '../../icons/AppIcons';
 import { TranscriptEventMarker } from './TranscriptEventRow';
+import { Button } from '../../primitives/Button';
 
 /**
  * Who compacted the session, keyed off both provider and interface mode so a
@@ -31,6 +32,11 @@ export interface CompactionInfoBlockProps {
   timestamp: number;
   /** Optional summary text produced by the provider. */
   summary?: string;
+  /**
+   * Opens a search of the chat's earlier history (a Bot's chat, CAN-7402).
+   * Unset hides the entry; the host decides where it is offered.
+   */
+  onSearchHistory?: () => void;
   dataTestId?: string;
 }
 
@@ -43,6 +49,7 @@ function CompactionInfoBlockComponent({
   headline,
   timestamp,
   summary,
+  onSearchHistory,
   dataTestId = 'compaction-info-block',
 }: CompactionInfoBlockProps): JSX.Element {
   const localTime = new Date(timestamp).toLocaleTimeString([], {
@@ -60,6 +67,19 @@ function CompactionInfoBlockComponent({
     >
       <TranscriptEventMarker icon={<AppCatalogRestoreIcon size="sm" />}>
         {headline} at {localTime}
+        {onSearchHistory !== undefined ? (
+          <>
+            {' · '}
+            <Button
+              type="button"
+              variant="link"
+              onClick={onSearchHistory}
+              data-testid="compaction-info-search-history"
+            >
+              Search history
+            </Button>
+          </>
+        ) : null}
       </TranscriptEventMarker>
       {summary !== undefined && summary.length > 0 ? (
         <span

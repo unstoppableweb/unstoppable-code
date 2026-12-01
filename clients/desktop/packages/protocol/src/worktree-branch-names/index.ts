@@ -3,6 +3,7 @@
 // sides derive default branch names, sanitize generated names, and pick
 // animal worktree ids the same way.
 
+import { isWorktreeUuid } from '../uuid';
 import { ANIMAL_NAMES } from './animal-names';
 
 export { ANIMAL_NAMES } from './animal-names';
@@ -10,11 +11,25 @@ export { ANIMAL_NAMES } from './animal-names';
 export const DEFAULT_WORKTREE_DISPLAY_NAME = 'New Task';
 /** Sidebar row name for a worktree still on its generated default branch. */
 export const NEW_WORKTREE_DISPLAY_NAME = 'New worktree';
+/**
+ * Shown where a worktree's name is unknown (its row and archive are gone).
+ * A worktree ID is a UUID, so it is never shown as the name.
+ */
+export const UNTITLED_WORKTREE_NAME = 'Untitled worktree';
+
+/**
+ * Name for a worktree known only by its ID. A legacy ID is the worktree's
+ * name; a UUID never is, so that worktree reads as untitled.
+ */
+export function worktreeNameFromId(worktreeId: string): string {
+  return isWorktreeUuid(worktreeId) ? UNTITLED_WORKTREE_NAME : worktreeId;
+}
 const MIN_DEFAULT_WORKTREE_BRANCH_TIMESTAMP_MS = 1_000_000_000_000;
 const MIN_LEGACY_COLLISION_SUFFIX = 2;
 
+/** `worktreeName` is the worktree's generated name, not its ID. */
 export function makeDefaultWorktreeBranchName(
-  worktreeId: string,
+  worktreeName: string,
   timestamp = Date.now(),
 ): string {
   if (
@@ -25,23 +40,24 @@ export function makeDefaultWorktreeBranchName(
       `Default worktree branch timestamp must be an integer >= ${MIN_DEFAULT_WORKTREE_BRANCH_TIMESTAMP_MS}`,
     );
   }
-  return `${worktreeId}-${timestamp}`;
+  return `${worktreeName}-${timestamp}`;
 }
 
 /**
  * Returns true for current timestamped default branches and legacy generated
  * placeholders. The legacy numeric-suffix match is intentionally broad because
  * UI display labels and branch-rename warnings share this compatibility check.
+ * `worktreeName` is the worktree's generated name, not its ID.
  */
 export function isDefaultWorktreeBranchName(
   branchName: string,
-  worktreeId: string,
+  worktreeName: string,
 ): boolean {
-  if (branchName === worktreeId) {
+  if (branchName === worktreeName) {
     return true;
   }
 
-  const suffixPrefix = `${worktreeId}-`;
+  const suffixPrefix = `${worktreeName}-`;
   if (!branchName.startsWith(suffixPrefix)) {
     return false;
   }
@@ -55,7 +71,7 @@ export function isDefaultWorktreeBranchName(
   }
 
   const suffixNumber = Number(suffixParts[0]);
-  // Legacy collision avoidance incremented the worktree ID before timestamped
+  // Legacy collision avoidance incremented the worktree name before timestamped
   // default branch names were introduced, producing values like "dormouse-2".
   // UI labels and rename warnings intentionally inherit this broad match.
   if (

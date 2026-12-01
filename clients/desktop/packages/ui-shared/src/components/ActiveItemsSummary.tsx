@@ -11,7 +11,7 @@ import { EmptyStateText } from '../primitives/StatusBlocks';
 import { StatusLabel } from '../primitives/StatusLabel';
 
 /**
- * Settings summary of what loads into every new chat (CAN-4255). Counts come
+ * Settings summary of what loads into new chats (CAN-4255). Counts come
  * from `countActiveInstalledItems`, so an MCP server counts once whatever its
  * configurations, and other kinds count unique installed items.
  */
@@ -20,7 +20,7 @@ import { StatusLabel } from '../primitives/StatusLabel';
 export const MANAGE_IN_CUSTOMIZE_LABEL = `Manage in ${CUSTOMIZE_LABEL}`;
 
 export const ACTIVE_ITEMS_SUMMARY_DESCRIPTION =
-  'Active items are added to every new chat. Any project or chat can turn one off from its plugin picker.';
+  'Active items are used in new chats by default or in specific projects. Any project or chat can turn one off from its plugin picker.';
 
 const COUNT_NOUNS: ReadonlyArray<
   readonly [keyof ActiveInstalledItemCounts, string, string]

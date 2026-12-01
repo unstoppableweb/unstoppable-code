@@ -118,6 +118,7 @@ export * from './OpenClawLogo';
 export * from './OpenCodeLogo';
 export * from './RequestyLogo';
 export * from './MentionIcon';
+export * from './CardBrandIcon';
 export * from './GoogleIcon';
 export * from './SingleSignOnIcon';
 export * from './UnstoppableDomainsIcon';

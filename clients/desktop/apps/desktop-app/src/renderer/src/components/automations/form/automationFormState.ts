@@ -10,6 +10,7 @@ import type {
   AgentModelConfig,
   ApprovalMode,
   AutomationAction,
+  AutomationArtifactRepublishBinding,
   AutomationCreateRequest,
   AutomationDependencies,
   AutomationPipelineDependency,
@@ -32,6 +33,8 @@ import {
 import { emptyPluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { canonicalizeAgentModelConfig } from '@canopy/execution-engine/lib/codex-speed';
 import { CHAT_LABEL, ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { validateConfiguredPromptReferences } from '@canopy/protocol/configured-prompt-references';
 import {
   normalizeSidebarItemGroupName,
@@ -83,12 +86,12 @@ type PromptAction = Extract<
 
 /** A worktree's label in the automation form and action descriptions. */
 export function getAutomationWorktreeLabel(worktree: {
-  id: string;
+  displayName: string;
   branchName: string;
 }): string {
   return getWorktreeBranchDisplayName({
     rawBranch: worktree.branchName,
-    worktreeId: worktree.id,
+    worktreeName: worktreeNameOf(worktree),
     hasMultipleBranches: false,
     getBranchDisplayName: (branchName) => branchName,
   });
@@ -133,6 +136,13 @@ export interface FormState {
    * connections (CAN-6252): tool names by connection id. Absent allows none.
    */
   sharedConnectionWrites?: Record<string, string[]>;
+  /**
+   * CAN-8019: "Keep an artifact updated". Absent is off; `artifactId: null`
+   * is on with nothing chosen yet, which can't be saved.
+   */
+  artifactRepublish?: { artifactId: string | null };
+  /** The binding main stored, for the editor's states and the update request. */
+  artifactRepublishStored?: AutomationArtifactRepublishBinding;
   planMode: boolean | undefined;
   approvalMode?: ApprovalMode;
   promptReferences?: ConfiguredPromptReference[];
@@ -408,6 +418,14 @@ export function activityToFormState(activity: ScheduledActivity): FormState {
       activity.action.type === 'worktree_session_prompt') &&
     activity.action.sharedConnectionWrites !== undefined
       ? { sharedConnectionWrites: activity.action.sharedConnectionWrites }
+      : {}),
+    ...(activity.artifactRepublish
+      ? {
+          artifactRepublish: {
+            artifactId: activity.artifactRepublish.artifactId,
+          },
+          artifactRepublishStored: activity.artifactRepublish,
+        }
       : {}),
     planMode:
       'planMode' in activity.action ? activity.action.planMode : undefined,
@@ -1628,8 +1646,11 @@ function actionErrorField(state: FormState): AutomationFormField | undefined {
  * always sends it, so clearing it is saved too.
  */
 export function buildAutomationMutationRequest(
-  state: FormState,
+  formState: FormState,
 ): AutomationMutationRequestResult {
+  // An action that can't hold a binding saves without the choice, and
+  // turns a stored binding off.
+  const state = withEligibleArtifactRepublish(formState);
   const triggerResult = buildTrigger(state);
   if (!triggerResult.trigger) {
     return {
@@ -1649,11 +1670,18 @@ export function buildAutomationMutationRequest(
       section: 'definition',
     };
   }
+  if (state.artifactRepublish && state.artifactRepublish.artifactId === null)
+    return {
+      ok: false,
+      error: 'Choose an artifact to keep updated, or turn the option off.',
+      section: 'definition',
+    };
   if (state.mode === 'create') {
     return {
       ok: true,
       mode: 'create',
       request: {
+        ...createArtifactRepublishField(state),
         name: state.name.trim() || 'Untitled automation',
         schedule: triggerResult.trigger,
         action: actionResult.action,
@@ -1690,10 +1718,86 @@ export function buildAutomationMutationRequest(
         ? { targetRequirement: state.targetRequirement ?? null }
         : {}),
       ...updateDependenciesField(state),
+      ...updateArtifactRepublishField(state),
       enabled: state.enabled,
       ifCommand: state.ifCommand.trim(),
     },
   };
+}
+
+/** CAN-8019: the action types whose runs can republish (A7: not Orchestrator's). */
+const ARTIFACT_REPUBLISH_ACTION_TYPES: ReadonlySet<FormState['actionType']> =
+  new Set([
+    'worktree_prompt',
+    'standalone_prompt',
+    'worktree_session_prompt',
+    'worktree_pipeline',
+  ]);
+
+/**
+ * CAN-8019: whether the form's action can hold an artifact binding, as main's
+ * `isArtifactRepublishEligible` decides it: a native chat automation, or a
+ * workflow saved in this app (`pipelineSource: 'user'`).
+ */
+export function isArtifactRepublishEligibleForm(state: FormState): boolean {
+  return (
+    ARTIFACT_REPUBLISH_ACTION_TYPES.has(state.actionType) &&
+    (state.actionType !== 'worktree_pipeline' ||
+      state.pipelineSource === 'user')
+  );
+}
+
+/**
+ * CAN-8014: drops the artifact choice once the action can't hold a binding,
+ * so the disabled option never keeps a choice it can't turn off. The stored
+ * binding stays, so saving turns it off.
+ */
+export function withEligibleArtifactRepublish(state: FormState): FormState {
+  if (!state.artifactRepublish || isArtifactRepublishEligibleForm(state))
+    return state;
+  const next: FormState = { ...state };
+  delete next.artifactRepublish;
+  return next;
+}
+
+/**
+ * CAN-8014: the form's own change rule. While a workflow is being picked (no
+ * workflow chosen yet, for example after the base worktree changed), the
+ * choice waits instead of being dropped, so re-picking the same workflow
+ * keeps a stored binding. A definite ineligible action drops it at once. The
+ * save request always applies the strict rule.
+ */
+export function withArtifactRepublishForFormChange(
+  state: FormState,
+): FormState {
+  if (state.actionType === 'worktree_pipeline' && !state.pipelineId)
+    return state;
+  return withEligibleArtifactRepublish(state);
+}
+
+/** CAN-8019: a new automation's chosen artifact, when the option is on. */
+function createArtifactRepublishField(
+  state: FormState,
+): Pick<AutomationCreateRequest, 'artifactRepublish'> {
+  const artifactId = state.artifactRepublish?.artifactId;
+  return artifactId ? { artifactRepublish: { artifactId } } : {};
+}
+
+/**
+ * CAN-8019: an edit sends the option only when it changed: `null` turns a
+ * stored binding off, and an artifact is sent when it differs from the
+ * stored one or the stored grant was refused (the editor's retry). Omitted
+ * keeps the binding as it is.
+ */
+function updateArtifactRepublishField(
+  state: FormState,
+): Pick<AutomationUpdateRequest, 'artifactRepublish'> {
+  const stored = state.artifactRepublishStored;
+  const artifactId = state.artifactRepublish?.artifactId ?? null;
+  if (artifactId === null) return stored ? { artifactRepublish: null } : {};
+  if (stored?.artifactId === artifactId && stored.refusedAt === undefined)
+    return {};
+  return { artifactRepublish: { artifactId } };
 }
 
 /** Sorted keys, `undefined` dropped, so equal values serialize equally. */
@@ -1761,6 +1865,10 @@ export function automationFormSnapshot(state: FormState): string {
  */
 export function automationDraftFromSeed(seed?: AutomationDraftSeed): FormState {
   if (!seed) return applyGlobalPipelineSelection(emptyFormState());
+  if ('botId' in seed)
+    return seed.botId === APP_ADVISOR_BOT_ID
+      ? applyAppAdvisorActionCategorySelection(emptyFormState(), 'new_chat')
+      : applyGlobalPipelineSelection(emptyFormState());
   if ('trigger' in seed)
     return {
       ...applyGlobalPipelineSelection(emptyFormState()),

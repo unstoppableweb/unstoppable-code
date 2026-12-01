@@ -9,6 +9,7 @@ import type {
   MultiRepoSidebarItem,
   SingleRepoSidebarItem,
 } from '@canopy/desktop-shared/types';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useStartPageStore } from '@/stores/startPageStore';
 import { useGitHubStore } from '@/stores/githubStore';
@@ -273,11 +274,17 @@ export function CodeStartPageSettings({
     setSaving(true);
     setError('');
     onSaveStateChangeRef.current?.('saving');
+    const targetWorktree =
+      sourceTarget?.mode === 'existing'
+        ? project.worktrees.find(
+            (worktree) => worktree.uuid === sourceTarget.worktreeId,
+          )
+        : undefined;
     const targetLabel =
       sourceTarget?.mode === 'existing'
-        ? (project.worktrees.find(
-            (worktree) => worktree.id === sourceTarget.worktreeId,
-          )?.branchName ?? sourceTarget.worktreeId)
+        ? (targetWorktree?.branchName ??
+          targetWorktree?.displayName ??
+          sourceTarget.worktreeId)
         : 'new worktree';
     setAddFeedback({ phase: 'applying', targetLabel });
     try {
@@ -291,8 +298,8 @@ export function CodeStartPageSettings({
           ? selectedTarget
           : {
               mode: 'new' as const,
-              existingWorktreeIds: project.worktrees.map(
-                (worktree) => worktree.id,
+              existingWorktreeIds: project.worktrees.map((worktree) =>
+                worktreeNameOf(worktree),
               ),
             };
       if (project.type === 'multi-repo') {

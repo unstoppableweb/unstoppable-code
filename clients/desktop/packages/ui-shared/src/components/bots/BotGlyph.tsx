@@ -5,6 +5,7 @@ import type { BotGlyph as BotGlyphValue } from '@canopy/protocol/bot-glyph';
 import { AppAdvisorIcon, Bot } from '../../icons/AppIcons';
 import type { IconSize } from '../../icons/icon-size';
 import { deriveBotColors } from '../../lib/bot-colors';
+import { REPLAY_MASK_CLASS } from '../../lib/replay-privacy';
 import { BOT_ICON_OPTIONS } from './bot-icons';
 import { useBotColorTheme } from './useBotColorTheme';
 
@@ -35,7 +36,11 @@ const EMOJI = {
   lg: 'text-2xl',
 } as const;
 
-/** User identity exception: an emoji is content, never a control/status icon. */
+/**
+ * User identity exception: an emoji is content, never a control/status icon.
+ * The emoji field is user text, so session replay masks it, as it masks the
+ * Bot name; manifest icons are fixed artwork and stay visible.
+ */
 export function BotGlyph({
   value,
   size = 'sm',
@@ -70,7 +75,9 @@ export function BotGlyph({
       {Glyph ? (
         <Glyph size={ICON[size]} aria-hidden="true" />
       ) : value.kind === 'emoji' ? (
-        <span className={EMOJI[size]}>{value.emoji}</span>
+        <span className={`${EMOJI[size]} ${REPLAY_MASK_CLASS}`}>
+          {value.emoji}
+        </span>
       ) : null}
     </span>
   );

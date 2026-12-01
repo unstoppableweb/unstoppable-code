@@ -80,7 +80,8 @@ const MOVED_WRITES = [
 ] as const;
 
 const WORKTREE = {
-  id: 'wt',
+  uuid: 'wt',
+  displayName: 'wt',
   branchName: 'feature',
   createdAt: '2026-11-08T00:00:00.000Z',
 } as unknown as WorktreeData;

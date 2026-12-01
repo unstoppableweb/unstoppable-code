@@ -2,6 +2,7 @@ import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import { toAppError, type AppError } from '@canopy/protocol/app-errors';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import { formatWorktreePrepareFailure } from '@canopy/ui-shared';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { usePipelineRunsStore } from './pipelineRunsStore';
 import type {
   ProjectsState,
@@ -86,10 +87,13 @@ export function createWorktreeCreationActions({
         if (item.type === 'multi-repo') {
           const created = await window.api.createWorkspaceWorktree({
             workspaceId: projectId,
-            existingWorktreeIds: item.worktrees.map((wt) => wt.id),
+            existingWorktreeIds: item.worktrees.map((wt) => worktreeNameOf(wt)),
             ...(options?.worktreeId === undefined
               ? {}
               : { worktreeId: options.worktreeId }),
+            ...(options?.worktreeName === undefined
+              ? {}
+              : { worktreeName: options.worktreeName }),
             sidebarItemGroupId: options?.sidebarItemGroupId,
             baseWorktreeId: options?.baseWorktreeId,
             baseBranch: options?.baseBranch,
@@ -107,6 +111,7 @@ export function createWorktreeCreationActions({
                 workspaceId: projectId,
                 workspaceName: item.name,
                 id: created.id,
+                displayName: created.displayName,
                 branchName: created.branchName,
                 repairIssues: created.repairIssues,
                 existingBranch: created.existingBranch,
@@ -144,7 +149,7 @@ export function createWorktreeCreationActions({
           );
           return finalized
             ? {
-                id: finalized.id,
+                id: finalized.uuid,
                 ...(finalized.setupPhase
                   ? { setupPhase: finalized.setupPhase }
                   : {}),
@@ -155,10 +160,13 @@ export function createWorktreeCreationActions({
         const created = await window.api.createWorktree({
           projectId,
           repoPath: item.repoPath,
-          existingWorktreeIds: item.worktrees.map((wt) => wt.id),
+          existingWorktreeIds: item.worktrees.map((wt) => worktreeNameOf(wt)),
           ...(options?.worktreeId === undefined
             ? {}
             : { worktreeId: options.worktreeId }),
+          ...(options?.worktreeName === undefined
+            ? {}
+            : { worktreeName: options.worktreeName }),
           sidebarItemGroupId: options?.sidebarItemGroupId,
           baseWorktreeId: options?.baseWorktreeId,
           baseBranch: options?.baseBranch,
@@ -196,7 +204,7 @@ export function createWorktreeCreationActions({
         );
         return finalized
           ? {
-              id: finalized.id,
+              id: finalized.uuid,
               ...(finalized.setupPhase
                 ? { setupPhase: finalized.setupPhase }
                 : {}),
@@ -247,7 +255,12 @@ export function createWorktreeCreationActions({
         set({
           pendingWorkspaceRepair: null,
         });
-        await finalizeCreatedWorktree(pending.workspaceId, repaired, get, set);
+        await finalizeCreatedWorktree(
+          pending.workspaceId,
+          { ...repaired, displayName: pending.displayName },
+          get,
+          set,
+        );
         // A deferred-creation needs-repair detour keeps the chat state for
         // this worktree id alive through the repair; main releases a turn it
         // held for the setup. Completing a retained creation also emits

@@ -1,3 +1,5 @@
+import { withWorkflowInstallAuthor } from './workflow-install-provenance';
+import { withPipelineListMakers } from './workflow-provenance-reads';
 import { resolveReplayLocation } from '@canopy/execution-engine/node/pipelines/executor/replay-location';
 import { assertOrganizationPipelineAllowed } from '../organization-capabilities/pipeline-gate';
 import type { PipelineReadPort } from '@canopy/desktop-shared/lib/automation-share/port';
@@ -80,6 +82,7 @@ import type { RendererSurfaceWindow } from '../lib/renderer-surface';
 import { isPathInside } from '../lib/path-safety';
 import { isWorkEntryWorkspace } from '../lib/workspace-registry';
 import { withWorkspaceTargetRuntimeStartReservation } from '../lib/workspace-target-exclusion';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { sendToAllWindows } from '../lib/window-send';
 import {
   logMainProcessError,
@@ -180,6 +183,7 @@ import {
   SCHEDULE_DISPATCH_REQUIRED_MESSAGE,
   SCHEDULE_LIVE_SHARE_WORKFLOW_MESSAGE,
   SCHEDULE_PROJECT_WORKFLOW_MESSAGE,
+  SCHEDULE_TRIGGER_REQUIRED_MESSAGE,
   SCHEDULE_AUTOMATION_PACKAGE_WORKFLOW_MESSAGE,
   SCHEDULE_UNAPPROVED_WORKFLOW_MESSAGE,
   SCHEDULED_WORKFLOW_REFUSAL_CODE,
@@ -317,6 +321,7 @@ import { noteAutomationPipelineEvent } from '../automations/pipeline-run-chat-se
 import { getCachedClaudeAuthStatusObserved } from '../auth/provider-auth-state';
 import { resumePipelineExecutionFromMain } from './pipeline-resume-service';
 import { getEffectiveClaudeWorkerModePreferences } from '../lib/claude-tui-workers';
+import { guardStoredBotPath } from '../bots/bot-entry-guard';
 import { recordPipelineUsageEvent } from './pipeline-usage-events';
 import {
   notePipelineExecutionEvent,
@@ -351,7 +356,14 @@ import {
   followExecutionHandle,
   startPipelineThroughLocalWorker,
 } from './pipeline-worker-dispatch';
-import { isSharedPipelineLocalId } from '@canopy/protocol/pipelines';
+import {
+  isSharedPipelineLocalId,
+  PERSON_WORKFLOW_ACTOR,
+  type WorkflowHistoryView,
+  type WorkflowProvenanceAuthor,
+  type WorkflowProvenanceLog,
+  type WorkflowProvenanceVia,
+} from '@canopy/protocol/pipelines';
 import {
   deleteUserPipeline,
   duplicatePipelineDefinition,
@@ -1256,9 +1268,21 @@ async function scheduleSaveRefusalFor(
  */
 type EditorPipelineWriter = 'person' | 'agent';
 
+function pipelineIpcProvenanceVia(sender: {
+  id: number;
+}): WorkflowProvenanceVia {
+  return resolveRemoteBridgeSender(sender) ? 'remote_control' : 'desktop';
+}
+
 export async function saveEditorPipeline(
   input: PipelineSaveInput,
   writer: EditorPipelineWriter = 'person',
+  provenance?: WorkflowProvenanceAuthor,
+  /**
+   * CAN-8147: an undo puts the workflow's history back as it was instead
+   * of recording the save.
+   */
+  restoreProvenance?: { readonly log?: WorkflowProvenanceLog },
 ): Promise<IPCResultWithOutcome<PipelineInfo>> {
   if (pipelineResourceContextEnabled() && input.id) {
     try {
@@ -1313,16 +1337,24 @@ export async function saveEditorPipeline(
       async (): Promise<IPCResultWithOutcome<PipelineInfo>> => {
         try {
           validateId(sourceRemoteId, 'sourceRemoteId');
-          const installed = await importRemotePipeline({
-            remoteDefinitionId: buildSharedPipelineId(
-              CANOPY_CLOUD_SERVER_ID,
-              sourceRemoteId,
-            ),
-            expectedRemoteVersion: null,
-            nameOverride: input.name,
-            ...(input.id ? { definitionId: input.id } : {}),
-            ...(newOwner && { owner: newOwner }),
-          });
+          const remoteDefinitionId = buildSharedPipelineId(
+            CANOPY_CLOUD_SERVER_ID,
+            sourceRemoteId,
+          );
+          const install = (): Promise<PipelineInfo> =>
+            importRemotePipeline({
+              remoteDefinitionId,
+              expectedRemoteVersion: null,
+              nameOverride: input.name,
+              ...(input.id ? { definitionId: input.id } : {}),
+              ...(newOwner && { owner: newOwner }),
+            });
+          const installed = provenance
+            ? await withWorkflowInstallAuthor(
+                { ...provenance, sourceRef: remoteDefinitionId },
+                install,
+              )
+            : await install();
           await recordUserSave(installed);
           return { success: true, data: installed };
         } catch (error) {
@@ -1385,7 +1417,12 @@ export async function saveEditorPipeline(
             ...(newOwner && { owner: newOwner }),
           },
           PIPELINE_DEFINITION_DESKTOP_CALLER,
-          { author: null, owner: newOwner?.owner },
+          {
+            author: null,
+            owner: newOwner?.owner,
+            provenance,
+            ...(restoreProvenance ? { restoreProvenance } : {}),
+          },
         ),
     );
     if (saved.success && saved.data) await recordUserSave(saved.data);
@@ -1394,7 +1431,7 @@ export async function saveEditorPipeline(
   if (result.success && result.data) {
     // Decision 6 (CAN-5782): a workflow page's schedules take its name.
     if (existingUserPipelineId !== undefined) {
-      await copyWorkflowNameToSchedules(result.data.id, input.name);
+      await copyWorkflowNameToSchedules(result.data.id, input.name, provenance);
       // P7 (CAN-6183): its cloud schedules run the workflow as saved.
       const { getAutomationsService } = await import('../automations/service');
       await getAutomationsService()
@@ -1523,6 +1560,8 @@ export function listPipelinesForCaller(): ReturnType<
       // CAN-5782: the Workflow page reads a pipeline's schedule facts
       // from the list, so they exist with zero schedules.
       rows = await withWorkflowPageInfo(rows);
+      // CAN-7409: the Library's "Made by" line, from the host-local log.
+      rows = withPipelineListMakers(rows);
       if (!pipelineResourceContextEnabled())
         return { success: true, data: rows };
       return {
@@ -1666,17 +1705,64 @@ export function registerPipelineHandlers(): void {
     PIPELINE_CHANNELS.GET,
     (_event, request: PipelineLookupRequest) => getPipelineForCaller(request),
   );
+  // CAN-7409: the Workflow page's History. Read-only; a workflow the
+  // window can't open, or one not made on this computer, has none (`null`).
+  registerIpcHandler(
+    PIPELINE_CHANNELS.HISTORY,
+    async (
+      _event,
+      pipelineId: string,
+    ): Promise<IPCResult<WorkflowHistoryView | null>> => {
+      try {
+        validateId(pipelineId, 'pipelineId');
+      } catch (error) {
+        return { success: false, error: toErrorMessage(error) };
+      }
+      const found = await getPipelineForCaller(pipelineId);
+      if (
+        !found.success ||
+        found.data?.info.source !== 'user' ||
+        found.data.info.id !== pipelineId
+      )
+        return { success: true, data: null };
+      const { readWindowWorkflowHistory } =
+        await import('./workflow-history-window');
+      try {
+        return {
+          success: true,
+          data: await readWindowWorkflowHistory(pipelineId),
+        };
+      } catch (error) {
+        return { success: false, error: toErrorMessage(error) };
+      }
+    },
+  );
   registerIpcHandler(
     PIPELINE_CHANNELS.SAVE,
-    async (_, input: PipelineSaveInput) => {
+    async (event, input: PipelineSaveInput) => {
       // CAN-7228: an editor save App Advisor pressed is the agent's, its
-      // retry after a schedule confirmation included.
-      const agent = agentRequestedEditorSavePending();
+      // retry after a schedule confirmation included. CAN-7409: on this
+      // computer, only the save the open editor marked for that request;
+      // its other saves while it is pending stay the person's. A Remote
+      // Control controller's editor may be the one App Advisor pressed, and
+      // an older controller sends no mark, so every controller save while
+      // it is pending stays the agent's, with no person event. Only this
+      // computer's agent save ends the request, so a controller save never
+      // ends it before that save or its confirmed retry.
+      const via = pipelineIpcProvenanceVia(event.sender);
+      const agent =
+        agentRequestedEditorSavePending() &&
+        (via !== 'desktop' || input?.agentRequestedSave === true);
       const result = await saveEditorPipeline(
         input,
         agent ? 'agent' : 'person',
+        agent ? undefined : { actor: PERSON_WORKFLOW_ACTOR, via },
       );
-      if (agent && result.scheduleRefusal !== 'needs_confirmation')
+      if (
+        agent &&
+        via === 'desktop' &&
+        result.scheduleRefusal !== 'needs_confirmation'
+      )
         endAgentRequestedEditorSave();
       return result;
     },
@@ -1686,7 +1772,7 @@ export function registerPipelineHandlers(): void {
   registerIpcHandler(
     PIPELINE_CHANNELS.APPROVE_FOR_SCHEDULES,
     async (
-      _event,
+      event,
       request: ApprovePipelineForSchedulesRequest,
     ): Promise<ApprovePipelineForSchedulesResult> => {
       try {
@@ -1705,18 +1791,22 @@ export function registerPipelineHandlers(): void {
         )
       )
         return { success: false, error: 'The approval request is not valid.' };
+      const via = pipelineIpcProvenanceVia(event.sender);
       // The same context and access check as the editor's Save.
       try {
         await assertStoredPipelineContext(request.pipelineId);
       } catch (error) {
         return { success: false, error: toErrorMessage(error) };
       }
-      return approvePipelineForSchedules({
-        pipelineId: request.pipelineId,
-        revision: request.revision,
-        contentDigest: request.contentDigest,
-        packageDigest: request.packageDigest,
-      });
+      return approvePipelineForSchedules(
+        {
+          pipelineId: request.pipelineId,
+          revision: request.revision,
+          contentDigest: request.contentDigest,
+          packageDigest: request.packageDigest,
+        },
+        via,
+      );
     },
   );
   // Core deletes the definition with its preferences, local metadata,
@@ -1735,11 +1825,20 @@ export function registerPipelineHandlers(): void {
   registerIpcHandler(
     PIPELINE_CHANNELS.DUPLICATE,
     async (
-      _event,
+      event,
       request: PipelineLookupRequest,
     ): Promise<IPCResultWithOutcome<PipelineInfo>> => {
+      const via = pipelineIpcProvenanceVia(event.sender);
       // A copy belongs to the selected owner and carries no agent marker.
       const copyOwner = await selectedOwnerContext();
+      const marker = {
+        author: null,
+        owner: copyOwner,
+        provenance: {
+          actor: PERSON_WORKFLOW_ACTOR,
+          via,
+        },
+      };
       const duplicated = await withPipelineCrudTelemetry(
         {
           action: 'duplicate',
@@ -1776,7 +1875,12 @@ export function registerPipelineHandlers(): void {
             if (refusal) return { success: false, error: refusal };
           }
           if (sourceId !== undefined) {
-            const result = await duplicatePipelineDefinition(sourceId, {});
+            const result = await duplicatePipelineDefinition(
+              sourceId,
+              {},
+              PIPELINE_DEFINITION_DESKTOP_CALLER,
+              marker,
+            );
             return result.revisionRefused
               ? { success: false, error: result.error }
               : result;
@@ -1794,12 +1898,16 @@ export function registerPipelineHandlers(): void {
           const name = `${loaded.data.content.name} (Copy)`;
           const content = { ...loaded.data.content, name };
           delete content.readonly;
-          return saveUserPipeline({
-            name,
-            description: loaded.data.content.description ?? '',
-            icon: loaded.data.content.icon ?? '',
-            content,
-          });
+          return saveUserPipeline(
+            {
+              name,
+              description: loaded.data.content.description ?? '',
+              icon: loaded.data.content.icon ?? '',
+              content,
+            },
+            PIPELINE_DEFINITION_DESKTOP_CALLER,
+            marker,
+          );
         },
       );
       if (duplicated.success && duplicated.data) {
@@ -2491,6 +2599,12 @@ async function directoryExists(targetPath: string): Promise<boolean> {
 async function resolveStoredExecutionCwd(
   state: ExecutionState,
 ): Promise<string> {
+  // BOTS-49: a stored cwd in a custom Bot's folder is reused only for an
+  // active Bot and never through a link.
+  return guardStoredBotPath(await findStoredExecutionCwd(state));
+}
+
+async function findStoredExecutionCwd(state: ExecutionState): Promise<string> {
   if (state.target?.scope === 'directory') {
     if (await directoryExists(state.target.path)) {
       return state.target.path;
@@ -2801,14 +2915,56 @@ async function applyImplicitPlanApproval(args: {
   }
 }
 
-export async function startPipelineExecutionFromMain(args: {
+/**
+ * `options` with each worktree it names by a saved, pre-UUID ID (the
+ * worktree's old name) named by its current ID. An ID that names no
+ * worktree is kept, so the start refuses it as before.
+ */
+function withCurrentWorktreeReferences(
+  options: MainProcessExecutePipelineRequestOptions,
+): MainProcessExecutePipelineRequestOptions {
+  const { projectId } = options;
+  if (projectId === undefined) return options;
+  const current = (saved: string): string =>
+    worktreeIdForSavedReference(projectId, saved);
+  const { target } = options;
+  return {
+    ...options,
+    ...(options.worktreeId !== undefined && {
+      worktreeId: current(options.worktreeId),
+    }),
+    ...(options.definitionWorktreeId !== undefined && {
+      definitionWorktreeId: current(options.definitionWorktreeId),
+    }),
+    ...(target?.scope === 'worktree' &&
+      target.workspace_id === projectId && {
+        target: { ...target, worktree_id: current(target.worktree_id) },
+      }),
+  };
+}
+
+interface StartPipelineExecutionArgs {
   pipeline: Pipeline;
   options: MainProcessExecutePipelineRequestOptions;
   getWindow: () => BrowserWindow | null;
   onEvent?: ExecutionOptions['onEvent'];
   onStepOutput?: ExecutionOptions['onStepOutput'];
   executionReservationClaimed?: boolean;
-}): Promise<PipelineExecutionStartResult> {
+}
+
+/** Every caller's start: the renderer, Remote Control, automations, hooks. */
+export async function startPipelineExecutionFromMain(
+  args: StartPipelineExecutionArgs,
+): Promise<PipelineExecutionStartResult> {
+  return startPipelineExecutionWithCurrentIds({
+    ...args,
+    options: withCurrentWorktreeReferences(args.options),
+  });
+}
+
+async function startPipelineExecutionWithCurrentIds(
+  args: StartPipelineExecutionArgs,
+): Promise<PipelineExecutionStartResult> {
   const speedError = pipelineSpeedError(args.options.modelConfig);
   if (speedError) return { success: false, error: speedError };
   const recoveryRefusal = await installRecoveryRefusal(args.options.pipelineId);
@@ -3447,7 +3603,7 @@ async function resolvePipelineDispatchProject(
         if (
           item.type !== 'cowork' &&
           !isWorkEntryWorkspace(item.id) &&
-          !item.worktrees.some((entry) => entry.id === worktreeId)
+          !item.worktrees.some((entry) => entry.uuid === worktreeId)
         )
           continue;
         roots.push(resolveWorktreeCwd(item.id, worktreeId));
@@ -3463,7 +3619,7 @@ async function resolvePipelineDispatchProject(
         if (item.type !== 'cowork')
           roots.push(
             ...item.worktrees.map((entry) =>
-              resolveWorktreeCwd(item.id, entry.id),
+              resolveWorktreeCwd(item.id, entry.uuid),
             ),
           );
       }
@@ -4195,9 +4351,7 @@ async function startPipelineExecutionFromMainInternal(args: {
       } else {
         const event = scheduleRunEvent(triggers);
         if (event === 'unsupported')
-          throw new ScheduledWorkflowRefusal(
-            SCHEDULE_DISPATCH_REQUIRED_MESSAGE,
-          );
+          throw new ScheduledWorkflowRefusal(SCHEDULE_TRIGGER_REQUIRED_MESSAGE);
         if (event === 'workflow') {
           // Only a saved copy a person approved runs a `workflow`-only
           // definition on a schedule; a person's Run now runs what they see.

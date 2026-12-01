@@ -69,6 +69,8 @@ export const TURN_LAUNCH_MEMBERS = {
   // launched yet (see toPortableTurnLaunch).
   accountResolution: 'host',
   sharedConnectionWrites: 'host',
+  // CAN-8019: an automation turn's republish context never crosses.
+  artifactRepublishAutomationId: 'host',
   applyGlobalPluginDefaults: 'launch',
   deferredToolsAllowed: 'launch',
   systemPromptAppend: 'launch',
@@ -88,6 +90,7 @@ export const TURN_LAUNCH_MEMBERS = {
   codeGraphToolsAdvertised: 'launch',
   interfaceTools: 'host',
   appAdvisorRuntime: 'host',
+  appAdvisorMemoryTools: 'host',
   pipelineEditorRuntime: 'host',
   aiCreditsRouting: 'reference',
   subscriptionBillingOverride: 'launch',
@@ -157,7 +160,8 @@ export function toPortableTurnLaunch(
     return refuse('the send has no admitted approval mode');
   if (
     options.accountResolution !== undefined ||
-    options.sharedConnectionWrites !== undefined
+    options.sharedConnectionWrites !== undefined ||
+    options.artifactRepublishAutomationId !== undefined
   )
     return refuse("an automation turn's account resolution does not cross yet");
   const harness = options.executionHarness;

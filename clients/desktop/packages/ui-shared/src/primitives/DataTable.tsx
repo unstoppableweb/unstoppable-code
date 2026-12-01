@@ -124,7 +124,10 @@ const TONE_CLASS: Record<DataTableTone, string> = {
 const OVERFLOW_CLASS: Record<DataTableOverflow, string> = {
   nowrap: 'whitespace-nowrap',
   truncate: 'max-w-0 truncate',
-  wrap: 'break-words',
+  // Every cell takes tabular figures, which the app's base styles read as a
+  // numeric column and leave on plain line breaks. A wrapping cell holds
+  // prose, so it asks for pretty wrapping itself.
+  wrap: 'break-words text-pretty',
 };
 
 const SHOW_FROM_CLASS: Record<DataTableBreakpoint, string> = {

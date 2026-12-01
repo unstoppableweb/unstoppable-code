@@ -1,3 +1,4 @@
+import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
 import {
   applyPreferenceSaveRules,
   mergeUsageDataPatch,
@@ -48,6 +49,7 @@ import { isCuratedCatalogKey } from '@canopy/protocol/plugin-catalog';
 import {
   IPC_CHANNELS,
   initCursorModels,
+  isOllamaModel,
   type PreferencesData,
   type PreferencesSavePatch,
   type PreferencesLoadResult,
@@ -74,6 +76,7 @@ import {
   updatePreferencesFile,
   updatePreferencesFileWithPrevious,
 } from '../lib/preferences-store';
+import { normalizeProviderDefaults } from '@canopy/desktop-shared/node/preferences/model-normalizers';
 import { validateId } from '../lib/validation';
 import { pluginSelectionsEqual } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
@@ -130,16 +133,20 @@ import {
 } from '../lib/code-graph-availability';
 import { getNativeThemeSource } from '../lib/window-material';
 import {
-  beginApprovalDefaultIntent,
   beginPendingApprovalDefaultWrite,
-  commitApprovalDefaultIntent,
+  lessPermissiveApprovalMode,
 } from '../lib/approval-mode-resolution';
 import { isApprovalMode } from '@canopy/desktop-shared/lib/approval-engine';
-import { isApprovalDefaultSurface } from '@canopy/desktop-shared/types';
+import {
+  APPROVAL_DEFAULT_SURFACES,
+  isApprovalDefaultSurface,
+  type ApprovalDefaults,
+} from '@canopy/desktop-shared/types';
 import { recordOnboardingProfileTelemetry } from '../lib/desktop-telemetry';
 import { syncOnboardingProfilePreferences } from '../services/onboarding-profile-sync-service';
 import { enqueueManualLocalMemoryImportBatch } from '../memory/local/import/import-job';
-import { localMemoryScopeDir } from '../memory/local/scope-resolver';
+import { assertMemoryPathContained } from '@canopy/memory-store/memory-files';
+import { replicaAwareLocalMemoryScopeDir } from '../memory/local/scope-resolver';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { resolveManagedDelegationMode } from '../agents/delegation/gate';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
@@ -607,6 +614,112 @@ function normalizeSetApprovalDefaultRequest(
   throw new Error('Invalid approval default preference request.');
 }
 
+const PAIRED_COMPUTER_APPROVAL_DEFAULT_REFUSAL =
+  "The default permission mode can only be made stricter from another device. To allow more, change it on the computer you're controlling.";
+
+// Thrown for a paired computer's save from a release that still has one
+// default picker per scope: one that changes only the standalone chat
+// default (the merge keeps the one default, so answering "saved" would show
+// an edit that was never applied), or one that changes only the code default
+// from a local model to a hosted one (here that is every scope's default).
+const PAIRED_COMPUTER_CHAT_DEFAULT_REFUSAL =
+  "To change the default model, update the app on this device or change it on the computer you're controlling.";
+
+/**
+ * Whether `patch` is the standalone chat default edit of a release from
+ * before the one default model: it names `defaultChat*`, asks for something
+ * other than the stored default, and carries none of the keys this release's
+ * Models tab saves with them.
+ */
+function isLegacyChatDefaultOnlyEdit(
+  stored: PreferencesData,
+  patch: PreferencesSavePatch,
+): boolean {
+  const { defaultChatProvider, defaultChatModelByProvider } = patch;
+  if (
+    defaultChatProvider === undefined &&
+    defaultChatModelByProvider === undefined
+  )
+    return false;
+  if (
+    'defaultWorktreeProvider' in patch ||
+    'defaultWorktreeModelByProvider' in patch ||
+    'taskModels' in patch
+  )
+    return false;
+  // Both sides normalized as the merge stores them, so a map that only
+  // spells the stored default differently is the no-op it would be merged as.
+  const kept = normalizeProviderDefaults(
+    {
+      defaultChatProvider: stored.defaultWorktreeProvider,
+      defaultChatModelByProvider: stored.defaultWorktreeModelByProvider,
+    },
+    'persisted',
+  );
+  const asked = normalizeProviderDefaults(
+    {
+      defaultChatProvider: defaultChatProvider ?? kept.defaultChatProvider,
+      defaultChatModelByProvider:
+        defaultChatModelByProvider ?? kept.defaultChatModelByProvider,
+    },
+    'persisted',
+  );
+  return (
+    asked.defaultChatProvider !== kept.defaultChatProvider ||
+    !sameJson(asked.defaultChatModelByProvider, kept.defaultChatModelByProvider)
+  );
+}
+
+/**
+ * Whether `patch` is the code default edit of a release from before the one
+ * default model that would take that default off a local (Ollama) model: it
+ * names `defaultWorktree*` and neither chat field (this release's Models tab
+ * always saves the two scopes together), the stored default is local, and
+ * the default it asks for is not.
+ *
+ * That release still has one picker per scope, so the person there chose a
+ * model for code chats only. Here it is the one default: standalone (Cowork)
+ * chats, and the scheduled prompts that take their default without showing
+ * it, would follow it to a hosted provider nobody chose for them.
+ */
+function isLegacyCodeDefaultEditOffLocal(
+  stored: PreferencesData,
+  patch: PreferencesSavePatch,
+): boolean {
+  const { defaultWorktreeProvider, defaultWorktreeModelByProvider } = patch;
+  if (
+    defaultWorktreeProvider === undefined &&
+    defaultWorktreeModelByProvider === undefined
+  )
+    return false;
+  if (
+    'defaultChatProvider' in patch ||
+    'defaultChatModelByProvider' in patch ||
+    'taskModels' in patch
+  )
+    return false;
+  const storedDefault =
+    stored.defaultWorktreeModelByProvider[stored.defaultWorktreeProvider];
+  if (!isOllamaModel(storedDefault?.model)) return false;
+  // Normalized as the merge stores it, through the chat-scope names the
+  // normalizer takes.
+  const asked = normalizeProviderDefaults(
+    {
+      defaultChatProvider:
+        defaultWorktreeProvider ?? stored.defaultWorktreeProvider,
+      defaultChatModelByProvider:
+        defaultWorktreeModelByProvider ?? stored.defaultWorktreeModelByProvider,
+    },
+    'persisted',
+  );
+  // A local model this computer cannot run right now (a list the other
+  // computer read a while ago) is local all the same: the merge keeps a
+  // changed local default as sent, so the default does not leave Ollama.
+  return !isOllamaModel(
+    asked.defaultChatModelByProvider[asked.defaultChatProvider]?.model,
+  );
+}
+
 function hasSameEffectiveCodeGraphPreference(
   left: ReturnType<typeof getCodeGraphPreferencesSnapshot>,
   right: NonNullable<PreferencesData['codeGraph']>,
@@ -687,8 +800,9 @@ async function applyCommitSideEffects(
   const { getTelemetrySyncService } =
     await import('../services/telemetry-sync-service');
   await getTelemetrySyncService().refreshScopeFromPreferences();
+  // One idle timeout for every provider (Settings, Advanced).
   updateCodexSessionIdleTimeoutMinutes(
-    normalized.codexAppServerIdleTimeoutMinutes,
+    agentProcessIdleTimeoutMinutes(normalized),
   );
   updateClaudeSessionIdleTimeoutMinutes(
     normalized.claudeSessionIdleTimeoutMinutes,
@@ -696,7 +810,7 @@ async function applyCommitSideEffects(
   const { getCodexRuntimeService } = await import('../codex/runtime-service');
   getCodexRuntimeService()
     .admin()
-    .updateIdleTimeoutMinutes(normalized.codexAppServerIdleTimeoutMinutes);
+    .updateIdleTimeoutMinutes(agentProcessIdleTimeoutMinutes(normalized));
   if (pendingManagedDelegationPolicyUpdate)
     await pendingManagedDelegationPolicyUpdate.completion;
   if (commitTouches(commit, ['codexMaxConcurrentSubagents'])) {
@@ -966,6 +1080,43 @@ export function registerPreferenceHandlers(
     async (_event, options?: PreferencesProjectionOptions) => {
       const loaded = await readPreferencesFileForRenderer(options);
       if (options?.view === 'persisted') return loaded;
+      if (
+        loaded.defaultChatProvider === 'antigravity' ||
+        loaded.defaultWorktreeProvider === 'antigravity'
+      ) {
+        const discovery = import('../antigravity/models');
+        const awaitScope = options?.awaitAntigravityDefault;
+        if (
+          (awaitScope === 'chat' &&
+            loaded.defaultChatProvider === 'antigravity') ||
+          (awaitScope === 'worktree' &&
+            loaded.defaultWorktreeProvider === 'antigravity')
+        ) {
+          await (
+            await discovery
+          ).resolveCurrentAntigravityDefaultAvailability();
+        } else {
+          // Warm a cold catalog without holding an ordinary settings read.
+          void discovery
+            .then(
+              ({
+                ensureAntigravityDefaultAvailability,
+                peekAntigravityAvailability,
+              }) =>
+                peekAntigravityAvailability() === undefined
+                  ? ensureAntigravityDefaultAvailability()
+                  : undefined,
+            )
+            .catch((error: unknown) => {
+              logMainProcessWarn(
+                'Could not warm the saved Antigravity default',
+                {
+                  error,
+                },
+              );
+            });
+        }
+      }
       return {
         ...loaded,
         repeatTaskAutomationSuggestionsEnabled: loaded.suggestions.enabled,
@@ -1015,12 +1166,16 @@ export function registerPreferenceHandlers(
         }
         validateId(workspaceId, 'workspaceId');
       }
-      const memoryDir = localMemoryScopeDir(
+      const memoryDir = replicaAwareLocalMemoryScopeDir(
         workspaceId === undefined
           ? { scope: 'user' }
           : { scope: 'workspace', workspaceId },
       );
+      // A user or workspace memory folder that resolves into Bot storage
+      // through a link is neither created nor opened.
+      await assertMemoryPathContained(memoryDir, memoryDir);
       await mkdir(memoryDir, { recursive: true });
+      await assertMemoryPathContained(memoryDir, memoryDir);
       const error = await shell.openPath(memoryDir);
       if (error !== '') {
         throw new Error(`Could not open memory folder: ${error}`);
@@ -1060,7 +1215,15 @@ export function registerPreferenceHandlers(
       // person (CAN-7755): a paired computer's save never changes it.
       const fromPairedComputer = { ...preferences };
       delete fromPairedComputer.oneWindowEnabled;
-      return savePreferencesPatch(fromPairedComputer, options);
+      // Checked inside the commit, against the stored default, and before
+      // anything is written: none of a refused patch is applied.
+      return savePreferencesPatch(fromPairedComputer, options, (latest) => {
+        if (
+          isLegacyChatDefaultOnlyEdit(latest, fromPairedComputer) ||
+          isLegacyCodeDefaultEditOffLocal(latest, fromPairedComputer)
+        )
+          throw new Error(PAIRED_COMPUTER_CHAT_DEFAULT_REFUSAL);
+      });
     },
   );
 
@@ -1300,55 +1463,74 @@ export function registerPreferenceHandlers(
 
   registerIpcHandler<[SetApprovalDefaultPreferenceRequest], PreferencesData>(
     IPC_CHANNELS.preferencesSetApprovalDefault,
-    async (_event, request: unknown) => {
-      const { surface, mode } = normalizeSetApprovalDefaultRequest(request);
-      // Settings and in-chat changes share one per-surface sequence. Only a
-      // successfully committed Settings choice supersedes an older runtime
-      // transition that is still applying in another chat.
-      const approvalDefaultIntent = beginApprovalDefaultIntent(surface);
+    async (event, request: unknown) => {
+      // One default permission mode for every surface (Settings, Permissions,
+      // 2026-11-23). The request keeps its `surface` (Remote Control tunnels
+      // this channel), but its mode becomes the default of every surface, so
+      // new chats everywhere start in it. Changing the mode in a chat changes
+      // only that chat and never writes a default, so Settings is the one
+      // writer.
+      const { mode } = normalizeSetApprovalDefaultRequest(request);
+      // A paired computer on an older release still has a row per surface and
+      // sends this same request meaning one of them; nothing in it tells that
+      // apart from this release's one default. So a paired computer may make
+      // the default stricter but never wider: a wider mode would also reach
+      // the surfaces its row never named.
+      const fromPairedComputer =
+        resolveRemoteBridgeSender(event.sender) !== null;
       // Refuse to merge into state we could not actually read. On a degraded
       // read `readPreferencesFile()` returns DEFAULT_PREFERENCES (all Full
-      // Access), so merging the one changed key into it would durably persist
-      // Full Access for the two surfaces the user never touched. A later
-      // committed read would then treat that escalated object as authoritative.
-      // `rememberApprovalDefaultForSurface` guards the same way.
+      // Access), and a later committed read would treat a write over it as
+      // authoritative (CAN-3055). This is a direct user action, so it throws
+      // instead of silently skipping: Settings can surface the failure rather
+      // than showing a change that was never saved.
       //
-      // Unlike that best-effort write-back this is a direct user action, so it
-      // throws instead of silently skipping: Settings can surface the failure
-      // rather than showing a change that was never saved.
-      const endPendingWrite = beginPendingApprovalDefaultWrite(surface);
+      // Reads of every surface's default wait for this write, so a tab
+      // created while it is queued cannot stamp the previous disk value.
+      const endPendingWrites = APPROVAL_DEFAULT_SURFACES.map((surface) =>
+        beginPendingApprovalDefaultWrite(surface),
+      );
       try {
-        // Merge inside the write queue and touch only the one key the user
-        // changed. `savePreferences` with a whole `approvalDefaults` object
-        // writes a snapshot taken when Settings mounted, which clobbers a
-        // concurrent in-chat write-back — and, when `loadPreferences()` failed
-        // and that snapshot came from a synthetic fallback, silently escalates
-        // the two surfaces the user never touched (CAN-3055).
-        const normalized = await updatePreferencesFile(
-          (previous) => {
-            // Check after the write queue's authoritative re-read. Checking
-            // before entering the queue would leave a gap where the file could
-            // become unreadable before this updater receives its snapshot.
-            if (peekPreferencesLoadError() !== null) {
-              throw new Error(
-                'Preferences could not be read; the approval default was not changed.',
-              );
-            }
-            const approvalDefaults = {
-              ...previous.approvalDefaults,
-              [surface]: mode,
-            };
-            return { approvalDefaults };
-          },
-          // Publish intent authority while the preferences queue is still
-          // held. A queued older chat write then observes this successful
-          // Settings commit before it decides whether it is stale.
-          () => commitApprovalDefaultIntent(surface, approvalDefaultIntent),
-        );
+        // Merge inside the write queue. `savePreferences` with a whole
+        // `approvalDefaults` object writes a snapshot taken when Settings
+        // mounted, and when `loadPreferences()` failed that snapshot came from
+        // a synthetic fallback (CAN-3055).
+        const normalized = await updatePreferencesFile((previous) => {
+          // Check after the write queue's authoritative re-read. Checking
+          // before entering the queue would leave a gap where the file could
+          // become unreadable before this updater receives its snapshot.
+          if (peekPreferencesLoadError() !== null) {
+            throw new Error(
+              'Preferences could not be read; the approval default was not changed.',
+            );
+          }
+          // Measured against every stored surface, not the one default the
+          // normalizer derives, so this holds for a record that still
+          // disagrees.
+          if (
+            fromPairedComputer &&
+            APPROVAL_DEFAULT_SURFACES.some(
+              (surface) =>
+                lessPermissiveApprovalMode(
+                  mode,
+                  previous.approvalDefaults[surface],
+                ) !== mode,
+            )
+          ) {
+            throw new Error(PAIRED_COMPUTER_APPROVAL_DEFAULT_REFUSAL);
+          }
+          const approvalDefaults: ApprovalDefaults = {
+            ...previous.approvalDefaults,
+          };
+          for (const surface of APPROVAL_DEFAULT_SURFACES) {
+            approvalDefaults[surface] = mode;
+          }
+          return { approvalDefaults };
+        });
         broadcastPreferencesSynced(normalized, projectPreferencesForRuntime);
         return normalized;
       } finally {
-        endPendingWrite();
+        for (const endPendingWrite of endPendingWrites) endPendingWrite();
       }
     },
   );

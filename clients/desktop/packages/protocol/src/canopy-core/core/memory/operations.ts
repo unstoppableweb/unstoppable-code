@@ -24,9 +24,17 @@ export const MEMORY_GRANTS = {
 
 const ID = z.string().min(1).max(512);
 
-/** Whose memory: the user's own, or the calling chat's project. */
-export const MemoryScopeKindSchema = z.enum(['user', 'workspace']);
+/**
+ * Whose memory: the user's own, the calling chat's project, or the calling
+ * Bot's own memory. The Bot always comes from the calling chat, never from a
+ * field of the request; only the desktop serves `bot`, and the web core
+ * refuses it (BOTS-25).
+ */
+export const MemoryScopeKindSchema = z.enum(['user', 'workspace', 'bot']);
 export type MemoryScopeKind = z.output<typeof MemoryScopeKindSchema>;
+
+/** Chat learning writes only user or project memory, never a Bot's. */
+const ChatLearningMemorySchema = z.enum(['user', 'workspace']);
 
 /** The calling chat's place; the core resolves the project's memory policy from it. */
 const CallerScopeSchema = CanopyWorkspaceScopeSchema;
@@ -232,7 +240,7 @@ export const CORE_MEMORY_INSTRUCTION_DEFINITIONS =
       idempotency: 'inherent',
       requiredGrants: [MEMORY_GRANTS.learn],
       params: z.strictObject({
-        memory: MemoryScopeKindSchema,
+        memory: ChatLearningMemorySchema,
         workspaceId: ID.optional(),
         _meta: CanopyRequestMetadataSchema.optional(),
       }),

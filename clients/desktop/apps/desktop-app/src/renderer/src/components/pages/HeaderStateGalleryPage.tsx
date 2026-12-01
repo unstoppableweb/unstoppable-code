@@ -1,4 +1,4 @@
-import type { JSX } from 'react';
+import type { JSX, ReactNode } from 'react';
 import type { WorktreeTopBarPinnedAction } from '@canopy/ui-app';
 import { WorktreeTopBar } from '@/components/panels/WorktreeTopBar';
 import { isHeaderStatesPageEnabled } from '@/components/sidebar/header-states-page-flag';
@@ -7,7 +7,12 @@ import {
   HEADER_STATE_GALLERY_PROJECT_ID,
 } from './headerStateGalleryData';
 import { useSeededHeaderGalleryState } from './headerStateGallerySeed';
-import { Stack, Heading, Surface } from '@canopy/ui-shared/components';
+import {
+  Stack,
+  Heading,
+  ShareActionButton,
+  Surface,
+} from '@canopy/ui-shared/components';
 
 /**
  * Personal reference page for the worktree header, reachable from the sidebar
@@ -23,7 +28,8 @@ import { Stack, Heading, Surface } from '@canopy/ui-shared/components';
 /**
  * Widths for the responsive strip, straddling every threshold the header
  * reacts to: 640 (copy shedding), then the priority tiers at 560 (archive),
- * 480 (Create PR), 420 (badges), 360 (`Open in`), 200 (launch cluster).
+ * 480 (Create PR), 420 (badges), 400 (pins), 380 (Share), 360 (`Open in`),
+ * 200 (launch cluster).
  */
 const TIER_WIDTHS = [900, 660, 620, 520, 460, 400, 340, 220] as const;
 
@@ -32,6 +38,22 @@ const TIER_WIDTHS = [900, 660, 620, 520, 460, 400, 340, 220] as const;
  * and no pins under 400.
  */
 const PIN_WIDTHS = [900, 740, 460, 380] as const;
+
+/**
+ * Top-row Share widths (CAN-8222): with the pins above 400, alone between
+ * 400 and 380, and shed below 380, before `Open in`.
+ */
+const SHARE_WIDTHS = [900, 460, 390, 370] as const;
+
+/** A sample top-row Share; clicking it does nothing on this page. */
+const GALLERY_SHARE: ReactNode = (
+  <ShareActionButton
+    placement="detail"
+    ariaLabel="Share report.html"
+    shareState={{ icon: 'lock', label: 'Not shared' }}
+    onClick={() => undefined}
+  />
+);
 
 /** Sample pins; clicking them does nothing on this page. */
 const GALLERY_PINS: readonly WorktreeTopBarPinnedAction[] = [
@@ -68,10 +90,12 @@ export function HeaderGalleryRow({
   worktreeId,
   width,
   pinnedActions,
+  shareAction,
 }: {
   worktreeId: string;
   width?: number;
   pinnedActions?: readonly WorktreeTopBarPinnedAction[];
+  shareAction?: ReactNode;
 }): JSX.Element {
   return (
     <div
@@ -85,6 +109,7 @@ export function HeaderGalleryRow({
           viewMode="list"
           viewModeReady
           pinnedActions={pinnedActions}
+          {...(shareAction === undefined ? {} : { shareAction })}
         />
       </Surface>
     </div>
@@ -243,6 +268,42 @@ function HeaderStateGalleryContent(): JSX.Element {
                         worktreeId="long-branch"
                         width={width}
                         pinnedActions={GALLERY_PINS}
+                      />
+                    </Stack>
+                  ))}
+                </div>
+              </div>
+            </section>
+
+            <section
+              className="flex flex-col gap-3"
+              data-testid="header-state-share"
+            >
+              <Stack gap="tight">
+                <Heading className="" level={2} variant="title">
+                  Top-row Share
+                </Heading>
+                <p className="max-w-3xl text-xs fg-secondary">
+                  The Share for the focused file or browser tab, between{' '}
+                  <code>Open in</code> and the pins. It drops below 380, after
+                  the pins and before <code>Open in</code>; the panel&apos;s own
+                  Share comes back then.
+                </p>
+              </Stack>
+              <div className="-mx-8 overflow-x-auto px-8">
+                <div className="flex w-max flex-col gap-4">
+                  {SHARE_WIDTHS.map((width) => (
+                    <Stack
+                      gap="tight"
+                      key={width}
+                      data-testid={`header-state-share-${width}`}
+                    >
+                      <div className="text-2xs fg-secondary">{width}px</div>
+                      <HeaderGalleryRow
+                        worktreeId="long-branch"
+                        width={width}
+                        pinnedActions={GALLERY_PINS}
+                        shareAction={GALLERY_SHARE}
                       />
                     </Stack>
                   ))}

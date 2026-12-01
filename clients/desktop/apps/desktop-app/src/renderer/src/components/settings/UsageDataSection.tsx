@@ -1,5 +1,6 @@
 import {
   type JSX,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -13,13 +14,23 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
+  SettingsButtonRow,
+  SettingsMarkLabel,
   USAGE_DATA_ROWS,
   UsageDataRows,
   type UsageDataRowKey,
   type UsageDataRowLocks,
-  Button,
 } from '@canopy/ui-shared/components';
-import { brandText, getBrandHostedServicesUrl } from '@/lib/brand';
+import {
+  Activity,
+  BarChart3,
+  BugReportIcon,
+  ExternalLink,
+  RecordIcon,
+  RocketLaunchIcon,
+  ShieldCheck,
+} from '@canopy/ui-shared/icons/AppIcons';
+import { getBrandHostedServicesUrl } from '@/lib/brand';
 import { SettingsGroup, SettingsSection } from './SettingsLayout';
 import { resolveUsageDataLocks } from './usageDataLocks';
 
@@ -36,17 +47,41 @@ const _usageDataRowParity: AssertUsageDataRowParity = true;
 void _usageDataRowParity;
 
 /**
- * Settings → Privacy → Usage data: one switch per outbound flow the product
- * works without. Opt-outs stay off even if saving fails; only opt-ins roll back.
+ * Each Privacy row leads with a mark for what it sends, in the mark column
+ * the page's rows share.
+ */
+const ROW_MARKS: Partial<Readonly<Record<UsageDataKey, ReactNode>>> = {
+  productAnalytics: <BarChart3 size="md" className="shrink-0" />,
+  sessionReplay: <RecordIcon size="md" className="shrink-0" />,
+  errorReports: <BugReportIcon size="md" className="shrink-0" />,
+  activeUseSignal: <Activity size="md" className="shrink-0" />,
+  featureFlagIdentity: <RocketLaunchIcon size="md" className="shrink-0" />,
+  skillSafetyCheck: <ShieldCheck size="md" className="shrink-0" />,
+};
+
+/**
+ * Settings → Privacy: what leaves this computer. The first row opens the
+ * full list of outbound flows; then one switch per outbound flow the product
+ * works without, as the first-run card lists them: Usage analytics with
+ * Session recordings under it, Error reports, Active use count, Personalized
+ * feature rollouts, and Skill safety check. Each switch saves its own flow
+ * and no other: every flow is its own choice, so turning one on never turns
+ * on another a person turned off. Opt-outs stay off even if saving fails;
+ * only opt-ins roll back. `children` are rows the Privacy tab adds to the
+ * same box (Share activity).
  *
  * The stored preference always holds the member's own choice. Main resolves
  * the effective policy for the selected workspace context (an organization's
  * prohibitions, or the fail-closed state while the account can't be read) and
- * delivers it here; a prohibited row renders locked off with a badge naming
+ * delivers it here; a prohibited flow renders locked off with a badge naming
  * why, and never saves. Leaving the organization or switching to Personal
  * restores the member's choice, because nothing here rewrites it.
  */
-export function UsageDataSection(): JSX.Element {
+export function UsageDataSection({
+  children,
+}: {
+  readonly children?: ReactNode;
+}): JSX.Element {
   const [preferences, setPreferences] = useState<UsageDataPreferences | null>(
     null,
   );
@@ -148,36 +183,42 @@ export function UsageDataSection(): JSX.Element {
     [],
   );
 
+  const rowLocks: UsageDataRowLocks<UsageDataKey> = {
+    ...locks,
+    // Session recordings are part of product analytics, so they are off
+    // wherever an organization turns that off.
+    sessionReplay: locks.sessionReplay ?? locks.productAnalytics ?? null,
+  };
+
   return (
-    <SettingsSection
-      title="Usage data"
-      description={`Choose what ${brandText.appName} sends to help improve the app.`}
-      dataTestId="usage-data-section"
-      footer={
-        hostedServicesUrl ? (
-          <Button
+    <SettingsSection dataTestId="usage-data-section">
+      <SettingsGroup dataTestId="usage-data-controls">
+        {hostedServicesUrl ? (
+          <SettingsButtonRow
+            label={
+              <SettingsMarkLabel
+                mark={<ExternalLink size="md" className="shrink-0" />}
+                title="See everything that leaves your device"
+              />
+            }
+            trailing="open"
             data-testid="usage-data-hosted-services-link"
             onClick={(): void => {
               void window.api.browser.openExternal({ url: hostedServicesUrl });
             }}
-            variant="link"
-            data-settings-control="link"
-          >
-            See everything that leaves your device
-          </Button>
-        ) : undefined
-      }
-    >
-      <SettingsGroup dataTestId="usage-data-controls">
+          />
+        ) : null}
         <UsageDataRows
           rows={USAGE_DATA_ROWS}
           value={preferences}
-          locks={locks}
+          locks={rowLocks}
+          marks={ROW_MARKS}
           ready={ready}
           onToggle={handleToggle}
           idPrefix="settings-usage-data"
           testIdPrefix="usage-data"
         />
+        {children}
       </SettingsGroup>
     </SettingsSection>
   );

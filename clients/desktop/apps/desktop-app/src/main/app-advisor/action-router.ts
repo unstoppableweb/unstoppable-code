@@ -13,7 +13,7 @@ import { dispatchDesktopSlackThread } from '../agent-actions/desktop-slack-threa
 import { dispatchDesktopScriptPreferences } from '../agent-actions/desktop-script-preferences-port';
 import { getActiveDesktopRuntimeIfAccepting } from '../canopy-runtime/desktop-runtime';
 import type { CanopyInjectedToolTextResult } from '../canopy-tools/core';
-import { getAppAdvisorHomeDir } from '../lib/paths';
+import { getBotHomeDirForProjectId } from '../lib/paths';
 import type { BrowserWindow } from 'electron';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type {
@@ -33,6 +33,7 @@ import {
   appAdvisorActionSchema,
   type dispatchActionSchema,
 } from './definitions';
+import { dispatchAppAdvisorPipelineList } from './pipeline-list-makers';
 import { presentAppAdvisorAction } from './presentation-tools';
 import type { AppAdvisorToolRuntime } from './runtime';
 import {
@@ -192,7 +193,8 @@ async function resourceDispatch(
       projectId: destination.projectId,
       worktreeId: destination.worktreeId,
       chatId: destination.chatId,
-      cwd: getAppAdvisorHomeDir(),
+      // The chat's own home: a custom Bot's, or the Orchestrator home.
+      cwd: getBotHomeDirForProjectId(destination.projectId),
       executionScope: 'directory',
       definitionScope: {},
       getWindow,
@@ -381,7 +383,8 @@ export async function routeAppAdvisorAction(
       action.type === 'settings.open' ||
       action.type === 'settings.ai_gateway.get' ||
       action.type === 'settings.ai_gateway.connect' ||
-      action.type === 'settings.ai_gateway.update'
+      action.type === 'settings.ai_gateway.update' ||
+      action.type === 'pipeline.history'
     )
       return executeDesktopAgentActionTool(
         'dispatch_action',
@@ -455,10 +458,17 @@ export async function routeAppAdvisorAction(
           } catch (cause) {
             return respond({ ...agentResourceActionFailure(cause), requestId });
           }
-          const response = await dispatchAgentResourceAction(
-            resolved.action,
-            resolved.runtime,
-          );
+          const approvalWindow = runtime.approvalWindow;
+          const response = await dispatchAgentResourceAction(resolved.action, {
+            ...resolved.runtime,
+            ...(signal ? { signal } : {}),
+            // CAN-7370: a schedule change asks where the Advisor's other
+            // cards show (CAN-7262).
+            scheduleChangeAsk: {
+              toolUseId: requestId,
+              ...(approvalWindow ? { getWindow: approvalWindow } : {}),
+            },
+          });
           return respond({ ...response, requestId });
         }
         case 'settings-surface': {
@@ -503,6 +513,24 @@ export async function routeAppAdvisorAction(
         },
       });
     }
+    if (action.type === 'pipeline.list')
+      return respond(
+        await dispatchAppAdvisorPipelineList(
+          action,
+          {
+            projectId: runtime.watcherDestination.projectId,
+            worktreeId: runtime.watcherDestination.worktreeId,
+            chatId: runtime.watcherDestination.chatId,
+          },
+          (listed) =>
+            runtime.dispatchRendererAction(
+              listed,
+              call.expectedUiRevision,
+              requestId,
+              signal,
+            ),
+        ),
+      );
     return respond(
       await runtime.dispatchRendererAction(
         action,

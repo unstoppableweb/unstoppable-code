@@ -1,6 +1,6 @@
 'use client';
 
-import type { JSX } from 'react';
+import type { JSX, ReactNode } from 'react';
 import {
   Button,
   ChoiceList,
@@ -68,6 +68,18 @@ export interface WorkflowTriggerPanelProps {
   readonly scheduleNotice?: string;
   /** Drops the schedule waiting for a save. */
   readonly onCancelPendingSchedule?: () => void;
+  /**
+   * The schedule being edited here, under its row: its Setup, Done, and the
+   * rest of its settings (where it runs, its inputs) elsewhere.
+   */
+  readonly editingSchedule?: {
+    readonly key: string;
+    readonly setup: ReactNode;
+    readonly onDone: () => void;
+    readonly onMore?: () => void;
+  };
+  /** What the manual entries ask for (Asks for), under them. */
+  readonly asksFor?: ReactNode;
 }
 
 /**
@@ -86,6 +98,8 @@ export function WorkflowTriggerPanel({
   addScheduleBlockedReason,
   scheduleNotice,
   onCancelPendingSchedule,
+  editingSchedule,
+  asksFor,
 }: WorkflowTriggerPanelProps): JSX.Element {
   return (
     <Stack gap="section" data-testid="workflow-trigger-panel">
@@ -127,6 +141,7 @@ export function WorkflowTriggerPanel({
           </FieldError>
         ) : null}
       </Stack>
+      {asksFor}
       {fromWorkflow ? (
         <Notice intent="neutral" role="none">
           Another workflow can also start this one. Change that in YAML.
@@ -147,37 +162,66 @@ export function WorkflowTriggerPanel({
             />
           ) : (
             schedules.map((schedule) => (
-              <div
-                key={schedule.key}
-                className="flex items-center gap-2"
-                data-testid="workflow-trigger-schedule"
-              >
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate text-s fg-primary">
-                    {schedule.summary}
-                  </span>
-                  {schedule.name !== undefined ? (
-                    <span
-                      className={`truncate text-xs fg-tertiary ${REPLAY_BLOCK_CLASS}`}
-                    >
-                      {schedule.name}
+              <Stack key={schedule.key} gap="inline">
+                <div
+                  className="flex items-center gap-2"
+                  data-testid="workflow-trigger-schedule"
+                >
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate text-s fg-primary">
+                      {schedule.summary}
                     </span>
+                    {schedule.name !== undefined ? (
+                      <span
+                        className={`truncate text-xs fg-tertiary ${REPLAY_BLOCK_CLASS}`}
+                      >
+                        {schedule.name}
+                      </span>
+                    ) : null}
+                    {schedule.enabled ? null : (
+                      <span className="text-xs fg-tertiary">Paused</span>
+                    )}
+                  </span>
+                  {onEditSchedule && editingSchedule?.key !== schedule.key ? (
+                    <Button
+                      variant="secondary"
+                      size="compact"
+                      data-testid="workflow-trigger-edit-schedule"
+                      onClick={() => onEditSchedule(schedule.key)}
+                    >
+                      Edit
+                    </Button>
                   ) : null}
-                  {schedule.enabled ? null : (
-                    <span className="text-xs fg-tertiary">Paused</span>
-                  )}
-                </span>
-                {onEditSchedule ? (
-                  <Button
-                    variant="secondary"
-                    size="compact"
-                    data-testid="workflow-trigger-edit-schedule"
-                    onClick={() => onEditSchedule(schedule.key)}
+                </div>
+                {editingSchedule?.key === schedule.key ? (
+                  <Stack
+                    gap="inline"
+                    data-testid="workflow-trigger-schedule-setup"
                   >
-                    Edit
-                  </Button>
+                    {editingSchedule.setup}
+                    <span className="flex flex-wrap gap-2">
+                      <Button
+                        variant="secondary"
+                        size="compact"
+                        data-testid="workflow-trigger-schedule-done"
+                        onClick={editingSchedule.onDone}
+                      >
+                        Done
+                      </Button>
+                      {editingSchedule.onMore ? (
+                        <Button
+                          variant="ghost"
+                          size="compact"
+                          data-testid="workflow-trigger-schedule-more"
+                          onClick={editingSchedule.onMore}
+                        >
+                          More schedule settings
+                        </Button>
+                      ) : null}
+                    </span>
+                  </Stack>
                 ) : null}
-              </div>
+              </Stack>
             ))
           )}
           {scheduleNotice !== undefined ? (

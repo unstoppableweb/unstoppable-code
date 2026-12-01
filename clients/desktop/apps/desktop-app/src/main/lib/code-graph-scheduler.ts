@@ -383,7 +383,7 @@ export async function reconcileCodeGraphSchedulerAvailability(): Promise<void> {
     for (const worktree of item.worktrees) {
       scheduleCodeGraphBuild({
         projectId: item.id,
-        worktreeId: worktree.id,
+        worktreeId: worktree.uuid,
         reason: 'worktree-created',
         debounceMs: 0,
         source: 'availability-reconcile',

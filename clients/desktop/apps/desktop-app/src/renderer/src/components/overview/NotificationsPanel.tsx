@@ -9,6 +9,7 @@ import { useProjectsStore } from '@/stores/projectsStore';
 import { EmptyState } from '@/components/shared/StatusBlocks';
 import { formatRelativeTime } from '@/lib/format';
 import { canNavigateToWorktreeFromSidebarItems } from '@/lib/worktreeNavigation';
+import { useWorktreeNameForId } from '@/lib/worktreeNameForId';
 import { Button, Tooltip } from '@canopy/ui-shared';
 import { useContextScopedWorkspaces } from '@/hooks/useContextScopedWorkspaces';
 import { openInWorkspaceContext } from '@/lib/contextScope';
@@ -99,6 +100,11 @@ function NotificationCard({
 }): JSX.Element {
   const meta = notification.meta;
   const projects = useProjectsStore((state) => state.projects);
+  const codeWorktreeName = useWorktreeNameForId({
+    projects,
+    projectId: meta?.projectId,
+    worktreeId: meta?.worktreeId ?? '',
+  });
   // A Cowork entry id is opaque; show the entry's name, as its toast did.
   const coworkEntryLabel = useCoworkEntryLabel(
     meta?.projectId,
@@ -108,7 +114,9 @@ function NotificationCard({
   const placeLabel =
     projects.find((entry) => entry.id === meta?.projectId)?.type === 'cowork'
       ? (coworkEntryLabel ?? meta?.worktreeId)
-      : meta?.worktreeId;
+      : meta?.worktreeId === undefined
+        ? undefined
+        : codeWorktreeName;
   const hasHydratedProjects = useProjectsStore(
     (state) => state.hasHydratedProjects,
   );

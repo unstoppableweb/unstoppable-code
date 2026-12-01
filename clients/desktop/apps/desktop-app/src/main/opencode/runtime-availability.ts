@@ -15,14 +15,16 @@ export function invalidateOpenCodeRuntimeAvailability(): void {
   revision++;
   availability = false;
 }
-export async function isOpenCodeRuntimeAvailable(): Promise<boolean> {
+export async function isOpenCodeRuntimeAvailable(options?: {
+  allowPreferenceRecovery?: boolean;
+}): Promise<boolean> {
   try {
     if (!isOpenCodeHarnessEnabled()) {
       invalidateOpenCodeRuntimeAvailability();
       return false;
     }
     const { opencodeConnectionStatus } = await import('./connection');
-    const status = await opencodeConnectionStatus();
+    const status = await opencodeConnectionStatus(options);
     return status.supported && status.installed && status.enabled;
   } catch {
     invalidateOpenCodeRuntimeAvailability();

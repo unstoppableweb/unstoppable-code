@@ -47,6 +47,7 @@ export {
   createPipelineInstallJournal,
   PipelineInstallCleanupPendingError,
   PipelineInstallJournalLeftForHostError,
+  type CommittedMarkerClear,
   type PipelineInstallJournalHostPort,
   type PipelineDefinitionRecovery,
   type PipelineDefinitionRecoveryRefusal,

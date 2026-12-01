@@ -1,7 +1,7 @@
 import { BrowserProfileError } from '@canopy/desktop-shared/browser-profile-error';
 import { randomUUID } from 'node:crypto';
-import { browserTaskScopeTuple } from '@canopy/protocol/browser-profiles';
 import { type BrowserProfileRepository } from './repository';
+import { browserTaskOwnerKey } from './scope-references';
 import {
   browserTaskOwnerIds,
   legacyBrowserPartition,
@@ -19,19 +19,18 @@ export async function uniquelyOwnedLegacyPartition(
   owner: BrowserTaskOwner,
 ): Promise<string | undefined> {
   const partition = legacyBrowserPartition(owner.projectId, owner.worktreeId);
+  const ownerKey = browserTaskOwnerKey(owner.scope);
   const owners = new Set(
     (await legacyBrowserPartitionOwners(dataRoot, partition)).map((entry) =>
-      browserTaskScopeTuple(entry.scope),
+      browserTaskOwnerKey(entry.scope),
     ),
   );
   for (const slot of await repository.listTaskSlots()) {
     const ids = browserTaskOwnerIds(slot.scope);
     if (legacyBrowserPartition(ids.projectId, ids.worktreeId) === partition)
-      owners.add(browserTaskScopeTuple(slot.scope));
+      owners.add(browserTaskOwnerKey(slot.scope));
   }
-  return owners.size === 1 && owners.has(browserTaskScopeTuple(owner.scope))
-    ? partition
-    : undefined;
+  return owners.size === 1 && owners.has(ownerKey) ? partition : undefined;
 }
 
 /** Call before the owner's irreversible work; commit only with an owner receipt. */

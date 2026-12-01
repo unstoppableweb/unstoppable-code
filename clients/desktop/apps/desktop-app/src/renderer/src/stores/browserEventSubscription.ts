@@ -7,6 +7,9 @@
 // panel lifecycle coordinator, and the Pick & Polish attachment flow. Mounted
 // once (idempotently) by Browser panel surfaces.
 
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+// Type only: the module itself loads lazily, on the first interaction.
+import type * as BrowserPanelSync from '@/lib/panels/browser-panel-sync';
 import type {
   BrowserEvent,
   BrowserHandoff,
@@ -72,6 +75,27 @@ function isCurrentBrowserEvent(event: BrowserEvent): boolean {
   );
 }
 
+/**
+ * The panel-sync module, resolved once: the interaction event fires on every
+ * pointerdown and keydown in a page, so it never re-imports per event.
+ */
+let browserPanelSync: Promise<typeof BrowserPanelSync> | null = null;
+
+/** Focuses the panel group of a page the person clicked or typed in. */
+function focusInteractedBrowserGroup(browserId: string): void {
+  browserPanelSync ??= import('@/lib/panels/browser-panel-sync');
+  void browserPanelSync
+    .then(
+      ({ focusBrowserPanelGroup }) => focusBrowserPanelGroup(browserId),
+      (error: unknown) => {
+        // A failed chunk load is retried on the next interaction.
+        browserPanelSync = null;
+        reportClientAppError(error);
+      },
+    )
+    .catch(reportClientAppError);
+}
+
 function handleBrowserEvent(event: BrowserServiceEvent): void {
   if (event.type === 'handoff-requested' || event.type === 'handoff-released') {
     // Ordered by main's handoff revision, not by runtime generation: a release
@@ -116,6 +140,7 @@ function handleBrowserEvent(event: BrowserServiceEvent): void {
       return;
     case 'user-interaction':
       noteBrowserUserInteraction();
+      focusInteractedBrowserGroup(event.browserId);
       return;
     case 'find-result':
       // Native find-in-page counts (CAN-3048); consumed by the find bar.
@@ -277,12 +302,21 @@ async function handleBrowserShortcutEvent(
   }
   if (!isCurrentBrowserEvent(event)) return;
   const browserId = await openBrowserTab(event.snapshot);
-  if (browserId !== null) requestBrowserUrlFocus(browserId);
+  if (browserId === null) return;
+  // A tab opened in the background (its opener was out of view) leaves the
+  // keyboard where the person is.
+  const { isBrowserPanelShown } =
+    await import('@/lib/panels/browser-panel-activation');
+  const { projectId, worktreeId } = event.snapshot;
+  if (isBrowserPanelShown(projectId, worktreeId, browserId)) {
+    requestBrowserUrlFocus(browserId);
+  }
 }
 
 /**
- * Opens and selects a new tab in `opener`'s worktree. Its session is created
- * in the background; the tab is discarded when its panel cannot be placed.
+ * Opens and selects a new tab in `opener`'s worktree, beside the opener and
+ * for the chat it belongs to. Its session is created in the background; the
+ * tab is discarded when its panel cannot be placed.
  */
 async function openBrowserTab(
   opener: BrowserSessionSnapshot,
@@ -300,7 +334,7 @@ async function openBrowserTab(
     worktreeId,
     browserId,
     undefined,
-    placement,
+    { ...placement, openerBrowserId: opener.id },
   ).catch(() => false);
   if (activated) return browserId;
   const { discardOpenedBrowser } =

@@ -52,6 +52,7 @@ import {
 import type { VaultPutOutcome } from '@canopy/core-runtime/vault';
 import type { VaultStore } from '../../../../packages/core-runtime/src/node/vault/repository/store';
 import {
+  storeFixtureClock,
   storeFolder,
   type StoreFolder,
 } from '../../../../packages/core-runtime/src/node/vault/repository/__tests__/store-fixtures';
@@ -285,6 +286,7 @@ async function reopen(): Promise<void> {
     slots: slots.port,
     signal: new AbortController().signal,
     holdPut: () => holdPut?.() ?? Promise.resolve(),
+    clock: storeFixtureClock,
   });
   if (opened.kind !== 'opened') throw new Error('Vault unavailable.');
   vault = opened.vault;

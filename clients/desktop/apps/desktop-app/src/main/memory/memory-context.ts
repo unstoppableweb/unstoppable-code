@@ -70,11 +70,11 @@ export interface MemoryQueryContext {
  * worktree-id branch (including the legacy and timestamped placeholder forms).
  */
 export function getMemoryQueryBranchName(
-  worktreeId: string,
+  worktreeName: string,
   branchName: string | null | undefined,
 ): string | undefined {
   const normalized = branchName?.trim();
-  if (!normalized || isDefaultWorktreeBranchName(normalized, worktreeId)) {
+  if (!normalized || isDefaultWorktreeBranchName(normalized, worktreeName)) {
     return undefined;
   }
   return normalized;

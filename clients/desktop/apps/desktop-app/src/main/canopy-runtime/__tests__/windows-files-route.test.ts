@@ -12,8 +12,9 @@ import {
   localCaller,
   type RouteHarness,
 } from './daemon-files-route-harness';
+import { WORKTREE_IDS } from '../../../../../core-daemon/src/__tests__/filesystem-fixtures';
 
-const scope = { workspaceId: 'single', worktreeId: 'task' };
+const scope = { workspaceId: 'single', worktreeId: WORKTREE_IDS.single };
 const file = {
   scope,
   fileRootId: 'single',

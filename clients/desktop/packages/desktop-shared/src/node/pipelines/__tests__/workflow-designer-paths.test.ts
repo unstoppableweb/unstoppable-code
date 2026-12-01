@@ -16,7 +16,13 @@ import {
   setWorkflowStepId,
   type WorkflowDesignerEditResult,
 } from '@canopy/pipeline-interop/workflow-designer-edits';
-import { readWorkflowSplit } from '@canopy/pipeline-interop/workflow-designer-split';
+import {
+  readWorkflowRouterInput,
+  readWorkflowSplit,
+  setWorkflowRouterInput,
+  workflowRouterReadsFile,
+  type WorkflowRouterField,
+} from '@canopy/pipeline-interop/workflow-designer-split';
 import {
   addWorkflowPath,
   canSplitWorkflowJob,
@@ -635,5 +641,133 @@ describe('workflow designer splits into paths (CAN-4224)', () => {
     const neverRouter = never.jobs.build?.steps[2];
     if (neverRouter) neverRouter.if = 'false';
     expect(pathsNodes(projectWorkflowStack(never).nodes)).toEqual([]);
+  });
+});
+
+describe('Split Setup writes only the router inputs it owns (CAN-7836 phase 06)', () => {
+  const FIELDS: readonly WorkflowRouterField[] = [
+    'text',
+    'criteria',
+    'model',
+    'system_prompt',
+  ];
+  // The corpus has no splits of its own: every job the Designer can split,
+  // split as it splits one, and filled in as a person would.
+  const routers = corpus.flatMap(({ file, pipeline }) =>
+    Object.keys(pipeline.jobs).flatMap((jobId) => {
+      if (!canSplitWorkflowJob(pipeline, jobId)) return [];
+      const split = splitWorkflowJob(pipeline, jobId);
+      if (!split.ok) return [];
+      const found = readWorkflowSplit(split.pipeline, jobId);
+      const router =
+        found === null
+          ? undefined
+          : split.pipeline.jobs[jobId]?.steps[found.routerStepIndex];
+      if (router === undefined) return [];
+      const filled: Step = {
+        ...router,
+        with: {
+          ...router.with,
+          text: '${{ steps.a.outputs.result }}',
+          criteria: 'Bugs go first.',
+        },
+      };
+      return [
+        { where: `${file} ${jobId}`, step: router },
+        { where: `${file} ${jobId} filled`, step: filled },
+      ];
+    }),
+  );
+
+  it('finds routers in the corpus', () => {
+    expect(routers.length).toBeGreaterThan(0);
+  });
+
+  it('writes nothing when each field is set to what it shows', () => {
+    for (const { where, step } of routers)
+      for (const key of FIELDS) {
+        const value = readWorkflowRouterInput(step, key);
+        const same =
+          value.kind === 'text'
+            ? setWorkflowRouterInput(step, key, value.text)
+            : value.kind === 'unset'
+              ? setWorkflowRouterInput(step, key, undefined)
+              : step;
+        expect({ where, key, same: same === step }).toEqual({
+          where,
+          key,
+          same: true,
+        });
+      }
+  });
+
+  it('model and guidance write only `model` and `system_prompt`', () => {
+    for (const { where, step } of routers) {
+      const withModel = setWorkflowRouterInput(step, 'model', 'sonnet');
+      const guided = setWorkflowRouterInput(
+        withModel,
+        'system_prompt',
+        'Prefer the shortest path.',
+      );
+      const others = (input: Step['with']): [string, unknown][] =>
+        Object.entries(input ?? {}).filter(
+          ([key]) => key !== 'model' && key !== 'system_prompt',
+        );
+      expect({ where, rest: others(guided.with) }).toEqual({
+        where,
+        rest: others(step.with),
+      });
+      expect({
+        where,
+        model: guided.with?.model,
+        system_prompt: guided.with?.system_prompt,
+      }).toEqual({
+        where,
+        model: 'sonnet',
+        system_prompt: 'Prefer the shortest path.',
+      });
+      // Every other step field, routes and ID included, is untouched.
+      expect({ where, step: { ...guided, with: undefined } }).toEqual({
+        where,
+        step: { ...step, with: undefined },
+      });
+      // Clearing them removes only those keys, so the action's defaults apply.
+      const cleared = setWorkflowRouterInput(
+        setWorkflowRouterInput(guided, 'model', undefined),
+        'system_prompt',
+        '',
+      );
+      expect({ where, model: cleared.with?.model }).toEqual({
+        where,
+        model: undefined,
+      });
+      expect(cleared.with?.system_prompt).toBeUndefined();
+      expect(cleared.with?.routes).toEqual(step.with?.routes);
+    }
+  });
+
+  it('reads values as the executor passes them, and holds what a field can’t show', () => {
+    const step: Step = {
+      uses: 'builtin/router',
+      with: { text: 5, model: '${{ inputs.model }}', routes: 'a,b' },
+    };
+    expect(readWorkflowRouterInput(step, 'text')).toEqual({
+      kind: 'text',
+      text: '5',
+    });
+    expect(readWorkflowRouterInput(step, 'model').kind).toBe('held');
+    expect(setWorkflowRouterInput(step, 'text', '5')).toBe(step);
+    expect(
+      workflowRouterReadsFile({
+        uses: 'builtin/router',
+        with: { text_file: ' ' },
+      }),
+    ).toBe(false);
+    expect(
+      workflowRouterReadsFile({
+        uses: 'builtin/router',
+        with: { text_file: 'in.txt' },
+      }),
+    ).toBe(true);
   });
 });

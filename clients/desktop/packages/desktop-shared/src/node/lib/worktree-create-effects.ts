@@ -2,6 +2,8 @@ import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { classifyWorktreeAddFailure } from '@canopy/core-runtime/node/git';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import { APP_ADVISOR_PROJECT_ID, APP_ADVISOR_WORKTREE_ID } from '../../types';
+import { isAllowedWorktreeName } from '@canopy/core-runtime/node/w5/worktree-identity';
+import { memberCheckouts } from '@canopy/core-runtime/node/workspace/member-checkouts';
 import {
   initializePanelLayoutModeFile,
   PANEL_LAYOUT_MODE_FILENAME,
@@ -47,8 +49,9 @@ export function normalizeBranchName(value: string | undefined): string | null {
   return trimmed && trimmed.length > 0 ? trimmed : null;
 }
 
+/** Allocates the new worktree's generated name, unique among `existingNames`. */
 export function makeWorktreeId(
-  existingIds: string[],
+  existingNames: string[],
   branchName: string | null,
 ): string {
   const base =
@@ -56,10 +59,10 @@ export function makeWorktreeId(
       ?.toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '') || 'worktree';
-  const existing = new Set(existingIds);
+  const existing = new Set(existingNames);
   let candidate = base;
   let suffix = 2;
-  while (existing.has(candidate)) {
+  while (existing.has(candidate) || !isAllowedWorktreeName(candidate)) {
     candidate = `${base}-${suffix}`;
     suffix += 1;
   }
@@ -319,7 +322,7 @@ export async function createWorktreeGit(
   signal?: AbortSignal,
 ): Promise<void> {
   signal?.throwIfAborted();
-  const { id, branchName } = worktree;
+  const { uuid: id, branchName } = worktree;
   if (workspace.type === 'single-repo') {
     await addGitWorktree(
       workspace.repoPath,
@@ -368,10 +371,11 @@ export async function createWorktreeGit(
     await mkdir(worktreeDir);
   }
 
-  for (const repo of workspace.repos) {
+  // One checkout per repository: Git refuses the branch in a second one.
+  for (const group of memberCheckouts(workspace.repos)) {
     await addGitWorktree(
-      repo.repoPath,
-      getMultiRepoRepoWorktreeDir(workspace.id, id, repo.id),
+      group.repoPath,
+      getMultiRepoRepoWorktreeDir(workspace.id, id, group.dirName),
       branchName,
       options.baseBranch,
       signal,
@@ -399,7 +403,7 @@ export async function proveFailedWorktreeCreationAbsent(
   try {
     if (workspace.type === 'multi-repo' && !workspace.sourceRepoPath) {
       try {
-        await lstat(getMultiRepoWorktreeDir(workspace.id, worktree.id));
+        await lstat(getMultiRepoWorktreeDir(workspace.id, worktree.uuid));
         return false;
       } catch (failure) {
         if (
@@ -445,16 +449,18 @@ export async function proveFailedWorktreeCreationAbsent(
 
 export async function seedCreatedWorktreePanelLayoutMode(
   options: CreateWorktreeServiceOptions,
-  worktreeId: string,
+  worktree: Pick<WorktreeData, 'uuid' | 'displayName'>,
 ): Promise<void> {
+  // The fixed App Advisor scope is named, not keyed, by its ID.
   if (
     options.seedPanelLayoutMode === false ||
     // Default Bot only: the legacy global slot has no panel layout file.
     (options.workspaceId === APP_ADVISOR_PROJECT_ID &&
-      worktreeId === APP_ADVISOR_WORKTREE_ID)
+      worktree.displayName === APP_ADVISOR_WORKTREE_ID)
   ) {
     return;
   }
+  const worktreeId = worktree.uuid;
   try {
     const mode = await readWorkspaceDefaultLayoutMode();
     await initializePanelLayoutModeFile(

@@ -72,6 +72,7 @@ import {
   stepBillingRoute,
 } from '@canopy/execution-engine/pipelines/step-billing-route';
 import { assertNotSplitLocked } from './split-lock-service';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { RemoteControlServiceError } from './remote-control-service-error';
 import { buildPipelineFailureDebugPrompt } from '@canopy/desktop-shared/lib/pipelineFailureDebugPrompt';
 import { isPathInside } from '../lib/path-safety';
@@ -361,7 +362,7 @@ async function resolvePipelineDefinitionTarget(
   if (requestedWorktreeId !== undefined) {
     // A requested worktree must belong to the workspace: the id is joined
     // into a filesystem path, so an unknown one must never be resolved.
-    return worktrees.some((worktree) => worktree.id === requestedWorktreeId)
+    return worktrees.some((worktree) => worktree.uuid === requestedWorktreeId)
       ? { item, worktreeId: requestedWorktreeId }
       : null;
   }
@@ -370,7 +371,7 @@ async function resolvePipelineDefinitionTarget(
   const worktreeId = (
     worktrees.find((worktree) => worktree.setupPhase !== 'git-pending') ??
     worktrees[0]
-  )?.id;
+  )?.uuid;
   return worktreeId ? { item, worktreeId } : null;
 }
 
@@ -1696,12 +1697,51 @@ export async function listPipelineRuns(
   return runs.flatMap((run) => (run ? [run] : []));
 }
 
-export async function runPipeline(
+interface RunPipelineOptions {
+  portalCommandId?: string;
+  onRunUpdate?: (run: RemoteControlPipelineRun) => void;
+}
+
+/**
+ * `request` with each worktree a caller saved before UUID IDs, and so names
+ * by its old ID, named by its current ID. An ID that names no worktree, or a
+ * request that fails validation, is left for the run's own checks.
+ */
+function withCurrentRunWorktrees(
   request: RemoteControlPipelineRunPayload,
-  options: {
-    portalCommandId?: string;
-    onRunUpdate?: (run: RemoteControlPipelineRun) => void;
-  } = {},
+): RemoteControlPipelineRunPayload {
+  const { projectId, worktreeId, definitionWorktreeId } = request;
+  if (!projectId || !worktreeId) return request;
+  try {
+    validateId(projectId, 'projectId');
+  } catch {
+    return request;
+  }
+  return {
+    ...request,
+    worktreeId: worktreeIdForSavedReference(projectId, worktreeId),
+    ...(definitionWorktreeId !== undefined && {
+      definitionWorktreeId: worktreeIdForSavedReference(
+        projectId,
+        definitionWorktreeId,
+      ),
+    }),
+  };
+}
+
+/** Remote Control's workflow start. */
+export function runPipeline(
+  request: RemoteControlPipelineRunPayload,
+  options: RunPipelineOptions = {},
+): Promise<{ executionId: string }> {
+  // Resolved before the split-lock, cwd and receipt checks, so a repeated
+  // command matches the receipt its run recorded under the current ID.
+  return runPipelineWithCurrentIds(withCurrentRunWorktrees(request), options);
+}
+
+async function runPipelineWithCurrentIds(
+  request: RemoteControlPipelineRunPayload,
+  options: RunPipelineOptions,
 ): Promise<{ executionId: string }> {
   try {
     validatePipelineDefinitionLocator(request.pipelineId, 'pipelineId');

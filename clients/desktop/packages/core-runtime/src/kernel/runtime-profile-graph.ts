@@ -184,10 +184,15 @@ export interface CreateRuntimeProfileGraphOptions {
   /**
    * Dispatch tags a caller principal may record or seal in one worker run,
    * across every peer it opens (CAN-4733), or undefined for a principal held
-   * only by the run-wide bound. Unset, as the daemon composes its graphs
-   * until CAN-7201 gives its callers distinct principals.
+   * only by the run-wide bound, as every principal is when it is unset.
    */
   maxDispatchTagsForPrincipal?: (principal: string) => number | undefined;
+  /**
+   * Whether a tag principal draws on the worker receipts' pool, at most half
+   * the run-wide bound for every pooled principal together. Unset, no
+   * principal is pooled.
+   */
+  pooledDispatchTagPrincipal?: (principal: string) => boolean;
 }
 
 /**
@@ -228,10 +233,15 @@ function executorReceiptsFor(
   instructions: CanopyInstructionDefinitionMap,
   options: CreateRuntimeProfileGraphOptions,
 ): WorkerExecutorReceipts {
-  const { replayedKeyedInstructions, maxDispatchTagsForPrincipal } = options;
-  const digest = digestKeyedInstructionKey;
-  const principalBound = maxDispatchTagsForPrincipal && {
+  const {
+    replayedKeyedInstructions,
     maxDispatchTagsForPrincipal,
+    pooledDispatchTagPrincipal,
+  } = options;
+  const digest = digestKeyedInstructionKey;
+  const principalBound = {
+    ...(maxDispatchTagsForPrincipal && { maxDispatchTagsForPrincipal }),
+    ...(pooledDispatchTagPrincipal && { pooledDispatchTagPrincipal }),
   };
   if (replayedKeyedInstructions === undefined)
     return createWorkerExecutorReceipts(instructions, {

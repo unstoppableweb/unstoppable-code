@@ -36,19 +36,6 @@ export function SidebarActivityRowSurface(
   return <div {...props} className="focus-ring rounded-row outline-none" />;
 }
 
-export function SidebarArchivedRow(
-  props: Omit<ComponentPropsWithRef<'div'>, 'className'>,
-): JSX.Element {
-  return (
-    <ListRowFrame
-      as="div"
-      layout="sidebar-archive"
-      state="sidebar-idle"
-      {...props}
-    />
-  );
-}
-
 export function SidebarGroupStrip({
   color,
   preview = false,

@@ -11,6 +11,7 @@ import type {
   PipelineRunLocationRequest,
 } from '@canopy/desktop-shared/types/pipeline-cloud-runs';
 import { PIPELINE_CHANNELS } from '@canopy/desktop-shared/constants/ipc-channels';
+import type { WorkflowHistoryView } from '@canopy/protocol/pipelines';
 import type {
   ActionDefinition,
   ApprovePipelineForSchedulesRequest,
@@ -98,6 +99,11 @@ export interface PipelinesAPI {
   list(): Promise<IPCResult<PipelineInfo[]>>;
   discoverProject(cwd: string): Promise<IPCResult<PipelineInfo[]>>;
   get(request: PipelineLookupRequest): Promise<IPCResult<PipelineData>>;
+  /**
+   * A user workflow's History (CAN-7409), newest first; `null` for a
+   * workflow the window can't open or one not made on this computer.
+   */
+  history(pipelineId: string): Promise<IPCResult<WorkflowHistoryView | null>>;
   save(input: PipelineSaveInput): Promise<IPCResultWithOutcome<PipelineInfo>>;
   /**
    * CAN-5782: a person's Approve for schedules of the saved content the page
@@ -732,6 +738,8 @@ export function createPipelinesAPI(): PipelinesAPI {
     discoverProject: (cwd) =>
       ipcRenderer.invoke(PIPELINE_CHANNELS.DISCOVER_PROJECT, cwd),
     get: (request) => ipcRenderer.invoke(PIPELINE_CHANNELS.GET, request),
+    history: (pipelineId) =>
+      ipcRenderer.invoke(PIPELINE_CHANNELS.HISTORY, pipelineId),
     save: (input) => ipcRenderer.invoke(PIPELINE_CHANNELS.SAVE, input),
     approveForSchedules: (request) =>
       ipcRenderer.invoke(PIPELINE_CHANNELS.APPROVE_FOR_SCHEDULES, request),

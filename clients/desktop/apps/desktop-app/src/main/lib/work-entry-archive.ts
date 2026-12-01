@@ -2,7 +2,11 @@ import {
   APP_ADVISOR_PROJECT_ID,
   APP_ADVISOR_WORKTREE_ID,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  BOT_PRIMARY_SCOPE_ID,
+  botIdForProjectId,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
 import { assertWorktreeCanBeRemoved } from '../agents/background-work';
 import {
   buildSessionKey,
@@ -120,6 +124,13 @@ async function archiveWorkEntryWithoutOperationLock({
 }> {
   validateId(workspaceId, 'workspaceId');
   validateId(entryId, 'entryId');
+  if (
+    entryId === BOT_PRIMARY_SCOPE_ID &&
+    botIdForProjectId(workspaceId)?.startsWith('bot_')
+  ) {
+    const { PrimaryChatProtectedError } = await import('../bots/primary-chat');
+    throw new PrimaryChatProtectedError('archive');
+  }
   if (
     // Default Bot only: protect its legacy global work-entry slot.
     workspaceId === APP_ADVISOR_PROJECT_ID &&
@@ -263,6 +274,13 @@ async function archiveWorkEntryWithoutOperationLock({
 export async function archiveWorkEntry(
   options: ArchiveWorkEntryOptions,
 ): Promise<{ retained: boolean; warnings: string[] }> {
+  if (
+    options.entryId === BOT_PRIMARY_SCOPE_ID &&
+    botIdForProjectId(options.workspaceId)?.startsWith('bot_')
+  ) {
+    const { PrimaryChatProtectedError } = await import('../bots/primary-chat');
+    throw new PrimaryChatProtectedError('archive');
+  }
   return getChatStateService().runWithScopeDeletionLifecycle(
     { projectId: options.workspaceId, worktreeId: options.entryId },
     () =>

@@ -6,11 +6,13 @@ import type {
 import type { OrganizationTranscriptView } from '@canopy/protocol/settings';
 
 /** The Sessions and export date ranges the filter offers, in days. */
-export const TRANSCRIPT_RANGE_PRESETS = [7, 30, 90, 365] as const;
+export const TRANSCRIPT_RANGE_PRESETS = [1, 7, 30, 90, 365] as const;
 export type TranscriptRangePreset = (typeof TRANSCRIPT_RANGE_PRESETS)[number];
 export const DEFAULT_TRANSCRIPT_RANGE: TranscriptRangePreset = 30;
 
 const RANGE_LABELS: Readonly<Record<TranscriptRangePreset, string>> = {
+  // Ranges are whole local days with today included, so one day is today.
+  1: 'Today',
   7: 'Last 7 days',
   30: 'Last 30 days',
   90: 'Last 90 days',
@@ -59,10 +61,16 @@ const TIME = new Intl.DateTimeFormat(undefined, {
   minute: '2-digit',
 });
 
-/** "Oct 25 to Nov 24, 2026": the last day shown is the one before `to`. */
+/**
+ * "Oct 25 to Nov 24, 2026", or "Nov 24, 2026" for a single day: the last day
+ * shown is the one before `to`.
+ */
 export function formatTranscriptRange(range: TranscriptRange): string {
   const from = new Date(range.from);
   const lastDay = new Date(Date.parse(range.to) - 1);
+  if (from.toDateString() === lastDay.toDateString()) {
+    return MONTH_DAY_YEAR.format(lastDay);
+  }
   const start =
     from.getFullYear() === lastDay.getFullYear()
       ? MONTH_DAY.format(from)
@@ -76,6 +84,17 @@ export function formatTranscriptDate(iso: string, now = new Date()): string {
   return date.getFullYear() === now.getFullYear()
     ? MONTH_DAY.format(date)
     : MONTH_DAY_YEAR.format(date);
+}
+
+/**
+ * "Nov 28, 2:14 PM", or "Nov 28, 2025, 2:14 PM" outside the current year, so
+ * two exports from the same day can be told apart.
+ */
+export function formatTranscriptDateTime(
+  iso: string,
+  now = new Date(),
+): string {
+  return `${formatTranscriptDate(iso, now)}, ${TIME.format(new Date(iso))}`;
 }
 
 /** "12 min ago" or "2 h ago" within a day, otherwise a date ("Oct 30"). */
@@ -159,21 +178,39 @@ export function exportIncludesLabel(
   return parts.join(', ');
 }
 
-/** "expires in 3 days", "expires today". */
+/**
+ * The note under a Preparing badge: "Started just now", "Started 2 min ago",
+ * "Started 2 h ago", then a date ("Started Oct 30"). A start slightly in the
+ * future, from clock skew between server and client, reads "just now".
+ */
+export function exportPreparingLabel(
+  requestedAt: string,
+  now = new Date(),
+): string {
+  const age = formatTranscriptActivity(requestedAt, now);
+  return age === 'Just now' ? 'Started just now' : `Started ${age}`;
+}
+
+/**
+ * The note under a Ready badge: "Expires in 3 days", "Expires in 1 day",
+ * "Expires today". An expiry already past (the server hasn't marked the
+ * export Expired yet) also reads "Expires today".
+ */
 export function exportExpiryLabel(expiresAt: string, now = new Date()): string {
   const days = Math.ceil(
     (Date.parse(expiresAt) - now.getTime()) / (24 * 60 * 60 * 1000),
   );
-  if (days <= 0) return 'expires today';
-  return days === 1 ? 'expires in 1 day' : `expires in ${days} days`;
+  if (days <= 0) return 'Expires today';
+  return days === 1 ? 'Expires in 1 day' : `Expires in ${days} days`;
 }
 
+/** The note under a Failed badge, written as a full status line. */
 const FAILURE_REASONS: Readonly<
   Record<NonNullable<OrgTranscriptExport['failureReason']>, string>
 > = {
-  unreadable: "couldn't read stored transcripts",
-  too_large: 'too large',
-  storage_unavailable: 'storage unavailable',
+  unreadable: "Some transcripts couldn't be read",
+  too_large: 'Too large. Try a shorter range.',
+  storage_unavailable: "Couldn't save the file",
 };
 
 export function exportFailureReason(

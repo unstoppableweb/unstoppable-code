@@ -3,6 +3,12 @@ import type { WorktreeSelection } from '@canopy/desktop-shared/types';
 import type { ChatState } from './state';
 import type { ChatTab, WorktreeChatState } from './types';
 import { worktreeKey } from './utils';
+import { activeChatSelection } from './active-chat-selection';
+import { canDiscoverAntigravityDefault } from './defaults';
+import {
+  chatTabHasConversationContent,
+  usesStampedChatDefault,
+} from './tab-utils';
 
 export interface ActiveStaleSessionContext {
   sel: WorktreeSelection;
@@ -20,7 +26,7 @@ export interface ActiveStaleSessionContext {
 export function getActiveStaleSessionContext(
   state: ChatState,
 ): ActiveStaleSessionContext | null {
-  const sel = state.selectedWorktree;
+  const sel = activeChatSelection(state);
   if (!sel) {
     return null;
   }
@@ -83,7 +89,7 @@ export interface ActiveWorktreeChatContext {
 export function getActiveWorktreeChatContext(
   state: ChatState,
 ): ActiveWorktreeChatContext | null {
-  const selection = state.selectedWorktree;
+  const selection = activeChatSelection(state);
   if (!selection) return null;
 
   const key = worktreeKey(selection);
@@ -118,6 +124,27 @@ export function getWorktreeChatContext(
     chatId: target.chatId,
     activeTab,
   };
+}
+
+export function canRetryChatAntigravityDefault(
+  state: ChatState,
+  target?: { projectId: string; worktreeId: string; chatId: string },
+): boolean {
+  const context = getWorktreeChatContext(state, target);
+  const tab = context?.activeTab;
+  return Boolean(
+    context &&
+    tab &&
+    tab.kind !== 'file' &&
+    !tab.readOnly &&
+    tab.status === 'idle' &&
+    !chatTabHasConversationContent(tab) &&
+    usesStampedChatDefault(tab) &&
+    canDiscoverAntigravityDefault(
+      context.selection.projectId,
+      state.modelDefaults,
+    ),
+  );
 }
 
 /**

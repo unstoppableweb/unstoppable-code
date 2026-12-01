@@ -902,7 +902,7 @@ function getSeenPipelineExecutionIdsByWorktree(): Record<string, Set<string>> {
         continue;
       }
 
-      seenByWorktree[`${project.id}/${worktree.id}`] = new Set(
+      seenByWorktree[`${project.id}/${worktree.uuid}`] = new Set(
         worktree.seenPipelineExecutionIds,
       );
     }
@@ -923,7 +923,7 @@ function hasSeenPipelineExecutionId(
     return false;
   }
 
-  const worktree = project.worktrees.find((item) => item.id === worktreeId);
+  const worktree = project.worktrees.find((item) => item.uuid === worktreeId);
   return worktree?.seenPipelineExecutionIds?.includes(executionId) ?? false;
 }
 
@@ -1179,7 +1179,7 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
     const worktree =
       foundProject && foundProject.type !== 'cowork'
         ? foundProject.worktrees.find(
-            (candidate) => candidate.id === params.worktreeId,
+            (candidate) => candidate.uuid === params.worktreeId,
           )
         : undefined;
     const shouldStartImmediately =

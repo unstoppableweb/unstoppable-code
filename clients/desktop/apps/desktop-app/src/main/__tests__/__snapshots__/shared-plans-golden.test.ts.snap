@@ -565,7 +565,7 @@ exports[`shared plan collaboration (CAN-4166 golden) queues sync and reopens sub
         },
       ],
       "projectId": "shared-plans-golden",
-      "worktreeId": "golden-wt",
+      "worktreeId": "<uuid 1>",
     },
   ],
   "requests": [
@@ -577,7 +577,7 @@ exports[`shared plan collaboration (CAN-4166 golden) queues sync and reopens sub
     {
       "authorization": "Bearer <api key>",
       "body": {
-        "clientLocalPlanId": "<uuid 1>",
+        "clientLocalPlanId": "<uuid 2>",
         "commentThreads": [
           {
             "anchor": {
@@ -622,7 +622,7 @@ exports[`shared plan collaboration (CAN-4166 golden) queues sync and reopens sub
                 "author": "agent",
                 "body": "It runs after the migration; I moved it.",
                 "createdAt": "<time>",
-                "id": "<uuid 2>",
+                "id": "<uuid 3>",
               },
             ],
             "createdAt": "<time>",

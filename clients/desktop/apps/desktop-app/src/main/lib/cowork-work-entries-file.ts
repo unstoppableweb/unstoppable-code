@@ -152,7 +152,7 @@ function isWorkEntrySummary(value: unknown): value is CoworkWorkEntrySummary {
   );
 }
 
-function parseWorkEntryRows(raw: string): CoworkWorkEntryData[] {
+function parseWorkEntryRegistry(raw: string): CoworkWorkEntriesFile {
   const parsed: unknown = JSON.parse(raw);
   if (
     !isRecord(parsed) ||
@@ -162,14 +162,18 @@ function parseWorkEntryRows(raw: string): CoworkWorkEntryData[] {
   ) {
     throw new Error('Invalid work-entry registry');
   }
-  return parsed.entries;
+  return {
+    version: 1,
+    entries: parsed.entries,
+    ...(parsed.firstTaskCommitted === true ? { firstTaskCommitted: true } : {}),
+  };
 }
 
 export function parseWorkEntriesFile(raw: string): CoworkWorkEntriesFile {
-  const entries = parseWorkEntryRows(raw);
+  const registry = parseWorkEntryRegistry(raw);
   return {
-    version: 1,
-    entries: entries.map((entry) => {
+    ...registry,
+    entries: registry.entries.map((entry) => {
       const normalized: CoworkWorkEntryData = { ...entry };
       if (entry.pinned !== true) {
         delete normalized.pinned;
@@ -213,7 +217,7 @@ export function parseWorkEntriesFile(raw: string): CoworkWorkEntriesFile {
  * registries retain the same lenient zero-entry behavior as the full reader.
  */
 export function parseWorkEntryCount(raw: string): number {
-  return parseWorkEntryRows(raw).length;
+  return parseWorkEntryRegistry(raw).entries.length;
 }
 
 export interface WorkEntrySidebarSummary {
@@ -229,7 +233,7 @@ export interface WorkEntrySidebarSummary {
 export function parseWorkEntrySidebarSummary(
   raw: string,
 ): WorkEntrySidebarSummary {
-  const entries = parseWorkEntryRows(raw);
+  const { entries } = parseWorkEntryRegistry(raw);
   let latestActivityMs: number | undefined;
   const record = (value: unknown): void => {
     if (typeof value !== 'string') return;

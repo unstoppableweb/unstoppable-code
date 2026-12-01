@@ -1,4 +1,8 @@
 import type { DataSharingOptInHistoryEntry } from '@canopy/desktop-shared/types';
+import {
+  botMemoryOriginForAuditEntry,
+  redactBotMemoryTranscript,
+} from '../memory/local/bot-memory-remote';
 import { capTelemetrySharingToConsentHistory } from './historical-telemetry-sharing';
 // ---------------------------------------------------------------------------
 // Centralized telemetry sync service (CAN-402).
@@ -76,6 +80,11 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { BRAND } from '@canopy/brand/current';
+import { worktreePublishedId } from '@canopy/core-runtime/node/w5/worktree-publication';
+import {
+  worktreeIdForSavedReference,
+  worktreeSavedReferences,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { sharedContainerOwnerKey } from '../shared-containers/owner-scope';
 import {
   MAX_TELEMETRY_ATTENTION_PER_REQUEST,
@@ -357,6 +366,7 @@ interface PendingMetadata extends WorktreeMeta {
 interface PendingWorktree extends WorktreeMeta {
   projectId: string;
   worktreeId: string;
+  publishedWorktreeId: string;
   turns: Map<string, PendingItem<TelemetryTurnPayload>>;
   plans: Map<string, PendingItem<TelemetryPlanPayload>>;
   pullRequests: Map<string, PendingItem<TelemetryPullRequestPayload>>;
@@ -377,9 +387,28 @@ interface PendingWorktree extends WorktreeMeta {
   consecutiveServerRejections?: number;
   /** When the current rejection run started, for the abandon diagnostic. */
   firstRejectionAt?: string;
+  /**
+   * An upload of this worktree failed and what it carried is still queued.
+   * The status error is service-wide and stands for as long as any worktree
+   * holds one, so another worktree's successful upload cannot clear it and a
+   * discarded batch cannot keep it. In memory only: a restart hands a restored
+   * error to every restored worktree until its next attempt settles it.
+   */
+  uploadFailureQueued?: boolean;
+  /**
+   * The delivery routes those failed uploads belong to. A worktree can hold
+   * several (private, an organization), and only an attempt on a route or the
+   * discard of what it queued settles its failure: while the destination is
+   * unavailable the batch waits, and another route's success must not clear
+   * the error. Absent after a restart, when the failure may belong to any
+   * route.
+   */
+  uploadFailureRoutes?: Set<string>;
 }
 
 interface PersistedPendingWorktree extends WorktreeMeta {
+  /** Captured while the local row exists; optional for older queue lines. */
+  publishedWorktreeId?: string;
   /** CAN-3278 line-level stamp. Ignored: the owner decides at flush. */
   selectedOrganizationId?: string | null;
   items?: {
@@ -650,6 +679,30 @@ function dropItems<T>(
     const key = pendingItemKey(item.id, item.targetOrganizationId);
     // An enqueue during an upload replaces the object and must survive.
     if (items.get(key) === item) items.delete(key);
+  }
+}
+
+/**
+ * Run one of several steps that must each be attempted: a failure is kept in
+ * `failures` instead of ending the sequence. {@link throwStepFailures} reports
+ * what was kept once every step has run.
+ */
+async function attemptStep(
+  failures: unknown[],
+  step: () => Promise<void>,
+): Promise<void> {
+  try {
+    await step();
+  } catch (error) {
+    failures.push(error);
+  }
+}
+
+/** Throw the one failure as it is, or several together. */
+function throwStepFailures(failures: readonly unknown[]): void {
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) {
+    throw new AggregateError(failures, 'Telemetry sync could not save');
   }
 }
 
@@ -940,6 +993,10 @@ export class TelemetrySyncService {
   // flight, when the last upload succeeded/failed. `lastSyncedAt`/
   // `lastErrorAt`/`lastError` are persisted on the sync-map file so the
   // status survives restart.
+  //
+  // `lastError` says a failed upload is still queued, which is what "Try
+  // again" can resend. `lastErrorAt` is when an upload last failed, and stays
+  // until one succeeds: set alone, the failed upload was discarded.
   // -------------------------------------------------------------------------
   private isSyncing = false;
   /**
@@ -1038,7 +1095,16 @@ export class TelemetrySyncService {
       await this.loadSyncMap();
       this.rehydrateClaimsFromSyncMap();
       await this.loadQueue();
+      const errorReleased = this.restoreUploadFailureQueued();
       this.queueHydrated = true;
+      if (errorReleased) {
+        // Nothing restored can be resent. Saved now, so activity queued later
+        // is not read back as the failed upload on the next launch.
+        await this.writeStartupCleanup(
+          'saving the released upload failure',
+          () => this.saveSyncMap(),
+        );
+      }
     } finally {
       // Always settle, even if a load threw: `refreshWorktreeMetadata` awaits
       // this, and a permanently-pending promise would dangle every later call.
@@ -1079,24 +1145,42 @@ export class TelemetrySyncService {
       // the queue is kept: an organization requirement may still route it,
       // and fallback defaults are not the user's choice.
       this.pending.clear();
-      try {
-        await this.persistQueue();
-      } catch (error) {
-        // Best effort: the on-disk queue is dropped again next launch, and a
-        // failed write must not abort startup.
-        try {
-          logMainProcessWarn(
-            '[telemetry-sync] dropping the declined queue failed',
-            error,
-          );
-        } catch {
-          // Logger unavailable; drop the message.
-        }
+      // The failed upload went with the queue. Its marker is saved first, and
+      // whether or not the queue write succeeds, so the sync map never keeps
+      // a failure for a queue that no longer holds it.
+      if (this.releaseDiscardedUploadError()) {
+        await this.writeStartupCleanup(
+          'saving the released upload failure',
+          () => this.saveSyncMap(),
+        );
       }
+      // The on-disk queue is dropped again next launch.
+      await this.writeStartupCleanup('dropping the declined queue', () =>
+        this.persistQueue(),
+      );
       this.emitStatus();
     }
 
     this.schedulePullRequestReconciliation();
+  }
+
+  /**
+   * Run a write that startup cleanup wants but must not depend on: a failed
+   * write is logged and startup carries on.
+   */
+  private async writeStartupCleanup(
+    what: string,
+    write: () => Promise<void>,
+  ): Promise<void> {
+    try {
+      await write();
+    } catch (error) {
+      try {
+        logMainProcessWarn(`[telemetry-sync] ${what} failed`, error);
+      } catch {
+        // Logger unavailable; drop the message.
+      }
+    }
   }
 
   /**
@@ -1389,6 +1473,45 @@ export class TelemetrySyncService {
     };
   }
 
+  /** Whether any pending worktree still holds an upload that failed. */
+  private failedUploadQueued(): boolean {
+    return Array.from(this.pending.values()).some(
+      (pending) => pending.uploadFailureQueued === true,
+    );
+  }
+
+  /**
+   * Stop reporting `upload-failed` once no failed upload is left to resend:
+   * the batch was abandoned or rejected for good, policy dropped it, or its
+   * worktree went away. `lastErrorAt` stays until an upload succeeds, so the
+   * status still says an upload failed, with no retry to offer. Returns
+   * whether the status changed; the caller then saves the sync map, so a
+   * restart does not read the released error back.
+   */
+  private releaseDiscardedUploadError(): boolean {
+    if (this.lastError === null || this.failedUploadQueued()) {
+      return false;
+    }
+    this.lastError = null;
+    return true;
+  }
+
+  /**
+   * `uploadFailureQueued` is not persisted. A restored `upload-failed` may
+   * belong to any restored worktree, so each holds it until its next attempt
+   * settles it; with none restored there is nothing left to resend. Returns
+   * whether the error was released, which the caller saves.
+   */
+  private restoreUploadFailureQueued(): boolean {
+    if (this.lastError === null) {
+      return false;
+    }
+    for (const pending of Array.from(this.pending.values())) {
+      pending.uploadFailureQueued = true;
+    }
+    return this.releaseDiscardedUploadError();
+  }
+
   /** Flip the in-flight flag, emitting only on an actual transition. */
   private setSyncing(value: boolean): void {
     if (this.isSyncing === value) {
@@ -1499,9 +1622,16 @@ export class TelemetrySyncService {
     if (!projectId || !worktreeId) {
       return;
     }
-    const sharing = await this.effectiveSharingForWork(projectId, worktreeId);
+    const currentWorktreeId = worktreeIdForSavedReference(
+      projectId,
+      worktreeId,
+    );
+    const sharing = await this.effectiveSharingForWork(
+      projectId,
+      currentWorktreeId,
+    );
     if (!sharing || sharing.plans === 'off') return;
-    const meta = await this.resolveWorktreeMeta(projectId, worktreeId);
+    const meta = await this.resolveWorktreeMeta(projectId, currentWorktreeId);
     if (!meta) {
       return;
     }
@@ -1511,7 +1641,7 @@ export class TelemetrySyncService {
     }
     const target = this.ensurePending(
       projectId,
-      worktreeId,
+      currentWorktreeId,
       meta,
       OWNER_ROUTED,
     );
@@ -1552,9 +1682,12 @@ export class TelemetrySyncService {
       meta,
       OWNER_ROUTED,
     );
-    const ownerKey = worktreeKey(projectId, worktreeId);
+    // A claim restored from the queue or sync map holds the saved owner key.
+    const ownerKeys = worktreeSavedReferences(projectId, worktreeId).map(
+      (savedWorktreeId) => worktreeKey(projectId, savedWorktreeId),
+    );
     for (const payload of payloads) {
-      if (!this.claimPullRequest(payload.prUrl, ownerKey)) {
+      if (!this.claimPullRequest(payload.prUrl, ownerKeys)) {
         // The reconciliation sweep already queued this PR. Writing it here too
         // would create a second server row for one pull request.
         continue;
@@ -1742,7 +1875,7 @@ export class TelemetrySyncService {
       if (entry.pullRequests.size === 0) continue;
       const route = await this.ownerRouteTargets(
         entry.projectId,
-        entry.worktreeId,
+        worktreeIdForSavedReference(entry.projectId, entry.worktreeId),
         ownerCache,
       );
       if (!route) continue;
@@ -1868,7 +2001,7 @@ export class TelemetrySyncService {
       // key-only entry with no restored claim stays claimable by the poller).
       if (
         options.stateUpdate !== true &&
-        !this.claimPullRequest(payload.prUrl, ownerKey)
+        !this.claimPullRequest(payload.prUrl, [ownerKey])
       ) {
         // The live poller reported this PR while the sweep was querying
         // GitHub. It owns the row; drop the reconciliation copy.
@@ -1975,9 +2108,10 @@ export class TelemetrySyncService {
     }
   }
 
+  /** `ownerKeys` are one owner's keys, current first; an existing claim keeps its key. */
   private claimPullRequest(
     prUrl: string | undefined,
-    ownerKey: string,
+    ownerKeys: readonly string[],
   ): boolean {
     if (!prUrl || prUrl.length === 0) {
       // No canonical identity to claim on; fall back to the existing
@@ -1985,9 +2119,9 @@ export class TelemetrySyncService {
       return true;
     }
     const existing = this.claimedPullRequests.get(prUrl);
-    if (existing !== undefined && existing !== ownerKey) {
-      return false;
-    }
+    if (existing !== undefined) return ownerKeys.includes(existing);
+    const ownerKey = ownerKeys[0];
+    if (ownerKey === undefined) return false;
     this.claimedPullRequests.set(prUrl, ownerKey);
     return true;
   }
@@ -2122,16 +2256,44 @@ export class TelemetrySyncService {
     this.debounceTimers.set(key, timer);
   }
 
-  /** Immediately drain every pending worktree (bypasses debounce). */
-  async flushAll(): Promise<void> {
+  /**
+   * Immediately drain every pending worktree (bypasses debounce).
+   *
+   * `userInitiated` marks an attempt the person asked for ("Try again"). The
+   * abandon threshold is sized for the automatic retry ladder, and these
+   * attempts skip it, so a 5xx they meet neither advances that run nor
+   * abandons the batch. A group that stays queued is re-armed on the
+   * unchanged ladder step.
+   */
+  async flushAll(options: { userInitiated?: boolean } = {}): Promise<void> {
+    const userInitiated = options.userInitiated === true;
     for (const timer of Array.from(this.debounceTimers.values())) {
       clearTimeout(timer);
     }
     this.debounceTimers.clear();
     const keys = Array.from(this.pending.keys());
+    // Every timer was cleared above, so one worktree's flush rejecting must
+    // not end the pass: the rest would wait, with nothing scheduled, for new
+    // activity or a restart. Each is attempted, a worktree whose flush
+    // rejected before it could re-arm itself is re-armed here, and the first
+    // rejection is reported once the pass is done.
+    const rejections: unknown[] = [];
     for (const key of keys) {
-      await this.flushWorktreeByKey(key);
+      try {
+        await this.flushWorktreeByKey(key, userInitiated);
+      } catch (error) {
+        rejections.push(error);
+        if (
+          !this.disposing &&
+          !this.disposed &&
+          this.pending.has(key) &&
+          !this.debounceTimers.has(key)
+        ) {
+          this.scheduleFlush(key);
+        }
+      }
     }
+    if (rejections.length > 0) throw rejections[0];
   }
 
   /**
@@ -2324,8 +2486,14 @@ export class TelemetrySyncService {
 
   /** Immediately drain a single worktree (bypasses debounce). */
   async flushWorktreeNow(projectId: string, worktreeId: string): Promise<void> {
+    const savedWorktreeIds = new Set(
+      worktreeSavedReferences(projectId, worktreeId),
+    );
     for (const [key, entry] of Array.from(this.pending.entries())) {
-      if (entry.projectId !== projectId || entry.worktreeId !== worktreeId)
+      if (
+        entry.projectId !== projectId ||
+        !savedWorktreeIds.has(entry.worktreeId)
+      )
         continue;
       const timer = this.debounceTimers.get(key);
       if (timer) {
@@ -2352,7 +2520,8 @@ export class TelemetrySyncService {
     selectedOrganizationTeamIds: readonly string[] = [],
   ): string | null {
     const anchorKey = sharedContainerOwnerKey(organizationId);
-    const worktree = this.syncMap.workspaces[projectId]?.worktrees[worktreeId];
+    const slotKey = this.syncMapWorktreeSlotKey(projectId, worktreeId);
+    const worktree = this.syncMap.workspaces[projectId]?.worktrees[slotKey];
     const existingAnchor = worktree?.sharedContainerAnchors?.[anchorKey];
     if (existingAnchor) return existingAnchor;
     const targets = worktree?.targets;
@@ -2427,10 +2596,30 @@ export class TelemetrySyncService {
       )) {
         const anchor = worktree.sharedContainerAnchors?.[anchorKey];
         if (anchor === undefined || index.has(anchor)) continue;
-        index.set(anchor, { projectId, worktreeId });
+        index.set(anchor, {
+          projectId,
+          worktreeId: worktreeIdForSavedReference(projectId, worktreeId),
+        });
       }
     }
     return index;
+  }
+
+  private syncMapWorktreeSlotKey(
+    projectId: string,
+    currentWorktreeId: string,
+  ): string {
+    // Keep an existing durable slot key; use the current ID only for new worktrees.
+    const worktrees = this.syncMap.workspaces[projectId]?.worktrees;
+    const savedReferences = worktreeSavedReferences(
+      projectId,
+      currentWorktreeId,
+    );
+    return (
+      savedReferences.find(
+        (savedWorktreeId) => worktrees?.[savedWorktreeId] !== undefined,
+      ) ?? currentWorktreeId
+    );
   }
 
   /**
@@ -2446,7 +2635,8 @@ export class TelemetrySyncService {
     selectedOrganizationTeamIds: readonly string[] = [],
   ): string | null {
     const anchorKey = sharedContainerOwnerKey(organizationId);
-    const worktree = this.syncMap.workspaces[projectId]?.worktrees[worktreeId];
+    const slotKey = this.syncMapWorktreeSlotKey(projectId, worktreeId);
+    const worktree = this.syncMap.workspaces[projectId]?.worktrees[slotKey];
     if (!worktree || worktree.sharedContainerAnchors?.[anchorKey]) {
       return null;
     }
@@ -2528,7 +2718,8 @@ export class TelemetrySyncService {
     anchorKey: string,
     externalId: string,
   ): Promise<boolean> {
-    const worktree = this.syncMap.workspaces[projectId]?.worktrees[worktreeId];
+    const slotKey = this.syncMapWorktreeSlotKey(projectId, worktreeId);
+    const worktree = this.syncMap.workspaces[projectId]?.worktrees[slotKey];
     if (!worktree) {
       throw new Error('Cannot persist an anchor for an unknown worktree.');
     }
@@ -2576,7 +2767,8 @@ export class TelemetrySyncService {
     externalId: string,
   ): Promise<void> {
     const anchorKey = sharedContainerOwnerKey(organizationId);
-    const worktree = this.syncMap.workspaces[projectId]?.worktrees[worktreeId];
+    const slotKey = this.syncMapWorktreeSlotKey(projectId, worktreeId);
+    const worktree = this.syncMap.workspaces[projectId]?.worktrees[slotKey];
     const anchors = worktree?.sharedContainerAnchors;
     if (!worktree || anchors?.[anchorKey] !== externalId) return;
     delete anchors[anchorKey];
@@ -2602,8 +2794,9 @@ export class TelemetrySyncService {
     projectId: string,
     worktreeId: string,
   ): string[] {
+    const slotKey = this.syncMapWorktreeSlotKey(projectId, worktreeId);
     return Object.keys(
-      this.syncMap.workspaces[projectId]?.worktrees[worktreeId]
+      this.syncMap.workspaces[projectId]?.worktrees[slotKey]
         ?.sharedContainerAnchors ?? {},
     );
   }
@@ -2611,15 +2804,29 @@ export class TelemetrySyncService {
   /**
    * Drain a worktree's pending telemetry before its local data is purged, then
    * drop the worktree from the queue and sync-map.
+   *
+   * Callers delete the worktree whether or not this rejects, so the upload and
+   * each write are attempted on their own and what failed is reported at the
+   * end. A queue entry left on disk would be loaded and uploaded again after
+   * a restart, for a worktree that is gone.
    */
   async drainWorktreeForDeletion(
     projectId: string,
     worktreeId: string,
   ): Promise<void> {
-    await this.flushWorktreeNow(projectId, worktreeId);
+    const failures: unknown[] = [];
+    await attemptStep(failures, () =>
+      this.flushWorktreeNow(projectId, worktreeId),
+    );
+    const savedWorktreeIds = new Set(
+      worktreeSavedReferences(projectId, worktreeId),
+    );
     let removedPending = false;
     for (const [key, entry] of Array.from(this.pending.entries())) {
-      if (entry.projectId !== projectId || entry.worktreeId !== worktreeId)
+      if (
+        entry.projectId !== projectId ||
+        !savedWorktreeIds.has(entry.worktreeId)
+      )
         continue;
       removedPending = this.pending.delete(key) || removedPending;
       const timer = this.debounceTimers.get(key);
@@ -2627,26 +2834,35 @@ export class TelemetrySyncService {
       this.debounceTimers.delete(key);
     }
     const workspace = this.syncMap.workspaces[projectId];
+    const slotKey = this.syncMapWorktreeSlotKey(projectId, worktreeId);
     let removedFromMap = false;
-    if (workspace && workspace.worktrees[worktreeId]) {
-      delete workspace.worktrees[worktreeId];
+    if (workspace && workspace.worktrees[slotKey]) {
+      delete workspace.worktrees[slotKey];
       removedFromMap = true;
     }
-    if (removedPending) {
-      await this.persistQueue();
+    // The deleted worktree may have held the only failed upload.
+    const errorReleased = removedPending && this.releaseDiscardedUploadError();
+    // The sync map goes first: if the queue write then fails, the map no
+    // longer keeps a failure the queue in memory has let go of.
+    if (removedFromMap || errorReleased) {
+      await attemptStep(failures, () => this.saveSyncMap());
     }
-    if (removedFromMap) {
-      await this.saveSyncMap();
-    }
     if (removedPending) {
+      await attemptStep(failures, () => this.persistQueue());
       // Dropped items change pendingCount.
       this.emitStatus();
     }
+    throwStepFailures(failures);
   }
 
-  private flushWorktreeByKey(key: string): Promise<void> {
+  private flushWorktreeByKey(
+    key: string,
+    userInitiated = false,
+  ): Promise<void> {
     // Serialize uploads so the queue/sync-map mutate one worktree at a time.
-    const run = this.flushChain.then(() => this.doFlushWorktree(key));
+    const run = this.flushChain.then(() =>
+      this.doFlushWorktree(key, userInitiated),
+    );
     this.flushChain = run.then(
       () => undefined,
       () => undefined,
@@ -2654,7 +2870,10 @@ export class TelemetrySyncService {
     return run;
   }
 
-  private async doFlushWorktree(key: string): Promise<void> {
+  private async doFlushWorktree(
+    key: string,
+    userInitiated: boolean,
+  ): Promise<void> {
     // One confirmation slot for this flush, shared by every group it processes
     // and discarded when it returns. See `confirmLapseWithFreshSnapshot` for
     // why deletion authority must not outlive the flush that earned it.
@@ -2667,6 +2886,15 @@ export class TelemetrySyncService {
     if (!entry) {
       return;
     }
+    // Route with the current owner while retaining the pending entry's saved identity.
+    const currentWorktreeId = worktreeIdForSavedReference(
+      entry.projectId,
+      entry.worktreeId,
+    );
+    const syncMapSlotKey = this.syncMapWorktreeSlotKey(
+      entry.projectId,
+      currentWorktreeId,
+    );
 
     const ownerCache = new Map<string, Promise<WorkOwnerOrganization>>();
     const routes = new Map<PendingItem<unknown>, ItemRoute | null>();
@@ -2678,7 +2906,7 @@ export class TelemetrySyncService {
       // Ownership alone picks the organization; the sidebar is not consulted.
       const owner = await this.governingOrgFor(
         entry.projectId,
-        entry.worktreeId,
+        currentWorktreeId,
         null,
         ownerCache,
       );
@@ -2882,7 +3110,7 @@ export class TelemetrySyncService {
         attention: (includeOther ? attention : []).map((item) =>
           buildTelemetryAttention({
             clientChatId: item.value.clientChatId,
-            clientWorktreeId: entry.worktreeId,
+            clientWorktreeId: entry.publishedWorktreeId,
             state: item.value.state,
             reason: item.value.reason,
             since: item.value.since,
@@ -2960,25 +3188,36 @@ export class TelemetrySyncService {
     // and none failed.
     let uploadSucceeded = false;
     let uploadFailed = false;
+    // Routes whose upload failed in this flush and whose group stays queued.
+    const failedRoutes = new Set<string>();
+    // Routes this flush could not attempt: their groups wait for a
+    // destination. Waiting is not a failure, but it settles no earlier one.
+    const waitingRoutes = new Set<string>();
+    // Routes this flush sent to a target: the attempt is their answer.
+    const attemptedRoutes = new Set<string>();
     // A fan-out flush can hit the same outage once per target; the abandon
     // threshold is meant to count FLUSH ATTEMPTS, so the run advances at most
     // once per flush no matter how many targets refused.
-    let serverRejectionCounted = false;
+    let serverRejected = false;
     /**
      * Advance (or start) this worktree's server-rejection run and report the
      * new count. Only a real 5xx response reaches here — see
      * {@link PendingWorktree.consecutiveServerRejections}.
+     *
+     * A user-initiated flush is recorded as rejected, so a success elsewhere
+     * in it cannot end the run, but leaves the count where the ladder put it.
      */
     const noteServerRejection = (): number => {
-      if (serverRejectionCounted) {
-        return entry.consecutiveServerRejections ?? 0;
+      if (!serverRejected) {
+        serverRejected = true;
+        if (!userInitiated) {
+          entry.consecutiveServerRejections =
+            (entry.consecutiveServerRejections ?? 0) + 1;
+          entry.firstRejectionAt =
+            entry.firstRejectionAt ?? new Date().toISOString();
+        }
       }
-      serverRejectionCounted = true;
-      entry.consecutiveServerRejections =
-        (entry.consecutiveServerRejections ?? 0) + 1;
-      entry.firstRejectionAt =
-        entry.firstRejectionAt ?? new Date().toISOString();
-      return entry.consecutiveServerRejections;
+      return entry.consecutiveServerRejections ?? 0;
     };
     try {
       for (const group of groups) {
@@ -3032,7 +3271,7 @@ export class TelemetrySyncService {
                 : 'telemetry_target_dropped_cross_org',
             sessionKey: key,
             projectId: entry.projectId,
-            worktreeId: entry.worktreeId,
+            worktreeId: currentWorktreeId,
             chatId: '',
             providerType: 'unknown',
           });
@@ -3089,6 +3328,7 @@ export class TelemetrySyncService {
             // by waiting — this is the same safe direction `unavailable` takes,
             // and an old server that never sends the field never reaches here
             // (unknown ⇒ entitled ⇒ nothing filtered), so this cannot wedge.
+            waitingRoutes.add(group.routeKey);
             finishGroup(group, 'retain');
             continue;
           }
@@ -3105,10 +3345,12 @@ export class TelemetrySyncService {
           continue;
         }
         if (effective.kind === 'unavailable') {
+          waitingRoutes.add(group.routeKey);
           finishGroup(group, 'retain');
           continue;
         }
         const targets = effective.targets;
+        attemptedRoutes.add(group.routeKey);
 
         // A group's items may only leave the queue once EVERY target has stored
         // them. If one target fails, the items stay queued and the next flush
@@ -3130,15 +3372,14 @@ export class TelemetrySyncService {
             .catch(() => null);
         const notificationScope = await resolveSpaceNotificationScope({
           projectId: entry.projectId,
-          worktreeId: entry.worktreeId,
+          worktreeId: currentWorktreeId,
         }).catch(() => null);
 
         for (const target of targets) {
           const targetKey = scopeTargetKey(target);
           const syncTarget =
-            this.syncMap.workspaces[entry.projectId]?.worktrees[
-              entry.worktreeId
-            ]?.targets[targetKey];
+            this.syncMap.workspaces[entry.projectId]?.worktrees[syncMapSlotKey]
+              ?.targets[targetKey];
           let clientIdVariant = syncTarget?.clientIdVariant;
 
           // Drop the body for turns/plans this target already stored unchanged.
@@ -3169,7 +3410,7 @@ export class TelemetrySyncService {
           // (`ingestSessionForShare`).
           const currentMemoryPolicy = await resolveLocalMemoryPolicy({
             projectId: entry.projectId,
-            worktreeId: entry.worktreeId,
+            worktreeId: currentWorktreeId,
           });
           const memoryExcluded =
             group.memoryExcluded ||
@@ -3194,6 +3435,7 @@ export class TelemetrySyncService {
                 memoryExcluded,
                 notificationProducerId,
                 notificationScope,
+                currentWorktreeId,
               ),
               MAX_TELEMETRY_INGEST_BATCH_BYTES,
             );
@@ -3374,7 +3616,11 @@ export class TelemetrySyncService {
               // user's queued telemetry must survive a flight.
               if (status !== undefined && status >= 500) {
                 const rejections = noteServerRejection();
-                if (rejections >= MAX_TELEMETRY_CONSECUTIVE_SERVER_REJECTIONS) {
+                // Only an attempt the ladder paced may abandon the batch.
+                if (
+                  !userInitiated &&
+                  rejections >= MAX_TELEMETRY_CONSECUTIVE_SERVER_REJECTIONS
+                ) {
                   getObservabilityService().recordAppDiagnostic({
                     version: 1,
                     timestamp: new Date().toISOString(),
@@ -3421,6 +3667,7 @@ export class TelemetrySyncService {
               pieceWorktree?.summaries ?? [],
               response,
               clientIdVariant,
+              syncMapSlotKey,
             );
             syncMapDirty = true;
             pieceIndex += 1;
@@ -3447,6 +3694,9 @@ export class TelemetrySyncService {
         // per-owner id namespacing (`scopedClampedId`) an all-409 group is
         // effectively unreachable, and the per-target diagnostic above keeps any
         // real occurrence triageable.
+        if (!groupPoisoned && !groupFullyDelivered) {
+          failedRoutes.add(group.routeKey);
+        }
         finishGroup(
           group,
           groupPoisoned || groupFullyDelivered ? 'batch' : 'retain',
@@ -3461,25 +3711,12 @@ export class TelemetrySyncService {
     // only after the whole flush observed at least one success and no server
     // rejection; otherwise a healthy first piece would pin the counter at one
     // and recreate the retry-forever bug this ladder bounds.
-    if (uploadSucceeded && !serverRejectionCounted) {
+    if (uploadSucceeded && !serverRejected) {
       entry.consecutiveServerRejections = undefined;
       entry.firstRejectionAt = undefined;
     }
 
-    // Only clear the error banner when the entire flush completed without an
-    // upload failure and at least one scope actually uploaded. This prevents a
-    // successful scope from masking a sibling scope's still-queued failure.
-    if (uploadSucceeded && !uploadFailed) {
-      this.lastError = null;
-      this.lastErrorAt = null;
-      syncMapDirty = true;
-    }
-
-    if (syncMapDirty) {
-      await this.saveSyncMap();
-    }
-
-    if (
+    const entryDrained = (): boolean =>
       entry.turns.size === 0 &&
       entry.plans.size === 0 &&
       entry.pullRequests.size === 0 &&
@@ -3492,15 +3729,77 @@ export class TelemetrySyncService {
       entry.attention.size === 0 &&
       // An undelivered metadata refresh has no collection items to keep it
       // alive, so it must hold the entry open until its envelope lands.
-      !Array.from(entry.metadata.values()).some((item) => item.value.dirty)
-    ) {
+      !Array.from(entry.metadata.values()).some((item) => item.value.dirty);
+
+    // Every flush settles whether this worktree still holds a failed upload,
+    // route by route. An attempted route takes this flush's answer. A route
+    // that failed earlier and was not attempted keeps its failure only while
+    // it still has something queued, whatever another route delivered: once
+    // policy or ownership drops its items there is nothing left to resend,
+    // even when the flush reached no target because another route waits.
+    // After a restart the failed route is unknown, so every route still queued
+    // and not attempted holds the restored failure.
+    if (entry.uploadFailureQueued === true) {
+      const earlierRoutes = entry.uploadFailureRoutes;
+      const unattemptedRoutes = new Set(waitingRoutes);
+      const noteQueued = (item: PendingItem<unknown>): void => {
+        const routeKey = routes.get(item)?.routeKey;
+        if (routeKey !== undefined && !attemptedRoutes.has(routeKey)) {
+          unattemptedRoutes.add(routeKey);
+        }
+      };
+      for (const [collection, items] of collections) {
+        // A metadata item outlives its upload; only a dirty one is queued.
+        if (collection === 'metadata') continue;
+        for (const item of Array.from(items.values())) noteQueued(item);
+      }
+      for (const item of Array.from(entry.metadata.values())) {
+        if (item.value.dirty) noteQueued(item);
+      }
+      for (const routeKey of Array.from(unattemptedRoutes)) {
+        if (earlierRoutes?.has(routeKey) ?? true) {
+          failedRoutes.add(routeKey);
+        }
+      }
+    }
+    entry.uploadFailureQueued = failedRoutes.size > 0 ? true : undefined;
+    entry.uploadFailureRoutes =
+      failedRoutes.size > 0 ? failedRoutes : undefined;
+
+    // Only clear the error banner when the entire flush completed without an
+    // upload failure and at least one scope actually uploaded. This prevents a
+    // successful scope from masking a sibling scope's still-queued failure.
+    // The same holds across worktrees: the error stays while another
+    // worktree's failed upload is still queued, so Try again stays offered.
+    if (uploadSucceeded && !uploadFailed && !this.failedUploadQueued()) {
+      this.lastError = null;
+      this.lastErrorAt = null;
+      syncMapDirty = true;
+    } else if (this.releaseDiscardedUploadError()) {
+      // What failed was discarded here (abandoned, rejected for good, or
+      // dropped by policy), and no other worktree holds a failed upload.
+      syncMapDirty = true;
+    }
+
+    // Memory already holds this flush's outcome, so each file is written on its
+    // own and what failed is reported at the end. A failed sync map save that
+    // skipped the rest would leave delivered or dropped items in the queue on
+    // disk, to be loaded and uploaded again after a restart, and a batch that
+    // stays queued with no retry scheduled.
+    const failures: unknown[] = [];
+    if (syncMapDirty) {
+      await attemptStep(failures, () => this.saveSyncMap());
+    }
+
+    if (entryDrained()) {
       this.pending.delete(key);
     } else if (deferred) {
       this.scheduleFlush(key);
     }
-    await this.persistQueue();
+    await attemptStep(failures, () => this.persistQueue());
     // Reflect drained pendingCount / lastSyncedAt / lastError to the renderer.
     this.emitStatus();
+    throwStepFailures(failures);
   }
 
   /**
@@ -3658,38 +3957,57 @@ export class TelemetrySyncService {
     memoryExcluded?: boolean,
     notificationProducerId?: string | null,
     notificationScope?: SpaceNotificationScope | null,
+    ownerWorktreeId = worktreeIdForSavedReference(
+      entry.projectId,
+      entry.worktreeId,
+    ),
   ): TelemetryIngestRequest {
     // The originating space's full identity (CAN-3615), so the server maps
     // every owner-scope replica of this worktree or Work Entry to the one
     // personal notification preference the desktop registered for it.
     const sourceWorktreeId = clampId(
-      entry.worktreeId,
+      entry.publishedWorktreeId,
       MAX_TELEMETRY_CLIENT_ID_LENGTH,
     );
     // Plan and review chats count toward the real worktree they serve, and
     // advisory surfaces belong to no space (see `space-notification-scope`).
     // The ids travel as the same keyed references the producer sync sends.
+    const publishedNotificationSpaceId = notificationScope
+      ? notificationScope.projectId === entry.projectId &&
+        notificationScope.worktreeId === ownerWorktreeId
+        ? entry.publishedWorktreeId
+        : worktreePublishedId(
+            notificationScope.projectId,
+            notificationScope.worktreeId,
+          )
+      : undefined;
     const notificationSpace =
-      notificationProducerId && notificationScope
+      notificationProducerId &&
+      notificationScope &&
+      publishedNotificationSpaceId !== undefined
         ? {
             version: 1 as const,
             producerId: notificationProducerId,
-            ...spaceNotificationSourceRef(notificationProducerId, {
-              workspaceId: notificationScope.projectId,
-              spaceId: notificationScope.worktreeId,
-            }),
+            ...spaceNotificationSourceRef(
+              notificationProducerId,
+              {
+                workspaceId: notificationScope.projectId,
+                spaceId: notificationScope.worktreeId,
+              },
+              publishedNotificationSpaceId,
+            ),
             enforcementVersion: 1 as const,
           }
         : undefined;
     const scopedWorktreeId = scopedClampedId(
-      entry.worktreeId,
+      entry.publishedWorktreeId,
       scopeContext,
       clientIdVariant,
     );
     // Presence counts only where the work's own metadata lands (see
     // `FlushGroup.carriesPresence`).
     const userActiveAt = includeUserActivity
-      ? this.userActivity.get(worktreeKey(entry.projectId, entry.worktreeId))
+      ? this.userActivity.get(worktreeKey(entry.projectId, ownerWorktreeId))
       : undefined;
     const relayDeviceId = this.getRelayDeviceId();
     const request: TelemetryIngestRequest = {
@@ -3804,13 +4122,14 @@ export class TelemetrySyncService {
     pullRequests: TelemetryPullRequestPayload[],
     summaries: TelemetryWorktreeSummarySnapshot[],
     response: TelemetryIngestResponse,
-    clientIdVariant?: typeof PRIVATE_OWNER_CONFLICT_ID_VARIANT,
+    clientIdVariant: typeof PRIVATE_OWNER_CONFLICT_ID_VARIANT | undefined,
+    syncMapSlotKey: string,
   ): void {
     const targetKey = scopeTargetKey(context);
     // Match the response worktree on the SAME namespaced id we sent, not the
     // bare worktree id — the server echoes back the per-target clientLocalId.
     const wtClientId = scopedClampedId(
-      entry.worktreeId,
+      entry.publishedWorktreeId,
       context,
       clientIdVariant,
     );
@@ -3825,7 +4144,7 @@ export class TelemetrySyncService {
     const wtRef = ws.worktrees.find(
       (candidate) => candidate.clientLocalId === wtClientId,
     );
-    const worktree: SyncMapWorktree = workspace.worktrees[entry.worktreeId] ?? {
+    const worktree: SyncMapWorktree = workspace.worktrees[syncMapSlotKey] ?? {
       targets: {},
     };
     const target: SyncMapTarget = worktree.targets[targetKey] ?? {
@@ -3892,7 +4211,7 @@ export class TelemetrySyncService {
     }
 
     worktree.targets[targetKey] = target;
-    workspace.worktrees[entry.worktreeId] = worktree;
+    workspace.worktrees[syncMapSlotKey] = worktree;
     this.syncMap.workspaces[entry.projectId] = workspace;
   }
 
@@ -3987,15 +4306,31 @@ export class TelemetrySyncService {
   // Helpers
   // -------------------------------------------------------------------------
 
+  private findPendingWorktree(
+    projectId: string,
+    currentWorktreeId: string,
+  ): PendingWorktree | undefined {
+    for (const savedWorktreeId of worktreeSavedReferences(
+      projectId,
+      currentWorktreeId,
+    )) {
+      const entry = this.pending.get(worktreeKey(projectId, savedWorktreeId));
+      if (entry) return entry;
+    }
+    return undefined;
+  }
+
   private ensurePending(
     projectId: string,
     worktreeId: string,
     meta: WorktreeMeta,
     targetOrganizationId: string | null,
+    capturedPublishedWorktreeId?: string,
   ): PendingWorktree {
     const key = worktreeKey(projectId, worktreeId);
-    const existing = this.pending.get(key);
+    const existing = this.findPendingWorktree(projectId, worktreeId);
     if (existing) {
+      // Keep its saved queue key and published ID; the current ID is only for routing.
       // Refresh metadata snapshot in case the branch/status/name changed.
       existing.workspaceName = meta.workspaceName;
       existing.workspaceType = meta.workspaceType;
@@ -4016,6 +4351,9 @@ export class TelemetrySyncService {
     const created: PendingWorktree = {
       projectId,
       worktreeId,
+      publishedWorktreeId:
+        capturedPublishedWorktreeId ??
+        worktreePublishedId(projectId, worktreeId),
       turns: new Map(),
       plans: new Map(),
       pullRequests: new Map(),
@@ -4036,15 +4374,14 @@ export class TelemetrySyncService {
     worktreeId: string,
   ): Promise<WorktreeMeta | null> {
     // Prefer the durable snapshot we already captured (survives deletion).
-    const existing = Array.from(this.pending.values()).find(
-      (entry) =>
-        entry.projectId === projectId && entry.worktreeId === worktreeId,
-    );
+    const existing = this.findPendingWorktree(projectId, worktreeId);
     const indexEntry = await readWorkspaceIndexEntry(projectId).catch(
       () => null,
     );
     const worktrees = await readWorkspaceWorktrees(projectId).catch(() => []);
-    const worktree = worktrees.find((candidate) => candidate.id === worktreeId);
+    const worktree = worktrees.find(
+      (candidate) => candidate.uuid === worktreeId,
+    );
 
     // Chat surfaces that are not rows in `workspaces/index.json` (App Advisor,
     // the Pipeline Assistant, plan-explore and code-review chats) have no index
@@ -4113,6 +4450,13 @@ export class TelemetrySyncService {
       if (transcript.type !== 'success' || transcript.lines.length === 0) {
         return undefined;
       }
+      // Bot memory stays on this computer (CAN-8201): a Bot's transcript,
+      // or one whose origin cannot be told, is filtered before the body is
+      // built, for ambient sync and Share Run alike.
+      const { lines, injectedPrompts } =
+        botMemoryOriginForAuditEntry(entry) === 'other'
+          ? transcript
+          : redactBotMemoryTranscript(transcript);
       // `loadTranscript` strips `canopy_injected_prompt` records out of
       // `lines` into `injectedPrompts`. Re-serialize the org_memory ones —
       // and only those — back into the uploaded body: the server-side
@@ -4123,7 +4467,7 @@ export class TelemetrySyncService {
       // clamped over-cap body still carries the anchor). System-prompt and
       // plan-mode prompts stay local: larger, boilerplate, and no server
       // consumer reads them.
-      const anchorLines = transcript.injectedPrompts
+      const anchorLines = injectedPrompts
         .filter((prompt) => prompt.kind === 'org_memory')
         .map((prompt) => {
           const record: AgentAuditTranscriptInjectedPromptRecord = {
@@ -4135,7 +4479,7 @@ export class TelemetrySyncService {
           };
           return JSON.stringify(record);
         });
-      return [...anchorLines, ...transcript.lines].join('\n');
+      return [...anchorLines, ...lines].join('\n');
     } catch {
       return undefined;
     }
@@ -4174,6 +4518,10 @@ export class TelemetrySyncService {
     chatId: string,
     selectedContext?: WorkspaceContext | null,
   ): Promise<IngestSessionForShareResult> {
+    const currentWorktreeId = worktreeIdForSavedReference(
+      projectId,
+      worktreeId,
+    );
     const selectedOrganization =
       selectedContext === undefined
         ? selectedOrganizationId()
@@ -4182,7 +4530,7 @@ export class TelemetrySyncService {
           : null;
     const owner = await this.governingOrgFor(
       projectId,
-      worktreeId,
+      currentWorktreeId,
       selectedOrganization,
     );
     if (owner.kind === 'unknown') {
@@ -4226,7 +4574,7 @@ export class TelemetrySyncService {
     }
     const includePlans = !enforcement.prohibited.plans;
 
-    const meta = await this.resolveWorktreeMeta(projectId, worktreeId);
+    const meta = await this.resolveWorktreeMeta(projectId, currentWorktreeId);
     if (!meta) {
       return { status: 'no-activity' };
     }
@@ -4265,7 +4613,7 @@ export class TelemetrySyncService {
     // and bounded by `createdAt` on read (CAN-396). Capped like ambient.
     // Skipped entirely when an org prohibits `plans` — the run still shares.
     const trackedPlans = includePlans
-      ? await listTrackedPlans(projectId, worktreeId)
+      ? await listTrackedPlans(projectId, currentWorktreeId)
       : [];
     const plans: TelemetryPlanPayload[] = trackedPlans
       .slice(0, MAX_TELEMETRY_PLANS_PER_WORKTREE)
@@ -4285,7 +4633,11 @@ export class TelemetrySyncService {
     // with ambient private rows or legacy per-org rows. Never derived from
     // `this.sharing`, and never early-returns on `sharing.* === 'off'`.
     const workspaceLocalId = runShareClientLocalId(projectId);
-    const worktreeLocalId = runShareClientLocalId(worktreeId);
+    const pending = this.findPendingWorktree(projectId, currentWorktreeId);
+    const worktreeLocalId = runShareClientLocalId(
+      pending?.publishedWorktreeId ??
+        worktreePublishedId(projectId, worktreeId),
+    );
     const branchName = clampText(
       redactSecrets(meta.branchName),
       MAX_TELEMETRY_LABEL_LENGTH,
@@ -4395,13 +4747,17 @@ export class TelemetrySyncService {
   ): Promise<AgentAuditEntry[]> {
     const observability = getObservabilityService();
     const collected: AgentAuditEntry[] = [];
+    const currentWorktreeId = worktreeIdForSavedReference(
+      projectId,
+      worktreeId,
+    );
     let cursor: string | undefined;
     // Safety cap: at most 10 pages of 200 entries. A single chat session should
     // never exceed this; the per-worktree turn cap bounds the ingest anyway.
     for (let page = 0; page < 10; page++) {
       const response = await observability.loadHistory({
         projectId,
-        worktreeId,
+        worktreeId: currentWorktreeId,
         limit: 200,
         ...(cursor ? { cursor } : {}),
       });
@@ -4445,6 +4801,7 @@ export class TelemetrySyncService {
           version: QUEUE_LINE_VERSION,
           projectId: entry.projectId,
           worktreeId: entry.worktreeId,
+          publishedWorktreeId: entry.publishedWorktreeId,
           workspaceName: entry.workspaceName,
           workspaceType: entry.workspaceType,
           branchName: entry.branchName,
@@ -4535,6 +4892,10 @@ export class TelemetrySyncService {
           createdAt: parsed.createdAt,
         },
         OWNER_ROUTED,
+        typeof parsed.publishedWorktreeId === 'string' &&
+          parsed.publishedWorktreeId.length > 0
+          ? parsed.publishedWorktreeId
+          : worktreePublishedId(parsed.projectId, parsed.worktreeId),
       );
       const restore = <T>(
         target: Map<string, PendingItem<T>>,
@@ -4682,8 +5043,10 @@ export class TelemetrySyncService {
         const persistedLastError =
           parsed.lastError === 'upload-failed' ? 'upload-failed' : null;
         this.lastError = persistedLastError;
+        // Kept without `lastError` too: that pair is a failed upload that was
+        // discarded.
         this.lastErrorAt =
-          persistedLastError === null ? null : (parsed.lastErrorAt ?? null);
+          typeof parsed.lastErrorAt === 'string' ? parsed.lastErrorAt : null;
       }
     } catch {
       // Missing/corrupt → start from an empty map.

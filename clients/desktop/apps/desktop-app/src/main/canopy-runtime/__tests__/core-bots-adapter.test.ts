@@ -6,7 +6,11 @@ import {
   type BotRecord,
   type BotResult,
 } from '@canopy/protocol/canopy-core';
-import { createBotRegistryStore } from '../../bots/registry-store';
+import {
+  createBotRegistryStore,
+  readBotRegistryLoadState,
+  type BotRegistryStore,
+} from '../../bots/registry-store';
 import { createBotVisibility } from '../../bots/visibility';
 import type { CoreBotsHost } from '../core-bots-adapter';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../desktop-runtime-identity';
@@ -22,8 +26,20 @@ interface BotsFixture {
   readonly host: CoreBotsHost;
   readonly experiment: ExperimentState;
   readonly writeCount: () => number;
+  readonly diskChanges: () => { renames: number; unlinks: number };
+  readonly failNextRead: (code: string) => void;
+  readonly latestStore: () => BotRegistryStore;
   readonly createHost: () => CoreBotsHost;
 }
+
+interface InitialDisk {
+  readonly contents: string;
+  readonly temporaryFiles: readonly string[];
+}
+
+// Another process left this temporary file; a writer load removes it.
+const ABANDONED_TEMPORARY_FILE =
+  '.bots.json.1.00000000-0000-0000-0000-000000000000.tmp';
 
 function caller(
   grants: CanopyCallerDescriptor['grants'],
@@ -41,9 +57,17 @@ function meta(idempotencyKey: string): { idempotencyKey: string } {
   return { idempotencyKey };
 }
 
-function createFixture(experiment: ExperimentState): BotsFixture {
-  let persisted: string | undefined;
+function createFixture(
+  experiment: ExperimentState,
+  initialDisk?: InitialDisk,
+): BotsFixture {
+  let persisted: string | undefined = initialDisk?.contents;
+  let temporaryFiles: string[] = [...(initialDisk?.temporaryFiles ?? [])];
+  let failedReadCode: string | undefined;
+  let latest: BotRegistryStore | undefined;
   let writes = 0;
+  let renames = 0;
+  let unlinks = 0;
   let timestamp = 0;
   const projectExists = (projectId: string): Promise<boolean> =>
     Promise.resolve(projectId === PROJECT_ID);
@@ -56,6 +80,14 @@ function createFixture(experiment: ExperimentState): BotsFixture {
       log: (): void => undefined,
       fileSystem: {
         readFile: (): Promise<string> => {
+          if (failedReadCode !== undefined) {
+            const readError: Error & { code: string } = Object.assign(
+              new Error('A transient read failure.'),
+              { code: failedReadCode },
+            );
+            failedReadCode = undefined;
+            return Promise.reject(readError);
+          }
           if (persisted !== undefined) return Promise.resolve(persisted);
           const missingFileError: Error & { code: string } = Object.assign(
             new Error('The isolated registry starts empty.'),
@@ -63,9 +95,19 @@ function createFixture(experiment: ExperimentState): BotsFixture {
           );
           return Promise.reject(missingFileError);
         },
-        rename: (): Promise<void> => Promise.resolve(),
-        readdir: (): Promise<string[]> => Promise.resolve([]),
-        unlink: (): Promise<void> => Promise.resolve(),
+        rename: (): Promise<void> => {
+          renames += 1;
+          persisted = undefined;
+          return Promise.resolve();
+        },
+        readdir: (): Promise<string[]> => Promise.resolve([...temporaryFiles]),
+        unlink: (filePath: string): Promise<void> => {
+          unlinks += 1;
+          temporaryFiles = temporaryFiles.filter(
+            (name) => !filePath.endsWith(`/${name}`),
+          );
+          return Promise.resolve();
+        },
       },
       writeAtomically: (...[, contents]: [string, string]): Promise<void> => {
         persisted = contents;
@@ -73,17 +115,29 @@ function createFixture(experiment: ExperimentState): BotsFixture {
         return Promise.resolve();
       },
     });
+    latest = store;
     const visibility = createBotVisibility({
       store,
       isEnabled: (): boolean => experiment.enabled,
       projectExists,
     });
-    return { store, visibility };
+    return { store, visibility, postCreate: [] };
   };
   return {
     host: createHost(),
     experiment,
     writeCount: (): number => writes,
+    diskChanges: (): { renames: number; unlinks: number } => ({
+      renames,
+      unlinks,
+    }),
+    failNextRead: (code: string): void => {
+      failedReadCode = code;
+    },
+    latestStore: (): BotRegistryStore => {
+      if (latest === undefined) throw new Error('No Bot registry store yet.');
+      return latest;
+    },
     createHost,
   };
 }
@@ -263,6 +317,163 @@ describe('core.bots on the desktop dispatcher (BOTS-02)', () => {
       expect(fixture.writeCount()).toBe(2);
     } finally {
       await restartedRuntime.shutdown();
+    }
+  });
+
+  it('runs ordered post-create steps on both creation and keyed replay', async (): Promise<void> => {
+    const fixture = createFixture({ enabled: true });
+    const steps: string[] = [];
+    const host: CoreBotsHost = {
+      ...fixture.host,
+      postCreate: [
+        async (bot): Promise<void> => {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          steps.push(`home:${bot.botId}`);
+        },
+        (bot): Promise<void> => {
+          steps.push(`primary:${bot.botId}`);
+          return Promise.resolve();
+        },
+      ],
+    };
+    const runtime = createDesktopRuntime({ botsHost: host });
+    const both = caller([BOT_GRANTS.read, BOT_GRANTS.write]);
+    const createMetadata = meta('create-post-create-replay');
+    const createParams = { name: 'Post-create Bot', _meta: createMetadata };
+    try {
+      const created = await runtime.instruction(
+        'core.bots.create',
+        createParams,
+        { caller: both, metadata: createMetadata },
+      );
+      const replay = await runtime.instruction(
+        'core.bots.create',
+        createParams,
+        { caller: both, metadata: createMetadata },
+      );
+
+      expect(replay).toEqual(created);
+      expect(steps).toEqual([
+        `home:${created.bot.botId}`,
+        `primary:${created.bot.botId}`,
+        `home:${created.bot.botId}`,
+        `primary:${created.bot.botId}`,
+      ]);
+      expect(fixture.writeCount()).toBe(1);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it('maps post-create failures to same-key retry and reruns the failed step', async (): Promise<void> => {
+    const fixture = createFixture({ enabled: true });
+    let shouldFail = true;
+    let attempts = 0;
+    const host: CoreBotsHost = {
+      ...fixture.host,
+      postCreate: [
+        (): Promise<void> => {
+          attempts += 1;
+          return shouldFail
+            ? Promise.reject(new Error('private scaffold failure'))
+            : Promise.resolve();
+        },
+      ],
+    };
+    const runtime = createDesktopRuntime({ botsHost: host });
+    const both = caller([BOT_GRANTS.read, BOT_GRANTS.write]);
+    const createMetadata = meta('create-post-create-failure');
+    const createParams = {
+      name: 'Retry Post-create Bot',
+      _meta: createMetadata,
+    };
+    try {
+      await expect(
+        runtime.instruction('core.bots.create', createParams, {
+          caller: both,
+          metadata: createMetadata,
+        }),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.bots.storageFailed',
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      expect(fixture.writeCount()).toBe(1);
+      const committed = (await fixture.host.visibility.readVisibleBots()).find(
+        (bot) => bot.name === 'Retry Post-create Bot',
+      );
+      if (!committed) throw new Error('Expected the durable Bot record.');
+
+      shouldFail = false;
+      const replay = await runtime.instruction(
+        'core.bots.create',
+        createParams,
+        { caller: both, metadata: createMetadata },
+      );
+
+      expect(replay.bot).toEqual(committed);
+      expect(attempts).toBe(2);
+      expect(fixture.writeCount()).toBe(1);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it('does not run post-create steps for update, pins, or delete', async (): Promise<void> => {
+    const fixture = createFixture({ enabled: true });
+    let postCreateCalls = 0;
+    const host: CoreBotsHost = {
+      ...fixture.host,
+      postCreate: [
+        (): Promise<void> => {
+          postCreateCalls += 1;
+          return Promise.resolve();
+        },
+      ],
+    };
+    const runtime = createDesktopRuntime({ botsHost: host });
+    const both = caller([BOT_GRANTS.read, BOT_GRANTS.write]);
+    try {
+      const created = await runtime.instruction(
+        'core.bots.create',
+        { name: 'Only Create Runs Setup', _meta: meta('only-create-setup') },
+        { caller: both, metadata: meta('only-create-setup') },
+      );
+      const updated = await runtime.instruction(
+        'core.bots.update',
+        {
+          botId: created.bot.botId,
+          expectedRevision: created.bot.revision,
+          patch: { description: 'Updated.' },
+          _meta: meta('update-no-setup'),
+        },
+        { caller: both, metadata: meta('update-no-setup') },
+      );
+      const pins = await runtime.instruction(
+        'core.bots.pins.set',
+        {
+          botId: created.bot.botId,
+          expectedRevision: updated.bot.revision,
+          projectIds: [],
+          _meta: meta('pins-no-setup'),
+        },
+        { caller: both, metadata: meta('pins-no-setup') },
+      );
+      await runtime.instruction(
+        'core.bots.delete',
+        {
+          botId: created.bot.botId,
+          expectedRevision: pins.bot.revision,
+          _meta: meta('delete-no-setup'),
+        },
+        { caller: both, metadata: meta('delete-no-setup') },
+      );
+
+      expect(postCreateCalls).toBe(1);
+    } finally {
+      await runtime.shutdown();
     }
   });
 
@@ -476,6 +687,104 @@ describe('core.bots on the desktop dispatcher (BOTS-02)', () => {
     }
   });
 
+  it.each([
+    ['core.bots.list', {}],
+    ['core.bots.get', { botId: APP_ADVISOR_BOT_ID }],
+  ] as const)(
+    '%s reads a corrupt registry without changing the disk; the next write recovers',
+    async (operation, params): Promise<void> => {
+      const fixture = createFixture(
+        { enabled: true },
+        {
+          contents: '{not json',
+          temporaryFiles: [ABANDONED_TEMPORARY_FILE],
+        },
+      );
+      const runtime = createDesktopRuntime({ botsHost: fixture.host });
+      const both = caller([BOT_GRANTS.read, BOT_GRANTS.write]);
+      try {
+        const result: unknown = await runtime.query(operation, params, {
+          caller: caller([BOT_GRANTS.read]),
+        });
+        expect(result).toMatchObject(
+          operation === 'core.bots.list'
+            ? { bots: [{ botId: APP_ADVISOR_BOT_ID }] }
+            : { bot: { botId: APP_ADVISOR_BOT_ID } },
+        );
+        expect(fixture.diskChanges()).toEqual({ renames: 0, unlinks: 0 });
+        expect(fixture.writeCount()).toBe(0);
+
+        const createMetadata = meta(`recover-after-${operation}`);
+        await runtime.instruction(
+          'core.bots.create',
+          { name: 'Recovered Bot', _meta: createMetadata },
+          { caller: both, metadata: createMetadata },
+        );
+        expect(fixture.diskChanges()).toEqual({ renames: 1, unlinks: 1 });
+        expect(fixture.writeCount()).toBe(1);
+      } finally {
+        await runtime.shutdown();
+      }
+    },
+  );
+
+  it.each([
+    ['a saved registry', 'saved', 'loaded'],
+    ['a missing registry', 'missing', 'healthy-absent'],
+    ['a newer registry', 'newer', 'unsupported'],
+  ] as const)(
+    'reports %s as %s after a failed writer load and a successful read',
+    async (_label, disk, expectedStatus): Promise<void> => {
+      const fixture = createFixture(
+        { enabled: true },
+        disk === 'newer'
+          ? { contents: '{"version": 999}', temporaryFiles: [] }
+          : undefined,
+      );
+      const both = caller([BOT_GRANTS.read, BOT_GRANTS.write]);
+      if (disk === 'saved') {
+        const seedRuntime = createDesktopRuntime({ botsHost: fixture.host });
+        const createMetadata = meta('seed-before-transient-read');
+        try {
+          await seedRuntime.instruction(
+            'core.bots.create',
+            { name: 'Saved Bot', _meta: createMetadata },
+            { caller: both, metadata: createMetadata },
+          );
+        } finally {
+          await seedRuntime.shutdown();
+        }
+      }
+      const runtime = createDesktopRuntime({
+        botsHost: fixture.createHost(),
+      });
+      const store = fixture.latestStore();
+      try {
+        // A writer load (the memory policy's load-state read) hits a
+        // transient non-ENOENT error and leaves the registry for a retry.
+        fixture.failNextRead('EIO');
+        await expect(
+          readBotRegistryLoadState(store, APP_ADVISOR_BOT_ID),
+        ).resolves.toEqual({ status: 'unreadable', record: null });
+
+        // A read-only load (core.bots.list) then reads the file.
+        await runtime.query(
+          'core.bots.list',
+          {},
+          { caller: caller([BOT_GRANTS.read]) },
+        );
+
+        const read = await readBotRegistryLoadState(store, APP_ADVISOR_BOT_ID);
+        expect(read.status).toBe(expectedStatus);
+        expect(read.record?.botId).toBe(
+          expectedStatus === 'unsupported' ? undefined : APP_ADVISOR_BOT_ID,
+        );
+      } finally {
+        await runtime.shutdown();
+      }
+    },
+  );
+
   it('maps unknown host failures to a content-free storage failure', async (): Promise<void> => {
     const fixture = createFixture({ enabled: true });
     const brokenHost: CoreBotsHost = {
@@ -485,6 +794,7 @@ describe('core.bots on the desktop dispatcher (BOTS-02)', () => {
         readVisibleBots: (): Promise<BotRecord[]> =>
           Promise.reject(new Error('private registry path')),
       },
+      postCreate: fixture.host.postCreate,
     };
     const runtime = createDesktopRuntime({ botsHost: brokenHost });
     try {
@@ -502,6 +812,282 @@ describe('core.bots on the desktop dispatcher (BOTS-02)', () => {
           details: { reason: 'storage_failed' },
         },
       });
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+});
+
+describe('core.bots.placement.* on the desktop dispatcher (BOTS-08)', () => {
+  it('needs core.bots.placement.write, and that grant reaches only placement', async (): Promise<void> => {
+    const fixture = createFixture({ enabled: true });
+    const runtime = createDesktopRuntime({ botsHost: fixture.host });
+    const generic = caller([BOT_GRANTS.read, BOT_GRANTS.write]);
+    const placement = caller([BOT_GRANTS.read, BOT_GRANTS.placementWrite]);
+    try {
+      const created = await runtime.instruction(
+        'core.bots.create',
+        { name: 'Release', _meta: meta('grant-create') },
+        { caller: generic, metadata: meta('grant-create') },
+      );
+      const writes = fixture.writeCount();
+      await expect(
+        runtime.instruction(
+          'core.bots.placement.update',
+          {
+            botId: created.bot.botId,
+            expectedRevision: created.bot.revision,
+            patch: { pinnedToTop: true },
+            _meta: meta('grant-denied-update'),
+          },
+          { caller: generic, metadata: meta('grant-denied-update') },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      await expect(
+        runtime.instruction(
+          'core.bots.placement.pins.set',
+          {
+            botId: created.bot.botId,
+            expectedRevision: created.bot.revision,
+            projectIds: [PROJECT_ID],
+            _meta: meta('grant-denied-pins'),
+          },
+          { caller: generic, metadata: meta('grant-denied-pins') },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      // The placement grant reaches none of the generic registry writes.
+      await expect(
+        runtime.instruction(
+          'core.bots.update',
+          {
+            botId: created.bot.botId,
+            expectedRevision: created.bot.revision,
+            patch: { name: 'Renamed' },
+            _meta: meta('placement-generic-update'),
+          },
+          { caller: placement, metadata: meta('placement-generic-update') },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      await expect(
+        runtime.instruction(
+          'core.bots.pins.set',
+          {
+            botId: created.bot.botId,
+            expectedRevision: created.bot.revision,
+            projectIds: [PROJECT_ID],
+            _meta: meta('placement-generic-pins'),
+          },
+          { caller: placement, metadata: meta('placement-generic-pins') },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      await expect(
+        runtime.instruction(
+          'core.bots.delete',
+          {
+            botId: created.bot.botId,
+            expectedRevision: created.bot.revision,
+            _meta: meta('placement-generic-delete'),
+          },
+          { caller: placement, metadata: meta('placement-generic-delete') },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      // A placement patch cannot name an identity field.
+      await expect(
+        runtime.instruction(
+          'core.bots.placement.update',
+          {
+            botId: created.bot.botId,
+            expectedRevision: created.bot.revision,
+            patch: { name: 'Renamed' },
+            _meta: meta('placement-identity'),
+          } as never,
+          { caller: placement, metadata: meta('placement-identity') },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+      expect(fixture.writeCount()).toBe(writes);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it('persists Pin to top, Hide from sidebar and pins, and each round-trips after a restart', async (): Promise<void> => {
+    const fixture = createFixture({ enabled: true });
+    const runtime = createDesktopRuntime({ botsHost: fixture.host });
+    const generic = caller([BOT_GRANTS.read, BOT_GRANTS.write]);
+    const placement = caller([BOT_GRANTS.read, BOT_GRANTS.placementWrite]);
+    try {
+      const created = await runtime.instruction(
+        'core.bots.create',
+        { name: 'Triage', _meta: meta('round-create') },
+        { caller: generic, metadata: meta('round-create') },
+      );
+      const primaryChatId = created.bot.primaryChatId;
+      const seated = await runtime.instruction(
+        'core.bots.placement.update',
+        {
+          botId: created.bot.botId,
+          expectedRevision: created.bot.revision,
+          patch: { pinnedToTop: true },
+          _meta: meta('round-seat'),
+        },
+        { caller: placement, metadata: meta('round-seat') },
+      );
+      expect(seated.bot).toMatchObject({
+        pinnedToTop: true,
+        showInSidebar: true,
+        revision: created.bot.revision + 1,
+      });
+      // Hide from sidebar hides the row only: the Bot and its Primary chat stay.
+      const hidden = await runtime.instruction(
+        'core.bots.placement.update',
+        {
+          botId: created.bot.botId,
+          expectedRevision: seated.bot.revision,
+          patch: { showInSidebar: false },
+          _meta: meta('round-hide'),
+        },
+        { caller: placement, metadata: meta('round-hide') },
+      );
+      expect(hidden.bot).toMatchObject({
+        showInSidebar: false,
+        deletedAt: null,
+        primaryChatId,
+        name: 'Triage',
+      });
+      const pinned = await runtime.instruction(
+        'core.bots.placement.pins.set',
+        {
+          botId: created.bot.botId,
+          expectedRevision: hidden.bot.revision,
+          projectIds: [PROJECT_ID],
+          _meta: meta('round-pins'),
+        },
+        { caller: placement, metadata: meta('round-pins') },
+      );
+      expect(pinned.bot.pins.map((pin) => pin.projectId)).toEqual([PROJECT_ID]);
+      // A stale revision is refused and writes nothing.
+      const writes = fixture.writeCount();
+      await expect(
+        runtime.instruction(
+          'core.bots.placement.update',
+          {
+            botId: created.bot.botId,
+            expectedRevision: hidden.bot.revision,
+            patch: { showInSidebar: true },
+            _meta: meta('round-stale'),
+          },
+          { caller: placement, metadata: meta('round-stale') },
+        ),
+      ).rejects.toMatchObject({
+        payload: { details: { reason: 'revision_conflict' } },
+      });
+      // The same key replays the first outcome without a second write.
+      const replay = await runtime.instruction(
+        'core.bots.placement.pins.set',
+        {
+          botId: created.bot.botId,
+          expectedRevision: hidden.bot.revision,
+          projectIds: [PROJECT_ID],
+          _meta: meta('round-pins'),
+        },
+        { caller: placement, metadata: meta('round-pins') },
+      );
+      expect(replay.bot.revision).toBe(pinned.bot.revision);
+      expect(fixture.writeCount()).toBe(writes);
+    } finally {
+      await runtime.shutdown();
+    }
+
+    const restarted = createDesktopRuntime({ botsHost: fixture.createHost() });
+    try {
+      const list = await restarted.query(
+        'core.bots.list',
+        {},
+        { caller: caller([BOT_GRANTS.read]) },
+      );
+      const stored = list.bots.find((bot) => bot.name === 'Triage');
+      expect(stored).toMatchObject({
+        pinnedToTop: true,
+        showInSidebar: false,
+        deletedAt: null,
+      });
+      expect(stored?.pins.map((pin) => pin.projectId)).toEqual([PROJECT_ID]);
+    } finally {
+      await restarted.shutdown();
+    }
+  });
+
+  it('keeps one idempotency key from replaying across operations', async (): Promise<void> => {
+    const fixture = createFixture({ enabled: true });
+    const runtime = createDesktopRuntime({ botsHost: fixture.host });
+    const all = caller([
+      BOT_GRANTS.read,
+      BOT_GRANTS.write,
+      BOT_GRANTS.placementWrite,
+    ]);
+    try {
+      const created = await runtime.instruction(
+        'core.bots.create',
+        { name: 'Scoped', _meta: meta('scoped-create') },
+        { caller: all, metadata: meta('scoped-create') },
+      );
+      const generic = await runtime.instruction(
+        'core.bots.update',
+        {
+          botId: created.bot.botId,
+          expectedRevision: created.bot.revision,
+          patch: { pinnedToTop: true },
+          _meta: meta('shared-key'),
+        },
+        { caller: all, metadata: meta('shared-key') },
+      );
+      // The same key and parameters on the placement operation are a new
+      // write, refused as stale, never the generic update's replay.
+      await expect(
+        runtime.instruction(
+          'core.bots.placement.update',
+          {
+            botId: created.bot.botId,
+            expectedRevision: created.bot.revision,
+            patch: { pinnedToTop: true },
+            _meta: meta('shared-key'),
+          },
+          { caller: all, metadata: meta('shared-key') },
+        ),
+      ).rejects.toMatchObject({
+        payload: { details: { reason: 'revision_conflict' } },
+      });
+      expect(generic.bot.pinnedToTop).toBe(true);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it('refuses placement writes while Bots are off', async (): Promise<void> => {
+    const fixture = createFixture({ enabled: false });
+    const runtime = createDesktopRuntime({ botsHost: fixture.host });
+    try {
+      await expect(
+        runtime.instruction(
+          'core.bots.placement.update',
+          {
+            botId: APP_ADVISOR_BOT_ID,
+            expectedRevision: 0,
+            patch: { showInSidebar: false },
+            _meta: meta('off-hide'),
+          },
+          {
+            caller: caller([BOT_GRANTS.placementWrite]),
+            metadata: meta('off-hide'),
+          },
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'capability_unavailable',
+          details: { reason: 'experiment_off' },
+        },
+      });
+      expect(fixture.writeCount()).toBe(0);
     } finally {
       await runtime.shutdown();
     }

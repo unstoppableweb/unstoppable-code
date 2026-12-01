@@ -58,9 +58,12 @@ export function useConfigurationComposerDefaults(
   useEffect(() => {
     if (context.kind !== 'advisor') return;
     let active = true;
+    // The runtime view: a draft seeded before the model defaults load starts
+    // on the model new chats use, not a saved one this computer replaces
+    // (CAN-8111).
     const refreshPreferences = (): void => {
       void window.api
-        .loadPreferences({ view: 'persisted' })
+        .loadPreferences()
         .then((preferences) => {
           if (active) setAdvisorPreferences(preferences);
         })

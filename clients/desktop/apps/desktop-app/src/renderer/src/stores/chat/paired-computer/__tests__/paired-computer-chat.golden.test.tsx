@@ -1,10 +1,70 @@
 /** @jest-environment jsdom */
 import '../../../../cloud-chats/__tests__/jsdom-globals';
+import type * as ReactModule from 'react';
+
+// CAN-8042: WorktreePart renders here with its heavy children stubbed; the
+// aux window host records its own mounts, so a remount shows.
+const mockAuxLifecycle: string[] = [];
+jest.mock('@/components/panels/AuxPanelWindow', () => ({
+  AuxPanelWindow: ({
+    record,
+  }: {
+    readonly record: { readonly auxWindowId: string };
+  }): null => {
+    const { useEffect } = jest.requireActual<typeof ReactModule>('react');
+    useEffect(() => {
+      mockAuxLifecycle.push(`mount ${record.auxWindowId}`);
+      return (): void => {
+        mockAuxLifecycle.push(`unmount ${record.auxWindowId}`);
+      };
+    }, [record.auxWindowId]);
+    return null;
+  },
+}));
+jest.mock('@/components/panels/PanelGridSurface', () => ({
+  PanelGridSurface: (): ReturnType<typeof ReactModule.createElement> =>
+    jest
+      .requireActual<typeof ReactModule>('react')
+      .createElement('div', { 'data-testid': 'panel-grid' }),
+}));
+jest.mock('@/components/panels/WorktreeTopBar', () => ({
+  WorktreeTopBar: (): null => null,
+}));
+jest.mock('@/components/github/WorktreeGitActionError', () => ({
+  WorktreeGitActionError: (): null => null,
+}));
+jest.mock('@/components/shared-containers/ForkedContainerNotice', () => ({
+  ForkedContainerNotice: (): null => null,
+}));
+jest.mock('@/components/panels/useWorktreeScriptActions', () => ({
+  useWorktreeScriptActions: (): readonly never[] => [],
+}));
+// The openers the hidden panels' commands reach (CAN-7769): recorded here,
+// so each case can tell whether a shortcut or palette entry got there.
+jest.mock('@/lib/terminalSpawnRequests', () => ({
+  requestTerminalSpawn: jest.fn(),
+}));
+jest.mock('@/lib/panels/terminal-panel-activation', () => ({
+  ensureTerminalPanelVisible: jest.fn(() => null),
+}));
+jest.mock('@/lib/browserUrlFocus', () => ({
+  requestBrowserUrlFocus: jest.fn(),
+}));
+jest.mock('@/components/pr-picker/openCurrentPr', () => ({
+  openCurrentWorktreePr: jest.fn(() => ({ kind: 'no-prs' })),
+}));
+jest.mock('@/lib/remote-control/in-app-browser-availability', () => ({
+  ...jest.requireActual<object>(
+    '@/lib/remote-control/in-app-browser-availability',
+  ),
+  isInAppBrowserAvailable: (): boolean => true,
+}));
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { CanopyClientProvider } from '@canopy/app-state/CanopyClientProvider';
 import { RemoteControlModelPicker } from '@canopy/ui-app';
 import {
@@ -19,11 +79,14 @@ import type {
   ApprovalRequestEvent,
   CanopyApi,
   ChatCommandEnvelope,
+  ChatCommandOutcome,
+  ChatCommandResult,
   ChatEvent,
   ChatQueueUpdatedEvent,
   ChatStateChangedEvent,
   ChatStateSnapshot,
   ModelRegistrySnapshot,
+  OsNotificationClickEvent,
   PairedComputerLocalProjectFacts,
   PairedComputerState,
   PairedComputerUpdate,
@@ -31,11 +94,47 @@ import type {
   PersistedChatMessage,
   PreferencesLoadResult,
 } from '@canopy/desktop-shared/types';
+import { NotificationsPanel } from '@/components/overview/NotificationsPanel';
+import { ToastContainer } from '@/components/shared/ToastContainer';
+import { ensureWorktreePanelLayout } from '@/lib/panels/persistence-bridge';
+import { usePanelLayoutStore } from '@/stores/panelLayoutStore';
+import {
+  resetToastStack,
+  toastStack,
+  useToastStore,
+} from '@/stores/toastStore';
 import {
   createDesktopCanopyClient,
   createDesktopCapabilities,
+  ipcCanopyClient,
 } from '@/client/ipc-canopy-client';
-import { ChatStateRecoveryBanner } from '@/components/chat/ChatStateRecoveryBanner';
+import type { PanelKind } from '@canopy/protocol/panels';
+import { PanelSurfacePicker } from '@/components/panels/SidePanelEmptyState';
+import type { CommandId } from '@/lib/keyboardShortcuts';
+import { requestTerminalSpawn } from '@/lib/terminalSpawnRequests';
+import { requestBrowserUrlFocus } from '@/lib/browserUrlFocus';
+import { openCurrentWorktreePr } from '@/components/pr-picker/openCurrentPr';
+import { buildBaseCommands } from '@/components/command-palette/paletteCommands';
+import { handleGlobalShortcutKeyDown } from '@/hooks/useGlobalShortcuts';
+import { runNewTabShortcut } from '@/lib/newTabShortcut';
+import { listAddablePanels } from '@/lib/panels/registry';
+import {
+  isPairedComputerTask,
+  PAIRED_COMPUTER_BLOCKED_COMMANDS,
+  PAIRED_COMPUTER_COMMAND_UNAVAILABLE_MESSAGE,
+  PAIRED_COMPUTER_FEATURES,
+  PAIRED_COMPUTER_HIDDEN_PANEL_KINDS,
+} from '@/lib/panels/paired-computer-support';
+import {
+  ensureScopePanelRules,
+  removeScopeUnavailablePanels,
+} from '@/lib/panels/scope-panel-kinds';
+import { ChatStateNotices } from '@/components/chat/ChatStateNotices';
+import { saveChatPluginSelections } from '@/lib/chatPluginSelectionSave';
+import {
+  pairedModelWriteInFlight,
+  pairedPickerAutoOption,
+} from '@/components/chat/paired-model-picker';
 import { ChatBlockRenderer } from '@/components/chat/ChatBlockRenderer';
 import { AuthRecoveryCard } from '@/components/chat/AuthRecoveryCard';
 import { MessageImages } from '@/components/chat/MessageImages';
@@ -103,17 +202,83 @@ import { isTurnDiffEventData } from '../../turn-diffs';
 import { hasPairedComputerTarget } from '../../../../../../shared/paired-computer-target';
 import { useActivityStore } from '@/stores/activityStore';
 import { setChatInterestRedeclareHandler } from '@/lib/chat-interest/redeclare';
-import { pairedComputerScopeCapabilities } from '@/lib/paired-computer-scope-capabilities';
+import {
+  announcedPairedComputerScopeOptions,
+  pairedComputerScopeCapabilities,
+} from '@/lib/paired-computer-scope-capabilities';
 import { resolveTurnFileLocations } from '@/lib/turn-file-locations';
 import { canTransferChatSession } from '@/lib/session-transfer-eligibility';
-import { refreshOneWindowSwitch } from '@/stores/oneWindowStore';
+import {
+  canOpenPairedComputerTask,
+  refreshOneWindowSwitch,
+} from '@/stores/oneWindowStore';
 import {
   defaultRemoteControlState,
   useRemoteControlStore,
 } from '@/stores/remoteControlStore';
-import { useChatStore } from '@/stores/chatStore';
+import { initializeVisibleContextSync, useChatStore } from '@/stores/chatStore';
+import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
+import {
+  isWorktreeKeyVisible,
+  refreshInAppNotificationPrefs,
+  refreshOsNotificationPrefs,
+} from '@/lib/osNotifications';
+import {
+  getChatToastAttribution,
+  showUnreadChatToast,
+} from '@/stores/chat/notifications';
+import {
+  getRecordedUnreadChatAgentResponsePreview,
+  recordUnreadChatAgentResponsePreview,
+} from '@/stores/chat/unread-previews';
+import {
+  CHAT_DRAFT_WRITE_DELAY_MS,
+  purgeStoredPairedChatDrafts,
+  readChatDraft,
+  writeChatDraft,
+} from '@/lib/chatDraftStorage';
+import { webCorePanelLayouts } from '@/lib/panels/panel-layout-storage';
+import {
+  ACTIVITY_CARD_OPEN_STORAGE_KEY,
+  useActivityCardStore,
+} from '@/stores/activityCardStore';
+import {
+  advancePairedDeviceReadFence,
+  isPairedAccountUnconfirmed,
+  setPairedAccountUnconfirmed,
+  waitForPairedAccountSettled,
+} from '@/stores/chat/paired-computer/account-generation';
+import type { Descendant } from 'slate';
+import {
+  announceCanopyCloudAccountChanged,
+  followMainProcessAccountChanges,
+} from '@/lib/canopyCloudAccountChange';
+import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import { openInWorkspaceContext } from '@/lib/contextScope';
+import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
+import { useNavigationStore } from '@/stores/navigationStore';
+import {
+  initNavigationHistoryTracking,
+  useNavigationHistoryStore,
+} from '@/stores/navigationHistoryStore';
+import { canNavigateToWorktreeFromSidebarItems } from '@/lib/worktreeNavigation';
+import { activeChatSelection } from '../../active-chat-selection';
+import { PairedWorktreeTopBar } from '@/paired-computers/PairedWorktreeTopBar';
+import { WorktreePart } from '@/components/panels/WorktreePart';
+import { usePanelWindowsStore } from '@/stores/panelWindowsStore';
+import { pairedSidebarStore } from '@/paired-computers/paired-computers-sidebar-store';
+import {
+  REPLAY_BLOCK_CLASS,
+  REPLAY_MASK_CLASS,
+} from '@canopy/ui-shared/lib/replay-privacy';
+import { getChatPanelSyncOwnerKeys } from '@/lib/panels/chat-panel-sync';
+import { useBrowserStore } from '@/stores/browserStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { chatBackendFor, isCapabilityUnavailable } from '../../backend';
+import { preserveRendererOnlyTabFields } from '../../canonical-changes';
+import type { ChatTab } from '../../types';
 import {
   clearPairedComputerConnectionState,
   publishPairedComputerConnectionState,
@@ -131,7 +296,14 @@ import { createPairedComputerChatBackendCore } from '../paired-computer-chat-bac
 import {
   closePairedComputerChats,
   declarePairedComputerChatInterest,
+  changePairedComputerChatModel,
+  dispatchPairedSend,
+  dispatchPairedStop,
+  pairedComputerChatBackend,
+  setPairedComputerChatModelSelectionMode,
 } from '../index';
+import { mintFenceTokenFor } from '../dispatch-fence';
+import type { PairedFenceToken } from '../account-generation';
 
 const MAC = 'Mb8kQz3Vh2xN0pRt5LwY7a';
 const LINUX = 'Lx4_Tn9-Wd2Kc7Hs1Qe6Zb';
@@ -187,6 +359,9 @@ function makeFakePairedComputersApi(options?: {
   const initialState = options?.initialState ?? CONNECTED_FULL;
 
   const api: PairedComputersApi = {
+    // The chat backend never updates a computer (CAN-7770).
+    update: (): Promise<void> =>
+      Promise.reject(new Error('Not used by the chat backend.')),
     hold: (
       deviceId: string,
     ): Promise<{ holdId: string; state: PairedComputerState }> => {
@@ -408,6 +583,18 @@ async function setOneWindowSwitchForTest(
     } as PreferencesLoadResult);
   const api = {
     loadPreferences,
+    // Test setup: a signed-in account, so paired chats have the account
+    // baseline a real window reads before it opens any.
+    loadCanopyCloudAccount: (): Promise<unknown> =>
+      Promise.resolve({
+        read: 'ok',
+        hasApiKey: true,
+        account: {
+          id: 'acct-1',
+          email: 'acct-1@example.test',
+          isGuest: false,
+        },
+      }),
     onPreferencesSynced: () => noopUnsub,
     onPreferencesChanged: () => noopUnsub,
     pairedComputers: currentPairedComputersApi,
@@ -479,6 +666,13 @@ async function setOneWindowSwitchForTest(
     writable: true,
   });
   await refreshOneWindowSwitch();
+}
+
+/** The fence token a person's Send or Stop on this paired task would mint. */
+function fenceFor(projectId: string): PairedFenceToken {
+  const fence = mintFenceTokenFor(projectId);
+  if (fence === undefined) throw new Error(`${projectId} is not a paired id`);
+  return fence;
 }
 
 describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
@@ -619,7 +813,7 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
     expect(defaultMode).toBe('auto');
 
     // Exact Stop when idle does not invoke chat:cancel.
-    const idleCancel = await core.backend.chat.cancel({
+    const idleCancel = await core.dispatch.cancel(fenceFor(qMac('proj-1')), {
       projectId: qMac('proj-1'),
       worktreeId: qMac('wt-1'),
       chatId: qMac('chat-1'),
@@ -628,13 +822,16 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
     expect(lastCancelPayload).toBeUndefined();
 
     // Send text-only message via chat.send_message.
-    const sendResult = await core.backend.chat.sendMessage({
-      projectId: qMac('proj-1'),
-      worktreeId: qMac('wt-1'),
-      chatId: qMac('chat-1'),
-      text: 'Run the test suite',
-      userMessageId: 'user-msg-1',
-    });
+    const sendResult = await core.dispatch.sendMessage(
+      fenceFor(qMac('proj-1')),
+      {
+        projectId: qMac('proj-1'),
+        worktreeId: qMac('wt-1'),
+        chatId: qMac('chat-1'),
+        text: 'Run the test suite',
+        userMessageId: 'user-msg-1',
+      },
+    );
     expect(sendResult).toEqual({});
     expect(lastCommandEnvelope).toMatchObject({
       schemaVersion: 1,
@@ -698,7 +895,7 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
 
     // Sending a second message while running queues on the paired computer
     // without clobbering the active turn's userMessageId for exact Stop.
-    await core.backend.chat.sendMessage({
+    await core.dispatch.sendMessage(fenceFor(qMac('proj-1')), {
       projectId: qMac('proj-1'),
       worktreeId: qMac('wt-1'),
       chatId: qMac('chat-1'),
@@ -727,7 +924,7 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
     expect(queueEvents[0]?.chatId).toBe(qMac('chat-1'));
 
     // Exact Stop targets the running turn ('user-msg-1'), NOT the queued follow-up ('user-msg-2').
-    const cancelResult = await core.backend.chat.cancel({
+    const cancelResult = await core.dispatch.cancel(fenceFor(qMac('proj-1')), {
       projectId: qMac('proj-1'),
       worktreeId: qMac('wt-1'),
       chatId: qMac('chat-1'),
@@ -828,7 +1025,7 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
     const root: Root = createRoot(container);
     act(() => {
       root.render(
-        createElement(ChatStateRecoveryBanner, {
+        createElement(ChatStateNotices, {
           projectId: qMac('proj-1'),
           worktreeId: qMac('wt-1'),
         }),
@@ -873,7 +1070,7 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
 
     act(() => {
       root.render(
-        createElement(ChatStateRecoveryBanner, {
+        createElement(ChatStateNotices, {
           projectId: qMac('proj-1'),
           worktreeId: qMac('wt-1'),
         }),
@@ -954,7 +1151,7 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
           },
         }),
       () =>
-        core.backend.chat.sendMessage({
+        core.dispatch.sendMessage(fenceFor(target.projectId), {
           ...target,
           text: 'with attachment',
           userMessageId: 'user-attach-1',
@@ -1595,7 +1792,7 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
       }),
     );
     await staleSnapshotPromise;
-    await stopCore.backend.chat.cancel({
+    await stopCore.dispatch.cancel(fenceFor(qMac('proj-1')), {
       projectId: qMac('proj-1'),
       worktreeId: qMac('wt-1'),
       chatId: qMac('chat-1'),
@@ -1839,13 +2036,17 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
     });
 
     // 1. Sending to a paired Claude tab with host claudeTerminal metadata never calls local claudeTerminal.getState.
-    await useChatStore
-      .getState()
-      .sendMessage('Hello remote Claude', undefined, {
+    await useChatStore.getState().sendMessage(
+      'Hello remote Claude',
+      undefined,
+      {
         projectId: qMac('proj-1'),
         worktreeId: qMac('wt-1'),
         chatId: qMac('chat-1'),
-      });
+      },
+      undefined,
+      { pairedFence: fenceFor(qMac('proj-1')) },
+    );
     expect(localClaudeTerminalCalls).toEqual([]);
     expect(sentCommands).toHaveLength(1);
     expect(sentCommands[0]).toMatchObject({
@@ -3061,22 +3262,18 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
 
     // Send and Stop both work again after recovery.
     const recoveredBackend = chatBackendFor({ projectId: qMac('proj-rc') });
-    const sendResult = await recoveredBackend.chat.command({
-      schemaVersion: 1,
-      commandId: 'cmd-after-rc-return',
+    expect(recoveredBackend).toBeDefined();
+    const sendResult = await dispatchPairedSend(fenceFor(qMac('proj-rc')), {
       projectId: qMac('proj-rc'),
       worktreeId: qMac('wt-rc'),
-      command: {
-        type: 'chat.send_message',
-        chatId: qMac('chat-1'),
-        userMessageId: 'user-msg-after-return',
-        text: 'Back online',
-      },
+      chatId: qMac('chat-1'),
+      userMessageId: 'user-msg-after-return',
+      text: 'Back online',
     });
-    expect(sendResult.outcome).toBe('applied');
+    expect(sendResult).toEqual({});
     expect(sendCount).toBe(1);
 
-    const stopResult = await recoveredBackend.chat.cancel({
+    const stopResult = await dispatchPairedStop(fenceFor(qMac('proj-rc')), {
       projectId: qMac('proj-rc'),
       worktreeId: qMac('wt-rc'),
       chatId: qMac('chat-1'),
@@ -6638,5 +6835,6153 @@ describe('Paired-computer chat backend & UI gating (CAN-7767)', () => {
       openBillingSpy.mockRestore();
       window.api = prevApi;
     }
+  });
+});
+
+describe("Opening a paired computer's task in the main window (CAN-8042)", () => {
+  const localCallsWithPairedIds: string[] = [];
+  const localCalls: { readonly path: string; readonly args: unknown[] }[] = [];
+
+  // Every member of the local bridge records its calls, and any call that
+  // names a paired computer's id: none may, besides `pairedComputers`.
+  function guardLocalBridge(extra: Record<string, unknown>): void {
+    const wrap = <T extends object>(target: T, path: string): T =>
+      new Proxy(target, {
+        get(object, key, receiver): unknown {
+          const value: unknown = Reflect.get(object, key, receiver);
+          if (typeof key !== 'string') return value;
+          if (path === '' && key === 'pairedComputers') return value;
+          if (typeof value === 'function') {
+            return (...args: unknown[]): unknown => {
+              localCalls.push({ path: `${path}${key}`, args });
+              if (
+                hasPairedComputerTarget(args) ||
+                (JSON.stringify(args) ?? '').includes('computer-')
+              )
+                localCallsWithPairedIds.push(`${path}${key}`);
+              return Reflect.apply(value, object, args);
+            };
+          }
+          if (typeof value === 'object' && value !== null)
+            return wrap(value, `${path}${key}.`);
+          return value;
+        },
+      });
+    const base = window.api as unknown as Record<string, unknown>;
+    Object.defineProperty(window, 'api', {
+      value: wrap({ ...base, ...extra }, ''),
+      configurable: true,
+      writable: true,
+    });
+  }
+
+  const resolved = (): Promise<undefined> => Promise.resolve(undefined);
+  const hostBridge = {
+    savePreferences: resolved,
+    github: {
+      setForegroundWorktree: resolved,
+      requestFastRefresh: resolved,
+    },
+  };
+
+  function pairedFake(): FakePairedComputersApi {
+    return makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'chat:get-state') return makeWireSnapshot();
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        return undefined;
+      },
+    });
+  }
+
+  // The computer is paired with this one: only then does its task open.
+  const MAC_HOST = {
+    deviceId: MAC,
+    name: 'Mac',
+    platform: 'darwin' as const,
+    pairedAt: '2026-11-26T00:00:00.000Z',
+    online: true,
+    connection: 'connected' as const,
+    error: null,
+    ended: false,
+    update: null,
+  };
+  const pairedWithMac = {
+    ...defaultRemoteControlState(),
+    available: true,
+    signedIn: true,
+    relayStatus: 'connected' as const,
+    hosts: [MAC_HOST],
+  };
+  beforeEach(() => {
+    useRemoteControlStore.setState({ hydrated: true, state: pairedWithMac });
+    setPairedAccountUnconfirmed(false);
+  });
+
+  async function settle(done: () => boolean): Promise<void> {
+    for (let attempt = 0; attempt < 40 && !done(); attempt += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+    }
+    if (!done()) throw new Error('settle: the condition never held');
+  }
+
+  afterEach(async () => {
+    setPairedAccountUnconfirmed(false);
+    useChatStore.setState({
+      selectedWorktree: null,
+      pairedChatSelection: null,
+    });
+    useChatStore
+      .getState()
+      .releaseChatScopeRevisioned(qMac('proj-1'), qMac('wt-1'));
+    closePairedComputerChats();
+    clearPairedComputerConnectionState();
+    clearPairedComputerModelCatalog();
+    localCallsWithPairedIds.length = 0;
+    localCalls.length = 0;
+    localChatGetStateCalls.length = 0;
+    useRemoteControlStore.setState({
+      hydrated: false,
+      state: defaultRemoteControlState(),
+    });
+    await setOneWindowSwitchForTest(false, undefined);
+    useChatStore.setState({
+      pendingApprovals: {},
+      pendingQuestions: {},
+      worktreeChats: {},
+    });
+  });
+
+  it('opens a paired task as its own selection, never the local one, and closes it when the switch goes off', async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const local = { projectId: 'storefront', worktreeId: 'csv-export' };
+    useChatStore.setState({ selectedWorktree: local });
+
+    // Only a task whose ids are both one paired computer's opens.
+    expect(
+      canNavigateToWorktreeFromSidebarItems(
+        [],
+        qMac('proj-1'),
+        qMac('wt-1'),
+        true,
+      ),
+    ).toBe(true);
+    expect(
+      canNavigateToWorktreeFromSidebarItems(
+        [],
+        qMac('proj-1'),
+        qLinux('wt-1'),
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      canNavigateToWorktreeFromSidebarItems(
+        [],
+        'storefront',
+        qMac('wt-1'),
+        true,
+      ),
+    ).toBe(false);
+    useChatStore.getState().selectWorktree('storefront', qMac('wt-1'));
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qLinux('wt-1'));
+    useChatStore.getState().openPairedChat('storefront', qMac('wt-1'));
+    expect(useChatStore.getState().selectedWorktree).toBe(local);
+    expect(useChatStore.getState().pairedChatSelection).toBeNull();
+
+    // A selection that names a paired task, from any caller, opens it as
+    // the paired chat, read through that computer only.
+    useChatStore.getState().selectWorktree(qMac('proj-1'), qMac('wt-1'));
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await settle(
+      () => useChatStore.getState().worktreeChats[key] !== undefined,
+    );
+    const opened = useChatStore.getState();
+    expect(opened.selectedWorktree).toBeNull();
+    expect(opened.pairedChatSelection).toEqual({
+      projectId: qMac('proj-1'),
+      worktreeId: qMac('wt-1'),
+    });
+    expect(activeChatSelection(opened)).toEqual(opened.pairedChatSelection);
+    expect(opened.worktreeChats[key]?.activeTabId).toBe(qMac('chat-1'));
+    expect(
+      fake.invokes.some(
+        (call) => call.deviceId === MAC && call.channel === 'chat:get-state',
+      ),
+    ).toBe(true);
+    // Leaving the local task told main nothing of the paired one.
+    expect(
+      localCalls.filter((call) => call.path === 'github.setForegroundWorktree'),
+    ).toEqual([
+      {
+        path: 'github.setForegroundWorktree',
+        args: [{ projectId: null, worktreeId: null }],
+      },
+    ]);
+    expect(localChatGetStateCalls).toEqual([]);
+    expect(localCallsWithPairedIds).toEqual([]);
+
+    // Selecting a local task closes it.
+    useChatStore.getState().selectWorktree(local.projectId, local.worktreeId, {
+      deferTabLoad: true,
+    });
+    expect(useChatStore.getState().pairedChatSelection).toBeNull();
+
+    // Turning the switch off closes an open one, and nothing opens while
+    // it is off.
+    useChatStore.setState({ selectedWorktree: null });
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    expect(useChatStore.getState().pairedChatSelection).not.toBeNull();
+    await act(async () => {
+      await setOneWindowSwitchForTest(false, fake.api);
+    });
+    expect(useChatStore.getState().pairedChatSelection).toBeNull();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    expect(useChatStore.getState().pairedChatSelection).toBeNull();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('keeps a local task on its own path: sends and queue edits without a target reach this computer with its ids', async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    const localSends: unknown[] = [];
+    const editLocks: unknown[] = [];
+    const unsubscribe = (): (() => void) => (): void => undefined;
+    const base = window.api as unknown as {
+      readonly chat: Record<string, unknown>;
+    };
+    guardLocalBridge({
+      ...hostBridge,
+      claudeTerminal: { getState: (): Promise<null> => Promise.resolve(null) },
+      chat: {
+        ...base.chat,
+        getState: (): Promise<ChatStateSnapshot> =>
+          Promise.resolve(makeWireSnapshot()),
+        onStateChanged: unsubscribe,
+        onChatEvent: unsubscribe,
+        onChatQueueUpdated: unsubscribe,
+        sendMessage: (request: unknown): Promise<object> => {
+          localSends.push(request);
+          return Promise.resolve({});
+        },
+        setQueuedMessageEditLock: (request: unknown): Promise<void> => {
+          editLocks.push(request);
+          return Promise.resolve();
+        },
+      },
+    });
+    // A paired chat opened and closed before leaves nothing behind.
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    const local = { projectId: 'proj-1', worktreeId: 'wt-1' };
+    await useChatStore
+      .getState()
+      .hydrateChatScopeRevisioned(local.projectId, local.worktreeId);
+    useChatStore.setState({
+      selectedWorktree: local,
+      pairedChatSelection: null,
+    });
+    expect(activeChatSelection(useChatStore.getState())).toBe(local);
+
+    await useChatStore.getState().sendMessage('Hello local');
+    expect(localSends).toEqual([
+      expect.objectContaining({
+        projectId: 'proj-1',
+        worktreeId: 'wt-1',
+        chatId: 'chat-1',
+      }),
+    ]);
+    expect(JSON.stringify(localSends)).toContain('Hello local');
+
+    const key = 'proj-1/wt-1';
+    useChatStore.setState((state) => {
+      const chats = state.worktreeChats[key];
+      if (!chats) return state;
+      return {
+        worktreeChats: {
+          ...state.worktreeChats,
+          [key]: {
+            ...chats,
+            tabs: chats.tabs.map((tab) => ({
+              ...tab,
+              status: 'streaming' as const,
+              queuedMessages: [
+                { id: 'q-1', text: 'Later', hostQueueEntryId: 'entry-1' },
+              ],
+            })),
+          },
+        },
+      };
+    });
+    await useChatStore.getState().setEditingQueuedMessage(0);
+    expect(editLocks).toEqual([
+      {
+        projectId: 'proj-1',
+        worktreeId: 'wt-1',
+        chatId: 'chat-1',
+        entryId: 'entry-1',
+        locked: true,
+      },
+    ]);
+    expect(
+      fake.invokes.filter(
+        (call) =>
+          call.channel === 'chat:command' ||
+          call.channel === 'chat:queue-edit-lock',
+      ),
+    ).toEqual([]);
+    expect(localCallsWithPairedIds).toEqual([]);
+    useChatStore.getState().releaseChatScopeRevisioned('proj-1', 'wt-1');
+  });
+
+  it("keeps a paired task off this computer's browser state, reconciles its grid, and keeps its names out of session replay", async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge({
+      ...hostBridge,
+      browser: {
+        loadWorktreeState: (): Promise<unknown> =>
+          Promise.resolve({ status: 'missing', state: null }),
+        create: (): Promise<never> =>
+          Promise.reject(new Error('Local browser.create was called')),
+      },
+    });
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await settle(
+      () => useChatStore.getState().worktreeChats[key] !== undefined,
+    );
+    // Its chat tabs reconcile into the grid as the selected task's do.
+    expect(getChatPanelSyncOwnerKeys()).toContain(key);
+    // Main keeps no browser state for it, so the grid's browser restore
+    // asks main nothing.
+    await useBrowserStore
+      .getState()
+      .hydrateWorktree(qMac('proj-1'), qMac('wt-1'));
+    expect(
+      useBrowserStore.getState().openBrowser(qMac('proj-1'), qMac('wt-1')),
+    ).toBeNull();
+    await expect(
+      useBrowserStore.getState().createBrowser(qMac('proj-1'), qMac('wt-1')),
+    ).rejects.toMatchObject({ code: 'capability_unavailable' });
+    expect(localCallsWithPairedIds).toEqual([]);
+
+    // The bar names the branch and the computer, each masked for session
+    // replay on the element that carries its title.
+    pairedSidebarStore.setState({
+      computers: new Map([
+        [
+          MAC,
+          {
+            deviceId: MAC,
+            name: "Sam's Mac",
+            status: 'connected',
+            structure: {
+              workspaces: [],
+              tasks: [
+                {
+                  localId: 'wt-1',
+                  workspaceLocalId: 'proj-1',
+                  branch: 'acme/fix',
+                },
+              ],
+            },
+            live: new Map(),
+            toolApprovals: new Set(),
+            update: null,
+          },
+        ],
+      ]),
+    });
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      act(() => {
+        root.render(
+          createElement(CanopyClientProvider, {
+            client: createDesktopCanopyClient(),
+            children: createElement(PairedWorktreeTopBar, {
+              projectId: qMac('proj-1'),
+              worktreeId: qMac('wt-1'),
+            }),
+          }),
+        );
+      });
+      // The branch is masked; the computer name, which often holds its
+      // owner's name, is blocked.
+      for (const [text, replayClass] of [
+        ['acme/fix', REPLAY_MASK_CLASS],
+        ["Sam's Mac", REPLAY_BLOCK_CLASS],
+      ] as const) {
+        const element = host.querySelector(`[title="${text}"]`);
+        expect(element?.textContent).toBe(text);
+        expect(element?.closest(`.${replayClass}`)).toBe(element);
+      }
+      // So is the computer marker before it, and its tooltip, which opens on
+      // hover in a portal outside the bar.
+      const marker = host.querySelector<HTMLElement>(
+        '[data-testid="paired-worktree-top-computer-marker"]',
+      );
+      expect(marker?.closest(`.${REPLAY_BLOCK_CLASS}`)).not.toBeNull();
+      await act(async () => {
+        marker?.dispatchEvent(
+          new MouseEvent('mouseover', {
+            bubbles: true,
+            relatedTarget: document.body,
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      });
+      const tooltipNames = Array.from(
+        document.body.querySelectorAll('*'),
+      ).filter(
+        (node) =>
+          node.childElementCount === 0 &&
+          node.textContent?.includes("Sam's Mac") === true &&
+          !host.contains(node),
+      );
+      expect(tooltipNames.length).toBeGreaterThan(0);
+      for (const node of tooltipNames)
+        expect(node.closest(`.${REPLAY_BLOCK_CLASS}`)).not.toBeNull();
+    } finally {
+      act(() => {
+        root.unmount();
+      });
+      host.remove();
+      pairedSidebarStore.setState({ computers: new Map() });
+    }
+  });
+
+  it('closes the open paired chat and drops its transcript at sign-out, refuses paired links while the switch is off, and counts the open chat as on screen for notifications', async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const disposeVisible = initializeVisibleContextSync();
+    const signedIn = pairedWithMac;
+    const previousPage = useNavigationStore.getState().activePage;
+    useNavigationStore.setState({ activePage: 'main' });
+    try {
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+      await settle(
+        () => useChatStore.getState().worktreeChats[key] !== undefined,
+      );
+      // A finished turn in the open paired chat is in view, as one in the
+      // selected task is: no OS notification for it.
+      expect(isWorktreeKeyVisible(key)).toBe(true);
+
+      // Signing out leaves nothing of the other computer's chat to show,
+      // Back included.
+      useRemoteControlStore.setState({
+        state: { ...signedIn, signedIn: false, relayStatus: 'stopped' },
+      });
+      expect(useChatStore.getState().pairedChatSelection).toBeNull();
+      expect(useChatStore.getState().worktreeChats[key]).toBeUndefined();
+      expect(isWorktreeKeyVisible(key)).toBe(false);
+
+      // A paired link opens nothing while the one-window switch is off.
+      await setOneWindowSwitchForTest(false, fake.api);
+      expect(
+        canNavigateToWorktreeFromSidebarItems(
+          [],
+          qMac('proj-1'),
+          qMac('wt-1'),
+          true,
+        ),
+      ).toBe(false);
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      useNavigationStore.setState({ activePage: previousPage });
+      disposeVisible();
+      useRemoteControlStore.setState({
+        hydrated: false,
+        state: defaultRemoteControlState(),
+      });
+    }
+  });
+
+  it("drops the open paired chat when another account signs in on the same device, and never reopens an unpaired computer's chat", async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    const open = async (): Promise<void> => {
+      // After a switch, paired tasks open once the new account is read.
+      await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () => useChatStore.getState().worktreeChats[key] !== undefined,
+      );
+      expect(useChatStore.getState().pairedChatSelection).not.toBeNull();
+    };
+
+    // Another account, same sign-in state and device: the cloud account
+    // notice is the only signal.
+    await open();
+    announceCanopyCloudAccountChanged('identity');
+    expect(useChatStore.getState().pairedChatSelection).toBeNull();
+    expect(useChatStore.getState().worktreeChats[key]).toBeUndefined();
+    // A refresh of the same account keeps it open.
+    await open();
+    announceCanopyCloudAccountChanged('same-account-refresh');
+    expect(useChatStore.getState().pairedChatSelection).not.toBeNull();
+
+    // Unpairing drops its chats, and nothing (a link, Back) opens it again.
+    useRemoteControlStore.setState({
+      state: { ...pairedWithMac, hosts: [] },
+    });
+    expect(useChatStore.getState().pairedChatSelection).toBeNull();
+    expect(useChatStore.getState().worktreeChats[key]).toBeUndefined();
+    expect(
+      canNavigateToWorktreeFromSidebarItems(
+        [],
+        qMac('proj-1'),
+        qMac('wt-1'),
+        true,
+      ),
+    ).toBe(false);
+    useChatStore.getState().selectWorktree(qMac('proj-1'), qMac('wt-1'));
+    expect(useChatStore.getState().pairedChatSelection).toBeNull();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it("clears a paired chat's toast, notification history entry and pending OS notification when another account signs in or its computer is unpaired", async () => {
+    const categories = {
+      chat: true,
+      script: true,
+      hook: true,
+      gitCommit: true,
+      gitPush: true,
+      prCreate: true,
+      pipeline: true,
+      terminal: true,
+      runComment: true,
+      activation: true,
+    };
+    refreshInAppNotificationPrefs({ enabled: true, categories });
+    refreshOsNotificationPrefs({
+      enabled: true,
+      skipWhenFocused: false,
+      defaultSound: 'System',
+      categories,
+      categorySounds: {
+        chat: 'Default',
+        script: 'Default',
+        hook: 'Default',
+        gitCommit: 'Default',
+        gitPush: 'Default',
+        prCreate: 'Default',
+        pipeline: 'Default',
+        terminal: 'Default',
+        runComment: 'Default',
+        activation: 'Default',
+      },
+    });
+    const banners: string[] = [];
+    const bannerClicks: ((event: OsNotificationClickEvent) => void)[] = [];
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge({
+      ...hostBridge,
+      showOsNotification: (request: {
+        readonly id: string;
+      }): Promise<{ shown: boolean }> => {
+        banners.push(request.id);
+        return Promise.resolve({ shown: true });
+      },
+      onOsNotificationClicked: (
+        listener: (event: OsNotificationClickEvent) => void,
+      ): (() => void) => {
+        bannerClicks.push(listener);
+        return () => undefined;
+      },
+      onOsNotificationClosed: (): (() => void) => () => undefined,
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(NotificationsPanel, { showAllContexts: true }));
+    });
+    const reply = 'the earlier account reply';
+    const raise = (): void => {
+      // The reply as the chat's events record it for later toasts.
+      recordUnreadChatAgentResponsePreview(
+        qMac('proj-1'),
+        qMac('wt-1'),
+        qMac('chat-1'),
+        {
+          type: 'assistant',
+          message: { content: [{ type: 'text', text: reply }] },
+        },
+      );
+      act(() => {
+        showUnreadChatToast({
+          projectId: qMac('proj-1'),
+          worktreeId: qMac('wt-1'),
+          chatId: qMac('chat-1'),
+          chatTitle: 'Remote chat',
+          reason: 'activity',
+          agentResponsePreview: reply,
+        });
+      });
+    };
+    const shows = (): {
+      readonly stack: boolean;
+      readonly history: boolean;
+      readonly panel: boolean;
+      readonly preview: boolean;
+    } => ({
+      stack: toastStack
+        .getSnapshot()
+        .some((toast) => toast.meta?.chatId === qMac('chat-1')),
+      history: useToastStore
+        .getState()
+        .notifications.some((toast) => toast.meta?.chatId === qMac('chat-1')),
+      panel: container.textContent?.includes(reply) === true,
+      preview:
+        getRecordedUnreadChatAgentResponsePreview(
+          qMac('proj-1'),
+          qMac('wt-1'),
+          qMac('chat-1'),
+        ) !== undefined,
+    });
+    const clickBanners = async (): Promise<void> => {
+      await act(async () => {
+        for (const id of banners)
+          for (const listener of bannerClicks) listener({ id });
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+    };
+    try {
+      await resetAccountBaseline();
+      raise();
+      expect(shows()).toEqual({
+        stack: true,
+        history: true,
+        panel: true,
+        preview: true,
+      });
+      expect(banners).toHaveLength(1);
+
+      // Another account signs in: none of it shows, and the banner opens
+      // nothing.
+      act(() => {
+        announceCanopyCloudAccountChanged('identity');
+      });
+      expect(shows()).toEqual({
+        stack: false,
+        history: false,
+        panel: false,
+        preview: false,
+      });
+      const reads = fake.invokes.length;
+      await clickBanners();
+      expect(useChatStore.getState().pairedChatSelection).toBeNull();
+      expect(fake.invokes).toHaveLength(reads);
+
+      // The same once the computer is unpaired.
+      await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+      banners.length = 0;
+      raise();
+      expect(shows()).toEqual({
+        stack: true,
+        history: true,
+        panel: true,
+        preview: true,
+      });
+      act(() => {
+        useRemoteControlStore.setState({
+          state: { ...pairedWithMac, hosts: [] },
+        });
+      });
+      expect(shows()).toEqual({
+        stack: false,
+        history: false,
+        panel: false,
+        preview: false,
+      });
+      await clickBanners();
+      expect(useChatStore.getState().pairedChatSelection).toBeNull();
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      act(() => {
+        root.unmount();
+      });
+      container.remove();
+      resetToastStack();
+      useToastStore.setState({ notifications: [] });
+      refreshInAppNotificationPrefs({ enabled: false, categories });
+    }
+  });
+
+  it("closes an open notification dialog quoting a paired chat's reply when another account signs in", async () => {
+    const categories = {
+      chat: true,
+      script: true,
+      hook: true,
+      gitCommit: true,
+      gitPush: true,
+      prCreate: true,
+      pipeline: true,
+      terminal: true,
+      runComment: true,
+      activation: true,
+    };
+    refreshInAppNotificationPrefs({ enabled: true, categories });
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    act(() => {
+      root.render(createElement(ToastContainer));
+    });
+    // Long enough that its card cuts it off, so the card opens it in full.
+    const reply = `the earlier account reply ${'that runs on past the card '.repeat(8)}`;
+    const dialogOpen = (): boolean =>
+      document.getElementById('toast-detail-modal-title') !== null;
+    try {
+      await resetAccountBaseline();
+      act(() => {
+        showUnreadChatToast({
+          projectId: qMac('proj-1'),
+          worktreeId: qMac('wt-1'),
+          chatId: qMac('chat-1'),
+          chatTitle: 'Remote chat',
+          reason: 'activity',
+          agentResponsePreview: reply.trim(),
+        });
+      });
+      // With One Window off the task can't open here, so the card opens its
+      // message in the dialog instead.
+      await setOneWindowSwitchForTest(false, fake.api);
+      // The card reads where it leads when it renders (CAN-8326).
+      act(() => {
+        root.render(createElement(ToastContainer, { key: 'after-switch-off' }));
+      });
+      act(() => {
+        document.querySelector<HTMLElement>('[data-toast-id] > *')?.click();
+      });
+      expect(dialogOpen()).toBe(true);
+      expect(document.body.textContent).toContain(reply.trim());
+
+      act(() => {
+        announceCanopyCloudAccountChanged('identity');
+      });
+      expect(dialogOpen()).toBe(false);
+      expect(document.body.textContent).not.toContain(
+        'the earlier account reply',
+      );
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      act(() => {
+        root.unmount();
+      });
+      container.remove();
+      resetToastStack();
+      useToastStore.setState({ notifications: [] });
+      refreshInAppNotificationPrefs({ enabled: false, categories });
+    }
+  });
+
+  it("sets up an empty paired task's panel layout with the Start Page on, sending no paired id to this computer", async () => {
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'chat:get-state')
+          return makeWireSnapshot({ messages: [] });
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge({
+      ...hostBridge,
+      resolveProjectStartPage: (): Promise<null> => Promise.resolve(null),
+    });
+    const previousFlags = useFeatureFlagsStore.getState().isEnabled;
+    useFeatureFlagsStore.setState({
+      isEnabled: (key) =>
+        key === CLIENT_FEATURE_FLAGS.canopyDesktopStartPage.key ||
+        previousFlags(key),
+    });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    try {
+      await resetAccountBaseline();
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () => useChatStore.getState().worktreeChats[key] !== undefined,
+      );
+      // The grid's own setup, as it runs once the task's chats are in.
+      await act(async () => {
+        await ensureWorktreePanelLayout(key);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(usePanelLayoutStore.getState().layouts[key]).toBeDefined();
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      useFeatureFlagsStore.setState({ isEnabled: previousFlags });
+    }
+  });
+
+  it('never installs a first read that was in flight when the account changed', async () => {
+    let resolveFirstRead: ((snapshot: ChatStateSnapshot) => void) | undefined;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'chat:get-state')
+          return new Promise<ChatStateSnapshot>((resolve) => {
+            resolveFirstRead = resolve;
+          });
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(() => resolveFirstRead !== undefined);
+    // The first read is on its way to the paired computer and unanswered.
+    expect(
+      fake.invokes.filter(
+        (call) => call.deviceId === MAC && call.channel === 'chat:get-state',
+      ),
+    ).toHaveLength(1);
+    expect(useChatStore.getState().worktreeChats[key]).toBeUndefined();
+
+    // Another account signs in while the first read is still out.
+    announceCanopyCloudAccountChanged('identity');
+    if (resolveFirstRead === undefined)
+      throw new Error('the first read never started');
+    resolveFirstRead(makeWireSnapshot());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(useChatStore.getState().worktreeChats[key]).toBeUndefined();
+    expect(useChatStore.getState().pairedChatSelection).toBeNull();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('leaves nothing tracked from a first read that fails after the account changed', async () => {
+    let failFirstRead: ((error: Error) => void) | undefined;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'chat:get-state')
+          return new Promise<ChatStateSnapshot>((_resolve, reject) => {
+            failFirstRead = reject;
+          });
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    const reads = (): number =>
+      fake.invokes.filter((call) => call.channel === 'chat:get-state').length;
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(() => failFirstRead !== undefined);
+    expect(reads()).toBe(1);
+
+    // Another account signs in, then the old read fails.
+    announceCanopyCloudAccountChanged('identity');
+    if (failFirstRead === undefined)
+      throw new Error('the first read never started');
+    failFirstRead(new Error('the paired computer went away'));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(useChatStore.getState().chatStateSync[key]).toBeUndefined();
+    expect(useChatStore.getState().worktreeChats[key]).toBeUndefined();
+
+    // Turning the switch off and on reads only what this account tracks.
+    await setOneWindowSwitchForTest(false, fake.api);
+    await setOneWindowSwitchForTest(true, fake.api);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(reads()).toBe(1);
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('opens nothing from Back or an old link once this computer signed out', async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const previousPage = useNavigationStore.getState().activePage;
+    useNavigationStore.setState({ activePage: 'main' });
+    const stopTracking = initNavigationHistoryTracking();
+    try {
+      const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () => useChatStore.getState().worktreeChats[key] !== undefined,
+      );
+      // Leave the paired chat, so Back would return to it.
+      useChatStore.getState().deselectWorktree();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      expect(useNavigationHistoryStore.getState().canGoBack).toBe(true);
+
+      // Signed out, with the computer still listed as paired.
+      useRemoteControlStore.setState({
+        state: { ...pairedWithMac, signedIn: false, relayStatus: 'stopped' },
+      });
+      expect(canOpenPairedComputerTask(qMac('proj-1'))).toBe(false);
+      useNavigationHistoryStore.getState().goBack();
+      useChatStore.getState().selectWorktree(qMac('proj-1'), qMac('wt-1'));
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      expect(useChatStore.getState().pairedChatSelection).toBeNull();
+      expect(useChatStore.getState().selectedWorktree).toBeNull();
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      stopTracking();
+      useNavigationHistoryStore.getState().reset();
+      useNavigationStore.setState({ activePage: previousPage });
+    }
+  });
+
+  it("asks this computer's observability and live tasks nothing about a paired task's running process", async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    const bridgeCalls: string[] = [];
+    const record =
+      (name: string) =>
+      (...args: unknown[]): Promise<unknown> => {
+        bridgeCalls.push(`${name} ${JSON.stringify(args)}`);
+        return Promise.resolve({ entries: [] });
+      };
+    guardLocalBridge({
+      ...hostBridge,
+      observability: {
+        loadHistory: record('observability.loadHistory'),
+        loadTranscript: record('observability.loadTranscript'),
+      },
+      activity: { listLiveBgTasks: record('activity.listLiveBgTasks') },
+    });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    const running = {
+      id: 'bg-1',
+      chatId: qMac('chat-1'),
+      toolUseId: 'tool-1',
+      taskId: 'task-1',
+      toolName: 'Bash',
+      kind: 'bash' as const,
+      description: 'npm run dev',
+      status: 'running' as const,
+      startedAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+      outputLines: [],
+      canStop: false,
+    };
+    const previous = useActivityStore.getState().bgProcesses;
+    useActivityStore.setState({
+      bgProcesses: { ...previous, [key]: [running] },
+    });
+    try {
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () => useChatStore.getState().worktreeChats[key] !== undefined,
+      );
+      // Hydration rebuilds the task's activity: the process is seeded again
+      // so the lookup has a running process to ask about.
+      useActivityStore.setState((state) => ({
+        bgProcesses: { ...state.bgProcesses, [key]: [running] },
+      }));
+      expect(useActivityStore.getState().bgProcesses[key]).toEqual([running]);
+      await useActivityStore
+        .getState()
+        .resolveBackgroundProcesses(qMac('proj-1'), qMac('wt-1'), [
+          qMac('chat-1'),
+        ]);
+      expect(bridgeCalls).toEqual([]);
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      useActivityStore.setState({ bgProcesses: previous });
+    }
+  });
+
+  it("never restores a paired task from Back once another account signed in, with this computer's sign-in and the paired computer unchanged", async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const previousPage = useNavigationStore.getState().activePage;
+    useNavigationStore.setState({ activePage: 'main' });
+    const stopTracking = initNavigationHistoryTracking();
+    try {
+      const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () => useChatStore.getState().worktreeChats[key] !== undefined,
+      );
+      useChatStore.getState().deselectWorktree();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      expect(useNavigationHistoryStore.getState().canGoBack).toBe(true);
+
+      // Same sign-in, same paired computer, another account.
+      announceCanopyCloudAccountChanged('identity');
+      // Paired tasks open again once the new account is read.
+      await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+      useNavigationHistoryStore.getState().goBack();
+      expect(useChatStore.getState().pairedChatSelection).toBeNull();
+      expect(useChatStore.getState().worktreeChats[key]).toBeUndefined();
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      stopTracking();
+      useNavigationHistoryStore.getState().reset();
+      useNavigationStore.setState({ activePage: previousPage });
+    }
+  });
+
+  it('keeps local pop-out windows open across local, paired and local tasks', async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const previousAux = usePanelWindowsStore.getState().auxWindows;
+    usePanelWindowsStore.setState({
+      auxWindows: {
+        'aux-local': {
+          auxWindowId: 'aux-local',
+        } as unknown as (typeof previousAux)[string],
+      },
+    });
+    mockAuxLifecycle.length = 0;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const render = (projectId: string, worktreeId: string): void => {
+      act(() => {
+        root.render(
+          createElement(CanopyClientProvider, {
+            client: createDesktopCanopyClient(),
+            children: createElement(WorktreePart, {
+              projectId,
+              worktreeId,
+              viewMode: 'list',
+              viewModeReady: true,
+            }),
+          }),
+        );
+      });
+    };
+    try {
+      render('storefront', 'csv-export');
+      render(qMac('proj-1'), qMac('wt-1'));
+      expect(host.querySelector('[data-paired-computer-task]')).not.toBeNull();
+      render('storefront', 'csv-export');
+      expect(mockAuxLifecycle).toEqual(['mount aux-local']);
+    } finally {
+      act(() => {
+        root.unmount();
+      });
+      host.remove();
+      usePanelWindowsStore.setState({ auxWindows: previousAux });
+    }
+  });
+
+  it('reads a paired task afresh after an account change while model defaults were still loading', async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    const loadDefaults = useChatStore.getState().ensureModelDefaultsLoaded;
+    let finishDefaults: (() => void) | undefined;
+    useChatStore.setState({
+      ensureModelDefaultsLoaded: () =>
+        new Promise((resolve) => {
+          finishDefaults = (): void => {
+            void loadDefaults().then(resolve);
+          };
+        }),
+    });
+    try {
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(() => finishDefaults !== undefined);
+      announceCanopyCloudAccountChanged('identity');
+      if (finishDefaults === undefined)
+        throw new Error('model defaults never started loading');
+      finishDefaults();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(useChatStore.getState().worktreeChats[key]).toBeUndefined();
+      expect(
+        fake.invokes.filter((call) => call.channel === 'chat:get-state'),
+      ).toEqual([]);
+    } finally {
+      useChatStore.setState({ ensureModelDefaultsLoaded: loadDefaults });
+    }
+
+    // Reopened under the new account: a fresh read, installed.
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => useChatStore.getState().worktreeChats[key] !== undefined,
+    );
+    expect(
+      fake.invokes.filter((call) => call.channel === 'chat:get-state'),
+    ).toHaveLength(1);
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it("opens nothing from a paired chat's notification raised before another account signed in", async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const previousPage = useNavigationStore.getState().activePage;
+    useNavigationStore.setState({ activePage: 'main' });
+    const target = {
+      projectId: qMac('proj-1'),
+      worktreeId: qMac('wt-1'),
+      chatId: 'chat-1',
+    };
+    const key = `${target.projectId}/${target.worktreeId}`;
+    const reads = (): number =>
+      fake.invokes.filter((call) => call.channel === 'chat:get-state').length;
+    try {
+      const raisedBefore = getChatToastAttribution(target);
+
+      // Same sign-in, same paired computer, another account.
+      announceCanopyCloudAccountChanged('identity');
+      // Paired tasks open again once the new account is read.
+      await settle(() => canOpenPairedComputerTask(target.projectId));
+      raisedBefore.onClick();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(useChatStore.getState().pairedChatSelection).toBeNull();
+      expect(useChatStore.getState().worktreeChats[key]).toBeUndefined();
+      expect(reads()).toBe(0);
+
+      // One raised under the account now signed in opens the task.
+      getChatToastAttribution(target).onClick();
+      await settle(() => useChatStore.getState().pairedChatSelection !== null);
+      expect(useChatStore.getState().pairedChatSelection).toEqual({
+        projectId: target.projectId,
+        worktreeId: target.worktreeId,
+      });
+      expect(reads()).toBe(1);
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      useNavigationStore.setState({ activePage: previousPage });
+    }
+  });
+
+  it("never hands a paired chat's unsent draft to the next account", async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+    const draft = (text: string): Descendant[] => [
+      { type: 'paragraph', children: [{ text }] },
+    ];
+    useChatStore.getState().saveTabDraft(tabId, draft('saved before'));
+    useChatStore.getState().scheduleTabDraftWrite(tabId, draft('still typing'));
+    expect(useChatStore.getState().getTabDraft(tabId)).toBeDefined();
+
+    // Same sign-in, same paired computer, another account.
+    announceCanopyCloudAccountChanged('identity');
+    // The composer closing on the chat saves once more.
+    useChatStore.getState().saveTabDraft(tabId, draft('saved on close'));
+    await act(async () => {
+      await new Promise((resolve) =>
+        setTimeout(resolve, CHAT_DRAFT_WRITE_DELAY_MS + 50),
+      );
+    });
+    expect(useChatStore.getState().getTabDraft(tabId)).toBeUndefined();
+
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    expect(useChatStore.getState().getTabDraft(tabId)).toBeUndefined();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it("never hands an unloaded paired chat's draft in memory to the next account", async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+    useChatStore
+      .getState()
+      .saveTabDraft(tabId, [
+        { type: 'paragraph', children: [{ text: 'half typed' }] },
+      ]);
+    // Another task is opened, and the paired one unloads as idle: its scope
+    // is released and its chats dropped, while the draft stays in memory.
+    act(() => {
+      useChatStore.getState().deselectWorktree();
+      useChatStore
+        .getState()
+        .releaseChatScopeRevisioned(qMac('proj-1'), qMac('wt-1'));
+      useChatStore.setState((state) => {
+        const worktreeChats = { ...state.worktreeChats };
+        delete worktreeChats[key];
+        return { worktreeChats };
+      });
+    });
+    expect(useChatStore.getState().tabDrafts[tabId]).toBeDefined();
+
+    // Same sign-in, same paired computer, another account.
+    announceCanopyCloudAccountChanged('identity');
+    await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+    expect(useChatStore.getState().tabDrafts[tabId]).toBeUndefined();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    expect(useChatStore.getState().getTabDraft(tabId)).toBeUndefined();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it("shows a paired task's grid only once this account's read of its chats is in", async () => {
+    let answerRead: ((snapshot: ChatStateSnapshot) => void) | undefined;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'chat:get-state')
+          return new Promise<ChatStateSnapshot>((resolve) => {
+            answerRead = resolve;
+          });
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      act(() => {
+        root.render(
+          createElement(CanopyClientProvider, {
+            client: createDesktopCanopyClient(),
+            children: createElement(WorktreePart, {
+              projectId: qMac('proj-1'),
+              worktreeId: qMac('wt-1'),
+              viewMode: 'list',
+              viewModeReady: true,
+            }),
+          }),
+        );
+      });
+      await settle(() => answerRead !== undefined);
+      // The read is out: no grid, so no stored chat title shows.
+      expect(host.querySelector('[data-paired-computer-task]')).not.toBeNull();
+      expect(host.querySelector('[data-testid="panel-grid"]')).toBeNull();
+
+      if (answerRead === undefined) throw new Error('no read was sent');
+      const answer = answerRead;
+      await act(async () => {
+        answer(makeWireSnapshot());
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      await settle(
+        () => useChatStore.getState().worktreeChats[key] !== undefined,
+      );
+      expect(host.querySelector('[data-testid="panel-grid"]')).not.toBeNull();
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      act(() => {
+        root.unmount();
+      });
+      host.remove();
+    }
+  });
+
+  it('counts a local and a paired chat that finish behind Settings as unseen until Settings closes', async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const disposeVisible = initializeVisibleContextSync();
+    const previousPage = useNavigationStore.getState().activePage;
+    useNavigationStore.setState({ activePage: 'main', settingsOpen: false });
+    const pairedKey = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    const localKey = 'storefront/csv-export';
+    const finish = (key: string, chatId: string): void => {
+      const slash = key.indexOf('/');
+      useChatStore.getState().handleChatEvent({
+        projectId: key.slice(0, slash),
+        worktreeId: key.slice(slash + 1),
+        chatId,
+        data: { type: 'result', is_error: false, result: 'Done' },
+      });
+    };
+    const unread = (key: string, chatId: string): boolean =>
+      useChatStore
+        .getState()
+        .worktreeChats[key]?.tabs.find((tab) => tab.id === chatId)?.unread ===
+      true;
+    try {
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () =>
+          (useChatStore.getState().worktreeChats[pairedKey]?.tabs.length ?? 0) >
+          0,
+      );
+      const pairedChats = useChatStore.getState().worktreeChats[pairedKey];
+      const pairedChat = pairedChats?.activeTabId;
+      if (pairedChats === undefined || pairedChat == null)
+        throw new Error('the paired task has no open chat');
+
+      // In view, a finished turn is seen; behind Settings it is not.
+      finish(pairedKey, pairedChat);
+      expect(unread(pairedKey, pairedChat)).toBe(false);
+      act(() => {
+        useNavigationStore.setState({ settingsOpen: true });
+      });
+      expect(isWorktreeKeyVisible(pairedKey)).toBe(false);
+      finish(pairedKey, pairedChat);
+      expect(unread(pairedKey, pairedChat)).toBe(true);
+      act(() => {
+        useNavigationStore.setState({ settingsOpen: false });
+      });
+      expect(isWorktreeKeyVisible(pairedKey)).toBe(true);
+      // Closing Settings shows the chat, which is then seen.
+      expect(unread(pairedKey, pairedChat)).toBe(false);
+
+      // The same for a task on this computer.
+      useChatStore.setState((state) => ({
+        selectedWorktree: { projectId: 'storefront', worktreeId: 'csv-export' },
+        pairedChatSelection: null,
+        worktreeChats: {
+          ...state.worktreeChats,
+          [localKey]: {
+            ...pairedChats,
+            tabs: pairedChats.tabs.map((tab) => ({
+              ...tab,
+              id: tab.id === pairedChat ? 'chat-local' : `${tab.id}-local`,
+              unread: false,
+            })),
+            activeTabId: 'chat-local',
+          },
+        },
+      }));
+      finish(localKey, 'chat-local');
+      expect(unread(localKey, 'chat-local')).toBe(false);
+      act(() => {
+        useNavigationStore.setState({ settingsOpen: true });
+      });
+      expect(isWorktreeKeyVisible(localKey)).toBe(false);
+      finish(localKey, 'chat-local');
+      expect(unread(localKey, 'chat-local')).toBe(true);
+      act(() => {
+        useNavigationStore.setState({ settingsOpen: false });
+      });
+      expect(unread(localKey, 'chat-local')).toBe(false);
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      act(() => {
+        useNavigationStore.setState({
+          activePage: previousPage,
+          settingsOpen: false,
+        });
+      });
+      disposeVisible();
+    }
+  });
+
+  // What window.api.loadCanopyCloudAccount answers for a signed-in account.
+  const signedInAs =
+    (id: string): (() => Promise<unknown>) =>
+    (): Promise<unknown> =>
+      Promise.resolve({
+        read: 'ok',
+        hasApiKey: true,
+        account: { id, email: `${id}@example.test`, isGuest: false },
+      });
+  // An account notice that gives no reason: many fire while the same
+  // account stays signed in.
+  const announceUnexplained = (): void => {
+    window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
+  };
+  // Test setup only: a confirmed sign-in makes the mocked account the one
+  // this window compares against, whatever an earlier test left behind.
+  const resetAccountBaseline = async (): Promise<void> => {
+    // The account listener starts with the paired backend.
+    pairedComputerChatBackend();
+    announceCanopyCloudAccountChanged('identity');
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+  };
+
+  it('keeps an open paired chat and its draft across a notice from the same account, and drops both for another', async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    let account = 'acct-1';
+    guardLocalBridge({
+      ...hostBridge,
+      loadCanopyCloudAccount: (): Promise<unknown> => signedInAs(account)(),
+    });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+    useChatStore
+      .getState()
+      .saveTabDraft(tabId, [
+        { type: 'paragraph', children: [{ text: 'half typed' }] },
+      ]);
+
+    announceUnexplained();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(useChatStore.getState().pairedChatSelection).not.toBeNull();
+    expect(useChatStore.getState().worktreeChats[key]).toBeDefined();
+    expect(useChatStore.getState().getTabDraft(tabId)).toBeDefined();
+
+    // The same kind of notice once another account is signed in.
+    account = 'acct-2';
+    announceUnexplained();
+    await settle(() => useChatStore.getState().pairedChatSelection === null);
+    expect(useChatStore.getState().worktreeChats[key]).toBeUndefined();
+    expect(useChatStore.getState().getTabDraft(tabId)).toBeUndefined();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it("closes the open paired chat before the account is read when main's account changes, keeps its chats and draft for the same account, and drops them for another", async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    let account = 'acct-1';
+    let push: (() => void) | undefined;
+    guardLocalBridge({
+      ...hostBridge,
+      loadCanopyCloudAccount: (): Promise<unknown> => signedInAs(account)(),
+      // Main's account-change push (CAN-8160), relayed as in main.tsx.
+      onCanopyCloudAccountChanged: (callback: () => void): (() => void) => {
+        push = callback;
+        return (): void => {
+          push = undefined;
+        };
+      },
+    });
+    const stopFollowing = followMainProcessAccountChanges(() => true);
+    const sendPush = (): void => {
+      if (push === undefined) throw new Error("main's push was never followed");
+      push();
+    };
+    try {
+      const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+      await resetAccountBaseline();
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () =>
+          (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+      );
+      const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+      if (tabId === undefined) throw new Error('the paired task has no chat');
+      useChatStore
+        .getState()
+        .saveTabDraft(tabId, [
+          { type: 'paragraph', children: [{ text: 'half typed' }] },
+        ]);
+
+      // App Advisor saves a new key for the same account. The open view
+      // closes at once, before the account is read; its chats and draft stay.
+      sendPush();
+      expect(useChatStore.getState().pairedChatSelection).toBeNull();
+      expect(canOpenPairedComputerTask(qMac('proj-1'))).toBe(false);
+      await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+      expect(useChatStore.getState().worktreeChats[key]).toBeDefined();
+      expect(useChatStore.getState().getTabDraft(tabId)).toBeDefined();
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      expect(useChatStore.getState().pairedChatSelection).not.toBeNull();
+      expect(useChatStore.getState().getTabDraft(tabId)).toBeDefined();
+
+      // It saves another account's key. No renderer screen announces that;
+      // main's push is the only signal. Nothing of the earlier account is on
+      // screen while the account is read, and the read drops it all.
+      account = 'acct-2';
+      sendPush();
+      expect(useChatStore.getState().pairedChatSelection).toBeNull();
+      expect(canOpenPairedComputerTask(qMac('proj-1'))).toBe(false);
+      await settle(
+        () => useChatStore.getState().getTabDraft(tabId) === undefined,
+      );
+      expect(useChatStore.getState().worktreeChats[key]).toBeUndefined();
+      expect(useChatStore.getState().getTabDraft(tabId)).toBeUndefined();
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      stopFollowing();
+    }
+  });
+
+  it('reads a paired chat again when its first read straddled a notice from the same account', async () => {
+    let answerFirstRead: ((snapshot: ChatStateSnapshot) => void) | undefined;
+    let readsSent = 0;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'chat:get-state') {
+          readsSent += 1;
+          if (readsSent > 1) return makeWireSnapshot();
+          return new Promise<ChatStateSnapshot>((resolve) => {
+            answerFirstRead = resolve;
+          });
+        }
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge({
+      ...hostBridge,
+      loadCanopyCloudAccount: signedInAs('acct-1'),
+    });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(() => answerFirstRead !== undefined);
+
+    announceUnexplained();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    if (answerFirstRead === undefined)
+      throw new Error('the first read never started');
+    // The first read lands after the notice: fenced, then read again.
+    answerFirstRead(makeWireSnapshot());
+    await settle(
+      () => useChatStore.getState().worktreeChats[key] !== undefined,
+    );
+    expect(readsSent).toBe(2);
+    expect(useChatStore.getState().pairedChatSelection).not.toBeNull();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('marks a reopened paired chat read when it is already on screen', async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const previousPage = useNavigationStore.getState().activePage;
+    useNavigationStore.setState({ activePage: 'main', settingsOpen: false });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    try {
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () =>
+          (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+      );
+      const chats = useChatStore.getState().worktreeChats[key];
+      const active = chats?.activeTabId;
+      if (chats === undefined || active == null)
+        throw new Error('the paired task has no open chat');
+      // It finished while another task was open.
+      useChatStore.setState((state) => ({
+        pairedChatSelection: null,
+        worktreeChats: {
+          ...state.worktreeChats,
+          [key]: {
+            ...chats,
+            tabs: chats.tabs.map((tab) =>
+              tab.id === active ? { ...tab, unread: true } : tab,
+            ),
+          },
+        },
+      }));
+
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () =>
+          useChatStore
+            .getState()
+            .worktreeChats[key]?.tabs.find((tab) => tab.id === active)
+            ?.unread !== true,
+      );
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      useNavigationStore.setState({ activePage: previousPage });
+    }
+  });
+
+  // An account read this test answers when it chooses.
+  function heldAccountReads(): {
+    readonly load: () => Promise<unknown>;
+    hold: () => void;
+    answer: (id: string) => void;
+    fail: () => void;
+    account: string;
+  } {
+    let settle: ((value: unknown) => void) | undefined;
+    let reject: ((error: Error) => void) | undefined;
+    let held = false;
+    let failing = false;
+    const reads = {
+      account: 'acct-1',
+      load: (): Promise<unknown> => {
+        if (failing) return Promise.reject(new Error('secure store busy'));
+        if (!held) return signedInAs(reads.account)();
+        return new Promise((resolve, rejectRead) => {
+          settle = resolve;
+          reject = rejectRead;
+        });
+      },
+      hold: (): void => {
+        held = true;
+        failing = false;
+      },
+      answer: (id: string): void => {
+        held = false;
+        failing = false;
+        reads.account = id;
+        void signedInAs(id)().then((value) => settle?.(value));
+      },
+      fail: (): void => {
+        failing = true;
+        reject?.(new Error('secure store busy'));
+      },
+    };
+    return reads;
+  }
+
+  async function heldFirstRead(): Promise<{
+    readonly fake: FakePairedComputersApi;
+    readonly reads: () => number;
+    answer: () => void;
+  }> {
+    let answerFirst: ((snapshot: ChatStateSnapshot) => void) | undefined;
+    let sent = 0;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'chat:get-state') {
+          sent += 1;
+          if (sent > 1) return makeWireSnapshot();
+          return new Promise<ChatStateSnapshot>((resolve) => {
+            answerFirst = resolve;
+          });
+        }
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    return {
+      fake,
+      reads: (): number => sent,
+      answer: (): void => {
+        if (answerFirst === undefined)
+          throw new Error('the first read never started');
+        answerFirst(makeWireSnapshot());
+      },
+    };
+  }
+
+  it("never shows a first read that straddled the same account's notice, then reads afresh", async () => {
+    const first = await heldFirstRead();
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    let seenBeforeAnswer = false;
+    let accountAnswered = false;
+    const stop = useChatStore.subscribe((state) => {
+      if (!accountAnswered && state.worktreeChats[key] !== undefined)
+        seenBeforeAnswer = true;
+    });
+    try {
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(() => first.reads() === 1);
+      account.hold();
+      announceUnexplained();
+      // The read lands while the account is still being read.
+      first.answer();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(useChatStore.getState().worktreeChats[key]).toBeUndefined();
+      accountAnswered = true;
+      account.answer('acct-1');
+      await settle(
+        () => useChatStore.getState().worktreeChats[key] !== undefined,
+      );
+      expect(seenBeforeAnswer).toBe(false);
+      expect(first.reads()).toBe(2);
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      stop();
+    }
+  });
+
+  it('never shows any subscriber a first read that straddled a switch to another account', async () => {
+    const first = await heldFirstRead();
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    let seen = false;
+    const stop = useChatStore.subscribe((state) => {
+      if (state.worktreeChats[key] !== undefined) seen = true;
+    });
+    try {
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(() => first.reads() === 1);
+      account.hold();
+      announceUnexplained();
+      first.answer();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      account.answer('acct-2');
+      await settle(() => useChatStore.getState().pairedChatSelection === null);
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(seen).toBe(false);
+      expect(useChatStore.getState().chatStateSync[key]).toBeUndefined();
+      expect(first.reads()).toBe(1);
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      stop();
+    }
+  });
+
+  it('keeps paired drafts and blocks paired tasks while the account cannot be read', async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+    useChatStore
+      .getState()
+      .saveTabDraft(tabId, [
+        { type: 'paragraph', children: [{ text: 'half typed' }] },
+      ]);
+
+    account.hold();
+    announceUnexplained();
+    account.fail();
+    await settle(() => useChatStore.getState().pairedChatSelection === null);
+    expect(useChatStore.getState().getTabDraft(tabId)).toBeDefined();
+    expect(canOpenPairedComputerTask(qMac('proj-1'))).toBe(false);
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    expect(useChatStore.getState().pairedChatSelection).toBeNull();
+
+    // The same account reads conclusively again: paired tasks open.
+    account.hold();
+    announceUnexplained();
+    account.answer('acct-1');
+    await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+    expect(useChatStore.getState().getTabDraft(tabId)).toBeDefined();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it("keeps Back and an earlier notification working across the same account's notice", async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge({
+      ...hostBridge,
+      loadCanopyCloudAccount: signedInAs('acct-1'),
+    });
+    const previousPage = useNavigationStore.getState().activePage;
+    useNavigationStore.setState({ activePage: 'main' });
+    const stopTracking = initNavigationHistoryTracking();
+    const target = {
+      projectId: qMac('proj-1'),
+      worktreeId: qMac('wt-1'),
+      chatId: 'chat-1',
+    };
+    const key = `${target.projectId}/${target.worktreeId}`;
+    try {
+      await resetAccountBaseline();
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () => useChatStore.getState().worktreeChats[key] !== undefined,
+      );
+      const raisedBefore = getChatToastAttribution(target);
+      useChatStore.getState().deselectWorktree();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      expect(useNavigationHistoryStore.getState().canGoBack).toBe(true);
+
+      announceUnexplained();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      useNavigationHistoryStore.getState().goBack();
+      expect(useChatStore.getState().pairedChatSelection).toEqual({
+        projectId: target.projectId,
+        worktreeId: target.worktreeId,
+      });
+
+      useChatStore.getState().deselectWorktree();
+      raisedBefore.onClick();
+      await settle(() => useChatStore.getState().pairedChatSelection !== null);
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      stopTracking();
+      useNavigationHistoryStore.getState().reset();
+      useNavigationStore.setState({ activePage: previousPage });
+    }
+  });
+
+  it('keeps a paired task in history when Back is pressed during an account check, and opens it once the account is confirmed', async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const previousPage = useNavigationStore.getState().activePage;
+    useNavigationStore.setState({ activePage: 'main' });
+    const stopTracking = initNavigationHistoryTracking();
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    try {
+      await resetAccountBaseline();
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () => useChatStore.getState().worktreeChats[key] !== undefined,
+      );
+      useChatStore.getState().deselectWorktree();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      const entries = useNavigationHistoryStore.getState().entries.length;
+
+      // Back while the account is being checked: refused, entry kept.
+      account.hold();
+      announceUnexplained();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(useNavigationHistoryStore.getState().goBack()).toBe(false);
+      expect(useChatStore.getState().pairedChatSelection).toBeNull();
+      expect(useNavigationHistoryStore.getState().entries).toHaveLength(
+        entries,
+      );
+      expect(useNavigationHistoryStore.getState().canGoBack).toBe(true);
+
+      // The same account confirmed: Back opens it.
+      account.answer('acct-1');
+      await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+      useNavigationHistoryStore.getState().goBack();
+      expect(useChatStore.getState().pairedChatSelection).toEqual({
+        projectId: qMac('proj-1'),
+        worktreeId: qMac('wt-1'),
+      });
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      stopTracking();
+      useNavigationHistoryStore.getState().reset();
+      useNavigationStore.setState({ activePage: previousPage });
+    }
+  });
+
+  it("reads the open paired chat again once its own reads settle, while another paired chat's read is still pending", async () => {
+    let answerOpenFirst: ((snapshot: ChatStateSnapshot) => void) | undefined;
+    let answerOther: ((snapshot: ChatStateSnapshot) => void) | undefined;
+    let openReads = 0;
+    let otherReads = 0;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state') {
+          const request: unknown = args[0];
+          if (
+            typeof request === 'object' &&
+            request !== null &&
+            Reflect.get(request, 'worktreeId') === 'wt-2'
+          ) {
+            otherReads += 1;
+            return new Promise<ChatStateSnapshot>((resolve) => {
+              answerOther = resolve;
+            });
+          }
+          openReads += 1;
+          if (openReads > 1) return makeWireSnapshot();
+          return new Promise<ChatStateSnapshot>((resolve) => {
+            answerOpenFirst = resolve;
+          });
+        }
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    try {
+      // Another paired chat's first read, which doesn't answer.
+      void useChatStore
+        .getState()
+        .hydrateChatScopeRevisioned(qMac('proj-1'), qMac('wt-2'));
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(() => openReads === 1 && otherReads === 1);
+
+      account.hold();
+      announceUnexplained();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      account.answer('acct-1');
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      // The open chat's fenced first read lands; it is read again although
+      // the other chat's read is still pending.
+      answerOpenFirst?.(makeWireSnapshot());
+      await settle(() => openReads === 2);
+      await settle(
+        () => useChatStore.getState().worktreeChats[key] !== undefined,
+      );
+      expect(otherReads).toBe(1);
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      answerOther?.(makeWireSnapshot());
+      useChatStore
+        .getState()
+        .releaseChatScopeRevisioned(qMac('proj-1'), qMac('wt-2'));
+    }
+  });
+
+  it("prunes an unpaired computer's history entry during an account check instead of waiting on it", async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const previousPage = useNavigationStore.getState().activePage;
+    useNavigationStore.setState({ activePage: 'main' });
+    const stopTracking = initNavigationHistoryTracking();
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    try {
+      await resetAccountBaseline();
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () => useChatStore.getState().worktreeChats[key] !== undefined,
+      );
+      useChatStore.getState().deselectWorktree();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      const entries = useNavigationHistoryStore.getState().entries.length;
+
+      account.hold();
+      announceUnexplained();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      // Unpaired while the account is checked: the entry is gone for good.
+      useRemoteControlStore.setState({
+        state: { ...pairedWithMac, hosts: [] },
+      });
+      useNavigationHistoryStore.getState().goBack();
+      expect(useChatStore.getState().pairedChatSelection).toBeNull();
+      expect(useNavigationHistoryStore.getState().entries.length).toBeLessThan(
+        entries,
+      );
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      stopTracking();
+      useNavigationHistoryStore.getState().reset();
+      useNavigationStore.setState({ activePage: previousPage });
+    }
+  });
+
+  it("reads once afresh when the same account's notice interrupted a load during its defaults", async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge({
+      ...hostBridge,
+      loadCanopyCloudAccount: signedInAs('acct-1'),
+    });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    const reads = (): number =>
+      fake.invokes.filter((call) => call.channel === 'chat:get-state').length;
+    const loadDefaults = useChatStore.getState().ensureModelDefaultsLoaded;
+    let releaseDefaults: (() => void) | undefined;
+    useChatStore.setState({
+      ensureModelDefaultsLoaded: () =>
+        releaseDefaults === undefined
+          ? new Promise((resolve) => {
+              releaseDefaults = (): void => {
+                void loadDefaults().then(resolve);
+              };
+            })
+          : loadDefaults(),
+    });
+    try {
+      await resetAccountBaseline();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(() => releaseDefaults !== undefined);
+      announceUnexplained();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      if (releaseDefaults === undefined)
+        throw new Error('model defaults never started loading');
+      releaseDefaults();
+      await settle(
+        () => useChatStore.getState().worktreeChats[key] !== undefined,
+      );
+      expect(reads()).toBe(1);
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      useChatStore.setState({ ensureModelDefaultsLoaded: loadDefaults });
+    }
+  });
+
+  it("drops the earlier account's chats and drafts when a later read finds another account", async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+    useChatStore
+      .getState()
+      .saveTabDraft(tabId, [
+        { type: 'paragraph', children: [{ text: 'half typed' }] },
+      ]);
+
+    // A notice whose account read fails keeps the draft and blocks.
+    account.hold();
+    announceUnexplained();
+    account.fail();
+    await settle(() => useChatStore.getState().pairedChatSelection === null);
+    expect(useChatStore.getState().getTabDraft(tabId)).toBeDefined();
+
+    // Another account signed in meanwhile, and a notice confirms it.
+    account.answer('acct-2');
+    announceCanopyCloudAccountChanged('same-account-refresh');
+    await settle(
+      () => useChatStore.getState().getTabDraft(tabId) === undefined,
+    );
+    expect(useChatStore.getState().worktreeChats[key]).toBeUndefined();
+    expect(useChatStore.getState().chatStateSync[key]).toBeUndefined();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('refuses paired opens and installs no paired read while the account is being read, even after the read fails', async () => {
+    const first = await heldFirstRead();
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    let seen = false;
+    const stop = useChatStore.subscribe((state) => {
+      if (state.worktreeChats[key] !== undefined) seen = true;
+    });
+    try {
+      account.hold();
+      announceUnexplained();
+      // An open while the account is read is refused, not queued.
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      expect(useChatStore.getState().pairedChatSelection).toBeNull();
+      // Another path reads the paired chat meanwhile.
+      const read = useChatStore
+        .getState()
+        .hydrateChatScopeRevisioned(qMac('proj-1'), qMac('wt-1'));
+      await settle(() => first.reads() === 1);
+
+      account.fail();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      first.answer();
+      await act(async () => {
+        await read;
+      });
+      expect(seen).toBe(false);
+      expect(useChatStore.getState().chatStateSync[key]).toBeUndefined();
+
+      // The account reads as the same later: the refused open never runs.
+      account.answer('acct-1');
+      announceUnexplained();
+      await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(useChatStore.getState().pairedChatSelection).toBeNull();
+      expect(first.reads()).toBe(1);
+      expect(seen).toBe(false);
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      stop();
+    }
+  });
+  // A paired computer whose replies this test sets: its chat state, its
+  // pending approvals and its tabs file.
+  function scriptedPairedComputer(): {
+    readonly fake: FakePairedComputersApi;
+    readonly reads: () => number;
+    snapshot: ChatStateSnapshot;
+    approvals: ApprovalRequestEvent[];
+  } {
+    const host = {
+      snapshot: makeWireSnapshot(),
+      approvals: [] as ApprovalRequestEvent[],
+    };
+    let reads = 0;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'chat:get-state') {
+          reads += 1;
+          return host.snapshot;
+        }
+        if (channel === 'chat:load-tabs') return host.snapshot.tabsFile;
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return host.approvals;
+        if (channel === 'approval:resolved-default') return 'ask';
+        return undefined;
+      },
+    });
+    return {
+      fake,
+      reads: (): number => reads,
+      get snapshot(): ChatStateSnapshot {
+        return host.snapshot;
+      },
+      set snapshot(next: ChatStateSnapshot) {
+        host.snapshot = next;
+      },
+      get approvals(): ApprovalRequestEvent[] {
+        return host.approvals;
+      },
+      set approvals(next: ApprovalRequestEvent[]) {
+        host.approvals = next;
+      },
+    };
+  }
+
+  it('installs nothing from a paired reconnect while the account is being read, then refreshes once it is confirmed', async () => {
+    const host = scriptedPairedComputer();
+    await setOneWindowSwitchForTest(true, host.fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    const revision = (): number | null | undefined =>
+      useChatStore.getState().chatStateSync[key]?.revision;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(() => revision() === 1);
+    let confirmed = false;
+    let seenWhileUnconfirmed = false;
+    const stop = useChatStore.subscribe(() => {
+      if (!confirmed && revision() === 5) seenWhileUnconfirmed = true;
+    });
+    try {
+      account.hold();
+      announceUnexplained();
+      host.snapshot = makeWireSnapshot({
+        revision: 5,
+        messages: [makeMessage('m-new', 'assistant', 'After the notice')],
+      });
+      await act(async () => {
+        host.fake.emitState(MAC, CONNECTED_FULL);
+        host.fake.emitUpdate(MAC, { type: 'reconnected' });
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(revision()).toBe(1);
+
+      confirmed = true;
+      account.answer('acct-1');
+      await settle(() => revision() === 5);
+      expect(seenWhileUnconfirmed).toBe(false);
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      stop();
+    }
+  });
+
+  it('holds paired pushes while the account is being read and replays them for the same account', async () => {
+    const host = scriptedPairedComputer();
+    await setOneWindowSwitchForTest(true, host.fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => useChatStore.getState().worktreeChats[key] !== undefined,
+    );
+    // What the paired computer pushes into this window, as delivered.
+    const delivered: string[] = [];
+    const backend = pairedComputerChatBackend();
+    const offState = backend.chat.onStateChanged((event) => {
+      delivered.push(`state ${event.eventId}`);
+    });
+    const offRequest = backend.approvals.onRequest((event) => {
+      delivered.push(`approval ${event.requestId}`);
+    });
+    const push = (): void => {
+      host.fake.emitUpdate(MAC, {
+        type: 'push',
+        channel: 'chat:state-changed',
+        args: [
+          {
+            schemaVersion: 1,
+            eventId: 'ev-held',
+            occurredAt: '2026-11-27T18:00:00Z',
+            projectId: 'proj-1',
+            worktreeId: 'wt-1',
+            baseRevision: 1,
+            revision: 2,
+            changes: [
+              {
+                type: 'message.upserted',
+                chatId: 'chat-1',
+                message: makeMessage('m-held', 'assistant', 'Held'),
+              },
+            ],
+          },
+        ],
+      });
+      host.fake.emitUpdate(MAC, {
+        type: 'push',
+        channel: 'approval:request',
+        args: [makeWireApproval('req-held')],
+      });
+    };
+    try {
+      // Confirmed: pushes arrive at once.
+      push();
+      expect(delivered).toEqual([
+        `state computer-${MAC}:ev-held`,
+        `approval ${qMac('req-held')}`,
+      ]);
+      delivered.length = 0;
+
+      account.hold();
+      announceUnexplained();
+      push();
+      expect(delivered).toEqual([]);
+
+      account.answer('acct-1');
+      await settle(() => delivered.length === 2);
+      expect(delivered).toEqual([
+        `state computer-${MAC}:ev-held`,
+        `approval ${qMac('req-held')}`,
+      ]);
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      offState();
+      offRequest();
+    }
+  });
+
+  it('drops paired pushes held while the account was being read when another account is confirmed', async () => {
+    const host = scriptedPairedComputer();
+    await setOneWindowSwitchForTest(true, host.fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => useChatStore.getState().worktreeChats[key] !== undefined,
+    );
+    const delivered: string[] = [];
+    const offRequest = pairedComputerChatBackend().approvals.onRequest(
+      (event) => {
+        delivered.push(event.requestId);
+      },
+    );
+    try {
+      account.hold();
+      announceUnexplained();
+      host.fake.emitUpdate(MAC, {
+        type: 'push',
+        channel: 'approval:request',
+        args: [makeWireApproval('req-earlier-account')],
+      });
+      account.answer('acct-2');
+      await settle(() => useChatStore.getState().pairedChatSelection === null);
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(delivered).toEqual([]);
+      expect(useChatStore.getState().worktreeChats[key]).toBeUndefined();
+    } finally {
+      offRequest();
+    }
+  });
+
+  it("drops a paired computer's pending approvals, questions, plan exits, runtime, notices and approval defaults when another account signs in, loaded or not", async () => {
+    const host = scriptedPairedComputer();
+    await setOneWindowSwitchForTest(true, host.fake.api);
+    guardLocalBridge(hostBridge);
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => useChatStore.getState().worktreeChats[key] !== undefined,
+    );
+    // An approval pushed for the declared scope reaches the store, as the
+    // app's approval subscription delivers it.
+    const offRequest = pairedComputerChatBackend().approvals.onRequest(
+      (event) => {
+        useChatStore.setState((state) => ({
+          pendingApprovals: {
+            ...state.pendingApprovals,
+            [event.requestId]: event,
+          },
+        }));
+      },
+    );
+    try {
+      host.fake.emitUpdate(MAC, {
+        type: 'push',
+        channel: 'approval:request',
+        args: [makeWireApproval('req-before-snapshot')],
+      });
+      const requestId = qMac('req-before-snapshot');
+      expect(useChatStore.getState().pendingApprovals[requestId]).toBeDefined();
+      // The scope's first snapshot isn't in yet: no chats, no sync entry.
+      // Its other pending and per-chat state is held all the same.
+      const chatId = qMac('chat-1');
+      act(() => {
+        useChatStore.setState((state) => {
+          const worktreeChats = { ...state.worktreeChats };
+          delete worktreeChats[key];
+          const chatStateSync = { ...state.chatStateSync };
+          delete chatStateSync[key];
+          const pending = {
+            requestId: qMac('q-earlier'),
+            projectId: qMac('proj-1'),
+            worktreeId: qMac('wt-1'),
+            chatId,
+          };
+          return {
+            worktreeChats,
+            chatStateSync,
+            pendingQuestions: {
+              ...state.pendingQuestions,
+              [pending.requestId]: { ...pending, questions: [] },
+            },
+            pendingPlanExits: {
+              ...state.pendingPlanExits,
+              [pending.requestId]: {
+                ...pending,
+                source: 'claude',
+                toolInput: {},
+              },
+            },
+            runtimeByChatId: {
+              ...state.runtimeByChatId,
+              [chatId]: { status: 'idle' } as never,
+            },
+            chatStateNotices: {
+              ...state.chatStateNotices,
+              [key]: { kind: 'command_failed', message: 'earlier' },
+            },
+            unreadWorktreeKeys: new Set([...state.unreadWorktreeKeys, key]),
+            approvalDefaultsCache: {
+              ...state.approvalDefaultsCache,
+              [key]: 'ask',
+            },
+          };
+        });
+      });
+
+      announceCanopyCloudAccountChanged('identity');
+      await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+      const after = useChatStore.getState();
+      expect(after.pendingApprovals[requestId]).toBeUndefined();
+      expect(after.pendingQuestions[qMac('q-earlier')]).toBeUndefined();
+      expect(after.pendingPlanExits[qMac('q-earlier')]).toBeUndefined();
+      expect(after.runtimeByChatId[chatId]).toBeUndefined();
+      expect(after.chatStateNotices[key]).toBeUndefined();
+      expect(after.unreadWorktreeKeys.has(key)).toBe(false);
+      expect(after.approvalDefaultsCache[key]).toBeUndefined();
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      offRequest();
+    }
+  });
+
+  it('never sends text pressed under one account once another account signs in while the send waits', async () => {
+    let releaseDefault: ((mode: string) => void) | undefined;
+    const sentTexts: string[] = [];
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state') return makeWireSnapshot();
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default')
+          return new Promise((resolve) => {
+            releaseDefault = resolve;
+          });
+        if (channel === 'chat:command') {
+          const envelope = args[0] as ChatCommandEnvelope;
+          if (envelope.command.type === 'chat.send_message')
+            sentTexts.push(envelope.command.text);
+          return {
+            commandId: envelope.commandId,
+            revision: 2,
+            outcome: 'applied',
+          };
+        }
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+
+    // The chat has no approval mode of its own and none is cached, so the
+    // send waits on the paired computer's approval default.
+    act(() => {
+      useChatStore.setState((state) => {
+        const scope = state.worktreeChats[key];
+        if (!scope) return state;
+        return {
+          approvalDefaultsCache: {},
+          worktreeChats: {
+            ...state.worktreeChats,
+            [key]: {
+              ...scope,
+              tabs: scope.tabs.map((tab) => {
+                if (tab.id !== tabId) return tab;
+                const next = { ...tab };
+                delete next.approvalMode;
+                return next;
+              }),
+            },
+          },
+        };
+      });
+    });
+    const send = useChatStore.getState().sendMessage(
+      'pressed by the earlier account',
+      undefined,
+      {
+        projectId: qMac('proj-1'),
+        worktreeId: qMac('wt-1'),
+        chatId: tabId,
+      },
+      undefined,
+      // The fence of the Send press, taken before the send waits.
+      { pairedFence: fenceFor(qMac('proj-1')) },
+    );
+    await settle(() => releaseDefault !== undefined);
+
+    // Same sign-in, same paired computer, another account.
+    announceCanopyCloudAccountChanged('identity');
+    await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+    releaseDefault?.('ask');
+    await act(async () => {
+      await send;
+    });
+    expect(sentTexts).toEqual([]);
+    expect(useChatStore.getState().getTabDraft(tabId)).toBeUndefined();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('sends nothing to a paired computer from a Send or Stop pressed before another account signed in or the computer was unpaired', async () => {
+    const changes: string[] = [];
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state') return makeWireSnapshot();
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        if (channel === 'chat:command' || channel === 'chat:cancel') {
+          changes.push(channel);
+          return channel === 'chat:cancel'
+            ? { outcome: 'cancelled' }
+            : {
+                commandId: (args[0] as ChatCommandEnvelope).commandId,
+                revision: 2,
+                outcome: 'applied',
+              };
+        }
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    await resetAccountBaseline();
+    const backend = pairedComputerChatBackend();
+    const scope = { projectId: qMac('proj-1'), worktreeId: qMac('wt-1') };
+    // Each starts, then another account signs in before it goes out.
+    expect(backend).toBeDefined();
+    const pressed = fenceFor(scope.projectId);
+    const started = [
+      dispatchPairedSend(pressed, {
+        ...scope,
+        chatId: qMac('chat-1'),
+        userMessageId: 'user-earlier',
+        text: 'pressed by the earlier account',
+      }),
+      dispatchPairedStop(pressed, { ...scope, chatId: qMac('chat-1') }),
+    ];
+    announceCanopyCloudAccountChanged('identity');
+    const outcomes = await Promise.allSettled(started);
+    expect(outcomes.map((outcome) => outcome.status)).toEqual([
+      'rejected',
+      'rejected',
+    ]);
+    expect(changes).toEqual([]);
+
+    // The same once the computer is unpaired while a send is on its way.
+    await resetAccountBaseline();
+    const afterUnpair = dispatchPairedSend(fenceFor(scope.projectId), {
+      ...scope,
+      chatId: qMac('chat-1'),
+      userMessageId: 'user-before-unpair',
+      text: 'pressed before the unpair',
+    });
+    useRemoteControlStore.setState({
+      hydrated: true,
+      state: { ...pairedWithMac, hosts: [] },
+    });
+    await expect(afterUnpair).rejects.toThrow();
+    expect(changes).toEqual([]);
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it("keeps a paired computer's drafts, layouts and card choice in memory only, and drops a draft stored before", () => {
+    const pairedChat = qMac('chat-1');
+    const localChat = 'chat-local-kept';
+    const draftKey = (chatId: string): string =>
+      `canopy:chat-draft:v1:${chatId}`;
+    const stored = JSON.stringify({
+      v: 1,
+      savedAt: 1,
+      content: [{ type: 'paragraph', children: [{ text: 'earlier account' }] }],
+    });
+    try {
+      // Startup drops a paired draft stored before this rule, and only that.
+      localStorage.setItem(draftKey(pairedChat), stored);
+      localStorage.setItem(draftKey(localChat), stored);
+      purgeStoredPairedChatDrafts();
+      expect(localStorage.getItem(draftKey(pairedChat))).toBeNull();
+      expect(localStorage.getItem(draftKey(localChat))).not.toBeNull();
+      // A stored copy never restores, and a new draft is never stored.
+      localStorage.setItem(draftKey(pairedChat), stored);
+      expect(readChatDraft(pairedChat).kind).toBe('none');
+      expect(
+        writeChatDraft(pairedChat, [
+          { type: 'paragraph', children: [{ text: 'typed now' }] },
+        ]),
+      ).toBe('saved');
+      expect(localStorage.getItem(draftKey(pairedChat))).toBeNull();
+
+      // The task's panel layout and activity card hold for this session.
+      const scope = { projectId: qMac('proj-1'), worktreeId: qMac('wt-1') };
+      webCorePanelLayouts.saveLayout({
+        ...scope,
+        layout: { panels: [] },
+      } as never);
+      expect(webCorePanelLayouts.loadLayout(scope).layout).not.toBeNull();
+      useActivityCardStore
+        .getState()
+        .toggle(`${scope.projectId}/${scope.worktreeId}`);
+      for (let index = 0; index < localStorage.length; index += 1) {
+        const key = localStorage.key(index) ?? '';
+        expect(`${key}=${localStorage.getItem(key) ?? ''}`).not.toContain(
+          'computer-',
+        );
+      }
+      expect(localStorage.getItem(ACTIVITY_CARD_OPEN_STORAGE_KEY)).toBe('[]');
+    } finally {
+      localStorage.removeItem(draftKey(localChat));
+      localStorage.removeItem(draftKey(pairedChat));
+    }
+  });
+
+  it('holds a paired send that reaches dispatch during the account check: sends it once for the same account, drops it for another with no draft', async () => {
+    let releaseDefault: ((mode: string) => void) | undefined;
+    const sentTexts: string[] = [];
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state') return makeWireSnapshot();
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default')
+          return new Promise((resolve) => {
+            releaseDefault = resolve;
+          });
+        if (channel === 'chat:command') {
+          const envelope = args[0] as ChatCommandEnvelope;
+          if (envelope.command.type === 'chat.send_message')
+            sentTexts.push(envelope.command.text);
+          return {
+            commandId: envelope.commandId,
+            revision: 2,
+            outcome: 'applied',
+          };
+        }
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+    act(() => {
+      useChatStore.setState((state) => {
+        const scope = state.worktreeChats[key];
+        if (!scope) return state;
+        return {
+          approvalDefaultsCache: {},
+          worktreeChats: {
+            ...state.worktreeChats,
+            [key]: {
+              ...scope,
+              tabs: scope.tabs.map((tab) => {
+                if (tab.id !== tabId) return tab;
+                const next = { ...tab };
+                delete next.approvalMode;
+                return next;
+              }),
+            },
+          },
+        };
+      });
+    });
+    const handedBack = jest.fn(() => true);
+    const target = {
+      projectId: qMac('proj-1'),
+      worktreeId: qMac('wt-1'),
+      chatId: tabId,
+    };
+    const send = useChatStore
+      .getState()
+      .sendMessage('typed during the check', undefined, target, undefined, {
+        pairedFence: fenceFor(qMac('proj-1')),
+        onPreDispatchRejected: handedBack,
+        onDispatchRejected: handedBack,
+      });
+    await settle(() => releaseDefault !== undefined);
+
+    // A notice that doesn't say why starts an account check, and the send's
+    // own wait ends before the check answers: it waits for the check.
+    account.hold();
+    announceUnexplained();
+    expect(isPairedAccountUnconfirmed()).toBe(true);
+    releaseDefault?.('ask');
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(sentTexts).toEqual([]);
+
+    // The same account is confirmed: the send goes out, once.
+    account.answer('acct-1');
+    await act(async () => {
+      await send;
+    });
+    expect(sentTexts).toEqual(['typed during the check']);
+    expect(handedBack).not.toHaveBeenCalled();
+
+    // Another check; a send pressed during it, and the check finds another
+    // account: dropped, nothing sent, and no draft written anywhere.
+    account.hold();
+    announceUnexplained();
+    const dropped = useChatStore
+      .getState()
+      .sendMessage('pressed before the switch', undefined, target, undefined, {
+        pairedFence: fenceFor(qMac('proj-1')),
+        onPreDispatchRejected: handedBack,
+        onDispatchRejected: handedBack,
+      });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    account.answer('acct-2');
+    await act(async () => {
+      await dropped;
+    });
+    expect(sentTexts).toEqual(['typed during the check']);
+    expect(handedBack).not.toHaveBeenCalled();
+    expect(useChatStore.getState().getTabDraft(tabId)).toBeUndefined();
+    expect(readChatDraft(tabId).kind).toBe('none');
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('bounds the wait for an account check that never settles, and ends it only on confirmation or the timer', async () => {
+    setPairedAccountUnconfirmed(true);
+    try {
+      await expect(waitForPairedAccountSettled(10)).resolves.toBe(false);
+      let answer: boolean | undefined;
+      const settled = waitForPairedAccountSettled(10_000).then((value) => {
+        answer = value;
+        return value;
+      });
+      // Another computer unpaired while the account is still unconfirmed
+      // doesn't end this wait as a timeout.
+      advancePairedDeviceReadFence('another-computer');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(answer).toBeUndefined();
+      setPairedAccountUnconfirmed(false);
+      await expect(settled).resolves.toBe(true);
+    } finally {
+      setPairedAccountUnconfirmed(false);
+    }
+  });
+
+  it('never sends a paired message whose Stop was pressed while it waited for the account check', async () => {
+    const sentTexts: string[] = [];
+    const cancels: unknown[] = [];
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state') return makeWireSnapshot();
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        if (channel === 'chat:cancel') {
+          cancels.push(args[0]);
+          return { outcome: 'turn_not_active' };
+        }
+        if (channel === 'chat:command') {
+          const envelope = args[0] as ChatCommandEnvelope;
+          if (envelope.command.type === 'chat.send_message')
+            sentTexts.push(envelope.command.text);
+          return {
+            commandId: envelope.commandId,
+            revision: 2,
+            outcome: 'applied',
+          };
+        }
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+    const target = {
+      projectId: qMac('proj-1'),
+      worktreeId: qMac('wt-1'),
+      chatId: tabId,
+    };
+
+    const rowIds = (): string[] =>
+      (
+        useChatStore
+          .getState()
+          .worktreeChats[key]?.tabs.find((tab) => tab.id === tabId)?.messages ??
+        []
+      ).map((message) => message.id);
+    const before = rowIds();
+    expect(before.length).toBeGreaterThan(0);
+
+    account.hold();
+    announceUnexplained();
+    const send = useChatStore
+      .getState()
+      .sendMessage('stopped while waiting', undefined, target, undefined, {
+        pairedFence: fenceFor(qMac('proj-1')),
+      });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    await act(async () => {
+      await useChatStore.getState().cancelSession(target);
+    });
+    account.answer('acct-1');
+    await act(async () => {
+      await send;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(sentTexts).toEqual([]);
+    expect(cancels).toEqual([]);
+    // In a chat that already has messages, the stopped prompt's user and
+    // timer rows go too: the paired computer never saw it.
+    expect(rowIds()).toEqual(before);
+    // Its Stop was answered here, so nothing else would clear the marker
+    // that keeps the task loaded.
+    expect(
+      useChatStore
+        .getState()
+        .worktreeChats[key]?.tabs.find((tab) => tab.id === tabId)
+        ?.cancelRequestedByUser,
+    ).toBeUndefined();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  // A paired send pressed while an account check is held, then `cause`,
+  // then the same account confirmed: what reached the paired computer.
+  async function sentAfterHeldSend(
+    text: string,
+    cause: (fake: FakePairedComputersApi) => Promise<void>,
+  ): Promise<readonly string[]> {
+    const sentTexts: string[] = [];
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state') return makeWireSnapshot();
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        if (channel === 'chat:command') {
+          const envelope = args[0] as ChatCommandEnvelope;
+          if (envelope.command.type === 'chat.send_message')
+            sentTexts.push(envelope.command.text);
+          return {
+            commandId: envelope.commandId,
+            revision: 2,
+            outcome: 'applied',
+          };
+        }
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    const open = async (): Promise<string> => {
+      await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () =>
+          (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+      );
+      const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+      if (tabId === undefined) throw new Error('the paired task has no chat');
+      return tabId;
+    };
+    // A send pressed while an account check is held, then `cause`, then the
+    // check answers: nothing goes out.
+    const heldThrough = async (
+      text: string,
+      cause: () => Promise<void>,
+      answer: string,
+    ): Promise<void> => {
+      const tabId = await open();
+      account.hold();
+      announceUnexplained();
+      const send = useChatStore.getState().sendMessage(
+        text,
+        undefined,
+        {
+          projectId: qMac('proj-1'),
+          worktreeId: qMac('wt-1'),
+          chatId: tabId,
+        },
+        undefined,
+        { pairedFence: fenceFor(qMac('proj-1')) },
+      );
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      await cause();
+      account.answer(answer);
+      await act(async () => {
+        await send;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+    };
+    await resetAccountBaseline();
+    await heldThrough(text, () => cause(fake), 'acct-1');
+    expect(localCallsWithPairedIds).toEqual([]);
+    // No row of it stays in the cached chat either.
+    const rows = (useChatStore.getState().worktreeChats[key]?.tabs ?? [])
+      .flatMap((tab) => tab.messages)
+      .filter((message) => JSON.stringify(message.blocks).includes(text));
+    expect(rows).toEqual([]);
+    return sentTexts;
+  }
+
+  it('never sends a paired message held for the account check once One Window is turned off and on and the task reopened', async () => {
+    expect(
+      await sentAfterHeldSend(
+        'pressed before One Window went off',
+        async (fake) => {
+          await setOneWindowSwitchForTest(false, fake.api);
+          await setOneWindowSwitchForTest(true, fake.api);
+          useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+          await act(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          });
+        },
+      ),
+    ).toEqual([]);
+  });
+
+  it('never sends a paired message held for the account check once its computer is unpaired and paired again', async () => {
+    expect(
+      await sentAfterHeldSend('pressed before the unpair', () => {
+        act(() => {
+          useRemoteControlStore.setState({
+            state: { ...pairedWithMac, hosts: [] },
+          });
+        });
+        act(() => {
+          useRemoteControlStore.setState({ state: pairedWithMac });
+        });
+        return Promise.resolve();
+      }),
+    ).toEqual([]);
+  });
+
+  it('drops a stopped paired send whose account check then timed out, with its rows and its Stop marker', async () => {
+    const sentTexts: string[] = [];
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state') return makeWireSnapshot();
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        if (channel === 'chat:command') {
+          const envelope = args[0] as ChatCommandEnvelope;
+          if (envelope.command.type === 'chat.send_message')
+            sentTexts.push(envelope.command.text);
+          return {
+            commandId: envelope.commandId,
+            revision: 2,
+            outcome: 'applied',
+          };
+        }
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+    const target = {
+      projectId: qMac('proj-1'),
+      worktreeId: qMac('wt-1'),
+      chatId: tabId,
+    };
+    const readTab = (): ChatTab | undefined =>
+      useChatStore
+        .getState()
+        .worktreeChats[key]?.tabs.find((tab) => tab.id === tabId);
+    const before = readTab()?.messages.map((message) => message.id);
+
+    jest.useFakeTimers();
+    try {
+      account.hold();
+      announceUnexplained();
+      const send = useChatStore
+        .getState()
+        .sendMessage('stopped, then timed out', undefined, target, undefined, {
+          pairedFence: fenceFor(qMac('proj-1')),
+        });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(25);
+      });
+      await act(async () => {
+        await useChatStore.getState().cancelSession(target);
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(10_000);
+        await send;
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+    expect(sentTexts).toEqual([]);
+    expect(readTab()?.messages.map((message) => message.id)).toEqual(before);
+    expect(readTab()?.cancelRequestedByUser).toBeUndefined();
+    // Stopped, so the composer says nothing about the account check.
+    expect(readTab()?.sendRefusal).toBeUndefined();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('drops a paired send whose Stop came before it reached the paired backend, with its rows and its Stop marker', async () => {
+    let releaseDefault: ((mode: string) => void) | undefined;
+    const sentTexts: string[] = [];
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state') return makeWireSnapshot();
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default')
+          return new Promise((resolve) => {
+            releaseDefault = resolve;
+          });
+        if (channel === 'chat:command') {
+          const envelope = args[0] as ChatCommandEnvelope;
+          if (envelope.command.type === 'chat.send_message')
+            sentTexts.push(envelope.command.text);
+          return {
+            commandId: envelope.commandId,
+            revision: 2,
+            outcome: 'applied',
+          };
+        }
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+    // No cached approval mode, so the send waits for this computer's answer
+    // before it reaches the paired backend.
+    act(() => {
+      useChatStore.setState((state) => {
+        const scope = state.worktreeChats[key];
+        if (!scope) return state;
+        return {
+          approvalDefaultsCache: {},
+          worktreeChats: {
+            ...state.worktreeChats,
+            [key]: {
+              ...scope,
+              tabs: scope.tabs.map((tab) => {
+                if (tab.id !== tabId) return tab;
+                const next = { ...tab };
+                delete next.approvalMode;
+                return next;
+              }),
+            },
+          },
+        };
+      });
+    });
+    const target = {
+      projectId: qMac('proj-1'),
+      worktreeId: qMac('wt-1'),
+      chatId: tabId,
+    };
+    const readTab = (): ChatTab | undefined =>
+      useChatStore
+        .getState()
+        .worktreeChats[key]?.tabs.find((tab) => tab.id === tabId);
+    const before = readTab()?.messages.map((message) => message.id);
+    const send = useChatStore
+      .getState()
+      .sendMessage('stopped before it left', undefined, target, undefined, {
+        pairedFence: fenceFor(qMac('proj-1')),
+      });
+    await settle(() => releaseDefault !== undefined);
+    await act(async () => {
+      await useChatStore.getState().cancelSession(target);
+    });
+    releaseDefault?.('ask');
+    await act(async () => {
+      await send;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(sentTexts).toEqual([]);
+    expect(readTab()?.messages.map((message) => message.id)).toEqual(before);
+    expect(readTab()?.cancelRequestedByUser).toBeUndefined();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('cancels on the paired computer a send already sent when Stop is pressed during a later account check', async () => {
+    let finishSend: (() => void) | undefined;
+    const cancels: unknown[] = [];
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state') return makeWireSnapshot();
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        if (channel === 'chat:cancel') {
+          cancels.push(args[0]);
+          return { outcome: 'stop_requested' };
+        }
+        if (channel === 'chat:command') {
+          const envelope = args[0] as ChatCommandEnvelope;
+          // The send reaches the computer; its answer is still on its way.
+          return new Promise((resolve) => {
+            finishSend = (): void => {
+              resolve({
+                commandId: envelope.commandId,
+                revision: 2,
+                outcome: 'applied',
+              });
+            };
+          });
+        }
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+    const target = {
+      projectId: qMac('proj-1'),
+      worktreeId: qMac('wt-1'),
+      chatId: tabId,
+    };
+
+    const send = useChatStore
+      .getState()
+      .sendMessage('already on its way', undefined, target, undefined, {
+        pairedFence: fenceFor(qMac('proj-1')),
+      });
+    await settle(() => finishSend !== undefined);
+    // A notice that doesn't say why starts an account check, then Stop.
+    account.hold();
+    announceUnexplained();
+    const stop = act(async () => {
+      await useChatStore.getState().cancelSession(target);
+    });
+    account.answer('acct-1');
+    await stop;
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(cancels).toHaveLength(1);
+    finishSend?.();
+    await act(async () => {
+      await send;
+    });
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('drops a paired first send whose account check timed out, with its rows and the title it made', async () => {
+    const sentTexts: string[] = [];
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state')
+          return makeWireSnapshot({ messages: [] });
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        if (channel === 'chat:command') {
+          const envelope = args[0] as ChatCommandEnvelope;
+          if (envelope.command.type === 'chat.send_message')
+            sentTexts.push(envelope.command.text);
+          return {
+            commandId: envelope.commandId,
+            revision: 2,
+            outcome: 'applied',
+          };
+        }
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+    act(() => {
+      useChatStore.setState((state) => {
+        const scope = state.worktreeChats[key];
+        if (!scope) return state;
+        return {
+          worktreeChats: {
+            ...state.worktreeChats,
+            [key]: {
+              ...scope,
+              tabs: scope.tabs.map((tab) =>
+                tab.id === tabId ? { ...tab, title: 'New chat' } : tab,
+              ),
+            },
+          },
+        };
+      });
+    });
+    const readTab = (): ChatTab | undefined =>
+      useChatStore
+        .getState()
+        .worktreeChats[key]?.tabs.find((tab) => tab.id === tabId);
+    expect(readTab()?.messages).toEqual([]);
+
+    jest.useFakeTimers();
+    try {
+      account.hold();
+      announceUnexplained();
+      const send = useChatStore.getState().sendMessage(
+        'a first prompt the check outlasted',
+        undefined,
+        {
+          projectId: qMac('proj-1'),
+          worktreeId: qMac('wt-1'),
+          chatId: tabId,
+        },
+        undefined,
+        { pairedFence: fenceFor(qMac('proj-1')) },
+      );
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(25);
+      });
+      expect(readTab()?.title).toBe('a first prompt the check outlasted');
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(10_000);
+        await send;
+      });
+    } finally {
+      jest.useRealTimers();
+    }
+    expect(sentTexts).toEqual([]);
+    expect(readTab()?.messages).toEqual([]);
+    expect(readTab()?.title).toBe('New chat');
+    expect(readTab()?.sendRefusal).toBe(
+      "Not sent: couldn't confirm the account.",
+    );
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('refuses a paired send that no Send press made, and drops one whose press came before another account signed in, writing no draft anywhere', async () => {
+    const sentTexts: string[] = [];
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state') return makeWireSnapshot();
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        if (channel === 'chat:command') {
+          const envelope = args[0] as ChatCommandEnvelope;
+          if (envelope.command.type === 'chat.send_message')
+            sentTexts.push(envelope.command.text);
+          return {
+            commandId: envelope.commandId,
+            revision: 2,
+            outcome: 'applied',
+          };
+        }
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    let account = 'acct-1';
+    guardLocalBridge({
+      ...hostBridge,
+      loadCanopyCloudAccount: (): Promise<unknown> => signedInAs(account)(),
+    });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    const open = async (): Promise<string> => {
+      useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      await settle(
+        () =>
+          (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+      );
+      const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+      if (tabId === undefined) throw new Error('the paired task has no chat');
+      return tabId;
+    };
+    await resetAccountBaseline();
+    const tabId = await open();
+    const target = {
+      projectId: qMac('proj-1'),
+      worktreeId: qMac('wt-1'),
+      chatId: tabId,
+    };
+
+    // A programmatic send (a workflow follow-up, a queue drain) carries no
+    // Send press: refused, and nothing reaches the computer over the
+    // preload bridge api.pairedComputers.
+    const refusedProgrammatic = jest.fn(() => true);
+    await act(async () => {
+      await useChatStore
+        .getState()
+        .sendMessage('sent by no one', undefined, target, undefined, {
+          onPreDispatchRejected: refusedProgrammatic,
+        });
+    });
+    expect(refusedProgrammatic).toHaveBeenCalledTimes(1);
+    expect(sentTexts).toEqual([]);
+
+    // Send is pressed; the submission then waits behind an earlier one in
+    // the composer. Meanwhile another account signs in and reopens the chat.
+    const pressed = fenceFor(qMac('proj-1'));
+    account = 'acct-2';
+    announceCanopyCloudAccountChanged('identity');
+    await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+    const reopened = await open();
+    expect(reopened).toBe(tabId);
+
+    // The waiting submission now reaches the store with its press's fence.
+    const handedBack = jest.fn(() => true);
+    await act(async () => {
+      await useChatStore
+        .getState()
+        .sendMessage(
+          'pressed by the earlier account',
+          undefined,
+          target,
+          undefined,
+          {
+            pairedFence: pressed,
+            onPreDispatchRejected: handedBack,
+            onDispatchRejected: handedBack,
+          },
+        );
+    });
+    expect(sentTexts).toEqual([]);
+    expect(handedBack).not.toHaveBeenCalled();
+    expect(useChatStore.getState().getTabDraft(tabId)).toBeUndefined();
+    expect(readChatDraft(tabId).kind).toBe('none');
+    for (let index = 0; index < localStorage.length; index += 1) {
+      expect(
+        localStorage.getItem(localStorage.key(index) ?? '') ?? '',
+      ).not.toContain('pressed by the earlier account');
+    }
+
+    // A press under the new account sends.
+    await act(async () => {
+      await useChatStore
+        .getState()
+        .sendMessage(
+          'pressed by the new account',
+          undefined,
+          target,
+          undefined,
+          {
+            pairedFence: fenceFor(qMac('proj-1')),
+          },
+        );
+    });
+    expect(sentTexts).toEqual(['pressed by the new account']);
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('reads a paired task again when its reopen joined a read from before a same-account notice', async () => {
+    let answerHeld: ((snapshot: unknown) => void) | undefined;
+    const reads: string[] = [];
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state') {
+          const worktreeId = (args[0] as { worktreeId: string }).worktreeId;
+          reads.push(worktreeId);
+          // The first read of wt-1 hangs until the test lets it answer.
+          if (worktreeId === 'wt-1' && answerHeld === undefined)
+            return new Promise((resolve) => {
+              answerHeld = resolve;
+            });
+          return { ...makeWireSnapshot(), worktreeId };
+        }
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    await resetAccountBaseline();
+    const first = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    const second = `${qMac('proj-1')}/${qMac('wt-2')}`;
+    // Task one's read hangs; task two opens and loads.
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(() => answerHeld !== undefined);
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-2'));
+    await settle(
+      () => useChatStore.getState().worktreeChats[second] !== undefined,
+    );
+
+    // A same-account notice: recovery serves the task open now, task two.
+    account.hold();
+    announceUnexplained();
+    account.answer('acct-1');
+    await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+
+    // Task one reopens while its old read still hangs, then that read
+    // answers from before the notice and installs nothing.
+    const readsBefore = reads.filter((each) => each === 'wt-1').length;
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    answerHeld?.(makeWireSnapshot());
+    await settle(
+      () => useChatStore.getState().worktreeChats[first] !== undefined,
+    );
+    expect(reads.filter((each) => each === 'wt-1').length).toBeGreaterThan(
+      readsBefore,
+    );
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it("refuses a paired computer's chat reads that answer while the account is being read", async () => {
+    const host = scriptedPairedComputer();
+    await setOneWindowSwitchForTest(true, host.fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => useChatStore.getState().worktreeChats[key] !== undefined,
+    );
+    const scope = { projectId: qMac('proj-1'), worktreeId: qMac('wt-1') };
+
+    account.hold();
+    announceUnexplained();
+    await expect(
+      pairedComputerChatBackend().chat.loadTabs(scope),
+    ).rejects.toThrow('paired chats are paused');
+
+    account.answer('acct-1');
+    await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+    await expect(
+      pairedComputerChatBackend().chat.loadTabs(scope),
+    ).resolves.toBeDefined();
+  });
+
+  it("leaves nothing behind from an unpaired computer's first read that fails afterwards", async () => {
+    let failRead: ((error: Error) => void) | undefined;
+    let reads = 0;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'chat:get-state') {
+          reads += 1;
+          return new Promise<ChatStateSnapshot>((_resolve, reject) => {
+            failRead = reject;
+          });
+        }
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(() => failRead !== undefined);
+
+    useRemoteControlStore.setState({
+      state: { ...pairedWithMac, hosts: [] },
+    });
+    if (failRead === undefined) throw new Error('the first read never started');
+    failRead(new Error('the paired computer went away'));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(useChatStore.getState().chatStateSync[key]).toBeUndefined();
+
+    // Turning the switch off and on reads nothing of the removed computer.
+    await setOneWindowSwitchForTest(false, fake.api);
+    await setOneWindowSwitchForTest(true, fake.api);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(reads).toBe(1);
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('reads the open paired chat afresh when a same-account refresh confirms the account in place of an unexplained notice', async () => {
+    const first = await heldFirstRead();
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(() => first.reads() === 1);
+
+    account.hold();
+    announceUnexplained();
+    // A refresh notice replaces the unexplained notice's check.
+    announceCanopyCloudAccountChanged('same-account-refresh');
+    account.answer('acct-1');
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    // The fenced first read lands, then the chat is read again.
+    first.answer();
+    await settle(
+      () => useChatStore.getState().worktreeChats[key] !== undefined,
+    );
+    expect(first.reads()).toBe(2);
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it("closes the open paired chat when a same-account refresh's read fails in place of an unexplained notice's", async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+    useChatStore
+      .getState()
+      .saveTabDraft(tabId, [
+        { type: 'paragraph', children: [{ text: 'half typed' }] },
+      ]);
+
+    account.hold();
+    announceUnexplained();
+    // A refresh notice replaces the unexplained notice's read, then fails.
+    announceCanopyCloudAccountChanged('same-account-refresh');
+    account.fail();
+    await settle(() => useChatStore.getState().pairedChatSelection === null);
+    expect(isPairedAccountUnconfirmed()).toBe(true);
+    expect(canOpenPairedComputerTask(qMac('proj-1'))).toBe(false);
+    expect(useChatStore.getState().getTabDraft(tabId)).toBeDefined();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('never shows a paired chat while the account is unconfirmed and no read is left to confirm it, across every notice sequence', async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    // Every account read waits for this test to answer it.
+    const pending: {
+      resolve: (value: unknown) => void;
+      reject: (error: Error) => void;
+    }[] = [];
+    let immediate = true;
+    guardLocalBridge({
+      ...hostBridge,
+      loadCanopyCloudAccount: (): Promise<unknown> =>
+        immediate
+          ? signedInAs('acct-1')()
+          : new Promise((resolve, reject) => {
+              pending.push({ resolve, reject });
+            }),
+    });
+    await resetAccountBaseline();
+    immediate = false;
+    const notices = [
+      'unexplained',
+      'same-account-refresh',
+      'identity',
+    ] as const;
+    const outcomes = ['ok', 'fails', 'pending'] as const;
+    const steps = notices.flatMap((notice) =>
+      outcomes.map((outcome) => ({ notice, outcome })),
+    );
+    let readPending = false;
+    const trail: string[] = [];
+    const step = async (
+      notice: (typeof notices)[number],
+      outcome: (typeof outcomes)[number],
+    ): Promise<void> => {
+      // Something paired is on screen whenever it may be.
+      if (
+        useChatStore.getState().pairedChatSelection === null &&
+        canOpenPairedComputerTask(qMac('proj-1'))
+      )
+        useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+      const before = pending.length;
+      if (notice === 'unexplained') announceUnexplained();
+      else announceCanopyCloudAccountChanged(notice);
+      // The notice's read starts a microtask later.
+      await act(async () => {
+        await Promise.resolve();
+      });
+      if (pending.length !== before + 1)
+        throw new Error(`${notice} started no account read`);
+      const read = pending[pending.length - 1];
+      if (outcome === 'ok') void signedInAs('acct-1')().then(read?.resolve);
+      if (outcome === 'fails') read?.reject(new Error('secure store busy'));
+      readPending = outcome === 'pending';
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      trail.push(`${notice}/${outcome}`);
+      if (isPairedAccountUnconfirmed() && !readPending)
+        expect({
+          trail: trail.join(' > '),
+          open: useChatStore.getState().pairedChatSelection,
+        }).toEqual({ trail: trail.join(' > '), open: null });
+      if (!isPairedAccountUnconfirmed())
+        expect(canOpenPairedComputerTask(qMac('proj-1'))).toBe(true);
+    };
+    // Every step follows every step, a pending read included.
+    for (const first of steps) {
+      for (const second of steps) {
+        trail.length = 0;
+        await step(first.notice, first.outcome);
+        await step(second.notice, second.outcome);
+      }
+    }
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('keeps paired tasks blocked until a read sets the account baseline, then drops the earlier account for another', async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+
+    // A confirmed switch leaves no account to compare with, and the read
+    // that would set one fails: paired tasks stay blocked.
+    account.hold();
+    announceCanopyCloudAccountChanged('identity');
+    account.fail();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(canOpenPairedComputerTask(qMac('proj-1'))).toBe(false);
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    expect(useChatStore.getState().pairedChatSelection).toBeNull();
+
+    // A later read sets the baseline; paired tasks open under it.
+    account.answer('acct-1');
+    announceUnexplained();
+    await settle(() => canOpenPairedComputerTask(qMac('proj-1')));
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const tabId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (tabId === undefined) throw new Error('the paired task has no chat');
+    useChatStore
+      .getState()
+      .saveTabDraft(tabId, [
+        { type: 'paragraph', children: [{ text: 'half typed' }] },
+      ]);
+
+    // Another account, announced without a reason, drops both.
+    account.answer('acct-2');
+    announceUnexplained();
+    await settle(
+      () => useChatStore.getState().worktreeChats[key] === undefined,
+    );
+    expect(useChatStore.getState().pairedChatSelection).toBeNull();
+    expect(useChatStore.getState().getTabDraft(tabId)).toBeUndefined();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it('keeps paired chats blocked at startup until the first account read is conclusive', async () => {
+    let failing = true;
+    guardLocalBridge({
+      ...hostBridge,
+      loadCanopyCloudAccount: (): Promise<unknown> =>
+        failing
+          ? Promise.reject(new Error('secure store busy'))
+          : signedInAs('acct-1')(),
+    });
+    // A fresh window: its paired chats start with no account confirmed.
+    // Its account listener is removed afterwards.
+    const listen = jest.spyOn(window, 'addEventListener');
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const fresh = await import('..');
+        const generation = await import('../account-generation');
+        fresh.pairedComputerChatBackend();
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        });
+        expect(generation.isPairedAccountUnconfirmed()).toBe(true);
+
+        failing = false;
+        announceCanopyCloudAccountChanged('same-account-refresh');
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        });
+        expect(generation.isPairedAccountUnconfirmed()).toBe(false);
+      });
+    } finally {
+      for (const [type, listener] of listen.mock.calls)
+        if (type === CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT && listener !== null)
+          window.removeEventListener(type, listener);
+      listen.mockRestore();
+    }
+  });
+
+  it('reads every declared scope again once dropped held pushes outgrow their bound, and records no undeclared scope', async () => {
+    let unconfirmed = false;
+    const reconnected: string[][] = [];
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        return undefined;
+      },
+    });
+    const core = createPairedComputerChatBackendCore({
+      getApi: () => fake.api,
+      isAccountUnconfirmed: () => unconfirmed,
+      onDeviceReconnected: (_deviceId, scopes) => {
+        reconnected.push(scopes.map((scope) => scope.worktreeId));
+      },
+    });
+    const declared = Array.from({ length: 70 }, (_, index) => `wt-${index}`);
+    await core.backend.chat.setStateScopes({
+      kind: 'scopes',
+      scopes: declared.map((worktreeId) => ({
+        projectId: qMac('proj-1'),
+        worktreeId: qMac(worktreeId),
+      })),
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    const push = (projectId: string, worktreeId: string): void => {
+      fake.emitUpdate(MAC, {
+        type: 'push',
+        channel: 'chat:queue-updated',
+        args: [{ projectId, worktreeId }],
+      });
+    };
+    // Enough pushes for a declared scope to push everything earlier out of
+    // the hold.
+    const overflow = (): void => {
+      for (let index = 0; index < 2000; index += 1) push('proj-1', 'wt-69');
+    };
+    try {
+      // Dropped pushes for scopes this window never declared record nothing.
+      unconfirmed = true;
+      for (let index = 0; index < 100; index += 1)
+        push('proj-9', `wt-${index}`);
+      overflow();
+      unconfirmed = false;
+      core.releaseHeldUpdates();
+      expect(reconnected).toEqual([]);
+
+      // Past the bound, every declared scope is read again.
+      unconfirmed = true;
+      for (const worktreeId of declared.slice(0, 65))
+        push('proj-1', worktreeId);
+      overflow();
+      unconfirmed = false;
+      core.releaseHeldUpdates();
+      expect(reconnected).toEqual([declared.map((each) => qMac(each))]);
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      core.closeAll();
+    }
+  });
+
+  it('holds no undeclared push and keeps the held pushes within their size bound, reading a scope again whose push it dropped', async () => {
+    let unconfirmed = false;
+    const reconnected: string[][] = [];
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        return undefined;
+      },
+    });
+    const core = createPairedComputerChatBackendCore({
+      getApi: () => fake.api,
+      isAccountUnconfirmed: () => unconfirmed,
+      maxHeldPushChars: 7000,
+      onDeviceReconnected: (_deviceId, scopes) => {
+        reconnected.push(scopes.map((scope) => scope.worktreeId));
+      },
+    });
+    await core.backend.chat.setStateScopes({
+      kind: 'scopes',
+      scopes: ['wt-0', 'wt-1'].map((worktreeId) => ({
+        projectId: qMac('proj-1'),
+        worktreeId: qMac(worktreeId),
+      })),
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    const push = (
+      projectId: string,
+      worktreeId: string,
+      chars: number,
+    ): void => {
+      fake.emitUpdate(MAC, {
+        type: 'push',
+        channel: 'chat:queue-updated',
+        args: [{ projectId, worktreeId, padding: 'x'.repeat(chars) }],
+      });
+    };
+    try {
+      // A push for a scope this window didn't declare isn't held, so two
+      // declared ones fit and none is dropped.
+      unconfirmed = true;
+      push('proj-1', 'wt-0', 3000);
+      push('proj-9', 'wt-9', 3000);
+      push('proj-1', 'wt-1', 3000);
+      unconfirmed = false;
+      core.releaseHeldUpdates();
+      expect(reconnected).toEqual([]);
+
+      // One push past the size bound is dropped, and its scope read again.
+      unconfirmed = true;
+      push('proj-1', 'wt-1', 8000);
+      unconfirmed = false;
+      core.releaseHeldUpdates();
+      expect(reconnected).toEqual([[qMac('wt-1')]]);
+      expect(localCallsWithPairedIds).toEqual([]);
+    } finally {
+      core.closeAll();
+    }
+  });
+
+  it('redeclares tracked paired scopes once the account is confirmed when One Window came back on while it was being checked', async () => {
+    const fake = pairedFake();
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => useChatStore.getState().worktreeChats[key] !== undefined,
+    );
+    await setOneWindowSwitchForTest(false, undefined);
+
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    account.hold();
+    announceUnexplained();
+    // The notice's read starts a microtask later, before the switch below
+    // replaces the bridge.
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(isPairedAccountUnconfirmed()).toBe(true);
+    const declarations = (): number =>
+      fake.invokes.filter((call) => call.channel === 'chat:set-state-scopes')
+        .length;
+    await setOneWindowSwitchForTest(true, fake.api);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    const before = declarations();
+
+    // The same account confirmed: the scopes are declared again.
+    account.answer('acct-1');
+    await settle(() => declarations() > before);
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  it("opens a paired task from Overview or a notification whatever this computer's context, as its own open allows", async () => {
+    const previousFlags = useFeatureFlagsStore.getState().isEnabled;
+    const previousContext = useWorkspaceContextStore.getState();
+    // Context scoping on, with an organization selected.
+    useFeatureFlagsStore.setState({
+      isEnabled: (key) =>
+        key === CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
+    });
+    useWorkspaceContextStore.setState((store) => ({
+      hydrated: true,
+      state: {
+        ...store.state,
+        context: { kind: 'organization', organizationId: 'org-elsewhere' },
+      },
+    }));
+    try {
+      // A paired task belongs to no context here: it opens at once.
+      const openPaired = jest.fn();
+      openInWorkspaceContext(qMac('proj-1'), openPaired);
+      expect(openPaired).toHaveBeenCalledTimes(1);
+      // A local project no context holds still opens nothing.
+      const openLocal = jest.fn();
+      openInWorkspaceContext('unknown-local-project', openLocal);
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+      expect(openLocal).not.toHaveBeenCalled();
+    } finally {
+      useFeatureFlagsStore.setState({ isEnabled: previousFlags });
+      useWorkspaceContextStore.setState({
+        hydrated: previousContext.hydrated,
+        state: previousContext.state,
+      });
+    }
+  });
+
+  it('reads a paired chat again on release when its held push was dropped past the bound', async () => {
+    const host = scriptedPairedComputer();
+    await setOneWindowSwitchForTest(true, host.fake.api);
+    const account = heldAccountReads();
+    guardLocalBridge({ ...hostBridge, loadCanopyCloudAccount: account.load });
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => useChatStore.getState().chatStateSync[key]?.revision === 1,
+    );
+    const readsBefore = host.reads();
+
+    account.hold();
+    announceUnexplained();
+    host.fake.emitUpdate(MAC, {
+      type: 'push',
+      channel: 'chat:state-changed',
+      args: [
+        {
+          schemaVersion: 1,
+          eventId: 'ev-dropped',
+          occurredAt: '2026-11-27T18:00:00Z',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          baseRevision: 1,
+          revision: 2,
+          changes: [
+            {
+              type: 'message.upserted',
+              chatId: 'chat-1',
+              message: makeMessage('m-dropped', 'assistant', 'Dropped'),
+            },
+          ],
+        },
+      ],
+    });
+    // Enough later pushes to push that one out of the hold.
+    for (let index = 0; index < 2000; index += 1)
+      host.fake.emitUpdate(MAC, {
+        type: 'push',
+        channel: 'chat:queue-updated',
+        args: [{ projectId: 'proj-1', worktreeId: 'wt-1' }],
+      });
+    host.snapshot = makeWireSnapshot({
+      revision: 2,
+      messages: [makeMessage('m-dropped', 'assistant', 'Dropped')],
+    });
+
+    account.answer('acct-1');
+    await settle(
+      () => useChatStore.getState().chatStateSync[key]?.revision === 2,
+    );
+    expect(host.reads()).toBeGreaterThan(readsBefore);
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  // CAN-8345: a computer that announces `settings` takes a model or Auto
+  // pick made here, on its own chat; nothing about it reaches this computer.
+  const CONNECTED_WITH_SETTINGS: PairedComputerState = {
+    ...CONNECTED_FULL,
+    capabilities: [...CONNECTED_FULL.capabilities, 'settings'],
+  };
+  // The paired computer's own refusal (REMOTE_AUTO_PROVIDER_REFUSAL there).
+  const AUTO_REFUSAL =
+    'Auto would move this chat to another provider. Turn on Auto on that computer, or start a new chat.';
+
+  function settingsFake(answer: {
+    readonly modelChange?: (
+      request: Record<string, unknown>,
+    ) => boolean | Promise<boolean>;
+    readonly patch?: (
+      envelope: ChatCommandEnvelope,
+    ) =>
+      | Record<string, unknown>
+      | undefined
+      | Promise<Record<string, unknown> | undefined>;
+    readonly state?: PairedComputerState;
+  }): FakePairedComputersApi {
+    return makeFakePairedComputersApi({
+      initialState: answer.state ?? CONNECTED_WITH_SETTINGS,
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state') return makeWireSnapshot();
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        if (channel === 'approval:resolved-default') return 'ask';
+        if (channel === 'chat:model-change')
+          return answer.modelChange?.(args[0] as Record<string, unknown>);
+        if (channel === 'chat:command') {
+          const envelope = args[0] as ChatCommandEnvelope;
+          return Promise.resolve(answer.patch?.(envelope)).then((extra) => ({
+            commandId: envelope.commandId,
+            revision: 2,
+            outcome: 'applied',
+            ...extra,
+          }));
+        }
+        return undefined;
+      },
+    });
+  }
+
+  async function openPairedChatTab(): Promise<{
+    readonly key: string;
+    readonly target: {
+      readonly projectId: string;
+      readonly worktreeId: string;
+      readonly chatId: string;
+    };
+  }> {
+    const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+    await resetAccountBaseline();
+    useChatStore.getState().openPairedChat(qMac('proj-1'), qMac('wt-1'));
+    await settle(
+      () => (useChatStore.getState().worktreeChats[key]?.tabs.length ?? 0) > 0,
+    );
+    const chatId = useChatStore.getState().worktreeChats[key]?.tabs[0]?.id;
+    if (chatId === undefined) throw new Error('the paired task has no chat');
+    return {
+      key,
+      target: { projectId: qMac('proj-1'), worktreeId: qMac('wt-1'), chatId },
+    };
+  }
+
+  it("changes a paired chat's model on that computer with only the pick, moves it to another provider only on a confirmed switch, and names a refusal under the chat", async () => {
+    let answerHeld: ((taken: boolean) => void) | undefined;
+    const fake = settingsFake({
+      modelChange: (request) =>
+        request.model === 'held-model'
+          ? new Promise<boolean>((resolve) => {
+              answerHeld = resolve;
+            })
+          : request.model !== 'codex-remote-1',
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const { key, target } = await openPairedChatTab();
+    const modelChanges = (): unknown[] =>
+      fake.invokes
+        .filter((call) => call.channel === 'chat:model-change')
+        .map((call) => call.args);
+
+    await expect(
+      useChatStore.getState().setModelAndWait('remote-alias', target, 'claude'),
+    ).resolves.toBe(true);
+    // The paired computer's ids, the pick and its harness: never a harness
+    // lock, which that computer takes from its saved chat.
+    expect(modelChanges()).toEqual([
+      [
+        {
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          model: 'remote-alias',
+          executionHarness: 'claude',
+        },
+      ],
+    ]);
+
+    // The switch dialog's Switch chat: the move is confirmed, and its
+    // transcript line stays on this side.
+    await expect(
+      useChatStore
+        .getState()
+        .setModelAndWait('claude-remote-only', target, undefined, undefined, {
+          switchesProvider: true,
+          notice: { id: 'n-1', timestamp: 1, text: 'This chat switched.' },
+        }),
+    ).resolves.toBe(true);
+    expect(modelChanges()[1]).toEqual([
+      {
+        projectId: 'proj-1',
+        worktreeId: 'wt-1',
+        chatId: 'chat-1',
+        model: 'claude-remote-only',
+        providerSwitchConfirmed: true,
+      },
+    ]);
+
+    // A pick the paired computer refuses says so under its chat.
+    await expect(
+      useChatStore.getState().setModelAndWait('codex-remote-1', target),
+    ).resolves.toBe(false);
+    expect(modelChanges()).toHaveLength(3);
+    expect(useChatStore.getState().chatStateNotices[key]).toEqual({
+      kind: 'command_failed',
+      message: 'Try again.',
+      title: 'Model not changed',
+      chatId: target.chatId,
+    });
+
+    // A refusal that answers while this window confirms the account waits
+    // for the check, then shows for the same account.
+    act(() => {
+      useChatStore.setState({ chatStateNotices: {} });
+    });
+    const sameAccount = useChatStore
+      .getState()
+      .setModelAndWait('held-model', target);
+    await settle(() => answerHeld !== undefined);
+    setPairedAccountUnconfirmed(true);
+    answerHeld?.(false);
+    const answeredSameAccount = answerHeld;
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
+    setPairedAccountUnconfirmed(false);
+    await act(async () => {
+      await sameAccount;
+    });
+    expect(useChatStore.getState().chatStateNotices[key]?.title).toBe(
+      'Model not changed',
+    );
+
+    // While a pick is out the picker takes no other write; a refusal that
+    // answers during the check that finds another account writes nothing.
+    act(() => {
+      useChatStore.setState({ chatStateNotices: {} });
+    });
+    const held = useChatStore.getState().setModelAndWait('held-model', target);
+    await settle(() => answerHeld !== answeredSameAccount);
+    const chatKey = `${key}/${target.chatId}`;
+    expect(pairedModelWriteInFlight(useChatStore.getState(), chatKey)).toBe(
+      true,
+    );
+    setPairedAccountUnconfirmed(true);
+    answerHeld?.(false);
+    announceCanopyCloudAccountChanged('identity');
+    setPairedAccountUnconfirmed(false);
+    await act(async () => {
+      await held;
+    });
+    expect(pairedModelWriteInFlight(useChatStore.getState(), chatKey)).toBe(
+      false,
+    );
+    expect(useChatStore.getState().chatStateNotices[key]).toBeUndefined();
+    expect(localCallsWithPairedIds).toEqual([]);
+    // This computer's own model change and command channels saw none of it.
+    expect(
+      localCalls.filter(
+        (call) =>
+          call.path === 'chat.changeModel' || call.path === 'chat.command',
+      ),
+    ).toEqual([]);
+  });
+
+  it("turns a paired chat's Auto on through that computer's settings patch, showing only that computer's value and its refusal, and leaves Auto only by a model pick", async () => {
+    const answers: ((extra: Record<string, unknown> | undefined) => void)[] =
+      [];
+    const fake = settingsFake({
+      modelChange: () => false,
+      patch: () =>
+        new Promise((resolve) => {
+          answers.push(resolve);
+        }),
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const { key, target } = await openPairedChatTab();
+    const patches = (): unknown[] =>
+      fake.invokes
+        .filter((call) => call.channel === 'chat:command')
+        .map((call) => (call.args[0] as ChatCommandEnvelope).command);
+    const autoShown = (): boolean =>
+      useChatStore
+        .getState()
+        .worktreeChats[key]?.tabs.find((tab) => tab.id === target.chatId)
+        ?.modelSelectionMode === 'auto';
+    const pending = (): boolean =>
+      useChatStore.getState().pendingModelSelectionModes[
+        `${key}/${target.chatId}`
+      ] !== undefined;
+    const answer = async (
+      extra: Record<string, unknown> | undefined,
+    ): Promise<void> => {
+      await act(async () => {
+        answers.shift()?.(extra);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      });
+    };
+
+    // While the patch is out the picker is pending and the chip keeps the
+    // paired computer's value. Its refusal leaves that value, with its
+    // reason under the chat.
+    void useChatStore.getState().setModelSelectionMode('auto', target);
+    await settle(() => answers.length === 1);
+    expect(pending()).toBe(true);
+    expect(
+      pairedModelWriteInFlight(
+        useChatStore.getState(),
+        `${key}/${target.chatId}`,
+      ),
+    ).toBe(true);
+    expect(autoShown()).toBe(false);
+    await answer({ outcome: 'rejected', reason: AUTO_REFUSAL });
+    expect(pending()).toBe(false);
+    expect(autoShown()).toBe(false);
+    expect(useChatStore.getState().chatStateNotices[key]).toEqual({
+      kind: 'command_failed',
+      message: AUTO_REFUSAL,
+      title: 'Model not changed',
+      chatId: target.chatId,
+    });
+    // The paired computer's words stay out of session replay; the title
+    // stays recorded.
+    const noticeHost = document.createElement('div');
+    document.body.appendChild(noticeHost);
+    const noticeRoot: Root = createRoot(noticeHost);
+    act(() => {
+      noticeRoot.render(
+        createElement(ChatStateNotices, {
+          projectId: target.projectId,
+          worktreeId: target.worktreeId,
+          chatId: target.chatId,
+        }),
+      );
+    });
+    const blocked = noticeHost.querySelector(`.${POSTHOG_REPLAY_BLOCK_CLASS}`);
+    expect(blocked?.textContent).toBe(AUTO_REFUSAL);
+    expect(noticeHost.textContent).toContain('Model not changed');
+    expect(blocked?.textContent).not.toContain('Model not changed');
+    act(() => {
+      noticeRoot.unmount();
+    });
+    noticeHost.remove();
+
+    // A push that lands while a patch is out shows as it is, and the late
+    // refusal leaves it. A reason that isn't text is never shown. The chat
+    // view's subscription delivers the paired computer's pushes.
+    const offPushes = pairedComputerChatBackend().chat.onStateChanged(
+      (event) => {
+        useChatStore.getState().handleChatStateChanged(event);
+      },
+    );
+    void useChatStore.getState().setModelSelectionMode('auto', target);
+    await settle(() => answers.length === 1);
+    fake.emitUpdate(MAC, {
+      type: 'push',
+      channel: 'chat:state-changed',
+      args: [
+        {
+          schemaVersion: 1,
+          eventId: 'ev-auto-on-there',
+          occurredAt: '2026-11-30T05:00:00Z',
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          baseRevision: 1,
+          revision: 2,
+          changes: [
+            {
+              type: 'tab.metadata_patched',
+              tabId: 'chat-1',
+              patch: { modelSelectionMode: 'auto' },
+            },
+          ],
+        },
+      ],
+    });
+    await settle(autoShown);
+    expect(pending()).toBe(true);
+    await answer({ outcome: 'rejected', reason: { text: AUTO_REFUSAL } });
+    expect(autoShown()).toBe(true);
+    expect(useChatStore.getState().chatStateNotices[key]).toEqual({
+      kind: 'command_failed',
+      message: 'Try again.',
+      title: 'Model not changed',
+      chatId: target.chatId,
+    });
+
+    // Leaving Auto is picking a model: an Auto-off call sends nothing, so
+    // the composer's pick goes out as one model change, and the paired
+    // computer's refusal leaves its Auto on.
+    await act(async () => {
+      void useChatStore.getState().setModelSelectionMode('manual', target);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(patches()).toHaveLength(2);
+    await expect(
+      useChatStore.getState().setModelAndWait('codex-remote-1', target),
+    ).resolves.toBe(false);
+    expect(pending()).toBe(false);
+    expect(autoShown()).toBe(true);
+    expect(
+      fake.invokes.filter((call) => call.channel === 'chat:model-change'),
+    ).toHaveLength(1);
+    expect(patches()).toEqual([
+      {
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat-1',
+        patch: { modelSelectionMode: 'auto' },
+      },
+      {
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat-1',
+        patch: { modelSelectionMode: 'auto' },
+      },
+    ]);
+    offPushes();
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  // CAN-8345: plugin editing stays closed for a paired chat until it can
+  // pick from that computer's catalog (CAN-8379). Every plugin save goes
+  // through saveChatPluginSelections, which refuses a paired chat before
+  // any IPC.
+  it("refuses a paired chat's plugin selections before any IPC, so neither computer sees them", async () => {
+    const fake = settingsFake({});
+    await setOneWindowSwitchForTest(true, fake.api);
+    const savedLocally = jest.fn((req: { pluginSelections: unknown }) =>
+      Promise.resolve({ pluginSelections: req.pluginSelections }),
+    );
+    const localChat = (window.api as unknown as { chat: object }).chat;
+    guardLocalBridge({
+      ...hostBridge,
+      chat: { ...localChat, updatePlugins: savedLocally },
+    });
+    const { target } = await openPairedChatTab();
+    const invokesBefore = fake.invokes.length;
+    const pluginSelections = {
+      collectionIds: [],
+      skillRefs: [],
+      pluginRefs: [{ marketplaceId: 'market-1', pluginName: 'plugin-1' }],
+    };
+    await expect(
+      saveChatPluginSelections({ ...target, pluginSelections }),
+    ).rejects.toMatchObject({ code: 'capability_unavailable' });
+    expect(fake.invokes.slice(invokesBefore)).toEqual([]);
+    expect(savedLocally).not.toHaveBeenCalled();
+    expect(localCallsWithPairedIds).toEqual([]);
+
+    // A chat on this computer still saves through this computer's main.
+    const local = {
+      projectId: 'storefront',
+      worktreeId: 'csv-export',
+      chatId: 'chat-local',
+      pluginSelections,
+    };
+    await expect(saveChatPluginSelections(local)).resolves.toEqual({
+      pluginSelections,
+    });
+    expect(savedLocally).toHaveBeenCalledWith(local);
+  });
+
+  it("opens the model picker and Auto only for a computer that announces settings, and sends no pick that computer doesn't serve or that another account's sign-in overtook", async () => {
+    const localCaps = createDesktopCanopyClient().capabilities;
+    const capsFor = (
+      announced: readonly string[],
+    ): ReturnType<typeof pairedComputerScopeCapabilities> =>
+      pairedComputerScopeCapabilities(
+        localCaps,
+        announcedPairedComputerScopeOptions((capability) =>
+          announced.includes(capability),
+        ),
+      );
+    expect(capsFor(CONNECTED_FULL.capabilities).chatModelChange).toBe(false);
+    expect(capsFor(CONNECTED_WITH_SETTINGS.capabilities).chatModelChange).toBe(
+      true,
+    );
+    // Settings opens the picker alone: plugins wait for their own change.
+    expect(
+      capsFor(CONNECTED_WITH_SETTINGS.capabilities).chatPluginSelections,
+    ).toBe(false);
+    expect(capsFor(['settings'])).toBe(capsFor(['settings']));
+    // The paired picker's Auto row shows while the paired computer has Auto
+    // on, whatever this window's Auto allows, and offers turning it on only
+    // where this window can change the chat and Auto is available here.
+    const onSelectAuto = jest.fn();
+    const availableHere = { selected: false, onSelect: onSelectAuto };
+    expect(
+      pairedPickerAutoOption({
+        canChangeModel: false,
+        hostAutoOn: true,
+        available: undefined,
+        onSelect: onSelectAuto,
+      }),
+    ).toEqual({ selected: true, onSelect: onSelectAuto });
+    expect(
+      pairedPickerAutoOption({
+        canChangeModel: false,
+        hostAutoOn: false,
+        available: availableHere,
+        onSelect: onSelectAuto,
+      }),
+    ).toBeUndefined();
+    expect(
+      pairedPickerAutoOption({
+        canChangeModel: true,
+        hostAutoOn: false,
+        available: availableHere,
+        onSelect: onSelectAuto,
+      }),
+    ).toBe(availableHere);
+    expect(capsFor(['settings'])).not.toBe(capsFor(['send']));
+
+    // A computer without settings is asked nothing.
+    const fake = settingsFake({
+      modelChange: () => true,
+      state: CONNECTED_FULL,
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    guardLocalBridge(hostBridge);
+    const { target } = await openPairedChatTab();
+    await expect(
+      useChatStore.getState().setModelAndWait('codex-remote-1', target),
+    ).resolves.toBe(false);
+    await act(async () => {
+      await useChatStore.getState().setModelSelectionMode('auto', target);
+    });
+    expect(
+      fake.invokes.filter(
+        (call) =>
+          call.channel === 'chat:model-change' ||
+          call.channel === 'chat:command',
+      ),
+    ).toEqual([]);
+
+    // A pick made before another account signed in never goes out.
+    fake.emitState(MAC, CONNECTED_WITH_SETTINGS);
+    const pressed = fenceFor(target.projectId);
+    const overtaken = [
+      changePairedComputerChatModel(pressed, {
+        ...target,
+        model: 'codex-remote-1',
+        providerSwitchConfirmed: false,
+      }),
+      setPairedComputerChatModelSelectionMode(pressed, {
+        ...target,
+        mode: 'auto',
+      }),
+    ];
+    announceCanopyCloudAccountChanged('identity');
+    expect(
+      (await Promise.allSettled(overtaken)).map((outcome) => outcome.status),
+    ).toEqual(['rejected', 'rejected']);
+    expect(
+      fake.invokes.filter(
+        (call) =>
+          call.channel === 'chat:model-change' ||
+          call.channel === 'chat:command',
+      ),
+    ).toEqual([]);
+    expect(localCallsWithPairedIds).toEqual([]);
+  });
+
+  // CAN-7769, folded in by CAN-8207: a task on another computer, opened in
+  // this window through openPairedChat (so it is held in
+  // pairedChatSelection with selectedWorktree empty), holds none of the
+  // panels its support table keeps off, and none of the shortcuts, pickers
+  // or palette entries of those panels does anything or calls this computer
+  // with its ids. The same case for a task on this computer reaches them, so
+  // the harness is known to get there.
+  describe('panels and commands it hides (CAN-7769)', () => {
+    const PAIRED_PROJECT = qMac('proj-1');
+    const PAIRED_WORKTREE = qMac('wt-1');
+    const PAIRED_KEY = `${PAIRED_PROJECT}/${PAIRED_WORKTREE}`;
+    const LOCAL_PROJECT = 'project-1';
+    const LOCAL_WORKTREE = 'worktree-1';
+    const GROUP_ID = 'group-1';
+    const BROWSER_ID = 'browser-1';
+
+    interface RecordedCall {
+      readonly path: string;
+      readonly args: readonly unknown[];
+    }
+    const calls: RecordedCall[] = [];
+
+    /**
+     * This window's bridge, recording every call: a member the paired
+     * chat's bridge serves runs as it does, any other resolves with nothing.
+     */
+    function recording(base: unknown, path: string): unknown {
+      const call = (...args: unknown[]): unknown => {
+        calls.push({ path, args });
+        return typeof base === 'function'
+          ? Reflect.apply(base, undefined, args)
+          : Promise.resolve(undefined);
+      };
+      return new Proxy(call, {
+        get: (_target, key) =>
+          typeof key === 'string' && key !== 'then'
+            ? recording(
+                typeof base === 'object' && base !== null
+                  ? Reflect.get(base, key)
+                  : undefined,
+                `${path}.${key}`,
+              )
+            : undefined,
+      });
+    }
+
+    /** Recorded calls that name the paired computer, besides its own bridge. */
+    const callsNamingThePairedComputer = (): RecordedCall[] =>
+      calls.filter(
+        (call) =>
+          !call.path.startsWith('api.pairedComputers') &&
+          JSON.stringify(call.args).includes(MAC),
+      );
+
+    const createTab = jest.fn();
+
+    function seedBrowser(key: string): void {
+      useBrowserStore.setState({
+        worktrees: {
+          [key]: {
+            browserOrder: [BROWSER_ID],
+            activeBrowserId: BROWSER_ID,
+            browsers: {},
+            live: new Set<string>(),
+            hydrated: true,
+          },
+        },
+      });
+    }
+
+    function resetNavigation(): void {
+      useNavigationStore.setState({
+        activePage: 'main',
+        commandPaletteOpen: false,
+        fileSearchPaletteOpen: false,
+        prPickerOpen: false,
+        settingsOpen: false,
+        appAdvisorQuickPromptOpen: false,
+      });
+    }
+
+    /** Opens the paired task as the sidebar does, behind a recording bridge. */
+    async function openPairedTask(): Promise<void> {
+      const fake = pairedFake();
+      await setOneWindowSwitchForTest(true, fake.api);
+      guardLocalBridge(hostBridge);
+      await resetAccountBaseline();
+      useChatStore.getState().openPairedChat(PAIRED_PROJECT, PAIRED_WORKTREE);
+      await settle(
+        () => useChatStore.getState().worktreeChats[PAIRED_KEY] !== undefined,
+      );
+      const bridge: unknown = window.api;
+      Object.defineProperty(window, 'api', {
+        value: recording(bridge, 'api'),
+        configurable: true,
+        writable: true,
+      });
+      useChatStore.setState({ createTab });
+      resetNavigation();
+      seedBrowser(PAIRED_KEY);
+      expect(useChatStore.getState().selectedWorktree).toBeNull();
+      expect(useChatStore.getState().pairedChatSelection).toEqual({
+        projectId: PAIRED_PROJECT,
+        worktreeId: PAIRED_WORKTREE,
+      });
+    }
+
+    function showLocalTask(): void {
+      Object.defineProperty(window, 'api', {
+        value: recording(undefined, 'api'),
+        configurable: true,
+        writable: true,
+      });
+      useChatStore.setState({
+        selectedWorktree: {
+          projectId: LOCAL_PROJECT,
+          worktreeId: LOCAL_WORKTREE,
+        },
+        pairedChatSelection: null,
+        createTab,
+      });
+      resetNavigation();
+      seedBrowser(`${LOCAL_PROJECT}/${LOCAL_WORKTREE}`);
+    }
+
+    /** The binding each instance-bound kind needs to be added. */
+    const INSTANCE: Partial<
+      Record<PanelKind, Readonly<Record<string, string>>>
+    > = {
+      'file-diff': { fileTabId: 'file-tab-1', filePath: 'src/index.ts' },
+      'activity-card': { sectionId: 'changes' },
+      browser: { browserId: BROWSER_ID },
+    };
+
+    function openLayout(worktreeKey: string): void {
+      usePanelLayoutStore.getState().disposeLayout(worktreeKey);
+      usePanelLayoutStore.getState().initializeLayout(worktreeKey, {
+        orientation: 'horizontal',
+        groups: [
+          {
+            groupId: GROUP_ID,
+            kind: 'chat',
+            instance: { chatTabId: 'chat-1' },
+          },
+        ],
+        containerSize: { width: 1200, height: 800 },
+      });
+    }
+
+    function addTab(worktreeKey: string, kind: PanelKind): string | null {
+      const instance = INSTANCE[kind];
+      return usePanelLayoutStore
+        .getState()
+        .addTab(worktreeKey, GROUP_ID, kind, {
+          ...(instance !== undefined ? { instance } : {}),
+        });
+    }
+
+    function tabKinds(worktreeKey: string): PanelKind[] {
+      return Object.values(
+        usePanelLayoutStore.getState().layouts[worktreeKey]?.groups ?? {},
+      ).flatMap((group) => group.tabs.map((tab) => tab.kind));
+    }
+
+    function element(attribute: 'browser' | 'terminal'): HTMLElement {
+      const node = document.createElement('div');
+      if (attribute === 'browser')
+        node.setAttribute('data-browser-surface', '');
+      else node.className = 'canopy-terminal-host';
+      document.body.append(node);
+      return node;
+    }
+
+    interface KeyChord {
+      readonly key: string;
+      readonly code?: string;
+      readonly shiftKey?: boolean;
+    }
+
+    function press(
+      chord: KeyChord,
+      target: EventTarget | null = document.body,
+    ): void {
+      handleGlobalShortcutKeyDown({
+        key: chord.key,
+        code: chord.code ?? '',
+        ctrlKey: true,
+        metaKey: false,
+        shiftKey: chord.shiftKey ?? false,
+        altKey: false,
+        isComposing: false,
+        preventDefault: () => undefined,
+        target,
+      });
+    }
+
+    /** What each blocked command does from its shortcut, and how to see it ran. */
+    interface ShortcutCase {
+      readonly run: (projectId: string, worktreeId: string) => void;
+      readonly reached: () => boolean;
+    }
+
+    const SHORTCUTS: Partial<Record<CommandId, ShortcutCase>> = {
+      'open-file-search-palette': {
+        run: () => press({ key: 'p' }),
+        reached: () => useNavigationStore.getState().fileSearchPaletteOpen,
+      },
+      'open-current-pr': {
+        run: () => press({ key: 'g', shiftKey: true }),
+        reached: () => jest.mocked(openCurrentWorktreePr).mock.calls.length > 0,
+      },
+      'open-terminal': {
+        run: () => press({ key: '`', code: 'Backquote' }),
+        reached: () => jest.mocked(requestTerminalSpawn).mock.calls.length > 0,
+      },
+      'new-terminal-tab': {
+        run: (projectId, worktreeId) =>
+          runNewTabShortcut({
+            projectId,
+            worktreeId,
+            target: element('terminal'),
+            createChatTab: () => undefined,
+          }),
+        reached: () => jest.mocked(requestTerminalSpawn).mock.calls.length > 0,
+      },
+      'new-browser-tab': {
+        run: (projectId, worktreeId) =>
+          runNewTabShortcut({
+            projectId,
+            worktreeId,
+            target: element('browser'),
+            createChatTab: () => undefined,
+          }),
+        reached: () =>
+          Object.values(useBrowserStore.getState().worktrees).some(
+            (entry) => entry.browserOrder.length > 1,
+          ),
+      },
+      'focus-browser-address-bar': {
+        run: () => press({ key: 'l' }, element('browser')),
+        reached: () =>
+          jest.mocked(requestBrowserUrlFocus).mock.calls.length > 0,
+      },
+      'browser-history-back': {
+        run: () => press({ key: 'ArrowLeft' }, element('browser')),
+        reached: () => calls.some((call) => call.path === 'api.browser.back'),
+      },
+      'browser-history-forward': {
+        run: () => press({ key: 'ArrowRight' }, element('browser')),
+        reached: () =>
+          calls.some((call) => call.path === 'api.browser.forward'),
+      },
+    };
+    const shortcutCases = Object.entries(SHORTCUTS);
+    const features = Object.entries(PAIRED_COMPUTER_FEATURES);
+
+    beforeAll(() => {
+      ensureScopePanelRules();
+    });
+
+    beforeEach(() => {
+      calls.length = 0;
+      jest.mocked(requestTerminalSpawn).mockClear();
+      jest.mocked(requestBrowserUrlFocus).mockClear();
+      jest.mocked(openCurrentWorktreePr).mockClear();
+      createTab.mockClear();
+      document.body.replaceChildren();
+    });
+
+    afterEach(() => {
+      useBrowserStore.setState({ worktrees: {} });
+      usePanelLayoutStore.getState().disposeLayout(PAIRED_KEY);
+      usePanelLayoutStore
+        .getState()
+        .disposeLayout(`${LOCAL_PROJECT}/${LOCAL_WORKTREE}`);
+    });
+
+    it('names a task on another computer by its qualified project id only', () => {
+      expect(isPairedComputerTask(PAIRED_PROJECT)).toBe(true);
+      expect(isPairedComputerTask(LOCAL_PROJECT)).toBe(false);
+      expect(isPairedComputerTask(null)).toBe(false);
+    });
+
+    it.each(features)(
+      'refuses a new %s tab for it and adds one for a task on this computer',
+      async (_feature, support) => {
+        expect(support.supported).toBe(false);
+        await openPairedTask();
+        const local = `${LOCAL_PROJECT}/${LOCAL_WORKTREE}`;
+        openLayout(local);
+        openLayout(PAIRED_KEY);
+        for (const kind of support.panelKinds) {
+          expect({ kind, added: addTab(local, kind) !== null }).toEqual({
+            kind,
+            added: true,
+          });
+          expect({ kind, added: addTab(PAIRED_KEY, kind) !== null }).toEqual({
+            kind,
+            added: false,
+          });
+        }
+        expect(
+          tabKinds(PAIRED_KEY).filter((kind) =>
+            PAIRED_COMPUTER_HIDDEN_PANEL_KINDS.has(kind),
+          ),
+        ).toEqual([]);
+      },
+    );
+
+    it('drops every hidden tab from a saved layout restored for it, and keeps them for a task on this computer', async () => {
+      await openPairedTask();
+      const local = `${LOCAL_PROJECT}/${LOCAL_WORKTREE}`;
+      openLayout(local);
+      for (const kind of PAIRED_COMPUTER_HIDDEN_PANEL_KINDS)
+        addTab(local, kind);
+      const saved = usePanelLayoutStore.getState().serializeLayout(local);
+      expect(saved).not.toBeNull();
+      expect(new Set(tabKinds(local))).toEqual(
+        new Set<PanelKind>(['chat', ...PAIRED_COMPUTER_HIDDEN_PANEL_KINDS]),
+      );
+
+      usePanelLayoutStore.getState().disposeLayout(PAIRED_KEY);
+      expect(
+        usePanelLayoutStore.getState().restoreLayout(PAIRED_KEY, saved),
+      ).toBe(true);
+      expect(tabKinds(PAIRED_KEY)).toEqual(['chat']);
+
+      const restoredLocal = `${LOCAL_PROJECT}/worktree-restored`;
+      expect(
+        usePanelLayoutStore.getState().restoreLayout(restoredLocal, saved),
+      ).toBe(true);
+      expect(new Set(tabKinds(restoredLocal))).toEqual(
+        new Set(tabKinds(local)),
+      );
+      usePanelLayoutStore.getState().disposeLayout(restoredLocal);
+    });
+
+    it('hides the table kinds even when the task on another computer reports every capability this computer has', async () => {
+      // Stage 2 turns a panel on in the table, not by a capability alone.
+      await openPairedTask();
+      const capabilities = jest
+        .spyOn(ipcCanopyClient, 'capabilitiesFor')
+        .mockImplementation(() => ipcCanopyClient.capabilities);
+      try {
+        openLayout(PAIRED_KEY);
+        for (const kind of PAIRED_COMPUTER_HIDDEN_PANEL_KINDS)
+          expect({ kind, added: addTab(PAIRED_KEY, kind) !== null }).toEqual({
+            kind,
+            added: false,
+          });
+        removeScopeUnavailablePanels(PAIRED_KEY);
+        expect(tabKinds(PAIRED_KEY)).toEqual(['chat']);
+      } finally {
+        capabilities.mockRestore();
+      }
+    });
+
+    it('gives each feature it keeps off a panel or command, and a stage-2 ticket where one exists', () => {
+      for (const [feature, support] of features) {
+        expect(
+          support.panelKinds.length + support.commands.length,
+        ).toBeGreaterThan(0);
+        if (feature === 'scripts' || feature === 'browser') continue;
+        expect(support.ticket).toMatch(/^CAN-\d+$/);
+      }
+    });
+
+    it.each(shortcutCases)(
+      'the %s shortcut does nothing for it and calls nothing with its ids',
+      async (_command, shortcut) => {
+        await openPairedTask();
+        calls.length = 0;
+        shortcut.run(PAIRED_PROJECT, PAIRED_WORKTREE);
+        expect(shortcut.reached()).toBe(false);
+        expect(callsNamingThePairedComputer()).toEqual([]);
+        expect(localCallsWithPairedIds).toEqual([]);
+      },
+    );
+
+    it.each(shortcutCases)(
+      'the %s shortcut still works for a task on this computer',
+      (_command, shortcut) => {
+        showLocalTask();
+        shortcut.run(LOCAL_PROJECT, LOCAL_WORKTREE);
+        expect(shortcut.reached()).toBe(true);
+      },
+    );
+
+    it('offers none of its hidden kinds in the add menu and new-tab picker, the always-added Browser row included', async () => {
+      await openPairedTask();
+      const kinds = (worktreeKey: string): PanelKind[] =>
+        listAddablePanels(worktreeKey).map((entry) => entry.kind);
+      const offeredLocally = kinds(`${LOCAL_PROJECT}/${LOCAL_WORKTREE}`).filter(
+        (kind) => PAIRED_COMPUTER_HIDDEN_PANEL_KINDS.has(kind),
+      );
+      expect(offeredLocally).toContain('browser');
+      expect(offeredLocally).toContain('change-diagram');
+      expect(
+        kinds(PAIRED_KEY).filter((kind) =>
+          PAIRED_COMPUTER_HIDDEN_PANEL_KINDS.has(kind),
+        ),
+      ).toEqual([]);
+    });
+
+    it('offers no File or Terminal row in the new-tab picker for it', async () => {
+      await openPairedTask();
+      const rows = (worktreeKey: string): string[] => {
+        const host = document.createElement('div');
+        document.body.append(host);
+        const root = createRoot(host);
+        act(() => {
+          root.render(
+            createElement(PanelSurfacePicker, {
+              worktreeKey,
+              groupId: GROUP_ID,
+              addTab: () => undefined,
+            }),
+          );
+        });
+        const ids = [...host.querySelectorAll('[data-testid]')].map(
+          (node) => node.getAttribute('data-testid') ?? '',
+        );
+        act(() => root.unmount());
+        return ids.filter(
+          (id) =>
+            id === 'side-panel-empty-item-file' ||
+            id === 'side-panel-empty-item-terminal',
+        );
+      };
+      expect(rows(`${LOCAL_PROJECT}/${LOCAL_WORKTREE}`)).toEqual([
+        'side-panel-empty-item-file',
+        'side-panel-empty-item-terminal',
+      ]);
+      expect(rows(PAIRED_KEY)).toEqual([]);
+    });
+
+    it('lists none of them in the command palette for it', async () => {
+      showLocalTask();
+      const local = buildBaseCommands({
+        projectId: LOCAL_PROJECT,
+        worktreeId: LOCAL_WORKTREE,
+      }).map((command) => command.id);
+      expect(
+        local.filter((id) => PAIRED_COMPUTER_BLOCKED_COMMANDS.has(id)),
+      ).not.toEqual([]);
+
+      useChatStore.setState({ selectedWorktree: null });
+      await openPairedTask();
+      const paired = buildBaseCommands({
+        projectId: PAIRED_PROJECT,
+        worktreeId: PAIRED_WORKTREE,
+      }).map((command) => command.id);
+      expect(
+        paired.filter((id) => PAIRED_COMPUTER_BLOCKED_COMMANDS.has(id)),
+      ).toEqual([]);
+    });
+
+    it('refuses a palette entry listed before the window switched to it', async () => {
+      showLocalTask();
+      const listed = buildBaseCommands({
+        projectId: LOCAL_PROJECT,
+        worktreeId: LOCAL_WORKTREE,
+      }).filter((command) => PAIRED_COMPUTER_BLOCKED_COMMANDS.has(command.id));
+      expect(listed).not.toEqual([]);
+
+      useChatStore.setState({ selectedWorktree: null });
+      await openPairedTask();
+      calls.length = 0;
+      for (const command of listed) {
+        await expect(command.execute()).resolves.toEqual({
+          closePalette: false,
+          error: PAIRED_COMPUTER_COMMAND_UNAVAILABLE_MESSAGE,
+        });
+      }
+      expect(openCurrentWorktreePr).not.toHaveBeenCalled();
+      expect(useNavigationStore.getState().fileSearchPaletteOpen).toBe(false);
+      expect(callsNamingThePairedComputer()).toEqual([]);
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+
+    it('covers every blocked command by a shortcut case or the palette', () => {
+      showLocalTask();
+      const inPalette = new Set<string>(
+        buildBaseCommands({
+          projectId: LOCAL_PROJECT,
+          worktreeId: LOCAL_WORKTREE,
+        }).map((command) => command.id),
+      );
+      for (const command of PAIRED_COMPUTER_BLOCKED_COMMANDS) {
+        expect({
+          command,
+          covered: SHORTCUTS[command] !== undefined || inPalette.has(command),
+        }).toEqual({ command, covered: true });
+      }
+    });
+  });
+
+  describe('read and attention markers on the other computer (CAN-7866)', () => {
+    const PAIRED_PROJECT = qMac('proj-1');
+    const PAIRED_WORKTREE = qMac('wt-1');
+    const PAIRED_KEY = `${PAIRED_PROJECT}/${PAIRED_WORKTREE}`;
+    const CHAT_GROUP = 'chat-group';
+    const SERVES_READ_STATE: PairedComputerState = {
+      ...CONNECTED_FULL,
+      capabilities: [...CONNECTED_FULL.capabilities, 'readState'],
+    };
+
+    const transcriptAt = (
+      transcriptRevision: number,
+    ): NonNullable<ChatTab['transcript']> => ({
+      format: 'complete-message-jsonl-v1' as const,
+      committedMessageCount: 1,
+      committedByteLength: 100,
+      transcriptRevision,
+      hasActiveSidecar: false,
+    });
+
+    /**
+     * The chat as the other computer holds it: unread, raised 3 times; with
+     * `secondChat`, a second unread chat beside it, raised twice.
+     */
+    function raisedSnapshot(
+      markerRevision: unknown,
+      secondChat: boolean,
+      transcriptRevision: unknown = 7,
+    ): ChatStateSnapshot {
+      const snapshot = makeWireSnapshot();
+      const [tab] = snapshot.tabsFile.tabs;
+      if (tab === undefined) throw new Error('the snapshot has no chat');
+      snapshot.tabsFile.tabs = [
+        {
+          ...tab,
+          unread: true,
+          // A value off the wire: whatever the other computer sent.
+          ...({ markerRevision } as { markerRevision?: number }),
+          transcript: transcriptAt(transcriptRevision as number),
+        },
+        ...(secondChat
+          ? [
+              {
+                ...tab,
+                id: 'chat-2',
+                title: 'Second remote chat',
+                unread: true,
+                markerRevision: 2,
+                transcript: transcriptAt(5),
+              },
+            ]
+          : []),
+      ];
+      return snapshot;
+    }
+
+    interface ReadStateHost {
+      readonly fake: FakePairedComputersApi;
+      /** Every read-state command the other computer received, in order. */
+      readonly received: Record<string, unknown>[];
+      /** What it answers each one. */
+      answer: ChatCommandOutcome;
+      /** The chat's revision there, which each push moves. */
+      revision: number;
+    }
+
+    function readStateHost(options?: {
+      readonly state?: PairedComputerState;
+      readonly markerRevision?: unknown;
+      readonly answer?: ChatCommandOutcome;
+      readonly secondChat?: boolean;
+      readonly transcriptRevision?: unknown;
+    }): ReadStateHost {
+      const host: ReadStateHost = {
+        received: [],
+        answer: options?.answer ?? 'applied',
+        revision: 1,
+        fake: makeFakePairedComputersApi({
+          initialState: options?.state ?? SERVES_READ_STATE,
+          onInvoke: (_deviceId, channel, args) => {
+            if (channel === 'chat:get-state')
+              return raisedSnapshot(
+                options !== undefined && 'markerRevision' in options
+                  ? options.markerRevision
+                  : 3,
+                options?.secondChat === true,
+                options !== undefined && 'transcriptRevision' in options
+                  ? options.transcriptRevision
+                  : 7,
+              );
+            if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+            if (channel === 'approval:pending-requests') return [];
+            if (channel === 'approval:resolved-default') return 'ask';
+            if (channel === 'chat:command') {
+              const envelope = args[0] as ChatCommandEnvelope;
+              const command = envelope.command as Record<string, unknown>;
+              // Tab activation is this window's own and never crosses.
+              if (command.type !== 'chat.activate_tab')
+                host.received.push(command);
+              return {
+                commandId: envelope.commandId,
+                revision: host.revision,
+                outcome: host.answer,
+              } satisfies ChatCommandResult;
+            }
+            return undefined;
+          },
+        }),
+      };
+      return host;
+    }
+
+    const shownTab = (): ChatTab | undefined => {
+      const chats = useChatStore.getState().worktreeChats[PAIRED_KEY];
+      return chats?.tabs.find((tab) => tab.id === chats.activeTabId);
+    };
+
+    let stopPushes: (() => void) | null = null;
+    let stopVisibleSync: (() => void) | null = null;
+
+    /** The task's panels, as WorktreePart lays them out: its chat in view. */
+    function layOutPanels(): void {
+      usePanelLayoutStore.getState().disposeLayout(PAIRED_KEY);
+      usePanelLayoutStore.getState().initializeLayout(PAIRED_KEY, {
+        orientation: 'horizontal',
+        groups: [
+          {
+            groupId: CHAT_GROUP,
+            kind: 'chat',
+            instance: { chatTabId: qMac('chat-1') },
+          },
+        ],
+        containerSize: { width: 1200, height: 800 },
+      });
+    }
+
+    /**
+     * Opens the paired task in this window, in view, as the sidebar does:
+     * the chat loads, then the grid mounts and lays out its panels. With
+     * `panels: false` the grid hasn't laid them out yet.
+     */
+    async function openInView(
+      host: ReadStateHost,
+      options?: { readonly panels?: boolean },
+    ): Promise<void> {
+      await setOneWindowSwitchForTest(true, host.fake.api);
+      guardLocalBridge(hostBridge);
+      await resetAccountBaseline();
+      useNavigationStore.setState({ activePage: 'main', settingsOpen: false });
+      // What the window's chat event subscription does with each push.
+      stopPushes = pairedComputerChatBackend().chat.onStateChanged((event) => {
+        useChatStore.getState().handleChatStateChanged(event);
+      });
+      stopVisibleSync = initializeVisibleContextSync();
+      usePanelLayoutStore.getState().disposeLayout(PAIRED_KEY);
+      useChatStore.getState().openPairedChat(PAIRED_PROJECT, PAIRED_WORKTREE);
+      await settle(
+        () =>
+          shownTab() !== undefined &&
+          useChatStore.getState().chatStateSync[PAIRED_KEY]?.revision === 1,
+      );
+      if (options?.panels !== false)
+        act(() => {
+          layOutPanels();
+        });
+    }
+
+    /** The other computer commits `changes` to the shown task. */
+    async function pushFromTheOtherComputer(
+      host: ReadStateHost,
+      changes: ChatStateChangedEvent['changes'],
+    ): Promise<void> {
+      const baseRevision = host.revision;
+      host.revision += 1;
+      act(() => {
+        host.fake.emitUpdate(MAC, {
+          type: 'push',
+          channel: 'chat:state-changed',
+          args: [
+            {
+              schemaVersion: 1,
+              eventId: `ev-${host.revision}`,
+              occurredAt: '2026-11-30T06:00:00Z',
+              projectId: 'proj-1',
+              worktreeId: 'wt-1',
+              baseRevision,
+              revision: host.revision,
+              changes,
+            },
+          ],
+        });
+      });
+      await settle(
+        () =>
+          useChatStore.getState().chatStateSync[PAIRED_KEY]?.revision ===
+          host.revision,
+      );
+    }
+
+    /** The other computer raises the shown chat's marker once more. */
+    async function raiseOnTheOtherComputer(
+      host: ReadStateHost,
+      markerRevision: unknown,
+    ): Promise<void> {
+      await pushFromTheOtherComputer(host, [
+        {
+          type: 'tab.metadata_patched',
+          tabId: 'chat-1',
+          patch: { unread: true, markerRevision } as { unread: boolean },
+        },
+      ]);
+      await settle(() => shownTab()?.unread === true);
+    }
+
+    const acknowledgements = (
+      attentionVersion: number,
+      transcriptRevision: number,
+      chatId = 'chat-1',
+    ): Record<string, unknown>[] =>
+      ['chat.mark_read', 'chat.dismiss_attention'].map((type) => ({
+        type,
+        chatId,
+        attentionVersion,
+        transcriptRevision,
+      }));
+
+    async function flush(): Promise<void> {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+    }
+
+    afterEach(() => {
+      stopPushes?.();
+      stopPushes = null;
+      stopVisibleSync?.();
+      stopVisibleSync = null;
+      useArchivedContainersStore.getState().closeOverview();
+      usePanelLayoutStore.getState().disposeLayout(PAIRED_KEY);
+      useNavigationStore.setState({ activePage: 'main', settingsOpen: false });
+    });
+
+    it('acknowledges a chat it opens with the marker and transcript it saw, once, and a later raise with the new marker', async () => {
+      const host = readStateHost();
+      await openInView(host);
+      // Opening it in view is reading it, here and on the other computer.
+      await settle(() => host.received.length === 2);
+      expect(host.received).toEqual(acknowledgements(3, 7));
+      expect(shownTab()?.unread).toBe(false);
+      // Another view of the same marker and transcript sends nothing.
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await flush();
+      expect(host.received).toHaveLength(2);
+
+      // The other computer raises it again: this window shows it unread, and
+      // its next view names the new marker.
+      await raiseOnTheOtherComputer(host, 4);
+      expect(shownTab()?.markerRevision).toBe(4);
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await settle(() => host.received.length === 4);
+      expect(host.received.slice(2)).toEqual(acknowledgements(4, 7));
+      expect(shownTab()?.unread).toBe(false);
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+
+    it('acknowledges a chat opened before its panels are laid out, once its panel shows it', async () => {
+      const host = readStateHost();
+      // The chat loads before the grid mounts and lays out its panels.
+      await openInView(host, { panels: false });
+      await flush();
+      expect(host.received).toEqual([]);
+      act(() => {
+        layOutPanels();
+      });
+      await settle(() => host.received.length === 2);
+      expect(host.received).toEqual(acknowledgements(3, 7));
+      await flush();
+      expect(host.received).toHaveLength(2);
+    });
+
+    it('acknowledges a paired chat the person switches to, as it was before the switch cleared it here', async () => {
+      const host = readStateHost({ secondChat: true });
+      await openInView(host);
+      await settle(() => host.received.length === 2);
+      // A click on its panel tab: the panel shows it, then the chat follows.
+      usePanelLayoutStore.getState().addTab(PAIRED_KEY, CHAT_GROUP, 'chat', {
+        instance: { chatTabId: qMac('chat-2') },
+      });
+      useChatStore.getState().switchTab(qMac('chat-2'));
+      await settle(() => host.received.length === 4);
+      expect(host.received.slice(2)).toEqual(acknowledgements(2, 5, 'chat-2'));
+      expect(shownTab()?.id).toBe(qMac('chat-2'));
+      expect(shownTab()?.unread).toBe(false);
+    });
+
+    it("never acknowledges the main window's chat for a tab switch in a pop-out", async () => {
+      const host = readStateHost();
+      await openInView(host);
+      await settle(() => host.received.length === 2);
+      // Raised again while the main window shows it: the next view reads it.
+      await raiseOnTheOtherComputer(host, 4);
+      // A pop-out of another task on that computer switches its own tab.
+      useChatStore.getState().switchTab(qMac('chat-9'), {
+        projectId: PAIRED_PROJECT,
+        worktreeId: qMac('wt-popout'),
+      });
+      await flush();
+      expect(host.received).toHaveLength(2);
+      expect(shownTab()?.unread).toBe(true);
+    });
+
+    it('sends nothing for a resize after a raise on the chat it already showed', async () => {
+      const host = readStateHost({ secondChat: true });
+      await openInView(host);
+      await settle(() => host.received.length === 2);
+      // A click on the second chat's panel tab: the panel shows it, then the
+      // chat follows.
+      usePanelLayoutStore.getState().addTab(PAIRED_KEY, CHAT_GROUP, 'chat', {
+        instance: { chatTabId: qMac('chat-2') },
+      });
+      useChatStore.getState().switchTab(qMac('chat-2'));
+      await settle(() => host.received.length === 4);
+      expect(host.received.slice(2)).toEqual(acknowledgements(2, 5, 'chat-2'));
+      // The other computer raises it while it stays on screen here.
+      await pushFromTheOtherComputer(host, [
+        {
+          type: 'tab.metadata_patched',
+          tabId: 'chat-2',
+          patch: { unread: true, markerRevision: 3 },
+        },
+      ]);
+      act(() => {
+        usePanelLayoutStore.getState().layoutContainer(PAIRED_KEY, 1000, 700);
+      });
+      await flush();
+      expect(host.received).toHaveLength(4);
+    });
+
+    it('leaves a stale acknowledgement the other computer refuses, and the raise it missed comes back for the next view', async () => {
+      const host = readStateHost({ answer: 'conflict' });
+      await openInView(host);
+      await settle(() => host.received.length === 2);
+      await flush();
+      // Refused as stale: nothing is retried, and no notice shows.
+      expect(host.received).toEqual(acknowledgements(3, 7));
+      expect(
+        useChatStore.getState().chatStateNotices[PAIRED_KEY],
+      ).toBeUndefined();
+
+      host.answer = 'applied';
+      await raiseOnTheOtherComputer(host, 5);
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await settle(() => host.received.length === 4);
+      expect(host.received.slice(2)).toEqual(acknowledgements(5, 7));
+    });
+
+    it('sends no read state to a computer that does not serve it, and still clears this window', async () => {
+      const host = readStateHost({ state: CONNECTED_FULL });
+      await openInView(host);
+      await flush();
+      expect(shownTab()?.unread).toBe(false);
+      expect(host.received).toEqual([]);
+      expect(
+        host.fake.invokes.filter((call) => call.channel === 'chat:command'),
+      ).toEqual([]);
+    });
+
+    it('waits while the transcript it shows is behind, and acknowledges on the next view once it caught up', async () => {
+      const host = readStateHost();
+      await openInView(host);
+      await settle(() => host.received.length === 2);
+      // A push that left the chat's rows out, with a raise: what shows here
+      // is behind what the other computer committed.
+      await pushFromTheOtherComputer(host, [
+        { type: 'messages.omitted', chatId: 'chat-1' },
+        {
+          type: 'tab.metadata_patched',
+          tabId: 'chat-1',
+          patch: { unread: true, markerRevision: 4 },
+        },
+      ]);
+      expect(shownTab()?.transcriptStale).toBe(true);
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await flush();
+      expect(host.received).toHaveLength(2);
+
+      // Test setup: the catch-up read lands, as the window's catch-up does.
+      act(() => {
+        useChatStore.setState((state) => {
+          const chats = state.worktreeChats[PAIRED_KEY];
+          if (chats === undefined) return state;
+          return {
+            worktreeChats: {
+              ...state.worktreeChats,
+              [PAIRED_KEY]: {
+                ...chats,
+                tabs: chats.tabs.map((tab) => {
+                  const caughtUp = { ...tab };
+                  delete caughtUp.transcriptStale;
+                  return caughtUp;
+                }),
+              },
+            },
+          };
+        });
+      });
+      await flush();
+      expect(host.received).toHaveLength(2);
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await settle(() => host.received.length === 4);
+      expect(host.received.slice(2)).toEqual(acknowledgements(4, 7));
+    });
+
+    it('sends nothing while the window is hidden, and acknowledges on the next view once it shows', async () => {
+      const host = readStateHost();
+      await openInView(host);
+      await settle(() => host.received.length === 2);
+      await pushFromTheOtherComputer(host, [
+        { type: 'messages.omitted', chatId: 'chat-1' },
+        {
+          type: 'tab.metadata_patched',
+          tabId: 'chat-1',
+          patch: { unread: true, markerRevision: 4 },
+        },
+      ]);
+      // Test setup: the window is minimized.
+      const visibility = Object.getOwnPropertyDescriptor(
+        document,
+        'visibilityState',
+      );
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'hidden',
+      });
+      try {
+        // Test setup: the catch-up read lands while it is hidden.
+        act(() => {
+          useChatStore.setState((state) => {
+            const chats = state.worktreeChats[PAIRED_KEY];
+            if (chats === undefined) return state;
+            return {
+              worktreeChats: {
+                ...state.worktreeChats,
+                [PAIRED_KEY]: {
+                  ...chats,
+                  tabs: chats.tabs.map((tab) => {
+                    const caughtUp = { ...tab };
+                    delete caughtUp.transcriptStale;
+                    return caughtUp;
+                  }),
+                },
+              },
+            };
+          });
+        });
+        useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+        await flush();
+        expect(host.received).toHaveLength(2);
+      } finally {
+        if (visibility === undefined)
+          Reflect.deleteProperty(document, 'visibilityState');
+        else Object.defineProperty(document, 'visibilityState', visibility);
+      }
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await settle(() => host.received.length === 4);
+      expect(host.received.slice(2)).toEqual(acknowledgements(4, 7));
+    });
+
+    it('sends nothing while a maximized panel hides the chat, and acknowledges it once its panel shows', async () => {
+      const host = readStateHost();
+      await openInView(host);
+      await settle(() => host.received.length === 2);
+      await raiseOnTheOtherComputer(host, 4);
+      // An empty panel beside the chat, maximized: the chat stays the task's
+      // active chat, but nothing shows it.
+      const layouts = usePanelLayoutStore.getState();
+      const empty = layouts.splitGroup(PAIRED_KEY, CHAT_GROUP, 'right');
+      if (empty === null) throw new Error('the split made no panel');
+      act(() => {
+        usePanelLayoutStore.getState().maximizeGroup(PAIRED_KEY, empty, true);
+      });
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await flush();
+      expect(host.received).toHaveLength(2);
+
+      act(() => {
+        usePanelLayoutStore.getState().maximizeGroup(PAIRED_KEY, empty, false);
+      });
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await settle(() => host.received.length === 4);
+      expect(host.received.slice(2)).toEqual(acknowledgements(4, 7));
+    });
+
+    it('waits while an archive page covers the chat, and acknowledges it on the next view after the page closes', async () => {
+      const host = readStateHost();
+      await openInView(host);
+      await settle(() => host.received.length === 2);
+      await raiseOnTheOtherComputer(host, 4);
+
+      act(() => {
+        useArchivedContainersStore.getState().openOverview(PAIRED_PROJECT);
+      });
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await flush();
+      expect(shownTab()?.unread).toBe(true);
+      expect(host.received).toHaveLength(2);
+
+      act(() => {
+        useArchivedContainersStore.getState().closeOverview();
+      });
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await settle(() => host.received.length === 4);
+      expect(host.received.slice(2)).toEqual(acknowledgements(4, 7));
+      expect(shownTab()?.unread).toBe(false);
+    });
+
+    it('keeps a local chat under an archive page unread until it is viewed again', async () => {
+      await openInView(readStateHost());
+      const pairedChats = useChatStore.getState().worktreeChats[PAIRED_KEY];
+      if (pairedChats === undefined)
+        throw new Error('the paired task is not open');
+      // The same chat state, as a task on this computer.
+      const localKey = 'storefront/csv-export';
+      act(() => {
+        useChatStore.setState((state) => ({
+          selectedWorktree: {
+            projectId: 'storefront',
+            worktreeId: 'csv-export',
+          },
+          pairedChatSelection: null,
+          worktreeChats: {
+            ...state.worktreeChats,
+            [localKey]: {
+              ...pairedChats,
+              tabs: pairedChats.tabs.map((tab) => ({
+                ...tab,
+                id: 'chat-local',
+                unread: true,
+              })),
+              activeTabId: 'chat-local',
+            },
+          },
+        }));
+      });
+      const localUnread = (): boolean =>
+        useChatStore
+          .getState()
+          .worktreeChats[localKey]?.tabs.find((tab) => tab.id === 'chat-local')
+          ?.unread === true;
+
+      act(() => {
+        useArchivedContainersStore.getState().openOverview('storefront');
+      });
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      expect(localUnread()).toBe(true);
+      act(() => {
+        useArchivedContainersStore.getState().closeOverview();
+      });
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      expect(localUnread()).toBe(false);
+      expect(localCallsWithPairedIds).toEqual([]);
+    });
+
+    it('drops an acknowledgement while the account is checked, and sends it on the next view after the account is confirmed', async () => {
+      const host = readStateHost();
+      await openInView(host);
+      await settle(() => host.received.length === 2);
+      await raiseOnTheOtherComputer(host, 4);
+      host.received.length = 0;
+
+      setPairedAccountUnconfirmed(true);
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await flush();
+      expect(shownTab()?.unread).toBe(false);
+      expect(host.received).toEqual([]);
+
+      setPairedAccountUnconfirmed(false);
+      await flush();
+      expect(host.received).toEqual([]);
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await settle(() => host.received.length === 2);
+      expect(host.received).toEqual(acknowledgements(4, 7));
+    });
+
+    it('owes a dropped acknowledgement to the next view when the chat was covered at confirm', async () => {
+      const host = readStateHost();
+      await openInView(host);
+      await settle(() => host.received.length === 2);
+      await raiseOnTheOtherComputer(host, 4);
+      host.received.length = 0;
+
+      setPairedAccountUnconfirmed(true);
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await flush();
+      act(() => {
+        useNavigationStore.setState({ settingsOpen: true });
+      });
+      setPairedAccountUnconfirmed(false);
+      await flush();
+      expect(host.received).toEqual([]);
+
+      // Read here already, but still owed there: closing Settings sends it.
+      expect(shownTab()?.unread).toBe(false);
+      act(() => {
+        useNavigationStore.setState({ settingsOpen: false });
+      });
+      await settle(() => host.received.length === 2);
+      expect(host.received).toEqual(acknowledgements(4, 7));
+    });
+
+    it('sends nothing for a transcript revision that is not a whole number, and keeps the window up', async () => {
+      // Valid JSON whose string conversion throws.
+      const host = readStateHost({
+        transcriptRevision: { toString: 1, valueOf: 1 },
+      });
+      await openInView(host);
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await flush();
+      expect(shownTab()?.unread).toBe(false);
+      expect(host.received).toEqual([]);
+    });
+
+    it('keeps only a whole, non-negative marker revision from the other computer', async () => {
+      const host = readStateHost({ markerRevision: 2.5 });
+      await openInView(host);
+      // A marker it never saw is named 0, which the other computer refuses
+      // for a raised chat: its marker stays rather than clearing early.
+      await settle(() => host.received.length === 2);
+      expect(shownTab()?.markerRevision).toBeUndefined();
+      expect(host.received).toEqual(acknowledgements(0, 7));
+
+      await raiseOnTheOtherComputer(host, 6);
+      expect(shownTab()?.markerRevision).toBe(6);
+      for (const bad of [-1, '7', Number.MAX_SAFE_INTEGER + 1])
+        await raiseOnTheOtherComputer(host, bad);
+      expect(shownTab()?.markerRevision).toBe(6);
+      useChatStore.getState().acknowledgeSelectedWorktreeAttention();
+      await settle(() => host.received.length === 4);
+      expect(host.received.slice(2)).toEqual(acknowledgements(6, 7));
+    });
+  });
+});
+
+describe('Paired chat recovery after reconnect and Remote Control (CAN-7949)', () => {
+  const key = `${qMac('proj-1')}/${qMac('wt-1')}`;
+
+  afterEach(async () => {
+    useChatStore
+      .getState()
+      .releaseChatScopeRevisioned(qMac('proj-1'), qMac('wt-1'));
+    closePairedComputerChats();
+    clearPairedComputerConnectionState();
+    clearPairedComputerModelCatalog();
+    await setOneWindowSwitchForTest(false, undefined);
+    useRemoteControlStore.setState({
+      hydrated: false,
+      state: defaultRemoteControlState(),
+    });
+    useChatStore.setState({
+      pendingApprovals: {},
+      pendingQuestions: {},
+      worktreeChats: {},
+    });
+  });
+
+  /** A paired computer whose first `failures` snapshot reads fail. */
+  function failingFirstSnapshot(failures: number): {
+    readonly fake: FakePairedComputersApi;
+    readonly reads: () => number;
+  } {
+    let reads = 0;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'chat:get-state') {
+          reads += 1;
+          return reads <= failures
+            ? Promise.reject(new Error('transient tunnel error'))
+            : makeWireSnapshot({ revision: 2 });
+        }
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        return undefined;
+      },
+    });
+    return { fake, reads: (): number => reads };
+  }
+
+  it('keeps a stale tab stale when a same-revision full snapshot keeps its cached turn rows, so catch-up reloads them first', () => {
+    const cached = [makeMessage('m-1', 'user', 'First')];
+    const previous = {
+      id: qMac('chat-1'),
+      messages: cached,
+      transcriptLoaded: true,
+      transcriptStale: true,
+      transcript: { transcriptRevision: 4 },
+      transcriptWindow: {
+        view: 'turns',
+        turns: [],
+        messageOrdinals: {},
+        totalMessages: 1,
+        transcriptRevision: 4,
+      },
+    } as unknown as ChatTab;
+    const full = (transcriptRevision: number): ChatTab =>
+      ({
+        id: qMac('chat-1'),
+        messages: [
+          makeMessage('m-1', 'user', 'First'),
+          makeMessage('m-2', 'assistant', 'Missed while offline'),
+        ],
+        transcriptLoaded: true,
+        transcript: { transcriptRevision },
+      }) as unknown as ChatTab;
+    const same = preserveRendererOnlyTabFields(previous, full(4));
+    expect(same.messages).toBe(cached);
+    expect(same.transcriptStale).toBe(true);
+    // Control: a newer revision installs the snapshot's rows and is fresh.
+    const newer = preserveRendererOnlyTabFields(previous, full(5));
+    expect(newer.messages.map((m) => m.id)).toEqual(['m-1', 'm-2']);
+    expect(newer.transcriptStale).toBeUndefined();
+  });
+
+  it('loads a paired chat opened while Remote Control is off once Remote Control is turned back on', async () => {
+    const { fake, reads } = failingFirstSnapshot(0);
+    const hold = jest
+      .spyOn(fake.api, 'hold')
+      .mockRejectedValueOnce(new Error('Remote Control is off'));
+    await setOneWindowSwitchForTest(true, fake.api);
+    useRemoteControlStore.getState().setState({
+      ...defaultRemoteControlState(),
+      available: true,
+      signedIn: true,
+      relayStatus: 'stopped',
+    });
+    expect(
+      await useChatStore
+        .getState()
+        .hydrateChatScopeRevisioned(qMac('proj-1'), qMac('wt-1')),
+    ).toBe('failed');
+    expect(useChatStore.getState().chatStateSync[key]?.phase).toBe(
+      'refresh_error',
+    );
+    expect(reads()).toBe(0);
+    await act(async () => {
+      useRemoteControlStore.getState().setState({
+        ...defaultRemoteControlState(),
+        available: true,
+        signedIn: true,
+        relayStatus: 'connected',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(hold).toHaveBeenCalledTimes(2);
+    expect(reads()).toBe(1);
+    expect(useChatStore.getState().chatStateSync[key]?.phase).toBe('live');
+    hold.mockRestore();
+  });
+
+  it('loads an open paired chat whose first snapshot failed once its computer reconnects, with no manual Retry', async () => {
+    const { fake, reads } = failingFirstSnapshot(1);
+    await setOneWindowSwitchForTest(true, fake.api);
+    expect(
+      await useChatStore
+        .getState()
+        .hydrateChatScopeRevisioned(qMac('proj-1'), qMac('wt-1')),
+    ).toBe('failed');
+    expect(useChatStore.getState().chatStateSync[key]?.phase).toBe(
+      'refresh_error',
+    );
+    // The failed open scope keeps the hold, so the reconnect reaches it.
+    expect(fake.released).toEqual([]);
+    await act(async () => {
+      fake.emitState(MAC, { status: 'connecting' });
+      fake.emitState(MAC, CONNECTED_FULL);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(reads()).toBe(2);
+    expect(useChatStore.getState().chatStateSync[key]?.phase).toBe('live');
+  });
+
+  it('stops retrying a paired chat whose first snapshot failed once its view closes, and releases the idle hold', async () => {
+    const { fake, reads } = failingFirstSnapshot(1);
+    await setOneWindowSwitchForTest(true, fake.api);
+    expect(
+      await useChatStore
+        .getState()
+        .hydrateChatScopeRevisioned(qMac('proj-1'), qMac('wt-1')),
+    ).toBe('failed');
+    useChatStore
+      .getState()
+      .releaseChatScopeRevisioned(qMac('proj-1'), qMac('wt-1'));
+    expect(fake.released).toEqual([MAC]);
+    await act(async () => {
+      fake.emitState(MAC, { status: 'connecting' });
+      fake.emitState(MAC, CONNECTED_FULL);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(reads()).toBe(1);
+    expect(useChatStore.getState().chatStateSync[key]).toBeUndefined();
+  });
+
+  async function reconnect(fake: FakePairedComputersApi): Promise<void> {
+    await act(async () => {
+      fake.emitState(MAC, { status: 'connecting' });
+      fake.emitState(MAC, CONNECTED_FULL);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+  }
+
+  it('does not keep a loaded paired chat for retry after a failed confirmation read, so closing it releases the hold and a reconnect does not reload it (review of #11053)', async () => {
+    let reads = 0;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'chat:get-state') {
+          reads += 1;
+          return reads === 2
+            ? Promise.reject(new Error('transient tunnel error'))
+            : makeWireSnapshot({ revision: 2 });
+        }
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    expect(
+      await useChatStore
+        .getState()
+        .hydrateChatScopeRevisioned(qMac('proj-1'), qMac('wt-1')),
+    ).toBe('installed');
+    // A turn confirmation reads the same scope and fails.
+    await expect(
+      pairedComputerChatBackend().chat.getState({
+        projectId: qMac('proj-1'),
+        worktreeId: qMac('wt-1'),
+      }),
+    ).rejects.toThrow('transient tunnel error');
+    useChatStore
+      .getState()
+      .releaseChatScopeRevisioned(qMac('proj-1'), qMac('wt-1'));
+    expect(fake.released).toEqual([MAC]);
+    await reconnect(fake);
+    expect(reads).toBe(2);
+    expect(useChatStore.getState().chatStateSync[key]).toBeUndefined();
+  });
+
+  it('keeps nothing for a first snapshot read that fails after its view closed, so Remote Control coming back does not reload it (review of #11053)', async () => {
+    let reads = 0;
+    let failRead: (error: Error) => void = () => undefined;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'chat:get-state') {
+          reads += 1;
+          return reads === 1
+            ? new Promise((_resolve, reject) => {
+                failRead = reject;
+              })
+            : makeWireSnapshot({ revision: 2 });
+        }
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    const hydrated = useChatStore
+      .getState()
+      .hydrateChatScopeRevisioned(qMac('proj-1'), qMac('wt-1'));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(reads).toBe(1);
+    useChatStore
+      .getState()
+      .releaseChatScopeRevisioned(qMac('proj-1'), qMac('wt-1'));
+    failRead(new Error('transient tunnel error'));
+    await hydrated;
+    expect(fake.released).toEqual([MAC]);
+    const holds = fake.held.length;
+    await act(async () => {
+      useRemoteControlStore.getState().setState({
+        ...defaultRemoteControlState(),
+        available: true,
+        signedIn: true,
+        relayStatus: 'stopped',
+      });
+      useRemoteControlStore.getState().setState({
+        ...defaultRemoteControlState(),
+        available: true,
+        signedIn: true,
+        relayStatus: 'connected',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(fake.held.length).toBe(holds);
+    expect(reads).toBe(1);
+  });
+
+  it('forgets a failed paired chat whose sync status is dropped in a phase other than refresh_error, and releases the idle hold (review of #11053)', async () => {
+    const { fake, reads } = failingFirstSnapshot(1);
+    await setOneWindowSwitchForTest(true, fake.api);
+    expect(
+      await useChatStore
+        .getState()
+        .hydrateChatScopeRevisioned(qMac('proj-1'), qMac('wt-1')),
+    ).toBe('failed');
+    expect(fake.released).toEqual([]);
+    act(() => {
+      useChatStore.setState((state) => ({
+        chatStateSync: {
+          ...state.chatStateSync,
+          [key]: { phase: 'live', revision: 2 },
+        },
+      }));
+    });
+    act(() => {
+      useChatStore.setState((state) => {
+        const { [key]: dropped, ...rest } = state.chatStateSync;
+        return dropped === undefined ? state : { chatStateSync: rest };
+      });
+    });
+    expect(fake.released).toEqual([MAC]);
+    await reconnect(fake);
+    expect(reads()).toBe(1);
+  });
+
+  it('releases the idle hold once a reconnect recovery ends during which the last failed paired chat closed (review of #11053)', async () => {
+    let reads = 0;
+    let holdScopes = false;
+    let finishScopes: () => void = () => undefined;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel) => {
+        if (channel === 'chat:get-state') {
+          reads += 1;
+          return reads === 1
+            ? Promise.reject(new Error('transient tunnel error'))
+            : makeWireSnapshot({ revision: 2 });
+        }
+        if (channel === 'chat:set-state-scopes' && holdScopes) {
+          holdScopes = false;
+          return new Promise<void>((resolve) => {
+            finishScopes = resolve;
+          });
+        }
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        return undefined;
+      },
+    });
+    await setOneWindowSwitchForTest(true, fake.api);
+    expect(
+      await useChatStore
+        .getState()
+        .hydrateChatScopeRevisioned(qMac('proj-1'), qMac('wt-1')),
+    ).toBe('failed');
+    expect(fake.released).toEqual([]);
+    holdScopes = true;
+    await act(async () => {
+      fake.emitState(MAC, { status: 'connecting' });
+      fake.emitState(MAC, CONNECTED_FULL);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    useChatStore
+      .getState()
+      .releaseChatScopeRevisioned(qMac('proj-1'), qMac('wt-1'));
+    expect(fake.released).toEqual([]);
+    await act(async () => {
+      finishScopes();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(fake.released).toEqual([MAC]);
+    expect(reads).toBe(1);
+  });
+
+  async function endSession(fake: FakePairedComputersApi): Promise<void> {
+    await act(async () => {
+      fake.emitState(MAC, {
+        status: 'unavailable',
+        reason: 'ended',
+        message: null,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  function setRelayStatus(
+    relayStatus: 'stopped' | 'connecting' | 'connected',
+  ): void {
+    useRemoteControlStore.getState().setState({
+      ...defaultRemoteControlState(),
+      available: true,
+      signedIn: true,
+      relayStatus,
+    });
+  }
+
+  it('does not hold an ended paired computer again for a failed chat when Remote Control is turned back on, so its holds and releases stay balanced (review of #11053, round 2)', async () => {
+    const { fake, reads } = failingFirstSnapshot(1);
+    await setOneWindowSwitchForTest(true, fake.api);
+    setRelayStatus('connected');
+    expect(
+      await useChatStore
+        .getState()
+        .hydrateChatScopeRevisioned(qMac('proj-1'), qMac('wt-1')),
+    ).toBe('failed');
+    await endSession(fake);
+    expect(fake.released).toEqual([MAC]);
+    const holds = fake.held.length;
+    await act(async () => {
+      setRelayStatus('stopped');
+      setRelayStatus('connected');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(fake.held).toHaveLength(holds);
+    expect(fake.held).toHaveLength(fake.released.length);
+    expect(reads()).toBe(1);
+  });
+
+  it('does not hold or read an ended paired computer again for a failed chat when the relay reconnects (review of #11053, round 2)', async () => {
+    const { fake, reads } = failingFirstSnapshot(1);
+    await setOneWindowSwitchForTest(true, fake.api);
+    setRelayStatus('connected');
+    expect(
+      await useChatStore
+        .getState()
+        .hydrateChatScopeRevisioned(qMac('proj-1'), qMac('wt-1')),
+    ).toBe('failed');
+    await endSession(fake);
+    expect(fake.released).toEqual([MAC]);
+    const holds = fake.held.length;
+    await act(async () => {
+      setRelayStatus('connecting');
+      setRelayStatus('connected');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(fake.held).toHaveLength(holds);
+    expect(reads()).toBe(1);
+  });
+
+  it('still reloads a paired chat whose first snapshot failed when its computer goes offline and comes back, since only an ended session drops it (review of #11053, round 2)', async () => {
+    const { fake, reads } = failingFirstSnapshot(1);
+    await setOneWindowSwitchForTest(true, fake.api);
+    expect(
+      await useChatStore
+        .getState()
+        .hydrateChatScopeRevisioned(qMac('proj-1'), qMac('wt-1')),
+    ).toBe('failed');
+    await act(async () => {
+      fake.emitState(MAC, {
+        status: 'unavailable',
+        reason: 'offline',
+        message: null,
+      });
+      fake.emitState(MAC, CONNECTED_FULL);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(reads()).toBe(2);
+    expect(useChatStore.getState().chatStateSync[key]?.phase).toBe('live');
+  });
+
+  /**
+   * A paired computer whose first proj-1 snapshot read waits until the test
+   * fails it. proj-2 reads load, and are not counted.
+   */
+  function pendingFirstSnapshot(): {
+    readonly fake: FakePairedComputersApi;
+    readonly reads: () => number;
+    readonly failRead: () => void;
+  } {
+    let reads = 0;
+    let rejectRead: (error: Error) => void = () => undefined;
+    const fake = makeFakePairedComputersApi({
+      onInvoke: (_deviceId, channel, args) => {
+        if (channel === 'chat:get-state') {
+          if (JSON.stringify(args).includes('proj-2')) {
+            return {
+              ...makeWireSnapshot({ revision: 2 }),
+              projectId: 'proj-2',
+              worktreeId: 'wt-2',
+            };
+          }
+          reads += 1;
+          return reads === 1
+            ? new Promise((_resolve, reject) => {
+                rejectRead = reject;
+              })
+            : makeWireSnapshot({ revision: 2 });
+        }
+        if (channel === 'model-registry:get') return REMOTE_MODEL_SNAPSHOT;
+        if (channel === 'approval:pending-requests') return [];
+        return undefined;
+      },
+    });
+    return {
+      fake,
+      reads: (): number => reads,
+      failRead: (): void => rejectRead(new Error('transient tunnel error')),
+    };
+  }
+
+  /** Opens proj-2 on the computer, a new session, then closes it. */
+  async function openAndCloseOtherChat(
+    fake: FakePairedComputersApi,
+  ): Promise<void> {
+    fake.emitState(MAC, CONNECTED_FULL);
+    await useChatStore
+      .getState()
+      .hydrateChatScopeRevisioned(qMac('proj-2'), qMac('wt-2'));
+    useChatStore
+      .getState()
+      .releaseChatScopeRevisioned(qMac('proj-2'), qMac('wt-2'));
+  }
+
+  it('keeps nothing for a first snapshot read that fails after its paired computer ended, so Remote Control and the relay coming back do not hold it again (review of #11053, round 3)', async () => {
+    const { fake, reads, failRead } = pendingFirstSnapshot();
+    await setOneWindowSwitchForTest(true, fake.api);
+    setRelayStatus('connected');
+    const hydrated = useChatStore
+      .getState()
+      .hydrateChatScopeRevisioned(qMac('proj-1'), qMac('wt-1'));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(reads()).toBe(1);
+    await endSession(fake);
+    failRead();
+    await hydrated;
+    const holds = fake.held.length;
+    await act(async () => {
+      setRelayStatus('stopped');
+      setRelayStatus('connected');
+      setRelayStatus('connecting');
+      setRelayStatus('connected');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(fake.held).toHaveLength(holds);
+    expect(fake.held).toHaveLength(fake.released.length);
+    // Nothing was kept for the failed read, so no hold outlives a later chat.
+    await openAndCloseOtherChat(fake);
+    await reconnect(fake);
+    expect(fake.held).toHaveLength(fake.released.length);
+    expect(reads()).toBe(1);
+  });
+
+  it('keeps nothing for a first snapshot read that fails after its paired computer ended and a new hold began (review of #11053, round 3)', async () => {
+    const { fake, reads, failRead } = pendingFirstSnapshot();
+    await setOneWindowSwitchForTest(true, fake.api);
+    setRelayStatus('connected');
+    const hydrated = useChatStore
+      .getState()
+      .hydrateChatScopeRevisioned(qMac('proj-1'), qMac('wt-1'));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(reads()).toBe(1);
+    await endSession(fake);
+    fake.emitState(MAC, CONNECTED_FULL);
+    const other = useChatStore
+      .getState()
+      .hydrateChatScopeRevisioned(qMac('proj-2'), qMac('wt-2'));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    failRead();
+    await hydrated;
+    await other;
+    useChatStore
+      .getState()
+      .releaseChatScopeRevisioned(qMac('proj-2'), qMac('wt-2'));
+    await reconnect(fake);
+    expect(fake.held).toHaveLength(fake.released.length);
+    expect(reads()).toBe(1);
   });
 });

@@ -65,6 +65,7 @@ import { resolveWorktreeCwd } from './resolve-worktree';
 import { isRecord } from './type-guards';
 import { listWorkspaceWorktreeRepoEntries } from './worktree-repo-entries';
 import { isMultiRepoWorkspace } from './workspace-registry';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 const INTERNAL_CHECK_PATTERNS: RegExp[] = [
   /^code[\s-_]?scanning/i,
@@ -1867,6 +1868,7 @@ export async function fetchPrStatusForWorktree(
   projectId: string,
   worktreeId: string,
 ): Promise<WorktreePrStatus | null> {
+  await guardBotEntry(projectId);
   const cwd = resolveWorktreeCwd(projectId, worktreeId);
 
   if (isMultiRepoWorkspace(projectId)) {

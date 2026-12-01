@@ -27,6 +27,7 @@ import { readEnvironmentConfig } from '../lib/user-environment-store';
 import { getCachedClaudeAuthStatusObserved } from '../auth/provider-auth-state';
 import { getEffectiveClaudeWorkerModePreferences } from '../lib/claude-tui-workers';
 import { getResourceMonitorService } from '../resource-monitor';
+import { guardStoredBotPath } from '../bots/bot-entry-guard';
 import { buildPipelinePreferenceEnv } from './preference-env';
 import { getPipelineAdvisorService } from './pipeline-advisor';
 import {
@@ -458,7 +459,11 @@ async function resumeOnLocalWorker(
     reserveExecution(request.executionId);
     ownsExecutionReservation = true;
     const preferences = await readPreferencesFile();
-    const cwd = request.cwd ?? (await resolveStoredCwd(state));
+    // BOTS-49: a resumed cwd in a custom Bot's folder runs only for an
+    // active Bot and never through a link.
+    const cwd = await guardStoredBotPath(
+      request.cwd ?? (await resolveStoredCwd(state)),
+    );
     const baseBranchEnv = await buildPipelineBaseBranchEnv({
       cwd,
       projectId: state.project_id,

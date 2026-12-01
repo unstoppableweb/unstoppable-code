@@ -1,6 +1,7 @@
 // Module-level registries for unread-chat agent response previews and
 // App Advisor mirror provider-type hints.
 import { markdownToPlainText } from '@canopy/ui-shared/lib/markdown-plain-text';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 import { isRecord } from './utils';
 import { resolveTabProviderType } from './tab-utils';
 import type { AgentProviderType } from '@canopy/desktop-shared/types';
@@ -257,6 +258,15 @@ function clearStalePreview(chatId: string, key: string): void {
   if (keys?.delete(key)) stalePreviewCount -= 1;
   if (keys?.size === 0) stalePreviewKeysByChatId.delete(chatId);
 }
+
+// A paired computer's reply previews quote its chats: they go with its
+// access (CAN-8042).
+registerPairedTeardown('unread reply previews', (drops) => {
+  for (const [chatId, keys] of stalePreviewKeysByChatId)
+    for (const key of keys) if (drops(key)) clearStalePreview(chatId, key);
+  for (const key of unreadChatAgentResponsePreviews.keys())
+    if (drops(key)) unreadChatAgentResponsePreviews.delete(key);
+});
 
 export function clearRecordedUnreadChatAgentResponsePreview(
   projectId: string,

@@ -36,6 +36,7 @@ import {
   DEFAULT_SUMMARY_FALLBACK_MODEL,
   getExecutionHarnessForModel,
   getModelSource,
+  isOllamaServerUnavailableError,
   type ResolveEnvironmentRequest,
   type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
@@ -56,6 +57,10 @@ import { mergeClaudeModAdmissionSettings } from '@canopy/execution-engine/node/p
 import { getEffectiveClaudeWorkerModePreferences } from '../lib/claude-tui-workers';
 import { markObservedHelperTaskAiCreditsRouted } from '../lib/helper-observed-task';
 import { checkModelGatewayRoute } from '../lib/model-gateway-state';
+import {
+  findHandoffModelProblem,
+  HandoffModelUnavailableError,
+} from './handoff-summary-model';
 import { isModelBlockedByStoredPolicy } from '../lib/model-policy-state';
 import {
   readLocalMemoryEnabledPreference,
@@ -1316,14 +1321,9 @@ export async function generateHandoffSummary(
   }
 
   const selectedModel = options?.model ?? DEFAULT_HANDOFF_SUMMARY_MODEL;
-  const selectedHarness = getExecutionHarnessForModel(selectedModel);
-  if (
-    !getModelSource(selectedModel) ||
-    (selectedHarness !== 'claude' && selectedHarness !== 'codex')
-  ) {
-    throw new Error(
-      `Choose a supported conversation handoff model in Settings. "${selectedModel}" is unavailable for handoffs.`,
-    );
+  const modelProblem = findHandoffModelProblem(selectedModel);
+  if (modelProblem) {
+    throw new HandoffModelUnavailableError(selectedModel, modelProblem);
   }
   const selectedThinking = options?.thinkingLevel ?? 'off';
   const effectiveCwd = options?.cwd ?? process.cwd();
@@ -1372,6 +1372,12 @@ ${conversationText}`;
         error,
       );
     }
+    if (selectedLocal && isOllamaServerUnavailableError(error)) {
+      throw new HandoffModelUnavailableError(
+        selectedModel,
+        'local-unavailable',
+      );
+    }
     throw error;
   }
   try {
@@ -1383,8 +1389,9 @@ ${conversationText}`;
       workOwner: policyOwner,
       launch: async () => {
         if (selectedLocal && invocation.source !== 'ollama') {
-          throw new Error(
-            'The local conversation handoff model is unavailable. Choose an installed local model in Settings.',
+          throw new HandoffModelUnavailableError(
+            selectedModel,
+            'local-unavailable',
           );
         }
         if (options?.observabilityTaskKey) {

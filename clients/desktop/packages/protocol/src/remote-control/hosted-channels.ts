@@ -395,7 +395,7 @@ function hostedChatCommandAllowed(value: unknown): boolean {
       return (
         isId(command.chatId) &&
         isId(command.questionId) &&
-        hostedAnswersAllowed(command.answers)
+        isHostedAnswers(command.answers)
       );
     // These cases check shape only. The values of `providerType`,
     // `executionHarness` and `thinkingLevel` are enforced by the desktop's
@@ -574,8 +574,11 @@ function isBoundedText(value: unknown, minLength: number): boolean {
   );
 }
 
-/** Plain question answers: chosen option labels and an optional free text. */
-function hostedAnswersAllowed(value: unknown): boolean {
+/**
+ * Plain question answers: chosen option labels and an optional free text.
+ * A one-window answer is held to the same bounds (CAN-7865).
+ */
+export function isHostedAnswers(value: unknown): boolean {
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_ANSWERS)
     return false;
   return value.every(

@@ -36,3 +36,26 @@ export function PipelineDetailPanelShell({
     </Surface>
   );
 }
+
+/**
+ * The shell, or only its contents when a host frames the panel itself (the
+ * Designer's details panel, CAN-7836).
+ */
+export function PipelineDetailPanelFrame({
+  framed,
+  title,
+  onClose,
+  children,
+}: {
+  framed: boolean;
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+}): JSX.Element {
+  if (!framed) return <>{children}</>;
+  return (
+    <PipelineDetailPanelShell title={title} onClose={onClose}>
+      {children}
+    </PipelineDetailPanelShell>
+  );
+}

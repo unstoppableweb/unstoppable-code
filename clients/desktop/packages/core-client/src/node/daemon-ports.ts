@@ -22,7 +22,11 @@ export interface CanopyRuntimeDescriptor {
 export interface CanopyRuntimeDescriptorSource {
   /** Resolves the raw descriptor value, or exactly `null` when none exists. */
   read(signal: AbortSignal): Promise<unknown>;
-  readToken(tokenRef: string, signal: AbortSignal): Promise<string>;
+  /**
+   * Resolves the secret, or exactly `null` when the token file is absent, as
+   * when a stopping daemon unlinked it. Any other failure rejects.
+   */
+  readToken(tokenRef: string, signal: AbortSignal): Promise<string | null>;
 }
 
 export interface CanopyDaemonProcessInspector {

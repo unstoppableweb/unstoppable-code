@@ -7,6 +7,9 @@ import { CanopyClientError, toCanopyClientError } from '../../errors';
 import {
   CANOPY_DAEMON_W5_HOST_CHECK,
   classifyCanopyDaemonCapability,
+  isAnotherCanopyBuild,
+  isOlderCanopyBuild,
+  probeCanopyDaemon,
   waitForCanopyDaemonRelease,
   type CanopyDaemonCapability,
   type CanopyDaemonCapabilityInput,
@@ -53,6 +56,62 @@ const WRITER_HELD: CanopyDaemonCapability = {
   kind: 'refuse',
   refusal: 'writer_held',
 };
+
+describe('isAnotherCanopyBuild (CAN-8121)', () => {
+  it.each<[string, string, string | undefined, boolean]>([
+    ['the same build', '1.2.0', '1.2.0', false],
+    ['an older build after an in-app update', '1.1.0', '1.2.0', true],
+    ['a newer build after a rollback', '1.3.0', '1.2.0', true],
+    [
+      'another internal release',
+      '9999.0.0-internal.41',
+      '9999.0.0-internal.42',
+      true,
+    ],
+    ['an unstamped daemon', '0.0.0-dev', '1.2.0', true],
+    ['an unknown app build', '1.1.0', undefined, false],
+    ['a blank app build', '1.1.0', ' ', false],
+  ])('%s', (_, daemon, app, want) => {
+    expect(isAnotherCanopyBuild(daemon, app)).toBe(want);
+  });
+});
+
+describe('isOlderCanopyBuild (CAN-8314)', () => {
+  it.each<[string, string, string | undefined, boolean]>([
+    ['an older release after an in-app update', '1.1.0', '1.2.0', true],
+    ['an older major, ordered numerically', '9.0.0', '10.0.0', true],
+    ['an older patch', '1.2.9', '1.2.10', true],
+    ['the same build', '1.2.0', '1.2.0', false],
+    ['a newer build after a rollback', '1.3.0', '1.2.0', false],
+    ['a prerelease of this release', '1.2.0-rc.1', '1.2.0', true],
+    ['the release a prerelease precedes', '1.2.0', '1.2.0-rc.1', false],
+    ['an earlier prerelease', '1.2.0-rc.1', '1.2.0-rc.2', true],
+    ['a numeric before an alphanumeric identifier', '1.2.0-1', '1.2.0-a', true],
+    ['fewer prerelease identifiers', '1.2.0-rc', '1.2.0-rc.1', true],
+    [
+      'an earlier internal run, ordered numerically',
+      '9999.0.0-internal.9',
+      '9999.0.0-internal.10',
+      true,
+    ],
+    [
+      'a later internal run',
+      '9999.0.0-internal.42',
+      '9999.0.0-internal.41',
+      false,
+    ],
+    ['only build metadata differs', '1.2.0+a', '1.2.0+b', false],
+    ['an unstamped daemon', '0.0.0-dev', '1.2.0', false],
+    ['an unstamped app', '1.1.0', '0.0.0-dev', false],
+    ['an unparseable daemon build', 'nightly', '1.2.0', false],
+    ['a padded daemon build', ' 1.1.0', '1.2.0', false],
+    ['a leading zero', '01.1.0', '1.2.0', false],
+    ['an unknown app build', '1.1.0', undefined, false],
+    ['a blank app build', '1.1.0', ' ', false],
+  ])('%s', (_, daemon, app, want) => {
+    expect(isOlderCanopyBuild(daemon, app)).toBe(want);
+  });
+});
 
 describe('classifyCanopyDaemonCapability', () => {
   const all = manifest(CAPTURE, COMMIT);
@@ -173,6 +232,60 @@ describe('classifyCanopyDaemonCapability', () => {
         operations,
       }),
     ).toEqual(SKEW);
+    // CAN-8122: a daemon serving capture@1, whose results carry no logId.
+    expect(
+      classifyCanopyDaemonCapability({
+        required,
+        manifest: manifest(...names),
+        operations: operations.map((o) =>
+          o.name === CAPTURE ? { ...o, version: 1 } : o,
+        ),
+      }),
+    ).toEqual(SKEW);
+  });
+
+  // CAN-5722 Q3 (b): the flip build's GB12 waits out a W5 daemon that
+  // doesn't serve the preference document, then accepts it.
+  it('waits out a daemon missing an awaited operation, then accepts it', () => {
+    const DOCUMENT = 'core.config.document.get';
+    const awaited = { [DOCUMENT]: { version: 1 } };
+    const classify = (
+      names: string[],
+      operations: ReturnType<typeof op>[],
+    ): CanopyDaemonCapability =>
+      classifyCanopyDaemonCapability({
+        required: REQUIRED,
+        awaited,
+        manifest: manifest(...names),
+        operations,
+      });
+    const w5 = [op(CAPTURE), op(COMMIT)];
+    expect(
+      classify([CAPTURE, COMMIT, DOCUMENT], [...w5, op(DOCUMENT)]),
+    ).toEqual(ACCEPT);
+    const thenAccept: CanopyDaemonCapability = {
+      kind: 'wait',
+      afterWait: 'accept',
+    };
+    // Older builds: not offered, listed unavailable, or at another version.
+    expect(classify([CAPTURE, COMMIT], w5)).toEqual(thenAccept);
+    expect(
+      classify([CAPTURE, COMMIT, DOCUMENT], [...w5, op(DOCUMENT, 1, false)]),
+    ).toEqual(thenAccept);
+    expect(
+      classify([CAPTURE, COMMIT, DOCUMENT], [...w5, op(DOCUMENT, 2)]),
+    ).toEqual(thenAccept);
+    // W5's own verdicts come first and are unchanged.
+    expect(classify([DOCUMENT], [op(DOCUMENT)])).toEqual(WAIT);
+    expect(classify([CAPTURE, COMMIT], [op(CAPTURE)])).toEqual(SKEW);
+    // Without `awaited`, the same daemon is accepted at once.
+    expect(
+      classifyCanopyDaemonCapability({
+        required: REQUIRED,
+        manifest: manifest(CAPTURE, COMMIT),
+        operations: w5,
+      }),
+    ).toEqual(ACCEPT);
   });
 
   it('never accepts without the manifest.get versions', () => {
@@ -339,5 +452,60 @@ describe('waitForCanopyDaemonRelease', () => {
       },
     });
     expect(JSON.stringify(failed)).not.toContain('/private');
+  });
+});
+
+describe('probeCanopyDaemon', () => {
+  const probe = (
+    world: ScriptedDaemon,
+  ): ReturnType<typeof probeCanopyDaemon<string>> =>
+    probeCanopyDaemon<string>({
+      dataRootHash: 'a'.repeat(64),
+      ports: world,
+      connect: world.attach,
+      dispose: () => {},
+    });
+
+  // CAN-8192: a stopping daemon unlinks its token before its descriptor.
+  it('reports a live descriptor without a token unreachable, never connecting', async () => {
+    const world = new ScriptedDaemon();
+    world.publish(7);
+    world.token = null;
+    expect(await settle(probe(world), 0)).toEqual({
+      kind: 'unreachable',
+      descriptor: descriptorFor(7),
+    });
+    expect(world.events).toEqual([
+      'read',
+      'inspect:7',
+      'token:secret-token-ref',
+    ]);
+    world.token = 'secret';
+    expect(await settle(probe(world), 0)).toMatchObject({
+      kind: 'live',
+      value: 'client-1',
+    });
+  });
+
+  it('keeps a failing token port a redacted failure', async () => {
+    const world = new ScriptedDaemon();
+    world.publish(7);
+    world.gates.set('readToken', () =>
+      Promise.reject(
+        Object.assign(new Error('/private secret'), { code: 'EBUSY' }),
+      ),
+    );
+    const failed = await settle(probe(world), 0);
+    expect(failed).toMatchObject({
+      error: {
+        payload: {
+          kind: 'unavailable',
+          message: 'Core token read failed.',
+          details: { errno: 'EBUSY', operation: 'read_token' },
+        },
+      },
+    });
+    expect(JSON.stringify(failed)).not.toContain('/private');
+    expect(world.count('attach')).toBe(0);
   });
 });

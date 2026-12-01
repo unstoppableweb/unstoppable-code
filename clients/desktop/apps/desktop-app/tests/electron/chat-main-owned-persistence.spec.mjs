@@ -93,6 +93,25 @@ function seedPreferences(userDataDir, provider) {
   );
 }
 
+/**
+ * The ID the app addresses a seeded worktree by. Seeds write version 1 rows,
+ * which read with a derived UUID; storage keeps the seeded name.
+ */
+async function liveWorktreeId(window, projectId, worktreeName) {
+  const id = await window.evaluate(
+    async ({ projectId, worktreeName }) => {
+      const { items } = await window.api.loadProjects();
+      return items
+        .find((item) => item.id === projectId)
+        ?.worktrees.find((worktree) => worktree.displayName === worktreeName)
+        ?.uuid;
+    },
+    { projectId, worktreeName },
+  );
+  if (typeof id !== 'string') throw new Error(`No worktree ${worktreeName}`);
+  return id;
+}
+
 function addSecondWorktree(userDataDir, seed) {
   const repoPath = seed.workspaces[0]?.repoPath;
   if (!repoPath) throw new Error('Expected a seeded source repository');
@@ -335,7 +354,7 @@ test('manual cancellation is journaled before the renderer receives it', async (
 
     await window.evaluate((request) => window.api.chat.cancel(request), {
       projectId: WORKSPACE_ID,
-      worktreeId: WORKTREE_ID,
+      worktreeId: await liveWorktreeId(window, WORKSPACE_ID, WORKTREE_BRANCH),
       chatId: CHAT_ID,
     });
 
@@ -578,6 +597,11 @@ for (const testCase of CASES) {
       // V2 may keep the active turn in its sidecar until it settles, so this
       // pre-close checkpoint deliberately uses the main-owned API rather than
       // requiring an intermediate committed JSONL snapshot on disk.
+      const worktreeId = await liveWorktreeId(
+        window,
+        WORKSPACE_ID,
+        WORKTREE_BRANCH,
+      );
       await expect
         .poll(
           () =>
@@ -603,7 +627,7 @@ for (const testCase of CASES) {
               },
               {
                 projectId: WORKSPACE_ID,
-                worktreeId: WORKTREE_ID,
+                worktreeId,
                 chatId: CHAT_ID,
                 prompt: userMessage,
                 reply: testCase.reply,
@@ -790,9 +814,10 @@ function seedBackgroundDraftChats(userDataDir) {
   });
 }
 
+// A row's ID is its UUID; the seeded worktree is found by its name.
 function worktreeRowOf(window, workspaceId) {
   return window.locator(
-    `[data-testid="worktree-row"][data-project-id="${workspaceId}"][data-worktree-id="${WORKTREE_ID}"]`,
+    `[data-testid="worktree-row"][data-project-id="${workspaceId}"][data-worktree-name="${WORKTREE_BRANCH}"]`,
   );
 }
 

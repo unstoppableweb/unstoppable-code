@@ -7,6 +7,7 @@ import type { HookChatPluginDependencyItem } from '@canopy/desktop-shared/types'
 import { normalizeGitHubRepoRef } from '@canopy/execution-engine/plugin-refs';
 import { DialogModal } from '../shared';
 import { parseGitHubRepo } from '@/lib/format';
+import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 
 /**
  * Per-item install progress surfaced inside the dialog. Items are keyed by
@@ -347,7 +348,9 @@ export function HookChatPluginInstallDialog({
         }
       }}
       title="Install hook chat plugins?"
-      subtitle={worktreeLabel}
+      subtitle={
+        <span className={POSTHOG_REPLAY_MASK_CLASS}>{worktreeLabel}</span>
+      }
       titleId="hook-chat-plugin-install-dialog-title"
       maxWidth="2xl"
       closeOnBackdrop={!installing}

@@ -19,8 +19,8 @@ import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
 export interface DesktopWorkspaceContextSwitcher {
   /**
-   * The org-projects flag is on and the account is signed in, not a guest
-   * (`sidebarContextSwitcherAvailable`), with or without organizations.
+   * The org-projects flag is on (`sidebarContextSwitcherAvailable`), signed
+   * in or not, with or without organizations.
    */
   readonly available: boolean;
   /** The last conclusive Cloud account read, or `null` before the first. */
@@ -59,10 +59,7 @@ export function useDesktopWorkspaceContextAvailability(): DesktopWorkspaceContex
     account,
     orgProjectsEnabled,
     authenticated,
-    available: sidebarContextSwitcherAvailable({
-      orgProjectsEnabled,
-      authenticated,
-    }),
+    available: sidebarContextSwitcherAvailable({ orgProjectsEnabled }),
   };
 }
 

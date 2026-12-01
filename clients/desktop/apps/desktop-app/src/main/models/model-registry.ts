@@ -1,4 +1,8 @@
 import { isAntigravityHarnessEnabled } from '../antigravity/feature-flag';
+import {
+  peekAntigravityDiscovery,
+  peekAntigravitySignIn,
+} from '../antigravity/account';
 import { agentModelRegistryContextCurrent } from '../lib/agent-models';
 import {
   AGENT_MODELS,
@@ -303,9 +307,13 @@ function buildSnapshotFromOllamaModels(
     ...(hasDiscoveredAccountModelCatalog('opencode') && {
       opencode: getOpenCodeModelEntries(),
     }),
-    antigravity: isAntigravityHarnessEnabled()
-      ? getAntigravityModelEntries()
-      : [],
+    ...(isAntigravityHarnessEnabled()
+      ? {
+          antigravity: getAntigravityModelEntries(),
+          antigravitySignIn: peekAntigravitySignIn(),
+          antigravityDiscovery: peekAntigravityDiscovery(),
+        }
+      : { antigravity: [] }),
     claude: claudeEntries,
     codex: codexEntries,
     ollama: ollamaModels,

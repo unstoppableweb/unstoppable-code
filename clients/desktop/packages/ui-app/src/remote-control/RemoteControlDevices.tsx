@@ -1,17 +1,22 @@
 'use client';
 
-import { useState, type JSX } from 'react';
+import { useState, type JSX, type ReactNode } from 'react';
 import type { DeviceKind, DevicePlatform } from '@canopy/protocol/device-relay';
 import {
-  Badge,
   Button,
   ConfirmDialog,
-  Dot,
-  SettingsButtonRow,
+  SettingsAddRow,
+  SettingsListItemRow,
+  SettingsMarkLabel,
   SettingsRowsGroup,
-  SettingsRowsRow,
   SettingsRowsSection,
 } from '@canopy/ui-shared/components';
+import {
+  Cloud,
+  Globe,
+  MacbookIcon,
+  Smartphone,
+} from '@canopy/ui-shared/icons/AppIcons';
 import { formatDate } from '@canopy/ui-shared/lib';
 import {
   ADD_COMPUTER_ROW_LABEL,
@@ -19,7 +24,6 @@ import {
   PAIR_DEVICE_LABEL,
   deviceKindLabel,
   isRemoteControllerLive,
-  remoteHostDotTone,
   remoteHostStatus,
   type RemoteControlHostConnection,
 } from './remote-control-display';
@@ -118,6 +122,8 @@ export interface RemoteControlDevicesProps {
   readonly ports: RemoteControlDevicesPorts;
   /** Prefix for the lists' test ids (`<prefix>-hosts`, `-controllers`, ...). */
   readonly testIdPrefix: string;
+  /** The host's own rows (its switches), in the leading "Access" section. */
+  readonly children?: ReactNode;
 }
 
 type PendingRemoval =
@@ -137,6 +143,20 @@ function removeConfirmLabel(removal: PendingRemoval): string {
   return `Remove ${deviceKindLabel(removal.device.kind).toLowerCase()}`;
 }
 
+/** Each kind of device's mark, at the one size of a row's mark column. */
+function deviceKindMark(kind: DeviceKind): JSX.Element {
+  switch (kind) {
+    case 'desktop':
+      return <MacbookIcon size="md" className="shrink-0" aria-hidden />;
+    case 'mobile':
+      return <Smartphone size="md" aria-hidden />;
+    case 'browser':
+      return <Globe size="md" aria-hidden />;
+    case 'hosted':
+      return <Cloud size="md" aria-hidden />;
+  }
+}
+
 function hostDescription(host: RemoteControlHostRow): string {
   const status = remoteHostStatus(host);
   return host.connection === 'error' && host.error
@@ -145,16 +165,19 @@ function hostDescription(host: RemoteControlHostRow): string {
 }
 
 /**
- * The Remote Control device lists: the devices that can control this
- * computer, with the way to pair another, and the computers this device can
- * control, with the way to connect to another. Removing either kind of
- * pairing asks first.
+ * Remote Control in three sections, each a box of its own: "Access" with the
+ * host's own rows (its switches), "Devices that can control this computer"
+ * with the paired devices and a Pair a device row under them, then
+ * "Computers you can control" with those computers and an Add a computer
+ * row. Each device is a row with its mark, its state in words, and Remove;
+ * removing either kind of pairing asks first. An empty list is its add row.
  */
 export function RemoteControlDevices({
   hosts,
   incoming,
   ports,
   testIdPrefix,
+  children,
 }: RemoteControlDevicesProps): JSX.Element {
   const [busyDevice, setBusyDevice] = useState<string | null>(null);
   const [pendingRemoval, setPendingRemoval] = useState<PendingRemoval | null>(
@@ -208,123 +231,108 @@ export function RemoteControlDevices({
 
   return (
     <>
+      {children ? (
+        <SettingsRowsSection
+          title="Access"
+          dataTestId={`${testIdPrefix}-devices`}
+        >
+          <SettingsRowsGroup>{children}</SettingsRowsGroup>
+        </SettingsRowsSection>
+      ) : null}
       {incoming ? (
         <SettingsRowsSection
           title="Devices that can control this computer"
           dataTestId={`${testIdPrefix}-controllers`}
         >
           <SettingsRowsGroup>
-            {/* The section's action is its first row: a settings heading
-                holds only text (SettingsRowsSection). */}
-            <SettingsButtonRow
-              label={PAIR_DEVICE_LABEL}
-              trailing="open"
-              onClick={incoming.pairDevice}
-              data-testid={`${testIdPrefix}-pair-device`}
-            />
             {incoming.controllers.map((controller) => {
               const kind = deviceKindLabel(controller.kind);
-              const paired = `${kind} · Paired ${formatDate(controller.pairedAt)}`;
+              const live = isRemoteControllerLive(controller);
               return (
-                <SettingsRowsRow
+                <SettingsListItemRow
                   key={controller.deviceId}
                   dataTestId={`${testIdPrefix}-controller-${controller.deviceId}`}
                   label={
-                    <span className="inline-flex min-w-0 items-center gap-2">
-                      <span className="truncate">{controller.name}</span>
-                      {isRemoteControllerLive(controller) ? (
-                        <Badge
-                          tone="success"
-                          data-testid={`${testIdPrefix}-controller-connected-${controller.deviceId}`}
-                        >
-                          Connected
-                        </Badge>
-                      ) : null}
-                    </span>
-                  }
-                  description={
-                    controller.kind === 'hosted' ? (
-                      <>
-                        <span className="block">{paired}</span>
-                        <span className="block">
-                          {HOSTED_CONTROLLER_LIMITS}
-                        </span>
-                      </>
-                    ) : (
-                      paired
-                    )
-                  }
-                  control={
-                    <Button
-                      size="compact"
-                      variant="secondary"
-                      disabled={busyDevice === controller.deviceId}
-                      onClick={() =>
-                        askToRemove({ role: 'controller', device: controller })
+                    <SettingsMarkLabel
+                      mark={deviceKindMark(controller.kind)}
+                      title={controller.name}
+                      subtitle={
+                        <>
+                          <span className="block">
+                            {kind} · Paired {formatDate(controller.pairedAt)}
+                            {live ? (
+                              <span
+                                data-testid={`${testIdPrefix}-controller-connected-${controller.deviceId}`}
+                              >
+                                {' '}
+                                · Connected now
+                              </span>
+                            ) : null}
+                          </span>
+                          {controller.kind === 'hosted' ? (
+                            <span className="block">
+                              {HOSTED_CONTROLLER_LIMITS}
+                            </span>
+                          ) : null}
+                        </>
                       }
-                      data-testid={`${testIdPrefix}-controller-remove-${controller.deviceId}`}
-                    >
-                      Remove
-                    </Button>
+                    />
                   }
+                  onRemove={() =>
+                    askToRemove({ role: 'controller', device: controller })
+                  }
+                  removeLabel={`Remove ${controller.name}`}
+                  removeDisabled={busyDevice === controller.deviceId}
+                  removeTestId={`${testIdPrefix}-controller-remove-${controller.deviceId}`}
                 />
               );
             })}
+            <SettingsAddRow
+              label={PAIR_DEVICE_LABEL}
+              onClick={incoming.pairDevice}
+              data-testid={`${testIdPrefix}-pair-device`}
+            />
           </SettingsRowsGroup>
         </SettingsRowsSection>
       ) : null}
-
       <SettingsRowsSection
         title="Computers you can control"
         dataTestId={`${testIdPrefix}-hosts`}
       >
         <SettingsRowsGroup>
-          <SettingsButtonRow
+          {hosts.map((host) => (
+            <SettingsListItemRow
+              key={host.deviceId}
+              dataTestId={`${testIdPrefix}-host-${host.deviceId}`}
+              label={
+                <SettingsMarkLabel
+                  mark={deviceKindMark('desktop')}
+                  title={host.name}
+                  subtitle={hostDescription(host)}
+                />
+              }
+              control={
+                <Button
+                  size="compact"
+                  variant="secondary"
+                  disabled={busyDevice === host.deviceId}
+                  onClick={() => openHost(host.deviceId)}
+                  data-testid={`${testIdPrefix}-host-open-${host.deviceId}`}
+                >
+                  Open
+                </Button>
+              }
+              onRemove={() => askToRemove({ role: 'host', device: host })}
+              removeLabel={`Remove ${host.name}`}
+              removeDisabled={busyDevice === host.deviceId}
+              removeTestId={`${testIdPrefix}-host-remove-${host.deviceId}`}
+            />
+          ))}
+          <SettingsAddRow
             label={ADD_COMPUTER_ROW_LABEL}
-            trailing="open"
             onClick={ports.connectComputer}
             data-testid={`${testIdPrefix}-add`}
           />
-          {hosts.map((host) => {
-            const dot = remoteHostDotTone(remoteHostStatus(host).tone);
-            return (
-              <SettingsRowsRow
-                key={host.deviceId}
-                dataTestId={`${testIdPrefix}-host-${host.deviceId}`}
-                label={
-                  <span className="inline-flex min-w-0 items-center gap-2">
-                    <span className="truncate">{host.name}</span>
-                    {dot ? <Dot tone={dot} /> : null}
-                  </span>
-                }
-                description={hostDescription(host)}
-                control={
-                  <>
-                    <Button
-                      size="compact"
-                      variant="secondary"
-                      disabled={busyDevice === host.deviceId}
-                      onClick={() =>
-                        askToRemove({ role: 'host', device: host })
-                      }
-                      data-testid={`${testIdPrefix}-host-remove-${host.deviceId}`}
-                    >
-                      Remove
-                    </Button>
-                    <Button
-                      size="compact"
-                      variant="secondary"
-                      disabled={busyDevice === host.deviceId}
-                      onClick={() => openHost(host.deviceId)}
-                      data-testid={`${testIdPrefix}-host-open-${host.deviceId}`}
-                    >
-                      Open
-                    </Button>
-                  </>
-                }
-              />
-            );
-          })}
         </SettingsRowsGroup>
       </SettingsRowsSection>
 

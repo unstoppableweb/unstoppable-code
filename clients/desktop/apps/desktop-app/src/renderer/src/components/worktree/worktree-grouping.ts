@@ -130,7 +130,7 @@ function computeDirectParents(
 ): Map<string, string | null> {
   const directParents = new Map<string, string | null>();
   for (const worktree of input.worktrees) {
-    const baseBranch = input.baseBranchByWorktreeId.get(worktree.id);
+    const baseBranch = input.baseBranchByWorktreeId.get(worktree.uuid);
     const parentWorktreeId = resolveWorktreeGroupingParentId(
       worktree,
       input.worktrees,
@@ -139,7 +139,7 @@ function computeDirectParents(
     const usesRetainedParent =
       parentWorktreeId === worktree.branchGroupingParentWorktreeId;
     directParents.set(
-      worktree.id,
+      worktree.uuid,
       !usesRetainedParent &&
         baseBranch &&
         input.defaultBranchNames.has(baseBranch.trim())
@@ -224,13 +224,13 @@ export function computeWorktreeGroups(
   // Whether a worktree (with an eligible parent) opts into nesting under it.
   const groupedDecision = new Map<string, boolean>();
   for (const worktree of input.worktrees) {
-    if ((directParents.get(worktree.id) ?? null) === null) {
-      groupedDecision.set(worktree.id, false);
+    if ((directParents.get(worktree.uuid) ?? null) === null) {
+      groupedDecision.set(worktree.uuid, false);
       continue;
     }
     const override = worktree.branchGroupingOverride;
     groupedDecision.set(
-      worktree.id,
+      worktree.uuid,
       override === 'group'
         ? true
         : override === 'ungroup'
@@ -242,15 +242,15 @@ export function computeWorktreeGroups(
   // Direct structural children (worktrees whose base is this worktree's branch).
   const structuralChildIdsByWorktreeId = new Map<string, string[]>();
   for (const worktree of input.worktrees) {
-    const parentId = directParents.get(worktree.id) ?? null;
+    const parentId = directParents.get(worktree.uuid) ?? null;
     if (!parentId) {
       continue;
     }
     const bucket = structuralChildIdsByWorktreeId.get(parentId);
     if (bucket) {
-      bucket.push(worktree.id);
+      bucket.push(worktree.uuid);
     } else {
-      structuralChildIdsByWorktreeId.set(parentId, [worktree.id]);
+      structuralChildIdsByWorktreeId.set(parentId, [worktree.uuid]);
     }
   }
 
@@ -279,13 +279,13 @@ export function computeWorktreeGroups(
 
   const rootById = new Map<string, string | null>();
   for (const worktree of input.worktrees) {
-    rootById.set(worktree.id, resolveAttachmentRoot(worktree.id));
+    rootById.set(worktree.uuid, resolveAttachmentRoot(worktree.uuid));
   }
 
   // Build children buckets keyed by attachment root, preserving array order.
   const childrenByRoot = new Map<string, WorktreeData[]>();
   for (const worktree of input.worktrees) {
-    const rootId = rootById.get(worktree.id) ?? null;
+    const rootId = rootById.get(worktree.uuid) ?? null;
     if (!rootId) {
       continue;
     }
@@ -302,26 +302,26 @@ export function computeWorktreeGroups(
   childrenByRoot.forEach((bucket) => {
     bucket.sort(
       (left, right) =>
-        resolveAncestry(left.id).depth - resolveAncestry(right.id).depth,
+        resolveAncestry(left.uuid).depth - resolveAncestry(right.uuid).depth,
     );
   });
 
   const stateByWorktreeId = new Map<string, WorktreeGroupingState>();
   const entries: WorktreeGroupEntry[] = [];
   for (const worktree of input.worktrees) {
-    const parentId = directParents.get(worktree.id) ?? null;
-    const rootId = rootById.get(worktree.id) ?? null;
+    const parentId = directParents.get(worktree.uuid) ?? null;
+    const rootId = rootById.get(worktree.uuid) ?? null;
     const isChild = rootId !== null;
-    const nestedChildren = childrenByRoot.get(worktree.id) ?? [];
-    const ancestry = resolveAncestry(worktree.id);
-    stateByWorktreeId.set(worktree.id, {
+    const nestedChildren = childrenByRoot.get(worktree.uuid) ?? [];
+    const ancestry = resolveAncestry(worktree.uuid);
+    stateByWorktreeId.set(worktree.uuid, {
       isChild,
       hasEligibleParent: parentId !== null,
       parentWorktreeId: parentId,
       rootWorktreeId: rootId,
       hasStructuralChildren:
-        (structuralChildIdsByWorktreeId.get(worktree.id)?.length ?? 0) > 0,
-      nestedChildIds: nestedChildren.map((child) => child.id),
+        (structuralChildIdsByWorktreeId.get(worktree.uuid)?.length ?? 0) > 0,
+      nestedChildIds: nestedChildren.map((child) => child.uuid),
       ancestryDepth: ancestry.depth,
       topMostAncestorId: ancestry.topMostId,
     });

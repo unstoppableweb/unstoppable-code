@@ -22,6 +22,27 @@ export function absolutePathToFileUrl(absolutePath: string): string {
   return `file://${encoded}`;
 }
 
+/**
+ * The absolute host path of a `file:` URL, the reverse of
+ * {@link absolutePathToFileUrl}, or null for any other URL. Its query and
+ * fragment are not part of the path.
+ */
+export function fileUrlToAbsolutePath(url: string): string | null {
+  if (!URL.canParse(url)) return null;
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'file:' || parsed.host !== '') return null;
+  let path: string;
+  try {
+    path = decodeURIComponent(parsed.pathname);
+  } catch (error) {
+    // An escape that isn't UTF-8 names no file on this computer.
+    if (error instanceof URIError) return null;
+    throw error;
+  }
+  // `/C:/dir/page.html` is the Windows path `C:/dir/page.html`.
+  return /^\/[A-Za-z]:\//.test(path) ? path.slice(1) : path;
+}
+
 /** True for files the in-app browser renders better than the file viewer. */
 export function isBrowserRenderedFile(filename: string): boolean {
   return /\.html?$/i.test(filename);

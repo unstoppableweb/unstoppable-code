@@ -68,6 +68,7 @@ import type {
   RepoBranchInfo,
 } from '@canopy/desktop-shared/types';
 import { isDefaultWorktreeBranchName } from '@canopy/desktop-shared/lib/default-worktree-branch';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import type { MergePrVerifiedRepo } from '@canopy/desktop-shared/types/github';
 import {
   SPLIT_PR_BLOCKER_COPY,
@@ -326,12 +327,12 @@ const NEW_BRANCH_DISPLAY_NAME = 'New branch';
 
 function resolveBranchLabel(
   isMultiRepo: boolean,
-  worktreeId: string,
+  worktreeName: string,
   worktreeBranchName: string,
   repoBranches: RepoBranchInfo[] | undefined,
 ): { label: string; rawLabel: string; hasMultiple: boolean } {
   const toLabel = (branchName: string): string =>
-    isDefaultWorktreeBranchName(branchName, worktreeId)
+    isDefaultWorktreeBranchName(branchName, worktreeName)
       ? NEW_BRANCH_DISPLAY_NAME
       : branchName;
 
@@ -748,6 +749,7 @@ export const PrStatusBar = memo(function PrStatusBar({
   // ---- Projects store ----
   const {
     projectName,
+    worktreeName,
     projectType,
     projectColor,
     projectTemporary,
@@ -770,10 +772,13 @@ export const PrStatusBar = memo(function PrStatusBar({
       const project = state.projects.find((p) => p.id === projectId);
       const trackedWorktree =
         project && project.type !== 'cowork'
-          ? project.worktrees.find((w) => w.id === worktreeId)
+          ? project.worktrees.find((w) => w.uuid === worktreeId)
           : undefined;
       return {
         projectName: project?.name ?? projectId,
+        worktreeName: trackedWorktree
+          ? worktreeNameOf(trackedWorktree)
+          : worktreeId,
         projectType: project?.type,
         projectColor: project?.color,
         projectTemporary:
@@ -806,7 +811,7 @@ export const PrStatusBar = memo(function PrStatusBar({
     const project = state.projects.find((p) => p.id === projectId);
     const wt =
       project && project.type !== 'cowork'
-        ? project.worktrees.find((w) => w.id === worktreeId)
+        ? project.worktrees.find((w) => w.uuid === worktreeId)
         : undefined;
     return wt?.branchName ?? '';
   });
@@ -881,7 +886,7 @@ export const PrStatusBar = memo(function PrStatusBar({
         const project = state.projects.find((p) => p.id === projectId);
         const worktree =
           project && project.type !== 'cowork'
-            ? project.worktrees.find((w) => w.id === worktreeId)
+            ? project.worktrees.find((w) => w.uuid === worktreeId)
             : undefined;
         return {
           hookProject: project,
@@ -961,11 +966,11 @@ export const PrStatusBar = memo(function PrStatusBar({
     () =>
       resolveBranchLabel(
         isMultiRepo,
-        worktreeId,
+        worktreeName,
         worktreeBranchName,
         repoBranches,
       ),
-    [isMultiRepo, worktreeId, worktreeBranchName, repoBranches],
+    [isMultiRepo, worktreeName, worktreeBranchName, repoBranches],
   );
   const currentBranchDisplay = branchInfo.label;
   const currentBranchRawLabel = branchInfo.rawLabel;
@@ -1367,7 +1372,7 @@ export const PrStatusBar = memo(function PrStatusBar({
   const [startingCiFix, setStartingCiFix] = useState(false);
 
   const warnResult = shouldWarnBranchNotRenamed({
-    worktreeId,
+    worktreeName,
     worktreeBranchName,
     isMultiRepo: prStatus ? prStatus.repos.length > 1 : false,
     hasBranchBeenPushed,

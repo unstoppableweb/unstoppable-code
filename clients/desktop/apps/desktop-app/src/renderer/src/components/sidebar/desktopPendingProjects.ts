@@ -7,6 +7,7 @@ import {
   type PendingCloneJobActions,
   type SidebarPendingProject,
 } from '@canopy/ui-app';
+import { useOnboardingImportsStore } from '@/components/onboarding/split-steps/onboardingImports';
 import { useCloneJobsStore } from '@/stores/cloneJobsStore';
 import { useGitHubStore } from '@/stores/githubStore';
 import { useNavigationStore } from '@/stores/navigationStore';
@@ -35,10 +36,12 @@ const ACTIONS: PendingCloneJobActions<CloneJobSnapshot> = {
   },
 };
 
+const NO_ROWS: readonly SidebarPendingProject[] = [];
+
 /**
- * Native Add project clones as the shared pending project rows for the
- * selected context (see `pendingProjectsFromCloneJobs` and
- * `pendingCloneRowsVisible`).
+ * Pending project rows for the selected context: native Add project clones
+ * as the shared pending project rows (see `pendingProjectsFromCloneJobs` and
+ * `pendingCloneRowsVisible`), and the projects first run is still adding.
  *
  * Clones started from the web call `workspace:add-from-remote` without a job
  * id, so they run inline and never enter the clone job registry; they do not
@@ -48,9 +51,18 @@ export function useDesktopPendingProjects(
   context: WorkspaceContext | undefined,
 ): readonly SidebarPendingProject[] {
   const jobs = useCloneJobsStore((state) => state.jobs);
+  // First run's projects, added after its dialog closes. They are imported
+  // into Personal, so they show where clones do.
+  const onboarding = useOnboardingImportsStore((state) => state.rows);
   const visible = pendingCloneRowsVisible(context);
   return useMemo(
-    () => pendingProjectsFromCloneJobs(jobs, ACTIONS, visible),
-    [jobs, visible],
+    () =>
+      visible
+        ? [
+            ...onboarding,
+            ...pendingProjectsFromCloneJobs(jobs, ACTIONS, visible),
+          ]
+        : NO_ROWS,
+    [jobs, onboarding, visible],
   );
 }

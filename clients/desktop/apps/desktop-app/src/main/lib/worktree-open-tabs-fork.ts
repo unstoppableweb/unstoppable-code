@@ -108,6 +108,7 @@ const DEFAULT_DEPENDENCIES: ForkOpenWorktreeTabsDependencies = {
       throughMessageIds,
       beforePublish,
       preparePublish,
+      'fork',
     ),
   resolveCwd: resolveWorktreeCwd,
   getCurrentBranch,
@@ -147,6 +148,7 @@ function stripForkLifecycleState(
   tab: PersistedChatTab,
   options: { stripApprovalState?: boolean } = {},
 ): void {
+  delete tab.role;
   if (resolvePersistedTabHarness(tab) === 'opencode') {
     prepareOpenCodeVisibleFork(tab);
     delete tab.pendingSystemInstructions;
@@ -170,6 +172,7 @@ function stripForkLifecycleState(
   delete tab.autoArchive;
   delete tab.unread;
   delete tab.unreadMarkedManually;
+  delete tab.markerRevision;
   delete tab.codexReconstructionSeedId;
   delete tab.claudeTerminal;
   // The source chat's parked provider sessions stay its own (CAN-6445).
@@ -193,7 +196,7 @@ export function clonePersistedWorktreeTab(
     const filePath =
       rewriteFilePath(source.filePath, sourceRoot, destinationRoot) ??
       source.filePath;
-    return {
+    const cloned: PersistedChatTab = {
       ...structuredClone(source),
       id,
       filePath,
@@ -201,6 +204,8 @@ export function clonePersistedWorktreeTab(
       createdAt,
       messages: [],
     };
+    delete cloned.role;
+    return cloned;
   }
 
   const cloned: PersistedChatTab = {
@@ -302,6 +307,21 @@ async function forkOpenWorktreeTabsLocked(
     ? source.tabs.filter((tab) => tab.id === request.selectedTab?.sourceTabId)
     : source.tabs;
   if (sourceTabs.length === 0) return new Map();
+
+  const { isRegistryPrimaryChat, PrimaryChatProtectedError } =
+    await import('../bots/primary-chat');
+  if (
+    sourceTabs.some(
+      (tab) =>
+        tab.role === 'primary' ||
+        isRegistryPrimaryChat(
+          request.projectId,
+          request.sourceWorktreeId,
+          tab.id,
+        ),
+    )
+  )
+    throw new PrimaryChatProtectedError('fork');
 
   const sourceRoot = deps.resolveCwd(
     request.projectId,

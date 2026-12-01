@@ -736,6 +736,12 @@ describe('Remote desktop window host daemon outage (CAN-7946)', () => {
   });
 
   it('does not treat a healthy host W5 recovery advisory as an outage on Home or reload projects on every refresh', async () => {
+    useProjectsStore.setState({ projects: [RECOVERED_PROJECT_ITEM] });
+    loadProjectsSpy.mockResolvedValue({
+      version: 1,
+      items: [RECOVERED_PROJECT_ITEM],
+      stale: false,
+    });
     const blockedRecovery: W5RecoveryStatus = {
       state: 'blocked',
       canRecover: true,

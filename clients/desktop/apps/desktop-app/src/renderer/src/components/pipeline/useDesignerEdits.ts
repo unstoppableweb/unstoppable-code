@@ -1,10 +1,12 @@
 import { useCallback, useMemo, useState } from 'react';
+import { BRAND } from '@canopy/brand/current';
 import type { Pipeline, Step } from '@canopy/execution-engine/types/pipeline';
 import {
   insertWorkflowStep,
   moveWorkflowStep,
   newWorkflowStepId,
   removeWorkflowStep,
+  setWorkflowStepCondition,
   setWorkflowStepId,
   type WorkflowDesignerEditResult,
 } from '@canopy/pipeline-interop/workflow-designer-edits';
@@ -16,14 +18,21 @@ import {
   splittableWorkflowJobs,
   splitWorkflowJob,
 } from '@canopy/pipeline-interop/workflow-designer-split-edits';
+import { readWorkflowSplit } from '@canopy/pipeline-interop/workflow-designer-split';
 import {
+  dropSplitPathDraft,
+  moveSetupDrafts,
   workflowDesignerRefusalMessage,
   workflowStepCatalogEntry,
   type WorkflowDesignerEditAction,
   type WorkflowDesignerEditing,
   type WorkflowStepChoice,
 } from '@canopy/ui-app/workflows';
+import { runContextRoots } from '@canopy/pipeline-interop/workflow-designer-trigger';
 import { createJobId } from '../../lib/pipelineEditor';
+
+/** The names the executor reads a run's context under. */
+const ROOTS = runContextRoots(BRAND.internalName);
 import type { UsePipelineEditorReturn } from '../../hooks/usePipelineEditor';
 
 export interface DesignerEdits {
@@ -46,6 +55,12 @@ export interface DesignerEdits {
     id: string | undefined,
   ) => string | null;
   /**
+   * Adds a path to a split, or removes one, as the canvas does. Whether it
+   * was applied; a refusal shows as the canvas's does.
+   */
+  readonly addPath: (jobId: string) => boolean;
+  readonly removePath: (jobId: string, pathJobId: string) => boolean;
+  /**
    * Renames one of a split's paths, its route and guard together. Returns
    * why it was refused, or null once applied.
    */
@@ -53,6 +68,16 @@ export interface DesignerEdits {
     jobId: string,
     pathJobId: string,
     label: string,
+  ) => string | null;
+  /**
+   * Sets, or with `undefined` clears, a step's condition through the
+   * designer's checks (CAN-7836 phase 02). Returns why it was refused, or
+   * null once applied.
+   */
+  readonly setCondition: (
+    jobId: string,
+    stepIndex: number,
+    condition: string | undefined,
   ) => string | null;
 }
 
@@ -80,11 +105,37 @@ function stepFor(
 }
 
 /**
+ * Every path edit, from the canvas, a card's menu or Split Setup, replaces
+ * the split's router step: its Setup drafts (a refused path name) and any
+ * save they hold go to the new one. A removed path's draft goes with the
+ * path, and so does its hold when no other path's name is still refused.
+ */
+function carryRouterDrafts(
+  previous: Pipeline,
+  next: Pipeline,
+  jobId: string,
+  removedPathJobId?: string,
+): void {
+  const routerOf = (pipeline: Pipeline): object | undefined => {
+    const split = readWorkflowSplit(pipeline, jobId);
+    return split === null
+      ? undefined
+      : pipeline.jobs[jobId]?.steps[split.routerStepIndex];
+  };
+  const from = routerOf(previous);
+  const to = routerOf(next);
+  if (from === undefined || to === undefined) return;
+  moveSetupDrafts(from, to);
+  if (removedPathJobId !== undefined) dropSplitPathDraft(to, removedPathJobId);
+}
+
+/**
  * The designer's structural edits for the desktop editor (CAN-4224 phase
  * 02). Each one runs the pure edit, then applies the result as one editor
  * mutation, so undo, dirty tracking and validation see it like any edit. A
  * refused edit leaves the draft as it was and says why.
  */
+
 export function useDesignerEdits(
   editor: UsePipelineEditorReturn,
 ): DesignerEdits {
@@ -96,17 +147,26 @@ export function useDesignerEdits(
     (
       action: WorkflowDesignerEditAction,
       result: WorkflowDesignerEditResult,
+      /** The split a path edit changed, and the path it removed. */
+      split?: { readonly jobId: string; readonly removedPathJobId?: string },
     ): number | undefined | false => {
       if (!result.ok) {
         setRefusal(workflowDesignerRefusalMessage(action, result.refusal));
         return false;
       }
       setRefusal(null);
+      if (pipeline && split !== undefined)
+        carryRouterDrafts(
+          pipeline,
+          result.pipeline,
+          split.jobId,
+          split.removedPathJobId,
+        );
       replaceEntirePipeline(result.pipeline);
       setRevision((current) => current + 1);
       return result.stepIndex;
     },
-    [replaceEntirePipeline],
+    [pipeline, replaceEntirePipeline],
   );
 
   // One projection, and only while the Designer shows its "+" buttons.
@@ -155,14 +215,14 @@ export function useDesignerEdits(
           setSelection({ type: 'step', jobId, stepIndex: at });
       },
       onAddPath: (jobId) => {
-        apply('add-path', addWorkflowPath(pipeline, jobId));
+        apply('add-path', addWorkflowPath(pipeline, jobId), { jobId });
       },
       onRemovePath: (jobId, pathJobId) => {
         if (
-          apply(
-            'remove-path',
-            removeWorkflowPath(pipeline, jobId, pathJobId),
-          ) !== false
+          apply('remove-path', removeWorkflowPath(pipeline, jobId, pathJobId), {
+            jobId,
+            removedPathJobId: pathJobId,
+          }) !== false
         )
           setSelection({ type: 'none' });
       },
@@ -216,13 +276,55 @@ export function useDesignerEdits(
     [pipeline, replaceEntirePipeline],
   );
 
+  const addPath = useCallback(
+    (jobId: string): boolean =>
+      pipeline !== null &&
+      !readonly &&
+      apply('add-path', addWorkflowPath(pipeline, jobId), { jobId }) !== false,
+    [apply, pipeline, readonly],
+  );
+  const removePath = useCallback(
+    (jobId: string, pathJobId: string): boolean => {
+      if (pipeline === null || readonly) return false;
+      if (
+        apply('remove-path', removeWorkflowPath(pipeline, jobId, pathJobId), {
+          jobId,
+          removedPathJobId: pathJobId,
+        }) === false
+      )
+        return false;
+      setSelection({ type: 'none' });
+      return true;
+    },
+    [apply, pipeline, readonly, setSelection],
+  );
+
   const renamePath = useCallback(
     (jobId: string, pathJobId: string, label: string) => {
       if (!pipeline) return null;
       const result = renameWorkflowPath(pipeline, jobId, pathJobId, label);
       if (!result.ok)
         return workflowDesignerRefusalMessage('rename-path', result.refusal);
+      carryRouterDrafts(pipeline, result.pipeline, jobId);
       replaceEntirePipeline(result.pipeline);
+      return null;
+    },
+    [pipeline, replaceEntirePipeline],
+  );
+
+  const setCondition = useCallback(
+    (jobId: string, stepIndex: number, condition: string | undefined) => {
+      if (!pipeline) return null;
+      const result = setWorkflowStepCondition(
+        pipeline,
+        jobId,
+        stepIndex,
+        condition,
+        { expressionRoots: ROOTS },
+      );
+      if (!result.ok)
+        return workflowDesignerRefusalMessage('condition', result.refusal);
+      if (result.pipeline !== pipeline) replaceEntirePipeline(result.pipeline);
       return null;
     },
     [pipeline, replaceEntirePipeline],
@@ -230,7 +332,10 @@ export function useDesignerEdits(
 
   return {
     editing,
+    addPath,
+    removePath,
     renamePath,
+    setCondition,
     notice:
       refusal === null
         ? undefined

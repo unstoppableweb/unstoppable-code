@@ -85,6 +85,7 @@ import {
   selectedAbandonedArchivePaths,
   assertAbandonedCheckouts,
 } from './abandoned-paths';
+import { isSavedReferenceOfWorktreeRow } from '../../lib/worktree-saved-references';
 import {
   freezeInternalRootJournals,
   internalRootJournalOwnedPaths,
@@ -763,11 +764,15 @@ async function freeze(
             ? [entry.abandoned.worktreeId]
             : [],
         );
+        // Journals hold saved worktree references: match by UUID or storage key.
         for (const row of trees.worktrees.filter(
-          (row) => !abandonedIds.includes(row.id),
+          (row) =>
+            !abandonedIds.some((id) => isSavedReferenceOfWorktreeRow(row, id)),
         ))
+          // Read rows are normalized to version 2.
           for (const path of relocationWorktreeOwnedPaths(
-            JSON.stringify({ version: 1, worktrees: [row] }),
+            JSON.stringify({ version: 2, worktrees: [row] }),
+            workspaceId,
           ))
             if (ignored(path))
               refuse(`Abandoned omission overlaps live checkout ${path}`);
@@ -784,6 +789,7 @@ async function freeze(
       }
       const worktreePaths = relocationWorktreeOwnedPaths(
         trees.authority === 'ok' ? trees.raw : null,
+        workspaceId,
       );
       for (const path of worktreePaths) {
         if (resolve(path) !== path) refuse('Noncanonical owner path', path);
@@ -945,7 +951,8 @@ function ownedPathsForProof(plan: InternalRootRepairPlan): readonly string[] {
       isWithin(plan.transition.from.canonicalDataRoot, path),
     ),
     ...plan.workspaces.flatMap((row) => [
-      ...(row.ownedPaths ?? relocationWorktreeOwnedPaths(row.listRaw)),
+      ...(row.ownedPaths ??
+        relocationWorktreeOwnedPaths(row.listRaw, row.workspaceId)),
       ...row.repositoryPaths,
     ]),
     ...internalRootJournalOwnedPaths(

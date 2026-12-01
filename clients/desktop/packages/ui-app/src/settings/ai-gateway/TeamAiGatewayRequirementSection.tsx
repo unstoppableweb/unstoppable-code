@@ -53,7 +53,11 @@ export function TeamAiGatewayRequirementSection({
     let cancelled = false;
     void getOrganizationConfig(client, detail.id).then(
       (loaded) => {
-        if (!cancelled) setConfig(organizationGatewayEditorConfig(loaded));
+        if (cancelled) return;
+        setConfig(organizationGatewayEditorConfig(loaded));
+        // The latest read wins: a failure kept from an earlier one (a desktop
+        // Settings page reads again each time it is shown) ends with it.
+        setError(null);
       },
       (err: unknown) => {
         if (!cancelled) setError(loadFailure(err));

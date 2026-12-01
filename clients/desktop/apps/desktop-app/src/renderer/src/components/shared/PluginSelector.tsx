@@ -31,7 +31,7 @@ import {
 import { CollectionModal } from '../pages/CollectionsTab';
 import { UnifiedTableDetailOverlays } from '../pages/UnifiedTableDetailOverlays';
 import { useUnifiedTableDetailView } from '../pages/unifiedTableDetailView';
-import { UnifiedTable } from './UnifiedTable';
+import { UnifiedChoiceList, UnifiedTable } from './UnifiedTable';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
   getUnsupportedReason,
@@ -134,6 +134,12 @@ interface PluginSelectorProps {
    * its skills get rows, since the skill inventory does not list them.
    */
   organizationItems?: readonly OrganizationLayerItem[];
+  /**
+   * `table` (the default) is the full table: sources, dates, each plugin's
+   * capabilities and View. `list` is the short form for a picker that only
+   * needs to tick items: a search and a tick list of a name over one line.
+   */
+  layout?: 'table' | 'list';
 }
 
 const NO_UNAVAILABLE: readonly CapabilityUnavailable[] = [];
@@ -248,6 +254,7 @@ export function PluginSelector({
   inset = true,
   selectionCopy,
   organizationItems,
+  layout = 'table',
 }: PluginSelectorProps): JSX.Element {
   const effectiveScope: PluginSelectorProviderScope = providerScope ?? 'mixed';
   const inheritedLayerByKey = useMemo(
@@ -873,28 +880,39 @@ export function PluginSelector({
       <div
         className={`flex flex-1 flex-col min-h-0${inset ? ' px-6 py-3' : ''}`}
       >
-        <UnifiedTable
-          rows={tableRows}
-          sourceOptions={sourceOptions}
-          selectedKeys={selectedKeys}
-          onToggle={handleToggle}
-          onView={detailView.openRowDetails}
-          showCollectionKind={true}
-          loading={loading}
-          providerIconScope={providerIconScope}
-          autoFocusSearch
-          selectionCopy={selectionCopy}
-          toolbarTrailing={
-            <Badge
-              tone="neutral"
-              data-testid="plugin-selector-scope"
-              title={`Provider scope: ${PROVIDER_SCOPE_LABELS[effectiveScope]}`}
-            >
-              <span className="sr-only">Provider scope: </span>
-              {PROVIDER_SCOPE_LABELS[effectiveScope]}
-            </Badge>
-          }
-        />
+        {layout === 'list' ? (
+          <UnifiedChoiceList
+            rows={browserRows}
+            selectedKeys={selectedKeys}
+            onToggle={handleToggle}
+            loading={loading}
+            autoFocusSearch
+            selectionCopy={selectionCopy}
+          />
+        ) : (
+          <UnifiedTable
+            rows={tableRows}
+            sourceOptions={sourceOptions}
+            selectedKeys={selectedKeys}
+            onToggle={handleToggle}
+            onView={detailView.openRowDetails}
+            showCollectionKind={true}
+            loading={loading}
+            providerIconScope={providerIconScope}
+            autoFocusSearch
+            selectionCopy={selectionCopy}
+            toolbarTrailing={
+              <Badge
+                tone="neutral"
+                data-testid="plugin-selector-scope"
+                title={`Provider scope: ${PROVIDER_SCOPE_LABELS[effectiveScope]}`}
+              >
+                <span className="sr-only">Provider scope: </span>
+                {PROVIDER_SCOPE_LABELS[effectiveScope]}
+              </Badge>
+            }
+          />
+        )}
       </div>
 
       {viewingCollectionId && (

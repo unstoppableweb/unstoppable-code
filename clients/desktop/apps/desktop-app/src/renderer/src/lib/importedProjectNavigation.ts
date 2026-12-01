@@ -28,11 +28,14 @@ export function captureProjectImportSubmission(): ProjectImportSubmission {
  * Opens a project imported from Claude or Codex. Imports are Personal, so an
  * organization sidebar switches to Personal first; if the account or context
  * changed while the import ran, the member's newer choice wins and nothing
- * opens.
+ * opens. `stillWanted`, when given, is asked again after that switch, right
+ * before the project opens, so a choice made while it was pending (another
+ * page, another project) wins too.
  */
 export async function openImportedProject(
   submission: ProjectImportSubmission,
   workspaceId: string,
+  stillWanted: () => boolean = (): boolean => true,
 ): Promise<void> {
   const current = useWorkspaceContextStore.getState();
   const stillCurrent =
@@ -43,5 +46,6 @@ export async function openImportedProject(
   if (submission.sidebarContext?.kind === 'organization') {
     await current.setContext({ kind: 'personal' });
   }
+  if (!stillWanted()) return;
   navigateAfterRepositoryWorkspaceCreated(workspaceId);
 }

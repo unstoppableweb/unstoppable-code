@@ -65,6 +65,8 @@ function taskIncarnation(row: ProjectTaskRow): string {
   const details = row.details;
   return JSON.stringify({
     taskId: row.taskId,
+    uuid: row.kind === 'worktree' ? row.uuid : undefined,
+    displayName: row.kind === 'worktree' ? row.displayName : undefined,
     kind: row.kind,
     createdAt: row.createdAt,
     title: row.title,
@@ -122,9 +124,19 @@ async function bindingFor(
   );
 }
 
+export interface ProjectDiscoveryOptions {
+  /**
+   * The calling Bot's pinned project ids, in pin order (BOTS-05 P3):
+   * `projects.list` returns the matching ones first. A listing keeps the
+   * order of its first page when the pins change while it pages.
+   */
+  pinnedProjectIds?: readonly string[];
+}
+
 export async function dispatchProjectDiscoveryAction(
   action: ProjectDiscoveryAction,
   caller: ProjectDiscoveryCaller,
+  options: ProjectDiscoveryOptions = {},
 ): Promise<Omit<AppAdvisorActionResponse, 'requestId'>> {
   const parsed = parseProjectDiscoveryAction(action);
   if (!parsed.ok)
@@ -152,6 +164,8 @@ export async function dispatchProjectDiscoveryAction(
           incarnation: candidate.incarnation,
         }),
         (candidate) => sortValue(candidate, input.sort),
+        false,
+        options.pinnedProjectIds ?? [],
       );
       const items = [];
       for (const candidate of page.items)

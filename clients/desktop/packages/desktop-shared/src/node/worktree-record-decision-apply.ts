@@ -93,7 +93,13 @@ export function applyWorktreeCreationReservationTo(
     }
   | { refusal: WorktreeCreationRecordRefusal } {
   const { worktree } = decision;
-  if (rows.some((entry) => entry.id === worktree.id))
+  if (
+    rows.some(
+      (entry) =>
+        entry.uuid === worktree.uuid ||
+        entry.displayName === worktree.displayName,
+    )
+  )
     return { worktrees: rows, status: 'collision' };
   if (rows.some((entry) => entry.branchName === worktree.branchName))
     return {
@@ -174,7 +180,7 @@ export function applyReservedWorktreeRecordTo(
   // Always a new list: the record writes even when its incarnation is gone.
   const worktrees: WorktreeData[] = [];
   for (const row of rows) {
-    if (row.id !== reserved.id || row.createdAt !== reserved.createdAt) {
+    if (row.uuid !== reserved.uuid || row.createdAt !== reserved.createdAt) {
       worktrees.push(row);
       continue;
     }
@@ -182,7 +188,8 @@ export function applyReservedWorktreeRecordTo(
     if (
       next.branchName !== row.branchName &&
       rows.some(
-        (entry) => entry.id !== row.id && entry.branchName === next.branchName,
+        (entry) =>
+          entry.uuid !== row.uuid && entry.branchName === next.branchName,
       )
     )
       return {
@@ -198,5 +205,5 @@ export function removesReservedWorktree(
   row: WorktreeData,
   reserved: WorktreeIncarnation,
 ): boolean {
-  return row.id === reserved.id && row.createdAt === reserved.createdAt;
+  return row.uuid === reserved.uuid && row.createdAt === reserved.createdAt;
 }

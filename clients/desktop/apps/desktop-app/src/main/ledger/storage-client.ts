@@ -275,8 +275,8 @@ export function createWorkerLedgerStoreClient(
       call('getStorageCounts', [], StorageCountsSchema),
     listScopes: (): Promise<LedgerScopeRecord[]> =>
       call('listScopes', [], ScopeRecordListSchema),
-    findContainerScopes: (container): Promise<LedgerScopeRecord[]> =>
-      call('findContainerScopes', [container], ScopeRecordListSchema),
+    findContainerScopes: (input): Promise<LedgerScopeRecord[]> =>
+      call('findContainerScopes', [input], ScopeRecordListSchema),
     setScopeLifecycle: (input): Promise<LedgerScopeRecord> =>
       call('setScopeLifecycle', [input], ScopeRecordSchema),
     rebindScope: (input): Promise<LedgerScopeRecord> =>

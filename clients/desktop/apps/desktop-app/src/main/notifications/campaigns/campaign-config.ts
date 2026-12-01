@@ -119,7 +119,7 @@ export const ACTIVATION_CAMPAIGNS: readonly CampaignDefinition[] = [
     variants: {
       [DEFAULT_VARIANT_KEY]: {
         title: 'Keep work moving from your phone',
-        body: 'Set up Remote Control to check on agents while you are away.',
+        body: 'Set up Remote control to check on agents while you are away.',
         destination: { kind: 'canopy-portal' },
       },
     },

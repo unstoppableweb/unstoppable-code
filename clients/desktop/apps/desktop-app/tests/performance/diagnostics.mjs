@@ -60,6 +60,14 @@ function errorMessage(error) {
     : String(error);
 }
 
+function cpuProfileStatus(profilerStarted, profile) {
+  return {
+    profilerStarted,
+    profileReceived: Boolean(profile),
+    sampleCount: profile?.samples?.length ?? null,
+  };
+}
+
 export async function stopDiagnosticTrace({
   electronApp,
   tracePath,
@@ -201,6 +209,7 @@ export async function startDiagnosticCapture({
   launch,
   scenarioName,
   benchmarkContext,
+  generatedOutputRoot,
   dependencies = {},
 }) {
   let mainSession;
@@ -252,14 +261,26 @@ export async function startDiagnosticCapture({
     });
     const primary =
       error instanceof Error ? error : new Error(errorMessage(error));
-    primary.diagnosticCapture = {
-      status: 'partial',
-      samplingIntervalUs: CPU_SAMPLING_INTERVAL_US,
-      traceCategories: TRACE_CATEGORIES,
-      artifacts: rollback.traceRecorded ? { trace: tracePath } : {},
-      summaries: [],
-      errors: rollback.errors,
-    };
+    try {
+      primary.diagnosticCapture = {
+        status: 'partial',
+        samplingIntervalUs: CPU_SAMPLING_INTERVAL_US,
+        traceCategories: TRACE_CATEGORIES,
+        artifacts: rollback.traceRecorded ? { trace: tracePath } : {},
+        summaries: [],
+        cpuProfiles: {
+          main: cpuProfileStatus(mainProfilerStarted, rollback.mainProfile),
+          renderer: cpuProfileStatus(
+            rendererProfilerStarted,
+            rollback.rendererProfile,
+          ),
+        },
+        errors: rollback.errors,
+      };
+    } catch {
+      // Evidence attachment must not replace the profiler start error.
+      throw primary;
+    }
     throw primary;
   }
 
@@ -281,6 +302,10 @@ export async function startDiagnosticCapture({
         });
 
       const artifacts = traceRecorded ? { trace: tracePath } : {};
+      const cpuProfiles = {
+        main: cpuProfileStatus(mainProfilerStarted, mainProfile),
+        renderer: cpuProfileStatus(rendererProfilerStarted, rendererProfile),
+      };
       const summaries = [];
       if (mainProfile) {
         const profilePath = path.join(launch.outputDir, 'main.cpuprofile');
@@ -290,6 +315,7 @@ export async function startDiagnosticCapture({
           summarizeCpuProfile(mainProfile, {
             processName: 'Electron main',
             samplingIntervalUs: CPU_SAMPLING_INTERVAL_US,
+            generatedOutputRoot,
           }),
         );
       }
@@ -301,6 +327,7 @@ export async function startDiagnosticCapture({
           summarizeCpuProfile(rendererProfile, {
             processName: 'Canopy renderer',
             samplingIntervalUs: CPU_SAMPLING_INTERVAL_US,
+            generatedOutputRoot,
           }),
         );
       }
@@ -317,6 +344,7 @@ export async function startDiagnosticCapture({
             summarizeCpuProfile(profile, {
               processName: `Code Graph utility (${path.basename(profilePath)})`,
               samplingIntervalUs: CPU_SAMPLING_INTERVAL_US,
+              generatedOutputRoot,
             }),
           );
         } catch (error) {
@@ -328,7 +356,7 @@ export async function startDiagnosticCapture({
       const hotspotsPath = path.join(launch.outputDir, 'hotspots.json');
       writeFileSync(
         hotspotsPath,
-        `${JSON.stringify({ scenario: scenarioName, summaries }, null, 2)}\n`,
+        `${JSON.stringify({ scenario: scenarioName, cpuProfiles, summaries }, null, 2)}\n`,
         'utf8',
       );
       artifacts.hotspots = hotspotsPath;
@@ -339,6 +367,7 @@ export async function startDiagnosticCapture({
           scenarioName,
           summaries,
           benchmarkContext,
+          cpuProfiles,
         }),
         'utf8',
       );
@@ -350,6 +379,7 @@ export async function startDiagnosticCapture({
         traceCategories: TRACE_CATEGORIES,
         artifacts,
         summaries,
+        cpuProfiles,
         errors,
       };
     },

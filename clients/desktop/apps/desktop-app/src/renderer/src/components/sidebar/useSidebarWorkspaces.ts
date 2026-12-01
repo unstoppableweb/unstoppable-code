@@ -146,7 +146,10 @@ export interface SidebarWorkspacesModel {
   onToggleCollapsed: (projectId: string) => void;
   onCreateWorktree: (
     projectId: string,
-    options?: Pick<CreateWorktreeOptions, 'worktreeId' | 'onRegistered'>,
+    options?: Pick<
+      CreateWorktreeOptions,
+      'worktreeId' | 'worktreeName' | 'onRegistered'
+    >,
   ) => ReturnType<
     ReturnType<typeof useProjectsStore.getState>['createWorktree']
   >;
@@ -568,7 +571,7 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
         ? []
         : project.worktrees.map((worktree) => ({
             projectId: project.id,
-            worktreeId: worktree.id,
+            worktreeId: worktree.uuid,
           })),
     ),
   );
@@ -620,7 +623,10 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
   const onCreateWorktree = useCallback(
     (
       projectId: string,
-      options?: Pick<CreateWorktreeOptions, 'worktreeId' | 'onRegistered'>,
+      options?: Pick<
+        CreateWorktreeOptions,
+        'worktreeId' | 'worktreeName' | 'onRegistered'
+      >,
     ): ReturnType<typeof createWorktree> => {
       // Reveal the Code surface at local registration, when the row has been
       // inserted and selected. The returned promise also waits for persistence
@@ -629,6 +635,9 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
         ...(options?.worktreeId === undefined
           ? {}
           : { worktreeId: options.worktreeId }),
+        ...(options?.worktreeName === undefined
+          ? {}
+          : { worktreeName: options.worktreeName }),
         onRegistered: (worktree) => {
           navigate('main');
           options?.onRegistered?.(worktree);
@@ -653,7 +662,7 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
           onRegistered: (created): void => {
             const finishPendingFork = beginPendingWorktreeTabFork(
               projectId,
-              created.id,
+              created.uuid,
             );
             navigate('main');
             // Registration is the earliest usable milestone. Start the handoff
@@ -665,7 +674,7 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
                 await forkOpenWorktreeState({
                   projectId,
                   sourceWorktreeId: worktreeId,
-                  destinationWorktreeId: created.id,
+                  destinationWorktreeId: created.uuid,
                 });
               } catch (error: unknown) {
                 // Worktree creation already committed; keep it usable even if
@@ -676,7 +685,7 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
                 );
               } finally {
                 finishPendingFork();
-                useChatStore.getState().selectWorktree(projectId, created.id);
+                useChatStore.getState().selectWorktree(projectId, created.uuid);
               }
             })();
           },

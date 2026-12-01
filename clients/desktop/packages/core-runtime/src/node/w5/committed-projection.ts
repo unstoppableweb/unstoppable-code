@@ -32,9 +32,8 @@ import {
  * The per-workspace read cache's host-neutral projection (CAN-7155, W5
  * readers S-9): the W5 files (index, manifests, worktree lists) as their last
  * capture or this process's own commit left them, each current as of a commit
- * id. TRANSITIONAL compatibility path, in-process only: W10 (CAN-7153)
- * replaces it with a core-owned read model. `serve` answers the dispatcher's
- * workspace reads (CAN-7155 PR 3, Seam A); direct readers follow in PR 4.
+ * id. `serve` answers Electron main's dispatcher and direct readers
+ * (CAN-7155 PR 3, CAN-7835) and the daemon's workspace reads (CAN-8350).
  *
  * Classification reuses `eligibility.ts` unchanged: each entry keeps its file's
  * slice of the capture it came from as a frozen one-file capture, so a cached

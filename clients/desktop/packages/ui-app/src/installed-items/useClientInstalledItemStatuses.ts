@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import type {
   CanopyClient,
   InstalledItemsChangedEvent,
@@ -8,6 +8,7 @@ import type {
 import type {
   InstalledItemSnapshot,
   InstalledItemTarget,
+  ListInstalledItemStatusRequest,
 } from '@canopy/protocol/installed-items';
 import {
   useInstalledItemStatuses,
@@ -17,6 +18,10 @@ import {
 } from '@canopy/ui-shared';
 
 const LOADING: InstalledItemSnapshotState = { kind: 'loading' };
+
+/** The workspace scope a status read asks the host to report. */
+export type InstalledItemStatusScope =
+  ListInstalledItemStatusRequest['context'];
 
 /**
  * The error code a portable adapter gives a host on a release without the
@@ -38,8 +43,11 @@ export function hostOutdatedMessage(error: unknown): string | null {
 }
 
 export interface InstalledItemStatusSourceOptions {
-  /** Called when the host refuses the read because its release is too old. */
-  readonly onHostOutdated?: (message: string) => void;
+  /**
+   * The scope to read. Omitted, the read sends no argument and the host
+   * reports its own current scope.
+   */
+  readonly context?: InstalledItemStatusScope;
   /**
    * Called with the targets an uninstall's result names as removed, only
    * when the host answered; never for a failed or unanswered request.
@@ -64,14 +72,14 @@ export function installedItemStatusSourceFromClient(
 ): InstalledItemStatusSource {
   let inFlight: Promise<InstalledItemSnapshot> | null = null;
   let trailing: Promise<InstalledItemSnapshot> | null = null;
+  const query = async (): Promise<InstalledItemSnapshot> => {
+    const context = options.context;
+    if (context === undefined)
+      return client.query('installedItems.listStatus', {});
+    return client.query('installedItems.listStatus', { context });
+  };
   const start = (): Promise<InstalledItemSnapshot> => {
-    const read = client
-      .query('installedItems.listStatus', {})
-      .catch((error: unknown) => {
-        const outdated = hostOutdatedMessage(error);
-        if (outdated !== null) options.onHostOutdated?.(outdated);
-        throw error;
-      });
+    const read = query();
     inFlight = read;
     const clear = (): void => {
       if (inFlight === read) inFlight = null;
@@ -80,6 +88,7 @@ export function installedItemStatusSourceFromClient(
     return read;
   };
   return {
+    unsupportedReason: hostOutdatedMessage,
     listStatus() {
       const current = inFlight;
       if (current === null) return start();
@@ -94,9 +103,20 @@ export function installedItemStatusSourceFromClient(
         });
       return trailing;
     },
-    setStatus: (request) => client.command('installedItems.setStatus', request),
+    setStatus: (request) =>
+      client.command(
+        'installedItems.setStatus',
+        options.context === undefined
+          ? request
+          : { ...request, context: options.context },
+      ),
     uninstall: async (request) => {
-      const result = await client.command('installedItems.uninstall', request);
+      const result = await client.command(
+        'installedItems.uninstall',
+        options.context === undefined
+          ? request
+          : { ...request, context: options.context },
+      );
       if (result.removed.length > 0) options.onRemoved?.(result.removed);
       return result;
     },
@@ -127,6 +147,30 @@ export interface UseClientInstalledItemStatusesInput extends Pick<
    * stable: a new callback rebuilds the source and reads the snapshot again.
    */
   readonly onRemoved?: (removed: readonly InstalledItemTarget[]) => void;
+  /**
+   * The browser tab's scope. `undefined` (scoping off, or a host-scoped
+   * reader) sends no argument; `null` (scoping on but still loading) defers
+   * the read. A new scope replaces the source and hides the previous rows.
+   */
+  readonly context?: InstalledItemStatusScope | null;
+}
+
+function scopeKey(
+  context: InstalledItemStatusScope | null | undefined,
+): string {
+  if (context === undefined) return 'host';
+  if (context === null) return 'loading';
+  return context.kind === 'personal'
+    ? 'personal'
+    : `organization:${context.organizationId}`;
+}
+
+function scopeFromKey(key: string): InstalledItemStatusScope | undefined {
+  if (key === 'personal') return { kind: 'personal' };
+  const prefix = 'organization:';
+  return key.startsWith(prefix)
+    ? { kind: 'organization', organizationId: key.slice(prefix.length) }
+    : undefined;
 }
 
 /**
@@ -142,53 +186,35 @@ export function useClientInstalledItemStatuses({
   generation,
   onRemoved,
   onStatusChange,
+  context,
 }: UseClientInstalledItemStatusesInput): InstalledItemStatusController & {
   readonly canUninstall: boolean;
 } {
   const statusOn = client?.capabilities.installedItemStatus === true;
   const canUninstall =
     statusOn && client?.capabilities.installedItemUninstall === true;
-  const [outdated, setOutdated] = useState<{
-    readonly client: CanopyClient;
-    readonly generation: string;
-    readonly message: string;
-  } | null>(null);
-  const outdatedMessage =
-    outdated !== null &&
-    outdated.client === client &&
-    outdated.generation === generation
-      ? outdated.message
-      : null;
+  const scope = scopeKey(context);
+  const deferred = scope === 'loading';
   const source = useMemo(
-    () =>
-      client !== null && statusOn && outdatedMessage === null
+    () => {
+      void generation;
+      return client !== null && statusOn && !deferred
         ? installedItemStatusSourceFromClient(client, {
-            onHostOutdated: (message) =>
-              setOutdated({ client, generation, message }),
+            context: scopeFromKey(scope),
             onRemoved,
             onStatusChange,
           })
-        : null,
-    // `generation` rebuilds the source, so a reopened connection reads again.
-    [client, statusOn, outdatedMessage, generation, onRemoved, onStatusChange],
+        : null;
+    },
+    // `generation` and `scope` rebuild the source, so a reopened connection
+    // or another tab scope reads again and never shows the previous rows.
+    [client, generation, statusOn, deferred, scope, onRemoved, onStatusChange],
   );
-  const reason = outdatedMessage ?? unsupportedReason;
-  const controller = useInstalledItemStatuses(source, reason);
-  // The shared hook resets its state for a new source in an effect, so the
-  // render that swaps sources (another computer, a reopened connection)
-  // still carries the old one's snapshot. Until that reset lands, report the
-  // new source's starting state, so no caller reads one computer's snapshot
-  // as another's.
-  const [stateSource, setStateSource] = useState(source);
-  useEffect(() => {
-    setStateSource(source);
-  }, [source]);
+  const controller = useInstalledItemStatuses(source, unsupportedReason);
+  // The shared hook hides a previous source's rows itself. A deferred read
+  // has no source yet, but it is loading, not unsupported.
   const state: InstalledItemSnapshotState =
-    stateSource === source
-      ? controller.state
-      : source !== null
-        ? LOADING
-        : { kind: 'unsupported', reason };
+    deferred && statusOn && client !== null ? LOADING : controller.state;
   const { pendingKeys, refresh, refreshAndReport, setStatus, uninstall } =
     controller;
   return useMemo(

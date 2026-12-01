@@ -28,6 +28,7 @@ import { getDefaultFeatureFlagSnapshot } from '@canopy/protocol/feature-flags';
 import {
   WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
   WorkerTerminalCreateParamsSchema,
+  WorkerTerminalRecordApplyParamsSchema,
   WorkerTerminalRestoreParamsSchema,
   type WorkerTerminalCreateResult,
 } from '@canopy/protocol/canopy-core';
@@ -53,6 +54,9 @@ import { workerTerminal } from '../worker-terminal';
 import { hostRendererInView } from '../../lib/renderer-surface';
 
 let mockRecordCapability = false;
+// CAN-8025: whether the daemon advertises record.apply revision 2.
+let mockRecordApplyRevision = true;
+const mockRecordApplies: unknown[] = [];
 // CAN-8068: window admission calls and the endpoint main verified.
 const mockWindowCalls: [string, unknown][] = [];
 const MOCK_ENDPOINT = {
@@ -177,7 +181,12 @@ jest.mock('../../canopy-runtime/electron-daemon-access', () => ({
             identity: { runtimeId: 'runtime-1', daemonEpoch: 'epoch-1' },
             manifest: {
               has: (): boolean => mockRecordCapability,
-              schemaRevisions: new Map([['worker.terminal.create', 2]]),
+              schemaRevisions: new Map<string, number>([
+                ['worker.terminal.create', 2],
+                ...(mockRecordApplyRevision
+                  ? [['worker.terminal.record.apply', 2] as const]
+                  : []),
+              ]),
             },
             signal: mockConnectionLifetime.signal,
             instruction: (operation: string, raw: unknown): Promise<unknown> =>
@@ -230,6 +239,14 @@ jest.mock('../../canopy-runtime/electron-daemon-access', () => ({
                       Buffer.byteLength(scrollback) +
                       buildRestoreMarker(scrollback.length > 0).length,
                   };
+                }
+                if (operation === 'worker.terminal.record.apply') {
+                  // An older daemon keeps the revision-1 batch schema.
+                  const schema = mockRecordApplyRevision
+                    ? WorkerTerminalRecordApplyParamsSchema
+                    : WorkerTerminalRecordApplyParamsSchema.options[0];
+                  mockRecordApplies.push(schema.parse(raw));
+                  return { outcome: 'applied', revision: 1, generation: 1 };
                 }
                 if (operation.startsWith('core.client.window.')) {
                   mockWindowCalls.push([operation, raw]);
@@ -805,6 +822,29 @@ describe('terminal:spawn and terminal:restore default daemon placement (CAN-5718
     expect(mockRouteRecords).toEqual([['terminals', 'caller']]);
   });
 
+  it("places the early access Orchestrator view's terminals in the daemon, not its shell's (CAN-8078)", async () => {
+    const orchestrator = new BrowserWindow();
+    const view = new BrowserWindow();
+    const stopHosting = hostRendererInView(
+      orchestrator.webContents,
+      () => view.webContents,
+    );
+    registerTerminalHandlers({
+      getMainWindow: () => main,
+      getAppAdvisorWindow: () => orchestrator,
+    } as never);
+    try {
+      await expect(
+        invoke(IPC_CHANNELS.terminalSpawn, REQUEST, view),
+      ).resolves.toMatchObject({ id: 'daemon-1' });
+      await expect(
+        invoke(IPC_CHANNELS.terminalSpawn, REQUEST, orchestrator),
+      ).resolves.toMatchObject({ id: 'engine-1' });
+    } finally {
+      stopHosting();
+    }
+  });
+
   it.each([
     [
       'unreachable',
@@ -857,6 +897,118 @@ describe('terminal:spawn and terminal:restore default daemon placement (CAN-5718
     expect(mockRouteRecords).toEqual([['terminals', 'refused']]);
   });
 });
+
+// CAN-8025: the daemon's live terminal ids stay bounded; an imported legacy
+// id past the bound restores in process instead of failing its restore.
+it('restores an imported terminal id over 512 characters in process', async () => {
+  const restoreOf = (id: string): Promise<unknown> => {
+    mockState.persisted.set(id, {
+      session: {
+        id,
+        projectId: 'project',
+        worktreeId: 'task',
+        shell: '/bin/sh',
+        shellBasename: 'sh',
+        cwd: mockState.root,
+        createdAt: 1,
+      },
+      scrollbackLines: ['history'],
+      exitCode: 0,
+      signal: null,
+    });
+    return invoke(IPC_CHANNELS.terminalRestore, {
+      terminalId: id,
+      cols: 80,
+      rows: 24,
+    });
+  };
+  const long = 'a'.repeat(513);
+  const engine = jest
+    .spyOn(workerTerminal, 'restore')
+    .mockImplementation(({ terminalId }) => {
+      const saved = mockState.persisted.get(terminalId)?.session;
+      if (!saved) throw new Error(`Terminal not found: ${terminalId}`);
+      return saved;
+    });
+  try {
+    await expect(restoreOf(long)).resolves.toMatchObject({ id: long });
+    expect(engine).toHaveBeenCalledTimes(1);
+    expect(mockState.restored.size).toBe(0);
+    expect(mockRouteRecords).toEqual([['terminals', 'legacy_id']]);
+    // An id at the bound still restores in the daemon.
+    const bounded = 'a'.repeat(512);
+    await expect(restoreOf(bounded)).resolves.toMatchObject({ id: bounded });
+    expect(mockState.restored.has(bounded)).toBe(true);
+    expect(engine).toHaveBeenCalledTimes(1);
+  } finally {
+    engine.mockRestore();
+  }
+});
+
+// CAN-8025: the record clears such a terminal's exit on restore only through
+// record.apply revision 2; an older daemon keeps today's batch without it.
+it.each([true, false])(
+  'sends an imported long-id session upsert as the daemon takes it (revision 2: %s)',
+  async (advertised) => {
+    mockRecordCapability = true;
+    mockRecordApplyRevision = advertised;
+    mockRecordApplies.length = 0;
+    const session = (id: string): TerminalSession => ({
+      id,
+      projectId: 'project',
+      worktreeId: 'task',
+      shell: '/bin/sh',
+      shellBasename: 'sh',
+      cwd: '/work',
+      createdAt: 2,
+    });
+    const long = 'a'.repeat(513);
+    const batch = {
+      client: {
+        projectId: 'project',
+        worktreeId: 'task',
+        legacyLayout: 'workspaces' as const,
+        incarnation: null,
+      },
+      producer: { id: 'main', runId: 'run-1' },
+      seq: 1,
+    };
+    const append = {
+      op: 'output.append' as const,
+      terminalId: long,
+      text: 'after',
+    };
+    try {
+      await daemonTerminalRecordClient.apply({
+        ...batch,
+        ops: [{ op: 'session.upsert', session: session(long) }, append],
+      });
+      await daemonTerminalRecordClient.apply({
+        ...batch,
+        seq: 2,
+        ops: [{ op: 'session.upsert', session: session('short') }],
+      });
+      expect(mockRecordApplies).toEqual([
+        advertised
+          ? {
+              ...batch,
+              revision: 2,
+              ops: [{ op: 'session.upsert', session: session(long) }, append],
+            }
+          : { ...batch, ops: [append] },
+        // Batches without such an upsert are sent as they always were.
+        {
+          ...batch,
+          seq: 2,
+          ops: [{ op: 'session.upsert', session: session('short') }],
+        },
+      ]);
+    } finally {
+      mockRecordCapability = false;
+      mockRecordApplyRevision = true;
+    }
+  },
+);
 
 describe('window admission (CAN-8068, inert until a window asks)', () => {
   type Frame = { url: string; detached: boolean; isDestroyed: () => boolean };

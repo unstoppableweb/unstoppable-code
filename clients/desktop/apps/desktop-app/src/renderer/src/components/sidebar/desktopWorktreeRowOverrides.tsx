@@ -641,7 +641,7 @@ function useLocalWorktreeRowOverrides(
     const project = state.projects.find((item) => item.id === projectId);
     if (!project || project.type === 'cowork') return undefined;
     return project.worktrees
-      .find((worktree) => worktree.id === worktreeId)
+      .find((worktree) => worktree.uuid === worktreeId)
       ?.label?.trim();
   });
   // The Last updated sort's watermark; the row shows it as its age under
@@ -649,7 +649,7 @@ function useLocalWorktreeRowOverrides(
   const recencyMs = useProjectsStore((state) => {
     const project = state.projects.find((item) => item.id === projectId);
     if (!project || project.type === 'cowork') return undefined;
-    const worktree = project.worktrees.find((item) => item.id === worktreeId);
+    const worktree = project.worktrees.find((item) => item.uuid === worktreeId);
     return worktree ? worktreeRecencyMs(worktree) : undefined;
   });
   const testIdSuffix = context.pinnedSurface ? `-${context.pinnedSurface}` : '';

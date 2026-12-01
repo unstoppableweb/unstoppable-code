@@ -1,5 +1,6 @@
 import { TrackedPlanImplementationInputSchema } from '../../chat-plan-review';
 import { z } from 'zod';
+import type { PrimaryChatRefusal } from '../../../chat-targets';
 import { CODEX_SPEEDS } from '../../../automations';
 
 // Nested core modules use ../../ for common canopy-core contracts.
@@ -184,7 +185,15 @@ const updateAction = z.discriminatedUnion('type', [
     tabId: id,
     approvalMode: z.enum(['ask', 'auto', 'full-access']),
   }),
-  z.strictObject({ type: z.literal('chat.mark_read'), chatId: id }),
+  // A read or attention acknowledgement names what it saw (CAN-7866): the
+  // chat's marker revision (`attentionVersion`) and its committed transcript
+  // revision (`transcriptRevision`).
+  z.strictObject({
+    type: z.literal('chat.mark_read'),
+    chatId: id,
+    attentionVersion: revision.optional(),
+    transcriptRevision: revision.optional(),
+  }),
   // `manual` marks a user's explicit "Mark as unread"; automatic marks omit it.
   z.strictObject({
     type: z.literal('chat.mark_unread'),
@@ -201,6 +210,7 @@ const updateAction = z.discriminatedUnion('type', [
     type: z.literal('chat.dismiss_attention'),
     chatId: id,
     attentionVersion: revision.optional(),
+    transcriptRevision: revision.optional(),
   }),
 ]);
 const closeMode = z.enum(['archive', 'discard_empty', 'discard']);
@@ -347,10 +357,45 @@ export const CoreChatDeleteParamsSchema = z.strictObject({
   ...envelope,
   action: deleteAction,
 });
+/**
+ * The minor schema revision `core.chat.fork` serves (protocol rule 5,
+ * CAN-6924): revision 2 answers the forked or continued cloud chat as
+ * `POST /cloud/chats/:id/fork` answers it. Asked for with `revision` only
+ * when advertised; a client that does not ask gets revision 1 output.
+ */
+export const CORE_CHAT_FORK_SCHEMA_REVISION = 2;
+
 export const CoreChatForkParamsSchema = z.strictObject({
   ...envelope,
   action: forkAction,
+  /** Revision 2 output, sent only when the runtime advertises it. */
+  revision: z.literal(CORE_CHAT_FORK_SCHEMA_REVISION).optional(),
 });
+
+/**
+ * Typed reason of a refused Primary chat operation (`PrimaryChatRefusal` in
+ * `@canopy/protocol/chat-targets`). Kept as a type-only import of that module,
+ * as `core/bots/record.ts` does (CAN-6351); the check below keeps both in
+ * agreement in both directions.
+ */
+export const PrimaryChatRefusalSchema = z.strictObject({
+  code: z.literal('primary_chat_protected'),
+  operation: z.enum([
+    'delete',
+    'archive',
+    'fork',
+    'close',
+    'move',
+    'auto_archive',
+  ]),
+});
+
+type Agrees<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+const primaryChatRefusalAgrees: Agrees<
+  z.output<typeof PrimaryChatRefusalSchema>,
+  PrimaryChatRefusal
+> = true;
+void primaryChatRefusalAgrees;
 
 export const CoreChatLifecycleResultSchema = z
   .object({
@@ -364,6 +409,11 @@ export const CoreChatLifecycleResultSchema = z
       'rejected',
     ]),
     reason: z.string().optional(),
+    /**
+     * Set with `outcome: 'rejected'` when the command would delete, archive,
+     * fork, close, move or auto-archive a Bot's Primary chat (BOTS-04).
+     */
+    refusal: PrimaryChatRefusalSchema.optional(),
     entityId: id.optional(),
     messageId: id.optional(),
     /** Set when the command archived chats: the archive entries' `archivedAt`. */

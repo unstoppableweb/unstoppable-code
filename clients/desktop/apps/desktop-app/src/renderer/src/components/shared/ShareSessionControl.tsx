@@ -1,20 +1,17 @@
 import { type JSX, useCallback, useRef, useState } from 'react';
-import { CHAT_UNIT_LABEL } from '@canopy/protocol';
-import {
-  ActionMenuRowStyle,
-  Button,
-  MenuDivider,
-  MenuItem,
-  MenuItemIcon,
-  MenuLabel,
-  Menu,
-} from '@canopy/ui-shared';
+import { Button, MenuDivider, MenuItem, MenuItemIcon } from '@canopy/ui-shared';
 import {
   EyeOffIcon,
   MessageIcon,
   ShareIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
-import { Tooltip } from '@canopy/ui-shared/components';
+import { ShareStateGlyph, Tooltip } from '@canopy/ui-shared/components';
+import {
+  SHARE_PANEL_COPY,
+  shareAccessButtonState,
+  type SharePanelMenuItem,
+} from '@canopy/ui-app/sharing';
+import { scopedShareAccess } from '@/lib/sharing/scoped-share-access';
 import { ShareRunModal } from '@/components/shared/ShareRunModal';
 import { useShareRunAction } from '@/hooks/useShareRunAction';
 import { useActivityStore } from '@/stores/activityStore';
@@ -78,7 +75,6 @@ export function ShareSessionControl({
   const share = useShareRunAction(projectId, worktreeId);
   const unshareRun = useActivityStore((state) => state.unshareRun);
   const addToast = useGitHubStore((state) => state.addToast);
-  const [manageOpen, setManageOpen] = useState(false);
   const [unsharing, setUnsharing] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
 
@@ -94,13 +90,11 @@ export function ShareSessionControl({
   const unreadComments = visibleSharedRun?.unreadCommentCount ?? 0;
 
   const openComments = useCallback((): void => {
-    setManageOpen(false);
     openRunComments({ projectId, worktreeId, chatId, title });
   }, [chatId, projectId, title, worktreeId]);
 
   const openShareModal = useCallback(
     (ownerDocument?: Document): void => {
-      setManageOpen(false);
       if (onOpenShare) {
         onOpenShare(chatId, title, ownerDocument, visibleSharedRun);
         onAfterSelect?.();
@@ -147,13 +141,27 @@ export function ShareSessionControl({
         });
       } finally {
         setUnsharing(false);
-        setManageOpen(false);
       }
     })();
   }, [addToast, chatId, projectId, sharedRun, unshareRun, worktreeId]);
 
+  // Comments lives in the panel's ⚙ menu (CAN-8226).
+  const panelMenuItems: readonly SharePanelMenuItem[] = [
+    {
+      key: 'comments',
+      label: commentsLabel(unreadComments),
+      icon: <MessageIcon />,
+      testId: `${resolvedTestId}-comments`,
+      onSelect: (): void => {
+        share.close();
+        openComments();
+      },
+    },
+  ];
   const modal = share.target !== null && (
     <ShareRunModal
+      {...(variant === 'icon-button' ? { anchorRef: buttonRef } : {})}
+      menuItems={panelMenuItems}
       chatId={share.target.chatId}
       runTitle={share.target.title}
       ownerDocument={share.target.ownerDocument}
@@ -164,6 +172,7 @@ export function ShareSessionControl({
       }}
       onShare={share.submit}
       checkEligibility={share.checkEligibility}
+      onUnshare={share.unshare}
       onShared={async (result): Promise<void> => {
         await share.onShared(result);
         onAfterSelect?.();
@@ -239,22 +248,28 @@ export function ShareSessionControl({
     );
   }
 
-  const shareTargetName =
-    visibleSharedRun?.teamName ?? visibleSharedRun?.organizationName;
-  const manageHeader = shareTargetName
-    ? `Shared to ${shareTargetName}`
-    : 'Shared with your team or organization';
-
+  // The label is always Share; the glyph shows who has access and the
+  // tooltip names them (CAN-8226).
+  const state = shareAccessButtonState(
+    scopedShareAccess({
+      scope: visibleSharedRun?.shareScope ?? 'private',
+      ...(visibleSharedRun?.teamId === undefined
+        ? {}
+        : { teamId: visibleSharedRun.teamId }),
+      ...(visibleSharedRun?.teamName === undefined
+        ? {}
+        : { teamName: visibleSharedRun.teamName }),
+      ...(visibleSharedRun?.organizationId === undefined
+        ? {}
+        : { organizationId: visibleSharedRun.organizationId }),
+      ...(visibleSharedRun?.organizationName === undefined
+        ? {}
+        : { organizationName: visibleSharedRun.organizationName }),
+    }),
+  );
   return (
     <div className="relative">
-      <Tooltip
-        label={isShared ? 'Sharing settings' : `Share ${CHAT_UNIT_LABEL}`}
-        description={
-          isShared
-            ? `Manage or unshare this ${CHAT_UNIT_LABEL}.`
-            : `Share a redacted, read-only copy of this ${CHAT_UNIT_LABEL} with your team or organization.`
-        }
-      >
+      <Tooltip label={SHARE_PANEL_COPY.shareLabel} description={state.label}>
         <Button
           ref={buttonRef}
           variant="ghost"
@@ -262,78 +277,20 @@ export function ShareSessionControl({
           iconOnly
           disabled={!isShared && shareDisabled}
           onClick={(event): void => {
-            if (isShared) {
-              setManageOpen((open) => !open);
-            } else {
-              openShareModal(event.currentTarget.ownerDocument);
-            }
+            if (share.target !== null) share.close();
+            else openShareModal(event.currentTarget.ownerDocument);
           }}
-          aria-label={isShared ? 'Sharing settings' : SHARE_LABEL}
-          aria-pressed={isShared}
+          aria-label={SHARE_PANEL_COPY.shareLabel}
+          aria-description={state.label}
+          aria-haspopup="dialog"
+          aria-expanded={share.target !== null}
           data-testid={resolvedTestId}
           data-shared={isShared ? 'true' : 'false'}
+          data-share-state={state.icon}
         >
-          <ShareIcon size="sm" />
+          <ShareStateGlyph icon={state.icon} />
         </Button>
       </Tooltip>
-
-      {/* No unread badge here by design. This icon-button variant only ever
-          renders beside `RunCommentsButton` (both are gated on the same
-          `sharedRun`), and that button already carries the badge plus the count
-          in its accessible name. Two badges for one number read as two separate
-          signals. The count still reaches this control's manage menu through
-          the "Comments (N)" item below. */}
-      {isShared && (
-        <Menu
-          open={manageOpen}
-          onOpenChange={setManageOpen}
-          anchorRef={buttonRef}
-          placement="top-left"
-          interaction="menu"
-          // Each row closes the menu itself; Unshare keeps it open on
-          // "Unsharing…" until the request settles.
-          closeOnSelect={false}
-          data-testid={`${resolvedTestId}-manage`}
-          className="w-56"
-        >
-          <ActionMenuRowStyle>
-            <MenuLabel>{manageHeader}</MenuLabel>
-            <MenuDivider />
-            <MenuItem
-              onClick={(event): void =>
-                openShareModal(event.currentTarget.ownerDocument)
-              }
-            >
-              <MenuItemIcon>
-                <ShareIcon />
-              </MenuItemIcon>
-              {RESHARE_LABEL}
-            </MenuItem>
-            <MenuItem
-              onClick={openComments}
-              data-testid={`${resolvedTestId}-comments`}
-            >
-              <MenuItemIcon>
-                <MessageIcon />
-              </MenuItemIcon>
-              {commentsLabel(unreadComments)}
-            </MenuItem>
-            <MenuDivider />
-            <MenuItem
-              disabled={unsharing}
-              onClick={handleUnshare}
-              data-testid={`${resolvedTestId}-unshare`}
-              tone="destructive"
-            >
-              <MenuItemIcon>
-                <EyeOffIcon />
-              </MenuItemIcon>
-              {unsharing ? UNSHARING_LABEL : UNSHARE_LABEL}
-            </MenuItem>
-          </ActionMenuRowStyle>
-        </Menu>
-      )}
-
       {modal}
     </div>
   );

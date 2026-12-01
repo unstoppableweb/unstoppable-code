@@ -16,10 +16,11 @@ import {
   type CoreWorkspaceItemHandlers,
   type CoreWorkspaceItemScopeHost,
 } from '@canopy/core-runtime/node/workspace/workspace-items';
+import { guardBotEntry, guardBotStorage } from '../bots/bot-entry-guard';
 import { listAttachmentsInDir } from '../lib/agent-attachments';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import {
-  getAppAdvisorHomeDir,
+  getBotHomeDirForProjectId,
   getCoworkWorkspaceRootDir,
   getWorkspaceWorktreeAttachmentsDir,
   getWorktreeAttachmentsDir,
@@ -112,9 +113,13 @@ class UnknownAttachmentSourceError extends Error {
   }
 }
 
-/** A Cowork workspace or Bot's working folder. */
+/**
+ * A Cowork workspace or Bot's working folder: a custom Bot's own home
+ * (CAN-7410), the Orchestrator home for the default Bot. A path only: each
+ * entry that reads, writes or copies out of it runs the Bot entry guard.
+ */
 export function workEntryHomeDir(projectId: string): string {
-  if (isBotProjectId(projectId)) return getAppAdvisorHomeDir();
+  if (isBotProjectId(projectId)) return getBotHomeDirForProjectId(projectId);
   return getCoworkWorkspaceRootDir(resolveCoworkWorkspaceId(projectId));
 }
 
@@ -154,6 +159,10 @@ async function copyInto(
   const { workspaceId } = scope;
   const dir = attachmentStoreDir(scope);
   if (dir === null) throw new Error('This scope has no attachments folder.');
+  // A custom Bot's per-entry attachments sit in its folder (CAN-7448): the
+  // Bot must be active with Labs on and the folder link-free. The
+  // workspace-level helpers run the same guard themselves.
+  if (scope.worktreeId !== null) await guardBotEntry(workspaceId, [dir]);
   // The workspace-level helpers resolve the same shared folder themselves.
   const copied =
     scope.worktreeId === null
@@ -205,7 +214,14 @@ export const desktopWorkspaceAttachmentsHost: CoreWorkspaceAttachmentsHost = {
     if (source.kind === 'item') {
       const dir = attachmentStoreDir(source.scope);
       if (dir === null) throw new UnknownAttachmentSourceError();
-      return copyInto(scope, { kind: 'file', path: join(dir, source.name) });
+      const path = join(dir, source.name);
+      // Nothing is copied out of a custom Bot's folder through a link, or
+      // for a Bot that is gone or hidden by Labs (CAN-7448). Its shared
+      // attachments sit in its home (CAN-7410), under the home's entry guard.
+      if (source.scope.worktreeId !== null)
+        await guardBotStorage(source.scope.workspaceId, [dir, path]);
+      else await guardBotEntry(source.scope.workspaceId, [dir, path]);
+      return copyInto(scope, { kind: 'file', path });
     }
     const call = importCalls.current();
     const input = call?.inputs.get(source.handle);

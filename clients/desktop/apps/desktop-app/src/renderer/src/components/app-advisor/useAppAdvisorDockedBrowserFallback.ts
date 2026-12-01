@@ -9,7 +9,6 @@
  * (CAN-1993).
  */
 import { useEffect } from 'react';
-import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { subscribeBrowserPanelActivation } from '@/lib/browserPanelActivation';
 import { subscribeBoundBrowserPanelSelection } from '@/lib/panels/browser-panel-activation';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
@@ -76,21 +75,23 @@ function revealsBrowserPanel(
 
 export function useAppAdvisorDockedBrowserFallback(
   docked: boolean,
+  botProjectId: string,
   activeWorkEntryId: string | null,
 ): void {
   useEffect(() => {
     if (!docked) return undefined;
     const unsubscribeActivation = subscribeBrowserPanelActivation(
       (target): void => {
-        // Default Bot only: docked browser panels open in the singleton window.
-        if (target.projectId !== APP_ADVISOR_PROJECT_ID) return;
+        // The shown Bot only: the surface loads another Bot's layout and
+        // leaves the window where it is (BOTS-09).
+        if (target.projectId !== botProjectId) return;
         if (target.focus !== false) showInSeparateWindow();
       },
     );
     const unsubscribeSelection = subscribeBoundBrowserPanelSelection(
       (selection): void => {
-        // Default Bot only: docked browser panels open in the singleton window.
-        if (selection.projectId === APP_ADVISOR_PROJECT_ID) {
+        // The shown Bot only (BOTS-09): docked browser panels open in the singleton window.
+        if (selection.projectId === botProjectId) {
           showInSeparateWindow();
         }
       },
@@ -99,7 +100,7 @@ export function useAppAdvisorDockedBrowserFallback(
       unsubscribeActivation();
       unsubscribeSelection();
     };
-  }, [docked]);
+  }, [docked, botProjectId]);
 
   // The entry's layout as the docked page first shows it, once it loads,
   // and later a browser tab the person reveals by restoring a maximized
@@ -107,7 +108,7 @@ export function useAppAdvisorDockedBrowserFallback(
   // agent opens, handled above.
   useEffect(() => {
     if (!docked || activeWorkEntryId === null) return undefined;
-    const key = makeWorktreePanelKey(APP_ADVISOR_PROJECT_ID, activeWorkEntryId);
+    const key = makeWorktreePanelKey(botProjectId, activeWorkEntryId);
     let previous: WorktreePanelLayout | undefined;
     const check = (
       layouts: Readonly<Record<string, WorktreePanelLayout>>,
@@ -126,5 +127,5 @@ export function useAppAdvisorDockedBrowserFallback(
     });
     check(usePanelLayoutStore.getState().layouts);
     return unsubscribe;
-  }, [docked, activeWorkEntryId]);
+  }, [docked, botProjectId, activeWorkEntryId]);
 }

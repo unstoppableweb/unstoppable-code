@@ -31,3 +31,22 @@ export function isWorkflowOnlyTriggerTypes(
 ): boolean {
   return scheduleRunEvent(triggerTypes) === 'workflow';
 }
+
+/**
+ * Why a schedule can't run a definition with these triggers (CAN-8150):
+ * `no_trigger` when it declares neither Manual nor Workflow, which no
+ * schedule may run; `manual_missing` when the schedule needs Manual
+ * (`dispatch`), as an agent's schedule and an agent's Run now do, and the
+ * definition lacks it. The one rule the run-time refusal and the schedule
+ * lists both apply, so a list never shows as running what a fire skips.
+ */
+export type ScheduleTriggerStop = 'manual_missing' | 'no_trigger';
+
+export function scheduleTriggerStop(
+  triggerTypes: readonly string[],
+  needsManual: boolean,
+): ScheduleTriggerStop | undefined {
+  const event = scheduleRunEvent(triggerTypes);
+  if (event === 'unsupported') return 'no_trigger';
+  return event !== 'dispatch' && needsManual ? 'manual_missing' : undefined;
+}

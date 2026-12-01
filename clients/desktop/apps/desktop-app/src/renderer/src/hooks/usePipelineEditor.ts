@@ -39,6 +39,11 @@ export type Selection = PipelineEditorSelection;
 
 const MAX_HISTORY = 50;
 
+interface PipelineSaveOptions {
+  readonly agentPipelineId?: string;
+  readonly confirmAgentSchedulesStop?: readonly string[];
+}
+
 export interface UsePipelineEditorReturn {
   pipeline: Pipeline | null;
   pipelineInfo: PipelineInfo | null;
@@ -92,7 +97,10 @@ export interface UsePipelineEditorReturn {
 
   isDirty: boolean;
   saving: boolean;
-  save: (pipelineOverride?: Pipeline) => Promise<PipelineInfo | null>;
+  save: (
+    pipelineOverride?: Pipeline,
+    options?: PipelineSaveOptions,
+  ) => Promise<PipelineInfo | null>;
   /**
    * CAN-5782: why the last save was refused because of the workflow's
    * schedules, if it was: `needs_confirmation` when it would stop schedules
@@ -108,17 +116,17 @@ export interface UsePipelineEditorReturn {
   /** Forgets the last save's schedule refusal (CAN-5782). */
   clearScheduleRefusal: () => void;
   /**
+   * CAN-8148: why the last save that started was not stored, as the editor
+   * shows it, or null when it stored or has not ended.
+   */
+  lastSaveError: () => string | null;
+  /**
    * The page's unsaved schedule inputs its saves send for the schedule
    * check until cleared with `null` (CAN-5782).
    */
   setPendingScheduleInputs: (
     inputs: Record<string, Record<string, string>> | null,
   ) => void;
-  /**
-   * The next save confirms that these schedules an agent created stop, as
-   * the refusal named them (CAN-5782).
-   */
-  confirmAgentSchedulesStopOnNextSave: (scheduleIds: readonly string[]) => void;
   /**
    * Shows a pipeline core saved for this editor elsewhere (an agent's save,
    * CAN-5822) as its saved state. The current draft is kept, so edits made
@@ -184,6 +192,15 @@ export function usePipelineEditor({
   const [saving, setSaving] = useState<boolean>(false);
   // Set synchronously so a save started before the next render is refused.
   const savingRef = useRef(false);
+  const lastSaveErrorRef = useRef<string | null>(null);
+  const lastSaveError = useCallback(
+    (): string | null => lastSaveErrorRef.current,
+    [],
+  );
+  const failSave = useCallback((message: string): void => {
+    lastSaveErrorRef.current = message;
+    setError(message);
+  }, []);
   const [selection, setSelection] = useState<Selection>({ type: 'none' });
   const [activePanel, setActivePanel] = useState<ActivePanel>('steps');
   // Every pipeline opens in the Designer (CAN-4224 phase 05).
@@ -607,7 +624,6 @@ export function usePipelineEditor({
       }
     | undefined
   >(undefined);
-  const confirmAgentStopRef = useRef<readonly string[] | null>(null);
   const pendingScheduleInputsRef = useRef<Record<
     string,
     Record<string, string>
@@ -631,21 +647,18 @@ export function usePipelineEditor({
   const clearScheduleRefusal = useCallback((): void => {
     scheduleRefusalRef.current = undefined;
   }, []);
-  const confirmAgentSchedulesStopOnNextSave = useCallback(
-    (scheduleIds: readonly string[]): void => {
-      confirmAgentStopRef.current = scheduleIds;
-    },
-    [],
-  );
-
   // Save
   const save = useCallback(
-    async (pipelineOverride?: Pipeline): Promise<PipelineInfo | null> => {
+    async (
+      pipelineOverride?: Pipeline,
+      options?: PipelineSaveOptions,
+    ): Promise<PipelineInfo | null> => {
       const pipelineToSave = pipelineOverride ?? pipeline;
       if (!pipelineToSave || isReadonly || saving || savingRef.current)
         return null;
 
       savingRef.current = true;
+      lastSaveErrorRef.current = null;
       setSaving(true);
       try {
         // Shared pipeline path: serialize the in-memory pipeline back to YAML
@@ -663,7 +676,7 @@ export function usePipelineEditor({
             rawPipeline,
           });
           if (!result.success || !result.data) {
-            setError(result.error ?? 'Failed to save workflow');
+            failSave(result.error ?? 'Failed to save workflow');
             return null;
           }
           const updated = sharedDetailToPipelineData(result.data);
@@ -693,9 +706,11 @@ export function usePipelineEditor({
               ...deferredRetitleRef.current,
             ])
           : pipelineToSave;
-        const confirmAgentSchedulesStop = confirmAgentStopRef.current;
-        confirmAgentStopRef.current = null;
+        const confirmAgentSchedulesStop = options?.confirmAgentSchedulesStop;
         scheduleRefusalRef.current = undefined;
+        const agentRequestedSave =
+          options?.agentPipelineId !== undefined &&
+          options.agentPipelineId === persistedIdRef.current;
         const result = await window.pipelines.save({
           id: persistedIdRef.current,
           ...(expectedRevision === undefined ? {} : { expectedRevision }),
@@ -709,6 +724,7 @@ export function usePipelineEditor({
           ...(pendingScheduleInputsRef.current
             ? { pendingScheduleInputs: pendingScheduleInputsRef.current }
             : {}),
+          ...(agentRequestedSave ? { agentRequestedSave: true } : {}),
         });
 
         if (!result.success) {
@@ -721,7 +737,7 @@ export function usePipelineEditor({
                   : {}),
               }
             : undefined;
-          setError(result.error ?? 'Failed to save workflow');
+          failSave(result.error ?? 'Failed to save workflow');
           return null;
         }
 
@@ -740,14 +756,14 @@ export function usePipelineEditor({
         futureRef.current = [];
         return result.data ?? pipelineInfo;
       } catch (err: unknown) {
-        setError(err instanceof Error ? err.message : String(err));
+        failSave(err instanceof Error ? err.message : String(err));
         return null;
       } finally {
         savingRef.current = false;
         setSaving(false);
       }
     },
-    [isReadonly, pipeline, pipelineInfo, saving, sharedRemoteId],
+    [failSave, isReadonly, pipeline, pipelineInfo, saving, sharedRemoteId],
   );
 
   const adoptSaved = useCallback(
@@ -847,8 +863,8 @@ export function usePipelineEditor({
     save,
     scheduleRefusal,
     clearScheduleRefusal,
+    lastSaveError,
     setPendingScheduleInputs,
-    confirmAgentSchedulesStopOnNextSave,
     adoptSaved,
     getSavedPipeline,
     deferRetitleFrom,

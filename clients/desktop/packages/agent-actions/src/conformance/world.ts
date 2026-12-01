@@ -51,6 +51,7 @@ const conformanceWorldSchema = z.strictObject({
   worktrees: z.array(
     z.strictObject({
       worktreeId: idSchema,
+      uuid: idSchema.optional(),
       name: z.string(),
       branch: idSchema,
     }),

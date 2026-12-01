@@ -7,6 +7,13 @@ import {
   StickyPromptSurface,
 } from '@canopy/ui-shared/components/chat';
 import { setTurnHover } from '@canopy/ui-shared/components/chat/TurnHoverScope';
+import {
+  BotSilentRunFold,
+  ChatDetailProvider,
+} from '@canopy/ui-shared/components';
+import { findBotSilentRuns, type BotSilentRun } from '@/lib/bots/bot-workspace';
+import { useCustomBotForProject } from '@/components/bots/useBotWorkspace';
+import { BotReplyGlyphContext } from '@/components/bots/BotReplyGlyphContext';
 import { isCreditHeldQueuedMessage } from '@canopy/ui-shared/lib/queued-message-force';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isWebCoreScope } from '@/lib/chat-authority';
@@ -58,6 +65,7 @@ import {
   ToolOutputReaderContext,
   type ToolOutputReader,
 } from '@canopy/ui-app';
+import { useShareHostAvailable } from '@/stores/shareRequestStore';
 import {
   AgentSentReceivingContextProvider,
   StreamingTranscript,
@@ -139,6 +147,7 @@ import {
   queuedRowTurnPhase,
 } from '@/stores/chat/queue-mirror';
 import { localTurnActivity } from '@/stores/chat/turn-activity';
+import { CHAT_STEER_FAILED_TITLE } from '@/stores/chat/revisioned-copy';
 import {
   chatBackgroundWorkKey,
   publishChatBackgroundAgents,
@@ -264,6 +273,10 @@ import {
   promptTurnOwnerId,
 } from './continuation-transcript-turns';
 
+/** A refused steer says so; the message stays queued, so nothing is lost. */
+const STEER_FAILURE_OPTIONS = {
+  failureNotice: { title: CHAT_STEER_FAILED_TITLE, scope: 'chat' },
+} as const;
 const EMPTY_AGENT_ARTIFACTS: readonly AgentArtifactReceiptV1[] = [];
 const NO_RUN_KEYS: ReadonlySet<string> = new Set();
 const NO_VIRTUAL_ITEMS: VirtualItem[] = [];
@@ -664,6 +677,9 @@ const StickyUserMessageHeader = memo(function StickyUserMessageHeader({
  * status names the setup with a clock from the worktree's creation, or from
  * the message for a split destination.
  */
+const NO_SILENT_RUNS: ReadonlyMap<string, BotSilentRun> = new Map();
+const NO_OPEN_SILENT_RUNS: ReadonlySet<string> = new Set();
+
 function useStartingTurnSetup(
   target: { projectId: string; worktreeId: string } | null | undefined,
   messageTimestamp: number | undefined,
@@ -686,7 +702,9 @@ function useStartingTurnSetup(
         );
         const worktree =
           project && project.type !== 'cowork'
-            ? project.worktrees.find((candidate) => candidate.id === worktreeId)
+            ? project.worktrees.find(
+                (candidate) => candidate.uuid === worktreeId,
+              )
             : undefined;
         return {
           setupPhase: worktree?.setupPhase,
@@ -1010,6 +1028,8 @@ export function ChatMessageList({
           chatId,
         })
       : null;
+  // Share as artifact needs this window's share dialog host (CAN-8018).
+  const shareHostAvailable = useShareHostAvailable();
   const chatVisualHost = useMemo(
     () =>
       outputProjectId &&
@@ -1027,7 +1047,10 @@ export function ChatMessageList({
             },
             undefined,
             undefined,
-            { expandInPanel: chatVisualsKey !== null },
+            {
+              expandInPanel: chatVisualsKey !== null,
+              share: shareHostAvailable,
+            },
           )
         : null,
     [
@@ -1037,6 +1060,7 @@ export function ChatMessageList({
       archivedContainerId,
       standaloneHistory,
       chatVisualsKey,
+      shareHostAvailable,
     ],
   );
   const chatVisualOwners = useMemo(
@@ -1150,6 +1174,30 @@ export function ChatMessageList({
     trailingTurnSettled,
     compactedTurnIds,
   );
+  // A custom Bot's chats fold runs of silent background turns into one
+  // quiet line, and its Primary chat reads as a conversation: the Bot's
+  // glyph beside replies and one work line per turn (BOTS-09,
+  // 07-primary-chat.md). The Orchestrator keeps its own transcript.
+  const customBot = useCustomBotForProject(worktreeTarget?.projectId ?? '');
+  const chatIsPrimary = useChatTabRenderState(
+    chatTarget,
+    ({ tab }) =>
+      tab !== undefined && tab.kind !== 'file' && tab.role === 'primary',
+  );
+  const customBotChat = customBot !== null;
+  const silentRuns = useMemo(
+    () => (customBotChat ? findBotSilentRuns(turnGroups) : NO_SILENT_RUNS),
+    [customBotChat, turnGroups],
+  );
+  const [openSilentRuns, setOpenSilentRuns] =
+    useState<ReadonlySet<string>>(NO_OPEN_SILENT_RUNS);
+  const toggleSilentRun = useCallback((headId: string): void => {
+    setOpenSilentRuns((current) => {
+      const next = new Set(current);
+      if (!next.delete(headId)) next.add(headId);
+      return next;
+    });
+  }, []);
   const continuationDiffOwnerByPrompt = useMemo(
     () => continuationDiffOwners(turnGroups),
     [turnGroups],
@@ -3399,6 +3447,31 @@ export function ChatMessageList({
       );
     const key =
       item.kind === 'turn-group' ? item.userMessage.id : item.message.id;
+    // A folded silent run shows only its line, at its first turn; a search
+    // hit inside it shows the turns.
+    const silentRun =
+      item.kind === 'turn-group' ? silentRuns.get(key) : undefined;
+    const silentRunOpen =
+      silentRun !== undefined &&
+      (openSilentRuns.has(silentRun.headId) ||
+        (searchGroupId !== undefined &&
+          searchGroupId !== null &&
+          silentRun.memberIds.includes(searchGroupId)));
+    const shown =
+      silentRun === undefined ? (
+        rendered
+      ) : silentRun.headId === key ? (
+        <>
+          <BotSilentRunFold
+            count={silentRun.memberIds.length}
+            open={silentRunOpen}
+            onToggle={(): void => toggleSilentRun(silentRun.headId)}
+          />
+          {silentRunOpen ? rendered : null}
+        </>
+      ) : silentRunOpen ? (
+        rendered
+      ) : null;
     return (
       <div
         // The pointer over this turn, and only this turn, puts its footer in
@@ -3433,7 +3506,7 @@ export function ChatMessageList({
           !sectionOptions?.suppressLeadingForkDivider && (
             <ForkedFromLink forkedFrom={forkedFrom} />
           )}
-        {rendered}
+        {shown}
         {forkDividerIndex === index && forkedFrom && (
           <ForkedFromLink forkedFrom={forkedFrom} />
         )}
@@ -3674,12 +3747,17 @@ export function ChatMessageList({
                   throw new Error('The queue changed.');
                 const result = await useChatStore
                   .getState()
-                  .dispatchChatCommand(worktreeTarget, {
-                    type: 'chat.move_queued_message',
-                    chatId,
-                    queuedMessageId: entryId,
-                    beforeQueuedMessageId: beforeEntryId,
-                  });
+                  .dispatchChatCommand(
+                    worktreeTarget,
+                    {
+                      type: 'chat.move_queued_message',
+                      chatId,
+                      queuedMessageId: entryId,
+                      beforeQueuedMessageId: beforeEntryId,
+                    },
+                    // The queue list reports the move it couldn't make.
+                    { callerReportsFailure: true },
+                  );
                 if (result !== 'accepted')
                   throw new Error('The queue changed.');
               }
@@ -3725,13 +3803,15 @@ export function ChatMessageList({
                 !message.editLocked
                   ? (): void => {
                       if (!message.hostQueueEntryId) return;
-                      void useChatStore
-                        .getState()
-                        .dispatchChatCommand(worktreeTarget, {
+                      void useChatStore.getState().dispatchChatCommand(
+                        worktreeTarget,
+                        {
                           type: 'chat.steer_queued_message',
                           chatId,
                           queuedMessageId: message.hostQueueEntryId,
-                        });
+                        },
+                        STEER_FAILURE_OPTIONS,
+                      );
                     }
                   : undefined
               }
@@ -3937,6 +4017,8 @@ export function ChatMessageList({
                               if (commandResult.outcome === 'rejected')
                                 refusal = commandResult.reason;
                             },
+                            // The delivery row reports the refusal it names.
+                            callerReportsFailure: true,
                           },
                         );
                       if (result !== 'accepted')
@@ -3992,13 +4074,15 @@ export function ChatMessageList({
                         steeringCapabilities?.steer
                           ? (): void => {
                               if (!message.hostQueueEntryId) return;
-                              void useChatStore
-                                .getState()
-                                .dispatchChatCommand(worktreeTarget, {
+                              void useChatStore.getState().dispatchChatCommand(
+                                worktreeTarget,
+                                {
                                   type: 'chat.steer_queued_message',
                                   chatId,
                                   queuedMessageId: message.hostQueueEntryId,
-                                });
+                                },
+                                STEER_FAILURE_OPTIONS,
+                              );
                             }
                           : undefined
                       }
@@ -4122,7 +4206,17 @@ export function ChatMessageList({
                                 id={chatId}
                                 hasContent={messages.length > 0}
                               >
-                                {messageList}
+                                {customBot !== null && chatIsPrimary ? (
+                                  <ChatDetailProvider value="compact">
+                                    <BotReplyGlyphContext.Provider
+                                      value={customBot.glyph}
+                                    >
+                                      {messageList}
+                                    </BotReplyGlyphContext.Provider>
+                                  </ChatDetailProvider>
+                                ) : (
+                                  messageList
+                                )}
                               </StreamingTranscript>
                             </ChatMessageLookUpProvider>
                           </ChatMessageLinkActionsProvider>

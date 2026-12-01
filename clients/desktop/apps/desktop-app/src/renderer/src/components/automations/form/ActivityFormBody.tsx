@@ -4,6 +4,7 @@
 // a modal with a footer, and a full-page editor can mount one body per
 // section (`fieldGroup`) over the same `FormState`.
 
+import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import {
   AutomationSendAs,
   AutomationSharedWrites,
@@ -11,6 +12,12 @@ import {
   withAutomationSharedWrites,
 } from '@canopy/ui-app/capability';
 import { useAutomationSendAs } from './useAutomationSendAs';
+import {
+  ANSWER_SAVE_STARTED,
+  shownElement,
+  touchField,
+  useFieldRequests,
+} from '@canopy/ui-app/workflows';
 import { useAutomationSharedWrites } from './useAutomationSharedWrites';
 import {
   useCallback,
@@ -30,7 +37,6 @@ import { ConfigurationChatComposer } from '@/components/shared/ConfigurationChat
 import { resolveAutomationComposerContext } from '@/lib/configurationComposerTargets';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import type {
-  AutomationTrigger,
   ChatInterfaceMode,
   MultiRepoSidebarItem,
   PersistedChatTab,
@@ -53,11 +59,8 @@ import {
   AUTOMATION_IF_CMD_IDEMPOTENCY_SCOPE_VAR_NAMES,
   AUTOMATION_IF_CMD_OUTPUT_VAR_NAMES,
   createAutomationPromptVariableToken,
-  formatCronValidationError,
   getAutomationChatRunModeLabel,
   getAutomationIfCommandVariableDefinitions,
-  getNextAutomationTriggerRun,
-  validateAutomationTrigger,
   type AutomationChatRunMode,
 } from '@canopy/desktop-shared/lib/automations';
 import type { PipelineData } from '@canopy/execution-engine/types/pipeline';
@@ -68,6 +71,7 @@ import { automationContextNoteMessage } from '@canopy/execution-engine/lib/autom
 import type { WorktreeSessionTarget } from '@/components/automations/worktreeSessionPrompt';
 import { AutomationSidebarGroupPicker } from '@/components/automations/AutomationSidebarGroupPicker';
 import { AutomationPipelineDependenciesField } from './AutomationPipelineDependenciesField';
+import { AutomationArtifactRepublishField } from './AutomationArtifactRepublishField';
 import {
   PipelineTriggerModal,
   type PipelinePluginCollectionRunContext,
@@ -145,7 +149,12 @@ import {
   type ActionCategory,
   type FormState,
   type WorkspaceActionMode,
+  withArtifactRepublishForFormChange,
 } from './automationFormState';
+import {
+  scheduleCronPreview,
+  scheduleCronSyntaxProblem,
+} from '@/lib/scheduleNextRuns';
 
 /**
  * Which fields a body renders. `definition` is everything except the trigger
@@ -164,15 +173,16 @@ export interface ActivityFormChangeMeta {
   origin: 'mount' | 'user';
 }
 
+/** How long cron typing pauses before it's scanned for runs. */
+const CRON_SCAN_DELAY_MS = 150;
+
 export interface ActivityFormBodyHandle {
   /**
    * Runs the checks the Save button runs (a pending prompt editor or an
    * unresolved chat destination blocks it), then calls `onSubmit`. Also drops
-   * an If Command generation still in flight.
+   * a cron or If Command generation still in flight.
    */
   submit: () => Promise<void>;
-  /** Drops an If Command generation still in flight, as cancel does. */
-  cancelPendingGenerations: () => void;
 }
 
 export interface ActivityFormBodyProps {
@@ -201,6 +211,12 @@ export interface ActivityFormBodyProps {
   onSubmit?: () => void | Promise<void>;
   /** Defaults to `all`. */
   fieldGroup?: ActivityFormFieldGroup;
+  /**
+   * Whether this body is on screen. A host that keeps it mounted while
+   * hidden (another section) passes false: its cron isn't scanned then.
+   * Defaults to true.
+   */
+  active?: boolean;
   /** Defaults to true. A host that shows Enabled itself can hide it here. */
   showEnabledField?: boolean;
   handleRef?: Ref<ActivityFormBodyHandle>;
@@ -217,6 +233,11 @@ export interface ActivityFormBodyProps {
    * pipeline picker always renders after the frame.
    */
   renderFrame?: (content: ReactNode) => ReactNode;
+  /**
+   * The schedule can't run now, so its next run time doesn't show
+   * (CAN-8150). A one-time time in the past still says so.
+   */
+  hideNextRun?: boolean;
 }
 
 /**
@@ -365,14 +386,24 @@ export function ActivityFormBody({
   scope,
   error = null,
   ownerDocument,
-  onChange: reportChange,
+  onChange: reportFormChange,
   onSubmit,
   fieldGroup = 'all',
+  active = true,
   showEnabledField = true,
   handleRef,
   onSubmitAvailabilityChange,
   renderFrame,
+  hideNextRun = false,
 }: ActivityFormBodyProps): JSX.Element {
+  // CAN-8014: an action change that leaves the artifact option unavailable
+  // also drops its choice, so the disabled option holds no selection. A
+  // workflow being picked keeps it until one is chosen.
+  const reportChange = useCallback(
+    (next: FormState, meta: ActivityFormChangeMeta): void =>
+      reportFormChange(withArtifactRepublishForFormChange(next), meta),
+    [reportFormChange],
+  );
   const showDefinition = fieldGroup !== 'trigger';
   const showTrigger = fieldGroup !== 'definition';
   // Until the user interacts with this body, a change a child field reports
@@ -418,8 +449,8 @@ export function ActivityFormBody({
       ? selectedProject.worktrees
       : [];
   const baseWorktree =
-    selectedProjectWorktrees.find(
-      (worktree) => worktree.id === state.baseWorktreeId,
+    selectedProjectWorktrees.find((worktree) =>
+      isSavedReferenceOfWorktreeRow(worktree, state.baseWorktreeId),
     ) ?? selectedProjectWorktrees[0];
   const isCoworkPipeline =
     state.actionType === 'worktree_pipeline' && selectedIsCowork;
@@ -427,16 +458,21 @@ export function ActivityFormBody({
   // Where a pipeline on a project runs; a legacy cowork action shows Project
   // folder, which is what it does.
   const pipelineRunIn = displayedPipelineRunIn(state, selectedIsCowork);
+  // A task saved before UUID IDs names its worktree by its old ID.
+  const pipelineTaskId =
+    selectedProjectWorktrees.find((worktree) =>
+      isSavedReferenceOfWorktreeRow(worktree, state.pipelineTaskId),
+    )?.uuid ?? state.pipelineTaskId;
   const pipelineTaskWorktreeId =
     state.actionType === 'worktree_pipeline' &&
     pipelineRunIn === 'task' &&
-    state.pipelineTaskId
-      ? state.pipelineTaskId
+    pipelineTaskId
+      ? pipelineTaskId
       : undefined;
   // A task run discovers its project pipelines in that task, never another
   // worktree, so the picker waits for a task.
   const pipelineDiscoveryWorktreeId =
-    pipelineRunIn === 'task' ? pipelineTaskWorktreeId : baseWorktree?.id;
+    pipelineRunIn === 'task' ? pipelineTaskWorktreeId : baseWorktree?.uuid;
   // The working directory chosen in the open picker, before it is saved.
   const [pickerRepoId, setPickerRepoId] = useState<string | undefined>();
   // A project-folder run on a code project needs no worktree; its project
@@ -513,7 +549,7 @@ export function ActivityFormBody({
   const pipelineTaskStale =
     state.actionType === 'worktree_pipeline' &&
     pipelineRunIn === 'task' &&
-    isAutomationPipelineTaskStale(state.pipelineTaskId, pipelineTasks);
+    isAutomationPipelineTaskStale(pipelineTaskId, pipelineTasks);
   const ownerLabel =
     scope?.ownerLabel?.(
       state.mode === 'edit'
@@ -618,18 +654,14 @@ export function ActivityFormBody({
   const [ifCommandGenerating, setIfCommandGenerating] = useState(false);
   const [ifCommandWarning, setIfCommandWarning] = useState<string | null>(null);
   const latestStateRef = useRef(state);
-  const ifCommandGenerationRevisionRef = useRef(0);
+  // The cron and If command generators' requests: dropped when this form
+  // unmounts, a save starts, or their field changes.
+  const generations = useFieldRequests();
 
   useEffect(() => {
     latestStateRef.current = state;
   }, [state]);
 
-  useEffect(
-    () => (): void => {
-      ifCommandGenerationRevisionRef.current += 1;
-    },
-    [],
-  );
   const isWorktreeSessionPrompt =
     state.actionType === 'worktree_session_prompt';
   const sidebarGroupScope = automationFormSidebarGroupScope(state);
@@ -697,26 +729,53 @@ export function ActivityFormBody({
   const droppedAttachmentCount =
     (state.attachmentPaths?.length ?? 0) + (state.fileReferences?.length ?? 0);
 
+  // The cron's syntax as it's typed; whether it ever runs, and when next,
+  // from one stepped scan once typing pauses, and only while these fields
+  // show (CAN-7836 phase 07): a hidden form never scans.
+  const cronText = state.triggerKind === 'cron' ? state.cronExpression : null;
+  const cronSyntaxError = useMemo(
+    () => (cronText === null ? null : scheduleCronSyntaxProblem(cronText)),
+    [cronText],
+  );
+  const scans = showTrigger && active;
+  const [cronScan, setCronScan] = useState<{
+    readonly expression: string;
+    readonly problem: string | null;
+    readonly next: number | null;
+  } | null>(null);
+  useEffect(() => {
+    if (!scans || cronText === null || cronSyntaxError !== null)
+      return undefined;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void scheduleCronPreview(cronText, new Date(), controller.signal, 1).then(
+        (worked) => {
+          if (controller.signal.aborted || worked === null) return;
+          setCronScan({
+            expression: cronText,
+            problem: worked.problem,
+            next: worked.runs[0] ?? null,
+          });
+        },
+      );
+    }, CRON_SCAN_DELAY_MS);
+    return (): void => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [scans, cronText, cronSyntaxError]);
+  const scanned =
+    cronText !== null && cronScan?.expression === cronText ? cronScan : null;
+  const cronError = cronSyntaxError ?? scanned?.problem ?? null;
+  const scannedNext = scanned?.next ?? null;
   const previewDate = useMemo(() => {
-    if (state.triggerKind === 'cron') {
-      const trigger: AutomationTrigger = {
-        kind: 'cron',
-        expression: state.cronExpression.trim(),
-        timezone: 'local',
-      };
-      if (validateAutomationTrigger(trigger)) return null;
-      return getNextAutomationTriggerRun(trigger, new Date());
-    }
+    if (state.triggerKind === 'cron')
+      return scannedNext === null ? null : new Date(scannedNext);
     if (!state.oneTimeDate || !state.oneTimeTime) return null;
     const dt = new Date(`${state.oneTimeDate}T${state.oneTimeTime}:00`);
     if (Number.isNaN(dt.getTime())) return null;
     return dt;
-  }, [
-    state.cronExpression,
-    state.oneTimeDate,
-    state.oneTimeTime,
-    state.triggerKind,
-  ]);
+  }, [scannedNext, state.oneTimeDate, state.oneTimeTime, state.triggerKind]);
 
   // The time picker lists every quarter hour, plus the time the form opened
   // with and the current one, so a saved time off the quarter hour (9:07)
@@ -736,20 +795,15 @@ export function ActivityFormBody({
     [openedOneTimeTime, passedOneTimeTime, state.oneTimeTime],
   );
 
-  const cronError = useMemo(() => {
-    if (state.triggerKind !== 'cron') return null;
-    const error = validateAutomationTrigger({
-      kind: 'cron',
-      expression: state.cronExpression.trim(),
-      timezone: 'local',
-    });
-    return error ? formatCronValidationError(error) : null;
-  }, [state.cronExpression, state.triggerKind]);
-
   const update = <K extends keyof FormState>(
     key: K,
     value: FormState[K],
   ): void => {
+    // A write to the timing or the command, changed or not, drops a
+    // generated answer asked for before it.
+    if (key === 'cronExpression' || key === 'triggerKind')
+      touchField('automation-cron');
+    if (key === 'ifCommand') touchField('automation-if-command');
     onChange({ ...state, [key]: value });
   };
 
@@ -890,12 +944,10 @@ export function ActivityFormBody({
     </>
   );
 
-  const cancelPendingGenerations = useCallback((): void => {
-    ifCommandGenerationRevisionRef.current += 1;
-  }, []);
+  const { cancelAll: cancelGenerations } = generations;
 
   const handleSubmitForm = useCallback(async (): Promise<void> => {
-    ifCommandGenerationRevisionRef.current += 1;
+    cancelGenerations(ANSWER_SAVE_STARTED);
     if (
       composerBlocked ||
       sendAsBlocked ||
@@ -905,6 +957,7 @@ export function ActivityFormBody({
       return;
     await onSubmit?.();
   }, [
+    cancelGenerations,
     onSubmit,
     composerBlocked,
     sendAsBlocked,
@@ -916,89 +969,121 @@ export function ActivityFormBody({
     handleRef,
     (): ActivityFormBodyHandle => ({
       submit: handleSubmitForm,
-      cancelPendingGenerations,
     }),
-    [cancelPendingGenerations, handleSubmitForm],
+    [handleSubmitForm],
   );
 
-  const handleGenerateCron = useCallback(async (): Promise<void> => {
-    const description = cronAssistantText.trim();
-    if (!description || cronGenerating) return;
-    setCronAssistantOpen(false);
-    setCronGenerationWarning(null);
-    setCronGenerating(true);
-    try {
-      const response = await window.api.automations.generateCron({
-        description,
-      });
-      if (!response.ok) {
-        setCronGenerationWarning(response.error);
-        return;
-      }
-      const validationError = validateAutomationTrigger({
-        kind: 'cron',
-        expression: response.expression.trim(),
-        timezone: 'local',
-      });
-      if (validationError) {
+  // `origin` is the control it was asked from: an answer that arrives while
+  // it's hidden (another section) is dropped, never applied unseen.
+  const handleGenerateCron = useCallback(
+    async (origin: Element): Promise<void> => {
+      const description = cronAssistantText.trim();
+      if (!description || cronGenerating) return;
+      setCronAssistantOpen(false);
+      setCronGenerationWarning(null);
+      setCronGenerating(true);
+      // Applies only to the cron it was asked for: one changed since, here
+      // or in the Designer's Setup over the same form, keeps its edit.
+      const request = generations.request(
+        'automation-cron',
+        () => latestStateRef.current.cronExpression,
+        shownElement(origin),
+      );
+      try {
+        const response = await window.api.automations.generateCron({
+          description,
+        });
+        // The save's check, in steps, before it's decided whether the
+        // answer still applies: nothing waits between that and the write.
+        const generated = response.ok ? response.expression.trim() : '';
+        const validationError = response.ok
+          ? (scheduleCronSyntaxProblem(generated) ??
+            (await scheduleCronPreview(generated, new Date()))?.problem ??
+            null)
+          : null;
+        const dropped = request.settle();
+        if (dropped !== null) {
+          setCronGenerationWarning(dropped);
+          return;
+        }
+        if (!response.ok) {
+          setCronGenerationWarning(response.error);
+          return;
+        }
+        if (validationError !== null) {
+          setCronGenerationWarning(
+            validationError || 'Generated cron expression is invalid.',
+          );
+          return;
+        }
+        onChange({
+          ...latestStateRef.current,
+          cronExpression: response.expression.trim(),
+        });
+        setCronAssistantText('');
+      } catch (error) {
+        if (request.settle() !== null) return;
         setCronGenerationWarning(
-          formatCronValidationError(validationError) ||
-            'Generated cron expression is invalid.',
+          error instanceof Error
+            ? error.message
+            : 'Could not generate a cron expression.',
         );
-        return;
+      } finally {
+        setCronGenerating(false);
       }
-      onChange({
-        ...latestStateRef.current,
-        cronExpression: response.expression.trim(),
-      });
-      setCronAssistantText('');
-    } catch (error) {
-      setCronGenerationWarning(
-        error instanceof Error
-          ? error.message
-          : 'Could not generate a cron expression.',
-      );
-    } finally {
-      setCronGenerating(false);
-    }
-  }, [cronAssistantText, cronGenerating, onChange]);
+    },
+    [cronAssistantText, cronGenerating, generations, onChange],
+  );
 
-  const handleGenerateIfCommand = useCallback(async (): Promise<void> => {
-    const description = ifCommandAssistantText.trim();
-    if (!description || ifCommandGenerating) return;
-    const generationRevision = ifCommandGenerationRevisionRef.current;
-    setIfCommandAssistantOpen(false);
-    setIfCommandWarning(null);
-    setIfCommandGenerating(true);
-    try {
-      const response = await window.api.automations.generateIfCommand({
-        description,
-        currentCommand: state.ifCommand,
-      });
-      if (generationRevision !== ifCommandGenerationRevisionRef.current) {
-        return;
-      }
-      if (!response.ok) {
-        setIfCommandWarning(response.error);
-        return;
-      }
-      onChange({ ...latestStateRef.current, ifCommand: response.command });
-      setIfCommandAssistantText('');
-    } catch (error) {
-      if (generationRevision !== ifCommandGenerationRevisionRef.current) {
-        return;
-      }
-      setIfCommandWarning(
-        error instanceof Error
-          ? error.message
-          : 'Could not generate an If Command.',
+  const handleGenerateIfCommand = useCallback(
+    async (origin: Element): Promise<void> => {
+      const description = ifCommandAssistantText.trim();
+      if (!description || ifCommandGenerating) return;
+      setIfCommandAssistantOpen(false);
+      setIfCommandWarning(null);
+      setIfCommandGenerating(true);
+      // As the cron's: a command changed since, from any control, keeps its
+      // edit.
+      const request = generations.request(
+        'automation-if-command',
+        () => latestStateRef.current.ifCommand,
+        shownElement(origin),
       );
-    } finally {
-      if (generationRevision === ifCommandGenerationRevisionRef.current) {
+      try {
+        const response = await window.api.automations.generateIfCommand({
+          description,
+          currentCommand: state.ifCommand,
+        });
+        const dropped = request.settle();
+        if (dropped !== null) {
+          setIfCommandWarning(dropped);
+          return;
+        }
+        if (!response.ok) {
+          setIfCommandWarning(response.error);
+          return;
+        }
+        onChange({ ...latestStateRef.current, ifCommand: response.command });
+        setIfCommandAssistantText('');
+      } catch (error) {
+        if (request.settle() !== null) return;
+        setIfCommandWarning(
+          error instanceof Error
+            ? error.message
+            : 'Could not generate an If Command.',
+        );
+      } finally {
         setIfCommandGenerating(false);
       }
-    }
-  }, [ifCommandAssistantText, ifCommandGenerating, onChange, state.ifCommand]);
+    },
+    [
+      generations,
+      ifCommandAssistantText,
+      ifCommandGenerating,
+      onChange,
+      state.ifCommand,
+    ],
+  );
 
   const ifCommandConfigured = state.ifCommand.trim().length > 0;
   const promptVariableItems = getAutomationIfCommandVariableDefinitions().map(
@@ -1165,7 +1250,7 @@ export function ActivityFormBody({
                       )}
                     </Field>
                   </div>
-                  {previewDate ? (
+                  {previewDate && !hideNextRun ? (
                     <div className="text-xs fg-secondary">
                       Triggers at {previewDate.toLocaleString()}
                     </div>
@@ -1229,7 +1314,7 @@ export function ActivityFormBody({
                         onKeyDown={(event): void => {
                           if (event.key !== 'Enter') return;
                           event.preventDefault();
-                          void handleGenerateCron();
+                          void handleGenerateCron(event.currentTarget);
                         }}
                         placeholder="Describe schedule in natural language"
                         data-testid="automations-form-cron-natural-language"
@@ -1238,7 +1323,9 @@ export function ActivityFormBody({
                       <Button
                         size="compact"
                         disabled={cronAssistantText.trim().length === 0}
-                        onClick={() => void handleGenerateCron()}
+                        onClick={(event) =>
+                          void handleGenerateCron(event.currentTarget)
+                        }
                         data-testid="automations-form-cron-generate"
                       >
                         Generate
@@ -1275,7 +1362,7 @@ export function ActivityFormBody({
                   <FieldError id="automations-form-cron-error">
                     {cronError}
                   </FieldError>
-                ) : previewDate ? (
+                ) : previewDate && !hideNextRun ? (
                   <div className="text-xs fg-secondary">
                     Next trigger: {previewDate.toLocaleString()}
                   </div>
@@ -1315,7 +1402,7 @@ export function ActivityFormBody({
                     <FieldError id="automations-form-time-error">
                       Choose a future time.
                     </FieldError>
-                  ) : (
+                  ) : hideNextRun ? null : (
                     <div className="text-xs fg-secondary">
                       Triggers at {previewDate.toLocaleString()}
                     </div>
@@ -1403,7 +1490,7 @@ export function ActivityFormBody({
                       onKeyDown={(event): void => {
                         if (event.key !== 'Enter') return;
                         event.preventDefault();
-                        void handleGenerateIfCommand();
+                        void handleGenerateIfCommand(event.currentTarget);
                       }}
                       placeholder="Describe the gate in natural language"
                       data-testid="automations-form-if-command-natural-language"
@@ -1412,7 +1499,9 @@ export function ActivityFormBody({
                     <Button
                       size="compact"
                       disabled={ifCommandAssistantText.trim().length === 0}
-                      onClick={() => void handleGenerateIfCommand()}
+                      onClick={(event) =>
+                        void handleGenerateIfCommand(event.currentTarget)
+                      }
                       data-testid="automations-form-if-command-generate"
                     >
                       Generate
@@ -1434,6 +1523,15 @@ export function ActivityFormBody({
               </Disclosure>
             )}
           </>
+        )}
+        {/* CAN-8019: a workflow's schedule is edited with the trigger
+            fields alone, and the binding belongs to that schedule. */}
+        {!showDefinition && state.actionType === 'worktree_pipeline' && (
+          <AutomationArtifactRepublishField
+            state={state}
+            disabled={saving || formReadOnly}
+            onChange={onFieldChange}
+          />
         )}
         {/* A usage-limit resume runs one paused run where it is: only its
             name changes (CAN-4224). Choosing a target would replace it. */}
@@ -1527,7 +1625,7 @@ export function ActivityFormBody({
                           ),
                         )
                       }
-                      taskId={state.pipelineTaskId}
+                      taskId={pipelineTaskId}
                       tasks={pipelineTasks}
                       onTaskChange={(taskId): void =>
                         onChange({ ...state, pipelineTaskId: taskId })
@@ -1549,7 +1647,7 @@ export function ActivityFormBody({
                           value={state.baseWorktreeId}
                           ownerDocument={ownerDocument}
                           options={selectedProjectWorktrees.map((worktree) => ({
-                            id: worktree.id,
+                            id: worktree.uuid,
                             label: getAutomationWorktreeLabel(worktree),
                           }))}
                           onChange={(nextId): void =>
@@ -1759,6 +1857,12 @@ export function ActivityFormBody({
                   />
                 </Field>
               )}
+            {/* CAN-8019: keep a shared artifact updated from each run. */}
+            <AutomationArtifactRepublishField
+              state={state}
+              disabled={saving || formReadOnly}
+              onChange={onFieldChange}
+            />
             {state.actionType === 'worktree_pipeline' &&
               (selectedProject || isGlobalPipeline) && (
                 <>

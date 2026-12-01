@@ -26,6 +26,7 @@ import {
 } from './bundled-graph';
 import { createClosureGate } from './closure-gate';
 import { sealClosure } from './seal-closure';
+import { installDaemonWorktreeRowSource } from './worktree-row-source';
 import {
   createDaemonDirectoryInputs,
   type DaemonDirectoryInputsOptions,
@@ -156,6 +157,8 @@ export async function startCanopyDaemonWorker(
     });
   };
   let endpoint: DaemonWorkerEndpoint;
+  // Worktree key seams read this root's lists until the worker stops.
+  const uninstallRowSource = installDaemonWorktreeRowSource(dataRoot);
   try {
     await graph.start();
     endpoint = await listenDaemonWorkerEndpoint({
@@ -167,6 +170,7 @@ export async function startCanopyDaemonWorker(
     });
   } catch (error) {
     clearTimeout(timer);
+    uninstallRowSource();
     await graph.shutdown('startup failed').catch(() => undefined);
     await seal();
     throw error;
@@ -180,7 +184,11 @@ export async function startCanopyDaemonWorker(
         clearTimeout(timer);
         served?.close();
         await bound.close().catch(() => undefined);
-        return graph.shutdown(reason);
+        try {
+          return await graph.shutdown(reason);
+        } finally {
+          uninstallRowSource();
+        }
       })()),
     seal,
     gitSelections: () => inputs.gitSelections(),

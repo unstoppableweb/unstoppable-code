@@ -1,4 +1,4 @@
-import { isSyntacticallyValidModelId } from './model-id';
+import { toAntigravityModelId } from '@canopy/protocol/models';
 import { THINKING_LEVELS, type ThinkingLevel } from '@canopy/protocol/thinking';
 
 /** Models advertised by the signed-in personal Google account. */
@@ -9,30 +9,11 @@ export interface AntigravityModelEntry {
   supportedThinkingLevels: ThinkingLevel[];
 }
 
-const PREFIX = 'antigravity:';
-
-export function toAntigravityModelId(raw: string): string {
-  const id = `${PREFIX}${encodeURIComponent(raw)}`;
-  if (!isSyntacticallyValidModelId(raw) || !isSyntacticallyValidModelId(id))
-    throw new Error('Invalid Google model identifier.');
-  return id;
-}
-
-export function getRawAntigravityModelId(id: string): string | undefined {
-  if (!id.startsWith(PREFIX)) return undefined;
-  try {
-    const raw = decodeURIComponent(id.slice(PREFIX.length));
-    return toAntigravityModelId(raw) === id ? raw : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-export function isAntigravityModel(value: unknown): value is string {
-  return (
-    typeof value === 'string' && getRawAntigravityModelId(value) !== undefined
-  );
-}
+export {
+  getRawAntigravityModelId,
+  isAntigravityModel,
+  toAntigravityModelId,
+} from '@canopy/protocol/models';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);

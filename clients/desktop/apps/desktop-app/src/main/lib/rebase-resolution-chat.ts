@@ -12,6 +12,7 @@ import {
   type PreferencesData,
   type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
+import { isUnavailableLocalModel } from './model-availability';
 import { sendToWindow } from './window-send';
 import { dispatchWorktreeChatTurn } from './worktree-chat-turn';
 import { runAdmittedDirectDispatch } from '../services/chat-queue-service';
@@ -24,7 +25,7 @@ import {
 } from './chat-tab-dispatch-utils';
 import {
   NoDispatchableModelError,
-  resolveOptionalLaneAwareDefaultSelection,
+  requireLaneAwareDefaultSelection,
 } from './default-model-lane-resolver';
 import { getChatStateService } from '../services/chat-state-service';
 import { resolvePersistedApprovalMode } from './approval-mode-resolution';
@@ -156,6 +157,13 @@ async function resolveModelAndThinking(
   thinkingLevel: ThinkingLevel;
 }> {
   const configuredModel = prefs.agentRebaseResolutionModel;
+  // A saved local model that cannot run right now (Ollama stopped, the model
+  // removed). The conflicted code is not sent to the default model's provider
+  // instead: the launch ends as a billing dead end does, and the caller shows
+  // how to resolve by hand.
+  if (configuredModel && isUnavailableLocalModel(configuredModel)) {
+    throw new NoDispatchableModelError('local-model-unavailable');
+  }
   const explicitModel = configuredModel
     ? resolveKnownModel(configuredModel)
     : undefined;
@@ -174,13 +182,18 @@ async function resolveModelAndThinking(
   // `lastProjectedDefaultModel` stamp and lane persistence — for an answer this
   // flow then discards would block a conflict chat the user needs NOW behind a
   // question it never asks.
+  // Rebase resolution supports fewer harnesses than ordinary worktree chats.
+  const usesAntigravityDefault =
+    prefs.defaultWorktreeProvider === 'antigravity';
   const laneSelection = explicitModel
     ? undefined
-    : (
-        await resolveOptionalLaneAwareDefaultSelection(prefs, 'worktree', {
-          workspaceId: projectId,
-        })
-      ).requireModel();
+    : await requireLaneAwareDefaultSelection(
+        prefs,
+        'worktree',
+        { workspaceId: projectId },
+        usesAntigravityDefault ? 'claude' : undefined,
+        !usesAntigravityDefault,
+      );
   // Canonicalize the lane answer the same way the explicit branch already
   // does, so the persisted tab cannot hold an alias here while the sibling
   // `builtin-gh-chat.ts` launcher holds the canonical id for the same model.
@@ -189,7 +202,7 @@ async function resolveModelAndThinking(
     : undefined;
   const model = explicitModel ?? laneModel;
   if (!model) {
-    // Unreachable in practice — `requireModel()` above already threw on the
+    // Unreachable in practice — the lane resolver above already threw on the
     // lane branch, and `explicitModel` is non-null on the other — but the
     // compiler cannot prove it, so the guard stays.
     //
@@ -201,6 +214,14 @@ async function resolveModelAndThinking(
   }
   const providerType = requireProviderForModel(model);
   const executionHarness = getExecutionHarnessForModel(model);
+  if (
+    !explicitModel &&
+    usesAntigravityDefault &&
+    executionHarness !== 'claude' &&
+    executionHarness !== 'codex'
+  ) {
+    throw new NoDispatchableModelError('billing-lane');
+  }
   if (!executionHarness) {
     throw new Error(
       `No execution harness is available for rebase resolution model "${model}".`,

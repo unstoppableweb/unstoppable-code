@@ -18,10 +18,7 @@ import type {
   InstallAutomationPipelinesResponse,
   PreviewAutomationPipelinesResponse,
 } from '@canopy/desktop-shared/types';
-import type {
-  PipelineData,
-  PipelineInfo,
-} from '@canopy/execution-engine/types/pipeline';
+import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
 import {
   projectKindToTargetContext,
   type SharedAutomationInstallSource,
@@ -37,12 +34,8 @@ import type { PipelineShareInstallPin } from '@canopy/protocol/pipelines';
 import type { ShareablePluginRef } from '@canopy/protocol/plugins';
 import { getShareablePluginRefKey } from '@canopy/protocol/plugins';
 import {
-  AUTOMATION_PIPELINE_LOCAL_CHANGES_MESSAGE,
-  buildApplyUpdateRequest,
-  buildInstallAutomationRequest,
   planAutomationPipelineUpdate,
   shareApprovedRunCondition,
-  sharedUpdateRollbackAction,
   type InstallSharedAutomationBindings,
 } from '@canopy/desktop-shared/lib/automation-install';
 import { automationActionUsesIfCommandOutput } from '@canopy/desktop-shared/lib/automation-sharing';
@@ -98,7 +91,6 @@ import {
   hashPipelineDocumentYaml,
   loadPipelineDocument,
   pipelineInfoToDocumentLocator,
-  serializePipelineDocument,
   type PipelineDocumentLocator,
 } from '@/lib/pipelineDocument';
 import {
@@ -694,9 +686,6 @@ function InstallSharedAutomationForm({
     pipelineRef?.source === 'unresolved' ||
     pipelineRef?.source === 'inline';
   const [pipelines, setPipelines] = useState<PipelineInfo[] | null>(null);
-  const [pipelineCatalogError, setPipelineCatalogError] = useState<
-    string | null
-  >(null);
   const [pipelinesLoading, setPipelinesLoading] =
     useState(needsPipelineCatalog);
 
@@ -708,34 +697,22 @@ function InstallSharedAutomationForm({
     const listPipelines = window.pipelines?.list?.bind(window.pipelines);
     if (!listPipelines) {
       setPipelines(null);
-      setPipelineCatalogError('The local workflow catalog is unavailable.');
       setPipelinesLoading(false);
       return undefined;
     }
     let cancelled = false;
     setPipelinesLoading(true);
-    setPipelineCatalogError(null);
     void listPipelines()
       .then((result) => {
         if (cancelled) return;
         if (!result.success) {
           setPipelines(null);
-          setPipelineCatalogError(
-            result.error ?? 'The local workflow catalog could not be read.',
-          );
           return;
         }
         setPipelines(result.data ?? []);
       })
-      .catch((catalogError: unknown) => {
-        if (!cancelled) {
-          setPipelines(null);
-          setPipelineCatalogError(
-            catalogError instanceof Error
-              ? catalogError.message
-              : 'The local workflow catalog could not be read.',
-          );
-        }
+      .catch(() => {
+        if (!cancelled) setPipelines(null);
       })
       .finally(() => {
         if (!cancelled) setPipelinesLoading(false);
@@ -1599,10 +1576,6 @@ function InstallSharedAutomationForm({
     const now = new Date().toISOString();
     setSubmitting(true);
     setError(null);
-    let createdAutomationId: string | null = null;
-    let createdPipelineId: string | null = null;
-    let overwrittenPipeline: PipelineData | null = null;
-    let updatedExistingActivity = false;
     try {
       const inventory =
         selectedTargetId || projectInputs.length > 0
@@ -1716,11 +1689,8 @@ function InstallSharedAutomationForm({
         });
         bindings.repoIds = settings.effectiveRepos.map((repo) => repo.id);
       }
-      // The bundled pipeline becomes a local `user` pipeline before the
-      // automation request is built — the pure mappers cannot touch the
-      // filesystem, so materializing it is the wizard's job. A recorded
-      // `bundledPipelineLocalId` is reused on update so an edit rewrites the
-      // same pipeline instead of orphaning it.
+      // Main saves the bundled workflow; a document that fails here never
+      // starts the install.
       if (pipelineRef?.source === 'inline') {
         const parsed = tryParseAndValidateYaml(pipelineRef.rawPipeline);
         if (!parsed.success) {
@@ -1729,72 +1699,7 @@ function InstallSharedAutomationForm({
           submitInFlightRef.current = false;
           return;
         }
-        const recordedId =
-          existingActivity?.installedFrom?.bundledPipelineLocalId;
-        if (recordedId !== undefined && pipelines === null) {
-          throw new Error(
-            pipelineCatalogError ??
-              'The local workflow catalog could not be read. Try again.',
-          );
-        }
-        const stillExists =
-          recordedId !== undefined &&
-          localPipelines.some((pipeline) => pipeline.id === recordedId);
-        if (stillExists && recordedId !== undefined) {
-          const existingPipeline = await loadPipelineDocument({
-            pipelineId: recordedId,
-            pipelineSource: 'user',
-          });
-          if (!existingPipeline.data) {
-            throw new Error(
-              existingPipeline.error ??
-                'The previous bundled workflow could not be read.',
-            );
-          }
-          const currentPipelineHash = await hashPipelineDocumentYaml(
-            existingPipeline.data.rawContent ??
-              serializePipelineDocument(existingPipeline.data.content),
-          );
-          const recordedPipelineHash =
-            existingActivity?.installedFrom?.bundledPipelineContentHash;
-          // New installs record the previous bundled hash. For an older local
-          // record without it, overwrite only when the local bytes already
-          // equal the incoming bytes; otherwise the update cannot distinguish
-          // a remote change from recipient edits and must preserve user work.
-          if (
-            currentPipelineHash === null ||
-            (recordedPipelineHash !== undefined
-              ? currentPipelineHash !== recordedPipelineHash
-              : currentPipelineHash !== pipelineRef.pipelineContentHash)
-          ) {
-            throw new Error(AUTOMATION_PIPELINE_LOCAL_CHANGES_MESSAGE);
-          }
-          overwrittenPipeline = existingPipeline.data;
-        }
-        const saved = await window.pipelines.save({
-          ...(stillExists && recordedId !== undefined
-            ? { id: recordedId }
-            : {}),
-          name: pipelineRef.name ?? parsed.pipeline.name,
-          description: parsed.pipeline.description ?? '',
-          icon: parsed.pipeline.icon ?? '',
-          content: parsed.pipeline,
-          rawContent: pipelineRef.rawPipeline,
-        });
-        if (!saved.success || !saved.data) {
-          setError(saved.error ?? 'The bundled workflow could not be saved.');
-          setSubmitting(false);
-          submitInFlightRef.current = false;
-          return;
-        }
-        if (!stillExists) createdPipelineId = saved.data.id;
-        bindings.bundledPipelineLocalId = saved.data.id;
       }
-      // Provenance is the key `findInstalledAutomationByOrigin` reads:
-      // `installedFrom.remoteId` holds a public-share id or a curated catalog
-      // key here, each a different namespace from a team-share id, so without
-      // `sourceKind` neither surface can recognize its own install.
-      const origin = source === 'shared' ? undefined : { sourceKind: source };
       const config =
         'modelConfig' in detail.automation.action
           ? detail.automation.action.modelConfig
@@ -1809,192 +1714,51 @@ function InstallSharedAutomationForm({
           (local, detail) => automationAgentPluginsMatch(local, detail, rows),
         );
       }
-      let response: Awaited<ReturnType<typeof window.api.automations.create>>;
-      if (existingActivity) {
-        const built = buildApplyUpdateRequest(
-          detail,
-          existingActivity,
-          bindings,
-          now,
-          origin,
-        );
-        if (!built.ok) {
-          throw new Error(built.error);
+      // CAN-8147: main saves the bundled workflow, the schedule and its
+      // capability package, and turns a fresh copy on once everything it
+      // needs is in place, as one step. A failed step puts all of it back,
+      // history included.
+      const installed = await window.api.automations.installShared({
+        share: {
+          id: detail.id,
+          contentHash: detail.contentHash,
+          automation: detail.automation,
+        },
+        bindings,
+        installedAt: now,
+        source,
+        ...(existingActivity
+          ? { existingAutomationId: existingActivity.id }
+          : {}),
+        ...(leaveDisabled ? { leaveDisabled: true } : {}),
+      });
+      if (!installed.ok) {
+        let errorMessage = installed.error;
+        if (installed.enableRefused) {
+          const refusal = installed.error.trim();
+          errorMessage =
+            refusal.length === 0
+              ? ENABLE_FAILED_MESSAGE
+              : `${/[.!?]$/.test(refusal) ? refusal : `${refusal}.`} ${ENABLE_REFUSED_SUFFIX}`;
         }
-        response = await window.api.automations.update(built.request);
-      } else {
-        const built = buildInstallAutomationRequest(
-          detail,
-          bindings,
-          now,
-          origin,
-        );
-        if (!built.ok) {
-          throw new Error(built.error);
+        errorMessage = modelPresetErrorMessage(errorMessage);
+        for (const failure of installed.rollbackFailures ?? []) {
+          errorMessage =
+            failure.part === 'workflow'
+              ? `${errorMessage} The previous bundled workflow could not be restored: ${failure.message}`
+              : `${errorMessage} The previous ${ITEM_NOUN} could not be restored: ${failure.message}`;
         }
-        response = await window.api.automations.create(built.request);
-        if (response.ok && response.activity) {
-          createdAutomationId = response.activity.id;
-        }
+        setError(errorMessage);
+        submitInFlightRef.current = false;
+        return;
       }
-      if (!response.ok) {
-        throw new Error(response.error);
-      }
-      updatedExistingActivity = existingActivity !== undefined;
-      // Materialize the packaged capabilities against the local copy that was
-      // just created. Verification failure must leave the user with a visible
-      // error rather than an automation that silently falls back to whatever
-      // happens to be installed locally.
-      const localAutomationId = response.activity?.id;
-      const installPackage =
-        window.api.automations.installCapabilityPackage?.bind(
-          window.api.automations,
-        );
-      if (capabilityPackage && (!localAutomationId || !installPackage)) {
-        throw new Error(
-          'The capability package could not be installed. Try again.',
-        );
-      }
-      if (capabilityPackage && localAutomationId && installPackage) {
-        const localContentHash =
-          pipelineRef?.source === 'inline' || pipelineRef?.source === 'packaged'
-            ? pipelineRef.pipelineContentHash
-            : response.activity
-              ? await hashPipelineDocumentYaml(
-                  JSON.stringify({
-                    name: response.activity.name,
-                    action: response.activity.action,
-                  }),
-                )
-              : null;
-        if (localContentHash === null) {
-          throw new Error(
-            'The capability package could not be installed. Try again.',
-          );
-        }
-        await installPackage({
-          remoteId: detail.id,
-          localAutomationId,
-          packageRef: capabilityPackage,
-          localContentHash,
-          ...(source !== 'shared' ? { source } : {}),
-          ...(publicShare ? { publicShare: true } : {}),
-        });
-      } else if (
-        existingActivity?.installedFrom?.capabilityPackage !== undefined
-      ) {
-        if (!localAutomationId || !installPackage) {
-          throw new Error(
-            'The capability package could not be removed. Try again.',
-          );
-        }
-        await installPackage({ localAutomationId, remove: true });
-      }
-      // Turn a fresh copy on only after everything it needs is in place, so
-      // a schedule can never fire against a half-installed automation. A
-      // failure here rolls the new copy back like any other install error.
-      if (!existingActivity && localAutomationId && !leaveDisabled) {
-        const enabled = await window.api.automations.update({
-          id: localAutomationId,
-          enabled: true,
-        });
-        if (!enabled.ok) {
-          const refusal = enabled.error.trim();
-          if (refusal.length === 0) {
-            throw new Error(ENABLE_FAILED_MESSAGE);
-          }
-          const sentence = /[.!?]$/.test(refusal) ? refusal : `${refusal}.`;
-          throw new Error(`${sentence} ${ENABLE_REFUSED_SUFFIX}`);
-        }
-      }
-      onDone(
-        localAutomationId ?? existingActivity?.id,
-        existingActivity ? 'updated' : 'installed',
-      );
+      onDone(installed.automationId, installed.outcome);
       onClose();
     } catch (err: unknown) {
-      let errorMessage =
+      const errorMessage =
         err instanceof Error
           ? modelPresetErrorMessage(err.message)
           : 'Installation failed.';
-      if (createdPipelineId) {
-        await window.pipelines.delete(createdPipelineId).catch(() => undefined);
-      } else if (overwrittenPipeline) {
-        try {
-          const restored = await window.pipelines.save({
-            id: overwrittenPipeline.info.id,
-            name: overwrittenPipeline.info.name,
-            description: overwrittenPipeline.info.description,
-            icon: overwrittenPipeline.info.icon,
-            content: overwrittenPipeline.content,
-            ...(overwrittenPipeline.rawContent !== undefined
-              ? { rawContent: overwrittenPipeline.rawContent }
-              : {}),
-          });
-          if (!restored.success) {
-            throw new Error(
-              restored.error ?? 'The previous bundled workflow was not saved.',
-            );
-          }
-        } catch (rollbackError: unknown) {
-          const rollbackMessage =
-            rollbackError instanceof Error
-              ? rollbackError.message
-              : 'Unknown rollback error.';
-          errorMessage = `${errorMessage} The previous bundled workflow could not be restored: ${rollbackMessage}`;
-        }
-      }
-      if (createdAutomationId) {
-        await window.api.automations
-          .delete({ id: createdAutomationId })
-          .catch(() => undefined);
-      } else if (updatedExistingActivity && existingActivity) {
-        try {
-          const rollbackResponse = await window.api.automations.update({
-            id: existingActivity.id,
-            name: existingActivity.name,
-            schedule: existingActivity.schedule,
-            action: sharedUpdateRollbackAction(existingActivity),
-            enabled: existingActivity.enabled,
-            // An approved gate replaced the local one, or a dropped shared
-            // gate cleared it, so restore it; an empty string clears a gate
-            // the copy never had.
-            ...(existingActivity.ifCommand !== undefined ||
-            bindings.approvedRunCondition !== undefined
-              ? { ifCommand: existingActivity.ifCommand ?? '' }
-              : {}),
-            // The update replaced the declaration, so restore it too.
-            ...(existingActivity.targetRequirement !== undefined ||
-            detail.automation.targetRequirement !== undefined
-              ? {
-                  targetRequirement: existingActivity.targetRequirement ?? null,
-                }
-              : {}),
-            installedFrom: existingActivity.installedFrom,
-          });
-          if (!rollbackResponse.ok) {
-            throw new Error(rollbackResponse.error);
-          }
-          // Main lands a binding-changing shared update disabled, including
-          // this restore; re-enable through the ordinary validated path.
-          if (
-            existingActivity.enabled &&
-            rollbackResponse.activity?.enabled === false
-          ) {
-            const reenabled = await window.api.automations.update({
-              id: existingActivity.id,
-              enabled: true,
-            });
-            if (!reenabled.ok) throw new Error(reenabled.error);
-          }
-        } catch (rollbackError: unknown) {
-          const rollbackMessage =
-            rollbackError instanceof Error
-              ? rollbackError.message
-              : 'Unknown rollback error.';
-          errorMessage = `${errorMessage} The previous ${ITEM_NOUN} could not be restored: ${rollbackMessage}`;
-        }
-      }
       setError(errorMessage);
       submitInFlightRef.current = false;
     } finally {

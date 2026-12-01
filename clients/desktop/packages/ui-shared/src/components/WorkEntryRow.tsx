@@ -61,6 +61,7 @@ import {
   PinIcon,
   ShareIcon,
   TrashIcon,
+  type AppIcon,
 } from '../icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import {
@@ -181,6 +182,14 @@ export interface WorkEntryRowProps {
   testId: string;
   /** The Work Entry id, forwarded as `data-standalone-chat-id`. */
   entryId: string;
+  /** Identity glyph shown in place of the leading status or done mark. */
+  leadingGlyph?: ReactNode;
+  /**
+   * `false`: a selected row stays selected (`aria-current`) but is not the
+   * sticky selected-item pin's flow row. For rows outside the workspace
+   * lists, such as the Bots section, so the active chat keeps its pin.
+   */
+  stickySelection?: boolean;
   /** `'done'` shows the leading checkmark and suppresses trailing status. */
   status?: WorkEntryRowStatus;
   /**
@@ -285,6 +294,12 @@ export interface WorkEntryRowProps {
    */
   archiveDisabledReason?: string;
   /**
+   * Names the compact `onArchive` button for a row whose second hover action
+   * is not an archive, such as a Bot's Hide from sidebar, which hides the row
+   * only. Unset, the button is Archive with the archive box.
+   */
+  archiveAction?: WorkEntryRowCompactAction;
+  /**
    * The rows of the entry's menu, shown in the shared menu surface under the
    * ••• button or at a right-click. Supplying this (or `renderMenu`) shows
    * the ••• button and enables the context menu.
@@ -357,6 +372,8 @@ function WorkEntryRowImpl({
   title,
   testId,
   entryId,
+  leadingGlyph,
+  stickySelection = true,
   status = 'active',
   statusPlacement = 'trailing',
   selected = false,
@@ -385,6 +402,7 @@ function WorkEntryRowImpl({
   onTogglePin,
   onArchive,
   archiveDisabledReason,
+  archiveAction,
   renderMenuItems,
   renderMenu,
   menuLabel,
@@ -407,7 +425,8 @@ function WorkEntryRowImpl({
   });
   const showWorking = !isDone && working;
   const shownBackgroundTasks = isDone || working ? 0 : backgroundTasks;
-  const statusLeads = statusPlacement === 'leading';
+  const statusLeads =
+    leadingGlyph === undefined && statusPlacement === 'leading';
   // The leading placement shows live state on finished entries too, as
   // focused worktree rows do: question > running turn > unread > background
   // > idle. Background ranks below unread: a long-running server would
@@ -640,7 +659,9 @@ function WorkEntryRowImpl({
       aria-pressed={multiSelect?.selectMode ? multiSelected : undefined}
       data-testid={testIdFor('')}
       data-standalone-chat-id={isPinnedCopy ? undefined : entryId}
-      data-sidebar-selected-item={selected && !isPinnedCopy ? '' : undefined}
+      data-sidebar-selected-item={
+        selected && !isPinnedCopy && stickySelection ? '' : undefined
+      }
       aria-current={selected && !isPinnedCopy ? 'page' : undefined}
       data-sidebar-selected-pin-disabled={disableSelectedPin ? '' : undefined}
       data-sidebar-selected-pin-seat={selectedPinSeat}
@@ -707,6 +728,7 @@ function WorkEntryRowImpl({
           done={isDone && !statusLeads}
           status={leadingStatus}
           backgroundTasks={backgroundTasks}
+          leadingGlyph={leadingGlyph}
           testIdFor={testIdFor}
           onDotActivate={showUnreadPreview}
           onDotBlur={hideUnreadPreview}
@@ -799,6 +821,7 @@ function WorkEntryRowImpl({
           onTogglePin={onTogglePin}
           onArchive={onArchive}
           archiveDisabledReason={archiveDisabledReason}
+          archiveAction={archiveAction}
           menuButtonRef={hasMenu ? menuButtonRef : undefined}
           menuOpen={menuOpen}
           onToggleMenu={toggleMenuFromButton}
@@ -908,6 +931,7 @@ type WorkEntryRowLeadingStatus =
 
 interface WorkEntryRowLeadingSlotProps {
   done: boolean;
+  leadingGlyph?: ReactNode;
   /** The leading status indicator, or null for the trailing placement. */
   status: WorkEntryRowLeadingStatus | null;
   backgroundTasks: number;
@@ -934,6 +958,7 @@ function WorkEntryRowLeadingSlot({
   done,
   status,
   backgroundTasks,
+  leadingGlyph,
   testIdFor,
   onDotActivate,
   onDotBlur,
@@ -996,23 +1021,34 @@ function WorkEntryRowLeadingSlot({
       aria-hidden={done || label !== null ? undefined : 'true'}
       data-testid={testIdFor('-leading-slot')}
     >
-      {/* Background work has no preview, so a tooltip names its count. */}
-      {status === 'background' && label !== null ? (
-        <Tooltip label={label}>{indicator}</Tooltip>
+      {leadingGlyph !== undefined ? (
+        <span
+          className="inline-flex h-5 w-5 shrink-0 items-center justify-center"
+          data-testid={testIdFor('-leading-glyph')}
+        >
+          {leadingGlyph}
+        </span>
       ) : (
-        indicator
-      )}
-      {done && (
-        <Tooltip label="Done">
-          <span
-            className="inline-flex h-4 w-4 items-center justify-center"
-            role="img"
-            aria-label="Done"
-            data-testid={testIdFor('-done')}
-          >
-            <StatusGlyph state="done" />
-          </span>
-        </Tooltip>
+        <>
+          {/* Background work has no preview, so a tooltip names its count. */}
+          {status === 'background' && label !== null ? (
+            <Tooltip label={label}>{indicator}</Tooltip>
+          ) : (
+            indicator
+          )}
+          {done && (
+            <Tooltip label="Done">
+              <span
+                className="inline-flex h-4 w-4 items-center justify-center"
+                role="img"
+                aria-label="Done"
+                data-testid={testIdFor('-done')}
+              >
+                <StatusGlyph state="done" />
+              </span>
+            </Tooltip>
+          )}
+        </>
       )}
     </span>
   );
@@ -1191,6 +1227,20 @@ function WorkEntryRowActions({
   );
 }
 
+/** The label, icon and automation suffix of a compact hover action. */
+export interface WorkEntryRowCompactAction {
+  readonly label: string;
+  readonly icon: AppIcon;
+  /** Appended to the row's automation id, as `-archive-button` is. */
+  readonly testIdSuffix: string;
+}
+
+const ARCHIVE_ACTION: WorkEntryRowCompactAction = {
+  label: 'Archive',
+  icon: ArchiveBoxIcon,
+  testIdSuffix: '-archive-button',
+};
+
 interface WorkEntryRowCompactActionsProps {
   /** The auto-delete badge holds the row's end; sit left of it. */
   besideBadge?: boolean;
@@ -1198,6 +1248,7 @@ interface WorkEntryRowCompactActionsProps {
   onTogglePin?: (pinned: boolean) => void;
   onArchive?: () => void;
   archiveDisabledReason?: string;
+  archiveAction?: WorkEntryRowCompactAction;
   /** The ••• button's ref; omitted when the row has no menu. */
   menuButtonRef?: RefObject<HTMLButtonElement | null>;
   menuOpen: boolean;
@@ -1218,6 +1269,7 @@ function WorkEntryRowCompactActions({
   onTogglePin,
   onArchive,
   archiveDisabledReason,
+  archiveAction = ARCHIVE_ACTION,
   menuButtonRef,
   menuOpen,
   onToggleMenu,
@@ -1254,7 +1306,7 @@ function WorkEntryRowCompactActions({
       )}
       {onArchive ? (
         <RailIconButton
-          icon={ArchiveBoxIcon}
+          icon={archiveAction.icon}
           tone="neutral"
           hoverSurface
           revealOnItemHover
@@ -1264,9 +1316,9 @@ function WorkEntryRowCompactActions({
             onArchive();
           }}
           disabled={archiveDisabledReason !== undefined}
-          aria-label="Archive"
-          tooltipLabel={archiveDisabledReason ?? 'Archive'}
-          data-testid={testIdFor('-archive-button')}
+          aria-label={archiveAction.label}
+          tooltipLabel={archiveDisabledReason ?? archiveAction.label}
+          data-testid={testIdFor(archiveAction.testIdSuffix)}
         />
       ) : (
         slot

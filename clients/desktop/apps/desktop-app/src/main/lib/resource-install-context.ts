@@ -8,8 +8,10 @@ import {
 import { readCanopyCloudAccountWithStatus } from './canopy-cloud-account-store';
 import { createResourceInstallReceiptsStore } from './resource-install-receipts';
 import {
+  assertResourceAccountSnapshot,
   assertResourceContext,
   assertResourceContextForContext,
+  resourceAccountSnapshot,
   resourceContextEnabled,
 } from './resource-context';
 
@@ -26,6 +28,19 @@ async function accountId(): Promise<string | undefined> {
 }
 
 export type InstalledResourceOrigin = 'local' | 'personal' | 'excluded';
+export type InstalledResourceBinding = 'local' | 'installed';
+
+export async function classifyInstalledResourceBinding(
+  family: Family,
+  localId: string,
+): Promise<InstalledResourceBinding> {
+  if (!resourceContextEnabled()) return 'local';
+  const id = await accountId();
+  const binding = await createResourceInstallReceiptsStore(
+    id ?? 'signed-out',
+  ).findLocal(family, localId);
+  return binding ? 'installed' : 'local';
+}
 
 /** Classify a local resource for the context-independent Personal sync view. */
 export async function classifyInstalledResourceOrigin(
@@ -41,13 +56,21 @@ export async function classifyInstalledResourceOrigin(
     id ?? 'signed-out',
   ).findLocal(family, localId);
   if (!binding) return 'local';
-  const decision = decideResourceContext({
-    resource: { owner: { type: 'system' }, provenance: binding.receipt },
-    invocation: {
-      mode: 'background',
-      context: PERSONAL_WORKSPACE_CONTEXT,
+  const publicCollection =
+    binding.receipt.sourceKind === 'public-share' && family === 'collections';
+  if (!publicCollection && (!id || binding.accountId !== id)) return 'excluded';
+  const decision = decideResourceContext(
+    {
+      resource: { owner: { type: 'system' }, provenance: binding.receipt },
+      invocation: {
+        mode: 'background',
+        context: PERSONAL_WORKSPACE_CONTEXT,
+      },
     },
-  });
+    {
+      personalOrganizationId: account.entry?.personalOrganizationId ?? null,
+    },
+  );
   return decision.allow ? 'personal' : 'excluded';
 }
 
@@ -61,8 +84,8 @@ export async function assertInstalledResourceContext(
   localId: string,
   fetch: (id: string) => Promise<Detail>,
   context?: WorkspaceContext,
-): Promise<void> {
-  if (!resourceContextEnabled()) return;
+): Promise<InstalledResourceBinding> {
+  if (!resourceContextEnabled()) return 'local';
   const assertContext = (
     resource: Parameters<typeof assertResourceContext>[0],
   ): Promise<void> =>
@@ -77,7 +100,7 @@ export async function assertInstalledResourceContext(
     await assertContext({
       owner: { type: 'user', id: 'local', name: null },
     });
-    return;
+    return 'local';
   }
   // A Public share is readable by anyone, so its install is not tied to the
   // account, if any, that was signed in when it was made.
@@ -107,6 +130,7 @@ export async function assertInstalledResourceContext(
     owner: detail.owner,
     provenance: binding.receipt,
   });
+  return 'installed';
 }
 
 /**
@@ -116,29 +140,41 @@ export async function assertInstalledResourceContext(
  */
 export async function assertLocalCollectionManagementContext(
   localId: string,
-): Promise<void> {
-  if (!resourceContextEnabled()) return;
+  context?: WorkspaceContext,
+): Promise<InstalledResourceBinding> {
+  if (!resourceContextEnabled()) return 'local';
+  const assertContext = (
+    resource: Parameters<typeof assertResourceContext>[0],
+  ): Promise<void> =>
+    context === undefined
+      ? assertResourceContext(resource)
+      : assertResourceContextForContext(resource, context);
   const id = await accountId();
   const binding = await createResourceInstallReceiptsStore(
     id ?? 'signed-out',
   ).findLocal('collections', localId);
   if (!binding) {
-    await assertResourceContext({
+    await assertContext({
       owner: { type: 'user', id: 'local', name: null },
     });
-    return;
+    return 'local';
   }
   const publicShare = binding.receipt.sourceKind === 'public-share';
   if (!publicShare && (!id || binding.accountId !== id))
     throw new Error('Resource unavailable (access-removed)');
-  const context = binding.receipt.ownerContext;
-  await assertResourceContext({
+  const receiptContext = binding.receipt.ownerContext;
+  await assertContext({
     owner:
-      context.kind === 'organization'
-        ? { type: 'organization', id: context.organizationId, name: null }
+      receiptContext.kind === 'organization'
+        ? {
+            type: 'organization',
+            id: receiptContext.organizationId,
+            name: null,
+          }
         : { type: 'user', id: id ?? 'local', name: null },
     provenance: binding.receipt,
   });
+  return 'installed';
 }
 
 /**
@@ -169,10 +205,23 @@ export async function recordResourceInstall(
   detail: Detail,
   localResourceIds: string[],
   sourceKind?: 'public-share',
+  context?: WorkspaceContext,
+  validateRequest?: () => Promise<void>,
 ): Promise<void> {
   if (!resourceContextEnabled()) return;
-  await assertResourceContext({ owner: detail.owner });
+  const accountSnapshot = await resourceAccountSnapshot();
+  const validateScope = (): Promise<void> =>
+    context === undefined
+      ? assertResourceContext({ owner: detail.owner })
+      : assertResourceContextForContext({ owner: detail.owner }, context);
+  const validateCurrent = async (): Promise<void> => {
+    await assertResourceAccountSnapshot(accountSnapshot);
+    await validateScope();
+    await validateRequest?.();
+  };
+  await validateScope();
   const id = await accountId();
+  await assertResourceAccountSnapshot(accountSnapshot);
   // Only a Public share may be recorded with no account signed in.
   if (!id && sourceKind !== 'public-share')
     throw new Error('Resource unavailable (access-removed)');
@@ -192,7 +241,10 @@ export async function recordResourceInstall(
     hash: detail.contentHash,
     authorizedAt: new Date().toISOString(),
   };
-  await createResourceInstallReceiptsStore(id ?? 'signed-out').record(receipt);
+  await createResourceInstallReceiptsStore(id ?? 'signed-out').record(
+    receipt,
+    validateCurrent,
+  );
 }
 
 export async function assertInstalledResourceShare(

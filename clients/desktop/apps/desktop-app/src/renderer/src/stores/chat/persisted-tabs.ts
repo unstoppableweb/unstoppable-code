@@ -104,6 +104,13 @@ export function toPersistedMessage(msg: ChatMessage): PersistedChatMessage {
     ...(msg.hidden ? { hidden: true } : {}),
     // A prompt deleted from a cloud chat's queue reads Cancelled (CAN-6689).
     ...(msg.cancelled ? { cancelled: true } : {}),
+    // A Bot's `[SILENCE]` reply keeps its quiet note after a reload (BOTS-05).
+    ...(msg.silent === true
+      ? {
+          silent: true,
+          ...(msg.silentInput ? { silentInput: msg.silentInput } : {}),
+        }
+      : {}),
     blocks: msg.blocks,
     timestamp: msg.timestamp,
     ...(msg.parentToolUseId ? { parentToolUseId: msg.parentToolUseId } : {}),
@@ -208,6 +215,7 @@ export function toPersistedTab(tab: ChatTab): PersistedChatTab {
     // the model (and the billing framework) the user deliberately picked.
     ...(tab.modelExplicitlyChosen ? { modelExplicitlyChosen: true } : {}),
     ...(tab.billingExplicitlyChosen ? { billingExplicitlyChosen: true } : {}),
+    ...(tab.thinkingLevelExplicit ? { thinkingLevelExplicit: true } : {}),
     ...(tab.defaultStampModel
       ? { defaultStampModel: tab.defaultStampModel }
       : {}),
@@ -652,6 +660,9 @@ export function fromPersistedTab(
       ? { fileDiffContext: pt.fileDiffContext }
       : {}),
     ...(pt.pinned ? { pinned: true } : {}),
+    // Read-only mirror of a Bot's Primary (main owns it; `toPersistedTab`
+    // never writes it back). The continue gate reads it for the handoff.
+    ...(pt.role === 'primary' ? { role: pt.role } : {}),
     ...(pt.customTitle ? { customTitle: pt.customTitle } : {}),
     ...(pt.automaticTitleState === 'pending' ||
     pt.automaticTitleState === 'closed'
@@ -702,6 +713,7 @@ export function fromPersistedTab(
     ...(pt.interruptedTurns ? { interruptedTurns: pt.interruptedTurns } : {}),
     ...(pt.modelExplicitlyChosen ? { modelExplicitlyChosen: true } : {}),
     ...(pt.billingExplicitlyChosen ? { billingExplicitlyChosen: true } : {}),
+    ...(pt.thinkingLevelExplicit ? { thinkingLevelExplicit: true } : {}),
     ...(hydratedDefaultStampModel
       ? { defaultStampModel: hydratedDefaultStampModel }
       : {}),
@@ -713,6 +725,11 @@ export function fromPersistedTab(
     ...(pt.unread === true ? { unread: true } : {}),
     ...(pt.unread === true && pt.unreadMarkedManually === true
       ? { unreadMarkedManually: true }
+      : {}),
+    // Read-only mirror of main's marker (CAN-7866): a paired chat's
+    // acknowledgement names it; `toPersistedTab` never writes it back.
+    ...(pt.markerRevision !== undefined
+      ? { markerRevision: pt.markerRevision }
       : {}),
     ...(pt.pendingPlanExit ? { pendingPlanExit: pt.pendingPlanExit } : {}),
     ...(pt.pendingPlanExitRequestId

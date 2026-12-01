@@ -1,4 +1,8 @@
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import {
+  BOT_PRIMARY_SCOPE_ID,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
 import { resolveCoworkFolderMissing } from '@/lib/ipc-cowork-folder';
 import { create } from 'zustand';
 import type { SidebarItemGroupCreationOptions } from '@canopy/protocol/sidebar';
@@ -397,8 +401,14 @@ interface StandaloneChatState {
    * workspace configuration (no `chatProject.list`), lists Work Entries
    * (lazily creating/reusing the first empty entry), and selects the most
    * recent entry through the standard chatStore worktree selection.
+   * `openPrimary` lands a custom Bot on its Primary scope, also when that
+   * Bot is already shown on a Task (BOTS-09: its sidebar row, Bots list
+   * Open and ⌘K open the Primary chat); the default Bot ignores it.
    */
-  initializeScoped: (workspaceId: string) => Promise<void>;
+  initializeScoped: (
+    workspaceId: string,
+    options?: { readonly openPrimary?: boolean },
+  ) => Promise<void>;
   /** Refresh scoped App Advisor defaults after a preference broadcast. */
   applyScopedPreferences: (preferences: PreferencesData) => void;
   loadChatProjects: () => Promise<void>;
@@ -717,6 +727,11 @@ export function getSidebarProjectEntries(
 }
 
 let switchChatProjectRequestId = 0;
+/**
+ * The entry each scoped workspace last showed, so the Bot renderer returns
+ * to it when a Bot is opened again (BOTS-09).
+ */
+const scopedActiveEntryByWorkspace = new Map<string, string>();
 let coworkDestinationRequestId = 0;
 
 /** Increments on every cowork destination request, so a caller can detect a newer selection. */
@@ -774,13 +789,43 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
     sidebarEntriesByProject: {},
     legacyArchivedByProject: {},
 
-    initializeScoped: async (workspaceId: string): Promise<void> => {
+    initializeScoped: async (workspaceId, options = {}): Promise<void> => {
+      const customBot =
+        workspaceId !== APP_ADVISOR_PROJECT_ID && isBotProjectId(workspaceId);
+      const openPrimary = customBot && options.openPrimary === true;
       if (get().initialized && get().scopedWorkspaceId === workspaceId) {
+        // The Bot is already shown: opening it again returns to its Primary
+        // chat from a Task, which nothing else in the page leads back to.
+        if (openPrimary && get().activeWorkEntryId !== BOT_PRIMARY_SCOPE_ID)
+          await get().selectWorkEntry(BOT_PRIMARY_SCOPE_ID);
         return;
       }
 
       // 1. Pin the scope + active workspace before any await so every other
-      // action observes scoped mode from the first microtask.
+      // action observes scoped mode from the first microtask. The Bot
+      // renderer re-scopes in place to switch Bots (BOTS-09): it remembers
+      // the entry the previous Bot showed and drops that Bot's entry list,
+      // so nothing renders one Bot's entry under another Bot's project.
+      const previous = get();
+      if (
+        previous.scopedWorkspaceId !== null &&
+        previous.scopedWorkspaceId !== workspaceId
+      ) {
+        if (previous.activeWorkEntryId !== null)
+          scopedActiveEntryByWorkspace.set(
+            previous.scopedWorkspaceId,
+            previous.activeWorkEntryId,
+          );
+        set({
+          initialized: false,
+          workEntries: [],
+          activeWorkEntryId: null,
+          loadingWorkEntryId: null,
+          archiveOverlayChatId: null,
+          activeSummary: null,
+          activeArchiveData: null,
+        });
+      }
       set({
         scopedWorkspaceId: workspaceId,
         activeChatProjectId: workspaceId,
@@ -823,12 +868,24 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       set({ chatProjects: [synthesized], chatProjectsLoaded: true });
 
       // 4. List Work Entries, lazily creating/reusing the first empty entry.
+      // A custom Bot opens on its Primary chat, in its Bot-level Primary
+      // scope, which is never a Work Entry (D15); it creates no entry here.
       const listResponse = await window.api.workEntries.list({
         projectId: workspaceId,
       });
       if (get().scopedWorkspaceId !== workspaceId) return;
       let entries = listResponse.entries;
-      let entryId = entries[0]?.id ?? null;
+      const remembered = openPrimary
+        ? BOT_PRIMARY_SCOPE_ID
+        : scopedActiveEntryByWorkspace.get(workspaceId);
+      let entryId: string | null =
+        remembered !== undefined &&
+        (entries.some((entry) => entry.id === remembered) ||
+          (customBot && remembered === BOT_PRIMARY_SCOPE_ID))
+          ? remembered
+          : customBot
+            ? BOT_PRIMARY_SCOPE_ID
+            : (entries[0]?.id ?? null);
       if (entryId === null) {
         const created = await window.api.workEntries.create({
           projectId: workspaceId,
@@ -2114,6 +2171,13 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       const next = get().workEntries.find((entry) => entry.id !== entryId);
       if (next) {
         await get().selectWorkEntry(next.id);
+      } else if (
+        projectId !== APP_ADVISOR_PROJECT_ID &&
+        isBotProjectId(projectId)
+      ) {
+        // A custom Bot returns to its Primary chat, which is never a Work
+        // Entry (D15), instead of getting a new empty entry (BOTS-09).
+        await get().selectWorkEntry(BOT_PRIMARY_SCOPE_ID);
       } else {
         await get().createWorkEntry();
       }

@@ -44,6 +44,13 @@ export interface ExistingShareFacts {
   } | null;
   /** The share's current link, shown as Copy link. */
   readonly link?: ShareDialogLink | null;
+  /** When the shared copy was last published, for its version line. */
+  readonly updatedAt?: string;
+  /**
+   * The local resource differs from the shared copy (`true`), matches it
+   * (`false`), or the host can't tell (absent).
+   */
+  readonly unpublishedChanges?: boolean;
 }
 
 /**
@@ -128,6 +135,10 @@ export function deriveExistingShare(
           ),
         }
       : {}),
+    ...(facts.updatedAt ? { publishedAt: facts.updatedAt } : {}),
+    ...(facts.unpublishedChanges === undefined
+      ? {}
+      : { unpublishedChanges: facts.unpublishedChanges }),
     ...(link ? { link } : {}),
   };
 }

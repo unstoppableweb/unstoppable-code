@@ -584,27 +584,7 @@ export function accountMcpCatalogKeyForUrl(
     : undefined;
 }
 
-// ---------------------------------------------------------------------------
-// Identity kinds for shared connections (CAN-6250; spec FR-3.2). A connection
-// an organization holds acts for everyone on its projects, so it uses the
-// service's bot identity where one exists. Kept in code, not on
-// `curated_mcp_servers`, which is published to Datastream.
-// ---------------------------------------------------------------------------
-
-/** Who a shared connection acts as: the service's bot, or whoever signed in. */
-export type SharedConnectionIdentityKind = 'bot' | 'user';
-
-/** Servers that offer a bot identity, and use only it when shared. */
-const SHARED_BOT_SERVER_KEYS: ReadonlySet<string> = new Set(['slack']);
-
-/**
- * The identity a shared connection to `serverKey` uses: the bot where the
- * service offers one (and then a personal sign-in is never offered for
- * shared use), else the sign-in of the person who connects it, with the
- * "acts as you" warning.
- */
-export function sharedConnectionIdentityKind(
-  serverKey: string,
-): SharedConnectionIdentityKind {
-  return SHARED_BOT_SERVER_KEYS.has(serverKey) ? 'bot' : 'user';
+/** Slack connections belong to the person who signs in. */
+export function isOrganizationShareableMcpServer(serverKey: string): boolean {
+  return serverKey !== 'slack';
 }

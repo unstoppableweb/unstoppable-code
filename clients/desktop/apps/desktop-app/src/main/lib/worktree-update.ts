@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { decodeW5WorktreeUpdateOutcome } from '@canopy/core-runtime/node/w5/worktree-outcome';
+import { readWorktreeRowIdentity } from '@canopy/core-runtime/node/w5/worktree-identity';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
+  decodeW5WorktreeUpdateOutcome,
+  type W5WorktreeOutcome,
+  type W5WorktreeUpdateOutcome,
+} from '@canopy/core-runtime/node/w5/worktree-outcome';
 import { w5RecordReadPaths } from './paths';
 import { withW5Commit } from './w5-commit-log-file-store';
 import {
@@ -92,6 +98,80 @@ export interface WorktreeUpdateOutcome {
    * can still have moved it.
    */
   changed: boolean;
+}
+
+/** The durable W5 projection of a live row. */
+export function w5WorktreeOutcomeFromRow(row: WorktreeData): W5WorktreeOutcome {
+  return {
+    id: row.uuid,
+    displayName: row.displayName,
+    ...(row.storageKey === undefined ? {} : { storageKey: row.storageKey }),
+    branchName: row.branchName,
+    createdAt: row.createdAt,
+    ...(row.label === undefined ? {} : { label: row.label }),
+    ...(row.hidden === undefined ? {} : { hidden: row.hidden }),
+    ...(row.pinned === undefined ? {} : { pinned: row.pinned }),
+    ...(row.branchGroupingOverride === undefined
+      ? {}
+      : { branchGroupingOverride: row.branchGroupingOverride }),
+    ...(row.branchGroupingParentWorktreeId === undefined
+      ? {}
+      : { branchGroupingParentWorktreeId: row.branchGroupingParentWorktreeId }),
+    ...(row.trackedBaseBranch === undefined
+      ? {}
+      : { trackedBaseBranch: row.trackedBaseBranch }),
+    ...(row.trackedRepoBaseBranches === undefined
+      ? {}
+      : { trackedRepoBaseBranches: row.trackedRepoBaseBranches }),
+    ...(row.includedRepoIds === undefined
+      ? {}
+      : { includedRepoIds: row.includedRepoIds }),
+    ...(row.setupPhase === undefined ? {} : { setupPhase: row.setupPhase }),
+  };
+}
+
+/** Projects a stored W5 row outcome into the current desktop row shape. */
+export function worktreeDataFromW5Outcome(
+  workspaceId: string,
+  outcome: W5WorktreeOutcome,
+): WorktreeData {
+  const { id, displayName, storageKey, ...rest } = outcome;
+  if (displayName !== undefined) {
+    return {
+      ...rest,
+      uuid: id,
+      displayName,
+      ...(storageKey === undefined ? {} : { storageKey }),
+    };
+  }
+  // A listed row keeps its own UUID, which a restore may have carried over.
+  const listed = worktreeIdForSavedReference(workspaceId, id);
+  const identity = readWorktreeRowIdentity(workspaceId, 1, {
+    id,
+    createdAt: outcome.createdAt,
+    ...(listed === id ? {} : { uuid: listed }),
+  });
+  if (identity === null)
+    throw new Error(
+      'Could not resolve the worktree identity in a saved outcome.',
+    );
+  return { ...rest, ...identity };
+}
+
+/**
+ * The row a metadata command returns. An unkeyed call returns the live row it
+ * wrote, as before UUID IDs; a keyed one returns its saved outcome's row, the
+ * same on a replay.
+ */
+export function returnedWorktreeRow(
+  workspaceId: string,
+  saved: W5WorktreeOutcome,
+  live: WorktreeData | undefined,
+  idempotencyKey: string | undefined,
+): WorktreeData {
+  return idempotencyKey === undefined && live !== undefined
+    ? live
+    : worktreeDataFromW5Outcome(workspaceId, saved);
 }
 
 /**
@@ -402,7 +482,7 @@ export function projectWorktreeMetadata(
  */
 export async function updateWorktree(
   request: WorktreeUpdateRequest,
-  wire?: W5WireDecisionCall<WorktreeUpdateOutcome>,
+  wire?: W5WireDecisionCall<W5WorktreeUpdateOutcome>,
 ): Promise<WorktreeUpdateOutcome> {
   const { workspaceId, worktreeId } = request;
   admitScope(workspaceId);
@@ -415,7 +495,8 @@ export async function updateWorktree(
   const admittedPatch = admitPatch(request.patch);
 
   const { expectedRevision, idempotencyKey, ...parameters } = request;
-  return worktreeMetadataRunner(wire)(
+  let live: WorktreeData | undefined;
+  const outcome = await worktreeMetadataRunner(wire)(
     {
       operation: 'core.worktree.update',
       source: 'worktree-metadata',
@@ -425,7 +506,7 @@ export async function updateWorktree(
     () => Promise.resolve(admittedPatch),
     wireW5Decode(decodeW5WorktreeUpdateOutcome, wire),
     (patch, options, save) => {
-      async function stageWorktreeUpdate(): Promise<WorktreeUpdateOutcome> {
+      async function stageWorktreeUpdate(): Promise<W5WorktreeUpdateOutcome> {
         await checkW5ExpectedRevision(
           { kind: 'worktree', workspaceId, worktreeId },
           expectedRevision,
@@ -437,7 +518,7 @@ export async function updateWorktree(
           workspaceId,
           (worktrees) => {
             const index = worktrees.findIndex(
-              (worktree) => worktree.id === worktreeId,
+              (worktree) => worktree.uuid === worktreeId,
             );
             const target = worktrees[index];
             if (
@@ -470,7 +551,11 @@ export async function updateWorktree(
             `Worktree ${worktreeId} not found in project ${workspaceId}`,
           );
         }
-        return save({ worktree, changed: result.changed });
+        live = worktree;
+        return save({
+          worktree: w5WorktreeOutcomeFromRow(worktree),
+          changed: result.changed,
+        });
       }
       return withW5Commit(
         {
@@ -487,6 +572,15 @@ export async function updateWorktree(
       );
     },
   );
+  return {
+    ...outcome,
+    worktree: returnedWorktreeRow(
+      workspaceId,
+      outcome.worktree,
+      live,
+      idempotencyKey,
+    ),
+  };
 }
 
 /**
@@ -529,10 +623,10 @@ export async function moveWorktree(
         await updateWorkspaceWorktrees(workspaceId, (worktrees) => {
           const visible = worktrees.filter((worktree) => !worktree.hidden);
           const oldIndex = visible.findIndex(
-            (worktree) => worktree.id === activeWorktreeId,
+            (worktree) => worktree.uuid === activeWorktreeId,
           );
           const newIndex = visible.findIndex(
-            (worktree) => worktree.id === overWorktreeId,
+            (worktree) => worktree.uuid === overWorktreeId,
           );
           if (oldIndex < 0 || newIndex < 0) return worktrees;
           found = true;
@@ -602,7 +696,7 @@ export async function reorderWorktreeGroupMembership(
         const { order, commitMembership, ungroupItemIds } =
           await request.decide(rows);
         order.forEach((id) => validateId(id, 'worktreeId'));
-        const rowIds = new Set(rows.map((row) => row.id));
+        const rowIds = new Set(rows.map((row) => row.uuid));
         if (
           order.length !== rows.length ||
           new Set(order).size !== rows.length ||
@@ -617,7 +711,7 @@ export async function reorderWorktreeGroupMembership(
         await commitMembership();
         const ungrouped = new Set(ungroupItemIds);
         return reorderWorktreesById(rows, order).map((row) =>
-          ungrouped.has(row.id)
+          ungrouped.has(row.uuid)
             ? { ...row, branchGroupingOverride: 'ungroup' as const }
             : row,
         );

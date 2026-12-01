@@ -5,6 +5,7 @@ import {
   type HookOverrides,
 } from '@canopy/desktop-shared/hooks';
 import { canGenerateWorktreeLabel } from '@canopy/protocol/worktree-display-labels';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import type {
   CoworkSidebarItem,
   CoworkWorkspaceSettings,
@@ -428,7 +429,7 @@ export function planMergedBaseRetarget(
     decision;
   const updates: MergedBaseRetargetUpdate[] = [];
   const next = worktrees.map((worktree) => {
-    if (worktree.id === mergedWorktreeId) return worktree;
+    if (worktree.uuid === mergedWorktreeId) return worktree;
     let nextWorktree = worktree;
     for (const repoId of repoIds) {
       const previousBaseBranch =
@@ -443,7 +444,7 @@ export function planMergedBaseRetarget(
       );
       if (retargeted === nextWorktree) continue;
       updates.push({
-        worktreeId: worktree.id,
+        worktreeId: worktree.uuid,
         ...(repoId !== null ? { repoId } : {}),
         previousBaseBranch: previousBaseBranch ?? mergedBranchName,
         nextBaseBranch: mergedIntoBranchName,
@@ -706,10 +707,10 @@ function refuse(
 }
 
 export function isSameIncarnation(
-  row: WorktreeIncarnation,
+  row: WorktreeData | WorktreeIncarnation,
   identity: WorktreeIncarnation,
 ): boolean {
-  return row.id === identity.id && row.createdAt === identity.createdAt;
+  return row.uuid === identity.uuid && row.createdAt === identity.createdAt;
 }
 
 export function compositionIdentityChanged(
@@ -746,6 +747,7 @@ export function mapTrackedRepoBaseBranches(
 
 export function buildDestinationWorktree(params: {
   id: string;
+  displayName: string;
   sourceWorktree: WorktreeData;
   consumedWorktrees?: readonly WorktreeData[];
   repoIdRewrites: Record<string, string>;
@@ -781,7 +783,8 @@ export function buildDestinationWorktree(params: {
     undefined,
   );
   return {
-    id: params.id,
+    uuid: params.id,
+    displayName: params.displayName,
     branchName: params.sourceWorktree.branchName,
     createdAt: params.sourceWorktree.createdAt,
     // The combined destination has new Git ownership, not the source's
@@ -833,13 +836,16 @@ export function applyCompositionJoinRecordTo(
   decision: CompositionJoinRecordDecision,
 ): CompositionListPass<CompositionJoinRecorded> {
   const identity = {
-    id: decision.worktreeId,
+    uuid: decision.worktreeId,
     createdAt: decision.sourceWorktree.createdAt,
   };
-  const existing = rows.find((row) => row.id === identity.id);
+  const existing = rows.find((row) => row.uuid === identity.uuid);
   if (existing) {
-    if (!isSameIncarnation(existing, identity))
-      throw compositionIdentityChanged(identity.id);
+    if (
+      !isSameIncarnation(existing, identity) ||
+      existing.displayName !== decision.displayName
+    )
+      throw compositionIdentityChanged(identity.uuid);
     const transition = existing.adhocTransitionSource;
     if (transition) {
       if (
@@ -851,12 +857,13 @@ export function applyCompositionJoinRecordTo(
         transition.joinedWorktreeMigration?.worktreeId !==
           decision.transition.joinedWorktreeMigration?.worktreeId
       )
-        throw compositionIdentityChanged(identity.id);
+        throw compositionIdentityChanged(identity.uuid);
       return { worktrees: rows };
     }
   }
   const row = buildDestinationWorktree({
     id: decision.worktreeId,
+    displayName: decision.displayName,
     sourceWorktree: decision.sourceWorktree,
     consumedWorktrees: decision.consumedWorktrees,
     repoIdRewrites: decision.repoIdRewrites,
@@ -972,11 +979,11 @@ export function applyCompositionSourceRecordTo(
   rows: WorktreeData[],
   decision: CompositionSourceRecordDecision,
 ): CompositionListPass<CompositionSourceRecorded> {
-  const target = rows.find((row) => row.id === decision.worktree.id);
+  const target = rows.find((row) => row.uuid === decision.worktree.uuid);
   if (!target)
-    throw refuse('not-found', `Worktree ${decision.worktree.id} not found`);
+    throw refuse('not-found', `Worktree ${decision.worktree.uuid} not found`);
   if (!isSameIncarnation(target, decision.worktree))
-    throw compositionIdentityChanged(target.id);
+    throw compositionIdentityChanged(target.uuid);
   const before: CompositionSourceFields = {
     trackedRepoBaseBranches: target.trackedRepoBaseBranches,
     compatibilitySymlinks: target.compatibilitySymlinks,
@@ -1035,26 +1042,26 @@ export function applyCompositionRowsRestoreTo(
 ): WorktreeData[] {
   const missing: WorktreeData[] = [];
   for (const removed of decision.rows) {
-    const existing = rows.find((row) => row.id === removed.id);
+    const existing = rows.find((row) => row.uuid === removed.uuid);
     if (existing && !isSameIncarnation(existing, removed))
-      throw compositionIdentityChanged(removed.id);
+      throw compositionIdentityChanged(removed.uuid);
     if (!existing) missing.push(removed);
   }
   if (!missing.length) return rows;
   const restored = [...rows];
   for (const removed of missing) {
     const order = decision.order ?? [];
-    const position = order.indexOf(removed.id);
+    const position = order.indexOf(removed.uuid);
     const nextId =
       position < 0
         ? undefined
         : order
             .slice(position + 1)
-            .find((id) => restored.some((row) => row.id === id));
+            .find((id) => restored.some((row) => row.uuid === id));
     const nextIndex =
       nextId === undefined
         ? -1
-        : restored.findIndex((row) => row.id === nextId);
+        : restored.findIndex((row) => row.uuid === nextId);
     restored.splice(nextIndex < 0 ? restored.length : nextIndex, 0, removed);
   }
   return restored;
@@ -1065,9 +1072,9 @@ export function removesCompositionRow(
   row: WorktreeData,
   decision: CompositionRowRemoveDecision,
 ): boolean {
-  if (row.id !== decision.worktree.id) return false;
+  if (row.uuid !== decision.worktree.uuid) return false;
   if (!isSameIncarnation(row, decision.worktree))
-    throw compositionIdentityChanged(row.id);
+    throw compositionIdentityChanged(row.uuid);
   return true;
 }
 
@@ -2067,7 +2074,7 @@ export function applyArchiveRestoreRecordTo(
   decision: ArchiveRestoreRecordDecision,
 ): { worktrees: WorktreeData[]; decided: ArchiveRestoreRecordDecided } {
   const existing = worktrees.find(
-    (worktree) => worktree.id === decision.worktree.id,
+    (worktree) => worktree.uuid === decision.worktree.uuid,
   );
   if (!existing)
     return {
@@ -2078,7 +2085,8 @@ export function applyArchiveRestoreRecordTo(
     worktrees,
     decided: {
       status:
-        existing.createdAt === decision.worktree.createdAt
+        existing.createdAt === decision.worktree.createdAt &&
+        existing.displayName === decision.worktree.displayName
           ? 'already-recorded'
           : 'identity-changed',
       worktree: existing,
@@ -2092,7 +2100,7 @@ export function applyArchiveRestoreRemovalTo(
   decision: ArchiveRestoreRemovalDecision,
 ): { worktrees: WorktreeData[]; removed: boolean } {
   const destination = worktrees.find(
-    (worktree) => worktree.id === decision.worktree.id,
+    (worktree) => worktree.uuid === decision.worktree.uuid,
   );
   if (!destination || !isSameIncarnation(destination, decision.worktree))
     return { worktrees, removed: false };
@@ -2171,14 +2179,15 @@ export function applySplitDestinationTo(
   recentlyRemoved: boolean,
 ): WorktreeData[] {
   const identity = decision.worktree;
-  const current = rows.find((row) => row.id === identity.id);
+  const identityId = identity.uuid;
+  const current = rows.find((row) => row.uuid === identityId);
   if (current && current.createdAt !== identity.createdAt)
     throw new SplitRecordRefusedError(
       'identity-changed',
-      `Destination worktree id "${identity.id}" is already reserved.`,
+      `Destination worktree id "${identityId}" is already reserved.`,
     );
   if (!current && recentlyRemoved)
-    throw splitReservationNotFound(workspaceId, identity.id);
+    throw splitReservationNotFound(workspaceId, identityId);
   switch (decision.kind) {
     case 'split.destination.reserve':
       return current ? rows : [...rows, decision.worktree];
@@ -2195,7 +2204,7 @@ export function applySplitDestinationTo(
         : [...rows, recovered];
     }
     case 'split.destination.promote': {
-      if (!current) throw splitReservationNotFound(workspaceId, identity.id);
+      if (!current) throw splitReservationNotFound(workspaceId, identityId);
       const ready: WorktreeData = {
         ...current,
         branchName: decision.branchName,
@@ -2225,7 +2234,7 @@ export function removesSplitDestination(
   decision: SplitDestinationRemovalDecision,
 ): boolean {
   return (
-    row.id === decision.worktree.id &&
+    row.uuid === decision.worktree.uuid &&
     row.createdAt === decision.worktree.createdAt
   );
 }
@@ -2425,8 +2434,16 @@ export function applySourceChangeTargetRecordTo(
   rows: WorktreeData[],
   decision: SourceChangeTargetRecordDecision,
 ): WorktreeData[] {
-  if (rows.some((row) => row.id === decision.worktree.id)) {
-    throw new Error(`Project worktree ${decision.worktree.id} already exists`);
+  if (
+    rows.some(
+      (row) =>
+        row.uuid === decision.worktree.uuid ||
+        worktreeNameOf(row) === worktreeNameOf(decision.worktree),
+    )
+  ) {
+    throw new Error(
+      `Project worktree ${worktreeNameOf(decision.worktree)} already exists`,
+    );
   }
   return [...rows, decision.worktree];
 }
@@ -2435,7 +2452,7 @@ export function removesSourceChangeTarget(
   row: WorktreeData,
   decision: SourceChangeTargetRemovalDecision,
 ): boolean {
-  return row.id === decision.worktreeId;
+  return row.uuid === decision.worktreeId;
 }
 
 /**
@@ -2544,5 +2561,5 @@ export function removesArchivedWorktree(
   row: WorktreeData,
   worktreeId: string,
 ): boolean {
-  return row.id === worktreeId;
+  return row.uuid === worktreeId;
 }

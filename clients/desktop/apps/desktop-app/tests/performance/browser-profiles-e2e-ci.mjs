@@ -941,7 +941,10 @@ const REVIEWED_CURRENT_STUDY_OVERLAYS = Object.freeze({
   // CAN-5651's startup-settle catalog cache seed from the shared helper, and
   // the opt-in Feed overview scenario composes with them.
   'apps/desktop-app/tests/performance/scenarios.mjs':
-    'aeeda501273e8eba8aff3fba5423d57f9b0e0c709add217cad37e49ea5657101',
+    '11d6038fd819fb5aa5f96e454a121cb569ed543cce5d4e30c7e855ba0a99411b',
+  // Passive launch evidence and partial profiler status change diagnostics only.
+  'apps/desktop-app/tests/performance/diagnostics.mjs':
+    'cb3890f46baee9cf34e560f9576f20a2c9befa92b6178df5ef859b14c91ce890',
   // CAN-3606 adds bounded Linear issue attachment responses to the shared
   // fixture; transcript reference previews add team-key catalog and
   // exact-issue routes.
@@ -992,6 +995,22 @@ const REVIEWED_CURRENT_STUDY_OVERLAYS = Object.freeze({
   // Reject symlinked Git directories and inherited numbered config overrides.
   'demo-apps/lib/git.mjs':
     '6bfbd61985893654924b066533f526acd28ead8dcdbbf2e1547746039c45ddde',
+});
+// The frozen study used the original attribution helper. Both stages now
+// install the reviewed diagnostic resolver, with product bytes unchanged.
+const REVIEWED_CURRENT_DIAGNOSTIC_OVERLAYS = Object.freeze({
+  'apps/desktop-app/tests/performance/scenario-failure-diagnostics.mjs':
+    Object.freeze({
+      original: null,
+      installed:
+        '4ec1dd56e17ff9264a9d24c39eec7c45dc6694de1a3a66144272c88e187f188a',
+    }),
+  'apps/desktop-app/tests/performance/hotspots.mjs': Object.freeze({
+    original:
+      '69ca90c612620e7b54a5e85b58d82bedcdfff312240e147963c8d0ec967a3a13',
+    installed:
+      'a82191beace1d0dc46e9f049dc7407941ce725faec772fc6b952480bb46f33f4',
+  }),
 });
 const REVIEWED_LIFECYCLE_HELPER = `${TEST_ROOT}electron/browser-profile-test-lifecycle.mjs`;
 const REVIEWED_LIFECYCLE_HELPER_SHA256 =
@@ -1149,6 +1168,27 @@ export async function readBaselineHarnessSource(root, file, after) {
 }
 
 export function matchedHarnessSource(file, before, after) {
+  const current = REVIEWED_CURRENT_DIAGNOSTIC_OVERLAYS[file];
+  if (current) {
+    if (current.original === null)
+      assert.equal(
+        before,
+        null,
+        `Current diagnostic helper unexpectedly exists in frozen baseline: ${file}`,
+      );
+    else
+      assert.equal(
+        digest(before),
+        current.original,
+        `Original current diagnostic helper bytes changed: ${file}`,
+      );
+    assert.equal(
+      digest(after),
+      current.installed,
+      `Installed current diagnostic helper bytes changed: ${file}`,
+    );
+    return after;
+  }
   if (file === REVIEWED_LIFECYCLE_HELPER) {
     assert.equal(
       before,

@@ -3,8 +3,7 @@ import type {
   SharedArtifactLoad,
 } from '@canopy/app-state/shared-artifacts';
 import type { SharedArtifact } from '@canopy/protocol/canopy-core';
-import { sharedArtifactSharePath } from '@canopy/protocol/shared-artifacts';
-import type { ShareResourceExistingShare } from '../sharing';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import type { SharedArtifactViewer } from './shared-artifacts-host';
 
 /**
@@ -43,6 +42,8 @@ export function deriveSharedArtifactViewerState(input: {
   if (load.status === 'unshared') return { status: 'unshared' };
   if (load.status === 'loading') return { status: 'loading' };
   if (load.status === 'failed') {
+    // A session that expired after page load reads as signed out (CAN-8018).
+    if (load.failure.kind === 'unauthenticated') return { status: 'signIn' };
     if (load.failure.kind === 'not_found')
       return { status: input.signedIn ? 'noAccess' : 'signIn' };
     return { status: 'error', failure: load.failure };
@@ -110,26 +111,6 @@ export function isOutsideSharedArtifactAudience(
   }
 }
 
-/** The owner's display name for the owner line, or null to hide it. */
-export function sharedArtifactOwnerName(
-  artifact: Pick<SharedArtifact, 'owner'>,
-  outside: boolean,
-): string | null {
-  if (outside) return null;
-  const name = artifact.owner.name?.trim();
-  return name === undefined || name === '' ? null : name;
-}
-
-/** The automation label, hidden from outside viewers (it may be internal). */
-export function sharedArtifactAutomationLabel(
-  artifact: Pick<SharedArtifact, 'latestRevision'>,
-  outside: boolean,
-): string | null {
-  if (outside) return null;
-  const label = artifact.latestRevision.republish?.automationLabel.trim();
-  return label === undefined || label === '' ? null : label;
-}
-
 /** Whether the caller can open the share controls at all. */
 export function canManageSharedArtifact(
   artifact: Pick<SharedArtifact, 'permissions'>,
@@ -149,44 +130,6 @@ export function canReportSharedArtifact(
   return !artifact.permissions.canEdit;
 }
 
-/**
- * `ShareResourceDialog`'s `existingShare` for an artifact: team and
- * organization map to that audience with the owner as target; `private`
- * passes none (its public link is managed in the public link section).
- */
-export function sharedArtifactExistingShare(
-  artifact: Pick<SharedArtifact, 'id' | 'owner' | 'shareScope'>,
-  absoluteUrl: (path: string) => string,
-): ShareResourceExistingShare | undefined {
-  const link = {
-    url: absoluteUrl(sharedArtifactSharePath(artifact.id)),
-    kind: 'scoped' as const,
-  };
-  const { owner } = artifact;
-  if (artifact.shareScope === 'team' && owner.type === 'team') {
-    return {
-      audience: 'team',
-      target: {
-        id: owner.teamId,
-        name: owner.name ?? '',
-        organizationId: owner.organization.id,
-        ...(owner.organization.name === null
-          ? {}
-          : { secondaryLabel: owner.organization.name }),
-      },
-      link,
-    };
-  }
-  if (artifact.shareScope === 'organization' && owner.type === 'organization') {
-    return {
-      audience: 'organization',
-      target: { id: owner.organizationId, name: owner.name ?? '' },
-      link,
-    };
-  }
-  return undefined;
-}
-
 /** An idempotency key for one committed user action. */
 export function newSharedArtifactIdempotencyKey(): string {
   const cryptoApi = globalThis.crypto;
@@ -203,4 +146,25 @@ export function formatSharedArtifactTime(iso: string): string {
     dateStyle: 'medium',
     timeStyle: 'short',
   });
+}
+
+/**
+ * The organization a draft's public link belongs to (CAN-8225): in org work,
+ * that organization; in Personal work, or with no context known, null, and
+ * the link stays the person's own. The work's owner decides first, then the
+ * selected navigation context (docs/shared-resource-authorization.md,
+ * "Organization decision sources"); nothing is inferred from memberships.
+ * A Personal organization is Personal work.
+ */
+export function sharedArtifactWorkOrganizationId(
+  work: WorkspaceContext | undefined,
+  navigation: WorkspaceContext | undefined,
+  personalOrganizationId: string | null,
+): string | null {
+  const context = work ?? navigation;
+  if (context?.kind !== 'organization') return null;
+  return context.organizationId.toLowerCase() ===
+    personalOrganizationId?.toLowerCase()
+    ? null
+    : context.organizationId;
 }

@@ -59,6 +59,9 @@ export const CoreWorktreeSchema = z
     worktreeId: id,
     workspaceId: id,
     name: z.string().min(1),
+    // The row's UUID and display name, so a caller can address it by either.
+    uuid: id.optional(),
+    displayName: z.string().min(1).max(512).optional(),
     state: z.enum(['creating', 'ready', 'archived', 'deleting', 'error']),
     revision: z.number().int().nonnegative().optional(),
     baseBranch: id.nullable(),
